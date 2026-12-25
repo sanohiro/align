@@ -29,7 +29,7 @@ case "$mode" in
 esac
 
 # Build alignc (release for realistic codegen speed; the produced code is the same either way).
-( cd .. && cargo build -q --release --bin alignc )
+../scripts/cargo.sh build -q --release --bin alignc
 ALIGNC="../target/release/alignc"
 
 "$ALIGNC" emit-obj kernels.align kernels.o --target-cpu "$align_tgt" \

@@ -1296,7 +1296,7 @@ fn xml_selected_ty(
     Some(ty)
 }
 
-/// Restate a selected path in the enum ids of the storage it enters. Every construction site
+/// Restate a path in the enum ids of the value or slot it selects from. Every construction site
 /// of a function value has its own callable type, so one source `Choice<Holder>` can reach a
 /// join as several nominal monomorphs. Only an enum that may already flow into the selected
 /// one is renamed; variant and payload positions are unchanged.
@@ -3992,6 +3992,7 @@ impl<'a> XmlAccessAnalyzer<'a> {
                             return equation;
                         }
                     }
+                    let path = xml_rebase_path(self.graph.program, source_ty, path);
                     let Some(source_selected) =
                         xml_selected_ty(self.graph.program, source_ty, &path)
                     else {
@@ -4189,6 +4190,7 @@ impl<'a> XmlAccessAnalyzer<'a> {
                 };
                 let mut source_path = vec![XmlAccessPathSegment::Element];
                 source_path.extend(path);
+                let source_path = xml_rebase_path(self.graph.program, slot_ty, source_path);
                 let i64_ty = Ty::Int(IntTy {
                     bits: 64,
                     signed: true,
@@ -4431,6 +4433,7 @@ impl<'a> XmlAccessAnalyzer<'a> {
                 };
                 let mut source_path = vec![XmlAccessPathSegment::Element];
                 source_path.extend(path);
+                let source_path = xml_rebase_path(self.graph.program, source_ty, source_path);
                 let Some(source_selected) =
                     xml_selected_ty(self.graph.program, source_ty, &source_path)
                 else {
@@ -5191,8 +5194,9 @@ impl<'a> XmlAccessAnalyzer<'a> {
                     equation.invalid = true;
                     return equation;
                 };
+                let rest = xml_rebase_path(self.graph.program, actual, rest.to_vec());
                 let Some(actual_selected) =
-                    xml_selected_ty(self.graph.program, actual, rest)
+                    xml_selected_ty(self.graph.program, actual, &rest)
                 else {
                     equation.invalid = true;
                     return equation;
@@ -5208,7 +5212,7 @@ impl<'a> XmlAccessAnalyzer<'a> {
                         &mut equation,
                         operand,
                         actual_selected,
-                        rest.to_vec(),
+                        rest,
                     );
                 }
             }
@@ -5238,6 +5242,7 @@ impl<'a> XmlAccessAnalyzer<'a> {
                 } else {
                     let mut selected_path = vec![XmlAccessPathSegment::TupleElement(index)];
                     selected_path.extend(path);
+                    let selected_path = xml_rebase_path(self.graph.program, tuple_ty, selected_path);
                     let Some(source_selected) =
                         xml_selected_ty(self.graph.program, tuple_ty, &selected_path)
                     else {
@@ -5350,8 +5355,9 @@ impl<'a> XmlAccessAnalyzer<'a> {
                     equation.invalid = true;
                     return equation;
                 };
+                let rest = xml_rebase_path(self.graph.program, actual, rest.to_vec());
                 let Some(actual_selected) =
-                    xml_selected_ty(self.graph.program, actual, rest)
+                    xml_selected_ty(self.graph.program, actual, &rest)
                 else {
                     equation.invalid = true;
                     return equation;
@@ -5367,7 +5373,7 @@ impl<'a> XmlAccessAnalyzer<'a> {
                         &mut equation,
                         operand,
                         actual_selected,
-                        rest.to_vec(),
+                        rest,
                     );
                 }
             }
@@ -5408,6 +5414,7 @@ impl<'a> XmlAccessAnalyzer<'a> {
                         slot,
                     }];
                     selected_path.extend(path);
+                    let selected_path = xml_rebase_path(self.graph.program, Ty::Enum(enum_id), selected_path);
                     let Some(source_selected) = xml_selected_ty(
                         self.graph.program,
                         Ty::Enum(enum_id),
@@ -5465,8 +5472,9 @@ impl<'a> XmlAccessAnalyzer<'a> {
                     equation.invalid = true;
                     return equation;
                 };
+                let rest = xml_rebase_path(self.graph.program, actual_payload_ty, rest.to_vec());
                 let Some(actual_selected) =
-                    xml_selected_ty(self.graph.program, actual_payload_ty, rest)
+                    xml_selected_ty(self.graph.program, actual_payload_ty, &rest)
                 else {
                     equation.invalid = true;
                     return equation;
@@ -5482,7 +5490,7 @@ impl<'a> XmlAccessAnalyzer<'a> {
                         &mut equation,
                         &operand,
                         actual_selected,
-                        rest.to_vec(),
+                        rest,
                     );
                 }
             }
@@ -5514,6 +5522,7 @@ impl<'a> XmlAccessAnalyzer<'a> {
                         &XmlAccessPathSegment::OptionSome);
                     let mut selected_path = vec![XmlAccessPathSegment::OptionSome];
                     selected_path.extend(path);
+                    let selected_path = xml_rebase_path(self.graph.program, option_ty, selected_path);
                     let Some(source_selected) =
                         xml_selected_ty(self.graph.program, option_ty, &selected_path)
                     else {
@@ -5607,8 +5616,9 @@ impl<'a> XmlAccessAnalyzer<'a> {
                 if segment != &expected_segment {
                     equation.invalid = true;
                 } else {
+                    let rest = xml_rebase_path(self.graph.program, actual_payload_ty, rest.to_vec());
                     let Some(actual_selected) =
-                        xml_selected_ty(self.graph.program, actual_payload_ty, rest)
+                        xml_selected_ty(self.graph.program, actual_payload_ty, &rest)
                     else {
                         equation.invalid = true;
                         return equation;
@@ -5624,7 +5634,7 @@ impl<'a> XmlAccessAnalyzer<'a> {
                             &mut equation,
                             operand,
                             actual_selected,
-                            rest.to_vec(),
+                            rest,
                         );
                     }
                 }
@@ -5651,6 +5661,7 @@ impl<'a> XmlAccessAnalyzer<'a> {
                         XmlAccessPathSegment::ResultErr
                     }];
                     selected_path.extend(path);
+                    let selected_path = xml_rebase_path(self.graph.program, wrapper_ty, selected_path);
                     let Some(source_selected) =
                         xml_selected_ty(self.graph.program, wrapper_ty, &selected_path)
                     else {
@@ -8800,10 +8811,13 @@ fn xml_place_call_access_valid(
     let selected_access = |selected: Ty, tail: &[XmlAccessPathSegment], buffer: bool| {
         let mut path = prefix.clone();
         path.extend_from_slice(tail);
-        let Some(actual) = graph.function.slots.get(place.slot as usize)
-            .and_then(|root| xml_selected_ty(graph.program, *root, &path)) else {
-                return XmlProducerState::Invalid;
-            };
+        let Some(root) = graph.function.slots.get(place.slot as usize).copied() else {
+            return XmlProducerState::Invalid;
+        };
+        let path = xml_rebase_path(graph.program, root, path);
+        let Some(actual) = xml_selected_ty(graph.program, root, &path) else {
+            return XmlProducerState::Invalid;
+        };
         if !xml_flow_matches(graph.program, actual, selected)
             && !xml_ty_is_view_retype(actual, selected) { return XmlProducerState::Invalid; }
         if buffer {

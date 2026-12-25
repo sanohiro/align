@@ -565,11 +565,11 @@ fn select_broadcast_order_bits_and_cached_import() {
     }
 }
 
-/// Every numeric value may become a lane, so each producer below must certify through its own
+/// Any numeric value may become a lane, so each producer below must certify through its own
 /// source: chunk headers, vector/mask/fixed-array elements and lengths, a contracted negation,
 /// a by-value C record, a native error code, and a callback record joined across enum monomorphs.
 #[test]
-fn vector_lanes_accept_every_numeric_producer() {
+fn vector_lanes_certify_indirect_numeric_producers() {
     if !backend_available() { return; }
     let source = fixture("crates/align_driver/tests/fixtures/vec_lane_producers.align");
     // `fs.read_file("/dev/null/child")` fails with ENOTDIR, whose value is 20 on every target.

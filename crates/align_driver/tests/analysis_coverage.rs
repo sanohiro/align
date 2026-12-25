@@ -973,6 +973,43 @@ fn main() -> i32 {
 /// `str`) ride in the same records as the `fn` leaf: the owned-leaf walk certifies every leaf of a
 /// split record, not only the callable that caused the split.
 #[test]
+fn monomorph_split_enums_certify_across_borrows_and_nested_payloads() {
+    if !backend_available() {
+        return;
+    }
+    // Each construction site gives the callback enum its own nominal monomorph. The declared
+    // parameter, payload and field below select through it under a different enum id.
+    let source = "\
+Choice<T> { Some(T), None }
+Holder<T> { callback: T }
+Outer { Wrapped(Choice<Holder<fn(i64) -> i64>>), Empty }
+Record { choice: Choice<Holder<fn(i64) -> i64>>, input: i64 }
+fn next(x: i64) -> i64 = x + 1
+fn double(x: i64) -> i64 = x * 2
+fn borrowed(borrow choice: Choice<Holder<fn(i64) -> i64>>) -> i64 = match choice { Some(holder) => holder.callback(5), None => 0 }
+fn nested(outer: Outer) -> i64 = match outer { Wrapped(choice) => borrowed(choice), Empty => 9 }
+fn borrowed_outer(borrow outer: Outer) -> i64 = nested(outer)
+fn field(borrow record: Record) -> i64 = match record.choice { Some(holder) => holder.callback(record.input), None => 0 }
+fn replace(borrow mut choice: Choice<Holder<fn(i64) -> i64>>) { choice = Choice.Some(Holder { callback: double }) }
+fn main() {
+  mut choice := Choice.Some(Holder { callback: next })
+  print(borrowed(choice)); replace(choice); print(borrowed(choice))
+  outer := Outer.Wrapped(Choice.Some(Holder { callback: double }))
+  print(nested(outer)); print(borrowed_outer(outer)); print(nested(Outer.Empty))
+  record := Record { choice: Choice.Some(Holder { callback: next }), input: 4 }
+  print(field(record))
+}
+";
+    for output in [
+        build_and_run("monomorph-split-enum", source),
+        build_per_unit_multi("monomorph-split-enum-units", &[("main.align", source)], "main.align").link_and_run(),
+    ] {
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "6\n10\n10\n10\n9\n5\n");
+    }
+}
+
+#[test]
 fn monomorph_split_records_certify_every_owned_leaf() {
     if !backend_available() {
         return;
