@@ -115,7 +115,8 @@ fn string_sort_lifetime_and_control() {
             ("mapped-return", format!("fn bad() -> array<str> {{ owner := \"text\".clone(); view: str := owner; return [1, 2].map(fn n: i64 {{ view }}).{terminal} }}\nfn main() {{}}")),
             ("replace", format!("fn main() {{ mut owner := \"text\".clone(); sorted := [owner.trim()].{terminal}; owner = \"new\".clone(); print(sorted[0]) }}")),
             ("move", format!("fn take(s: string) {{}}\nfn main() {{ owner := \"text\".clone(); sorted := [owner.trim()].{terminal}; take(owner); print(sorted[0]) }}")),
-            ("source-spine", format!("fn main() {{ mut source := [\"z\", \"a\"].to_array(); sorted := source.{terminal}; source = [\"replacement\"].to_array(); print(sorted[0]) }}")),
+            ("source-slice", format!("fn main() {{ mut source := [\"z\", \"a\"].to_array(); sorted := source[..].{terminal}; source = [\"replacement\"].to_array(); print(sorted[0]) }}")),
+            ("source-text", format!("fn take(s: string) {{}}\nfn main() {{ owner := \"text\".clone(); mut source := [owner.trim()].to_array(); sorted := source.{terminal}; source = [\"replacement\"].to_array(); take(owner); print(sorted[0]) }}")),
             ("truncate-byte-owner", format!("fn main() {{ mut builder: array_builder<string> := array_builder(); builder.push(\"z\".clone()); builder.push(\"a\".clone()); mut owners := builder.build(); sorted := [owners[0], owners[1]].{terminal}; owners.truncate(0); print(sorted[0]) }}")),
             ("loop-drop", format!("fn main() {{ mut keep := [\"static\"].{terminal}; loop {{ owner := \"text\".clone(); keep = [owner.trim()].{terminal}; break }}; print(keep[0]) }}")),
             ("arena-return", format!("fn bad() -> array<str> {{ return arena {{ [\"x\"].{terminal} }} }}\nfn main() {{}}")),
@@ -142,6 +143,12 @@ fn main() -> Result<(), Error> {
   mut replacement := ["before"].sort()
   replacement = source.sort()
   repeat := replacement.sort_by_key(identity)
+  // Replacing a directly named source array releases only its headers, never the text they view.
+  mut spine := [owner.trim(), "beta"].to_array()
+  kept := spine.sort()
+  kept_by_key := spine.sort_by_key(identity)
+  spine = ["replacement"].to_array()
+  print(kept[0]); print(kept_by_key[1]); print(spine[0])
   print(selected[0]); print(through_try[0]); print(through_else[0]); print(through_match[0]); print(repeat[0])
   return Ok(())
 }
@@ -151,7 +158,7 @@ fn main() -> Result<(), Error> {
         for output in [build_and_run_multi("string-sort-control-whole", &files, "main.align"),
             build_per_unit_multi("string-sort-control-unit", &files, "main.align").link_and_run()] {
             assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-            assert_eq!(String::from_utf8_lossy(&output.stdout), "alpha\nalpha\nalpha\nalpha\nalpha\n");
+            assert_eq!(String::from_utf8_lossy(&output.stdout), "beta\ntext\nreplacement\nalpha\nalpha\nalpha\nalpha\nalpha\n");
         }
     }
 }

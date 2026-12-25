@@ -2356,6 +2356,16 @@ fn main() -> i32 {
         diagnostics.is_empty(),
         "replacing heap storage with caller-region storage must clear obsolete local ownership:\n{diagnostics}"
     );
+    if !backend_available() { return; }
+    // The callee clears the caller's cleanup bit through the borrow. Freeing the replacement
+    // would pass region storage to the heap allocator and abort.
+    for output in [
+        build_and_run("l2b-a2-region-replacement-run", region_replacement),
+        build_per_unit_multi("l2b-a2-region-replacement-units", &[("main.align", region_replacement)], "main.align")
+            .link_and_run(),
+    ] {
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+    }
 }
 
 #[test]

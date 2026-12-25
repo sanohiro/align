@@ -4013,8 +4013,14 @@ fn lower_program_unchecked_with_plans(
         fns.push(mf);
     }
     let drop_state_effects = derive_drop_state_effects(&mut fns, &program.imported_fns);
+    let mut call_effects = drop_state_effects.clone();
+    for import in &program.imported_fns {
+        call_effects
+            .entry(ProgramCall::from_validated(&import.name))
+            .or_insert_with(|| import.drop_state_effects.clone());
+    }
     for function in &mut fns {
-        simplify_drop_state(function);
+        simplify_drop_state(function, &call_effects);
     }
     annotate_par_map_work(&mut fns);
     // User-declared `extern "C" link("name")` libraries come first (validated in sema); then the
@@ -5010,7 +5016,13 @@ fn derive_drop_state_effects(
 /// correct; this small forward pass recovers the straight-line cases after that conservative CFG
 /// construction. In particular, moving an owned local clears its flag immediately before exit, so
 /// the now-unreachable destructor block must not survive as a `*_free(null)` call in optimized IR.
-fn simplify_drop_state(f: &mut Function) {
+///
+/// A `borrow mut` call receives the flag by reference: replacing a heap array with region storage
+/// clears it, and the reverse sets it. Only a callee proven `Invariant` leaves the flag known.
+fn simplify_drop_state(
+    f: &mut Function,
+    effects: &std::collections::BTreeMap<ProgramCall, Vec<hir::DropStateEffect>>,
+) {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum BoolState {
         Const(bool),
@@ -5191,6 +5203,30 @@ fn simplify_drop_state(f: &mut Function) {
                 }
                 Stmt::Store(slot, op) if f.slots[*slot as usize] == Ty::Bool => {
                     slots[*slot as usize] = operand_state(op, &values);
+                }
+                Stmt::Let(_, rvalue) => {
+                    let (target, arguments) = match loop_facts::drop_state_call(rvalue) {
+                        loop_facts::DropStateCall::Direct(target, arguments) => (Some(target), arguments),
+                        loop_facts::DropStateCall::Unknown(arguments) => (None, arguments),
+                        loop_facts::DropStateCall::None => continue,
+                    };
+                    for (ordinal, argument) in arguments.iter().enumerate() {
+                        let invariant = target
+                            .and_then(|target| effects.get(target))
+                            .and_then(|vector| vector.get(ordinal))
+                            == Some(&hir::DropStateEffect::Invariant);
+                        if let Some(flag) = borrowed_cleanup_slot(argument)
+                            && !invariant
+                        {
+                            slots[flag as usize] = BoolState::Unknown;
+                        }
+                        // A borrowed source `bool` is itself writable storage.
+                        if let Operand::BorrowedPlace(place) = argument
+                            && f.slots[place.slot as usize] == Ty::Bool
+                        {
+                            slots[place.slot as usize] = BoolState::Unknown;
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -9236,10 +9272,12 @@ fn lower_expr_recursive(b: &mut Builder, e: &hir::Expr) -> Operand {
             }
             // `r.read(b)` yields `Result<i64, Error>` from the runtime's i64: a count `>= 0` is `Ok`,
             // a `< 0` value encodes `-(status)` for the `Err`.
+            // An unbound `io.stdin`/`io.stdout`/`io.stderr` receiver owns its handle allocation (not
+            // the descriptor), so every stream operation below releases it once the call returns.
             hir::ExprKind::ReaderRead { reader, buffer } => {
                 lower_required_binding!(
                     b,
-                    rop = lower_expr(b, reader),
+                    rop = lower_borrowed_owned(b, reader),
                     Operand::Const(Const::Unit)
                 );
                 lower_required_binding!(
@@ -9247,7 +9285,10 @@ fn lower_expr_recursive(b: &mut Builder, e: &hir::Expr) -> Operand {
                     bop = lower_expr(b, buffer),
                     Operand::Const(Const::Unit)
                 );
-                lower_reader_read(b, rop, bop, e.ty)
+                let n = b.fresh_value(i64_ty());
+                b.push(Stmt::Let(n, Rvalue::ReaderRead(rop.clone(), bop)));
+                drop_borrow_owners(b, &rop);
+                lower_count_or_status_result(b, n, e.ty)
             }
             // All three A7 line-read ops (`r.buffered()` / `r.read_line(b)` / `bytes.as_str()`) go
             // through ONE `#[inline(never)]` dispatcher, so `lower_expr` gains a single tiny arm rather
@@ -9307,16 +9348,18 @@ fn lower_expr_recursive(b: &mut Builder, e: &hir::Expr) -> Operand {
             hir::ExprKind::IoCopy { reader, writer } => {
                 lower_required_binding!(
                     b,
-                    rop = lower_expr(b, reader),
+                    rop = lower_borrowed_owned(b, reader),
                     Operand::Const(Const::Unit)
                 );
                 lower_required_binding!(
                     b,
-                    wop = lower_expr(b, writer),
+                    wop = lower_borrowed_owned(b, writer),
                     Operand::Const(Const::Unit)
                 );
                 let n = b.fresh_value(i64_ty());
-                b.push(Stmt::Let(n, Rvalue::IoCopy(rop, wop)));
+                b.push(Stmt::Let(n, Rvalue::IoCopy(rop.clone(), wop.clone())));
+                drop_borrow_owners(b, &wop);
+                drop_borrow_owners(b, &rop);
                 lower_count_or_status_result(b, n, e.ty)
             }
             // `w.write(x)` / `w.flush()` yield `Result<(), Error>` from an i32 errno-status.
@@ -9327,37 +9370,32 @@ fn lower_expr_recursive(b: &mut Builder, e: &hir::Expr) -> Operand {
             } => {
                 lower_required_binding!(
                     b,
-                    wop = lower_expr(b, writer),
+                    wop = lower_borrowed_owned(b, writer),
                     Operand::Const(Const::Unit)
                 );
                 lower_required_binding!(b, aop = lower_expr(b, arg), Operand::Const(Const::Unit));
-                let mk: Box<dyn FnOnce(&mut Builder) -> ValueId> = if *builder {
-                    Box::new(move |b| {
-                        let v = b.fresh_value(status_ty());
-                        b.push(Stmt::Let(v, Rvalue::WriterWriteBuilder(wop, aop)));
-                        v
-                    })
+                let code = b.fresh_value(status_ty());
+                let value = if *builder {
+                    Rvalue::WriterWriteBuilder(wop.clone(), aop)
                 } else {
-                    Box::new(move |b| {
-                        let v = b.fresh_value(status_ty());
-                        b.push(Stmt::Let(v, Rvalue::WriterWrite(wop, aop)));
-                        v
-                    })
+                    Rvalue::WriterWrite(wop.clone(), aop)
                 };
-                let code = mk(b);
+                b.push(Stmt::Let(code, value));
+                drop_borrow_owners(b, &wop);
                 lower_status_result(b, code, e.ty)
             }
             hir::ExprKind::WriterFlush { writer } | hir::ExprKind::WriterSync { writer } => {
                 lower_required_binding!(
                     b,
-                    wop = lower_expr(b, writer),
+                    wop = lower_borrowed_owned(b, writer),
                     Operand::Const(Const::Unit)
                 );
                 let code = b.fresh_value(status_ty());
                 let value = if matches!(e.kind, hir::ExprKind::WriterSync { .. }) {
-                    Rvalue::WriterSync(wop)
-                } else { Rvalue::WriterFlush(wop) };
+                    Rvalue::WriterSync(wop.clone())
+                } else { Rvalue::WriterFlush(wop.clone()) };
                 b.push(Stmt::Let(code, value));
+                drop_borrow_owners(b, &wop);
                 lower_status_result(b, code, e.ty)
             }
             hir::ExprKind::BufferNew { capacity, fill, alignment, pages } => {
@@ -21201,10 +21239,11 @@ fn lower_reader_line_expr(b: &mut Builder, e: &hir::Expr) -> Operand {
         // `r.read_line(b)` yields `Result<i64, Error>` from the runtime's i64 (bytes consumed incl.
         // terminator `>= 0` = `Ok`, `0` = EOF; `< 0` encodes `-(status)`).
         hir::ExprKind::ReaderReadLine { reader, buffer } => {
-            let rop = lower_required!(b, lower_expr(b, reader), Operand::Const(Const::Unit));
+            let rop = lower_required!(b, lower_borrowed_owned(b, reader), Operand::Const(Const::Unit));
             let bop = lower_required!(b, lower_expr(b, buffer), Operand::Const(Const::Unit));
             let n = b.fresh_value(i64_ty());
-            b.push(Stmt::Let(n, Rvalue::ReaderReadLine(rop, bop)));
+            b.push(Stmt::Let(n, Rvalue::ReaderReadLine(rop.clone(), bop)));
+            drop_borrow_owners(b, &rop);
             lower_count_or_status_result(b, n, e.ty)
         }
         hir::ExprKind::BytesAsStr { bytes } => lower_bytes_as_str(b, bytes, e.ty),
@@ -23911,14 +23950,6 @@ fn lower_http_ctx_header(
     Operand::Value(r)
 }
 
-/// `r.read(b)` → the runtime returns an `i64`: bytes read (`>= 0`, `0` = EOF) or `-(status)` on
-/// error. Branch `Ok(<count>)` / `Err(<mapped status>)` on the sign.
-fn lower_reader_read(b: &mut Builder, reader: Operand, buffer: Operand, result_ty: Ty) -> Operand {
-    let n = b.fresh_value(i64_ty());
-    b.push(Stmt::Let(n, Rvalue::ReaderRead(reader, buffer)));
-    lower_count_or_status_result(b, n, result_ty)
-}
-
 /// Wrap a runtime `i64` that encodes either a non-negative **count** (`Ok`) or `-(status)` on
 /// error (`Err`, the errno mapped through the fixed table) into `Result<i64, Error>`. Shared by
 /// `reader.read` and `io.copy` (identical sign convention).
@@ -25751,7 +25782,7 @@ mod tests {
             available_externally: false,
         };
 
-        simplify_drop_state(&mut function);
+        simplify_drop_state(&mut function, &std::collections::BTreeMap::new());
 
         assert_eq!(function.blocks.len(), 5);
         assert_eq!(function.exceptional_edges[0].block, 2);
@@ -25814,6 +25845,69 @@ mod tests {
         }
         let replace = program.fns.iter().find(|function| function.name.as_str() == "replace").unwrap();
         assert!(replace.borrow_mut_cleanup_slots[0].is_some());
+    }
+
+    /// `io.stdin`/`io.stdout`/`io.stderr` used without a binding still allocate a handle.
+    #[test]
+    fn unbound_standard_streams_release_their_handles() {
+        for body in [
+            "io.stdout.write(\"x\")?",
+            "io.stderr.write(output)?",
+            "io.stdout.flush()?",
+            "io.stderr.sync()?",
+            "count := io.stdin.read(bytes)?",
+            "count := io.copy(io.stdin, io.stdout)?",
+            "match io.stdout.write(\"x\") { Ok(done) => {}, Err(error) => {} }",
+            "io.stdout.write(text()?)?",
+        ] {
+            let program = lower(&format!(
+                "import std.io\nfn text() -> Result<string, Error> = Ok(\"x\".clone())\n\
+                 fn main() -> Result<(), Error> {{ mut bytes := buffer(4); mut output := builder(); loop {{ {body}; if bytes.len() == 0 {{ break }} }}; return Ok(()) }}\n",
+            ));
+            let Some(main) = program.fns.iter().find(|function| function.name.as_str() == "main") else {
+                panic!("{body}: main was not lowered");
+            };
+            let statements = || main.blocks.iter().flat_map(|block| &block.stmts);
+            let handles = statements()
+                .filter(|statement| matches!(statement, Stmt::Let(_, Rvalue::ReaderStdin | Rvalue::WriterStd { .. })))
+                .count();
+            let released = statements()
+                .filter_map(|statement| match statement {
+                    Stmt::Drop(slot) if matches!(main.slots[*slot as usize], Ty::Reader | Ty::Writer) => Some(*slot),
+                    _ => None,
+                })
+                .collect::<std::collections::BTreeSet<_>>();
+            assert!(handles > 0 && released.len() == handles, "{body}: {handles} handles, released {released:?}");
+        }
+    }
+
+    /// The caller must reread its own cleanup bit after any callee that may write it, and only then.
+    #[test]
+    fn borrowed_cleanup_writes_keep_the_callers_drop_guard() {
+        let program = lower(
+            "fn to_heap(borrow mut value: array<i64>) { value = [4, 5].to_array() }\n\
+             fn to_region(borrow mut value: array<i64>, out: region) { mut b: array_builder<i64> := array_builder(out); b.push(7); value = b.build() }\n\
+             fn read(borrow mut value: array<i64>) -> i64 = value.len()\n\
+             fn gains_owner(out: region) -> i64 { mut b: array_builder<i64> := array_builder(out); b.push(1); mut value := b.build(); to_heap(value); return value.len() }\n\
+             fn loses_owner(out: region) -> i64 { mut value := [1, 2].to_array(); to_region(value, out); return value.len() }\n\
+             fn replace(borrow mut value: string) { value = \"new\".clone() }\n\
+             fn indirect() -> i64 { mut value := \"old\".clone(); callback := replace; callback(value); return value.len() }\n\
+             fn unchanged() -> i64 { mut value := [1, 2].to_array(); return read(value) }\n\
+             fn main() -> i32 = 0\n",
+        );
+        let guarded_drops = |name: &str| {
+            let Some(function) = program.fns.iter().find(|function| function.name.as_str() == name) else {
+                panic!("{name} was not lowered");
+            };
+            function.blocks.iter().filter(|block| {
+                matches!(block.term, Term::Branch(_, then, _)
+                    if matches!(function.blocks[then as usize].stmts.first(), Some(Stmt::Drop(_))))
+            }).count()
+        };
+        for name in ["gains_owner", "loses_owner", "indirect"] {
+            assert_eq!(guarded_drops(name), 1, "{name} must test the bit its callee may have written");
+        }
+        assert_eq!(guarded_drops("unchanged"), 0, "an invariant callee keeps the bit known");
     }
 
     #[test]
@@ -25892,14 +25986,14 @@ mod tests {
         ];
         read_after.blocks[0].stmt_lines.clear();
         read_after.blocks[0].term = Term::Return(Some(Operand::Value(0)));
-        simplify_drop_state(&mut read_after);
+        simplify_drop_state(&mut read_after, &std::collections::BTreeMap::new());
         assert!(matches!(read_after.blocks[0].stmts[0], Stmt::DropFlagMoveOut { .. }), "a possible storage read retains move-out nulling");
 
         let mut initialize_empty = take.clone();
         initialize_empty.blocks[0].stmts = vec![Stmt::DropFlagInit(0)];
         initialize_empty.blocks[0].stmt_lines.clear();
         initialize_empty.blocks[0].term = Term::Return(None);
-        simplify_drop_state(&mut initialize_empty);
+        simplify_drop_state(&mut initialize_empty, &std::collections::BTreeMap::new());
         assert!(matches!(initialize_empty.blocks[0].stmts[0], Stmt::DropFlagInit(0)), "construction initialization is never folded as move-out nulling");
 
         let mut function = take.clone();
@@ -25947,7 +26041,7 @@ mod tests {
         function.entry = 0;
         function.exceptional_edges.clear();
 
-        simplify_drop_state(&mut function);
+        simplify_drop_state(&mut function, &std::collections::BTreeMap::new());
 
         assert!(!function.blocks.iter().flat_map(|block| &block.stmts).any(|statement| {
             matches!(statement, Stmt::DropFlagMoveOut { .. })

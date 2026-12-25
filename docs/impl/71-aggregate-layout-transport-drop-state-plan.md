@@ -292,6 +292,11 @@ DropFlagInitKind::InitializeEmpty  construction/unwind safety; never removed
 DropFlagInitKind::MoveOut          source nulling paired with a false flag
 ```
 
+A caller's known flag survives a `borrow mut` call only when that parameter is
+Invariant. After a MayChange, unavailable, indirect or runtime edge the flag is
+runtime-selected and its conditional Drop remains: the callee may have replaced
+heap storage with region storage, or the reverse.
+
 A MoveOut nulling operation may be removed only when the paired false state
 dominates every reachable successor and no path reads any byte of the storage
 before a complete reinitialization or exit. The proof includes exceptional
@@ -523,6 +528,8 @@ PR 2's author-side matrix-to-diff pass maps these cells to one closed chain:
   `DropFlagInit`/`DropFlagMoveOut` origins. Existing exceptional-edge and Drop
   owners remain active; the new owner covers removable terminal nulling and
   retained read-after/initialization controls.
+  `borrowed_cleanup_writes_keep_the_callers_drop_guard` crosses both replacement
+  directions, an indirect call and the Invariant control.
 - `align_codegen_llvm` owns specialized definitions, declarations and direct
   calls, conservative function-value/closure adapters and explicit-export
   wrappers, generated-adapter identity, partition cache identity, malformed

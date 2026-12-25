@@ -325,7 +325,9 @@ fn main() -> i32 {\n\
     fn runtime_archive() -> PathBuf {
         let exe = std::env::current_exe().unwrap();
         let dir = exe.parent().unwrap();
-        for cand in [dir.join("libalign_runtime.a"), dir.join("../libalign_runtime.a")] {
+        // `target/<profile>/deps/`, or `target/<profile>/build/<package>/<hash>/out/`.
+        for up in ["", "..", "../../../.."] {
+            let cand = dir.join(up).join("libalign_runtime.a");
             if cand.exists() {
                 return cand;
             }

@@ -71324,8 +71324,8 @@ impl<'a, 't> Checker<'a, 't> {
         // must be a stable local/field place — never an unbound owned-handle temporary. `fs.create(p)?.write(d)?`
         // would leave the temp writer un-`Drop`ped, so its buffered bytes are never flushed and its
         // fd never closed — silent data loss. Only an **unbuffered** borrowed std stream
-        // (`io.stdout`/`io.stderr`) is exempt: it owns no fd and holds no buffer, so an un-`Drop`ped
-        // temporary loses nothing. A **buffered** std writer (`io.stdout.buffered()`) accumulates
+        // (`io.stdout`/`io.stderr`) is exempt: it owns no fd and holds no buffer, and MIR releases its
+        // handle after the call. A **buffered** std writer (`io.stdout.buffered()`) accumulates
         // bytes that only reach the OS on `flush`/`Drop`, so it must be bound like any owned handle —
         // else its tail chunk (< the buffer size) is silently dropped. Lifted when dropping Move
         // temporaries lands (`draft.md` §18.2).
@@ -71533,7 +71533,8 @@ impl<'a, 't> Checker<'a, 't> {
         let err = Expr { kind: ExprKind::Bool(false), ty: Ty::Error, span };
         // v1 restriction (mirrors `check_writer_method`): the receiver must be a bound local — an
         // unbound owned-handle temporary (`fs.open(p)?.read(buf)?`) would leak its fd (no `Drop`).
-        // `io.stdin` (borrowed, no owned fd) is exempt. Lifted when Move temporaries drop.
+        // `io.stdin` (borrowed fd, handle released after the call) is exempt. Lifted when Move
+        // temporaries drop.
         if !matches!(recv_expr.kind, ExprKind::Local(_) | ExprKind::ReaderStdin) {
             if recv_expr.ty != Ty::Error {
                 self.diags.error(

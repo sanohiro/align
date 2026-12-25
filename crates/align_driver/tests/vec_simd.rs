@@ -565,6 +565,24 @@ fn select_broadcast_order_bits_and_cached_import() {
     }
 }
 
+/// Every numeric value may become a lane, so each producer below must certify through its own
+/// source: chunk headers, vector/mask/fixed-array elements and lengths, a contracted negation,
+/// a by-value C record, a native error code, and a callback record joined across enum monomorphs.
+#[test]
+fn vector_lanes_accept_every_numeric_producer() {
+    if !backend_available() { return; }
+    let source = fixture("crates/align_driver/tests/fixtures/vec_lane_producers.align");
+    // `fs.read_file("/dev/null/child")` fails with ENOTDIR, whose value is 20 on every target.
+    let expected = "1.5\n18.0\n36\n7\n276\n5.0\n2.0\n13\n401\n11\n20\n";
+    for output in [
+        build_and_run("vec-lane-producers", source),
+        build_per_unit_multi("vec-lane-producers-units", &[("main.align", source)], "main.align").link_and_run(),
+    ] {
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+    }
+}
+
 #[test]
 fn select_broadcast_data_domains() {
     let mut program = String::new();

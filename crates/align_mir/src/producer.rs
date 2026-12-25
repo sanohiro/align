@@ -1258,20 +1258,17 @@ fn xml_selected_ty(
                 | Ty::Slice(payload)
                 | Ty::DynArray(payload)
                 | Ty::Task(payload)
-                | Ty::DynVecArray(payload, _)
-                | Ty::DynMaskArray(payload, _)
-                | Ty::DynFixedArray(payload, _) => scalar_to_ty(payload),
-                Ty::DynSliceArray(payload) => {
-                    scalar_to_ty(align_sema::prim_to_scalar(payload))
-                }
-                Ty::ArrayBuilder(payload) => scalar_to_ty(payload),
+                | Ty::ArrayBuilder(payload) => scalar_to_ty(payload),
+                // One Element step selects one whole vector, mask, fixed array or slice header.
+                // Its lanes or items need a further step, exactly as for the builder below.
+                Ty::DynSliceArray(payload) => Ty::Slice(align_sema::prim_to_scalar(payload)),
+                Ty::DynVecArray(..) | Ty::DynMaskArray(..) | Ty::DynFixedArray(..)
+                | Ty::DynFixedStructArray(..) => ty.dyn_aggregate_array_element()?.ty(),
                 Ty::VecArrayBuilder(payload, lanes) => Ty::Vec(payload, lanes),
                 Ty::MaskArrayBuilder(payload, lanes) => Ty::Mask(payload, lanes),
                 Ty::FixedArrayBuilder(payload, length) => Ty::Array(payload, length),
                 Ty::FixedStructArrayBuilder(id, length) => Ty::StructArray(id, length),
-                Ty::StructArray(id, _)
-                | Ty::DynStructArray(id, _)
-                | Ty::DynFixedStructArray(id, _) => Ty::Struct(id),
+                Ty::StructArray(id, _) | Ty::DynStructArray(id, _) => Ty::Struct(id),
                 _ => return None,
             },
             XmlAccessPathSegment::EnumPayload {
@@ -1297,6 +1294,32 @@ fn xml_selected_ty(
         };
     }
     Some(ty)
+}
+
+/// Restate a selected path in the enum ids of the storage it enters. Every construction site
+/// of a function value has its own callable type, so one source `Choice<Holder>` can reach a
+/// join as several nominal monomorphs. Only an enum that may already flow into the selected
+/// one is renamed; variant and payload positions are unchanged.
+fn xml_rebase_path(
+    program: &Program,
+    root: Ty,
+    mut path: Vec<XmlAccessPathSegment>,
+) -> Vec<XmlAccessPathSegment> {
+    if !path.iter().any(|segment| matches!(segment, XmlAccessPathSegment::EnumPayload { .. })) {
+        return path;
+    }
+    let mut ty = root;
+    for index in 0..path.len() {
+        if let (Ty::Enum(actual), XmlAccessPathSegment::EnumPayload { enum_id, .. }) = (ty, &mut path[index])
+            && actual != *enum_id
+            && xml_flow_matches(program, ty, Ty::Enum(*enum_id))
+        {
+            *enum_id = actual;
+        }
+        let Some(selected) = xml_selected_ty(program, ty, &path[index..=index]) else { break };
+        ty = selected;
+    }
+    path
 }
 
 fn xml_inline_array_element(program: &Program, ty: Ty) -> Option<Ty> {
@@ -1457,22 +1480,21 @@ fn xml_access_paths(
             | Ty::Array(payload, _)
             | Ty::Slice(payload)
             | Ty::DynArray(payload)
-            | Ty::Task(payload)
-            | Ty::DynVecArray(payload, _)
-            | Ty::DynMaskArray(payload, _)
-            | Ty::DynFixedArray(payload, _) => {
+            | Ty::Task(payload) => {
                 let mut selected = path;
                 selected.push(XmlAccessPathSegment::Element);
                 pending.push((scalar_to_ty(payload), selected, ancestors));
             }
-            Ty::DynSliceArray(payload) => {
+            Ty::DynSliceArray(_)
+            | Ty::DynVecArray(..)
+            | Ty::DynMaskArray(..)
+            | Ty::DynFixedArray(..)
+            | Ty::DynFixedStructArray(..) => {
+                let element = [XmlAccessPathSegment::Element];
+                let element_ty = xml_selected_ty(program, ty, &element)?;
                 let mut selected = path;
-                selected.push(XmlAccessPathSegment::Element);
-                pending.push((
-                    scalar_to_ty(align_sema::prim_to_scalar(payload)),
-                    selected,
-                    ancestors,
-                ));
+                selected.extend(element);
+                pending.push((element_ty, selected, ancestors));
             }
             Ty::ArrayBuilder(payload) => {
                 let mut selected = path;
@@ -1499,9 +1521,7 @@ fn xml_access_paths(
                 selected.push(XmlAccessPathSegment::Element);
                 pending.push((Ty::StructArray(id, length), selected, ancestors));
             }
-            Ty::StructArray(id, _)
-            | Ty::DynStructArray(id, _)
-            | Ty::DynFixedStructArray(id, _) => {
+            Ty::StructArray(id, _) | Ty::DynStructArray(id, _) => {
                 let mut selected = path;
                 selected.push(XmlAccessPathSegment::Element);
                 pending.push((Ty::Struct(id), selected, ancestors));
@@ -2408,7 +2428,19 @@ impl<'a> XmlAccessAnalyzer<'a> {
         }
     }
 
-    fn queue(&mut self, node: XmlAccessNode) -> XmlAccessSource {
+    fn queue(&mut self, mut node: XmlAccessNode) -> XmlAccessSource {
+        let function = self.graph.function;
+        let (root, path) = match &mut node {
+            XmlAccessNode::Value(value, path) | XmlAccessNode::CaptureValue(value, path)
+            | XmlAccessNode::BufferValue(value, path) => (function.value_tys.get(*value as usize), path),
+            XmlAccessNode::Slot(slot, path) | XmlAccessNode::CaptureSlot(slot, path)
+            | XmlAccessNode::BufferSlot(slot, path) | XmlAccessNode::PackedSlotAt(slot, path, ..) => {
+                (function.slots.get(*slot as usize), path)
+            }
+        };
+        if let Some(root) = root {
+            *path = xml_rebase_path(self.graph.program, *root, std::mem::take(path));
+        }
         if self.scheduled.insert(node.clone()) {
             self.pending.push_back(node.clone());
         }
@@ -2424,6 +2456,7 @@ impl<'a> XmlAccessAnalyzer<'a> {
         let Some(base) = xml_operand_base_ty(self.graph.function, operand) else {
             return XmlAccessSource::Invalid;
         };
+        let path = xml_rebase_path(self.graph.program, base, path);
         if !xml_selected_ty(self.graph.program, base, &path)
             .is_some_and(|actual| xml_flow_matches(self.graph.program, actual, expected))
         {
@@ -5691,8 +5724,13 @@ impl<'a> XmlAccessAnalyzer<'a> {
                     bits: 32,
                     signed: true,
                 });
+                let code_path = [XmlAccessPathSegment::EnumPayload {
+                    enum_id,
+                    variant: ERROR_VARIANT_CODE,
+                    slot: 0,
+                }];
                 if result_ty != Ty::Enum(enum_id)
-                    || !path.is_empty()
+                    || !(path.is_empty() || path.as_slice() == code_path)
                     || !builtin_error_enum_is_exact(self.graph.program, enum_id)
                     || xml_operand_base_ty(self.graph.function, &tag) != Some(i32_ty)
                     || xml_operand_base_ty(self.graph.function, &code) != Some(i32_ty)
@@ -5700,8 +5738,13 @@ impl<'a> XmlAccessAnalyzer<'a> {
                     equation.invalid = true;
                 } else {
                     self.check_operand(&mut equation, &tag, i32_ty);
-                    self.check_operand(&mut equation, &code, i32_ty);
-                    equation.seed = Some(XmlAccessProvenance::Owned);
+                    if path.is_empty() {
+                        self.check_operand(&mut equation, &code, i32_ty);
+                        equation.seed = Some(XmlAccessProvenance::Owned);
+                    } else {
+                        // `Error.Code(n)` extracts the native status operand itself.
+                        self.add_operand(&mut equation, &code, i32_ty, Vec::new());
+                    }
                 }
             }
             Rvalue::FnAddr { target, signature } => {
@@ -5895,9 +5938,10 @@ impl<'a> XmlAccessAnalyzer<'a> {
                 };
                 let result_is_unprotected = xml_owned_leaf_paths(self.graph.program, result_ty)
                     .is_some_and(|leaves| leaves.is_empty());
+                // A by-value C record without view or owner leaves is one complete native
+                // result, so each selected field has the authority of the whole value.
                 if has_align_declaration
                     || externs.next().is_some()
-                    || !path.is_empty()
                     || !result_is_unprotected
                     || extern_.ret != result_ty
                     || !direct_operands_match_modes(
@@ -6119,18 +6163,20 @@ impl<'a> XmlAccessAnalyzer<'a> {
                 if result_ty != Ty::DynSliceArray(primitive)
                     || xml_operand_base_ty(self.graph.function, &src) != Some(source_ty)
                     || xml_operand_base_ty(self.graph.function, &n) != Some(i64_ty)
-                    || !(path.is_empty() || path.as_slice() == [XmlAccessPathSegment::Element])
                 {
                     equation.invalid = true;
                     return equation;
                 }
                 self.check_operand(&mut equation, &n, i64_ty);
                 self.check_whole_operand(&mut equation, &src, source_ty);
-                if path.is_empty() {
+                match path.split_first() {
                     // Only the new array of headers is owned. Its views retain their source.
-                    equation.seed = Some(XmlAccessProvenance::Owned);
-                } else {
-                    self.add_operand(&mut equation, &src, elem, path);
+                    None => equation.seed = Some(XmlAccessProvenance::Owned),
+                    // Each header is a view of the source; a further Element reads its items.
+                    Some((XmlAccessPathSegment::Element, rest)) => {
+                        self.add_operand(&mut equation, &src, selected_ty, rest.to_vec());
+                    }
+                    Some(_) => equation.invalid = true,
                 }
             }
             Rvalue::IndexedFieldView(input) => {
@@ -6237,6 +6283,11 @@ impl<'a> XmlAccessAnalyzer<'a> {
                             | Ty::DynArray(_)
                             | Ty::DynStructArray(_, _)
                             | Ty::DynSliceArray(_)
+                            | Ty::DynVecArray(..)
+                            | Ty::DynMaskArray(..)
+                            | Ty::DynFixedArray(..)
+                            | Ty::DynFixedStructArray(..)
+                            | Ty::DynResponseArray
                             | Ty::Soa(_)
                     )
                 );
@@ -6797,7 +6848,10 @@ impl<'a> XmlAccessAnalyzer<'a> {
             }
             Rvalue::Un(operation, operand) => {
                 let operation_matches = match operation {
-                    UnOp::Neg => xml_numeric_scalar_ty(result_ty),
+                    // Source has no vector negation; `v - a * b` contracts to `fma(-a, b, v)`.
+                    UnOp::Neg => xml_numeric_scalar_ty(result_ty)
+                        || xml_numeric_vector_shape(result_ty)
+                            .is_some_and(|(element, _)| matches!(element, Scalar::Float(_))),
                     UnOp::Not => result_ty == Ty::Bool,
                     UnOp::BitNot => {
                         matches!(result_ty, Ty::Int(_)) && xml_numeric_scalar_ty(result_ty)

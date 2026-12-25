@@ -9553,13 +9553,23 @@ fn llvm_tool_in(prefix: Option<&str>, name: &str) -> Option<std::path::PathBuf> 
 const RUNTIME_SRC_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../align_runtime/src");
 
 /// Locate `libalign_runtime.a`, built by `cargo build` alongside the `alignc` binary.
-/// The integration tests run from `target/<profile>/deps/`, so the parent is checked too.
+/// Tests run from `target/<profile>/deps/`, or from `target/<profile>/build/<package>/<hash>/out/`
+/// under Cargo's newer build-directory layout, so the profile directory is checked for those too.
+/// The latter has no shared directory holding the test-feature archive: counting tests need the
+/// profile archive itself built with `--features align_runtime/alloc-count`.
 fn runtime_archive() -> Result<std::path::PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("cannot find current exe: {e}"))?;
     let dir = exe
         .parent()
         .ok_or_else(|| "executable has no parent directory".to_string())?;
-    for cand in [dir.join("libalign_runtime.a"), dir.join("../libalign_runtime.a")] {
+    let nested_profile = dir
+        .ends_with("out")
+        .then(|| dir.ancestors().nth(3))
+        .flatten()
+        .filter(|build| build.ends_with("build"))
+        .and_then(std::path::Path::parent);
+    let candidates = [Some(dir), dir.parent(), nested_profile];
+    for cand in candidates.into_iter().flatten().map(|dir| dir.join("libalign_runtime.a")) {
         if cand.exists() {
             ensure_archive_fresh(&cand)?;
             return Ok(cand);

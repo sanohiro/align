@@ -130,16 +130,22 @@ fn numeric_service_native_admission() {
             #[cfg(feature = "alloc-count")]
             let before = global_alloc_count();
             assert_eq!(unsafe { align_rt_tcp_connect(host.as_ptr(), len, port, 1, &mut tcp) }, AL_INVALID);
-            assert_eq!(unsafe { align_rt_tcp_listen(host.as_ptr(), len, port, &mut listener) }, AL_INVALID);
-            assert_eq!(unsafe { align_rt_udp_bind(host.as_ptr(), len, port, &mut udp) }, AL_INVALID);
             assert_eq!(unsafe { align_rt_udp_send_to(&mut socket, b"x".as_ptr(), 1, host.as_ptr(), len, port) }, -i64::from(AL_INVALID));
+            // Port zero asks the kernel to assign one, so a local bind goes on to its host.
+            if port == 0 {
+                listener = core::ptr::null_mut();
+                udp = core::ptr::null_mut();
+            } else {
+                assert_eq!(unsafe { align_rt_tcp_listen(host.as_ptr(), len, port, &mut listener) }, AL_INVALID);
+                assert_eq!(unsafe { align_rt_udp_bind(host.as_ptr(), len, port, &mut udp) }, AL_INVALID);
+            }
             #[cfg(feature = "alloc-count")]
             assert_eq!(global_alloc_count() - before, 0, "invalid port precedes host allocation");
             assert!(tcp.is_null() && listener.is_null() && udp.is_null());
         }
     }
     for host in [b"\xff".as_slice(), b"host\0tail"] {
-        for port in [1, 65535] {
+        for port in [0, 1, 65535] {
             let len = i64::try_from(host.len()).unwrap();
             let mut tcp = core::ptr::dangling_mut::<TcpConn>();
             let mut listener = core::ptr::dangling_mut::<TcpListener>();
