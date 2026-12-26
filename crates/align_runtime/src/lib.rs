@@ -417,10 +417,10 @@ pub unsafe extern "C" fn align_rt_str_clone(ptr: *const u8, len: i64) -> AlignSt
 
 /// `fs.read_file(path)` — read the whole file at `path` (a `str`, `ptr`/`len`) into a freshly
 /// heap-allocated owned `string`, writing its `{ptr,len}` to `out`. The buffer comes from
-/// [`align_rt_alloc`] (so the generated `Drop` frees it). Returns 0 on success, 1 on any I/O error
-/// (or a non-UTF-8 path), `AL_INVALID` if the file's **content** is not valid UTF-8 (a `str`/`string`
-/// is always UTF-8, draft §7/§12 — binary files are read via `reader.read(buffer)`), leaving `out` as
-/// the caller-zeroed `{null,0}`. An empty file yields a null buffer with len 0 (no allocation). The
+/// [`align_rt_alloc`] (so the generated `Drop` frees it). Returns 0 on success, an I/O error mapped
+/// through [`io_error_to_status`], or `AL_INVALID` for a non-UTF-8 path or **content** (a
+/// `str`/`string` is always UTF-8, draft §7/§12 — binary files are read via `reader.read(buffer)`),
+/// leaving `out` as the caller-zeroed `{null,0}`. An empty file yields a null buffer with len 0 (no allocation). The
 /// first `std.fs` surface (`06-runtime-std.md`).
 ///
 /// # Safety
@@ -430,16 +430,16 @@ pub unsafe extern "C" fn align_rt_fs_read_file(path: *const u8, path_len: i64, o
     // `out` is the caller's `{ptr,len}` slot; the generated code always passes a valid one, but
     // guard the raw pointer at the FFI boundary rather than dereferencing a null below.
     if out.is_null() {
-        return 1;
+        return AL_INVALID;
     }
     // Borrow the ABI view directly: filesystem APIs consume the path only during this call, so an
     // owned `String` would be an unnecessary allocation and copy.
     let Some(path_str) = (unsafe { abi_str_view(path, path_len) }) else {
-        return 1;
+        return AL_INVALID;
     };
     let file = match std::fs::File::open(path_str) {
         Ok(file) => file,
-        Err(_) => return 1,
+        Err(error) => return io_error_to_status(&error),
     };
     // Metadata is only an optimization for owned reads. A failed query still reads the same
     // opened file; reopening a FIFO would discard its sole writer and wait for another one.
@@ -485,7 +485,7 @@ fn fs_read_owned(mut file: std::fs::File, direct_len: Option<usize>) -> Result<A
     use std::io::{Read, Seek};
     use std::os::fd::AsRawFd;
     if let Some(len) = direct_len {
-        let Ok(size) = isize::try_from(len) else { return Err(1) };
+        let Ok(size) = isize::try_from(len) else { return Err(AL_INVALID) };
         // Arm cleanup before any read or validation; only complete publication releases it.
         struct Payload(*mut u8);
         impl Drop for Payload {
@@ -512,10 +512,10 @@ fn fs_read_owned(mut file: std::fs::File, direct_len: Option<usize>) -> Result<A
         }
         // A changed regular file or read error must restart on this descriptor, not a path
         // that may now refer to a different inode. Special files never enter this seek path.
-        file.rewind().map_err(|_| 1)?;
+        file.rewind().map_err(|error| io_error_to_status(&error))?;
     }
     let mut data = Vec::new();
-    file.read_to_end(&mut data).map_err(|_| 1)?;
+    file.read_to_end(&mut data).map_err(|error| io_error_to_status(&error))?;
     if !validate_utf8(&data) { return Err(AL_INVALID); }
     Ok(owned_str_copy(&data))
 }
@@ -29415,13 +29415,23 @@ mod tests {
             assert!(runtime.remove(non_base), "missing feature/test-only runtime function {non_base}");
         }
 
-        // Registry rows that are genuinely macro-/generic-generated: no literal `fn
+        // Registry rows that are macro-/generic-generated or defined in C: no literal `fn
         // align_rt_...` spelling exists anywhere in the runtime sources above for
         // `function_symbols` to find, so they can never join `runtime`. Recorded here as a
         // named decision instead of silently widening the comparison (#1112); removing an
         // entry from this list without also removing its registry row, or vice versa, fails
         // the assertion below.
         let macro_generated_registry_only: std::collections::BTreeSet<String> = [
+            "align_rt_compress_deflate_raw_compress_to",
+            "align_rt_compress_deflate_raw_decompress_to",
+            "align_rt_compress_gzip_compress_to",
+            "align_rt_compress_gzip_decompress_to",
+            "align_rt_compress_zlib_compress_to",
+            "align_rt_compress_zlib_decompress_to",
+            "align_rt_compress_zstd_compress_to",
+            "align_rt_compress_zstd_decompress_to",
+            // Defined in `crypto_blake3.c`, which this Rust source scan does not read.
+            "align_rt_crypto_blake3",
             "align_rt_fs_directory_create_new",
             "align_rt_fs_directory_metadata",
             "align_rt_fs_directory_metadata_at",
@@ -38966,7 +38976,10 @@ mod tests {
 
     /// A unique temp path under the OS temp dir, cleaned up by the caller.
     fn tmp_path(name: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!("align-rt-fs-{}-{name}", std::process::id()))
+        // The beneath operations reject every symlinked component, and macOS reaches its
+        // temporary directory through `/var -> /private/var`.
+        let base = std::env::temp_dir();
+        std::fs::canonicalize(&base).unwrap_or(base).join(format!("align-rt-fs-{}-{name}", std::process::id()))
     }
 
     fn view_of(s: &str) -> (*const u8, i64) {
@@ -40014,7 +40027,8 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::symlink;
 
-        let root = tmp_path("beneath-contract");
+        // Short enough for the `sockaddr_un` path of `nested/socket` below the macOS temp directory.
+        let root = tmp_path("beneath");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("nested")).unwrap();
         std::fs::write(root.join("nested/input"), b"retained input").unwrap();

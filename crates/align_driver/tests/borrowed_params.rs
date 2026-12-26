@@ -1135,20 +1135,32 @@ fn main(args: array<str>) -> Result<(), Error> { view := first(args); print(cons
     );
 
     for (name, retain) in [
-        ("direct", "retain(args[0], output)"),
-        ("indirect", "f := retain; f(args[0], output)"),
+        ("direct", "retain(values[0], output)"),
+        ("indirect", "f := retain; f(values[0], output)"),
     ] {
-        let invalidated = format!(
-            "View {{ text: str }}\nfn consume(values: array<str>) -> i64 = values.len()\nfn retain(value: str, borrow mut destination: View) {{ destination.text = value }}\nfn main(args: array<str>) -> Result<(), Error> {{ mut output := View {{ text: \"\" }}; {retain}; print(consume(args)); print(output.text); return Ok(()) }}\n"
+        let program = |setup: &str, element: &str, consumed: &str| format!(
+            "View {{ text: str }}\nfn headers(values: array<str>) -> i64 = values.len()\nfn texts(values: array<string>) -> i64 = values.len()\nfn text(value: string) -> i64 = value.len()\nfn retain(value: str, borrow mut destination: View) {{ destination.text = value }}\nfn build() -> array<string> {{ mut b: array_builder<string> := array_builder(); b.push(\"x\".clone()); return b.build() }}\nfn main() {{ {setup}; values := {element}; mut output := View {{ text: \"\" }}; {retain}; print({consumed}); print(output.text) }}\n"
         );
-        let diagnostics = check_diagnostics(
-            &format!("borrowed-copy-index-retention-{name}"),
-            &invalidated,
-        );
+        // Consuming `array<str>` releases only headers; the retained text keeps its own owner.
+        let independent = program("owner := \"x\".clone()", "[owner.trim()].to_array()", "headers(values)");
         assert!(
-            diagnostics.contains("invalidated") || diagnostics.contains("moved"),
-            "{name} mutable retention must preserve the indexed array root:\n{diagnostics}"
+            !check_errs(&format!("borrowed-copy-index-headers-{name}"), &independent),
+            "{name} retained text must outlive its header array:\n{}",
+            check_diagnostics(&format!("borrowed-copy-index-headers-{name}"), &independent)
         );
+        for (owner, invalidated) in [
+            ("text", program("owner := \"x\".clone()", "[owner.trim()].to_array()", "text(owner)")),
+            ("elements", program("unused := 0", "build()", "texts(values)")),
+        ] {
+            let diagnostics = check_diagnostics(
+                &format!("borrowed-copy-index-retention-{name}-{owner}"),
+                &invalidated,
+            );
+            assert!(
+                diagnostics.contains("invalidated") || diagnostics.contains("moved"),
+                "{name} mutable retention must preserve the {owner} owner:\n{diagnostics}"
+            );
+        }
     }
 }
 

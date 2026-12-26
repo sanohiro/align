@@ -26,11 +26,18 @@ fn pair() -> (OwnedFd, UnixStream) {
     let (connection, peer) = UnixStream::pair().unwrap();
     connection.set_nonblocking(true).unwrap();
     peer.set_nonblocking(true).unwrap();
+    // Bounds the blocking read in `assert_closed`; macOS refuses this option after the peer closes.
+    peer.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
     (connection.into(), peer)
 }
 
+/// A child that another test is launching holds copies of every descriptor until it execs, which
+/// delays the peer's EOF. Wait for that; a connection the pool never closed still fails.
 fn assert_closed(peer: &mut UnixStream, closed: bool) {
     let mut byte = [0];
+    if closed {
+        peer.set_nonblocking(false).unwrap();
+    }
     match peer.read(&mut byte) {
         Ok(0) => assert!(closed, "retained connection was closed"),
         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {

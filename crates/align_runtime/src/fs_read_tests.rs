@@ -132,7 +132,7 @@ fn owned_snapshot_fallback_rewinds_the_original_file() {
     }
     // Read/rewind failure abandons the direct allocation and never publishes output.
     let directory = std::fs::File::open(&fixture.0).unwrap();
-    assert!(matches!(fs_read_owned(directory, Some(4)), Err(1)));
+    assert!(matches!(fs_read_owned(directory, Some(4)), Err(status) if status == AL_CODE + libc::EISDIR));
 }
 
 #[test]
@@ -404,7 +404,7 @@ fn direct_payload_allocation_and_abandoned_buffers_balance() {
     let directory = std::fs::File::open(&fixture.0).unwrap();
     let allocated = align_rt_alloc_count();
     let freed = align_rt_free_count();
-    assert!(matches!(fs_read_owned(directory, Some(4)), Err(1)));
+    assert!(matches!(fs_read_owned(directory, Some(4)), Err(status) if status == AL_CODE + libc::EISDIR));
     assert_eq!(align_rt_alloc_count() - allocated, 1);
     assert_eq!(align_rt_free_count() - freed, 1);
 }
@@ -420,7 +420,7 @@ fn entry_admission_preserves_status_and_empty_output() {
         let mut owned = Owned(empty());
         assert_eq!(
             unsafe { align_rt_fs_read_file(path.as_ptr(), len, &mut owned.0) },
-            1
+            expected
         );
         assert!(owned.0.ptr.is_null() && owned.0.len == 0);
         for validate in [false, true] {
@@ -437,7 +437,7 @@ fn entry_admission_preserves_status_and_empty_output() {
     }
     assert_eq!(
         unsafe { align_rt_fs_read_file(b"x".as_ptr(), 1, core::ptr::null_mut()) },
-        1
+        AL_INVALID
     );
     assert_eq!(
         unsafe { fs_read_view_impl(b"x".as_ptr(), 1, region.0, core::ptr::null_mut(), true) },
