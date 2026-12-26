@@ -8893,28 +8893,30 @@ fn io_read_write_status(e: &std::io::Error) -> i32 {
 /// cache and bound a buffered writer's memory to O(buffer).
 const BUF_WRITER_CAP: usize = 64 * 1024;
 
-/// Write all of `bytes` to `fd`, looping over partial writes and retrying `EINTR`. Returns `0` on
-/// success, else the errno mapped through [`io_error_to_status`]. An empty slice succeeds without a
-/// syscall.
-fn write_all_fd(fd: i32, mut bytes: &[u8]) -> i32 {
+/// Complete a blocking write without retrying a zero-progress result. Only a negative
+/// syscall result has a meaningful errno. Empty input requires no syscall.
+fn write_all_with(mut bytes: &[u8], mut attempt: impl FnMut(&[u8]) -> SocketCallOutcome) -> i32 {
     while !bytes.is_empty() {
-        let n = unsafe { write(fd, bytes.as_ptr() as *const core::ffi::c_void, bytes.len()) };
-        if n > 0 {
-            bytes = &bytes[n as usize..];
-        } else {
-            let e = std::io::Error::last_os_error();
-            if e.kind() == std::io::ErrorKind::Interrupted {
-                continue; // interrupted before writing: retry
+        match socket_write_attempt(attempt(bytes)) {
+            SocketWriteAttempt::Sent(0) | SocketWriteAttempt::Zero => return AL_CODE,
+            SocketWriteAttempt::Sent(written) => {
+                let Some(remaining) = bytes.get(written..) else {
+                    return AL_CODE;
+                };
+                bytes = remaining;
             }
-            // A genuine error, or a 0-byte write (treat as failure rather than spin). A 0-byte
-            // write leaves errno unset, so the mapping yields `Code(0)` — a distinct non-success
-            // status. A blocking-fd `EAGAIN` means an armed `SO_SNDTIMEO` (`c.write_timeout_ns`)
-            // fired → `Error.Timeout` (a 0-byte write's stale/zero errno is not `EAGAIN`, so it is
-            // unaffected).
-            return io_read_write_status(&e);
+            SocketWriteAttempt::Interrupted => {}
+            SocketWriteAttempt::Failed(status) => return status,
         }
     }
     0
+}
+
+fn write_all_fd(fd: i32, bytes: &[u8]) -> i32 {
+    write_all_with(bytes, |part| {
+        let result = unsafe { write(fd, part.as_ptr().cast(), part.len()) };
+        SocketCallOutcome::from_write(result)
+    })
 }
 
 /// The platform SIGPIPE discipline for a connection-derived writer. Keeping the policy explicit
@@ -8941,6 +8943,15 @@ struct SocketCallOutcome {
 }
 
 impl SocketCallOutcome {
+    fn from_write(result: isize) -> Self {
+        let errno = if result < 0 {
+            std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+        } else {
+            0
+        };
+        SocketCallOutcome { result, errno }
+    }
+
     #[cfg(test)]
     const fn returned(result: isize) -> Self {
         SocketCallOutcome { result, errno: 0 }
@@ -9029,12 +9040,7 @@ impl SocketWriteOps for NativeSocketWriteOps {
 
     fn send(&mut self, fd: i32, bytes: &[u8], flags: i32) -> SocketCallOutcome {
         let result = unsafe { send(fd, bytes.as_ptr().cast(), bytes.len(), flags) };
-        let errno = if result < 0 {
-            std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
-        } else {
-            0
-        };
-        SocketCallOutcome { result, errno }
+        SocketCallOutcome::from_write(result)
     }
 }
 
@@ -9045,7 +9051,7 @@ fn write_all_socket_with_ops<O: SocketWriteOps>(
     fd: i32,
     nosigpipe_ready: &mut bool,
     policy: SocketSigpipePolicy,
-    mut bytes: &[u8],
+    bytes: &[u8],
     ops: &mut O,
 ) -> i32 {
     if bytes.is_empty() {
@@ -9063,20 +9069,7 @@ fn write_all_socket_with_ops<O: SocketWriteOps>(
             0
         }
     };
-    while !bytes.is_empty() {
-        match socket_write_attempt(ops.send(fd, bytes, flags)) {
-            SocketWriteAttempt::Sent(0) | SocketWriteAttempt::Zero => return AL_CODE,
-            SocketWriteAttempt::Sent(written) => {
-                let Some(remaining) = bytes.get(written..) else {
-                    return AL_CODE;
-                };
-                bytes = remaining;
-            }
-            SocketWriteAttempt::Interrupted => {}
-            SocketWriteAttempt::Failed(status) => return status,
-        }
-    }
-    0
+    write_all_with(bytes, |part| ops.send(fd, part, flags))
 }
 
 /// Borrow a `str` view's bytes (`ptr`/`len`) as UTF-8 without allocating or copying. `None` for a
@@ -24123,29 +24116,12 @@ fn http_head_keep_alive(head: &HttpHead, buf: &[u8]) -> bool {
 ///
 /// # Safety
 /// `fd` must be a valid connected socket.
-unsafe fn http_send_all(fd: i32, mut bytes: &[u8]) -> i32 {
+unsafe fn http_send_all(fd: i32, bytes: &[u8]) -> i32 {
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     let flags = MSG_NOSIGNAL;
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     let flags = 0;
-    while !bytes.is_empty() {
-        let n = unsafe { send(fd, bytes.as_ptr() as *const core::ffi::c_void, bytes.len(), flags) };
-        if n > 0 {
-            bytes = &bytes[n as usize..];
-        } else {
-            let e = std::io::Error::last_os_error();
-            if e.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            // A blocking socket yields `EAGAIN`/`EWOULDBLOCK` only when an armed `SO_SNDTIMEO`
-            // (the client's per-request write deadline — http.md "I/O timeouts") has fired, so
-            // `io_read_write_status` relabels it `AL_TIMEOUT`. Without an armed deadline this branch
-            // never sees `EAGAIN` (the server stream path never arms one), so the mapping is
-            // byte-identical to the pre-timeout `io_error_to_status` for every existing caller.
-            return io_read_write_status(&e);
-        }
-    }
-    0
+    write_all_with(bytes, |part| NativeSocketWriteOps.send(fd, part, flags))
 }
 
 /// Arm (or clear, when `ns == 0`) BOTH the receive and send deadlines on the client conn's socket `fd`
@@ -30050,6 +30026,25 @@ mod tests {
                 flags,
             });
             self.sends.pop_front().expect("scripted send result")
+        }
+    }
+
+    #[test]
+    fn blocking_write_zero_progress_ignores_stale_errno() {
+        assert_eq!(write_all_with(b"", |_| panic!("empty write")), 0);
+        for errno in [0, libc::EINTR, libc::EAGAIN, libc::EPIPE] {
+            let mut steps = [
+                (b"abc".as_slice(), SocketCallOutcome::failed(libc::EINTR)),
+                (b"abc".as_slice(), SocketCallOutcome::returned(2)),
+                (b"c".as_slice(), SocketCallOutcome { result: 0, errno }),
+            ].into_iter();
+            let status = write_all_with(b"abc", |part| {
+                let (expected, outcome) = steps.next().expect("retried a zero write");
+                assert_eq!(part, expected);
+                outcome
+            });
+            assert_eq!(status, AL_CODE);
+            assert_eq!(steps.len(), 0);
         }
     }
 
