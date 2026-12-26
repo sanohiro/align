@@ -15575,48 +15575,42 @@ pub unsafe extern "C" fn align_rt_str_parse_i64(data: *const u8, len: i64, out: 
         _ => (false, bytes),
     };
     if digits.is_empty() { return AL_INVALID; }
-    if digits.len() > 18 {
+    if digits.len() > 19 {
         // Only proven ASCII zeroes may be discarded. The nonempty original
         // slice can become empty only when all its bytes represent zero.
         let first = digits.iter().position(|&byte| byte != b'0').unwrap_or(digits.len());
         digits = &digits[first..];
     }
-    let mut value = 0_i64;
-    if digits.len() <= 18 {
-        // Every decimal prefix is at most 10^18 - 1, below i64::MAX. The
-        // optional sign is already removed, so neither accumulation nor
-        // applying a negative sign can overflow in this length-bounded path.
-        if digits.len() >= 8 {
-            let mut groups = digits.chunks_exact(4);
-            for group in &mut groups {
-                let a = group[0].wrapping_sub(b'0');
-                let b = group[1].wrapping_sub(b'0');
-                let c = group[2].wrapping_sub(b'0');
-                let d = group[3].wrapping_sub(b'0');
-                if a > 9 || b > 9 || c > 9 || d > 9 { return AL_INVALID; }
-                let block = i64::from(a) * 1000 + i64::from(b) * 100
-                    + i64::from(c) * 10 + i64::from(d);
-                value = value * 10_000 + block;
-            }
-            digits = groups.remainder();
+    // The largest 19-digit magnitude fits u64. More significant digits cannot fit
+    // either signed limit, and every malformed spelling has the same error status.
+    if digits.len() > 19 { return AL_INVALID; }
+    let mut value = 0_u64;
+    let (groups, tail) = digits.as_chunks::<8>();
+    for &bytes in groups {
+        let word = u64::from_le_bytes(bytes);
+        // In the first non-digit byte no carry or borrow arrives from lower
+        // bytes (all ASCII digits). One of the two high bits must be set.
+        let d = word.wrapping_sub(0x3030_3030_3030_3030);
+        if (d | word.wrapping_add(0x4646_4646_4646_4646)) & 0x8080_8080_8080_8080 != 0 {
+            return AL_INVALID;
         }
-        for &byte in digits {
-            if !byte.is_ascii_digit() { return AL_INVALID; }
-            value = value * 10 + i64::from(byte - b'0');
-        }
-        if negative { value = -value; }
-        unsafe { out.write(value); }
-        return 0;
+        // Each pair fits a byte (<=99) and each quartet fits two (<=9999).
+        // No product or sum crosses its lane before masking.
+        let pairs = (d * 10 + (d >> 8)) & 0x00ff_00ff_00ff_00ff;
+        let quads = (pairs * 100 + (pairs >> 16)) & 0x0000_ffff_0000_ffff;
+        let block = (quads & 0xffff) * 10_000 + (quads >> 32);
+        value = value * 100_000_000 + block;
     }
-    for &byte in digits {
+    for &byte in tail {
         if !byte.is_ascii_digit() { return AL_INVALID; }
-        let digit = i64::from(byte - b'0');
-        let next = value.checked_mul(10).and_then(|value| {
-            if negative { value.checked_sub(digit) } else { value.checked_add(digit) }
-        });
-        let Some(next) = next else { return AL_INVALID; };
-        value = next;
+        value = value * 10 + u64::from(byte - b'0');
     }
+    let limit = if negative { i64::MIN.unsigned_abs() } else { i64::MAX.unsigned_abs() };
+    if value > limit { return AL_INVALID; }
+    // Only the negative limit may set the sign bit. Its two's-complement
+    // representation is already i64::MIN and wrapping negation preserves it.
+    let value = value.cast_signed();
+    let value = if negative { value.wrapping_neg() } else { value };
     unsafe { out.write(value); }
     0
 }
@@ -29306,6 +29300,22 @@ mod tests {
                         }
                         text[position] = original;
                     }
+                }
+            }
+        }
+        // Every digit can differ within a packed group. Include adjacent
+        // invalid bytes whose carries could mask each other in a word check.
+        for prefix in ["", "-", "+", "00000000", "-00000000"] {
+            for digits in ["12345678", "1234567890123456", "9223372036854775807", "9223372036854775808"] {
+                let mut text = format!("{prefix}{digits}").into_bytes();
+                check(&text);
+                for i in prefix.len()..text.len() - 1 {
+                    let original = [text[i], text[i + 1]];
+                    for bad in [[0, 255], [255, 0], [b'/', b':'], [b':', b'/'], [0xba, b'0']] {
+                        text[i..=i + 1].copy_from_slice(&bad);
+                        check(&text);
+                    }
+                    text[i..=i + 1].copy_from_slice(&original);
                 }
             }
         }
