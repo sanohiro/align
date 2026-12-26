@@ -40,17 +40,9 @@ pub fn decoded_string_runs(source: &str, span: Span) -> Option<(String, Vec<Deco
         let decoded_start = decoded.len();
         if literal[index] != b'\\' {
             while index < content_end && literal[index] != b'\\' {
-                let width = source
-                    .get(start + index..start + content_end)?
-                    .chars()
-                    .next()?
-                    .len_utf8();
-                if index.checked_add(width)? > content_end {
-                    return None;
-                }
-                decoded.push_str(source.get(start + index..start + index + width)?);
-                index += width;
+                index += 1;
             }
+            decoded.push_str(source.get(start + source_run_start..start + index)?);
         } else {
             index += 1;
             let escaped = *literal.get(index)?;
@@ -208,7 +200,7 @@ pub struct Token {
 
 struct Lexer<'a> {
     file: FileId,
-    src: &'a [u8],
+    src: &'a str,
     pos: usize,
     tokens: Vec<Token>,
 }
@@ -217,7 +209,7 @@ struct Lexer<'a> {
 pub fn tokenize(file: FileId, source: &str, diags: &mut Diagnostics) -> Vec<Token> {
     let mut lx = Lexer {
         file,
-        src: source.as_bytes(),
+        src: source,
         pos: 0,
         tokens: Vec::new(),
     };
@@ -231,22 +223,30 @@ impl<'a> Lexer<'a> {
     }
 
     fn peek(&self) -> Option<u8> {
-        self.src.get(self.pos).copied()
+        self.src.as_bytes().get(self.pos).copied()
+    }
+
+    /// Called at a nonempty token or literal boundary, including unknown escapes.
+    fn advance_char(&mut self) -> Option<char> {
+        let ch = self.src.get(self.pos..)?.chars().next()?;
+        self.pos += ch.len_utf8();
+        Some(ch)
     }
 
     fn run(&mut self, diags: &mut Diagnostics) {
         loop {
-            self.skip_inline_ws_and_comments();
-            match self.peek() {
-                None => break,
-                Some(b'\n') => {
-                    self.pos += 1;
-                    self.maybe_insert_end();
-                }
-                Some(_) => self.lex_token(diags),
+            let newline = self.skip_trivia();
+            if let Some(at) = newline {
+                self.maybe_insert_end(at);
             }
+            if self.peek().is_none() {
+                if newline.is_none() {
+                    self.maybe_insert_end(self.pos);
+                }
+                break;
+            }
+            self.lex_token(diags);
         }
-        self.maybe_insert_end();
         let at = self.pos;
         self.tokens.push(Token {
             kind: TokKind::Eof,
@@ -257,7 +257,7 @@ impl<'a> Lexer<'a> {
 
     /// On a newline, insert an implicit `End` if the previous token can terminate a
     /// statement, unless the next significant byte continues the line (`.`/binary op).
-    fn maybe_insert_end(&mut self) {
+    fn maybe_insert_end(&mut self, at: usize) {
         let prev_ends = self
             .tokens
             .last()
@@ -269,7 +269,6 @@ impl<'a> Lexer<'a> {
         if self.next_significant_continues_line() {
             return;
         }
-        let at = self.pos;
         self.tokens.push(Token {
             kind: TokKind::End,
             span: self.span(at, at),
@@ -280,36 +279,27 @@ impl<'a> Lexer<'a> {
     /// Whether the next significant byte (after whitespace/comments/newlines) starts a
     /// line continuation: `.` or a binary operator.
     fn next_significant_continues_line(&self) -> bool {
-        let mut i = self.pos;
-        loop {
-            match self.src.get(i).copied() {
-                Some(b' ') | Some(b'\t') | Some(b'\r') | Some(b'\n') => i += 1,
-                // A line comment is not significant: skip it (and the newline ending it)
-                // and keep scanning. Without this, the leading `/` of `//` is mistaken for
-                // a division continuation, which suppresses the statement terminator and
-                // glues the following line onto this one.
-                Some(b'/') if self.src.get(i + 1) == Some(&b'/') => {
-                    i += 2;
-                    while !matches!(self.src.get(i), Some(b'\n') | None) {
-                        i += 1;
-                    }
-                }
-                Some(b'.') | Some(b'+') | Some(b'*') | Some(b'/') | Some(b'%') => return true,
-                Some(b'<') | Some(b'>') | Some(b'=') | Some(b'&') | Some(b'|') | Some(b'^') => return true,
-                // `!=` is binary, while a bare `!` is unary and starts a new statement.
-                Some(b'!') => return self.src.get(i + 1).copied() == Some(b'='),
-                // '-' is also unary, but at line start treat it as a binary continuation.
-                Some(b'-') => return self.src.get(i + 1).copied() != Some(b'>'),
-                _ => return false,
-            }
+        match self.peek() {
+            Some(b'.' | b'+' | b'*' | b'/' | b'%' | b'<' | b'>' | b'=' | b'&' | b'|' | b'^') => true,
+            // Only != continues a line. A bare ! begins a new statement.
+            Some(b'!') => self.src.as_bytes().get(self.pos + 1) == Some(&b'='),
+            Some(b'-') => self.src.as_bytes().get(self.pos + 1) != Some(&b'>'),
+            _ => false,
         }
     }
 
-    fn skip_inline_ws_and_comments(&mut self) {
+    /// Consume each comment and blank line once. An implicit terminator belongs
+    /// immediately after the first LF even when the next token is far away.
+    fn skip_trivia(&mut self) -> Option<usize> {
+        let mut newline = None;
         loop {
             match self.peek() {
-                Some(b' ') | Some(b'\t') | Some(b'\r') => self.pos += 1,
-                Some(b'/') if self.src.get(self.pos + 1) == Some(&b'/') => {
+                Some(b' ' | b'\t' | b'\r') => self.pos += 1,
+                Some(b'\n') => {
+                    self.pos += 1;
+                    newline.get_or_insert(self.pos);
+                }
+                Some(b'/') if self.src.as_bytes().get(self.pos + 1) == Some(&b'/') => {
                     while let Some(c) = self.peek() {
                         if c == b'\n' {
                             break;
@@ -317,7 +307,7 @@ impl<'a> Lexer<'a> {
                         self.pos += 1;
                     }
                 }
-                _ => break,
+                _ => return newline,
             }
         }
     }
@@ -342,7 +332,7 @@ impl<'a> Lexer<'a> {
         // is stored as `i128` (positive), then narrowed to the binding's width like any int literal,
         // so `0xFFFFFFFF as u32` / `i32` truncate by the defined wrap rule. `_` separators allowed.
         if self.peek() == Some(b'0') {
-            let radix = match self.src.get(self.pos + 1) {
+            let radix = match self.src.as_bytes().get(self.pos + 1) {
                 Some(b'x' | b'X') => Some((16u32, "hex")),
                 Some(b'o' | b'O') => Some((8, "octal")),
                 Some(b'b' | b'B') => Some((2, "binary")),
@@ -355,12 +345,7 @@ impl<'a> Lexer<'a> {
                 while self.peek().is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_') {
                     self.pos += 1;
                 }
-                // The eaten run is all ASCII (alphanumeric + `_`), so map bytes to `char` directly.
-                let text: String = self.src[digits_start..self.pos]
-                    .iter()
-                    .filter(|&&b| b != b'_')
-                    .map(|&b| b as char)
-                    .collect();
+                let text = numeric_text(&self.src[digits_start..self.pos]);
                 if text.is_empty() {
                     diags.error(format!("{name} literal has no digits"), self.span(start, self.pos));
                 } else {
@@ -371,14 +356,14 @@ impl<'a> Lexer<'a> {
                         // give the same "use `as`" hint as a decimal suffix. (`0xFFf64` parses as
                         // pure hex, so it never reaches here — the hint can't shadow a real number.)
                         Err(_) => {
-                            let prefix = &self.src[start..start + 2].iter().map(|&b| b as char).collect::<String>();
+                            let prefix = &self.src[start..start + 2];
                             match split_num_suffix(&text) {
                                 Some((digits, suffix)) if i128::from_str_radix(digits, radix).is_ok() => diags.error(
                                     format!("numeric literal suffixes are not supported (`{suffix}`); convert explicitly, e.g. `{prefix}{digits} as {suffix}`"),
                                     self.span(start, self.pos),
                                 ),
                                 _ => diags.error(
-                                    format!("invalid {name} integer literal: '{}'", std::str::from_utf8(&self.src[start..self.pos]).unwrap()),
+                                    format!("invalid {name} integer literal: '{}'", &self.src[start..self.pos]),
                                     self.span(start, self.pos),
                                 ),
                             }
@@ -390,7 +375,7 @@ impl<'a> Lexer<'a> {
         }
         self.eat_digits();
         let mut is_float = false;
-        if self.peek() == Some(b'.') && self.src.get(self.pos + 1).is_some_and(|c| c.is_ascii_digit()) {
+        if self.peek() == Some(b'.') && self.src.as_bytes().get(self.pos + 1).is_some_and(|c| c.is_ascii_digit()) {
             is_float = true;
             self.pos += 1; // '.'
             self.eat_digits();
@@ -404,11 +389,7 @@ impl<'a> Lexer<'a> {
             self.eat_digits();
         }
 
-        let text: String = std::str::from_utf8(&self.src[start..self.pos])
-            .unwrap()
-            .chars()
-            .filter(|c| *c != '_')
-            .collect();
+        let text = numeric_text(&self.src[start..self.pos]);
         if is_float {
             match text.parse::<f64>() {
                 // A finite magnitude too large for `f64` parses as `inf`; that is an overflow, not
@@ -439,7 +420,7 @@ impl<'a> Lexer<'a> {
             while self.peek().is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_') {
                 self.pos += 1;
             }
-            let suffix = std::str::from_utf8(&self.src[suf..self.pos]).unwrap();
+            let suffix = &self.src[suf..self.pos];
             diags.error(
                 format!("numeric literal suffixes are not supported (`{suffix}`); convert explicitly, e.g. `{} as {suffix}`", &text),
                 self.span(start, self.pos),
@@ -484,32 +465,13 @@ impl<'a> Lexer<'a> {
                     }
                 }
                 Some(_) => {
-                    let first_byte = self.src[self.pos];
-                    let char_len = if first_byte & 0x80 == 0 {
-                        1
-                    } else if first_byte & 0xE0 == 0xC0 {
-                        2
-                    } else if first_byte & 0xF0 == 0xE0 {
-                        3
-                    } else if first_byte & 0xF8 == 0xF0 {
-                        4
-                    } else {
-                        1
-                    };
-                    let max_len = char_len.min(self.src.len() - self.pos);
-                    // On an invalid byte sequence advance by exactly 1 byte (not
-                    // `'\u{FFFD}'.len_utf8() == 3`, which would over-consume good bytes).
-                    match std::str::from_utf8(&self.src[self.pos..self.pos + max_len]) {
-                        Ok(valid) => {
-                            let c = valid.chars().next().unwrap_or('\u{FFFD}');
-                            self.pos += c.len_utf8();
-                            s.push(c);
-                        }
-                        Err(_) => {
-                            self.pos += 1;
-                            s.push('\u{FFFD}');
-                        }
+                    // The source is UTF-8. Every delimiter is ASCII, so the whole
+                    // uninterrupted run can be copied at scalar boundaries.
+                    let from = self.pos;
+                    while !matches!(self.peek(), None | Some(b'"' | b'\\' | b'\n' | b'\r')) {
+                        self.pos += 1;
                     }
+                    s.push_str(&self.src[from..self.pos]);
                 }
             }
         }
@@ -532,35 +494,7 @@ impl<'a> Lexer<'a> {
                 diags.error("unterminated character literal".to_string(), self.span(start, self.pos));
                 return;
             }
-            Some(_) => {
-                // Decode one UTF-8 scalar from the remaining bytes.
-                let first_byte = self.src[self.pos];
-                let char_len = if first_byte & 0x80 == 0 {
-                    1
-                } else if first_byte & 0xE0 == 0xC0 {
-                    2
-                } else if first_byte & 0xF0 == 0xE0 {
-                    3
-                } else if first_byte & 0xF8 == 0xF0 {
-                    4
-                } else {
-                    1
-                };
-                let max_len = char_len.min(self.src.len() - self.pos);
-                // On an invalid byte sequence advance by exactly 1 byte (not
-                // `'\u{FFFD}'.len_utf8() == 3`, which would over-consume good bytes).
-                match std::str::from_utf8(&self.src[self.pos..self.pos + max_len]) {
-                    Ok(valid) => {
-                        let c = valid.chars().next().unwrap_or('\u{FFFD}');
-                        self.pos += c.len_utf8();
-                        c
-                    }
-                    Err(_) => {
-                        self.pos += 1;
-                        '\u{FFFD}'
-                    }
-                }
-            }
+            Some(_) => self.advance_char().unwrap_or(char::REPLACEMENT_CHARACTER),
         };
         match self.peek() {
             Some(b'\'') => self.pos += 1,
@@ -580,23 +514,22 @@ impl<'a> Lexer<'a> {
     /// Decode one escape after the leading backslash has already been consumed.
     ///
     /// The accepted set is the spec's closed set: `\n \t \r \0 \\ \" \' \u{...}`. Unknown escapes
-    /// are errors, and the lexer recovers by consuming the escaped byte and returning no character.
+    /// are errors, and the lexer recovers by consuming the escaped scalar and returning no character.
     fn lex_escape(&mut self, literal: &str, diags: &mut Diagnostics) -> Option<char> {
         let esc_start = self.pos;
-        let e = self.peek()?;
-        self.pos += 1;
+        let e = self.advance_char()?;
         match e {
-            b'n' => Some('\n'),
-            b't' => Some('\t'),
-            b'r' => Some('\r'),
-            b'0' => Some('\0'),
-            b'\\' => Some('\\'),
-            b'"' => Some('"'),
-            b'\'' => Some('\''),
-            b'u' => self.lex_unicode_escape(literal, esc_start, diags),
+            'n' => Some('\n'),
+            't' => Some('\t'),
+            'r' => Some('\r'),
+            '0' => Some('\0'),
+            '\\' => Some('\\'),
+            '"' => Some('"'),
+            '\'' => Some('\''),
+            'u' => self.lex_unicode_escape(literal, esc_start, diags),
             other => {
                 diags.error(
-                    format!("unknown {literal} escape: '\\{}'", display_escape_byte(other)),
+                    format!("unknown {literal} escape: '\\{}'", display_escape_char(other)),
                     self.span(esc_start - 1, self.pos),
                 );
                 None
@@ -647,7 +580,7 @@ impl<'a> Lexer<'a> {
             return None;
         }
         self.pos += 1; // '}'
-        let digits = std::str::from_utf8(&self.src[digits_start..digits_start + digit_count]).unwrap_or("");
+        let digits = &self.src[digits_start..digits_start + digit_count];
         let value = u32::from_str_radix(digits, 16).unwrap_or(0x11_0000);
         match char::from_u32(value) {
             Some(ch) => Some(ch),
@@ -669,7 +602,7 @@ impl<'a> Lexer<'a> {
                 break;
             }
         }
-        let text = std::str::from_utf8(&self.src[start..self.pos]).unwrap();
+        let text = &self.src[start..self.pos];
         let kind = match text {
             "fn" => TokKind::Fn,
             "return" => TokKind::Return,
@@ -698,7 +631,7 @@ impl<'a> Lexer<'a> {
 
     fn lex_symbol(&mut self, start: usize, diags: &mut Diagnostics) {
         let c = self.peek().unwrap();
-        let two = self.src.get(self.pos + 1).copied();
+        let two = self.src.as_bytes().get(self.pos + 1).copied();
         let (kind, len) = match (c, two) {
             (b':', Some(b'=')) => (TokKind::ColonEq, 2),
             (b'-', Some(b'>')) => (TokKind::Arrow, 2),
@@ -726,7 +659,7 @@ impl<'a> Lexer<'a> {
             (b',', _) => (TokKind::Comma, 1),
             (b':', _) => (TokKind::Colon, 1),
             (b'.', Some(b'.')) => {
-                if self.src.get(self.pos + 2).copied() == Some(b'=') {
+                if self.src.as_bytes().get(self.pos + 2).copied() == Some(b'=') {
                     (TokKind::DotDotEq, 3)
                 } else {
                     (TokKind::DotDot, 2)
@@ -741,30 +674,7 @@ impl<'a> Lexer<'a> {
             (b'?', _) => (TokKind::Question, 1),
             (b';', _) => (TokKind::Semicolon, 1),
             _ => {
-                // Report the whole (possibly multi-byte) UTF-8 character once and advance past
-                // exactly its bytes — not one byte at a time, which mangles a non-ASCII glyph
-                // (`π` → `'Ï'` + a stray byte) and emits a spurious error per continuation byte.
-                let char_len = if c & 0x80 == 0 {
-                    1
-                } else if c & 0xE0 == 0xC0 {
-                    2
-                } else if c & 0xF0 == 0xE0 {
-                    3
-                } else if c & 0xF8 == 0xF0 {
-                    4
-                } else {
-                    1
-                };
-                let max_len = char_len.min(self.src.len() - self.pos);
-                let (display, adv) = match std::str::from_utf8(&self.src[self.pos..self.pos + max_len]) {
-                    Ok(valid) if !valid.is_empty() => {
-                        let ch = valid.chars().next().unwrap();
-                        (ch.to_string(), ch.len_utf8())
-                    }
-                    // Invalid UTF-8: consume exactly one byte (not `'\u{FFFD}'.len_utf8()`).
-                    _ => (format!("byte 0x{c:02x}"), 1),
-                };
-                self.pos += adv;
+                let display = self.advance_char().unwrap_or(char::REPLACEMENT_CHARACTER);
                 diags.error(
                     format!("unexpected character: '{display}'"),
                     self.span(start, self.pos),
@@ -779,7 +689,7 @@ impl<'a> Lexer<'a> {
     fn push(&mut self, kind: TokKind, start: usize) {
         let span = self.span(start, self.pos);
         let integer_radix = if matches!(kind, TokKind::Int(_)) {
-            Some(match self.src.get(start..start.saturating_add(2)) {
+            Some(match self.src.as_bytes().get(start..start.saturating_add(2)) {
                 Some([b'0', b'x' | b'X']) => 16,
                 Some([b'0', b'o' | b'O']) => 8,
                 Some([b'0', b'b' | b'B']) => 2,
@@ -804,11 +714,20 @@ fn is_ident_continue(c: u8) -> bool {
     c == b'_' || c.is_ascii_alphanumeric()
 }
 
-fn display_escape_byte(b: u8) -> String {
-    if b.is_ascii_graphic() || b == b' ' {
-        (b as char).to_string()
+/// Only separated literals need a normalized copy for the numeric parser.
+fn numeric_text(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.as_bytes().contains(&b'_') {
+        std::borrow::Cow::Owned(text.replace('_', ""))
     } else {
-        format!("byte 0x{b:02x}")
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+fn display_escape_char(ch: char) -> String {
+    if ch.is_ascii_control() {
+        format!("byte 0x{:02x}", u32::from(ch))
+    } else {
+        ch.escape_debug().to_string()
     }
 }
 
@@ -1049,6 +968,55 @@ mod tests {
             kinds("'\\n'\n"),
             vec![TokKind::Char('\n' as u32), TokKind::End, TokKind::Eof]
         );
+    }
+
+    #[test]
+    fn unknown_escape_consumes_one_scalar_and_preserves_the_following_token() {
+        for ch in ['π', 'あ', '😄'] {
+            for (quote, name) in [('"', "string"), ('\'', "character")] {
+                let source = format!("{quote}\\{ch}{quote} + 1");
+                let mut diags = Diagnostics::new();
+                let tokens = tokenize(0, &source, &mut diags);
+                let mut errors = diags.iter();
+                let error = errors.next().expect("unknown escape");
+                assert_eq!(error.message, format!("unknown {name} escape: '\\{ch}'"));
+                let span = error.span.unwrap();
+                assert_eq!(&source[span.lo as usize..span.hi as usize], format!("\\{ch}"));
+                assert!(errors.next().is_none());
+                assert_eq!(tokens[1].kind, TokKind::Plus);
+                assert_eq!(tokens[2].kind, TokKind::Int(1));
+            }
+        }
+    }
+
+    #[test]
+    fn comment_runs_preserve_first_newline_and_look_ahead_once() {
+        let prefix = format!("x // 字\r\n{}", " \n// comment\n".repeat(1024));
+        for (suffix, continues) in [(".y", true), ("+ 1", true), ("/ 2", true), ("!= y", true),
+                                    ("!y", false), ("->", false), ("y", false), ("// eof", false)] {
+            let source = format!("{prefix}{suffix}");
+            let mut diags = Diagnostics::new();
+            let tokens = tokenize(0, &source, &mut diags);
+            assert!(!diags.has_errors());
+            assert_eq!(tokens[1].kind == TokKind::End, !continues, "{suffix}");
+            if !continues {
+                assert_eq!(tokens[1].span, Span::new(0, 10, 10));
+            }
+            assert_eq!(tokens.last().unwrap().kind, TokKind::Eof);
+        }
+    }
+
+    #[test]
+    fn separated_numbers_preserve_value_and_radix() {
+        assert!(matches!(numeric_text("123"), std::borrow::Cow::Borrowed("123")));
+        let mut d = Diagnostics::new();
+        let ts = tokenize(0, "1_234 1_2.5_0 0xF_F 0b1_0 0o7_0", &mut d);
+        assert!(!d.has_errors());
+        assert_eq!(ts[1].kind, TokKind::Float(12.5));
+        for (i, value, radix) in [(0, 1234, 10), (2, 255, 16), (3, 2, 2), (4, 56, 8)] {
+            assert_eq!(ts[i].kind, TokKind::Int(value));
+            assert_eq!(ts[i].integer_radix, Some(radix));
+        }
     }
 
     #[test]
