@@ -4060,7 +4060,7 @@ pending. This section records their sequencing and status; it does not lock an u
      std.time named formatters and parsers — IMPLEMENTED #996
      supports S3 / Azure Storage / CloudFront / Route53 / SigV4 integration
      (encoding.percent_encode and '/'-preserving percent_encode_path are implemented)
-4. Transport: mTLS / Unix domain socket / proxy, then HTTP/2
+4. Transport: mTLS and filesystem Unix streams (Plan 278) implemented. Proxy and HTTP/2 remain.
      prerequisites for Kubernetes, Docker, corporate networks, and gRPC-family services
 ```
 

@@ -2361,6 +2361,8 @@ pub enum Rvalue {
     /// Read a local endpoint or receive a UDP datagram into the supplied buffer. The native
     /// boundary initializes the ordinary Move record in out and returns an i32 status.
     SocketObserve { socket: Operand, buffer: Option<Operand>, out: Slot },
+    /// A borrowed path or listener and one private owned-handle output on status zero.
+    UnixSocket { op: align_sema::net::UnixSocketOp, input: Operand, out: Slot },
     /// `process.spawn(cmd, args)` — `fork` + `execvp(cmd, argv)`. `cmd` is a `str` view (the lookup
     /// path); `args` is a str-view collection `{ptr,len}` (the child's full argv, incl. argv[0]). On
     /// success writes the owned `child` handle (a bare pointer) into `out`. Yields an `i32` status (0 =
@@ -9656,6 +9658,13 @@ fn lower_expr_recursive(b: &mut Builder, e: &hir::Expr) -> Operand {
             }
             hir::ExprKind::TcpListen { host, port } => lower_tcp_listen(b, host, port, e.ty),
             hir::ExprKind::TcpAccept { listener } => lower_tcp_accept(b, listener, e.ty),
+            hir::ExprKind::UnixSocket { op, input } => {
+                lower_required_binding!(b, input = lower_expr(b, input), Operand::Const(Const::Unit));
+                let out = b.new_slot(op.output());
+                let code = b.fresh_value(status_ty());
+                b.push(Stmt::Let(code, Rvalue::UnixSocket { op: *op, input, out }));
+                emit_open_handle_result(b, code, out, op.output(), e.ty)
+            }
             hir::ExprKind::SocketLocalAddr { socket } => lower_socket_observation(b, socket, None, e.ty),
             hir::ExprKind::UdpBind { host, port } => lower_udp_bind(b, host, port, e.ty),
             hir::ExprKind::UdpSendTo {
@@ -18595,7 +18604,7 @@ fn sort_key_order(s: &align_sema::Scalar) -> KeyOrder {
         | Scalar::Captures
         | Scalar::CliParsed
         | Scalar::TcpConn
-        | Scalar::TcpListener
+        | Scalar::TcpListener | Scalar::UnixConn | Scalar::UnixListener
         | Scalar::UdpSocket
         | Scalar::Child
         | Scalar::File
@@ -25473,6 +25482,8 @@ pub fn ty_name(ty: Ty) -> String {
         Ty::CliParsed => "cli parsed".to_string(),
         Ty::TcpConn => "tcp_conn".to_string(),
         Ty::TcpListener => "tcp_listener".to_string(),
+        Ty::UnixConn => "unix_conn".to_string(),
+        Ty::UnixListener => "unix_listener".to_string(),
         Ty::UdpSocket => "udp_socket".to_string(),
         Ty::Child => "child".to_string(),
         Ty::Command => "command".to_string(),

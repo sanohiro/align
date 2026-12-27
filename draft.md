@@ -4487,6 +4487,14 @@ The exact bounded grammar, endpoint, ABI and ownership contract is in `docs/impl
 
 ### std.net
 
+`unix.listen(path: str) -> Result<unix_listener, Error>` and
+`unix.connect(path: str) -> Result<unix_conn, Error>` open blocking filesystem
+Unix streams. A bound listener's `accept() -> Result<unix_conn, Error>`
+returns an independent connection. Both types are Move handles. Bound
+connections lend `reader()` and `writer()` just like TCP. Empty paths,
+embedded NUL and paths longer than 103 bytes on macOS or 107 on Linux
+return `Error.Invalid`. No operation, including Drop, unlinks a path.
+
 A bound TCP connection, listener or UDP socket provides `local_addr() -> Result<net.endpoint, Error>`.
 `net.endpoint { host: string, port: i64 }` owns its numeric host, including any IPv6 scope.
 Port zero requests a kernel-assigned port from `tcp.listen` or `udp.bind`.
@@ -4496,6 +4504,7 @@ A zero-capacity destination fails before receiving. An empty datagram carries it
 
 ```text
 tcp
+unix
 udp
 dns
 socket

@@ -389,7 +389,7 @@ impl<V: SourceShapeView + ?Sized, O: SourceShapeObserver + ?Sized> SourceShapeCo
             | Scalar::Captures
             | Scalar::CliParsed
             | Scalar::TcpConn
-            | Scalar::TcpListener
+            | Scalar::TcpListener | Scalar::UnixConn | Scalar::UnixListener
             | Scalar::UdpSocket
             | Scalar::Child
             | Scalar::File
@@ -548,7 +548,7 @@ impl<V: SourceShapeView + ?Sized, O: SourceShapeObserver + ?Sized> SourceShapeCo
             | Ty::CliCommand
             | Ty::CliParsed
             | Ty::TcpConn
-            | Ty::TcpListener
+            | Ty::TcpListener | Ty::UnixConn | Ty::UnixListener
             | Ty::UdpSocket
             | Ty::Child
             | Ty::Command

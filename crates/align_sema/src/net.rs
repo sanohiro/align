@@ -42,3 +42,27 @@ pub fn schemas_valid(structs: &[StructDef]) -> bool {
 pub fn socket_handle(ty: Ty) -> bool {
     matches!(ty, Ty::TcpConn | Ty::TcpListener | Ty::UdpSocket)
 }
+
+/// The input is always borrowed. A successful call publishes an independent Move handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize)]
+pub enum UnixSocketOp {
+    Connect,
+    Listen,
+    Accept,
+}
+
+impl UnixSocketOp {
+    pub fn input(self) -> Ty {
+        match self {
+            Self::Connect | Self::Listen => Ty::Str,
+            Self::Accept => Ty::UnixListener,
+        }
+    }
+
+    pub fn output(self) -> Ty {
+        match self {
+            Self::Connect | Self::Accept => Ty::UnixConn,
+            Self::Listen => Ty::UnixListener,
+        }
+    }
+}

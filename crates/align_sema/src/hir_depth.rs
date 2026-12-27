@@ -951,6 +951,7 @@ fn walk_body_records<'a>(
                 | ExprKind::ConnWriter { conn: recv }
                 | ExprKind::SocketLocalAddr { socket: recv }
                 | ExprKind::TcpAccept { listener: recv }
+                | ExprKind::UnixSocket { input: recv, .. }
                 | ExprKind::FsReadFileView { path: recv }
                 | ExprKind::FsReadBytesView { path: recv }
                 | ExprKind::PathComponent { path: recv, .. }

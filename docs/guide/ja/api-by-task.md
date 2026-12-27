@@ -86,6 +86,7 @@ UTF-8が必要な操作に渡すまでは、バイナリデータをバイト列
 | HTTPリスナーを補助関数へ渡す・コールバックでリクエストを調べる | `http_server`, `borrow`, `ctx.view`, `http_request_view` | [リスナーとリクエストビュー](18-std-services.md#リスナーを所有しリクエストビューをキャプチャする) | [HTTP](../../impl/std-design/ja/http.md) |
 | 上限を指定してHTTPのバイナリをダウンロードする | `.request_stream`, ストリームの `.read` | [取得処理の完全な例](../../../examples/http_fetch.align) | [HTTPストリーム受信](../../impl/std-design/ja/http.md) |
 | TCP接続やホスト名の解決を行う | `import std.net` の `tcp.connect`, `dns.resolve` | [ネットワーク](18-std-services.md) | [ネットワーク](../../impl/std-design/ja/net.md) |
+| 同じマシンのプロセス間で通信する | `import std.net` の `unix.listen`、`unix.connect` | [ネットワーク](18-std-services.md) | [Unix ドメインソケット](../../impl/std-design/ja/net.md) |
 | 子プログラムを動かし、その出力を調べる | `process.command`, `.run`, `.status`, `.stdout` | [終了状態と出力](../../impl/std-design/ja/process.md#現在の終了状態出力-api) | [プロセス](../../impl/std-design/ja/process.md) |
 | バイト列を圧縮する・ファイルを逐次ハッシュする | `compress.gzip_compress`, `crypto.sha256_stream` | [サービスとハッシュの例](18-std-services.md) | [圧縮](../../impl/std-design/ja/compress.md)、[暗号](../../impl/std-design/ja/crypto.md) |
 | 明示したwriterへログを書く | `log.new`, `.line`, `.flush` | [ログ](18-std-services.md) | [ログ](../../impl/std-design/ja/log.md) |

@@ -762,3 +762,87 @@ pub fn main() -> Result<(), Error> {
     let out = build_and_run("m11net-udp-sendport0", prog);
     assert_ne!(out.status.code(), Some(0), "send_to to port 0 is Error.Invalid (main exits non-zero), never an abort");
 }
+
+#[test]
+fn unix_stream_roundtrip() {
+    if !backend_available() { return; }
+    owned_fixture::run("unix_stream_roundtrip", |_| {
+        let helper = r#"module streams
+import std.net
+pub fn connect<T>(path: str, marker: T) -> Result<unix_conn, Error> = unix.connect(path)
+pub fn take(l: unix_listener) -> Result<unix_conn, Error> = l.accept()
+pub fn unchanged(e: Error) -> Error = e
+"#;
+        // Keep the pathname short even when the OS temp directory has a long prefix.
+        let root = align_driver::ArtifactStage::in_dir(std::path::Path::new("/tmp"), "unix").unwrap();
+        let main = r#"import std.net
+import std.io
+import std.fs
+import streams
+
+fn send(c: unix_conn) -> Result<(), Error> {
+    w := c.writer()
+    w.write("q")?
+    return Ok(())
+}
+
+fn main() -> Result<(), Error> {
+    path := "SOCKET_PATH"
+    match streams.connect(path, 0).map_err(streams.unchanged) {
+        Ok(_) => { return Err(Error.Invalid) }, Err(_) => {}
+    }
+    l := unix.listen(path)?
+    client := streams.connect(path, 1)?
+    server := streams.take(l)?
+    fs.remove(path)?
+    w := client.writer()
+    w.write("p")?
+    mut b := buffer(4)
+    {
+        r := server.reader()
+        print(r.read(b)?)
+        io.stdout.write(b.bytes())?
+    }
+    send(server)?
+    reply := client.reader()
+    print(reply.read(b)?)
+    io.stdout.write(b.bytes())?
+    return Ok(())
+}"#.replace("SOCKET_PATH", &root.path().join("stream").to_string_lossy());
+        let files = [("main.align", main.as_str()), ("streams.align", helper)];
+        let whole = build_and_run_multi("unix-stream-whole", &files, "main.align");
+        assert!(whole.status.success(), "{whole:?}");
+        assert_eq!(whole.stdout, b"1\np1\nq");
+        let project = Proj::new("unix-stream-units", &files, "main.align");
+        let cache = project.cache();
+        for warm in [false, true] {
+            let built = thin_build(&project, &cache, 1);
+            assert!(if warm { built.all_hit() } else { built.all_miss() });
+            assert_eq!(built.run(&project), "1\np1\nq");
+        }
+        root.remove().unwrap();
+    });
+}
+
+#[test]
+fn unix_stream_rejections() {
+    let used = check_diagnostics("unix-signature",
+        "import std.net\nfn take(l: unix_listener) -> Result<unix_conn, Error> = l.accept()\nfn main() {}");
+    assert!(!used.contains("unused import") && !used.contains("error:"), "{used}");
+    for (id, body) in [
+        ("no-path", "c := unix.connect()"),
+        ("listener-temp", "c := unix.listen(\"p\")?.accept()"),
+        ("conn-temp", "w := unix.connect(\"p\")?.writer()"),
+        ("moved", "c := unix.connect(\"p\")?; d := c; w := c.writer()"),
+        ("collection", "c := unix.connect(\"p\")?; d := unix.connect(\"q\")?; a := [c, d]"),
+        ("ip", "c := unix.connect(\"p\")?; a := c.local_addr()"),
+        ("timeout", "c := unix.connect(\"p\")?; c.read_timeout_ns(1)"),
+        ("wrong-type", "c := unix.connect(\"p\")?; d: tcp_conn := c"),
+        ("loan", "mut c := unix.connect(\"p\")?; w := c.writer(); c = unix.connect(\"q\")?; w.write(\"x\")?"),
+    ] {
+        let source = format!("import std.net\nfn main() -> Result<(), Error> {{ {body}; return Ok(()) }}");
+        assert!(check_errs(&format!("unix-{id}"), &source), "{id}");
+    }
+    assert!(check_errs("unix-escape", "import std.net\nfn steal() -> Result<reader, Error> { c := unix.connect(\"p\")?; return Ok(c.reader()) }\nfn main() {}"));
+    assert!(check_errs("unix-import", "fn main() { r := unix.listen(\"p\") }"));
+}

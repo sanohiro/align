@@ -69,6 +69,10 @@ pub(super) fn validate(function: &Function) -> Result<(), ProducerError> {
             if let Stmt::Let(id, rv) = stmt {
                 let (owner, buffer, out) = match rv {
                     Rvalue::SocketObserve { socket, buffer, out } => (Some(socket), buffer.as_ref(), out),
+                    Rvalue::UnixSocket { op, input, out } => {
+                        let accept = matches!(op, align_sema::net::UnixSocketOp::Accept);
+                        (accept.then_some(input), None, out)
+                    }
                     Rvalue::FsTree { kind, args, output: super::FsTreeOutput::Owner(out) } => {
                         use align_sema::fs_tree::FsTreeKind;
                         match kind {

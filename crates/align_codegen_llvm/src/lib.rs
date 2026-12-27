@@ -7657,7 +7657,7 @@ fn tagged_child(payload: Scalar) -> Option<u32> {
         | Scalar::Captures
         | Scalar::CliParsed
         | Scalar::TcpConn
-        | Scalar::TcpListener
+        | Scalar::TcpListener | Scalar::UnixConn | Scalar::UnixListener
         | Scalar::UdpSocket
         | Scalar::Child
         | Scalar::File
@@ -8003,7 +8003,7 @@ fn abi_type<'c>(
         | Ty::Regex
         | Ty::Captures
         | Ty::TcpConn
-        | Ty::TcpListener
+        | Ty::TcpListener | Ty::UnixConn | Ty::UnixListener
         | Ty::UdpSocket
         | Ty::Child
         | Ty::File
@@ -8446,7 +8446,7 @@ fn scalar_bytes(s: Scalar) -> u64 {
         // Not currently admitted as a box/array payload, but keep this size function total for
         // malformed MIR and consistent with the handle's one-pointer ABI.
         Scalar::HttpReadStream | Scalar::HttpSseStream => 8,
-        Scalar::TcpConn => unreachable!("a tcp_conn handle is not a box/array payload"),
+        Scalar::UnixConn | Scalar::UnixListener | Scalar::TcpConn => unreachable!("a stream socket handle is not a box/array payload"),
         Scalar::TcpListener => unreachable!("a tcp_listener handle is not a box/array payload"),
         Scalar::UdpSocket => unreachable!("a udp_socket handle is not a box/array payload"),
         Scalar::Child => unreachable!("a child handle is not a box/array payload"),
@@ -8551,8 +8551,8 @@ fn handle_free_key(ty: Ty) -> Option<RuntimeKey> {
         Ty::Captures => RuntimeKey::RegexCapturesFree,
         Ty::CliCommand => RuntimeKey::CliCommandFree,
         Ty::CliParsed => RuntimeKey::CliParsedFree,
-        Ty::TcpConn => RuntimeKey::TcpConnFree,
-        Ty::TcpListener => RuntimeKey::TcpListenerFree,
+        Ty::TcpConn | Ty::UnixConn => RuntimeKey::TcpConnFree,
+        Ty::TcpListener | Ty::UnixListener => RuntimeKey::TcpListenerFree,
         Ty::UdpSocket => RuntimeKey::UdpSocketFree,
         Ty::Child => RuntimeKey::ChildFree,
         Ty::Command => RuntimeKey::CommandFree,
@@ -17942,6 +17942,22 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     .map_err(|e| self.err(e))?
                     .try_as_basic_value().basic().expect("dns_resolve returns i32")
             }
+            Rvalue::UnixSocket { op, input, out } => {
+                use align_sema::net::UnixSocketOp;
+                let dst = self.slots[out];
+                let call = match op {
+                    UnixSocketOp::Accept => {
+                        let listener = self.operand(input)?.into();
+                        self.builder.build_call(self.runtime(RuntimeKey::UnixAccept), &[listener, dst.into()], "uaccept")
+                    }
+                    UnixSocketOp::Connect | UnixSocketOp::Listen => {
+                        let (path, len) = self.split_str(input)?;
+                        let key = if *op == UnixSocketOp::Connect { RuntimeKey::UnixConnect } else { RuntimeKey::UnixListen };
+                        self.builder.build_call(self.runtime(key), &[path.into(), len.into(), dst.into()], "uopen")
+                    }
+                };
+                call.map_err(|e| self.err(e))?.try_as_basic_value().basic().ok_or_else(|| self.err("missing Unix socket status"))?
+            }
             // tcp.connect — write the owned tcp_conn handle pointer into `out`, return i32 status.
             Rvalue::TcpConnect { host, port, timeout_ns, out } => {
                 let out_ptr = self.slots[out];
@@ -20468,7 +20484,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
             | Ty::Regex
             | Ty::Captures
             | Ty::TcpConn
-            | Ty::TcpListener
+            | Ty::TcpListener | Ty::UnixConn | Ty::UnixListener
             | Ty::UdpSocket
             | Ty::Child
             | Ty::File

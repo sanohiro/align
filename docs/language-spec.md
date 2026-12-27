@@ -1952,6 +1952,14 @@ std.crypto
 std.http
 ```
 
+`unix.listen(path: str) -> Result<unix_listener, Error>` and
+`unix.connect(path: str) -> Result<unix_conn, Error>` open blocking filesystem
+Unix streams. A bound listener's `accept() -> Result<unix_conn, Error>`
+returns an independent connection. Both types are Move handles. Bound
+connections lend `reader()` and `writer()` just like TCP. Empty paths,
+embedded NUL and paths longer than 103 bytes on macOS or 107 on Linux
+return `Error.Invalid`. No operation, including Drop, unlinks a path.
+
 Under `std.net`, a TCP connection, listener or UDP socket returns its numeric address from
 `local_addr() -> Result<net.endpoint, Error>`. Port zero requests an assigned port on bind or
 listen. UDP `recv_from(buf)` returns a `net.datagram` with the stored byte count `n` and the
