@@ -2056,6 +2056,18 @@ pub fn native_owner_mir_contract<'a>(
     Some(contract)
 }
 
+pub(super) fn overlaps_native_scratch(rv: &Rvalue, outputs: &HashSet<Slot>) -> bool {
+    // In-place native state and structural base addresses are not out parameters.
+    match rv {
+        Rvalue::RandNext { rng } | Rvalue::RandRange { rng, .. }
+        | Rvalue::RandShuffle { rng, .. } | Rvalue::RandSample { rng, .. } => outputs.contains(rng),
+        Rvalue::SoaColumn { base, .. } | Rvalue::GroupAggStr { base, .. }
+        | Rvalue::GroupAggMultiStr { base, .. } | Rvalue::GroupAggMultiCols { base, .. }
+        | Rvalue::DictEncode { base, .. } | Rvalue::DictField { base, .. } => outputs.contains(base),
+        _ => xml_written_slots(rv).iter().any(|(slot, _)| outputs.contains(slot)),
+    }
+}
+
 fn xml_written_slots(rvalue: &Rvalue) -> Vec<(Slot, XmlAccessProvenance)> {
     use XmlAccessProvenance::{Owned, Shared};
 

@@ -190,7 +190,7 @@ fn early() -> Result<(), Error> {
     baseline := unsafe { align_rt_requested_live_bytes() }
     event := watcher.next()?
     live := unsafe { align_rt_requested_live_bytes() }
-    if live <= baseline || event.path.len() != 7 { return Ok(()) }
+    if live > baseline && event.path.len() == 7 { return Ok(()) }
     return Err(Error.Invalid)
 }
 fn exercise() -> Result<(), Error> {
@@ -206,7 +206,7 @@ fn exercise() -> Result<(), Error> {
     mut builder: array_builder<Holder> := array_builder()
     builder.push(Holder { watcher: fs.watch(".")? })
     rows := builder.build()
-    match early().map_err(pass) { Ok(_) => { return Err(Error.Invalid) }, Err(_) => {} }
+    early().map_err(pass)?
     return Ok(())
 }
 fn main() -> i32 {
@@ -264,6 +264,7 @@ fn ownership_and_errors() {
             "import std.fs\nfn main() = fs.watch(false)",
             "import std.fs\nfn main() = fs.watch()",
             "import std.fs\nfn f(borrow w: fs.watcher) -> Result<fs.watch_event, Error> = w.next()\nfn main() {}",
+            "import std.fs\nfn f(borrow value: Option<fs.watcher>) -> Result<fs.watch_event, Error> = match value { Some(w) => w.next(), None => Err(Error.Invalid) }\nfn main() {}",
             "import std.fs\nfn f(w: fs.watcher) -> Result<fs.watch_event, Error> = w.next(1)\nfn main() {}",
             "import std.fs\nfn f(w: fs.watcher) -> Result<fs.dir_entry, Error> = w.next()\nfn main() {}",
             "import std.fs\nfn f() -> Result<fs.watch_event, Error> = (fs.watch(\".\")?).next()\nfn main() {}",
