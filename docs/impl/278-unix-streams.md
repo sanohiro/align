@@ -65,3 +65,17 @@ types without constructors or a transport without a round-trip owner.
   collection, import and replacement with a live loan. unix_stream_roundtrip
   covers nested result cleanup and generic module return. The canonical field
   codec owner pins direct and Option tags independently of the decoder.
+
+## Integration review of the ownership boundary
+
+The shared native-result check is reopened for Plan 277. Counting loads of a
+private slot misses extra uses of the loaded SSA value. Require the exact
+success transfer produced by emit_open_handle_result (load, Ok, store), with
+the payload and wrapper each used once across all statements and terminators.
+validate_operand_availability checks uniqueness of all definitions including
+status predicates and auxiliary results. Track transparent Use aliases back
+to receiver loads for retirement, and reject restoring an expired owner from
+its own load. unix_socket_contracts and watch_mir_ownership exercise these
+invariants in whole and partition emission, including additional uses after
+publication, duplicate predicates and retirement before a fresh receiver load.
+This changes the producer proof only. Source ownership and the ABI are unchanged.
