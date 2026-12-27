@@ -26257,7 +26257,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
         Ok(())
     }
 
-    /// Reconstruct MIR's exact signed bounds predicate and prove its success edge dominates the
+    /// Reconstruct MIR's exact unsigned bounds predicate and prove its success edge dominates the
     /// current call action. This rejects a hand-built/stale descriptor before pointer formation.
     fn checked_borrowed_element_guard(
         &self,
@@ -26318,7 +26318,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 return Err(self.err("borrowed element reservation does not precede its index evidence"));
             }
         }
-        let success = self.checked_signed_index_guard(source, &place.index, &place.guard.len, action)?;
+        let success = self.checked_index_guard(source, &place.index, &place.guard.len, action)?;
         self.checked_borrowed_element_root_preserved(
             place,
             action,
@@ -26329,8 +26329,8 @@ impl<'c, 'a> FnGen<'c, 'a> {
         Ok(())
     }
 
-    /// One canonical signed bounds rule for both levels of an indexed field read.
-    fn checked_signed_index_guard(
+    /// One canonical unsigned bounds rule for both levels of an indexed field read.
+    fn checked_index_guard(
         &self,
         source: &align_mir::Block,
         index: &Operand,
@@ -26341,9 +26341,10 @@ impl<'c, 'a> FnGen<'c, 'a> {
         let Term::Branch(Operand::Value(condition), failure, success) = &source.term else {
             return Err(self.err("borrowed element bounds guard has no canonical successful edge"));
         };
-        // A success node may have another incoming edge. The canonical guard itself must
-        // dominate the action, otherwise reaching that node does not prove the bounds ran.
-        if !self.borrowed_element_validation.dominates(source.id, action)
+        // A success node may have another incoming edge. The branch must strictly
+        // dominate the action: statements in its own block run before the branch.
+        if source.id == action || success == failure || *success == source.id
+            || !self.borrowed_element_validation.dominates(source.id, action)
             || !self.borrowed_element_validation.dominates(*success, action)
         {
             return Err(self.err("borrowed element bounds guard does not dominate its call action"));
@@ -26354,19 +26355,11 @@ impl<'c, 'a> FnGen<'c, 'a> {
             .get(*failure as usize)
             .filter(|block| block.id == *failure)
             .ok_or_else(|| self.err("borrowed element bounds guard failure block is missing"))?;
-        let bounds_calls = failure
-            .stmts
-            .iter()
-            .filter_map(|statement| match statement {
-                Stmt::Let(
-                    _,
-                    Rvalue::Call(DirectCall::Runtime(RuntimeKey::BoundsFail), arguments),
-                ) => Some(arguments.as_slice()),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        let [arguments] = bounds_calls.as_slice() else {
-            return Err(self.err("borrowed element guard failure edge lacks one bounds failure"));
+        // Match the entire failure block. No action may run before the trap.
+        let [Stmt::Let(_, Rvalue::Call(DirectCall::Runtime(RuntimeKey::BoundsFail), arguments))] =
+            failure.stmts.as_slice()
+        else {
+            return Err(self.err("borrowed element guard failure edge must contain only bounds failure"));
         };
         if !matches!(failure.term, Term::Unreachable)
             || arguments.len() != 2
@@ -26375,31 +26368,45 @@ impl<'c, 'a> FnGen<'c, 'a> {
         {
             return Err(self.err("borrowed element guard failure edge disagrees with its descriptor"));
         }
-        let Some((condition_block, _, Rvalue::Bin(BinOp::Or, Operand::Value(lo), Operand::Value(hi)))) =
+        let Some((block, comparison, Rvalue::Bin(BinOp::Ge, left, right))) =
             self.unique_mir_value_def(*condition)
         else {
             return Err(self.err("borrowed element guard condition is not the canonical bounds predicate"));
         };
-        if condition_block.id != source.id {
-            return Err(self.err("borrowed element guard condition is not in its bounds block"));
+        if block.id != source.id || self.checked_operand_ty(&Operand::Value(*condition))? != Ty::Bool {
+            return Err(self.err("borrowed element guard needs a Boolean comparison in its bounds block"));
         }
-        let zero = Operand::Const(Const::Int(0, signed_i64));
-        let low_ok = matches!(
-            self.unique_mir_value_def(*lo),
-            Some((block, _, Rvalue::Bin(BinOp::Lt, candidate_index, bound)))
-                if block.id == source.id
-                    && Self::mir_operand_same(candidate_index, index)
-                    && Self::mir_operand_same(bound, &zero)
-        );
-        let high_ok = matches!(
-            self.unique_mir_value_def(*hi),
-            Some((block, _, Rvalue::Bin(BinOp::Ge, candidate_index, candidate_len)))
-                if block.id == source.id
-                    && Self::mir_operand_same(candidate_index, index)
-                    && Self::mir_operand_same(candidate_len, len)
-        );
-        if !low_ok || !high_ok {
-            return Err(self.err("borrowed element guard comparisons disagree with its descriptor"));
+        let unsigned_i64 = Ty::Int(IntTy { bits: 64, signed: false });
+        for (cast, original) in [(left, index), (right, len)] {
+            let Operand::Value(id) = cast else {
+                return Err(self.err("borrowed element guard requires two unsigned casts"));
+            };
+            let Some((block, position, Rvalue::Cast { operand, from, to })) =
+                self.unique_mir_value_def(*id)
+            else {
+                return Err(self.err("borrowed element guard lacks a unique cast"));
+            };
+            if block.id != source.id || position >= comparison
+                || *from != signed_i64 || *to != unsigned_i64
+                || self.checked_operand_ty(cast)? != unsigned_i64
+                || !Self::mir_operand_same(operand, original)
+            {
+                return Err(self.err("borrowed element guard cast disagrees with its descriptor"));
+            }
+            // A live projection could change between the guard and the access.
+            // MIR snapshots such indices before the guard, just like local reads.
+            let stable = match original {
+                Operand::Const(Const::Int(_, ty)) => *ty == signed_i64,
+                Operand::Value(value) => self.checked_operand_ty(original)? == signed_i64
+                    && self.unique_mir_value_def(*value).is_some_and(|(definition, statement, _)| {
+                        self.borrowed_element_validation.dominates(definition.id, source.id)
+                            && (definition.id != source.id || statement < position)
+                    }),
+                _ => false,
+            };
+            if !stable {
+                return Err(self.err("borrowed element guard needs an earlier signed i64 value"));
+            }
         }
         Ok(*success)
     }
@@ -26423,7 +26430,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 { continue; }
                 for guard in &self.f.blocks {
                     if self.borrowed_element_validation.dominates(length_block.id, guard.id)
-                        && self.checked_signed_index_guard(guard, index, &len, action).is_ok()
+                        && self.checked_index_guard(guard, index, &len, action).is_ok()
                     {
                         return Ok(());
                     }

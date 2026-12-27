@@ -467,19 +467,13 @@ follows the operand type: the two operands pass through the existing
 `BinOp`, no new `Rvalue`. The index operand of `Rvalue::SliceIndex` stays
 exactly `i64`, which is what `validate_slice_index_rvalues` checks.
 
-One class of guard keeps its signed form. `lower_borrowed_place` emits a guard
-for a borrowed element argument such as `inspect(rs[i])` and publishes it as a
-`BorrowedElementGuard { reservation, len }`; codegen's
-`checked_borrowed_element_guard` then re-derives that guard **literally** —
-`Bin(Or, Bin(Lt, index, 0), Bin(Ge, index, len))`, `len` typed `i64` and
-defined by `Rvalue::SliceLen`, exactly one `BoundsFail(index, len)` in an
-`Unreachable` failure block whose success edge dominates the action — before it
-forms the element pointer. That check is a second MIR-to-codegen safety
-contract, and fusing its guard would fail it with `borrowed element guard
-condition is not the canonical bounds predicate`. So `emit_bounds_check` gains
-a signed-form entry used only by `lower_borrowed_place`; every other emitter
-site fuses. Teaching the codegen validator the fused form is the extension in
-§3.6, not part of PR 2.
+[Plan273](273-borrowed-index-guards.md) extends fusion to borrowed
+element calls and indexed field reads. Codegen independently re-derives
+the exact typed unsigned comparison before pointer formation, including the
+inner guard for a nested read. The failure block retains one signed
+`BoundsFail(index, len)` followed by `Unreachable`. The guard strictly
+dominates the action and the successful successor dominates it. The
+reservation still excludes loop versioning (§3.6).
 
 Fusion changes no call-site count: the check is fused, not removed.
 
@@ -823,7 +817,7 @@ named where it already discriminates the defect; a new owner is named `planned`.
 | | `byte_prepare`'s statement budget | its 2048/32 admission counts the post-`loop_facts` body; a leaf that straddles the budget is inlined without versioning and not inlined with it, deterministically (§3.2.2) | planned straddle owner; `composed_leaf_exposure_covers_generics_returns_and_has_bounded_growth` |
 | | `annotate_par_map_work` (I8) | runs in `lower_program_unchecked_with_plans`, before `loop_facts`, so the work weight — and with it the `ParMapReduce` partition and float reduction order — is byte-identical with and without versioning; a kernel is versioned only under the same admission as any loop | planned owner asserting equal annotated weights; `par_map`, `vectorize_shapes::k6_float_sum_does_not_vectorize_without_fast_math` |
 | IR identity | `Stmt::BorrowedElementReservation` in the body | not admitted: the token is function-unique and `unique_reservation` requires exactly one occurrence; the `total`/`inspect` witness (a `borrow` record element passed to a call) compiles, runs and keeps its guard | planned owner `total` (builds and runs); `cache_codegen::borrowed_element_graph_edit_invalidates_exact_dependents_and_reverts` |
-| | guard published as a `BorrowedElementGuard` | keeps its signed form (§3.1) so `checked_borrowed_element_guard` still re-derives it literally; every other emitter site fuses | planned MIR-text owner asserting the signed form at the borrowed-element site and the fused form beside it |
+| | guard published as a `BorrowedElementGuard` | uses the exact fused predicate (§3.1) checked independently at codegen | `g2_borrowed_element_guards_use_one_unsigned_compare_each` |
 | | other function-unique tokens or descriptors | the cloning step re-mints nothing in PR 2, so admission refuses any body containing a per-function unique marker; the refusal predicate is an exhaustive match over `Stmt` like the kill set, so a future marker variant is a build error | planned tripwire |
 | Ownership | drop flags and cleanup bits across the duplicated body | the flag slots are per-binding and shared by both versions, so each version must initialize, set and clear them exactly as the original did, and the post-loop join must see one consistent flag state whichever version ran. A source-level behavior test cannot discriminate a flag-bookkeeping defect in the version that did not execute, so the discriminating owner is a MIR-text one | planned `loop_facts` owner asserting flag parity in both versions and at the join; `loop_expr::a_per_iteration_owned_string_is_freed_each_pass`, `move_return_cleanup`, `reassign_drop`, `borrow_liveness` as the executable backstop |
 | | construction, move-in, move-out, source nulling, replacement, return | every owned value is constructed and dropped exactly once on the executed path, and a value moved out by `break` is moved out once across both versions | `loop_expr::a_break_moves_an_owned_value_out_once`, `owned_temporaries`, planned |
@@ -875,7 +869,7 @@ first-out-of-range accesses each build and run, and assert both the exit status
 and the exact stderr text.
 
 The review witnesses are owners by name, each with its stated disposition:
-`total`/`inspect` (borrowed element into a call: not versioned, signed guard,
+`total`/`inspect` (borrowed element into a call: not versioned, fused guard,
 builds and runs), `shifted_sum` (step before access: not versioned, traps at
 `xs[n]`), `drain` (`truncate` in the body: not versioned, traps at `i = 2`),
 one MIR-text negative per kill-set statement kind, the `byte_prepare` straddle
@@ -896,8 +890,7 @@ because it changes codegen's safety channel and so crosses a third layer:
 re-mint        the cloning step assigns a fresh reservation token to each
                cloned Stmt::BorrowedElementReservation and rewrites the
                matching BorrowedElementGuard.reservation in the clone
-validator      checked_borrowed_element_guard accepts the fused unsigned form,
-               and accepts a guardless access in a fast copy only when the
+validator      accept a guardless access in a fast copy only when the
                preheader admission fact for that access is published as a MIR
                record the validator can re-derive, so the pointer is still
                formed under a proved predicate rather than under trust
@@ -921,7 +914,7 @@ byte-accessor fusion      The initial implementation kept byte guards signed
                            together: width one uses unsigned index >= length;
                            wider accesses use the two unsigned range comparisons.
                            Trap operands, effect order and proof ownership stay
-                           unchanged. Borrowed-element guards remain signed.
+                           unchanged. Plan273 covers borrowed elements separately.
 one classifier, not a      §3.2's kill set is realized as one exhaustive,
 kill list                  wildcard-free classifier over `Stmt` (28 variants)
                            and `Rvalue` (339), plus `variant_sweep_tripwire`.
@@ -1369,9 +1362,8 @@ HANDOFF.md         the completed G1-G3 capability and the next plan-70 work
                    a refused row for issue 1047 Finding 3. Unrelated to the
                    three PRs; recorded here because the same pass reads it
 68-vectorization-contract.md
-                   G2 records the one guard excluded from both halves: the
-                   borrowed-element guard keeps its signed form and its loop
-                   keeps its checks until §3.6 lands. That narrows G2's fast
+                   Borrowed-element guards fuse under Plan273. Their loops
+                   keep all checks until §3.6 lands. That narrows G2's fast
                    version by one named loop class and is the only promise this
                    plan changes in plan 68.
                    Earlier: two stale line citations corrected — the llvm.assume record

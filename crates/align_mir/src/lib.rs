@@ -12087,7 +12087,7 @@ fn lower_borrowed_element_field(b: &mut Builder, e: &hir::Expr) -> Operand {
         ))),
     ));
     let checked_len = Operand::Value(len);
-    emit_signed_bounds_check(b, &index, checked_len.clone());
+    let index = emit_borrowed_index_guard(b, index, checked_len.clone());
     Operand::BorrowedElementPlace(Box::new(BorrowedElementPlace {
         base: base_place,
         index,
@@ -12131,7 +12131,7 @@ fn lower_borrowed_place(b: &mut Builder, e: &hir::Expr, mode: align_ast::ParamMo
             Rvalue::SliceLen(Operand::BorrowedPlace(Box::new(base_place.clone()))),
         ));
         let checked_len = Operand::Value(len);
-        emit_signed_bounds_check(b, &index, checked_len.clone());
+        let index = emit_borrowed_index_guard(b, index, checked_len.clone());
         return Operand::BorrowedElementPlace(Box::new(BorrowedElementPlace {
             base: base_place,
             index,
@@ -13334,12 +13334,26 @@ fn emit_bounds_check(b: &mut Builder, idx: &Operand, len: Operand) -> BlockId {
     emit_bounds_failure_edge(b, idx, len, oob)
 }
 
-/// The original three-way signed element guard: `index < 0 || index >= len`.
-///
-/// Plan 69 §3.1 keeps exactly one class of guard on this form. `lower_borrowed_place` publishes its
-/// guard as a `BorrowedElementGuard`, and codegen's `checked_borrowed_element_guard` re-derives
-/// `Or(Lt(index, 0), Ge(index, len))` **literally** before it forms the element pointer; a fused
-/// guard would fail that second MIR-to-codegen safety contract. Lifting the exemption is §3.6.
+/// The guard, signed trap and later pointer formation must use one stable index.
+/// A borrowed match projection is a place, so read it into SSA once. A same-width
+/// integer cast performs that scalar read without changing its representation.
+fn emit_borrowed_index_guard(b: &mut Builder, index: Operand, len: Operand) -> Operand {
+    let index = if matches!(&index, Operand::BorrowedPlace(place) if place.ty == i64_ty()) {
+        let value = b.fresh_value(i64_ty());
+        b.push(Stmt::Let(value, Rvalue::Cast {
+            operand: index,
+            from: i64_ty(),
+            to: i64_ty(),
+        }));
+        Operand::Value(value)
+    } else {
+        index
+    };
+    emit_bounds_check(b, &index, len);
+    index
+}
+
+/// Preserve the signed test if either precondition for unsigned fusion is absent.
 fn emit_signed_bounds_check(b: &mut Builder, idx: &Operand, len: Operand) -> BlockId {
     let lo = b.fresh_value(Ty::Bool);
     b.push(Stmt::Let(
@@ -14117,11 +14131,12 @@ fn lower_index(b: &mut Builder, recv: &hir::Expr, index: &hir::Expr, elem_ty: Ty
         }
     };
     let idx = lower_required!(b, lower_expr(b, index), Operand::Const(Const::Unit));
-    if matches!(&src, Src::Slice(Operand::BorrowedElementPlace(_))) {
-        emit_signed_bounds_check(b, &idx, len);
+    let idx = if matches!(&src, Src::Slice(Operand::BorrowedElementPlace(_))) {
+        emit_borrowed_index_guard(b, idx, len)
     } else {
         emit_bounds_check(b, &idx, len);
-    }
+        idx
+    };
     let v = b.fresh_value(elem_ty);
     let borrowed_src = match &src {
         Src::Slice(sv) => Some(sv.clone()),
