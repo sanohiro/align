@@ -2356,6 +2356,17 @@ fresh exclusive signed-i64 scratch under the distinct I64 output discriminator;
 existing native-owner provenance validation applies before LLVM. The same
 `retained_tree_records` and `retained_tree_mir_gate` owners cover the extension.
 
+### Indexed JSON record inputs (V010)
+
+[Plan272](272-indexed-json-records.md) uses an ordinary `Call` to a private
+monomorph per concrete nominal record and bound mode. The first argument is
+`BorrowedIndex` at `Borrow` for Move or `Index` at `ByValue` for Copy. Ordinary
+call validation checks the index and any later `i64` limit, including source
+reservation for the borrow. In the callee, `JsonEncode` uses local 0 with an
+empty path, local 1 as the limit only in bounded mode, and no options. The
+existing `Pieces` and `Owned` checks apply to that parameter. The caller's index
+never enters an encode piece or the source path.
+
 ### R87 dynamic-array JSON root certification
 
 `JsonEncodePlan::Pieces` accepts a dynamic array root only as one complete

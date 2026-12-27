@@ -2255,6 +2255,14 @@ borrowed reads preserve its address, while the eager limit retains the existing
 conservative root reservation. This removes the consumer's field-moving workaround
 without adding a wrapper allocation, temporary owner or new schema family.
 
+### Indexed JSON records (V010)
+
+An index can have side effects. Repeating it in each encoder field could read
+different records. [Plan272](impl/272-indexed-json-records.md) evaluates it
+once at an ordinary call boundary, before the optional byte limit. The callee
+encodes its named parameter using Plan227. The call preserves the shared
+reservation for a Move record and captures the current value of a Copy record.
+
 ### JSON owned-record array decoding (R133)
 
 Root position adds no ownership distinction to an accepted V4 record graph.

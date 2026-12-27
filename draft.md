@@ -2605,8 +2605,20 @@ and match bindings. Only the selected type must satisfy the existing complete
 JSON schema; nonselected fields do not participate. The call borrows that place
 without moving or cloning it and returns an independent owned string. The eager
 byte limit conservatively reserves the enclosing root and transitive backing
-through completion. Temporaries, indexed roots and existing schema/payload
-exclusions remain unchanged. Plan227 owns exact source identity and validation.
+through completion. Plan227 owns exact source identity and validation.
+
+**Indexed records (V010).** `json.encode(rows[i])` and
+`json.encode_bounded(rows[i], max_bytes)` accept a whole record from a stable
+named fixed array, dynamic AoS array or slice, including ordinary field paths
+and admitted borrowed bindings. Check indexed access, the complete record
+schema, then the exact `i64` limit if present. Evaluate the index once with
+ordinary hard bounds checks before evaluating the limit once. A terminating
+operand skips all later work. Move records follow the indexed shared-call rule
+and reserve the source from index evaluation through the call. Copy records
+pass the indexed value with its existing view lifetimes. Neither path takes
+ownership or allocates input storage. Temporary bases, SoA, primitive elements,
+`rows[i].field` and render options remain excluded. [Plan272](docs/impl/272-indexed-json-records.md)
+preserves the same bytes, independent output and errors as a named record.
 
 **Dynamic array roots (R87).** Both encoders borrow a dynamic array using the same
 existing element grammar as its JSON record field: supported integers, floats,
@@ -2622,9 +2634,9 @@ record, while the typed source authenticates the array container.
 **R63 contract (2026-09-10).**
 [R63 exact contract](docs/impl/47-json-numeric-contract.md) is authoritative for JSON numeric conversion and encoder results.
 Both `json.encode(value)` and `json.encode_bounded(value, max_bytes: i64)` return
-`Result<string, Error>`. They borrow the source for the call and transfer one
-free-standing output buffer on success, including inside an arena, without a final
-copy. Nonfinite selected floats, negative caps and exceeded caps return
+`Result<string, Error>`. They read the source without consuming it and transfer
+one free-standing output buffer on success, including inside an arena, without
+a final copy. Nonfinite selected floats, negative caps and exceeded caps return
 `Error.Invalid`; no partial output is published. Allocation failure retains the
 terminal policy. Decode rounds directly to f32/f64, nearest/ties-even, preserving
 signed zero and subnormals; a nonfinite rounded result returns `Error.Code(1)`.
