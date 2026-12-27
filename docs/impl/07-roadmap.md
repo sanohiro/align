@@ -2307,32 +2307,23 @@ regression net that validates the upgrade.
   the walk is a flat CFG scan (no recursion → no frame inflation). Fail-closed net: the driver links
   ONLY the collected libs, so an external-lib op added but not classified drops its lib and its
   `build_and_run` test fails to link — the `m11_compress`/`m11_crypto`/`m11_http` + new
-  `capability_linking` suites are that net. **Runtime NOT split** — verified the ideal call: the
-  runtime is one crate → one archive member (alloc + compress + crypto + http all in one `*.rcgu.o`),
-  so member granularity does NOT isolate a feature; what does is `--gc-sections` over Rust's default
-  per-function sections. Driver now passes `-Wl,--gc-sections -Wl,--as-needed` unconditionally
-  (safe, no profile) and keeps `-lpthread -ldl -lm` always (Rust-std support the runtime *core*
-  references independent of any Align feature; merged into libc on modern glibc so `--as-needed`
-  makes them free; portable on older). **Capability collection and gc-sections are COUPLED**: a
-  GNU ld quirk means once a candidate library on the link line resolves *some* of the single member's
-  symbols, ld stops garbage-collecting the member's *other* external references — so `Crypto`/`Tls`
-  transitively retain the compress libs (`Capability::link_libs` is a monotonic SUPERSET,
-  `Tls ⊇ Crypto ⊇ {compress}`; always correct — `--as-needed` drops any truly-unused lib from
-  `DT_NEEDED`). Completion conditions BOTH met: `capability_linking.rs` asserts (via `readelf -d`
+  `capability_linking` suites are that net. Linker dead-code removal discards references
+  from unused functions even in a shared runtime archive member. M13 passed a conservative
+  compression-library superset for crypto and TLS on GNU ld. [Plan 276](276-runtime-footprint.md)
+  removes that superset without splitting the runtime.
+  `capability_linking.rs` asserts (via `readelf -d`
   then; via `llvm-readobj --needed-libs` since the 2026-07-12 portability slice, which also made
   the ELF-only flag set format-selected — see the Codex work queue below)
   that `fn main() -> i32 = 0` AND `hello` link none of z/zstd/crypto/ssl while `gzip` keeps only
   `libz`; `bench/binary_size/` records before/after (fail-loud on build errors). Release numbers:
   `hello` 5.52 MB / 4 gated deps → 4.27 MB / **0** gated deps (−22.6 %), `gzip` → libz only,
-  `https` → all four (correct). Full suite green (1829, +10 — the gate review added a binary-level
+  `https` → all four at the M13 baseline. Full suite green (1829, +10 — the gate review added a binary-level
   crypto-superset pin and a gzip libzstd-absence assert). Adversarial gate: SHIP, zero defects
   (fail-closed proven by mutation — unmapping Compress fails `m11_compress` at link; server/net/SSE
   proven to reach no SSL/EVP symbol). gemini's link-order "high" was empirically disproven (shared
   libs resolve their own deps — a crypto-before-http program links fine) but its canonical
   dependent-first emission order (ssl → crypto → zstd → z) was applied on determinism +
-  static-archive-robustness grounds. **Deferred (not blocking):** fine-grained per-C-library isolation for
-  crypto/tls (→ `libcrypto` alone) needs a runtime-crate split by feature area — see
-  `open-questions.md` Open → "Runtime staticlib feature-split". This entry supersedes the
+  static-archive-robustness grounds. This entry supersedes the
   "always-linked" linking notes in `std-design/{compress,crypto,http}.md`.
 - **Slice 3 — optimized-IR emission + remarks translation. Design SETTLED 2026-07-11** by a
   two-lens review (compiler-integration / user-surface+AI-loop), integrated record =

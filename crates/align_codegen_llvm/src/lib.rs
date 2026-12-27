@@ -10924,7 +10924,12 @@ impl<'c, 'a> FnGen<'c, 'a> {
     fn tag_length_nonnegative(
         &self,
         instruction: inkwell::values::InstructionValue<'c>,
+        view_ty: Ty,
     ) -> Result<(), CodegenError> {
+        // The {ptr,i64} layout alone does not make the second field a count.
+        if !view_len_field_is_a_length(view_ty) {
+            return Ok(());
+        }
         instruction
             .set_metadata(self.view_len_range, self.ctx.get_kind_id("range"))
             .map_err(|_| self.err("set length range"))?;
@@ -10932,8 +10937,8 @@ impl<'c, 'a> FnGen<'c, 'a> {
     }
 
     /// Load one `{ptr,len}` header field through `pointer`, carrying the header alias fact and —
-    /// for the length field — its non-negativity. The single place a header field is read from
-    /// memory, so every length load in the program carries `!range` by construction.
+    /// for the length field — its non-negativity. Indexed owning fields use the same length
+    /// fact without the header alias metadata.
     fn load_view_part(
         &self,
         pointer: inkwell::values::PointerValue<'c>,
@@ -10958,10 +10963,8 @@ impl<'c, 'a> FnGen<'c, 'a> {
             .as_instruction_value()
             .ok_or_else(|| self.err("view header field load is not an instruction"))?;
         self.tag_view_header_access(instruction)?;
-        // Only a field that really is a length: the claim is semantic, and the `{ptr,i64}` layout
-        // alone does not make the second field a count.
-        if index == 1 && view_len_field_is_a_length(view_ty) {
-            self.tag_length_nonnegative(instruction)?;
+        if index == 1 {
+            self.tag_length_nonnegative(instruction, view_ty)?;
         }
         Ok(value)
     }
@@ -19685,8 +19688,12 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     let length = self.builder.build_struct_gep(
                         slice_struct_type(self.ctx), field, 1, "borrow.element.length.field",
                     ).map_err(|error| self.err(error))?;
-                    self.builder.build_load(self.ctx.i64_type(), length, "borrow.element.length")
-                        .map_err(|error| self.err(error))?
+                    let value = self.builder.build_load(self.ctx.i64_type(), length, "borrow.element.length")
+                        .map_err(|error| self.err(error))?;
+                    let instruction = value.as_instruction_value()
+                        .ok_or_else(|| self.err("indexed array length load is not an instruction"))?;
+                    self.tag_length_nonnegative(instruction, place.element_ty)?;
+                    value
                 } else if let Operand::BorrowedPlace(place) = op {
                     match self.checked_borrowed_place_ty(place)? {
                         Ty::Array(_, length) | Ty::StructArray(_, length) => {

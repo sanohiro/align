@@ -1408,22 +1408,7 @@ struct PostgresApi {
 
 impl PostgresApi {
     fn load() -> Result<Self, MigrationError> {
-        #[cfg(target_os = "macos")]
-        let candidates = [
-            "/opt/homebrew/opt/libpq/lib/libpq.5.dylib",
-            "/usr/local/opt/libpq/lib/libpq.5.dylib",
-            "libpq.5.dylib",
-            "libpq.dylib",
-        ];
-        #[cfg(not(target_os = "macos"))]
-        let candidates = ["libpq.so.5", "libpq.so", "libpq.5.dylib", ""];
-        let library = native(dynamic::Library::open(
-            &candidates
-                .iter()
-                .copied()
-                .filter(|candidate| !candidate.is_empty())
-                .collect::<Vec<_>>(),
-        ))?;
+        let library = native(dynamic::Library::open_postgres())?;
         // SAFETY: each symbol is assigned libpq's documented C signature and the library remains
         // owned by this table for the lifetime of every connection/result call.
         unsafe {

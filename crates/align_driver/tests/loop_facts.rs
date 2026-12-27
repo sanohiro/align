@@ -403,6 +403,60 @@ fn g1_len_range_survives_inline_byte_reads() {
     );
 }
 
+/// A length in an indexed owning field has the same range as a borrowed header. The outer
+/// index stays checked even when LLVM can prove the scan's inner index valid.
+#[test]
+fn g1_len_range_on_indexed_array_fields() {
+    let source = r#"
+Cell { x: i64 }
+Row { values: array<i64>, cells: array<Cell> }
+fn get(borrow rows: array<Row>, i: i64, j: i64) -> i64 = rows[i].values[j]
+fn scan(borrow rows: array<Row>, i: i64) -> i64 {
+  mut j := 0
+  mut total := 0
+  loop {
+    if j >= rows[i].cells.len() { break }
+    total = total + rows[i].cells[j].x
+    j = j + 1
+  }
+  return total
+}
+"#;
+    let raw = emit_llvm_with_exports(source, &["get", "scan"]);
+    let range = raw
+        .lines()
+        .find_map(|line| line.strip_suffix(" = !{i64 0, i64 -9223372036854775808}"))
+        .expect("missing non-negative i64 range");
+    let fact = format!("!range {range}");
+    for (name, expected) in [("get", 1), ("scan", 2)] {
+        let body = function_ir(&raw, name);
+        let lengths: Vec<_> = body
+            .lines()
+            .filter(|line| line.contains("load i64, ptr %borrow.element.length.field"))
+            .collect();
+        assert_eq!(lengths.len(), expected, "{name}: missing length observation\n{body}");
+        for length in lengths {
+            assert!(
+                length.split(", ").any(|item| item == fact) && !length.contains("!tbaa"),
+                "{name}: {length}"
+            );
+        }
+    }
+    let get = function_ir(&raw, "get");
+    let value = get
+        .lines()
+        .find(|line| line.contains("load i64, ptr %slcidx"))
+        .expect("missing signed element load");
+    assert!(!value.contains("!range"), "an element can be negative: {value}");
+
+    let optimized = emit_llvm_optimized(source, &["get", "scan"]);
+    let scan = function_ir(&optimized, "scan");
+    assert!(!scan.contains("llvm.smax.i64"), "redundant length clamp:\n{scan}");
+    assert_eq!(scan.matches("@align_rt_bounds_fail(").count(), 1, "{scan}");
+    let get = function_ir(&optimized, "get");
+    assert_eq!(get.matches("@align_rt_bounds_fail(").count(), 2, "{get}");
+}
+
 /// Allocation disables the whole-body header cache, but cannot erase the independent length
 /// invariant on a borrowed slice. This is the second #1080 client residual.
 #[test]

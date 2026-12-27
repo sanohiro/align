@@ -9131,8 +9131,8 @@ pub fn link_command_args(plan: &LinkPlan<'_>) -> Vec<std::ffi::OsString> {
     // default) this garbage-collects the `std.compress`/`std.crypto`/`std.http` code a program
     // does not use, eliminating its `libz`/`libzstd`/`libcrypto`/`libssl` references so those
     // libraries are not needed at all. Unused-dylib removal (ELF `--as-needed` / Mach-O
-    // `-dead_strip_dylibs`) then records a dependency (`DT_NEEDED` / `LC_LOAD_DYLIB`) only for
-    // libraries that actually satisfy a surviving reference. Both are correctness-neutral
+    // `-dead_strip_dylibs`) can prune additional dependencies, but some linkers retain libraries
+    // that satisfied only dead references. Select precise capabilities first (plan 276). Both are
     // hygiene, kept for EVERY profile (M13 Slice 4) — even `dev`: the potential link-speed
     // saving of dropping dead-code removal is not worth a second link-flag path, and a `dev`
     // binary that silently links dead `libssl` etc. would be a surprising difference from
