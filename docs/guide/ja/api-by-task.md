@@ -70,6 +70,7 @@ UTF-8が必要な操作に渡すまでは、バイナリデータをバイト列
 | コマンドラインのフラグを解析する | `cli.command`, `.flag_str`, `.flag_bool`, `.parse` | [アプリの入出力](practical-cli.md#3-コマンドラインの入出力を加える) | [CLI](../../impl/std-design/ja/cli.md) |
 | 標準出力・標準エラーへ書き、失敗を検出する | `io.stdout`, `io.stderr`, `.write` | [アプリ全体の例](practical-cli.md) | [I/O仕様（英語）](../../../draft.md) |
 | 上限を明示してディレクトリを走査する | `fs.open_directory`, `.cursor`, `.next` | [ツリー集計の例](../../../examples/tree_summary.align) | [ファイルシステム](../../impl/std-design/ja/fs.md) |
+| ディレクトリ直下の変更を監視する | `fs.watch`, `.next` | [監視の例](../../impl/std-design/ja/fs.md#ディレクトリの監視) | [変更の検出と統合（英語）](../../impl/277-fs-watch.md#observation-and-loss) |
 | 既存のエントリーを置き換えずにファイルを作る | `fs.create_exclusive`, `fs.rename_no_replace` | [ファイルの公開](13-std-os.md) | [ファイルシステム](../../impl/std-design/ja/fs.md) |
 
 ファイル全体の読み取りでは、入力全体を保持する領域を確保します。`reader`、`writer`、
@@ -85,6 +86,7 @@ UTF-8が必要な操作に渡すまでは、バイナリデータをバイト列
 | HTTPリスナーを補助関数へ渡す・コールバックでリクエストを調べる | `http_server`, `borrow`, `ctx.view`, `http_request_view` | [リスナーとリクエストビュー](18-std-services.md#リスナーを所有しリクエストビューをキャプチャする) | [HTTP](../../impl/std-design/ja/http.md) |
 | 上限を指定してHTTPのバイナリをダウンロードする | `.request_stream`, ストリームの `.read` | [取得処理の完全な例](../../../examples/http_fetch.align) | [HTTPストリーム受信](../../impl/std-design/ja/http.md) |
 | TCP接続やホスト名の解決を行う | `import std.net` の `tcp.connect`, `dns.resolve` | [ネットワーク](18-std-services.md) | [ネットワーク](../../impl/std-design/ja/net.md) |
+| 同じマシンのプロセス間で通信する | `import std.net` の `unix.listen`、`unix.connect` | [ネットワーク](18-std-services.md) | [Unix ドメインソケット](../../impl/std-design/ja/net.md) |
 | 子プログラムを動かし、その出力を調べる | `process.command`, `.run`, `.status`, `.stdout` | [終了状態と出力](../../impl/std-design/ja/process.md#現在の終了状態出力-api) | [プロセス](../../impl/std-design/ja/process.md) |
 | バイト列を圧縮する・ファイルを逐次ハッシュする | `compress.gzip_compress`, `crypto.sha256_stream` | [サービスとハッシュの例](18-std-services.md) | [圧縮](../../impl/std-design/ja/compress.md)、[暗号](../../impl/std-design/ja/crypto.md) |
 | 明示したwriterへログを書く | `log.new`, `.line`, `.flush` | [ログ](18-std-services.md) | [ログ](../../impl/std-design/ja/log.md) |

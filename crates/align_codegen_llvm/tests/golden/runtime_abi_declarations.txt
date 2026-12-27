@@ -208,6 +208,9 @@ key|FsRenameNoReplace|fs_rename_no_replace|HostState|declare i32 @align_rt_fs_re
 key|FsSealedFree|fs_sealed_free|HostState|declare void @align_rt_fs_sealed_free(ptr) #2
 key|FsSealedLen|fs_sealed_len|HostState|declare i64 @align_rt_fs_sealed_len(ptr) #2
 key|FsSealedReadAt|fs_sealed_read_at|HostState|declare i32 @align_rt_fs_sealed_read_at(ptr, i64, ptr, i64, ptr) #2
+key|FsWatch|fs_watch|HostState|declare i32 @align_rt_fs_watch(ptr, i64, ptr) #2
+key|FsWatcherFree|fs_watcher_free|HostState|declare void @align_rt_fs_watcher_free(ptr) #2
+key|FsWatcherNext|fs_watcher_next|HostState|declare i32 @align_rt_fs_watcher_next(ptr, ptr) #2
 key|FsWriteFile|fs_write_file|HostState|declare i32 @align_rt_fs_write_file(ptr, i64, ptr, i64) #2
 key|FsWriteFileBuilder|fs_write_file_builder|HostState|declare i32 @align_rt_fs_write_file_builder(ptr, i64, ptr) #2
 key|FsWriterMetadata|fs_writer_metadata|HostState|declare i32 @align_rt_fs_writer_metadata(ptr, ptr) #2
@@ -490,6 +493,9 @@ key|UdpRecvFrom|udp_recv_datagram|HostState|declare i32 @align_rt_udp_recv_datag
 key|UdpSendTo|udp_send_to|HostState|declare i64 @align_rt_udp_send_to(ptr, ptr, i64, ptr, i64, i64) #2
 key|UdpSocketFree|udp_socket_free|HostState|declare void @align_rt_udp_socket_free(ptr) #2
 key|UnicodeNfc|unicode_nfc|IndirectStorage|declare i32 @align_rt_unicode_nfc(ptr captures(none), ptr readonly captures(none), i64) #2
+key|UnixAccept|unix_accept|HostState|declare i32 @align_rt_unix_accept(ptr, ptr) #2
+key|UnixConnect|unix_connect|HostState|declare i32 @align_rt_unix_connect(ptr, i64, ptr) #2
+key|UnixListen|unix_listen|HostState|declare i32 @align_rt_unix_listen(ptr, i64, ptr) #2
 key|Utf8BoundaryFail|utf8_boundary_fail|FailNoReturn|declare void @align_rt_utf8_boundary_fail(i64, i64) #1
 key|Utf8DecodeLossy|utf8_decode_lossy|ArgRead|declare { ptr, i64 } @align_rt_utf8_decode_lossy(ptr readonly captures(none), i64) #3
 key|Utf8Valid|utf8_valid|DispatchCache|declare i32 @align_rt_utf8_valid(ptr readonly captures(none), i64) #7

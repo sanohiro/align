@@ -72,6 +72,7 @@ text operation requires UTF-8.
 | Parse command-line flags | `cli.command`, `.flag_str`, `.flag_bool`, `.parse` | [App boundary](practical-cli.md#3-add-the-command-line-boundary) | [CLI](../impl/std-design/cli.md) |
 | Write stdout or stderr and detect output errors | `io.stdout`, `io.stderr`, `.write` | [Complete app](practical-cli.md) | [I/O specification](../../draft.md) |
 | Walk directories with explicit bounds | `fs.open_directory`, `.cursor`, `.next` | [Tree summary example](../../examples/tree_summary.align) | [Retained directories](../impl/std-design/fs.md#retained-directories-and-raw-entry-names) |
+| Watch changes to the immediate children of a directory | `fs.watch`, `.next` | [Watch example](../impl/std-design/fs.md#watching-a-directory) | [Change detection and coalescing](../impl/277-fs-watch.md#observation-and-loss) |
 | Create a new file without replacing an existing entry | `fs.create_exclusive`, `fs.rename_no_replace` | [Exclusive publication](13-std-os.md#exclusive-publication) | [Filesystem](../impl/std-design/fs.md) |
 
 Whole-file reads allocate for the whole input. A `reader`, `writer`, or directory
@@ -87,6 +88,7 @@ has been written.
 | Pass an HTTP listener to a helper or inspect a request in a callback | `http_server`, `borrow`, `ctx.view`, `http_request_view` | [Listener and request view](18-std-services.md#keep-the-listener-owned-and-capture-a-request-view) | [HTTP](../impl/std-design/http.md) |
 | Download binary HTTP data with an explicit limit | `.request_stream`, stream `.read` | [Complete fetch example](../../examples/http_fetch.align) | [Streaming receive](../impl/std-design/http.md#client-streaming-receive-post-pkgdb-convergence-item-1--implemented-2026-08-30) |
 | Connect a TCP stream or resolve a hostname | `tcp.connect`, `dns.resolve` via `import std.net` | [Networking](18-std-services.md#stdnet) | [Networking](../impl/std-design/net.md) |
+| Connect two local processes | `unix.listen`, `unix.connect` via `import std.net` | [Networking](18-std-services.md#stdnet) | [Unix streams](../impl/std-design/net.md#filesystem-unix-domain-sockets) |
 | Run a child program and inspect its output | `process.command`, `.run`, `.status`, `.stdout` | [Process status and output](../impl/std-design/process.md#current-status-and-output-api) | [Processes](../impl/std-design/process.md) |
 | Compress bytes or hash a file incrementally | `compress.gzip_compress`, `crypto.sha256_stream` | [Services and hashing examples](18-std-services.md) | [Compression](../impl/std-design/compress.md), [cryptography](../impl/std-design/crypto.md) |
 | Write logs through an explicit writer | `log.new`, `.line`, `.flush` | [Logging](18-std-services.md#stdlog) | [Logging](../impl/std-design/log.md) |

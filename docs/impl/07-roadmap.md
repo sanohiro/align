@@ -4051,7 +4051,7 @@ pending. This section records their sequencing and status; it does not lock an u
      std.time named formatters and parsers — IMPLEMENTED #996
      supports S3 / Azure Storage / CloudFront / Route53 / SigV4 integration
      (encoding.percent_encode and '/'-preserving percent_encode_path are implemented)
-4. Transport: mTLS / Unix domain socket / proxy, then HTTP/2
+4. Transport: mTLS and filesystem Unix streams (Plan 278) implemented. Proxy and HTTP/2 remain.
      prerequisites for Kubernetes, Docker, corporate networks, and gRPC-family services
 ```
 
@@ -4261,8 +4261,10 @@ cloud (after asym sig): pkg.s3 + SigV4  (one impl covers S3 / GCS-interop / R2 /
   exhaustive type-discriminator classifier rejects every other storage edge, including tuples,
   by default. The authoritative ledger and two-PR raw/SSE implementation boundary are
   `impl/std-design/http.md` “Client streaming receive.”
-- **std.fs.watch** — non-recursive directory watch; Move + blocking `next()` →
-  `{path, Created|Modified|Removed}`; kqueue/inotify; consumers: `--watch` tooling, cert reload.
+- **std.fs.watch — implemented**. A Move watcher observes direct children of a
+  retained directory. Exclusive blocking next returns a raw basename and a
+  Created, Modified or Removed observation. [Plan 277](277-fs-watch.md) defines
+  inotify and kqueue reconciliation, coalescing and ownership.
 
 ### Deferred / stance (pending confirmation in `open-questions.md`)
 

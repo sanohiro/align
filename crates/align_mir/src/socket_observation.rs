@@ -1,4 +1,4 @@
-//! Certify bound socket inputs at the native call and isolate each record's output slot.
+//! Certify bound native inputs at the call and isolate each owned output slot.
 use super::{Block, Const, Function, Operand, Rvalue, Slot, Stmt, Term, ValueId};
 use crate::operand_inputs::OperandInputs;
 use crate::producer::ProducerError;
@@ -56,31 +56,39 @@ fn modified_slot(statement: &Stmt) -> Option<Slot> {
 pub(super) fn validate(function: &Function) -> Result<(), ProducerError> {
     let fail = || {
         ProducerError::Lowering(format!(
-            "socket observation in '{}' requires live bound inputs and a private record output",
+            "native operation in '{}' requires live bound inputs and a private owned output",
             function.name
         ))
     };
     let mut outputs = HashSet::new();
+    let mut publications = HashSet::new();
+    let mut branches = Vec::new();
     let mut success_blocks = HashMap::new();
     let mut sources = HashMap::new();
     let mut tracked = BTreeSet::new();
     for block in &function.blocks {
         for (position, stmt) in block.stmts.iter().enumerate() {
-            if let Stmt::Let(
-                id,
-                Rvalue::SocketObserve {
-                    socket,
-                    buffer,
-                    out,
-                },
-            ) = stmt
-            {
-                let socket = current_root(block, position, socket).ok_or_else(&fail)?;
-                let buffer = match buffer {
-                    Some(op) => Some(current_root(block, position, op).ok_or_else(&fail)?),
-                    None => None,
+            if let Stmt::Let(id, rv) = stmt {
+                let (owner, buffer, out) = match rv {
+                    Rvalue::SocketObserve { socket, buffer, out } => (Some(socket), buffer.as_ref(), out),
+                    Rvalue::UnixSocket { op, input, out } => {
+                        let accept = matches!(op, align_sema::net::UnixSocketOp::Accept);
+                        (accept.then_some(input), None, out)
+                    }
+                    Rvalue::FsTree { kind, args, output: super::FsTreeOutput::Owner(out) } => {
+                        use align_sema::fs_tree::FsTreeKind;
+                        match kind {
+                            FsTreeKind::Watch => (None, None, out),
+                            FsTreeKind::WatcherNext => (Some(args.first().ok_or_else(&fail)?), None, out),
+                            _ => continue,
+                        }
+                    }
+                    _ => continue,
                 };
-                if !outputs.insert(*out) || sources.insert(*id, (socket, buffer)).is_some() {
+                let root = |op| current_root(block, position, op).ok_or_else(&fail);
+                let owner = owner.map(root).transpose()?;
+                let buffer = buffer.map(root).transpose()?;
+                if !outputs.insert(*out) || sources.insert(*id, (owner, buffer)).is_some() {
                     return Err(fail());
                 }
                 let Term::Branch(Operand::Value(test), yes, no) = &block.term else {
@@ -91,8 +99,35 @@ pub(super) fn validate(function: &Function) -> Result<(), ProducerError> {
                         Operand::Const(Const::Int(0, ty))))
                         if condition == test && status == id && *ty == super::status_ty()
                 )) { return Err(fail()); }
-                success_blocks.insert(*out, (block.id, *yes));
-                tracked.insert(socket);
+                // A private slot alone does not guarantee a single ownership transfer.
+                // Match emit_open_handle_result, then check both SSA uses globally below.
+                let success = function.blocks.get(*yes as usize).ok_or_else(&fail)?;
+                let [
+                    Stmt::Let(payload, Rvalue::Load(slot)),
+                    Stmt::Let(result, Rvalue::ResultOk(Operand::Value(input))),
+                    Stmt::Store(destination, Operand::Value(stored)),
+                ] = success.stmts.as_slice() else { return Err(fail()) };
+                if slot != out || input != payload || stored != result
+                    || !publications.insert(*payload) || !publications.insert(*result)
+                {
+                    return Err(fail());
+                }
+                let failure = function.blocks.get(*no as usize).ok_or_else(&fail)?;
+                let [.., Stmt::Let(error, Rvalue::ResultErr(_)),
+                    Stmt::Store(target, Operand::Value(published))] = failure.stmts.as_slice()
+                else { return Err(fail()) };
+                let (Term::Goto(join), Term::Goto(other)) = (&success.term, &failure.term)
+                else { return Err(fail()) };
+                let joined = function.blocks.get(*join as usize).ok_or_else(&fail)?;
+                if error != published || !publications.insert(*error) || target != destination
+                    || join != other || *join == function.entry
+                    || !matches!(joined.stmts.first(), Some(Stmt::Let(_, Rvalue::Load(slot))) if slot == target)
+                {
+                    return Err(fail());
+                }
+                branches.push((block.id, *yes, *no, *join));
+                success_blocks.insert(*out, *yes);
+                tracked.extend(owner);
                 tracked.extend(buffer);
             }
         }
@@ -100,7 +135,15 @@ pub(super) fn validate(function: &Function) -> Result<(), ProducerError> {
     if outputs.is_empty() {
         return Ok(());
     }
-    let private = |op: &Operand| borrowed_root(op).is_none_or(|slot| !outputs.contains(&slot));
+    let mut parameters = HashSet::new();
+    let mut used = HashSet::new();
+    let mut private = |op: &Operand| match op {
+        Operand::Value(id) if publications.contains(id) => used.insert(*id),
+        // Native arguments enter tracked locals only via the prologue store below.
+        Operand::Arg(i) => function.params.get(*i as usize).is_some_and(|s| !tracked.contains(s)),
+        _ => borrowed_root(op).is_none_or(|slot| !outputs.contains(&slot)),
+    };
+    let mut aliases = HashMap::<ValueId, Vec<ValueId>>::new();
     let mut loads = HashMap::<ValueId, Slot>::new();
     let mut transferred = HashSet::new();
     let mut predecessors = HashMap::<_, BTreeSet<_>>::new();
@@ -108,19 +151,32 @@ pub(super) fn validate(function: &Function) -> Result<(), ProducerError> {
         for next in crate::byte_ranges::successors(&block.term) {
             predecessors.entry(next).or_default().insert(block.id);
         }
-        if !block.term.operands_satisfy(&mut |op| private(op)) {
+        if !block.term.operands_satisfy(&mut private) {
             return Err(fail());
         }
         for stmt in &block.stmts {
+            if let Stmt::Store(slot, Operand::Arg(index)) = stmt
+                && tracked.contains(slot)
+            {
+                if block.id != function.entry || function.params.get(*index as usize) != Some(slot)
+                    || !parameters.insert(*slot) || outputs.contains(slot)
+                {
+                    return Err(fail());
+                }
+                continue;
+            }
             if modified_slot(stmt).is_some_and(|slot| outputs.contains(&slot))
-                || !stmt.operands_satisfy(&mut |op| private(op))
+                || !stmt.operands_satisfy(&mut private)
             {
                 return Err(fail());
             }
             match stmt {
+                Stmt::Let(alias, Rvalue::Use(Operand::Value(source))) => {
+                    aliases.entry(*source).or_default().push(*alias);
+                }
                 Stmt::Let(value, Rvalue::Load(slot)) => {
                     loads.insert(*value, *slot);
-                    if let Some((_, success)) = success_blocks.get(slot)
+                    if let Some(success) = success_blocks.get(slot)
                         && (*success != block.id || !transferred.insert(*slot))
                     {
                         return Err(fail());
@@ -134,21 +190,39 @@ pub(super) fn validate(function: &Function) -> Result<(), ProducerError> {
                     | Rvalue::Index(slot, _)
                     | Rvalue::IndexField(slot, ..),
                 ) if outputs.contains(slot) => return Err(fail()),
-                Stmt::DropFlagMoveOut { flag, .. } if outputs.contains(flag) => return Err(fail()),
+                Stmt::DropFlagMoveOut { flag, .. } | Stmt::BorrowedElementReservation { root: flag, .. }
+                    if outputs.contains(flag) => return Err(fail()),
+                Stmt::Let(id, rv) if !sources.contains_key(id)
+                    && crate::producer::overlaps_native_scratch(rv, &outputs) => return Err(fail()),
                 _ => {}
             }
         }
     }
 
-    if transferred != outputs
-        || success_blocks.values().any(|(source, target)| {
-            *target == function.entry
-                || predecessors
-                    .get(target)
-                    .is_none_or(|pred| pred.len() != 1 || !pred.contains(source))
+    if used != publications || transferred != outputs
+        || branches.iter().any(|(source, yes, no, join)| {
+            [yes, no].into_iter().any(|target| *target == function.entry ||
+                predecessors.get(target).is_none_or(|pred| pred.len() != 1 || !pred.contains(source)))
+                || predecessors.get(join).is_none_or(|pred| pred.len() != 2
+                    || !pred.contains(yes) || !pred.contains(no))
         })
     {
         return Err(fail());
+    }
+
+    // Follow transparent copies independently of block order. All definitions,
+    // including auxiliary results, are unique under validate_operand_availability.
+    let mut work: Vec<_> = loads.keys().copied().collect();
+    while let Some(source) = work.pop() {
+        if let Some(copies) = aliases.remove(&source) {
+            let root = loads.get(&source).copied().ok_or_else(&fail)?;
+            for copy in copies {
+                if loads.insert(copy, root).is_some() {
+                    return Err(fail());
+                }
+                work.push(copy);
+            }
+        }
     }
 
     // Must-initialization: merge by intersection. A zeroed or dropped owner is never a
@@ -180,15 +254,26 @@ pub(super) fn validate(function: &Function) -> Result<(), ProducerError> {
         let mut live = entries[id as usize].clone().ok_or_else(&fail)?;
         for stmt in &block.stmts {
             match stmt {
-                Stmt::Let(id, Rvalue::SocketObserve { .. }) => {
-                    let (socket, buffer) = sources.get(id).ok_or_else(&fail)?;
-                    if !live.contains(socket) || buffer.is_some_and(|s| !live.contains(&s)) {
+                Stmt::Let(id, _) if sources.contains_key(id) => {
+                    let (owner, buffer) = sources.get(id).ok_or_else(&fail)?;
+                    if owner.is_some_and(|s| !live.contains(&s)) || buffer.is_some_and(|s| !live.contains(&s)) {
                         return Err(fail());
                     }
                     seen.insert(*id);
                 }
-                Stmt::Store(slot, _) if tracked.contains(slot) => {
-                    live.insert(*slot);
+                Stmt::Store(slot, source) => {
+                    // A store transfers a Move value. Retire its previous binding even if
+                    // the destination is not itself a receiver of a native operation.
+                    if let Operand::Value(value) = source
+                        && let Some(previous) = loads.get(value)
+                        && tracked.contains(previous)
+                        && !live.remove(previous) && tracked.contains(slot)
+                    {
+                        return Err(fail());
+                    }
+                    if tracked.contains(slot) {
+                        live.insert(*slot);
+                    }
                 }
                 Stmt::Let(_, rv) => {
                     // Calls receive Move arguments as values and reborrows as places.
@@ -198,6 +283,7 @@ pub(super) fn validate(function: &Function) -> Result<(), ProducerError> {
                         | Rvalue::Call(
                             super::DirectCall::Runtime(
                                 super::RuntimeKey::BufferFree
+                                | super::RuntimeKey::FsWatcherFree
                                 | super::RuntimeKey::TcpConnFree
                                 | super::RuntimeKey::TcpListenerFree
                                 | super::RuntimeKey::UdpSocketFree,
