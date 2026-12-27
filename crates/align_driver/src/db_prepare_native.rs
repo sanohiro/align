@@ -20,8 +20,7 @@ fn fail(reason: impl Into<String>) -> PrepareError {
 #[cfg(unix)]
 pub(crate) mod dynamic {
     use super::*;
-
-    const RTLD_NOW: c_int = 2;
+    use libc::RTLD_NOW;
 
     #[cfg_attr(target_os = "linux", link(name = "dl"))]
     unsafe extern "C" {
@@ -38,12 +37,19 @@ pub(crate) mod dynamic {
 
     impl Library {
         pub fn open(candidates: &[&str]) -> Result<Self, PrepareError> {
+            Self::open_with_flags(candidates, RTLD_NOW)
+        }
+
+        pub(super) fn open_with_flags(
+            candidates: &[&str],
+            flags: c_int,
+        ) -> Result<Self, PrepareError> {
             let mut failures = Vec::new();
             for candidate in candidates {
                 let name = CString::new(*candidate)
                     .map_err(|_| fail("native library name contains NUL"))?;
-                // SAFETY: `name` is a live NUL-terminated string and RTLD_NOW is a supported flag.
-                let handle = unsafe { dlopen(name.as_ptr(), RTLD_NOW) };
+                // SAFETY: `name` is NUL-terminated and both callers supply valid loader flags.
+                let handle = unsafe { dlopen(name.as_ptr(), flags) };
                 if !handle.is_null() {
                     return Ok(Self {
                         handle,
@@ -181,6 +187,29 @@ pub(crate) mod dynamic {
             Err(fail(
                 "database preparation is not yet supported on this host",
             ))
+        }
+    }
+}
+
+impl dynamic::Library {
+    pub(crate) fn open_postgres() -> Result<Self, PrepareError> {
+        #[cfg(target_os = "macos")]
+        {
+            // libpq dependencies can retain thread cleanup callbacks after PQfinish.
+            // Balance every dlopen with dlclose while keeping that code mapped.
+            Self::open_with_flags(
+                &[
+                    "/opt/homebrew/opt/libpq/lib/libpq.5.dylib",
+                    "/usr/local/opt/libpq/lib/libpq.5.dylib",
+                    "libpq.5.dylib",
+                    "libpq.dylib",
+                ],
+                libc::RTLD_NOW | libc::RTLD_NODELETE,
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Self::open(&["libpq.so.5", "libpq.so", "libpq.5.dylib"])
         }
     }
 }
@@ -756,22 +785,7 @@ struct PostgresApi {
 
 impl PostgresApi {
     fn load() -> Result<Self, PrepareError> {
-        #[cfg(target_os = "macos")]
-        let candidates = [
-            "/opt/homebrew/opt/libpq/lib/libpq.5.dylib",
-            "/usr/local/opt/libpq/lib/libpq.5.dylib",
-            "libpq.5.dylib",
-            "libpq.dylib",
-        ];
-        #[cfg(not(target_os = "macos"))]
-        let candidates = ["libpq.so.5", "libpq.so", "libpq.5.dylib", ""];
-        let library = dynamic::Library::open(
-            &candidates
-                .iter()
-                .copied()
-                .filter(|value| !value.is_empty())
-                .collect::<Vec<_>>(),
-        )?;
+        let library = dynamic::Library::open_postgres()?;
         // SAFETY: every entry below uses libpq's exact C function-pointer signature and the table
         // owns the dynamic library for the complete lifetime of every call.
         unsafe {
