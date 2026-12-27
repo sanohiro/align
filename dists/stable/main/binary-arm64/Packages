@@ -1,0 +1,17 @@
+Package: alignc
+Version: 0.14.0
+Architecture: arm64
+Maintainer: sanohiro
+Depends: llvm-22, clang-22, libclang-rt-22-dev, libpq-dev, libsqlite3-dev, libssl-dev, zlib1g-dev, libzstd-dev
+Filename: pool/main/a/alignc/alignc_0.14.0_arm64.deb
+Size: 18177228
+MD5sum: e248e5ec08cc72948508a90b939d5b10
+SHA1: fd9979f0b8fffa0d4622ace7f796d7e48fc26c62
+SHA256: d4b5a11ff4bdc98841664fa71a8ff59d59b9287fa112477e17acabe849a95c3c
+Section: devel
+Priority: optional
+Description: AOT compiler for the Align programming language
+ Align is a data-oriented language with predictable native performance.
+ Ships alignc and align-repl, an AOT REPL that compiles and runs each
+ entry natively.
+

@@ -1,0 +1,32 @@
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+Origin: Align
+Label: Align
+Suite: stable
+Codename: stable
+Date: Sun, 27 Dec 2026 14:17:32 +0000
+Architectures: amd64 arm64
+Components: main
+Description: Align compiler apt repository
+SHA256:
+ f21e382d3793c882d9c966dfa8e394740bf83beec96081de96a67e00527f05fd 668 main/binary-amd64/Packages
+ d97b7d79e189093429ce851c382a79913a5b7c5ea9a856b473d112089594577e 462 main/binary-amd64/Packages.gz
+ 7277e6bbbc487477ff0d0a69a2d9ae5495144e7f737c50cc9a05a0862e032420 668 main/binary-arm64/Packages
+ 821676edd4fff1265988b4e86ba948e0177b4743fe9a5688129f7059547ab703 464 main/binary-arm64/Packages.gz
+-----BEGIN PGP SIGNATURE-----
+
+iQIzBAEBCgAdFiEE8MZuObV3jSSZCi57aYHn+bK8y+cFAmsxHfwACgkQaYHn+bK8
+y+ekYhAAlmgYUnR0eOQyYLRWTSODXCMqX3NL9DH5AJOrTgUH0DdNns8b8JExctpo
+D5Lkw7byNfwi84MCXOtEQaALI8s4meouN+nwBkkSfm4TKFx4ndhBILVILlNmKRi2
+CNPbRrHNTrwiGnr4ifHIVlbInsTB+kO75rjTYPrbGN/3YsvetWYoKaPeIjgjJqbC
+Z7E3QpI0q38Lh40+EX8fUjc537F/vXVpS7F4hpmRiWE4bh/95FMvU2vmKPA/Fwhd
+qIll1LL9XqRk0ExRV5GOr8f9yac6cW8WUINB9+GKn/t+p6KEft+ZJHY1xN29YzC2
+Azes/8wu3AiFB13CFj9vJYWv1toL2PFE61f6/iY3xbJ/tGmtVt98xcgo+qgt1rxa
+Z27zb4sHnbuIp2e5aWDB+3XITxBOuVeOh/52IZi5Ejot7SKfu+HCgCpUoYHtpMGr
+Nq912IXZWhEwE16CRa4KWfdwPGxafEEqe6e5xAyCOR4SRf57uBG3gRBIX6+l7K4f
+sjKcV8fYs1J8vhPA6DaSb83a3Vr+tFlg0Kq1jKIuEczkGMxXrAeNiNt94TY281Jn
+S75cuPkIjJd6utuHvTRlzBcxIeUh1EOXC928x87XGmxa/ykE7e1wpBqLDPL92nXp
+zdZWto4JxtNOPdyAXbJV8tqNq4Su4H/ubtW1PqnBTZQOroKO0GI=
+=YXfF
+-----END PGP SIGNATURE-----

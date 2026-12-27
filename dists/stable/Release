@@ -1,0 +1,13 @@
+Origin: Align
+Label: Align
+Suite: stable
+Codename: stable
+Date: Sun, 27 Dec 2026 14:17:32 +0000
+Architectures: amd64 arm64
+Components: main
+Description: Align compiler apt repository
+SHA256:
+ f21e382d3793c882d9c966dfa8e394740bf83beec96081de96a67e00527f05fd 668 main/binary-amd64/Packages
+ d97b7d79e189093429ce851c382a79913a5b7c5ea9a856b473d112089594577e 462 main/binary-amd64/Packages.gz
+ 7277e6bbbc487477ff0d0a69a2d9ae5495144e7f737c50cc9a05a0862e032420 668 main/binary-arm64/Packages
+ 821676edd4fff1265988b4e86ba948e0177b4743fe9a5688129f7059547ab703 464 main/binary-arm64/Packages.gz
