@@ -534,6 +534,11 @@ local before/after evidence under the plan, not an unmeasured speed claim.
   the retained descriptor. Native non-privileged bytes are advisory, checked and
   allocation-free in Align/Rust; no reservation, quota adjustment or write guarantee.
 
+- **Directory watches.** `fs.watch` retains one directory and compares immediate
+  children. Exclusive blocking next returns one owned raw basename and a
+  Created, Modified or Removed observation. Native hints may coalesce. Periodic
+  reconciliation and terminal failure rules follow [plan 277](impl/277-fs-watch.md).
+
 - **Ordinary directory operations:** `fs.create_dir` creates one directory with normal
   umask semantics; `fs.is_dir` returns Result<bool,Error>, preserving metadata errors.
   Both follow ordinary path semantics and grant no retained or write authority.

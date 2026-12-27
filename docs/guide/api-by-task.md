@@ -72,6 +72,7 @@ text operation requires UTF-8.
 | Parse command-line flags | `cli.command`, `.flag_str`, `.flag_bool`, `.parse` | [App boundary](practical-cli.md#3-add-the-command-line-boundary) | [CLI](../impl/std-design/cli.md) |
 | Write stdout or stderr and detect output errors | `io.stdout`, `io.stderr`, `.write` | [Complete app](practical-cli.md) | [I/O specification](../../draft.md) |
 | Walk directories with explicit bounds | `fs.open_directory`, `.cursor`, `.next` | [Tree summary example](../../examples/tree_summary.align) | [Retained directories](../impl/std-design/fs.md#retained-directories-and-raw-entry-names) |
+| Watch changes to the immediate children of a directory | `fs.watch`, `.next` | [Watch example](../impl/std-design/fs.md#watching-a-directory) | [Change detection and coalescing](../impl/277-fs-watch.md#observation-and-loss) |
 | Create a new file without replacing an existing entry | `fs.create_exclusive`, `fs.rename_no_replace` | [Exclusive publication](13-std-os.md#exclusive-publication) | [Filesystem](../impl/std-design/fs.md) |
 
 Whole-file reads allocate for the whole input. A `reader`, `writer`, or directory

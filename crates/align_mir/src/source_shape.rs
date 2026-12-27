@@ -380,7 +380,7 @@ impl<V: SourceShapeView + ?Sized, O: SourceShapeObserver + ?Sized> SourceShapeCo
             | Scalar::CodecStrColumn
             | Scalar::CryptoDigest
             | Scalar::FsDirectory
-            | Scalar::FsDirCursor
+            | Scalar::FsDirCursor | Scalar::FsWatcher
             | Scalar::ProcessSignalSubscription | Scalar::ProcessChildScope | Scalar::ProcessMember | Scalar::FsMemoryWriter | Scalar::FsSealedFile | Scalar::ProcessImage | Scalar::ProcessUserNamespace | Scalar::Command
             | Scalar::CodecEncoder
             | Scalar::Buffer
@@ -535,7 +535,7 @@ impl<V: SourceShapeView + ?Sized, O: SourceShapeObserver + ?Sized> SourceShapeCo
             | Ty::CodecStrColumn
             | Ty::CryptoDigest
             | Ty::FsDirectory
-            | Ty::FsDirCursor
+            | Ty::FsDirCursor | Ty::FsWatcher
             | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ProcessImage | Ty::ProcessUserNamespace
             | Ty::CodecEncoder
             | Ty::Buffer

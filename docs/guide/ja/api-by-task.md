@@ -70,6 +70,7 @@ UTF-8が必要な操作に渡すまでは、バイナリデータをバイト列
 | コマンドラインのフラグを解析する | `cli.command`, `.flag_str`, `.flag_bool`, `.parse` | [アプリの入出力](practical-cli.md#3-コマンドラインの入出力を加える) | [CLI](../../impl/std-design/ja/cli.md) |
 | 標準出力・標準エラーへ書き、失敗を検出する | `io.stdout`, `io.stderr`, `.write` | [アプリ全体の例](practical-cli.md) | [I/O仕様（英語）](../../../draft.md) |
 | 上限を明示してディレクトリを走査する | `fs.open_directory`, `.cursor`, `.next` | [ツリー集計の例](../../../examples/tree_summary.align) | [ファイルシステム](../../impl/std-design/ja/fs.md) |
+| ディレクトリ直下の変更を監視する | `fs.watch`, `.next` | [監視の例](../../impl/std-design/ja/fs.md#ディレクトリの監視) | [変更の検出と統合（英語）](../../impl/277-fs-watch.md#observation-and-loss) |
 | 既存のエントリーを置き換えずにファイルを作る | `fs.create_exclusive`, `fs.rename_no_replace` | [ファイルの公開](13-std-os.md) | [ファイルシステム](../../impl/std-design/ja/fs.md) |
 
 ファイル全体の読み取りでは、入力全体を保持する領域を確保します。`reader`、`writer`、

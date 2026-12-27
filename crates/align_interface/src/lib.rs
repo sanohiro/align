@@ -1654,6 +1654,9 @@ const BUILTIN_CAPABILITIES: &[(&str, usize, BuiltinCapability)] = &[
     ("crypto.digest", 0, BuiltinCapability::Opaque),
     ("fs.directory", 0, BuiltinCapability::Opaque),
     ("fs.dir_cursor", 0, BuiltinCapability::Opaque),
+    ("fs.watcher", 0, BuiltinCapability::Opaque),
+    ("fs.watch_event", 0, BuiltinCapability::Opaque),
+    ("fs.watch_kind", 0, BuiltinCapability::Opaque),
     ("net.endpoint", 0, BuiltinCapability::Opaque),
     ("net.datagram", 0, BuiltinCapability::Opaque),
     ("fs.dir_entry", 0, BuiltinCapability::Opaque),
@@ -3172,7 +3175,7 @@ pub fn summary_to_source(
                         }
                         "json.encode_options" => { builtin_type_imports.insert("core.json".to_string()); }
                         "net.endpoint" | "net.datagram" => { builtin_type_imports.insert("std.net".to_string()); }
-                        "fs.memory_writer" | "fs.sealed_file" | "fs.memory_kind" | "fs.directory" | "fs.dir_cursor" | "fs.dir_entry" | "fs.metadata" | "fs.access_mode" | "fs.entry_kind" => { builtin_type_imports.insert("std.fs".to_string()); }
+                        "fs.memory_writer" | "fs.sealed_file" | "fs.memory_kind" | "fs.directory" | "fs.dir_cursor" | "fs.watcher" | "fs.watch_event" | "fs.watch_kind" | "fs.dir_entry" | "fs.metadata" | "fs.access_mode" | "fs.entry_kind" => { builtin_type_imports.insert("std.fs".to_string()); }
                         "process.child_scope" | "process.member" | "process.member_info" | "process.reaped" | "process.image" | "process.user_namespace" | "process.signal_subscription" => { builtin_type_imports.insert("std.process".to_string()); }
                         "os.host_info" | "os.identity_info" => { builtin_type_imports.insert("std.os".to_string()); }
                         "process.termination" | "process.wait_result" | "process.readiness" | "process.signal" | "process.signal_set" | "process.snapshot" | "command" | "run_output" => { builtin_type_imports.insert("std.process".to_string()); }

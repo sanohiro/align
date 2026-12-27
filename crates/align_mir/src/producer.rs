@@ -9295,8 +9295,11 @@ fn validate_host_mir(program: &Program) -> Result<(), ProducerError> {
                 (Output::OwnedBytes, FsTreeOutput::Bytes(slot)) => slot_ty(slot) == Some(Ty::DynArray(Scalar::Int(IntTy { bits:8, signed:false }))),
                 (Output::Directory, FsTreeOutput::Owner(slot)) => slot_ty(slot) == Some(Ty::FsDirectory),
                 (Output::Cursor, FsTreeOutput::Owner(slot)) => slot_ty(slot) == Some(Ty::FsDirCursor),
+                (Output::Watcher, FsTreeOutput::Owner(slot)) => slot_ty(slot) == Some(Ty::FsWatcher),
                 (Output::Reader, FsTreeOutput::Owner(slot)) => slot_ty(slot) == Some(Ty::Reader),
                 (Output::Writer, FsTreeOutput::Owner(slot)) => slot_ty(slot) == Some(Ty::Writer),
+                (Output::WatchEvent, FsTreeOutput::Owner(slot)) => record_id(&program.structs, "fs.watch_event")
+                    .is_some_and(|id| slot_ty(slot) == Some(Ty::Struct(id))),
                 (Output::Metadata, FsTreeOutput::Metadata(slot)) => record_id(&program.structs, "fs.metadata")
                     .is_some_and(|id| slot_ty(slot) == Some(Ty::Struct(id))),
                 (Output::EntryOption, FsTreeOutput::CursorNext { entry, present }) => entry != present
@@ -11753,7 +11756,7 @@ fn validate_tagged_program_inner(
                 | Scalar::CodecStrColumn
                 | Scalar::CryptoDigest
                 | Scalar::FsDirectory
-                | Scalar::FsDirCursor
+                | Scalar::FsDirCursor | Scalar::FsWatcher
                 | Scalar::ProcessSignalSubscription | Scalar::ProcessChildScope | Scalar::ProcessMember | Scalar::FsMemoryWriter | Scalar::FsSealedFile | Scalar::ProcessImage | Scalar::ProcessUserNamespace | Scalar::Command
                 | Scalar::CodecEncoder
                 | Scalar::SignatureKey(_)
@@ -11914,7 +11917,7 @@ fn validate_tagged_program_inner(
                         | Ty::CodecStrColumn
                         | Ty::CryptoDigest
                         | Ty::FsDirectory
-                        | Ty::FsDirCursor
+                        | Ty::FsDirCursor | Ty::FsWatcher
                         | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ProcessImage | Ty::ProcessUserNamespace
                         | Ty::CodecEncoder
                         | Ty::SignatureKey(_)

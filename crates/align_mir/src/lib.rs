@@ -18587,7 +18587,7 @@ fn sort_key_order(s: &align_sema::Scalar) -> KeyOrder {
         | Scalar::CodecStrColumn
         | Scalar::CryptoDigest
         | Scalar::FsDirectory
-        | Scalar::FsDirCursor
+        | Scalar::FsDirCursor | Scalar::FsWatcher
         | Scalar::ProcessSignalSubscription | Scalar::ProcessChildScope | Scalar::ProcessMember | Scalar::FsMemoryWriter | Scalar::FsSealedFile | Scalar::ProcessImage | Scalar::ProcessUserNamespace | Scalar::Command
         | Scalar::CodecEncoder
         | Scalar::SignatureKey(_)
@@ -21847,8 +21847,13 @@ fn lower_fs_tree(b: &mut Builder, kind: align_sema::fs_tree::FsTreeKind, args: &
     let (output, payload_ty) = match kind.output() {
         align_sema::fs_tree::Output::Directory => { let ty = Ty::FsDirectory; (FsTreeOutput::Owner(b.new_slot(ty)), ty) }
         align_sema::fs_tree::Output::Cursor => { let ty = Ty::FsDirCursor; (FsTreeOutput::Owner(b.new_slot(ty)), ty) }
+        align_sema::fs_tree::Output::Watcher => { let ty = Ty::FsWatcher; (FsTreeOutput::Owner(b.new_slot(ty)), ty) }
         align_sema::fs_tree::Output::Reader => { let ty = Ty::Reader; (FsTreeOutput::Owner(b.new_slot(ty)), ty) }
         align_sema::fs_tree::Output::Writer => { let ty = Ty::Writer; (FsTreeOutput::Owner(b.new_slot(ty)), ty) }
+        align_sema::fs_tree::Output::WatchEvent => {
+            let Some(id) = align_sema::fs_tree::record_id(&b.structs, "fs.watch_event") else { b.terminate(Term::Unreachable); return Operand::Const(Const::Unit); };
+            let ty = Ty::Struct(id); (FsTreeOutput::Owner(b.new_slot(ty)), ty)
+        }
         align_sema::fs_tree::Output::Metadata => {
             let Some(id) = align_sema::fs_tree::record_id(&b.structs, "fs.metadata") else { b.terminate(Term::Unreachable); return Operand::Const(Const::Unit); };
             let ty = Ty::Struct(id); (FsTreeOutput::Metadata(b.new_slot(ty)), ty)
@@ -25436,6 +25441,7 @@ pub fn ty_name(ty: Ty) -> String {
         Ty::CryptoDigest => "crypto.digest".to_string(),
         Ty::FsDirectory => "fs.directory".to_string(),
         Ty::FsDirCursor => "fs.dir_cursor".to_string(),
+        Ty::FsWatcher => "fs.watcher".to_string(),
         Ty::ProcessSignalSubscription => "process.signal_subscription".to_string(),
         Ty::ProcessChildScope => "process.child_scope".to_string(),
         Ty::ProcessMember => "process.member".to_string(),

@@ -17611,7 +17611,7 @@ const fn delegation_scalar_sweep_tripwire(scalar: &Scalar) {
         | Scalar::CodecStrColumn
         | Scalar::CryptoDigest
         | Scalar::FsDirectory
-        | Scalar::FsDirCursor
+        | Scalar::FsDirCursor | Scalar::FsWatcher
         | Scalar::ProcessSignalSubscription | Scalar::ProcessChildScope | Scalar::ProcessMember | Scalar::FsMemoryWriter | Scalar::FsSealedFile | Scalar::ProcessImage | Scalar::ProcessUserNamespace | Scalar::Command
         | Scalar::CodecEncoder
         | Scalar::Buffer
@@ -20143,9 +20143,9 @@ fn move_slice_records_reject_forged_shapes() -> Result<(), &'static str> {
 
 #[test]
 fn retained_tree_records() -> Result<(), &'static str> {
-    let base = checked_source_program("import std.fs\nfn root(path: str) -> Result<fs.directory,Error> = fs.open_directory(path)\nfn next(cursor: fs.dir_cursor) -> Result<Option<fs.dir_entry>,Error> = cursor.next()\nfn mode(directory: fs.directory) -> Result<(),Error> = directory.create_dir(\"x\",448)\nfn space(borrow directory: fs.directory) -> Result<i64,Error> = directory.available_space()\nfn main() {}\n");
+    let base = checked_source_program("import std.fs\nfn root(path: str) -> Result<fs.directory,Error> = fs.open_directory(path)\nfn watch(path: str) -> Result<fs.watcher,Error> = fs.watch(path)\nfn observe(watcher: fs.watcher) -> Result<fs.watch_event,Error> = watcher.next()\nfn next(cursor: fs.dir_cursor) -> Result<Option<fs.dir_entry>,Error> = cursor.next()\nfn mode(directory: fs.directory) -> Result<(),Error> = directory.create_dir(\"x\",448)\nfn space(borrow directory: fs.directory) -> Result<i64,Error> = directory.available_space()\nfn main() {}\n");
     assert!(!is_empty(&lower_program(&base)));
-    for name in ["root", "next", "mode", "space"] {
+    for name in ["root", "next", "mode", "space", "watch", "observe"] {
         for mutation in 0..if name == "space" { 6 } else { 4 } {
             let mut bad = base.clone();
             let expression = bad.fns.iter_mut().find(|function| function.name == name).ok_or("operation")?.body.value.as_mut().ok_or("tail")?;
@@ -20166,7 +20166,7 @@ fn retained_tree_records() -> Result<(), &'static str> {
     }
     for source in ["fn main() {}", "import std.fs\nfn get() -> Result<fs.directory, Error> = fs.open_directory(\".\")\nfn main() {}"] {
         let schema = checked_source_program(source);
-        for name in ["fs.dir_entry", "fs.metadata", "fs.access_mode", "os.identity_info"] {
+        for name in ["fs.dir_entry", "fs.metadata", "fs.access_mode", "os.identity_info", "fs.watch_event"] {
             let id = schema.structs.iter().position(|definition| definition.name == name).ok_or("schema")?;
             for mutation in 0..6 {
                 let mut bad = schema.clone();
@@ -20211,7 +20211,7 @@ fn observation_extension_records() -> Result<(), &'static str> {
 
 #[test]
 fn retained_tree_hidden_collection_owners() -> Result<(), &'static str> {
-    for owner in ["fs.directory", "fs.dir_cursor"] {
+    for owner in ["fs.directory", "fs.dir_cursor", "fs.watcher"] {
         let base = checked_source_program(&format!("import std.fs\nChoice {{ Held({owner}), Empty }}\nContainer {{ values: slice<i64> }}\nfn main() {{}}\n"));
         let id = u32::try_from(base.enums.iter().position(|definition| definition.name == "Choice").ok_or("choice")?).map_err(|_| "enum ID")?;
         for ty in [Ty::Slice(Scalar::Enum(id)), Ty::Array(Scalar::Enum(id), 1), Ty::DynArray(Scalar::Enum(id))] {
@@ -22541,4 +22541,63 @@ fn bitset_constructor_checks_its_source_bounds_and_result_independently() {
         }
         assert_body_entrypoints_empty("malformed packed-bit constructor", &bad);
     }
+}
+
+#[test]
+fn watch_mir_ownership() -> Result<(), String> {
+    let source = "import std.fs\nfn start(path: str) -> Result<fs.watcher, Error> = fs.watch(path)\nfn step(w: fs.watcher) -> Result<fs.watch_event, Error> = w.next()\nfn main() {}\n";
+    let hir = checked_source_program(source);
+    let base = lower_program_checked(&hir, false, None).map_err(|e| format!("{e:?}"))?;
+    let emitted = base.fns.iter().map(|f| f.name.clone()).collect();
+    assert!(crate::producer::validate_mir_producers(&base).is_ok());
+    assert!(crate::producer::validate_partition_resource_rvalues(&base, &emitted).is_ok());
+    for mutation in 0..5 {
+        let mut bad = hir.clone();
+        let id = bad.enums.iter().position(|e| e.name == "fs.watch_kind").ok_or("kind")?;
+        let kind = &mut bad.enums[id];
+        match mutation {
+            0 => kind.variants.swap(0, 2),
+            1 => kind.variants[0].payload.push(Scalar::Bool),
+            2 => kind.source_name = "other".into(),
+            3 => kind.variants[1].field_base = 2,
+            _ => bad.enums.push(bad.enums[id].clone()),
+        }
+        assert!(!validate_hir::global_type_metadata_is_valid(&bad));
+        assert_body_entrypoints_empty("watch kind", &bad);
+    }
+    for name in ["start", "step"] {
+        for mutation in 0..if name == "step" { 6 } else { 3 } {
+            let mut bad = base.clone();
+            let f = bad.fns.iter_mut().find(|f| f.name.as_str() == name).ok_or("watch call")?;
+            let (block, position, out) = f.blocks.iter_mut().find_map(|block| {
+                let (index, out) = block.stmts.iter().enumerate().find_map(|(i, stmt)| match stmt {
+                    Stmt::Let(_, Rvalue::FsTree { output: FsTreeOutput::Owner(slot), .. }) => Some((i, *slot)),
+                    _ => None,
+                })?;
+                Some((block, index, out))
+            }).ok_or("native call")?;
+            let Term::Branch(_, yes, no) = &mut block.term else { return Err("status guard".into()); };
+            match mutation {
+                0 => std::mem::swap(yes, no),
+                1 => *no = *yes,
+                2 => {
+                    let success_index = *yes as usize;
+                    let success = &mut f.blocks[success_index];
+                    let extra = u32::try_from(f.value_tys.len()).map_err(|_| "value count")?;
+                    f.value_tys.push(f.slots[out as usize]);
+                    success.stmts.push(Stmt::Let(extra, Rvalue::Load(out)));
+                }
+                3 => block.stmts.insert(position, Stmt::Drop(f.params[0])),
+                4 => block.stmts.insert(position, Stmt::NullStructField(out, 0)),
+                _ => {
+                    let load = block.stmts[..position].iter().rposition(|s| matches!(s,
+                        Stmt::Let(_, Rvalue::Load(slot)) if *slot == f.params[0])).ok_or("watcher load")?;
+                    block.stmts.insert(load, Stmt::DropFlagInit(f.params[0]));
+                }
+            }
+            assert!(crate::producer::validate_mir_producers(&bad).is_err(), "whole {name} {mutation}");
+            assert!(crate::producer::validate_partition_resource_rvalues(&bad, &emitted).is_err(), "unit {name} {mutation}");
+        }
+    }
+    Ok(())
 }

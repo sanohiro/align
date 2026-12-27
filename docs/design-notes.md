@@ -2196,6 +2196,15 @@ identities: a stable inline address cannot keep a replaced heap buffer alive. Sh
 inspect the existing header in place after the same reservation and bounds proof; no general
 reference or nested dynamic-array representation is introduced.
 
+### Directory watches
+
+A [watcher](impl/277-fs-watch.md) observes the same directory after a rename.
+Linux inotify and macOS kqueue expose different detail and may coalesce events.
+Comparing immediate children gives both systems the same raw-name semantics.
+A periodic scan observes persistent content changes even when the platform
+sends no directory notification. Blocking next keeps scheduling explicit.
+Applications that require a complete change log must provide their own journal.
+
 ### Retained raw filesystem boundary
 
 Retained descriptors separate directory identity from mutable path names. Raw owned

@@ -2349,6 +2349,14 @@ opaque owners use the existing structural Move carrier and cleanup rules.
 The HIR owner is `retained_tree_records`; the LLVM owner is
 `retained_tree_mir_gate`, including closed output discriminators and scratch types.
 
+[Plan 277](277-fs-watch.md) extends the same table with Watch (one str)
+and WatcherNext (one exclusive FsWatcher local). They return Result with the
+standard Error and respectively FsWatcher or the exact fs.watch_event record.
+Its path is an owned byte array and its kind is the globally reserved
+fs.watch_kind sum. The MIR native observation check certifies receiver liveness
+and a single private output transfer on the success edge for both operations.
+`watch_mir_ownership` exercises whole-program and partition rejection.
+
 Plan 162 adds `DirectoryAvailableSpace` with exactly one FsDirectory local
 receiver and `Result<i64, Error>`. The closed table rejects other arities,
 receiver types and result/error identities. MIR requires signed i32 status and

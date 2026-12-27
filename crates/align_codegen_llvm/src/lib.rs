@@ -7649,7 +7649,7 @@ fn tagged_child(payload: Scalar) -> Option<u32> {
         | Scalar::CodecStrColumn
         | Scalar::CryptoDigest
         | Scalar::FsDirectory
-        | Scalar::FsDirCursor
+        | Scalar::FsDirCursor | Scalar::FsWatcher
         | Scalar::ProcessSignalSubscription | Scalar::ProcessChildScope | Scalar::ProcessMember | Scalar::FsMemoryWriter | Scalar::FsSealedFile | Scalar::ProcessImage | Scalar::ProcessUserNamespace | Scalar::Command
         | Scalar::CodecEncoder
         | Scalar::SignatureKey(_)
@@ -7992,7 +7992,7 @@ fn abi_type<'c>(
         | Ty::Buffer
         | Ty::CryptoDigest
         | Ty::FsDirectory
-        | Ty::FsDirCursor
+        | Ty::FsDirCursor | Ty::FsWatcher
         | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ProcessImage | Ty::ProcessUserNamespace
         | Ty::CodecEncoder
         | Ty::ArrayBuilder(_)
@@ -8422,7 +8422,7 @@ fn scalar_bytes(s: Scalar) -> u64 {
         Scalar::Reader | Scalar::Writer | Scalar::Logger | Scalar::XmlReader => {
             unreachable!("an I/O/logger/XML handle is not a box/array payload")
         }
-        Scalar::Buffer | Scalar::CryptoDigest | Scalar::FsDirectory | Scalar::FsDirCursor | Scalar::ProcessSignalSubscription | Scalar::ProcessChildScope | Scalar::ProcessMember | Scalar::FsMemoryWriter | Scalar::FsSealedFile | Scalar::ProcessImage | Scalar::ProcessUserNamespace | Scalar::Command | Scalar::CodecEncoder | Scalar::SignatureKey(_) => {
+        Scalar::Buffer | Scalar::CryptoDigest | Scalar::FsDirectory | Scalar::FsDirCursor | Scalar::FsWatcher | Scalar::ProcessSignalSubscription | Scalar::ProcessChildScope | Scalar::ProcessMember | Scalar::FsMemoryWriter | Scalar::FsSealedFile | Scalar::ProcessImage | Scalar::ProcessUserNamespace | Scalar::Command | Scalar::CodecEncoder | Scalar::SignatureKey(_) => {
             unreachable!("a buffer/key handle is not a box/array payload")
         }
         Scalar::CodecBatch
@@ -8537,6 +8537,7 @@ fn handle_free_key(ty: Ty) -> Option<RuntimeKey> {
         Ty::CryptoDigest => RuntimeKey::CryptoDigestFree,
         Ty::FsDirectory => RuntimeKey::FsDirectoryFree,
         Ty::FsDirCursor => RuntimeKey::FsCursorFree,
+        Ty::FsWatcher => RuntimeKey::FsWatcherFree,
         Ty::ProcessSignalSubscription => RuntimeKey::ProcessSignalFree,
         Ty::ProcessChildScope => RuntimeKey::ScopeFree,
         Ty::ProcessMember => RuntimeKey::ProcessMemberFree,
@@ -17860,6 +17861,8 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     FsTreeKind::DirectoryOpen => RuntimeKey::FsDirectoryOpen,
                     FsTreeKind::DirectoryCursor => RuntimeKey::FsDirectoryCursor,
                     FsTreeKind::CursorNext => RuntimeKey::FsCursorNext,
+                    FsTreeKind::Watch => RuntimeKey::FsWatch,
+                    FsTreeKind::WatcherNext => RuntimeKey::FsWatcherNext,
                     FsTreeKind::DirectoryAvailableSpace => RuntimeKey::FsDirectoryAvailableSpace,
                     FsTreeKind::DirectoryMetadata => RuntimeKey::FsDirectoryMetadata,
                     FsTreeKind::DirectoryMetadataAt => RuntimeKey::FsDirectoryMetadataAt,
@@ -20454,7 +20457,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
             | Ty::Buffer
             | Ty::CryptoDigest
             | Ty::FsDirectory
-            | Ty::FsDirCursor
+            | Ty::FsDirCursor | Ty::FsWatcher
             | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ProcessImage | Ty::ProcessUserNamespace
             | Ty::CodecEncoder
             | Ty::ArrayBuilder(_)
@@ -43329,6 +43332,33 @@ fn main() -> i32 = 0
     }
 
     #[test]
+    fn watch_event_layout() -> Result<(), String> {
+        let context = Context::create();
+        let machine = create_target_machine(&BuildTarget::Baseline, OptimizationLevel::Default).map_err(|e| format!("{e:?}"))?;
+        let data = machine.get_target_data();
+        let program = mir("import std.fs\nfn main() {}\n");
+        let definition = program.structs.iter().find(|s| s.name == "fs.watch_event").ok_or("event")?;
+        let Ty::Enum(kind) = definition.fields[1].ty else { return Err("event kind".into()); };
+        let kinds = &program.enums[kind as usize].variants;
+        assert_eq!(kinds.len(), 3);
+        assert!(kinds.iter().all(|v| v.payload.is_empty()));
+        let shape = union_shape(&context, context.i32_type().into(), &vec![vec![]; kinds.len()], &data)
+            .map_err(|e| format!("{e:?}"))?;
+        assert_eq!(data.get_abi_size(&shape.body), 4);
+        let mut layouts = align_sema::TypeLayoutCache::new(&program.structs, &[], &program.enums, &[]);
+        let permutation = logical_to_physical(definition, &mut layouts);
+        let event = context.opaque_struct_type("watch_event");
+        let bodies = HashMap::new();
+        let tagged = TaggedTypes { tuples: &[], shells: &[], by_shape: &bodies, target_data: &data };
+        let enums = vec![shape.body; program.enums.len()];
+        set_struct_body(&context, event, definition, &permutation, &[event], &enums, tagged, &data);
+        assert_eq!((data.get_abi_size(&event), data.get_abi_alignment(&event)), (24, 8));
+        assert_eq!(data.offset_of_element(&event, permutation[0]), Some(0));
+        assert_eq!(data.offset_of_element(&event, permutation[1]), Some(16));
+        Ok(())
+    }
+
+    #[test]
     fn host_layout_matches_native_contract() -> Result<(), String> {
         let context = Context::create();
         let machine = create_target_machine(&BuildTarget::Baseline, OptimizationLevel::Default).map_err(|e| format!("{e:?}"))?;
@@ -43381,6 +43411,7 @@ fn main() -> i32 = 0
     #[test]
     fn retained_tree_mir_gate() -> Result<(), &'static str> {
         let mut source = String::from("import std.fs\nfn main() {}\nfn root(path: str) -> Result<fs.directory, Error> = fs.open_directory(path)\n");
+        source.push_str("fn watch(path: str) -> Result<fs.watcher, Error> = fs.watch(path)\n");
         for (name, owner, method, args, result) in [
             ("links", "fs.directory", "read_link", "\"x\", 4", "array<u8>"),
             ("follow", "fs.directory", "metadata_follow", "\"x\"", "fs.metadata"),
@@ -43389,6 +43420,7 @@ fn main() -> i32 = 0
             ("symlink", "fs.directory", "create_symlink", "\"x\", \"y\"", "()"),
             ("cursor", "fs.directory", "cursor", "", "fs.dir_cursor"),
             ("next", "fs.dir_cursor", "next", "", "Option<fs.dir_entry>"),
+            ("observe", "fs.watcher", "next", "", "fs.watch_event"),
             ("dm", "fs.directory", "metadata", "", "fs.metadata"),
             ("space", "fs.directory", "available_space", "", "i64"),
             ("at", "fs.directory", "metadata_at", "\"x\"", "fs.metadata"),
@@ -43472,7 +43504,7 @@ fn main() -> i32 = 0
             }
         }
         assert_eq!(seen.len(), align_sema::fs_tree::FsTreeKind::ALL.len());
-        for name in ["fs.metadata", "fs.dir_entry", "fs.access_mode"] {
+        for name in ["fs.metadata", "fs.dir_entry", "fs.access_mode", "fs.watch_event"] {
             for index in 0..base.structs.len() {
                 if base.structs[index].name != name { continue; }
                 let mut bad = base.clone();

@@ -2973,7 +2973,8 @@ source order; early termination performs no later bounds check or action.
 
 ### Retained directories and raw entry names
 
-`import std.fs` exposes two opaque Move owners, `fs.directory` and `fs.dir_cursor`.
+`import std.fs` exposes three retained Move owners, `fs.directory`, `fs.dir_cursor`
+and `fs.watcher`.
 `fs.open_directory(path: str) -> Result<fs.directory, Error>` opens a retained,
 no-follow directory. `directory.cursor() -> Result<fs.dir_cursor, Error>` creates
 an independently positioned stream that survives directory Drop. Exclusive
@@ -2982,8 +2983,18 @@ then cached None at EOF or a cached Error after a native read failure. Only `.`
 and `..` are omitted; there is no sorting, UTF-8 filtering or implicit metadata.
 `fs.dir_entry` is the ordinary Move record `{ name: array<u8> }`.
 
+`fs.watch(path: str) -> Result<fs.watcher, Error>` retains the directory
+under the same no-follow rules and scans its immediate children as a baseline.
+Exclusive `watcher.next() -> Result<fs.watch_event, Error>` blocks for one
+observed change. The ordinary Move record holds `path: array<u8>` (a raw
+basename owned independently of the watcher) followed by `kind: fs.watch_kind`,
+a Copy sum with payload-free Created, Modified and Removed cases in that order.
+Both calls are Impure. Native failure during next is terminal and cached.
+Changes can coalesce or disappear between observations. No initial events,
+recursion, symlink traversal or complete history are provided.
+
 All methods borrow a named local receiver for the call and retain no input.
-An owned local cursor can advance internally; a borrowed helper needs `borrow mut`
+An owned cursor or watcher advances internally. A borrowed helper needs `borrow mut`
 for next. Temporary and field-path method receivers remain excluded. Ordinary
 record/sum/Option/Result transport uses existing Move cleanup; direct opaque
 collections, tuples, boxes, globals, captures, parallel and FFI transport remain

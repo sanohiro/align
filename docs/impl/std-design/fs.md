@@ -587,7 +587,8 @@ and closure are in [ordinary directory operations](../43-ordinary-directory-plan
 
 ### Retained directories and raw entry names
 
-`import std.fs` exposes two opaque Move owners, `fs.directory` and `fs.dir_cursor`.
+`import std.fs` exposes three retained Move owners, `fs.directory`, `fs.dir_cursor`
+and `fs.watcher`.
 `fs.open_directory(path: str) -> Result<fs.directory, Error>` opens a retained,
 no-follow directory. `directory.cursor() -> Result<fs.dir_cursor, Error>` creates
 an independently positioned stream that survives directory Drop. Exclusive
@@ -597,7 +598,7 @@ and `..` are omitted; there is no sorting, UTF-8 filtering or implicit metadata.
 `fs.dir_entry` is the ordinary Move record `{ name: array<u8> }`.
 
 All methods borrow a named local receiver for the call and retain no input.
-An owned local cursor can advance internally; a borrowed helper needs `borrow mut`
+An owned cursor or watcher advances internally. A borrowed helper needs `borrow mut`
 for next. Temporary and field-path method receivers remain excluded. Ordinary
 record/sum/Option/Result transport uses existing Move cleanup; direct opaque
 collections, tuples, boxes, globals, captures, parallel and FFI transport remain
@@ -645,3 +646,49 @@ are Impure and use the existing Error model. Observations grant no snapshot,
 writability, source immutability or identity-conditional deletion guarantee.
 The exact validation precedence, ownership, platform/race limits and ABI are in
 [the retained byte-tree ledger](../45-retained-byte-tree-plan.md).
+
+### Watching a directory
+
+`fs.watch(path: str) -> Result<fs.watcher, Error>` retains the directory
+under the same no-follow rules and scans its immediate children as a baseline.
+Exclusive `watcher.next() -> Result<fs.watch_event, Error>` blocks for one
+observed change. The ordinary Move record holds `path: array<u8>` (a raw
+basename owned independently of the watcher) followed by `kind: fs.watch_kind`,
+a Copy sum with payload-free Created, Modified and Removed cases in that order.
+Both calls are Impure. Native failure during next is terminal and cached.
+Changes can coalesce or disappear between observations. No initial events,
+recursion, symlink traversal or complete history are provided.
+
+Each completed scan compares names in unsigned byte order. A new or missing
+name produces Created or Removed. A common name produces Modified if its
+identity, kind or mode changed. Non-directories also compare size, link count,
+mtime and ctime. A rename can produce two events. An atomic replacement under
+the same name can produce one Modified. Creating a file and then writing
+its contents can produce Created followed by Modified if a scan occurs
+between those steps. Each batch drains before the next scan. Drop releases
+the descriptors, scan state and pending events.
+
+Linux uses inotify through `/proc/self/fd` (requires accessible procfs).
+macOS uses kqueue. Periodic scans catch persistent changes even when a
+notification is lost. See [the watch ledger](../277-fs-watch.md) for exact
+ordering, allocation and failure rules.
+
+Run this example in an empty scratch directory. It creates a file called
+`item` and prints `created` followed by `4`.
+
+```align
+import std.fs
+
+fn main() -> Result<(), Error> {
+    watcher := fs.watch(".")?
+    fs.write_file("item", "one")?
+    event := watcher.next()?
+    match event.kind {
+        Created => print("created"),
+        Modified => print("modified"),
+        Removed => print("removed"),
+    }
+    print(event.path.len())
+    return Ok(())
+}
+```
