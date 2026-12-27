@@ -256,7 +256,7 @@ jobs:
           test "$SUITE_RESULT" = success
 
   # x86 release-profile coverage lives here rather than in the per-PR lint job;
-  # the per-PR ARM64/macOS jobs still build and smoke the release compiler.
+  # the full PR matrix retains that smoke test on Linux ARM64.
   # It is a separate job so its build never spends the suite's 30 minutes, and
   # so a red suite still tells us whether the release compiler works.
   release-smoke:

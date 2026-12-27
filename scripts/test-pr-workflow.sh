@@ -793,6 +793,39 @@ grep -Fq 'true) test "$PLATFORM_RESULT" = success ;;' "$ci_workflow" || {
   exit 1
 }
 
+# Ordinary CI must finish without acquiring a hosted Mac. Apple Silicon
+# distribution still needs a native build in the release workflow.
+python3 - "$ci_workflow" "$repo_root/.github/workflows/release.yml" <<'PY'
+import json
+from pathlib import Path
+import re
+import sys
+
+ci, release = (Path(path).read_text() for path in sys.argv[1:])
+for scope, runners in (("full", ["ubuntu-24.04", "ubuntu-24.04-arm"]),
+                       ("light", ["ubuntu-24.04"])):
+    definitions = re.findall(rf"^ +{scope}_matrix='([^']+)'$", ci, re.MULTILINE)
+    if len(definitions) != 1:
+        sys.exit(f"expected one {scope} platform matrix")
+    rows = json.loads(definitions[0])
+    if sorted(row["os"] for row in rows) != runners or any(row["scope"] != scope for row in rows):
+        sys.exit(f"unexpected {scope} platform matrix: {rows}")
+directory = Path(sys.argv[1]).parent
+for path in sorted((*directory.glob("*.yml"), *directory.glob("*.yaml"))):
+    if path == Path(sys.argv[2]):
+        continue
+    workflow = path.read_text()
+    if re.search(r"\bmacos-(?:latest|\d+)", workflow, re.IGNORECASE):
+        sys.exit(f"{path.name} cannot schedule a hosted Mac")
+    for runner in re.findall(r"^ +runs-on: *(.*)$", workflow, re.MULTILINE):
+        if path == Path(sys.argv[1]) and runner == "${{ matrix.os }}":
+            continue
+        if not re.fullmatch(r"ubuntu-[\w.-]+", runner):
+            sys.exit(f"unexpected runner in {path.name}: {runner}")
+if not re.search(r"^ +- os: macos-\S+\n +artifact: alignc-macos-aarch64$", release, re.MULTILINE):
+    sys.exit("release workflow lost its native Apple Silicon distribution")
+PY
+
 # Tier classification and the review-round tripwire.
 tier_repo="$tmp_dir/tier-repo"
 mkdir -p "$tier_repo/crates/thing/src" "$tier_repo/crates/thing/tests" \

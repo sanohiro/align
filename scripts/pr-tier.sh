@@ -28,7 +28,7 @@
 # to pick how much of CI's platform matrix a PR needs: `none` (docs-only) runs
 # no platform job at all, `light` (tooling tier) runs one Linux x86_64
 # compile-only leg, and `full` (library tier, or an uncomputable/empty diff)
-# runs the complete three-platform matrix. See its own comment below.
+# runs Linux x86_64 and Linux ARM64. See its own comment below.
 
 # Test targets named in scripts/test-pr.sh (bounded-gate content).
 PR_TIER_GATE_TESTS="m0 examples summary effect_fail_closed"
