@@ -25,6 +25,19 @@ owns the three handles. One new method selects the transport explicitly.
 | TLS | Extend the existing local OpenSSL server fixture with negotiated h2 and independent frame bytes. Runtime TLS owners cover actual verified requests, payloads, wrong ALPN, timeout, host or trust rejection and isolation from HTTP/1.1 on the same client. Retain Plan269/270 owners for credentials, revocation and session lifecycle. A runnable source example uses the same API. |
 | Scope | The protocol selector, native transport, policy validation and executable endpoint must land together. An isolated method without its verified transport cannot serve a consumer. The change may exceed 1,000 lines because native callback lifetime, protocol and TLS fixture owners need to cross the same boundary. No latency or throughput promise. |
 
+### Reopened axis — duplex progress and terminal state
+
+The connection remains private and nonblocking after the handshake. These
+checks refine the existing per-operation deadlines, Invalid status and
+one-way TLS cleanup. No source, ABI, handle lifetime or cache change.
+
+| Invariant | Implementation and regression owner |
+| --- | --- |
+| Independent stalls | Arm the write budget when a nonblocking send stalls. Only a positive socket write retires it. Read progress, queued controls, readiness notifications and interrupted calls cannot extend it. Apply an independent read budget when waiting for input. Check active budgets even on a busy iteration and poll for the shortest remainder. A zero timeout leaves both unlimited. `backpressure_and_inbound_progress` fills one direction of a nonblocking socketpair to EAGAIN, sends real HTTP/2 controls in reverse, and checks the deadline at exact monotonic instants. This isolates kernel backpressure from TCP window autotuning. |
+| Terminal state | After every admitted input prefix, preserve an already validated END_STREAM first. Propagate callback errors and detect protocol termination queued internally by nghttp2 before waiting on a backpressured socket. Inspect queued control output even when earlier ciphertext is pending. A local GOAWAY or RST_STREAM before completion is Invalid. A graceful peer GOAWAY covering stream 1 still allows a valid response. `backpressure_and_inbound_progress` sends a length violation after the stall. `upload_flow_control_and_early_final_response` retains graceful GOAWAY and early completion controls. |
+| Wire accounting | Feed at most the remaining wire bytes. A completed prefix wins over extra bytes coalesced by TLS. Exhaustion without completion is immediately Invalid. `wire_limit_at_completion` covers split and coalesced final HEADERS plus reset, and one missing byte. `bodyless_lengths_and_wire_work` retains the real encrypted excess control. |
+| Orderly shutdown | On completion with no outstanding ciphertext, restore the socket write BIO with an owned reference so normal one-way SSL shutdown can send close_notify. Never skip ahead of buffered ciphertext, block on shutdown, wait for peer close, or replace a completed response with a teardown error. Both BIOs and the descriptor still close exactly once under the signal guard. `tls_and_session_isolation_with_final_headers_and_trailers` verifies clean peer shutdown on TLS 1.2 and 1.3. `upload_flow_control_and_early_final_response` verifies an early response can complete without draining the upload. |
+
 ## Strategy review resolutions
 
 These implementation details fix the native and ownership boundaries reviewed before coding.

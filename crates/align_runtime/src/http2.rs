@@ -350,6 +350,23 @@ unsafe extern "C" fn invalid_frame(
     ng::NGHTTP2_ERR_CALLBACK_FAILURE
 }
 
+// The application never initiates a reset or GOAWAY. The engine may queue
+// either while consuming an entire malformed input without an error callback.
+// Peer GOAWAY is a distinct receive event and can permit stream 1 to finish.
+unsafe extern "C" fn before_send(
+    _: *mut ng::nghttp2_session,
+    frame: *const ng::nghttp2_frame,
+    _: *mut c_void,
+) -> i32 {
+    let Some(frame) = (unsafe { frame.as_ref() }) else {
+        return ng::NGHTTP2_ERR_CALLBACK_FAILURE;
+    };
+    match u32::from(unsafe { frame.hd.type_ }) {
+        ng::NGHTTP2_GOAWAY | ng::NGHTTP2_RST_STREAM => ng::NGHTTP2_ERR_CALLBACK_FAILURE,
+        _ => 0,
+    }
+}
+
 unsafe extern "C" fn stream_closed(
     _: *mut ng::nghttp2_session,
     _: i32,
@@ -487,6 +504,10 @@ impl<'a, 'b> Session<'a, 'b> {
                 callbacks,
                 Some(invalid_frame),
             );
+            ng::nghttp2_session_callbacks_set_before_frame_send_callback(
+                callbacks,
+                Some(before_send),
+            );
             ng::nghttp2_session_callbacks_set_on_stream_close_callback(
                 callbacks,
                 Some(stream_closed),
@@ -557,7 +578,16 @@ impl<'a, 'b> Session<'a, 'b> {
         Ok(())
     }
 
-    fn receive(&mut self, bytes: &[u8]) -> Result<bool, i32> {
+    fn receive(
+        &mut self,
+        bytes: &[u8],
+        remaining: &mut usize,
+        mut emit: impl FnMut(&[u8]) -> Result<(), i32>,
+    ) -> Result<bool, i32> {
+        // TLS records can span both the terminal frame and later stream events.
+        // Only bytes admitted through the wire limit may contribute to completion.
+        let bytes = &bytes[..bytes.len().min(*remaining)];
+        *remaining -= bytes.len();
         // The library can report a trailing reset in this same input slice. Once the
         // application callback saw a complete response, stop processing this connection.
         let rc = unsafe { ng::nghttp2_session_mem_recv2(self.raw, bytes.as_ptr(), bytes.len()) };
@@ -567,6 +597,20 @@ impl<'a, 'b> Session<'a, 'b> {
         }
         if usize::try_from(rc) != Ok(bytes.len()) {
             return Err(state.error.unwrap_or_else(|| engine_error(rc)));
+        }
+        if *remaining == 0 {
+            return Err(AL_INVALID);
+        }
+        drop(state);
+        // nghttp2 counts pending control frames here, excluding DATA.
+        // Process them even behind a stalled upload so local protocol
+        // termination is observed before another wait for writability.
+        while unsafe { ng::nghttp2_session_get_outbound_queue_size(self.raw) } > 0 {
+            let next = self.send()?;
+            if next.is_empty() {
+                break;
+            }
+            emit(next)?;
         }
         Ok(false)
     }
@@ -589,20 +633,68 @@ impl<'a, 'b> Session<'a, 'b> {
 
 unsafe extern "C" {
     fn align_tls_http2_buffer_output(ssl: *mut c_void) -> c_int;
+    fn align_tls_http2_restore_output(ssl: *mut c_void);
     fn align_tls_http2_drain(ssl: *mut c_void, buf: *mut u8, capacity: c_int) -> c_int;
 }
 
-fn wait(fd: i32, writing: bool, deadline: Option<&MonotonicTimeoutBudget>) -> Result<(), i32> {
+#[derive(Default)]
+struct Stalls {
+    read: Option<MonotonicTimeoutBudget>,
+    write: Option<MonotonicTimeoutBudget>,
+}
+
+impl Stalls {
+    fn read_progress(&mut self) {
+        self.read = None;
+    }
+
+    // Return only bytes accepted by the socket. Writability notifications
+    // and useful work on the opposite half never renew a stalled send.
+    fn transmit(&mut self, fd: i32, bytes: &[u8], timeout: i64) -> Result<usize, i32> {
+        let n = unsafe { libc::send(fd, bytes.as_ptr().cast(), bytes.len(), 0) };
+        if n > 0 {
+            self.write = None;
+            return usize::try_from(n).map_err(|_| AL_INVALID);
+        }
+        if n == 0 {
+            return Err(AL_INVALID);
+        }
+        let error = std::io::Error::last_os_error();
+        if !matches!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+        ) {
+            return Err(io_error_to_status(&error));
+        }
+        if self.write.is_none() {
+            self.write = MonotonicTimeoutBudget::from_positive_ns(timeout);
+        }
+        Ok(0)
+    }
+
+    fn remaining_ms(&self, now: std::time::Instant) -> Result<i32, i32> {
+        let mut ms = None;
+        for active in [&self.read, &self.write].into_iter().flatten() {
+            let time = remaining_timeout_budget(
+                active.budget,
+                now.saturating_duration_since(active.start),
+            )
+            .and_then(poll_timeout_ms)
+            .ok_or(AL_TIMEOUT)?;
+            ms = Some(ms.map_or(time, |other: i32| other.min(time)));
+        }
+        Ok(ms.unwrap_or(-1))
+    }
+}
+
+fn wait(fd: i32, writing: bool, stalls: &Stalls) -> Result<(), i32> {
     let mut event = libc::pollfd {
         fd,
         events: libc::POLLIN | if writing { libc::POLLOUT } else { 0 },
         revents: 0,
     };
     loop {
-        let ms = match deadline {
-            Some(d) => d.remaining().and_then(poll_timeout_ms).ok_or(AL_TIMEOUT)?,
-            None => -1,
-        };
+        let ms = stalls.remaining_ms(std::time::Instant::now())?;
         // SAFETY: poll borrows a single initialized record for this call only.
         let rc = unsafe { libc::poll(&mut event, 1, ms) };
         if rc > 0 {
@@ -619,6 +711,20 @@ fn wait(fd: i32, writing: bool, deadline: Option<&MonotonicTimeoutBudget>) -> Re
             }
         }
     }
+}
+
+// SAFETY: SSL has the private memory output BIO. Serialize one frame into
+// that bounded queue without waiting for any network write.
+unsafe fn queue_frame(ssl: *mut c_void, frame: &[u8]) -> Result<(), i32> {
+    let len = i32::try_from(frame.len()).map_err(|_| AL_INVALID)?;
+    crypto_asymmetric::clear_errors();
+    if unsafe { SSL_write(ssl, frame.as_ptr().cast(), len) } != len
+        || unsafe { align_tls_http2_drain(ssl, ptr::null_mut(), 0) } < 0
+    {
+        crypto_asymmetric::clear_errors();
+        return Err(AL_INVALID);
+    }
+    Ok(())
 }
 
 // SAFETY: the caller owns a live, verified SSL and the matching fd, with SIGPIPE
@@ -641,21 +747,29 @@ unsafe fn exchange(
         return Err(AL_CODE);
     }
     let mut budget = limit.unwrap_or(HTTP_MAX_BODY) + WIRE_ALLOWANCE;
-    let mut deadline = MonotonicTimeoutBudget::from_positive_ns(timeout);
+    let mut stalls = Stalls::default();
     let mut input = [0u8; CHUNK];
     let input_size = i32::try_from(input.len()).map_err(|_| AL_CODE)?;
     let mut wire = [0u8; 2 * CHUNK];
     let mut pending = 0..0;
     loop {
+        // Busy peer traffic can prevent poll from being called at all.
+        stalls.remaining_ms(std::time::Instant::now())?;
         let mut progress = false;
         crypto_asymmetric::clear_errors();
         let rc = unsafe { SSL_read(ssl, input.as_mut_ptr().cast(), input_size) };
         if rc > 0 {
             let len = usize::try_from(rc).map_err(|_| AL_INVALID)?;
-            budget = budget.checked_sub(len).ok_or(AL_INVALID)?;
-            if session.receive(&input[..len])? {
+            if session.receive(&input[..len], &mut budget, |bytes| unsafe {
+                queue_frame(ssl, bytes)
+            })? {
+                // A queued record must never be bypassed by close_notify.
+                if pending.is_empty() {
+                    unsafe { align_tls_http2_restore_output(ssl) };
+                }
                 return Ok(());
             }
+            stalls.read_progress();
             progress = true;
         } else {
             let error = std::io::Error::last_os_error();
@@ -678,12 +792,7 @@ unsafe fn exchange(
             if pending.is_empty() {
                 let frame = session.send()?;
                 if !frame.is_empty() {
-                    let len = i32::try_from(frame.len()).map_err(|_| AL_INVALID)?;
-                    crypto_asymmetric::clear_errors();
-                    if unsafe { SSL_write(ssl, frame.as_ptr().cast(), len) } != len {
-                        crypto_asymmetric::clear_errors();
-                        return Err(AL_INVALID);
-                    }
+                    unsafe { queue_frame(ssl, frame) }?;
                     pending = 0..drain(&mut wire)?;
                     if pending.is_empty() {
                         return Err(AL_INVALID);
@@ -694,27 +803,17 @@ unsafe fn exchange(
             }
         }
         if !pending.is_empty() {
-            let buf = &wire[pending.clone()];
-            let n = unsafe { libc::send(fd, buf.as_ptr().cast(), buf.len(), 0) };
-            if n > 0 {
-                pending.start += usize::try_from(n).map_err(|_| AL_INVALID)?;
-                progress = true;
-            } else if n == 0 {
-                return Err(AL_INVALID);
-            } else {
-                let error = std::io::Error::last_os_error();
-                if !matches!(
-                    error.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                ) {
-                    return Err(io_error_to_status(&error));
-                }
-            }
+            let sent = stalls.transmit(fd, &wire[pending.clone()], timeout)?;
+            pending.start += sent;
+            progress |= sent != 0;
         }
-        if progress {
-            deadline = MonotonicTimeoutBudget::from_positive_ns(timeout);
-        } else {
-            wait(fd, !pending.is_empty(), deadline.as_ref())?;
+        if !progress {
+            // Reads while uploading are opportunistic. Once input is needed
+            // to make progress, only a successful read retires that stall.
+            if pending.is_empty() && stalls.read.is_none() {
+                stalls.read = MonotonicTimeoutBudget::from_positive_ns(timeout);
+            }
+            wait(fd, !pending.is_empty(), &stalls)?;
         }
     }
 }
@@ -783,6 +882,107 @@ pub unsafe extern "C" fn align_rt_http_client_request_http2(
 #[cfg(test)]
 mod http2_tests {
     use super::*;
+
+    #[test]
+    fn backpressure_and_inbound_progress() {
+        use std::io::{Read, Write};
+        use std::os::{fd::AsRawFd, unix::net::UnixStream};
+        use std::time::Duration;
+        let (mut client, mut peer) = UnixStream::pair().unwrap();
+        client.set_nonblocking(true).unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let fd = client.as_raw_fd();
+        let mut stalls = Stalls::default();
+        let timeout = 1_000_000_000;
+        let pending = [0u8; 4096];
+        // The peer never drains this direction. Use the same nonblocking send
+        // and timer as the TLS socket without depending on a TCP window size.
+        for _ in 0..4096 {
+            if stalls.transmit(fd, &pending, timeout).unwrap() == 0 {
+                break;
+            }
+        }
+        let start = stalls.write.expect("filled socket buffer").start;
+        let req = http_get_request("https://example.com/");
+        let state = RefCell::new(Exchange::new(req, None));
+        let mut session = Session::new(&state).unwrap();
+        session.submit(&request_fields(req).unwrap()).unwrap();
+        while !session.send().unwrap().is_empty() {}
+        let mut budget = WIRE_ALLOWANCE;
+        let mut queued = Vec::new();
+        let settings = b"\0\0\0\x04\0\0\0\0\0";
+        let ping = b"\0\0\x08\x06\0\0\0\0\0abcdefgh";
+        for control in [settings.as_slice(), ping.as_slice(), ping.as_slice()] {
+            peer.write_all(control).unwrap();
+            let mut received = vec![0; control.len()];
+            client.read_exact(&mut received).unwrap();
+            let before = queued.len();
+            assert_eq!(
+                session.receive(&received, &mut budget, |frame| {
+                    queued.extend_from_slice(frame);
+                    Ok(())
+                }),
+                Ok(false)
+            );
+            assert!(queued.len() > before, "control acknowledgement queued");
+            stalls.read_progress();
+            assert_eq!(stalls.transmit(fd, &pending, timeout), Ok(0));
+            assert_eq!(stalls.write.unwrap().start, start);
+        }
+        assert_eq!(
+            stalls.remaining_ms(start + Duration::from_millis(999)),
+            Ok(1)
+        );
+        assert_eq!(
+            stalls.remaining_ms(start + Duration::from_secs(1)),
+            Err(AL_TIMEOUT)
+        );
+
+        // nghttp2 accepts the complete input but queues a local GOAWAY for
+        // two DATA bytes after a declared length of one. The preceding
+        // graceful peer GOAWAY permits stream 1 to continue.
+        let graceful = b"\0\0\x08\x07\0\0\0\0\0\0\0\0\x01\0\0\0\0";
+        let headers = b"\0\0\x05\x01\x04\0\0\0\x01\x88\x0f\x0d\x011";
+        let data = b"\0\0\x02\0\x01\0\0\0\x01xx";
+        for bytes in [graceful.as_slice(), headers.as_slice()] {
+            assert_eq!(session.receive(bytes, &mut budget, |_| Ok(())), Ok(false));
+        }
+        assert_eq!(
+            session.receive(data, &mut budget, |_| Ok(())),
+            Err(AL_INVALID)
+        );
+        assert_eq!(stalls.transmit(fd, &pending, timeout), Ok(0));
+        let mut drain = [0; 8192];
+        while let Ok(n) = peer.read(&mut drain) {
+            assert!(n > 0);
+        }
+        assert!(stalls.transmit(fd, &pending, timeout).unwrap() > 0);
+        assert!(stalls.write.is_none());
+    }
+
+    #[test]
+    fn wire_limit_at_completion() {
+        let req = http_get_request("https://example.com/");
+        let settings = b"\x00\x00\x00\x04\x00\x00\x00\x00\x00";
+        let end = b"\x00\x00\x01\x01\x05\x00\x00\x00\x01\x88";
+        let reset = b"\x00\x00\x04\x03\x00\x00\x00\x00\x01\x00\x00\x00\x00";
+        for trailing in [b"".as_slice(), reset.as_slice()] {
+            for short in [false, true] {
+                let state = RefCell::new(Exchange::new(req, None));
+                let mut session = Session::new(&state).unwrap();
+                session.submit(&request_fields(req).unwrap()).unwrap();
+                while !session.send().unwrap().is_empty() {}
+                let mut cap = settings.len() + end.len() - usize::from(short);
+                assert_eq!(session.receive(settings, &mut cap, |_| Ok(())), Ok(false));
+                let bytes = [end.as_slice(), trailing].concat();
+                assert_eq!(
+                    session.receive(&bytes, &mut cap, |_| Ok(())),
+                    if short { Err(AL_INVALID) } else { Ok(true) }
+                );
+                assert_eq!(cap, 0);
+            }
+        }
+    }
 
     #[test]
     fn canonical_request_fields_and_exact_budgets() {

@@ -192,3 +192,12 @@ int align_tls_http2_drain(SSL *ssl, unsigned char *buf, int capacity) {
     if (pending > 512 * 1024) return -1;
     return pending && capacity > 0 ? BIO_read(output, buf, capacity) : 0;
 }
+
+/* Restore the socket as the write BIO only after all earlier ciphertext
+ * has left both output queues. SSL_set0_wbio consumes its own reference.
+ * The shared teardown makes one nonblocking attempt to send close_notify. */
+void align_tls_http2_restore_output(SSL *ssl) {
+    BIO *socket = SSL_get_rbio(ssl);
+    if (BIO_ctrl_pending(SSL_get_wbio(ssl)) == 0 && socket && BIO_up_ref(socket))
+        SSL_set0_wbio(ssl, socket);
+}

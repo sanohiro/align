@@ -274,6 +274,18 @@ fn tls_and_session_isolation_with_final_headers_and_trailers() {
                 ]
                 .concat(),
             );
+            // A SETTINGS ack may precede the TLS close_notify.
+            loop {
+                crate::crypto_asymmetric::clear_errors();
+                let rc = s.read(&mut [0; 128]);
+                if rc <= 0 {
+                    assert_eq!(
+                        unsafe { crate::SSL_get_error(s.0, rc) },
+                        crate::SSL_ERROR_ZERO_RETURN
+                    );
+                    break;
+                }
+            }
         });
         let c = configured(&url);
         assert_eq!(get(&c, &url), 0);

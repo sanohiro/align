@@ -37,6 +37,10 @@ When `resume_sessions` is true, supply explicit roots and an empty CRL list. On 
 It opens a fresh verified HTTPS connection and requires ALPN `h2`. It uses the same
 origin, trust, client identity, CRL and per-operation timeout policy as `cl.request`.
 A positive request timeout overrides the client timeout. Zero inherits it.
+While a socket write is stalled, the client continues receiving responses.
+Incoming frames cannot renew the write deadline. A valid final response can
+complete during upload. The client attempts one nonblocking TLS close_notify
+when earlier ciphertext has cleared, without waiting for the peer.
 HTTP/2 leaves the HTTP/1.1 pool and TLS sessions untouched. The other request
 methods and `req.serialize()` keep their HTTP/1.1 behavior.
 
@@ -54,6 +58,9 @@ and 32 bytes per field. A name or value can occupy up to 65,536 bytes.
 The smaller positive client or request body limit applies (`Error.Code(-1)`
 on excess). The default is 1 GiB. The incoming HTTP/2 byte budget adds 8 MiB
 to the selected body limit for framing, controls and compressed headers.
+The budget ends at the final END_STREAM. Later bytes in the same TLS record
+cannot invalidate completion. A protocol failure before completion is
+`Error.Invalid` even if the upload is waiting to write.
 Plain HTTP on an ordinary client, missing ALPN, malformed frames, incomplete
 responses and default or wire limit violations yield `Error.Invalid`. Scoped
 clients still deny other origins. No downgrade, retries, multiplexing, push,
