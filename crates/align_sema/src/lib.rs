@@ -83423,7 +83423,7 @@ fn main() {owner:="owned".clone();value:=borrowed(owner);other:=fresh(owner)}
         // CompressStream borrows both I/O handles and returns a Copy count/Error.
         // All have explicit wildcard-free policies.
         assert_eq!(
-            variants, 370,
+            variants, 371,
             "the wildcard-free storage_variant_policy inventory must be revisited with ExprKind",
         );
 

@@ -13120,7 +13120,7 @@ fn request11_expr_kind_inventory_tripwire() {
         // SocketLocalAddr reads one bound socket and returns an owned qualified record.
         // BitsetReduce carries one borrowed view and an explicit cardinality operation.
         variants,
-        370,
+        371,
         "ExprKind changed: update every exhaustive validation/ownership pass and the ledger owner inventory"
     );
 }
@@ -22655,8 +22655,19 @@ fn watch_mir_ownership() -> Result<(), String> {
         assert!(!validate_hir::global_type_metadata_is_valid(&bad));
         assert_body_entrypoints_empty("watch kind", &bad);
     }
+    let mut projected = checked_source_program(
+        "import std.fs\nfn probe(borrow value: Option<fs.watcher>, owned: fs.watcher) -> Result<fs.watch_event, Error> = match value { Some(w) => owned.next(), None => Err(Error.Invalid) }\nfn main() {}\n",
+    );
+    assert!(body_core_metadata_is_valid(&projected));
+    let hir::ExprKind::Match { arms, .. } = &mut body_value_expression_mut(&mut projected, "probe").kind
+        else { return Err("watch match".into()) };
+    let arm = arms.first_mut().ok_or("Some arm")?;
+    let binding = arm.borrowed_bindings.first().ok_or("watch projection")?.binding_local;
+    let hir::ExprKind::FsTree { args, .. } = &mut arm.body.kind else { return Err("watch next".into()) };
+    args.first_mut().ok_or("watch receiver")?.kind = hir::ExprKind::Local(binding);
+    assert_body_entrypoints_empty("borrowed watcher projection", &projected);
     for name in ["start", "step"] {
-        for mutation in 0usize..if name == "step" { 10 } else { 6 } {
+        for mutation in 0usize..if name == "step" { 16 } else { 10 } {
             let mut bad = base.clone();
             let f = bad.fns.iter_mut().find(|f| f.name.as_str() == name).ok_or("watch call")?;
             let (block, position, out) = f.blocks.iter_mut().find_map(|block| {
@@ -22690,12 +22701,49 @@ fn watch_mir_ownership() -> Result<(), String> {
                     let predicate = block.stmts.get(position + 1).ok_or("status test")?.clone();
                     block.stmts.push(predicate);
                 }
-                6 => block.stmts.insert(position, Stmt::Drop(f.params[0])),
-                7 => block.stmts.insert(position, Stmt::NullStructField(out, 0)),
+                6 => {
+                    let failure = *no as usize;
+                    f.blocks[failure].stmts.pop().ok_or("error store")?;
+                }
+                7 => {
+                    let failure = *no as usize;
+                    let Some(Stmt::Store(slot, _)) = f.blocks[failure].stmts.last_mut() else { return Err("error store".into()) };
+                    *slot = out;
+                }
+                8 => {
+                    let (failure, wrong) = (*no as usize, *yes);
+                    f.blocks[failure].term = Term::Goto(wrong);
+                }
+                9 => {
+                    let id = ValueId::try_from(f.value_tys.len()).map_err(|_| "value count")?;
+                    f.value_tys.push(int(64));
+                    block.stmts.insert(position + 1, Stmt::Let(id, Rvalue::RandNext { rng: out }));
+                }
+                10 => block.stmts.insert(position, Stmt::Drop(f.params[0])),
+                11 => block.stmts.insert(position, Stmt::NullStructField(out, 0)),
+                12 => {
+                    let load = block.stmts[..position].iter().rposition(|s| matches!(s,
+                        Stmt::Let(_, Rvalue::Load(slot)) if *slot == f.params[0])).ok_or("watcher load")?;
+                    block.stmts.insert(load, Stmt::DropValue(Operand::Arg(0)));
+                }
+                13 => {
+                    let owner = f.params[0];
+                    let load = block.stmts[..position].iter().rposition(|s| matches!(s,
+                        Stmt::Let(_, Rvalue::Load(slot)) if *slot == owner)).ok_or("watcher load")?;
+                    let value = ValueId::try_from(f.value_tys.len()).map_err(|_| "value count")?;
+                    let other = Slot::try_from(f.slots.len()).map_err(|_| "slot count")?;
+                    f.value_tys.push(Ty::FsWatcher);
+                    f.slots.push(Ty::FsWatcher);
+                    block.stmts.splice(load..load, [
+                        Stmt::Let(value, Rvalue::Load(owner)),
+                        Stmt::Store(other, Operand::Value(value)),
+                        Stmt::Drop(other),
+                    ]);
+                }
                 _ => {
                     let load = block.stmts[..position].iter().rposition(|s| matches!(s,
                         Stmt::Let(_, Rvalue::Load(slot)) if *slot == f.params[0])).ok_or("watcher load")?;
-                    if mutation == 8 {
+                    if mutation == 14 {
                         block.stmts.insert(load, Stmt::DropFlagInit(f.params[0]));
                     } else {
                         let owner = f.params[0];

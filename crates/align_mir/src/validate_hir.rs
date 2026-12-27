@@ -3375,6 +3375,8 @@ struct BodyValidator<'a> {
     arms: HashMap<usize, BodyFlow>,
     binding_counts: HashMap<(usize, hir::LocalId), usize>,
     region_bindings: HashSet<(usize, hir::LocalId)>,
+    /// Move payloads of borrowed sums are read-only even inside their match arm.
+    borrowed_projections: HashSet<(usize, hir::LocalId)>,
     producer_exprs: HashMap<usize, ProducerFlow>,
     producer_blocks: HashMap<usize, ProducerFlow>,
 }
@@ -3418,6 +3420,7 @@ impl<'a> BodyValidator<'a> {
             arms: HashMap::new(),
             binding_counts: HashMap::new(),
             region_bindings: HashSet::new(),
+            borrowed_projections: HashSet::new(),
             producer_exprs: HashMap::new(),
             producer_blocks: HashMap::new(),
         }
@@ -3549,6 +3552,9 @@ impl<'a> BodyValidator<'a> {
                     if !self.match_arm_envelope(arm, scrutinee_flow.ty, &context) {
                         return false;
                     }
+                    self.borrowed_projections.extend(
+                        arm.borrowed_bindings.iter().map(|p| (context.function, p.binding_local)),
+                    );
                     work.push(BodyWork::ExitArm(arm));
                     work.push(BodyWork::EnterExpr(&arm.body, context));
                 }
@@ -5498,7 +5504,9 @@ impl<'a> BodyValidator<'a> {
         let hir::ExprKind::Local(id) = expression.kind else {
             return false;
         };
-        if !self.local_handle_place(context, expression, ty) {
+        if !self.local_handle_place(context, expression, ty)
+            || self.borrowed_projections.contains(&(context.function, id))
+        {
             return false;
         }
         let Some(function) = self.program.fns.get(context.function) else {
@@ -9757,13 +9765,12 @@ impl<'a> BodyValidator<'a> {
                 for (input, argument) in inputs.iter().zip(args) {
                     if self.expr_flow(argument)?.falls && !align_sema::fs_tree::input_matches(*input, argument.ty, &self.program.structs) { return None; }
                     if let align_sema::fs_tree::Input::Owner(ty) = input {
-                        if !self.local_handle_place(context, argument, *ty) { return None; }
-                        if kind.exclusive() {
-                            let hir::ExprKind::Local(id) = argument.kind else { return None; };
-                            let function = self.program.fns.get(context.function)?;
-                            if let Some(position) = function.params.iter().position(|parameter| *parameter == id)
-                                && !matches!(function.param_modes.get(position), Some(align_ast::ParamMode::ByValue | align_ast::ParamMode::BorrowMut)) { return None; }
-                        }
+                        let valid = if kind.exclusive() {
+                            self.exclusive_handle_place(context, argument, *ty)
+                        } else {
+                            self.local_handle_place(context, argument, *ty)
+                        };
+                        if !valid { return None; }
                     }
                 }
                 let expected = align_sema::fs_tree::result_type(*kind, &self.program.structs, &self.program.enums, &self.program.tagged_types)?;
@@ -9812,7 +9819,7 @@ impl<'a> BodyValidator<'a> {
                     .then(|| result(Ty::Struct(id), &[socket]))?
             }
             hir::ExprKind::UnixSocket { op, input } => {
-                (input.ty == op.input()
+                (self.body_ty_matches(input.ty, op.input())
                     && (!matches!(op, align_sema::net::UnixSocketOp::Accept) || local(input, op.input())))
                     .then(|| result(op.output(), &[input]))?
             }
