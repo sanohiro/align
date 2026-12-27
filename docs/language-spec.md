@@ -1938,6 +1938,7 @@ std.fs
 std.path
 std.os
 std.process
+std.shm
 std.env
 std.time
 std.net
@@ -2132,7 +2133,10 @@ recurse or remove a symlink/file/special entry. That syscall is the final namesp
 point; the path-only API does not claim descriptor-bound deletion against a hostile process with
 the same OS identity.
 `std.path`: `join`/`normalize` (owned), `base`/`dir`/`ext` (zero-copy
-substring views). `std.process`: `spawn`/`wait`/`kill`/`exec`, `exit` (runs cleanup) vs `abort`
+substring views). [`std.shm`](impl/std-design/shm.md) provides named fixed-size
+regions. Create/open return one Move attachment. Read_into copies a snapshot,
+write publishes against its expected generation, and unlink removes the name.
+Drop detaches. Only len is Pure. `std.process`: `spawn`/`wait`/`kill`/`exec`, `exit` (runs cleanup) vs `abort`
 (immediate `_exit(1)`), `cpu_count()`, and the `command` builder — `process.command(cmd, args)` plus
 `cwd`/`env`/`env_clear`/`timeout_ns` setters, the optional per-stream
 `max_capture_bytes(limit)` bound, `run() -> Result<run_output, Error>` for UTF-8 text capture, and

@@ -179,6 +179,27 @@ refusals remain Code(-1); SSE source-work overflow is Invalid, with the body cap
 taking precedence at the same source boundary. Other transport, parser, timeout
 and output errors propagate. A late failure may leave a stdout prefix.
 
+## `std.shm`
+
+To share a small message across two processes, run
+[shared_memory.align](../../examples/shared_memory.align) from the repository root.
+
+```bash
+alignc build examples/shared_memory.align
+./shared_memory demo-$$
+```
+
+The parent creates a four-byte region, writes `ping` at generation 0 and
+starts the same executable as a child. The child opens the name and copies
+four bytes with `read_into`. It passes the returned generation to `write` so
+it cannot overwrite a newer message. After the child exits the parent reads
+generation 2 and prints `pong`.
+
+The parent calls `unlink` even when the exchange returns an error. Drop only
+detaches. If a process dies during a copy, the region can stay busy. Open it
+for cleanup, unlink it and create a new one. See the [name, size and recovery
+rules](../impl/std-design/shm.md) before sharing data between applications.
+
 ## `std.process`
 
 ```align

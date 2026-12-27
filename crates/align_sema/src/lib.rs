@@ -262,6 +262,7 @@ pub enum Scalar {
     ProcessChildScope,
     ProcessMember,
     FsMemoryWriter,
+    ShmRegion,
     FsSealedFile,
     ProcessImage,
     ProcessUserNamespace,
@@ -380,7 +381,7 @@ impl Scalar {
     /// the I/O handles `reader`/`writer`, a decoded `buffer`, a `cli parsed`, a `tcp_conn`, a
     /// `tcp_listener`, a `udp_socket`, or a package-defined resource.
     pub fn is_move(self) -> bool {
-        matches!(self, Scalar::String | Scalar::DynArray(_) | Scalar::DynStructArray(_) | Scalar::DynResponseArray | Scalar::Reader | Scalar::Writer | Scalar::Logger | Scalar::XmlReader | Scalar::CryptoDigest | Scalar::FsDirectory | Scalar::FsDirCursor | Scalar::ProcessSignalSubscription | Scalar::ProcessChildScope | Scalar::ProcessMember | Scalar::FsMemoryWriter | Scalar::FsSealedFile | Scalar::ProcessImage | Scalar::ProcessUserNamespace | Scalar::Command | Scalar::CodecEncoder | Scalar::Buffer | Scalar::SignatureKey(_) | Scalar::Regex | Scalar::Captures | Scalar::CliParsed | Scalar::TcpConn | Scalar::TcpListener | Scalar::UdpSocket | Scalar::Child | Scalar::File | Scalar::HttpClient | Scalar::HttpRequest | Scalar::HttpResponse | Scalar::HttpServer | Scalar::HttpRequestCtx | Scalar::HttpStream | Scalar::HttpUpgrade | Scalar::HttpReadStream | Scalar::HttpSseStream | Scalar::ResponseBuilder | Scalar::RunOutput | Scalar::RunBytes | Scalar::Resource(_))
+        matches!(self, Scalar::String | Scalar::DynArray(_) | Scalar::DynStructArray(_) | Scalar::DynResponseArray | Scalar::Reader | Scalar::Writer | Scalar::Logger | Scalar::XmlReader | Scalar::CryptoDigest | Scalar::FsDirectory | Scalar::FsDirCursor | Scalar::ProcessSignalSubscription | Scalar::ProcessChildScope | Scalar::ProcessMember | Scalar::FsMemoryWriter | Scalar::FsSealedFile | Scalar::ShmRegion | Scalar::ProcessImage | Scalar::ProcessUserNamespace | Scalar::Command | Scalar::CodecEncoder | Scalar::Buffer | Scalar::SignatureKey(_) | Scalar::Regex | Scalar::Captures | Scalar::CliParsed | Scalar::TcpConn | Scalar::TcpListener | Scalar::UdpSocket | Scalar::Child | Scalar::File | Scalar::HttpClient | Scalar::HttpRequest | Scalar::HttpResponse | Scalar::HttpServer | Scalar::HttpRequestCtx | Scalar::HttpStream | Scalar::HttpUpgrade | Scalar::HttpReadStream | Scalar::HttpSseStream | Scalar::ResponseBuilder | Scalar::RunOutput | Scalar::RunBytes | Scalar::Resource(_))
     }
 }
 
@@ -682,6 +683,7 @@ pub enum Ty {
     ProcessChildScope,
     ProcessMember,
     FsMemoryWriter,
+    ShmRegion,
     FsSealedFile,
     ProcessImage,
     ProcessUserNamespace,
@@ -988,7 +990,7 @@ const fn variant_sweep_tripwire(ty: &Ty, scalar: &Scalar) {
         | Ty::CryptoDigest
         | Ty::FsDirectory
         | Ty::FsDirCursor
-        | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ProcessImage | Ty::ProcessUserNamespace
+        | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ShmRegion | Ty::ProcessImage | Ty::ProcessUserNamespace
         | Ty::CodecEncoder
         | Ty::Reader
         | Ty::Buffer
@@ -1068,7 +1070,7 @@ const fn variant_sweep_tripwire(ty: &Ty, scalar: &Scalar) {
         | Scalar::CryptoDigest
         | Scalar::FsDirectory
         | Scalar::FsDirCursor
-        | Scalar::ProcessSignalSubscription | Scalar::ProcessChildScope | Scalar::ProcessMember | Scalar::FsMemoryWriter | Scalar::FsSealedFile | Scalar::ProcessImage | Scalar::ProcessUserNamespace | Scalar::Command
+        | Scalar::ProcessSignalSubscription | Scalar::ProcessChildScope | Scalar::ProcessMember | Scalar::FsMemoryWriter | Scalar::FsSealedFile | Scalar::ShmRegion | Scalar::ProcessImage | Scalar::ProcessUserNamespace | Scalar::Command
         | Scalar::CodecEncoder
         | Scalar::Buffer
         | Scalar::SignatureKey(_)
@@ -1149,6 +1151,7 @@ pub fn ty_to_scalar(ty: Ty) -> Option<Scalar> {
         Ty::ProcessChildScope => Some(Scalar::ProcessChildScope),
         Ty::ProcessMember => Some(Scalar::ProcessMember),
         Ty::FsMemoryWriter => Some(Scalar::FsMemoryWriter),
+        Ty::ShmRegion => Some(Scalar::ShmRegion),
         Ty::FsSealedFile => Some(Scalar::FsSealedFile),
         Ty::ProcessImage => Some(Scalar::ProcessImage),
         Ty::ProcessUserNamespace => Some(Scalar::ProcessUserNamespace),
@@ -1305,6 +1308,7 @@ pub fn scalar_to_ty(s: Scalar) -> Ty {
         Scalar::ProcessChildScope => Ty::ProcessChildScope,
         Scalar::ProcessMember => Ty::ProcessMember,
         Scalar::FsMemoryWriter => Ty::FsMemoryWriter,
+        Scalar::ShmRegion => Ty::ShmRegion,
         Scalar::FsSealedFile => Ty::FsSealedFile,
         Scalar::ProcessImage => Ty::ProcessImage,
         Scalar::ProcessUserNamespace => Ty::ProcessUserNamespace,
@@ -1550,7 +1554,7 @@ pub fn heap_tree_record_error(
                 | Ty::CryptoDigest
                 | Ty::FsDirectory
                 | Ty::FsDirCursor
-                | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ProcessImage | Ty::ProcessUserNamespace
+                | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ShmRegion | Ty::ProcessImage | Ty::ProcessUserNamespace
                 | Ty::SignatureKey(_) => {}
                 Ty::Array(Scalar::Int(_) | Scalar::Float(_) | Scalar::Bool | Scalar::Char, _) => {}
                 Ty::Struct(id) => work.push(Work::EnterStruct { id, path }),
@@ -2730,7 +2734,7 @@ pub fn drop_plan(
                         | Ty::CryptoDigest
                         | Ty::FsDirectory
                         | Ty::FsDirCursor
-                        | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ProcessImage | Ty::ProcessUserNamespace
+                        | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ShmRegion | Ty::ProcessImage | Ty::ProcessUserNamespace
                         | Ty::CodecEncoder
                         | Ty::Reader
                         | Ty::Buffer
@@ -3155,7 +3159,7 @@ pub fn ty_contains_crypto_owner(root: Ty, structs: &[StructDef], tuples: &[hir::
 /// Dedicated AoS record-container formation remains the existing explicit exception.
 pub fn ty_contains_restricted_collection_owner(root: Ty, structs: &[StructDef], tuples: &[hir::TupleDef], enums: &[hir::EnumDef], tagged_types: &[hir::TaggedType]) -> bool {
     ty_contains_leaf(root, structs, tuples, enums, tagged_types, |ty|
-        matches!(ty, Ty::Command | Ty::CryptoDigest | Ty::SignatureKey(_) | Ty::FsDirectory | Ty::FsDirCursor | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ProcessImage | Ty::ProcessUserNamespace))
+        matches!(ty, Ty::Command | Ty::CryptoDigest | Ty::SignatureKey(_) | Ty::FsDirectory | Ty::FsDirCursor | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ShmRegion | Ty::ProcessImage | Ty::ProcessUserNamespace))
 }
 
 
@@ -3283,7 +3287,7 @@ pub fn ty_contains_leaf(
             | Ty::CryptoDigest
             | Ty::FsDirectory
             | Ty::FsDirCursor
-            | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ProcessImage | Ty::ProcessUserNamespace
+            | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ShmRegion | Ty::ProcessImage | Ty::ProcessUserNamespace
             | Ty::CodecEncoder
             | Ty::Reader
             | Ty::Buffer
@@ -3669,7 +3673,7 @@ fn ty_contains_http_upgrade(
             | Ty::CryptoDigest
             | Ty::FsDirectory
             | Ty::FsDirCursor
-            | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ProcessImage | Ty::ProcessUserNamespace
+            | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ShmRegion | Ty::ProcessImage | Ty::ProcessUserNamespace
             | Ty::CodecEncoder
             | Ty::Reader
             | Ty::Buffer
@@ -3793,7 +3797,7 @@ fn ty_contains_http_receive_stream(
             | Scalar::CryptoDigest
             | Scalar::FsDirectory
             | Scalar::FsDirCursor
-            | Scalar::ProcessSignalSubscription | Scalar::ProcessChildScope | Scalar::ProcessMember | Scalar::FsMemoryWriter | Scalar::FsSealedFile | Scalar::ProcessImage | Scalar::ProcessUserNamespace | Scalar::Command
+            | Scalar::ProcessSignalSubscription | Scalar::ProcessChildScope | Scalar::ProcessMember | Scalar::FsMemoryWriter | Scalar::FsSealedFile | Scalar::ShmRegion | Scalar::ProcessImage | Scalar::ProcessUserNamespace | Scalar::Command
             | Scalar::CodecEncoder
             | Scalar::Buffer
             | Scalar::SignatureKey(_)
@@ -3935,7 +3939,7 @@ fn ty_contains_http_receive_stream(
             | Ty::CryptoDigest
             | Ty::FsDirectory
             | Ty::FsDirCursor
-            | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ProcessImage | Ty::ProcessUserNamespace
+            | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ShmRegion | Ty::ProcessImage | Ty::ProcessUserNamespace
             | Ty::CodecEncoder
             | Ty::Reader
             | Ty::Buffer
@@ -4025,7 +4029,7 @@ pub fn http_stream_carrier_class(
             | Scalar::CryptoDigest
             | Scalar::FsDirectory
             | Scalar::FsDirCursor
-            | Scalar::ProcessSignalSubscription | Scalar::ProcessChildScope | Scalar::ProcessMember | Scalar::FsMemoryWriter | Scalar::FsSealedFile | Scalar::ProcessImage | Scalar::ProcessUserNamespace | Scalar::Command
+            | Scalar::ProcessSignalSubscription | Scalar::ProcessChildScope | Scalar::ProcessMember | Scalar::FsMemoryWriter | Scalar::FsSealedFile | Scalar::ShmRegion | Scalar::ProcessImage | Scalar::ProcessUserNamespace | Scalar::Command
             | Scalar::CodecEncoder
             | Scalar::Buffer
             | Scalar::SignatureKey(_)
@@ -4166,7 +4170,7 @@ pub fn http_stream_carrier_class(
             | Ty::CryptoDigest
             | Ty::FsDirectory
             | Ty::FsDirCursor
-            | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ProcessImage | Ty::ProcessUserNamespace
+            | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ShmRegion | Ty::ProcessImage | Ty::ProcessUserNamespace
             | Ty::CodecEncoder
             | Ty::Reader
             | Ty::Buffer
@@ -5393,6 +5397,7 @@ pub const BUILTIN_SPELLING_TYS: &[(&str, Ty)] = &[
     ("process.child_scope", Ty::ProcessChildScope),
     ("process.member", Ty::ProcessMember),
     ("fs.memory_writer", Ty::FsMemoryWriter),
+    ("shm.region", Ty::ShmRegion),
     ("fs.sealed_file", Ty::FsSealedFile),
     ("process.image", Ty::ProcessImage),
     ("process.user_namespace", Ty::ProcessUserNamespace),
@@ -7236,6 +7241,7 @@ const BUILTIN_NOMINAL_ALIASES: &[BuiltinNominalAlias] = &[
     BuiltinNominalAlias { bare: "process.member_info", explicit: "process.member_info", canonical: "process.member_info", required_import: Some("std.process") },
     BuiltinNominalAlias { bare: "process.reaped", explicit: "process.reaped", canonical: "process.reaped", required_import: Some("std.process") },
     BuiltinNominalAlias { bare: "fs.memory_writer", explicit: "fs.memory_writer", canonical: "fs.memory_writer", required_import: Some("std.fs") },
+    BuiltinNominalAlias { bare: "shm.region", explicit: "shm.region", canonical: "shm.region", required_import: Some("std.shm") },
     BuiltinNominalAlias { bare: "fs.sealed_file", explicit: "fs.sealed_file", canonical: "fs.sealed_file", required_import: Some("std.fs") },
     BuiltinNominalAlias { bare: "process.image", explicit: "process.image", canonical: "process.image", required_import: Some("std.process") },
     BuiltinNominalAlias { bare: "process.user_namespace", explicit: "process.user_namespace", canonical: "process.user_namespace", required_import: Some("std.process") },
@@ -10394,6 +10400,7 @@ pub fn check_program_with_all_interface_facts_and_static_descriptors(
                     Ty::ProcessChildScope => payload.push(Scalar::ProcessChildScope),
                     Ty::ProcessMember => payload.push(Scalar::ProcessMember),
                     Ty::FsMemoryWriter => payload.push(Scalar::FsMemoryWriter),
+                    Ty::ShmRegion => payload.push(Scalar::ShmRegion),
                     Ty::FsSealedFile => payload.push(Scalar::FsSealedFile),
                     Ty::ProcessImage => payload.push(Scalar::ProcessImage),
                     Ty::ProcessUserNamespace => payload.push(Scalar::ProcessUserNamespace),
@@ -21968,7 +21975,7 @@ impl<'a> EscapeCheck<'a> {
             | Ty::CryptoDigest
             | Ty::FsDirectory
             | Ty::FsDirCursor
-            | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ProcessImage | Ty::ProcessUserNamespace
+            | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ShmRegion | Ty::ProcessImage | Ty::ProcessUserNamespace
             | Ty::CodecEncoder
             | Ty::Child
             | Ty::HttpRequest
@@ -24178,7 +24185,7 @@ impl<'a> EscapeCheck<'a> {
             | Ty::CryptoDigest
             | Ty::FsDirectory
             | Ty::FsDirCursor
-            | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ProcessImage | Ty::ProcessUserNamespace
+            | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ShmRegion | Ty::ProcessImage | Ty::ProcessUserNamespace
             | Ty::CodecEncoder
             | Ty::SignatureKey(_)
             // The compiler-internal `str_finder` plan owns a boxed searcher (it copied the needle
@@ -41748,6 +41755,9 @@ impl<'a> MoveCheck<'a> {
     /// using the existing owning-handle machinery until the complete operation starts.
     fn native_handle_action_inputs(kind: &ExprKind) -> Option<(&Expr, Option<&Expr>)> {
         match kind {
+            ExprKind::ProcessLive { kind, args } if kind.module() == "std.shm" && !kind.shm_constructor() => {
+                Some((args.first()?, args.get(2).filter(|_| *kind == process_live::ProcessLiveKind::ShmReadInto)))
+            }
             ExprKind::CompressStream { reader, writer, .. } => Some((reader, Some(writer))),
             ExprKind::FilePread { file, buffer, .. } | ExprKind::FilePreadInto { file, buffer, .. }
             | ExprKind::FileReadAt { file, destination: buffer, .. } => Some((file, Some(buffer))),
@@ -57986,6 +57996,8 @@ impl<'a, 't> Checker<'a, 't> {
             // process (affinity/quota aware, always >= 1). The number a `task_group` worker count is
             // sized against, since the runtime's task pool is sized from the same source.
             let verified_kind = match (module, method) {
+                ("shm", "create") => Some(process_live::ProcessLiveKind::ShmCreate),
+                ("shm", "open") => Some(process_live::ProcessLiveKind::ShmOpen),
                 ("fs","memory_file") => Some(process_live::ProcessLiveKind::MemoryNew),
                 ("process","executable") => Some(process_live::ProcessLiveKind::Executable),
                 ("process","command_image") => Some(process_live::ProcessLiveKind::CommandImage),
@@ -58468,6 +58480,9 @@ impl<'a, 't> Checker<'a, 't> {
         // receiver once and dispatch on its type. (`write_int`/`to_string` are builder-only.)
         if matches!(method, "write" | "write_int" | "write_bool" | "write_char" | "write_float" | "to_string" | "flush" | "read" | "bytes") {
             let recv_expr = self.check_expr(recv, None);
+            if recv_expr.ty == Ty::ShmRegion && method == "write" {
+                return self.check_process_live(process_live::ProcessLiveKind::ShmWrite, Some(recv_expr), args, span);
+            }
             if recv_expr.ty == Ty::FsMemoryWriter && method == "write" {
                 return self.check_process_live(process_live::ProcessLiveKind::MemoryWrite,Some(recv_expr),args,span);
             }
@@ -75536,7 +75551,7 @@ const BUILTIN_MODULES: &[&str] = &[
     "core.arena", "core.bitset", "core.json", "core.codec", "core.template", "core.hash", "core.math",
     "core.test",
     // std — the OS boundary
-    "std.io", "std.fs", "std.path", "std.os", "std.process", "std.env", "std.time", "std.net",
+    "std.io", "std.fs", "std.shm", "std.path", "std.os", "std.process", "std.env", "std.time", "std.net",
     "std.cli", "std.encoding", "std.regex", "std.compress", "std.rand", "std.crypto", "std.http",
     "std.log",
     "std.xml",
@@ -75894,6 +75909,7 @@ fn ty_name(ty: Ty) -> String {
         Ty::ProcessChildScope => "process.child_scope".to_string(),
         Ty::ProcessMember => "process.member".to_string(),
         Ty::FsMemoryWriter => "fs.memory_writer".to_string(),
+        Ty::ShmRegion => "shm.region".to_string(),
         Ty::FsSealedFile => "fs.sealed_file".to_string(),
         Ty::ProcessImage => "process.image".to_string(),
         Ty::ProcessUserNamespace => "process.user_namespace".to_string(),
@@ -76314,6 +76330,7 @@ fn resolved_type_source_spelling(
         Ty::ProcessChildScope => "process.child_scope".to_string(),
         Ty::ProcessMember => "process.member".to_string(),
         Ty::FsMemoryWriter => "fs.memory_writer".to_string(),
+        Ty::ShmRegion => "shm.region".to_string(),
         Ty::FsSealedFile => "fs.sealed_file".to_string(),
         Ty::ProcessImage => "process.image".to_string(),
         Ty::ProcessUserNamespace => "process.user_namespace".to_string(),
@@ -77492,7 +77509,7 @@ fn scalar_arg(
         );
         return None;
     }
-    if matches!(ty, Ty::CliCommand) || (matches!(ty, Ty::Command | Ty::Reader | Ty::Writer | Ty::Logger | Ty::XmlReader | Ty::CodecBatch | Ty::CodecI64Column | Ty::CodecF64Column | Ty::CodecBoolColumn | Ty::CodecStrColumn | Ty::CryptoDigest | Ty::FsDirectory | Ty::FsDirCursor | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ProcessImage | Ty::ProcessUserNamespace | Ty::CodecEncoder | Ty::Buffer | Ty::Regex | Ty::Captures | Ty::CliParsed | Ty::TcpConn | Ty::TcpListener | Ty::UdpSocket | Ty::Child | Ty::File | Ty::HttpRequest | Ty::HttpResponse | Ty::HttpClient | Ty::HttpServer | Ty::HttpRequestCtx | Ty::HttpStream | Ty::HttpReadStream | Ty::HttpSseStream | Ty::ResponseBuilder | Ty::RunOutput | Ty::RunBytes) && !allow_param) {
+    if matches!(ty, Ty::CliCommand) || (matches!(ty, Ty::Command | Ty::Reader | Ty::Writer | Ty::Logger | Ty::XmlReader | Ty::CodecBatch | Ty::CodecI64Column | Ty::CodecF64Column | Ty::CodecBoolColumn | Ty::CodecStrColumn | Ty::CryptoDigest | Ty::FsDirectory | Ty::FsDirCursor | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ShmRegion | Ty::ProcessImage | Ty::ProcessUserNamespace | Ty::CodecEncoder | Ty::Buffer | Ty::Regex | Ty::Captures | Ty::CliParsed | Ty::TcpConn | Ty::TcpListener | Ty::UdpSocket | Ty::Child | Ty::File | Ty::HttpRequest | Ty::HttpResponse | Ty::HttpClient | Ty::HttpServer | Ty::HttpRequestCtx | Ty::HttpStream | Ty::HttpReadStream | Ty::HttpSseStream | Ty::ResponseBuilder | Ty::RunOutput | Ty::RunBytes) && !allow_param) {
         diags.error(
             format!("{what} cannot be `{}` — an owned I/O handle/buffer is bound to one local, not collected into an array/slice/box (bind it to a local)", ty_name(ty)),
             span,
@@ -77593,7 +77610,7 @@ fn collection_scalar_type(ty: Ty) -> Option<Scalar> {
             | Ty::CryptoDigest
             | Ty::FsDirectory
             | Ty::FsDirCursor
-            | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ProcessImage | Ty::ProcessUserNamespace
+            | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ShmRegion | Ty::ProcessImage | Ty::ProcessUserNamespace
             | Ty::CodecEncoder
             | Ty::Regex
             | Ty::Captures
@@ -78136,6 +78153,13 @@ fn resolve_type(
             return Ty::Error;
         }
         return Ty::FsMemoryWriter;
+    }
+    if path.segments.len() == 2 && path.segments[0].name == "shm" && name == "region" {
+        if !cx.builtin_imports.contains("std.shm") || !args.is_empty() {
+            diags.error("shm.region requires import std.shm and takes no type arguments".to_string(), span);
+            return Ty::Error;
+        }
+        return Ty::ShmRegion;
     }
     if path.segments.len()==2 && path.segments[0].name=="fs" && name=="sealed_file" {
         if !cx.builtin_imports.contains("std.fs") || !args.is_empty() {
@@ -79160,6 +79184,7 @@ pub const MOVE_HANDLE_TYPES: &[Ty] = &[
     Ty::ProcessChildScope,
     Ty::ProcessMember,
     Ty::FsMemoryWriter,
+    Ty::ShmRegion,
     Ty::FsSealedFile,
     Ty::ProcessImage,
     Ty::ProcessUserNamespace,
@@ -79621,7 +79646,7 @@ fn enum_payload_ok(
         | Scalar::CryptoDigest
         | Scalar::FsDirectory
         | Scalar::FsDirCursor
-        | Scalar::ProcessSignalSubscription | Scalar::ProcessChildScope | Scalar::ProcessMember | Scalar::FsMemoryWriter | Scalar::FsSealedFile | Scalar::ProcessImage | Scalar::ProcessUserNamespace | Scalar::Command
+        | Scalar::ProcessSignalSubscription | Scalar::ProcessChildScope | Scalar::ProcessMember | Scalar::FsMemoryWriter | Scalar::FsSealedFile | Scalar::ShmRegion | Scalar::ProcessImage | Scalar::ProcessUserNamespace | Scalar::Command
         | Scalar::CodecEncoder => true,
         // An owned scalar `array<T>` payload (J2) makes the enum Move (tag-switched drop). Flat
         // scalar-element arrays are admitted; bare `array<string>` is excluded because its

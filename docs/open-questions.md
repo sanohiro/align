@@ -4019,6 +4019,12 @@ full API shape in `draft.md` §18.2):
    constant-time verification for crypto) — heavier ground than a scope-closing milestone should
    carry. encoding/rand/cli establish the std-module footing first, individually, before those.
 
+### Named shared memory — SETTLED
+
+[`std.shm`](impl/std-design/shm.md) exposes a Move attachment with explicit
+unlink and bounded, generation-checked transfers. It provides no borrowed
+shared-memory view. Drop detaches and leaves naming policy to the caller.
+
 ### `process.exit` Drop semantics — SETTLED + BUILT (M11 std.process Slice 1, 2026-07-06)
 
 Design settled in `docs/impl/std-design/process.md` and now **shipped** (M11 std.process Slice 1,

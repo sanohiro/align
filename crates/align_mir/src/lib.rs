@@ -18588,7 +18588,7 @@ fn sort_key_order(s: &align_sema::Scalar) -> KeyOrder {
         | Scalar::CryptoDigest
         | Scalar::FsDirectory
         | Scalar::FsDirCursor
-        | Scalar::ProcessSignalSubscription | Scalar::ProcessChildScope | Scalar::ProcessMember | Scalar::FsMemoryWriter | Scalar::FsSealedFile | Scalar::ProcessImage | Scalar::ProcessUserNamespace | Scalar::Command
+        | Scalar::ProcessSignalSubscription | Scalar::ProcessChildScope | Scalar::ProcessMember | Scalar::FsMemoryWriter | Scalar::FsSealedFile | Scalar::ShmRegion | Scalar::ProcessImage | Scalar::ProcessUserNamespace | Scalar::Command
         | Scalar::CodecEncoder
         | Scalar::SignatureKey(_)
         | Scalar::Regex
@@ -21824,10 +21824,11 @@ fn lower_process_live(b: &mut Builder, kind: align_sema::process_live::ProcessLi
         b.terminate(Term::Unreachable); return Operand::Const(Const::Unit);
     };
     let out = kind.scratch().then(|| b.new_slot(payload));
-    let native_ty = if kind.fallible() { status_ty() } else if out.is_some() { Ty::Unit } else { payload };
+    let native_ty = if kind.shm_constructor() { result_ty } else if kind.fallible() { status_ty() } else if out.is_some() { Ty::Unit } else { payload };
     let value = b.fresh_value(native_ty);
     b.push(Stmt::Let(value,Rvalue::ProcessLive { kind, args: operands.clone(), out }));
     for operand in &operands { drop_borrow_owners(b,operand); }
+    if kind.shm_constructor() { return Operand::Value(value); }
     if kind.fallible() {
         if let Some(out) = out { emit_open_handle_result(b,value,out,payload,result_ty) }
         else { lower_status_result(b,value,result_ty) }
@@ -25440,6 +25441,7 @@ pub fn ty_name(ty: Ty) -> String {
         Ty::ProcessChildScope => "process.child_scope".to_string(),
         Ty::ProcessMember => "process.member".to_string(),
         Ty::FsMemoryWriter => "fs.memory_writer".to_string(),
+        Ty::ShmRegion => "shm.region".to_string(),
         Ty::FsSealedFile => "fs.sealed_file".to_string(),
         Ty::ProcessImage => "process.image".to_string(),
         Ty::ProcessUserNamespace => "process.user_namespace".to_string(),

@@ -111,6 +111,7 @@ mod process_verified;
 mod process_scope;
 mod process_launch;
 mod process_table;
+mod shm;
 mod fs_directory;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod fs_regular;
