@@ -104,6 +104,19 @@ fn metadata(id: i32, uid: u32) -> Result<libc::shmid_ds, i32> {
     Ok(stat)
 }
 
+// A failed lookup retains its native status. Only a successful lookup
+// resolving to a different segment is an identity mismatch.
+fn check_key(id: i32, key: libc::key_t) -> Result<(), i32> {
+    let current = unsafe { libc::shmget(key, 0, 0o600) };
+    if current < 0 {
+        return Err(error());
+    }
+    if current != id {
+        return Err(AL_INVALID);
+    }
+    Ok(())
+}
+
 struct Region {
     id: i32,
     base: *mut u8,
@@ -176,12 +189,10 @@ impl Region {
             len: 0,
         };
         let stat = metadata(id, uid)?;
-        if base.is_null()
-            || !base.cast::<u64>().is_aligned()
-            || unsafe { libc::shmget(key, 0, 0o600) } != id
-        {
+        if base.is_null() || !base.cast::<u64>().is_aligned() {
             return Err(AL_INVALID);
         }
+        check_key(id, key)?;
         attached.len = stat.shm_segsz - HEADER;
         let expected = header(name, attached.len)?;
         if total != 0 {
@@ -471,6 +482,13 @@ mod tests {
 
     #[test]
     fn attachment_lifecycle() {
+        // Other libtest workers can fork and transiently inherit all of this
+        // process's attachments. Keep the exact kernel count checks isolated.
+        const MARKER: &str = "ALIGN_280_ATTACHMENT_OWNER";
+        if std::env::var_os(MARKER).is_none() {
+            crate::process_launch::tests::isolated("shm::tests::attachment_lifecycle", MARKER);
+            return;
+        }
         let uid = unsafe { libc::geteuid() };
         assert_eq!(key(b"demo-1", 501), Ok(1347879775));
         let mut expected = [0; HEADER];
@@ -557,9 +575,20 @@ mod tests {
         owner.1.word(0).store(MAGIC, Ordering::Release);
         assert_eq!(owner.open().unwrap().generation(), Ok(0));
         let old = owner.open().unwrap();
+        assert_eq!(check_key(old.id, k), Ok(()));
         assert_eq!(owner.1.unlink(), 0);
         assert_eq!(owner.open().err(), Some(super::super::AL_NOT_FOUND));
+        assert_eq!(check_key(old.id, k), Err(super::super::AL_NOT_FOUND));
+        // Model removal after IPC_STAT using an independently live ID.
+        // IPC_STAT on the removed ID itself is not portable.
+        assert_eq!(
+            Region::attach(foreign.1.id, k, uid, name, 0).err(),
+            Some(super::super::AL_NOT_FOUND)
+        );
+        assert_eq!(foreign.attachments(), 1);
         let new = Fixture(owner.0.clone(), Region::connect(name, Some(16)).unwrap());
+        assert_eq!(check_key(old.id, k), Err(AL_INVALID));
+        assert_eq!(check_key(new.1.id, k), Ok(()));
         old.unlink();
         assert_eq!(new.open().unwrap().id, new.1.id);
         assert_eq!(old.generation(), Ok(0));
@@ -647,6 +676,11 @@ mod tests {
 
     #[test]
     fn publication_and_crash() {
+        const MARKER: &str = "ALIGN_280_PUBLICATION_OWNER";
+        if std::env::var_os(MARKER).is_none() {
+            crate::process_launch::tests::isolated("shm::tests::publication_and_crash", MARKER);
+            return;
+        }
         const PEER: &str = "ALIGN_280_CRASH_PEER";
         if let Ok(spec) = std::env::var(PEER) {
             let (role, name) = spec.split_once(':').unwrap();
@@ -700,6 +734,9 @@ mod tests {
                 }
             }
         }
+        // Leave time for the child and fixture guards to retire before
+        // the isolated owner's ten-second process-group deadline.
+        let deadline = Instant::now() + Duration::from_secs(5);
         for role in ["init", "read", "write", "publish"] {
             let owner = Fixture::new();
             // Restore the all-zero header before any peer can observe it.
@@ -720,7 +757,6 @@ mod tests {
                     .spawn()
                     .unwrap(),
             ));
-            let deadline = Instant::now() + Duration::from_secs(10);
             let status = loop {
                 if let Some(status) = guard.0.as_mut().unwrap().try_wait().unwrap() {
                     break status;

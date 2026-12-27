@@ -128,7 +128,11 @@ Constructors produce one typed Result in MIR, without an addressable output
 slot. LLVM owns the private scratch, loads it only on a zero native status,
 and translates the other statuses using the normal Error table. The producer
 requires exact Error identity, a unique definition and a matching discriminant
-guard before extraction. No new interface field, CLI option or cache format. Compiler and runtime
+guard before extraction. A guard proves the arm only. Each successful attachment
+can transfer once per path. Whole-result moves, extraction, owner replacement
+and destruction retire earlier aliases. Native inputs carry values after
+dereferencing borrow slots. A forwarded output retains its out representation.
+No new interface field, CLI option or cache format. Compiler and runtime
 fingerprints invalidate artifacts. Compare whole, per-unit, warm and ThinLTO.
 
 | Key and symbol | Native ABI | Escape indices |
@@ -155,6 +159,19 @@ destinations and disjointness from shared mappings are unsafe caller
 obligations. No shared pointer reaches Align. No error channel on len or Drop.
 
 ## Implementation closure and acceptance
+
+Reopened after the first producer review. The following rows close the
+constructor and receiver proofs independently of source checking. Each MIR
+mutation must fail whole-program and partition publication while the unmodified
+program must pass both.
+
+| Boundary | Invariant and owner |
+|---|---|
+| Constructor and guard | The producer checks definition dominance through native inputs, aliases and the discriminant. A borrowed path cannot select a region through an unchecked carrier. `shm::malformed_records` reorders the test and constructor and projects a stored result without a guard. |
+| Transfer | Track the lifetime of an attached owner through SSA aliases and saved slots. A payload extraction, whole-result consumption or cleanup precludes any second transfer on the same path. Joins conservatively combine retirement, including backedges. A fresh construction or assignment establishes a new owner. `shm::malformed_records` duplicates extraction, moves the carrier and retires its slot. `shm::cross_process_publication` retains the legal branch, loop, early-exit and generic paths below. |
+| Native receiver and eager operands | Accept the loaded local handle while its owner is live. Reject a raw borrowed address, including through aliases. Intervening Drop, overwrite or ownership transfer invalidates the receiver. `shm::malformed_records` mutates each case and preserves legitimate forwarded out buffers. |
+| Final key recheck | `shm::tests::attachment_lifecycle` distinguishes a failed lookup (native status) from successful lookup of a replacement (Invalid). Perform exact attachment-count assertions in an isolated subprocess. |
+| Fixture lifetime | `shm::cross_process_publication` keeps the cleanup attachment pinned by the surviving fixture parent until the bounded child group is retired. Check early exit and ensure cleanup never follows the name to a replacement. |
 
 | Axis | Owner |
 |---|---|

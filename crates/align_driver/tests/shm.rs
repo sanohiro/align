@@ -114,32 +114,91 @@ pub fn exercise(name:str) -> Result<(),Error> {
 }
 "#;
 
-fn execute(exe: &Path) {
-    let name = format!(
-        "align_test_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
-    // Running twice with the same name requires the program to unlink it.
-    for _ in 0..2 {
-        let output = Command::new(exe).arg(&name).output().unwrap();
-        assert!(output.status.success(), "{exe:?}: {output:?}");
-        assert_eq!(output.stdout, b"pong\n");
+// Pin the exact incarnation in the process that outlives the fixture deadline.
+// Only exclusive creation confers cleanup authority. An open is just a probe.
+struct Pin(*mut std::ffi::c_void);
+
+impl Pin {
+    fn create(name: &str) -> Self {
+        let mut handle = std::ptr::null_mut();
+        // SAFETY: the name and writable output are live and disjoint.
+        let status = unsafe {
+            align_runtime::align_rt_shm_create(
+                name.as_ptr(),
+                name.len().try_into().unwrap(),
+                4,
+                &mut handle,
+            )
+        };
+        assert_eq!(status, 0, "create {name}");
+        Self(handle)
     }
+
+    fn assert_present(name: &str) {
+        let mut handle = std::ptr::null_mut();
+        // SAFETY: the name and output are disjoint. Release only this probe's attachment.
+        unsafe {
+            let status = align_runtime::align_rt_shm_open(
+                name.as_ptr(),
+                name.len().try_into().unwrap(),
+                &mut handle,
+            );
+            assert_eq!(status, 0, "open {name}");
+            align_runtime::align_rt_shm_free(handle);
+        }
+    }
+}
+
+impl Drop for Pin {
+    fn drop(&mut self) {
+        // SAFETY: this pin still owns its original attachment, even after name reuse.
+        unsafe {
+            align_runtime::align_rt_shm_unlink(self.0);
+            align_runtime::align_rt_shm_free(self.0);
+        }
+    }
+}
+
+fn execute(exe: &Path, name: &str) {
+    let output = Command::new(exe).arg(name).output().unwrap();
+    assert!(output.status.success(), "{exe:?}: {output:?}");
+    assert_eq!(output.stdout, b"pong\n");
 }
 
 #[test]
 fn cross_process_publication() {
-    owned_fixture::run("cross_process_publication", |stage| {
+    const TEST: &str = "cross_process_publication";
+    const EXCHANGES: usize = 5; // Whole program, cold and warm with and without ThinLTO.
+    let child = std::env::var("ALIGN_OWNED_FIXTURE_TEST").as_deref() == Ok(TEST);
+    let parent = if child {
+        // SAFETY: owned_fixture directly re-executes this test.
+        unsafe { libc::getppid() }.cast_unsigned()
+    } else {
+        std::process::id()
+    };
+    let names: Vec<_> = (0..=EXCHANGES)
+        .map(|index| format!("align_test_{parent}_{index}"))
+        .collect();
+    let pins = (!child).then(|| names.iter().map(|n| Pin::create(n)).collect::<Vec<_>>());
+    owned_fixture::run(TEST, |stage| {
         let sample = fs::read_to_string(
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/shared_memory.align"),
         )
         .unwrap();
         let mut sm = SourceMap::new();
         let checked = align_driver::check(&mut sm, "example.align", &sample);
+        assert!(
+            !checked.diags.has_errors(),
+            "{}",
+            align_driver::format_diagnostics(&sm, &checked.diags)
+        );
+        align_mir::lower_program_checked(&checked.hir, false, Some(&sm)).unwrap();
+        // Keep the published example checked above. Only the bounded fixture's
+        // bootstrap changes so a killed executable cannot orphan a new segment.
+        let sample = sample.replace("shm.create(args[1], 4)?", "shm.open(args[1])?");
+        assert!(sample.contains("mut region := shm.open(args[1])?"));
+        let mut sm = SourceMap::new();
+        let checked = align_driver::check(&mut sm, "fixture.align", &sample);
         assert!(
             !checked.diags.has_errors(),
             "{}",
@@ -165,7 +224,17 @@ fn cross_process_publication() {
             align_driver::Profile::Release,
         )
         .unwrap();
-        execute(&binary);
+        // A reply against an unpublished region exits before unlink. The outer
+        // process must still be able to retire the name after this group exits.
+        let early = Command::new(&binary)
+            .arg("reply")
+            .arg(&names[EXCHANGES])
+            .output()
+            .unwrap();
+        let invalid = i32::try_from(align_sema::ERROR_VARIANT_INVALID + 1).unwrap();
+        assert_eq!(early.status.code(), Some(invalid), "{early:?}");
+        let mut exchanges = names[..EXCHANGES].iter();
+        execute(&binary, exchanges.next().unwrap());
 
         fs::write(stage.join("helper.align"), HELPER).unwrap();
         let imported = format!(
@@ -201,16 +270,49 @@ fn cross_process_publication() {
                 if warm {
                     assert!(diagnostics.contains(" hit, 0 miss"), "{diagnostics}");
                 }
-                execute(&stage.join("main"));
+                execute(&stage.join("main"), exchanges.next().unwrap());
             }
         }
+        assert!(exchanges.next().is_none());
     });
+    if let Some(mut pins) = pins {
+        let early = &names[EXCHANGES];
+        Pin::assert_present(early);
+        drop(pins.pop().unwrap());
+        // Exclusive re-creation proves the parent retired the orphan.
+        drop(Pin::create(early));
+        for (name, old) in names.iter().zip(pins) {
+            // Successful exchanges must have unlinked themselves. Dropping the
+            // stale pin must leave this new incarnation available.
+            let replacement = Pin::create(name);
+            drop(old);
+            Pin::assert_present(name);
+            drop(replacement);
+        }
+    }
 }
 
 #[test]
 fn malformed_records() {
     let source = r#"import std.shm
 fn attach(key:str) -> Result<shm.region,Error> = shm.open(key)
+fn by_reference(borrow key:str) -> Result<shm.region,Error> = shm.open(key)
+fn discard(r:shm.region) {}
+fn pair(r:shm.region,other:shm.region) -> i64 = r.len()
+fn eager(r:shm.region,condition:bool) -> Result<i64,Error> {
+    mut bytes := [0 as u8]
+    r.read_into(if condition { 0 } else { 1 },bytes)
+}
+fn saved(key:str) -> Result<i64,Error> {
+    carrier := shm.open(key)
+    owner := carrier?
+    Ok(owner.len())
+}
+fn branch(key:str, condition:bool) -> Result<i64,Error> {
+    carrier := shm.open(key)
+    r := if condition { carrier? } else { carrier? }
+    Ok(r.len())
+}
 fn read(borrow r:shm.region,out data:slice<u8>) -> Result<i64,Error> = r.read_into(0,data)
 fn use_region(key:str,other:bool) -> Result<i64,Error> {
     r := shm.create(key,4)?
@@ -251,6 +353,59 @@ fn main() {}
             )
         };
         assert_eq!(validate(&good), (true, true));
+        let mut forwarded = good.clone();
+        let read = forwarded
+            .fns
+            .iter_mut()
+            .find(|f| f.name.as_str() == "read")
+            .unwrap();
+        let dest = read
+            .blocks
+            .iter_mut()
+            .flat_map(|block| &mut block.stmts)
+            .find_map(|statement| {
+                if let Stmt::Let(
+                    _,
+                    Rvalue::ProcessLive {
+                        kind: ProcessLiveKind::ShmReadInto,
+                        args,
+                        ..
+                    },
+                ) = statement
+                {
+                    return args.get_mut(2);
+                }
+                None
+            })
+            .unwrap();
+        *dest = Operand::Arg(1);
+        assert_eq!(validate(&forwarded), (true, true), "native Out slice");
+        for defect in [
+            "project without tag",
+            "raw receiver",
+            "aliased raw receiver",
+            "raw text",
+            "retired receiver",
+            "replaced receiver",
+            "consumed alias",
+            "dropped alias",
+            "duplicate extraction",
+            "duplicate via alias",
+            "whole transfer",
+            "whole drop",
+            "retired on one branch",
+            "cleanup before extraction",
+            "guard before constructor",
+            "late native input",
+        ] {
+            let mut bad = good.clone();
+            mutate_ownership(&mut bad, defect);
+            assert_eq!(
+                validate(&bad),
+                (false, false),
+                "{defect}, per_unit={per_unit}"
+            );
+        }
         for mutation in 0..7 {
             let mut bad = good.clone();
             let mut changed = false;
@@ -301,4 +456,233 @@ fn main() {}
             assert_eq!(validate(&bad), (false, false), "mutation {mutation}");
         }
     }
+}
+
+// Keep all added SSA definitions unique. The negative controls distinguish
+// lifetime, representation and dominance failures from duplicate definitions.
+fn mutate_ownership(program: &mut align_mir::Program, defect: &str) {
+    use align_mir::{BorrowedPlace, DirectCall};
+    use align_sema::process_live::ProcessLiveKind::*;
+    let target = match defect {
+        "retired on one branch" => "eager",
+        "raw text" => "by_reference",
+        "raw receiver" | "aliased raw receiver" => "read",
+        "project without tag" | "cleanup before extraction" => "saved",
+        "retired receiver" | "replaced receiver" | "consumed alias" | "dropped alias"
+        | "late native input" => "pair",
+        _ => "use_region",
+    };
+    let discard = program
+        .fns
+        .iter()
+        .find(|f| f.name.as_str() == "discard")
+        .unwrap()
+        .name
+        .clone();
+    let f = program
+        .fns
+        .iter_mut()
+        .find(|f| f.name.as_str() == target)
+        .unwrap();
+    if defect == "retired on one branch" {
+        let Term::Branch(_, yes, _) = &f.blocks[f.entry as usize].term else {
+            panic!("eager argument branch")
+        };
+        let yes = *yes as usize;
+        let arm = &mut f.blocks[yes];
+        arm.stmts.push(Stmt::Drop(f.params[0]));
+        if !arm.stmt_lines.is_empty() {
+            arm.stmt_lines.push((0, 0));
+        }
+        return;
+    }
+    let original_types = f.value_tys.clone();
+    let mut fresh = |ty| {
+        let id = u32::try_from(f.value_tys.len()).unwrap();
+        f.value_tys.push(ty);
+        id
+    };
+    for block in &mut f.blocks {
+        let statements = &mut block.stmts;
+        match defect {
+            "raw text" | "raw receiver" | "aliased raw receiver" => {
+                let Some(index) = statements
+                    .iter()
+                    .position(|s| matches!(s, Stmt::Let(_, Rvalue::ProcessLive { .. })))
+                else {
+                    continue;
+                };
+                let Stmt::Let(_, Rvalue::ProcessLive { args, .. }) = &mut statements[index] else {
+                    unreachable!()
+                };
+                if defect == "aliased raw receiver" {
+                    let alias = fresh(Ty::ShmRegion);
+                    args[0] = Operand::Value(alias);
+                    statements.insert(index, Stmt::Let(alias, Rvalue::Use(Operand::Arg(0))));
+                } else {
+                    args[0] = Operand::Arg(0);
+                }
+            }
+            "project without tag" => {
+                let Some((index, slot)) =
+                    statements.iter().enumerate().find_map(|(i, s)| match s {
+                        Stmt::Store(slot, _)
+                            if matches!(f.slots[*slot as usize], Ty::Result(..)) =>
+                        {
+                            Some((i, *slot))
+                        }
+                        _ => None,
+                    })
+                else {
+                    continue;
+                };
+                let read = fresh(Ty::Int(align_sema::IntTy {
+                    signed: true,
+                    bits: 64,
+                }));
+                statements.insert(
+                    index + 1,
+                    Stmt::Let(
+                        read,
+                        Rvalue::ProcessLive {
+                            kind: ShmLen,
+                            args: vec![Operand::BorrowedPlace(Box::new(BorrowedPlace {
+                                slot,
+                                path: vec![hir::BorrowedPathSegment::ResultOk],
+                                ty: Ty::ShmRegion,
+                                cleanup: None,
+                            }))],
+                            out: None,
+                        },
+                    ),
+                );
+            }
+            "guard before constructor" => {
+                let Some(ctor) = statements.iter().position(|s| {
+                    matches!(
+                        s,
+                        Stmt::Let(
+                            _,
+                            Rvalue::ProcessLive {
+                                kind: ShmCreate,
+                                ..
+                            }
+                        )
+                    )
+                }) else {
+                    continue;
+                };
+                let test = statements
+                    .iter()
+                    .position(|s| matches!(s, Stmt::Let(_, Rvalue::ResultIsOk(_))))
+                    .unwrap();
+                statements.swap(ctor, test);
+            }
+            "duplicate extraction"
+            | "duplicate via alias"
+            | "whole transfer"
+            | "whole drop"
+            | "cleanup before extraction" => {
+                let Some((index, input)) =
+                    statements.iter().enumerate().find_map(|(i, s)| match s {
+                        Stmt::Let(_, Rvalue::ResultUnwrapOk(input)) => Some((i, input.clone())),
+                        _ => None,
+                    })
+                else {
+                    continue;
+                };
+                match defect {
+                    "duplicate extraction" => {
+                        statements.insert(
+                            index,
+                            Stmt::Let(fresh(Ty::ShmRegion), Rvalue::ResultUnwrapOk(input)),
+                        );
+                    }
+                    "duplicate via alias" => {
+                        let alias = fresh(Ty::ShmRegion);
+                        let Stmt::Let(owner, _) = &statements[index] else {
+                            unreachable!()
+                        };
+                        let source = Operand::Value(*owner);
+                        statements.insert(index + 1, Stmt::Let(alias, Rvalue::Use(source)));
+                        statements.insert(index + 2, Stmt::DropValue(Operand::Value(alias)));
+                    }
+                    "whole transfer" => {
+                        let slot = u32::try_from(f.slots.len()).unwrap();
+                        let Operand::Value(value) = &input else {
+                            panic!("result value")
+                        };
+                        f.slots.push(original_types[*value as usize]);
+                        f.slot_align.push(None);
+                        statements.insert(index, Stmt::Store(slot, input));
+                    }
+                    "whole drop" => statements.insert(index, Stmt::DropValue(input)),
+                    _ => {
+                        let slot = f
+                            .slots
+                            .iter()
+                            .position(|ty| matches!(ty, Ty::Result(..)))
+                            .unwrap();
+                        statements.insert(index, Stmt::Drop(u32::try_from(slot).unwrap()));
+                    }
+                }
+            }
+            _ => {
+                let Some((index, receiver)) =
+                    statements.iter().enumerate().find_map(|(i, s)| match s {
+                        Stmt::Let(
+                            _,
+                            Rvalue::ProcessLive {
+                                kind: ShmLen, args, ..
+                            },
+                        ) => Some((i, args[0].clone())),
+                        _ => None,
+                    })
+                else {
+                    continue;
+                };
+                let slot = f.params[0];
+                match defect {
+                    "retired receiver" => statements.insert(index, Stmt::Drop(slot)),
+                    "replaced receiver" => {
+                        let next = fresh(Ty::ShmRegion);
+                        statements.insert(index, Stmt::Let(next, Rvalue::Load(f.params[1])));
+                        statements.insert(index + 1, Stmt::Store(slot, Operand::Value(next)));
+                    }
+                    "late native input" => {
+                        let load = statements
+                            .iter()
+                            .position(|s| {
+                                matches!(s,
+                            Stmt::Let(_, Rvalue::Load(source)) if *source == slot)
+                            })
+                            .unwrap();
+                        statements.swap(index, load);
+                    }
+                    "consumed alias" | "dropped alias" => {
+                        let alias = fresh(Ty::ShmRegion);
+                        statements.insert(index, Stmt::Let(alias, Rvalue::Use(receiver)));
+                        let action = if defect == "consumed alias" {
+                            Stmt::Let(
+                                fresh(Ty::Unit),
+                                Rvalue::Call(
+                                    DirectCall::Program(discard),
+                                    vec![Operand::Value(alias)],
+                                ),
+                            )
+                        } else {
+                            Stmt::DropValue(Operand::Value(alias))
+                        };
+                        statements.insert(index + 1, action);
+                    }
+                    _ => panic!("unknown defect {defect}"),
+                }
+            }
+        }
+        if !block.stmt_lines.is_empty() {
+            block.stmt_lines.resize(statements.len(), (0, 0));
+        }
+        return;
+    }
+    panic!("missing witness for {defect}");
 }

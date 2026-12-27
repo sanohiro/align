@@ -114,6 +114,9 @@ mod process_scope;
 mod process_launch;
 mod process_table;
 mod shm;
+// The driver fixture keeps its own attachment across generated process failures.
+#[cfg(feature = "alloc-count")]
+pub use shm::{align_rt_shm_create, align_rt_shm_free, align_rt_shm_open, align_rt_shm_unlink};
 mod fs_directory;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod fs_regular;
