@@ -3092,6 +3092,10 @@ fn remap_ty_fn(value: &mut Ty, remap: &[Option<u32>]) {
 
 #[cfg(test)]
 mod tests {
+    // Keep the unknown suffix independent of the codec and its positive leaf goldens.
+    const FIRST_UNKNOWN_TYPE: u8 = 89;
+    const FIRST_UNKNOWN_SCALAR: u8 = 69;
+
     #[test]
     fn fallible_raw_canonical_identity() -> Result<(), String> {
         let mut program = mir_program(&baseline_program());
@@ -3109,7 +3113,7 @@ mod tests {
             let mut trailing = expected.clone(); trailing.push(0);
             assert!(CanonicalTy::decode(&trailing).is_err());
         }
-        assert!(CanonicalTy::decode(&[3, 0, 0, 0, 0, 4, 68]).is_err());
+        assert!(CanonicalTy::decode(&[3, 0, 0, 0, 0, 4, FIRST_UNKNOWN_SCALAR]).is_err());
         let before = CanonicalTy::from_program(Ty::Option(Scalar::Tuple(0)), &program).map_err(|error| format!("{error:?}"))?;
         program.tuples[0].elems[0] = Scalar::Int(i(64));
         assert_ne!(before, CanonicalTy::from_program(Ty::Option(Scalar::Tuple(0)), &program).map_err(|error| format!("{error:?}"))?);
@@ -3711,7 +3715,7 @@ mod tests {
         for end in 0..expected.len() { assert!(CanonicalTy::decode(&expected[..end]).is_err()); }
         let mut trailing = expected.to_vec(); trailing.push(0);
         assert!(CanonicalTy::decode(&trailing).is_err());
-        assert!(CanonicalTy::decode(&[3, 0, 0, 0, 0, 88]).is_err());
+        assert!(CanonicalTy::decode(&[3, 0, 0, 0, 0, FIRST_UNKNOWN_TYPE]).is_err());
         Ok(())
     }
 
@@ -3942,7 +3946,10 @@ mod tests {
             assert_eq!(CanonicalTy::decode(&expected).as_ref(), Ok(&encoded));
             assert!(CanonicalTy::decode(&expected[..6]).is_err());
         }
-        for tag in 68..=u8::MAX {
+        for tag in FIRST_UNKNOWN_TYPE..=u8::MAX {
+            assert!(CanonicalTy::decode(&[3, 0, 0, 0, 0, tag]).is_err());
+        }
+        for tag in FIRST_UNKNOWN_SCALAR..=u8::MAX {
             assert!(CanonicalTy::decode(&[3, 0, 0, 0, 0, 4, tag]).is_err());
         }
 
@@ -4104,8 +4111,8 @@ mod tests {
         error(&[3, 0, 0, 0, 0, 0xff], CanonicalCodecError::UnknownTag);
         error(&[3, 0, 0, 0, 0, 63], CanonicalCodecError::Truncated);
         error(&[3, 0, 0, 0, 0, 4, 39], CanonicalCodecError::Truncated);
-        error(&[3, 0, 0, 0, 0, 88], CanonicalCodecError::UnknownTag);
-        error(&[3, 0, 0, 0, 0, 4, 68], CanonicalCodecError::UnknownTag);
+        error(&[3, 0, 0, 0, 0, FIRST_UNKNOWN_TYPE], CanonicalCodecError::UnknownTag);
+        error(&[3, 0, 0, 0, 0, 4, FIRST_UNKNOWN_SCALAR], CanonicalCodecError::UnknownTag);
         error(&[3, 0, 0, 0, 0, 4, 62], CanonicalCodecError::Truncated);
         error(&[3, 0, 0, 0, 0], CanonicalCodecError::Truncated);
         error(
