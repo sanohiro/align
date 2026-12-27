@@ -1577,6 +1577,8 @@ fn decode_scalar(cursor: &mut DecodeCursor<'_>) -> Result<Scalar, CanonicalCodec
         42 => Ok(Scalar::CodecI64Column),
         43 => Ok(Scalar::CodecF64Column),
         44 => Ok(Scalar::CodecBoolColumn),
+        66 => Ok(Scalar::UnixConn),
+        67 => Ok(Scalar::UnixListener),
         64 => Ok(Scalar::Bitset),
         45 => Ok(Scalar::CodecStrColumn),
         46 => Ok(Scalar::CodecEncoder),
@@ -1726,6 +1728,8 @@ fn decode_ty(cursor: &mut DecodeCursor<'_>) -> Result<Ty, CanonicalCodecError> {
         46 => Ok(Ty::HttpStream),
         47 => Ok(Ty::HttpHeaders),
         83 => Ok(Ty::HttpRequestView),
+        86 => Ok(Ty::UnixConn),
+        87 => Ok(Ty::UnixListener),
         84 => Ok(Ty::Bitset),
         48 => Ok(Ty::JsonDoc),
         49 => Ok(Ty::JsonScanner(node(cursor)?)),
@@ -2573,6 +2577,8 @@ fn scalar(
             Scalar::CodecI64Column => leaf!(42),
             Scalar::CodecF64Column => leaf!(43),
             Scalar::CodecBoolColumn => leaf!(44),
+            Scalar::UnixConn => leaf!(66),
+            Scalar::UnixListener => leaf!(67),
             Scalar::Bitset => leaf!(64),
             Scalar::CodecStrColumn => leaf!(45),
             Scalar::CodecEncoder => leaf!(46),
@@ -2782,6 +2788,8 @@ fn ty(
             Ty::HttpStream => leaf!(46),
             Ty::HttpHeaders => leaf!(47),
             Ty::HttpRequestView => leaf!(83),
+            Ty::UnixConn => leaf!(86),
+            Ty::UnixListener => leaf!(87),
             Ty::Bitset => leaf!(84),
             Ty::JsonDoc => leaf!(48),
             Ty::JsonScanner(id) => node!(49, Struct, id),
@@ -3806,6 +3814,8 @@ mod tests {
             Ty::CliCommand,
             Ty::CliParsed,
             Ty::TcpConn,
+            Ty::UnixConn,
+            Ty::UnixListener,
             Ty::TcpListener,
             Ty::UdpSocket,
             Ty::Child,
@@ -3885,6 +3895,8 @@ mod tests {
             Scalar::Captures,
             Scalar::CliParsed,
             Scalar::TcpConn,
+            Scalar::UnixConn,
+            Scalar::UnixListener,
             Scalar::TcpListener,
             Scalar::UdpSocket,
             Scalar::Child,
@@ -3918,7 +3930,7 @@ mod tests {
             assert_eq!(CanonicalTy::decode(&expected).as_ref(), Ok(&encoded));
             assert!(CanonicalTy::decode(&expected[..6]).is_err());
         }
-        for tag in 65..=u8::MAX {
+        for tag in (65..=u8::MAX).filter(|t| !matches!(t, 66 | 67)) {
             assert!(CanonicalTy::decode(&[3, 0, 0, 0, 0, 4, tag]).is_err());
         }
 
@@ -4441,6 +4453,8 @@ mod tests {
             Scalar::Logger => [40],
             Scalar::CodecBatch => [41], Scalar::CodecI64Column => [42],
             Scalar::CodecF64Column => [43], Scalar::CodecBoolColumn => [44],
+            Scalar::UnixConn => [66],
+            Scalar::UnixListener => [67],
             Scalar::Bitset => [64], Scalar::CodecStrColumn => [45], Scalar::CodecEncoder => [46], Scalar::CryptoDigest => [51], Scalar::FsDirectory => [52], Scalar::FsDirCursor => [53], Scalar::FsMemoryWriter => [55], Scalar::FsSealedFile => [56], Scalar::ProcessImage => [57], Scalar::ProcessUserNamespace => [58], Scalar::Command => [61], Scalar::ProcessChildScope => [59], Scalar::ProcessMember => [60], Scalar::ProcessSignalSubscription => [54],
             Scalar::HttpUpgrade => [47],
             Scalar::XmlReader => [48],
@@ -4478,7 +4492,9 @@ mod tests {
             Ty::Command => [38], Ty::RunOutput => [39], Ty::HttpRequest => [40],
             Ty::HttpResponse => [41], Ty::HttpClient => [42], Ty::HttpServer => [43],
             Ty::HttpRequestCtx => [44], Ty::ResponseBuilder => [45], Ty::HttpStream => [46],
-            Ty::HttpHeaders => [47], Ty::HttpRequestView => [83], Ty::Bitset => [84], Ty::JsonDoc => [48],
+            Ty::HttpHeaders => [47], Ty::HttpRequestView => [83], Ty::UnixConn => [86],
+            Ty::UnixListener => [87],
+            Ty::Bitset => [84], Ty::JsonDoc => [48],
             Ty::JsonScanner(1) => [49, 1, 0x10, 0, 0],
             Ty::Struct(1) => [50, 1, 0x10, 0, 0], Ty::Tuple(1) => [51, 1, 0x30, 0, 0],
             Ty::Fn(1) => [52, 1, 0x50, 0, 0], Ty::Enum(1) => [53, 1, 0x20, 0, 0],

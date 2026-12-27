@@ -2,7 +2,7 @@
 
 > 🌐 **English** · [Japanese](./ja/net.md)
 
-> **Status:** complete in M11. DNS, TCP client/server, and UDP are shipped.
+> **Status:** complete in M11. DNS, TCP client/server, Unix streams and UDP are shipped.
 
 ## Overview
 
@@ -25,6 +25,12 @@ c.writer() -> writer          // borrow an M9 writer over the socket fd
 // TCP server
 tcp.listen(host: str, port: i64) -> Result<tcp_listener, Error> // bind+listen; SO_REUSEADDR
 l.accept() -> Result<tcp_conn, Error>
+// Unix streams
+unix.connect(path: str) -> Result<unix_conn, Error>
+unix.listen(path: str) -> Result<unix_listener, Error>
+l.accept() -> Result<unix_conn, Error>  // unix_listener
+c.reader() -> reader                    // unix_conn
+c.writer() -> writer                    // unix_conn
 // UDP
 udp.bind(host: str, port: i64) -> Result<udp_socket, Error>
 u.send_to(data: bytes, host: str, port: i64) -> Result<i64, Error>
@@ -40,12 +46,10 @@ dns.resolve(host: str) -> Result<array<string>, Error>    // owned IP strings
 
 ## Type & ownership classification
 
-- `tcp_conn`, `tcp_listener`, `udp_socket` are **Move types** (new `Ty::TcpConn`/`Ty::TcpListener`/
-  `Ty::UdpSocket`), each owns one fd, Drop = close(fd) — the reader/writer/buffer Move precedent
-  exactly. Rejected as array/slice/vec/box elements and as Option/Result payloads at the
-  `scalar_arg` choke point, EXCEPT the Result Ok payload positions their own constructors return
-  (connect/listen/accept/bind return `Result<T, Error>`) — allow those Ok positions like
-  reader/writer were (`Scalar::Buffer` #346 template).
+- `tcp_conn`, `tcp_listener`, `unix_conn`, `unix_listener` and `udp_socket` are
+  **Move types**. Each owns one fd and closes it on Drop. A constructor transfers
+  ownership through its Result. Array, slice, vector and box elements cannot
+  contain these handles because an element read could copy the fd owner.
 - `c.reader()`/`c.writer()` return **borrowed** M9 reader/writer over the conn's fd
   (`owns_fd: false` — the conn still owns and closes it). So the reader/writer's region is bound
   to the conn `c`; using them past c's Drop is rejected (`region_of(TcpReader) = region_of(c)`).
@@ -55,9 +59,50 @@ dns.resolve(host: str) -> Result<array<string>, Error>    // owned IP strings
 - `net.endpoint` and `net.datagram` are ordinary Move structs. The host owns its numeric IPv4 or IPv6 spelling, including a decimal `%scope` suffix for a nonzero IPv6 scope ID. A peer survives socket closure and receive-buffer reuse.
 - `u.recv_from(buf)` returns the sender and the number of bytes stored. A long datagram fills the buffer and discards its tail. With positive capacity an empty datagram returns its sender and `n == 0`. A zero-capacity buffer returns `Error.Invalid` before receiving. A failed receive sets the logical buffer length to zero.
 
+## Filesystem Unix domain sockets
+
+Run this one-byte exchange in an empty directory you control. It prints `x`.
+For separate processes, have the server call `unix.listen` before the client
+calls `unix.connect` with the same path. Connection and I/O block. An
+accepted connection survives the listener.
+
+```align
+import std.net
+import std.io
+import std.fs
+
+fn main() -> Result<(), Error> {
+    path := "demo.sock"
+    listener := unix.listen(path)?
+    client := unix.connect(path)?
+    server := listener.accept()?
+    fs.remove(path)?
+    writer_side := client.writer()
+    writer_side.write("x")?
+    reader_side := server.reader()
+    mut data := buffer(1)
+    n := reader_side.read(data)?
+    if n != 1 { return Err(Error.Invalid) }
+    io.stdout.write(data.bytes())?
+    return Ok(())
+}
+```
+
+Absolute paths and paths relative to the current working directory are
+borrowed for the call. Empty paths, embedded NUL (including abstract names)
+and UTF-8 lengths above 103 bytes on macOS or 107 on Linux return
+`Error.Invalid`. Both handles are Move types. Readers and writers cannot
+outlive their connection. IP address queries and TCP timeouts do not apply.
+
+Bind never replaces an existing entry. Here the server removes the name
+after accepting its only client. For multiple clients, keep it until the
+last accept. Failure and Drop can leave a name behind. On restart, call
+`fs.remove` only after establishing that the entry is still yours and no
+live server needs it.
+
 ## Effect classification
 
-All net ops are **impure** (syscalls) — never in a `par_map` closure.
+Network operations are **impure**. Constructing borrowed reader and writer wrappers is Pure.
 
 ## Error policy
 

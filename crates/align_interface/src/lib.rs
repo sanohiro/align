@@ -1683,6 +1683,8 @@ const BUILTIN_CAPABILITIES: &[(&str, usize, BuiltinCapability)] = &[
     ("captures", 0, BuiltinCapability::Opaque),
     ("tcp_conn", 0, BuiltinCapability::Opaque),
     ("tcp_listener", 0, BuiltinCapability::Opaque),
+    ("unix_conn", 0, BuiltinCapability::Opaque),
+    ("unix_listener", 0, BuiltinCapability::Opaque),
     ("udp_socket", 0, BuiltinCapability::Opaque),
     ("child", 0, BuiltinCapability::Opaque),
     ("process.signal_subscription", 0, BuiltinCapability::Opaque),

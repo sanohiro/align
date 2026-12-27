@@ -1,4 +1,4 @@
-//! Certify bound socket inputs at the native call and isolate each record's output slot.
+//! Certify bound native inputs at the call and isolate each owned output slot.
 use super::{Block, Const, Function, Operand, Rvalue, Slot, Stmt, Term, ValueId};
 use crate::operand_inputs::OperandInputs;
 use crate::producer::ProducerError;
@@ -56,7 +56,7 @@ fn modified_slot(statement: &Stmt) -> Option<Slot> {
 pub(super) fn validate(function: &Function) -> Result<(), ProducerError> {
     let fail = || {
         ProducerError::Lowering(format!(
-            "socket observation in '{}' requires live bound inputs and a private record output",
+            "native operation in '{}' requires live bound inputs and a private owned output",
             function.name
         ))
     };
@@ -66,21 +66,19 @@ pub(super) fn validate(function: &Function) -> Result<(), ProducerError> {
     let mut tracked = BTreeSet::new();
     for block in &function.blocks {
         for (position, stmt) in block.stmts.iter().enumerate() {
-            if let Stmt::Let(
-                id,
-                Rvalue::SocketObserve {
-                    socket,
-                    buffer,
-                    out,
-                },
-            ) = stmt
-            {
-                let socket = current_root(block, position, socket).ok_or_else(&fail)?;
-                let buffer = match buffer {
-                    Some(op) => Some(current_root(block, position, op).ok_or_else(&fail)?),
-                    None => None,
+            if let Stmt::Let(id, rv) = stmt {
+                let (owner, buffer, out) = match rv {
+                    Rvalue::SocketObserve { socket, buffer, out } => (Some(socket), buffer.as_ref(), out),
+                    Rvalue::UnixSocket { op, input, out } => {
+                        let accept = matches!(op, align_sema::net::UnixSocketOp::Accept);
+                        (accept.then_some(input), None, out)
+                    }
+                    _ => continue,
                 };
-                if !outputs.insert(*out) || sources.insert(*id, (socket, buffer)).is_some() {
+                let root = |op| current_root(block, position, op).ok_or_else(&fail);
+                let owner = owner.map(root).transpose()?;
+                let buffer = buffer.map(root).transpose()?;
+                if !outputs.insert(*out) || sources.insert(*id, (owner, buffer)).is_some() {
                     return Err(fail());
                 }
                 let Term::Branch(Operand::Value(test), yes, no) = &block.term else {
@@ -92,7 +90,7 @@ pub(super) fn validate(function: &Function) -> Result<(), ProducerError> {
                         if condition == test && status == id && *ty == super::status_ty()
                 )) { return Err(fail()); }
                 success_blocks.insert(*out, (block.id, *yes));
-                tracked.insert(socket);
+                tracked.extend(owner);
                 tracked.extend(buffer);
             }
         }
@@ -180,9 +178,9 @@ pub(super) fn validate(function: &Function) -> Result<(), ProducerError> {
         let mut live = entries[id as usize].clone().ok_or_else(&fail)?;
         for stmt in &block.stmts {
             match stmt {
-                Stmt::Let(id, Rvalue::SocketObserve { .. }) => {
-                    let (socket, buffer) = sources.get(id).ok_or_else(&fail)?;
-                    if !live.contains(socket) || buffer.is_some_and(|s| !live.contains(&s)) {
+                Stmt::Let(id, _) if sources.contains_key(id) => {
+                    let (owner, buffer) = sources.get(id).ok_or_else(&fail)?;
+                    if owner.is_some_and(|s| !live.contains(&s)) || buffer.is_some_and(|s| !live.contains(&s)) {
                         return Err(fail());
                     }
                     seen.insert(*id);

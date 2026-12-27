@@ -13,6 +13,8 @@ current callable surface use `draft.md` / `language-spec.md`; for current subsys
 
 ## Settled
 
+**Filesystem Unix streams (Plan 278).** `std.net` exposes blocking `unix.connect` and `unix.listen`, an independent accepted connection, and borrowed reader/writer wrappers. The caller owns pathname cleanup. No abstract namespace or implicit unlink.
+
 **Socket endpoints (Plan268).** UDP receive returns the sender and stored byte count. Numeric local and peer endpoints own their host strings. A TCP listener or UDP socket may request a kernel-assigned port and read it through `local_addr()`.
 
 ### Origin-scoped client TLS

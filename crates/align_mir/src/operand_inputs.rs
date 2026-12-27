@@ -81,6 +81,7 @@ metadata!(
     align_sema::MathFn,
     align_sema::SignatureAlgorithm,
     align_sema::fs_tree::FsTreeKind,
+    align_sema::net::UnixSocketOp,
     align_sema::process_live::ProcessLiveKind,
     hir::AeadCipher,
     hir::AeadDir,

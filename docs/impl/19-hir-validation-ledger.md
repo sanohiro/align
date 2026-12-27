@@ -1407,11 +1407,12 @@ merely because its `Ty` matches.
 | `FsReadDir` | `env[]; child[path]`; `Str; result ERR(DynArray(String)); new deep-owned string array; Impure`. |
 | `DnsResolve` | `env[]; child[host]`; `Str; result ERR(DynArray(String)); new deep-owned string array; Impure`. |
 | `TcpConnect` | `env[]; child[host,port]`; `Str,i64; result ERR(TcpConn); new owned socket; Impure`. |
-| `ConnReader` | `env[]; child[conn]`; `TcpConn; result Reader; new reader handle borrows conn fd and inherits conn provenance; Pure`. |
-| `ConnWriter` | `env[]; child[conn]`; `TcpConn; result Writer; new writer handle borrows conn fd and inherits conn provenance; Pure`. |
+| `ConnReader` | `env[]; child[conn]`; `bound TcpConn or UnixConn; result Reader; new reader handle borrows conn fd and inherits conn provenance; Pure`. |
+| `ConnWriter` | `env[]; child[conn]`; `bound TcpConn or UnixConn; result Writer; new writer handle borrows conn fd and inherits conn provenance; Pure`. |
 | `TcpReadTimeout` | `env[]; child[conn,ns]`; `TcpConn,i64; result Unit; conn borrowed and native socket state mutated; Impure`. |
 | `TcpWriteTimeout` | `env[]; child[conn,ns]`; `TcpConn,i64; result Unit; conn borrowed and native socket state mutated; Impure`. |
 | `TcpListen` | `env[]; child[host,port]`; `Str,i64; result ERR(TcpListener); new owned socket; Impure`. |
+| `UnixSocket` | One strict borrowed input. Connect and Listen require Str and yield ERR(UnixConn) and ERR(UnixListener), respectively. Accept requires a bound UnixListener and yields ERR(UnixConn). Fresh owned output. Impure. |
 | `TcpAccept` | `env[]; child[listener]`; `TcpListener; result ERR(TcpConn); listener borrowed, result owns accepted socket; Impure`. |
 | `SocketLocalAddr` | Bound TCP connection, TCP listener or UDP socket. Impure shared read returning `Result<net.endpoint, Error>` with an independently owned host. |
 | `UdpBind` | `env[]; child[host,port]`; `Str,i64; result ERR(UdpSocket); new owned socket; Impure`. |

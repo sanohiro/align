@@ -293,6 +293,10 @@ pub enum Scalar {
     /// handle (a listening socket fd); the enclosing `Result`'s `Drop` closes it. Opaque pointer,
     /// like [`Scalar::TcpConn`] — owned, never region-tracked.
     TcpListener,
+    /// An owned, connected Unix stream.
+    UnixConn,
+    /// An owned Unix stream listener. Drop never unlinks the path.
+    UnixListener,
     /// A `udp_socket` payload (`Result<udp_socket, Error>` from `udp.bind`). An owned **Move** handle
     /// (a bound `SOCK_DGRAM` socket fd); the enclosing `Result`'s `Drop` closes it. Opaque pointer,
     /// like [`Scalar::TcpConn`]/[`Scalar::TcpListener`] — owned, never region-tracked.
@@ -380,7 +384,7 @@ impl Scalar {
     /// the I/O handles `reader`/`writer`, a decoded `buffer`, a `cli parsed`, a `tcp_conn`, a
     /// `tcp_listener`, a `udp_socket`, or a package-defined resource.
     pub fn is_move(self) -> bool {
-        matches!(self, Scalar::String | Scalar::DynArray(_) | Scalar::DynStructArray(_) | Scalar::DynResponseArray | Scalar::Reader | Scalar::Writer | Scalar::Logger | Scalar::XmlReader | Scalar::CryptoDigest | Scalar::FsDirectory | Scalar::FsDirCursor | Scalar::ProcessSignalSubscription | Scalar::ProcessChildScope | Scalar::ProcessMember | Scalar::FsMemoryWriter | Scalar::FsSealedFile | Scalar::ProcessImage | Scalar::ProcessUserNamespace | Scalar::Command | Scalar::CodecEncoder | Scalar::Buffer | Scalar::SignatureKey(_) | Scalar::Regex | Scalar::Captures | Scalar::CliParsed | Scalar::TcpConn | Scalar::TcpListener | Scalar::UdpSocket | Scalar::Child | Scalar::File | Scalar::HttpClient | Scalar::HttpRequest | Scalar::HttpResponse | Scalar::HttpServer | Scalar::HttpRequestCtx | Scalar::HttpStream | Scalar::HttpUpgrade | Scalar::HttpReadStream | Scalar::HttpSseStream | Scalar::ResponseBuilder | Scalar::RunOutput | Scalar::RunBytes | Scalar::Resource(_))
+        matches!(self, Scalar::String | Scalar::DynArray(_) | Scalar::DynStructArray(_) | Scalar::DynResponseArray | Scalar::Reader | Scalar::Writer | Scalar::Logger | Scalar::XmlReader | Scalar::CryptoDigest | Scalar::FsDirectory | Scalar::FsDirCursor | Scalar::ProcessSignalSubscription | Scalar::ProcessChildScope | Scalar::ProcessMember | Scalar::FsMemoryWriter | Scalar::FsSealedFile | Scalar::ProcessImage | Scalar::ProcessUserNamespace | Scalar::Command | Scalar::CodecEncoder | Scalar::Buffer | Scalar::SignatureKey(_) | Scalar::Regex | Scalar::Captures | Scalar::CliParsed | Scalar::TcpConn | Scalar::TcpListener | Scalar::UnixConn | Scalar::UnixListener | Scalar::UdpSocket | Scalar::Child | Scalar::File | Scalar::HttpClient | Scalar::HttpRequest | Scalar::HttpResponse | Scalar::HttpServer | Scalar::HttpRequestCtx | Scalar::HttpStream | Scalar::HttpUpgrade | Scalar::HttpReadStream | Scalar::HttpSseStream | Scalar::ResponseBuilder | Scalar::RunOutput | Scalar::RunBytes | Scalar::Resource(_))
     }
 }
 
@@ -776,6 +780,10 @@ pub enum Ty {
     /// `tcp_conn` (never a borrow of the listener), so — unlike `c.reader()`/`c.writer()` — accept's
     /// result is not region-bound to the listener. Impure (its I/O hits the network). Opaque pointer.
     TcpListener,
+    /// An owned, connected Unix stream.
+    UnixConn,
+    /// An owned Unix stream listener. Drop never unlinks the path.
+    UnixListener,
     /// A `udp_socket` (`std.net`) — a bound `SOCK_DGRAM` (UDP) socket, the `Ok` payload of
     /// `udp.bind`'s `Result<udp_socket, Error>`. An owned **Move** handle owning one socket fd (like
     /// `tcp_conn`/`tcp_listener`), `Drop`-freed (the fd is `close`d). Its `u.send_to(...)` /
@@ -1006,7 +1014,7 @@ const fn variant_sweep_tripwire(ty: &Ty, scalar: &Scalar) {
         | Ty::CliCommand
         | Ty::CliParsed
         | Ty::TcpConn
-        | Ty::TcpListener
+        | Ty::TcpListener | Ty::UnixConn | Ty::UnixListener
         | Ty::UdpSocket
         | Ty::Child
         | Ty::Command
@@ -1076,7 +1084,7 @@ const fn variant_sweep_tripwire(ty: &Ty, scalar: &Scalar) {
         | Scalar::Captures
         | Scalar::CliParsed
         | Scalar::TcpConn
-        | Scalar::TcpListener
+        | Scalar::TcpListener | Scalar::UnixConn | Scalar::UnixListener
         | Scalar::UdpSocket
         | Scalar::Child
         | Scalar::File
@@ -1167,6 +1175,8 @@ pub fn ty_to_scalar(ty: Ty) -> Option<Scalar> {
         Ty::TcpConn => Some(Scalar::TcpConn),
         // A `tcp_listener` owned handle as the `Result` Ok payload of `tcp.listen`.
         Ty::TcpListener => Some(Scalar::TcpListener),
+        Ty::UnixConn => Some(Scalar::UnixConn),
+        Ty::UnixListener => Some(Scalar::UnixListener),
         // A `udp_socket` owned handle as the `Result` Ok payload of `udp.bind`.
         Ty::UdpSocket => Some(Scalar::UdpSocket),
         // A `child` owned handle as the `Result` Ok payload of `process.spawn`.
@@ -1316,6 +1326,8 @@ pub fn scalar_to_ty(s: Scalar) -> Ty {
         Scalar::CliParsed => Ty::CliParsed,
         Scalar::TcpConn => Ty::TcpConn,
         Scalar::TcpListener => Ty::TcpListener,
+        Scalar::UnixConn => Ty::UnixConn,
+        Scalar::UnixListener => Ty::UnixListener,
         Scalar::UdpSocket => Ty::UdpSocket,
         Scalar::Child => Ty::Child,
         Scalar::HttpClient => Ty::HttpClient,
@@ -2745,7 +2757,7 @@ pub fn drop_plan(
                         | Ty::CliCommand
                         | Ty::CliParsed
                         | Ty::TcpConn
-                        | Ty::TcpListener
+                        | Ty::TcpListener | Ty::UnixConn | Ty::UnixListener
                         | Ty::UdpSocket
                         | Ty::Child
                         | Ty::File
@@ -3295,7 +3307,7 @@ pub fn ty_contains_leaf(
             | Ty::CliCommand
             | Ty::CliParsed
             | Ty::TcpConn
-            | Ty::TcpListener
+            | Ty::TcpListener | Ty::UnixConn | Ty::UnixListener
             | Ty::UdpSocket
             | Ty::Child
             | Ty::Command
@@ -3682,7 +3694,7 @@ fn ty_contains_http_upgrade(
             | Ty::CliCommand
             | Ty::CliParsed
             | Ty::TcpConn
-            | Ty::TcpListener
+            | Ty::TcpListener | Ty::UnixConn | Ty::UnixListener
             | Ty::UdpSocket
             | Ty::Child
             | Ty::Command
@@ -3801,7 +3813,7 @@ fn ty_contains_http_receive_stream(
             | Scalar::Captures
             | Scalar::CliParsed
             | Scalar::TcpConn
-            | Scalar::TcpListener
+            | Scalar::TcpListener | Scalar::UnixConn | Scalar::UnixListener
             | Scalar::UdpSocket
             | Scalar::Child
             | Scalar::File
@@ -3948,7 +3960,7 @@ fn ty_contains_http_receive_stream(
             | Ty::CliCommand
             | Ty::CliParsed
             | Ty::TcpConn
-            | Ty::TcpListener
+            | Ty::TcpListener | Ty::UnixConn | Ty::UnixListener
             | Ty::UdpSocket
             | Ty::Child
             | Ty::Command
@@ -4033,7 +4045,7 @@ pub fn http_stream_carrier_class(
             | Scalar::Captures
             | Scalar::CliParsed
             | Scalar::TcpConn
-            | Scalar::TcpListener
+            | Scalar::TcpListener | Scalar::UnixConn | Scalar::UnixListener
             | Scalar::UdpSocket
             | Scalar::Child
             | Scalar::File
@@ -4184,7 +4196,7 @@ pub fn http_stream_carrier_class(
             | Ty::CliCommand
             | Ty::CliParsed
             | Ty::TcpConn
-            | Ty::TcpListener
+            | Ty::TcpListener | Ty::UnixConn | Ty::UnixListener
             | Ty::UdpSocket
             | Ty::Child
             | Ty::Command
@@ -5414,6 +5426,8 @@ pub const BUILTIN_SPELLING_TYS: &[(&str, Ty)] = &[
     ("captures", Ty::Captures),
     ("tcp_conn", Ty::TcpConn),
     ("tcp_listener", Ty::TcpListener),
+    ("unix_conn", Ty::UnixConn),
+    ("unix_listener", Ty::UnixListener),
     ("udp_socket", Ty::UdpSocket),
     ("child", Ty::Child),
     ("command", Ty::Command),
@@ -10587,9 +10601,9 @@ pub fn check_program_with_all_interface_facts_and_static_descriptors(
             if !seen.insert(p.clone()) {
                 continue; // a duplicate import already errored above
             }
-            // Standard sockets have three operation namespaces and a qualified record namespace.
+            // Standard sockets have four operation namespaces and a qualified record namespace.
             let is_used = if p == "std.net" {
-                ["dns", "tcp", "udp", "net"].iter().any(|ns| used(ns))
+                ["dns", "tcp", "udp", "unix", "net"].iter().any(|ns| used(ns))
                     || refs.socket_receivers.iter().any(|name| name != &m.path
                         && !mod_table.get(&m.path).is_some_and(|info| info.user_imports.contains(name)))
             } else {
@@ -17811,7 +17825,7 @@ impl EffectScan<'_> {
                 self.impure_direct = true;
             }
             // `l.accept()` is impure (a blocking accept syscall) — excluded from `par_map`.
-            ExprKind::TcpAccept { listener } | ExprKind::SocketLocalAddr { socket: listener } => {
+            ExprKind::UnixSocket { input: listener, .. } | ExprKind::TcpAccept { listener } | ExprKind::SocketLocalAddr { socket: listener } => {
                 walk!(listener);
                 self.impure_direct = true;
             }
@@ -21953,7 +21967,7 @@ impl<'a> EscapeCheck<'a> {
             | Ty::CliCommand
             | Ty::CliParsed
             | Ty::TcpConn
-            | Ty::TcpListener
+            | Ty::TcpListener | Ty::UnixConn | Ty::UnixListener
             | Ty::UdpSocket
             | Ty::Reader
             | Ty::Writer
@@ -24191,7 +24205,7 @@ impl<'a> EscapeCheck<'a> {
             | Ty::CliCommand
             | Ty::CliParsed
             | Ty::TcpConn
-            | Ty::TcpListener
+            | Ty::TcpListener | Ty::UnixConn | Ty::UnixListener
             | Ty::UdpSocket
             | Ty::Child
             | Ty::HttpRequest
@@ -26260,7 +26274,7 @@ impl<'a> EscapeCheck<'a> {
             | ExprKind::DnsResolve { .. }
             | ExprKind::TcpConnect { .. }
             | ExprKind::TcpListen { .. }
-            | ExprKind::SocketLocalAddr { .. } | ExprKind::TcpAccept { .. }
+            | ExprKind::SocketLocalAddr { .. } | ExprKind::TcpAccept { .. } | ExprKind::UnixSocket { .. }
             | ExprKind::UdpBind { .. }
             | ExprKind::UdpSendTo { .. }
             | ExprKind::UdpRecvFrom { .. }
@@ -26758,7 +26772,7 @@ impl<'a> EscapeCheck<'a> {
             | ExprKind::ConnReader { .. }
             | ExprKind::ConnWriter { .. }
             | ExprKind::TcpListen { .. }
-            | ExprKind::SocketLocalAddr { .. } | ExprKind::TcpAccept { .. }
+            | ExprKind::SocketLocalAddr { .. } | ExprKind::TcpAccept { .. } | ExprKind::UnixSocket { .. }
             | ExprKind::UdpBind { .. }
             | ExprKind::UdpSendTo { .. }
             | ExprKind::UdpRecvFrom { .. }
@@ -30323,7 +30337,7 @@ impl<'a> EscapeCheck<'a> {
                 self.walk(host, depth);
                 self.walk(port, depth);
             }
-            ExprKind::TcpAccept { listener } | ExprKind::SocketLocalAddr { socket: listener } => self.walk(listener, depth),
+            ExprKind::UnixSocket { input: listener, .. } | ExprKind::TcpAccept { listener } | ExprKind::SocketLocalAddr { socket: listener } => self.walk(listener, depth),
             ExprKind::UdpBind { host, port } => {
                 self.walk(host, depth);
                 self.walk(port, depth);
@@ -33408,7 +33422,7 @@ fn storage_variant_policy(kind: &ExprKind) -> StorageVariantPolicy {
         | ExprKind::TcpReadTimeout { .. }
         | ExprKind::TcpWriteTimeout { .. }
         | ExprKind::TcpListen { .. }
-        | ExprKind::SocketLocalAddr { .. } | ExprKind::TcpAccept { .. }
+        | ExprKind::SocketLocalAddr { .. } | ExprKind::TcpAccept { .. } | ExprKind::UnixSocket { .. }
         | ExprKind::UdpBind { .. }
         | ExprKind::UdpSendTo { .. }
         | ExprKind::UdpRecvFrom { .. }
@@ -43798,7 +43812,7 @@ impl<'a> MoveCheck<'a> {
             | ExprKind::FsCreateDir { .. } | ExprKind::FsIsDir { .. } | ExprKind::FsRemoveEmptyDir { .. } | ExprKind::FsReadDir { .. }
             | ExprKind::RenameNoReplace { .. }
             | ExprKind::DnsResolve { .. } | ExprKind::TcpConnect { .. } | ExprKind::TcpListen { .. }
-            | ExprKind::SocketLocalAddr { .. } | ExprKind::TcpAccept { .. } | ExprKind::UdpBind { .. } | ExprKind::UdpSendTo { .. }
+            | ExprKind::SocketLocalAddr { .. } | ExprKind::TcpAccept { .. } | ExprKind::UnixSocket { .. } | ExprKind::UdpBind { .. } | ExprKind::UdpSendTo { .. }
             | ExprKind::UdpRecvFrom { .. } | ExprKind::PathJoin { .. } | ExprKind::PathNormalize { .. }
             | ExprKind::EnvGet { .. } | ExprKind::EnvSet { .. } | ExprKind::TimeNow | ExprKind::TimeInstant
             | ExprKind::OsHost | ExprKind::OsIdentity | ExprKind::OsMemory { .. } | ExprKind::ProcessCpuCount | ExprKind::TimeSleep { .. } | ExprKind::ProcessExit { .. }
@@ -51253,7 +51267,7 @@ impl<'a> MoveCheck<'a> {
             }
             // `l.accept()` borrows the `tcp_listener` (the listening fd stays owned by `l`); the
             // returned `tcp_conn` is freshly owned, never consumes the listener.
-            ExprKind::TcpAccept { listener } | ExprKind::SocketLocalAddr { socket: listener } => move_expr!(self, listener, moved, false, false),
+            ExprKind::UnixSocket { input: listener, .. } | ExprKind::TcpAccept { listener } | ExprKind::SocketLocalAddr { socket: listener } => move_expr!(self, listener, moved, false, false),
             // `udp.bind` borrows `host` (str, never consumed); `port` is a Copy i64. `u.send_to` /
             // `u.recv_from` borrow the `udp_socket` (the fd stays owned by `u`) plus their byte
             // view / buffer — none consumed.
@@ -57922,6 +57936,27 @@ impl<'a, 't> Checker<'a, 't> {
                 self.require_import("std.net", "dns.resolve", span);
                 return self.check_dns_resolve(args, span);
             }
+            if module == "unix" && matches!(method, "connect" | "listen") {
+                self.require_import("std.net", &format!("unix.{method}"), span);
+                let [path] = args else {
+                    self.diags.error(format!("'unix.{method}' expects one path, got {} arguments", args.len()), span);
+                    return err;
+                };
+                let input = Box::new(self.check_str_init(path));
+                if input.ty == Ty::Error {
+                    return err;
+                }
+                let (op, payload) = if method == "connect" {
+                    (net::UnixSocketOp::Connect, Scalar::UnixConn)
+                } else {
+                    (net::UnixSocketOp::Listen, Scalar::UnixListener)
+                };
+                return Expr {
+                    kind: ExprKind::UnixSocket { op, input },
+                    ty: Ty::Result(payload, Scalar::Enum(self.error_enum_id)),
+                    span,
+                };
+            }
             // `std.net` — `tcp.connect(host, port)` -> Result<tcp_conn, Error> (a connected socket).
             if module == "tcp" && method == "connect" {
                 self.require_import("std.net", "tcp.connect", span);
@@ -58698,12 +58733,12 @@ impl<'a, 't> Checker<'a, 't> {
         // Dispatched on the receiver type so the names stay free on other values.
         if matches!(method, "reader" | "writer") {
             let recv_expr = self.check_expr(recv, None);
-            if recv_expr.ty == Ty::TcpConn {
+            if matches!(recv_expr.ty, Ty::TcpConn | Ty::UnixConn) {
                 return self.check_conn_stream(recv_expr, method, args, span);
             }
             if recv_expr.ty != Ty::Error {
                 self.diags
-                    .error(format!("'.{method}()' is not a method on {} (it is a `tcp_conn` method)", ty_name(recv_expr.ty)), span);
+                    .error(format!("'.{method}()' is not a method on {} (it is a `tcp_conn` or `unix_conn` method)", ty_name(recv_expr.ty)), span);
             }
             return err;
         }
@@ -58740,7 +58775,7 @@ impl<'a, 't> Checker<'a, 't> {
         }
         if method == "accept" {
             let recv_expr = self.check_expr(recv, None);
-            if recv_expr.ty == Ty::TcpListener {
+            if matches!(recv_expr.ty, Ty::TcpListener | Ty::UnixListener) {
                 return self.check_listener_accept(recv_expr, args, span);
             }
             // `std.http` (Slice 4) — `srv.accept()` on an `http_server` reads + parses one request into a
@@ -58750,7 +58785,7 @@ impl<'a, 't> Checker<'a, 't> {
             }
             if recv_expr.ty != Ty::Error {
                 self.diags
-                    .error(format!("'.accept()' is not a method on {} (it is a `tcp_listener` method)", ty_name(recv_expr.ty)), span);
+                    .error(format!("'.accept()' is not a method on {} (it is a `tcp_listener` or `unix_listener` method)", ty_name(recv_expr.ty)), span);
             }
             return err;
         }
@@ -61986,7 +62021,7 @@ impl<'a, 't> Checker<'a, 't> {
                 | Ty::CliCommand
                 | Ty::CliParsed
                 | Ty::TcpConn
-                | Ty::TcpListener
+                | Ty::TcpListener | Ty::UnixConn | Ty::UnixListener
                 | Ty::UdpSocket
                 | Ty::Child
                 | Ty::File
@@ -71545,6 +71580,13 @@ impl<'a, 't> Checker<'a, 't> {
                 .error(format!("'.accept()' takes no arguments, got {}", args.len()), span);
             return err;
         }
+        if recv_expr.ty == Ty::UnixListener {
+            return Expr {
+                kind: ExprKind::UnixSocket { op: net::UnixSocketOp::Accept, input: Box::new(recv_expr) },
+                ty: Ty::Result(Scalar::UnixConn, Scalar::Enum(self.error_enum_id)),
+                span,
+            };
+        }
         Expr {
             kind: ExprKind::TcpAccept { listener: Box::new(recv_expr) },
             ty: Ty::Result(Scalar::TcpConn, Scalar::Enum(self.error_enum_id)),
@@ -74382,7 +74424,7 @@ impl<'a, 't> Checker<'a, 't> {
                 self.finalize_expr(host);
                 self.finalize_expr(port);
             }
-            ExprKind::TcpAccept { listener } | ExprKind::SocketLocalAddr { socket: listener } => self.finalize_expr(listener),
+            ExprKind::UnixSocket { input: listener, .. } | ExprKind::TcpAccept { listener } | ExprKind::SocketLocalAddr { socket: listener } => self.finalize_expr(listener),
             ExprKind::UdpBind { host, port } => {
                 self.finalize_expr(host);
                 self.finalize_expr(port);
@@ -75916,6 +75958,8 @@ fn ty_name(ty: Ty) -> String {
         Ty::CliParsed => "cli parsed".to_string(),
         Ty::TcpConn => "tcp_conn".to_string(),
         Ty::TcpListener => "tcp_listener".to_string(),
+        Ty::UnixConn => "unix_conn".to_string(),
+        Ty::UnixListener => "unix_listener".to_string(),
         Ty::UdpSocket => "udp_socket".to_string(),
         Ty::Child => "child".to_string(),
         Ty::Command => "command".to_string(),
@@ -76361,6 +76405,8 @@ fn resolved_type_source_spelling(
             Ty::CliParsed => "cli parsed".to_string(),
             Ty::TcpConn => "tcp_conn".to_string(),
             Ty::TcpListener => "tcp_listener".to_string(),
+            Ty::UnixConn => "unix_conn".to_string(),
+            Ty::UnixListener => "unix_listener".to_string(),
             Ty::UdpSocket => "udp_socket".to_string(),
             Ty::Child => "child".to_string(),
             Ty::Command => "command".to_string(),
@@ -77492,7 +77538,7 @@ fn scalar_arg(
         );
         return None;
     }
-    if matches!(ty, Ty::CliCommand) || (matches!(ty, Ty::Command | Ty::Reader | Ty::Writer | Ty::Logger | Ty::XmlReader | Ty::CodecBatch | Ty::CodecI64Column | Ty::CodecF64Column | Ty::CodecBoolColumn | Ty::CodecStrColumn | Ty::CryptoDigest | Ty::FsDirectory | Ty::FsDirCursor | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ProcessImage | Ty::ProcessUserNamespace | Ty::CodecEncoder | Ty::Buffer | Ty::Regex | Ty::Captures | Ty::CliParsed | Ty::TcpConn | Ty::TcpListener | Ty::UdpSocket | Ty::Child | Ty::File | Ty::HttpRequest | Ty::HttpResponse | Ty::HttpClient | Ty::HttpServer | Ty::HttpRequestCtx | Ty::HttpStream | Ty::HttpReadStream | Ty::HttpSseStream | Ty::ResponseBuilder | Ty::RunOutput | Ty::RunBytes) && !allow_param) {
+    if matches!(ty, Ty::CliCommand) || (matches!(ty, Ty::Command | Ty::Reader | Ty::Writer | Ty::Logger | Ty::XmlReader | Ty::CodecBatch | Ty::CodecI64Column | Ty::CodecF64Column | Ty::CodecBoolColumn | Ty::CodecStrColumn | Ty::CryptoDigest | Ty::FsDirectory | Ty::FsDirCursor | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ProcessImage | Ty::ProcessUserNamespace | Ty::CodecEncoder | Ty::Buffer | Ty::Regex | Ty::Captures | Ty::CliParsed | Ty::TcpConn | Ty::TcpListener | Ty::UnixConn | Ty::UnixListener | Ty::UdpSocket | Ty::Child | Ty::File | Ty::HttpRequest | Ty::HttpResponse | Ty::HttpClient | Ty::HttpServer | Ty::HttpRequestCtx | Ty::HttpStream | Ty::HttpReadStream | Ty::HttpSseStream | Ty::ResponseBuilder | Ty::RunOutput | Ty::RunBytes) && !allow_param) {
         diags.error(
             format!("{what} cannot be `{}` — an owned I/O handle/buffer is bound to one local, not collected into an array/slice/box (bind it to a local)", ty_name(ty)),
             span,
@@ -77599,7 +77645,7 @@ fn collection_scalar_type(ty: Ty) -> Option<Scalar> {
             | Ty::Captures
             | Ty::CliParsed
             | Ty::TcpConn
-            | Ty::TcpListener
+            | Ty::TcpListener | Ty::UnixConn | Ty::UnixListener
             | Ty::UdpSocket
             | Ty::Child
             | Ty::File
@@ -78539,6 +78585,13 @@ fn resolve_type(
             }
             Ty::TcpListener
         }
+        "unix_conn" | "unix_listener" => {
+            if !args.is_empty() {
+                diags.error(format!("{name} takes no type arguments"), span);
+                return Ty::Error;
+            }
+            if name == "unix_conn" { Ty::UnixConn } else { Ty::UnixListener }
+        }
         // `udp_socket` (`std.net`) — a bound UDP (`SOCK_DGRAM`) socket Move handle (`udp.bind`). A
         // surface type name so it can be threaded through functions (a Move handle; passed by value).
         "udp_socket" => {
@@ -79177,6 +79230,8 @@ pub const MOVE_HANDLE_TYPES: &[Ty] = &[
     Ty::CliParsed,
     Ty::TcpConn,
     Ty::TcpListener,
+    Ty::UnixConn,
+    Ty::UnixListener,
     Ty::UdpSocket,
     Ty::Child,
     Ty::File,
@@ -95235,6 +95290,8 @@ fn exit_branch(flag: bool) -> i64 {
             ("captures", ""),
             ("tcp_conn", ""),
             ("tcp_listener", ""),
+            ("unix_conn", ""),
+            ("unix_listener", ""),
             ("udp_socket", ""),
             ("child", ""),
             ("http_request_ctx", ""),

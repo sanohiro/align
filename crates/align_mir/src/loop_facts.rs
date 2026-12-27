@@ -313,7 +313,7 @@ macro_rules! unmodelled_rvalues {
         Rvalue::RenameNoReplace { .. } | Rvalue::FsReadDir { .. } | Rvalue::DnsResolve { .. } |
         Rvalue::TcpConnect { .. } | Rvalue::ConnReader { .. } | Rvalue::ConnWriter { .. } |
         Rvalue::TcpReadTimeout { .. } | Rvalue::TcpWriteTimeout { .. } | Rvalue::TcpListen { .. } |
-        Rvalue::TcpAccept { .. } | Rvalue::UdpBind { .. } | Rvalue::UdpSendTo { .. } |
+        Rvalue::TcpAccept { .. } | Rvalue::UnixSocket { .. } | Rvalue::UdpBind { .. } | Rvalue::UdpSendTo { .. } |
         Rvalue::SocketObserve { .. } | Rvalue::ProcessSpawn { .. } | Rvalue::ChildWait { .. } |
         Rvalue::ChildKill { .. } | Rvalue::ProcessExec { .. } | Rvalue::FsReadFileView { .. } |
         Rvalue::FsReadBytesView { .. } | Rvalue::PathJoin { .. } | Rvalue::PathComponent { .. } |

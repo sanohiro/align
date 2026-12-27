@@ -1875,6 +1875,11 @@ pub fn native_owner_mir_contract<'a>(
             contract.operands.push((child, Ty::Child, write));
             contract.outputs.push((*out, function.slots.get(*out as usize).copied().unwrap_or(Ty::Error)));
         }
+        Rvalue::UnixSocket { op, input, out } => {
+            contract.result = i32_ty;
+            contract.operands.push((input, op.input(), read));
+            contract.outputs.push((*out, op.output()));
+        }
         Rvalue::SocketObserve { socket, buffer, out } => {
             contract.result = i32_ty;
             let handle = xml_operand_base_ty(function, socket)
@@ -2127,6 +2132,7 @@ fn xml_written_slots(rvalue: &Rvalue) -> Vec<(Slot, XmlAccessProvenance)> {
         | Rvalue::TcpConnect { out, .. }
         | Rvalue::TcpListen { out, .. }
         | Rvalue::TcpAccept { out, .. }
+        | Rvalue::UnixSocket { out, .. }
         | Rvalue::UdpBind { out, .. }
         | Rvalue::ProcessSpawn { out, .. }
         | Rvalue::EnvGet { out, .. }
@@ -2260,6 +2266,7 @@ fn xml_out_producer_operands(rvalue: &Rvalue) -> Vec<&Operand> {
         Rvalue::TcpListen { host, port, .. }
         | Rvalue::UdpBind { host, port, .. } => vec![host, port],
         Rvalue::TcpAccept { listener, .. } => vec![listener],
+        Rvalue::UnixSocket { input, .. } => vec![input],
         Rvalue::ProcessSpawn { cmd, args, .. } | Rvalue::CliParse { cmd, args, .. } => {
             vec![cmd, args]
         }
@@ -7260,7 +7267,7 @@ impl<'a> XmlAccessAnalyzer<'a> {
             | Rvalue::TcpAccept { .. }
             | Rvalue::UdpBind { .. }
             | Rvalue::UdpSendTo { .. }
-            | Rvalue::SocketObserve { .. }
+            | Rvalue::UnixSocket { .. } | Rvalue::SocketObserve { .. }
             | Rvalue::ProcessSpawn { .. }
             | Rvalue::ChildWait { .. }
             | Rvalue::ChildKill { .. }
@@ -11761,7 +11768,7 @@ fn validate_tagged_program_inner(
                 | Scalar::Captures
                 | Scalar::CliParsed
                 | Scalar::TcpConn
-                | Scalar::TcpListener
+                | Scalar::TcpListener | Scalar::UnixConn | Scalar::UnixListener
                 | Scalar::UdpSocket
                 | Scalar::Child
                 | Scalar::File
@@ -11926,7 +11933,7 @@ fn validate_tagged_program_inner(
                         | Ty::CliCommand
                         | Ty::CliParsed
                         | Ty::TcpConn
-                        | Ty::TcpListener
+                        | Ty::TcpListener | Ty::UnixConn | Ty::UnixListener
                         | Ty::UdpSocket
                         | Ty::Child
                         | Ty::Command
@@ -13033,7 +13040,7 @@ fn validate_operand_availability(function: &Function) -> Result<(), ProducerErro
                 continue;
             }
             if let Stmt::Let(id, rv) = stmt
-                && (matches!(rv, Rvalue::MakeVec { .. } | Rvalue::SocketObserve { .. } | Rvalue::HttpTlsClient { .. })
+                && (matches!(rv, Rvalue::MakeVec { .. } | Rvalue::UnixSocket { .. } | Rvalue::SocketObserve { .. } | Rvalue::HttpTlsClient { .. })
                     || matches!(rv, Rvalue::Select { cond, .. }
                         if matches!(function.value_tys.get(*id as usize), Some(Ty::Vec(..)))
                         || matches!(xml_operand_base_ty(function, cond), Some(Ty::Mask(..)))))

@@ -22542,3 +22542,59 @@ fn bitset_constructor_checks_its_source_bounds_and_result_independently() {
         assert_body_entrypoints_empty("malformed packed-bit constructor", &bad);
     }
 }
+
+#[test]
+fn unix_socket_contracts() -> Result<(), String> {
+    use align_sema::net::UnixSocketOp;
+    let original = checked_source_program(
+        "import std.net\nfn open(p:str) { c:=unix.connect(p) }\nfn bind(p:str) { l:=unix.listen(p) }\nfn take(l:unix_listener) { r:=l.accept() }\nfn main() {}\n"
+    );
+    let whole = lower_program_checked(&original, false, None).map_err(|e| format!("{e:?}"))?;
+    for name in ["open", "bind", "take"] {
+        let mut forged = original.clone();
+        let expression = body_first_let_init_mut(&mut forged, name);
+        let hir::ExprKind::UnixSocket { op, .. } = &mut expression.kind else { return Err("Unix operation".into()) };
+        *op = match op {
+            UnixSocketOp::Listen => UnixSocketOp::Accept,
+            UnixSocketOp::Accept => UnixSocketOp::Connect,
+            UnixSocketOp::Connect => UnixSocketOp::Listen,
+        };
+        assert!(!body_core_metadata_is_valid(&forged), "wrong operation {name}");
+        let emitted = whole.fns.iter().filter(|f| f.name.as_str() == name).map(|f| f.name.clone()).collect();
+        assert!(crate::producer::validate_partition_resource_rvalues(&whole, &emitted).is_ok());
+        for mode in 0..6 {
+            let mut m = whole.clone();
+            let f = m.fns.iter_mut().find(|f| f.name.as_str() == name).ok_or("function")?;
+            let (block, index, out) = f.blocks.iter_mut().find_map(|b| {
+                let (index, out) = b.stmts.iter().enumerate().find_map(|(i,s)| match s {
+                    Stmt::Let(_, Rvalue::UnixSocket { out, .. }) => Some((i,*out)),
+                    _ => None,
+                })?;
+                Some((b, index, out))
+            }).ok_or("native call")?;
+            match mode {
+                0 => f.slots[out as usize] = Ty::TcpConn,
+                1 => block.stmts.insert(index + 1, Stmt::DropFlagInit(out)),
+                2 => {
+                    let Term::Branch(_, yes, no) = &mut block.term else { return Err("status branch".into()) };
+                    std::mem::swap(yes, no);
+                }
+                3 => block.stmts.insert(index + 1, block.stmts[index].clone()),
+                4 if name == "take" => block.stmts.insert(index, Stmt::DropFlagInit(f.params[0])),
+                4 => {
+                    let Stmt::Let(_, Rvalue::UnixSocket { input, .. }) = &mut block.stmts[index] else { return Err("input".into()) };
+                    *input = Operand::Const(Const::Bool(false));
+                }
+                _ => {
+                    let Term::Branch(_, yes, _) = block.term else { return Err("success".into()) };
+                    let success = &mut f.blocks[yes as usize];
+                    let first = success.stmts.first().ok_or("load")?.clone();
+                    success.stmts.insert(0, first);
+                }
+            }
+            assert!(crate::producer::validate_mir_producers(&m).is_err(), "whole {name} {mode}");
+            assert!(crate::producer::validate_partition_resource_rvalues(&m, &emitted).is_err(), "partition {name} {mode}");
+        }
+    }
+    Ok(())
+}
