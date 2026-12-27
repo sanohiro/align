@@ -66,6 +66,14 @@ pub fn main(args: array<str>) -> Result<(), Error> {
 
 HTTP status is data: a 404 is a successful HTTP response, not an `Err`. Transport, TLS, and malformed-message failures are errors. `cl.get_many(urls, degree)` performs bounded blocking-I/O overlap while preserving input order. Server primitives are deliberately below framework level: `http.serve`, `accept`, request views, `http.response`, and `respond`. For SSE or another streaming body, `respond_stream` yields an `http_stream` while the request context stays readable (borrowed, spent); call `send` for each chunk and `finish` for the sole clean terminator — or, before the first `send`, `reject(rb)` to answer with a normal error response instead.
 
+### Require HTTP/2
+
+Use `req := http.request("GET", url)` and `resp := cl.request_http2(req)?`
+when the endpoint requires HTTP/2. The [runnable example](../../examples/http2_client.align)
+takes `--url` and prints the final status and body size. It requires verified
+HTTPS with ALPN `h2` and never falls back to HTTP/1.1.
+See the [HTTP/2 contract](../impl/std-design/http.md#http2) for limits and errors.
+
 ### Keep the listener owned and capture a request view
 
 The listener returned by `http.serve` has the Move type `http_server`. A helper

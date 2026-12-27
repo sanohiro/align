@@ -15,6 +15,11 @@ current callable surface use `draft.md` / `language-spec.md`; for current subsys
 
 **Socket endpoints (Plan268).** UDP receive returns the sender and stored byte count. Numeric local and peer endpoints own their host strings. A TCP listener or UDP socket may request a kernel-assigned port and read it through `local_addr()`.
 
+### HTTP/2 client
+
+`cl.request_http2(req)` selects one whole response over verified HTTPS. It requires ALPN `h2`
+and keeps HTTP/1.1 pooling and resumption separate. [Plan279](impl/279-http2-client.md)
+
 ### Origin-scoped client TLS
 
 `http.tls_client` supports explicit trust, mutual TLS and offline CRLs. Its immutable origin limits all request paths before socket acquisition, and its existing Move owner releases credentials and pooled connections together. An optional final boolean permits a single-use TLS issuance for an explicitly trusted origin with empty CRLs. The original verification interval and 90-second age limit persist across successor tickets. [HTTPS client contract](impl/269-private-http-client-tls.md)

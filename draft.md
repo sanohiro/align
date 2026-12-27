@@ -4961,7 +4961,13 @@ handles that refusal to continue accepting. Other malformed requests retain
 the server's skip-and-wait behavior. The exact receive and ownership rules are
 in `docs/impl/std-design/http.md`.
 
-The whole-body client has explicit receive limits at both reusable-client and request scope:
+`cl.request_http2(req: http_request) -> Result<http_response, Error>` borrows a bound client,
+consumes the request and returns a complete owned response. It requires fresh verified HTTPS
+and ALPN `h2`, with the same origin, identity, CRL, timeout and body-limit policy.
+The HTTP/1.1 pool and session slots stay independent. Other methods retain HTTP/1.1.
+[HTTP/2 client contract](docs/impl/279-http2-client.md)
+
+The HTTP/1.1 whole-body client has explicit receive limits at both reusable-client and request scope:
 
 ```text
 cl.max_response_body_bytes(limit: i64) -> ()

@@ -2901,10 +2901,11 @@ pub enum Rvalue {
         body: Operand,
         out: Slot,
     },
-    /// `cl.request(req)` — perform the fully-built request handle `req` (an opaque pointer, **moved
+    /// `cl.request(req)` / `cl.request_http2(req)` — perform the fully-built request handle `req` (an opaque pointer, **moved
     /// in** — the runtime frees it, so the MIR nulls its source slot). Same out-slot + i32-status
     /// contract as [`Rvalue::HttpClientGet`]. Impure.
     HttpClientRequest {
+        http2: bool,
         client: Operand,
         req: Operand,
         out: Slot,
@@ -22648,7 +22649,7 @@ fn lower_http(b: &mut Builder, e: &hir::Expr) -> Operand {
         }
         // `cl.request(req)` → `Result<response, Error>`. `req` is a Move `http request` **consumed** by
         // the call (the runtime frees it): null its source slot so the exit `Drop` doesn't double-free.
-        hir::ExprKind::HttpClientRequest { client, req } => {
+        hir::ExprKind::HttpClientRequest { client, req, http2 } => {
             let out = b.new_slot(Ty::HttpResponse);
             let c = lower_required!(b, lower_expr(b, client), Operand::Const(Const::Unit));
             let rq = lower_required!(b, lower_expr(b, req), Operand::Const(Const::Unit));
@@ -22656,6 +22657,7 @@ fn lower_http(b: &mut Builder, e: &hir::Expr) -> Operand {
             lower_http_response_result(
                 b,
                 Rvalue::HttpClientRequest {
+                    http2: *http2,
                     client: c,
                     req: rq,
                     out,

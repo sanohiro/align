@@ -2208,7 +2208,13 @@ generation. The full platform/mode contract is in `docs/impl/std-design/http.md`
 
 `http.tls_client(origin: str, trust_pem: bytes, certificate_chain_pem: bytes, private_key_pem: bytes, crls_pem: bytes, resume_sessions: bool = false)` returns `Result<http_client, Error>`. With explicit roots and empty CRLs, the optional final boolean enables single-use session resumption for up to 90 seconds after full authentication, within certificate and session validity. Its verified HTTPS origin, optional private trust store, optional mutual TLS identity and offline CRL policy remain fixed through ownership transfer and borrowed package calls. A CRL-enabled client verifies a fresh connection per request. [HTTPS client contract](impl/269-private-http-client-tls.md)
 
-`std.http` whole-body clients expose
+`cl.request_http2(req: http_request) -> Result<http_response, Error>` borrows a bound client,
+consumes the request and returns a complete owned response. It requires fresh verified HTTPS
+and ALPN `h2`, with the same origin, identity, CRL, timeout and body-limit policy.
+The HTTP/1.1 pool and session slots stay independent. Other methods retain HTTP/1.1.
+[HTTP/2 client contract](impl/279-http2-client.md)
+
+`std.http` HTTP/1.1 whole-body clients expose
 `cl.max_response_body_bytes(limit: i64)` and the request-local
 `r.max_response_body_bytes(limit: i64)`. Zero clears/inherits; a positive request value only
 narrows the client or fixed 1 GiB default, and an invalid value aborts before mutation. The selected

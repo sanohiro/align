@@ -18097,7 +18097,7 @@ impl EffectScan<'_> {
                 walk!(body);
                 self.impure_direct = true;
             }
-            ExprKind::HttpClientRequest { client, req } => {
+            ExprKind::HttpClientRequest { client, req, .. } => {
                 walk!(client);
                 walk!(req);
                 self.impure_direct = true;
@@ -30553,7 +30553,7 @@ impl<'a> EscapeCheck<'a> {
                 self.walk(url, depth);
                 self.walk(body, depth);
             }
-            ExprKind::HttpClientRequest { client, req } => {
+            ExprKind::HttpClientRequest { client, req, .. } => {
                 self.walk(client, depth);
                 self.walk(req, depth);
             }
@@ -36323,7 +36323,7 @@ impl<'a> MoveCheck<'a> {
                     }
                 }
             }
-            if let Some(receiver) = Self::http_timeout_action_receiver(&expression.kind)
+            if let Some(receiver) = Self::http_action_receiver(&expression.kind)
                 .or_else(|| Self::cli_action_receiver(&expression.kind)) {
                 arguments.insert(Self::expr_key(receiver));
                 places.insert(Self::expr_key(receiver));
@@ -41756,10 +41756,17 @@ impl<'a> MoveCheck<'a> {
         }
     }
 
-    /// Timeout setters load their opaque owner before eager scalar operands. Reserve the exact
+    /// HTTP client calls and timeout setters load their owner before eager operands. Reserve the exact
     /// place until the action completes, without treating every native handle as borrow-bearing.
-    fn http_timeout_action_receiver(kind: &ExprKind) -> Option<&Expr> {
+    fn http_action_receiver(kind: &ExprKind) -> Option<&Expr> {
         match kind {
+            ExprKind::HttpClientRequest { client, .. }
+            | ExprKind::HttpClientRequestStream { client, .. }
+            | ExprKind::HttpClientGet { client, .. }
+            | ExprKind::HttpClientPost { client, .. }
+            | ExprKind::HttpGetMany { client, .. }
+            | ExprKind::HttpClientTimeout { client, .. }
+            | ExprKind::HttpClientMaxResponseBodyBytes { client, .. } => Some(client),
             ExprKind::HttpStreamWriteTimeoutNs { stream, .. } => Some(stream.as_ref()),
             ExprKind::HttpServerAcceptTimeoutNs { server, .. } => Some(server.as_ref()),
             _ => None,
@@ -41828,7 +41835,7 @@ impl<'a> MoveCheck<'a> {
             ExprKind::ArrayTruncate { receiver, .. } => Some(receiver.as_ref()),
             _ => Self::array_builder_action_receiver(&expression.kind)
                 .or_else(|| Self::native_growth_receiver(&expression.kind))
-                .or_else(|| Self::http_timeout_action_receiver(&expression.kind))
+                .or_else(|| Self::http_action_receiver(&expression.kind))
                 .or_else(|| Self::cli_action_receiver(&expression.kind))
                 .or_else(|| Self::reader_action_receiver(expression)),
         };
@@ -51500,7 +51507,7 @@ impl<'a> MoveCheck<'a> {
                 move_expr!(self, url, moved, false, false);
                 move_expr!(self, body, moved, false, false);
             }
-            ExprKind::HttpClientRequest { client, req } => {
+            ExprKind::HttpClientRequest { client, req, .. } => {
                 move_expr!(self, client, moved, false, false);
                 move_expr!(self, req, moved, true, true);
             }
@@ -59080,7 +59087,7 @@ impl<'a, 't> Checker<'a, 't> {
             // `std.http` (Slice 2) client requests on an `http client`: `cl.get(url)` /
             // `cl.post(url, body)` / `cl.request(req)` each yield `Result<response, Error>`. Impure
             // (network). Type-guarded, same as the response getters above.
-            "get" | "post" | "request" | "request_stream" | "get_many" | "timeout" | "max_response_body_bytes"
+            "get" | "post" | "request" | "request_http2" | "request_stream" | "get_many" | "timeout" | "max_response_body_bytes"
                 if recv_ty == Ty::HttpClient =>
             {
                 self.check_http_client_method(recv_expr, method, args, span)
@@ -69787,13 +69794,13 @@ impl<'a, 't> Checker<'a, 't> {
         Expr { kind: ExprKind::HttpClient, ty: Ty::HttpClient, span }
     }
 
-    /// `cl.get(url)` / `cl.post(url, body)` / `cl.request(req)` / `cl.request_stream(req)` on an
+    /// `cl.get(url)` / `cl.post(url, body)` / `cl.request(req)` / `cl.request_http2(req)` / `cl.request_stream(req)` on an
     /// `http client`
     /// ([`Ty::HttpClient`]), the receiver already evaluated. The receiver must be a **bound local**
     /// (the v1 Move-temporary gate, the reader/writer/cli precedent); `cl` is borrowed (a client fires
     /// many requests). The whole-body methods yield `Result<response, Error>`; `request_stream`
     /// yields the dependent `Result<http_read_stream, Error>`. `get`/`post` take a `str` url (and
-    /// `post` a `bytes` body); both request methods take an `http request` (`Ty::HttpRequest`) that
+    /// `post` a `bytes` body); all request methods take an `http request` (`Ty::HttpRequest`) that
     /// is **consumed** (moved into the call — the runtime frees it). All are Impure (network).
     fn check_http_client_method(&mut self, recv_expr: Expr, method: &str, args: &[ast::Expr], span: Span) -> Expr {
         let err = Expr { kind: ExprKind::Bool(false), ty: Ty::Error, span };
@@ -69840,9 +69847,9 @@ impl<'a, 't> Checker<'a, 't> {
                     span,
                 }
             }
-            "request" => {
+            "request" | "request_http2" => {
                 if args.len() != 1 {
-                    self.diags.error(format!("'.request()' takes 1 argument (an http request), got {}", args.len()), span);
+                    self.diags.error(format!("'.{method}()' takes 1 argument (an http request), got {}", args.len()), span);
                     return err;
                 }
                 let req = self.check_expr(&args[0], None);
@@ -69851,12 +69858,20 @@ impl<'a, 't> Checker<'a, 't> {
                 }
                 if self.resolve(req.ty) != Ty::HttpRequest {
                     self.diags.error(
-                        format!("'.request()' expects an http request (from `http.request(...)`), got {}", ty_name(req.ty)),
+                        format!("'.{method}()' expects an http request (from `http.request(...)`), got {}", ty_name(req.ty)),
                         args[0].span,
                     );
                     return err;
                 }
-                Expr { kind: ExprKind::HttpClientRequest { client: Box::new(recv_expr), req: Box::new(req) }, ty: result_ty, span }
+                Expr {
+                    kind: ExprKind::HttpClientRequest {
+                        client: Box::new(recv_expr),
+                        req: Box::new(req),
+                        http2: method == "request_http2",
+                    },
+                    ty: result_ty,
+                    span,
+                }
             }
             "request_stream" => {
                 if args.len() != 1 {
@@ -69937,7 +69952,7 @@ impl<'a, 't> Checker<'a, 't> {
                 }
             }
             _ => {
-                self.diags.error(format!("'.{method}()' is not a method on an http client (try get / post / request / request_stream / get_many / timeout / max_response_body_bytes)"), span);
+                self.diags.error(format!("'.{method}()' is not a method on an http client (try get / post / request / request_http2 / request_stream / get_many / timeout / max_response_body_bytes)"), span);
                 err
             }
         }
@@ -74584,7 +74599,7 @@ impl<'a, 't> Checker<'a, 't> {
                 self.finalize_expr(url);
                 self.finalize_expr(body);
             }
-            ExprKind::HttpClientRequest { client, req } => {
+            ExprKind::HttpClientRequest { client, req, .. } => {
                 self.finalize_expr(client);
                 self.finalize_expr(req);
             }

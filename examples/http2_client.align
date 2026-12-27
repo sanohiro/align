@@ -1,0 +1,22 @@
+module main
+
+import std.cli
+import std.http
+
+// Print the final status and payload length of one verified HTTPS exchange.
+pub fn main(args: array<str>) -> Result<(), Error> {
+    command := cli.command("http2_client")
+    command.flag_str("url", "")
+    parsed := command.parse(args)?
+    url := parsed.get_str("url")
+    if url.len() == 0 { return Err(Error.Invalid) }
+
+    client := http.client()
+    client.timeout(10000000000)
+    client.max_response_body_bytes(4194304)
+    request := http.request("GET", url)
+    response := client.request_http2(request)?
+    print(response.status())
+    print(response.body().len())
+    return Ok(())
+}

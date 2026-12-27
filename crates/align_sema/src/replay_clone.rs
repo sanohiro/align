@@ -1549,7 +1549,8 @@ fn clone_expr_kind(clones: &mut ChildValues, kind: &ExprKind) -> Option<ExprKind
             url: boxed!(url),
             body: boxed!(body),
         },
-        ExprKind::HttpClientRequest { client, req } => ExprKind::HttpClientRequest {
+        ExprKind::HttpClientRequest { client, req, http2 } => ExprKind::HttpClientRequest {
+            http2: *http2,
             client: boxed!(client),
             req: boxed!(req),
         },
@@ -2608,6 +2609,7 @@ fn drop_expr_kind(kind: ExprKind, work: &mut Vec<DropWork>) {
         | ExprKind::HttpClientRequest {
             client: lhs,
             req: rhs,
+            ..
         }
         | ExprKind::HttpClientRequestStream {
             client: lhs,

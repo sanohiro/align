@@ -233,6 +233,12 @@ jobs:
             alignc align-repl libalign_runtime.a
             LICENSE-APACHE LICENSE-MIT README.md README.ja.md
           )
+          # Older tags predate the statically bundled HTTP/2 transport.
+          if grep -q '^name = "libnghttp2-sys"$' Cargo.lock; then
+            mkdir -p package/share/licenses/nghttp2
+            cp crates/align_runtime/data/nghttp2/COPYING \
+               crates/align_runtime/data/nghttp2/libnghttp2-sys-MIT package/share/licenses/nghttp2/
+          fi
           if [[ -x scripts/install-blake3.sh ]]; then
             cp "$RUNNER_TEMP/blake3/lib/libblake3.a" package/
             mkdir -p package/share/licenses
@@ -251,9 +257,11 @@ jobs:
             else
               shasum -a 256 package/alignc | awk '{ print $1 }' > "$RUNNER_TEMP/packaged-alignc.sha256"
             fi
-            ARCHIVE_MEMBERS+=(share)
           else
             echo "historical tag: prebuilt-cache release machinery is absent"
+          fi
+          if [[ -d package/share ]]; then
+            ARCHIVE_MEMBERS+=(share)
           fi
           tar -C package -czf "$ARTIFACT.tar.gz" "${ARCHIVE_MEMBERS[@]}"
 

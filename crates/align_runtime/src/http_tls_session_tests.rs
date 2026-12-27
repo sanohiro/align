@@ -616,3 +616,6 @@ fn full_and_fallback_handshakes_recheck_the_peer_before_sending_http() {
         );
     }
 }
+
+#[path = "http2_tests.rs"]
+mod http2_tests;

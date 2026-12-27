@@ -101,6 +101,7 @@ mod str_prims;
 pub use str_prims::*;
 mod crypto_asymmetric;
 mod http_tls;
+mod http2;
 pub use http_tls::align_rt_http_tls_client_new;
 mod crypto_digest;
 mod os_host;
@@ -23615,13 +23616,17 @@ unsafe fn tls_receive(
 ///
 /// # Safety
 /// Callers must eventually [`Conn::close`] the returned conn.
-unsafe fn http_tls_connect(host: &str, port: i64, timeout_ns: i64, policy: Option<&http_tls::Policy>) -> Result<Conn, i32> {
+unsafe fn http_tls_connect(host: &str, port: i64, timeout_ns: i64, policy: Option<&http_tls::Policy>, http2: bool) -> Result<Conn, i32> {
     if policy.is_some_and(|p| !p.evidence_current()) { return Err(AL_DENIED); }
     let ctx = policy.map_or_else(tls_client_ctx, |p| p.ctx.0);
     if ctx.is_null() {
         return Err(AL_CODE); // engine initialization failure
     }
     let fd = unsafe { http_connect_fd(host, port, timeout_ns) }?; // TCP first; connect errno → Error.Code
+    if http2 && timeout_ns > 0 && !unsafe { http_arm_conn_timeout(fd, timeout_ns) } {
+        unsafe { close(fd) };
+        return Err(AL_CODE);
+    }
     crypto_asymmetric::clear_errors();
     let ssl = unsafe { SSL_new(ctx) };
     if ssl.is_null() {
@@ -23661,22 +23666,26 @@ unsafe fn http_tls_connect(host: &str, port: i64, timeout_ns: i64, policy: Optio
             return fail(AL_CODE);
         }
     }
-    // OpenSSL returns zero on successful ALPN setup. A peer may omit protocol selection.
+    // HTTP/1.1 permits absent ALPN. HTTP/2 requires an exact h2 selection after verification.
     const ALPN_HTTP11: [u8; 9] = *b"\x08http/1.1";
-    if unsafe { SSL_set_alpn_protos(ssl, ALPN_HTTP11.as_ptr(), ALPN_HTTP11.len() as c_uint) } != 0 { return fail(AL_CODE); }
+    if http2 {
+        if unsafe { http_tls::align_tls_http2_setup(ssl) } != 1 { return fail(AL_CODE); }
+    } else if unsafe { SSL_set_alpn_protos(ssl, ALPN_HTTP11.as_ptr(), ALPN_HTTP11.len() as c_uint) } != 0 {
+        return fail(AL_CODE);
+    }
     // Arm the handshake I/O deadline on the (now blocking) fd BEFORE `SSL_connect` so a peer that
     // completes TCP then stalls the handshake times out rather than hanging (http.md "I/O timeouts").
     // `timeout_ns == 0` leaves the socket blocking, so the handshake is byte-identical to the
     // pre-timeout path. The subsequent request/response I/O re-applies this deadline per request in
     // `http_client_perform`.
-    if timeout_ns > 0 {
+    if !http2 && timeout_ns > 0 {
         unsafe { http_arm_conn_timeout(fd, timeout_ns) };
     }
     // Handshake. On failure, distinguish Denied (verify/host/cert) from Code (syscall) from Invalid
     // (alert/protocol) via `ssl_error_status`, which checks `SSL_get_verify_result` first. With a
     // deadline armed, a `WANT_*`/`SYSCALL` whose errno is `EAGAIN`/`EWOULDBLOCK` is that deadline
     // firing → `AL_TIMEOUT` (not a generic transport error).
-    let sessions = policy.filter(|p| p.resume);
+    let sessions = policy.filter(|p| !http2 && p.resume);
     if let Some(policy) = sessions {
         let status = policy.prepare_session(ssl);
         if status != 0 { return fail(status); }
@@ -23693,7 +23702,10 @@ unsafe fn http_tls_connect(host: &str, port: i64, timeout_ns: i64, policy: Optio
         let status = if timed_out { AL_TIMEOUT } else { unsafe { ssl_error_status(ssl, err, &e) } };
         return fail(status);
     }
-    if let Some(policy) = sessions {
+    if http2 {
+        let status = http_tls::verify_http2(ssl, policy);
+        if status != 0 { return fail(status); }
+    } else if let Some(policy) = sessions {
         let status = policy.verify_session(ssl);
         if status != 0 { return fail(status); }
     }
@@ -24192,17 +24204,18 @@ fn record_http_timeout_call(fd: i32, optname: i32, ns: i64, tv: &Timeval) {
     });
 }
 
-unsafe fn http_arm_conn_timeout(fd: i32, ns: i64) {
+unsafe fn http_arm_conn_timeout(fd: i32, ns: i64) -> bool {
     let tv = timeval_from_ns(ns);
     let tvp = &tv as *const Timeval as *const core::ffi::c_void;
     let len = core::mem::size_of::<Timeval>() as u32;
     unsafe {
         #[cfg(test)]
         record_http_timeout_call(fd, SO_RCVTIMEO, ns, &tv);
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, tvp, len);
+        let read = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, tvp, len);
         #[cfg(test)]
         record_http_timeout_call(fd, SO_SNDTIMEO, ns, &tv);
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, tvp, len);
+        let write = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, tvp, len);
+        read == 0 && write == 0
     }
 }
 
@@ -25152,7 +25165,7 @@ unsafe fn http_client_perform_stream(
             Some((fd, ssl)) => (Conn::from_parts(fd, ssl), true),
             None => {
                 let fresh = match scheme {
-                    HttpScheme::Https => unsafe { http_tls_connect(host, port, effective_timeout, client_ref.policy.as_ref()) },
+                    HttpScheme::Https => unsafe { http_tls_connect(host, port, effective_timeout, client_ref.policy.as_ref(), false) },
                     HttpScheme::Http => unsafe { http_connect_fd(host, port, effective_timeout) }
                         .map(|fd| Conn::Plain { fd }),
                 };
@@ -25680,7 +25693,11 @@ unsafe fn http_connect_fd(host: &str, port: i64, timeout_ns: i64) -> Result<i32,
     // macOS/BSD: suppress SIGPIPE per-socket (Linux uses MSG_NOSIGNAL on `send`, see `http_send_all`).
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     unsafe {
-        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on as *const i32 as *const core::ffi::c_void, core::mem::size_of::<i32>() as u32);
+        if setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on as *const i32 as *const core::ffi::c_void, core::mem::size_of::<i32>() as u32) != 0 {
+            let status = io_error_to_status(&std::io::Error::last_os_error());
+            close(fd);
+            return Err(status);
+        }
     }
     Ok(fd)
 }
@@ -25786,7 +25803,7 @@ unsafe fn http_client_perform(
             Some((fd, ssl)) => (Conn::from_parts(fd, ssl), true),
             None => {
                 let fresh = match scheme {
-                    HttpScheme::Https => unsafe { http_tls_connect(host, port, effective_timeout, client_ref.and_then(|c| c.policy.as_ref())) },
+                    HttpScheme::Https => unsafe { http_tls_connect(host, port, effective_timeout, client_ref.and_then(|c| c.policy.as_ref()), false) },
                     HttpScheme::Http => unsafe { http_connect_fd(host, port, effective_timeout) }.map(|fd| Conn::Plain { fd }),
                 };
                 match fresh {
@@ -50122,7 +50139,7 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
                 close_tls(ssl, fd);
             }
         });
-        let mut conn = unsafe { http_tls_connect("127.0.0.1", port as i64, 0, None) }.expect("verified TLS probe");
+        let mut conn = unsafe { http_tls_connect("127.0.0.1", port as i64, 0, None, false) }.expect("verified TLS probe");
         let ssl = match &mut conn {
             Conn::Tls { ssl, .. } => *ssl,
             Conn::Plain { .. } => panic!("https probe must produce TLS Conn"),

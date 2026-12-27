@@ -1492,7 +1492,7 @@ merely because its `Ty` matches.
 | `HttpClientTimeout` | `env[]; child[client,ns]`; `LocalHandle(HttpClient,client),i64; result Unit; client native state mutated without source mut; Pure`. |
 | `HttpClientGet` | `env[]; child[client,url]`; `HttpClient,Str; result ERR(HttpResponse); borrowed client/url, fresh owned response; Impure`. |
 | `HttpClientPost` | `env[]; child[client,url,body]`; `HttpClient,Str,byte-view; result ERR(HttpResponse); operands borrowed, fresh owned response; Impure`. |
-| `HttpClientRequest` | `env[]; child[client,req]`; `HttpClient,HttpRequest; result ERR(HttpResponse); client borrowed, req consumed once, fresh response; Impure`. |
+| `HttpClientRequest` | `env[http2: bool]; child[client,req]`; `HttpClient,HttpRequest; result ERR(HttpResponse); client borrowed, req consumed once, fresh response; Impure`. |
 | `HttpGetMany` | `env[]; child[client,urls,max_concurrency]`; `HttpClient,Slice(Str),i64; result ERR(DynResponseArray); inputs borrowed, deep-owned response array; Impure`. |
 | `HttpServe` | `env[shared]`; `child[host,port]`; `Str,i64; result ERR(HttpServer); shared selects SO_REUSEPORT only; new owned listener; Impure`. |
 | `HttpAccept` | `env[]; child[server]`; `HttpServer; result ERR(HttpRequestCtx); server borrowed, result owns accepted fd/request; Impure`. |
