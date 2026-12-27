@@ -2256,6 +2256,9 @@ pub unsafe extern "C" fn align_rt_fs_read_bytes_view(path: *const u8, path_len: 
     unsafe { fs_read_view_impl(path, path_len, arena, out, false) }
 }
 
+// Reuse validated byte lengths without allocating scratch before argument admission.
+const ARGS_INLINE_LENGTHS: usize = 32;
+
 /// Admit native argv as UTF-8 before building `main`'s owned `array<str>` header buffer.
 /// Returns 0 on success or `AL_INVALID` on invalid count, pointer shape, extent, or text.
 /// Zero argc succeeds without allocation. Error/empty output is canonical `{null,0}`.
@@ -2290,21 +2293,28 @@ pub unsafe extern "C" fn align_rt_args_build(argc: i32, argv: *const *const u8, 
     }
     let Some(bytes) = extent(core::mem::size_of::<AlignStr>()) else { return AL_INVALID };
     // Admit every entry, including argv[0], before the first allocation or publication.
+    let mut lengths = [0_i64; ARGS_INLINE_LENGTHS];
     for i in 0..n {
         let cstr = unsafe { *argv.add(i) };
         if cstr.is_null() {
             return AL_INVALID;
         }
         let text = unsafe { std::ffi::CStr::from_ptr(cstr.cast()) }.to_bytes();
-        if i64::try_from(text.len()).is_err() || !validate_utf8(text) {
+        let Ok(len) = i64::try_from(text.len()) else { return AL_INVALID };
+        if !validate_utf8(text) {
             return AL_INVALID;
+        }
+        if let Some(slot) = lengths.get_mut(i) {
+            *slot = len;
         }
     }
     let buf = align_rt_alloc(bytes).cast::<AlignStr>();
     for i in 0..n {
         let cstr = unsafe { *argv.add(i) };
-        // Stability and the complete first pass prove this length fits i64.
-        let len = unsafe { std::ffi::CStr::from_ptr(cstr.cast()) }.to_bytes().len() as i64;
+        let len = lengths.get(i).copied().unwrap_or_else(|| {
+            // Only the uncached tail needs another scan. The same stable strings passed admission.
+            unsafe { std::ffi::CStr::from_ptr(cstr.cast()) }.to_bytes().len() as i64
+        });
         unsafe { *buf.add(i) = AlignStr { ptr: cstr, len } };
     }
     unsafe { *out = AlignStr { ptr: buf.cast(), len: i64::from(argc) } };
@@ -20735,16 +20745,18 @@ pub unsafe extern "C" fn align_rt_cli_flag_f64(cmd: *mut CliCommand, name_ptr: *
     c.flags.push(CliFlag { name: cli_str_owned(name_ptr, name_len), kind: CliFlagKind::F64, default: CliDefault::F64(def) });
 }
 
-/// Set (or replace) a resolved value in the parse accumulator, so a repeated `--flag` keeps the last
-/// occurrence (the conventional last-wins rule).
-fn cli_set_value(values: &mut Vec<CliEntry>, name: &str, value: CliValue) -> Option<()> {
-    if let Some(slot) = values.iter_mut().find(|entry| entry.name == name) {
-        let count = slot.occurrences.checked_add(1)?;
-        slot.value = value;
-        slot.occurrences = count;
-    } else {
-        values.push(CliEntry { name: name.to_string(), value, occurrences: 1 });
-    }
+/// A clear bit rules out a duplicate. A hit still requires exact name equality.
+fn cli_name_bit(name: &[u8]) -> u64 {
+    let first = usize::from(name.first().copied().unwrap_or_default());
+    let last = usize::from(name.last().copied().unwrap_or_default());
+    1 << ((name.len() ^ (first << 2) ^ last) & 63)
+}
+
+/// The slot is already resolved. Count before replacing so overflow leaves it unchanged.
+fn cli_set_value(slot: &mut CliEntry, value: CliValue) -> Option<()> {
+    let count = slot.occurrences.checked_add(1)?;
+    slot.value = value;
+    slot.occurrences = count;
     Some(())
 }
 
@@ -20788,72 +20800,80 @@ pub unsafe extern "C" fn align_rt_cli_parse(cmd: *mut CliCommand, argv: *const A
     }
     let Ok(n) = safe_len(argv_len) else { return 1 };
     let argv_slice: &[AlignStr] = unsafe { safe_slice(argv, n as i64) };
-    let mut values: Vec<CliEntry> = Vec::new();
+    // Use the parsed table itself as registration-indexed scratch. Leave names and
+    // defaults unallocated until success. Zero occurrences still require a default.
+    // Wait until the first valid option (or default-only completion) to allocate.
+    let slots = || {
+        let mut values = Vec::with_capacity(c.flags.len());
+        values.resize_with(c.flags.len(), || CliEntry {
+            name: String::new(), value: CliValue::Bool(false), occurrences: 0,
+        });
+        values
+    };
+    let mut parsed = None;
 
-    // Skip `argv[0]` (the program name — the `main(args)` convention).
-    let mut i = 1usize;
-    while i < argv_slice.len() {
-        let tok = unsafe { bytes_view(argv_slice[i].ptr, argv_slice[i].len) };
-        // v1 grammar: every token is a `--flag` form. A bare / short token is rejected.
-        if tok.len() < 2 || &tok[..2] != b"--" {
+    // Skip argv[0]. A separate value consumes the next token verbatim, including "--...".
+    let mut tokens = argv_slice.iter().skip(1);
+    while let Some(arg) = tokens.next() {
+        let token = unsafe { bytes_view(arg.ptr, arg.len) };
+        let Some(body) = token.strip_prefix(b"--") else { return AL_INVALID };
+        let (name, attached) = match body.iter().position(|&b| b == b'=') {
+            Some(eq) => (&body[..eq], Some(&body[eq + 1..])),
+            None => (body, None),
+        };
+        let Some((index, flag)) = c.flags.iter().enumerate().find(|(_, flag)| flag.name.as_bytes() == name) else {
             return AL_INVALID;
-        }
-        let body = &tok[2..];
-        if let Some(eq) = body.iter().position(|&b| b == b'=') {
-            // `--name=value` (str/i64/f64 only — a bool takes no value).
-            let name = &body[..eq];
-            let val = &body[eq + 1..];
-            let Some(f) = c.flags.iter().find(|f| f.name.as_bytes() == name) else {
-                return AL_INVALID; // unknown flag
-            };
-            if f.kind == CliFlagKind::Bool {
-                return AL_INVALID; // a bool flag takes no `=value`
-            }
-            let Some(v) = cli_parse_value(f, val) else {
-                return AL_INVALID; // malformed number / non-UTF-8
-            };
-            if cli_set_value(&mut values, &f.name, v).is_none() { return AL_INVALID; }
-            i += 1;
+        };
+        let value = if flag.kind == CliFlagKind::Bool {
+            if attached.is_some() { return AL_INVALID; }
+            CliValue::Bool(true)
         } else {
-            // `--name` (bool) or `--name value` (str/i64/f64).
-            let Some(f) = c.flags.iter().find(|f| f.name.as_bytes() == body) else {
-                return AL_INVALID; // unknown flag
+            let bytes = match attached {
+                Some(bytes) => bytes,
+                None => {
+                    let Some(next) = tokens.next() else { return AL_INVALID };
+                    unsafe { bytes_view(next.ptr, next.len) }
+                }
             };
-            match f.kind {
-                CliFlagKind::Bool => {
-                    if cli_set_value(&mut values, &f.name, CliValue::Bool(true)).is_none() { return AL_INVALID; }
-                    i += 1;
-                }
-                CliFlagKind::Str | CliFlagKind::I64 | CliFlagKind::F64 => {
-                    // The value is the next token.
-                    if i + 1 >= argv_slice.len() {
-                        return AL_INVALID; // missing value
-                    }
-                    let val = unsafe { bytes_view(argv_slice[i + 1].ptr, argv_slice[i + 1].len) };
-                    let Some(v) = cli_parse_value(f, val) else {
-                        return AL_INVALID;
-                    };
-                    if cli_set_value(&mut values, &f.name, v).is_none() { return AL_INVALID; }
-                    i += 2;
-                }
-            }
-        }
+            let Some(value) = cli_parse_value(flag, bytes) else { return AL_INVALID };
+            value
+        };
+        let values = parsed.get_or_insert_with(slots);
+        if cli_set_value(&mut values[index], value).is_none() { return AL_INVALID; }
     }
 
-    // Fill in the default for every registered flag not seen on the command line.
-    for f in &c.flags {
-        if values.iter().any(|entry| entry.name == f.name) {
+    // Only the first registration can have an explicit value. Keep those slots
+    // in registration order, compacting across any shadowed duplicates in place.
+    let mut values = parsed.unwrap_or_else(slots);
+    let mut seen = 0_u64;
+    let mut unique = 0;
+    for (index, flag) in c.flags.iter().enumerate() {
+        let bit = cli_name_bit(flag.name.as_bytes());
+        if seen & bit != 0 && values[..unique].iter().any(|entry| entry.name == flag.name) {
             continue;
         }
-        let v = match &f.default {
-            CliDefault::Bool => CliValue::Bool(false),
-            CliDefault::Str(s) => CliValue::Str(s.clone()),
-            CliDefault::I64(x) => CliValue::I64(*x),
-            CliDefault::F64(x) => CliValue::F64(*x),
-        };
-        values.push(CliEntry { name: f.name.clone(), value: v, occurrences: 0 });
+        seen |= bit;
+        if index != unique {
+            values.swap(index, unique);
+        }
+        let entry = &mut values[unique];
+        unique += 1;
+        entry.name = flag.name.clone();
+        if entry.occurrences == 0 {
+            entry.value = match &flag.default {
+                CliDefault::Bool => CliValue::Bool(false),
+                CliDefault::Str(s) => CliValue::Str(s.clone()),
+                CliDefault::I64(x) => CliValue::I64(*x),
+                CliDefault::F64(x) => CliValue::F64(*x),
+            };
+        }
     }
 
+    values.truncate(unique);
+    // A parsed result can outlive a command with many duplicate registrations.
+    if unique < values.capacity() / 2 {
+        values.shrink_to_fit();
+    }
     unsafe { *out = Box::into_raw(Box::new(CliParsed { values })) };
     0
 }

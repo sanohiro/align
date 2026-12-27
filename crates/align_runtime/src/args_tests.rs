@@ -156,6 +156,49 @@ fn admission_borrows_bytes_and_allocates_only_after_complete_validation() {
             assert_eq!(text.to_bytes(), value, "Drop must preserve borrowed text");
         }
     }
+    // The inline prefix and rescanned tail must agree on lengths and borrowing.
+    let bad = CString::new(vec![0xff]).unwrap();
+    for n in [
+        ARGS_INLINE_LENGTHS - 1,
+        ARGS_INLINE_LENGTHS,
+        ARGS_INLINE_LENGTHS + 1,
+        ARGS_INLINE_LENGTHS * 2 + 1,
+    ] {
+        let texts: Vec<_> = (0..n)
+            .map(|i| CString::new("あ".repeat(i)).unwrap())
+            .collect();
+        let mut pointers: Vec<_> = texts.iter().map(|s| s.as_ptr().cast::<u8>()).collect();
+        let argc = i32::try_from(n).unwrap();
+        #[cfg(feature = "alloc-count")]
+        let (allocated, freed) = (align_rt_alloc_count(), align_rt_free_count());
+        let mut output = Owned(vacant());
+        assert_eq!(
+            unsafe { align_rt_args_build(argc, pointers.as_ptr(), &mut output.0) },
+            0
+        );
+        assert!(!output.0.ptr.is_null());
+        assert_eq!(output.0.len, i64::from(argc));
+        let views = unsafe { core::slice::from_raw_parts(output.0.ptr.cast::<AlignStr>(), n) };
+        for (text, view) in texts.iter().zip(views) {
+            assert_eq!(view.ptr, text.as_ptr().cast());
+            assert_eq!(view.len, i64::try_from(text.to_bytes().len()).unwrap());
+        }
+        drop(output);
+        for invalid in [bad.as_ptr().cast::<u8>(), core::ptr::null()] {
+            pointers[n - 1] = invalid;
+            let mut output = Owned(vacant());
+            assert_eq!(
+                unsafe { align_rt_args_build(argc, pointers.as_ptr(), &mut output.0) },
+                AL_INVALID
+            );
+            assert!(output.0.ptr.is_null() && output.0.len == 0);
+        }
+        #[cfg(feature = "alloc-count")]
+        {
+            assert_eq!(align_rt_alloc_count() - allocated, 1);
+            assert_eq!(align_rt_free_count() - freed, 1);
+        }
+    }
     // A repeated native pointer stays a repeated borrowed view, with one outer allocation.
     let aliases = [ordinary.as_ptr().cast::<u8>(); 2];
     let mut output = Owned(vacant());

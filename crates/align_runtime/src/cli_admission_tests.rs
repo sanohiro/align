@@ -230,18 +230,78 @@ fn cli_occurrences_follow_token_consumption_and_reset() {
 }
 
 #[test]
+fn cli_collisions_preserve_first_registration_and_last_value() {
+    // Same first and last bytes and length deliberately collide. The remaining
+    // distinct names must survive compaction across shadowed registrations.
+    assert_eq!(cli_name_bit(b"a00z"), cli_name_bit(b"a01z"));
+    for n in [1, 8, 21, 65, 97] {
+        let command = Command::new();
+        let names: Vec<_> = (0..n)
+            .rev()
+            .map(|i| match i {
+                0 => String::new(),
+                1 => "名".to_owned(),
+                2 => "flag\0".to_owned(),
+                3 => "flag".to_owned(),
+                _ => format!("a{i:02}z"),
+            })
+            .collect();
+        for (i, name) in names.iter().enumerate() {
+            command.float(name, f64::from(u32::try_from(i).unwrap()));
+            if i % 2 == 0 {
+                unsafe { align_rt_cli_flag_bool(command.0, name.as_ptr(), len(name.as_bytes())) };
+            }
+        }
+        let defaults = command.parse(&[]).unwrap();
+        // Every later registration is hidden, even with a different kind.
+        for name in names.iter().rev() {
+            unsafe { align_rt_cli_flag_bool(command.0, name.as_ptr(), len(name.as_bytes())) };
+        }
+        let duplicate_defaults = command.parse(&[b"prog"]).unwrap();
+        let mut args = vec!["prog".to_owned()];
+        for name in &names {
+            args.push(format!("--{name}=0"));
+        }
+        for (i, name) in names.iter().enumerate().rev() {
+            args.push(format!("--{name}"));
+            args.push((i + 1).to_string());
+        }
+        let mut tokens: Vec<_> = args.iter().map(|s| s.as_bytes()).collect();
+        let selected = command.parse(&tokens).unwrap();
+        tokens.push(b"--unknown");
+        assert!(matches!(command.parse(&tokens), Err(AL_INVALID)));
+        drop(command);
+        drop(tokens);
+        drop(args);
+        for (i, name) in names.iter().enumerate() {
+            let index = f64::from(u32::try_from(i).unwrap());
+            for p in [&defaults, &duplicate_defaults] {
+                assert_eq!(p.float(name), index);
+                assert_eq!(p.count(name), 0);
+            }
+            assert_eq!(selected.float(name), index + 1.0);
+            assert_eq!(selected.count(name), 2);
+        }
+        for p in [&defaults, &duplicate_defaults, &selected] {
+            let entries = unsafe { &(*p.0).values };
+            assert_eq!(entries.len(), n);
+            for (entry, name) in entries.iter().zip(&names) {
+                assert_eq!(&entry.name, name);
+            }
+        }
+    }
+}
+
+#[test]
 fn cli_count_overflow_keeps_existing_entry() {
-    let mut entries = vec![CliEntry {
+    let mut entry = CliEntry {
         name: "flag".into(),
         value: CliValue::I64(9),
         occurrences: i64::MAX - 1,
-    }];
-    assert_eq!(
-        cli_set_value(&mut entries, "flag", CliValue::I64(10)),
-        Some(())
-    );
-    assert_eq!(entries[0].occurrences, i64::MAX);
-    assert_eq!(cli_set_value(&mut entries, "flag", CliValue::I64(11)), None);
-    assert_eq!(entries[0].occurrences, i64::MAX);
-    assert!(matches!(entries[0].value, CliValue::I64(10)));
+    };
+    assert_eq!(cli_set_value(&mut entry, CliValue::I64(10)), Some(()));
+    assert_eq!(entry.occurrences, i64::MAX);
+    assert_eq!(cli_set_value(&mut entry, CliValue::I64(11)), None);
+    assert_eq!(entry.occurrences, i64::MAX);
+    assert!(matches!(entry.value, CliValue::I64(10)));
 }
