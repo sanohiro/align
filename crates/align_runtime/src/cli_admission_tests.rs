@@ -285,6 +285,8 @@ fn cli_collisions_preserve_first_registration_and_last_value() {
         for p in [&defaults, &duplicate_defaults, &selected] {
             let entries = unsafe { &(*p.0).values };
             assert_eq!(entries.len(), n);
+            // Three registrations of one name leave two unused slots before compaction.
+            assert!(entries.capacity() <= 2 * n, "retained capacity {} for {n} distinct flags", entries.capacity());
             for (entry, name) in entries.iter().zip(&names) {
                 assert_eq!(&entry.name, name);
             }

@@ -16,6 +16,10 @@ registers 21 flags. Voice and LLM also use native argument admission.
 | Control and identity | No changes to FFI, effects, entry signatures, Move, nulling, Drop, replacement, interface or cache format. Driver `argv_text`, `cli_argument_slices` and `cli_admission` cover generics, imports, array/slice spans, whole/per-unit execution, cache replay, eager exits, joins, loops and Result propagation. The existing runtime fingerprint covers source changes. |
 | Performance | Compare matched release builds on small and representative argument lists and registration sets. Separate native argument processing and CLI work from whole-process launch time. No portable timing threshold. |
 
+The implementation review identified an odd-capacity rounding error. Round
+half the capacity up before comparing. The collision test checks the retained
+capacity, including three registrations of one name.
+
 ## Local results
 
 On Apple M1, macOS, Rust 1.96.1, compare the release runtime at `d4d46791`

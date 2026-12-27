@@ -20871,7 +20871,7 @@ pub unsafe extern "C" fn align_rt_cli_parse(cmd: *mut CliCommand, argv: *const A
 
     values.truncate(unique);
     // A parsed result can outlive a command with many duplicate registrations.
-    if unique < values.capacity() / 2 {
+    if unique < values.capacity().div_ceil(2) {
         values.shrink_to_fit();
     }
     unsafe { *out = Box::into_raw(Box::new(CliParsed { values })) };
