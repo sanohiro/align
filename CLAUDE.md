@@ -151,7 +151,7 @@ internal checkpoint landed.
   does not require preflight or post-open code-review evidence; the PR wrappers
   mark the required status context as docs-only exempt. CI recomputes the same
   fail-closed tier with `scripts/pr-tier.sh` from the trusted base: a true
-  docs-only pull request skips the Linux/macOS compiler matrix and satisfies
+  docs-only pull request skips the Linux compiler matrix and satisfies
   the stable platform aggregate, while compiled prose, deletions, unknown
   paths, non-PR events, nightly, and release flows retain their full checks. A
   tooling-tier PR (leaf owner tests only) runs one Linux x86_64 compile-only
@@ -285,7 +285,10 @@ dir forces a near-full rebuild in both directions on every alternation. It respe
 `LLVM_CONFIG`, `LLVM_SYS_221_PREFIX`, and `LIBRARY_PATH` overrides. Repository
 shell scripts require Bash and must remain compatible with the macOS-provided
 Bash 3.2 and current Debian/Ubuntu Bash; do not invoke them through `sh`.
-Every Linux CI job sets `ALIGNC_LINKER=lld` and the macOS legs set `system`, so
+Full CI runs on Linux x86_64 and ARM64. Build on local Macs with
+`scripts/cargo.sh build --workspace`. Only the release workflow uses a hosted
+Mac to package Apple Silicon builds.
+Linux CI sets `ALIGNC_LINKER=lld` and the macOS release job sets `system`, so
 a missing `ld.lld` is a red build rather than a silent fallback to the slow
 system linker; locally an unset value fails open to `ld.lld` when the matched
 LLVM install has one (`docs/impl/21-build-perf-plan.md` item 2).

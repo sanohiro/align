@@ -74,9 +74,10 @@ CPU it stays one process with one thread. Splitting the CPU budget between both
 levels lets a long compiler suite overlap independent tests after the short
 binaries finish. Test selection, stress depths and failure reporting are unchanged.
 
-CI additionally builds release compiler/runtime artifacts and compiles and runs
-`examples/hello.align` on Linux x86-64, Linux ARM64, and Apple Silicon. This is
-the cross-platform packaged-command smoke path.
+Full PR and main CI run on Linux x86_64 and ARM64. ARM64 builds release
+artifacts and runs the packaged-command smoke test. Nightly covers that smoke
+test on x86_64. Ordinary macOS builds run locally. The versioned release
+workflow still builds and verifies the Apple Silicon distribution.
 
 Routine PR and nightly Cargo build, Clippy, and test phases use
 `scripts/run-quiet.sh`: output is captured and a successful phase prints one

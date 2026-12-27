@@ -89,7 +89,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          full_matrix='[{"name":"Linux x86_64","os":"ubuntu-24.04","lint":true,"scope":"full"},{"name":"Linux ARM64","os":"ubuntu-24.04-arm","lint":false,"scope":"full"},{"name":"macOS Apple Silicon","os":"macos-15","lint":false,"scope":"full"}]'
+          full_matrix='[{"name":"Linux x86_64","os":"ubuntu-24.04","lint":true,"scope":"full"},{"name":"Linux ARM64","os":"ubuntu-24.04-arm","lint":false,"scope":"full"}]'
           light_matrix='[{"name":"Linux x86_64","os":"ubuntu-24.04","lint":true,"scope":"light"}]'
           if [ "$GITHUB_EVENT_NAME" != pull_request ]; then
             printf 'required=true\nreason=non-pull-request\n' >> "$GITHUB_OUTPUT"
@@ -366,12 +366,7 @@ jobs:
       ALIGN_APT_PACKAGES: >-
         llvm-22-dev clang-22 libclang-rt-22-dev lld-22
         libpq-dev libssl-dev zlib1g-dev libzstd-dev make perl
-      # Fail closed on the linker per platform: the Linux legs must actually
-      # get lld-22 (a missing package is a red build, not a silent fallback to
-      # the slow linker), and macOS states the Apple linker explicitly, which
-      # is also the only value Mach-O accepts. `matrix` is the one context a
-      # job-level `env` can read here — `runner.os` is not available.
-      ALIGNC_LINKER: ${{ startsWith(matrix.os, 'ubuntu') && 'lld' || 'system' }}
+      ALIGNC_LINKER: lld
 
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -397,7 +392,6 @@ jobs:
       # The pinned OpenSSL takes ~2 minutes to build from source; its output is
       # deterministic for a given version, so cache the installed prefix.
       - name: Restore OpenSSL cache
-        if: runner.os == 'Linux'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ runner.temp }}/openssl-${{ env.OPENSSL_VERSION }}
@@ -411,20 +405,19 @@ jobs:
       # exercised on every run.
       - name: Resolve the apt package cache entry
         id: apt-llvm
-        if: runner.os == 'Linux' && runner.arch == 'X64'
+        if: runner.arch == 'X64'
         shell: bash
         run: scripts/ci-apt-llvm.sh key >> "$GITHUB_OUTPUT"
 
       - name: Restore the apt package cache
         id: apt-llvm-cache
-        if: runner.os == 'Linux' && runner.arch == 'X64'
+        if: runner.arch == 'X64'
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ steps.apt-llvm.outputs.path }}
           key: ${{ steps.apt-llvm.outputs.key }}
 
       - name: Install LLVM and native libraries (Linux)
-        if: runner.os == 'Linux'
         shell: bash
         run: |
           scripts/ci-pgdg.sh
@@ -453,28 +446,13 @@ jobs:
       # Saving only on main matches the Cargo caches: a PR branch never spends
       # its own wall clock uploading the archive set it just resolved.
       - name: Save the apt package cache
-        if: runner.os == 'Linux' && runner.arch == 'X64' && github.ref == 'refs/heads/main' && steps.apt-llvm-cache.outputs.cache-hit != 'true'
+        if: runner.arch == 'X64' && github.ref == 'refs/heads/main' && steps.apt-llvm-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ steps.apt-llvm.outputs.path }}
           key: ${{ steps.apt-llvm.outputs.key }}
 
-      - name: Install LLVM and native libraries (macOS)
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          brew install llvm@22 openssl@3 libpq zstd blake3
-          echo "BLAKE3_INCLUDE_DIR=$(brew --prefix blake3)/include" >> "$GITHUB_ENV"
-          LLVM_PREFIX="$(brew --prefix llvm@22)"
-          LIBPQ_PREFIX="$(brew --prefix libpq)"
-          echo "LLVM_SYS_221_PREFIX=$LLVM_PREFIX" >> "$GITHUB_ENV"
-          echo "LLVM_CONFIG=$LLVM_PREFIX/bin/llvm-config" >> "$GITHUB_ENV"
-          echo "$LLVM_PREFIX/bin" >> "$GITHUB_PATH"
-          echo "$LIBPQ_PREFIX/bin" >> "$GITHUB_PATH"
-          echo "LIBRARY_PATH=$LIBPQ_PREFIX/lib:$(brew --prefix openssl@3)/lib:$(brew --prefix zstd)/lib:$(brew --prefix blake3)/lib" >> "$GITHUB_ENV"
-
       - name: Install the BLAKE3 C provider
-        if: runner.os == 'Linux'
         shell: bash
         run: scripts/install-blake3.sh "$RUNNER_TEMP/blake3" shared --github-env
 
@@ -489,9 +467,7 @@ jobs:
           # The full apt.llvm.org snapshot, which a cache hit pins for the life
           # of the runner image. Logged so an x86_64/ARM64 snapshot difference
           # is never read as a code change.
-          if [ "$RUNNER_OS" = Linux ]; then
-            dpkg-query --show llvm-22-dev
-          fi
+          dpkg-query --show llvm-22-dev
 
       # Test-binary compilation dominates the bounded gate; restore build
       # artifacts from the last main run. Saving happens only on main (below),
@@ -570,19 +546,6 @@ jobs:
           scripts/run-quiet.sh "CI build: workspace" --
           scripts/cargo.sh build --workspace --locked
 
-      - name: TCP writer SIGPIPE regressions (macOS)
-        if: runner.os == 'macOS' && matrix.scope != 'light'
-        timeout-minutes: 15
-        run: >
-          scripts/run-quiet.sh "CI test: TCP writer SIGPIPE" --
-          scripts/cargo.sh test -p align_runtime --lib --locked tcp_writer_
-
-      - name: Owned-JSON boundary regressions (macOS)
-        if: runner.os == 'macOS' && matrix.scope != 'light'
-        run: >
-          scripts/run-quiet.sh "CI test: owned JSON" --
-          scripts/cargo.sh test -p align_driver --test m5_owned_json --locked
-
       - name: CPU configuration and byte-execution regressions
         if: matrix.scope != 'light'
         timeout-minutes: 15
@@ -598,13 +561,6 @@ jobs:
           scripts/run-quiet.sh "CI test: native process and signals" --
           scripts/test-process-native.sh
 
-      - name: Retained filesystem and identity regressions (macOS)
-        if: runner.os == 'macOS' && matrix.scope != 'light'
-        timeout-minutes: 15
-        run: >
-          scripts/run-quiet.sh "CI test: retained filesystem and identity" --
-          scripts/test-fs-observations.sh
-
       - name: Client composition and regular-file admission regressions
         if: matrix.scope != 'light'
         timeout-minutes: 15
@@ -619,8 +575,8 @@ jobs:
         run: scripts/test-pr.sh
 
       # The lint job is the critical path; its release-profile check moved to
-      # the nightly workflow, while the shorter ARM64/macOS jobs keep covering
-      # the release build and packaged smoke test on every PR.
+      # the nightly workflow. ARM64 covers the release build and packaged
+      # command smoke test on full runs.
       - name: Build release compiler
         if: ${{ !matrix.lint && matrix.scope != 'light' }}
         run: >

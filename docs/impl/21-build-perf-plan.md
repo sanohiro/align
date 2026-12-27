@@ -2409,7 +2409,7 @@ frontend results, objects, and ThinLTO bitcode, never the linked executable —
 so no cache key changes and no entry is invalidated.
 
 **CI fails closed.** Every Linux job (both `ci.yml` jobs, `nightly.yml`,
-`release.yml`) sets `ALIGNC_LINKER=lld`, and the macOS legs set `system`. A
+`release.yml`) sets `ALIGNC_LINKER=lld`, and the macOS release job sets `system`. A
 disappearing `lld-22` is then a red build rather than a silent return to the
 slow linker, which the fail-open default would otherwise hide — the one
 failure mode of fail-open is that nobody notices.
@@ -2656,11 +2656,13 @@ trusted `db-scope` job's "Classify platform build scope" step computes from
 the *trusted* copy of `pr-tier.sh` (`origin/main`'s, never the PR's own) via a
 `declare -F pr_tier_platform_scope` guard — a trusted base that predates this
 function falls back to `full`, reason `classifier-bootstrap`, exactly like the
-existing docs-only bootstrap arm. `light` keeps only the Linux x86_64 leg,
+existing docs-only bootstrap arm. Full runs use Linux x86_64 and Linux ARM64.
+Routine macOS builds run locally. The Apple Silicon distribution remains in
+`release.yml`. `light` keeps only the Linux x86_64 leg,
 with `scope: light` in its matrix entry; the per-platform regression steps
 ("CPU configuration and byte-execution regressions", "Native process and
 signal regressions", "Client composition and regular-file admission
-regressions", every macOS-only regression step, "Build release compiler", and
+regressions", "Build release compiler", and
 "Smoke test packaged command") gate on `matrix.scope != 'light'`. "Lint",
 "Lint ratchet", "Build compiler and runtime", and "Bounded PR test gate" still
 run; the gate step passes `ALIGN_GATE_BUILD_ONLY=1` in `light` scope, and
