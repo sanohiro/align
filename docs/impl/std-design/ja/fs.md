@@ -584,7 +584,7 @@ Copy 直和 `fs.entry_kind` はペイロードなしの Regular、Directory、Sy
 
 Linux では `/proc/self/fd` 経由の inotify を使うため procfs にアクセスできる必要がある。
 macOS では kqueue を使う。定期走査により通知を取りこぼしても持続する変化を検出する。
-順序、割り当て、失敗の規則は[監視の台帳](../277-fs-watch.md)を参照。
+順序、割り当て、失敗の規則は[監視の台帳](../../277-fs-watch.md)を参照。
 
 次の例は空の作業用ディレクトリで実行する。`item` を作成し、`created`、`4` の順に出力する。
 

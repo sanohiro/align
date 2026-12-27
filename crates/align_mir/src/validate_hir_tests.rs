@@ -22656,7 +22656,7 @@ fn watch_mir_ownership() -> Result<(), String> {
         assert_body_entrypoints_empty("watch kind", &bad);
     }
     for name in ["start", "step"] {
-        for mutation in 0..if name == "step" { 6 } else { 3 } {
+        for mutation in 0usize..if name == "step" { 10 } else { 6 } {
             let mut bad = base.clone();
             let f = bad.fns.iter_mut().find(|f| f.name.as_str() == name).ok_or("watch call")?;
             let (block, position, out) = f.blocks.iter_mut().find_map(|block| {
@@ -22677,12 +22677,38 @@ fn watch_mir_ownership() -> Result<(), String> {
                     f.value_tys.push(f.slots[out as usize]);
                     success.stmts.push(Stmt::Let(extra, Rvalue::Load(out)));
                 }
-                3 => block.stmts.insert(position, Stmt::Drop(f.params[0])),
-                4 => block.stmts.insert(position, Stmt::NullStructField(out, 0)),
+                3 | 4 => {
+                    // Keep the entire successful transfer intact, then reuse one of its values.
+                    let success_index = *yes as usize;
+                    let success = &mut f.blocks[success_index];
+                    let Stmt::Let(value, _) = &success.stmts[mutation - 3] else {
+                        return Err("success value".into());
+                    };
+                    success.stmts.push(Stmt::DropValue(Operand::Value(*value)));
+                }
+                5 => {
+                    let predicate = block.stmts.get(position + 1).ok_or("status test")?.clone();
+                    block.stmts.push(predicate);
+                }
+                6 => block.stmts.insert(position, Stmt::Drop(f.params[0])),
+                7 => block.stmts.insert(position, Stmt::NullStructField(out, 0)),
                 _ => {
                     let load = block.stmts[..position].iter().rposition(|s| matches!(s,
                         Stmt::Let(_, Rvalue::Load(slot)) if *slot == f.params[0])).ok_or("watcher load")?;
-                    block.stmts.insert(load, Stmt::DropFlagInit(f.params[0]));
+                    if mutation == 8 {
+                        block.stmts.insert(load, Stmt::DropFlagInit(f.params[0]));
+                    } else {
+                        let owner = f.params[0];
+                        let value = u32::try_from(f.value_tys.len()).map_err(|_| "value count")?;
+                        f.value_tys.push(f.slots[owner as usize]);
+                        let alias = u32::try_from(f.value_tys.len()).map_err(|_| "value count")?;
+                        f.value_tys.push(f.slots[owner as usize]);
+                        block.stmts.splice(load..load, [
+                            Stmt::Let(value, Rvalue::Load(owner)),
+                            Stmt::Let(alias, Rvalue::Use(Operand::Value(value))),
+                            Stmt::DropValue(Operand::Value(alias)),
+                        ]);
+                    }
                 }
             }
             assert!(crate::producer::validate_mir_producers(&bad).is_err(), "whole {name} {mutation}");
