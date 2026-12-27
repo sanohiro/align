@@ -61,6 +61,7 @@ pub(super) fn validate(function: &Function) -> Result<(), ProducerError> {
         ))
     };
     let mut outputs = HashSet::new();
+    let mut publications = HashSet::new();
     let mut success_blocks = HashMap::new();
     let mut sources = HashMap::new();
     let mut tracked = BTreeSet::new();
@@ -97,6 +98,20 @@ pub(super) fn validate(function: &Function) -> Result<(), ProducerError> {
                         Operand::Const(Const::Int(0, ty))))
                         if condition == test && status == id && *ty == super::status_ty()
                 )) { return Err(fail()); }
+                // A private slot alone does not guarantee a single ownership transfer.
+                // Match emit_open_handle_result, then check both SSA uses globally below.
+                let success = function.blocks.get(*yes as usize).ok_or_else(&fail)?;
+                let [
+                    Stmt::Let(payload, Rvalue::Load(slot)),
+                    Stmt::Let(result, Rvalue::ResultOk(Operand::Value(input))),
+                    Stmt::Store(_, Operand::Value(stored)),
+                    ..
+                ] = success.stmts.as_slice() else { return Err(fail()) };
+                if slot != out || input != payload || stored != result
+                    || !publications.insert(*payload) || !publications.insert(*result)
+                {
+                    return Err(fail());
+                }
                 success_blocks.insert(*out, (block.id, *yes));
                 tracked.extend(owner);
                 tracked.extend(buffer);
@@ -106,7 +121,12 @@ pub(super) fn validate(function: &Function) -> Result<(), ProducerError> {
     if outputs.is_empty() {
         return Ok(());
     }
-    let private = |op: &Operand| borrowed_root(op).is_none_or(|slot| !outputs.contains(&slot));
+    let mut used = HashSet::new();
+    let mut private = |op: &Operand| match op {
+        Operand::Value(id) if publications.contains(id) => used.insert(*id),
+        _ => borrowed_root(op).is_none_or(|slot| !outputs.contains(&slot)),
+    };
+    let mut aliases = HashMap::<ValueId, Vec<ValueId>>::new();
     let mut loads = HashMap::<ValueId, Slot>::new();
     let mut transferred = HashSet::new();
     let mut predecessors = HashMap::<_, BTreeSet<_>>::new();
@@ -114,16 +134,19 @@ pub(super) fn validate(function: &Function) -> Result<(), ProducerError> {
         for next in crate::byte_ranges::successors(&block.term) {
             predecessors.entry(next).or_default().insert(block.id);
         }
-        if !block.term.operands_satisfy(&mut |op| private(op)) {
+        if !block.term.operands_satisfy(&mut private) {
             return Err(fail());
         }
         for stmt in &block.stmts {
             if modified_slot(stmt).is_some_and(|slot| outputs.contains(&slot))
-                || !stmt.operands_satisfy(&mut |op| private(op))
+                || !stmt.operands_satisfy(&mut private)
             {
                 return Err(fail());
             }
             match stmt {
+                Stmt::Let(alias, Rvalue::Use(Operand::Value(source))) => {
+                    aliases.entry(*source).or_default().push(*alias);
+                }
                 Stmt::Let(value, Rvalue::Load(slot)) => {
                     loads.insert(*value, *slot);
                     if let Some((_, success)) = success_blocks.get(slot)
@@ -146,7 +169,7 @@ pub(super) fn validate(function: &Function) -> Result<(), ProducerError> {
         }
     }
 
-    if transferred != outputs
+    if used != publications || transferred != outputs
         || success_blocks.values().any(|(source, target)| {
             *target == function.entry
                 || predecessors
@@ -155,6 +178,21 @@ pub(super) fn validate(function: &Function) -> Result<(), ProducerError> {
         })
     {
         return Err(fail());
+    }
+
+    // Follow transparent copies independently of block order. All definitions,
+    // including auxiliary results, are unique under validate_operand_availability.
+    let mut work: Vec<_> = loads.keys().copied().collect();
+    while let Some(source) = work.pop() {
+        if let Some(copies) = aliases.remove(&source) {
+            let root = loads.get(&source).copied().ok_or_else(&fail)?;
+            for copy in copies {
+                if loads.insert(copy, root).is_some() {
+                    return Err(fail());
+                }
+                work.push(copy);
+            }
+        }
     }
 
     // Must-initialization: merge by intersection. A zeroed or dropped owner is never a
@@ -193,7 +231,12 @@ pub(super) fn validate(function: &Function) -> Result<(), ProducerError> {
                     }
                     seen.insert(*id);
                 }
-                Stmt::Store(slot, _) if tracked.contains(slot) => {
+                Stmt::Store(slot, source) if tracked.contains(slot) => {
+                    if let Operand::Value(value) = source
+                        && loads.get(value) == Some(slot) && !live.contains(slot)
+                    {
+                        return Err(fail());
+                    }
                     live.insert(*slot);
                 }
                 Stmt::Let(_, rv) => {

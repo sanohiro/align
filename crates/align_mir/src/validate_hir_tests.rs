@@ -22570,7 +22570,7 @@ fn unix_socket_contracts() -> Result<(), String> {
         assert!(!body_core_metadata_is_valid(&forged), "wrong operation {name}");
         let emitted = whole.fns.iter().filter(|f| f.name.as_str() == name).map(|f| f.name.clone()).collect();
         assert!(crate::producer::validate_partition_resource_rvalues(&whole, &emitted).is_ok());
-        for mode in 0..6 {
+        for mode in 0..if name == "take" { 12 } else { 10 } {
             let mut m = whole.clone();
             let f = m.fns.iter_mut().find(|f| f.name.as_str() == name).ok_or("function")?;
             let (block, index, out) = f.blocks.iter_mut().find_map(|b| {
@@ -22592,6 +22592,32 @@ fn unix_socket_contracts() -> Result<(), String> {
                 4 => {
                     let Stmt::Let(_, Rvalue::UnixSocket { input, .. }) = &mut block.stmts[index] else { return Err("input".into()) };
                     *input = Operand::Const(Const::Bool(false));
+                }
+                6 => {
+                    let Term::Branch(Operand::Value(test), ..) = block.term else { return Err("predicate".into()) };
+                    block.stmts.push(Stmt::Let(test, Rvalue::Use(Operand::Const(Const::Bool(true)))));
+                }
+                7..=9 => {
+                    let Term::Branch(_, yes, _) = block.term else { return Err("success".into()) };
+                    let success = &mut f.blocks[yes as usize];
+                    let Stmt::Let(id, _) = success.stmts[usize::from(mode == 9)] else { return Err("transfer".into()) };
+                    success.stmts.insert(if mode == 7 { 1 } else { 3 }, Stmt::DropValue(Operand::Value(id)));
+                }
+                10 | 11 => {
+                    let slot = f.params[0];
+                    let pos = block.stmts.iter().position(|s| matches!(s, Stmt::Let(_, Rvalue::Load(s)) if *s == slot))
+                        .ok_or("receiver load")?;
+                    let first = ValueId::try_from(f.value_tys.len()).map_err(|_| "value count")?;
+                    f.value_tys.extend([Ty::UnixListener; 2]);
+                    let mut extra = vec![
+                        Stmt::Let(first, Rvalue::Load(slot)),
+                        Stmt::Let(first + 1, Rvalue::Use(Operand::Value(first))),
+                        Stmt::DropValue(Operand::Value(first + 1)),
+                    ];
+                    if mode == 11 {
+                        extra.push(Stmt::Store(slot, Operand::Value(first)));
+                    }
+                    block.stmts.splice(pos..pos, extra);
                 }
                 _ => {
                     let Term::Branch(_, yes, _) = block.term else { return Err("success".into()) };
