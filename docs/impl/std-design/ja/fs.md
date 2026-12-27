@@ -567,7 +567,8 @@ Copy 直和 `fs.entry_kind` はペイロードなしの Regular、Directory、Sy
 同じ規則でシンボリックリンクをたどらずにディレクトリを保持し、直下を走査して
 初期状態を記録する。排他的な `watcher.next() -> Result<fs.watch_event, Error>`
 は変化を 1 件観測するまでブロックする。所有するローカル変数、または `borrow mut`
-で受けた変数から呼ぶ。通常の Move レコードは順に `path: array<u8>`（監視器とは
+で受けた変数から呼ぶ。`borrow mut` のヘルパーへ渡す場合は呼び出し元で
+`mut` を付けて変数を宣言する。通常の Move レコードは順に `path: array<u8>`（監視器とは
 独立して所有する生のベース名）と `kind: fs.watch_kind` を持つ。Copy 直和の
 バリアントはペイロードなしの Created、Modified、Removed の順である。
 両操作は Impure。next のネイティブエラーは終端状態となり、以降も同じエラーを返す。

@@ -656,6 +656,8 @@ observed change. The ordinary Move record holds `path: array<u8>` (a raw
 basename owned independently of the watcher) followed by `kind: fs.watch_kind`,
 a Copy sum with payload-free Created, Modified and Removed cases in that order.
 Both calls are Impure. Native failure during next is terminal and cached.
+An owned watcher can call next directly. To pass it to a helper taking
+`borrow mut`, declare the binding with `mut`.
 Changes can coalesce or disappear between observations. No initial events,
 recursion, symlink traversal or complete history are provided.
 

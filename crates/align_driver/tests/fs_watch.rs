@@ -149,7 +149,7 @@ fn round_trip() {
 fn observe(borrow mut w: fs.watcher) -> Result<fs.watch_event, Error> = w.next()
 fn main() -> Result<(), Error> {
     first := {
-        watcher := fs.watch(".")?
+        mut watcher := fs.watch(".")?
         fs.write_file("item", "one")?
         created := arena { observe(watcher)? }
         fs.write_file("item", "changed")?
@@ -239,7 +239,7 @@ pub fn created(kind: fs.watch_kind) -> bool = match kind { Created => true, _ =>
             r#"import std.fs
 import helper
 fn main() -> Result<(), Error> {
-    w := helper.open(1)?
+    mut w := helper.open(1)?
     fs.write_file("a", "hello")?
     event := helper.read(w)?
     print(helper.created(event.kind))
