@@ -24,6 +24,9 @@
 //! `build_and_run` test (here and in `m11_compress`/`m11_crypto`/`m11_http`) fails to link.
 
 mod common;
+#[cfg(unix)]
+#[path = "helpers/owned_fixture.rs"]
+mod owned_fixture;
 use common::*;
 
 use align_driver::{link_command_args, order_link_libs, LinkPlan, Linker, ObjectFormat, Profile};
@@ -147,10 +150,11 @@ fn pure_program_argv_carries_no_gated_library() {
     }
 }
 
-/// A program that uses a gated feature passes exactly that feature's libraries — no more. The
-/// closure is a superset by design (the single-member runtime co-locates crypto with compress), so
-/// this pins the exact expected argv rather than merely "contains". Order is argv order, which is
-/// MIR first-seen order and is load bearing: `-l` resolves left to right.
+const CRYPTO: &str = "import std.crypto\nfn main() -> Result<(), Error> {\n  h := crypto.sha256(\"hi\")\n  print(h.len() as i64)\n  return Ok(())\n}\n";
+
+const HTTPS: &str = "import std.http\nfn main() -> Result<(), Error> {\n  client := http.client()\n  r := client.get(\"https://example.com\")?\n  print(r.status())\n  return Ok(())\n}\n";
+
+/// Pin the exact dependent-first order even when a linker prunes unused libraries.
 #[test]
 fn gated_feature_argv_is_exactly_its_capability_closure() {
     let gzip = "import std.compress\nfn main() -> Result<(), Error> {\n  c := compress.gzip_compress(\"aaaaaaaa\", 6)?\n  print(c.len() as i64)\n  return Ok(())\n}\n";
@@ -164,13 +168,32 @@ fn gated_feature_argv_is_exactly_its_capability_closure() {
     let zstd = "import std.compress\nfn main() -> Result<(), Error> {\n  c := compress.zstd_compress(\"aaaaaaaa\", 6)?\n  print(c.len() as i64)\n  return Ok(())\n}\n";
     assert_eq!(gated_link_argv("argv-zstd", zstd, ObjectFormat::Elf), ["-lzstd"]);
 
-    // Crypto pulls the compress libraries with it, but NOT libssl — the exact equality is what
-    // says so; libssl belongs to the HTTPS client path alone, one line down.
-    let crypto = "import std.crypto\nfn main() -> Result<(), Error> {\n  h := crypto.sha256(\"hi\")\n  print(h.len() as i64)\n  return Ok(())\n}\n";
-    assert_eq!(gated_link_argv("argv-crypto", crypto, ObjectFormat::Elf), ["-lcrypto", "-lzstd", "-lz"]);
+    for format in [ObjectFormat::Elf, ObjectFormat::MachO] {
+        assert_eq!(gated_link_argv("argv-crypto", CRYPTO, format), ["-lcrypto"]);
+        assert_eq!(gated_link_argv("argv-https", HTTPS, format), ["-lssl", "-lcrypto"]);
 
-    let https = "import std.http\nfn main() -> Result<(), Error> {\n  client := http.client()\n  r := client.get(\"https://example.com\")?\n  print(r.status())\n  return Ok(())\n}\n";
-    assert_eq!(gated_link_argv("argv-https", https, ObjectFormat::Elf), ["-lssl", "-lcrypto", "-lzstd", "-lz"]);
+        // Request exactly one codec alongside OpenSSL. The two capabilities must stay independent.
+        for (codec, flag) in [("gzip", "-lz"), ("zstd", "-lzstd")] {
+            let source = format!(
+                r#"import std.crypto
+import std.compress
+fn main() -> Result<(), Error> {{
+  bytes := compress.{codec}_compress("payload", 6)?
+  h := crypto.sha256(bytes.bytes())
+  print(h.len())
+  return Ok(())
+}}
+"#
+            );
+            assert_eq!(gated_link_argv("argv-mixed", &source, format), ["-lcrypto", flag]);
+        }
+        let explicit = HTTPS.replace(
+            "fn main",
+            r#"extern "C" link("z") {}
+fn main"#,
+        );
+        assert_eq!(gated_link_argv("argv-explicit", &explicit, format), ["-lz", "-lssl", "-lcrypto"]);
+    }
 }
 
 #[test]
@@ -199,11 +222,8 @@ fn zstd_requests_only_libzstd() {
 }
 
 #[test]
-fn crypto_requests_crypto_and_the_compress_libs() {
-    // The single-member runtime co-locates crypto with compress, so `--gc-sections` cannot drop the
-    // compress libraries once crypto is used (see `align_mir::Capability`). The mapping is a superset.
-    let src = "import std.crypto\nfn main() -> Result<(), Error> {\n  h := crypto.sha256(\"hi\")\n  print(h.len() as i64)\n  return Ok(())\n}\n";
-    assert_eq!(gated_link_libs("cap-crypto", src), vec!["crypto".to_string(), "z".to_string(), "zstd".to_string()]);
+fn crypto_requests_only_libcrypto() {
+    assert_eq!(gated_link_libs("cap-crypto", CRYPTO), ["crypto"]);
 }
 
 #[test]
@@ -211,7 +231,7 @@ fn asymmetric_crypto_uses_the_same_capability_link_boundary() {
     let src = "import std.crypto\nfn main() -> Result<(), Error> {\n  key := crypto.ed25519_public_key_from_jwk(\"01234567890123456789012345678901\")?\n  print(crypto.ed25519_verify(key, \"message\", \"0123456789012345678901234567890123456789012345678901234567890123\")?)\n  return Ok(())\n}\n";
     assert_eq!(
         gated_link_libs("cap-crypto-asymmetric", src),
-        vec!["crypto".to_string(), "z".to_string(), "zstd".to_string()],
+        ["crypto"],
     );
 }
 
@@ -232,7 +252,7 @@ fn asymmetric_key_drop_paths_retain_the_crypto_link_boundary() {
         let src = format!("import std.crypto\n{declaration}fn main() -> i32 = 0\n");
         assert_eq!(
             gated_link_libs(&format!("cap-crypto-key-drop-{label}"), &src),
-            vec!["crypto".to_string(), "z".to_string(), "zstd".to_string()],
+            ["crypto"],
             "{label} key carrier Drop must retain libcrypto",
         );
     }
@@ -240,12 +260,10 @@ fn asymmetric_key_drop_paths_retain_the_crypto_link_boundary() {
 
 #[test]
 fn http_client_requests_the_full_tls_set() {
-    // Any HTTP client use may hit the TLS path (the scheme is a runtime decision) → ssl + crypto,
-    // transitively the compress libraries.
-    let src = "import std.http\nfn main() -> Result<(), Error> {\n  client := http.client()\n  r := client.get(\"https://example.com\")?\n  print(r.status())\n  return Ok(())\n}\n";
+    // Any HTTP client use may hit the TLS path. The scheme is a runtime decision.
     assert_eq!(
-        gated_link_libs("cap-https", src),
-        vec!["crypto".to_string(), "ssl".to_string(), "z".to_string(), "zstd".to_string()]
+        gated_link_libs("cap-https", HTTPS),
+        ["crypto", "ssl"]
     );
 }
 
@@ -364,27 +382,42 @@ fn gzip_binary_links_libz_and_not_the_others() {
     );
 }
 
+#[cfg(unix)]
 #[test]
-fn crypto_binary_links_the_superset_and_not_ssl() {
-    if !backend_available() || !cc_available() || !can_link(&["crypto", "z", "zstd"]) {
-        return;
-    }
-    let Some(readobj) = llvm_readobj() else { return };
-    // Mirrors `crypto_requests_crypto_and_the_compress_libs` at the binary level: the capability
-    // closure passes `-lcrypto -lz -lzstd` (the single-member runtime co-locates crypto with
-    // compress), and the *called* engine must survive to the dependency list while libssl — which
-    // only the HTTPS client path pulls in — is never passed at all and so can never appear.
-    //
-    // libz/libzstd are deliberately NOT asserted either way. Whether an unused passed library
-    // becomes a `DT_NEEDED` is an `--as-needed` precision difference between linkers, not a
-    // contract: GNU `ld` records both here, `ld.lld` records neither because dead-section removal
-    // left no live reference to them (`docs/impl/21-build-perf-plan.md` item 2). Pinning either
-    // answer would pin the linker instead of the capability mapping.
-    let src = "import std.crypto\nfn main() -> Result<(), Error> {\n  h := crypto.sha256(\"hi\")\n  print(h.len() as i64)\n  return Ok(())\n}\n";
-    let exe = build_exe("cap-bin-crypto", src);
-    let libs = needed_libs(&readobj, &exe.exe);
-    assert!(libs.iter().any(|l| is_lib(l, "crypto")), "crypto binary must link libcrypto, got {libs:?}");
-    assert!(!libs.iter().any(|l| is_lib(l, "ssl")), "crypto binary must not link libssl, got {libs:?}");
+fn openssl_link_closure_survives_cache_reuse_and_native_link() {
+    use align_driver::{CacheContext, NativeLibrary, UnitReuse, build_package};
+    owned_fixture::run("openssl_link_closure_survives_cache_reuse_and_native_link", |stage| {
+        let entry = stage.join("main.align");
+        let cache = CacheContext::at(stage.join("cache"));
+        for (name, src, required) in [
+            ("cap-bin-crypto", CRYPTO, &["crypto"][..]),
+            ("cap-bin-https", HTTPS, &["ssl", "crypto"][..]),
+        ] {
+            std::fs::write(&entry, src).unwrap();
+            for warm in [false, true] {
+                let mut sm = SourceMap::new();
+                let build = build_package(&mut sm, &entry.display().to_string(), src, &cache, UnitReuse::Allowed);
+                assert!(!build.diags.has_errors(), "{}", align_driver::format_diagnostics(&sm, &build.diags));
+                assert_eq!(build.units.len(), 1);
+                let unit = &build.units[0];
+                assert_eq!(unit.is_reused(), warm);
+                assert_eq!(unit.link_libs.iter().map(NativeLibrary::name).collect::<Vec<_>>(), required);
+            }
+            if !backend_available() || !cc_available() || !can_link(required) {
+                continue;
+            }
+            let Some(readobj) = llvm_readobj() else { continue };
+            let exe = build_exe(name, src);
+            let libs = needed_libs(&readobj, &exe.exe);
+            for library in ["crypto", "ssl", "zstd", "z"] {
+                assert_eq!(
+                    libs.iter().any(|l| is_lib(l, library)),
+                    required.contains(&library),
+                    "{name}: unexpected dependency set {libs:?}",
+                );
+            }
+        }
+    });
 }
 
 // No request or network operation: the constructor and Drop-only consumer must each
@@ -421,7 +454,7 @@ fn http_client_drop_capability_matrix() {
     );
     assert!(gated_link_libs("unused-http-import", "import std.http\nfn main() {}\n").is_empty());
     let project = ClientLinkProject::new(&main, &helper);
-    let tls = ["crypto", "ssl", "z", "zstd"];
+    let tls = ["crypto", "ssl"];
     for unit in [false, true] {
         let mut sm = SourceMap::new();
         let programs = if unit {

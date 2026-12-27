@@ -1930,6 +1930,10 @@ historical capability boundary, not the current allocation point.
 
 ## HTTP client Drop capability closure
 
+[Plan 276](276-runtime-footprint.md) keeps all keyed and unkeyed ABI rows
+and the same runtime archive. TLS retains ssl and crypto. Compression
+libraries come from their own capabilities or explicit native requests.
+
 An HTTP client owns pooled connections; its existing destructor can call
 `SSL_shutdown` and `SSL_free` even when a compilation unit contains no request
 operation. Capability collection must therefore retain TLS libraries for client

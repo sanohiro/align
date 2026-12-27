@@ -1,4 +1,4 @@
-// Uses hashing → links libcrypto (+ the co-located compress libs in the current single-member runtime).
+// SHA-256 requests libcrypto alone.
 import std.crypto
 fn main() -> Result<(), Error> {
   h := crypto.sha256("the quick brown fox")

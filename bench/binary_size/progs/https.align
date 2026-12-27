@@ -1,4 +1,4 @@
-// Uses the HTTP client → links the full TLS set (ssl + crypto + compress libs). Built, not run.
+// The HTTP client can negotiate TLS and requests ssl and crypto. Built only, never run.
 import std.http
 fn main() -> Result<(), Error> {
   client := http.client()
