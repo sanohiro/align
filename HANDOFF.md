@@ -182,10 +182,11 @@ items and is not an unstarted queue.
 
 M0–M15, LLVM22, separate compilation, caches, parallel codegen, ThinLTO and PGO
 are implemented. Existing package and optimization deliveries are recorded in
-[the roadmap](docs/impl/07-roadmap.md) and their narrow ledgers. v0.13.0 collects
-the HTTP listener and request-view capabilities in Plans249–250, measured codegen
-and construction qualifications through Plan257, and Plan258's borrowed-return
-lifetime and nightly qualification repairs.
+[the roadmap](docs/impl/07-roadmap.md) and their narrow ledgers. [v0.14.0](RELEASE_NOTES_0.14.0.md) adds
+owned task captures, borrowed text and bitset operations, indexed JSON encoding,
+streaming compression, socket endpoints and origin-scoped HTTPS clients.
+See the release notes for UDP and type-name migrations and the new libblake3
+build dependency.
 The former long completed-capability narrative is preserved in the
 [2026-10-25 archive](docs/archive/HANDOFF-2026-10-25.md).
 
