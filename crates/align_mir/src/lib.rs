@@ -3365,25 +3365,10 @@ pub enum Term {
 }
 }
 
-/// A native C library the runtime only references when a program uses a std feature that needs it
-/// (M13 Slice 2 — capability-based linking). `libpthread`/`libdl`/`libm` are linked unconditionally
-/// by the driver (Rust-std support the runtime core needs, portable across glibc versions — a no-op
-/// under merged-libc). The four libraries below are *gated*: linked only when a program reaches the
-/// runtime code that references them.
-///
-/// The mapping is a **superset** of the symbols each op's runtime code references, on purpose. The
-/// runtime is one crate compiled to a single archive member (verified: all of alloc + compress +
-/// crypto + http land in one `*.rcgu.o`), so archive-member granularity does NOT isolate a feature.
-/// What isolates it is the final link's dead-code removal (`--gc-sections` on ELF, `-dead_strip`
-/// on Mach-O): for a program that uses *no* gated feature
-/// the dead compress/crypto/tls code (and its external references) is garbage-collected, so none of
-/// z/zstd/crypto/ssl is needed. But once a gated feature IS used, a GNU ld quirk kicks in — as soon
-/// as a candidate library on the command line resolves *some* of the member's undefined symbols, ld
-/// stops garbage-collecting the member's *other* library references — so `Crypto`/`Tls` transitively
-/// retain the compress libraries. Hence the monotonic sets below (`Tls ⊇ Crypto ⊇ {compress}`). A
-/// superset is always correct: any passed library the final image does not actually reference is
-/// dropped from `DT_NEEDED` by `--as-needed`. Fine-grained isolation (crypto → `-lcrypto` alone)
-/// would require splitting the runtime crate by feature area — recorded as a follow-up, not done here.
+/// A native engine reached through a standard library operation or an owned value's Drop.
+/// Even when engines share an archive member, the driver's section GC (ELF) or dead stripping
+/// (Mach-O) removes the references from dead functions. Passing extra libraries can still leave
+/// load commands for them, so each capability requests only its own dependencies (plan 276).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Capability {
     /// The official BLAKE3 C provider, isolated in a dedicated runtime archive member.
@@ -3392,11 +3377,10 @@ pub enum Capability {
     Zlib,
     /// zstd compression/decompression — `libzstd`.
     Zstd,
-    /// hashing / HMAC / HKDF / AEAD / argon2 — `libcrypto` (OpenSSL EVP). Transitively retains the
-    /// compress libraries in the current single-member runtime (see the type doc).
+    /// OpenSSL-backed digests, keys and other cryptographic operations — `libcrypto`.
     Crypto,
     /// the HTTP client (plaintext or TLS — the scheme is a runtime decision, so any client use may
-    /// hit the TLS path) — `libssl` + `libcrypto`, transitively the compress libraries.
+    /// hit the TLS path) — `libssl` + `libcrypto`.
     Tls,
 }
 
@@ -3407,8 +3391,8 @@ impl Capability {
             Capability::Blake3 => &["blake3"],
             Capability::Zlib => &["z"],
             Capability::Zstd => &["zstd"],
-            Capability::Crypto => &["crypto", "z", "zstd"],
-            Capability::Tls => &["ssl", "crypto", "z", "zstd"],
+            Capability::Crypto => &["crypto"],
+            Capability::Tls => &["ssl", "crypto"],
         }
     }
 }
