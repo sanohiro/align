@@ -160,3 +160,25 @@ Propagate the public contract to draft.md, language-spec, design-notes,
 open-questions Settled, the roadmap, fs design in English and Japanese, and
 the HIR and runtime ABI ledgers. Signatures above use declaration notation.
 Executable examples belong to the driver fixtures.
+
+## Reopened native result and receiver boundary
+
+The integration review found that a check local to the successful load
+cannot establish initialization on all paths or ownership through aliases.
+Plans 277 and 278 now form one delivery boundary. The private transfer
+validator and its complete set of callers must land and be tested together.
+Keeping two implementations would duplicate this proof and leave the first
+set of callers with a weaker contract.
+
+| Invariant | Closure |
+| --- | --- |
+| Both branches initialize the same Result | Validate the canonical Ok and Err transfers and their single shared join. Require private incoming edges, a common slot and a joined load. Check use counts globally. Exercise missing Err store, substituted destination and diverted edge in both producer modes. |
+| Only the designated call can use scratch as native storage | Inventory explicit output slots, base slots, reservations and all four RNG state writers, in addition to ordinary slot operations and borrowed operands. Reject collisions even outside the call block. |
+| Receiver identity survives transparent copies | Consume each tracked argument only at its parameter store. Follow load and Use aliases. A move into another slot retires its previous receiver. A later drop or re-store cannot restore that identity. Exercise argument drop, slot move, alias drop and re-store. |
+| Exclusive observation | Check the receiver's projection binding authority as well as its parameter mode in checked HIR. A shared match payload cannot call next. |
+| Executed cleanup | Require a successful return witness after observing an allocated event with pending siblings. Propagate every operational failure through map_err. |
+
+The shared MIR owner is watch_mir_ownership, with unix_socket_contracts and
+socket_observation_schemas_and_output_producers as positive and negative
+controls. The HIR owner is watch_mir_ownership and the executable owner is
+fs_watch::lifecycle. No language, platform or ABI change follows from this proof.

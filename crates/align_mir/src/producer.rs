@@ -5,6 +5,8 @@
 
 #[path = "packed_backing.rs"]
 mod packed_backing;
+#[path = "shm_ownership.rs"]
+mod shm_ownership;
 
 use align_ast::{BinOp, UnOp};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -2057,6 +2059,18 @@ pub fn native_owner_mir_contract<'a>(
         _ => return None,
     }
     Some(contract)
+}
+
+pub(super) fn overlaps_native_scratch(rv: &Rvalue, outputs: &HashSet<Slot>) -> bool {
+    // In-place native state and structural base addresses are not out parameters.
+    match rv {
+        Rvalue::RandNext { rng } | Rvalue::RandRange { rng, .. }
+        | Rvalue::RandShuffle { rng, .. } | Rvalue::RandSample { rng, .. } => outputs.contains(rng),
+        Rvalue::SoaColumn { base, .. } | Rvalue::GroupAggStr { base, .. }
+        | Rvalue::GroupAggMultiStr { base, .. } | Rvalue::GroupAggMultiCols { base, .. }
+        | Rvalue::DictEncode { base, .. } | Rvalue::DictField { base, .. } => outputs.contains(base),
+        _ => xml_written_slots(rv).iter().any(|(slot, _)| outputs.contains(slot)),
+    }
 }
 
 fn xml_written_slots(rvalue: &Rvalue) -> Vec<(Slot, XmlAccessProvenance)> {
@@ -8521,6 +8535,14 @@ fn xml_borrowed_path(
                 selected.push(XmlAccessPathSegment::ResultErr);
             }
         }
+        // Borrowed sum bindings have no SSA discriminant proof. Apply the same
+        // payload predicate as checked HIR, including nested owners.
+        if !matches!(segment, hir::BorrowedPathSegment::StructField(_))
+            && !align_sema::borrowed_sum_payload_is_admissible(
+                ty, &program.structs, &program.enums, &program.tagged_types)
+        {
+            return None;
+        }
     }
     Some((ty, selected))
 }
@@ -9521,6 +9543,7 @@ fn validate_resource_rvalues_inner(
             crate::group_source::validate(program, function)?;
             crate::socket_observation::validate(function)?;
             validate_operand_availability(function)?;
+            shm_ownership::validate(program, function)?;
         }
     }
     validate_template_html_mir_signatures(program)?;
@@ -13043,12 +13066,15 @@ fn validate_operand_availability(function: &Function) -> Result<(), ProducerErro
 
     // A packed descriptor can reach a load through a slot, a selected field, or a
     // branch predecessor. Check store inputs as well as the immediate SSA expression.
-    let has_packed = function.blocks.iter().any(|block| block.stmts.iter()
-        .any(|stmt| matches!(stmt, Stmt::Let(_, Rvalue::Bitset { .. }))));
+    // A stored region may be tested and unwrapped in a different block from
+    // its constructor. Cover the stores and guards as well as the action.
+    let check_all = function.blocks.iter().any(|block| block.stmts.iter()
+        .any(|stmt| matches!(stmt, Stmt::Let(_, Rvalue::Bitset { .. }))
+            || matches!(stmt, Stmt::Let(_, Rvalue::ProcessLive { kind, .. }) if kind.module() == "std.shm")));
     let mut pending = Vec::new();
     for block in &function.blocks {
         for (index, stmt) in block.stmts.iter().enumerate() {
-            if has_packed {
+            if check_all {
                 pending.push((block.id, index));
                 continue;
             }
