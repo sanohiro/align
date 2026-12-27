@@ -13,6 +13,8 @@ current callable surface use `draft.md` / `language-spec.md`; for current subsys
 
 ## Settled
 
+**Filesystem Unix streams (Plan 278).** `std.net` exposes blocking `unix.connect` and `unix.listen`, an independent accepted connection, and borrowed reader/writer wrappers. The caller owns pathname cleanup. No abstract namespace or implicit unlink.
+
 **Socket endpoints (Plan268).** UDP receive returns the sender and stored byte count. Numeric local and peer endpoints own their host strings. A TCP listener or UDP socket may request a kernel-assigned port and read it through `local_addr()`.
 
 ### HTTP/2 client
@@ -538,6 +540,11 @@ local before/after evidence under the plan, not an unmeasured speed claim.
   Impure `directory.available_space() -> Result<i64, Error>` observation using
   the retained descriptor. Native non-privileged bytes are advisory, checked and
   allocation-free in Align/Rust; no reservation, quota adjustment or write guarantee.
+
+- **Directory watches.** `fs.watch` retains one directory and compares immediate
+  children. Exclusive blocking next returns one owned raw basename and a
+  Created, Modified or Removed observation. Native hints may coalesce. Periodic
+  reconciliation and terminal failure rules follow [plan 277](impl/277-fs-watch.md).
 
 - **Ordinary directory operations:** `fs.create_dir` creates one directory with normal
   umask semantics; `fs.is_dir` returns Result<bool,Error>, preserving metadata errors.
@@ -4023,6 +4030,12 @@ full API shape in `draft.md` §18.2):
    `libzstd`/`zlib-ng`), or an unsettled design question (`process.exit`'s Drop semantics,
    constant-time verification for crypto) — heavier ground than a scope-closing milestone should
    carry. encoding/rand/cli establish the std-module footing first, individually, before those.
+
+### Named shared memory — SETTLED
+
+[`std.shm`](impl/std-design/shm.md) exposes a Move attachment with explicit
+unlink and bounded, generation-checked transfers. It provides no borrowed
+shared-memory view. Drop detaches and leaves naming policy to the caller.
 
 ### `process.exit` Drop semantics — SETTLED + BUILT (M11 std.process Slice 1, 2026-07-06)
 

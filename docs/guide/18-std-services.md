@@ -29,7 +29,7 @@ allocation checks. See the exact [std.os contract](../impl/std-design/os.md).
 
 ## `std.net`
 
-`std.net` is the byte-stream layer: DNS, TCP client/server, and UDP. A TCP connection owns its file descriptor; its `reader()` and `writer()` borrow that connection and reuse the I/O vocabulary from chapter [13](13-std-os.md).
+`std.net` provides DNS, TCP, UDP and Unix streams. A TCP or Unix connection owns its file descriptor. Its `reader()` and `writer()` borrow that connection and reuse the I/O vocabulary from chapter [13](13-std-os.md).
 
 ```align
 import std.net
@@ -42,6 +42,13 @@ pub fn main() -> Result<(), Error> {
 ```
 
 The main surface is `tcp.connect`, `tcp.listen`/`accept`, `udp.bind`/`send_to`/`recv_from`, and `dns.resolve`. Network operations are impure and therefore cannot appear in `par_map`. Bind owning handles before taking a reader, writer, or another method view; the compiler prevents a borrowed stream from outliving its connection.
+
+For two processes on one machine, start the server with `listener := unix.listen(path)?`.
+The client calls `client := unix.connect(path)?`, and the server accepts with
+`server := listener.accept()?`. Both connections support `reader()` and `writer()`.
+Closing the listener leaves the socket name in place. Choose a directory you
+control and call `fs.remove(path)?` after the final accept.
+See the [working exchange](../impl/std-design/net.md#filesystem-unix-domain-sockets).
 
 ## `std.http`
 
@@ -186,6 +193,27 @@ network I/O, and `--help` reports usage separately through checked stdout writes
 refusals remain Code(-1); SSE source-work overflow is Invalid, with the body cap
 taking precedence at the same source boundary. Other transport, parser, timeout
 and output errors propagate. A late failure may leave a stdout prefix.
+
+## `std.shm`
+
+To share a small message across two processes, run
+[shared_memory.align](../../examples/shared_memory.align) from the repository root.
+
+```bash
+alignc build examples/shared_memory.align
+./shared_memory demo-$$
+```
+
+The parent creates a four-byte region, writes `ping` at generation 0 and
+starts the same executable as a child. The child opens the name and copies
+four bytes with `read_into`. It passes the returned generation to `write` so
+it cannot overwrite a newer message. After the child exits the parent reads
+generation 2 and prints `pong`.
+
+The parent calls `unlink` even when the exchange returns an error. Drop only
+detaches. If a process dies during a copy, the region can stay busy. Open it
+for cleanup, unlink it and create a new one. See the [name, size and recovery
+rules](../impl/std-design/shm.md) before sharing data between applications.
 
 ## `std.process`
 

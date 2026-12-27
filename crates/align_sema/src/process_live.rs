@@ -240,6 +240,13 @@ pub enum ProcessLiveKind {
     MemberKill,
     MemberFinished,
 
+    ShmCreate,
+    ShmOpen,
+    ShmLen,
+    ShmGeneration,
+    ShmReadInto,
+    ShmWrite,
+    ShmUnlink,
     MemoryNew,
     MemoryWrite,
     MemorySeal,
@@ -269,6 +276,9 @@ pub enum Input {
     Text,
 }
 impl ProcessLiveKind {
+    pub fn shm_constructor(self) -> bool {
+        matches!(self, Self::ShmCreate | Self::ShmOpen)
+    }
     pub fn local_receiver(self) -> bool {
         !matches!(self, Self::Executable | Self::CommandImage)
     }
@@ -277,6 +287,8 @@ impl ProcessLiveKind {
     }
     pub fn module(self) -> &'static str {
         match self {
+            Self::ShmCreate | Self::ShmOpen | Self::ShmLen | Self::ShmGeneration
+            | Self::ShmReadInto | Self::ShmWrite | Self::ShmUnlink => "std.shm",
             Self::MemoryNew
             | Self::MemoryWrite
             | Self::MemorySeal
@@ -320,6 +332,11 @@ impl ProcessLiveKind {
             Self::MemberKill => &[Owner(Ty::ProcessMember),Integer],
             Self::MemberFinished => &[Owner(Ty::ProcessMember)],
 
+            Self::ShmCreate => &[Text, Integer],
+            Self::ShmOpen => &[Text],
+            Self::ShmLen | Self::ShmGeneration | Self::ShmUnlink => &[Owner(Ty::ShmRegion)],
+            Self::ShmReadInto => &[Owner(Ty::ShmRegion), Integer, OutBytes],
+            Self::ShmWrite => &[Owner(Ty::ShmRegion), Integer, Integer, Bytes],
             Self::MemoryNew => &[MemoryKind, Integer],
             Self::MemoryWrite => &[Owner(Ty::FsMemoryWriter), Bytes],
             Self::MemorySeal => &[Owner(Ty::FsMemoryWriter)],
@@ -344,6 +361,7 @@ impl ProcessLiveKind {
                 | Self::RunOutputStatus
                 | Self::RunBytesStatus
                 | Self::SignalNumber
+                | Self::ShmLen
                 | Self::SealedLen
                 | Self::ImageLen
                 | Self::ScopeId
@@ -380,6 +398,8 @@ impl ProcessLiveKind {
                 | Self::ScopeChildren
                 | Self::ScopeReap
                 | Self::ScopeRelease
+                | Self::ShmWrite
+                | Self::ShmUnlink
 
         )
     }
@@ -390,6 +410,9 @@ impl ProcessLiveKind {
                 | Self::CommandStdoutTo
                 | Self::CommandStderrTo
                 | Self::ChildId
+                | Self::ShmCreate
+                | Self::ShmOpen
+                | Self::ShmUnlink
                 | Self::ChildKillGroup
                 | Self::SignalNumber
                 | Self::SignalClose
@@ -399,6 +422,7 @@ impl ProcessLiveKind {
                 | Self::MemoryWrite
                 | Self::InheritFile
                 | Self::InheritNamespace
+                | Self::ShmLen
                 | Self::SealedLen
                 | Self::ImageLen
                 | Self::ScopeId
@@ -423,6 +447,11 @@ impl ProcessLiveKind {
             (Ty::RunBytes, "status") => Self::RunBytesStatus,
             (Ty::ProcessSignalSubscription, "next") => Self::SignalNext,
             (Ty::ProcessSignalSubscription, "close") => Self::SignalClose,
+            (Ty::ShmRegion, "len") => Self::ShmLen,
+            (Ty::ShmRegion, "generation") => Self::ShmGeneration,
+            (Ty::ShmRegion, "read_into") => Self::ShmReadInto,
+            (Ty::ShmRegion, "write") => Self::ShmWrite,
+            (Ty::ShmRegion, "unlink") => Self::ShmUnlink,
             (Ty::FsMemoryWriter, "write") => Self::MemoryWrite,
             (Ty::FsMemoryWriter, "seal") => Self::MemorySeal,
             (Ty::FsSealedFile, "len") => Self::SealedLen,
@@ -505,6 +534,9 @@ pub fn payload_type(
         CommandNewSession | CommandStdoutTo | CommandStderrTo | ChildKillGroup => Ty::Unit,
         CommandStart => Ty::Child,
         SignalNew => Ty::ProcessSignalSubscription,
+        ShmCreate | ShmOpen => Ty::ShmRegion,
+        ShmUnlink => Ty::Unit,
+        ShmLen | ShmGeneration | ShmReadInto | ShmWrite => Ty::Int(IntTy { bits: 64, signed: true }),
         MemoryNew => Ty::FsMemoryWriter,
         MemoryWrite | InheritFile | InheritNamespace => Ty::Unit,
         MemorySeal => Ty::FsSealedFile,

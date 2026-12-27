@@ -228,6 +228,101 @@ fn parent(
     Ok((retained, fd, final_name))
 }
 
+#[path = "fs_watch.rs"]
+mod fs_watch;
+
+fn open_directory(path: &BeneathPath) -> Result<Directory, i32> {
+    let mut fd = beneath_open_start(path.absolute)?;
+    for component in path.components() {
+        fd = beneath_open_directory(fd.0, component)?;
+    }
+    Ok(Directory { fd })
+}
+
+fn open_cursor(directory: &Directory) -> Result<Cursor, i32> {
+    let observed = beneath_stat_fd(directory.fd.0)?;
+    #[cfg(test)]
+    inject(Failure::CursorOpen)?;
+    let fd = unsafe {
+        libc::openat(
+            directory.fd.0,
+            c".".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io_error_to_status(&std::io::Error::last_os_error()));
+    }
+    let fd = BeneathFd(fd);
+    #[cfg(test)]
+    {
+        PARTIAL_FD.with(|value| value.set(fd.0));
+        inject(Failure::CursorStat)?;
+    }
+    let opened = beneath_stat_fd(fd.0)?;
+    if !beneath_is_dir(&opened) || !beneath_same_identity(&observed, &opened) {
+        return Err(AL_INVALID);
+    }
+    #[cfg(test)]
+    inject(Failure::CursorStream)?;
+    let stream = unsafe { libc::fdopendir(fd.0) };
+    if stream.is_null() {
+        return Err(io_error_to_status(&std::io::Error::last_os_error()));
+    }
+    let _ = fd.into_raw();
+    Ok(Cursor { stream, terminal: 0 })
+}
+
+impl Cursor {
+    fn read_name(&mut self) -> Result<Option<&std::ffi::CStr>, i32> {
+        if self.terminal == -1 {
+            return Ok(None);
+        }
+        if self.terminal != 0 {
+            return Err(self.terminal);
+        }
+        loop {
+            #[cfg(test)]
+            if let Err(error) = inject(Failure::CursorRead) {
+                self.terminal = error;
+                return Err(error);
+            }
+            #[cfg(target_os = "linux")]
+            unsafe {
+                *libc::__errno_location() = 0;
+            }
+            #[cfg(target_os = "macos")]
+            unsafe {
+                *libc::__error() = 0;
+            }
+            let entry = unsafe { libc::readdir(self.stream) };
+            if entry.is_null() {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() == Some(0) {
+                    self.terminal = -1;
+                    return Ok(None);
+                }
+                self.terminal = io_error_to_status(&error);
+                return Err(self.terminal);
+            }
+            // SAFETY: readdir supplies a NUL-terminated native basename valid until its next call.
+            let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
+            if name == c"." || name == c".." {
+                continue;
+            }
+            return Ok(Some(name));
+        }
+    }
+}
+
+fn copy_name(name: &[u8]) -> Result<AlignStr, i32> {
+    let len = i64::try_from(name.len()).map_err(|_| AL_INVALID)?;
+    let allocation = align_rt_alloc(len);
+    // SAFETY: the fresh allocation has room for the complete basename.
+    unsafe { core::ptr::copy_nonoverlapping(name.as_ptr(), allocation, name.len()) };
+    Ok(AlignStr { ptr: allocation, len })
+}
+
 /// # Safety
 /// Path is readable for len bytes; out is fresh exclusive pointer scratch.
 #[unsafe(no_mangle)]
@@ -241,12 +336,9 @@ pub unsafe extern "C" fn align_rt_fs_directory_open(
             prepare(&[Output::typed(out)], None, Some((path, len)))?;
         }
         let path = unsafe { abi_beneath_path_impl(path, len, true, true)? };
-        let mut fd = beneath_open_start(path.absolute)?;
-        for component in path.components() {
-            fd = beneath_open_directory(fd.0, component)?;
-        }
+        let directory = open_directory(&path)?;
         unsafe {
-            out.write(Box::into_raw(Box::new(Directory { fd })).cast());
+            out.write(Box::into_raw(Box::new(directory)).cast());
         }
         Ok(())
     })())
@@ -265,44 +357,9 @@ pub unsafe extern "C" fn align_rt_fs_directory_cursor(
             prepare(&[Output::typed(out)], owner_extent(owner), None)?;
         }
         let directory = unsafe { &*owner };
-        let observed = beneath_stat_fd(directory.fd.0)?;
-        #[cfg(test)]
-        inject(Failure::CursorOpen)?;
-        let fd = unsafe {
-            libc::openat(
-                directory.fd.0,
-                c".".as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            return Err(io_error_to_status(&std::io::Error::last_os_error()));
-        }
-        let fd = BeneathFd(fd);
-        #[cfg(test)]
-        {
-            PARTIAL_FD.with(|value| value.set(fd.0));
-            inject(Failure::CursorStat)?;
-        }
-        let opened = beneath_stat_fd(fd.0)?;
-        if !beneath_is_dir(&opened) || !beneath_same_identity(&observed, &opened) {
-            return Err(AL_INVALID);
-        }
-        #[cfg(test)]
-        inject(Failure::CursorStream)?;
-        let stream = unsafe { libc::fdopendir(fd.0) };
-        if stream.is_null() {
-            return Err(io_error_to_status(&std::io::Error::last_os_error()));
-        }
-        let _ = fd.into_raw();
+        let cursor = open_cursor(directory)?;
         unsafe {
-            out.write(
-                Box::into_raw(Box::new(Cursor {
-                    stream,
-                    terminal: 0,
-                }))
-                .cast(),
-            );
+            out.write(Box::into_raw(Box::new(cursor)).cast());
         }
         Ok(())
     })())
@@ -326,59 +383,13 @@ pub unsafe extern "C" fn align_rt_fs_cursor_next(
             )?;
         }
         let cursor = unsafe { &mut *owner };
-        if cursor.terminal == -1 {
-            return Ok(());
+        let Some(name) = cursor.read_name()? else { return Ok(()); };
+        let result = copy_name(name.to_bytes()).inspect_err(|error| cursor.terminal = *error)?;
+        unsafe {
+            out.write(result);
+            present.write(1);
         }
-        if cursor.terminal != 0 {
-            return Err(cursor.terminal);
-        }
-        loop {
-            #[cfg(test)]
-            if let Err(error) = inject(Failure::CursorRead) {
-                cursor.terminal = error;
-                return Err(error);
-            }
-            #[cfg(target_os = "linux")]
-            unsafe {
-                *libc::__errno_location() = 0;
-            }
-            #[cfg(target_os = "macos")]
-            unsafe {
-                *libc::__error() = 0;
-            }
-            let entry = unsafe { libc::readdir(cursor.stream) };
-            if entry.is_null() {
-                let error = std::io::Error::last_os_error();
-                if error.raw_os_error() == Some(0) {
-                    cursor.terminal = -1;
-                    return Ok(());
-                }
-                cursor.terminal = io_error_to_status(&error);
-                return Err(cursor.terminal);
-            }
-            // SAFETY: readdir supplies a NUL-terminated native basename valid until its next call.
-            let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
-            if name == b"." || name == b".." {
-                continue;
-            }
-            let len = match i64::try_from(name.len()) {
-                Ok(len) => len,
-                Err(_) => {
-                    cursor.terminal = AL_INVALID;
-                    return Err(AL_INVALID);
-                }
-            };
-            let allocation = align_rt_alloc(len);
-            unsafe {
-                core::ptr::copy_nonoverlapping(name.as_ptr(), allocation, name.len());
-                out.write(AlignStr {
-                    ptr: allocation,
-                    len,
-                });
-                present.write(1);
-            }
-            return Ok(());
-        }
+        Ok(())
     })())
 }
 

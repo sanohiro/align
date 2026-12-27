@@ -1035,6 +1035,7 @@ fn rvalue_str(rv: &Rvalue) -> String {
         Rvalue::TcpReadTimeout { conn, ns } => format!("tcp_read_timeout({}, {})", operand_str(conn), operand_str(ns)),
         Rvalue::TcpWriteTimeout { conn, ns } => format!("tcp_write_timeout({}, {})", operand_str(conn), operand_str(ns)),
         Rvalue::TcpListen { host, port, out } => format!("tcp_listen({}, {}, -> _{out})", operand_str(host), operand_str(port)),
+        Rvalue::UnixSocket { op, input, out } => format!("unix_{op:?}({}, -> _{out})", operand_str(input)),
         Rvalue::TcpAccept { listener, out } => format!("tcp_accept({}, -> _{out})", operand_str(listener)),
         Rvalue::UdpBind { host, port, out } => format!("udp_bind({}, {}, -> _{out})", operand_str(host), operand_str(port)),
         Rvalue::UdpSendTo { sock, data, host, port } => format!("udp_send_to({}, {}, {}, {})", operand_str(sock), operand_str(data), operand_str(host), operand_str(port)),

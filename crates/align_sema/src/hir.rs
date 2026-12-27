@@ -2009,11 +2009,11 @@ pub enum ExprKind {
     /// it). `host` is a borrowed `str` (never consumed), `port` an `i64` (Copy). SO_KEEPALIVE is set
     /// on success. Impure (a network syscall).
     TcpConnect { host: Box<Expr>, port: Box<Expr> },
-    /// `c.reader()` (`std.net`) — borrow an M9 `reader` over the `tcp_conn` `conn`'s socket fd
+    /// `c.reader()` (`std.net`) — borrow an M9 `reader` over the TCP or Unix connection `conn`'s socket fd
     /// (`owns_fd: false`; only the conn's `Drop` closes it). The `ty` is [`crate::Ty::Reader`], its
     /// region bound to `conn` (see `region_of`). `conn` is borrowed (never consumed).
     ConnReader { conn: Box<Expr> },
-    /// `c.writer()` (`std.net`) — borrow an M9 (unbuffered) `writer` over the `tcp_conn` `conn`'s
+    /// `c.writer()` (`std.net`) — borrow an M9 (unbuffered) `writer` over the TCP or Unix connection `conn`'s
     /// socket fd (`owns_fd: false`; only the conn's `Drop` closes it). The `ty` is
     /// [`crate::Ty::Writer`], its region bound to `conn`. `conn` is borrowed (never consumed).
     ConnWriter { conn: Box<Expr> },
@@ -2039,6 +2039,8 @@ pub enum ExprKind {
     /// all just work). The `ty` is `Result<tcp_conn, Error>`. `EINTR` on `accept` is retried (accept
     /// loops are the common case), unlike `connect`. `listener` is borrowed (never consumed).
     TcpAccept { listener: Box<Expr> },
+    /// Filesystem Unix stream creation or acceptance. The path or listener stays borrowed.
+    UnixSocket { op: crate::net::UnixSocketOp, input: Box<Expr> },
     /// Inspect a bound TCP or UDP handle and return its owned numeric endpoint.
     SocketLocalAddr { socket: Box<Expr> },
     /// `udp.bind(host, port)` (`std.net`) — resolve `host` (via `getaddrinfo` with `AI_PASSIVE`; a

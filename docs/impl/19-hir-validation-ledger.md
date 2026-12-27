@@ -1407,11 +1407,12 @@ merely because its `Ty` matches.
 | `FsReadDir` | `env[]; child[path]`; `Str; result ERR(DynArray(String)); new deep-owned string array; Impure`. |
 | `DnsResolve` | `env[]; child[host]`; `Str; result ERR(DynArray(String)); new deep-owned string array; Impure`. |
 | `TcpConnect` | `env[]; child[host,port]`; `Str,i64; result ERR(TcpConn); new owned socket; Impure`. |
-| `ConnReader` | `env[]; child[conn]`; `TcpConn; result Reader; new reader handle borrows conn fd and inherits conn provenance; Pure`. |
-| `ConnWriter` | `env[]; child[conn]`; `TcpConn; result Writer; new writer handle borrows conn fd and inherits conn provenance; Pure`. |
+| `ConnReader` | `env[]; child[conn]`; `bound TcpConn or UnixConn; result Reader; new reader handle borrows conn fd and inherits conn provenance; Pure`. |
+| `ConnWriter` | `env[]; child[conn]`; `bound TcpConn or UnixConn; result Writer; new writer handle borrows conn fd and inherits conn provenance; Pure`. |
 | `TcpReadTimeout` | `env[]; child[conn,ns]`; `TcpConn,i64; result Unit; conn borrowed and native socket state mutated; Impure`. |
 | `TcpWriteTimeout` | `env[]; child[conn,ns]`; `TcpConn,i64; result Unit; conn borrowed and native socket state mutated; Impure`. |
 | `TcpListen` | `env[]; child[host,port]`; `Str,i64; result ERR(TcpListener); new owned socket; Impure`. |
+| `UnixSocket` | One strict borrowed input. Connect and Listen require Str and yield ERR(UnixConn) and ERR(UnixListener), respectively. Accept requires a bound UnixListener and yields ERR(UnixConn). Fresh owned output. Impure. |
 | `TcpAccept` | `env[]; child[listener]`; `TcpListener; result ERR(TcpConn); listener borrowed, result owns accepted socket; Impure`. |
 | `SocketLocalAddr` | Bound TCP connection, TCP listener or UDP socket. Impure shared read returning `Result<net.endpoint, Error>` with an independently owned host. |
 | `UdpBind` | `env[]; child[host,port]`; `Str,i64; result ERR(UdpSocket); new owned socket; Impure`. |
@@ -2349,6 +2350,14 @@ opaque owners use the existing structural Move carrier and cleanup rules.
 The HIR owner is `retained_tree_records`; the LLVM owner is
 `retained_tree_mir_gate`, including closed output discriminators and scratch types.
 
+[Plan 277](277-fs-watch.md) extends the same table with Watch (one str)
+and WatcherNext (one exclusive FsWatcher local). They return Result with the
+standard Error and respectively FsWatcher or the exact fs.watch_event record.
+Its path is an owned byte array and its kind is the globally reserved
+fs.watch_kind sum. The MIR native observation check certifies receiver liveness
+and a single private output transfer on the success edge for both operations.
+`watch_mir_ownership` exercises whole-program and partition rejection.
+
 Plan 162 adds `DirectoryAvailableSpace` with exactly one FsDirectory local
 receiver and `Result<i64, Error>`. The closed table rejects other arities,
 receiver types and result/error identities. MIR requires signed i32 status and
@@ -2601,3 +2610,12 @@ mutation summaries: pending tasks retaining the same backing conflict, while
 parsed-byte generations remain live. Missing exported access facts reject.
 MIR authenticates context-to-request-view and request-view-to-headers `Use`
 retypes, preserving context-to-headers and rejecting inverse/sibling casts.
+
+## Plan 280 — named shared memory
+
+`shm.region` is a nominal restricted Move owner (Scalar 68, Ty 88).
+The [operation table](280-shared-memory.md) uses the existing ProcessLive
+schemas for exact arity, native inputs, local owner mode, writable byte roots
+and public result. Create and open return a typed Result as a single producer.
+MIR permits no constructor output slot or unguarded Result extraction.
+Byte reads invalidate derived observations even on failure or empty output.

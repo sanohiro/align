@@ -28,6 +28,8 @@ pub enum FsTreeKind {
     DirectoryAccess,
     DirectoryAccessAt,
     DirectoryCreateSymlink,
+    Watch,
+    WatcherNext,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Input {
@@ -42,6 +44,8 @@ pub enum Input {
 pub enum Output {
     Directory,
     Cursor,
+    Watcher,
+    WatchEvent,
     Reader,
     Writer,
     Metadata,
@@ -53,7 +57,7 @@ pub enum Output {
 }
 
 impl FsTreeKind {
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 27] = [
         Self::DirectoryOpen,
         Self::DirectoryCursor,
         Self::CursorNext,
@@ -79,6 +83,8 @@ impl FsTreeKind {
         Self::DirectoryAccess,
         Self::DirectoryAccessAt,
         Self::DirectoryCreateSymlink,
+        Self::Watch,
+        Self::WatcherNext,
     ];
     pub fn inputs(self) -> &'static [Input] {
         use Input::*;
@@ -88,7 +94,8 @@ impl FsTreeKind {
             Self::DirectoryAccess => &[Owner(Ty::FsDirectory), AccessMode],
             Self::DirectoryAccessAt => &[Owner(Ty::FsDirectory), Bytes, AccessMode],
             Self::DirectoryCreateSymlink => &[Owner(Ty::FsDirectory), Bytes, Bytes],
-            Self::DirectoryOpen => &[Text],
+            Self::DirectoryOpen | Self::Watch => &[Text],
+            Self::WatcherNext => &[Owner(Ty::FsWatcher)],
             Self::DirectoryCursor | Self::DirectoryMetadata | Self::DirectoryAvailableSpace => &[Owner(Ty::FsDirectory)],
             Self::CursorNext => &[Owner(Ty::FsDirCursor)],
             Self::DirectoryMetadataAt
@@ -118,6 +125,8 @@ impl FsTreeKind {
             Self::DirectoryOpen | Self::DirectoryOpenDir => Output::Directory,
             Self::DirectoryCursor => Output::Cursor,
             Self::CursorNext => Output::EntryOption,
+            Self::Watch => Output::Watcher,
+            Self::WatcherNext => Output::WatchEvent,
             Self::DirectoryOpenRead | Self::DirectoryOpenReadSingleLink => Output::Reader,
             Self::DirectoryCreateNew => Output::Writer,
             Self::DirectoryMetadata
@@ -154,6 +163,7 @@ impl FsTreeKind {
             (Ty::FsDirectory, "remove_dir") => Self::DirectoryRemoveDir,
             (Ty::FsDirectory, "set_mode") => Self::DirectorySetMode,
             (Ty::FsDirCursor, "next") => Self::CursorNext,
+            (Ty::FsWatcher, "next") => Self::WatcherNext,
             (Ty::Reader, "metadata") => Self::ReaderMetadata,
             (Ty::Writer, "metadata") => Self::WriterMetadata,
             (Ty::File, "metadata") => Self::FileMetadata,
@@ -164,7 +174,7 @@ impl FsTreeKind {
         })
     }
     pub fn exclusive(self) -> bool {
-        self == Self::CursorNext
+        matches!(self, Self::CursorNext | Self::WatcherNext)
     }
 }
 
@@ -215,6 +225,8 @@ pub fn result_type(
     let ok = match kind.output() {
         Output::Directory => Scalar::FsDirectory,
         Output::Cursor => Scalar::FsDirCursor,
+        Output::Watcher => Scalar::FsWatcher,
+        Output::WatchEvent => Scalar::Struct(record_id(structs, "fs.watch_event")?),
         Output::Reader => Scalar::Reader,
         Output::Writer => Scalar::Writer,
         Output::Metadata => Scalar::Struct(record_id(structs, "fs.metadata")?),

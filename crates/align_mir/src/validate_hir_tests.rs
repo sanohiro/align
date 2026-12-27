@@ -17612,8 +17612,8 @@ const fn delegation_scalar_sweep_tripwire(scalar: &Scalar) {
         | Scalar::CodecStrColumn
         | Scalar::CryptoDigest
         | Scalar::FsDirectory
-        | Scalar::FsDirCursor
-        | Scalar::ProcessSignalSubscription | Scalar::ProcessChildScope | Scalar::ProcessMember | Scalar::FsMemoryWriter | Scalar::FsSealedFile | Scalar::ProcessImage | Scalar::ProcessUserNamespace | Scalar::Command
+        | Scalar::FsDirCursor | Scalar::FsWatcher
+        | Scalar::ProcessSignalSubscription | Scalar::ProcessChildScope | Scalar::ProcessMember | Scalar::FsMemoryWriter | Scalar::FsSealedFile | Scalar::ShmRegion | Scalar::ProcessImage | Scalar::ProcessUserNamespace | Scalar::Command
         | Scalar::CodecEncoder
         | Scalar::Buffer
         | Scalar::SignatureKey(_)
@@ -17622,6 +17622,8 @@ const fn delegation_scalar_sweep_tripwire(scalar: &Scalar) {
         | Scalar::CliParsed
         | Scalar::TcpConn
         | Scalar::TcpListener
+        | Scalar::UnixConn
+        | Scalar::UnixListener
         | Scalar::UdpSocket
         | Scalar::Child
         | Scalar::File
@@ -17703,6 +17705,8 @@ fn delegation_scalar_samples() -> Vec<Scalar> {
         Scalar::CliParsed,
         Scalar::TcpConn,
         Scalar::TcpListener,
+        Scalar::UnixConn,
+        Scalar::UnixListener,
         Scalar::UdpSocket,
         Scalar::Child,
         Scalar::File,
@@ -19580,6 +19584,8 @@ fn valid_hir_global_type_preflight_is_mir_identity() {
         Ty::CliParsed,
         Ty::TcpConn,
         Ty::TcpListener,
+        Ty::UnixConn,
+        Ty::UnixListener,
         Ty::UdpSocket,
         Ty::Child,
         Ty::Command,
@@ -19630,6 +19636,8 @@ fn valid_hir_global_type_preflight_is_mir_identity() {
         Scalar::CliParsed,
         Scalar::TcpConn,
         Scalar::TcpListener,
+        Scalar::UnixConn,
+        Scalar::UnixListener,
         Scalar::UdpSocket,
         Scalar::Child,
         Scalar::File,
@@ -20144,9 +20152,9 @@ fn move_slice_records_reject_forged_shapes() -> Result<(), &'static str> {
 
 #[test]
 fn retained_tree_records() -> Result<(), &'static str> {
-    let base = checked_source_program("import std.fs\nfn root(path: str) -> Result<fs.directory,Error> = fs.open_directory(path)\nfn next(cursor: fs.dir_cursor) -> Result<Option<fs.dir_entry>,Error> = cursor.next()\nfn mode(directory: fs.directory) -> Result<(),Error> = directory.create_dir(\"x\",448)\nfn space(borrow directory: fs.directory) -> Result<i64,Error> = directory.available_space()\nfn main() {}\n");
+    let base = checked_source_program("import std.fs\nfn root(path: str) -> Result<fs.directory,Error> = fs.open_directory(path)\nfn watch(path: str) -> Result<fs.watcher,Error> = fs.watch(path)\nfn observe(watcher: fs.watcher) -> Result<fs.watch_event,Error> = watcher.next()\nfn next(cursor: fs.dir_cursor) -> Result<Option<fs.dir_entry>,Error> = cursor.next()\nfn mode(directory: fs.directory) -> Result<(),Error> = directory.create_dir(\"x\",448)\nfn space(borrow directory: fs.directory) -> Result<i64,Error> = directory.available_space()\nfn main() {}\n");
     assert!(!is_empty(&lower_program(&base)));
-    for name in ["root", "next", "mode", "space"] {
+    for name in ["root", "next", "mode", "space", "watch", "observe"] {
         for mutation in 0..if name == "space" { 6 } else { 4 } {
             let mut bad = base.clone();
             let expression = bad.fns.iter_mut().find(|function| function.name == name).ok_or("operation")?.body.value.as_mut().ok_or("tail")?;
@@ -20167,7 +20175,7 @@ fn retained_tree_records() -> Result<(), &'static str> {
     }
     for source in ["fn main() {}", "import std.fs\nfn get() -> Result<fs.directory, Error> = fs.open_directory(\".\")\nfn main() {}"] {
         let schema = checked_source_program(source);
-        for name in ["fs.dir_entry", "fs.metadata", "fs.access_mode", "os.identity_info"] {
+        for name in ["fs.dir_entry", "fs.metadata", "fs.access_mode", "os.identity_info", "fs.watch_event"] {
             let id = schema.structs.iter().position(|definition| definition.name == name).ok_or("schema")?;
             for mutation in 0..6 {
                 let mut bad = schema.clone();
@@ -20212,7 +20220,7 @@ fn observation_extension_records() -> Result<(), &'static str> {
 
 #[test]
 fn retained_tree_hidden_collection_owners() -> Result<(), &'static str> {
-    for owner in ["fs.directory", "fs.dir_cursor"] {
+    for owner in ["fs.directory", "fs.dir_cursor", "fs.watcher"] {
         let base = checked_source_program(&format!("import std.fs\nChoice {{ Held({owner}), Empty }}\nContainer {{ values: slice<i64> }}\nfn main() {{}}\n"));
         let id = u32::try_from(base.enums.iter().position(|definition| definition.name == "Choice").ok_or("choice")?).map_err(|_| "enum ID")?;
         for ty in [Ty::Slice(Scalar::Enum(id)), Ty::Array(Scalar::Enum(id), 1), Ty::DynArray(Scalar::Enum(id))] {
@@ -22542,4 +22550,171 @@ fn bitset_constructor_checks_its_source_bounds_and_result_independently() {
         }
         assert_body_entrypoints_empty("malformed packed-bit constructor", &bad);
     }
+}
+
+#[test]
+fn unix_socket_contracts() -> Result<(), String> {
+    use align_sema::net::UnixSocketOp;
+    let original = checked_source_program(
+        "import std.net\nfn open(p:str) { c:=unix.connect(p) }\nfn bind(p:str) { l:=unix.listen(p) }\nfn take(l:unix_listener) { r:=l.accept() }\nfn main() {}\n"
+    );
+    let whole = lower_program_checked(&original, false, None).map_err(|e| format!("{e:?}"))?;
+    for name in ["open", "bind", "take"] {
+        let mut forged = original.clone();
+        let expression = body_first_let_init_mut(&mut forged, name);
+        let hir::ExprKind::UnixSocket { op, .. } = &mut expression.kind else { return Err("Unix operation".into()) };
+        *op = match op {
+            UnixSocketOp::Listen => UnixSocketOp::Accept,
+            UnixSocketOp::Accept => UnixSocketOp::Connect,
+            UnixSocketOp::Connect => UnixSocketOp::Listen,
+        };
+        assert!(!body_core_metadata_is_valid(&forged), "wrong operation {name}");
+        let emitted = whole.fns.iter().filter(|f| f.name.as_str() == name).map(|f| f.name.clone()).collect();
+        assert!(crate::producer::validate_partition_resource_rvalues(&whole, &emitted).is_ok());
+        for mode in 0..if name == "take" { 12 } else { 10 } {
+            let mut m = whole.clone();
+            let f = m.fns.iter_mut().find(|f| f.name.as_str() == name).ok_or("function")?;
+            let (block, index, out) = f.blocks.iter_mut().find_map(|b| {
+                let (index, out) = b.stmts.iter().enumerate().find_map(|(i,s)| match s {
+                    Stmt::Let(_, Rvalue::UnixSocket { out, .. }) => Some((i,*out)),
+                    _ => None,
+                })?;
+                Some((b, index, out))
+            }).ok_or("native call")?;
+            match mode {
+                0 => f.slots[out as usize] = Ty::TcpConn,
+                1 => block.stmts.insert(index + 1, Stmt::DropFlagInit(out)),
+                2 => {
+                    let Term::Branch(_, yes, no) = &mut block.term else { return Err("status branch".into()) };
+                    std::mem::swap(yes, no);
+                }
+                3 => block.stmts.insert(index + 1, block.stmts[index].clone()),
+                4 if name == "take" => block.stmts.insert(index, Stmt::DropFlagInit(f.params[0])),
+                4 => {
+                    let Stmt::Let(_, Rvalue::UnixSocket { input, .. }) = &mut block.stmts[index] else { return Err("input".into()) };
+                    *input = Operand::Const(Const::Bool(false));
+                }
+                6 => {
+                    let Term::Branch(Operand::Value(test), ..) = block.term else { return Err("predicate".into()) };
+                    block.stmts.push(Stmt::Let(test, Rvalue::Use(Operand::Const(Const::Bool(true)))));
+                }
+                7..=9 => {
+                    let Term::Branch(_, yes, _) = block.term else { return Err("success".into()) };
+                    let success = &mut f.blocks[yes as usize];
+                    let Stmt::Let(id, _) = success.stmts[usize::from(mode == 9)] else { return Err("transfer".into()) };
+                    success.stmts.insert(if mode == 7 { 1 } else { 3 }, Stmt::DropValue(Operand::Value(id)));
+                }
+                10 | 11 => {
+                    let slot = f.params[0];
+                    let pos = block.stmts.iter().position(|s| matches!(s, Stmt::Let(_, Rvalue::Load(s)) if *s == slot))
+                        .ok_or("receiver load")?;
+                    let first = ValueId::try_from(f.value_tys.len()).map_err(|_| "value count")?;
+                    f.value_tys.extend([Ty::UnixListener; 2]);
+                    let mut extra = vec![
+                        Stmt::Let(first, Rvalue::Load(slot)),
+                        Stmt::Let(first + 1, Rvalue::Use(Operand::Value(first))),
+                        Stmt::DropValue(Operand::Value(first + 1)),
+                    ];
+                    if mode == 11 {
+                        extra.push(Stmt::Store(slot, Operand::Value(first)));
+                    }
+                    block.stmts.splice(pos..pos, extra);
+                }
+                _ => {
+                    let Term::Branch(_, yes, _) = block.term else { return Err("success".into()) };
+                    let success = &mut f.blocks[yes as usize];
+                    let first = success.stmts.first().ok_or("load")?.clone();
+                    success.stmts.insert(0, first);
+                }
+            }
+            assert!(crate::producer::validate_mir_producers(&m).is_err(), "whole {name} {mode}");
+            assert!(crate::producer::validate_partition_resource_rvalues(&m, &emitted).is_err(), "partition {name} {mode}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn watch_mir_ownership() -> Result<(), String> {
+    let source = "import std.fs\nfn start(path: str) -> Result<fs.watcher, Error> = fs.watch(path)\nfn step(w: fs.watcher) -> Result<fs.watch_event, Error> = w.next()\nfn main() {}\n";
+    let hir = checked_source_program(source);
+    let base = lower_program_checked(&hir, false, None).map_err(|e| format!("{e:?}"))?;
+    let emitted = base.fns.iter().map(|f| f.name.clone()).collect();
+    assert!(crate::producer::validate_mir_producers(&base).is_ok());
+    assert!(crate::producer::validate_partition_resource_rvalues(&base, &emitted).is_ok());
+    for mutation in 0..5 {
+        let mut bad = hir.clone();
+        let id = bad.enums.iter().position(|e| e.name == "fs.watch_kind").ok_or("kind")?;
+        let kind = &mut bad.enums[id];
+        match mutation {
+            0 => kind.variants.swap(0, 2),
+            1 => kind.variants[0].payload.push(Scalar::Bool),
+            2 => kind.source_name = "other".into(),
+            3 => kind.variants[1].field_base = 2,
+            _ => bad.enums.push(bad.enums[id].clone()),
+        }
+        assert!(!validate_hir::global_type_metadata_is_valid(&bad));
+        assert_body_entrypoints_empty("watch kind", &bad);
+    }
+    for name in ["start", "step"] {
+        for mutation in 0usize..if name == "step" { 10 } else { 6 } {
+            let mut bad = base.clone();
+            let f = bad.fns.iter_mut().find(|f| f.name.as_str() == name).ok_or("watch call")?;
+            let (block, position, out) = f.blocks.iter_mut().find_map(|block| {
+                let (index, out) = block.stmts.iter().enumerate().find_map(|(i, stmt)| match stmt {
+                    Stmt::Let(_, Rvalue::FsTree { output: FsTreeOutput::Owner(slot), .. }) => Some((i, *slot)),
+                    _ => None,
+                })?;
+                Some((block, index, out))
+            }).ok_or("native call")?;
+            let Term::Branch(_, yes, no) = &mut block.term else { return Err("status guard".into()); };
+            match mutation {
+                0 => std::mem::swap(yes, no),
+                1 => *no = *yes,
+                2 => {
+                    let success_index = *yes as usize;
+                    let success = &mut f.blocks[success_index];
+                    let extra = u32::try_from(f.value_tys.len()).map_err(|_| "value count")?;
+                    f.value_tys.push(f.slots[out as usize]);
+                    success.stmts.push(Stmt::Let(extra, Rvalue::Load(out)));
+                }
+                3 | 4 => {
+                    // Keep the entire successful transfer intact, then reuse one of its values.
+                    let success_index = *yes as usize;
+                    let success = &mut f.blocks[success_index];
+                    let Stmt::Let(value, _) = &success.stmts[mutation - 3] else {
+                        return Err("success value".into());
+                    };
+                    success.stmts.push(Stmt::DropValue(Operand::Value(*value)));
+                }
+                5 => {
+                    let predicate = block.stmts.get(position + 1).ok_or("status test")?.clone();
+                    block.stmts.push(predicate);
+                }
+                6 => block.stmts.insert(position, Stmt::Drop(f.params[0])),
+                7 => block.stmts.insert(position, Stmt::NullStructField(out, 0)),
+                _ => {
+                    let load = block.stmts[..position].iter().rposition(|s| matches!(s,
+                        Stmt::Let(_, Rvalue::Load(slot)) if *slot == f.params[0])).ok_or("watcher load")?;
+                    if mutation == 8 {
+                        block.stmts.insert(load, Stmt::DropFlagInit(f.params[0]));
+                    } else {
+                        let owner = f.params[0];
+                        let value = u32::try_from(f.value_tys.len()).map_err(|_| "value count")?;
+                        f.value_tys.push(f.slots[owner as usize]);
+                        let alias = u32::try_from(f.value_tys.len()).map_err(|_| "value count")?;
+                        f.value_tys.push(f.slots[owner as usize]);
+                        block.stmts.splice(load..load, [
+                            Stmt::Let(value, Rvalue::Load(owner)),
+                            Stmt::Let(alias, Rvalue::Use(Operand::Value(value))),
+                            Stmt::DropValue(Operand::Value(alias)),
+                        ]);
+                    }
+                }
+            }
+            assert!(crate::producer::validate_mir_producers(&bad).is_err(), "whole {name} {mutation}");
+            assert!(crate::producer::validate_partition_resource_rvalues(&bad, &emitted).is_err(), "unit {name} {mutation}");
+        }
+    }
+    Ok(())
 }

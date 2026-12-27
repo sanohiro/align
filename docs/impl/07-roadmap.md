@@ -4271,8 +4271,10 @@ cloud (after asym sig): pkg.s3 + SigV4  (one impl covers S3 / GCS-interop / R2 /
   exhaustive type-discriminator classifier rejects every other storage edge, including tuples,
   by default. The authoritative ledger and two-PR raw/SSE implementation boundary are
   `impl/std-design/http.md` “Client streaming receive.”
-- **std.fs.watch** — non-recursive directory watch; Move + blocking `next()` →
-  `{path, Created|Modified|Removed}`; kqueue/inotify; consumers: `--watch` tooling, cert reload.
+- **std.fs.watch — implemented**. A Move watcher observes direct children of a
+  retained directory. Exclusive blocking next returns a raw basename and a
+  Created, Modified or Removed observation. [Plan 277](277-fs-watch.md) defines
+  inotify and kqueue reconciliation, coalescing and ownership.
 
 ### Deferred / stance (pending confirmation in `open-questions.md`)
 
@@ -4297,3 +4299,9 @@ incremental compilation, and self-hosting are outside v1. The shipped per-unit i
 cache still gives separate-compilation invalidation; L5 extends that existing identity to static
 Query inputs and artifacts without promising a new incremental frontend. Keeping MIR
 backend-agnostic does not obstruct future additions (`00-overview.md`).
+
+## Named shared memory
+
+[Plan 280](280-shared-memory.md) implements `std.shm` on Linux and macOS.
+One Move attachment supports explicit interval copies, generation-checked
+publication and unlink by pinned identity.

@@ -1276,6 +1276,7 @@ fn clone_expr_kind(clones: &mut ChildValues, kind: &ExprKind) -> Option<ExprKind
             port: boxed!(port),
         },
         ExprKind::SocketLocalAddr { socket } => ExprKind::SocketLocalAddr { socket: boxed!(socket) },
+        ExprKind::UnixSocket { op, input } => ExprKind::UnixSocket { op: *op, input: boxed!(input) },
         ExprKind::TcpAccept { listener } => ExprKind::TcpAccept {
             listener: boxed!(listener),
         },
@@ -2892,6 +2893,7 @@ fn drop_expr_kind(kind: ExprKind, work: &mut Vec<DropWork>) {
         | ExprKind::ConnWriter { conn: recv }
         | ExprKind::SocketLocalAddr { socket: recv }
                 | ExprKind::TcpAccept { listener: recv }
+                | ExprKind::UnixSocket { input: recv, .. }
         | ExprKind::FsReadFileView { path: recv }
         | ExprKind::FsReadBytesView { path: recv }
         | ExprKind::PathComponent { path: recv, .. }

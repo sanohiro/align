@@ -3896,6 +3896,7 @@ std.fs
 std.path
 std.os
 std.process
+std.shm
 std.env
 std.time
 std.net
@@ -4351,6 +4352,27 @@ snapshot, and its online CPU count makes no physical-machine, affinity or quota
 promise. The exact contract and closure owners are in
 [host observation](docs/impl/42-host-observation-plan.md).
 
+### std.shm
+
+[Named shared memory](docs/impl/std-design/shm.md) gives cooperating
+processes a fixed-size region. The language exposes one Move attachment
+and explicit copies. Drop detaches. Only explicit unlink removes its name.
+
+```text
+shm.create(name: str, size: i64) -> Result<shm.region, Error>
+shm.open(name: str) -> Result<shm.region, Error>
+r.len() -> i64
+r.generation() -> Result<i64, Error>
+r.read_into(offset: i64, out destination: slice<u8>) -> Result<i64, Error>
+r.write(offset: i64, expected: i64, data: bytes) -> Result<i64, Error>
+r.unlink() -> Result<(), Error>
+```
+
+A successful read returns the generation of its complete snapshot. Write
+publishes one window only if the expected generation is current and advances
+it by one. Busy or stale operations fail without a partial transfer. Write and
+unlink require exclusive access to a bound handle. Only len is Pure.
+
 ### std.process
 
 **R65 process capabilities.** The exact public contract
@@ -4487,6 +4509,14 @@ The exact bounded grammar, endpoint, ABI and ownership contract is in `docs/impl
 
 ### std.net
 
+`unix.listen(path: str) -> Result<unix_listener, Error>` and
+`unix.connect(path: str) -> Result<unix_conn, Error>` open blocking filesystem
+Unix streams. A bound listener's `accept() -> Result<unix_conn, Error>`
+returns an independent connection. Both types are Move handles. Bound
+connections lend `reader()` and `writer()` just like TCP. Empty paths,
+embedded NUL and paths longer than 103 bytes on macOS or 107 on Linux
+return `Error.Invalid`. No operation, including Drop, unlinks a path.
+
 A bound TCP connection, listener or UDP socket provides `local_addr() -> Result<net.endpoint, Error>`.
 `net.endpoint { host: string, port: i64 }` owns its numeric host, including any IPv6 scope.
 Port zero requests a kernel-assigned port from `tcp.listen` or `udp.bind`.
@@ -4496,6 +4526,7 @@ A zero-capacity destination fails before receiving. An empty datagram carries it
 
 ```text
 tcp
+unix
 udp
 dns
 socket
@@ -5717,7 +5748,8 @@ source order; early termination performs no later bounds check or action.
 
 ### Retained directories and raw entry names
 
-`import std.fs` exposes two opaque Move owners, `fs.directory` and `fs.dir_cursor`.
+`import std.fs` exposes three retained Move owners, `fs.directory`, `fs.dir_cursor`
+and `fs.watcher`.
 `fs.open_directory(path: str) -> Result<fs.directory, Error>` opens a retained,
 no-follow directory. `directory.cursor() -> Result<fs.dir_cursor, Error>` creates
 an independently positioned stream that survives directory Drop. Exclusive
@@ -5726,8 +5758,18 @@ then cached None at EOF or a cached Error after a native read failure. Only `.`
 and `..` are omitted; there is no sorting, UTF-8 filtering or implicit metadata.
 `fs.dir_entry` is the ordinary Move record `{ name: array<u8> }`.
 
+`fs.watch(path: str) -> Result<fs.watcher, Error>` retains the directory
+under the same no-follow rules and scans its immediate children as a baseline.
+Exclusive `watcher.next() -> Result<fs.watch_event, Error>` blocks for one
+observed change. The ordinary Move record holds `path: array<u8>` (a raw
+basename owned independently of the watcher) followed by `kind: fs.watch_kind`,
+a Copy sum with payload-free Created, Modified and Removed cases in that order.
+Both calls are Impure. Native failure during next is terminal and cached.
+Changes can coalesce or disappear between observations. No initial events,
+recursion, symlink traversal or complete history are provided.
+
 All methods borrow a named local receiver for the call and retain no input.
-An owned local cursor can advance internally; a borrowed helper needs `borrow mut`
+An owned cursor or watcher advances internally. A borrowed helper needs `borrow mut`
 for next. Temporary and field-path method receivers remain excluded. Ordinary
 record/sum/Option/Result transport uses existing Move cleanup; direct opaque
 collections, tuples, boxes, globals, captures, parallel and FFI transport remain

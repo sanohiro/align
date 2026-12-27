@@ -7649,15 +7649,15 @@ fn tagged_child(payload: Scalar) -> Option<u32> {
         | Scalar::CodecStrColumn
         | Scalar::CryptoDigest
         | Scalar::FsDirectory
-        | Scalar::FsDirCursor
-        | Scalar::ProcessSignalSubscription | Scalar::ProcessChildScope | Scalar::ProcessMember | Scalar::FsMemoryWriter | Scalar::FsSealedFile | Scalar::ProcessImage | Scalar::ProcessUserNamespace | Scalar::Command
+        | Scalar::FsDirCursor | Scalar::FsWatcher
+        | Scalar::ProcessSignalSubscription | Scalar::ProcessChildScope | Scalar::ProcessMember | Scalar::FsMemoryWriter | Scalar::FsSealedFile | Scalar::ShmRegion | Scalar::ProcessImage | Scalar::ProcessUserNamespace | Scalar::Command
         | Scalar::CodecEncoder
         | Scalar::SignatureKey(_)
         | Scalar::Regex
         | Scalar::Captures
         | Scalar::CliParsed
         | Scalar::TcpConn
-        | Scalar::TcpListener
+        | Scalar::TcpListener | Scalar::UnixConn | Scalar::UnixListener
         | Scalar::UdpSocket
         | Scalar::Child
         | Scalar::File
@@ -7992,8 +7992,8 @@ fn abi_type<'c>(
         | Ty::Buffer
         | Ty::CryptoDigest
         | Ty::FsDirectory
-        | Ty::FsDirCursor
-        | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ProcessImage | Ty::ProcessUserNamespace
+        | Ty::FsDirCursor | Ty::FsWatcher
+        | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ShmRegion | Ty::ProcessImage | Ty::ProcessUserNamespace
         | Ty::CodecEncoder
         | Ty::ArrayBuilder(_)
         | Ty::VecArrayBuilder(..)
@@ -8003,7 +8003,7 @@ fn abi_type<'c>(
         | Ty::Regex
         | Ty::Captures
         | Ty::TcpConn
-        | Ty::TcpListener
+        | Ty::TcpListener | Ty::UnixConn | Ty::UnixListener
         | Ty::UdpSocket
         | Ty::Child
         | Ty::File
@@ -8422,7 +8422,7 @@ fn scalar_bytes(s: Scalar) -> u64 {
         Scalar::Reader | Scalar::Writer | Scalar::Logger | Scalar::XmlReader => {
             unreachable!("an I/O/logger/XML handle is not a box/array payload")
         }
-        Scalar::Buffer | Scalar::CryptoDigest | Scalar::FsDirectory | Scalar::FsDirCursor | Scalar::ProcessSignalSubscription | Scalar::ProcessChildScope | Scalar::ProcessMember | Scalar::FsMemoryWriter | Scalar::FsSealedFile | Scalar::ProcessImage | Scalar::ProcessUserNamespace | Scalar::Command | Scalar::CodecEncoder | Scalar::SignatureKey(_) => {
+        Scalar::Buffer | Scalar::CryptoDigest | Scalar::FsDirectory | Scalar::FsDirCursor | Scalar::FsWatcher | Scalar::ProcessSignalSubscription | Scalar::ProcessChildScope | Scalar::ProcessMember | Scalar::FsMemoryWriter | Scalar::FsSealedFile | Scalar::ShmRegion | Scalar::ProcessImage | Scalar::ProcessUserNamespace | Scalar::Command | Scalar::CodecEncoder | Scalar::SignatureKey(_) => {
             unreachable!("a buffer/key handle is not a box/array payload")
         }
         Scalar::CodecBatch
@@ -8446,7 +8446,7 @@ fn scalar_bytes(s: Scalar) -> u64 {
         // Not currently admitted as a box/array payload, but keep this size function total for
         // malformed MIR and consistent with the handle's one-pointer ABI.
         Scalar::HttpReadStream | Scalar::HttpSseStream => 8,
-        Scalar::TcpConn => unreachable!("a tcp_conn handle is not a box/array payload"),
+        Scalar::UnixConn | Scalar::UnixListener | Scalar::TcpConn => unreachable!("a stream socket handle is not a box/array payload"),
         Scalar::TcpListener => unreachable!("a tcp_listener handle is not a box/array payload"),
         Scalar::UdpSocket => unreachable!("a udp_socket handle is not a box/array payload"),
         Scalar::Child => unreachable!("a child handle is not a box/array payload"),
@@ -8537,10 +8537,12 @@ fn handle_free_key(ty: Ty) -> Option<RuntimeKey> {
         Ty::CryptoDigest => RuntimeKey::CryptoDigestFree,
         Ty::FsDirectory => RuntimeKey::FsDirectoryFree,
         Ty::FsDirCursor => RuntimeKey::FsCursorFree,
+        Ty::FsWatcher => RuntimeKey::FsWatcherFree,
         Ty::ProcessSignalSubscription => RuntimeKey::ProcessSignalFree,
         Ty::ProcessChildScope => RuntimeKey::ScopeFree,
         Ty::ProcessMember => RuntimeKey::ProcessMemberFree,
         Ty::FsMemoryWriter => RuntimeKey::FsMemoryFree,
+        Ty::ShmRegion => RuntimeKey::ShmFree,
         Ty::FsSealedFile => RuntimeKey::FsSealedFree,
         Ty::ProcessImage => RuntimeKey::ProcessImageFree,
         Ty::ProcessUserNamespace => RuntimeKey::ProcessUserNamespaceFree,
@@ -8550,8 +8552,8 @@ fn handle_free_key(ty: Ty) -> Option<RuntimeKey> {
         Ty::Captures => RuntimeKey::RegexCapturesFree,
         Ty::CliCommand => RuntimeKey::CliCommandFree,
         Ty::CliParsed => RuntimeKey::CliParsedFree,
-        Ty::TcpConn => RuntimeKey::TcpConnFree,
-        Ty::TcpListener => RuntimeKey::TcpListenerFree,
+        Ty::TcpConn | Ty::UnixConn => RuntimeKey::TcpConnFree,
+        Ty::TcpListener | Ty::UnixListener => RuntimeKey::TcpListenerFree,
         Ty::UdpSocket => RuntimeKey::UdpSocketFree,
         Ty::Child => RuntimeKey::ChildFree,
         Ty::Command => RuntimeKey::CommandFree,
@@ -17770,6 +17772,11 @@ impl<'c, 'a> FnGen<'c, 'a> {
                         Input::Owner(_) | Input::Integer => native_args.push(self.operand(operand)?.into()),
                     }
                 }
+                let private = if kind.shm_constructor() {
+                    let slot = self.alloca_at_entry(self.llvm_type(Ty::ShmRegion), "shm.out")?;
+                    native_args.push(slot.into());
+                    Some(slot)
+                } else { None };
                 if let Some(out) = out { native_args.push((*self.slots.get(out).ok_or_else(||self.err("missing process output"))?).into()); }
                 let key = match kind {
                     ProcessLiveKind::CommandNewSession => RuntimeKey::CommandNewSession,
@@ -17802,6 +17809,13 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     ProcessLiveKind::ScopeChildren => RuntimeKey::ScopeChildren,
                     ProcessLiveKind::ScopeReap => RuntimeKey::ScopeReap,
                     ProcessLiveKind::ScopeRelease => RuntimeKey::ScopeRelease,
+                    ProcessLiveKind::ShmCreate => RuntimeKey::ShmCreate,
+                    ProcessLiveKind::ShmGeneration => RuntimeKey::ShmGeneration,
+                    ProcessLiveKind::ShmLen => RuntimeKey::ShmLen,
+                    ProcessLiveKind::ShmOpen => RuntimeKey::ShmOpen,
+                    ProcessLiveKind::ShmReadInto => RuntimeKey::ShmReadInto,
+                    ProcessLiveKind::ShmUnlink => RuntimeKey::ShmUnlink,
+                    ProcessLiveKind::ShmWrite => RuntimeKey::ShmWrite,
                     ProcessLiveKind::MemberKill => RuntimeKey::ProcessMemberKill,
                     ProcessLiveKind::MemberFinished => RuntimeKey::ProcessMemberFinished,
                     ProcessLiveKind::SignalNew => RuntimeKey::ProcessSignals,
@@ -17824,6 +17838,11 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 };
                 let call = self.builder.build_call(self.runtime(key),&native_args,"process.live").map_err(|e|self.err(e))?;
                 self.apply_native_call_attributes(key, call);
+                if let Some(slot) = private {
+                    let status = call.try_as_basic_value().basic()
+                        .ok_or_else(|| self.err("missing shm status"))?.into_int_value();
+                    return self.shm_result(status, slot, result_ty).map(Some);
+                }
                 if !kind.fallible() && (kind.scratch() || *kind==ProcessLiveKind::CommandNewSession) {
                     self.ctx.i8_type().const_zero().into()
                 } else { call.try_as_basic_value().basic().ok_or_else(||self.err("live process ABI result"))? }
@@ -17860,6 +17879,8 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     FsTreeKind::DirectoryOpen => RuntimeKey::FsDirectoryOpen,
                     FsTreeKind::DirectoryCursor => RuntimeKey::FsDirectoryCursor,
                     FsTreeKind::CursorNext => RuntimeKey::FsCursorNext,
+                    FsTreeKind::Watch => RuntimeKey::FsWatch,
+                    FsTreeKind::WatcherNext => RuntimeKey::FsWatcherNext,
                     FsTreeKind::DirectoryAvailableSpace => RuntimeKey::FsDirectoryAvailableSpace,
                     FsTreeKind::DirectoryMetadata => RuntimeKey::FsDirectoryMetadata,
                     FsTreeKind::DirectoryMetadataAt => RuntimeKey::FsDirectoryMetadataAt,
@@ -17938,6 +17959,22 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     .build_call(self.runtime(RuntimeKey::DnsResolve), &[h_ptr.into(), h_len.into(), out_ptr.into()], "dnsr")
                     .map_err(|e| self.err(e))?
                     .try_as_basic_value().basic().expect("dns_resolve returns i32")
+            }
+            Rvalue::UnixSocket { op, input, out } => {
+                use align_sema::net::UnixSocketOp;
+                let dst = self.slots[out];
+                let call = match op {
+                    UnixSocketOp::Accept => {
+                        let listener = self.operand(input)?.into();
+                        self.builder.build_call(self.runtime(RuntimeKey::UnixAccept), &[listener, dst.into()], "uaccept")
+                    }
+                    UnixSocketOp::Connect | UnixSocketOp::Listen => {
+                        let (path, len) = self.split_str(input)?;
+                        let key = if *op == UnixSocketOp::Connect { RuntimeKey::UnixConnect } else { RuntimeKey::UnixListen };
+                        self.builder.build_call(self.runtime(key), &[path.into(), len.into(), dst.into()], "uopen")
+                    }
+                };
+                call.map_err(|e| self.err(e))?.try_as_basic_value().basic().ok_or_else(|| self.err("missing Unix socket status"))?
             }
             // tcp.connect — write the owned tcp_conn handle pointer into `out`, return i32 status.
             Rvalue::TcpConnect { host, port, timeout_ns, out } => {
@@ -19609,37 +19646,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 let sty = self.enum_types[*enum_id as usize];
                 let t = self.operand(tag)?.into_int_value();
                 let c = self.operand(code)?;
-                let shape = self.enum_union_shape(*enum_id)?;
-                let code_variant = shape
-                    .variants
-                    .get(ERROR_VARIANT_CODE as usize)
-                    .ok_or_else(|| self.err("Error::Code payload map is absent"))?;
-                let code_block = self.ctx.append_basic_block(self.func, "error.make.code");
-                let category_block = self.ctx.append_basic_block(self.func, "error.make.category");
-                let join = self.ctx.append_basic_block(self.func, "error.make.join");
-                let is_code = self.builder.build_int_compare(
-                    IntPredicate::EQ,
-                    t,
-                    self.ctx.i32_type().const_int(ERROR_VARIANT_CODE as u64, false),
-                    "error.make.is_code",
-                ).map_err(|e| self.err(e))?;
-                self.builder.build_conditional_branch(is_code, code_block, category_block).map_err(|e| self.err(e))?;
-                self.builder.position_at_end(code_block);
-                let with_code = self.build_union_from_values(sty, t, code_variant, &[c])?;
-                self.builder.build_unconditional_branch(join).map_err(|e| self.err(e))?;
-                let code_end = self.builder.get_insert_block().ok_or_else(|| self.err("Error::Code construction block is absent"))?;
-                self.builder.position_at_end(category_block);
-                let category = finish_union_value(
-                    self.builder,
-                    self.builder.build_insert_value(sty.get_poison(), t, 0, "etag").map_err(|e| self.err(e))?.into_struct_value(),
-                    "error.category.frozen",
-                )?;
-                self.builder.build_unconditional_branch(join).map_err(|e| self.err(e))?;
-                let category_end = self.builder.get_insert_block().ok_or_else(|| self.err("Error category construction block is absent"))?;
-                self.builder.position_at_end(join);
-                let result = self.builder.build_phi(sty, "error.make").map_err(|e| self.err(e))?;
-                result.add_incoming(&[(&with_code, code_end), (&category, category_end)]);
-                result.as_basic_value()
+                self.make_error(sty, *enum_id, t, c)?
             }
             Rvalue::IndexedFieldView(input) => {
                 let Operand::BorrowedElementPlace(place) = input else {
@@ -20455,8 +20462,8 @@ impl<'c, 'a> FnGen<'c, 'a> {
             | Ty::Buffer
             | Ty::CryptoDigest
             | Ty::FsDirectory
-            | Ty::FsDirCursor
-            | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ProcessImage | Ty::ProcessUserNamespace
+            | Ty::FsDirCursor | Ty::FsWatcher
+            | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ShmRegion | Ty::ProcessImage | Ty::ProcessUserNamespace
             | Ty::CodecEncoder
             | Ty::ArrayBuilder(_)
             | Ty::VecArrayBuilder(..)
@@ -20466,7 +20473,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
             | Ty::Regex
             | Ty::Captures
             | Ty::TcpConn
-            | Ty::TcpListener
+            | Ty::TcpListener | Ty::UnixConn | Ty::UnixListener
             | Ty::UdpSocket
             | Ty::Child
             | Ty::File
@@ -23235,6 +23242,87 @@ impl<'c, 'a> FnGen<'c, 'a> {
         let phi = self.builder.build_phi(result_type, "raw.try_alloc.result").map_err(|e| self.err(e))?;
         phi.add_incoming(&[(&ok_value, ok)]);
         for (value, block) in &errors { phi.add_incoming(&[(value, *block)]); }
+        Ok(phi.as_basic_value())
+    }
+
+    fn make_error(&self, sty: StructType<'c>, enum_id: u32, t: IntValue<'c>,
+        c: BasicValueEnum<'c>) -> Result<BasicValueEnum<'c>, CodegenError> {
+        let shape = self.enum_union_shape(enum_id)?;
+        let code_variant = shape
+            .variants
+            .get(ERROR_VARIANT_CODE as usize)
+            .ok_or_else(|| self.err("Error::Code payload map is absent"))?;
+        let code_block = self.ctx.append_basic_block(self.func, "error.make.code");
+        let category_block = self.ctx.append_basic_block(self.func, "error.make.category");
+        let join = self.ctx.append_basic_block(self.func, "error.make.join");
+        let is_code = self.builder.build_int_compare(
+            IntPredicate::EQ,
+            t,
+            self.ctx.i32_type().const_int(ERROR_VARIANT_CODE as u64, false),
+            "error.make.is_code",
+        ).map_err(|e| self.err(e))?;
+        self.builder.build_conditional_branch(is_code, code_block, category_block).map_err(|e| self.err(e))?;
+        self.builder.position_at_end(code_block);
+        let with_code = self.build_union_from_values(sty, t, code_variant, &[c])?;
+        self.builder.build_unconditional_branch(join).map_err(|e| self.err(e))?;
+        let code_end = self.builder.get_insert_block().ok_or_else(|| self.err("Error::Code construction block is absent"))?;
+        self.builder.position_at_end(category_block);
+        let category = finish_union_value(
+            self.builder,
+            self.builder.build_insert_value(sty.get_poison(), t, 0, "etag").map_err(|e| self.err(e))?.into_struct_value(),
+            "error.category.frozen",
+        )?;
+        self.builder.build_unconditional_branch(join).map_err(|e| self.err(e))?;
+        let category_end = self.builder.get_insert_block().ok_or_else(|| self.err("Error category construction block is absent"))?;
+        self.builder.position_at_end(join);
+        let result = self.builder.build_phi(sty, "error.make").map_err(|e| self.err(e))?;
+        result.add_incoming(&[(&with_code, code_end), (&category, category_end)]);
+        Ok(result.as_basic_value())
+    }
+
+    // The status belongs to the operation. The private pointer is never a
+    // separately observable MIR value and is loaded exclusively on success.
+    fn shm_result(&self, status: IntValue<'c>, slot: inkwell::values::PointerValue<'c>,
+        ty: Ty) -> Result<BasicValueEnum<'c>, CodegenError> {
+        let Ty::Result(Scalar::ShmRegion, Scalar::Enum(id)) = ty else {
+            return Err(self.err("expected Result<shm.region, Error>"));
+        };
+        let error_ty = *self.enum_types.get(id as usize).ok_or_else(|| self.err("missing Error"))?;
+        let result_ty = self.llvm_type(ty).into_struct_type();
+        let shape = self.result_union_shape(Scalar::ShmRegion, Scalar::Enum(id))?;
+        let int = self.ctx.i32_type();
+        let tag_code = int.const_int(u64::from(ERROR_VARIANT_CODE), false);
+        let ok = self.ctx.append_basic_block(self.func, "shm.ok");
+        let fail = self.ctx.append_basic_block(self.func, "shm.err");
+        let done = self.ctx.append_basic_block(self.func, "shm.done");
+        let success = self.builder.build_int_compare(IntPredicate::EQ, status, int.const_zero(),
+            "shm.success").map_err(|e| self.err(e))?;
+        self.builder.build_conditional_branch(success, ok, fail).map_err(|e| self.err(e))?;
+        self.builder.position_at_end(ok);
+        let handle = self.builder.build_load(self.llvm_type(Ty::ShmRegion), slot, "shm.region")
+            .map_err(|e| self.err(e))?;
+        let value = self.build_union_from_values(result_ty, self.ctx.i8_type().const_zero(),
+            shape.variant(0)?, &[handle])?;
+        self.builder.build_unconditional_branch(done).map_err(|e| self.err(e))?;
+        let ok_end = self.builder.get_insert_block().ok_or_else(|| self.err("missing shm.ok"))?;
+        self.builder.position_at_end(fail);
+        // The normal status table uses 1..=4 for fieldless categories and
+        // 5 + errno for Code. The inactive code operand is never selected.
+        let raw = self.builder.build_int_sub(status, int.const_int(1, false), "shm.raw")
+            .map_err(|e| self.err(e))?;
+        let is_code = self.builder.build_int_compare(IntPredicate::UGE, raw, tag_code, "shm.code")
+            .map_err(|e| self.err(e))?;
+        let tag = self.builder.build_select(is_code, tag_code, raw, "shm.tag")
+            .map_err(|e| self.err(e))?.into_int_value();
+        let code = self.builder.build_int_sub(raw, tag_code, "shm.errno").map_err(|e| self.err(e))?;
+        let error = self.make_error(error_ty, id, tag, code.into())?;
+        let failure = self.build_union_from_values(result_ty, self.ctx.i8_type().const_int(1, false),
+            shape.variant(1)?, &[error])?;
+        self.builder.build_unconditional_branch(done).map_err(|e| self.err(e))?;
+        let fail_end = self.builder.get_insert_block().ok_or_else(|| self.err("missing shm.err"))?;
+        self.builder.position_at_end(done);
+        let phi = self.builder.build_phi(result_ty, "shm.result").map_err(|e| self.err(e))?;
+        phi.add_incoming(&[(&value, ok_end), (&failure, fail_end)]);
         Ok(phi.as_basic_value())
     }
 
@@ -43330,6 +43418,33 @@ fn main() -> i32 = 0
     }
 
     #[test]
+    fn watch_event_layout() -> Result<(), String> {
+        let context = Context::create();
+        let machine = create_target_machine(&BuildTarget::Baseline, OptimizationLevel::Default).map_err(|e| format!("{e:?}"))?;
+        let data = machine.get_target_data();
+        let program = mir("import std.fs\nfn main() {}\n");
+        let definition = program.structs.iter().find(|s| s.name == "fs.watch_event").ok_or("event")?;
+        let Ty::Enum(kind) = definition.fields[1].ty else { return Err("event kind".into()); };
+        let kinds = &program.enums[kind as usize].variants;
+        assert_eq!(kinds.len(), 3);
+        assert!(kinds.iter().all(|v| v.payload.is_empty()));
+        let shape = union_shape(&context, context.i32_type().into(), &vec![vec![]; kinds.len()], &data)
+            .map_err(|e| format!("{e:?}"))?;
+        assert_eq!(data.get_abi_size(&shape.body), 4);
+        let mut layouts = align_sema::TypeLayoutCache::new(&program.structs, &[], &program.enums, &[]);
+        let permutation = logical_to_physical(definition, &mut layouts);
+        let event = context.opaque_struct_type("watch_event");
+        let bodies = HashMap::new();
+        let tagged = TaggedTypes { tuples: &[], shells: &[], by_shape: &bodies, target_data: &data };
+        let enums = vec![shape.body; program.enums.len()];
+        set_struct_body(&context, event, definition, &permutation, &[event], &enums, tagged, &data);
+        assert_eq!((data.get_abi_size(&event), data.get_abi_alignment(&event)), (24, 8));
+        assert_eq!(data.offset_of_element(&event, permutation[0]), Some(0));
+        assert_eq!(data.offset_of_element(&event, permutation[1]), Some(16));
+        Ok(())
+    }
+
+    #[test]
     fn host_layout_matches_native_contract() -> Result<(), String> {
         let context = Context::create();
         let machine = create_target_machine(&BuildTarget::Baseline, OptimizationLevel::Default).map_err(|e| format!("{e:?}"))?;
@@ -43382,6 +43497,7 @@ fn main() -> i32 = 0
     #[test]
     fn retained_tree_mir_gate() -> Result<(), &'static str> {
         let mut source = String::from("import std.fs\nfn main() {}\nfn root(path: str) -> Result<fs.directory, Error> = fs.open_directory(path)\n");
+        source.push_str("fn watch(path: str) -> Result<fs.watcher, Error> = fs.watch(path)\n");
         for (name, owner, method, args, result) in [
             ("links", "fs.directory", "read_link", "\"x\", 4", "array<u8>"),
             ("follow", "fs.directory", "metadata_follow", "\"x\"", "fs.metadata"),
@@ -43390,6 +43506,7 @@ fn main() -> i32 = 0
             ("symlink", "fs.directory", "create_symlink", "\"x\", \"y\"", "()"),
             ("cursor", "fs.directory", "cursor", "", "fs.dir_cursor"),
             ("next", "fs.dir_cursor", "next", "", "Option<fs.dir_entry>"),
+            ("observe", "fs.watcher", "next", "", "fs.watch_event"),
             ("dm", "fs.directory", "metadata", "", "fs.metadata"),
             ("space", "fs.directory", "available_space", "", "i64"),
             ("at", "fs.directory", "metadata_at", "\"x\"", "fs.metadata"),
@@ -43473,7 +43590,7 @@ fn main() -> i32 = 0
             }
         }
         assert_eq!(seen.len(), align_sema::fs_tree::FsTreeKind::ALL.len());
-        for name in ["fs.metadata", "fs.dir_entry", "fs.access_mode"] {
+        for name in ["fs.metadata", "fs.dir_entry", "fs.access_mode", "fs.watch_event"] {
             for index in 0..base.structs.len() {
                 if base.structs[index].name != name { continue; }
                 let mut bad = base.clone();

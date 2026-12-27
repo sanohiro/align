@@ -1078,6 +1078,8 @@ fn builtin_spelling_ownership_matches_the_producer_for_every_interface_spelling(
         "captures",
         "tcp_conn",
         "tcp_listener",
+        "unix_conn",
+        "unix_listener",
         "udp_socket",
         "child",
         "http_client",
