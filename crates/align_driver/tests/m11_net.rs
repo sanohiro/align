@@ -826,6 +826,9 @@ fn main() -> Result<(), Error> {
 
 #[test]
 fn unix_stream_rejections() {
+    let used = check_diagnostics("unix-signature",
+        "import std.net\nfn take(l: unix_listener) -> Result<unix_conn, Error> = l.accept()\nfn main() {}");
+    assert!(!used.contains("unused import") && !used.contains("error:"), "{used}");
     for (id, body) in [
         ("no-path", "c := unix.connect()"),
         ("listener-temp", "c := unix.listen(\"p\")?.accept()"),

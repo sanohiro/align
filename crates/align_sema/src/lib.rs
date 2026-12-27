@@ -10603,7 +10603,7 @@ pub fn check_program_with_all_interface_facts_and_static_descriptors(
             }
             // Standard sockets have four operation namespaces and a qualified record namespace.
             let is_used = if p == "std.net" {
-                ["dns", "tcp", "udp", "unix", "net"].iter().any(|ns| used(ns))
+                refs.socket_type || ["dns", "tcp", "udp", "unix", "net"].iter().any(|ns| used(ns))
                     || refs.socket_receivers.iter().any(|name| name != &m.path
                         && !mod_table.get(&m.path).is_some_and(|info| info.user_imports.contains(name)))
             } else {
@@ -75336,6 +75336,7 @@ fn path_module_prefix(p: &ast::Path) -> Option<String> {
 #[derive(Default)]
 struct ModuleReferences {
     prefixes: HashSet<String>,
+    socket_type: bool,
     socket_receivers: HashSet<String>,
 }
 
@@ -75397,6 +75398,10 @@ fn walk_type(t: &ast::Type, out: &mut ModuleReferences) {
         ast::Type::Named { path, args, .. } => {
             if let Some(prefix) = path_module_prefix(path) {
                 out.prefixes.insert(prefix);
+            } else if let [head] = path.segments.as_slice() {
+                // Bare socket handle names carry no module prefix in the AST.
+                out.socket_type |= matches!(head.name.as_str(),
+                    "unix_conn" | "unix_listener" | "tcp_conn" | "tcp_listener" | "udp_socket");
             }
             for a in args {
                 walk_type(a, out);

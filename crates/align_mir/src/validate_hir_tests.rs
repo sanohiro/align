@@ -17621,6 +17621,8 @@ const fn delegation_scalar_sweep_tripwire(scalar: &Scalar) {
         | Scalar::CliParsed
         | Scalar::TcpConn
         | Scalar::TcpListener
+        | Scalar::UnixConn
+        | Scalar::UnixListener
         | Scalar::UdpSocket
         | Scalar::Child
         | Scalar::File
@@ -17702,6 +17704,8 @@ fn delegation_scalar_samples() -> Vec<Scalar> {
         Scalar::CliParsed,
         Scalar::TcpConn,
         Scalar::TcpListener,
+        Scalar::UnixConn,
+        Scalar::UnixListener,
         Scalar::UdpSocket,
         Scalar::Child,
         Scalar::File,
@@ -19579,6 +19583,8 @@ fn valid_hir_global_type_preflight_is_mir_identity() {
         Ty::CliParsed,
         Ty::TcpConn,
         Ty::TcpListener,
+        Ty::UnixConn,
+        Ty::UnixListener,
         Ty::UdpSocket,
         Ty::Child,
         Ty::Command,
@@ -19629,6 +19635,8 @@ fn valid_hir_global_type_preflight_is_mir_identity() {
         Scalar::CliParsed,
         Scalar::TcpConn,
         Scalar::TcpListener,
+        Scalar::UnixConn,
+        Scalar::UnixListener,
         Scalar::UdpSocket,
         Scalar::Child,
         Scalar::File,
