@@ -13044,6 +13044,10 @@ fn validate_operand_availability(function: &Function) -> Result<(), ProducerErro
             }
             if let Stmt::Let(id, rv) = stmt
                 && (matches!(rv, Rvalue::MakeVec { .. } | Rvalue::UnixSocket { .. } | Rvalue::SocketObserve { .. } | Rvalue::HttpTlsClient { .. })
+                    || matches!(rv, Rvalue::FsTree {
+                        kind: align_sema::fs_tree::FsTreeKind::Watch | align_sema::fs_tree::FsTreeKind::WatcherNext,
+                        ..
+                    })
                     || matches!(rv, Rvalue::Select { cond, .. }
                         if matches!(function.value_tys.get(*id as usize), Some(Ty::Vec(..)))
                         || matches!(xml_operand_base_ty(function, cond), Some(Ty::Mask(..)))))

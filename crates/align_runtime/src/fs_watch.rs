@@ -506,6 +506,43 @@ mod tests {
     }
 
     #[test]
+    fn delayed_change_and_root_loss() -> TestResult {
+        use std::sync::mpsc::{RecvTimeoutError, channel};
+        use std::time::Duration;
+
+        let (_fixture, root) = fixture("watch-delayed")?;
+        let staged = root.with_file_name("staged");
+        fs::write(&staged, b"x")?;
+        let item = root.join("item");
+        let destination = item.clone();
+        let (signal, wait) = channel();
+        let worker = std::thread::spawn(move || -> std::io::Result<()> {
+            let mut live = Live::open(&root).map_err(|_| std::io::Error::other("open"))?;
+            signal.send(()).map_err(std::io::Error::other)?;
+            assert_eq!(live.event(), Ok((b"item".to_vec(), CREATED)));
+            fs::write(&item, b"longer")?;
+            assert_eq!(live.event(), Ok((b"item".to_vec(), MODIFIED)));
+            fs::remove_file(item)?;
+            assert_eq!(live.event(), Ok((b"item".to_vec(), REMOVED)));
+            fs::remove_dir(root)?;
+            assert_eq!(live.event(), Err(AL_NOT_FOUND));
+            assert_eq!(live.event(), Err(AL_NOT_FOUND));
+            signal.send(()).map_err(std::io::Error::other)
+        });
+        let deadline = Duration::from_secs(5);
+        wait.recv_timeout(deadline)?;
+        // Install a complete file after the initial scan. This cannot race a partial write.
+        assert_eq!(
+            wait.recv_timeout(Duration::from_millis(20)),
+            Err(RecvTimeoutError::Timeout)
+        );
+        fs::rename(staged, destination)?;
+        wait.recv_timeout(deadline)?;
+        worker.join().map_err(|_| "watch worker panicked")??;
+        Ok(())
+    }
+
+    #[test]
     fn idle_scan_and_timeout() -> TestResult {
         let (_fixture, root) = fixture("watch-idle")?;
         fs::write(root.join("item"), b"x")?;
