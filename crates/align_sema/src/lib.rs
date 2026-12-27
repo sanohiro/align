@@ -256,6 +256,7 @@ pub enum Scalar {
     FsDirectory,
     /// Independently positioned raw-name directory cursor.
     FsDirCursor,
+    FsWatcher,
     /// Exclusive process-global signal observation lease; opaque non-Send Move owner.
     Command,
     ProcessSignalSubscription,
@@ -294,6 +295,10 @@ pub enum Scalar {
     /// handle (a listening socket fd); the enclosing `Result`'s `Drop` closes it. Opaque pointer,
     /// like [`Scalar::TcpConn`] — owned, never region-tracked.
     TcpListener,
+    /// An owned, connected Unix stream.
+    UnixConn,
+    /// An owned Unix stream listener. Drop never unlinks the path.
+    UnixListener,
     /// A `udp_socket` payload (`Result<udp_socket, Error>` from `udp.bind`). An owned **Move** handle
     /// (a bound `SOCK_DGRAM` socket fd); the enclosing `Result`'s `Drop` closes it. Opaque pointer,
     /// like [`Scalar::TcpConn`]/[`Scalar::TcpListener`] — owned, never region-tracked.
@@ -381,7 +386,7 @@ impl Scalar {
     /// the I/O handles `reader`/`writer`, a decoded `buffer`, a `cli parsed`, a `tcp_conn`, a
     /// `tcp_listener`, a `udp_socket`, or a package-defined resource.
     pub fn is_move(self) -> bool {
-        matches!(self, Scalar::String | Scalar::DynArray(_) | Scalar::DynStructArray(_) | Scalar::DynResponseArray | Scalar::Reader | Scalar::Writer | Scalar::Logger | Scalar::XmlReader | Scalar::CryptoDigest | Scalar::FsDirectory | Scalar::FsDirCursor | Scalar::ProcessSignalSubscription | Scalar::ProcessChildScope | Scalar::ProcessMember | Scalar::FsMemoryWriter | Scalar::FsSealedFile | Scalar::ShmRegion | Scalar::ProcessImage | Scalar::ProcessUserNamespace | Scalar::Command | Scalar::CodecEncoder | Scalar::Buffer | Scalar::SignatureKey(_) | Scalar::Regex | Scalar::Captures | Scalar::CliParsed | Scalar::TcpConn | Scalar::TcpListener | Scalar::UdpSocket | Scalar::Child | Scalar::File | Scalar::HttpClient | Scalar::HttpRequest | Scalar::HttpResponse | Scalar::HttpServer | Scalar::HttpRequestCtx | Scalar::HttpStream | Scalar::HttpUpgrade | Scalar::HttpReadStream | Scalar::HttpSseStream | Scalar::ResponseBuilder | Scalar::RunOutput | Scalar::RunBytes | Scalar::Resource(_))
+        matches!(self, Scalar::String | Scalar::DynArray(_) | Scalar::DynStructArray(_) | Scalar::DynResponseArray | Scalar::Reader | Scalar::Writer | Scalar::Logger | Scalar::XmlReader | Scalar::CryptoDigest | Scalar::FsDirectory | Scalar::FsDirCursor | Scalar::FsWatcher | Scalar::ProcessSignalSubscription | Scalar::ProcessChildScope | Scalar::ProcessMember | Scalar::FsMemoryWriter | Scalar::FsSealedFile | Scalar::ShmRegion | Scalar::ProcessImage | Scalar::ProcessUserNamespace | Scalar::Command | Scalar::CodecEncoder | Scalar::Buffer | Scalar::SignatureKey(_) | Scalar::Regex | Scalar::Captures | Scalar::CliParsed | Scalar::TcpConn | Scalar::TcpListener | Scalar::UnixConn | Scalar::UnixListener | Scalar::UdpSocket | Scalar::Child | Scalar::File | Scalar::HttpClient | Scalar::HttpRequest | Scalar::HttpResponse | Scalar::HttpServer | Scalar::HttpRequestCtx | Scalar::HttpStream | Scalar::HttpUpgrade | Scalar::HttpReadStream | Scalar::HttpSseStream | Scalar::ResponseBuilder | Scalar::RunOutput | Scalar::RunBytes | Scalar::Resource(_))
     }
 }
 
@@ -678,6 +683,7 @@ pub enum Ty {
     FsDirectory,
     /// Independently positioned raw-name directory cursor.
     FsDirCursor,
+    FsWatcher,
     /// Exclusive process-global signal observation lease; opaque non-Send Move owner.
     ProcessSignalSubscription,
     ProcessChildScope,
@@ -778,6 +784,10 @@ pub enum Ty {
     /// `tcp_conn` (never a borrow of the listener), so — unlike `c.reader()`/`c.writer()` — accept's
     /// result is not region-bound to the listener. Impure (its I/O hits the network). Opaque pointer.
     TcpListener,
+    /// An owned, connected Unix stream.
+    UnixConn,
+    /// An owned Unix stream listener. Drop never unlinks the path.
+    UnixListener,
     /// A `udp_socket` (`std.net`) — a bound `SOCK_DGRAM` (UDP) socket, the `Ok` payload of
     /// `udp.bind`'s `Result<udp_socket, Error>`. An owned **Move** handle owning one socket fd (like
     /// `tcp_conn`/`tcp_listener`), `Drop`-freed (the fd is `close`d). Its `u.send_to(...)` /
@@ -989,7 +999,7 @@ const fn variant_sweep_tripwire(ty: &Ty, scalar: &Scalar) {
         | Ty::CodecStrColumn
         | Ty::CryptoDigest
         | Ty::FsDirectory
-        | Ty::FsDirCursor
+        | Ty::FsDirCursor | Ty::FsWatcher
         | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ShmRegion | Ty::ProcessImage | Ty::ProcessUserNamespace
         | Ty::CodecEncoder
         | Ty::Reader
@@ -1008,7 +1018,7 @@ const fn variant_sweep_tripwire(ty: &Ty, scalar: &Scalar) {
         | Ty::CliCommand
         | Ty::CliParsed
         | Ty::TcpConn
-        | Ty::TcpListener
+        | Ty::TcpListener | Ty::UnixConn | Ty::UnixListener
         | Ty::UdpSocket
         | Ty::Child
         | Ty::Command
@@ -1069,7 +1079,7 @@ const fn variant_sweep_tripwire(ty: &Ty, scalar: &Scalar) {
         | Scalar::CodecStrColumn
         | Scalar::CryptoDigest
         | Scalar::FsDirectory
-        | Scalar::FsDirCursor
+        | Scalar::FsDirCursor | Scalar::FsWatcher
         | Scalar::ProcessSignalSubscription | Scalar::ProcessChildScope | Scalar::ProcessMember | Scalar::FsMemoryWriter | Scalar::FsSealedFile | Scalar::ShmRegion | Scalar::ProcessImage | Scalar::ProcessUserNamespace | Scalar::Command
         | Scalar::CodecEncoder
         | Scalar::Buffer
@@ -1078,7 +1088,7 @@ const fn variant_sweep_tripwire(ty: &Ty, scalar: &Scalar) {
         | Scalar::Captures
         | Scalar::CliParsed
         | Scalar::TcpConn
-        | Scalar::TcpListener
+        | Scalar::TcpListener | Scalar::UnixConn | Scalar::UnixListener
         | Scalar::UdpSocket
         | Scalar::Child
         | Scalar::File
@@ -1146,6 +1156,7 @@ pub fn ty_to_scalar(ty: Ty) -> Option<Scalar> {
         Ty::CryptoDigest => Some(Scalar::CryptoDigest),
         Ty::FsDirectory => Some(Scalar::FsDirectory),
         Ty::FsDirCursor => Some(Scalar::FsDirCursor),
+        Ty::FsWatcher => Some(Scalar::FsWatcher),
         Ty::Command => Some(Scalar::Command),
         Ty::ProcessSignalSubscription => Some(Scalar::ProcessSignalSubscription),
         Ty::ProcessChildScope => Some(Scalar::ProcessChildScope),
@@ -1170,6 +1181,8 @@ pub fn ty_to_scalar(ty: Ty) -> Option<Scalar> {
         Ty::TcpConn => Some(Scalar::TcpConn),
         // A `tcp_listener` owned handle as the `Result` Ok payload of `tcp.listen`.
         Ty::TcpListener => Some(Scalar::TcpListener),
+        Ty::UnixConn => Some(Scalar::UnixConn),
+        Ty::UnixListener => Some(Scalar::UnixListener),
         // A `udp_socket` owned handle as the `Result` Ok payload of `udp.bind`.
         Ty::UdpSocket => Some(Scalar::UdpSocket),
         // A `child` owned handle as the `Result` Ok payload of `process.spawn`.
@@ -1303,6 +1316,7 @@ pub fn scalar_to_ty(s: Scalar) -> Ty {
         Scalar::CryptoDigest => Ty::CryptoDigest,
         Scalar::FsDirectory => Ty::FsDirectory,
         Scalar::FsDirCursor => Ty::FsDirCursor,
+        Scalar::FsWatcher => Ty::FsWatcher,
         Scalar::Command => Ty::Command,
         Scalar::ProcessSignalSubscription => Ty::ProcessSignalSubscription,
         Scalar::ProcessChildScope => Ty::ProcessChildScope,
@@ -1320,6 +1334,8 @@ pub fn scalar_to_ty(s: Scalar) -> Ty {
         Scalar::CliParsed => Ty::CliParsed,
         Scalar::TcpConn => Ty::TcpConn,
         Scalar::TcpListener => Ty::TcpListener,
+        Scalar::UnixConn => Ty::UnixConn,
+        Scalar::UnixListener => Ty::UnixListener,
         Scalar::UdpSocket => Ty::UdpSocket,
         Scalar::Child => Ty::Child,
         Scalar::HttpClient => Ty::HttpClient,
@@ -1553,7 +1569,7 @@ pub fn heap_tree_record_error(
                 | Ty::Command
                 | Ty::CryptoDigest
                 | Ty::FsDirectory
-                | Ty::FsDirCursor
+                | Ty::FsDirCursor | Ty::FsWatcher
                 | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ShmRegion | Ty::ProcessImage | Ty::ProcessUserNamespace
                 | Ty::SignatureKey(_) => {}
                 Ty::Array(Scalar::Int(_) | Scalar::Float(_) | Scalar::Bool | Scalar::Char, _) => {}
@@ -1756,7 +1772,7 @@ pub fn borrowed_sum_payload_is_admissible(
         match ty {
             Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Unit | Ty::Str | Ty::String
             | Ty::Bitset | Ty::Slice(_) | Ty::Raw | Ty::Rng | Ty::Buffer | Ty::Writer | Ty::ProcessMember
-            | Ty::ProcessUserNamespace | Ty::FsDirectory | Ty::FsDirCursor | Ty::Command => true,
+            | Ty::ProcessUserNamespace | Ty::FsDirectory | Ty::FsDirCursor | Ty::FsWatcher | Ty::Command => true,
             // `resource_ref<R>` is a Copy view tied to the owner generation, admitted like `str`:
             // a read through the projection copies the reference while its provenance stays on
             // the borrowed root. The owning `resource` handle remains excluded.
@@ -2733,7 +2749,7 @@ pub fn drop_plan(
                         | Ty::XmlReader
                         | Ty::CryptoDigest
                         | Ty::FsDirectory
-                        | Ty::FsDirCursor
+                        | Ty::FsDirCursor | Ty::FsWatcher
                         | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ShmRegion | Ty::ProcessImage | Ty::ProcessUserNamespace
                         | Ty::CodecEncoder
                         | Ty::Reader
@@ -2749,7 +2765,7 @@ pub fn drop_plan(
                         | Ty::CliCommand
                         | Ty::CliParsed
                         | Ty::TcpConn
-                        | Ty::TcpListener
+                        | Ty::TcpListener | Ty::UnixConn | Ty::UnixListener
                         | Ty::UdpSocket
                         | Ty::Child
                         | Ty::File
@@ -3159,7 +3175,7 @@ pub fn ty_contains_crypto_owner(root: Ty, structs: &[StructDef], tuples: &[hir::
 /// Dedicated AoS record-container formation remains the existing explicit exception.
 pub fn ty_contains_restricted_collection_owner(root: Ty, structs: &[StructDef], tuples: &[hir::TupleDef], enums: &[hir::EnumDef], tagged_types: &[hir::TaggedType]) -> bool {
     ty_contains_leaf(root, structs, tuples, enums, tagged_types, |ty|
-        matches!(ty, Ty::Command | Ty::CryptoDigest | Ty::SignatureKey(_) | Ty::FsDirectory | Ty::FsDirCursor | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ShmRegion | Ty::ProcessImage | Ty::ProcessUserNamespace))
+        matches!(ty, Ty::Command | Ty::CryptoDigest | Ty::SignatureKey(_) | Ty::FsDirectory | Ty::FsDirCursor | Ty::FsWatcher | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ShmRegion | Ty::ProcessImage | Ty::ProcessUserNamespace))
 }
 
 
@@ -3286,7 +3302,7 @@ pub fn ty_contains_leaf(
             | Ty::CodecStrColumn
             | Ty::CryptoDigest
             | Ty::FsDirectory
-            | Ty::FsDirCursor
+            | Ty::FsDirCursor | Ty::FsWatcher
             | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ShmRegion | Ty::ProcessImage | Ty::ProcessUserNamespace
             | Ty::CodecEncoder
             | Ty::Reader
@@ -3299,7 +3315,7 @@ pub fn ty_contains_leaf(
             | Ty::CliCommand
             | Ty::CliParsed
             | Ty::TcpConn
-            | Ty::TcpListener
+            | Ty::TcpListener | Ty::UnixConn | Ty::UnixListener
             | Ty::UdpSocket
             | Ty::Child
             | Ty::Command
@@ -3672,7 +3688,7 @@ fn ty_contains_http_upgrade(
             | Ty::CodecStrColumn
             | Ty::CryptoDigest
             | Ty::FsDirectory
-            | Ty::FsDirCursor
+            | Ty::FsDirCursor | Ty::FsWatcher
             | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ShmRegion | Ty::ProcessImage | Ty::ProcessUserNamespace
             | Ty::CodecEncoder
             | Ty::Reader
@@ -3686,7 +3702,7 @@ fn ty_contains_http_upgrade(
             | Ty::CliCommand
             | Ty::CliParsed
             | Ty::TcpConn
-            | Ty::TcpListener
+            | Ty::TcpListener | Ty::UnixConn | Ty::UnixListener
             | Ty::UdpSocket
             | Ty::Child
             | Ty::Command
@@ -3796,7 +3812,7 @@ fn ty_contains_http_receive_stream(
             | Scalar::CodecStrColumn
             | Scalar::CryptoDigest
             | Scalar::FsDirectory
-            | Scalar::FsDirCursor
+            | Scalar::FsDirCursor | Scalar::FsWatcher
             | Scalar::ProcessSignalSubscription | Scalar::ProcessChildScope | Scalar::ProcessMember | Scalar::FsMemoryWriter | Scalar::FsSealedFile | Scalar::ShmRegion | Scalar::ProcessImage | Scalar::ProcessUserNamespace | Scalar::Command
             | Scalar::CodecEncoder
             | Scalar::Buffer
@@ -3805,7 +3821,7 @@ fn ty_contains_http_receive_stream(
             | Scalar::Captures
             | Scalar::CliParsed
             | Scalar::TcpConn
-            | Scalar::TcpListener
+            | Scalar::TcpListener | Scalar::UnixConn | Scalar::UnixListener
             | Scalar::UdpSocket
             | Scalar::Child
             | Scalar::File
@@ -3938,7 +3954,7 @@ fn ty_contains_http_receive_stream(
             | Ty::CodecStrColumn
             | Ty::CryptoDigest
             | Ty::FsDirectory
-            | Ty::FsDirCursor
+            | Ty::FsDirCursor | Ty::FsWatcher
             | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ShmRegion | Ty::ProcessImage | Ty::ProcessUserNamespace
             | Ty::CodecEncoder
             | Ty::Reader
@@ -3952,7 +3968,7 @@ fn ty_contains_http_receive_stream(
             | Ty::CliCommand
             | Ty::CliParsed
             | Ty::TcpConn
-            | Ty::TcpListener
+            | Ty::TcpListener | Ty::UnixConn | Ty::UnixListener
             | Ty::UdpSocket
             | Ty::Child
             | Ty::Command
@@ -4028,7 +4044,7 @@ pub fn http_stream_carrier_class(
             | Scalar::CodecStrColumn
             | Scalar::CryptoDigest
             | Scalar::FsDirectory
-            | Scalar::FsDirCursor
+            | Scalar::FsDirCursor | Scalar::FsWatcher
             | Scalar::ProcessSignalSubscription | Scalar::ProcessChildScope | Scalar::ProcessMember | Scalar::FsMemoryWriter | Scalar::FsSealedFile | Scalar::ShmRegion | Scalar::ProcessImage | Scalar::ProcessUserNamespace | Scalar::Command
             | Scalar::CodecEncoder
             | Scalar::Buffer
@@ -4037,7 +4053,7 @@ pub fn http_stream_carrier_class(
             | Scalar::Captures
             | Scalar::CliParsed
             | Scalar::TcpConn
-            | Scalar::TcpListener
+            | Scalar::TcpListener | Scalar::UnixConn | Scalar::UnixListener
             | Scalar::UdpSocket
             | Scalar::Child
             | Scalar::File
@@ -4169,7 +4185,7 @@ pub fn http_stream_carrier_class(
             | Ty::CodecStrColumn
             | Ty::CryptoDigest
             | Ty::FsDirectory
-            | Ty::FsDirCursor
+            | Ty::FsDirCursor | Ty::FsWatcher
             | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ShmRegion | Ty::ProcessImage | Ty::ProcessUserNamespace
             | Ty::CodecEncoder
             | Ty::Reader
@@ -4188,7 +4204,7 @@ pub fn http_stream_carrier_class(
             | Ty::CliCommand
             | Ty::CliParsed
             | Ty::TcpConn
-            | Ty::TcpListener
+            | Ty::TcpListener | Ty::UnixConn | Ty::UnixListener
             | Ty::UdpSocket
             | Ty::Child
             | Ty::Command
@@ -5393,6 +5409,7 @@ pub const BUILTIN_SPELLING_TYS: &[(&str, Ty)] = &[
     ("crypto.digest", Ty::CryptoDigest),
     ("fs.directory", Ty::FsDirectory),
     ("fs.dir_cursor", Ty::FsDirCursor),
+    ("fs.watcher", Ty::FsWatcher),
     ("process.signal_subscription", Ty::ProcessSignalSubscription),
     ("process.child_scope", Ty::ProcessChildScope),
     ("process.member", Ty::ProcessMember),
@@ -5419,6 +5436,8 @@ pub const BUILTIN_SPELLING_TYS: &[(&str, Ty)] = &[
     ("captures", Ty::Captures),
     ("tcp_conn", Ty::TcpConn),
     ("tcp_listener", Ty::TcpListener),
+    ("unix_conn", Ty::UnixConn),
+    ("unix_listener", Ty::UnixListener),
     ("udp_socket", Ty::UdpSocket),
     ("child", Ty::Child),
     ("command", Ty::Command),
@@ -5477,6 +5496,10 @@ pub fn builtin_spelling_needs_return_cleanup(head: &str) -> Option<bool> {
         return Some(needs_drop_flag(Ty::Struct(u32::from(head == net::DATAGRAM)), &records, &[], &[], &[]));
     }
     if head == "fs.dir_entry" { return Some(needs_drop_flag(Ty::Struct(0), &[fs_dir_entry_definition()], &[], &[], &[])); }
+    if matches!(head, "fs.watch_event" | "fs.watch_kind") {
+        let ty = if head == "fs.watch_event" { Ty::Struct(0) } else { Ty::Enum(0) };
+        return Some(needs_drop_flag(ty, &[fs_watch_event_definition(0)], &[], &[fs_watch_kind_definition()], &[]));
+    }
     if matches!(head, "fs.metadata" | "fs.entry_kind") {
         let ty = if head == "fs.metadata" { Ty::Struct(0) } else { Ty::Enum(0) };
         return Some(needs_drop_flag(ty, &[fs_metadata_definition(0)], &[], &[fs_entry_kind_definition()], &[]));
@@ -5504,6 +5527,10 @@ pub fn builtin_spelling_is_move(head: &str) -> Option<bool> {
         return Some(ty_is_move(Ty::Struct(u32::from(head == net::DATAGRAM)), &records, &[], &[], &[]));
     }
     if head == "fs.dir_entry" { return Some(ty_is_move(Ty::Struct(0), &[fs_dir_entry_definition()], &[], &[], &[])); }
+    if matches!(head, "fs.watch_event" | "fs.watch_kind") {
+        let ty = if head == "fs.watch_event" { Ty::Struct(0) } else { Ty::Enum(0) };
+        return Some(ty_is_move(ty, &[fs_watch_event_definition(0)], &[], &[fs_watch_kind_definition()], &[]));
+    }
     if matches!(head, "fs.metadata" | "fs.entry_kind") {
         let ty = if head == "fs.metadata" { Ty::Struct(0) } else { Ty::Enum(0) };
         return Some(ty_is_move(ty, &[fs_metadata_definition(0)], &[], &[fs_entry_kind_definition()], &[]));
@@ -7235,6 +7262,7 @@ const BUILTIN_NOMINAL_ALIASES: &[BuiltinNominalAlias] = &[
     BuiltinNominalAlias { bare: net::ENDPOINT, explicit: net::ENDPOINT, canonical: net::ENDPOINT, required_import: Some("std.net") },
     BuiltinNominalAlias { bare: net::DATAGRAM, explicit: net::DATAGRAM, canonical: net::DATAGRAM, required_import: Some("std.net") },
     BuiltinNominalAlias { bare: "fs.dir_entry", explicit: "fs.dir_entry", canonical: "fs.dir_entry", required_import: Some("std.fs") },
+    BuiltinNominalAlias { bare: "fs.watch_event", explicit: "fs.watch_event", canonical: "fs.watch_event", required_import: Some("std.fs") },
     BuiltinNominalAlias { bare: "process.signal_subscription", explicit: "process.signal_subscription", canonical: "process.signal_subscription", required_import: Some("std.process") },
     BuiltinNominalAlias { bare: "process.child_scope", explicit: "process.child_scope", canonical: "process.child_scope", required_import: Some("std.process") },
     BuiltinNominalAlias { bare: "process.member", explicit: "process.member", canonical: "process.member", required_import: Some("std.process") },
@@ -7254,6 +7282,7 @@ const BUILTIN_NOMINAL_ALIASES: &[BuiltinNominalAlias] = &[
     BuiltinNominalAlias { bare: "process.snapshot", explicit: "process.snapshot", canonical: "process.snapshot", required_import: Some("std.process") },
     BuiltinNominalAlias { bare: "fs.metadata", explicit: "fs.metadata", canonical: "fs.metadata", required_import: Some("std.fs") },
     BuiltinNominalAlias { bare: "fs.entry_kind", explicit: "fs.entry_kind", canonical: "fs.entry_kind", required_import: Some("std.fs") },
+    BuiltinNominalAlias { bare: "fs.watch_kind", explicit: "fs.watch_kind", canonical: "fs.watch_kind", required_import: Some("std.fs") },
     BuiltinNominalAlias { bare: "os.host_info", explicit: "os.host_info", canonical: "os.host_info", required_import: Some("std.os") },
     BuiltinNominalAlias { bare: "os.identity_info", explicit: "os.identity_info", canonical: "os.identity_info", required_import: Some("std.os") },
     BuiltinNominalAlias { bare: "fs.access_mode", explicit: "fs.access_mode", canonical: "fs.access_mode", required_import: Some("std.fs") },
@@ -9806,6 +9835,15 @@ pub fn check_program_with_all_interface_facts_and_static_descriptors(
         diags.error("filesystem builtin type table capacity exceeded".to_string(), Span::new(0, 0, 0));
     }
 
+    if let (Ok(kind), Ok(event)) = (u32::try_from(enums.len()), u32::try_from(structs.len())) {
+        enum_ids.insert("fs.watch_kind".to_string(), kind);
+        enums.push(fs_watch_kind_definition());
+        struct_ids.insert("fs.watch_event".to_string(), event);
+        structs.push(fs_watch_event_definition(kind));
+    } else {
+        diags.error("filesystem builtin type table capacity exceeded".to_string(), Span::new(0, 0, 0));
+    }
+
     if let Ok(termination) = u32::try_from(enums.len()) {
         for definition in [process_live::termination_definition(), process_live::signal_definition(), process_live::memory_kind_definition()] {
             if let Ok(id) = u32::try_from(enums.len()) {
@@ -10395,6 +10433,7 @@ pub fn check_program_with_all_interface_facts_and_static_descriptors(
                     Ty::CryptoDigest => payload.push(Scalar::CryptoDigest),
                     Ty::FsDirectory => payload.push(Scalar::FsDirectory),
                     Ty::FsDirCursor => payload.push(Scalar::FsDirCursor),
+                    Ty::FsWatcher => payload.push(Scalar::FsWatcher),
                     Ty::Command => payload.push(Scalar::Command),
                     Ty::ProcessSignalSubscription => payload.push(Scalar::ProcessSignalSubscription),
                     Ty::ProcessChildScope => payload.push(Scalar::ProcessChildScope),
@@ -10594,9 +10633,9 @@ pub fn check_program_with_all_interface_facts_and_static_descriptors(
             if !seen.insert(p.clone()) {
                 continue; // a duplicate import already errored above
             }
-            // Standard sockets have three operation namespaces and a qualified record namespace.
+            // Standard sockets have four operation namespaces and a qualified record namespace.
             let is_used = if p == "std.net" {
-                ["dns", "tcp", "udp", "net"].iter().any(|ns| used(ns))
+                refs.socket_type || ["dns", "tcp", "udp", "unix", "net"].iter().any(|ns| used(ns))
                     || refs.socket_receivers.iter().any(|name| name != &m.path
                         && !mod_table.get(&m.path).is_some_and(|info| info.user_imports.contains(name)))
             } else {
@@ -17818,7 +17857,7 @@ impl EffectScan<'_> {
                 self.impure_direct = true;
             }
             // `l.accept()` is impure (a blocking accept syscall) — excluded from `par_map`.
-            ExprKind::TcpAccept { listener } | ExprKind::SocketLocalAddr { socket: listener } => {
+            ExprKind::UnixSocket { input: listener, .. } | ExprKind::TcpAccept { listener } | ExprKind::SocketLocalAddr { socket: listener } => {
                 walk!(listener);
                 self.impure_direct = true;
             }
@@ -21960,7 +21999,7 @@ impl<'a> EscapeCheck<'a> {
             | Ty::CliCommand
             | Ty::CliParsed
             | Ty::TcpConn
-            | Ty::TcpListener
+            | Ty::TcpListener | Ty::UnixConn | Ty::UnixListener
             | Ty::UdpSocket
             | Ty::Reader
             | Ty::Writer
@@ -21974,7 +22013,7 @@ impl<'a> EscapeCheck<'a> {
             | Ty::CodecStrColumn
             | Ty::CryptoDigest
             | Ty::FsDirectory
-            | Ty::FsDirCursor
+            | Ty::FsDirCursor | Ty::FsWatcher
             | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ShmRegion | Ty::ProcessImage | Ty::ProcessUserNamespace
             | Ty::CodecEncoder
             | Ty::Child
@@ -24184,7 +24223,7 @@ impl<'a> EscapeCheck<'a> {
             | Ty::Buffer
             | Ty::CryptoDigest
             | Ty::FsDirectory
-            | Ty::FsDirCursor
+            | Ty::FsDirCursor | Ty::FsWatcher
             | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ShmRegion | Ty::ProcessImage | Ty::ProcessUserNamespace
             | Ty::CodecEncoder
             | Ty::SignatureKey(_)
@@ -24198,7 +24237,7 @@ impl<'a> EscapeCheck<'a> {
             | Ty::CliCommand
             | Ty::CliParsed
             | Ty::TcpConn
-            | Ty::TcpListener
+            | Ty::TcpListener | Ty::UnixConn | Ty::UnixListener
             | Ty::UdpSocket
             | Ty::Child
             | Ty::HttpRequest
@@ -26267,7 +26306,7 @@ impl<'a> EscapeCheck<'a> {
             | ExprKind::DnsResolve { .. }
             | ExprKind::TcpConnect { .. }
             | ExprKind::TcpListen { .. }
-            | ExprKind::SocketLocalAddr { .. } | ExprKind::TcpAccept { .. }
+            | ExprKind::SocketLocalAddr { .. } | ExprKind::TcpAccept { .. } | ExprKind::UnixSocket { .. }
             | ExprKind::UdpBind { .. }
             | ExprKind::UdpSendTo { .. }
             | ExprKind::UdpRecvFrom { .. }
@@ -26765,7 +26804,7 @@ impl<'a> EscapeCheck<'a> {
             | ExprKind::ConnReader { .. }
             | ExprKind::ConnWriter { .. }
             | ExprKind::TcpListen { .. }
-            | ExprKind::SocketLocalAddr { .. } | ExprKind::TcpAccept { .. }
+            | ExprKind::SocketLocalAddr { .. } | ExprKind::TcpAccept { .. } | ExprKind::UnixSocket { .. }
             | ExprKind::UdpBind { .. }
             | ExprKind::UdpSendTo { .. }
             | ExprKind::UdpRecvFrom { .. }
@@ -30330,7 +30369,7 @@ impl<'a> EscapeCheck<'a> {
                 self.walk(host, depth);
                 self.walk(port, depth);
             }
-            ExprKind::TcpAccept { listener } | ExprKind::SocketLocalAddr { socket: listener } => self.walk(listener, depth),
+            ExprKind::UnixSocket { input: listener, .. } | ExprKind::TcpAccept { listener } | ExprKind::SocketLocalAddr { socket: listener } => self.walk(listener, depth),
             ExprKind::UdpBind { host, port } => {
                 self.walk(host, depth);
                 self.walk(port, depth);
@@ -33415,7 +33454,7 @@ fn storage_variant_policy(kind: &ExprKind) -> StorageVariantPolicy {
         | ExprKind::TcpReadTimeout { .. }
         | ExprKind::TcpWriteTimeout { .. }
         | ExprKind::TcpListen { .. }
-        | ExprKind::SocketLocalAddr { .. } | ExprKind::TcpAccept { .. }
+        | ExprKind::SocketLocalAddr { .. } | ExprKind::TcpAccept { .. } | ExprKind::UnixSocket { .. }
         | ExprKind::UdpBind { .. }
         | ExprKind::UdpSendTo { .. }
         | ExprKind::UdpRecvFrom { .. }
@@ -43808,7 +43847,7 @@ impl<'a> MoveCheck<'a> {
             | ExprKind::FsCreateDir { .. } | ExprKind::FsIsDir { .. } | ExprKind::FsRemoveEmptyDir { .. } | ExprKind::FsReadDir { .. }
             | ExprKind::RenameNoReplace { .. }
             | ExprKind::DnsResolve { .. } | ExprKind::TcpConnect { .. } | ExprKind::TcpListen { .. }
-            | ExprKind::SocketLocalAddr { .. } | ExprKind::TcpAccept { .. } | ExprKind::UdpBind { .. } | ExprKind::UdpSendTo { .. }
+            | ExprKind::SocketLocalAddr { .. } | ExprKind::TcpAccept { .. } | ExprKind::UnixSocket { .. } | ExprKind::UdpBind { .. } | ExprKind::UdpSendTo { .. }
             | ExprKind::UdpRecvFrom { .. } | ExprKind::PathJoin { .. } | ExprKind::PathNormalize { .. }
             | ExprKind::EnvGet { .. } | ExprKind::EnvSet { .. } | ExprKind::TimeNow | ExprKind::TimeInstant
             | ExprKind::OsHost | ExprKind::OsIdentity | ExprKind::OsMemory { .. } | ExprKind::ProcessCpuCount | ExprKind::TimeSleep { .. } | ExprKind::ProcessExit { .. }
@@ -51263,7 +51302,7 @@ impl<'a> MoveCheck<'a> {
             }
             // `l.accept()` borrows the `tcp_listener` (the listening fd stays owned by `l`); the
             // returned `tcp_conn` is freshly owned, never consumes the listener.
-            ExprKind::TcpAccept { listener } | ExprKind::SocketLocalAddr { socket: listener } => move_expr!(self, listener, moved, false, false),
+            ExprKind::UnixSocket { input: listener, .. } | ExprKind::TcpAccept { listener } | ExprKind::SocketLocalAddr { socket: listener } => move_expr!(self, listener, moved, false, false),
             // `udp.bind` borrows `host` (str, never consumed); `port` is a Copy i64. `u.send_to` /
             // `u.recv_from` borrow the `udp_socket` (the fd stays owned by `u`) plus their byte
             // view / buffer — none consumed.
@@ -57920,6 +57959,9 @@ impl<'a, 't> Checker<'a, 't> {
                 self.require_import("std.fs", &format!("fs.{method}"), span);
                 return self.check_fs_path_op(method, args, span);
             }
+            if module == "fs" && method == "watch" {
+                return self.check_fs_tree(fs_tree::FsTreeKind::Watch, None, args, span);
+            }
             if module == "fs" && method == "open_directory" {
                 return self.check_fs_tree(fs_tree::FsTreeKind::DirectoryOpen, None, args, span);
             }
@@ -57931,6 +57973,27 @@ impl<'a, 't> Checker<'a, 't> {
             if module == "dns" && method == "resolve" {
                 self.require_import("std.net", "dns.resolve", span);
                 return self.check_dns_resolve(args, span);
+            }
+            if module == "unix" && matches!(method, "connect" | "listen") {
+                self.require_import("std.net", &format!("unix.{method}"), span);
+                let [path] = args else {
+                    self.diags.error(format!("'unix.{method}' expects one path, got {} arguments", args.len()), span);
+                    return err;
+                };
+                let input = Box::new(self.check_str_init(path));
+                if input.ty == Ty::Error {
+                    return err;
+                }
+                let (op, payload) = if method == "connect" {
+                    (net::UnixSocketOp::Connect, Scalar::UnixConn)
+                } else {
+                    (net::UnixSocketOp::Listen, Scalar::UnixListener)
+                };
+                return Expr {
+                    kind: ExprKind::UnixSocket { op, input },
+                    ty: Ty::Result(payload, Scalar::Enum(self.error_enum_id)),
+                    span,
+                };
             }
             // `std.net` — `tcp.connect(host, port)` -> Result<tcp_conn, Error> (a connected socket).
             if module == "tcp" && method == "connect" {
@@ -58713,12 +58776,12 @@ impl<'a, 't> Checker<'a, 't> {
         // Dispatched on the receiver type so the names stay free on other values.
         if matches!(method, "reader" | "writer") {
             let recv_expr = self.check_expr(recv, None);
-            if recv_expr.ty == Ty::TcpConn {
+            if matches!(recv_expr.ty, Ty::TcpConn | Ty::UnixConn) {
                 return self.check_conn_stream(recv_expr, method, args, span);
             }
             if recv_expr.ty != Ty::Error {
                 self.diags
-                    .error(format!("'.{method}()' is not a method on {} (it is a `tcp_conn` method)", ty_name(recv_expr.ty)), span);
+                    .error(format!("'.{method}()' is not a method on {} (it is a `tcp_conn` or `unix_conn` method)", ty_name(recv_expr.ty)), span);
             }
             return err;
         }
@@ -58755,7 +58818,7 @@ impl<'a, 't> Checker<'a, 't> {
         }
         if method == "accept" {
             let recv_expr = self.check_expr(recv, None);
-            if recv_expr.ty == Ty::TcpListener {
+            if matches!(recv_expr.ty, Ty::TcpListener | Ty::UnixListener) {
                 return self.check_listener_accept(recv_expr, args, span);
             }
             // `std.http` (Slice 4) — `srv.accept()` on an `http_server` reads + parses one request into a
@@ -58765,7 +58828,7 @@ impl<'a, 't> Checker<'a, 't> {
             }
             if recv_expr.ty != Ty::Error {
                 self.diags
-                    .error(format!("'.accept()' is not a method on {} (it is a `tcp_listener` method)", ty_name(recv_expr.ty)), span);
+                    .error(format!("'.accept()' is not a method on {} (it is a `tcp_listener` or `unix_listener` method)", ty_name(recv_expr.ty)), span);
             }
             return err;
         }
@@ -58827,8 +58890,8 @@ impl<'a, 't> Checker<'a, 't> {
             if recv_expr.ty == Ty::ProcessSignalSubscription && method == "next" {
                 return self.check_process_live(process_live::ProcessLiveKind::SignalNext, Some(recv_expr), args, span);
             }
-            if recv_expr.ty == Ty::FsDirCursor && method == "next" {
-                return self.check_fs_tree(fs_tree::FsTreeKind::CursorNext, Some(recv_expr), args, span);
+            if let Some(kind) = fs_tree::FsTreeKind::from_method(recv_expr.ty, method) {
+                return self.check_fs_tree(kind, Some(recv_expr), args, span);
             }
             if recv_expr.ty == Ty::HttpSseStream && method == "next" {
                 return self.check_http_sse_stream_method(recv_expr, method, args, span);
@@ -62001,7 +62064,7 @@ impl<'a, 't> Checker<'a, 't> {
                 | Ty::CliCommand
                 | Ty::CliParsed
                 | Ty::TcpConn
-                | Ty::TcpListener
+                | Ty::TcpListener | Ty::UnixConn | Ty::UnixListener
                 | Ty::UdpSocket
                 | Ty::Child
                 | Ty::File
@@ -67240,7 +67303,7 @@ impl<'a, 't> Checker<'a, 't> {
                 self.diags.error("bind the filesystem handle to a local before calling a method".to_string(), receiver.span);
                 return invalid;
             }
-            if kind.exclusive() && !self.require_exclusive_handle_receiver(&receiver, "fs.dir_cursor", "next", "advance") {
+            if kind.exclusive() && !self.require_exclusive_handle_receiver(&receiver, &ty_name(receiver.ty), "next", "advance") {
                 return invalid;
             }
             checked.push(receiver);
@@ -71560,6 +71623,13 @@ impl<'a, 't> Checker<'a, 't> {
                 .error(format!("'.accept()' takes no arguments, got {}", args.len()), span);
             return err;
         }
+        if recv_expr.ty == Ty::UnixListener {
+            return Expr {
+                kind: ExprKind::UnixSocket { op: net::UnixSocketOp::Accept, input: Box::new(recv_expr) },
+                ty: Ty::Result(Scalar::UnixConn, Scalar::Enum(self.error_enum_id)),
+                span,
+            };
+        }
         Expr {
             kind: ExprKind::TcpAccept { listener: Box::new(recv_expr) },
             ty: Ty::Result(Scalar::TcpConn, Scalar::Enum(self.error_enum_id)),
@@ -74397,7 +74467,7 @@ impl<'a, 't> Checker<'a, 't> {
                 self.finalize_expr(host);
                 self.finalize_expr(port);
             }
-            ExprKind::TcpAccept { listener } | ExprKind::SocketLocalAddr { socket: listener } => self.finalize_expr(listener),
+            ExprKind::UnixSocket { input: listener, .. } | ExprKind::TcpAccept { listener } | ExprKind::SocketLocalAddr { socket: listener } => self.finalize_expr(listener),
             ExprKind::UdpBind { host, port } => {
                 self.finalize_expr(host);
                 self.finalize_expr(port);
@@ -75309,6 +75379,7 @@ fn path_module_prefix(p: &ast::Path) -> Option<String> {
 #[derive(Default)]
 struct ModuleReferences {
     prefixes: HashSet<String>,
+    socket_type: bool,
     socket_receivers: HashSet<String>,
 }
 
@@ -75370,6 +75441,10 @@ fn walk_type(t: &ast::Type, out: &mut ModuleReferences) {
         ast::Type::Named { path, args, .. } => {
             if let Some(prefix) = path_module_prefix(path) {
                 out.prefixes.insert(prefix);
+            } else if let [head] = path.segments.as_slice() {
+                // Bare socket handle names carry no module prefix in the AST.
+                out.socket_type |= matches!(head.name.as_str(),
+                    "unix_conn" | "unix_listener" | "tcp_conn" | "tcp_listener" | "udp_socket");
             }
             for a in args {
                 walk_type(a, out);
@@ -75905,6 +75980,7 @@ fn ty_name(ty: Ty) -> String {
         Ty::CryptoDigest => "crypto.digest".to_string(),
         Ty::FsDirectory => "fs.directory".to_string(),
         Ty::FsDirCursor => "fs.dir_cursor".to_string(),
+        Ty::FsWatcher => "fs.watcher".to_string(),
         Ty::ProcessSignalSubscription => "process.signal_subscription".to_string(),
         Ty::ProcessChildScope => "process.child_scope".to_string(),
         Ty::ProcessMember => "process.member".to_string(),
@@ -75932,6 +76008,8 @@ fn ty_name(ty: Ty) -> String {
         Ty::CliParsed => "cli parsed".to_string(),
         Ty::TcpConn => "tcp_conn".to_string(),
         Ty::TcpListener => "tcp_listener".to_string(),
+        Ty::UnixConn => "unix_conn".to_string(),
+        Ty::UnixListener => "unix_listener".to_string(),
         Ty::UdpSocket => "udp_socket".to_string(),
         Ty::Child => "child".to_string(),
         Ty::Command => "command".to_string(),
@@ -76326,6 +76404,7 @@ fn resolved_type_source_spelling(
             Ty::CryptoDigest => "crypto.digest".to_string(),
         Ty::FsDirectory => "fs.directory".to_string(),
         Ty::FsDirCursor => "fs.dir_cursor".to_string(),
+        Ty::FsWatcher => "fs.watcher".to_string(),
         Ty::ProcessSignalSubscription => "process.signal_subscription".to_string(),
         Ty::ProcessChildScope => "process.child_scope".to_string(),
         Ty::ProcessMember => "process.member".to_string(),
@@ -76378,6 +76457,8 @@ fn resolved_type_source_spelling(
             Ty::CliParsed => "cli parsed".to_string(),
             Ty::TcpConn => "tcp_conn".to_string(),
             Ty::TcpListener => "tcp_listener".to_string(),
+            Ty::UnixConn => "unix_conn".to_string(),
+            Ty::UnixListener => "unix_listener".to_string(),
             Ty::UdpSocket => "udp_socket".to_string(),
             Ty::Child => "child".to_string(),
             Ty::Command => "command".to_string(),
@@ -77509,7 +77590,7 @@ fn scalar_arg(
         );
         return None;
     }
-    if matches!(ty, Ty::CliCommand) || (matches!(ty, Ty::Command | Ty::Reader | Ty::Writer | Ty::Logger | Ty::XmlReader | Ty::CodecBatch | Ty::CodecI64Column | Ty::CodecF64Column | Ty::CodecBoolColumn | Ty::CodecStrColumn | Ty::CryptoDigest | Ty::FsDirectory | Ty::FsDirCursor | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ShmRegion | Ty::ProcessImage | Ty::ProcessUserNamespace | Ty::CodecEncoder | Ty::Buffer | Ty::Regex | Ty::Captures | Ty::CliParsed | Ty::TcpConn | Ty::TcpListener | Ty::UdpSocket | Ty::Child | Ty::File | Ty::HttpRequest | Ty::HttpResponse | Ty::HttpClient | Ty::HttpServer | Ty::HttpRequestCtx | Ty::HttpStream | Ty::HttpReadStream | Ty::HttpSseStream | Ty::ResponseBuilder | Ty::RunOutput | Ty::RunBytes) && !allow_param) {
+    if matches!(ty, Ty::CliCommand) || (matches!(ty, Ty::Command | Ty::Reader | Ty::Writer | Ty::Logger | Ty::XmlReader | Ty::CodecBatch | Ty::CodecI64Column | Ty::CodecF64Column | Ty::CodecBoolColumn | Ty::CodecStrColumn | Ty::CryptoDigest | Ty::FsDirectory | Ty::FsDirCursor | Ty::FsWatcher | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ShmRegion | Ty::ProcessImage | Ty::ProcessUserNamespace | Ty::CodecEncoder | Ty::Buffer | Ty::Regex | Ty::Captures | Ty::CliParsed | Ty::TcpConn | Ty::TcpListener | Ty::UnixConn | Ty::UnixListener | Ty::UdpSocket | Ty::Child | Ty::File | Ty::HttpRequest | Ty::HttpResponse | Ty::HttpClient | Ty::HttpServer | Ty::HttpRequestCtx | Ty::HttpStream | Ty::HttpReadStream | Ty::HttpSseStream | Ty::ResponseBuilder | Ty::RunOutput | Ty::RunBytes) && !allow_param) {
         diags.error(
             format!("{what} cannot be `{}` — an owned I/O handle/buffer is bound to one local, not collected into an array/slice/box (bind it to a local)", ty_name(ty)),
             span,
@@ -77609,14 +77690,14 @@ fn collection_scalar_type(ty: Ty) -> Option<Scalar> {
             | Ty::CodecStrColumn
             | Ty::CryptoDigest
             | Ty::FsDirectory
-            | Ty::FsDirCursor
+            | Ty::FsDirCursor | Ty::FsWatcher
             | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ShmRegion | Ty::ProcessImage | Ty::ProcessUserNamespace
             | Ty::CodecEncoder
             | Ty::Regex
             | Ty::Captures
             | Ty::CliParsed
             | Ty::TcpConn
-            | Ty::TcpListener
+            | Ty::TcpListener | Ty::UnixConn | Ty::UnixListener
             | Ty::UdpSocket
             | Ty::Child
             | Ty::File
@@ -78305,12 +78386,16 @@ fn resolve_type(
         };
     }
     if path.segments.len() == 2 && path.segments[0].name == "fs"
-        && matches!(path.segments[1].name.as_str(), "directory" | "dir_cursor") {
+        && matches!(path.segments[1].name.as_str(), "directory" | "dir_cursor" | "watcher") {
         if !args.is_empty() || !cx.builtin_imports.contains("std.fs") {
-            diags.error("fs.directory and fs.dir_cursor require import std.fs and take no type arguments".to_string(), span);
+            diags.error("fs.directory, fs.dir_cursor and fs.watcher require import std.fs and take no type arguments".to_string(), span);
             return Ty::Error;
         }
-        return if path.segments[1].name == "directory" { Ty::FsDirectory } else { Ty::FsDirCursor };
+        return match path.segments[1].name.as_str() {
+            "directory" => Ty::FsDirectory,
+            "watcher" => Ty::FsWatcher,
+            _ => Ty::FsDirCursor,
+        };
     }
     if path.segments.len() == 2 && path.segments[0].name == "crypto" && path.segments[1].name == "digest" {
         if !args.is_empty() || !cx.builtin_imports.contains("std.crypto") {
@@ -78562,6 +78647,13 @@ fn resolve_type(
                 return Ty::Error;
             }
             Ty::TcpListener
+        }
+        "unix_conn" | "unix_listener" => {
+            if !args.is_empty() {
+                diags.error(format!("{name} takes no type arguments"), span);
+                return Ty::Error;
+            }
+            if name == "unix_conn" { Ty::UnixConn } else { Ty::UnixListener }
         }
         // `udp_socket` (`std.net`) — a bound UDP (`SOCK_DGRAM`) socket Move handle (`udp.bind`). A
         // surface type name so it can be threaded through functions (a Move handle; passed by value).
@@ -79180,6 +79272,7 @@ pub const MOVE_HANDLE_TYPES: &[Ty] = &[
     Ty::CryptoDigest,
     Ty::FsDirectory,
     Ty::FsDirCursor,
+    Ty::FsWatcher,
     Ty::ProcessSignalSubscription,
     Ty::ProcessChildScope,
     Ty::ProcessMember,
@@ -79202,6 +79295,8 @@ pub const MOVE_HANDLE_TYPES: &[Ty] = &[
     Ty::CliParsed,
     Ty::TcpConn,
     Ty::TcpListener,
+    Ty::UnixConn,
+    Ty::UnixListener,
     Ty::UdpSocket,
     Ty::Child,
     Ty::File,
@@ -79645,7 +79740,7 @@ fn enum_payload_ok(
         | Scalar::CodecStrColumn
         | Scalar::CryptoDigest
         | Scalar::FsDirectory
-        | Scalar::FsDirCursor
+        | Scalar::FsDirCursor | Scalar::FsWatcher
         | Scalar::ProcessSignalSubscription | Scalar::ProcessChildScope | Scalar::ProcessMember | Scalar::FsMemoryWriter | Scalar::FsSealedFile | Scalar::ShmRegion | Scalar::ProcessImage | Scalar::ProcessUserNamespace | Scalar::Command
         | Scalar::CodecEncoder => true,
         // An owned scalar `array<T>` payload (J2) makes the enum Move (tag-switched drop). Flat
@@ -93281,9 +93376,11 @@ fn exit_branch(flag: bool) -> i64 {
         for admitted in [
             Ty::FsDirectory,
             Ty::FsDirCursor,
+            Ty::FsWatcher,
             Ty::ProcessUserNamespace,
             Ty::Option(Scalar::FsDirectory),
             Ty::Result(Scalar::FsDirCursor,Scalar::Bool),
+            Ty::Result(Scalar::FsWatcher,Scalar::Bool),
             Ty::Option(Scalar::ProcessUserNamespace),
             Ty::Buffer,
             Ty::Writer,
@@ -95260,6 +95357,8 @@ fn exit_branch(flag: bool) -> i64 {
             ("captures", ""),
             ("tcp_conn", ""),
             ("tcp_listener", ""),
+            ("unix_conn", ""),
+            ("unix_listener", ""),
             ("udp_socket", ""),
             ("child", ""),
             ("http_request_ctx", ""),
@@ -97033,6 +97132,23 @@ pub fn fs_entry_kind_definition() -> hir::EnumDef {
             hir::EnumVariant { name: name.to_string(), payload: Vec::new(), field_base: 1 }).collect(),
     }
 }
+fn fs_watch_kind_definition() -> hir::EnumDef {
+    hir::EnumDef {
+        name: "fs.watch_kind".to_string(), source_name: "fs.watch_kind".to_string(),
+        variants: ["Created", "Modified", "Removed"].into_iter().map(|name|
+            hir::EnumVariant { name: name.to_string(), payload: Vec::new(), field_base: 1 }).collect(),
+    }
+}
+fn fs_watch_event_definition(kind: u32) -> hir::StructDef {
+    hir::StructDef {
+        name: "fs.watch_event".to_string(), source_name: "fs.watch_event".to_string(),
+        fields: vec![
+            hir::FieldDef { name: "path".to_string(), ty: Ty::DynArray(Scalar::Int(IntTy { bits: 8, signed: false })) },
+            hir::FieldDef { name: "kind".to_string(), ty: Ty::Enum(kind) },
+        ],
+        align: None, c_repr: false,
+    }
+}
 pub fn fs_dir_entry_definition() -> hir::StructDef {
     hir::StructDef {
         name: "fs.dir_entry".to_string(), source_name: "fs.dir_entry".to_string(),
@@ -97057,26 +97173,29 @@ pub fn fs_metadata_definition(kind: u32) -> hir::StructDef {
 
 /// Reserve qualified names globally, including interfaces that invoke no filesystem operation.
 pub fn fs_tree_schemas_valid(structs: &[hir::StructDef], enums: &[hir::EnumDef]) -> bool {
-    let kind = fs_entry_kind_definition();
     let matching = |actual: &hir::StructDef, expected: &hir::StructDef| {
         actual.name == expected.name && actual.source_name == expected.source_name
             && actual.align == expected.align && actual.c_repr == expected.c_repr
             && actual.fields.len() == expected.fields.len()
             && actual.fields.iter().zip(&expected.fields).all(|(a,b)| a.name == b.name && a.ty == b.ty)
     };
-    let mut kind_id = None;
-    for (id, definition) in enums.iter().enumerate() {
-        if definition.name == kind.name || definition.source_name == kind.source_name {
-            if kind_id.is_some() || definition.name != kind.name || definition.source_name != kind.source_name
-                || definition.variants.len() != kind.variants.len()
-                || !definition.variants.iter().zip(&kind.variants).all(|(a,b)| a.name == b.name && a.payload == b.payload && a.field_base == b.field_base) {
-                return false;
+    let kind_id = |kind: hir::EnumDef| -> Result<Option<u32>, ()> {
+        let mut found = None;
+        for (id, definition) in enums.iter().enumerate() {
+            if definition.name == kind.name || definition.source_name == kind.source_name {
+                if found.is_some() || definition.name != kind.name || definition.source_name != kind.source_name
+                    || definition.variants.len() != kind.variants.len()
+                    || !definition.variants.iter().zip(&kind.variants).all(|(a,b)| a.name == b.name && a.payload == b.payload && a.field_base == b.field_base) {
+                    return Err(());
+                }
+                found = Some(u32::try_from(id).map_err(|_| ())?);
             }
-            let Ok(id) = u32::try_from(id) else { return false; };
-            kind_id = Some(id);
         }
-    }
-    for name in ["fs.dir_entry", "fs.metadata", "fs.access_mode"] {
+        Ok(found)
+    };
+    let Ok(watch_kind) = kind_id(fs_watch_kind_definition()) else { return false; };
+    let Ok(kind_id) = kind_id(fs_entry_kind_definition()) else { return false; };
+    for name in ["fs.dir_entry", "fs.metadata", "fs.access_mode", "fs.watch_event"] {
         let mut found = false;
         for definition in structs {
             if definition.name == name || definition.source_name == name {
@@ -97084,6 +97203,7 @@ pub fn fs_tree_schemas_valid(structs: &[hir::StructDef], enums: &[hir::EnumDef])
                 found = true;
                 let expected = if name == "fs.dir_entry" { fs_dir_entry_definition() }
                     else if name == "fs.access_mode" { fs_access_mode_definition() }
+                    else if name == "fs.watch_event" { let Some(id) = watch_kind else { return false; }; fs_watch_event_definition(id) }
                     else { let Some(id) = kind_id else { return false; }; fs_metadata_definition(id) };
                 if !matching(definition, &expected) { return false; }
             }

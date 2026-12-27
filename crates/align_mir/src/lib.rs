@@ -2361,6 +2361,8 @@ pub enum Rvalue {
     /// Read a local endpoint or receive a UDP datagram into the supplied buffer. The native
     /// boundary initializes the ordinary Move record in out and returns an i32 status.
     SocketObserve { socket: Operand, buffer: Option<Operand>, out: Slot },
+    /// A borrowed path or listener and one private owned-handle output on status zero.
+    UnixSocket { op: align_sema::net::UnixSocketOp, input: Operand, out: Slot },
     /// `process.spawn(cmd, args)` — `fork` + `execvp(cmd, argv)`. `cmd` is a `str` view (the lookup
     /// path); `args` is a str-view collection `{ptr,len}` (the child's full argv, incl. argv[0]). On
     /// success writes the owned `child` handle (a bare pointer) into `out`. Yields an `i32` status (0 =
@@ -9656,6 +9658,13 @@ fn lower_expr_recursive(b: &mut Builder, e: &hir::Expr) -> Operand {
             }
             hir::ExprKind::TcpListen { host, port } => lower_tcp_listen(b, host, port, e.ty),
             hir::ExprKind::TcpAccept { listener } => lower_tcp_accept(b, listener, e.ty),
+            hir::ExprKind::UnixSocket { op, input } => {
+                lower_required_binding!(b, input = lower_expr(b, input), Operand::Const(Const::Unit));
+                let out = b.new_slot(op.output());
+                let code = b.fresh_value(status_ty());
+                b.push(Stmt::Let(code, Rvalue::UnixSocket { op: *op, input, out }));
+                emit_open_handle_result(b, code, out, op.output(), e.ty)
+            }
             hir::ExprKind::SocketLocalAddr { socket } => lower_socket_observation(b, socket, None, e.ty),
             hir::ExprKind::UdpBind { host, port } => lower_udp_bind(b, host, port, e.ty),
             hir::ExprKind::UdpSendTo {
@@ -18587,7 +18596,7 @@ fn sort_key_order(s: &align_sema::Scalar) -> KeyOrder {
         | Scalar::CodecStrColumn
         | Scalar::CryptoDigest
         | Scalar::FsDirectory
-        | Scalar::FsDirCursor
+        | Scalar::FsDirCursor | Scalar::FsWatcher
         | Scalar::ProcessSignalSubscription | Scalar::ProcessChildScope | Scalar::ProcessMember | Scalar::FsMemoryWriter | Scalar::FsSealedFile | Scalar::ShmRegion | Scalar::ProcessImage | Scalar::ProcessUserNamespace | Scalar::Command
         | Scalar::CodecEncoder
         | Scalar::SignatureKey(_)
@@ -18595,7 +18604,7 @@ fn sort_key_order(s: &align_sema::Scalar) -> KeyOrder {
         | Scalar::Captures
         | Scalar::CliParsed
         | Scalar::TcpConn
-        | Scalar::TcpListener
+        | Scalar::TcpListener | Scalar::UnixConn | Scalar::UnixListener
         | Scalar::UdpSocket
         | Scalar::Child
         | Scalar::File
@@ -21848,8 +21857,13 @@ fn lower_fs_tree(b: &mut Builder, kind: align_sema::fs_tree::FsTreeKind, args: &
     let (output, payload_ty) = match kind.output() {
         align_sema::fs_tree::Output::Directory => { let ty = Ty::FsDirectory; (FsTreeOutput::Owner(b.new_slot(ty)), ty) }
         align_sema::fs_tree::Output::Cursor => { let ty = Ty::FsDirCursor; (FsTreeOutput::Owner(b.new_slot(ty)), ty) }
+        align_sema::fs_tree::Output::Watcher => { let ty = Ty::FsWatcher; (FsTreeOutput::Owner(b.new_slot(ty)), ty) }
         align_sema::fs_tree::Output::Reader => { let ty = Ty::Reader; (FsTreeOutput::Owner(b.new_slot(ty)), ty) }
         align_sema::fs_tree::Output::Writer => { let ty = Ty::Writer; (FsTreeOutput::Owner(b.new_slot(ty)), ty) }
+        align_sema::fs_tree::Output::WatchEvent => {
+            let Some(id) = align_sema::fs_tree::record_id(&b.structs, "fs.watch_event") else { b.terminate(Term::Unreachable); return Operand::Const(Const::Unit); };
+            let ty = Ty::Struct(id); (FsTreeOutput::Owner(b.new_slot(ty)), ty)
+        }
         align_sema::fs_tree::Output::Metadata => {
             let Some(id) = align_sema::fs_tree::record_id(&b.structs, "fs.metadata") else { b.terminate(Term::Unreachable); return Operand::Const(Const::Unit); };
             let ty = Ty::Struct(id); (FsTreeOutput::Metadata(b.new_slot(ty)), ty)
@@ -25437,6 +25451,7 @@ pub fn ty_name(ty: Ty) -> String {
         Ty::CryptoDigest => "crypto.digest".to_string(),
         Ty::FsDirectory => "fs.directory".to_string(),
         Ty::FsDirCursor => "fs.dir_cursor".to_string(),
+        Ty::FsWatcher => "fs.watcher".to_string(),
         Ty::ProcessSignalSubscription => "process.signal_subscription".to_string(),
         Ty::ProcessChildScope => "process.child_scope".to_string(),
         Ty::ProcessMember => "process.member".to_string(),
@@ -25469,6 +25484,8 @@ pub fn ty_name(ty: Ty) -> String {
         Ty::CliParsed => "cli parsed".to_string(),
         Ty::TcpConn => "tcp_conn".to_string(),
         Ty::TcpListener => "tcp_listener".to_string(),
+        Ty::UnixConn => "unix_conn".to_string(),
+        Ty::UnixListener => "unix_listener".to_string(),
         Ty::UdpSocket => "udp_socket".to_string(),
         Ty::Child => "child".to_string(),
         Ty::Command => "command".to_string(),

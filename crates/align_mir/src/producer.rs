@@ -1878,6 +1878,11 @@ pub fn native_owner_mir_contract<'a>(
             contract.operands.push((child, Ty::Child, write));
             contract.outputs.push((*out, function.slots.get(*out as usize).copied().unwrap_or(Ty::Error)));
         }
+        Rvalue::UnixSocket { op, input, out } => {
+            contract.result = i32_ty;
+            contract.operands.push((input, op.input(), read));
+            contract.outputs.push((*out, op.output()));
+        }
         Rvalue::SocketObserve { socket, buffer, out } => {
             contract.result = i32_ty;
             let handle = xml_operand_base_ty(function, socket)
@@ -2130,6 +2135,7 @@ fn xml_written_slots(rvalue: &Rvalue) -> Vec<(Slot, XmlAccessProvenance)> {
         | Rvalue::TcpConnect { out, .. }
         | Rvalue::TcpListen { out, .. }
         | Rvalue::TcpAccept { out, .. }
+        | Rvalue::UnixSocket { out, .. }
         | Rvalue::UdpBind { out, .. }
         | Rvalue::ProcessSpawn { out, .. }
         | Rvalue::EnvGet { out, .. }
@@ -2263,6 +2269,7 @@ fn xml_out_producer_operands(rvalue: &Rvalue) -> Vec<&Operand> {
         Rvalue::TcpListen { host, port, .. }
         | Rvalue::UdpBind { host, port, .. } => vec![host, port],
         Rvalue::TcpAccept { listener, .. } => vec![listener],
+        Rvalue::UnixSocket { input, .. } => vec![input],
         Rvalue::ProcessSpawn { cmd, args, .. } | Rvalue::CliParse { cmd, args, .. } => {
             vec![cmd, args]
         }
@@ -7266,7 +7273,7 @@ impl<'a> XmlAccessAnalyzer<'a> {
             | Rvalue::TcpAccept { .. }
             | Rvalue::UdpBind { .. }
             | Rvalue::UdpSendTo { .. }
-            | Rvalue::SocketObserve { .. }
+            | Rvalue::UnixSocket { .. } | Rvalue::SocketObserve { .. }
             | Rvalue::ProcessSpawn { .. }
             | Rvalue::ChildWait { .. }
             | Rvalue::ChildKill { .. }
@@ -9305,8 +9312,11 @@ fn validate_host_mir(program: &Program) -> Result<(), ProducerError> {
                 (Output::OwnedBytes, FsTreeOutput::Bytes(slot)) => slot_ty(slot) == Some(Ty::DynArray(Scalar::Int(IntTy { bits:8, signed:false }))),
                 (Output::Directory, FsTreeOutput::Owner(slot)) => slot_ty(slot) == Some(Ty::FsDirectory),
                 (Output::Cursor, FsTreeOutput::Owner(slot)) => slot_ty(slot) == Some(Ty::FsDirCursor),
+                (Output::Watcher, FsTreeOutput::Owner(slot)) => slot_ty(slot) == Some(Ty::FsWatcher),
                 (Output::Reader, FsTreeOutput::Owner(slot)) => slot_ty(slot) == Some(Ty::Reader),
                 (Output::Writer, FsTreeOutput::Owner(slot)) => slot_ty(slot) == Some(Ty::Writer),
+                (Output::WatchEvent, FsTreeOutput::Owner(slot)) => record_id(&program.structs, "fs.watch_event")
+                    .is_some_and(|id| slot_ty(slot) == Some(Ty::Struct(id))),
                 (Output::Metadata, FsTreeOutput::Metadata(slot)) => record_id(&program.structs, "fs.metadata")
                     .is_some_and(|id| slot_ty(slot) == Some(Ty::Struct(id))),
                 (Output::EntryOption, FsTreeOutput::CursorNext { entry, present }) => entry != present
@@ -11763,7 +11773,7 @@ fn validate_tagged_program_inner(
                 | Scalar::CodecStrColumn
                 | Scalar::CryptoDigest
                 | Scalar::FsDirectory
-                | Scalar::FsDirCursor
+                | Scalar::FsDirCursor | Scalar::FsWatcher
                 | Scalar::ProcessSignalSubscription | Scalar::ProcessChildScope | Scalar::ProcessMember | Scalar::FsMemoryWriter | Scalar::FsSealedFile | Scalar::ShmRegion | Scalar::ProcessImage | Scalar::ProcessUserNamespace | Scalar::Command
                 | Scalar::CodecEncoder
                 | Scalar::SignatureKey(_)
@@ -11771,7 +11781,7 @@ fn validate_tagged_program_inner(
                 | Scalar::Captures
                 | Scalar::CliParsed
                 | Scalar::TcpConn
-                | Scalar::TcpListener
+                | Scalar::TcpListener | Scalar::UnixConn | Scalar::UnixListener
                 | Scalar::UdpSocket
                 | Scalar::Child
                 | Scalar::File
@@ -11924,7 +11934,7 @@ fn validate_tagged_program_inner(
                         | Ty::CodecStrColumn
                         | Ty::CryptoDigest
                         | Ty::FsDirectory
-                        | Ty::FsDirCursor
+                        | Ty::FsDirCursor | Ty::FsWatcher
                         | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ShmRegion | Ty::ProcessImage | Ty::ProcessUserNamespace
                         | Ty::CodecEncoder
                         | Ty::SignatureKey(_)
@@ -11936,7 +11946,7 @@ fn validate_tagged_program_inner(
                         | Ty::CliCommand
                         | Ty::CliParsed
                         | Ty::TcpConn
-                        | Ty::TcpListener
+                        | Ty::TcpListener | Ty::UnixConn | Ty::UnixListener
                         | Ty::UdpSocket
                         | Ty::Child
                         | Ty::Command
@@ -13043,7 +13053,7 @@ fn validate_operand_availability(function: &Function) -> Result<(), ProducerErro
                 continue;
             }
             if let Stmt::Let(id, rv) = stmt
-                && (matches!(rv, Rvalue::MakeVec { .. } | Rvalue::SocketObserve { .. } | Rvalue::HttpTlsClient { .. })
+                && (matches!(rv, Rvalue::MakeVec { .. } | Rvalue::UnixSocket { .. } | Rvalue::SocketObserve { .. } | Rvalue::HttpTlsClient { .. })
                     || matches!(rv, Rvalue::Select { cond, .. }
                         if matches!(function.value_tys.get(*id as usize), Some(Ty::Vec(..)))
                         || matches!(xml_operand_base_ty(function, cond), Some(Ty::Mask(..)))))

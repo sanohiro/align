@@ -31,7 +31,7 @@ Align/Rust のヒープ領域を確保せず、ネイティブ資源を保持し
 
 ## `std.net`
 
-`std.net` は DNS、TCP クライアントとサーバー、UDP を提供します。TCP 接続はファイルディスクリプタを所有します。`reader()` と `writer()` はその接続を借用し、第 [13](13-std-os.md) 章と同じ I/O 操作で読み書きします。
+`std.net` は DNS、TCP、UDP、Unix ドメインソケットを提供します。TCP 接続と Unix ストリームはファイルディスクリプタを所有します。`reader()` と `writer()` はその接続を借用し、第 [13](13-std-os.md) 章と同じ I/O 操作で読み書きします。
 
 ```align
 import std.net
@@ -44,6 +44,13 @@ pub fn main() -> Result<(), Error> {
 ```
 
 主な API は `tcp.connect`、`tcp.listen` / `accept`、`udp.bind` / `send_to` / `recv_from`、`dns.resolve` です。ネットワーク操作は非純粋なので `par_map` 内では呼べません。reader や writer などのビューを得る前に、所有ハンドルを変数へ束縛してください。借用したストリームを接続より長く保持することは、コンパイラが禁止します。
+
+同じマシンのプロセス間で通信するときは、サーバーで `listener := unix.listen(path)?`、
+クライアントで `client := unix.connect(path)?` を使います。サーバーは
+`server := listener.accept()?` で接続を受け付けます。どちらの接続でも
+`reader()` と `writer()` が使えます。ソケット名はリスナーを閉じても残ります。
+自分が管理するディレクトリに作成し、最後の接続を受け付けた後に
+`fs.remove(path)?` で削除します。[送受信の実行例](../../impl/std-design/ja/net.md)も参照してください。
 
 ## `std.http`
 

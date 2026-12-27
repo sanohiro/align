@@ -1880,14 +1880,14 @@ impl<'a> PlacementValidator<'a> {
             | Scalar::CodecStrColumn
             | Scalar::CryptoDigest
             | Scalar::FsDirectory
-            | Scalar::FsDirCursor
+            | Scalar::FsDirCursor | Scalar::FsWatcher
             | Scalar::ProcessSignalSubscription | Scalar::ProcessChildScope | Scalar::ProcessMember | Scalar::FsMemoryWriter | Scalar::FsSealedFile | Scalar::ShmRegion | Scalar::ProcessImage | Scalar::ProcessUserNamespace | Scalar::Command
             | Scalar::CodecEncoder
             | Scalar::Regex
             | Scalar::Captures
             | Scalar::CliParsed
             | Scalar::TcpConn
-            | Scalar::TcpListener
+            | Scalar::TcpListener | Scalar::UnixConn | Scalar::UnixListener
             | Scalar::UdpSocket
             | Scalar::Child
             | Scalar::HttpClient
@@ -1955,7 +1955,7 @@ impl<'a> PlacementValidator<'a> {
             | Scalar::CodecStrColumn
             | Scalar::CryptoDigest
             | Scalar::FsDirectory
-            | Scalar::FsDirCursor
+            | Scalar::FsDirCursor | Scalar::FsWatcher
             | Scalar::ProcessSignalSubscription | Scalar::ProcessChildScope | Scalar::ProcessMember | Scalar::FsMemoryWriter | Scalar::FsSealedFile | Scalar::ShmRegion | Scalar::ProcessImage | Scalar::ProcessUserNamespace | Scalar::Command
             | Scalar::CodecEncoder => true,
             Scalar::HttpReadStream | Scalar::HttpSseStream => false,
@@ -2082,7 +2082,7 @@ impl<'a> PlacementValidator<'a> {
             | Ty::CodecStrColumn
             | Ty::CryptoDigest
             | Ty::FsDirectory
-            | Ty::FsDirCursor
+            | Ty::FsDirCursor | Ty::FsWatcher
             | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ShmRegion | Ty::ProcessImage | Ty::ProcessUserNamespace
             | Ty::CodecEncoder
             | Ty::Builder
@@ -2091,7 +2091,7 @@ impl<'a> PlacementValidator<'a> {
             | Ty::Regex
             | Ty::Captures
             | Ty::TcpConn
-            | Ty::TcpListener
+            | Ty::TcpListener | Ty::UnixConn | Ty::UnixListener
             | Ty::UdpSocket
             | Ty::Child
             | Ty::File
@@ -2585,7 +2585,7 @@ impl<'a> Validator<'a> {
             | Ty::CodecStrColumn
             | Ty::CryptoDigest
             | Ty::FsDirectory
-            | Ty::FsDirCursor
+            | Ty::FsDirCursor | Ty::FsWatcher
             | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ShmRegion | Ty::ProcessImage | Ty::ProcessUserNamespace
             | Ty::CodecEncoder
             | Ty::Buffer
@@ -2597,7 +2597,7 @@ impl<'a> Validator<'a> {
             | Ty::CliCommand
             | Ty::CliParsed
             | Ty::TcpConn
-            | Ty::TcpListener
+            | Ty::TcpListener | Ty::UnixConn | Ty::UnixListener
             | Ty::UdpSocket
             | Ty::Child
             | Ty::Command
@@ -2663,7 +2663,7 @@ impl<'a> Validator<'a> {
             | Scalar::CodecStrColumn
             | Scalar::CryptoDigest
             | Scalar::FsDirectory
-            | Scalar::FsDirCursor
+            | Scalar::FsDirCursor | Scalar::FsWatcher
             | Scalar::ProcessSignalSubscription | Scalar::ProcessChildScope | Scalar::ProcessMember | Scalar::FsMemoryWriter | Scalar::FsSealedFile | Scalar::ShmRegion | Scalar::ProcessImage | Scalar::ProcessUserNamespace | Scalar::Command
             | Scalar::CodecEncoder
             | Scalar::Buffer
@@ -2672,7 +2672,7 @@ impl<'a> Validator<'a> {
             | Scalar::Captures
             | Scalar::CliParsed
             | Scalar::TcpConn
-            | Scalar::TcpListener
+            | Scalar::TcpListener | Scalar::UnixConn | Scalar::UnixListener
             | Scalar::UdpSocket
             | Scalar::Child
             | Scalar::File
@@ -3687,7 +3687,7 @@ impl<'a> BodyValidator<'a> {
             | Ty::CodecStrColumn
             | Ty::CryptoDigest
             | Ty::FsDirectory
-            | Ty::FsDirCursor
+            | Ty::FsDirCursor | Ty::FsWatcher
             | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ShmRegion | Ty::ProcessImage | Ty::ProcessUserNamespace
             | Ty::CodecEncoder
             | Ty::Buffer
@@ -3699,7 +3699,7 @@ impl<'a> BodyValidator<'a> {
             | Ty::CliCommand
             | Ty::CliParsed
             | Ty::TcpConn
-            | Ty::TcpListener
+            | Ty::TcpListener | Ty::UnixConn | Ty::UnixListener
             | Ty::UdpSocket
             | Ty::Child
             | Ty::Command
@@ -4013,7 +4013,7 @@ impl<'a> BodyValidator<'a> {
             | Scalar::CodecStrColumn
             | Scalar::CryptoDigest
             | Scalar::FsDirectory
-            | Scalar::FsDirCursor
+            | Scalar::FsDirCursor | Scalar::FsWatcher
             | Scalar::ProcessSignalSubscription | Scalar::ProcessChildScope | Scalar::ProcessMember | Scalar::FsMemoryWriter | Scalar::FsSealedFile | Scalar::ShmRegion | Scalar::ProcessImage | Scalar::ProcessUserNamespace | Scalar::Command
             | Scalar::CodecEncoder
             | Scalar::Buffer
@@ -4023,7 +4023,7 @@ impl<'a> BodyValidator<'a> {
             | Scalar::File
             | Scalar::CliParsed
             | Scalar::TcpConn
-            | Scalar::TcpListener
+            | Scalar::TcpListener | Scalar::UnixConn | Scalar::UnixListener
             | Scalar::UdpSocket
             | Scalar::Child
             | Scalar::HttpClient
@@ -4853,7 +4853,7 @@ impl<'a> BodyValidator<'a> {
             | hir::ExprKind::TcpReadTimeout { .. }
             | hir::ExprKind::TcpWriteTimeout { .. }
             | hir::ExprKind::TcpListen { .. }
-            | hir::ExprKind::SocketLocalAddr { .. } | hir::ExprKind::TcpAccept { .. }
+            | hir::ExprKind::SocketLocalAddr { .. } | hir::ExprKind::TcpAccept { .. } | hir::ExprKind::UnixSocket { .. }
             | hir::ExprKind::UdpBind { .. }
             | hir::ExprKind::UdpSendTo { .. }
             | hir::ExprKind::UdpRecvFrom { .. }
@@ -5252,7 +5252,7 @@ impl<'a> BodyValidator<'a> {
             | hir::ExprKind::TcpReadTimeout { .. }
             | hir::ExprKind::TcpWriteTimeout { .. }
             | hir::ExprKind::TcpListen { .. }
-            | hir::ExprKind::SocketLocalAddr { .. } | hir::ExprKind::TcpAccept { .. }
+            | hir::ExprKind::SocketLocalAddr { .. } | hir::ExprKind::TcpAccept { .. } | hir::ExprKind::UnixSocket { .. }
             | hir::ExprKind::UdpBind { .. }
             | hir::ExprKind::UdpSendTo { .. }
             | hir::ExprKind::UdpRecvFrom { .. }
@@ -9794,11 +9794,11 @@ impl<'a> BodyValidator<'a> {
                 })?
             }
             hir::ExprKind::ConnReader { conn } => {
-                (local(conn, Ty::TcpConn) && conn.ty == Ty::TcpConn)
+                (matches!(conn.ty, Ty::TcpConn | Ty::UnixConn) && local(conn, conn.ty))
                     .then(|| strict(Ty::Reader, &[conn]))?
             }
             hir::ExprKind::ConnWriter { conn } => {
-                (local(conn, Ty::TcpConn) && conn.ty == Ty::TcpConn)
+                (matches!(conn.ty, Ty::TcpConn | Ty::UnixConn) && local(conn, conn.ty))
                     .then(|| strict(Ty::Writer, &[conn]))?
             }
             hir::ExprKind::TcpReadTimeout { conn, ns }
@@ -9810,6 +9810,11 @@ impl<'a> BodyValidator<'a> {
                 let id = align_sema::net::record_id(&self.program.structs, align_sema::net::ENDPOINT)?;
                 (align_sema::net::socket_handle(socket.ty) && local(socket, socket.ty))
                     .then(|| result(Ty::Struct(id), &[socket]))?
+            }
+            hir::ExprKind::UnixSocket { op, input } => {
+                (input.ty == op.input()
+                    && (!matches!(op, align_sema::net::UnixSocketOp::Accept) || local(input, op.input())))
+                    .then(|| result(op.output(), &[input]))?
             }
             hir::ExprKind::TcpAccept { listener } => {
                 (local(listener, Ty::TcpListener) && listener.ty == Ty::TcpListener)
@@ -10644,7 +10649,7 @@ impl<'a> BodyValidator<'a> {
             | Ty::CodecStrColumn
             | Ty::CryptoDigest
             | Ty::FsDirectory
-            | Ty::FsDirCursor
+            | Ty::FsDirCursor | Ty::FsWatcher
             | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ShmRegion | Ty::ProcessImage | Ty::ProcessUserNamespace
             | Ty::CodecEncoder
             | Ty::Buffer
@@ -10656,7 +10661,7 @@ impl<'a> BodyValidator<'a> {
             | Ty::CliCommand
             | Ty::CliParsed
             | Ty::TcpConn
-            | Ty::TcpListener
+            | Ty::TcpListener | Ty::UnixConn | Ty::UnixListener
             | Ty::UdpSocket
             | Ty::Child
             | Ty::Command

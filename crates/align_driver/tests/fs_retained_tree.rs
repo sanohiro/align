@@ -480,27 +480,18 @@ fn private_project(tag: &str, files: &[(&str, &str)], entry: &str) -> Proj {
 
 #[test]
 fn opaque_sum_collection_exclusions() {
-    for owner in ["fs.directory", "fs.dir_cursor"] {
+    for owner in ["fs.directory", "fs.dir_cursor", "fs.watcher"] {
         for container in ["slice<Choice>", "array<Choice>", "array_builder<Choice>"] {
             let source = format!(
                 "import std.fs\nChoice {{ Held({owner}), Empty }}\nfn inspect(values: {container}) {{}}\nfn main() {{}}\n"
             );
             let copy_source = source.replace(&format!("Held({owner})"), "Held(i64)");
-            assert!(
-                !check_errs("retained-copy-sum-control", &copy_source),
-                "invalid fixture syntax: {container}"
-            );
-            let checked = diff_check_multi(
-                "retained-sum-exclusion",
-                &[("main.align", &source)],
-                "main.align",
-            );
-            assert!(
-                checked.whole_errors && checked.per_unit_errors,
-                "{owner} {container} unexpectedly admitted: {} / {}",
-                checked.whole_diags,
-                checked.per_unit_diags
-            );
+            for (case, expected) in [(&copy_source, false), (&source, true)] {
+                let mut sources = align_span::SourceMap::new();
+                let unit = align_driver::check_per_unit(&mut sources, "main.align", case);
+                assert_eq!(check_errs("main.align", case), expected, "whole {case}");
+                assert_eq!(unit.diags.has_errors(), expected, "unit {case}");
+            }
         }
         let source = format!(
             "import std.fs\nChoice {{ Held({owner}), Empty }}\nfn generic<T>(values: slice<T>) {{}}\nfn inspect(value: Choice) {{ values := [value]; generic(values) }}\nfn main() {{}}\n"

@@ -529,7 +529,7 @@ fn runtime_effects(id: RuntimeAbiId) -> RuntimeEffects {
         RuntimeAbiId::Keyed(RuntimeKey::FsDirectoryMetadata) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0, 1], releases: Release::None, returns_fresh: false, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::FsDirectoryMetadataAt) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0, 1, 3], releases: Release::None, returns_fresh: false, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::FsDirectoryMetadataFollow) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0, 1, 3], releases: Release::None, returns_fresh: false, diverges: false },
-        RuntimeAbiId::Keyed(RuntimeKey::FsDirectoryOpen) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0, 2], releases: Release::None, returns_fresh: false, diverges: false },
+        RuntimeAbiId::Keyed(RuntimeKey::FsDirectoryOpen | RuntimeKey::UnixConnect | RuntimeKey::UnixListen) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0, 2], releases: Release::None, returns_fresh: false, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::FsDirectoryOpenDir) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0, 1, 3], releases: Release::None, returns_fresh: false, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::FsDirectoryOpenRead) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0, 1, 3], releases: Release::None, returns_fresh: false, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::FsDirectoryOpenReadSingleLink) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0, 1, 3], releases: Release::None, returns_fresh: false, diverges: false },
@@ -557,6 +557,9 @@ fn runtime_effects(id: RuntimeAbiId) -> RuntimeEffects {
         RuntimeAbiId::Keyed(RuntimeKey::FsSealedFree) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0], releases: Release::HandleOnly, returns_fresh: false, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::FsSealedLen) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0], releases: Release::None, returns_fresh: false, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::FsSealedReadAt) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0, 2, 4], releases: Release::None, returns_fresh: false, diverges: false },
+        RuntimeAbiId::Keyed(RuntimeKey::FsWatch) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0, 2], releases: Release::None, returns_fresh: false, diverges: false },
+        RuntimeAbiId::Keyed(RuntimeKey::FsWatcherFree) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0], releases: Release::HandleOnly, returns_fresh: false, diverges: false },
+        RuntimeAbiId::Keyed(RuntimeKey::FsWatcherNext) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0, 1], releases: Release::None, returns_fresh: false, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::FsWriteFile) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0, 2], releases: Release::None, returns_fresh: false, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::FsWriteFileBuilder) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0, 2], releases: Release::None, returns_fresh: false, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::FsWriterMetadata) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0, 1], releases: Release::None, returns_fresh: false, diverges: false },
@@ -814,7 +817,7 @@ fn runtime_effects(id: RuntimeAbiId) -> RuntimeEffects {
         RuntimeAbiId::Keyed(RuntimeKey::StrTrim) => RuntimeEffects { class: EffectClass::PureArgRead, argmem: ArgMem::Read, params: &[ParamEffect { ordinal: 0, mode: ParamMode::Read }], escapes: &[0], releases: Release::None, returns_fresh: false, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::StrTrimEnd) => RuntimeEffects { class: EffectClass::PureArgRead, argmem: ArgMem::Read, params: &[ParamEffect { ordinal: 0, mode: ParamMode::Read }], escapes: &[0], releases: Release::None, returns_fresh: false, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::StrTrimStart) => RuntimeEffects { class: EffectClass::PureArgRead, argmem: ArgMem::Read, params: &[ParamEffect { ordinal: 0, mode: ParamMode::Read }], escapes: &[0], releases: Release::None, returns_fresh: false, diverges: false },
-        RuntimeAbiId::Keyed(RuntimeKey::TcpConnLocalAddr | RuntimeKey::TcpListenerLocalAddr | RuntimeKey::UdpLocalAddr | RuntimeKey::TcpAccept) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0, 1], releases: Release::None, returns_fresh: false, diverges: false },
+        RuntimeAbiId::Keyed(RuntimeKey::TcpConnLocalAddr | RuntimeKey::TcpListenerLocalAddr | RuntimeKey::UdpLocalAddr | RuntimeKey::TcpAccept | RuntimeKey::UnixAccept) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0, 1], releases: Release::None, returns_fresh: false, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::TcpConnFree) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0], releases: Release::HandleOnly, returns_fresh: false, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::TcpConnReader) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0], releases: Release::None, returns_fresh: false, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::TcpConnWriter) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0], releases: Release::None, returns_fresh: false, diverges: false },
@@ -1787,6 +1790,9 @@ pub(super) fn runtime_abi(key: RuntimeKey) -> RuntimeAbi {
         RuntimeKey::CryptoDigestFinish => RuntimeAbi { key, symbol: "align_rt_crypto_digest_finish", shape: RuntimeAbiShape::A83 },
         RuntimeKey::FsDirectoryOpen => RuntimeAbi { key, symbol: "align_rt_fs_directory_open", shape: RuntimeAbiShape::A08 },
         RuntimeKey::FsDirectoryCursor => RuntimeAbi { key, symbol: "align_rt_fs_directory_cursor", shape: RuntimeAbiShape::A19 },
+        RuntimeKey::FsWatch => RuntimeAbi { key, symbol: "align_rt_fs_watch", shape: RuntimeAbiShape::A08 },
+        RuntimeKey::FsWatcherFree => RuntimeAbi { key, symbol: "align_rt_fs_watcher_free", shape: RuntimeAbiShape::A62 },
+        RuntimeKey::FsWatcherNext => RuntimeAbi { key, symbol: "align_rt_fs_watcher_next", shape: RuntimeAbiShape::A19 },
         RuntimeKey::FsCursorNext => RuntimeAbi { key, symbol: "align_rt_fs_cursor_next", shape: RuntimeAbiShape::A24 },
         RuntimeKey::FsDirectoryAvailableSpace => RuntimeAbi { key, symbol: "align_rt_fs_directory_available_space", shape: RuntimeAbiShape::A19 },
         RuntimeKey::FsDirectoryMetadata => RuntimeAbi { key, symbol: "align_rt_fs_directory_metadata", shape: RuntimeAbiShape::A19 },
@@ -3128,6 +3134,9 @@ pub(super) fn runtime_abi(key: RuntimeKey) -> RuntimeAbi {
             shape: RuntimeAbiShape::A124,
         },
         RuntimeKey::UnicodeNfc => RuntimeAbi { key, symbol: "align_rt_unicode_nfc", shape: RuntimeAbiShape::A20 },
+        RuntimeKey::UnixAccept => RuntimeAbi { key, symbol: "align_rt_unix_accept", shape: RuntimeAbiShape::A19 },
+        RuntimeKey::UnixConnect => RuntimeAbi { key, symbol: "align_rt_unix_connect", shape: RuntimeAbiShape::A08 },
+        RuntimeKey::UnixListen => RuntimeAbi { key, symbol: "align_rt_unix_listen", shape: RuntimeAbiShape::A08 },
         RuntimeKey::TimeParse => RuntimeAbi {
             key,
             symbol: "align_rt_time_parse",
@@ -3301,15 +3310,15 @@ fn validate_effects(abi: RuntimeAbi, effects: RuntimeEffects) -> Result<(), Stri
 }
 
 pub(super) fn validate_registry() -> Result<(), String> {
-    if RuntimeKey::ALL.len() != 511 || keyed_runtime_abis().len() != 511 {
+    if RuntimeKey::ALL.len() != 517 || keyed_runtime_abis().len() != 517 {
         return Err("runtime ABI registry invariant: key-count".to_string());
     }
-    if runtime_abis().count() != 529 {
+    if runtime_abis().count() != 535 {
         return Err("runtime ABI registry invariant: base-count".to_string());
     }
 
     let mut keys = HashSet::with_capacity(RuntimeKey::ALL.len());
-    let mut symbols = HashSet::with_capacity(529);
+    let mut symbols = HashSet::with_capacity(535);
     for abi in keyed_runtime_abis() {
         validate_effects(abi, runtime_effects(abi.key))?;
         let key = abi
@@ -4667,17 +4676,17 @@ mod tests {
         );
         validate_registry().unwrap_or_else(|error| panic!("valid runtime registry: {error}"));
         let rows: Vec<_> = runtime_abis().collect();
-        assert_eq!(rows.len(), 529);
+        assert_eq!(rows.len(), 535);
         assert_eq!(
             rows.iter().map(|row| row.key).collect::<HashSet<_>>().len(),
-            529
+            535
         );
         assert_eq!(
             rows.iter()
                 .map(|row| row.symbol)
                 .collect::<HashSet<_>>()
                 .len(),
-            529
+            535
         );
         for (key, row) in RuntimeKey::ALL.into_iter().zip(keyed_runtime_abis()) {
             assert_eq!(row.key, RuntimeAbiId::Keyed(key));
@@ -4727,7 +4736,7 @@ mod tests {
     #[test]
     fn runtime_effects_registry_is_total_and_structurally_valid() {
         validate_registry().unwrap();
-        assert_eq!(runtime_abis().map(|abi| runtime_effects(abi.key)).count(), 529);
+        assert_eq!(runtime_abis().map(|abi| runtime_effects(abi.key)).count(), 535);
 
         let expect_rule = |abi, effects, rule: &str| {
             let error = validate_effects(abi, effects).unwrap_err();
@@ -4854,7 +4863,7 @@ mod tests {
     fn runtime_abi_extern_type_matrix_is_exact_for_every_row_and_ordinal() {
         let ctx = inkwell::context::Context::create();
         let rows: Vec<_> = runtime_abis().collect();
-        assert_eq!(rows.len(), 529);
+        assert_eq!(rows.len(), 535);
 
         for row in rows {
             let symbol = row.symbol;

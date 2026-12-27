@@ -502,7 +502,8 @@ I/O 前に拒否する。相対パスは現在の cwd、dot/dot-dot・連続区�
 
 ### 保持したディレクトリと生のエントリ名
 
-`import std.fs` は不透明な Move 所有型 `fs.directory` と `fs.dir_cursor` を提供する。
+`import std.fs` は不透明な Move 所有型 `fs.directory`、`fs.dir_cursor`、
+`fs.watcher` を提供する。
 `fs.open_directory(path: str) -> Result<fs.directory, Error>` はシンボリックリンクを
 たどらずディレクトリを保持する。`directory.cursor() -> Result<fs.dir_cursor, Error>`
 は独立した列挙位置を持ち、ディレクトリの Drop 後も有効なカーソルを作る。排他的な
@@ -512,7 +513,7 @@ EOF の None とネイティブ読み取り失敗の Error は終端状態とし
 `fs.dir_entry` は通常の Move レコード `{ name: array<u8> }` である。
 
 メソッドは名前付きローカルのレシーバーを呼び出し中だけ借用し、入力を保持しない。
-所有ローカルのカーソルは内部状態を進められる。借用ヘルパーで next を呼ぶには
+所有するカーソルや監視器は内部状態を進められる。借用ヘルパーで next を呼ぶには
 `borrow mut` が必要である。一時値とフィールドパスを直接レシーバーにすることは
 認めない。通常のレコード・直和・Option・Result の受け渡しは既存の Move 解放規則を
 使う。不透明型を直接要素とするコレクション、タプル、box、グローバル、キャプチャ、
@@ -559,6 +560,50 @@ Copy 直和 `fs.entry_kind` はペイロードなしの Regular、Directory、Sy
 観測結果はスナップショット、書き込み可能性、ソースの不変性、同一性条件付き削除を
 保証しない。検証順序、所有権、プラットフォーム・競合の限界、ABI の厳密な定義は
 [生バイトツリーの台帳](../../45-retained-byte-tree-plan.md) にある。
+
+### ディレクトリの監視
+
+`fs.watch(path: str) -> Result<fs.watcher, Error>` は `fs.open_directory` と
+同じ規則でシンボリックリンクをたどらずにディレクトリを保持し、直下を走査して
+初期状態を記録する。排他的な `watcher.next() -> Result<fs.watch_event, Error>`
+は変化を 1 件観測するまでブロックする。所有するローカル変数、または `borrow mut`
+で受けた変数から呼ぶ。`borrow mut` のヘルパーへ渡す場合は呼び出し元で
+`mut` を付けて変数を宣言する。通常の Move レコードは順に `path: array<u8>`（監視器とは
+独立して所有する生のベース名）と `kind: fs.watch_kind` を持つ。Copy 直和の
+バリアントはペイロードなしの Created、Modified、Removed の順である。
+両操作は Impure。next のネイティブエラーは終端状態となり、以降も同じエラーを返す。
+初期イベント、再帰監視、シンボリックリンクの追跡は行わない。走査間の変化は
+統合されたり見えなくなったりするため、完全な履歴は得られない。
+
+各走査後の差分は符号なしバイト順で返す。名前の追加は Created、消失は Removed、
+同名で実体、種別、モードのいずれかが変われば Modified となる。ディレクトリ以外では
+サイズ、リンク数、mtime、ctime も比較する。改名で 2 件、同名への置換で Modified
+が 1 件発生する場合がある。ファイルの作成と書き込みの間に走査が入ると、Created の
+後に Modified が続くこともある。差分を返し終えてから再走査する。Drop は記述子、
+走査状態、未取得のイベントを解放する。
+
+Linux では `/proc/self/fd` 経由の inotify を使うため procfs にアクセスできる必要がある。
+macOS では kqueue を使う。定期走査により通知を取りこぼしても持続する変化を検出する。
+順序、割り当て、失敗の規則は[監視の台帳](../277-fs-watch.md)を参照。
+
+次の例は空の作業用ディレクトリで実行する。`item` を作成し、`created`、`4` の順に出力する。
+
+```align
+import std.fs
+
+fn main() -> Result<(), Error> {
+    watcher := fs.watch(".")?
+    fs.write_file("item", "one")?
+    event := watcher.next()?
+    match event.kind {
+        Created => print("created"),
+        Modified => print("modified"),
+        Removed => print("removed"),
+    }
+    print(event.path.len())
+    return Ok(())
+}
+```
 
 ### 通常パスでの通常ファイルの受け入れ
 

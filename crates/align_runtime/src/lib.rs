@@ -40,6 +40,8 @@ mod file_read_at_tests;
 mod http_accept_budget_tests;
 mod net_endpoint;
 pub use net_endpoint::*;
+mod unix_streams;
+pub use unix_streams::*;
 #[cfg(test)]
 mod net_service_tests;
 #[cfg(test)]
@@ -1046,7 +1048,7 @@ struct Timeval {
     tv_usec: core::ffi::c_int,
 }
 
-/// A `tcp_conn` (`std.net`) — a Move handle owning one connected TCP socket fd; `Drop`
+/// The native fd shell shared by `tcp_conn` and `unix_conn`. Its single owner’s `Drop`
 /// ([`align_rt_tcp_conn_free`]) closes it. `c.reader()`/`c.writer()` hand back **borrowed** M9
 /// `Reader`/`Writer` over the same fd (`owns_fd: false`), so only this handle closes the fd.
 pub struct TcpConn {
@@ -1703,7 +1705,7 @@ const SO_REUSEPORT: i32 = 0x0200; // macOS/BSD
 /// (socket tuning is a pkg concern per net.md).
 const LISTEN_BACKLOG: i32 = 128;
 
-/// A `tcp_listener` (`std.net`) — a Move handle owning one listening TCP socket fd; `Drop`
+/// The native fd shell shared by `tcp_listener` and `unix_listener`. Its single owner’s `Drop`
 /// ([`align_rt_tcp_listener_free`]) closes it. `l.accept()` returns a new **owned** [`TcpConn`] (the
 /// Slice-2 type) — never a borrow of the listener.
 pub struct TcpListener {

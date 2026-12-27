@@ -2,7 +2,7 @@
 
 > 🌐 [English](../net.md) · **日本語**
 
-> **ステータス:** M11 で完了済みです。DNS、TCP client/server、UDP は実装済みです。
+> **ステータス:** M11 で完了済みです。DNS、TCP client/server、Unix ストリーム、UDP は実装済みです。
 
 ## Overview
 
@@ -26,6 +26,12 @@ c.writer() -> writer          // borrow an M9 writer over the socket fd
 // TCP server
 tcp.listen(host: str, port: i64) -> Result<tcp_listener, Error> // bind+listen; SO_REUSEADDR
 l.accept() -> Result<tcp_conn, Error>
+// Unix streams
+unix.connect(path: str) -> Result<unix_conn, Error>
+unix.listen(path: str) -> Result<unix_listener, Error>
+l.accept() -> Result<unix_conn, Error>  // unix_listener
+c.reader() -> reader                    // unix_conn
+c.writer() -> writer                    // unix_conn
 // UDP
 udp.bind(host: str, port: i64) -> Result<udp_socket, Error>
 u.send_to(data: bytes, host: str, port: i64) -> Result<i64, Error>
@@ -41,12 +47,10 @@ dns.resolve(host: str) -> Result<array<string>, Error>    // owned IP strings
 
 ## Type & ownership classification
 
-- `tcp_conn`、`tcp_listener`、`udp_socket` は **Move 型** である(新設の `Ty::TcpConn`/`Ty::TcpListener`/
-  `Ty::UdpSocket`)。いずれも fd を 1 つ所有し、Drop = close(fd) となる — reader/writer/buffer の Move の
-  前例そのままである。array/slice/vec/box の要素や Option/Result のペイロードとしては `scalar_arg` の
-  チョークポイントで拒否する。ただし自分のコンストラクタが返す Result の Ok ペイロード位置だけは例外で
-  ある(connect/listen/accept/bind はいずれも `Result<T, Error>` を返す)。reader/writer が許可されたのと
-  同じく、これらの Ok 位置は許可する(`Scalar::Buffer` #346 のテンプレート)。
+- `tcp_conn`、`tcp_listener`、`unix_conn`、`unix_listener`、`udp_socket` は
+  それぞれ 1 つの fd を所有する Move 型。Drop 時に fd を閉じる。コンストラクタの
+  Result から所有権を取り出せる。ハンドルのコピーを防ぐため、配列、スライス、
+  ベクトル、ボックスの要素にはできない。
 - `c.reader()`/`c.writer()` は、conn の fd 上に構築した M9 の reader/writer を **借用** として返す
   (`owns_fd: false` — fd の所有と close は引き続き conn 側が担う)。したがって reader/writer のリージョン
   は conn `c` に束縛され、`c` の Drop を越えて使うことは拒否される(`region_of(TcpReader) = region_of(c)`)。
@@ -56,9 +60,50 @@ dns.resolve(host: str) -> Result<array<string>, Error>    // owned IP strings
 - `net.endpoint` と `net.datagram` は通常の Move 構造体。ホスト名は数値表記の IPv4 または IPv6 を保持する所有文字列で、IPv6 のスコープ ID が非ゼロなら `%数値` が付く。受信後にソケットを閉じたりバッファを再利用したりしても、送信元を利用できる。
 - `u.recv_from(buf)` は受信したバイト数と送信元を返す。長いデータグラムは容量まで読み、残りを破棄する。容量が正なら空のデータグラムも送信元と `n == 0` を返す。容量ゼロのバッファは受信前に `Error.Invalid` となる。受信エラー時のバッファ長はゼロ。
 
+## ファイルシステム上の Unix ドメインソケット
+
+次の例は、呼び出し側が管理する空のディレクトリで実行する。1 バイトの
+`x` を送る。別プロセスで使う場合も、一方が `unix.listen` した後にもう
+一方が同じパスで `unix.connect` する。接続と読み書きはブロッキングで、
+`accept()` が返す接続はリスナーを閉じた後も使える。
+
+```align
+import std.net
+import std.io
+import std.fs
+
+fn main() -> Result<(), Error> {
+    path := "demo.sock"
+    listener := unix.listen(path)?
+    client := unix.connect(path)?
+    server := listener.accept()?
+    fs.remove(path)?
+    writer_side := client.writer()
+    writer_side.write("x")?
+    reader_side := server.reader()
+    mut data := buffer(1)
+    n := reader_side.read(data)?
+    if n != 1 { return Err(Error.Invalid) }
+    io.stdout.write(data.bytes())?
+    return Ok(())
+}
+```
+
+相対パスは呼び出し時の作業ディレクトリを基準にする。絶対パスも使える。
+パスは呼び出し中だけ借用する。空文字列、NUL を含む文字列、UTF-8 で
+macOS では 103 バイト、Linux では 107 バイトを超えるパスは `Error.Invalid`。
+抽象名前空間には対応しない。両ハンドルは Move 型で、接続から借りた
+reader と writer は接続より長く使えない。IP アドレス取得と TCP の
+タイムアウト設定は使えない。
+
+既存の項目は上書きしない。上の例では接続後に名前を削除し、以後の接続を
+受け付けない。複数の接続を受ける場合は最後の接続まで待つ。失敗時や
+Drop 時にも名前は残り得る。再起動時は、他のリスナーや別のファイルに
+置き換わっていないと確認できた場合だけ `fs.remove` で削除する。
+
 ## Effect classification
 
-net の操作はすべて **impure**(syscall)である — `par_map` のクロージャには決して入らない。
+接続、待受、受理と入出力は **impure**。借用する reader と writer の生成は Pure。
 
 ## Error policy
 
