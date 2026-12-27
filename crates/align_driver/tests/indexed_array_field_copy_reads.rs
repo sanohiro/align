@@ -486,7 +486,7 @@ fn producer_and_bounds() {
         let zero = Operand::Const(Const::Int(0, i64_ty));
         let mut accepted = Vec::new();
         for unused in [false, true] {
-            for mutation in 0..48 {
+            for mutation in 0..51 {
                 let mut bad = original.clone();
                 let function = bad
                     .fns
@@ -767,12 +767,35 @@ fn producer_and_bounds() {
                         *success = guard.id;
                         function.blocks[action_block].term = Term::Unreachable;
                     }
+                    28 | 29 => {
+                        // Even a well-typed extra statement breaks the exact trap block.
+                        let failure = function.blocks.iter().filter_map(|block| match block.term {
+                            Term::Branch(_, fail, _) => Some(fail),
+                            _ => None,
+                        }).nth(mutation - 28).unwrap();
+                        let extra = u32::try_from(function.value_tys.len()).unwrap();
+                        function.value_tys.push(i64_ty);
+                        function.blocks[failure as usize].stmts.insert(
+                            0, Stmt::Let(extra, Rvalue::Use(zero.clone())),
+                        );
+                    }
+                    30 => {
+                        // The action belongs exclusively to the successful branch.
+                        let read = function.blocks[action_block].stmts.remove(action_statement);
+                        function.blocks[action_block].term = Term::Unreachable;
+                        let guard = function.blocks.iter_mut().rev()
+                            .find(|block| matches!(block.term, Term::Branch(..))).unwrap();
+                        let Term::Branch(_, failure, success) = &mut guard.term else { unreachable!() };
+                        *success = *failure;
+                        let target = *failure as usize;
+                        function.blocks[target].stmts.insert(0, read);
+                    }
                     _ => {
                         // Mutate the actual predicate at both levels, independently of
                         // the signed diagnostic operands and the selected descriptor.
                         let guard = function.blocks.iter_mut()
                             .filter(|block| matches!(block.term, Term::Branch(..)))
-                            .nth((mutation - 28) / 10).unwrap();
+                            .nth((mutation - 31) / 10).unwrap();
                         let Term::Branch(Operand::Value(cond), _, _) = guard.term else {
                             panic!("missing bounds predicate")
                         };
@@ -783,7 +806,7 @@ fn producer_and_bounds() {
                         let cast = |id| guard.stmts.iter().position(|stmt|
                             matches!(stmt, Stmt::Let(v, Rvalue::Cast { .. }) if *v == id)).unwrap();
                         let (lhs, rhs) = (cast(left), cast(right));
-                        match (mutation - 28) % 10 {
+                        match (mutation - 31) % 10 {
                             0 => {
                                 let Stmt::Let(_, Rvalue::Bin(op, _, _)) = &mut guard.stmts[compare]
                                     else { unreachable!() };

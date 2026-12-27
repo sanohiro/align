@@ -26343,7 +26343,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
         };
         // A success node may have another incoming edge. The branch must strictly
         // dominate the action: statements in its own block run before the branch.
-        if source.id == action
+        if source.id == action || success == failure || *success == source.id
             || !self.borrowed_element_validation.dominates(source.id, action)
             || !self.borrowed_element_validation.dominates(*success, action)
         {
@@ -26355,19 +26355,11 @@ impl<'c, 'a> FnGen<'c, 'a> {
             .get(*failure as usize)
             .filter(|block| block.id == *failure)
             .ok_or_else(|| self.err("borrowed element bounds guard failure block is missing"))?;
-        let bounds_calls = failure
-            .stmts
-            .iter()
-            .filter_map(|statement| match statement {
-                Stmt::Let(
-                    _,
-                    Rvalue::Call(DirectCall::Runtime(RuntimeKey::BoundsFail), arguments),
-                ) => Some(arguments.as_slice()),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        let [arguments] = bounds_calls.as_slice() else {
-            return Err(self.err("borrowed element guard failure edge lacks one bounds failure"));
+        // Match the entire failure block. No action may run before the trap.
+        let [Stmt::Let(_, Rvalue::Call(DirectCall::Runtime(RuntimeKey::BoundsFail), arguments))] =
+            failure.stmts.as_slice()
+        else {
+            return Err(self.err("borrowed element guard failure edge must contain only bounds failure"));
         };
         if !matches!(failure.term, Term::Unreachable)
             || arguments.len() != 2
