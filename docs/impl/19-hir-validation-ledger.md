@@ -2610,3 +2610,12 @@ mutation summaries: pending tasks retaining the same backing conflict, while
 parsed-byte generations remain live. Missing exported access facts reject.
 MIR authenticates context-to-request-view and request-view-to-headers `Use`
 retypes, preserving context-to-headers and rejecting inverse/sibling casts.
+
+## Plan 280 — named shared memory
+
+`shm.region` is a nominal restricted Move owner (Scalar 68, Ty 88).
+The [operation table](280-shared-memory.md) uses the existing ProcessLive
+schemas for exact arity, native inputs, local owner mode, writable byte roots
+and public result. Create and open return a typed Result as a single producer.
+MIR permits no constructor output slot or unguarded Result extraction.
+Byte reads invalidate derived observations even on failure or empty output.

@@ -1591,6 +1591,7 @@ fn decode_scalar(cursor: &mut DecodeCursor<'_>) -> Result<Scalar, CanonicalCodec
         53 => Ok(Scalar::FsDirCursor),
         65 => Ok(Scalar::FsWatcher),
         55 => Ok(Scalar::FsMemoryWriter),
+        68 => Ok(Scalar::ShmRegion),
         56 => Ok(Scalar::FsSealedFile),
         57 => Ok(Scalar::ProcessImage),
         58 => Ok(Scalar::ProcessUserNamespace),
@@ -1762,6 +1763,7 @@ fn decode_ty(cursor: &mut DecodeCursor<'_>) -> Result<Ty, CanonicalCodecError> {
         75 => Ok(Ty::FsDirCursor),
         85 => Ok(Ty::FsWatcher),
         77 => Ok(Ty::FsMemoryWriter),
+        88 => Ok(Ty::ShmRegion),
         78 => Ok(Ty::FsSealedFile),
         79 => Ok(Ty::ProcessImage),
         80 => Ok(Ty::ProcessUserNamespace),
@@ -2589,6 +2591,7 @@ fn scalar(
             Scalar::FsDirCursor => leaf!(53),
             Scalar::FsWatcher => leaf!(65),
             Scalar::FsMemoryWriter => leaf!(55),
+            Scalar::ShmRegion => leaf!(68),
             Scalar::FsSealedFile => leaf!(56),
             Scalar::ProcessImage => leaf!(57),
             Scalar::ProcessUserNamespace => leaf!(58),
@@ -2844,6 +2847,7 @@ fn ty(
             Ty::FsDirCursor => leaf!(75),
             Ty::FsWatcher => leaf!(85),
             Ty::FsMemoryWriter => leaf!(77),
+            Ty::ShmRegion => leaf!(88),
             Ty::FsSealedFile => leaf!(78),
             Ty::ProcessImage => leaf!(79),
             Ty::ProcessUserNamespace => leaf!(80),
@@ -3088,6 +3092,10 @@ fn remap_ty_fn(value: &mut Ty, remap: &[Option<u32>]) {
 
 #[cfg(test)]
 mod tests {
+    // Keep the unknown suffix independent of the codec and its positive leaf goldens.
+    const FIRST_UNKNOWN_TYPE: u8 = 89;
+    const FIRST_UNKNOWN_SCALAR: u8 = 69;
+
     #[test]
     fn fallible_raw_canonical_identity() -> Result<(), String> {
         let mut program = mir_program(&baseline_program());
@@ -3105,7 +3113,7 @@ mod tests {
             let mut trailing = expected.clone(); trailing.push(0);
             assert!(CanonicalTy::decode(&trailing).is_err());
         }
-        assert!(CanonicalTy::decode(&[3, 0, 0, 0, 0, 4, 68]).is_err());
+        assert!(CanonicalTy::decode(&[3, 0, 0, 0, 0, 4, FIRST_UNKNOWN_SCALAR]).is_err());
         let before = CanonicalTy::from_program(Ty::Option(Scalar::Tuple(0)), &program).map_err(|error| format!("{error:?}"))?;
         program.tuples[0].elems[0] = Scalar::Int(i(64));
         assert_ne!(before, CanonicalTy::from_program(Ty::Option(Scalar::Tuple(0)), &program).map_err(|error| format!("{error:?}"))?);
@@ -3707,7 +3715,7 @@ mod tests {
         for end in 0..expected.len() { assert!(CanonicalTy::decode(&expected[..end]).is_err()); }
         let mut trailing = expected.to_vec(); trailing.push(0);
         assert!(CanonicalTy::decode(&trailing).is_err());
-        assert!(CanonicalTy::decode(&[3, 0, 0, 0, 0, 88]).is_err());
+        assert!(CanonicalTy::decode(&[3, 0, 0, 0, 0, FIRST_UNKNOWN_TYPE]).is_err());
         Ok(())
     }
 
@@ -3792,6 +3800,7 @@ mod tests {
             Ty::FsDirCursor,
             Ty::FsWatcher,
             Ty::FsMemoryWriter,
+            Ty::ShmRegion,
             Ty::FsSealedFile,
             Ty::ProcessImage,
             Ty::ProcessUserNamespace,
@@ -3889,6 +3898,7 @@ mod tests {
             Scalar::FsDirCursor,
             Scalar::FsWatcher,
             Scalar::FsMemoryWriter,
+            Scalar::ShmRegion,
             Scalar::FsSealedFile,
             Scalar::ProcessImage,
             Scalar::ProcessUserNamespace,
@@ -3936,7 +3946,10 @@ mod tests {
             assert_eq!(CanonicalTy::decode(&expected).as_ref(), Ok(&encoded));
             assert!(CanonicalTy::decode(&expected[..6]).is_err());
         }
-        for tag in 68..=u8::MAX {
+        for tag in FIRST_UNKNOWN_TYPE..=u8::MAX {
+            assert!(CanonicalTy::decode(&[3, 0, 0, 0, 0, tag]).is_err());
+        }
+        for tag in FIRST_UNKNOWN_SCALAR..=u8::MAX {
             assert!(CanonicalTy::decode(&[3, 0, 0, 0, 0, 4, tag]).is_err());
         }
 
@@ -3992,7 +4005,9 @@ mod tests {
             (Ty::FsWatcher, vec![3, 0, 0, 0, 0, 85]),
             (Ty::FsMemoryWriter, vec![3, 0, 0, 0, 0, 77]),
             (Ty::Option(Scalar::FsMemoryWriter), vec![3, 0, 0, 0, 0, 4, 55]),
+            (Ty::ShmRegion, vec![3, 0, 0, 0, 0, 88]),
             (Ty::FsSealedFile, vec![3, 0, 0, 0, 0, 78]),
+            (Ty::Option(Scalar::ShmRegion), vec![3, 0, 0, 0, 0, 4, 68]),
             (Ty::Option(Scalar::FsSealedFile), vec![3, 0, 0, 0, 0, 4, 56]),
             (Ty::ProcessImage, vec![3, 0, 0, 0, 0, 79]),
             (Ty::Option(Scalar::ProcessImage), vec![3, 0, 0, 0, 0, 4, 57]),
@@ -4096,8 +4111,8 @@ mod tests {
         error(&[3, 0, 0, 0, 0, 0xff], CanonicalCodecError::UnknownTag);
         error(&[3, 0, 0, 0, 0, 63], CanonicalCodecError::Truncated);
         error(&[3, 0, 0, 0, 0, 4, 39], CanonicalCodecError::Truncated);
-        error(&[3, 0, 0, 0, 0, 88], CanonicalCodecError::UnknownTag);
-        error(&[3, 0, 0, 0, 0, 4, 68], CanonicalCodecError::UnknownTag);
+        error(&[3, 0, 0, 0, 0, FIRST_UNKNOWN_TYPE], CanonicalCodecError::UnknownTag);
+        error(&[3, 0, 0, 0, 0, 4, FIRST_UNKNOWN_SCALAR], CanonicalCodecError::UnknownTag);
         error(&[3, 0, 0, 0, 0, 4, 62], CanonicalCodecError::Truncated);
         error(&[3, 0, 0, 0, 0], CanonicalCodecError::Truncated);
         error(
@@ -4463,7 +4478,7 @@ mod tests {
             Scalar::CodecF64Column => [43], Scalar::CodecBoolColumn => [44],
             Scalar::UnixConn => [66],
             Scalar::UnixListener => [67],
-            Scalar::Bitset => [64], Scalar::CodecStrColumn => [45], Scalar::CodecEncoder => [46], Scalar::CryptoDigest => [51], Scalar::FsDirectory => [52], Scalar::FsDirCursor => [53], Scalar::FsWatcher => [65], Scalar::FsMemoryWriter => [55], Scalar::FsSealedFile => [56], Scalar::ProcessImage => [57], Scalar::ProcessUserNamespace => [58], Scalar::Command => [61], Scalar::ProcessChildScope => [59], Scalar::ProcessMember => [60], Scalar::ProcessSignalSubscription => [54],
+            Scalar::Bitset => [64], Scalar::CodecStrColumn => [45], Scalar::CodecEncoder => [46], Scalar::CryptoDigest => [51], Scalar::FsDirectory => [52], Scalar::FsDirCursor => [53], Scalar::FsWatcher => [65], Scalar::FsMemoryWriter => [55], Scalar::FsSealedFile => [56], Scalar::ShmRegion => [68], Scalar::ProcessImage => [57], Scalar::ProcessUserNamespace => [58], Scalar::Command => [61], Scalar::ProcessChildScope => [59], Scalar::ProcessMember => [60], Scalar::ProcessSignalSubscription => [54],
             Scalar::HttpUpgrade => [47],
             Scalar::XmlReader => [48],
             Scalar::HttpClient => [49],
@@ -4525,7 +4540,7 @@ mod tests {
             Ty::Logger => [64],
             Ty::CodecBatch => [65], Ty::CodecI64Column => [66],
             Ty::CodecF64Column => [67], Ty::CodecBoolColumn => [68],
-            Ty::CodecStrColumn => [69], Ty::CodecEncoder => [70], Ty::CryptoDigest => [73], Ty::FsDirectory => [74], Ty::FsDirCursor => [75], Ty::FsWatcher => [85], Ty::FsMemoryWriter => [77], Ty::FsSealedFile => [78], Ty::ProcessImage => [79], Ty::ProcessUserNamespace => [80], Ty::ProcessChildScope => [81], Ty::ProcessMember => [82], Ty::ProcessSignalSubscription => [76],
+            Ty::CodecStrColumn => [69], Ty::CodecEncoder => [70], Ty::CryptoDigest => [73], Ty::FsDirectory => [74], Ty::FsDirCursor => [75], Ty::FsWatcher => [85], Ty::FsMemoryWriter => [77], Ty::FsSealedFile => [78], Ty::ShmRegion => [88], Ty::ProcessImage => [79], Ty::ProcessUserNamespace => [80], Ty::ProcessChildScope => [81], Ty::ProcessMember => [82], Ty::ProcessSignalSubscription => [76],
             Ty::HttpUpgrade => [71], Ty::XmlReader => [72],
             Ty::dyn_aggregate_array(AggregateArrayElem::FixedStructArray(1, 2))
                 => [59, 3, 1, 0x10, 0, 0, 2, 0, 0, 0],

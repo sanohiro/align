@@ -2647,3 +2647,10 @@ An unsafe producer may retain an initialized external range under an existing mu
 ### Dense bit storage
 
 A borrowed byte pointer, bit offset and logical length let a four-word expert mask and a partially filled final byte share the same indexing contract. Writing one bit preserves the rest of its byte; the borrow checker therefore treats that byte as shared physical storage. An empty window retains its parent lifetime without advancing the pointer. The independent bandwidth decision for SoA boolean columns stays with that layout's producers. [Plan271](impl/271-borrowed-bitsets.md)
+
+## Shared memory across local processes
+
+A foreign writer could invalidate a borrowed UTF-8 view or mutate a value
+under a Pure operation. [Plan 280](impl/280-shared-memory.md) keeps the
+mapping private. Explicit copies share one nonblocking generation check.
+A fixed-size System V attachment also prevents truncation during access.

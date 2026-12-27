@@ -4289,3 +4289,9 @@ incremental compilation, and self-hosting are outside v1. The shipped per-unit i
 cache still gives separate-compilation invalidation; L5 extends that existing identity to static
 Query inputs and artifacts without promising a new incremental frontend. Keeping MIR
 backend-agnostic does not obstruct future additions (`00-overview.md`).
+
+## Named shared memory
+
+[Plan 280](280-shared-memory.md) implements `std.shm` on Linux and macOS.
+One Move attachment supports explicit interval copies, generation-checked
+publication and unlink by pinned identity.

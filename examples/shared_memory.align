@@ -1,0 +1,39 @@
+import std.process
+import std.shm
+
+// Parent publishes "ping". The child replies only if that same version is current.
+fn reply(name: str) -> Result<(), Error> {
+  region := shm.open(name)?
+  zero: u8 := 0
+  mut bytes := [zero, zero, zero, zero]
+  version := region.read_into(0, bytes)?
+  message := bytes[..].as_str() else { return Err(Error.Invalid) }
+  if message != "ping" || version != 1 { return Err(Error.Invalid) }
+  region.write(0, version, "pong")?
+  Ok(())
+}
+
+fn exchange(borrow mut region: shm.region, program: str, name: str) -> Result<(), Error> {
+  region.write(0, 0, "ping")?
+  child := process.spawn(program, [program, "reply", name])?
+  status := child.wait()?
+  ok := match status.termination { Exited(code) => code == 0, Signaled(_) => false }
+  if !ok { return Err(Error.Invalid) }
+  zero: u8 := 0
+  mut bytes := [zero, zero, zero, zero]
+  version := region.read_into(0, bytes)?
+  message := bytes[..].as_str() else { return Err(Error.Invalid) }
+  if message != "pong" || version != 2 { return Err(Error.Invalid) }
+  print(message)
+  Ok(())
+}
+
+pub fn main(args: array<str>) -> Result<(), Error> {
+  if args.len() == 3 && args[1] == "reply" { return reply(args[2]) }
+  if args.len() != 2 { return Err(Error.Invalid) }
+  mut region := shm.create(args[1], 4)?
+  result := exchange(region, args[0], args[1])
+  // Attempt cleanup even if spawn, wait or either publication failed.
+  region.unlink()?
+  result
+}

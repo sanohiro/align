@@ -3896,6 +3896,7 @@ std.fs
 std.path
 std.os
 std.process
+std.shm
 std.env
 std.time
 std.net
@@ -4350,6 +4351,27 @@ hard-error policy. The observation is not an authenticated identity or an atomic
 snapshot, and its online CPU count makes no physical-machine, affinity or quota
 promise. The exact contract and closure owners are in
 [host observation](docs/impl/42-host-observation-plan.md).
+
+### std.shm
+
+[Named shared memory](docs/impl/std-design/shm.md) gives cooperating
+processes a fixed-size region. The language exposes one Move attachment
+and explicit copies. Drop detaches. Only explicit unlink removes its name.
+
+```text
+shm.create(name: str, size: i64) -> Result<shm.region, Error>
+shm.open(name: str) -> Result<shm.region, Error>
+r.len() -> i64
+r.generation() -> Result<i64, Error>
+r.read_into(offset: i64, out destination: slice<u8>) -> Result<i64, Error>
+r.write(offset: i64, expected: i64, data: bytes) -> Result<i64, Error>
+r.unlink() -> Result<(), Error>
+```
+
+A successful read returns the generation of its complete snapshot. Write
+publishes one window only if the expected generation is current and advances
+it by one. Busy or stale operations fail without a partial transfer. Write and
+unlink require exclusive access to a bound handle. Only len is Pure.
 
 ### std.process
 

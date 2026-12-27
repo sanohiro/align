@@ -1697,6 +1697,7 @@ const BUILTIN_CAPABILITIES: &[(&str, usize, BuiltinCapability)] = &[
     ("process.reaped", 0, BuiltinCapability::Opaque),
 
     ("fs.memory_writer", 0, BuiltinCapability::Opaque),
+    ("shm.region", 0, BuiltinCapability::Opaque),
     ("fs.sealed_file", 0, BuiltinCapability::Opaque),
     ("process.image", 0, BuiltinCapability::Opaque),
     ("process.user_namespace", 0, BuiltinCapability::Opaque),
@@ -3177,6 +3178,7 @@ pub fn summary_to_source(
                         }
                         "json.encode_options" => { builtin_type_imports.insert("core.json".to_string()); }
                         "net.endpoint" | "net.datagram" => { builtin_type_imports.insert("std.net".to_string()); }
+                        "shm.region" => { builtin_type_imports.insert("std.shm".to_string()); }
                         "fs.memory_writer" | "fs.sealed_file" | "fs.memory_kind" | "fs.directory" | "fs.dir_cursor" | "fs.watcher" | "fs.watch_event" | "fs.watch_kind" | "fs.dir_entry" | "fs.metadata" | "fs.access_mode" | "fs.entry_kind" => { builtin_type_imports.insert("std.fs".to_string()); }
                         "process.child_scope" | "process.member" | "process.member_info" | "process.reaped" | "process.image" | "process.user_namespace" | "process.signal_subscription" => { builtin_type_imports.insert("std.process".to_string()); }
                         "os.host_info" | "os.identity_info" => { builtin_type_imports.insert("std.os".to_string()); }
@@ -3558,6 +3560,7 @@ mod builtin_spelling_tests {
             ("xml.reader", true),
             ("process.signal_subscription", true),
             ("fs.memory_writer", true),
+            ("shm.region", true),
             ("fs.sealed_file", true),
             ("process.image", true),
             ("process.user_namespace", true),
