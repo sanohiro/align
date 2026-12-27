@@ -521,12 +521,17 @@ pub Row {value:string}
 pub fn encode_ints(borrow input:Container<array<i64>>)->Result<string,Error> = json.encode(input.selected)
 pub fn bounded_ints(borrow input:Container<array<i64>>,cap:i64)->Result<string,Error> = json.encode_bounded(input.selected,cap)
 pub fn encode_row<T>(borrow input:Container<Row>,marker:T)->Result<string,Error> = json.encode(input.selected)
+pub fn indexed<T>(borrow rows:array<Row>,marker:T)->Result<string,Error> = json.encode(rows[0])
+pub fn limited(borrow rows:array<Row>)->Result<string,Error> = json.encode_bounded(rows[0],100)
 pub fn bounded_row(borrow input:Container<Row>,cap:i64)->Result<string,Error> = json.encode_bounded(input.selected,cap)
 "#,
             )?;
             let source = r#"module main
 import model
+import core.json
 fn main()->Result<(),Error> {
+  rows:array<model.Row>:=json.decode("[{\"value\":\"owner\"}]")?
+  if model.indexed(rows,1)?!=model.limited(rows)? || model.indexed(rows,true)?!=json.encode(rows[0])? {return Err(Error.Invalid)}
   mut builder:array_builder<i64>:=array_builder()
   builder.push(1)
   ints:model.Container<array<i64>>:=model.Container {selected:builder.build(),other:buffer(0)}
@@ -653,4 +658,153 @@ fn main()->Result<(),Error> {{
         })();
         assert!(result.is_ok(), "{result:?}");
     });
+}
+
+#[test]
+fn indexed_record_lifecycle() {
+    owned_fixture::run("indexed_record_lifecycle", |stage| {
+        let result = run_both(
+            stage,
+            r#"import core.json
+extern "C" fn align_rt_requested_live_reset()
+extern "C" fn align_rt_requested_live_bytes()->i64
+Row {text:string}
+Table {rows:array<Row>}
+Plain {id:i64}
+View {label:str,ordinal:i64}
+fn from_slice(values:slice<Row>,i:i64)->Result<string,Error> = json.encode(values[i])
+fn from_match(borrow table:Option<Table>)->Result<string,Error> {
+  match table {Some(data)=>json.encode_bounded(data.rows[1],100),None=>Err(Error.Invalid)}
+}
+fn early(borrow rows:array<Row>)->Result<string,Error> {
+  json.encode_bounded(rows[{return Ok("early".clone());0}],{print(42);10})
+}
+fn early_limit(borrow rows:array<Row>)->Result<string,Error> {
+  json.encode_bounded(rows[0],{return Ok("limit".clone());100})
+}
+fn detached()->Result<string,Error> {
+  rows:array<Row>:=json.decode("[{\"text\":\"left\"},{\"text\":\"right\"}]")?
+  left:="{\"text\":\"left\"}"
+  right:="{\"text\":\"right\"}"
+  mut count:=0
+  exact:=json.encode_bounded(rows[{count=count+1;0}],{count=count*2;left.len()})?
+  if count!=2 || exact!=left || early(rows)?!="early" || early_limit(rows)?!="limit" {return Err(Error.Invalid)}
+  match json.encode_bounded(rows[0],left.len()-1) {Err(Invalid)=>{},_=>{return Err(Error.Invalid)}}
+  fallback:=json.encode_bounded(rows[1],-1) else {json.encode(rows[1])?}
+  if fallback!=right || rows[0].text!="left" || from_slice(rows[..],1)?!=right {return Err(Error.Invalid)}
+  if json.encode(rows[0])?==json.encode(rows[1])? {return Err(Error.Invalid)}
+  table:Option<Table>:=Some(Table {rows:rows})
+  from_match(table)
+}
+fn exercise()->Result<(),Error> {
+  result:=detached()?
+  if unsafe {align_rt_requested_live_bytes()}<=0 || result!="{\"text\":\"right\"}" {return Err(Error.Invalid)}
+  fixed:=[Row {text:"hello".clone()}]
+  if json.encode(fixed[0])?!="{\"text\":\"hello\"}" || fixed[0].text!="hello" {return Err(Error.Invalid)}
+  mut plain:=[Plain {id:1}]
+  encoded:=json.encode_bounded(plain[0],{plain[0]=Plain {id:2};100})?
+  if encoded!="{\"id\":1}" || json.encode(plain[0])?!="{\"id\":2}" {return Err(Error.Invalid)}
+  views:array<View>:=json.decode("[{\"label\":\"abc\",\"ordinal\":42}]")?
+  mut calls:=0
+  text:=json.encode(views[{calls=calls+1;0}])?
+  if calls!=1 || text!="{\"label\":\"abc\",\"ordinal\":42}" {return Err(Error.Invalid)}
+  Ok(())
+}
+fn main()->i32 {
+  unsafe {align_rt_requested_live_reset()}
+  match exercise() {Ok(_)=>{},Err(_)=>{return 1}}
+  if unsafe {align_rt_requested_live_bytes()}!=0 {return 2}
+  0
+}
+"#,
+            "indexed",
+        );
+        assert!(result.is_ok(), "{result:?}");
+    });
+}
+
+#[test]
+fn indexed_record_domain() {
+    for (expression, expected) in [
+        ("json.encode(rows[0])", ""),
+        ("json.encode(rows[consume(rows)])", "invalidated"),
+        ("json.encode_bounded(rows[0],consume(rows))", "invalidated"),
+        (
+            "json.encode_bounded(rows[0],exclusive(rows))",
+            "invalidated",
+        ),
+        ("json.encode_bounded(slice[0],consume(rows))", "invalidated"),
+        (
+            "json.encode_bounded(rows[0],{rows=make();10})",
+            "invalidated",
+        ),
+        ("json.encode(views[drop_text(input)])", "invalidated"),
+        ("json.encode(make_copy()[0])", "expects an encodable"),
+        ("json.encode(chars[0])", "unsupported type char"),
+        (
+            "json.encode_bounded(chars[0],small)",
+            "unsupported type char",
+        ),
+        ("json.encode(rows[true])", "integer"),
+        ("json.encode_bounded(rows[0],small)", "must be i64"),
+        ("json.encode(rows[0],true)", "require a json.doc"),
+        (
+            "json.encode_bounded(rows[0],100,true)",
+            "require a json.doc",
+        ),
+        ("json.encode(make()[0])", "stable named"),
+        ("json.encode(rows[0].text)", "expects an encodable"),
+        (
+            "json.encode_bounded(views[0],drop_text(input))",
+            "invalidated",
+        ),
+        ("{consume(rows);json.encode(rows[0])}", "moved"),
+    ] {
+        let source = format!(
+            r#"import core.json
+Row {{text:string}}
+View {{text:str}}
+Plain {{id:i64}}
+Letter {{ch:char}}
+fn make_copy()->array<Plain> {{ mut builder:array_builder<Plain>:=array_builder(); builder.push(Plain {{id:1}}); builder.build() }}
+fn make()->array<Row> {{
+  mut builder:array_builder<Row>:=array_builder()
+  builder.push(Row {{text:"sample".clone()}})
+  builder.build()
+}}
+fn consume(values:array<Row>)->i64 = values.len()
+fn exclusive(borrow mut values:array<Row>)->i64 = values.len()
+fn drop_text(value:string)->i64 = value.len()
+fn bad()->Result<string,Error> {{
+  mut rows:=make()
+  chars:=[Letter {{ch:'x'}}]
+  slice:=rows[..]
+  input:="[{{\"text\":\"abc\"}}]".clone()
+  views:array<View>:=json.decode(input)?
+  small:i32:=10
+  return {expression}
+}}
+fn main() {{}}
+"#
+        );
+        for per_unit in [false, true] {
+            let mut sources = SourceMap::new();
+            let path = "indexed_record.align";
+            let diags = if per_unit {
+                align_driver::build_per_unit(&mut sources, path, &source).diags
+            } else {
+                align_driver::check(&mut sources, path, &source).diags
+            };
+            let report = align_driver::format_diagnostics(&sources, &diags);
+            assert_eq!(
+                diags.has_errors(),
+                !expected.is_empty(),
+                "{expression}, per_unit={per_unit}: {report}"
+            );
+            assert!(
+                report.contains(expected),
+                "{expression}, per_unit={per_unit}: {report}"
+            );
+        }
+    }
 }

@@ -11283,6 +11283,7 @@ pub fn check_program_with_all_interface_facts_and_static_descriptors(
     // C++ template — an uninstantiated generic is not type-checked).
     let mut fns: Vec<hir::Fn> = Vec::new();
     let mut static_descriptors = Vec::new();
+    let mut indexed_encoders = HashMap::new();
     // Generic-function templates by **mangled** name, for monomorphization (the worklist + every
     // call target use mangled names, so the template lookup must too). The value carries the
     // template's module so a monomorph's body resolves its own bare calls in that module.
@@ -11511,6 +11512,9 @@ pub fn check_program_with_all_interface_facts_and_static_descriptors(
         checked.name = mangled;
         let lifted = std::mem::take(&mut cx.lifted);
         let instantiations = std::mem::take(&mut cx.instantiations);
+        if !is_template {
+            indexed_encoders.extend(std::mem::take(&mut cx.indexed_encoders));
+        }
         drop(cx);
         let function_was_clean =
             !function_had_prior_errors && diags.error_count() == errors_before;
@@ -11589,6 +11593,12 @@ pub fn check_program_with_all_interface_facts_and_static_descriptors(
         if !generated.insert(mangled.clone()) {
             continue; // already instantiated
         }
+        // Builtin specializations have already checked the schema at the source call.
+        // Emit them once, in the same deterministic order as source monomorphs.
+        if let Some(encoder) = indexed_encoders.remove(&mangled) {
+            fns.push(encoder);
+            continue;
+        }
         let Some(&(tmpl_module, decl)) = generic_decls.get(oname.as_str()) else { continue };
         let tparams = decl.type_params.iter().map(|t| t.name.name.clone()).collect();
         let bounds = sigs[oname.as_str()].bounds.clone();
@@ -11636,6 +11646,7 @@ pub fn check_program_with_all_interface_facts_and_static_descriptors(
         let mut checked = cx.check_fn(decl);
         checked.name = mangled;
         checked.origin = hir::FnOrigin::Monomorph;
+        indexed_encoders.extend(cx.indexed_encoders);
         worklist.extend(cx.instantiations);
         // A lambda / pipeline inside a generic function is already rejected when the template is
         // checked in Pass 2, so a monomorph never has lifted helpers here.
@@ -51950,6 +51961,8 @@ struct Checker<'a, 't> {
     /// Generic-call instantiations discovered while checking this function: `(generic_fn_name,
     /// concrete_type_args)`. Drained by `check_file` to drive monomorphization (the worklist).
     instantiations: Vec<(String, Vec<Ty>)>,
+    /// Private record encoder bodies keyed by the finalized monomorph name.
+    indexed_encoders: HashMap<String, hir::Fn>,
     /// Lambdas lifted to synthetic top-level functions while checking this function's body. Pass 2
     /// appends them to `program.fns` so later passes / codegen treat them like named functions.
     lifted: Vec<hir::Fn>,
@@ -52103,6 +52116,7 @@ impl<'a, 't> Checker<'a, 't> {
             param_bounds,
             mono_args,
             instantiations: Vec::new(),
+            indexed_encoders: HashMap::new(),
             lifted: Vec::new(),
             capture: None,
             finalize_node_active: false,
@@ -57807,7 +57821,7 @@ impl<'a, 't> Checker<'a, 't> {
             }
             if module == "json" && method == "encode" {
                 self.require_import("core.json", "json.encode", span);
-                return self.check_json_encode(args, span);
+                return self.check_json_encode(args, span, JsonDir::Encode);
             }
             if module == "log" && method == "new" {
                 self.require_import("std.log", "log.new", span);
@@ -57837,7 +57851,7 @@ impl<'a, 't> Checker<'a, 't> {
             }
             if module == "json" && method == "encode_bounded" {
                 self.require_import("core.json", "json.encode_bounded", span);
-                return self.check_json_encode_bounded(args, span);
+                return self.check_json_encode(args, span, JsonDir::EncodeBounded);
             }
             if module == "json" && method == "decode" {
                 self.require_import("core.json", "json.decode", span);
@@ -65670,78 +65684,157 @@ impl<'a, 't> Checker<'a, 't> {
         }
     }
 
-    /// Borrow a statically admitted JSON source and return independently owned output.
-    /// Both encoders share schema selection, canonical bytes and fallible builder cleanup.
-    fn check_json_encode(&mut self, args: &[ast::Expr], span: Span) -> Expr {
+    /// Both encoders share source admission, schema selection and eager argument order.
+    fn check_json_encode(&mut self, args: &[ast::Expr], span: Span, dir: JsonDir) -> Expr {
         let err = Expr { kind: ExprKind::Bool(false), ty: Ty::Error, span };
-        if !(1..=2).contains(&args.len()) {
-            self.diags
-                .error(format!("'json.encode' expects 1 or 2 arguments, got {}", args.len()), span);
+        let bounded = dir == JsonDir::EncodeBounded;
+        let required = if bounded { 2 } else { 1 };
+        if !(required..=required + 1).contains(&args.len()) {
+            self.diags.error(format!("'{}' expects {required} or {} arguments, got {}",
+                dir.name(), required + 1, args.len()), span);
             return err;
         }
-        let Some((parts, source, source_ty, route)) = self.json_encode_parts(&args[0], JsonDir::Encode) else {
+        let value = &args[0];
+        let errors = self.diags.error_count();
+        let invalid_source = |cx: &mut Self| {
+            if cx.diags.error_count() == errors {
+                cx.diags.error(format!("'{}' expects an encodable record, array, sum or json.doc value (a local binding or record field, or an indexed record)", dir.name()), value.span);
+            }
+        };
+        let (source, ty, indexed) = if let ast::ExprKind::Index { recv, index } = &value.kind {
+            // Use exactly the ordinary call argument. In particular a Move element must
+            // never be loaded into a temporary, even for a single-field record.
+            let row = self.check_indexed_borrow_argument(recv, index, value.span);
+            let mode = match &row.kind {
+                ExprKind::BorrowedIndex { .. } => ast::ParamMode::Borrow,
+                ExprKind::Index { recv, .. }
+                    if matches!(recv.kind, ExprKind::Local(_) | ExprKind::Field { .. })
+                        && !self.collection_element_is_unsupported_move(row.ty) =>
+                    ast::ParamMode::ByValue,
+                _ => {
+                    invalid_source(self);
+                    return err;
+                }
+            };
+            if !matches!(row.ty, Ty::Struct(_)) || self.diags.error_count() != errors {
+                invalid_source(self);
+                return err;
+            }
+            // Source zero is the encoder's parameter, independent of the caller's locals.
+            (hir::JsonEncodeSource { root: 0, path: vec![] }, row.ty, Some((row, mode)))
+        } else {
+            let Some((root, path, ty)) = self.resolve_place(value) else {
+                invalid_source(self);
+                return err;
+            };
+            (hir::JsonEncodeSource { root, path }, ty, None)
+        };
+        let Some(plan) = self.json_encode_plan(&source, ty, value.span, dir) else {
             return err;
         };
-        let options = match self.check_json_encode_options(args.get(1), source_ty) {
-            Ok(options) => options, Err(()) => return err,
+        let max_bytes = if bounded {
+            // Bind literal inference only at the exact-i64 gate.
+            let limit = self.check_expr(&args[1], None);
+            if !self.require_i64_arg(limit.ty, args[1].span, "'json.encode_bounded' max_bytes") {
+                return err;
+            }
+            Some(Box::new(limit))
+        } else {
+            None
         };
-        let kind = match route {
-            OwnedJsonRoute::Existing => ExprKind::JsonEncode { source, plan: hir::JsonEncodePlan::Pieces(parts), max_bytes: None, options },
-            OwnedJsonRoute::Owned(plan) => ExprKind::JsonEncode { source, plan: crate::hir::JsonEncodePlan::Owned(plan), max_bytes: None, options },
+        let Ok(options) = self.check_json_encode_options(args.get(required), ty) else {
+            return err;
         };
-        Expr { kind, ty: Ty::Result(Scalar::String, Scalar::Enum(self.error_enum_id)), span }
+        if self.diags.error_count() != errors {
+            return err;
+        }
+        if let Some((row, mode)) = indexed {
+            return self.indexed_json_call(row, mode, source, plan, max_bytes, span);
+        }
+        Expr {
+            kind: ExprKind::JsonEncode { source, plan, max_bytes, options },
+            ty: Ty::Result(Scalar::String, Scalar::Enum(self.error_enum_id)),
+            span,
+        }
     }
 
-    /// Construct the one checked encode plan shared by `json.encode` and
-    /// `json.encode_bounded`. Keeping schema admission and ordered parts here makes byte parity a
-    /// construction property rather than a duplicated formatter promise.
-    fn json_encode_parts(
+    /// Specialize the same typed helper a user can write. The index and cap stay in
+    /// caller control flow. Neither can be duplicated across schema pieces or fields.
+    fn indexed_json_call(
         &mut self,
-        value: &ast::Expr,
+        row: Expr,
+        mode: ast::ParamMode,
+        source: hir::JsonEncodeSource,
+        plan: hir::JsonEncodePlan,
+        max_bytes: Option<Box<Expr>>,
+        span: Span,
+    ) -> Expr {
+        let ty = row.ty;
+        let ret = Ty::Result(Scalar::String, Scalar::Enum(self.error_enum_id));
+        let bounded = max_bytes.is_some();
+        let func = if bounded { "$json_encode_bounded" } else { "$json_encode" }.to_string();
+        let type_args = vec![ty];
+        let name = mangle_mono(&func, &type_args, self.tagged_types, self.structs, self.enums,
+            self.tuples, self.fn_types, self.resources);
+        let mut call_args = vec![row];
+        let mut params = vec![0];
+        let mut param_modes = vec![mode];
+        let parameter = |id, name: &str, ty| Local {
+            id, name: name.to_string(), ty, is_mut: false, is_param: true, align: None,
+        };
+        let mut locals = vec![parameter(0, "value", ty)];
+        let max_bytes = max_bytes.map(|limit| {
+            let ty = Ty::Int(IntTy { bits: 64, signed: true });
+            call_args.push(*limit);
+            params.push(1);
+            param_modes.push(ast::ParamMode::ByValue);
+            locals.push(parameter(1, "max_bytes", ty));
+            Box::new(Expr { kind: ExprKind::Local(1), ty, span })
+        });
+        let body = Expr { kind: ExprKind::JsonEncode { source, plan, max_bytes, options: None }, ty: ret, span };
+        self.indexed_encoders.entry(name.clone()).or_insert_with(|| hir::Fn {
+            name, origin: hir::FnOrigin::Monomorph, params, param_modes, ret, locals, span,
+            body: Block { stmts: vec![], value: Some(Box::new(body)) },
+            return_borrow: hir::ReturnBorrowSummary::None,
+            return_region: hir::ReturnRegionSummary::None,
+            return_cleanup: hir::ReturnCleanupAbi::None,
+            parallel_transfer: hir::ReturnBorrowSummary::None,
+            mutable_access: None, callback_contract: None,
+            mutable_retention: None, mutable_view_effect: None,
+            drop_locals: vec![], drop_individual_locals: vec![], drop_individual_exprs: HashMap::new(),
+        });
+        Expr { kind: ExprKind::Call { func, args: call_args, type_args }, ty: ret, span }
+    }
+
+    fn json_encode_plan(
+        &mut self,
+        source: &hir::JsonEncodeSource,
+        ty: Ty,
+        span: Span,
         dir: JsonDir,
-    ) -> Option<(Vec<TemplatePart>, hir::JsonEncodeSource, Ty, OwnedJsonRoute)> {
-        let Some((base, path, ty)) = self.resolve_place(value) else {
-            self.diags
-                .error(format!("'{}' expects an encodable record, array, sum or json.doc value (a local binding or record field)", dir.name()), value.span);
-            return None;
-        };
-        let source = hir::JsonEncodeSource { root: base, path };
-        let route = match ty {
-            Ty::Struct(sid) | Ty::DynStructArray(sid, Layout::Aos) => self.owned_json_route(sid, value.span, dir)?,
-            _ => OwnedJsonRoute::Existing,
-        };
+    ) -> Option<hir::JsonEncodePlan> {
+        if let Ty::Struct(sid) | Ty::DynStructArray(sid, Layout::Aos) = ty
+            && let OwnedJsonRoute::Owned(plan) = self.owned_json_route(sid, span, dir)?
+        {
+            return Some(hir::JsonEncodePlan::Owned(plan));
+        }
         let mut parts = vec![];
         let mut ok = true;
         match ty {
-            Ty::JsonDoc => parts.push(TemplatePart::JsonDoc(source.expression(ty, value.span))),
+            Ty::JsonDoc => parts.push(TemplatePart::JsonDoc(source.expression(ty, span))),
             // A single struct → a JSON object.
-            Ty::Struct(sid) => match &route {
-                OwnedJsonRoute::Existing => {
-                    self.json_object_parts(
-                        &source,
-                        sid,
-                        None,
-                        &[],
-                        &[],
-                        &mut parts,
-                        value.span,
-                        &mut ok,
-                        dir,
-                    );
-                }
-                OwnedJsonRoute::Owned(_) => {}
-            },
+            Ty::Struct(sid) => {
+                self.json_object_parts(source, ty, sid, None, &[], &[], &mut parts, span, &mut ok, dir);
+            }
             Ty::DynStructArray(sid, Layout::Aos) => {
-                if matches!(&route, OwnedJsonRoute::Existing) {
-                    if !self.json_struct_fields_ok(sid, value.span, dir) {
-                        return None;
-                    }
-                    let access = source.expression(ty, value.span);
-                    parts.push(TemplatePart::StructArrayField { access, struct_id: sid });
+                if !self.json_struct_fields_ok(sid, span, dir) {
+                    return None;
                 }
+                let access = source.expression(ty, span);
+                parts.push(TemplatePart::StructArrayField { access, struct_id: sid });
             }
             Ty::DynArray(elem) if json_encode_array_element(elem) => {
-                let access = source.expression(ty, value.span);
+                let access = source.expression(ty, span);
                 parts.push(TemplatePart::ScalarArrayField { access, elem });
             }
             // A fixed struct-array → a JSON array of objects (unrolled; length is static).
@@ -65751,7 +65844,7 @@ impl<'a, 't> Checker<'a, 't> {
                     if i > 0 {
                         parts.push(TemplatePart::Text(",".to_string()));
                     }
-                    self.json_object_parts(&source, sid, Some(i), &[], &[], &mut parts, value.span, &mut ok, dir);
+                    self.json_object_parts(source, ty, sid, Some(i), &[], &[], &mut parts, span, &mut ok, dir);
                 }
                 parts.push(TemplatePart::Text("]".to_string()));
             }
@@ -65759,15 +65852,15 @@ impl<'a, 't> Checker<'a, 't> {
             // key), so `decode(encode(x))` round-trips (JSON completeness J1b). One conditional runtime
             // piece switches on the tag.
             Ty::Enum(eid) => {
-                if !self.check_union_decodable(eid, value.span, dir) {
+                if !self.check_union_decodable(eid, span, dir) {
                     return None;
                 }
-                let access = source.expression(ty, value.span);
+                let access = source.expression(ty, span);
                 parts.push(TemplatePart::UnionValue { access, enum_id: eid });
             }
             _ => {
                 self.diags
-                    .error(format!("'{}' expects an encodable record, array, sum or json.doc, got {}", dir.name(), ty_name(ty)), value.span);
+                    .error(format!("'{}' expects an encodable record, array, sum or json.doc, got {}", dir.name(), ty_name(ty)), span);
                 return None;
             }
         }
@@ -65776,45 +65869,7 @@ impl<'a, 't> Checker<'a, 't> {
         if !ok {
             return None;
         }
-        Some((parts, source, ty, route))
-    }
-
-    fn check_json_encode_bounded(&mut self, args: &[ast::Expr], span: Span) -> Expr {
-        let err = Expr { kind: ExprKind::Bool(false), ty: Ty::Error, span };
-        if !(2..=3).contains(&args.len()) {
-            self.diags
-                .error(format!("'json.encode_bounded' expects 2 or 3 arguments, got {}", args.len()), span);
-            return err;
-        }
-        let Some((parts, source, source_ty, route)) = self.json_encode_parts(&args[0], JsonDir::EncodeBounded) else {
-            return err;
-        };
-        // Check without a hint, then bind an untyped integer literal through the one exact-i64
-        // gate. This keeps negative literals and named `i64` values equivalent while rejecting a
-        // concrete narrower integer without speculative-unification residue.
-        let max_bytes = self.check_expr(&args[1], None);
-        if max_bytes.ty == Ty::Error {
-            return err;
-        }
-        if !self.require_i64_arg(
-            max_bytes.ty,
-            args[1].span,
-            "'json.encode_bounded' max_bytes",
-        ) {
-            return err;
-        }
-        let options = match self.check_json_encode_options(args.get(2), source_ty) {
-            Ok(options) => options, Err(()) => return err,
-        };
-        let kind = match route {
-            OwnedJsonRoute::Existing => ExprKind::JsonEncode { source, plan: crate::hir::JsonEncodePlan::Pieces(parts), max_bytes: Some(Box::new(max_bytes)), options },
-            OwnedJsonRoute::Owned(plan) => ExprKind::JsonEncode { source, plan: crate::hir::JsonEncodePlan::Owned(plan), max_bytes: Some(Box::new(max_bytes)), options },
-        };
-        Expr {
-            kind,
-            ty: Ty::Result(Scalar::String, Scalar::Enum(self.error_enum_id)),
-            span,
-        }
+        Some(hir::JsonEncodePlan::Pieces(parts))
     }
 
     fn check_json_encode_options(&mut self, input: Option<&ast::Expr>, source_ty: Ty) -> Result<Option<Box<Expr>>, ()> {
@@ -66465,6 +66520,7 @@ impl<'a, 't> Checker<'a, 't> {
     fn json_object_parts(
         &mut self,
         source: &hir::JsonEncodeSource,
+        source_ty: Ty,
         sid: u32,
         elem: Option<u32>,
         path_prefix: &[u32],
@@ -66474,15 +66530,6 @@ impl<'a, 't> Checker<'a, 't> {
         ok: &mut bool,
         dir: JsonDir,
     ) {
-        let source_ty = source.path.iter().fold(
-            self.locals.get(source.root as usize).map_or(Ty::Error, |local| local.ty),
-            |ty, field| match ty {
-                Ty::Struct(id) => self.structs.get(id as usize)
-                    .and_then(|def| def.fields.get(*field as usize))
-                    .map_or(Ty::Error, |field| field.ty),
-                _ => Ty::Error,
-            },
-        );
         enum Work {
             Enter {
                 id: u32,

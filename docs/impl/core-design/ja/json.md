@@ -84,9 +84,24 @@ HTML エスケープは行わない。false は元のトークンを保持する
 exact-i64 の上限は入力とスキーマの検査後に一度だけ評価し、完了まで外側の root 全体と
 推移的な backing を保守的に予約する。その評価中の無関係な兄弟フィールドの変更も拒否する。
 それ以前の独立した兄弟フィールドの移動には通常の部分移動規則を適用する。エラー順序、
-上限の完全一致、正規化バイト列、失敗時の解放は変わらない。一時値と添字付き root、既存の
-スキーマ除外、固定長配列を含む共有 Move payload は引き続き除外する。Plan227 が検査済み
-入力参照の正確な identity を規定する。
+上限の完全一致、正規化バイト列、失敗時の解放は変わらない。既存のスキーマの制限と、
+固定長配列を含む共有 Move payload の制限は維持する。Plan227 が検査済み入力参照の
+正確な identity を規定する。
+
+## 添字で選んだレコードの入力
+
+`json.encode(rows[i])` と `json.encode_bounded(rows[i], max_bytes)` は、名前付きの
+固定長配列、動的 AoS 配列、スライスから選んだレコード全体を受け付ける。通常の
+フィールド参照と既存の規則で認められる借用束縛も起点にできる。添字アクセス、
+レコードの完全なスキーマ、上限を指定した場合はその型が厳密に `i64` であることを
+順に検査する。添字を一度だけ評価し、通常の境界検査を通過してから上限を一度だけ
+評価する。範囲外はハードエラーとなる。引数の評価中に処理が終了した場合は後続の
+処理を行わない。Move レコードは通常の添字付き共有借用に従い、添字の評価開始から
+呼び出し完了まで借用元を予約する。Copy レコードはビューの寿命を保ったまま添字で
+読み取った値を渡す。どちらも所有権の移動や入力用メモリの確保は行わない。一時値を
+起点とする参照、SoA、プリミティブ要素、`rows[i].field`、描画オプションは対象外。
+[Plan272](../../272-indexed-json-records.md) では、名前付きレコードと同じバイト列、
+独立した出力、エラー規則を維持する。成功時も失敗時も Move レコードの所有者は変わらない。
 
 ## エスケープ文字列（Request 7）
 
@@ -203,7 +218,7 @@ V4 グラフは引き続き要素レコードを表し、型付き入力が配�
 **R63 の契約（2026-09-10）。**
 [詳細契約](../../47-json-numeric-contract.md) を数値変換と encode の正本とする。
 `json.encode(value)` と `json.encode_bounded(value, max_bytes: i64)` は共に
-`Result<string, Error>` を返す。入力を呼び出し中だけ借用し、成功時は伸長バッファの
+`Result<string, Error>` を返す。入力を消費せずに読み、成功時は伸長バッファの
 所有権を移して独立した string を返す。arena 内でも同じで、最後の全体コピーはない。
 選択された非有限 float、負の上限、上限超過は `Error.Invalid` とし、部分結果を返さない。
 割り当て失敗の terminal 方針は維持する。decode は f32/f64 へ直接最近接・偶数丸めし、
@@ -324,7 +339,7 @@ SHIPPED — OpenAI マルチモーダル `content: str | array<Part>` union）:*
 所有 AoS に decode、encode は bare な JSON 配列として出力。完全な `Content { Text(str), Parts(array<Part>) }`
 がラウンドトリップする。要素構造体は非所有でなければならない（Slice-C ルール。`array<string>` /
 `array<Move-struct>` は延期）。`array<scalar>` union payload はまだ descriptor アームがない（J3）。
-トップレベル union の `json.encode` はローカル束縛または安定したレコードフィールド参照が必要（struct encode と同様）。**構造体フィールドとしての union（J1b-2b / J3a,
+トップレベル union の `json.encode` はローカル束縛または安定したレコードフィールド参照が必要。**構造体フィールドとしての union（J1b-2b / J3a,
 SHIPPED）:** 構造体フィールドは union であってよい（`Message { content: Content }`）— descriptor
 **kind 6**（`sub` は `JsonUnion`、decode/encode で共有）。`field_width`/`write_value`（全 decode パス
 = slow + Mison speculative + fallback）と `json_encode_value` に kind-6 アームが加わり、union
