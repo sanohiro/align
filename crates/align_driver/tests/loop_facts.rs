@@ -871,30 +871,24 @@ fn g2_range_guard_is_two_unsigned_compares() {
     );
 }
 
-/// The one element guard that keeps its signed form. `lower_borrowed_place` publishes its guard as
-/// a `BorrowedElementGuard`, and codegen's `checked_borrowed_element_guard` re-derives
-/// `Or(Lt(index, 0), Ge(index, len))` **literally** before it forms the element pointer. Fusing it
-/// would fail that second MIR-to-codegen safety contract, so §3.1 exempts it by name — and §3.6
-/// owns lifting the exemption. The fused form must still appear elsewhere in the same program, or
-/// this test would also pass if fusion had simply been reverted.
+/// The independent borrowed-place validator authenticates the same predicate
+/// at the call, the selected field and the nested read. No guard may disappear.
 #[test]
-fn g2_borrowed_element_guard_keeps_its_signed_form() {
-    let program = format!("{TOTAL_INSPECT}{SUM}");
-    let mir = mir_text("g2-borrowed-element-signed", &program);
-    let borrowed = guard_blocks(&mir_fn(&mir, "total")).join("\n");
-    assert!(
-        borrowed.contains("< 0_i64") && borrowed.contains("||"),
-        "the borrowed-element guard keeps its three-way signed predicate:\n{borrowed}"
-    );
-    assert!(
-        !borrowed.contains("as u64 (from i64)"),
-        "and is not fused:\n{borrowed}"
-    );
-    let fused = mir_fn(&mir, "sum");
-    assert!(
-        fused.contains("as u64 (from i64)"),
-        "while every other emitter site in the same program fuses:\n{fused}"
-    );
+fn g2_borrowed_element_guards_use_one_unsigned_compare_each() {
+    let program = format!("{TOTAL_INSPECT}\nRow {{ ids: array<i64> }}\n\
+        fn nested(xs: slice<Row>, i: i64, j: i64) -> i64 = xs[i].ids[j]\n");
+    let mir = mir_text("g2-borrowed-element", &program);
+    for (name, count) in [("total", 1), ("nested", 2)] {
+        let body = mir_fn(&mir, name);
+        let guards = guard_blocks(&body);
+        assert_eq!(guards.len(), count, "{body}");
+        assert_eq!(body.matches("call runtime bounds_fail").count(), count, "{body}");
+        for guard in guards {
+            assert_eq!(guard.matches("as u64 (from i64)").count(), 2, "{guard}");
+            assert_eq!(guard.matches(" >= ").count(), 1, "{guard}");
+            assert!(!guard.contains("< 0_i64") && !guard.contains("||"), "{guard}");
+        }
+    }
 }
 
 /// Plan257 fuses byte guards together with their independent proof consumers.

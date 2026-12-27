@@ -174,8 +174,16 @@ fn values_and_storage() {
 fn shared(borrow rows:array<R>,i:i64,j:i64)->i64=rows[i].ids[j]
 fn fixed(borrow rows:[R;1],i:i64,j:i64)->i64=rows[i].ids[j]
 fn sliced(rows:slice<R>,i:i64,j:i64)->i64=rows[i].ids[j]
+Pos {{outer:i64,inner:i64,note:string}}
+fn inspect(borrow row:R)->i64=row.ids.len()
+fn projected(rows:slice<R>,borrow pos:Option<Pos>)->i64=match pos {{
+ Some(p)=>inspect(rows[p.outer])+rows[p.outer].ids[p.inner]
+ None=>0
+}}
 fn main()->i32 {{
  rows:=fresh();i:=0;j:=1
+ pos:Option<Pos>:=Some(Pos{{outer:i,inner:j,note:"test".clone()}})
+ if projected(rows[..],pos)!=11 {{return 4}}
  if rows[i].ids[j]!=9 || shared(rows,i,j)!=9 || sliced(rows[..],i,j)!=9 {{return 1}}
  fixed_rows:=[R{{ids:[3,4,5].to_array()}}]
  if fixed_rows[i].ids[j]!=4 {{return 2}}
@@ -326,6 +334,8 @@ fn main()->i32 {{
             ),
             ("fixed-empty", "rows:[R;0]:=[]", "0", "{print(99);0}"),
             ("inner-negative", "rows:=fresh()", "0", "-1"),
+            ("inner-min", "rows:=fresh()", "0", "-9223372036854775808"),
+            ("outer-max", "rows:=fresh()", "9223372036854775807", "{print(99);0}"),
             ("inner-high", "rows:=fresh()", "0", "2"),
             (
                 "inner-empty",
@@ -337,10 +347,13 @@ fn main()->i32 {{
             let source = format!("{PREFIX}fn main(){{{setup};print(rows[{outer}].ids[{inner}])}}");
             let built = programs(stage, &source, false).unwrap();
             let output = run_programs(stage, &built, name, false).unwrap();
+            let index = if name.starts_with("inner-") { inner } else { outer };
+            let len = if name.ends_with("-empty") { 0 } else if name.starts_with("inner-") { 2 } else { 1 };
+            let diagnostic = format!("index out of bounds: the len is {len} but the index is {index}");
             assert!(
                 !output.status.success()
                     && output.stdout.is_empty()
-                    && String::from_utf8_lossy(&output.stderr).contains("bounds"),
+                    && String::from_utf8_lossy(&output.stderr).contains(&diagnostic),
                 "{name}: {output:?}"
             );
         }
@@ -473,7 +486,7 @@ fn producer_and_bounds() {
         let zero = Operand::Const(Const::Int(0, i64_ty));
         let mut accepted = Vec::new();
         for unused in [false, true] {
-            for mutation in 0..27 {
+            for mutation in 0..48 {
                 let mut bad = original.clone();
                 let function = bad
                     .fns
@@ -678,7 +691,7 @@ fn producer_and_bounds() {
                             place.field_path[0] = 1;
                         }
                     }
-                    _ => {
+                    25 | 26 => {
                         // Keep the canonical Branch and its comparisons, but reach its success
                         // without executing that guard. Length/index SSA still dominate their
                         // real uses, so LLVM verification is not the owner of this rejection.
@@ -703,7 +716,7 @@ fn producer_and_bounds() {
                                 } else {
                                     matches!(
                                         stmt,
-                                        Stmt::Let(_, Rvalue::Bin(align_ast::BinOp::Lt, _, _))
+                                        Stmt::Let(_, Rvalue::Cast { .. })
                                     )
                                 }
                             })
@@ -743,6 +756,60 @@ fn producer_and_bounds() {
                         shift(&mut success);
                         function.blocks[guard_index].term =
                             Term::Branch(Operand::Const(Const::Bool(false)), inserted, success);
+                    }
+                    27 => {
+                        // The guard block dominates itself, but its branch runs too late.
+                        let read = function.blocks[action_block].stmts.remove(action_statement);
+                        let guard = function.blocks.iter_mut().rev()
+                            .find(|block| matches!(block.term, Term::Branch(..))).unwrap();
+                        guard.stmts.push(read);
+                        let Term::Branch(_, _, success) = &mut guard.term else { unreachable!() };
+                        *success = guard.id;
+                        function.blocks[action_block].term = Term::Unreachable;
+                    }
+                    _ => {
+                        // Mutate the actual predicate at both levels, independently of
+                        // the signed diagnostic operands and the selected descriptor.
+                        let guard = function.blocks.iter_mut()
+                            .filter(|block| matches!(block.term, Term::Branch(..)))
+                            .nth((mutation - 28) / 10).unwrap();
+                        let Term::Branch(Operand::Value(cond), _, _) = guard.term else {
+                            panic!("missing bounds predicate")
+                        };
+                        let compare = guard.stmts.iter().position(|stmt|
+                            matches!(stmt, Stmt::Let(id, _) if *id == cond)).unwrap();
+                        let Stmt::Let(_, Rvalue::Bin(_, Operand::Value(left), Operand::Value(right))) =
+                            guard.stmts[compare] else { panic!("missing predicate operands") };
+                        let cast = |id| guard.stmts.iter().position(|stmt|
+                            matches!(stmt, Stmt::Let(v, Rvalue::Cast { .. }) if *v == id)).unwrap();
+                        let (lhs, rhs) = (cast(left), cast(right));
+                        match (mutation - 28) % 10 {
+                            0 => {
+                                let Stmt::Let(_, Rvalue::Bin(op, _, _)) = &mut guard.stmts[compare]
+                                    else { unreachable!() };
+                                *op = align_ast::BinOp::Gt;
+                            }
+                            1 => {
+                                let Stmt::Let(_, Rvalue::Bin(_, a, b)) = &mut guard.stmts[compare]
+                                    else { unreachable!() };
+                                std::mem::swap(a, b);
+                            }
+                            2 => function.value_tys[cond as usize] = i64_ty,
+                            3 => function.value_tys[left as usize] = i64_ty,
+                            4 => function.value_tys[right as usize] = i64_ty,
+                            5 => guard.stmts.swap(rhs, compare),
+                            axis => {
+                                let Stmt::Let(_, Rvalue::Cast { operand, from, to }) =
+                                    &mut guard.stmts[if axis % 2 == 0 { lhs } else { rhs }]
+                                else { unreachable!() };
+                                match axis {
+                                    6 | 7 => *operand = zero.clone(),
+                                    8 => *from = *to,
+                                    9 => *to = *from,
+                                    _ => unreachable!(),
+                                }
+                            }
+                        }
                     }
                 }
                 if unused {

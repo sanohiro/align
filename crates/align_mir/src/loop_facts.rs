@@ -114,8 +114,7 @@ pub enum KeptReason {
     ArithmeticUnproved,
     /// The body exceeds [`LOOP_FACTS_VERSION_BUDGET`].
     OverBudget,
-    /// A guard in the body is not in an authenticated fused form, such as a borrowed-element
-    /// guard whose independent validation still requires the signed predicate (§3.7).
+    /// A guard in the body is not in an authenticated fused form (§3.7).
     GuardNotFused,
     /// A value defined in the body is used after the loop, so a second copy of the body would leave
     /// that use dominated by neither copy (§3.7).
