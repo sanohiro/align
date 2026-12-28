@@ -10108,14 +10108,79 @@ const REGEX_COMPILED_MAX_BYTES: usize = 10 * 1024 * 1024;
 /// [`align_rt_regex_free`].
 pub struct RegexHandle {
     inner: regex_automata::meta::Regex,
-    ascii_class: Option<[u64; 2]>,
+    scalar_class: Option<RegexScalarClass>,
 }
 
-// On a one-byte UTF-8 input, a nonempty match consumes the whole string.
+struct RegexScalarClass {
+    ascii: [u64; 2],
+    non_ascii: Option<RegexClassPages>,
+}
+
+// One byte per 256 code points indexes a 32-byte bitmap in the same
+// allocation. Codes 0 and 1 stand for an empty or full page, respectively.
+struct RegexClassPages {
+    count: usize,
+    table: Box<[u8]>,
+}
+
+impl RegexClassPages {
+    fn new(ranges: &[regex_syntax::hir::ClassUnicodeRange]) -> Option<Self> {
+        let count = match ranges.last() {
+            Some(last) => (usize::try_from(u32::from(last.end())).ok()? >> 8) + 1,
+            None => 0,
+        };
+        let mut table = vec![0u8; count];
+        for range in ranges {
+            let start = usize::try_from(u32::from(range.start())).ok()?;
+            let end = usize::try_from(u32::from(range.end())).ok()?;
+            for page in (start >> 8)..=(end >> 8) {
+                let lo = start.saturating_sub(page << 8);
+                let hi = (end - (page << 8)).min(255);
+                if lo == 0 && hi == 255 {
+                    table[page] = 1;
+                    continue;
+                }
+                // Sorted disjoint ranges never revisit a full page. If the
+                // index would overflow, keep the ASCII mask and use the engine.
+                if table[page] == 0 {
+                    table[page] = u8::try_from((table.len() - count) / 32 + 2).ok()?;
+                    table.extend_from_slice(&[0; 32]);
+                }
+                let base = count + (usize::from(table[page]) - 2) * 32;
+                let first = base + (lo >> 3);
+                let last = base + (hi >> 3);
+                let left = u8::MAX << (lo & 7);
+                let right = u8::MAX >> (7 - (hi & 7));
+                if first == last {
+                    table[first] |= left & right;
+                } else {
+                    table[first] |= left;
+                    table[first + 1..last].fill(u8::MAX);
+                    table[last] |= right;
+                }
+            }
+        }
+        Some(Self { count, table: table.into_boxed_slice() })
+    }
+
+    fn contains(&self, ch: char) -> Option<bool> {
+        let n = usize::try_from(u32::from(ch)).ok()?;
+        Some(match self.table[..self.count].get(n >> 8).copied().unwrap_or(0) {
+            0 => false,
+            1 => true,
+            code => {
+                let base = self.count + (usize::from(code) - 2) * 32;
+                self.table[base + ((n >> 3) & 31)] & (1 << (n & 7)) != 0
+            }
+        })
+    }
+}
+
+// On a single-scalar UTF-8 input, a nonempty match consumes the whole string.
 // A class or a repetition starting at one therefore needs one membership
 // test, with or without whole-input anchors. Use the translated ranges for
 // Unicode properties, folding and set operations.
-fn regex_ascii_class(hir: &regex_syntax::hir::Hir) -> Option<[u64; 2]> {
+fn regex_scalar_class(hir: &regex_syntax::hir::Hir) -> Option<RegexScalarClass> {
     use regex_syntax::hir::{Class, HirKind, Look};
     let mut body = hir.kind();
     if let HirKind::Concat(parts) = body {
@@ -10140,7 +10205,10 @@ fn regex_ascii_class(hir: &regex_syntax::hir::Hir) -> Option<[u64; 2]> {
             mask[usize::from(byte >= 64)] |= 1 << (byte & 63);
         }
     }
-    Some(mask)
+    let ranges = class.ranges();
+    let non_ascii = &ranges[ranges.partition_point(|r| r.end().is_ascii())..];
+    let non_ascii = RegexClassPages::new(non_ascii);
+    Some(RegexScalarClass { ascii: mask, non_ascii })
 }
 
 /// ABI layout of the builtin Copy `regex_match { start: i64, end: i64 }` struct.
@@ -10240,8 +10308,8 @@ pub unsafe extern "C" fn align_rt_regex_compile(
     let Ok(inner) = Regex::builder().configure(config).build_from_hir(&hir) else {
         return AL_INVALID;
     };
-    let ascii_class = regex_ascii_class(&hir);
-    unsafe { *out = Box::into_raw(Box::new(RegexHandle { inner, ascii_class })) };
+    let scalar_class = regex_scalar_class(&hir);
+    unsafe { *out = Box::into_raw(Box::new(RegexHandle { inner, scalar_class })) };
     0
 }
 
@@ -10260,14 +10328,23 @@ pub unsafe extern "C" fn align_rt_regex_is_match(
         return 0;
     }
     let regex = unsafe { &*handle };
-    if text_len == 1 && let Some(mask) = &regex.ascii_class {
+    if text_len == 1 && let Some(class) = &regex.scalar_class {
         // The non-null range holds one readable byte. It is valid UTF-8 iff ASCII.
         let byte = unsafe { *text_ptr };
-        return i32::from(byte.is_ascii() && mask[usize::from(byte >= 64)] & (1 << (byte & 63)) != 0);
+        return i32::from(byte.is_ascii() && class.ascii[usize::from(byte >= 64)] & (1 << (byte & 63)) != 0);
     }
     let Some(text) = (unsafe { abi_str_view(text_ptr, text_len) }) else {
         return 0;
     };
+    if (2..=4).contains(&text.len()) && let Some(class) = &regex.scalar_class {
+        let mut chars = text.chars();
+        if let Some(ch) = chars.next()
+            && chars.as_str().is_empty()
+            && let Some(hit) = class.non_ascii.as_ref().and_then(|pages| pages.contains(ch))
+        {
+            return i32::from(hit);
+        }
+    }
     i32::from(regex.inner.is_match(text))
 }
 
@@ -55406,6 +55483,7 @@ mod regex_tests {
                 r"^\p{L}$", r"^\p{M}$", r"^\p{N}$", r"^\s+$", r"\A[0-9]\z",
                 r"[a-z]+?", r"(?i)^[a-z]$", r"^[a-z&&[^aeiou]]$", r"^\P{L}$",
                 r"^[0-9]{1,2}$", r"^[\x00-\x40\x7F-\x{80}]$", r"\p{Greek}",
+                r"^[\x{80}-\x{88}\x{8B}-\x{8D}\x{FE}-\x{303}\x{10FFFF}]$",
             ][..]),
             (false, &[
                 r"(?m)^[a-z]$", r"^[a-z]{2}$", r"[a-z]*", r"^[a-z]?$",
@@ -55416,7 +55494,7 @@ mod regex_tests {
                 let reference = regex::Regex::new(pattern).unwrap();
                 let h = compile(pattern);
                 assert!(!h.is_null());
-                assert_eq!(unsafe { &*h }.ascii_class.is_some(), eligible, "{pattern}");
+                assert_eq!(unsafe { &*h }.scalar_class.is_some(), eligible, "{pattern}");
                 for byte in 0..=u8::MAX {
                     let expected = std::str::from_utf8(&[byte]).is_ok_and(|s| reference.is_match(s));
                     let actual = unsafe { align_rt_regex_is_match(h, &byte, 1) };
@@ -55425,8 +55503,36 @@ mod regex_tests {
                 for text in ["", "ab", "12", "  ", "a\n", "\0a", "π", "K", "東", "٣", "\u{301}", "😀"] {
                     assert_eq!(is_match(h, text) != 0, reference.is_match(text), "{pattern} {text:?}");
                 }
+                for invalid in [&b"\xc0\x80"[..], b"\xed\xa0\x80", b"\xf4\x90\x80\x80", b"a\xff"] {
+                    let result = unsafe { align_rt_regex_is_match(h, invalid.as_ptr(), regex_offset(invalid.len())) };
+                    assert_eq!(result, 0, "{pattern} {invalid:?}");
+                }
+                for n in (0x7f..=0x304).chain([0x7ff, 0x800, 0xd7ff, 0xe000, 0xffff, 0x10000, 0x10ffff]) {
+                    let mut bytes = [0; 4];
+                    let text = char::from_u32(n).unwrap().encode_utf8(&mut bytes);
+                    assert_eq!(is_match(h, text) != 0, reference.is_match(text), "{pattern} {text:?}");
+                }
                 unsafe { align_rt_regex_free(h) };
             }
+        }
+
+        // One partial page per character. A full byte index still admits
+        // the ASCII mask, and an overflowing one delegates longer inputs.
+        for count in [254, 255] {
+            let chars: String = (0..count).filter_map(|i| char::from_u32(0x10000 + i * 256)).collect();
+            let h = compile(&format!("^[a{chars}]$"));
+            assert!(!h.is_null());
+            let class = unsafe { &*h }.scalar_class.as_ref().unwrap();
+            assert_eq!(class.non_ascii.is_some(), count == 254);
+            assert_eq!(is_match(h, "a"), 1);
+            assert_eq!(is_match(h, "b"), 0);
+            for ch in chars.chars() {
+                let mut bytes = [0; 4];
+                assert_eq!(is_match(h, ch.encode_utf8(&mut bytes)), 1);
+                let next = char::from_u32(u32::from(ch) + 1).unwrap();
+                assert_eq!(is_match(h, next.encode_utf8(&mut bytes)), 0);
+            }
+            unsafe { align_rt_regex_free(h) };
         }
     }
 
