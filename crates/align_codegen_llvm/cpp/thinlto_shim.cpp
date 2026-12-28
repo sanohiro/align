@@ -321,8 +321,10 @@ extern "C" int align_thinlto_backend(
     const char *const *imp_src_ids, const uint64_t *imp_guids,
     const int *imp_kinds, size_t n_imports, const char *const *exp_mods,
     const uint64_t *exp_guids, size_t n_exports, LLVMTargetMachineRef tm_ref,
-    const char *tune_cpu, int ir_opt_level, const char *out_obj) {
-  if (own_idx >= n_modules || !tm_ref || !own_id || !out_obj)
+    const char *tune_cpu, int ir_opt_level, int inspect_imports,
+    const char *out_obj) {
+  if (own_idx >= n_modules || !tm_ref || !own_id || !out_obj ||
+      (inspect_imports != 0 && inspect_imports != 1))
     return 30;
 
   LinkResult LR;
@@ -420,6 +422,22 @@ extern "C" int align_thinlto_backend(
     for (Function &F : *Own)
       if (!F.isDeclaration())
         F.addFnAttr("tune-cpu", tune_cpu);
+
+  // Only the Rust unit-test owner requests this snapshot. Observe the real
+  // import and tuning sweep before the inliner can erase the imported body.
+  if (inspect_imports) {
+    std::error_code EC;
+    raw_fd_ostream OS(out_obj, EC, sys::fs::OF_None);
+    if (EC)
+      return 36;
+    WriteBitcodeToFile(*Own, OS);
+    OS.close();
+    if (OS.has_error()) {
+      OS.clear_error();
+      return 36;
+    }
+    return 0;
+  }
 
   // The driver's own TargetMachine: reinterpret the C handle to the C++ type for
   // the PassBuilder, and reuse the handle for object emission.

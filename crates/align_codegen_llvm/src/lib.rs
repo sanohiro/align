@@ -42084,11 +42084,18 @@ fn main() -> i32 = 0
         // unwind tables, enables more inlining). Every Align-defined function carries it...
         let out = ir("fn sq(x: i64) -> i64 = x * x\nfn main() -> i32 = sq(7) as i32\n");
         // `sq` is a non-exported program fn → `internal` (M13 Slice 1); `main` is the C entry →
-        // external (no linkage word). Both still carry the `#0` nounwind attribute group.
+        // external (no linkage word). Resolve each function's own attribute group.
         let sq = encoded_program_symbol(&program_call("sq"));
-        assert!(out.contains(&format!("define internal i64 @\"{sq}\"(i64 %0) #0")));
-        assert!(out.contains("define i32 @main() #0"));
-        assert!(out.contains("attributes #0 = { nounwind }"));
+        assert!(out.contains(&format!("define internal i64 @\"{sq}\"(i64 %0) ")));
+        assert!(out.contains("define i32 @main() "));
+        let group = if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+            r#"{ nounwind "tune-cpu"="apple-m1" }"#
+        } else {
+            "{ nounwind }"
+        };
+        for symbol in [sq.as_str(), "main"] {
+            assert_eq!(definition_attr_group_of(&out, symbol), group, "{symbol}");
+        }
         // The runtime boundary is also nounwind: every Rust export aborts rather than unwinding
         // across its C ABI, and the per-symbol effects record now owns that universal promise.
         let out2 = ir("fn main() -> i32 {\n  print(1)\n  return 0\n}\n");
@@ -42845,22 +42852,22 @@ fn main() -> i32 = 0
     }
 
     fn attr_group_of_header(ir: &str, sym: &str, prefix: &str) -> String {
+        let plain = format!("@{sym}(");
+        let quoted = format!("@\"{sym}\"(");
         let header = ir
             .lines()
-            .find(|line| line.starts_with(prefix) && line.contains(&format!("@{sym}(")))
+            .find(|line| line.starts_with(prefix) && (line.contains(&plain) || line.contains(&quoted)))
             .unwrap_or_else(|| panic!("{prefix}header for {sym} not found:\n{ir}"));
-        let Some(n) = header
-            .rsplit('#')
-            .next()
-            .and_then(|s| s.split_whitespace().next())
-            .and_then(|s| s.parse::<u32>().ok())
-        else {
+        let Some(group) = header.split_ascii_whitespace().find(|token| token.starts_with('#')) else {
             return String::new();
         };
+        // The number is local to the module. Preserve all contents, including string
+        // attributes, and reject a dangling reference rather than treating it as absent.
+        let label = format!("attributes {group} = ");
         ir.lines()
-            .find(|l| l.starts_with(&format!("attributes #{n} = ")))
-            .unwrap_or("")
-            .to_string()
+            .find_map(|line| line.strip_prefix(&label))
+            .unwrap_or_else(|| panic!("missing attribute group for {header}"))
+            .to_owned()
     }
 
     #[test]

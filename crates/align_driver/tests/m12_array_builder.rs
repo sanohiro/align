@@ -8,6 +8,9 @@
 //! rejected). (`docs/impl/07-roadmap.md` M12 Slice A6; `draft.md` §18.2.)
 
 mod common;
+#[cfg(unix)]
+#[path = "helpers/owned_fixture.rs"]
+mod owned_fixture;
 use common::*;
 
 fn code(out: &std::process::Output) -> Option<i32> {
@@ -1221,6 +1224,33 @@ fn fill(n: i64, x: i64) -> array<i64> {
 "#;
 
 #[test]
+fn counted_builder_returns_owned_storage() {
+    use align_mir::{Const, Operand, Rvalue, Stmt, Term};
+
+    for source in [COUNTED.to_owned(), COUNTED.replace("return out_values", "out_values")] {
+        let mut sm = SourceMap::new();
+        let checked = check(&mut sm, "owned-counted", &source);
+        assert!(!checked.diags.has_errors(), "{}", align_driver::format_diagnostics(&sm, &checked.diags));
+        let mir = lower_to_mir(&checked.hir);
+        let [factory] = mir.fns.as_slice() else { panic!("expected only fill") };
+        assert!(factory.blocks.iter().flat_map(|b| &b.stmts)
+            .any(|stmt| matches!(stmt, Stmt::Let(_, Rvalue::HeapAllocBuf { .. }))), "{source}");
+        let mut returns = 0;
+        for block in &factory.blocks {
+            match &block.term {
+                Term::ReturnWithCleanup(pair) => {
+                    assert!(matches!(pair.1, Operand::Const(Const::Bool(true))), "{source}");
+                    returns += 1;
+                }
+                Term::Return(_) => panic!("missing cleanup bit: {source}"),
+                _ => {}
+            }
+        }
+        assert_eq!(returns, 1, "{source}");
+    }
+}
+
+#[test]
 fn counted_builder_precision_and_storage() {
     for (ty, storage) in [
         ("i64", "i64"),
@@ -1299,8 +1329,14 @@ fn counted_builder_precision_and_storage() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn counted_builder_whole_units_and_cache() {
+    owned_fixture::run("counted_builder_whole_units_and_cache", counted_builder_whole_units_and_cache_in);
+}
+
+#[cfg(unix)]
+fn counted_builder_whole_units_and_cache_in(_stage: &std::path::Path) {
     if !backend_available() || !cc_available() {
         return;
     }
@@ -1323,10 +1359,10 @@ fn main() {
   print(data.len())
   print(data[1024])
   print(data.sum())
-  values := tables.indices(17)
-  print(values[0])
-  print(values[16])
-  print(values.sum())
+  data = tables.indices(17)
+  print(data[0])
+  print(data[16])
+  print(data.sum())
 }
 "#;
     let files = [("main.align", source), ("tables.align", &module)];
@@ -1384,8 +1420,14 @@ pub fn lookup(n: i64, x: i64, at: i64) -> i64 {
     assert!(emit_llvm_optimized(&unknown, &["lookup"]).contains("call void @align_rt_bounds_fail("));
 }
 
+#[cfg(unix)]
 #[test]
 fn counted_builder_retains_invalid_caller_guard() {
+    owned_fixture::run("counted_builder_retains_invalid_caller_guard", counted_builder_retains_invalid_caller_guard_in);
+}
+
+#[cfg(unix)]
+fn counted_builder_retains_invalid_caller_guard_in(_stage: &std::path::Path) {
     if !backend_available() || !cc_available() {
         return;
     }

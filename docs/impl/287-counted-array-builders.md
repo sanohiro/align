@@ -88,3 +88,12 @@ make the counts distinct. No consumer source changes.
 | `525be941` residency_sim | 190 → 110 | 25 → 19 | 129 → 68 | 28 → 20 |
 | `6958b50e` expert_trace | 63 → 52 | 45 → 35 | 32 → 23 | 78 → 68 |
 | `525be941` expert_trace | 63 → 52 | 45 → 35 | 32 → 23 | 78 → 68 |
+
+### Return and native test ownership
+
+Driver `counted_builder_returns_owned_storage` requires direct heap
+collection and the owned cleanup bit on both explicit and tail returns.
+The executable fixture replaces a nonempty fill with a nonempty index
+array and drops the final result. Both new native paths run inside the
+existing `owned_fixture` process-group supervisor, including compiler
+discovery, linking and each generated executable.
