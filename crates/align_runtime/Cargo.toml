@@ -39,6 +39,7 @@ libnghttp2-sys = "=0.1.13"
 memchr = "2.8.2"
 minimal-lexical = { version = "=0.2.1", default-features = false }
 # Match the engines and Unicode support of regex 1.13.1 without enabling full DFA builds.
+regex-syntax = { version = "0.8.11", default-features = false }
 regex-automata = { version = "0.4.16", default-features = false, features = [
     "std", "syntax", "meta", "nfa-pikevm", "nfa-backtrack", "hybrid",
     "dfa-onepass", "perf-inline", "perf-literal", "unicode",

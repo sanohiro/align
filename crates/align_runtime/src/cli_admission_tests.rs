@@ -243,6 +243,9 @@ fn cli_collisions_preserve_first_registration_and_last_value() {
                 1 => "名".to_owned(),
                 2 => "flag\0".to_owned(),
                 3 => "flag".to_owned(),
+                4..=6 => "a".repeat(11 + i),
+                7..=9 => format!("名前{}", "b".repeat(2 + i)),
+                10 => "x".repeat(256),
                 _ => format!("a{i:02}z"),
             })
             .collect();
@@ -283,13 +286,19 @@ fn cli_collisions_preserve_first_registration_and_last_value() {
             assert_eq!(selected.count(name), 2);
         }
         for p in [&defaults, &duplicate_defaults, &selected] {
-            let entries = unsafe { &(*p.0).values };
+            let parsed = unsafe { &*p.0 };
+            let entries = &parsed.values;
             assert_eq!(entries.len(), n);
             // Three registrations of one name leave two unused slots before compaction.
             assert!(entries.capacity() <= 2 * n, "retained capacity {} for {n} distinct flags", entries.capacity());
+            let mut cursor = 0;
             for (entry, name) in entries.iter().zip(&names) {
-                assert_eq!(&entry.name, name);
+                assert_eq!(entry.name_start, cursor);
+                assert_eq!(entry.name_len, name.len());
+                cursor += entry.name_len;
+                assert_eq!(&parsed.names[entry.name_start..cursor], name.as_bytes());
             }
+            assert_eq!(cursor, parsed.names.len());
         }
     }
 }
@@ -297,7 +306,8 @@ fn cli_collisions_preserve_first_registration_and_last_value() {
 #[test]
 fn cli_count_overflow_keeps_existing_entry() {
     let mut entry = CliEntry {
-        name: "flag".into(),
+        name_start: 0,
+        name_len: 4,
         value: CliValue::I64(9),
         occurrences: i64::MAX - 1,
     };

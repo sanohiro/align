@@ -7,6 +7,9 @@ unable to prove the subsequent loops' bounds. A closed counted factory can
 use the existing direct collection operations instead. This optimization
 does not select a function name, call site, module, model, or array size.
 
+[Plan 323](323-exact-count-builders.md) extends this zero-capacity
+case to an explicit capacity identical to the loop bound parameter.
+
 ## Implementation closure matrix
 
 | Boundary | Decision and owner |

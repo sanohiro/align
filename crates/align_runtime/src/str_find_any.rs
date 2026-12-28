@@ -112,6 +112,27 @@ fn find_in_large_scalar_set(haystack: &[u8], set: &[u8]) -> Option<usize> {
     None
 }
 
+/// Check at most twelve bytes without reading past the scalar probe.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline]
+fn prefix_contains_ascii(prefix: &[u8], byte: u8) -> bool {
+    const _: () = assert!(DELIMITER_PREFIX <= 16);
+    // Two overlapping words cover the bounded prefix. A zero byte in
+    // their XOR indicates an ASCII match. Only presence matters here.
+    let repeated = u64::from_ne_bytes([byte; 8]);
+    let has = |v: u64| {
+        let diff = v ^ repeated;
+        diff.wrapping_sub(0x0101_0101_0101_0101) & !diff & 0x8080_8080_8080_8080
+    };
+    if let (Some(a), Some(b)) = (prefix.first_chunk::<8>(), prefix.last_chunk::<8>()) {
+        has(u64::from_ne_bytes(*a)) | has(u64::from_ne_bytes(*b)) != 0
+    } else if let (Some(a), Some(b)) = (prefix.first_chunk::<4>(), prefix.last_chunk::<4>()) {
+        has(u64::from(u32::from_ne_bytes(*a)) | u64::from(u32::from_ne_bytes(*b)) << 32) != 0
+    } else {
+        prefix.contains(&byte)
+    }
+}
+
 /// Probe a bounded prefix before preparing the full delimiter set. In valid UTF-8
 /// a scalar cannot begin inside another scalar. A match in a byte prefix is
 /// therefore conclusive, even when the prefix ends inside a later scalar.
@@ -120,7 +141,14 @@ fn probe_first_scalar<const N: usize>(text: &[u8], set: &[u8]) -> Option<i64> {
     let scalar = text.first_chunk::<N>()?;
     let prefix = &set[..set.len().min(DELIMITER_PREFIX)];
     let hit = if N == 1 {
-        prefix.contains(&scalar[0])
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            prefix_contains_ascii(prefix, scalar[0])
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        {
+            prefix.contains(&scalar[0])
+        }
     } else {
         prefix.windows(N).any(|window| window == scalar)
     };
@@ -136,6 +164,45 @@ fn probe_first_scalar<const N: usize>(text: &[u8], set: &[u8]) -> Option<i64> {
     // Recheck the N-1 possible starts that straddle the end of the probe.
     let rest = &set[prefix.len() - (N - 1)..];
     Some(if scalar_in_set(scalar, rest) { 0 } else { -1 })
+}
+
+/// Index ASCII delimiters by low nibble. The high nibble selects a bit,
+/// with a zero mask for all UTF-8 lead and continuation bytes.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[target_feature(enable = "neon")]
+unsafe fn find_ascii_neon(text: &[u8], set: &[u8]) -> Option<usize> {
+    use core::arch::aarch64::*;
+    let mut bits = [0u8; 16];
+    for &b in set {
+        bits[usize::from(b & 15)] |= 1 << (b >> 4);
+    }
+    let masks = [1u8, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0];
+    // Both tables and each input block have exactly 16 readable bytes.
+    let rows = unsafe { vld1q_u8(bits.as_ptr()) };
+    let positions = unsafe { vld1q_u8(masks.as_ptr()) };
+    let hits = |block: &[u8; 16]| {
+        let v = unsafe { vld1q_u8(block.as_ptr()) };
+        let row = vqtbl1q_u8(rows, vandq_u8(v, vdupq_n_u8(15)));
+        let bit = vqtbl1q_u8(positions, vshrq_n_u8(v, 4));
+        let hit = vtstq_u8(row, bit);
+        let packed = vshrn_n_u16(vreinterpretq_u16_u8(hit), 4);
+        vget_lane_u64(vreinterpret_u64_u8(packed), 0)
+    };
+    let (blocks, tail) = text.as_chunks::<16>();
+    for (i, block) in blocks.iter().enumerate() {
+        let map = hits(block);
+        if map != 0 {
+            return Some(i * 16 + usize::try_from(map.trailing_zeros() / 4).ok()?);
+        }
+    }
+    // Overlap only already-rejected bytes, ending exactly at the view boundary.
+    if !tail.is_empty() {
+        let map = hits(text.last_chunk::<16>()?);
+        if map != 0 {
+            return Some(text.len() - 16 + usize::try_from(map.trailing_zeros() / 4).ok()?);
+        }
+    }
+    None
 }
 
 /// First UTF-8 byte offset occupied by any scalar in the delimiter set, or -1.
@@ -173,6 +240,10 @@ pub unsafe extern "C" fn align_rt_str_find_any(
             [a] => memchr::memchr(*a, haystack),
             [a, b] => memchr::memchr2(*a, *b, haystack),
             [a, b, c] => memchr::memchr3(*a, *b, *c, haystack),
+            // SAFETY: the supported AArch64 targets have baseline NEON.
+            // ASCII membership limits high nibbles to 0..=7.
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            _ if haystack.len() >= 32 => unsafe { find_ascii_neon(haystack, set) },
             _ => {
                 let mut members = [false; 256];
                 for &byte in set {
@@ -204,6 +275,56 @@ pub unsafe extern "C" fn align_rt_str_find_any(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn str_find_any_ascii_rows_and_tails_match_scalar_oracle() {
+        let check = |text: &str, set: &str| {
+            let expected = text
+                .char_indices()
+                .find(|(_, c)| set.contains(*c))
+                .map_or(-1, |(at, _)| i64::try_from(at).unwrap());
+            let got = unsafe {
+                align_rt_str_find_any(
+                    text.as_ptr(),
+                    text.len() as i64,
+                    set.as_ptr(),
+                    set.len() as i64,
+                )
+            };
+            assert_eq!(got, expected, "text={text:?} set={set:?}");
+        };
+        // Exercise all bitmap cells, repeated bits and distinct high nibbles
+        // in one row. Each position has a later competing match.
+        for member in 0..=127u8 {
+            let set = [member, member ^ 16, member ^ 32, member ^ 16];
+            let set = std::str::from_utf8(&set).unwrap();
+            let mut bytes = [member ^ 64; 81];
+            bytes[80] = member ^ 32;
+            for at in 0..80 {
+                bytes[at] = member;
+                check(std::str::from_utf8(&bytes).unwrap(), set);
+                bytes[at] = member ^ 64;
+            }
+        }
+        let mut bytes = [b'x'; 97];
+        for width in 3..=13 {
+            let set = &"\0:;!@#$%^&*() "[..width];
+            for ch in set.chars() {
+                check(&ch.to_string(), set);
+            }
+            for start in 0..16 {
+                for end in 45..=96 {
+                    bytes[end] = set.as_bytes()[width - 1];
+                    let text = std::str::from_utf8(&bytes[start..=end]).unwrap();
+                    check(text, set);
+                    check(&text[..text.len() - 1], set);
+                    bytes[end] = b'x';
+                }
+            }
+            check(&"πé界🚀".repeat(9), set);
+        }
+    }
+
     #[test]
     fn str_find_any_checks_complete_scalars_across_the_delimiter_prefix() {
         for (target, neighbor) in [

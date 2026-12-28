@@ -153,6 +153,10 @@ fn main() -> Result<(), Error> {
   print(reduce(xs, 0))
   print(reduce(xs, -1))
   print(reduce(xs, 9223372036854775807))
+  narrow: [u8; 3] := [255, 1, 2]
+  print(narrow.chunks(2).map(fn part { part.sum() }).sum())
+  print(xs.chunks(2).map(fn part { part.sum() + 1 }).sum())
+  print(xs.chunks({ print(3); 0 }).map(fn part { part.sum() }).sum())
   print(xs.chunks(2).map(size).any(positive))
   print(xs.chunks(2).map(size).all(positive))
   print(xs.chunks(2).map(sum).to_array().sum())
@@ -173,7 +177,7 @@ fn main() -> Result<(), Error> {
     assert!(!ir.lines().any(|line| line.contains("call ") && line.contains("@align_rt_chunks")), "{ir}");
     let out = build_and_run("virtual-sequential", &src);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "1\n2\n15\n0\n0\n15\n2\n2\n1\ntrue\n2\n2\n1\ntrue\n15\n28\n3\n7\n15\n3\n12\n3\n");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "1\n2\n15\n0\n0\n15\n2\n18\n3\n0\n2\n2\n1\ntrue\n2\n2\n1\ntrue\n15\n28\n3\n7\n15\n3\n12\n3\n");
     let library = format!("module chunks_lib\n{}", functions.replace("fn ", "pub fn "));
     let caller = "import chunks_lib\nfn main() -> Result<(), Error> { print(chunks_lib.reduce([1, 2, 3, 4, 5], 2)); return Ok(()) }\n";
     let unit = build_per_unit_multi("virtual-chunks-units", &[("chunks_lib.align", &library), ("main.align", caller)], "main.align");

@@ -92,7 +92,7 @@ fn main() -> i32 = 0
         );
         assert!(!body.contains("alwaysinline") && !body.contains("inlinehint"));
         if name == "push_bool" {
-            assert!(body.contains("zext i1") && body.contains("%ab.bool.byte"), "{body}");
+            assert!(body.contains("zext i1") && body.contains("%elem.bool.byte"), "{body}");
         }
     }
 }
@@ -133,8 +133,8 @@ fn main() -> i32 { mut b: array_builder<i64> := array_builder(1)\n b.push(7)\n r
 #[test]
 fn reserved_loop_keeps_the_handle_in_ssa_and_the_call_off_the_fast_edge() {
     let source = "\
-pub fn fill(n: i64) -> array<i64> {
-  mut b: array_builder<i64> := array_builder(n)
+pub fn fill(capacity: i64, n: i64) -> array<i64> {
+  mut b: array_builder<i64> := array_builder(capacity)
   mut i := 0
   loop {
     if i >= n { break }
@@ -1223,11 +1223,457 @@ fn fill(n: i64, x: i64) -> array<i64> {
 }
 "#;
 
+fn explicit_counted() -> String {
+    COUNTED.replace("array_builder()", "array_builder(n)")
+}
+
+const LITERAL_FILL: &str = r#"
+fn pixels() -> array<u8> {
+  mut result: array_builder<u8> := array_builder(1025)
+  mut i := 0
+  loop { if i == 1025 { break }; result.push(7); i = i + 1 }
+  return result.build()
+}
+"#;
+
+#[test]
+fn counted_builder_literal_fill() {
+    for source in [
+        LITERAL_FILL.to_owned(),
+        LITERAL_FILL.replace("==", ">="),
+        LITERAL_FILL.replace("1025", "0"),
+        LITERAL_FILL.replace("array_builder(1025)", "array_builder()"),
+    ] {
+        let body = function_ir(&emit_llvm_with_exports(&source, &["pixels"]), "pixels");
+        assert!(!body.contains("@align_rt_array_builder_"), "{source}\n{body}");
+        assert!(body.contains("store i8 7, ptr %ptrstore"), "{source}\n{body}");
+    }
+    for source in [
+        LITERAL_FILL.replace("array_builder(1025)", "array_builder(1024)"),
+        LITERAL_FILL.replace("== 1025", "== -1"),
+        LITERAL_FILL.replace("array_builder(1025)", "array_builder()").replace("== 1025", "== -1"),
+    ] {
+        let body = function_ir(&emit_llvm_with_exports(&source, &["pixels"]), "pixels");
+        assert!(body.contains("@align_rt_array_builder_push("), "{source}\n{body}");
+    }
+}
+
+const BORROWED_COPY: &str = r#"
+fn duplicate(borrow xs: array<i64>) -> array<i64> {
+  mut result: array_builder<i64> := array_builder(xs.len())
+  mut i := 0
+  loop {
+    if i >= xs.len() { break }
+    result.push(xs[i])
+    i = i + 1
+  }
+  return result.build()
+}
+"#;
+
+fn slice_copy() -> String {
+    BORROWED_COPY
+        .replace("borrow xs: array", "xs: slice")
+        .replace("array_builder(xs.len())", "array_builder()")
+        .replace(">=", "==")
+}
+
+#[test]
+fn counted_builder_borrowed_copy() {
+    use align_ast::{BinOp, ParamMode};
+    use align_mir::{Const, Operand, Operand::Value, Rvalue, Stmt, Term};
+
+    let slice = slice_copy();
+    let default = BORROWED_COPY.replace("array_builder(xs.len())", "array_builder()");
+    let reserved = slice.replace("array_builder()", "array_builder(xs.len())");
+    let shapes = [
+        (BORROWED_COPY.to_owned(), ParamMode::Borrow),
+        (default, ParamMode::Borrow),
+        (slice.clone(), ParamMode::ByValue),
+        (reserved, ParamMode::ByValue),
+    ];
+    for (factory, mode) in shapes {
+        for (ty, storage) in [("i64", "i64"), ("u8", "i8")] {
+            let source = factory.replace("<i64>", &format!("<{ty}>"));
+            check_direct_copy(&source.replace("==", ">="), mode, storage);
+            check_direct_copy(&source.replace(">=", "=="), mode, storage);
+        }
+    }
+
+    fn check_direct_copy(source: &str, mode: ParamMode, storage: &str) {
+        let mut sm = SourceMap::new();
+        let checked = check(&mut sm, "borrowed-copy", source);
+        assert!(!checked.diags.has_errors(), "{}", align_driver::format_diagnostics(&sm, &checked.diags));
+        let mir = lower_to_mir(&checked.hir);
+        let [f] = mir.fns.as_slice() else { panic!("expected only duplicate") };
+        assert_eq!(f.param_modes, [mode]);
+        let inputs = usize::from(mode == ParamMode::Borrow);
+        assert_eq!(f.slots.iter().filter(|&&ty| ty == f.ret).count(), inputs, "temporary owner");
+        let statements = || f.blocks.iter().flat_map(|b| &b.stmts);
+        let definition = |id| statements().find_map(|s| match s {
+            Stmt::Let(v, rhs) if *v == id => Some(rhs),
+            _ => None,
+        });
+        let returned = f.blocks.iter().find_map(|b| match &b.term {
+            Term::ReturnWithCleanup(pair) => Some(pair.as_ref()),
+            _ => None,
+        });
+        let Some((Value(array), Operand::Const(Const::Bool(true)))) = returned else {
+            panic!("expected an owned result: {returned:?}");
+        };
+        let Some(Rvalue::MakeDynArray { ptr: Value(ptr), len: Value(len) }) = definition(*array)
+            else { panic!("expected a direct array return") };
+        assert!(matches!(definition(*ptr), Some(Rvalue::HeapAllocBuf { count: Value(n), .. }) if n == len));
+        let Some(Rvalue::SliceLen(Value(xs))) = definition(*len)
+            else { panic!("expected original source length") };
+        assert!(matches!(definition(*xs), Some(Rvalue::Load(slot)) if *slot == f.params[0]));
+        assert!(!statements().any(|s| matches!(s,
+            Stmt::Drop(slot) | Stmt::DropFlagMoveOut { slot, .. } if *slot == f.params[0])));
+        let stores = statements().filter(|s| matches!(s, Stmt::PtrStore(..))).collect::<Vec<_>>();
+        let [Stmt::PtrStore(Value(dst), Value(index), Value(element))] = stores.as_slice()
+            else { panic!("expected one element store: {stores:?}") };
+        assert_eq!(ptr, dst);
+        assert!(matches!(definition(*element), Some(Rvalue::SliceIndex(Value(src), Value(i)))
+            if src == xs && i == index));
+        assert!(statements().any(|s| matches!(s,
+            Stmt::Let(_, Rvalue::Bin(BinOp::Ge, Value(i), Value(n))) if i == index && n == len)));
+
+        let ir = emit_llvm_ir(&mir, BuildTarget::Baseline, Profile::Release, false, &[], false).unwrap();
+        let body = function_ir(&ir, "duplicate");
+        assert_eq!(body.matches("call ptr @align_rt_alloc(").count(), 1, "{body}");
+        assert!(body.contains("call void @align_rt_alloc_size_fail("), "{body}");
+        assert!(body.contains(&format!("store {storage} %slcload, ptr %ptrstore")), "{body}");
+        assert!(!body.contains("@align_rt_array_builder_push("), "{body}");
+        assert!(!body.contains("@align_rt_bounds_fail("), "{body}");
+    }
+
+    let second = BORROWED_COPY.replace("borrow xs", "borrow ys: array<i64>, borrow xs");
+    for source in [
+        BORROWED_COPY.replace("array_builder(xs.len())", "array_builder(xs.len() + 1)"),
+        slice.replace("xs[i]", "xs[i + 1]"),
+        slice.replace("== xs.len()", "== xs.len() - 1"),
+        slice.replace("== xs.len()", "> xs.len()"),
+        slice.replace("xs: slice", "xs: array"),
+        BORROWED_COPY.replace(">= xs.len()", ">= xs.len() - 1"),
+        BORROWED_COPY.replace("xs[i]", "xs[i + 1]"),
+        BORROWED_COPY.replace("xs[i]", "xs[i] as u8 as i64"),
+        BORROWED_COPY.replace("result.push", "if i == 3 { break }; result.push"),
+        BORROWED_COPY.replace("borrow xs", "borrow mut xs"),
+        BORROWED_COPY.replace("borrow xs", "xs"),
+        BORROWED_COPY.replace("xs: array", "xs: slice"),
+        BORROWED_COPY.replace("<i64>", "<bool>"),
+        slice.replace("<i64>", "<bool>"),
+        second.replace("xs[i]", "ys[i]"),
+    ] {
+        let body = function_ir(&emit_llvm(&source), "duplicate");
+        assert!(body.contains("call void @align_rt_array_builder_push("), "{source}\n{body}");
+    }
+}
+
+#[test]
+fn counted_slice_append() {
+    const APPEND: &str = r#"fn extend(borrow mut out: array_builder<f32>, xs: slice<f32>) -> i64 {
+  mut i := 0
+  loop {
+    if i >= xs.len() { break }
+    out.push(xs[i])
+    i = i + 1
+  }
+  i
+}
+"#;
+    let check_append = |src: &str, name| {
+        let body = function_ir(&emit_llvm(src), name);
+        assert_eq!(body.matches("call void @align_rt_array_builder_append(").count(), 1, "{src}\n{body}");
+        assert!(!body.contains("@align_rt_array_builder_push("), "{src}\n{body}");
+    };
+    for ty in ["f32", "f64", "u8", "i16", "u32", "i64", "char"] {
+        check_append(&APPEND.replace("f32", ty), "extend");
+    }
+    check_append(&APPEND.replace(">=", "=="), "extend");
+    // A distinct initial capacity rules out factory elimination, but the
+    // loop may still use the builder's normal append.
+    check_append(&slice_copy().replace("array_builder()", "array_builder(1)"), "duplicate");
+    let two = APPEND.replace("xs: slice", "ys: slice<f32>, xs: slice");
+    for src in [
+        APPEND.replace("f32", "bool"),
+        APPEND.replace("i := 0", "i := 1"),
+        APPEND.replace("i + 1", "i + 2"),
+        APPEND.replace("xs[i]", "xs[i + 1]"),
+        APPEND.replace(">= xs.len()", ">= xs.len() - 1"),
+        APPEND.replace("out.push", "print(i); out.push"),
+        APPEND.replace("out.push", "if i == 1 { return i }; out.push"),
+        APPEND.replace("xs: slice", "borrow xs: slice"),
+        two.replace("xs[i]", "ys[i]"),
+    ] {
+        let body = function_ir(&emit_llvm(&src), "extend");
+        assert!(body.contains("call void @align_rt_array_builder_push("), "{src}\n{body}");
+        assert!(!body.contains("@align_rt_array_builder_append("), "{src}\n{body}");
+    }
+
+    let shifted = r#"fn copy(borrow mut out: array_builder<i64>, text: str) -> Result<i64, Error> {
+  owner := [11, 12, 13, 14].to_array()
+  samples := owner[1..3]
+  mut index := samples.len()
+  offset := text.parse_i64()?
+  index = 0
+  loop {
+    if index >= samples.len() { break }
+    out.push(samples[index])
+    index = index + 1
+  }
+  return Ok(index + offset)
+}
+fn main() -> Result<(), Error> {
+  mut out: array_builder<i64> := array_builder(1)
+  out.push(9)
+  failed := copy(out, "bad") else -1
+  n := copy(out, "5")?
+  print(failed)
+  print(n)
+  data := out.build()
+  print(data.len())
+  print(data[0])
+  print(data[1])
+  print(data[2])
+  return Ok(())
+}
+"#;
+    check_append(shifted, "copy");
+    #[cfg(unix)]
+    owned_fixture::run("counted_slice_append", |_| {
+        if !backend_available() || !cc_available() {
+            return;
+        }
+        let out = build_and_run("counted-slice-append", shifted);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, b"-1\n7\n3\n9\n12\n13\n");
+    });
+}
+
+fn array_prefix() -> String {
+    BORROWED_COPY
+        .replace("duplicate(borrow xs: array<i64>)", "prefix(borrow xs: array<i64>, n: i64)")
+        .replace("xs.len()", "n")
+}
+
+const RESET_PREFIX: &str = r#"fn prefix(n: i64, enabled: bool) -> array<i64> {
+  if enabled {
+    mut i := 3
+    xs := [8, 3, 5].sort()
+    mut result: array_builder<i64> := array_builder(n)
+    i = 0
+    loop {
+      if i >= n { break }
+      result.push(xs[i])
+      i = i + 1
+    }
+    print(i)
+    print(xs[2])
+    return result.build()
+  }
+  return [0].to_array()
+}
+"#;
+
+#[test]
+fn counted_builder_array_prefix() {
+    let prefix = array_prefix();
+    // Full-length copies must use the fast edge too. Both paths have
+    // identical output for in-range lengths, so check the predicate in MIR.
+    for source in [prefix.as_str(), RESET_PREFIX] {
+        use align_ast::BinOp;
+        use align_mir::{Const, Operand, Operand::Value, Rvalue, Stmt, Term};
+        let mut sm = SourceMap::new();
+        let checked = check(&mut sm, "prefix-guard", source);
+        let mir = lower_to_mir(&checked.hir);
+        let [f] = mir.fns.as_slice() else { panic!("expected only prefix") };
+        let def = |id| f.blocks.iter().flat_map(|block| &block.stmts).find_map(|stmt| match stmt {
+            Stmt::Let(v, rhs) if *v == id => Some(rhs),
+            _ => None,
+        });
+        assert!(f.blocks.iter().any(|block| {
+            let Term::Branch(Value(guard), yes, _) = &block.term else { return false };
+            let Some(Rvalue::Bin(BinOp::And, Value(positive), Value(fits))) = def(*guard) else { return false };
+            let Some(Rvalue::Bin(BinOp::Gt, Value(n), Operand::Const(Const::Int(0, _)))) = def(*positive) else { return false };
+            let Some(Rvalue::Bin(BinOp::Le, Value(count), Value(len))) = def(*fits) else { return false };
+            let Some(Rvalue::SliceLen(Value(source))) = def(*len) else { return false };
+            let fast = &f.blocks[usize::try_from(*yes).unwrap()];
+            n == count && fast.stmts.iter().any(|stmt| {
+                let Stmt::Let(_, Rvalue::ArrayBuilderAppend { data: Value(data), .. }) = stmt else { return false };
+                matches!(def(*data), Some(Rvalue::SubSlice { base: Value(base), len: Value(len), .. }) if base == source && len == n)
+            })
+        }), "{source}");
+    }
+    let check = |src: &str, bulk: bool| {
+        let body = function_ir(&emit_llvm(src), "prefix");
+        assert_eq!(body.matches("call void @align_rt_array_builder_append(").count(), usize::from(bulk), "{src}\n{body}");
+        // A short input must still take the indexed loop.
+        assert!(body.contains("call void @align_rt_array_builder_push("), "{src}\n{body}");
+    };
+    for ty in ["i64", "u8", "f32", "char"] {
+        check(&prefix.replace("<i64>", &format!("<{ty}>")), true);
+    }
+    check(RESET_PREFIX, true);
+    for (from, to) in [
+        ("<i64>", "<bool>"),
+        ("xs: array", "xs: slice"),
+        ("array_builder(n)", "array_builder()"),
+        ("array_builder(n)", "array_builder(n + 1)"),
+        ("mut i := 0", "result.push(1); mut i := 0"),
+        ("mut i := 0", "mut i := 1"),
+        ("i >= n", "i > n"),
+        ("i + 1", "i + 2"),
+        ("xs[i]", "xs[i + 1]"),
+        ("result.push", "print(i); result.push"),
+    ] {
+        check(&prefix.replace(from, to), false);
+    }
+    let second = prefix.replace("n: i64", "other: i64, n: i64");
+    check(&second.replace("i >= n", "i >= other"), false);
+    let field = prefix.replace("xs: array<i64>", "xs: Row").replace("xs[i]", "xs.items[i]");
+    check(&format!("Row {{ items: array<i64> }}\n{field}"), false);
+    let outer = RESET_PREFIX.replace("if enabled {\n    mut i := 3", "mut i := 3\n  if enabled {");
+    check(&outer, false);
+    check(&RESET_PREFIX.replace("array_builder(n)", "array_builder(i)").replace("i >= n", "i >= i"), false);
+}
+
+#[cfg(unix)]
+#[test]
+fn counted_builder_array_prefix_bounds() {
+    use std::os::unix::process::ExitStatusExt;
+    owned_fixture::run("counted_builder_array_prefix_bounds", |_| {
+        if !backend_available() || !cc_available() {
+            return;
+        }
+        let source = format!(r#"{RESET_PREFIX}
+fn main(args: array<str>) -> Result<(), Error> {{
+  n := args[1].parse_i64()?
+  values := prefix(n, true)
+  print(values.len())
+  print(values.sum())
+  return Ok(())
+}}
+"#);
+        let program = build_exe("array-prefix", &source);
+        let run = |n: i64| {
+            std::process::Command::new(&program.exe).arg(n.to_string()).output().unwrap()
+        };
+        for (n, expected) in [(0, "0\n8\n0\n0\n"), (2, "2\n8\n2\n8\n"), (3, "3\n8\n3\n16\n")] {
+            let out = run(n);
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(out.stdout, expected.as_bytes(), "{n}");
+        }
+        for (n, expected) in [
+            (-1, "allocation size overflow"),
+            (i64::MAX / 8 + 1, "allocation size overflow"),
+            (4, "index out of bounds: the len is 3 but the index is 3"),
+            (8, "index out of bounds: the len is 3 but the index is 3"),
+        ] {
+            let out = run(n);
+            assert_eq!(out.status.signal(), Some(libc::SIGABRT), "{out:?}");
+            assert!(out.stdout.is_empty() && String::from_utf8_lossy(&out.stderr).contains(expected), "{out:?}");
+        }
+    });
+}
+
+const WIDEN_BYTES: &str = r#"
+fn widened(borrow src: slice<u8>, base: i64, n: i64) -> array<i32> {
+  mut values: array_builder<i32> := array_builder(n)
+  mut i := 0
+  loop {
+    if i >= n { break }
+    values.push(src.u8(base + i) as i32)
+    i = i + 1
+  }
+  return values.build()
+}
+"#;
+
+#[test]
+fn counted_builder_byte_widening() {
+    for ty in ["i16", "u16", "i32", "u32", "i64", "u64"] {
+        for factory in [WIDEN_BYTES.to_owned(), WIDEN_BYTES.replace(">=", "==").replace("base + i", "i + base")] {
+            let source = factory.replace("i32", ty);
+            let body = function_ir(&emit_llvm_with_exports(&source, &["widened"]), "widened");
+            assert!(body.contains("zext i8") && body.contains("%ptrstore"), "{source}\n{body}");
+            assert!(body.contains("@align_rt_range_fail("), "{source}\n{body}");
+            assert!(!body.contains("@align_rt_array_builder_"), "{source}\n{body}");
+        }
+    }
+    for (from, to) in [
+        ("array_builder(n)", "array_builder()"),
+        ("array_builder(n)", "array_builder(n + 1)"),
+        ("array_builder(n)", "array_builder(base)"),
+        ("base + i", "n + i"),
+        ("base + i", "base - i"),
+        ("base + i", "base + i + 1"),
+        ("src.u8", "src.i8"),
+        ("src.u8", "src.u16_le"),
+        ("borrow src", "src"),
+        ("as i32", "as i16 as i32"),
+    ] {
+        let source = WIDEN_BYTES.replace(from, to);
+        let body = function_ir(&emit_llvm_with_exports(&source, &["widened"]), "widened");
+        assert!(body.contains("@align_rt_array_builder_push("), "{source}\n{body}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn counted_builder_byte_widening_failures() {
+    use std::os::unix::process::ExitStatusExt;
+    owned_fixture::run("counted_builder_byte_widening_failures", |_| {
+        if !backend_available() || !cc_available() {
+            return;
+        }
+        let source = format!(
+            r#"{WIDEN_BYTES}
+fn main(args: array<str>) -> Result<(), Error> {{
+  base := args[1].parse_i64()?
+  n := args[2].parse_i64()?
+  source := "abc".bytes()
+  values := widened(source, base, n)
+  print(values.len())
+  return Ok(())
+}}
+"#
+        );
+        let program = build_exe("counted-widened", &source);
+        let run = |base: i64, n: i64| {
+            std::process::Command::new(&program.exe)
+                .args([base.to_string(), n.to_string()])
+                .output()
+                .unwrap()
+        };
+        let empty = run(-1, 0);
+        assert!(empty.status.success(), "{empty:?}");
+        assert_eq!(empty.stdout, b"0\n");
+        for (base, n, expected) in [
+            (-1, -1, "allocation size overflow"),
+            (-1, i64::MAX / 4 + 1, "allocation size overflow"),
+            (-1, 1, "-1..0 is not within length 3"),
+            (1, 3, "3..4 is not within length 3"),
+            (i64::MAX, 1, "9223372036854775807..-9223372036854775808 is not within length 3"),
+        ] {
+            let out = run(base, n);
+            assert_eq!(out.status.signal(), Some(libc::SIGABRT), "{out:?}");
+            assert!(out.stdout.is_empty() && String::from_utf8_lossy(&out.stderr).contains(expected), "{out:?}");
+        }
+    });
+}
+
 #[test]
 fn counted_builder_returns_owned_storage() {
     use align_mir::{Const, Operand, Rvalue, Stmt, Term};
 
-    for source in [COUNTED.to_owned(), COUNTED.replace("return out_values", "out_values")] {
+    let explicit = explicit_counted();
+    for source in [
+        COUNTED.to_owned(),
+        COUNTED.replace("return out_values", "out_values"),
+        explicit.replace("return out_values", "out_values"),
+        explicit,
+    ] {
         let mut sm = SourceMap::new();
         let checked = check(&mut sm, "owned-counted", &source);
         assert!(!checked.diags.has_errors(), "{}", align_driver::format_diagnostics(&sm, &checked.diags));
@@ -1252,16 +1698,20 @@ fn counted_builder_returns_owned_storage() {
 
 #[test]
 fn counted_builder_precision_and_storage() {
-    for (ty, storage) in [
-        ("i64", "i64"),
-        ("u8", "i8"),
-        ("i16", "i16"),
-        ("u32", "i32"),
-        ("f32", "float"),
-        ("f64", "double"),
-        ("char", "i32"),
+    let explicit = explicit_counted();
+    for (factory, ty, storage) in [
+        (COUNTED, "i64", "i64"),
+        (COUNTED, "u8", "i8"),
+        (COUNTED, "i16", "i16"),
+        (COUNTED, "u32", "i32"),
+        (COUNTED, "f32", "float"),
+        (COUNTED, "f64", "double"),
+        (COUNTED, "char", "i32"),
+        (explicit.as_str(), "i64", "i64"),
+        (explicit.as_str(), "u8", "i8"),
+        (explicit.as_str(), "f32", "float"),
     ] {
-        let source = COUNTED
+        let source = factory
             .replace("x: i64", &format!("x: {ty}"))
             .replace("<i64>", &format!("<{ty}>"));
         let ir = emit_llvm_with_exports(&source, &["fill"]);
@@ -1278,7 +1728,7 @@ fn counted_builder_precision_and_storage() {
             "{ty}: {body}"
         );
     }
-    for pushed in ["7", "i"] {
+    for pushed in ["7", "i", "-37", "i + 1", "x + i", "i + x"] {
         let source = COUNTED
             .replace(">= n", ">= 17")
             .replace("push(x)", &format!("push({pushed})"));
@@ -1289,15 +1739,28 @@ fn counted_builder_precision_and_storage() {
             "{pushed}: {body}"
         );
     }
+    for (ty, pushed) in [("i8", "-128"), ("i64", "-9223372036854775808"), ("f32", "-1000.0"), ("f64", "-0.0")] {
+        let source = explicit
+            .replace("<i64>", &format!("<{ty}>"))
+            .replace("push(x)", &format!("push({pushed})"));
+        let body = function_ir(&emit_llvm_with_exports(&source, &["fill"]), "fill");
+        assert!(body.contains("%ptrstore") && !body.contains("@align_rt_array_builder_"), "{source}\n{body}");
+    }
     for (from, to) in [
         ("array_builder()", "array_builder(1)"),
-        ("array_builder()", "array_builder(n)"),
+        ("array_builder()", "array_builder(x)"),
+        ("array_builder()", "array_builder(n + 0)"),
         ("mut i := 0", "mut i := 1"),
         ("i >= n", "i > n"),
+        ("i >= n", "i == n"),
         ("i >= n", "i >= i"),
         ("i + 1", "i + 2"),
         ("i + 1", "i + x"),
-        ("push(x)", "push(x + i)"),
+        ("push(x)", "push(-i)"),
+        ("push(x)", "push(i / x)"),
+        ("push(x)", "push(x + x)"),
+        ("push(x)", "push(i + i)"),
+        ("push(x)", "push(i + (x + 1))"),
         ("push(x)", "push({ print(i); x })"),
         ("i >= n", "i >= { print(i); n }"),
         ("i >= n", "i >= n - 2"),
@@ -1322,11 +1785,89 @@ fn counted_builder_precision_and_storage() {
         );
     }
     let booleans = COUNTED.replace("x: i64", "x: bool").replace("<i64>", "<bool>");
-    let body = function_ir(&emit_llvm_with_exports(&booleans, &["fill"]), "fill");
-    assert!(
-        body.contains("%ab.bool.byte"),
-        "canonical boolean storage must survive: {body}"
+    for (expr, byte) in [("x", "%elem.bool.byte"), ("true", "1"), ("false", "0")] {
+        let source = booleans.replace("push(x)", &format!("push({expr})"));
+        let body = function_ir(&emit_llvm_with_exports(&source, &["fill"]), "fill");
+        assert!(!body.contains("@align_rt_array_builder_"), "{body}");
+        assert!(body.contains("ptrstore = getelementptr inbounds i8,"), "{body}");
+        assert!(body.contains(&format!("store i8 {byte}, ptr %ptrstore")), "{body}");
+        if expr == "x" {
+            assert!(body.contains("elem.bool.byte = zext i1"), "{body}");
+        }
+    }
+    let body = function_ir(&emit_llvm(&booleans.replace("push(x)", "push(i == 0)")), "fill");
+    assert!(body.contains("@align_rt_array_builder_push("), "{body}");
+}
+
+#[test]
+fn bool_slice_storage_keeps_element_alias_tags() {
+    let src = "fn invert(borrow mut xs: slice<bool>) { xs[0] = !xs[0] }\n";
+    let ir = emit_llvm_with_exports(src, &["invert"]);
+    let body = function_ir(&ir, "invert");
+    let access = |needle: &str| {
+        body.lines()
+            .find(|line| line.contains(needle))
+            .and_then(|line| line.trim().split_once(", !tbaa "))
+            .unwrap_or_else(|| panic!("missing tagged {needle} in {body}"))
+    };
+    let (load, tag) = access("load i8, ptr %slcidx");
+    let (store, out_tag) = access("store i8 %elem.bool.byte, ptr %ptrstore");
+    assert_eq!(tag, out_tag, "{body}");
+    assert!(store.contains("align 1"), "{store}");
+    let byte = load.split_once(" = ").expect("byte load").0;
+    assert!(body.contains(&format!("trunc i8 {byte} to i1")), "{body}");
+    assert!(body.contains("elem.bool.byte = zext i1"), "{body}");
+}
+
+#[cfg(unix)]
+#[test]
+fn counted_builder_explicit_capacity() {
+    owned_fixture::run("counted_builder_explicit_capacity", |_| {
+        if backend_available() && cc_available() {
+            let factory = explicit_counted();
+            check_explicit_capacity(&factory);
+            check_explicit_capacity(&factory.replace(">=", "=="));
+        }
+    });
+}
+
+#[cfg(unix)]
+fn check_explicit_capacity(factory: &str) {
+    use std::os::unix::process::ExitStatusExt;
+
+    let body = function_ir(&emit_llvm_with_exports(factory, &["fill"]), "fill");
+    let limit = i64::MAX / 8;
+    let (entry, guard) = body.split_once("icmp ugt i64 ").expect("unsigned size guard");
+    let (count, bound) = guard.split_once(", ").expect("capacity and stride limit");
+    assert_eq!(bound.lines().next().unwrap(), limit.to_string(), "{body}");
+    assert!(!entry.contains("select i1 "), "explicit capacity must not be clamped: {body}");
+    assert!(body.contains(&format!("mul i64 {count}, 8")), "{body}");
+    let src = format!(
+        r#"{factory}
+fn main(args: array<str>) -> Result<(), Error> {{
+  n := args[1].parse_i64()?
+  values := fill(n, 42)
+  print(values.len())
+  return Ok(())
+}}
+"#
     );
+    let program = build_exe("counted-explicit", &src);
+    let run = |n: i64| {
+        std::process::Command::new(&program.exe).arg(n.to_string()).output().unwrap()
+    };
+    let zero = run(0);
+    assert!(zero.status.success(), "{zero:?}");
+    assert_eq!(zero.stdout, b"0\n");
+    for n in [-1, limit + 1] {
+        let output = run(n);
+        assert_eq!(output.status.signal(), Some(libc::SIGABRT), "{n}: {output:?}");
+        assert!(output.stdout.is_empty(), "{n}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("align: panic: allocation size overflow"),
+            "{n}: {output:?}"
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -1341,8 +1882,24 @@ fn counted_builder_whole_units_and_cache_in(_stage: &std::path::Path) {
         return;
     }
     let module = format!(
-        "module tables\npub {fill}\npub {indices}",
+        "module tables\npub {fill}\npub {reserved}\npub {indices}\npub {duplicate}\npub {pixels}\npub {copy}\npub {offset}\npub {zeros}\npub {widen}\npub {flags}\npub {prefix}",
+        prefix = array_prefix().trim(),
+        flags = explicit_counted()
+            .trim()
+            .replace("fill(n: i64, x: i64)", "flags(n: i64, x: bool)")
+            .replace("<i64>", "<bool>"),
+        widen = WIDEN_BYTES.trim(),
+        offset = COUNTED.trim().replace("fn fill", "fn offset").replace("push(x)", "push(x + i)"),
+        zeros = explicit_counted()
+            .trim()
+            .replace("fill(n: i64, x: i64)", "zeros(n: i64)")
+            .replace("<i64>", "<f32>")
+            .replace("push(x)", "push(-0.0)"),
+        copy = slice_copy().trim().replace("fn duplicate", "fn copy_view"),
+        pixels = LITERAL_FILL.trim(),
         fill = COUNTED.trim(),
+        reserved = explicit_counted().trim().replace("fn fill", "fn reserved"),
+        duplicate = BORROWED_COPY.trim(),
         indices = COUNTED
             .trim()
             .replace("fill(n: i64, x: i64)", "indices(n: i64)")
@@ -1353,20 +1910,87 @@ fn counted_builder_whole_units_and_cache_in(_stage: &std::path::Path) {
 fn main() {
   mut data := tables.fill(-4, 7)
   print(data.len())
+  mut copied := tables.duplicate(data)
+  print(copied.len())
   data = tables.fill(0, 3)
   print(data.len())
   data = tables.fill(1025, -11)
   print(data.len())
   print(data[1024])
   print(data.sum())
+  data = tables.reserved(19, -3)
+  print(data.len())
+  print(data[18])
+  print(data.sum())
   data = tables.indices(17)
   print(data[0])
   print(data[16])
   print(data.sum())
+  copied = tables.duplicate(data)
+  data[0] = -1
+  copied[16] = 99
+  print(copied[0])
+  print(data[16])
+  print(copied.sum())
+  data = tables.fill(1, 42)
+  print(copied[16])
+  image := tables.pixels()
+  print(image.len())
+  print(image[0])
+  print(image[1024])
+  copied = tables.copy_view(data[1..1])
+  print(copied.len())
+  data = tables.indices(17)
+  copied = tables.copy_view(data[3..16])
+  data[3] = 99
+  copied[12] = 33
+  print(copied.len())
+  print(copied[0])
+  print(data[15])
+  data = tables.fill(0, 0)
+  print(copied[12])
+  data = tables.offset(-1, 7)
+  print(data.len())
+  data = tables.offset(3, 9223372036854775807)
+  print(data[0])
+  print(data[1])
+  print(data[2])
+  zeros := tables.zeros(65)
+  print(zeros[64].to_bits())
+  mut bytes: [u8; 5] := [7, 8, 128, 255, 9]
+  shifted := bytes[1..4]
+  mut row := tables.widened(shifted, 1, 2)
+  bytes[2] = 0
+  print(row[0])
+  print(row[1])
+  row[1] = 3
+  print(bytes[3])
+  empty := bytes[1..1]
+  row = tables.widened(empty, -1, 0)
+  print(row.len())
+  mut flags := tables.flags(0, true)
+  print(flags.len())
+  flags = tables.flags(64, true)
+  print(flags[63])
+  flags = tables.flags(17, false)
+  print(flags[16])
+  data = tables.indices(5)
+  copied = tables.prefix(data, 3)
+  data[0] = 9
+  copied[1] = 8
+  print(copied.len())
+  print(copied[0])
+  print(data[1])
+  print(copied[2])
 }
 "#;
     let files = [("main.align", source), ("tables.align", &module)];
-    let expected = "0\n0\n1025\n-11\n-11275\n0\n16\n136\n";
+    let expected = concat!(
+        "0\n0\n0\n1025\n-11\n-11275\n19\n-3\n-57\n0\n16\n136\n0\n16\n219\n99\n1025\n7\n7\n0\n13\n3\n15\n33\n",
+        "0\n9223372036854775807\n-9223372036854775808\n-9223372036854775807\n2147483648\n",
+        "128\n255\n255\n0\n0\ntrue\nfalse\n",
+        "3\n0\n1\n2\n",
+    );
     let whole = build_and_run_multi("counted-factory", &files, "main.align");
     assert!(whole.status.success(), "{whole:?}");
     assert_eq!(whole.stdout, expected.as_bytes());

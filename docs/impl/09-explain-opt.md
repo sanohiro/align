@@ -440,7 +440,7 @@ owned `array<slice<T>>` header array.
 | `Selected` | `virtual-index` | `direct-index` | Direct receiver of one index: “the direct index consumer needs only one borrowed subview” |
 | `Selected` | `virtual-range-views` | `parallel-consumer` | Immediate, stage-free source of a selected range-kernel `par_map`, including direct `par_map(...).sum()`: “the direct explicit-parallel consumer derives borrowed chunk views in its range kernel” |
 | `Selected` | `materialized-headers` | `parallel-consumer` | Any other immediate source of `par_map`, including a rejected sequential fallback or an admitted prior stage: “this explicit-parallel form still reads an owned header array” |
-| `Selected` | `virtual-range-views` | `pipeline-consumer` | Immediate source of any other synchronous pipeline stage or terminal: “the direct synchronous pipeline consumer derives borrowed chunk views in its loop” |
+| `Selected` | `virtual-range-views` | `pipeline-consumer` | Immediate source of any other synchronous pipeline stage or terminal: “the direct synchronous pipeline consumes the input without allocating chunk headers” |
 | `Selected` | `materialized-headers` | `stored-or-boundary` | Every remaining use, including binding, return, call argument, control-flow value, or aggregate storage: “the chunks value crosses a stored, returned, call, or control-flow boundary” |
 
 Consumer-reason precedence is the table order. `direct-len` and `direct-index`

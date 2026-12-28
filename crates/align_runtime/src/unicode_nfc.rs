@@ -1,5 +1,5 @@
 //! Unicode 16 NFC. All temporary and result storage has one fallible owner.
-use crate::unicode_data::{CCC, COMPOSITION, DECOMPOSITION};
+use crate::unicode_data::{CCC, COMPOSITION, DECOMPOSITION, NFC_MASKS, NFC_PAGES};
 use crate::{AL_CODE, AL_INVALID, AlignStr, align_rt_free, try_owned_alloc};
 use core::{mem, ptr, slice};
 
@@ -80,6 +80,33 @@ fn compose(left: char, right: char) -> Option<char> {
         .map(|index| COMPOSITION[index].2)
 }
 
+// UAX #15 §9. A non-starter may require reordering even when NFC_QC is Yes.
+// Test the complete input because even a class-zero character can compose.
+fn nfc_starter(value: char) -> bool {
+    let Ok(code) = usize::try_from(u32::from(value)) else {
+        return false;
+    };
+    let Some(&page) = NFC_PAGES.get(code >> 8) else {
+        return true;
+    };
+    NFC_MASKS[usize::from(page)][(code >> 6) & 3] & (1 << (code & 63)) == 0
+}
+
+// The pinned mappings expand to at most four scalars and Hangul to three.
+// A conservative bound can admit the shortcut but cannot reject an input.
+fn scratch_layout(
+    len: usize,
+    unchanged: bool,
+    exact: impl FnOnce() -> Result<usize, i32>,
+) -> Result<Option<(usize, usize)>, i32> {
+    if unchanged && extent(len, 4 * mem::size_of::<Unit>()).is_some() {
+        return Ok(None);
+    }
+    let count = exact()?;
+    let bytes = extent(count, mem::size_of::<Unit>()).ok_or(AL_INVALID)?;
+    Ok(Some((count, bytes)))
+}
+
 fn normalize(input: &str) -> Result<AlignStr, i32> {
     if input.is_empty() {
         return Ok(AlignStr {
@@ -87,12 +114,22 @@ fn normalize(input: &str) -> Result<AlignStr, i32> {
             len: 0,
         });
     }
-    // An ASCII prefix can still compose with a later combining mark. Only a
-    // wholly ASCII input has exactly one unchanged starter per byte.
-    if input.is_ascii() {
-        // Preserve the decomposed layout's representability check even though
-        // no scratch is needed. The result still owns independent storage.
+    let layout = if input.is_ascii() {
         extent(input.len(), mem::size_of::<Unit>()).ok_or(AL_INVALID)?;
+        None
+    } else {
+        scratch_layout(input.len(), input.chars().all(nfc_starter), || {
+            let mut count = 0usize;
+            for value in input.chars() {
+                decompose(value, |_| {
+                    count = count.checked_add(1).ok_or(AL_INVALID)?;
+                    Ok(())
+                })?;
+            }
+            Ok(count)
+        })?
+    };
+    let Some((count, bytes)) = layout else {
         let len = i64::try_from(input.len()).map_err(|_| AL_INVALID)?;
         let output = Allocation::new(input.len())?;
         // SAFETY: fresh storage is disjoint and sized to this nonempty input.
@@ -101,15 +138,7 @@ fn normalize(input: &str) -> Result<AlignStr, i32> {
             ptr: output.publish(),
             len,
         });
-    }
-    let mut count = 0usize;
-    for value in input.chars() {
-        decompose(value, |_| {
-            count = count.checked_add(1).ok_or(AL_INVALID)?;
-            Ok(())
-        })?;
-    }
-    let bytes = extent(count, mem::size_of::<Unit>()).ok_or(AL_INVALID)?;
+    };
     let scratch = Allocation::new(bytes)?;
     let pointer = scratch.0.cast::<Unit>();
     let mut filled = 0usize;

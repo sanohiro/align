@@ -94,7 +94,7 @@ fn target<'a>(b: &Builder, arm: &'a hir::Block) -> Option<&'a str> {
         && b.ctx
             .total_integer_callables
             .get(name)
-            .is_some_and(|&cost| cost <= 16))
+            .is_some_and(|facts| facts.cost <= 16))
     .then_some(name)
 }
 

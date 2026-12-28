@@ -1960,6 +1960,7 @@ struct ProgramDeclaration {
 struct CallablePreflight {
     declarations: HashMap<ProgramCall, ProgramDeclaration>,
     generated_names: HashMap<GeneratedId, String>,
+    chunk_sums: HashSet<GeneratedId>,
 }
 
 fn sqlite_callback_bytes_global<'c>(
@@ -5911,6 +5912,8 @@ fn callable_preflight(
     scope: ModuleScope<'_>,
 ) -> Result<CallablePreflight, CodegenError> {
     let mut generated = Vec::new();
+    let sum_bodies = std::cell::OnceCell::new();
+    let mut chunk_sums = HashSet::new();
     for function in program.fns.iter().filter(|function| scope.defines(function)) {
         for block in &function.blocks {
             for statement in &block.stmts {
@@ -6320,7 +6323,7 @@ fn callable_preflight(
                             *work_weight,
                             reduce,
                         )?;
-                        generated.extend(parallel_generated_ids(
+                        let ids = parallel_generated_ids(
                             program,
                             &declarations,
                             function,
@@ -6332,7 +6335,23 @@ fn callable_preflight(
                             *elem_out,
                             *work_weight,
                             reduce,
-                        )?);
+                        )?;
+                        if reduce && matches!(src.as_ref(), ParallelSource::VirtualChunks { .. })
+                            && stages.is_empty() && captures.is_empty() && capture_tys.is_empty()
+                        {
+                            // A thin partition can see peer MIR whose body is absent from its
+                            // cache key. Only consult definitions owned by this emission scope.
+                            let sums = sum_bodies.get_or_init(|| {
+                                program.fns.iter()
+                                    .filter(|f| scope.defines(f) && align_mir::is_wrapping_slice_sum(f))
+                                    .map(|f| &f.name)
+                                    .collect::<HashSet<_>>()
+                            });
+                            if sums.contains(func) {
+                                chunk_sums.extend(ids.iter().cloned());
+                            }
+                        }
+                        generated.extend(ids);
                     }
                     Rvalue::StaticData(data) => {
                         validate_static_data_record(
@@ -6423,6 +6442,7 @@ fn callable_preflight(
     Ok(CallablePreflight {
         declarations,
         generated_names,
+        chunk_sums,
     })
 }
 
@@ -8006,6 +8026,13 @@ fn closure_struct_type<'c>(ctx: &'c Context) -> StructType<'c> {
     ctx.struct_type(&[p.into(), p.into()], false)
 }
 
+// Array elements are addressable through both typed views and native byte
+// readers. LLVM requires a non-byte load to match the original store type.
+// Keep scalar SSA and standalone slots as i1, and use i8 in element storage.
+fn element_storage_type<'c>(ctx: &'c Context, ty: BasicTypeEnum<'c>) -> BasicTypeEnum<'c> {
+    if ty == ctx.bool_type().into() { ctx.i8_type().into() } else { ty }
+}
+
 /// LLVM type for a function parameter/return (scalars + `Option`/`Result`/`slice`/`str`,
 /// and structs/struct-arrays by value).
 fn abi_type<'c>(
@@ -8050,7 +8077,7 @@ fn abi_type<'c>(
         // A function value is a closure `{fn_ptr, env_ptr}` here too — matching `llvm_type`, so an
         // `Ty::Fn` in an ABI position (later: fn-typed parameters/returns) is not silently `i32`.
         Ty::Fn(_) => closure_struct_type(ctx).into(),
-        Ty::Array(element, length) => scalar_type(ctx, scalar_to_ty(element), sx, ex, tx)
+        Ty::Array(element, length) => element_storage_type(ctx, scalar_type(ctx, scalar_to_ty(element), sx, ex, tx))
             .array_type(length)
             .into(),
         Ty::StructArray(id, length) => sx[id as usize].array_type(length).into(),
@@ -8715,13 +8742,6 @@ fn abi_map_ty<'c>(
         Ty::Struct(id) => struct_types[id as usize].into(),
         Ty::StructArray(id, n) => struct_types[id as usize].array_type(n).into(),
         Ty::Tuple(id) => tuple_types[id as usize].into(),
-        // No array-typed params/returns arise yet (arrays coerce to slices at calls),
-        // but mirror `llvm_type` so it stays correct once array annotations land.
-        Ty::Array(s, n) => {
-            scalar_type(ctx, scalar_to_ty(s), struct_types, enum_types, tagged_types)
-                .array_type(n)
-                .into()
-        }
         Ty::Enum(id) => enum_types[id as usize].into(),
         Ty::Tagged(id) => tagged_types.shell(id).into(),
         _ => abi_type(ctx, ty, struct_types, enum_types, tagged_types),
@@ -10424,6 +10444,12 @@ fn stack_header_plan(f: &Function) -> StackHeaderPlan {
     // aliasing it rejects every destination rather than trying to prove mutually-exclusive lives.
     let mut owner = HashMap::<ValueId, Slot>::new();
     for (&slot, values) in &stores {
+        // Assignment constructs the replacement before dropping the old
+        // value. One stack header per slot cannot hold both at once.
+        if values.len() != 1 {
+            bad.insert(slot);
+        }
+        // Still reject aliases in other slots even if this one is boxed.
         for &value in values {
             if let Some(other) = owner.insert(value, slot) {
                 bad.insert(slot);
@@ -12104,7 +12130,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
             let column = self.column_batch_byte_ptr(fixed, offsets[logical], "batch.row.column")?;
             let element = unsafe {
                 self.builder
-                    .build_in_bounds_gep(llvm_ty, column, &[index], "batch.row.element")
+                    .build_in_bounds_gep(element_storage_type(self.ctx, llvm_ty), column, &[index], "batch.row.element")
                     .map_err(|error| self.err(error))?
             };
             let value = if nullable {
@@ -12170,10 +12196,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     self.tagged_types,
                 );
                 self.builder.position_at_end(some_block);
-                let loaded = self
-                    .builder
-                    .build_load(llvm_ty, element, "batch.row.value")
-                    .map_err(|error| self.err(error))?;
+                let loaded = self.load_element(llvm_ty, element, "batch.row.value")?.0;
                 let some = self.option_some_value(payload_scalar, loaded)?;
                 self.builder
                     .build_unconditional_branch(join)
@@ -12199,9 +12222,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 phi.add_incoming(&[(&some, some_end), (&none, none_end)]);
                 phi.as_basic_value()
             } else {
-                self.builder
-                    .build_load(llvm_ty, element, "batch.row.value")
-                    .map_err(|error| self.err(error))?
+                self.load_element(llvm_ty, element, "batch.row.value")?.0
             };
             row = self
                 .builder
@@ -12458,7 +12479,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
             let column = self.column_batch_byte_ptr(fixed, offsets[field_index], "batch.append.column")?;
             let element = unsafe {
                 self.builder
-                    .build_in_bounds_gep(llvm_ty, column, &[len], "batch.append.element")
+                    .build_in_bounds_gep(element_storage_type(self.ctx, llvm_ty), column, &[len], "batch.append.element")
                     .map_err(|error| self.err(error))?
             };
             let present = if view {
@@ -12628,7 +12649,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     .union_payload_value(option, option.get_type(), shape.payload(1, 0)?, "batch.scalar.value")?
                     .ok_or_else(|| self.err("nullable scalar batch payload did not produce a value"))?;
                 self.builder
-                    .build_store(element, value)
+                    .build_store(element, self.stored_element(value)?)
                     .map_err(|error| self.err(error))?;
                 self.builder
                     .build_unconditional_branch(store_join)
@@ -13053,6 +13074,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
         }
         let ptr_t = self.ctx.ptr_type(AddressSpace::default());
         let i64t = self.ctx.i64_type();
+        let combine_chunks = self.callable_preflight.chunk_sums.contains(generated_id);
         let virtual_source = matches!(source, ParallelSource::VirtualChunks { .. });
         let mut context_fields: Vec<BasicTypeEnum<'c>> = Vec::with_capacity(capture_tys.len() + usize::from(virtual_source) * 2);
         if virtual_source {
@@ -13149,7 +13171,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
         };
         self.builder.build_unconditional_branch(head).map_err(|e| self.err(e))?;
 
-        // head: i = phi [start, entry], [i+1, cont/body]; enter while i < end. Filter kernels
+        // Enter while i < end. Advance to end for a certified sum, i+1 otherwise. Filter kernels
         // also carry a stable survivor/output index for the current range.
         self.builder.position_at_end(head);
         let phi = self.builder.build_phi(i64t, "i").map_err(|e| self.err(e))?;
@@ -13195,37 +13217,57 @@ impl<'c, 'a> FnGen<'c, 'a> {
             }
             ParallelSource::Materialized(_) => {
                 let in_p = unsafe {
-                    self.builder.build_in_bounds_gep(in_ty, in_base, &[i], "in.elem").map_err(|e| self.err(e))?
+                    self.builder.build_in_bounds_gep(element_storage_type(self.ctx, in_ty), in_base, &[i], "in.elem").map_err(|e| self.err(e))?
                 };
-                self.builder.build_load(in_ty, in_p, "x").map_err(|e| self.err(e))?
+                self.load_element(in_ty, in_p, "x")?.0
             }
             ParallelSource::VirtualChunks { elem, .. } => {
                 let width = virtual_width.ok_or_else(|| self.err("virtual chunks kernel is missing its width"))?;
                 let element_count = virtual_element_count.ok_or_else(|| self.err("virtual chunks kernel is missing its element count"))?;
                 let physical_ty = self.llvm_type(*elem);
-                let product = self
-                    .call_overflow_intrinsic("llvm.umul.with.overflow", i64t, i, width)?
-                    .into_struct_value();
-                let chunk_start = self.builder.build_extract_value(product, 0, "chunks.start").map_err(|e| self.err(e))?.into_int_value();
-                let start_overflow = self.builder.build_extract_value(product, 1, "chunks.start.overflow").map_err(|e| self.err(e))?.into_int_value();
-                let start_negative = self.builder.build_int_compare(IntPredicate::SLT, chunk_start, i64t.const_zero(), "chunks.start.negative").map_err(|e| self.err(e))?;
-                let start_past_end = self.builder.build_int_compare(IntPredicate::UGT, chunk_start, element_count, "chunks.start.past.end").map_err(|e| self.err(e))?;
-                let invalid = self.builder.build_or(start_overflow, start_negative, "chunks.start.invalid").map_err(|e| self.err(e))?;
-                let invalid = self.builder.build_or(invalid, start_past_end, "chunks.start.invalid").map_err(|e| self.err(e))?;
-                self.guard_allocation_size_in(kernel, invalid)?;
+                let elem_size = i64t.const_int(self.element_allocation_size(physical_ty), false);
+                let checked_start = |index| -> Result<_, CodegenError> {
+                    let product = self
+                        .call_overflow_intrinsic("llvm.umul.with.overflow", i64t, index, width)?
+                        .into_struct_value();
+                    let chunk_start = self.builder.build_extract_value(product, 0, "chunks.start").map_err(|e| self.err(e))?.into_int_value();
+                    let start_overflow = self.builder.build_extract_value(product, 1, "chunks.start.overflow").map_err(|e| self.err(e))?.into_int_value();
+                    let start_negative = self.builder.build_int_compare(IntPredicate::SLT, chunk_start, i64t.const_zero(), "chunks.start.negative").map_err(|e| self.err(e))?;
+                    let start_past_end = self.builder.build_int_compare(IntPredicate::UGT, chunk_start, element_count, "chunks.start.past.end").map_err(|e| self.err(e))?;
+                    let invalid = self.builder.build_or(start_overflow, start_negative, "chunks.start.invalid").map_err(|e| self.err(e))?;
+                    let invalid = self.builder.build_or(invalid, start_past_end, "chunks.start.invalid").map_err(|e| self.err(e))?;
+                    self.guard_allocation_size_in(kernel, invalid)?;
 
-                let remaining = self.builder.build_int_sub(element_count, chunk_start, "chunks.remaining").map_err(|e| self.err(e))?;
+                    let byte_product = self
+                        .call_overflow_intrinsic("llvm.umul.with.overflow", i64t, chunk_start, elem_size)?
+                        .into_struct_value();
+                    let byte_offset = self.builder.build_extract_value(byte_product, 0, "chunks.byte.offset").map_err(|e| self.err(e))?.into_int_value();
+                    let byte_overflow = self.builder.build_extract_value(byte_product, 1, "chunks.byte.overflow").map_err(|e| self.err(e))?.into_int_value();
+                    let byte_negative = self.builder.build_int_compare(IntPredicate::SLT, byte_offset, i64t.const_zero(), "chunks.byte.negative").map_err(|e| self.err(e))?;
+                    let invalid = self.builder.build_or(byte_overflow, byte_negative, "chunks.byte.invalid").map_err(|e| self.err(e))?;
+                    self.guard_allocation_size_in(kernel, invalid)?;
+                    Ok((chunk_start, byte_offset))
+                };
+                let (chunk_start, byte_offset) = checked_start(i)?;
+                // The range is nonempty here. Check both endpoint offsets before forming
+                // any pointer. Even for a valid short tail, end * width may exceed i64.
+                let last = if combine_chunks {
+                    let index = self.builder.build_int_sub(end, i64t.const_int(1, false), "chunks.last").map_err(|e| self.err(e))?;
+                    checked_start(index)?.0
+                } else {
+                    chunk_start
+                };
+                let remaining = self.builder.build_int_sub(element_count, last, "chunks.remaining").map_err(|e| self.err(e))?;
                 let short = self.builder.build_int_compare(IntPredicate::ULT, remaining, width, "chunks.short").map_err(|e| self.err(e))?;
                 let chunk_len = self.builder.build_select(short, remaining, width, "chunks.len").map_err(|e| self.err(e))?.into_int_value();
-                let elem_size = i64t.const_int(self.element_allocation_size(physical_ty), false);
-                let byte_product = self
-                    .call_overflow_intrinsic("llvm.umul.with.overflow", i64t, chunk_start, elem_size)?
-                    .into_struct_value();
-                let byte_offset = self.builder.build_extract_value(byte_product, 0, "chunks.byte.offset").map_err(|e| self.err(e))?.into_int_value();
-                let byte_overflow = self.builder.build_extract_value(byte_product, 1, "chunks.byte.overflow").map_err(|e| self.err(e))?.into_int_value();
-                let byte_negative = self.builder.build_int_compare(IntPredicate::SLT, byte_offset, i64t.const_zero(), "chunks.byte.negative").map_err(|e| self.err(e))?;
-                let invalid = self.builder.build_or(byte_overflow, byte_negative, "chunks.byte.invalid").map_err(|e| self.err(e))?;
-                self.guard_allocation_size_in(kernel, invalid)?;
+                let chunk_len = if combine_chunks {
+                    // Positive width gives start <= last. Adding at most count - last
+                    // keeps the combined length within count - start.
+                    let prefix = self.builder.build_int_sub(last, chunk_start, "chunks.prefix").map_err(|e| self.err(e))?;
+                    self.builder.build_int_add(prefix, chunk_len, "chunks.range.len").map_err(|e| self.err(e))?
+                } else {
+                    chunk_len
+                };
                 let chunk_ptr = unsafe {
                     self.builder.build_gep(self.ctx.i8_type(), in_base, &[byte_offset], "chunks.ptr").map_err(|e| self.err(e))?
                 };
@@ -13400,9 +13442,9 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     .ok_or_else(|| self.err("par_map function must return a value"))?;
                 let out_index = output_index_phi.expect("filter scatter output index").as_basic_value().into_int_value();
                 let out_p = unsafe {
-                    self.builder.build_in_bounds_gep(out_ty, out_base, &[out_index], "out.elem").map_err(|e| self.err(e))?
+                    self.builder.build_in_bounds_gep(element_storage_type(self.ctx, out_ty), out_base, &[out_index], "out.elem").map_err(|e| self.err(e))?
                 };
-                self.builder.build_store(out_p, r).map_err(|e| self.err(e))?;
+                self.builder.build_store(out_p, self.stored_element(r)?).map_err(|e| self.err(e))?;
             }
             self.builder
                 .build_unconditional_branch(cont.expect("filter continuation block"))
@@ -13487,11 +13529,15 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 acc_phi.add_incoming(&[(&next_acc, body_end)]);
             } else {
                 let out_p = unsafe {
-                    self.builder.build_in_bounds_gep(out_ty, out_base, &[i], "out.elem").map_err(|e| self.err(e))?
+                    self.builder.build_in_bounds_gep(element_storage_type(self.ctx, out_ty), out_base, &[i], "out.elem").map_err(|e| self.err(e))?
                 };
-                self.builder.build_store(out_p, r).map_err(|e| self.err(e))?;
+                self.builder.build_store(out_p, self.stored_element(r)?).map_err(|e| self.err(e))?;
             }
-            let next = self.builder.build_int_add(i, i64t.const_int(1, false), "next").map_err(|e| self.err(e))?;
+            let next = if combine_chunks {
+                end
+            } else {
+                self.builder.build_int_add(i, i64t.const_int(1, false), "next").map_err(|e| self.err(e))?
+            };
             phi.add_incoming(&[(&next, body_end)]);
             self.builder.build_unconditional_branch(head).map_err(|e| self.err(e))?;
         }
@@ -13718,7 +13764,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 }
                 Stmt::StoreIndex(slot, idx, op) => {
                     let ep = self.elem_ptr(*slot, idx)?;
-                    let val = self.operand(op)?;
+                    let val = self.stored_element(self.operand(op)?)?;
                     self.builder.build_store(ep, val).map_err(|e| self.err(e))?;
                 }
                 Stmt::StoreConstArray { slot, elems, elem } => {
@@ -13790,7 +13836,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     // the stored value's type (opaque pointers, so the ptr carries none).
                     let p = self.operand(ptr)?.into_pointer_value();
                     let index = self.operand(idx)?.into_int_value();
-                    let val = self.operand(op)?;
+                    let val = self.stored_element(self.operand(op)?)?;
                     let p = self.element_storage_base(val.get_type(), p)?;
                     let ep = unsafe {
                         self.builder
@@ -13806,7 +13852,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     // load. `alias.scope = {out}`, `noalias = {in}`.
                     let p = self.operand(ptr)?.into_pointer_value();
                     let idx = self.operand(index)?.into_int_value();
-                    let val = self.operand(value)?;
+                    let val = self.stored_element(self.operand(value)?)?;
                     let p = self.element_storage_base(val.get_type(), p)?;
                     let ep = unsafe {
                         self.builder
@@ -13867,9 +13913,9 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     );
                     let idx_v = self.operand(index)?.into_int_value();
                     let ep = unsafe {
-                        self.builder.build_in_bounds_gep(fty, col_base, &[idx_v], "colelem").map_err(|e| self.err(e))?
+                        self.builder.build_in_bounds_gep(element_storage_type(self.ctx, fty), col_base, &[idx_v], "colelem").map_err(|e| self.err(e))?
                     };
-                    let val = self.operand(value)?;
+                    let val = self.stored_element(self.operand(value)?)?;
                     self.builder.build_store(ep, val).map_err(|e| self.err(e))?;
                 }
                 Stmt::ArenaEnd(op) => {
@@ -15657,9 +15703,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
             Rvalue::Index(slot, idx) => {
                 let ep = self.elem_ptr(*slot, idx)?;
                 let ty = self.llvm_type(result_ty);
-                self.builder
-                    .build_load(ty, ep, "idx")
-                    .map_err(|e| self.err(e))?
+                self.load_element(ty, ep, "idx")?.0
             }
             Rvalue::IndexField(slot, idx, path) => {
                 let ep = self.elem_field_ptr(*slot, idx, path)?;
@@ -15849,7 +15893,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 );
                 let index = self.operand(index)?.into_int_value();
                 let ep = unsafe {
-                    self.builder.build_in_bounds_gep(fty, col_base, &[index], "colelem").map_err(|e| self.err(e))?
+                    self.builder.build_in_bounds_gep(element_storage_type(self.ctx, fty), col_base, &[index], "colelem").map_err(|e| self.err(e))?
                 };
                 let ty = abi_type(
                     self.ctx,
@@ -15858,9 +15902,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     self.enum_types,
                     self.tagged_types,
                 );
-                self.builder
-                    .build_load(ty, ep, "idxcol")
-                    .map_err(|e| self.err(e))?
+                self.load_element(ty, ep, "idxcol")?.0
             }
             // `s[index]` — gather a whole struct from a soa: load every column's element at `index`
             // and build the struct aggregate (the multi-column counterpart of `IndexColumn`).
@@ -15886,9 +15928,9 @@ impl<'c, 'a> FnGen<'c, 'a> {
                         self.tagged_types,
                     );
                     let ep = unsafe {
-                        self.builder.build_in_bounds_gep(fty, col_base, &[index], "gcolelem").map_err(|e| self.err(e))?
+                        self.builder.build_in_bounds_gep(element_storage_type(self.ctx, fty), col_base, &[index], "gcolelem").map_err(|e| self.err(e))?
                     };
-                    let val = self.builder.build_load(fty, ep, "gload").map_err(|e| self.err(e))?;
+                    let val = self.load_element(fty, ep, "gload")?.0;
                     // Column `f` is logical (soa layout is declaration-ordered); insert it at its
                     // physical slot in the reordered AoS struct aggregate.
                     acc = self.builder.build_insert_value(acc, val, self.pfield(*struct_id, f as u32), "ginsert").map_err(|e| self.err(e))?.into_struct_value();
@@ -17310,11 +17352,8 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 if self.element_allocation_size(element) == 0 {
                     element.const_zero()
                 } else {
-                    let loaded = self.builder.build_load(element, address, "builder.copy")
-                        .map_err(|error| self.err(error))?;
-                    loaded.as_instruction_value()
-                        .ok_or_else(|| self.err("builder copy is not a load"))?
-                        .set_alignment(1).map_err(|error| self.err(error))?;
+                    let (loaded, inst) = self.load_element(element, address, "builder.copy")?;
+                    inst.set_alignment(1).map_err(|error| self.err(error))?;
                     loaded
                 }
             }
@@ -19792,13 +19831,11 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 let index = self.operand(idx)?.into_int_value();
                 let ep = unsafe {
                     self.builder
-                        .build_in_bounds_gep(ty, ptr, &[index], "slcidx")
+                        .build_in_bounds_gep(element_storage_type(self.ctx, ty), ptr, &[index], "slcidx")
                         .map_err(|e| self.err(e))?
                 };
-                let load = self.builder.build_load(ty, ep, "slcload").map_err(|e| self.err(e))?;
-                if let Some(instruction) = load.as_instruction_value() {
-                    self.tag_view_element_access(instruction, physical_ty)?;
-                }
+                let (load, inst) = self.load_element(ty, ep, "slcload")?;
+                self.tag_view_element_access(inst, physical_ty)?;
                 load
             }
             Rvalue::SliceIndexNoalias { slice, index, scope } => {
@@ -19822,16 +19859,13 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 let idx = self.operand(index)?.into_int_value();
                 let ep = unsafe {
                     self.builder
-                        .build_in_bounds_gep(ty, ptr, &[idx], "slcidx")
+                        .build_in_bounds_gep(element_storage_type(self.ctx, ty), ptr, &[idx], "slcidx")
                         .map_err(|e| self.err(e))?
                 };
-                let load = self.builder.build_load(ty, ep, "slcload").map_err(|e| self.err(e))?;
+                let (load, inst) = self.load_element(ty, ep, "slcload")?;
                 let (in_list, out_list) = self.alias_scope_lists(*scope);
                 let scope_kind = self.ctx.get_kind_id("alias.scope");
                 let noalias_kind = self.ctx.get_kind_id("noalias");
-                let inst = load
-                    .as_instruction_value()
-                    .ok_or_else(|| self.err("slice load is not an instruction"))?;
                 inst.set_metadata(in_list, scope_kind).map_err(|_| self.err("set alias.scope"))?;
                 inst.set_metadata(out_list, noalias_kind).map_err(|_| self.err("set noalias"))?;
                 load
@@ -20534,15 +20568,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 self.ctx.ptr_type(AddressSpace::default()).into()
             }
             Ty::Fn(_) => closure_struct_type(self.ctx).into(),
-            Ty::Array(s, n) => scalar_type(
-                self.ctx,
-                scalar_to_ty(s),
-                self.struct_types,
-                self.enum_types,
-                self.tagged_types,
-            )
-            .array_type(n)
-            .into(),
+            Ty::Array(..) => abi_type(self.ctx, ty, self.struct_types, self.enum_types, self.tagged_types),
             Ty::StructArray(id, n) => self.struct_types[id as usize].array_type(n).into(),
             Ty::Slice(_) | Ty::Soa(_) | Ty::Str | Ty::String | Ty::DynArray(_)
             | Ty::DynVecArray(..) | Ty::DynMaskArray(..) | Ty::DynFixedArray(..)
@@ -21063,6 +21089,40 @@ impl<'c, 'a> FnGen<'c, 'a> {
             .map_err(|e| self.err(e))?
             .into_struct_value()
             .into())
+    }
+
+    fn stored_element(&self, value: BasicValueEnum<'c>) -> Result<BasicValueEnum<'c>, CodegenError> {
+        if let BasicValueEnum::IntValue(v) = value
+            && v.get_type() == self.ctx.bool_type()
+        {
+            return self.builder
+                .build_int_z_extend(v, self.ctx.i8_type(), "elem.bool.byte")
+                .map(Into::into)
+                .map_err(|e| self.err(e));
+        }
+        Ok(value)
+    }
+
+    // Return the actual load separately. Alignment, TBAA and scoped alias
+    // metadata belong on the memory operation, never the SSA conversion.
+    fn load_element(
+        &self,
+        ty: BasicTypeEnum<'c>,
+        ptr: PointerValue<'c>,
+        name: &str,
+    ) -> Result<(BasicValueEnum<'c>, inkwell::values::InstructionValue<'c>), CodegenError> {
+        let storage = element_storage_type(self.ctx, ty);
+        let load = self.builder.build_load(storage, ptr, name).map_err(|e| self.err(e))?;
+        let inst = load.as_instruction_value().ok_or_else(|| self.err("expected an element load"))?;
+        let value = if storage == ty {
+            load
+        } else {
+            self.builder
+                .build_int_truncate(load.into_int_value(), self.ctx.bool_type(), "elem.bool")
+                .map_err(|e| self.err(e))?
+                .into()
+        };
+        Ok((value, inst))
     }
 
     /// Zero-stride arrays have a logical prefix but may have no payload pointer. Materialize
@@ -21823,7 +21883,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
             }
             // Int / Bool / Char — all lower to an LLVM integer of the element width.
             _ => {
-                let it = int_type(self.ctx, elem);
+                let it = if elem == Ty::Bool { self.ctx.i8_type() } else { int_type(self.ctx, elem) };
                 let signed = is_signed(elem);
                 let vals: Vec<_> = elems
                     .iter()
@@ -25522,17 +25582,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 .build_gep(self.ctx.i8_type(), data, &[byte_offset], "ab.destination")
                 .map_err(|error| self.err(error))?
         };
-        // LLVM `store i1` leaves the high seven bits of its one-byte memory slot unspecified.
-        // The runtime fallback writes a canonical 0/1 byte, and byte-oriented consumers read the
-        // full slot, so preserve that representation on the fast edge as well.
-        let stored_value = if scalar == Ty::Bool {
-            self.builder
-                .build_int_z_extend(value.into_int_value(), self.ctx.i8_type(), "ab.bool.byte")
-                .map_err(|error| self.err(error))?
-                .into()
-        } else {
-            value
-        };
+        let stored_value = self.stored_element(value)?;
         self.builder
             .build_store(destination, stored_value)
             .map_err(|error| self.err(error))?;
@@ -26159,6 +26209,9 @@ impl<'c, 'a> FnGen<'c, 'a> {
         }
         let element_ty = align_sema::shared_index_element_type(base_ty)
             .ok_or_else(|| self.err("borrowed element place base is not an ordinary array or slice"))?;
+        if element_ty == Ty::Bool {
+            return Err(self.err("boolean array elements cannot supply scalar borrow pointers"));
+        }
         let selected = if place.field_path.is_empty() {
             element_ty
         } else {
@@ -28776,6 +28829,39 @@ fn main() -> i32 {
         ] {
             assert_borrowed_element_guard_rejects_mutations(source);
         }
+
+        // Retype the caller, length witness and callee together so the guard stays valid.
+        let mut forged = mir(
+            "fn inspect(borrow value: string) -> i64 = 0\n\
+             fn use(borrow records: [string; 2]) -> i64 = inspect(records[0])\n\
+             fn main() -> i32 = 0\n",
+        );
+        let array = Ty::Array(Scalar::Bool, 2);
+        let place = borrowed_element_place_mut(&mut forged);
+        place.base.ty = array;
+        place.element_ty = Ty::Bool;
+        for function in &mut forged.fns {
+            match function.name.as_str() {
+                "inspect" => function.slots[0] = Ty::Bool,
+                "use" => function.slots[0] = array,
+                _ => continue,
+            }
+            for statement in function.blocks.iter_mut().flat_map(|block| &mut block.stmts) {
+                if let Stmt::Let(_, Rvalue::SliceLen(Operand::BorrowedPlace(base))) = statement {
+                    base.ty = array;
+                }
+            }
+        }
+        let invalid_call = "callable target invalid:696e7370656374";
+        assert_lowering(
+            validate_thin_partition_program(&forged, &[]).expect_err("borrow must fail at preflight"),
+            invalid_call,
+        );
+        assert_lowering(
+            emit_llvm_ir(&forged, &BuildTarget::Baseline, Profile::Release, false, &[], None)
+                .expect_err("a byte-backed element cannot be borrowed as a scalar bool"),
+            invalid_call,
+        );
     }
 
     fn assert_borrowed_element_guard_rejects_mutations(source: &str) {
@@ -33995,7 +34081,7 @@ fn main() -> i32 = 0
 
     #[test]
     fn builder_copy_read_native_layout() -> Result<(), &'static str> {
-        for (element, load) in [("bool", "load i1"), ("u8", "load i8"),
+        for (element, load) in [("bool", "load i8"), ("u8", "load i8"),
             ("i16", "load i16"), ("i64", "load i64"), ("f32", "load float"),
             ("vec4<i32>", "load <4 x i32>"), ("mask4<i32>", "load <4 x i1>"),
             ("Row", "load %Row"), ("[i64; 2]", "load [2 x i64]")] {
@@ -34003,6 +34089,9 @@ fn main() -> i32 = 0
             let ir = emit_llvm_ir(&base, &BuildTarget::Baseline, Profile::Release, false, &[], None).map_err(|_| "read layout")?;
             assert!(ir.contains("call ptr @align_rt_array_builder_at("), "{element}: {ir}");
             assert!(ir.lines().any(|line| line.contains(load) && line.contains("align 1")), "{element}: {ir}");
+            if element == "bool" {
+                assert!(ir.contains("builder.copy = load i8") && ir.contains("trunc i8 %builder.copy to i1"), "{ir}");
+            }
         }
         let zero = mir("Zero { value: [i64; 0] }\nfn query(borrow b: array_builder<Zero>) -> Zero = b[0]\nfn main() {}");
         let ir = emit_llvm_ir(&zero, &BuildTarget::Baseline, Profile::Release, false, &[], None).map_err(|_| "zero read")?;
@@ -37757,6 +37846,44 @@ fn main() -> i32 = 0
         ] {
             assert!(valid.is_ok(), "valid batch read rejected: {valid:?}");
         }
+        // Both readers supply Option<bool>. Follow the column payload separately from the bitmap.
+        let option = Ty::Option(Scalar::Bool);
+        for field in [Ty::Bool, option] {
+            let mut flags = row.clone();
+            flags.fields[0].ty = field;
+            let append = codegen_program(
+                vec![
+                    Stmt::Let(0, Rvalue::ColumnBatchCreate {
+                        max_rows: Operand::Const(Const::Int(1, i64_ty)),
+                        struct_id: 0,
+                    }),
+                    Stmt::Let(1, Rvalue::OptionSome(Operand::Const(Const::Bool(true)))),
+                    Stmt::Let(2, Rvalue::ColumnBatchAppend {
+                        payload: Operand::Value(0),
+                        inputs: vec![ColumnBatchInput::Scalar(Operand::Value(1))],
+                        struct_id: 0,
+                    }),
+                    Stmt::ColumnBatchDrop { payload: Operand::Value(0), struct_id: 0 },
+                ],
+                vec![Ty::Raw, option, i32_ty],
+                vec![],
+                vec![flags.clone()],
+                vec![],
+                vec![],
+            ).unwrap_or_else(|error| panic!("batch append {field:?}: {error}"));
+            assert!(
+                append.contains("%elem.bool.byte = zext i1 %batch.scalar.value to i8")
+                    && append.contains("store i8 %elem.bool.byte, ptr %batch.append.element, align 1"),
+                "noncanonical batch append {field:?}: {append}"
+            );
+            let read = batch_read(false, "pkg.db$batch$S3_Row", flags)
+                .unwrap_or_else(|error| panic!("batch row {field:?}: {error}"));
+            assert!(
+                read.contains("%batch.row.value = load i8, ptr %batch.row.element, align 1")
+                    && read.contains("trunc i8 %batch.row.value to i1"),
+                "noncanonical batch row {field:?}: {read}"
+            );
+        }
         for malformed in [
             batch_read(false, "pkg.db$batch$S5_Other", row.clone()),
             batch_read(true, "pkg.db$batch$S5_Other", row.clone()),
@@ -39789,6 +39916,70 @@ fn main() -> i32 = 0
         )
         .expect_err("par_map metadata must reject a direct region capability before publication");
         assert_lowering(par_error, "callable metadata invalid:InvalidGraph");
+    }
+
+    #[test]
+    fn chunk_sum_kernel_only_combines_proved_local_definitions() -> Result<(), CodegenError> {
+        let src = "fn total(xs: slice<i64>) -> i64 = xs.sum()\n\
+                   fn run(xs: slice<i64>, w: i64) -> i64 {\n\
+                     a := xs.chunks(w).par_map(total).sum()\n\
+                     b := xs.chunks(3).par_map(total).sum()\n\
+                     return a + b\n}\n";
+        let p = mir(src);
+        let text = emit_llvm_ir(&p, &BuildTarget::Baseline, Profile::Release, false, &[], None)?;
+        assert_eq!(text.matches("define private void @\"align_gen$par$1$").count(), 1);
+        let (before, _) = text.split_once("%chunks.ptr = getelementptr i8")
+            .unwrap_or_else(|| panic!("missing range pointer: {text}"));
+        assert_eq!(before.matches("br i1 %chunks.byte.invalid").count(), 2);
+        assert_eq!(before.matches("br i1 %chunks.start.invalid").count(), 2);
+        assert!(text.contains("%chunks.range.len = add i64") && text.contains("%chunks.last = sub i64 %4, 1"));
+        assert!(text.contains("%i = phi i64 [ %3, %entry ], [ %4,"));
+        let ordinary = ir(&src.replace("xs.sum()", "xs.sum() + 1"));
+        assert!(!ordinary.contains("chunks.range.len") && ordinary.contains("%next = add i64 %i, 1"));
+
+        // Declaration-only and transported callbacks must not affect the caller's cache key.
+        let plan = |program: &Program, scope: ModuleScope<'_>| {
+            callable_preflight(program, &[], callable_declarations(program)?, scope)
+        };
+        let mut unit = p.clone();
+        unit.fns[0].exportable = true;
+        assert_eq!(plan(&unit, ModuleScope::Whole)?.chunk_sums.len(), 1);
+        unit.fns[0].available_externally = true;
+        assert!(plan(&unit, ModuleScope::Whole)?.chunk_sums.is_empty());
+        let total = unit.fns.remove(0);
+        unit.imported_fns.push(align_mir::ImportedFn {
+            name: total.name.clone(), params: vec![total.slots[0]], param_modes: total.param_modes,
+            ret: total.ret, return_borrow: total.return_borrow, return_region: total.return_region,
+            return_cleanup: total.return_cleanup,
+            drop_state_effects: vec![hir::DropStateEffect::NotApplicable],
+            mutable_view_effect: None, producer_certified: true,
+        });
+        assert!(plan(&unit, ModuleScope::Whole)?.chunk_sums.is_empty());
+        let descriptor = |f: &Function| -> Result<_, CodegenError> {
+            Ok(ThinPeerDeclaration {
+                logical: f.name.clone(), abi: partition_function_abi(f, &p)?,
+                symbol: format!("__align_unit${}", f.name), linkage: ThinFunctionLinkage::UnitLocal,
+            })
+        };
+        let thin = plan(&p, ModuleScope::Function {
+            selected: &p.fns[1].name, definition: &descriptor(&p.fns[1])?, peers: &[descriptor(&p.fns[0])?],
+        })?;
+        assert_eq!(thin.generated_names.len(), 1);
+        assert!(thin.chunk_sums.is_empty());
+
+        // The first site must not authorize reuse for a malformed second site.
+        let mut bad = p;
+        let mut sites = bad.fns[1].blocks.iter_mut().flat_map(|b| &mut b.stmts)
+            .filter_map(|s| match s {
+                Stmt::Let(_, Rvalue::ParMapReduce { src, .. }) => Some(src),
+                _ => None,
+            });
+        let Some(ParallelSource::VirtualChunks { width, .. }) = sites.nth(1).map(Box::as_mut) else {
+            panic!("expected two virtual reductions");
+        };
+        *width = Operand::Const(Const::Bool(true));
+        assert!(plan(&bad, ModuleScope::Whole).is_err());
+        Ok(())
     }
 
     #[test]
@@ -42582,6 +42773,10 @@ fn main() -> i32 = 0
             "fn main() -> i32 {\n\
                b := builder()\n\
                b.write(\"x\")\n\
+               b.write(\"y\")\n\
+               b.write(\"n=\")\n\
+               b.write_int(7)\n\
+               b.write(\".\")\n\
                before := b.len()\n\
                s := b.to_string()\n\
                mut a: array_builder<i64> := array_builder()\n\
@@ -42591,6 +42786,8 @@ fn main() -> i32 = 0
                return (before + count + s.len() + xs.len()) as i32\n\
              }\n",
         );
+        assert!(out.contains("call void @align_rt_builder_write_pair("), "{out}");
+        assert!(out.contains("call void @align_rt_builder_write_str_int_str("), "{out}");
         assert!(out.contains("call ptr @align_rt_builder_init_stack("), "local builder should use stack init:\n{out}");
         assert!(
             out.contains("call { ptr, i64 } @align_rt_builder_into_string_stack("),
@@ -42742,31 +42939,28 @@ fn main() -> i32 = 0
     }
 
     #[test]
-    fn stack_header_reassignment_reuses_storage_after_drop() {
-        let out = ir(
-            "fn main() -> i32 {\n\
-               mut b := builder()\n\
-               b.write(\"old\")\n\
-               b = builder()\n\
-               b.write(\"new\")\n\
-               return 0\n\
-             }\n",
-        );
-        assert_eq!(
-            out.matches("alloca [64 x i8], align 16").count(),
-            1,
-            "one local must reuse one header buffer:\n{out}"
-        );
-        assert_eq!(
-            out.matches("call ptr @align_rt_builder_init_stack(").count(),
-            2,
-            "both assignments must initialize the reusable header:\n{out}"
-        );
-        assert!(
-            out.matches("call void @align_rt_builder_free_stack(").count() >= 2,
-            "the old value and final unfinished value must both be dropped in place:\n{out}"
-        );
-        assert!(!out.contains("call ptr @align_rt_builder_new("), "reassignment must not fall back to Box:\n{out}");
+    fn stack_header_reassignment_keeps_live_storage_distinct() {
+        let out = ir(r#"fn main() {
+            mut b := builder(8)
+            b.write("ol")
+            b.write("d")
+            b = builder(16)
+            b.write("new")
+            print(b.to_string())
+            mut nums: array_builder<i64> := array_builder(2)
+            nums.push(1)
+            nums = array_builder(3)
+            nums.push(2)
+            print(nums.build().len())
+        }"#);
+        assert!(out.contains("call void @align_rt_builder_write_pair("), "{out}");
+        for family in ["builder", "array_builder"] {
+            assert_eq!(out.matches(&format!("call ptr @align_rt_{family}_new(")).count(), 2, "{out}");
+            assert!(out.contains(&format!("call void @align_rt_{family}_free(")), "{out}");
+            assert!(!out.contains(&format!("call ptr @align_rt_{family}_init_stack(")), "{out}");
+        }
+        assert!(out.contains("call { ptr, i64 } @align_rt_builder_into_string("), "{out}");
+        assert!(out.contains("call { ptr, i64 } @align_rt_array_builder_build("), "{out}");
     }
 
     #[test]
@@ -42979,7 +43173,7 @@ fn main() -> i32 = 0
         assert!(!sf.contains("memory("), "str_find (memchr dispatch cache) must not claim a memory effect:\n{sf}");
 
         // PathExt's memrchr2 also reaches the x86 dispatch cache. Base/Dir remain
-        // scalar argument-only readers. All three return an input subview, so
+        // argument-only readers. All three return an input subview, so
         // readonly remains valid but captures(none) would misdescribe the result.
         for (sym, argument_only) in [
             ("align_rt_path_base", true),

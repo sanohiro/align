@@ -2250,7 +2250,7 @@ unsafe fn fs_read_view_impl(path: *const u8, path_len: i64, arena: *mut Arena, o
                     }
                 }
                 // Register on the arena for bulk `munmap` at arena end (every exit path).
-                unsafe { (*arena).maps.push((addr, len_u)) };
+                unsafe { (*arena).resources.push(ArenaResource::Mapping(addr, len_u)) };
                 unsafe { *out = AlignStr { ptr: addr as *const u8, len: len_z as i64 } };
                 // The fd can close now — the mapping keeps the file alive on its own (POSIX).
                 return 0;
@@ -2386,9 +2386,38 @@ pub unsafe extern "C" fn align_rt_chunks(src: *const u8, src_len: i64, n: i64, e
     AlignStr { ptr: buf as *const u8, len: count }
 }
 
-/// A process-lifetime FIFO pool shared by data-parallel operations and tasks.
-/// Start workers on demand up to `available_parallelism`, then reuse them.
-type ParJob = Box<dyn FnOnce() + Send + 'static>;
+// A helper consumes one reference to the shared descriptor. Keep dispatch
+// on the submitted type so a map-only executable need not link task code.
+type ParJob = std::sync::Arc<dyn ParWork>;
+
+trait ParWork: Send + Sync {
+    fn execute(self: std::sync::Arc<Self>, workers: usize);
+}
+
+impl ParWork for ParMapWork {
+    fn execute(self: std::sync::Arc<Self>, _workers: usize) {
+        drain_par_map(&self);
+    }
+}
+
+impl ParWork for TgGeneration {
+    fn execute(self: std::sync::Arc<Self>, workers: usize) {
+        self.run(true, workers);
+    }
+}
+
+#[cfg(test)]
+fn test_job<F: FnOnce() + Send + 'static>(job: F) -> ParJob {
+    // Tests can submit an arbitrary single-use closure, including a channel receiver.
+    struct Once<F>(std::sync::Mutex<F>);
+    impl<F: FnOnce() + Send> ParWork for Once<F> {
+        fn execute(self: std::sync::Arc<Self>, _workers: usize) {
+            let job = std::sync::Arc::into_inner(self).expect("unique test job").0.into_inner().unwrap();
+            job();
+        }
+    }
+    std::sync::Arc::new(Once(std::sync::Mutex::new(job)))
+}
 
 #[derive(Default)]
 struct ParQueue {
@@ -2411,6 +2440,8 @@ impl ParQueue {
     }
 }
 
+/// A process-lifetime FIFO pool shared by data-parallel operations and tasks.
+/// Start workers on demand up to `available_parallelism`, then reuse them.
 struct ParPool {
     limit: usize,
     queue: std::sync::Mutex<ParQueue>,
@@ -2440,6 +2471,11 @@ impl ParPool {
             #[cfg(feature = "task-group-probe")]
             panicked: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    // Each queued helper owns exactly one reference to the same descriptor.
+    fn submit_helpers<T: ParWork + 'static>(&'static self, work: &std::sync::Arc<T>, count: usize) {
+        self.submit_many((0..count).map(|_| -> ParJob { work.clone() }));
     }
 
     /// Publish a batch and account for all queued and running work under the
@@ -2481,10 +2517,7 @@ impl ParPool {
             };
             queue.busy += 1;
             drop(queue);
-            #[cfg(feature = "task-group-probe")]
             self.run_job(job);
-            #[cfg(not(feature = "task-group-probe"))]
-            job();
             queue = self.queue.lock().unwrap();
             queue.busy -= 1;
         }
@@ -2511,9 +2544,14 @@ impl ParPool {
         !self.panicked.load(Ordering::Acquire)
     }
 
+    #[cfg(not(feature = "task-group-probe"))]
+    fn run_job(&self, job: ParJob) {
+        job.execute(self.limit);
+    }
+
     #[cfg(feature = "task-group-probe")]
     fn run_job(&self, job: ParJob) {
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || job.execute(self.limit)));
         if result.is_err() {
             // Pool jobs are detached, so there is no caller to which this panic can be resumed.
             // Keep the measurement-only worker alive so queued jobs still drain; `wait_idle`
@@ -2838,10 +2876,7 @@ fn run_par_map_ranges_with_output(
         barrier: std::sync::Mutex::new(ParMapBarrier { remaining: nchunks, waiting: false, panic: None }),
         complete: std::sync::Condvar::new(),
     });
-    pool.submit_many((0..nchunks - 1).map(|_| {
-        let work = work.clone();
-        Box::new(move || drain_par_map(&work)) as ParJob
-    }));
+    pool.submit_helpers(&work, nchunks - 1);
     drain_par_map(&work);
 
     let mut state = work.barrier.lock().unwrap();
@@ -3173,9 +3208,23 @@ impl BuilderBuf {
     }
 
     fn reserve(&mut self, additional: usize) -> bool {
+        self.reserve_with_slack(additional, 0)
+    }
+
+    #[inline]
+    fn reserve_with_slack(&mut self, additional: usize, slack: usize) -> bool {
+        // Bounded capacity starts at zero and growth clamps it to the limit.
         if self.encode_failed {
             return false;
         }
+        if additional <= self.cap - self.len {
+            return true;
+        }
+        self.grow(additional, slack)
+    }
+
+    #[inline(never)]
+    fn grow(&mut self, additional: usize, slack: usize) -> bool {
         let Some(required) = self.len.checked_add(additional) else {
             panic_abort("builder allocation too large");
         };
@@ -3183,15 +3232,16 @@ impl BuilderBuf {
             self.encode_failed = true;
             return false;
         }
-        if required <= self.cap {
-            return true;
-        }
         let max = isize::MAX as usize;
         if required > max {
             panic_abort("builder allocation too large");
         }
-        let doubled = self.cap.saturating_mul(2).min(max);
-        let desired = required.max(doubled).max(8);
+        let doubled = self.cap.saturating_mul(2).clamp(8, max);
+        let desired = if required >= doubled {
+            required.saturating_add(slack).min(max)
+        } else {
+            doubled
+        };
         let new_cap = self.limit.map_or(desired, |limit| desired.min(limit));
         self.ptr = unsafe { align_rt_realloc(self.ptr, new_cap as i64) };
         self.cap = new_cap;
@@ -3201,6 +3251,14 @@ impl BuilderBuf {
     #[inline]
     fn extend_from_slice(&mut self, bytes: &[u8]) {
         self.append_parts([bytes]);
+    }
+
+    // A large clean run can exceed even twice the current capacity.
+    // Leave room for the closing quote and delimiters on that growth.
+    // Only actual output participates in the sticky limit check.
+    #[inline]
+    fn append_json_tail(&mut self, bytes: &[u8]) {
+        self.append_with_slack([bytes], 4);
     }
 
     #[inline]
@@ -3219,10 +3277,15 @@ impl BuilderBuf {
     // covers every copy, including when the input slices overlap one another.
     #[inline]
     fn append_parts<const N: usize>(&mut self, parts: [&[u8]; N]) {
+        self.append_with_slack(parts, 0);
+    }
+
+    #[inline]
+    fn append_with_slack<const N: usize>(&mut self, parts: [&[u8]; N], slack: usize) {
         let Some(total) = parts.iter().try_fold(0usize, |n, part| n.checked_add(part.len())) else {
             panic_abort("builder allocation too large");
         };
-        if total == 0 || !self.reserve(total) {
+        if total == 0 || !self.reserve_with_slack(total, slack) {
             return;
         }
         let mut end = self.len;
@@ -3984,13 +4047,44 @@ pub unsafe extern "C" fn align_rt_builder_write_f32(b: *mut Builder, x: f32) {
     push_float(&mut b.buf, x);
 }
 
-// Rust Display uses fixed-point spelling for finite f32/f64. A finite JSON writer
-// only needs to detect the decimal point; ordinary IEEE formatting still handles
-// inf/NaN and exponent/alphabetic spellings through push_float.
-fn json_push_finite<T: std::fmt::Display>(buf: &mut BuilderBuf, value: T) {
-    let start = buf.len();
+// Finite Display is fixed-point. Fractional values already have a
+// decimal point. Determine integrality from the original source bits.
+#[inline]
+fn json_push_finite<const FRACTION: u32, const BIAS: u64>(
+    buf: &mut BuilderBuf,
+    value: impl std::fmt::Display,
+    magnitude: u64,
+    negative: bool,
+) {
+    let exponent = magnitude >> FRACTION;
+    let max_exp = BIAS + u64::from(FRACTION);
+    let whole = if exponent < BIAS {
+        if magnitude == 0 && buf.limit.is_none_or(|limit| limit - buf.len >= 4) {
+            buf.extend_from_slice(if negative { b"-0.0" } else { b"0.0" });
+            return;
+        }
+        magnitude == 0
+    } else if exponent > max_exp {
+        // The unit spacing can exceed one. Let Display choose the digits.
+        true
+    } else {
+        let shift = max_exp - exponent;
+        let exact = magnitude & ((1_u64 << shift) - 1) == 0;
+        // A whole value here has only one integer spelling. Keep Display's write
+        // boundaries near the limit. A sign, 16 digits and ".0" fit in 19.
+        if exact && buf.limit.is_none_or(|limit| limit - buf.len >= 19) {
+            let unit = 1_u64 << FRACTION;
+            let significand = unit | (magnitude & (unit - 1));
+            if let Ok(integer) = i64::try_from(significand >> shift) {
+                builder_push_i64(buf, if negative { -integer } else { integer });
+                buf.extend_from_slice(b".0");
+                return;
+            }
+        }
+        exact
+    };
     let _ = std::fmt::Write::write_fmt(buf, format_args!("{value}"));
-    if !buf.encode_failed && !buf.as_slice()[start..].contains(&b'.') {
+    if whole && !buf.encode_failed {
         buf.extend_from_slice(b".0");
     }
 }
@@ -3998,13 +4092,22 @@ fn json_push_finite<T: std::fmt::Display>(buf: &mut BuilderBuf, value: T) {
 #[inline]
 fn json_push_f32(buf: &mut BuilderBuf, value: f32) {
     if buf.failed_limit() { return; }
-    if value.is_finite() { json_push_finite(buf, value); } else { buf.encode_failed = true; }
+    if value.is_finite() {
+        let magnitude = u64::from(value.abs().to_bits());
+        json_push_finite::<23, 127>(buf, value, magnitude, value.is_sign_negative());
+    } else {
+        buf.encode_failed = true;
+    }
 }
 
 #[inline]
 fn json_push_f64(buf: &mut BuilderBuf, value: f64) {
     if buf.failed_limit() { return; }
-    if value.is_finite() { json_push_finite(buf, value); } else { buf.encode_failed = true; }
+    if value.is_finite() {
+        json_push_finite::<52, 1023>(buf, value, value.abs().to_bits(), value.is_sign_negative());
+    } else {
+        buf.encode_failed = true;
+    }
 }
 
 /// Append a finite JSON binary32 value, or mark the private builder failed.
@@ -4053,7 +4156,7 @@ fn json_needs_escape(c: u8) -> bool {
 }
 
 /// Scalar JSON-string body writer, and the differential oracle for the SIMD paths. Copies each clean
-/// run in bulk (`extend_from_slice`) instead of pushing byte by byte, escaping the rare bytes.
+/// run in bulk instead of pushing byte by byte, escaping the rare bytes.
 fn write_json_str_scalar(buf: &mut BuilderBuf, bytes: &[u8]) {
     let mut start = 0;
     for (i, &c) in bytes.iter().enumerate() {
@@ -4070,7 +4173,7 @@ fn write_json_str_scalar(buf: &mut BuilderBuf, bytes: &[u8]) {
         }
     }
     if start < bytes.len() {
-        buf.extend_from_slice(&bytes[start..]);
+        buf.append_json_tail(&bytes[start..]);
     }
 }
 
@@ -4247,7 +4350,7 @@ fn write_json_str_tail(buf: &mut BuilderBuf, bytes: &[u8], mut start: usize, i: 
         j += 1;
     }
     if start < bytes.len() {
-        buf.extend_from_slice(&bytes[start..]);
+        buf.append_json_tail(&bytes[start..]);
     }
 }
 
@@ -5467,19 +5570,16 @@ struct DecodeCtx<'a, D: FieldDst> {
     arena: *mut Arena,
 }
 
-/// Write field `d`'s value into `dst` during the index-driven (Mison-style) decode. `k` is the
-/// colon's position in the structural index `idx`; a `str` value's delimiter quotes are
-/// `idx[k+1]`/`idx[k+2]`, a scalar is parsed from the first non-space byte after the `:`. `fi` is the
-/// field's descriptor index (used by SoA to pick its column). Matches [`parse_object`]'s per-kind
-/// writes exactly.
+/// Decode the value after the record-level colon at byte offset `colon`.
+/// The descriptor index `fi` selects the SoA column. Field writes match
+/// [`parse_object`] for both destinations.
 ///
 /// # Safety
 /// `dst` must resolve to `width` writable bytes for the field.
 #[inline]
 unsafe fn write_field_indexed<D: FieldDst>(
     src: &[u8],
-    idx: &[u32],
-    k: usize,
+    colon: usize,
     fi: usize,
     d: &JsonField,
     dst: &D,
@@ -5488,7 +5588,6 @@ unsafe fn write_field_indexed<D: FieldDst>(
     let kind = (d.tag >> 8) & 0xff;
     let width = field_width(d, kind)?;
     let p = unsafe { dst.field_ptr(fi, d, width)? };
-    let colon = idx[k] as usize;
     // `None` is the speculation mode: it must not publish an arena allocation before fallback has
     // confirmed the complete record. `Some(null)` remains a real decode with no caller arena and
     // therefore rejects selected escaped strings in `write_value`.
@@ -5511,55 +5610,60 @@ unsafe fn write_field_indexed<D: FieldDst>(
     matches!(vp.peek(), Some(b',' | b'}')).then_some(())
 }
 
-/// Mison **speculation** fast path: the record's colon count matched the learned pattern, so for each
-/// declared field at its learned ordinal, **verify** the key (a byte compare) and write the value —
-/// no `find_field` hashing, and the unqueried fields' *values* are never parsed. Returns `false` on
-/// any key mismatch (the caller then falls back); a partial write is harmless (the fallback overwrites
-/// the slot or errors). `rec_cols[o]` is the index position of the record's o-th colon; `pat_field[o]`
-/// is the declared field at ordinal `o`, or `-1` for an unqueried position.
+// Ordinal prediction borrows key spellings from the immutable input.
+// Only full semantic lookup in fallback can establish a skipped key.
+enum LearnedKey<'a> {
+    Declared(usize),
+    Skipped(&'a [u8]),
+}
+
+/// Verify each predicted ordinal before writing its value. A projected
+/// position can become a declared key (including a duplicate). Identical
+/// raw spellings are still undeclared. On drift, check the whole key
+/// semantically and let fallback handle declared hits or malformed keys.
 ///
-/// **Duplicate-key soundness (the strict `json.decode` contract, `docs/open-questions.md`):** at a
-/// queried ordinal a duplicated declared field displaces some declared field and trips its key verify
-/// → fallback → error, so those are already caught. The one gap was an *unqueried* position: the
-/// pattern learned it from an undeclared key, but a later record can put a **declared** field name
-/// there — a duplicate of the field already written at its own ordinal — which the strict contract
-/// must reject. So an unqueried position is not skipped blindly: its key is delimited and checked
-/// against the declared set, and on a declared hit (or a key that can't be cleanly delimited, which
-/// the fallback also rejects) speculation returns `false` so [`json_fallback`] surfaces it as a decode
-/// error. The projection win is preserved — an ordinary undeclared key delimits cleanly and
-/// `find_field` returns `None` (one PHF probe into an empty/mismatched slot), so the fast path
-/// continues without parsing that field's value.
+/// A failed prediction can have written earlier fields. The AoS caller
+/// drops partial owners before fallback reuses the row.
 ///
 /// # Safety
 /// `dst` must resolve to writable bytes for every written field.
 unsafe fn json_speculate<D: FieldDst>(
     src: &[u8],
-    idx: &[u32],
-    rec_cols: &[usize],
-    pat_field: &[i32],
+    mut boundary: usize,
+    rec_cols: &[u32],
+    pat_field: &[LearnedKey<'_>],
     ctx: &DecodeCtx<D>,
 ) -> bool {
-    for (o, &k) in rec_cols.iter().enumerate() {
-        let fi = pat_field[o];
-        if fi < 0 {
-            // An unqueried position (projection): still confirm its key is a plain, *undeclared* key,
-            // or fall back so the strict duplicate/missing/malformed contract is enforced there.
-            match key_before_colon(src, idx[k] as usize) {
-                Some(key) if unsafe { find_field_token(ctx.descs, key, ctx.phf, ctx.phf_seed) }.is_none() => continue,
-                _ => return false,
+    if rec_cols.len() != pat_field.len() {
+        return false;
+    }
+    for (&offset, predicted) in rec_cols.iter().zip(pat_field) {
+        let Ok(colon) = usize::try_from(offset) else { return false };
+        // A changed key length must not rescan earlier fields. The first
+        // boundary is the record opener, then the previous direct colon.
+        let start = boundary + 1;
+        boundary = colon;
+        let fi = match *predicted {
+            LearnedKey::Declared(fi) => fi,
+            LearnedKey::Skipped(raw) => {
+                if raw_key_matches(src, start, colon, raw) {
+                    continue;
+                }
+                let Some(key) = key_before_colon(src, colon) else { return false };
+                if unsafe { find_field_token(ctx.descs, key, ctx.phf, ctx.phf_seed) }.is_some() {
+                    return false;
+                }
+                continue;
             }
-        }
-        let Ok(fi) = usize::try_from(fi) else {
-            return false;
         };
         let d = &ctx.descs[fi];
-        if !key_matches_before_colon(src, idx[k] as usize, unsafe { field_name(d) }) {
+        if !key_matches_before_colon(src, start, colon, unsafe { field_name(d) }) {
             return false; // structure drifted from the pattern — fall back
         }
         // Do not publish an arena materialization from speculation: a later key/value mismatch
         // would make fallback decode the same selected escaped string a second time. Returning
         // false for that row keeps the single materialization in the fallback path.
-        if unsafe { write_field_indexed(src, idx, k, fi, d, ctx.dst, None) }.is_none() {
+        if unsafe { write_field_indexed(src, colon, fi, d, ctx.dst, None) }.is_none() {
             return false;
         }
     }
@@ -5568,32 +5672,34 @@ unsafe fn json_speculate<D: FieldDst>(
 
 /// Mison fallback / learn path: scan the record's colons with `find_field` (enforcing unknown-skip,
 /// duplicate-reject, all-declared-present), writing each declared field, and **(re)learn** the
-/// pattern into `pat_field` (ordinal → declared field, `-1` for unqueried) for subsequent speculation.
+/// pattern of declared fields and raw skipped keys for subsequent speculation.
 /// Returns `None` on a duplicate or a missing declared field (the strict decode semantics).
 ///
 /// # Safety
 /// `dst` must resolve to writable bytes for every written field.
-unsafe fn json_fallback<D: FieldDst>(
-    src: &[u8],
-    idx: &[u32],
-    rec_cols: &[usize],
+unsafe fn json_fallback<'a, D: FieldDst>(
+    src: &'a [u8],
+    rec_cols: &[u32],
     ctx: &DecodeCtx<D>,
     seen: &mut SeenSet,
-    pat_field: &mut Vec<i32>,
+    pat_field: &mut Vec<LearnedKey<'a>>,
 ) -> Option<()> {
     *seen = SeenSet::new(ctx.descs.len());
     pat_field.clear();
-    pat_field.resize(rec_cols.len(), -1);
-    for (o, &k) in rec_cols.iter().enumerate() {
-        let Some(key) = key_before_colon(src, idx[k] as usize) else {
+    pat_field.reserve(rec_cols.len());
+    for &offset in rec_cols {
+        let colon = usize::try_from(offset).ok()?;
+        let Some(key) = key_before_colon(src, colon) else {
             return None; // a `:` not preceded by a `"..."` key — malformed object
         };
         if let Some(fi) = unsafe { find_field_token(ctx.descs, key, ctx.phf, ctx.phf_seed) } {
             if !seen.mark(fi) {
                 return None; // duplicate field
             }
-            pat_field[o] = fi as i32;
-            unsafe { write_field_indexed(src, idx, k, fi, &ctx.descs[fi], ctx.dst, Some(ctx.arena))? };
+            pat_field.push(LearnedKey::Declared(fi));
+            unsafe { write_field_indexed(src, colon, fi, &ctx.descs[fi], ctx.dst, Some(ctx.arena))? };
+        } else {
+            pat_field.push(LearnedKey::Skipped(key));
         }
     }
     if seen.all_required_seen(ctx.descs) {
@@ -5601,6 +5707,12 @@ unsafe fn json_fallback<D: FieldDst>(
     } else {
         None // a declared field is missing
     }
+}
+
+// Keep the existing budget on early schema errors. Long values or skipped
+// fields must not inflate the staging hint beyond the validated row count.
+fn json_staging_hint(len: usize, rows: usize, stride: usize) -> usize {
+    rows.min(len / 24).saturating_mul(stride).min(1 << 30)
 }
 
 /// Parse the JSON array of objects in `input` into a freshly heap-allocated owned `array<Struct>`
@@ -5633,7 +5745,8 @@ pub unsafe extern "C" fn align_rt_json_decode_struct_array(
     }
     // The lean SIMD index omits commas and value tokens. Authenticate complete
     // syntax and direct-object membership before any decoded owner is staged.
-    let Some(expected_rows) = json_record_array_count(src).and_then(|n| i64::try_from(n).ok()) else {
+    let Some(rows) = json_record_array_count(src) else { return 1 };
+    let Ok(expected_rows) = i64::try_from(rows) else {
         return 1;
     };
     let descs: &[JsonField] = unsafe { safe_slice(fields, n_fields) };
@@ -5644,21 +5757,19 @@ pub unsafe extern "C" fn align_rt_json_decode_struct_array(
     let mut count: i64 = 0;
 
     // Stage 1: index the whole input once (SIMD); stage 2 is a Mison-style speculative walk.
-    // Pre-reserve so per-element growth never reallocates; decoded `str` fields point into `src`,
-    // not `buf`, so a reallocation would not invalidate them anyway.
+    // Borrowed strings point into src, so growing a short reservation is safe.
     let mut idx: Vec<u32> = Vec::new();
     json_decode_index(src, &mut idx);
-    if esz > 0 {
-        buf.reserve((src.len() / 24).saturating_mul(esz).min(1 << 30));
-    }
+    buf.reserve_exact(json_staging_hint(src.len(), rows, esz));
 
     // Bracket depth tracks structure (1 = the array, 2 = a record, 3+ = a nested value). A record's
-    // colon index-positions accumulate in `rec_cols`; at its `}` the record decodes by **speculation**
-    // (jump to each declared field's learned colon ordinal, verify the key — no `find_field`) when its
-    // colon count matches the learned `pat`, else by the `find_field` fallback (which also relearns).
-    let mut pat_ncol: i64 = -1;
-    let mut pat_field: Vec<i32> = Vec::new();
-    let mut rec_cols: Vec<usize> = Vec::new();
+    // direct colon offsets use the consumed index prefix as scratch. There
+    // cannot be more direct colons than index entries consumed. Neither
+    // destination needs the old positions after reaching the record end.
+    let mut learned = false;
+    let mut pat_field = Vec::new();
+    let mut record_start = 0;
+    let mut ncols = 0;
     let mut seen = SeenSet::new(descs.len());
     let mut eoff = 0usize;
     let mut depth: i32 = 0;
@@ -5679,24 +5790,29 @@ pub unsafe extern "C" fn align_rt_json_decode_struct_array(
                     if depth == 2 {
                         eoff = buf.len();
                         buf.resize(eoff + esz, 0);
-                        rec_cols.clear();
+                        record_start = pos;
+                        ncols = 0;
                     }
                 }
-                b':' if depth == 2 => rec_cols.push(k),
+                b':' if depth == 2 => {
+                    idx[ncols] = idx[k];
+                    ncols += 1;
+                }
                 b'}' => {
                     if depth == 2 {
                         let eptr = unsafe { buf.as_mut_ptr().add(eoff) };
                         let dst = AosDst { eptr, esz: esz as i64 };
                         let ctx = DecodeCtx { descs, dst: &dst, phf, phf_seed, arena };
-                        let spec = pat_ncol == rec_cols.len() as i64
-                            && unsafe { json_speculate(src, &idx, &rec_cols, &pat_field, &ctx) };
+                        let rec_cols = &idx[..ncols];
+                        let spec = learned
+                            && unsafe { json_speculate(src, record_start, rec_cols, &pat_field, &ctx) };
                         if !spec {
                             // Speculation can have written one or more owning fields before a key or
                             // value disproves the learned layout. Fallback reuses the same row slot;
                             // release those partial owners before it writes again.
                             unsafe { drop_decoded_owned(eptr, descs, None) };
-                            unsafe { json_fallback(src, &idx, &rec_cols, &ctx, &mut seen, &mut pat_field)? };
-                            pat_ncol = rec_cols.len() as i64;
+                            unsafe { json_fallback(src, rec_cols, &ctx, &mut seen, &mut pat_field)? };
+                            learned = true;
                         }
                         count += 1;
                     }
@@ -5903,10 +6019,11 @@ pub unsafe extern "C" fn align_rt_json_decode_soa(
     }
     let base = unsafe { (&mut *arena).alloc_uninit(total, max_align.max(1)) };
 
-    // Pass 2: decode each record's values directly into its columns.
-    let mut pat_ncol: i64 = -1;
-    let mut pat_field: Vec<i32> = Vec::new();
-    let mut rec_cols: Vec<usize> = Vec::new();
+    // As in AoS, collect direct colons into the consumed index prefix.
+    let mut learned = false;
+    let mut pat_field = Vec::new();
+    let mut record_start = 0;
+    let mut ncols = 0;
     let mut seen = SeenSet::new(descs.len());
     let mut row: usize = 0;
     let mut depth: i32 = 0;
@@ -5918,19 +6035,24 @@ pub unsafe extern "C" fn align_rt_json_decode_soa(
                 b'{' => {
                     depth += 1;
                     if depth == 2 {
-                        rec_cols.clear();
+                        record_start = pos;
+                        ncols = 0;
                     }
                 }
-                b':' if depth == 2 => rec_cols.push(k),
+                b':' if depth == 2 => {
+                    idx[ncols] = idx[k];
+                    ncols += 1;
+                }
                 b'}' => {
                     if depth == 2 {
                         let dst = SoaDst { base, row, cols: &cols };
                         let ctx = DecodeCtx { descs, dst: &dst, phf, phf_seed, arena };
-                        let spec = pat_ncol == rec_cols.len() as i64
-                            && unsafe { json_speculate(src, &idx, &rec_cols, &pat_field, &ctx) };
+                        let rec_cols = &idx[..ncols];
+                        let spec = learned
+                            && unsafe { json_speculate(src, record_start, rec_cols, &pat_field, &ctx) };
                         if !spec {
-                            unsafe { json_fallback(src, &idx, &rec_cols, &ctx, &mut seen, &mut pat_field)? };
-                            pat_ncol = rec_cols.len() as i64;
+                            unsafe { json_fallback(src, rec_cols, &ctx, &mut seen, &mut pat_field)? };
+                            learned = true;
                         }
                         row += 1;
                     }
@@ -6106,6 +6228,33 @@ fn group_slot(k: i64, mask: usize) -> usize {
     group_hash(k) as usize & mask
 }
 
+// Reject widely scattered keys in the first few rows before batching
+// min/max updates. Widen before subtracting even for opposite i64 extremes.
+fn dense_key_range(keys: &[i64]) -> Option<(i64, i64)> {
+    let n = keys.len();
+    let mut kmin = *keys.first()?;
+    let mut kmax = kmin;
+    let limit = n as i128;
+    let end = n.min(4);
+    for &k in &keys[1..end] {
+        kmin = kmin.min(k);
+        kmax = kmax.max(k);
+        if kmax as i128 - kmin as i128 >= limit {
+            return None;
+        }
+    }
+    for batch in keys[end..].chunks(64) {
+        for &k in batch {
+            kmin = kmin.min(k);
+            kmax = kmax.max(k);
+        }
+        if kmax as i128 - kmin as i128 >= limit {
+            return None;
+        }
+    }
+    Some((kmin, kmax))
+}
+
 /// Generic column-oriented group-aggregate over i64 keys. `per_row(i)` is the value folded for row
 /// `i` (`vals[i]` for sum/min/max; `1` for count); `combine(acc, v)` folds it into the per-group
 /// accumulator (the first row of a group seeds the accumulator with its value). Emits the distinct
@@ -6124,12 +6273,12 @@ fn group_slot(k: i64, mask: usize) -> usize {
 ///
 /// The `max - min < n` guard keeps the dense array bounded by the input (so a sparse-but-wide key set
 /// — e.g. a few keys at the extremes of a huge range — falls back to the hash table rather than
-/// allocating a giant mostly-empty array); the pre-scan bails early the moment the span exceeds `n`.
+/// allocating a giant mostly-empty array). A single group needs no table.
 ///
 /// # Safety
 /// `out_keys`/`out_vals` must each be valid for `cap` `i64` writes (they're written for the emitted
 /// group count, which is `≤ cap`).
-unsafe fn group_agg_i64(
+unsafe fn group_agg_i64<const COUNT: bool>(
     keys: &[i64],
     out_keys: *mut i64,
     out_vals: *mut i64,
@@ -6143,56 +6292,55 @@ unsafe fn group_agg_i64(
     }
     // The output is the same regardless of strategy, so reject an invalid output up front — before
     // any pre-scan or table/accumulator allocation (a null out always returns -1, never a count).
-    if cap < 0 || out_keys.is_null() || out_vals.is_null() {
+    if cap <= 0 || out_keys.is_null() || out_vals.is_null() {
         return -1;
     }
     let Ok(cap) = safe_len(cap) else { return -1 };
 
-    // Pre-scan for the key range, bailing out of the dense path the instant the span reaches `n`
-    // (so a sparse key set pays only a partial scan before falling through to the hash table). The
-    // span is only checked when `kmin`/`kmax` actually move — a key already inside `[kmin, kmax]`
-    // costs nothing. `i128` is required here: before density is established the span can exceed
-    // `i64` (e.g. keys at both `i64::MIN` and `i64::MAX`).
-    let mut kmin = keys[0];
-    let mut kmax = keys[0];
-    let limit = n as i128; // dense requires span + 1 <= n, i.e. span < n.
-    let mut dense = true;
-    for &k in &keys[1..] {
-        if k < kmin {
-            kmin = k;
-            if (kmax as i128 - kmin as i128) >= limit {
-                dense = false;
-                break;
+    if let Some((kmin, kmax)) = dense_key_range(keys) {
+        if kmin == kmax {
+            let value = (1..n).fold(per_row(0), |acc, i| combine(acc, per_row(i)));
+            // SAFETY: both output columns have room for one group.
+            unsafe {
+                out_keys.write(kmin);
+                out_vals.write(value);
             }
-        } else if k > kmax {
-            kmax = k;
-            if (kmax as i128 - kmin as i128) >= limit {
-                dense = false;
-                break;
-            }
+            return 1;
         }
-    }
 
-    if dense {
         // span = kmax - kmin < n, so `slots` fits and the accumulator is no larger than the keys.
         // Density guarantees `kmin <= k <= kmax` with span < n, so `k - kmin` is in `[0, n)` — it
         // never overflows `i64`, so the hot loop stays in `i64` (no `i128` per element).
         let slots = (kmax - kmin) as usize + 1;
+        let slot = |key: i64| (key - kmin) as usize;
         let mut acc = vec![0i64; slots];
-        let mut occ = vec![false; slots];
-        let mut count: usize = 0;
-        for (i, &k) in keys.iter().enumerate() {
-            let idx = (k - kmin) as usize;
-            let v = per_row(i);
-            unsafe {
-                if *occ.get_unchecked(idx) {
-                    *acc.get_unchecked_mut(idx) = combine(*acc.get_unchecked(idx), v);
-                } else {
-                    *occ.get_unchecked_mut(idx) = true;
-                    *acc.get_unchecked_mut(idx) = v;
-                    count += 1;
-                    if count > cap {
-                        return -1;
+        let mut occ = Vec::new();
+        let mut count = 0;
+        if COUNT {
+            // A present count is in 1..=n. Only this operation can use
+            // zero for absence, including when an ordinary sum wraps.
+            for &k in keys {
+                acc[slot(k)] += 1;
+            }
+            count = acc.iter().filter(|&&v| v != 0).count();
+            if count > cap {
+                return -1;
+            }
+        } else {
+            occ = vec![false; slots];
+            for (i, &k) in keys.iter().enumerate() {
+                let idx = slot(k);
+                let v = per_row(i);
+                unsafe {
+                    if *occ.get_unchecked(idx) {
+                        *acc.get_unchecked_mut(idx) = combine(*acc.get_unchecked(idx), v);
+                    } else {
+                        *occ.get_unchecked_mut(idx) = true;
+                        *acc.get_unchecked_mut(idx) = v;
+                        count += 1;
+                        if count > cap {
+                            return -1;
+                        }
                     }
                 }
             }
@@ -6200,13 +6348,12 @@ unsafe fn group_agg_i64(
         let out_keys = unsafe { std::slice::from_raw_parts_mut(out_keys, count) };
         let out_vals = unsafe { std::slice::from_raw_parts_mut(out_vals, count) };
         let mut g = 0;
-        for s in 0..slots {
-            unsafe {
-                if *occ.get_unchecked(s) {
-                    out_keys[g] = kmin + s as i64; // kmin + span = kmax, so this never overflows i64.
-                    out_vals[g] = *acc.get_unchecked(s);
-                    g += 1;
-                }
+        for (s, &value) in acc.iter().enumerate() {
+            let occupied = if COUNT { value != 0 } else { occ[s] };
+            if occupied {
+                out_keys[g] = kmin + s as i64;
+                out_vals[g] = value;
+                g += 1;
             }
         }
         return i64::try_from(count).unwrap_or(-1);
@@ -6299,7 +6446,7 @@ unsafe fn group_io<'a>(keys: *const i64, vals: *const i64, len: i64) -> (&'a [i6
 pub unsafe extern "C" fn align_rt_group_sum_i64(keys: *const i64, vals: *const i64, len: i64, out_keys: *mut i64, out_vals: *mut i64, cap: i64) -> i64 {
     let (keys, vals) = unsafe { group_io(keys, vals, len) };
     unsafe {
-        group_agg_i64(keys, out_keys, out_vals, cap, |i| {
+        group_agg_i64::<false>(keys, out_keys, out_vals, cap, |i| {
             // SAFETY: `group_agg_i64` only calls `per_row` with indices in `0..keys.len()`.
             // Since `keys` and `vals` have the same length (guaranteed by `group_io`), `i` is always in-bounds for `vals`.
             *vals.get_unchecked(i)
@@ -6315,7 +6462,7 @@ pub unsafe extern "C" fn align_rt_group_sum_i64(keys: *const i64, vals: *const i
 pub unsafe extern "C" fn align_rt_group_min_i64(keys: *const i64, vals: *const i64, len: i64, out_keys: *mut i64, out_vals: *mut i64, cap: i64) -> i64 {
     let (keys, vals) = unsafe { group_io(keys, vals, len) };
     unsafe {
-        group_agg_i64(keys, out_keys, out_vals, cap, |i| {
+        group_agg_i64::<false>(keys, out_keys, out_vals, cap, |i| {
             // SAFETY: `group_agg_i64` only calls `per_row` with indices in `0..keys.len()`.
             // Since `keys` and `vals` have the same length (guaranteed by `group_io`), `i` is always in-bounds for `vals`.
             *vals.get_unchecked(i)
@@ -6331,7 +6478,7 @@ pub unsafe extern "C" fn align_rt_group_min_i64(keys: *const i64, vals: *const i
 pub unsafe extern "C" fn align_rt_group_max_i64(keys: *const i64, vals: *const i64, len: i64, out_keys: *mut i64, out_vals: *mut i64, cap: i64) -> i64 {
     let (keys, vals) = unsafe { group_io(keys, vals, len) };
     unsafe {
-        group_agg_i64(keys, out_keys, out_vals, cap, |i| {
+        group_agg_i64::<false>(keys, out_keys, out_vals, cap, |i| {
             // SAFETY: `group_agg_i64` only calls `per_row` with indices in `0..keys.len()`.
             // Since `keys` and `vals` have the same length (guaranteed by `group_io`), `i` is always in-bounds for `vals`.
             *vals.get_unchecked(i)
@@ -6351,7 +6498,7 @@ pub unsafe extern "C" fn align_rt_group_count_i64(keys: *const i64, len: i64, ou
     } else {
         unsafe { std::slice::from_raw_parts(keys, len_u) }
     };
-    unsafe { group_agg_i64(keys, out_keys, out_vals, cap, |_| 1, |a, b| a.wrapping_add(b)) }
+    unsafe { group_agg_i64::<true>(keys, out_keys, out_vals, cap, |_| 1, |a, b| a.wrapping_add(b)) }
 }
 
 /// Generic str-keyed group-aggregate over an AoS `array<Struct>` — the **dictionary-id rail**.
@@ -6829,34 +6976,19 @@ pub unsafe extern "C" fn align_rt_group_multi_str(
     let Ok(cap) = safe_len(cap) else { return -1 };
     let (Ok(stride), Ok(key_off)) = (safe_len(stride), safe_len(key_off)) else { return -1 };
     let specs: &[GroupMultiSpec] = if k == 0 { &[] } else { unsafe { std::slice::from_raw_parts(specs, k) } };
-    // Per aggregate: the value reader (a row pointer → i64; `count` reads `1`) and the combine op. The
-    // combine is selected once per aggregate (not per row) so the inner fold is a small fixed match.
-    let ops: Vec<i64> = specs.iter().map(|s| s.op).collect();
-    let val_offs: Vec<usize> = specs.iter().map(|s| usize::try_from(s.val_off).unwrap_or(0)).collect();
-
     let initial = n.min(cap).min(1024);
     let mut ids: HashMap<WyKey, usize, WyBuildHasher> = HashMap::with_capacity_and_hasher(initial, WyBuildHasher::default());
     // Accumulators, row-major per group: `acc[id*k + j]`. One contiguous buffer keeps a group's K
     // accumulators adjacent (cache-friendly on the update).
     let mut acc: Vec<i64> = Vec::with_capacity(initial.saturating_mul(k));
     let mut reprs: Vec<AlignStr> = Vec::with_capacity(initial);
-    // Read aggregate `j`'s value for the row at `row` (`count` contributes 1). `j < k` and
-    // `ops`/`val_offs` have length `k`, so the unchecked index is in bounds — eliminating a bounds
-    // check on every K-way per-row fold.
-    let read = |row: *const u8, j: usize| -> i64 {
-        if unsafe { *ops.get_unchecked(j) } == OP_COUNT {
+    // The caller already supplies a stable descriptor table. Count has no value field.
+    let read = |row: *const u8, spec: &GroupMultiSpec| -> i64 {
+        if spec.op == OP_COUNT {
             1
         } else {
-            unsafe { (row.add(*val_offs.get_unchecked(j)) as *const i64).read_unaligned() }
-        }
-    };
-    // Fold value `v` into accumulator `cur` per aggregate `j`'s op (`j < k`, see `read`).
-    let combine = |cur: i64, v: i64, j: usize| -> i64 {
-        match unsafe { *ops.get_unchecked(j) } {
-            OP_MIN => cur.min(v),
-            OP_MAX => cur.max(v),
-            // sum (OP_SUM) and count (OP_COUNT) both add (count's `v` is 1).
-            _ => cur.wrapping_add(v),
+            let offset = usize::try_from(spec.val_off).unwrap_or(0);
+            unsafe { row.add(offset).cast::<i64>().read_unaligned() }
         }
     };
     for i in 0..n {
@@ -6866,13 +6998,16 @@ pub unsafe extern "C" fn align_rt_group_multi_str(
         match ids.entry(key) {
             std::collections::hash_map::Entry::Occupied(e) => {
                 let id = *e.get();
-                // `id < reprs.len()` and `acc.len() == reprs.len() * k`, so `g + j < acc.len()`.
-                let g = id * k;
-                for j in 0..k {
-                    unsafe {
-                        let slot = acc.get_unchecked_mut(g + j);
-                        *slot = combine(*slot, read(row, j), j);
-                    }
+                let start = id * k;
+                // The row at start was seeded with one value per descriptor.
+                for (j, spec) in specs.iter().enumerate() {
+                    let slot = unsafe { acc.get_unchecked_mut(start + j) };
+                    *slot = match spec.op {
+                        OP_COUNT => slot.wrapping_add(1),
+                        OP_MIN => (*slot).min(read(row, spec)),
+                        OP_MAX => (*slot).max(read(row, spec)),
+                        _ => slot.wrapping_add(read(row, spec)),
+                    };
                 }
             }
             std::collections::hash_map::Entry::Vacant(e) => {
@@ -6886,9 +7021,7 @@ pub unsafe extern "C" fn align_rt_group_multi_str(
                 e.insert(id);
                 reprs.push(ks);
                 // Seed each accumulator with the group's first row value.
-                for j in 0..k {
-                    acc.push(read(row, j));
-                }
+                acc.extend(specs.iter().map(|spec| read(row, spec)));
             }
         }
     }
@@ -7075,28 +7208,6 @@ pub unsafe extern "C" fn align_rt_gather_i64(base: *const u8, n: i64, stride: i6
         let row = unsafe { base.add(i.wrapping_mul(stride_u)) };
         *slot = unsafe { (row.add(off_u) as *const i64).read_unaligned() };
     }
-}
-
-/// Find the first `"` or `\` in `hay` (the two bytes that bound or interrupt a JSON string body),
-/// returning its index, or `None` if neither occurs.
-///
-/// A scalar prefix scan handles the common short string (field names, small values) with no SIMD
-/// setup cost; only when the body runs past the prefix does it escalate to a runtime-dispatched
-/// `memchr2` (AVX2/NEON via the `memchr` crate). On long string bodies the SIMD scan is several×
-/// to ~30× faster than the byte-at-a-time loop (`work/json_str_simd_probe.rs`), while the prefix
-/// keeps short keys from regressing.
-fn find_quote_or_escape(hay: &[u8]) -> Option<usize> {
-    const PREFIX: usize = 16;
-    let head = hay.len().min(PREFIX);
-    for (i, &c) in hay[..head].iter().enumerate() {
-        if c == b'"' || c == b'\\' {
-            return Some(i);
-        }
-    }
-    if hay.len() <= PREFIX {
-        return None;
-    }
-    memchr::memchr2(b'"', b'\\', &hay[PREFIX..]).map(|i| i + PREFIX)
 }
 
 // ===================== JSON SIMD index (simdjson-style stage 1) =====================
@@ -7356,11 +7467,8 @@ fn json_decode_index(src: &[u8], out: &mut Vec<u32>) {
 // an arena-owned decoded escape; invalid input fails rather than producing a malformed `str`. Binary
 // reads take the `reader.read(buffer)` path instead (`bytes`/`buffer` carry no UTF-8 invariant, draft
 // §18.2).
-// (aarch64) / scalar paths. The scalar path is `std::str::from_utf8` — the correctness reference and
-// the oracle the SIMD paths are differentially tested against (same discipline as the decode index).
 
-/// Scalar reference validator (and the SIMD oracle): `bytes` is well-formed UTF-8. This is also the
-/// production aarch64 path after the native Apple-M1 NEON crossover failed its named controls.
+/// Scalar reference for short inputs and differential tests of both SIMD paths.
 #[inline]
 #[cfg_attr(not(test), allow(dead_code))]
 fn validate_utf8_scalar(bytes: &[u8]) -> bool {
@@ -7506,14 +7614,22 @@ unsafe fn validate_utf8_avx2(input: &[u8]) -> bool {
     _mm256_testz_si256(err, err) == 1
 }
 
-/// NEON UTF-8 validator — the aarch64 counterpart to [`validate_utf8_avx2`], 16-byte blocks. NEON is
-/// ARMv8-A baseline (no runtime detection). `vqtbl1q_u8` does the 16-entry table lookup directly (no
-/// lane duplication). Same carry / tail / incompleteness logic; bytewise-equal to the scalar oracle.
+/// AArch64 baseline NEON. Classify 64 bytes together and check non-ASCII blocks
+/// in four lanes of 16 bytes, carrying the last vector across block boundaries.
+/// Report the first failing block start, including the possibly empty final
+/// tail for an incomplete scalar. This offset need not be a scalar boundary.
 #[cfg(target_arch = "aarch64")]
-#[cfg_attr(not(test), allow(dead_code))]
 #[target_feature(enable = "neon")]
-unsafe fn validate_utf8_neon(input: &[u8]) -> bool {
+#[inline(never)]
+unsafe fn check_utf8_neon<R>(input: &[u8], valid: R, fail: impl FnOnce(usize) -> R) -> R {
     use core::arch::aarch64::*;
+    let Some(last) = input.last_chunk::<32>() else {
+        return if input.is_ascii() || validate_utf8_scalar(input) {
+            valid
+        } else {
+            fail(0)
+        };
+    };
     let b1h = unsafe { vld1q_u8(utf8_tbl::B1H.as_ptr()) };
     let b1l = unsafe { vld1q_u8(utf8_tbl::B1L.as_ptr()) };
     let b2h = unsafe { vld1q_u8(utf8_tbl::B2H.as_ptr()) };
@@ -7539,44 +7655,65 @@ unsafe fn validate_utf8_neon(input: &[u8]) -> bool {
         veorq_u8(must23_80, sc)
     };
 
-    let n = input.len();
-    let ptr = input.as_ptr();
+    let (blocks, tail) = input.as_chunks::<64>();
+    let mut prev = vdupq_n_u8(0);
+    for (index, block) in blocks.iter().enumerate() {
+        // Four adjacent vectors cover exactly one complete 64-byte block.
+        let uint8x16x4_t(a, b, c, d) = unsafe { vld1q_u8_x4(block.as_ptr()) };
+        let high = vmaxvq_u8(vmaxq_u8(vmaxq_u8(a, b), vmaxq_u8(c, d)));
+        let error = if high < 0x80 {
+            // ASCII cannot complete a character from the preceding block.
+            vqsubq_u8(prev, inc_max)
+        } else if high > 0xf4 {
+            return fail(index * 64);
+        } else {
+            vorrq_u8(
+                vorrq_u8(block_err(a, prev), block_err(b, a)),
+                vorrq_u8(block_err(c, b), block_err(d, c)),
+            )
+        };
+        if vmaxvq_u8(error) != 0 {
+            return fail(index * 64);
+        }
+        prev = d;
+    }
+    let (vectors, rest) = tail.as_chunks::<16>();
     let mut err = vdupq_n_u8(0);
-    let mut prev_input = vdupq_n_u8(0);
-    let mut prev_incomplete = vdupq_n_u8(0);
-    let mut i = 0usize;
-    while i + 16 <= n {
-        let cur = unsafe { vld1q_u8(ptr.add(i)) };
-        if vmaxvq_u8(cur) < 0x80 {
-            err = vorrq_u8(err, prev_incomplete);
-            prev_incomplete = vdupq_n_u8(0);
+    for vector in vectors {
+        let cur = unsafe { vld1q_u8(vector.as_ptr()) };
+        let error = if vmaxvq_u8(cur) < 0x80 {
+            vqsubq_u8(prev, inc_max)
         } else {
-            err = vorrq_u8(err, block_err(cur, prev_input));
-            prev_incomplete = vqsubq_u8(cur, inc_max);
-        }
-        prev_input = cur;
-        i += 16;
+            block_err(cur, prev)
+        };
+        err = vorrq_u8(err, error);
+        prev = cur;
     }
-    if i < n {
-        let mut buf = [0u8; 16];
-        unsafe { core::ptr::copy_nonoverlapping(ptr.add(i), buf.as_mut_ptr(), n - i) };
-        let cur = unsafe { vld1q_u8(buf.as_ptr()) };
-        if vmaxvq_u8(cur) < 0x80 {
-            // Match the full-block ASCII fast path; zero padding cannot introduce a new error.
-            err = vorrq_u8(err, prev_incomplete);
-            prev_incomplete = vdupq_n_u8(0);
-        } else {
-            err = vorrq_u8(err, block_err(cur, prev_input));
-            prev_incomplete = vqsubq_u8(cur, inc_max);
-        }
+    if !rest.is_empty() {
+        // Recheck the last 16 bytes with their actual predecessor. Each
+        // lane sees the same three preceding bytes as in a linear pass.
+        let uint8x16x2_t(before, cur) = unsafe { vld1q_u8_x2(last.as_ptr()) };
+        err = vorrq_u8(err, block_err(cur, before));
+        prev = cur;
     }
-    err = vorrq_u8(err, prev_incomplete);
-    vmaxvq_u8(err) == 0
+    if vmaxvq_u8(vorrq_u8(err, vqsubq_u8(prev, inc_max))) == 0 {
+        valid
+    } else {
+        fail(input.len() - tail.len())
+    }
 }
 
-/// Validate that `bytes` is well-formed UTF-8 (draft §7/§12). Runtime-dispatched: AVX2 on x86_64 when
-/// present and above its measured crossover; scalar on aarch64 and other targets. The retained NEON
-/// candidate remains byte-identical but did not pass the native Apple-M1 no-regression gate.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn validate_utf8_neon(input: &[u8]) -> bool {
+    unsafe { check_utf8_neon(input, true, |_| false) }
+}
+
+/// Validate UTF-8 before publishing a string view (draft §7/§12).
+/// Use AVX2 when available on x86_64, baseline NEON on AArch64 and
+/// the scalar reference below the measured crossover or elsewhere.
+#[cfg_attr(target_arch = "aarch64", inline)]
 fn validate_utf8(bytes: &[u8]) -> bool {
     // Empty input is valid without feature detection or SIMD table setup on every target.
     if bytes.is_empty() {
@@ -7603,11 +7740,30 @@ fn validate_utf8(bytes: &[u8]) -> bool {
     }
     #[cfg(target_arch = "aarch64")]
     {
-        // Native Apple-M1 measurement (2026-07-16) found no length-only crossover that satisfies
-        // the no-regression gate: NEON wins decisively on multibyte input but loses on large ASCII,
-        // late-invalid, and early-invalid input. Keep the measured candidate test-only until a
-        // materially different content-adaptive design clears all named controls.
-        validate_utf8_scalar(bytes)
+        let first = bytes[0];
+        if bytes.len() == 1 {
+            return first.is_ascii();
+        }
+        let invalid_starter = |byte| (0x80..0xc2).contains(&byte) || byte > 0xf4;
+        if invalid_starter(first) {
+            return false;
+        }
+        // After an ASCII byte the second byte must be a valid starter.
+        // Otherwise this pair is a lead and its first continuation, with
+        // no earlier carry. Use the same tables as the vector path.
+        let second = bytes[1];
+        if first.is_ascii() {
+            if invalid_starter(second) {
+                return false;
+            }
+        } else if utf8_tbl::B1H[usize::from(first >> 4)]
+            & utf8_tbl::B1L[usize::from(first & 15)]
+            & utf8_tbl::B2H[usize::from(second >> 4)] != 0
+        {
+            return false;
+        }
+        // NEON is part of the supported AArch64 baseline.
+        unsafe { validate_utf8_neon(bytes) }
     }
     #[cfg(not(target_arch = "aarch64"))]
     validate_utf8_scalar(bytes)
@@ -7618,100 +7774,40 @@ fn validate_json_string_grammar(src: &[u8]) -> bool {
     let mut pos = 0;
     while let Some(rel) = memchr::memchr(b'"', &src[pos..]) {
         let start = pos + rel;
-        let Some((_, end)) = json_string_span(src, start) else { return false };
+        let Some(end) = json_string::json_string_end(src, start) else { return false };
         pos = end;
     }
     true
 }
 
-#[derive(Clone, Copy)]
-enum JsonGrammarState {
-    ArrayValue { empty: bool },
-    ArrayDelimiter,
-    ObjectKey { empty: bool },
-    ObjectColon,
-    ObjectValue,
-    ObjectDelimiter,
-}
-
 /// Validate one complete object array before indexed decoding and count its
 /// direct rows. Lexical skipping converts no numbers and materializes no text.
-/// The explicit state stack is bounded by input nesting, not native stack depth.
 fn json_record_array_count(src: &[u8]) -> Option<usize> {
-    use JsonGrammarState::*;
     let mut p = JsonParser { src, pos: 0, arena: core::ptr::null_mut() };
     p.ws();
     p.expect(b'[')?;
-    let mut stack = vec![ArrayValue { empty: true }];
+    p.ws();
     let mut rows = 0usize;
-    while let Some(&state) = stack.last() {
-        p.ws();
-        match state {
-            ArrayValue { empty: true } if p.peek() == Some(b']') => {
+    if p.peek() != Some(b']') {
+        let mut parents = Vec::new();
+        loop {
+            p.expect(b'{')?;
+            rows = rows.checked_add(1)?;
+            p.ws();
+            if p.peek() == Some(b'}') {
                 p.pos += 1;
-                stack.pop();
+            } else {
+                p.skip_record_members(&mut parents)?;
             }
-            ArrayValue { .. } | ObjectValue => {
-                if stack.len() == 1 {
-                    if p.peek() != Some(b'{') { return None; }
-                    rows = rows.checked_add(1)?;
-                }
-                *stack.last_mut()? = match state {
-                    ArrayValue { .. } => ArrayDelimiter,
-                    _ => ObjectDelimiter,
-                };
-                match p.peek()? {
-                    b'[' => {
-                        p.pos += 1;
-                        stack.push(ArrayValue { empty: true });
-                    }
-                    b'{' => {
-                        p.pos += 1;
-                        stack.push(ObjectKey { empty: true });
-                    }
-                    b'"' => p.skip_string()?,
-                    b'-' | b'0'..=b'9' => p.skip_number()?,
-                    b't' | b'f' => { p.boolean()?; }
-                    b'n' => p.skip_null()?,
-                    _ => return None,
-                }
+            p.ws();
+            if p.peek() != Some(b',') {
+                break;
             }
-            ArrayDelimiter => match p.peek()? {
-                b',' => {
-                    p.pos += 1;
-                    *stack.last_mut()? = ArrayValue { empty: false };
-                }
-                b']' => {
-                    p.pos += 1;
-                    stack.pop();
-                }
-                _ => return None,
-            },
-            ObjectKey { empty: true } if p.peek() == Some(b'}') => {
-                p.pos += 1;
-                stack.pop();
-            }
-            ObjectKey { .. } => {
-                p.skip_string()?;
-                *stack.last_mut()? = ObjectColon;
-            }
-            ObjectColon => {
-                p.expect(b':')?;
-                *stack.last_mut()? = ObjectValue;
-            }
-            ObjectDelimiter => match p.peek()? {
-                b',' => {
-                    p.pos += 1;
-                    *stack.last_mut()? = ObjectKey { empty: false };
-                }
-                b'}' => {
-                    p.pos += 1;
-                    stack.pop();
-                }
-                _ => return None,
-            },
+            p.pos += 1;
+            p.ws();
         }
     }
+    p.expect(b']')?;
     p.ws();
     (p.pos == src.len()).then_some(rows)
 }
@@ -7761,31 +7857,32 @@ fn key_before_colon(src: &[u8], cpos: usize) -> Option<&[u8]> {
     Some(raw)
 }
 
-/// Speculation-path key verify: is the key right before the colon at `cpos` semantically equal to
-/// `name`? Clean keys use the bounded direct compare; escaped keys are decoded on the comparison path
-/// without materializing them. Any drift returns `false` and lets the caller use the fallback.
+// Compare only a complete quoted spelling. A quote escaped inside a
+// longer key cannot stand in for the opening delimiter.
 #[inline]
-fn key_matches_before_colon(src: &[u8], cpos: usize, name: &[u8]) -> bool {
+fn raw_key_matches(src: &[u8], start: usize, cpos: usize, name: &[u8]) -> bool {
     // Skip whitespace between the key string and the colon (`"k" :` is legal).
     let mut e = cpos;
     while e > 0 && matches!(src[e - 1], b' ' | b'\t' | b'\n' | b'\r') {
         e -= 1;
     }
     let nl = name.len();
-    // Need room for `"` + name + `"`; the closing quote sits at `e-1`, the key at `[ks..e-1]`, the
-    // opening quote at `ks-1`. `e >= nl + 2` keeps every index below in bounds (`ks >= 1`).
-    if e >= nl + 2 && src[e - 1] == b'"' {
-        let ks = e - 1 - nl; // key start
-        if src[ks - 1] == b'"'
-            && (ks < 2 || src[ks - 2] != b'\\')
-            // Equal-length compare against the known `name`; short and bounded, so it inlines (no
-            // memcmp call).
-            && src[ks..e - 1] == *name
-        {
-            return true;
-        }
-    }
+    let Some(open) = e.checked_sub(nl + 2) else { return false };
+    open >= start
+        && src[open] == b'"'
+        && (open == 0 || src[open - 1] != b'\\')
+        && src[e - 1] == b'"'
+        && src[open + 1..e - 1] == *name
+}
 
+/// Speculation-path key verify: is the key right before the colon at `cpos` semantically equal to
+/// `name`? Clean keys use the bounded direct compare; escaped keys are decoded on the comparison path
+/// without materializing them. Any drift returns `false` and lets the caller use the fallback.
+#[inline]
+fn key_matches_before_colon(src: &[u8], start: usize, cpos: usize, name: &[u8]) -> bool {
+    if raw_key_matches(src, start, cpos, name) {
+        return true;
+    }
     // Only a key that could contain an escape needs the slower semantic matcher. The direct clean-key
     // match above is the normal Mison path; malformed or structurally mismatched keys fall through
     // so an escaped key that decodes to `name` still succeeds and every other drift falls back.
@@ -8047,7 +8144,8 @@ impl<'a> JsonParser<'a> {
     /// path covers ignored keys and values, so malformed escapes are rejected without scratch
     /// allocation proportional to the token.
     fn skip_string(&mut self) -> Option<()> {
-        self.string_body().map(|_| ())
+        self.pos = json_string::json_string_end(self.src, self.pos)?;
+        Some(())
     }
     fn skip_null(&mut self) -> Option<()> {
         if self.src[self.pos..].starts_with(b"null") {
@@ -8057,6 +8155,52 @@ impl<'a> JsonParser<'a> {
             None
         }
     }
+    /// After the opening brace of a nonempty row. A nested value always
+    /// returns to its parent's delimiter check, so only the closer is saved.
+    fn skip_record_members(&mut self, parents: &mut Vec<u8>) -> Option<()> {
+        let mut close = b'}';
+        loop {
+            if close == b'}' {
+                self.skip_string()?;
+                self.ws();
+                self.expect(b':')?;
+                self.ws();
+            }
+            match self.peek()? {
+                b'"' => self.skip_string()?,
+                b'-' | b'0'..=b'9' => self.skip_number()?,
+                b't' | b'f' => { self.boolean()?; }
+                b'n' => self.skip_null()?,
+                open @ (b'[' | b'{') => {
+                    let child = if open == b'[' { b']' } else { b'}' };
+                    self.pos += 1;
+                    self.ws();
+                    // An empty container is legal only here, never after a comma.
+                    if self.peek() != Some(child) {
+                        parents.push(close);
+                        close = child;
+                        continue;
+                    }
+                    self.pos += 1;
+                }
+                _ => return None,
+            }
+            loop {
+                self.ws();
+                if self.peek() == Some(b',') {
+                    self.pos += 1;
+                    self.ws();
+                    break;
+                }
+                self.expect(close)?;
+                let Some(parent) = parents.pop() else {
+                    return Some(());
+                };
+                close = parent;
+            }
+        }
+    }
+
     /// Skip a value of an unknown key — number / string / bool / null / nested object / nested
     /// array — so a narrow struct decodes from JSON carrying fields it does not declare (the
     /// "declare only what you need" projection rail). Recursion is depth-bounded so adversarially
@@ -8207,8 +8351,8 @@ impl DocNode {
 
 /// The arena-resident tape header the Align-side `{ tape, node }` handle's `tape` pointer addresses.
 /// Holds the input view (for the byte spans nodes reference), the node array, and the arena (for the
-/// one allocating accessor, `as_str` on an escaped string). All three live in / are pinned by the
-/// arena, so the whole structure is bulk-freed at arena end.
+/// allocating accessors). The arena owns the header and nodes. The input is independently borrowed
+/// and the Align handle cannot outlive either region.
 #[repr(C)]
 pub struct DocTape {
     input_ptr: *const u8,
@@ -8380,8 +8524,8 @@ impl<'a> DocBuilder<'a> {
 /// UTF-8-validated once (every `str` view handed out later is a zero-copy slice of it).
 ///
 /// # Safety
-/// `input`/`input_len` must describe a valid byte range; `arena` must be a live arena handle; `out`
-/// must point to 16 writable bytes.
+/// The input byte range must remain valid and immutable through all uses of the document.
+/// `arena` must be live and `out` must point to 16 writable bytes disjoint from the input.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_json_doc_parse(input: *const u8, input_len: i64, arena: *mut Arena, out: *mut DocHandle) -> i32 {
     if out.is_null() { return AL_INVALID; }
@@ -8414,21 +8558,28 @@ pub unsafe extern "C" fn align_rt_json_doc_parse(input: *const u8, input_len: i6
     if ok.is_none() {
         return AL_INVALID;
     }
-    // Copy the tape (nodes + header) into the arena so it is bulk-freed at arena end. The Align-side
-    // handle is region-tied to min(input, arena), so nothing here can outlive either.
-    let arena_ref = unsafe { &mut *arena };
     let n = db.nodes.len();
-    let nodes_ptr = if n == 0 {
-        core::ptr::null()
-    } else {
-        // `checked_mul`: on a 32-bit target `n * 16` wraps for `n > 256M` (n is bounded by `u32::MAX`
-        // above, so this only bites 32-bit) — bail rather than under-allocate and copy OOB.
-        let Some(bytes) = n.checked_mul(core::mem::size_of::<DocNode>()) else { return AL_INVALID };
-        let dst = arena_ref.alloc_uninit(bytes, core::mem::align_of::<DocNode>()) as *mut DocNode;
-        unsafe { core::ptr::copy_nonoverlapping(db.nodes.as_ptr(), dst, n) };
-        dst as *const DocNode
+    let Some(bytes) = n.checked_mul(core::mem::size_of::<DocNode>()) else { return AL_INVALID };
+    let arena_ref = unsafe { &mut *arena };
+    let header = |a: &mut Arena| {
+        a.alloc_uninit(core::mem::size_of::<DocTape>(), core::mem::align_of::<DocTape>()).cast::<DocTape>()
     };
-    let tape_ptr = arena_ref.alloc_uninit(core::mem::size_of::<DocTape>(), core::mem::align_of::<DocTape>()) as *mut DocTape;
+    if bytes >= CHUNK {
+        db.nodes.shrink_to_fit();
+    }
+    let (nodes_ptr, tape_ptr) = if bytes >= CHUNK && db.nodes.capacity() == n {
+        // Moving the Vec into the arena preserves the pointer. Only the header needs bump
+        // storage. The sealed allocation never becomes a source of mutable arena bytes.
+        let tape = header(arena_ref);
+        let ptr = db.nodes.as_ptr();
+        arena_ref.resources.push(ArenaResource::DocNodes { _nodes: db.nodes });
+        (ptr, tape)
+    } else {
+        // A successful document has at least its root node.
+        let dst = arena_ref.alloc_uninit(bytes, core::mem::align_of::<DocNode>()).cast::<DocNode>();
+        unsafe { core::ptr::copy_nonoverlapping(db.nodes.as_ptr(), dst, n) };
+        (dst.cast_const(), header(arena_ref))
+    };
     unsafe {
         tape_ptr.write(DocTape { input_ptr: input, input_len: len, nodes: nodes_ptr, nodes_len: n, arena });
         out.write(DocHandle { tape: tape_ptr, node: 0 });
@@ -8473,6 +8624,20 @@ pub unsafe extern "C" fn align_rt_json_doc_kind(tape: *const DocTape, node: i64)
     }
 }
 
+/// Advance past the whole member, possibly to the exclusive end.
+///
+/// # Safety
+/// `key` must index a member key in a live parser-built object with the given
+/// stride. Even an escaped key is exactly one node, followed by its value.
+#[inline]
+unsafe fn doc_next_member(t: &DocTape, key: usize, stride: usize) -> usize {
+    if stride != 0 {
+        key + stride
+    } else {
+        unsafe { &*t.nodes.add(key + 1) }.next as usize
+    }
+}
+
 /// `d.get(key)` — the value of object member `key`, or `Missing` (absent / not an object / already
 /// Missing). Writes a `{ tape, child }` handle into `out`. On a **duplicate** key (RFC-undefined),
 /// the **first** occurrence wins — the lazy-view semantics (stop at the first match, O(members) worst
@@ -8493,6 +8658,7 @@ pub unsafe extern "C" fn align_rt_json_doc_get(tape: *const DocTape, node: i64, 
         let t = unsafe { &*tape };
         let want: &[u8] = unsafe { safe_slice(key, key_len) };
         let input = unsafe { doc_input(t) };
+        let stride = usize::try_from(n.b).unwrap_or(0);
         let mut mi = node as usize + 1;
         for _ in 0..n.a {
             let kn = unsafe { &*t.nodes.add(mi) };
@@ -8502,8 +8668,9 @@ pub unsafe extern "C" fn align_rt_json_doc_get(tape: *const DocTape, node: i64, 
                 result.node = i64::from(kn.next);
                 break;
             }
-            let vi = kn.next as usize;
-            mi = unsafe { &*t.nodes.add(vi) }.next as usize;
+            // A uniform stride includes this key and the complete value subtree.
+            // The final advance reaches n.next without dereferencing it.
+            mi = unsafe { doc_next_member(t, mi, stride) };
         }
     }
     unsafe { out.write(result) };
@@ -8612,8 +8779,7 @@ pub unsafe extern "C" fn align_rt_json_doc_key(tape: *const DocTape, node: i64, 
     let mi = doc_uniform_child(n, index).unwrap_or_else(|| {
         let mut mi = node as usize + 1;
         for _ in 0..index {
-            let vi = unsafe { &*t.nodes.add(mi) }.next as usize; // the member's value
-            mi = unsafe { &*t.nodes.add(vi) }.next as usize; // the next member's key
+            mi = unsafe { doc_next_member(t, mi, 0) };
         }
         mi
     });
@@ -8652,17 +8818,17 @@ pub unsafe extern "C" fn align_rt_json_doc_keys(tape: *const DocTape, node: i64,
         .unwrap_or_else(|| align_rt_alloc_size_fail());
     // End the mutable Arena borrow before decoding can allocate in that same arena.
     let buf = unsafe { (&mut *arena).alloc_uninit(bytes, core::mem::align_of::<AlignStr>()) } as *mut AlignStr;
+    let stride = usize::try_from(n.b).unwrap_or(0);
     let mut ki = usize::try_from(node).ok().and_then(|index| index.checked_add(1))
         .unwrap_or_else(|| align_rt_alloc_size_fail());
     for i in 0..count {
         let key = unsafe { &*t.nodes.add(ki) };
+        ki = unsafe { doc_next_member(t, ki, stride) };
         if unsafe { doc_write_str(t, key, arena, buf.add(i)) } != 1 {
             // A live parser-produced tape has already validated every key. Never publish
             // a successful truncated collection if that private invariant is violated.
             std::process::abort();
         }
-        let vi = usize::try_from(key.next).unwrap_or_else(|_| align_rt_alloc_size_fail());
-        ki = usize::try_from(unsafe { &*t.nodes.add(vi) }.next).unwrap_or_else(|_| align_rt_alloc_size_fail());
     }
     unsafe { out.write(AlignStr { ptr: buf.cast(), len: i64::from(n.a) }) };
 }
@@ -8699,18 +8865,24 @@ pub unsafe extern "C" fn align_rt_json_doc_elems(tape: *const DocTape, node: i64
     };
     let arena_ref = unsafe { &mut *arena };
     let buf = arena_ref.alloc_uninit(bytes, core::mem::align_of::<DocHandle>()) as *mut DocHandle;
-    // Walk the level's children, writing one handle per element/value. For an Array the children are
-    // consecutive (`elem.next` is the next element); for an Object each member is `[key, value…]`, so
-    // the value is `key.next` and the next member's key is `value.next` (the `get`/`key` sibling-skip).
-    let mut ci = node as usize + 1;
-    for i in 0..count {
-        let vi = if n.tag == DOC_ARRAY {
-            ci // an array element IS the child
-        } else {
-            unsafe { &*t.nodes.add(ci) }.next as usize // an object member's value = key.next
-        };
-        unsafe { buf.add(i).write(DocHandle { tape, node: vi as i64 }) };
-        ci = unsafe { &*t.nodes.add(vi) }.next as usize; // next element / next member's key
+    let start = node as usize + 1;
+    let stride = usize::try_from(n.b).unwrap_or(0);
+    let key_width = usize::from(n.tag == DOC_OBJECT);
+    if stride != 0 {
+        // The parser proved count complete strides fit before n.next. Each
+        // object member starts with one key node, even for an escaped key.
+        let first = start + key_width;
+        for i in 0..count {
+            let vi = first + i * stride;
+            unsafe { buf.add(i).write(DocHandle { tape, node: vi as i64 }) };
+        }
+    } else {
+        let mut ci = start;
+        for i in 0..count {
+            let vi = ci + key_width;
+            unsafe { buf.add(i).write(DocHandle { tape, node: vi as i64 }) };
+            ci = unsafe { &*t.nodes.add(vi) }.next as usize;
+        }
     }
     unsafe { out.write(AlignStr { ptr: buf as *const u8, len: count as i64 }) };
 }
@@ -9960,6 +10132,107 @@ const REGEX_COMPILED_MAX_BYTES: usize = 10 * 1024 * 1024;
 /// [`align_rt_regex_free`].
 pub struct RegexHandle {
     inner: regex_automata::meta::Regex,
+    scalar_class: Option<RegexScalarClass>,
+}
+
+struct RegexScalarClass {
+    ascii: [u64; 2],
+    non_ascii: Option<RegexClassPages>,
+}
+
+// One byte per 256 code points indexes a 32-byte bitmap in the same
+// allocation. Codes 0 and 1 stand for an empty or full page, respectively.
+struct RegexClassPages {
+    count: usize,
+    table: Box<[u8]>,
+}
+
+impl RegexClassPages {
+    fn new(ranges: &[regex_syntax::hir::ClassUnicodeRange]) -> Option<Self> {
+        let count = match ranges.last() {
+            Some(last) => (usize::try_from(u32::from(last.end())).ok()? >> 8) + 1,
+            None => 0,
+        };
+        let mut table = vec![0u8; count];
+        for range in ranges {
+            let start = usize::try_from(u32::from(range.start())).ok()?;
+            let end = usize::try_from(u32::from(range.end())).ok()?;
+            for page in (start >> 8)..=(end >> 8) {
+                let lo = start.saturating_sub(page << 8);
+                let hi = (end - (page << 8)).min(255);
+                if lo == 0 && hi == 255 {
+                    table[page] = 1;
+                    continue;
+                }
+                // Sorted disjoint ranges never revisit a full page. If the
+                // index would overflow, keep the ASCII mask and use the engine.
+                if table[page] == 0 {
+                    table[page] = u8::try_from((table.len() - count) / 32 + 2).ok()?;
+                    table.extend_from_slice(&[0; 32]);
+                }
+                let base = count + (usize::from(table[page]) - 2) * 32;
+                let first = base + (lo >> 3);
+                let last = base + (hi >> 3);
+                let left = u8::MAX << (lo & 7);
+                let right = u8::MAX >> (7 - (hi & 7));
+                if first == last {
+                    table[first] |= left & right;
+                } else {
+                    table[first] |= left;
+                    table[first + 1..last].fill(u8::MAX);
+                    table[last] |= right;
+                }
+            }
+        }
+        Some(Self { count, table: table.into_boxed_slice() })
+    }
+
+    fn contains(&self, ch: char) -> Option<bool> {
+        let n = usize::try_from(u32::from(ch)).ok()?;
+        Some(match self.table[..self.count].get(n >> 8).copied().unwrap_or(0) {
+            0 => false,
+            1 => true,
+            code => {
+                let base = self.count + (usize::from(code) - 2) * 32;
+                self.table[base + ((n >> 3) & 31)] & (1 << (n & 7)) != 0
+            }
+        })
+    }
+}
+
+// On a single-scalar UTF-8 input, a nonempty match consumes the whole string.
+// A class or a repetition starting at one therefore needs one membership
+// test, with or without whole-input anchors. Use the translated ranges for
+// Unicode properties, folding and set operations.
+fn regex_scalar_class(hir: &regex_syntax::hir::Hir) -> Option<RegexScalarClass> {
+    use regex_syntax::hir::{Class, HirKind, Look};
+    let mut body = hir.kind();
+    if let HirKind::Concat(parts) = body {
+        let [start, middle, end] = parts.as_slice() else { return None };
+        if !matches!(start.kind(), HirKind::Look(Look::Start))
+            || !matches!(end.kind(), HirKind::Look(Look::End))
+        {
+            return None;
+        }
+        body = middle.kind();
+    }
+    if let HirKind::Repetition(rep) = body && rep.min == 1 {
+        body = rep.sub.kind();
+    }
+    let HirKind::Class(Class::Unicode(class)) = body else { return None };
+    let mut mask = [0_u64; 2];
+    for range in class.iter() {
+        if !range.start().is_ascii() {
+            break;
+        }
+        for byte in u32::from(range.start())..=u32::from(range.end()).min(127) {
+            mask[usize::from(byte >= 64)] |= 1 << (byte & 63);
+        }
+    }
+    let ranges = class.ranges();
+    let non_ascii = &ranges[ranges.partition_point(|r| r.end().is_ascii())..];
+    let non_ascii = RegexClassPages::new(non_ascii);
+    Some(RegexScalarClass { ascii: mask, non_ascii })
 }
 
 /// ABI layout of the builtin Copy `regex_match { start: i64, end: i64 }` struct.
@@ -10053,22 +10326,22 @@ pub unsafe extern "C" fn align_rt_regex_compile(
         .hybrid_cache_capacity(2 * (1 << 20))
         .match_kind(MatchKind::LeftmostFirst)
         .utf8_empty(true);
-    let Ok(inner) = Regex::builder()
-        .configure(config)
-        .syntax(syntax::Config::new().utf8(true))
-        .build(pattern)
-    else {
+    let Ok(hir) = syntax::parse_with(pattern, &syntax::Config::new().utf8(true)) else {
         return AL_INVALID;
     };
-    unsafe { *out = Box::into_raw(Box::new(RegexHandle { inner })) };
+    let Ok(inner) = Regex::builder().configure(config).build_from_hir(&hir) else {
+        return AL_INVALID;
+    };
+    let scalar_class = regex_scalar_class(&hir);
+    unsafe { *out = Box::into_raw(Box::new(RegexHandle { inner, scalar_class })) };
     0
 }
 
-/// Return 1 iff `text` has a match, else 0. The handle and text are borrowed.
+/// Return 1 iff `text` has a match. An invalid UTF-8 view returns 0.
 ///
 /// # Safety
-/// `handle` must point to a live compiled regex. `text_ptr`/`text_len` must describe a readable UTF-8
-/// range when non-empty.
+/// `handle` must be null or point to a live compiled regex. A non-null `text_ptr` with positive
+/// `text_len` must describe that many readable bytes. Both arguments are borrowed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_regex_is_match(
     handle: *const RegexHandle,
@@ -10078,10 +10351,25 @@ pub unsafe extern "C" fn align_rt_regex_is_match(
     if handle.is_null() || text_len < 0 || (text_len > 0 && text_ptr.is_null()) {
         return 0;
     }
+    let regex = unsafe { &*handle };
+    if text_len == 1 && let Some(class) = &regex.scalar_class {
+        // The non-null range holds one readable byte. It is valid UTF-8 iff ASCII.
+        let byte = unsafe { *text_ptr };
+        return i32::from(byte.is_ascii() && class.ascii[usize::from(byte >= 64)] & (1 << (byte & 63)) != 0);
+    }
     let Some(text) = (unsafe { abi_str_view(text_ptr, text_len) }) else {
         return 0;
     };
-    i32::from(unsafe { &*handle }.inner.is_match(text))
+    if (2..=4).contains(&text.len()) && let Some(class) = &regex.scalar_class {
+        let mut chars = text.chars();
+        if let Some(ch) = chars.next()
+            && chars.as_str().is_empty()
+            && let Some(hit) = class.non_ascii.as_ref().and_then(|pages| pages.contains(ch))
+        {
+            return i32::from(hit);
+        }
+    }
+    i32::from(regex.inner.is_match(text))
 }
 
 /// Find the first match at or after UTF-8 byte offset `start`. Returns 1 and writes the half-open
@@ -10152,7 +10440,13 @@ fn regex_find_bytes(
     validated: Option<&mut u8>,
 ) -> Option<regex_automata::Match> {
     if validated.as_deref() != Some(&1) {
-        std::str::from_utf8(bytes).ok()?;
+        // NEON rejects invalid input block by block. Keep early rejection
+        // on other targets (the AVX2 validator accumulates errors to EOF).
+        if !cfg!(target_arch = "aarch64") || bytes.len() < 32 {
+            std::str::from_utf8(bytes).ok()?;
+        } else if !validate_utf8(bytes) {
+            return None;
+        }
         if let Some(flag) = validated {
             *flag = 1;
         }
@@ -13807,7 +14101,7 @@ fn hex_encode_into(data: &[u8], out: &mut [core::mem::MaybeUninit<u8>]) {
 }
 
 /// Decode 16 quanta at a time. The same reverse table drives both paths.
-/// Each lane outside both ASCII halves keeps the invalid sentinel.
+/// Outside both lookup windows the biased byte exceeds the largest sextet.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn base64_decode_blocks<'a>(
@@ -13817,14 +14111,21 @@ unsafe fn base64_decode_blocks<'a>(
 ) -> Option<&'a [u8]> {
     use core::arch::aarch64::*;
 
-    // SAFETY: each load covers 64 bytes within the 256-byte table.
-    let lo = unsafe { vld1q_u8_x4(table.as_ptr()) };
-    let hi = unsafe { vld1q_u8_x4(table.as_ptr().add(64)) };
+    // Both alphabets lie in '+'..='z'. Wrapping subtraction selects
+    // indices 0..16 or 0..64 only in the matching table window. On a
+    // double miss TBX leaves x - 43 (at least 80), so the same high-bit
+    // check rejects it and the table's invalid entries (255).
+    // SAFETY: the windows 43..59 and 59..123 lie in the 256-byte table.
+    let lo = unsafe { vld1q_u8(table.as_ptr().add(43)) };
+    let hi = unsafe { vld1q_u8_x4(table.as_ptr().add(59)) };
     let lookup = |x| {
-        let low = vqtbx4q_u8(vdupq_n_u8(0xff), lo, x);
-        vqtbx4q_u8(low, hi, vsubq_u8(x, vdupq_n_u8(64)))
+        let index = vsubq_u8(x, vdupq_n_u8(43));
+        let low = vqtbx1q_u8(index, lo, index);
+        vqtbx4q_u8(low, hi, vsubq_u8(x, vdupq_n_u8(59)))
     };
     let (blocks, rest) = content.as_chunks::<64>();
+    // Each successful block overwrites every byte before publication.
+    let mut bytes = [0u8; 48];
     for block in blocks {
         // SAFETY: the deinterleaving load reads exactly this block.
         let input = unsafe { vld4q_u8(block.as_ptr()) };
@@ -13832,7 +14133,7 @@ unsafe fn base64_decode_blocks<'a>(
         let b = lookup(input.1);
         let c = lookup(input.2);
         let d = lookup(input.3);
-        if vmaxvq_u8(vorrq_u8(vorrq_u8(a, b), vorrq_u8(c, d))) == 0xff {
+        if vmaxvq_u8(vorrq_u8(vorrq_u8(a, b), vorrq_u8(c, d))) > 63 {
             return None;
         }
         let triples = uint8x16x3_t(
@@ -13840,7 +14141,6 @@ unsafe fn base64_decode_blocks<'a>(
             vorrq_u8(vshlq_n_u8(b, 4), vshrq_n_u8(c, 2)),
             vorrq_u8(vshlq_n_u8(c, 6), d),
         );
-        let mut bytes = [0u8; 48];
         // SAFETY: interleaving three 16-byte vectors fills the array exactly.
         unsafe { vst3q_u8(bytes.as_mut_ptr(), triples) };
         out.extend_from_slice(&bytes);
@@ -13956,11 +14256,44 @@ const HEX_DECODE_TABLE: [u8; 256] = {
     table
 };
 
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn hex_decode_blocks<'a>(input: &'a [u8], out: &mut Vec<u8>) -> Option<&'a [u8]> {
+    use core::arch::aarch64::*;
+
+    // All three ranges fit in the 64 entries starting at ASCII '0'.
+    // SAFETY: the load covers offsets 48..112 of the 256-entry table.
+    let table = unsafe { vld1q_u8_x4(HEX_DECODE_TABLE.as_ptr().add(usize::from(b'0'))) };
+    let lookup = |v| vqtbx4q_u8(vdupq_n_u8(0xff), table, vsubq_u8(v, vdupq_n_u8(b'0')));
+    let (blocks, rest) = input.as_chunks::<32>();
+    for block in blocks {
+        // SAFETY: this deinterleaving load reads exactly 16 pairs.
+        let pairs = unsafe { vld2q_u8(block.as_ptr()) };
+        let hi = lookup(pairs.0);
+        let lo = lookup(pairs.1);
+        if vmaxvq_u8(vorrq_u8(hi, lo)) == 0xff {
+            return None;
+        }
+        let mut decoded = [0u8; 16];
+        // SAFETY: the 16-byte store covers exactly the initialized array.
+        unsafe { vst1q_u8(decoded.as_mut_ptr(), vorrq_u8(vshlq_n_u8(hi, 4), lo)) };
+        out.extend_from_slice(&decoded);
+    }
+    Some(rest)
+}
+
 fn hex_decode_impl(input: &[u8]) -> Option<Vec<u8>> {
     if !input.len().is_multiple_of(2) {
         return None;
     }
     let mut out = Vec::with_capacity(input.len() / 2);
+    #[cfg(target_arch = "aarch64")]
+    let input = if input.len() >= 32 {
+        // SAFETY: NEON is baseline on the supported AArch64 targets.
+        unsafe { hex_decode_blocks(input, &mut out)? }
+    } else {
+        input
+    };
     let mut groups = input.chunks_exact(8);
     for group in &mut groups {
         let a = HEX_DECODE_TABLE[usize::from(group[0])];
@@ -14016,25 +14349,71 @@ pub unsafe extern "C" fn align_rt_base64url_encode(ptr: *const u8, len: i64) -> 
 
 /// Visit exact valid runs and maximal ill-formed subparts without allocating intermediate text.
 fn utf8_lossy_parts(mut data: &[u8], mut emit: impl FnMut(&[u8])) {
-    while !data.is_empty() {
-        match core::str::from_utf8(data) {
-            Ok(_) => { emit(data); break; }
-            Err(error) => {
-                let (valid,rest)=data.split_at(error.valid_up_to());
-                emit(valid);
-                emit(b"\xef\xbf\xbd");
-                data=&rest[error.error_len().unwrap_or(rest.len())..];
-            }
+    while let Some((&first, tail)) = data.split_first() {
+        // At a scalar boundary these bytes can only form one-byte errors.
+        // Leave possible leads and their entire suffix to the strict validator.
+        if matches!(first, 0x80..=0xc1 | 0xf5..=0xff) {
+            emit(b"\xef\xbf\xbd");
+            data = tail;
+            continue;
         }
+        let Err(error) = core::str::from_utf8(data) else {
+            emit(data);
+            break;
+        };
+        let (valid, rest) = data.split_at(error.valid_up_to());
+        if !valid.is_empty() {
+            emit(valid);
+        }
+        emit(b"\xef\xbf\xbd");
+        data = &rest[error.error_len().unwrap_or(rest.len())..];
     }
 }
 
-/// Reuse the first validation error for this exact input, then visit its remaining suffix.
-fn utf8_lossy_after_error(data: &[u8], error: core::str::Utf8Error, mut emit: impl FnMut(&[u8])) {
-    let (valid, rest) = data.split_at(error.valid_up_to());
-    emit(valid);
+/// Split at the first maximal ill-formed subpart, omitting its bytes.
+/// A valid input has no split. Both output runs borrow the same input.
+#[inline(always)]
+fn utf8_lossy_split(data: &[u8]) -> Option<(&[u8], &[u8])> {
+    #[cfg(target_arch = "aarch64")]
+    let start = if data.len() >= 128 {
+        // SAFETY: NEON is part of the supported AArch64 baseline.
+        let block = unsafe { check_utf8_neon(data, None, Some) }?;
+        // A lead byte in the previous block can first fail in this one,
+        // including at EOF. Revisit the scalar containing the preceding
+        // byte. The prefix before that scalar passed every check.
+        let mut start = block.saturating_sub(1);
+        while start > 0 && data[start] & 0xc0 == 0x80 {
+            start -= 1;
+        }
+        start
+    } else {
+        0
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    let start = 0;
+    let error = core::str::from_utf8(&data[start..]).err()?;
+    let (clean, rest) = data.split_at(start + error.valid_up_to());
+    Some((clean, &rest[error.error_len().unwrap_or(rest.len())..]))
+}
+
+fn utf8_lossy_after_error((clean, mut suffix): (&[u8], &[u8]), mut emit: impl FnMut(&[u8])) {
+    emit(clean);
     emit(b"\xef\xbf\xbd");
-    utf8_lossy_parts(&rest[error.error_len().unwrap_or(rest.len())..], emit);
+    // One isolated error can leave a long valid suffix. Try the vector
+    // path once more without repeated setup on dense malformed runs.
+    if cfg!(target_arch = "aarch64")
+        && suffix.len() >= 128
+        && !matches!(suffix[0], 0x80..=0xc1 | 0xf5..=0xff)
+    {
+        let Some((next, tail)) = utf8_lossy_split(suffix) else {
+            emit(suffix);
+            return;
+        };
+        emit(next);
+        emit(b"\xef\xbf\xbd");
+        suffix = tail;
+    }
+    utf8_lossy_parts(suffix, emit);
 }
 
 /// UTF-8 maximal-subpart replacement, returned as independently owned text.
@@ -14043,20 +14422,20 @@ fn utf8_lossy_after_error(data: &[u8], error: core::str::Utf8Error, mut emit: im
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_utf8_decode_lossy(ptr: *const u8, len: i64) -> AlignStr {
     let data=unsafe { bytes_view(ptr,len) };
-    let validated = core::str::from_utf8(data).map(|_| ());
+    let split = utf8_lossy_split(data);
     let mut count=Some(data.len());
-    if let Err(error) = validated {
+    if let Some(parts) = split {
         count=Some(0usize);
-        utf8_lossy_after_error(data,error,|part| { count=count.and_then(|n| n.checked_add(part.len())); });
+        utf8_lossy_after_error(parts,|part| { count=count.and_then(|n| n.checked_add(part.len())); });
     }
     let Some(count)=count.filter(|n| *n <= isize::MAX.unsigned_abs() && i64::try_from(*n).is_ok()) else { align_rt_alloc_size_fail(); };
     unsafe { owned_str_exact(count,|out| {
-        let Err(error) = validated else {
+        let Some(parts) = split else {
             for (destination, byte) in out.iter_mut().zip(data) { destination.write(*byte); }
             return;
         };
         let mut offset=0;
-        utf8_lossy_after_error(data,error,|part| {
+        utf8_lossy_after_error(parts,|part| {
             for (destination,byte) in out[offset..][..part.len()].iter_mut().zip(part) { destination.write(*byte); }
             offset+=part.len();
         });
@@ -14162,14 +14541,63 @@ fn escaped_same_width_prefix<const SLASH: bool, const SPACE: bool>(data: &[u8]) 
     prefix
 }
 
+// An escape costs two extra bytes. Require at most one escape per two
+// 128-byte blocks on average before rescanning the suffix. Only the choice
+// of writer depends on density. Both validate exact destination lengths.
+fn sparse_expansion(input: usize, output: usize) -> bool {
+    input >= 512 && output.saturating_sub(input) <= input / 128
+}
+
+// Preserve the fast prefix on dense tails. For sparse expansion, accumulate
+// consecutive equal-width chunks and resume after each expanding chunk.
+fn escaped_sparse_into<const SLASH: bool, const SPACE: bool>(
+    data: &[u8],
+    mut out: &mut [core::mem::MaybeUninit<u8>],
+) {
+    let copy_run = |bytes: &[u8], dst: &mut [core::mem::MaybeUninit<u8>]| {
+        if SPACE {
+            form_same_width_into(bytes, dst);
+        } else {
+            dst.write_copy_of_slice(bytes);
+        }
+    };
+    let mut start = 0;
+    for (i, chunk) in data.chunks(128).enumerate() {
+        let escapes = escaped_byte_count::<SLASH, SPACE>(chunk);
+        if escapes == 0 {
+            continue;
+        }
+        let offset = i * 128;
+        if start < offset {
+            let (ordinary, rest) = out.split_at_mut(offset - start);
+            copy_run(&data[start..offset], ordinary);
+            out = rest;
+        }
+        // A chunk expands by two bytes per escape, at most 384 output bytes.
+        let (expanded, rest) = out.split_at_mut(chunk.len() + 2 * escapes);
+        if SPACE {
+            form_encode_into(chunk, expanded);
+        } else {
+            percent_encode_into_with_slash(chunk, expanded, SLASH);
+        }
+        out = rest;
+        start = offset + chunk.len();
+    }
+    copy_run(&data[start..], out);
+}
+
 fn percent_encode_expanded_into<const SLASH: bool>(data: &[u8], out: &mut [core::mem::MaybeUninit<u8>]) {
     let prefix = escaped_same_width_prefix::<SLASH, false>(data);
     let (ordinary, remaining) = out.split_at_mut(prefix);
     ordinary.write_copy_of_slice(&data[..prefix]);
+    let data = &data[prefix..];
+    if sparse_expansion(data.len(), remaining.len()) {
+        return escaped_sparse_into::<SLASH, false>(data, remaining);
+    }
     if SLASH {
-        percent_encode_into_with_slash(&data[prefix..], remaining, true);
+        percent_encode_into_with_slash(data, remaining, true);
     } else {
-        percent_encode_into(&data[prefix..], remaining);
+        percent_encode_into(data, remaining);
     }
 }
 
@@ -14742,7 +15170,11 @@ fn form_encode_expanded_into(data: &[u8], out: &mut [core::mem::MaybeUninit<u8>]
     let prefix = escaped_same_width_prefix::<false, true>(data);
     let (same_width, remaining) = out.split_at_mut(prefix);
     form_same_width_into(&data[..prefix], same_width);
-    form_encode_into(&data[prefix..], remaining);
+    let data = &data[prefix..];
+    if sparse_expansion(data.len(), remaining.len()) {
+        return escaped_sparse_into::<false, true>(data, remaining);
+    }
+    form_encode_into(data, remaining);
 }
 
 /// Write `data` form-urlencoded into `out` (exactly [`form_encoded_len`] bytes): space becomes `+`,
@@ -15798,15 +16230,104 @@ pub unsafe extern "C" fn align_rt_str_cmp(a: *const u8, alen: i64, b: *const u8,
     }
 }
 
+// The first pair is a filter for longer needles. Finder checks the
+// complete needle at each candidate, including the overlapping tail.
+// Specialize the two-byte caller so the prefix is the entire comparison.
+#[inline(always)]
+fn find_short(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if hay.starts_with(needle) {
+        return Some(0);
+    }
+    // An equal pair in a run can force full verification at every byte.
+    if needle.len() > 2 && needle[0] == needle[1] {
+        return memchr::memmem::find(hay, needle);
+    }
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    {
+        #[cfg(target_arch = "aarch64")]
+        use memchr::arch::aarch64::neon::packedpair::Finder;
+        use memchr::arch::all::packedpair::Pair;
+        #[cfg(target_arch = "x86_64")]
+        use memchr::arch::x86_64::sse2::packedpair::Finder;
+
+        if (cfg!(target_arch = "aarch64") || hay.len() < 64)
+            && let Some(pair) = Pair::with_indices(needle, 0, 1)
+            && let Some(finder) = Finder::with_pair(needle, pair)
+            && hay.len() >= finder.min_haystack_len()
+        {
+            return finder.find(hay, needle);
+        }
+    }
+    if needle.len() == 2 && hay.len() < 64 {
+        hay.windows(2).position(|w| w == needle)
+    } else {
+        memchr::memmem::find(hay, needle)
+    }
+}
+
+// Eight adjacent starts per nine-byte window. Each lane sets its high
+// bit exactly when both bytes match. The low-bit mask prevents carries
+// between lanes, so a neighbouring lane cannot create a false last hit.
+#[inline]
+fn rfind_pair(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    if hay.len() < 9 {
+        return hay.windows(2).rposition(|w| w == needle);
+    }
+    if hay.ends_with(needle) {
+        return Some(hay.len() - 2);
+    }
+    let first = u64::from_ne_bytes([needle[0]; 8]);
+    let second = u64::from_ne_bytes([needle[1]; 8]);
+    let mut i = hay.len() - 9;
+    loop {
+        let a = u64::from_le_bytes(hay[i..i + 8].try_into().ok()?);
+        let b = u64::from_le_bytes(hay[i + 1..i + 9].try_into().ok()?);
+        let diff = (a ^ first) | (b ^ second);
+        let matches = !(((diff & LOW) + LOW) | diff | LOW);
+        if matches != 0 {
+            let skipped = usize::try_from(matches.leading_zeros() / 8).ok()?;
+            return Some(i + 7 - skipped);
+        }
+        if i == 0 {
+            return None;
+        }
+        // A final overlapping window stays within the input.
+        i = i.saturating_sub(8);
+    }
+}
+
 // Avoid memmem's rolling hash below its 64-byte cutoff for tiny needles.
 // Dispatch on the normalized slice so an absent range stays empty.
-#[inline]
+#[inline(always)]
 fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     match needle {
         [byte] => memchr::memchr(*byte, hay),
-        [_, _] if hay.len() < 64 => hay.windows(2).position(|w| w == needle),
+        [_, _] => find_short(hay, needle),
+        // Keep memmem's frequency-ranked pair on long inputs. NEON can
+        // use the finder directly without constructing the general searcher.
+        #[cfg(target_arch = "aarch64")]
+        [_, _, _, ..] if hay.len() >= 64 && needle.len() <= 32 => ranked_search(hay, needle),
+        // Two adjacent 16-byte loads require at least 17 bytes.
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        [_, _, _, ..] if (17..64).contains(&hay.len()) && needle.len() <= 8 => {
+            find_short(hay, needle)
+        }
         _ => memchr::memmem::find(hay, needle),
     }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+fn ranked_search(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    use memchr::arch::aarch64::neon::packedpair::Finder;
+
+    if let Some(finder) = Finder::new(needle)
+        && hay.len() >= finder.min_haystack_len()
+    {
+        return finder.find(hay, needle);
+    }
+    memchr::memmem::find(hay, needle)
 }
 
 /// `s.contains(needle)` (M5, `core.string`) — 1 if `needle`'s bytes occur in `s`, else 0. An
@@ -15850,6 +16371,22 @@ pub unsafe extern "C" fn align_rt_str_parse_i64(data: *const u8, len: i64, out: 
     0
 }
 
+#[inline]
+fn eight_decimal_digits(bytes: [u8; 8]) -> Option<u64> {
+    let word = u64::from_le_bytes(bytes);
+    // In the first non-digit byte no carry or borrow arrives from lower
+    // bytes (all ASCII digits). One of the two high bits must be set.
+    let d = word.wrapping_sub(0x3030_3030_3030_3030);
+    if (d | word.wrapping_add(0x4646_4646_4646_4646)) & 0x8080_8080_8080_8080 != 0 {
+        return None;
+    }
+    // Each pair fits a byte (<=99) and each quartet fits two (<=9999).
+    // No product or sum crosses its lane before masking.
+    let pairs = (d * 10 + (d >> 8)) & 0x00ff_00ff_00ff_00ff;
+    let quads = (pairs * 100 + (pairs >> 16)) & 0x0000_ffff_0000_ffff;
+    Some((quads & 0xffff) * 10_000 + (quads >> 32))
+}
+
 // JSON callers have already validated the lexical grammar, including sign
 // and leading-zero restrictions. A fraction or exponent fails the digit check.
 fn parse_decimal_i64(bytes: &[u8]) -> Option<i64> {
@@ -15871,18 +16408,7 @@ fn parse_decimal_i64(bytes: &[u8]) -> Option<i64> {
     let mut value = 0_u64;
     let (groups, tail) = digits.as_chunks::<8>();
     for &bytes in groups {
-        let word = u64::from_le_bytes(bytes);
-        // In the first non-digit byte no carry or borrow arrives from lower
-        // bytes (all ASCII digits). One of the two high bits must be set.
-        let d = word.wrapping_sub(0x3030_3030_3030_3030);
-        if (d | word.wrapping_add(0x4646_4646_4646_4646)) & 0x8080_8080_8080_8080 != 0 {
-            return None;
-        }
-        // Each pair fits a byte (<=99) and each quartet fits two (<=9999).
-        // No product or sum crosses its lane before masking.
-        let pairs = (d * 10 + (d >> 8)) & 0x00ff_00ff_00ff_00ff;
-        let quads = (pairs * 100 + (pairs >> 16)) & 0x0000_ffff_0000_ffff;
-        let block = (quads & 0xffff) * 10_000 + (quads >> 32);
+        let block = eight_decimal_digits(bytes)?;
         value = value * 100_000_000 + block;
     }
     for &byte in tail {
@@ -15945,7 +16471,7 @@ pub unsafe extern "C" fn align_rt_str_rfind(hptr: *const u8, hlen: i64, nptr: *c
     };
     let found = match needle {
         [byte] => memchr::memrchr(*byte, hay),
-        [_, _] if hay.len() < 64 => hay.windows(2).rposition(|w| w == needle),
+        [_, _] => rfind_pair(hay, needle),
         _ => memchr::memmem::rfind(hay, needle),
     };
     match found {
@@ -16136,6 +16662,56 @@ unsafe fn bytes_view<'a>(ptr: *const u8, len: i64) -> &'a [u8] {
     }
 }
 
+// Use only compile-time CPU features. Both path.base and path.dir are
+// argument-only reads and cannot touch a dynamic dispatch cache.
+#[inline(never)]
+fn path_long_component_start(bytes: &[u8]) -> usize {
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    {
+        #[cfg(target_arch = "aarch64")]
+        use memchr::arch::aarch64::neon::memchr::One;
+        #[cfg(target_arch = "x86_64")]
+        use memchr::arch::x86_64::sse2::memchr::One;
+
+        if let Some(slash) = One::new(b'/') {
+            return slash.rfind(bytes).map_or(0, |index| index + 1);
+        }
+    }
+    bytes.iter().rposition(|&byte| byte == b'/').map_or(0, |index| index + 1)
+}
+
+#[inline]
+fn path_component_start(bytes: &[u8]) -> usize {
+    if bytes.len() >= 16 {
+        return path_long_component_start(bytes);
+    }
+    let mut start = bytes.len();
+    while start > 0 && bytes[start - 1] != b'/' {
+        start -= 1;
+    }
+    start
+}
+
+#[inline]
+fn path_trim_slashes(bytes: &[u8]) -> usize {
+    let mut end = bytes.len();
+    if end > 0 && bytes[end - 1] == b'/' {
+        end -= 1;
+        while let Some(tail) = bytes[..end].last_chunk::<8>() {
+            // The last path byte is the low byte on every host.
+            let diff = u64::from_be_bytes(*tail) ^ u64::from_be_bytes([b'/'; 8]);
+            if diff != 0 {
+                return end - usize::try_from(diff.trailing_zeros() / 8).unwrap_or(0);
+            }
+            end -= 8;
+        }
+        while end > 0 && bytes[end - 1] == b'/' {
+            end -= 1;
+        }
+    }
+    end
+}
+
 /// `path.base(p)` — the final path component as a **borrowed** sub-`str` `{ptr,len}` of `p` (no
 /// allocation; aliases `p`'s bytes). Trailing `/` are stripped; an all-`/` path yields `/`; an empty
 /// path yields an empty view. View-safe (always a substring of `p`).
@@ -16148,18 +16724,12 @@ pub unsafe extern "C" fn align_rt_path_base(ptr: *const u8, len: i64) -> AlignSt
     if b.is_empty() {
         return AlignStr { ptr, len: 0 };
     }
-    let mut end = b.len();
-    while end > 0 && b[end - 1] == b'/' {
-        end -= 1;
-    }
+    let end = path_trim_slashes(b);
     if end == 0 {
         // All slashes → "/" (a 1-byte view of a separator).
         return str_subview(&b[0..1]);
     }
-    let mut start = end;
-    while start > 0 && b[start - 1] != b'/' {
-        start -= 1;
-    }
+    let start = path_component_start(&b[..end]);
     str_subview(&b[start..end])
 }
 
@@ -16595,12 +17165,10 @@ pub extern "C" fn align_rt_process_abort() -> ! {
 /// Drop closes reads and blocks until native reaping completes; explicit kill selects cancellation.
 pub use process_live::NativeChild as Child;
 
-/// Marshal a `cmd` lookup-path view + a full-argv `AlignStr` slice into NUL-terminated C strings for
-/// `execvp` — shared by `process.spawn` (built in the parent before `fork`) and `process.exec` (built
-/// in the process about to be replaced). Returns the `cmd` `CString`, the owned argv `CString`s (kept
-/// alive by the caller to back the pointer vector), and the argv pointer vector (NULL-terminated).
-/// `Err(AL_INVALID)` for a null/empty/non-UTF-8/interior-NUL `cmd`, an empty argv (no `argv[0]`), a
-/// null/oversized `args` pointer, or an interior NUL in any arg. Never panics.
+/// Copy the lookup path and full argv, including argv[0], into owned C strings.
+/// Reject invalid ranges, invalid UTF-8, interior NUL, empty command or empty
+/// argv with AL_INVALID. Individual arguments may be empty.
+///
 ///
 /// # Safety
 /// `cmd`/`cmd_len` and `args`/`args_len` must describe valid byte / `AlignStr` ranges.
@@ -16609,7 +17177,7 @@ unsafe fn marshal_cmd_argv(
     cmd_len: i64,
     args: *const AlignStr,
     args_len: i64,
-) -> Result<(std::ffi::CString, Vec<std::ffi::CString>, Vec<*const u8>), i32> {
+) -> Result<(std::ffi::CString, Vec<std::ffi::CString>), i32> {
     if process_live::valid_range(cmd, cmd_len).is_none()
         || process_live::valid_range(args, args_len).is_none() {
         return Err(AL_INVALID);
@@ -16648,10 +17216,16 @@ unsafe fn marshal_cmd_argv(
         };
         argv_owned.push(c);
     }
-    // The argv pointer vector (borrowing `argv_owned`'s bytes) + a null terminator.
-    let mut argv_ptrs: Vec<*const u8> = argv_owned.iter().map(|c| c.as_ptr().cast()).collect();
-    argv_ptrs.push(core::ptr::null());
-    Ok((cmd_c, argv_owned, argv_ptrs))
+    Ok((cmd_c, argv_owned))
+}
+
+/// Keep the argument strings live and unmodified while using these pointers.
+/// Each CString takes more than one pointer, so the sentinel also fits.
+fn argv_pointers(argv: &[std::ffi::CString]) -> Vec<*const libc::c_char> {
+    let mut pointers = Vec::with_capacity(argv.len() + 1);
+    pointers.extend(argv.iter().map(|arg| arg.as_ptr()));
+    pointers.push(core::ptr::null());
+    pointers
 }
 
 /// Launch through the shared parent-marshalled backend and publish one owned child.
@@ -16679,7 +17253,7 @@ pub unsafe extern "C" fn align_rt_process_spawn(
         if !valid_input(process_live::valid_range(argument.ptr,argument.len)) { return AL_INVALID; }
     }
     unsafe { *out = core::ptr::null_mut(); }
-    let (cmd, argv, _) = match unsafe { marshal_cmd_argv(cmd,cmd_len,args,args_len) } {
+    let (cmd, argv) = match unsafe { marshal_cmd_argv(cmd,cmd_len,args,args_len) } {
         Ok(value) => value, Err(error) => return error,
     };
     unsafe { *out = core::ptr::null_mut(); }
@@ -16764,16 +17338,16 @@ pub unsafe extern "C" fn align_rt_process_exec(
     args: *const AlignStr,
     args_len: i64,
 ) -> i32 {
-    // `_argv_owned` backs the raw pointers in `argv_ptrs`; keep it live through the `execvp` call.
-    let (cmd_c, _argv_owned, argv_ptrs) = match unsafe { marshal_cmd_argv(cmd, cmd_len, args, args_len) } {
+    let (cmd_c, argv_owned) = match unsafe { marshal_cmd_argv(cmd, cmd_len, args, args_len) } {
         Ok(v) => v,
         Err(status) => return status,
     };
+    let argv_ptrs = argv_pointers(&argv_owned);
     // SAFETY: `cmd_c` / `argv_ptrs` are valid NUL-terminated C strings marshalled above; `argv_ptrs` is
     // NULL-terminated. `execvp` returns ONLY on failure (on success the image is replaced and control
     // never returns here), so reading `errno` afterwards is always valid.
     unsafe {
-        execvp(cmd_c.as_ptr().cast(), argv_ptrs.as_ptr());
+        execvp(cmd_c.as_ptr().cast(), argv_ptrs.as_ptr().cast());
     }
     io_error_to_status(&std::io::Error::last_os_error())
 }
@@ -17430,17 +18004,11 @@ unsafe fn run_command_capture(
     }
 }
 
-/// `process.command(cmd, args)` — build a `Command` Move handle. `cmd` is the `str` lookup path
-/// (resolved via `PATH` by `execvp`); `args` is the child's **full** argv (`args_len` `AlignStr`
-/// views, **including `argv[0]`**, P5), marshalled eagerly to NUL-terminated C strings (reusing
-/// [`marshal_cmd_argv`]). A malformed invocation is a programmer error — like a CR/LF header injection
-/// (`align_rt_http_header`) — so it **aborts** here (the surface `process.command(...)` returns a bare
-/// `command`, not a `Result`, so there is no graceful channel; align-llm builds argv from literals).
-/// "Malformed" is exactly what `marshal_cmd_argv` rejects: an empty argv (no `argv[0]`), a `cmd` that
-/// is empty / non-UTF-8 / interior-NUL, or an `arg` with an interior NUL. Note the asymmetry —
-/// `cmd` is UTF-8-gated (it is an `abi_str_view`) but an `arg` is NOT (it is a raw `bytes_view` +
-/// `CString::new`, so a non-UTF-8 arg is *accepted*, only an interior NUL is rejected). Returns the
-/// owned handle pointer.
+/// Build a Command Move handle with the lookup path and full argv, including
+/// argv[0]. Invalid input to [`marshal_cmd_argv`] aborts because process.command
+/// returns a bare handle. Both the path and arguments must be UTF-8 without
+/// interior NUL bytes. The command and argv must be nonempty.
+///
 ///
 /// # Safety
 /// `cmd`/`cmd_len` and `args`/`args_len` must describe valid byte / `AlignStr` ranges.
@@ -17451,7 +18019,7 @@ pub unsafe extern "C" fn align_rt_command_new(
     args: *const AlignStr,
     args_len: i64,
 ) -> *mut Command {
-    let (cmd_c, argv_owned, _argv_ptrs) = match unsafe { marshal_cmd_argv(cmd, cmd_len, args, args_len) } {
+    let (cmd_c, argv_owned) = match unsafe { marshal_cmd_argv(cmd, cmd_len, args, args_len) } {
         Ok(v) => v,
         // A bad argv cannot be reported (the surface has no `Result`) — abort, like a header injection.
         Err(_) => panic_abort("process.command: invalid command/argv (empty, interior NUL, or non-UTF-8)"),
@@ -17799,44 +18367,64 @@ impl ArenaChunk {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static ARENA_UNMAPS: core::cell::RefCell<Vec<(usize, usize, i32)>> = const { core::cell::RefCell::new(Vec::new()) };
+}
+
+enum ArenaResource {
+    Mapping(*mut core::ffi::c_void, usize),
+    DocNodes { _nodes: Vec<DocNode> },
+}
+
 pub struct Arena {
     // Chunk capacity is raw backing storage, not an initialized byte slice. Individual allocation
     // classes decide whether the requested range must be zeroed; spare capacity is never exposed.
     chunks: Vec<ArenaChunk>,
     /// Byte offset into the last chunk.
     off: usize,
-    /// `mmap` views registered by `fs.read_file_view` — `(addr, len)` pairs `munmap`ped in bulk when
-    /// the arena ends/resets. Distinct from `chunks` (owned bump memory `free`d by dropping the
-    /// `Vec`s): a mapping is kernel-owned and must be released with `munmap`, not `free`. Binding the
-    /// mapping's lifetime to the arena (per the `draft.md` §18.2 region rule) is what guarantees a
-    /// small returned `str` view cannot pin a huge mapping past the arena — release runs on *every*
-    /// arena exit (block end, `return`, `?`), since they all lower to `ArenaEnd` → `align_rt_arena_end`.
-    maps: Vec<(*mut core::ffi::c_void, usize)>,
+    /// Storage outside the bump allocator, tied to the same reset/end boundary.
+    resources: Vec<ArenaResource>,
 }
 
 impl Arena {
-    /// Release every registered `mmap` view (`fs.read_file_view`). Called from both
-    /// [`align_rt_arena_reset`] and [`align_rt_arena_end`] so a view is never leaked on any arena exit.
-    fn unmap_all(&mut self) {
-        for (addr, len) in self.maps.drain(..) {
-            // `len` is the mapping length passed to `mmap`; `munmap` on a valid `(addr,len)` cannot
-            // fail here (the pair came straight from a successful `mmap`), so the return is ignored.
-            unsafe { munmap(addr, len) };
+    fn release_resources(&mut self) {
+        for resource in self.resources.drain(..) {
+            // Node vectors release their own typed storage on Drop. Only file views require
+            // munmap, with the address and length of the successful mapping.
+            if let ArenaResource::Mapping(addr, len) = resource {
+                let _status = unsafe { munmap(addr, len) };
+                #[cfg(test)]
+                ARENA_UNMAPS.with(|log| log.borrow_mut().push((addr.addr(), len, _status)));
+            }
         }
     }
 }
 
 const CHUNK: usize = 64 * 1024;
+const TG_FIRST_CHUNK: usize = 1024;
+const TG_MAX_FLOOR: usize = 16 * 1024;
 
-impl Arena {
-    fn alloc_class(&mut self, size: usize, align: usize, zeroed: bool) -> *mut u8 {
+// The caller owns the descriptors. Allocations may be in use on other threads,
+// so access only the descriptors and unused suffixes of their backing storage.
+trait ArenaChunks {
+    fn descriptors(&mut self) -> &mut [ArenaChunk];
+    fn push_chunk(&mut self, chunk: ArenaChunk);
+
+    fn alloc_class<const FIRST: usize>(
+        &mut self,
+        cursor: &mut usize,
+        size: usize,
+        align: usize,
+        zeroed: bool,
+    ) -> *mut u8 {
         // The bit-trick below requires a power-of-two alignment; normalize so a future
         // ABI passing odd alignments stays correct.
         let align = align.max(1).next_power_of_two();
         if size == 0 {
             // Zero-size fast path: return a canonical dangling pointer without touching chunk
             // storage at all -- no chunk is fetched (a size-0 request must never trigger a fresh
-            // 64 KiB zeroed `CHUNK` allocation) and the bump cursor (`self.off`) is not advanced,
+            // 64 KiB zeroed `CHUNK` allocation) and the bump cursor (`cursor`) is not advanced,
             // so it can never collide with a real allocation that follows. `align` itself (a
             // nonzero power of two after normalization above) is used as the pointer value: it is
             // trivially non-null and trivially aligned to `align` (a number is always a multiple
@@ -17856,23 +18444,29 @@ impl Arena {
             let addr = (base + off + align - 1) & !(align - 1);
             addr - base
         };
-        if let Some(chunk) = self.chunks.last_mut() {
-            let off = aligned_off(chunk.as_ptr() as usize, self.off);
+        let mut floor = FIRST;
+        if let Some(chunk) = self.descriptors().last_mut() {
+            let off = aligned_off(chunk.as_ptr() as usize, *cursor);
             if off + need <= chunk.len() {
                 let zero_spare = chunk.unused_suffix_is_zeroed();
                 let ptr = unsafe { chunk.as_mut_ptr().add(off) };
-                self.off = off + need;
+                *cursor = off + need;
                 if zeroed && !zero_spare {
                     unsafe { core::ptr::write_bytes(ptr, 0, size) };
                 }
                 return ptr;
+            }
+            // Task groups often need only a few slots. Grow from the active block
+            // on a miss, ignoring intervening spills. Ordinary arenas stay at CHUNK.
+            if FIRST < CHUNK {
+                floor = chunk.len().saturating_mul(4).min(TG_MAX_FLOOR);
             }
         }
         // A fresh chunk: size it so an aligned `need` always fits (+align worst case).
         let Some(cap) = need.checked_add(align) else {
             align_rt_alloc_size_fail();
         };
-        let cap = CHUNK.max(cap);
+        let cap = floor.max(cap);
         let chunk = if zeroed {
             // Preserve the platform allocator's lazy-zero/calloc behavior for a fresh large
             // conservative allocation. An explicit exact-range memset here would fault every page.
@@ -17887,35 +18481,52 @@ impl Arena {
         // A large spill should not strand the ordinary block's unused suffix.
         // Keep the active block last and its cursor intact. Moving Vec handles
         // does not move their backing allocations or expose uninitialized bytes.
-        let previous = self.chunks.len();
-        self.chunks.push(chunk);
-        let chunk = &mut self.chunks[previous];
+        self.push_chunk(chunk);
+        let chunks = self.descriptors();
+        let previous = chunks.len() - 1;
+        let chunk = &mut chunks[previous];
         let off = aligned_off(chunk.as_ptr() as usize, 0);
         let ptr = unsafe { chunk.as_mut_ptr().add(off) };
         if need >= CHUNK && previous != 0 {
-            self.chunks.swap(previous - 1, previous);
+            chunks.swap(previous - 1, previous);
         } else {
-            self.off = off + need;
+            *cursor = off + need;
         }
         ptr
+    }
+}
+
+impl ArenaChunks for Vec<ArenaChunk> {
+    fn descriptors(&mut self) -> &mut [ArenaChunk] {
+        self
+    }
+
+    fn push_chunk(&mut self, chunk: ArenaChunk) {
+        self.push(chunk);
+    }
+}
+
+impl Arena {
+    fn alloc_class<const FIRST: usize>(&mut self, size: usize, align: usize, zeroed: bool) -> *mut u8 {
+        self.chunks.alloc_class::<FIRST>(&mut self.off, size, align, zeroed)
     }
 
     /// Allocate raw arena storage. The caller must initialize every byte it can later observe.
     fn alloc_uninit(&mut self, size: usize, align: usize) -> *mut u8 {
-        self.alloc_class(size, align, false)
+        self.alloc_class::<CHUNK>(size, align, false)
     }
 
     /// Conservative allocation class: initialize exactly the requested range, never the chunk's
     /// untouched spare capacity.
     fn alloc_zeroed(&mut self, size: usize, align: usize) -> *mut u8 {
-        self.alloc_class(size, align, true)
+        self.alloc_class::<CHUNK>(size, align, true)
     }
 }
 
 /// Open a new arena. The returned handle is freed by [`align_rt_arena_end`].
 #[unsafe(no_mangle)]
 pub extern "C" fn align_rt_arena_begin() -> *mut Arena {
-    Box::into_raw(Box::new(Arena { chunks: Vec::new(), off: 0, maps: Vec::new() }))
+    Box::into_raw(Box::new(Arena { chunks: Vec::new(), off: 0, resources: Vec::new() }))
 }
 
 /// Bump-allocate `size` bytes (with `align`) from the arena.
@@ -17953,7 +18564,7 @@ pub unsafe extern "C" fn align_rt_arena_alloc(arena: *mut Arena, size: i64, alig
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_arena_reset(arena: *mut Arena) {
     let arena = unsafe { &mut *arena };
-    arena.unmap_all();
+    arena.release_resources();
     arena.chunks.clear();
     arena.off = 0;
 }
@@ -17969,7 +18580,7 @@ pub unsafe extern "C" fn align_rt_arena_end(arena: *mut Arena) {
     // Release every `fs.read_file_view` mapping before the arena's own memory is dropped. This is the
     // munmap path for *all* arena exits — the block end, an early `return`, and `?` all lower to
     // `ArenaEnd(handle)` (`align_mir::emit_exit_cleanup`), which codegen lowers to this call.
-    arena.unmap_all();
+    arena.release_resources();
     drop(arena);
 }
 
@@ -17990,9 +18601,62 @@ struct TgTask {
 // Allocations remain valid through completion, which is published after their final access.
 unsafe impl Send for TgTask {}
 
+// Keep one entry inline. A second outstanding item promotes the queue
+// once, preserving registration order and reusing capacity after drains.
+enum TgEntries<T, Many> {
+    Inline(Option<T>),
+    Heap(Many),
+}
+
+impl<T, Many> Default for TgEntries<T, Many> {
+    fn default() -> Self {
+        Self::Inline(None)
+    }
+}
+
+impl<T, Many: Default> TgEntries<T, Many> {
+    fn push(&mut self, item: T, append: impl Fn(&mut Many, T)) {
+        match self {
+            Self::Inline(first) => {
+                if let Some(old) = first.take() {
+                    let mut items = Many::default();
+                    append(&mut items, old);
+                    append(&mut items, item);
+                    *self = Self::Heap(items);
+                } else {
+                    *first = Some(item);
+                }
+            }
+            Self::Heap(items) => append(items, item),
+        }
+    }
+}
+
+impl<T> TgEntries<T, std::collections::VecDeque<T>> {
+    fn claim(&mut self, workers: usize) -> Option<(T, Vec<T>)> {
+        match self {
+            Self::Inline(first) => Some((first.take()?, Vec::new())),
+            Self::Heap(items) => {
+                let pending = items.len();
+                let first = items.pop_front()?;
+                let count = tg_claim_batch_size(pending, workers);
+                let rest = if count == 1 {
+                    Vec::new()
+                } else {
+                    items.drain(..count - 1).collect()
+                };
+                Some((first, rest))
+            }
+        }
+    }
+}
+
+type TgPending = (usize, TgTask);
+type TgCleanup = (extern "C" fn(*mut u8), *mut u8);
+
 #[derive(Default)]
 struct TgGenerationState {
-    pending: std::collections::VecDeque<(usize, TgTask)>,
+    pending: TgEntries<TgPending, std::collections::VecDeque<TgPending>>,
     registered: usize,
     completed: usize,
     helpers: usize,
@@ -18025,7 +18689,7 @@ impl TgGeneration {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let index = state.registered;
         state.registered = state.registered.checked_add(1).unwrap_or_else(|| panic_abort("task count exhausted"));
-        state.pending.push_back((index, task));
+        state.pending.push((index, task), std::collections::VecDeque::push_back);
         if state.helpers < workers {
             state.helpers += 1;
             true
@@ -18038,22 +18702,13 @@ impl TgGeneration {
         loop {
             let (first, rest) = {
                 let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                let pending = state.pending.len();
-                let Some(first) = state.pending.pop_front() else {
+                let Some(claim) = state.pending.claim(workers) else {
                     if helper {
                         state.helpers -= 1;
                     }
                     return;
                 };
-                // Claim the first descriptor by value. Only larger claims need
-                // storage to carry additional descriptors out of the lock.
-                let count = tg_claim_batch_size(pending, workers);
-                let rest = if count == 1 {
-                    Vec::new()
-                } else {
-                    state.pending.drain(..count - 1).collect()
-                };
-                (first, rest)
+                claim
             };
             let count = 1 + rest.len();
             let mut error = None;
@@ -18104,10 +18759,28 @@ impl TgGeneration {
     }
 }
 
+// Only private slots use this cursor. Task groups never register mappings or
+// document resources and usually need just one chunk.
+type TaskChunks = TgEntries<ArenaChunk, Vec<ArenaChunk>>;
+
+impl ArenaChunks for TaskChunks {
+    fn descriptors(&mut self) -> &mut [ArenaChunk] {
+        match self {
+            Self::Inline(first) => first.as_mut_slice(),
+            Self::Heap(items) => items,
+        }
+    }
+
+    fn push_chunk(&mut self, chunk: ArenaChunk) {
+        self.push(chunk, Vec::push);
+    }
+}
+
 pub struct TaskGroup {
-    arena: Arena,
+    chunks: TaskChunks,
+    off: usize,
     // Caller-owned records survive waits; workers only touch the separately allocated slots.
-    result_cleanup: Vec<(extern "C" fn(*mut u8), *mut u8)>,
+    result_cleanup: TgEntries<TgCleanup, Vec<TgCleanup>>,
     generation: Option<std::sync::Arc<TgGeneration>>,
 }
 
@@ -18115,9 +18788,10 @@ pub struct TaskGroup {
 #[unsafe(no_mangle)]
 pub extern "C" fn align_rt_tg_begin() -> *mut TaskGroup {
     Box::into_raw(Box::new(TaskGroup {
-        arena: Arena { chunks: Vec::new(), off: 0, maps: Vec::new() },
+        chunks: TaskChunks::default(),
+        off: 0,
         generation: None,
-        result_cleanup: Vec::new(),
+        result_cleanup: TgEntries::default(),
     }))
 }
 
@@ -18132,7 +18806,8 @@ pub unsafe extern "C" fn align_rt_tg_alloc(tg: *mut TaskGroup, size: i64, align:
     }
     let Ok(size_u) = safe_len(size) else { return core::ptr::null_mut() };
     let Ok(align_u) = safe_len(align) else { return core::ptr::null_mut() };
-    unsafe { &mut *tg }.arena.alloc_zeroed(size_u, align_u)
+    let tg = unsafe { &mut *tg };
+    tg.chunks.alloc_class::<TG_FIRST_CHUNK>(&mut tg.off, size_u, align_u, true)
 }
 
 /// Publish one fully initialized task for execution before returning to the caller.
@@ -18156,12 +18831,11 @@ pub unsafe extern "C" fn align_rt_tg_register(
     cleanup: Option<extern "C" fn(*mut u8)>,
 ) {
     let tg = unsafe { &mut *tg };
-    if let Some(cleanup) = cleanup { tg.result_cleanup.push((cleanup, slot)); }
+    if let Some(cleanup) = cleanup { tg.result_cleanup.push((cleanup, slot), Vec::push); }
     let generation = tg.generation.get_or_insert_with(Default::default);
     let (pool, workers) = par_pool();
     if generation.register(TgTask { tramp, thunk, env, slot, err_slot }, workers) {
-        let generation = generation.clone();
-        pool.submit_many(std::iter::once(Box::new(move || generation.run(true, workers)) as ParJob));
+        pool.submit_helpers(generation, 1);
     }
 }
 
@@ -18191,7 +18865,14 @@ pub unsafe extern "C" fn align_rt_tg_end(tg: *mut TaskGroup) {
     if !tg.is_null() {
         unsafe { align_rt_tg_wait(tg) };
         let mut group = unsafe { Box::from_raw(tg) };
-        for (cleanup, slot) in group.result_cleanup.drain(..) { cleanup(slot); }
+        match &mut group.result_cleanup {
+            TgEntries::Inline(first) => {
+                if let Some((cleanup, slot)) = first.take() { cleanup(slot); }
+            }
+            TgEntries::Heap(items) => {
+                for (cleanup, slot) in items.drain(..) { cleanup(slot); }
+            }
+        }
         drop(group);
     }
 }
@@ -19298,7 +19979,11 @@ impl ArrayBuilder {
     }
 
     unsafe fn push_destination(&mut self) -> *mut u8 {
-        unsafe { self.reserve(1) };
+        // For a positive heap stride the checked allocation bounds both
+        // the next count and its byte end. Region capacity spans chunks.
+        if self.len >= self.cap || !self.arena.is_null() || self.elem_size == 0 {
+            unsafe { self.reserve(1) };
+        }
         if self.elem_size == 0 {
             return self.elem_align as *mut u8;
         }
@@ -19480,8 +20165,9 @@ pub unsafe extern "C" fn align_rt_array_builder_push_bytes(
 /// Null-safe.
 ///
 /// # Safety
-/// `b` must be null or a valid [`ArrayBuilder`]; `src`/`count` must describe a
-/// readable run of `count` elements of `elem_size` bytes each (or be null / `<= 0`).
+/// A non-null `b` must be a live, exclusively borrowed builder. An accepted source
+/// must remain readable for the call and disjoint from builder writes, including
+/// across growth. A separate allocation in the same arena is valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_array_builder_append(b: *mut ArrayBuilder, src: *const u8, count: i64) {
     if b.is_null() {
@@ -19511,18 +20197,38 @@ pub unsafe extern "C" fn align_rt_array_builder_append(b: *mut ArrayBuilder, src
         "heap append elements must fit the scalar ABI"
     );
     if b.arena.is_null() {
-        unsafe { b.reserve(n) };
+        // For positive strides the entire heap capacity fits in isize
+        // bytes. A run fitting the spare slots also fits the signed count.
+        if n > b.cap.saturating_sub(b.len) {
+            unsafe { b.reserve(n) };
+        }
         unsafe {
             let dst = b.data.add(b.len * b.elem_size);
             core::ptr::copy_nonoverlapping(src, dst, bytes);
         }
         b.len += n;
     } else {
-        for index in 0..n {
-            let source = unsafe { src.add(index * b.elem_size) };
-            let destination = unsafe { b.push_destination() };
-            unsafe { core::ptr::copy_nonoverlapping(source, destination, b.elem_size) };
-            b.len += 1;
+        let mut copied = 0;
+        while copied < n {
+            // Grow at exactly the same boundaries and capacities as individual pushes.
+            if b.tail.is_null() || unsafe { (*b.tail).len == (*b.tail).cap } {
+                unsafe { b.reserve(1) };
+            }
+            let tail = unsafe { &mut *b.tail };
+            // Stop before the first element that would overflow the signed count.
+            let room = isize::MAX.unsigned_abs().saturating_sub(b.len);
+            let run = (n - copied).min(tail.cap - tail.len).min(room);
+            if run == 0 { align_rt_alloc_size_fail(); }
+            // The input and chunk byte extents were checked before use. This run fits
+            // both, and the spare tail is disjoint from the readable source.
+            unsafe {
+                let source = src.add(copied * b.elem_size);
+                let destination = tail.data.add(tail.len * b.elem_size);
+                core::ptr::copy_nonoverlapping(source, destination, run * b.elem_size);
+            }
+            tail.len += run;
+            b.len += run;
+            copied += run;
         }
     }
 }
@@ -20954,14 +21660,17 @@ enum CliValue {
 }
 
 /// A `cli parsed` — the resolved name→value map (one entry per registered flag, defaults filled in).
-/// Owns its `String`s (`get_str` returns a zero-copy view into them), freed by
+/// Owns packed name bytes and separate string values borrowed by `get_str`, freed by
 /// [`align_rt_cli_parsed_free`].
 pub struct CliParsed {
     values: Vec<CliEntry>,
+    names: Vec<u8>,
 }
 
 struct CliEntry {
-    name: String,
+    // Registration index during compaction, then a byte offset before publication.
+    name_start: usize,
+    name_len: usize,
     value: CliValue,
     occurrences: i64,
 }
@@ -21106,7 +21815,7 @@ pub unsafe extern "C" fn align_rt_cli_parse(cmd: *mut CliCommand, argv: *const A
     let slots = || {
         let mut values = Vec::with_capacity(c.flags.len());
         values.resize_with(c.flags.len(), || CliEntry {
-            name: String::new(), value: CliValue::Bool(false), occurrences: 0,
+            name_start: 0, name_len: 0, value: CliValue::Bool(false), occurrences: 0,
         });
         values
     };
@@ -21145,11 +21854,14 @@ pub unsafe extern "C" fn align_rt_cli_parse(cmd: *mut CliCommand, argv: *const A
     // Only the first registration can have an explicit value. Keep those slots
     // in registration order, compacting across any shadowed duplicates in place.
     let mut values = parsed.unwrap_or_else(slots);
+    let mut name_bytes = 0usize;
     let mut seen = 0_u64;
     let mut unique = 0;
     for (index, flag) in c.flags.iter().enumerate() {
         let bit = cli_name_bit(flag.name.as_bytes());
-        if seen & bit != 0 && values[..unique].iter().any(|entry| entry.name == flag.name) {
+        if seen & bit != 0 && values[..unique].iter().any(|entry| {
+            entry.name_len == flag.name.len() && c.flags[entry.name_start].name == flag.name
+        }) {
             continue;
         }
         seen |= bit;
@@ -21158,7 +21870,12 @@ pub unsafe extern "C" fn align_rt_cli_parse(cmd: *mut CliCommand, argv: *const A
         }
         let entry = &mut values[unique];
         unique += 1;
-        entry.name = flag.name.clone();
+        entry.name_start = index;
+        entry.name_len = flag.name.len();
+        let Some(next) = name_bytes.checked_add(entry.name_len).filter(|n| isize::try_from(*n).is_ok()) else {
+            align_rt_alloc_size_fail();
+        };
+        name_bytes = next;
         if entry.occurrences == 0 {
             entry.value = match &flag.default {
                 CliDefault::Bool => CliValue::Bool(false),
@@ -21174,7 +21891,14 @@ pub unsafe extern "C" fn align_rt_cli_parse(cmd: *mut CliCommand, argv: *const A
     if unique < values.capacity().div_ceil(2) {
         values.shrink_to_fit();
     }
-    unsafe { *out = Box::into_raw(Box::new(CliParsed { values })) };
+    // Copy only selected names. Keep embedded NUL, empty names and UTF-8 bytes verbatim.
+    let mut names = Vec::with_capacity(name_bytes);
+    for entry in &mut values {
+        let key = &c.flags[entry.name_start].name;
+        entry.name_start = names.len();
+        names.extend_from_slice(key.as_bytes());
+    }
+    unsafe { *out = Box::into_raw(Box::new(CliParsed { values, names })) };
     0
 }
 
@@ -21189,7 +21913,9 @@ unsafe fn cli_lookup<'a>(parsed: *const CliParsed, what: &str, name_ptr: *const 
         cli_get_abort(what, name, "the parsed result is null");
     }
     let p = unsafe { &*parsed };
-    match p.values.iter().find(|entry| entry.name.as_bytes() == name) {
+    match p.values.iter().find(|entry| {
+        entry.name_len == name.len() && &p.names[entry.name_start..][..entry.name_len] == name
+    }) {
         Some(entry) => (entry, name),
         None => cli_get_abort(what, name, "no such flag was registered"),
     }
@@ -21924,15 +22650,25 @@ fn http_validate_header_line(line: &[u8]) -> Result<usize, HttpParseErr> {
     Ok(colon)
 }
 
-fn http_validate_header_prefix(prefix: &[u8]) -> Result<(), HttpParseErr> {
-    if let Some(colon) = memchr::memchr(b':', prefix) {
-        if colon == 0
-            || !http_is_token(&prefix[..colon])
-            || !prefix[colon + 1..].iter().copied().all(http_response_value_byte)
-        {
+// Only the first colon separates the name. It may be the first byte of this
+// fragment if a previous fragment already supplied a nonempty token.
+fn http_validate_header_fragment(
+    bytes: &[u8],
+    at_start: bool,
+    in_value: &mut bool,
+) -> Result<(), HttpParseErr> {
+    let value = if *in_value {
+        bytes
+    } else if let Some(colon) = memchr::memchr(b':', bytes) {
+        if (colon == 0 && at_start) || (colon != 0 && !http_is_token(&bytes[..colon])) {
             return Err(HttpParseErr::Invalid);
         }
-    } else if !prefix.is_empty() && !http_is_token(prefix) {
+        *in_value = true;
+        &bytes[colon + 1..]
+    } else {
+        return http_is_token(bytes).then_some(()).ok_or(HttpParseErr::Invalid);
+    };
+    if !value.iter().copied().all(http_response_value_byte) {
         return Err(HttpParseErr::Invalid);
     }
     Ok(())
@@ -22215,6 +22951,9 @@ struct HttpResponseDecoder {
     self_delimited: bool,
     cumulative_head_bytes: usize,
     head_line_start: usize,
+    head_in_value: bool,
+    #[cfg(test)]
+    head_prefix_bytes: usize,
     head_header_count: usize,
     head_status: Option<i64>,
     head_http_1_1: bool,
@@ -22269,6 +23008,9 @@ impl HttpResponseDecoder {
             self_delimited: false,
             cumulative_head_bytes: 0,
             head_line_start: 0,
+            head_in_value: false,
+            #[cfg(test)]
+            head_prefix_bytes: 0,
             head_header_count: 0,
             head_status: None,
             head_http_1_1: false,
@@ -22721,6 +23463,7 @@ impl HttpResponseDecoder {
     /// read. Line discovery uses memchr and input ranges are appended in bulk; scalar work is
     /// limited to the grammar of the one discovered line.
     fn finish_head_line(&mut self) -> Result<(), HttpParseErr> {
+        self.head_in_value = false;
         let end = self.acc.len();
         if end < self.head_line_start + 2 || self.acc.as_slice()[end - 2] != b'\r' {
             return Err(HttpParseErr::Invalid);
@@ -22763,24 +23506,39 @@ impl HttpResponseDecoder {
                 pos += take;
                 self.finish_head_line()?;
             } else {
+                let old_len = self.acc.len() - self.head_line_start;
                 self.append_head(rest)?;
                 pos = input.len();
-                let partial = &self.acc.as_slice()[self.head_line_start..];
-                if let Some(cr) = memchr::memchr(b'\r', partial)
-                    && cr + 1 != partial.len()
-                {
+                // Appending can relocate the accumulator. A CR from a previous
+                // read must be followed by LF, which this fragment lacks.
+                let line = &self.acc.as_slice()[self.head_line_start..];
+                if old_len != 0 && line[old_len - 1] == b'\r' {
                     return Err(HttpParseErr::Invalid);
                 }
-                let complete_line = partial.last() == Some(&b'\r');
-                let partial = partial.strip_suffix(b"\r").unwrap_or(partial);
-                if self.head_line_start == 0 && complete_line {
-                    http_validate_status_line(partial)?;
-                } else if self.head_line_start == 0 {
-                    http_validate_status_prefix(partial)?;
-                } else if complete_line && !partial.is_empty() {
-                    http_validate_header_line(partial)?;
+                let status = self.head_line_start == 0;
+                // Only CR and the fixed status prefix require earlier bytes.
+                // An interior CR fails both the token and value grammars.
+                let checked = if (status && old_len < 13) || rest.ends_with(b"\r") {
+                    line
                 } else {
-                    http_validate_header_prefix(partial)?;
+                    rest
+                };
+                #[cfg(test)]
+                {
+                    self.head_prefix_bytes += checked.len();
+                }
+                if let Some(complete) = checked.strip_suffix(b"\r") {
+                    if status {
+                        http_validate_status_line(complete)?;
+                    } else if !complete.is_empty() {
+                        http_validate_header_line(complete)?;
+                    }
+                } else if !status {
+                    http_validate_header_fragment(checked, old_len == 0, &mut self.head_in_value)?;
+                } else if old_len < 13 {
+                    http_validate_status_prefix(checked)?;
+                } else if !checked.iter().copied().all(http_response_value_byte) {
+                    return Err(HttpParseErr::Invalid);
                 }
                 if self.cumulative_head_bytes == HTTP_MAX_HEADER_BLOCK {
                     return Err(HttpParseErr::Invalid);
@@ -22853,6 +23611,17 @@ impl HttpResponseDecoder {
         Ok(())
     }
 
+    fn stream_advance_fixed(&mut self, remaining: u64, count: usize) -> Result<(), HttpParseErr> {
+        let left = remaining.checked_sub(count as u64).ok_or(HttpParseErr::Invalid)?;
+        self.stream_charge_payload(count)?;
+        self.state = if left == 0 {
+            HttpDecodeState::Complete
+        } else {
+            HttpDecodeState::Fixed { remaining: left }
+        };
+        Ok(())
+    }
+
     /// Consume already-received wire bytes into a caller-owned unpublished output window. Returns
     /// the wire byte count consumed. Payload bytes are copied de-framed; syntax/cap failure may
     /// leave bytes in the unpublished window, but the ABI keeps `buffer.len == 0` on that path.
@@ -22870,17 +23639,11 @@ impl HttpResponseDecoder {
                         .unwrap_or(usize::MAX)
                         .min(input.len() - pos)
                         .min(output.len() - *written);
-                    self.stream_charge_payload(take)?;
+                    self.stream_advance_fixed(remaining, take)?;
                     output[*written..*written + take]
                         .write_copy_of_slice(&input[pos..pos + take]);
                     *written += take;
                     pos += take;
-                    let left = remaining - take as u64;
-                    self.state = if left == 0 {
-                        HttpDecodeState::Complete
-                    } else {
-                        HttpDecodeState::Fixed { remaining: left }
-                    };
                 }
                 HttpDecodeState::CloseDelimited => {
                     if *written == output.len() {
@@ -23054,36 +23817,8 @@ impl HttpResponseDecoder {
         while pos < input.len() && !self.complete() {
             match self.state {
                 HttpDecodeState::Head => {
-                    let rest = &input[pos..];
-                    if let Some(nl) = memchr::memchr(b'\n', rest) {
-                        let take = nl + 1;
-                        self.append_head(&rest[..take])?;
-                        pos += take;
-                        self.finish_head_line()?;
-                    } else {
-                        self.append_head(rest)?;
-                        pos = input.len();
-                        let partial = &self.acc.as_slice()[self.head_line_start..];
-                        if let Some(cr) = memchr::memchr(b'\r', partial)
-                            && cr + 1 != partial.len()
-                        {
-                            return Err(HttpParseErr::Invalid);
-                        }
-                        let complete_line = partial.last() == Some(&b'\r');
-                        let partial = partial.strip_suffix(b"\r").unwrap_or(partial);
-                        if self.head_line_start == 0 && complete_line {
-                            http_validate_status_line(partial)?;
-                        } else if self.head_line_start == 0 {
-                            http_validate_status_prefix(partial)?;
-                        } else if complete_line && !partial.is_empty() {
-                            http_validate_header_line(partial)?;
-                        } else {
-                            http_validate_header_prefix(partial)?;
-                        }
-                        if self.cumulative_head_bytes == HTTP_MAX_HEADER_BLOCK {
-                            return Err(HttpParseErr::Invalid);
-                        }
-                    }
+                    // Completing the head can leave body bytes in this same read.
+                    pos += self.feed_head(&input[pos..])?.0;
                 }
                 HttpDecodeState::Fixed { remaining } => {
                     let take = usize::try_from(remaining)
@@ -23610,18 +24345,7 @@ impl Conn {
     /// # Safety
     /// The conn must be live.
     unsafe fn read(&mut self, buf: &mut [u8], has_deadline: bool) -> ConnRead {
-        let result = unsafe { self.read_raw(buf.as_mut_ptr(), buf.len(), has_deadline) };
-        #[cfg(test)]
-        HTTP_READ_WINDOW.with(|window| {
-            if let Some((maximum, received)) = window.get() {
-                let count = match &result {
-                    ConnRead::Data(count) => *count,
-                    _ => 0,
-                };
-                window.set(Some((maximum.max(buf.len()), received + count)));
-            }
-        });
-        result
+        unsafe { self.read_raw(buf.as_mut_ptr(), buf.len(), has_deadline) }
     }
 
     /// Observe whether one application byte or EOF is available without consuming the byte. This
@@ -23655,7 +24379,7 @@ impl Conn {
     /// # Safety
     /// The conn must be live, and `dst..dst+len` must be valid writable storage.
     unsafe fn read_raw(&mut self, dst: *mut u8, len: usize, has_deadline: bool) -> ConnRead {
-        match *self {
+        let result = match *self {
             Conn::Plain { fd } => unsafe { plain_read(fd, dst, len) },
             Conn::Tls { ssl, .. } => {
                 // SSL_read can emit alerts/handshake records through the socket BIO. Keep the guard
@@ -23666,7 +24390,18 @@ impl Conn {
                 tls_sigpipe_guard_observed(TlsSigpipeOperation::Read);
                 unsafe { tls_read(ssl, dst, len, has_deadline) }
             }
-        }
+        };
+        #[cfg(test)]
+        HTTP_READ_WINDOW.with(|window| {
+            if let Some((maximum, received)) = window.get() {
+                let count = match &result {
+                    ConnRead::Data(count) => *count,
+                    _ => 0,
+                };
+                window.set(Some((maximum.max(len), received + count)));
+            }
+        });
+        result
     }
 
     /// Whether OpenSSL has already buffered application bytes or record/plaintext work outside
@@ -25115,6 +25850,13 @@ impl HttpReadStream {
         status
     }
 
+    fn fail_decode(&mut self, error: HttpParseErr) -> i32 {
+        self.fail(match error {
+            HttpParseErr::BodyLimit => AL_HTTP_BODY_LIMIT,
+            _ => AL_INVALID,
+        })
+    }
+
     fn decoder_needs_payload(&self) -> bool {
         matches!(
             self.decoder.state,
@@ -25159,8 +25901,7 @@ impl HttpReadStream {
                     &mut written,
                 ) {
                     Ok(consumed) => consumed,
-                    Err(HttpParseErr::BodyLimit) => return Err(self.fail(AL_HTTP_BODY_LIMIT)),
-                    Err(_) => return Err(self.fail(AL_INVALID)),
+                    Err(error) => return Err(self.fail_decode(error)),
                 };
                 self.scratch_start += consumed;
                 if self.scratch_start == self.scratch_end {
@@ -25212,8 +25953,34 @@ impl HttpReadStream {
             let Some(conn) = self.conn.as_mut() else {
                 return Err(self.fail(AL_INVALID));
             };
-            match unsafe { conn.read(&mut self.scratch[..limit], self.has_deadline) } {
+            // Lookahead is drained and no payload has been written. Only an interior fixed-body
+            // receive is guaranteed to contain payload alone. Keep the final probe in scratch.
+            let direct = match self.decoder.state {
+                HttpDecodeState::Fixed { remaining }
+                    if remaining > HTTP_CLIENT_READ_CHUNK as u64
+                        && limit == HTTP_CLIENT_READ_CHUNK
+                        && output.len() >= limit
+                        && !defer_payload_completion
+                        && sse_source_remaining.is_none() => Some(remaining),
+                _ => None,
+            };
+            let dst = if direct.is_some() {
+                output[..limit].as_mut_ptr().cast::<u8>()
+            } else {
+                self.scratch[..limit].as_mut_ptr()
+            };
+            // SAFETY: the live connection writes synchronously within the selected exclusive
+            // prefix. Only a successful Data count identifies initialized bytes for publication.
+            match unsafe { conn.read_raw(dst, limit, self.has_deadline) } {
                 ConnRead::Data(count) => {
+                    if count == 0 || count > limit {
+                        return Err(self.fail(AL_INVALID));
+                    }
+                    if let Some(remaining) = direct {
+                        self.decoder.stream_advance_fixed(remaining, count)
+                            .map_err(|error| self.fail_decode(error))?;
+                        return Ok(HttpBodyStep::Payload(count));
+                    }
                     self.scratch_start = 0;
                     self.scratch_end = count;
                 }
@@ -32315,7 +33082,7 @@ mod tests {
                 for w in 1..=8 {
                     let b = BufferTestHandle(align_rt_buffer_filled(cap, 0xaa, 64, 0));
                     unsafe {
-                        // A short read can leave initialized storage after the cursor.
+                        // Exercise a logical cursor behind the initialized end.
                         (*b.0).len = 1;
                         align_rt_buffer_put(b.0, bits, w, be);
                         let actual = &*b.0;
@@ -34113,6 +34880,46 @@ mod tests {
     }
 
     #[test]
+    fn json_body_growth_leaves_room_for_delimiters_within_limit() {
+        for write in [write_json_str_body as fn(&mut BuilderBuf, &[u8]), write_json_str_scalar] {
+            for len in [15, 16, 31, 32, 1024] {
+                let body = vec![b'a'; len];
+                let suffix = b"\"}]}";
+                let bytes = [b"\"".as_slice(), &body, suffix].concat();
+                let exact = i64::try_from(bytes.len()).unwrap();
+                for limit in [exact, exact + 32, exact - 1] {
+                    let mut buf = BuilderBuf::new_bounded(limit);
+                    buf.push(b'"');
+                    write(&mut buf, &body);
+                    let cap = buf.cap;
+                    for byte in suffix {
+                        buf.push(*byte);
+                    }
+                    assert_eq!(buf.cap, cap);
+                    let limit_bytes = usize::try_from(limit).unwrap();
+                    assert!(cap <= limit_bytes);
+                    assert_eq!(buf.failed_limit(), limit < exact);
+                    assert_eq!(buf.as_slice(), &bytes[..limit_bytes.min(bytes.len())]);
+                }
+
+                let body_end = i64::try_from(len + 1).unwrap();
+                let mut short = BuilderBuf::new_bounded(body_end - 1);
+                short.push(b'"');
+                write(&mut short, &body);
+                short.push(b'"');
+                assert!(short.failed_limit());
+                assert_eq!(short.as_slice(), b"\"");
+
+                let mut fits = BuilderBuf::new(body_end);
+                fits.push(b'"');
+                write(&mut fits, &body);
+                assert_eq!(fits.cap, len + 1);
+                assert_eq!(fits.as_slice(), &bytes[..len + 1]);
+            }
+        }
+    }
+
+    #[test]
     fn write_json_str_all_paths_match_byte_by_byte_oracle() {
         let corpus = json_escape_differential_corpus();
         for s in &corpus {
@@ -34399,41 +35206,6 @@ mod tests {
             };
             println!("{name:>13} | {sc:>6.2} | {si:>6.2} | {ratio:>10.2}x | {verdict}");
         }
-    }
-
-    #[test]
-    fn find_quote_or_escape_prefix_and_simd_paths_agree() {
-        // A trivial scalar reference: index of the first `"` or `\`, else None.
-        let reference = |h: &[u8]| h.iter().position(|&c| c == b'"' || c == b'\\');
-
-        // Cover the scalar prefix (< 16), the prefix boundary, and well past it (the memchr path),
-        // with the delimiter at the start, middle, end, and absent — and both `"` and `\`.
-        let bodies: &[&[u8]] = &[
-            b"",
-            b"a",
-            b"short",
-            b"created_at", // 10B: pure prefix scan, no match
-            b"0123456789abcde",  // 15B, no match (just under PREFIX)
-            b"0123456789abcdef",  // 16B == PREFIX, no match
-            b"0123456789abcdefg", // 17B, no match → memchr tail returns None
-            b"0123456789abcdef\"",  // delimiter exactly past the prefix → memchr finds it
-            b"0123456789abcde\"",   // delimiter at the prefix's last byte (scalar)
-            b"a long clean run of bytes with the quote way out here -> \" <- there",
-            b"escape in the tail 0123456789abcdef\\xyz",
-            b"\"", // immediate quote
-            b"\\", // immediate backslash
-        ];
-        for h in bodies {
-            assert_eq!(find_quote_or_escape(h), reference(h), "mismatch on {h:?}");
-        }
-
-        // A long (> prefix) all-clean body: None, and a long body with a deep delimiter: exact index.
-        let long_clean = vec![b'x'; 10_000];
-        assert_eq!(find_quote_or_escape(&long_clean), None);
-        let mut long_hit = vec![b'y'; 5000];
-        long_hit.push(b'"');
-        long_hit.extend_from_slice(&[b'z'; 100]);
-        assert_eq!(find_quote_or_escape(&long_hit), Some(5000));
     }
 
     #[test]
@@ -34831,6 +35603,59 @@ mod tests {
     }
 
     #[test]
+    fn group_multi_str_descriptor_boundaries() {
+        #[repr(C, packed)]
+        struct Row {
+            pad: u8,
+            key: AlignStr,
+            value: i64,
+        }
+        let first = [b'a', 0];
+        let duplicate = [b'a', 0];
+        let key = |s: &[u8]| AlignStr { ptr: s.as_ptr(), len: 2 };
+        let empty = AlignStr { ptr: std::ptr::null(), len: 0 };
+        let rows = [
+            Row { pad: 0, key: key(&first), value: i64::MAX },
+            Row { pad: 0, key: empty, value: -2 },
+            Row { pad: 0, key: key(&duplicate), value: 1 },
+        ];
+        let sentinel = AlignStr { ptr: b"!".as_ptr(), len: 1 };
+        let mut keys = [sentinel; 3];
+        let views = |keys: [AlignStr; 3]| keys.map(|s| (s.ptr, s.len));
+        let published = views([key(&first), empty, sentinel]);
+        let (mut sums, mut mins, mut counts) = ([99; 3], [99; 3], [99; 3]);
+        let stride = i64::try_from(std::mem::size_of::<Row>()).unwrap();
+        let value_off = i64::try_from(std::mem::offset_of!(Row, value)).unwrap();
+        let mut specs = [
+            GroupMultiSpec { val_off: value_off, op: OP_SUM, out_vals: sums.as_mut_ptr() },
+            GroupMultiSpec { val_off: value_off, op: OP_MIN, out_vals: mins.as_mut_ptr() },
+            GroupMultiSpec { val_off: i64::MAX, op: OP_COUNT, out_vals: counts.as_mut_ptr() },
+        ];
+        let run = |table, k, cap, output| unsafe {
+            align_rt_group_multi_str(rows.as_ptr().cast(), 3, stride, 1, table, k, output, cap)
+        };
+        assert_eq!(run(specs.as_ptr(), 3, 1, keys.as_mut_ptr()), -1);
+        assert_eq!(views(keys), views([sentinel; 3]));
+        assert_eq!((sums, mins, counts), ([99; 3], [99; 3], [99; 3]));
+        assert_eq!(run(specs.as_ptr(), 3, 2, keys.as_mut_ptr()), 2);
+        assert_eq!(views(keys), published);
+        assert_eq!(sums, [i64::MIN, -2, 99]);
+        assert_eq!(mins, [1, -2, 99]);
+        assert_eq!(counts, [2, 1, 99]);
+
+        // Publication visits columns in order, even when a later output is null.
+        keys.fill(sentinel);
+        specs[1].out_vals = specs[0].out_vals;
+        specs[2].out_vals = std::ptr::null_mut();
+        assert_eq!(run(specs.as_ptr(), 3, 2, keys.as_mut_ptr()), -1);
+        assert_eq!(views(keys), published);
+        assert_eq!(sums, [1, -2, 99]);
+        keys.fill(sentinel);
+        assert_eq!(run(std::ptr::null(), 0, 2, keys.as_mut_ptr()), 2);
+        assert_eq!(views(keys), published);
+    }
+
+    #[test]
     fn gather_i64_projects_a_strided_column() {
         #[repr(C)]
         #[derive(Clone, Copy)]
@@ -35204,6 +36029,75 @@ mod tests {
                 let (b, c) = (median(base), median(cand));
                 let per = |t: f64| t / rows as f64 * 1e9;
                 eprintln!("{card:>6} {rows:>8} {:>14.3} {:>14.3} {:>9.2}x", per(b), per(c), b / c);
+            }
+        }
+    }
+
+    #[test]
+    fn integer_group_scratch() {
+        use std::collections::BTreeMap;
+        let mut untouched = 37;
+        for key in [0, i64::MIN, i64::MAX] {
+            let null = std::ptr::null_mut();
+            unsafe {
+                assert_eq!(align_rt_group_count_i64(&key, 1, null, &mut untouched, 1), -1);
+                assert_eq!(align_rt_group_count_i64(&key, 1, &mut untouched, null, 1), -1);
+            }
+            assert_eq!(untouched, 37);
+        }
+        let mut cases = vec![
+            vec![], vec![i64::MAX], vec![i64::MIN; 136],
+            vec![0, 0, 2, 0, 2, 0], vec![0, 0, 0, 0],
+            vec![i64::MAX - 2, i64::MAX, i64::MAX - 2],
+            vec![i64::MIN + 1, i64::MIN],
+        ];
+        for at in [1, 3, 4, 67, 68, 131, 132] {
+            for outlier in [i64::MIN, i64::MIN + 132, i64::MIN + 133, i64::MAX] {
+                let mut keys = vec![i64::MIN; 133];
+                keys[at] = outlier;
+                cases.push(keys);
+            }
+        }
+        for keys in cases {
+            let len = keys.len() as i64;
+            let vals: Vec<_> = [i64::MAX, 1, i64::MIN, 0].into_iter().cycle().take(keys.len()).collect();
+            let mut expected = BTreeMap::new();
+            for (&k, &v) in keys.iter().zip(&vals) {
+                let row = expected.entry(k).or_insert([0i64, 0, v, v]);
+                row[0] += 1;
+                row[1] = row[1].wrapping_add(v);
+                row[2] = row[2].min(v);
+                row[3] = row[3].max(v);
+            }
+            let count = expected.len() as i64;
+            let dense = expected.first_key_value().zip(expected.last_key_value())
+                .is_some_and(|((&lo, _), (&hi, _))| hi as i128 - (lo as i128) < len as i128);
+            assert_eq!(dense_key_range(&keys).is_some(), dense);
+            for op in 0..4 {
+                for cap in [-1, 0, count - 1, count, len] {
+                    let (mut ok, mut ov) = (vec![37; keys.len() + 1], vec![42; keys.len() + 1]);
+                    let (kp, vp) = (keys.as_ptr(), vals.as_ptr());
+                    let (ko, vo) = (ok.as_mut_ptr(), ov.as_mut_ptr());
+                    let got = unsafe {
+                        match op {
+                            0 => align_rt_group_count_i64(kp, len, ko, vo, cap),
+                            1 => align_rt_group_sum_i64(kp, vp, len, ko, vo, cap),
+                            2 => align_rt_group_min_i64(kp, vp, len, ko, vo, cap),
+                            _ => align_rt_group_max_i64(kp, vp, len, ko, vo, cap),
+                        }
+                    };
+                    assert_eq!(got, if len > 0 && cap < count { -1 } else { count });
+                    let written = usize::try_from(got.max(0)).unwrap();
+                    assert!(ok[written..].iter().all(|&x| x == 37));
+                    assert!(ov[written..].iter().all(|&x| x == 42));
+                    if got > 0 {
+                        let mut rows: Vec<_> = ok.into_iter().zip(ov).take(written).collect();
+                        if !dense {
+                            rows.sort_unstable();
+                        }
+                        assert!(rows.iter().copied().eq(expected.iter().map(|(&k, values)| (k, values[op]))));
+                    }
+                }
             }
         }
     }
@@ -35935,6 +36829,52 @@ mod tests {
     }
 
     #[test]
+    fn region_array_builder_append_preserves_push_chunks() {
+        let _serial = REGION_ARRAY_BUILDER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let expected: [[u64; 2]; 66] = std::array::from_fn(|index| {
+            let value = u64::try_from(index).unwrap();
+            [value, !value]
+        });
+        for (capacity, prefix) in [(0, 0), (1, 1), (3, 2), (7, 3), (65, 0), (80, 4)] {
+            let arena = align_rt_arena_begin();
+            let bulk = unsafe { align_rt_array_builder_new_in(arena, 16, 8, capacity) };
+            let pushed = unsafe { align_rt_array_builder_new_in(arena, 16, 8, capacity) };
+            // A separate source in the same arena must survive all chunk allocations.
+            let source = unsafe { align_rt_arena_alloc(arena, 16 * 66, 8) }.cast::<[u64; 2]>();
+            unsafe { core::ptr::copy_nonoverlapping(expected.as_ptr(), source, expected.len()) };
+            for index in 0..65 {
+                let row = unsafe { source.add(index).cast() };
+                unsafe { align_rt_array_builder_push_bytes(pushed, row) };
+                if index < prefix { unsafe { align_rt_array_builder_push_bytes(bulk, row) }; }
+            }
+            unsafe {
+                align_rt_array_builder_append(bulk, source.add(prefix).cast(), i64::try_from(65 - prefix).unwrap());
+            }
+            assert_eq!(unsafe { align_rt_array_builder_len(bulk) }, 65);
+            assert_eq!(unsafe { (*bulk).cap }, unsafe { (*pushed).cap });
+            let mut actual = unsafe { (*bulk).head };
+            let mut reference = unsafe { (*pushed).head };
+            while !reference.is_null() {
+                assert!(!actual.is_null());
+                let (a, r) = unsafe { (&*actual, &*reference) };
+                assert_eq!((a.len, a.cap), (r.len, r.cap));
+                actual = a.next;
+                reference = r.next;
+            }
+            assert!(actual.is_null());
+            for (index, row) in expected[..65].iter().enumerate() {
+                let ptr = unsafe { align_rt_array_builder_at(bulk, i64::try_from(index).unwrap()) };
+                assert_eq!(unsafe { ptr.cast::<[u64; 2]>().read_unaligned() }, *row);
+            }
+            unsafe { align_rt_array_builder_push_bytes(bulk, source.add(65).cast()) };
+            let frozen = unsafe { align_rt_array_builder_build(bulk) };
+            assert_eq!(frozen.len, 66);
+            assert_eq!(unsafe { core::slice::from_raw_parts(frozen.ptr.cast::<[u64; 2]>(), 66) }, expected);
+            unsafe { align_rt_arena_end(arena) };
+        }
+    }
+
+    #[test]
     fn region_array_builder_preserves_zero_sized_element_count() {
         let _serial = REGION_ARRAY_BUILDER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let arena = align_rt_arena_begin();
@@ -35967,9 +36907,22 @@ mod tests {
         }
         let valid = unsafe { align_rt_array_builder_new_in(arena, 8, 8, 0) };
         assert!(!valid.is_null(), "an earlier invalid request must not poison the arena");
-        let byte = 0u8;
-        unsafe {
-            align_rt_array_builder_append(valid, &byte, i64::MAX);
+        let value = 42u64.to_le_bytes();
+        let source = value.as_ptr();
+        let state = || {
+            let (b, a) = unsafe { (&*valid, &*arena) };
+            (b.len, b.cap, b.head, b.tail, a.chunks.len(), a.off)
+        };
+        let before = state();
+        for (builder, ptr, count) in [
+            (core::ptr::null_mut(), source, 1),
+            (valid, core::ptr::null(), 1),
+            (valid, source, 0),
+            (valid, source, -1),
+            (valid, source, i64::MAX),
+        ] {
+            unsafe { align_rt_array_builder_append(builder, ptr, count) };
+            assert_eq!(state(), before, "invalid append changed storage for count {count}");
         }
         let empty = unsafe { align_rt_array_builder_build(valid) };
         assert_eq!(empty.len, 0, "overflowing append size must be rejected");
@@ -36266,7 +37219,7 @@ mod tests {
             let mut ranges = Vec::new();
             for i in 0..64u8 {
                 for (size, align, init) in [(256, 8, zeroed || i % 2 == 1), (CHUNK, 64, !zeroed)] {
-                    let p = arena.alloc_class(size, align, init);
+                    let p = arena.alloc_class::<CHUNK>(size, align, init);
                     assert_eq!(p.addr() % align, 0);
                     if init {
                         assert!(unsafe { std::slice::from_raw_parts(p, size) }.iter().all(|&v| v == 0));
@@ -36409,7 +37362,7 @@ mod tests {
 
         #[inline(never)]
         fn split_class(size: usize, overwrite: bool) -> u64 {
-            let mut arena = Arena { chunks: Vec::new(), off: 0, maps: Vec::new() };
+            let mut arena = Arena { chunks: Vec::new(), off: 0, resources: Vec::new() };
             let ptr = if overwrite { arena.alloc_uninit(size, 16) } else { arena.alloc_zeroed(size, 16) };
             if overwrite {
                 unsafe { core::ptr::write_bytes(ptr, 0xa5, size) };
@@ -38317,7 +39270,7 @@ mod tests {
         check(b"a", b"a");
         check(b"a", b"b");
 
-        for len in [0, 1, 2, 3, 7, 8, 15, 16, 31, 32, 62, 63, 64, 65] {
+        for len in [0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 18, 31, 32, 33, 62, 63, 64, 65, 129] {
             let mut hay = vec![0; len];
             check(&hay, b"\xff");
             check(&hay, b"\0\0");
@@ -38327,6 +39280,45 @@ mod tests {
                 check(&hay, b"\0\xff");
                 check(&hay, b"\xff\0");
                 hay[i] = 0;
+            }
+        }
+
+        // Adjacent 0x01 differences must never borrow a match from
+        // the previous lane. Exercise both sides of the shared byte.
+        for len in 9..=34 {
+            let mut hay = vec![b'.'; len];
+            for start in 0..len - 1 {
+                hay[start..start + 2].fill(b'/');
+                check(&hay, b"//");
+                check(&hay, b"/.");
+                check(&hay, b"./");
+                hay[start..start + 2].fill(b'.');
+            }
+        }
+
+        // A matching prefix does not prove a longer match. Exercise every
+        // possible start across the packed-pair and rolling-hash cutoffs.
+        let decoys: [u8; 65] = std::array::from_fn(|i| b"ab"[i % 2]);
+        let repeated = [b'a'; 65];
+        for width in [3, 4, 5, 6, 7, 8, 9, 16, 31, 32, 33] {
+            let mut needle = [b'a'; 33];
+            needle[1] = b'b';
+            needle[width - 1] = 0;
+            let needle = &needle[..width];
+            for len in [16, 17, 18, 31, 32, 33, 47, 48, 49, 62, 63, 64, 65] {
+                check(&decoys[..len], needle);
+                if width > len {
+                    continue;
+                }
+                for at in 0..=len - width {
+                    let mut hay = decoys;
+                    hay[at..at + width].copy_from_slice(needle);
+                    check(&hay[..len], needle);
+                }
+                check(&repeated[..len], &repeated[..width]);
+                let mut miss = [b'a'; 33];
+                miss[width - 1] = b'b';
+                check(&repeated[..len], &miss[..width]);
             }
         }
 
@@ -38614,17 +39606,84 @@ mod tests {
     }
 
     #[test]
+    fn par_pool_queues_shared_descriptors_and_retires_late_helpers() {
+        use std::sync::Arc;
+
+        assert_eq!(std::mem::size_of::<ParJob>(), 2 * std::mem::size_of::<usize>());
+        // No background workers. Pop the same jobs a worker would execute.
+        let pool: &'static ParPool = Box::leak(Box::new(ParPool::new(0)));
+        pool.queue.lock().unwrap().jobs.reserve(3);
+        // The first notification can allocate the platform condvar (macOS).
+        pool.available.notify_one();
+        let input = 21_i64;
+        let mut mapped = 0_i64;
+        let work = Arc::new(ParMapWork {
+            next_range: std::sync::atomic::AtomicUsize::new(0),
+            ranges: 1,
+            per: 1,
+            count: 1,
+            context_addr: 0,
+            in_addr: (&raw const input).expose_provenance(),
+            out_addr: (&raw mut mapped).expose_provenance(),
+            range_output_stride: 0,
+            range_output_offsets_addr: 0,
+            kernel: par_map_double,
+            barrier: std::sync::Mutex::new(ParMapBarrier { remaining: 1, waiting: false, panic: None }),
+            complete: std::sync::Condvar::new(),
+        });
+        let generation = Arc::new(TgGeneration::default());
+        let mut env = 9_i64;
+        let mut output = 0_i64;
+        assert!(generation.register(TgTask {
+            tramp: double_tramp,
+            thunk: std::ptr::null(),
+            env: (&raw mut env).cast(),
+            slot: (&raw mut output).cast(),
+            err_slot: std::ptr::null_mut(),
+        }, 1));
+
+        #[cfg(feature = "alloc-count")]
+        let before = (global_alloc_count(), global_alloc_bytes());
+        pool.submit_helpers(&work, 2);
+        pool.submit_helpers(&generation, 1);
+        #[cfg(feature = "alloc-count")]
+        assert_eq!((global_alloc_count(), global_alloc_bytes()), before);
+        assert_eq!(Arc::strong_count(&work), 3);
+        assert_eq!(Arc::strong_count(&generation), 2);
+
+        let run = || {
+            let job = pool.queue.lock().unwrap().jobs.pop_front().unwrap();
+            pool.run_job(job);
+        };
+        run(); // First range helper does the work without caller assistance.
+        assert_eq!(mapped, 42);
+        assert_eq!(work.barrier.lock().unwrap().remaining, 0);
+        mapped = -1;
+        run(); // The exhausted helper must never touch output again.
+        assert_eq!(mapped, -1);
+        assert_eq!(Arc::strong_count(&work), 1);
+        assert!(generation.join(1).is_null());
+        assert_eq!(output, 18);
+        output = -1;
+        run(); // Task helper retires after the caller has joined.
+        assert_eq!(output, -1);
+        assert_eq!(Arc::strong_count(&generation), 1);
+        let state = generation.state.lock().unwrap();
+        assert_eq!((state.registered, state.completed, state.helpers), (1, 1, 0));
+    }
+
+    #[test]
     fn par_pool_reserves_only_unserved_demand() {
         let mut queue = ParQueue::default();
         assert_eq!(queue.reserve_workers(2), 0);
-        queue.jobs.push_back(Box::new(|| {}));
+        queue.jobs.push_back(test_job(|| {}));
         assert_eq!(queue.reserve_workers(2), 1);
         assert_eq!(queue.reserve_workers(2), 0, "already starting");
         let _first = queue.jobs.pop_front().unwrap();
         queue.busy = 1;
-        queue.jobs.push_back(Box::new(|| {}));
+        queue.jobs.push_back(test_job(|| {}));
         assert_eq!(queue.reserve_workers(2), 1, "first worker still busy");
-        queue.jobs.push_back(Box::new(|| {}));
+        queue.jobs.push_back(test_job(|| {}));
         assert_eq!(queue.reserve_workers(2), 0, "at capacity");
         queue.busy = 0;
         assert_eq!(queue.reserve_workers(2), 0, "reuse both workers");
@@ -38637,12 +39696,12 @@ mod tests {
         let state = std::sync::Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
         pool.submit_many((0..total).map(|_| {
             let state = state.clone();
-            Box::new(move || {
+            test_job(move || {
                 let (lock, ready) = &*state;
                 let mut done = lock.lock().unwrap();
                 *done += 1;
                 ready.notify_one();
-            }) as ParJob
+            })
         }));
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -38662,15 +39721,14 @@ mod tests {
         let pool: &'static ParPool = Box::leak(Box::new(ParPool::new(0)));
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
-        pool.submit_many(std::iter::once(Box::new(move || {
+        pool.submit_many(std::iter::once(test_job(move || {
             started_tx.send(()).unwrap();
             release_rx.recv().unwrap();
-        }) as ParJob));
+        })));
 
         let worker = std::thread::spawn(move || {
             let job = pool.queue.lock().unwrap().jobs.pop_front().unwrap();
-            job();
-            pool.job_finished();
+            pool.run_job(job);
         });
         started_rx
             .recv_timeout(std::time::Duration::from_secs(1))
@@ -38706,10 +39764,10 @@ mod tests {
         let completed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let completed_job = completed.clone();
         pool.submit_many([
-            Box::new(|| -> () { panic!("intentional measurement-job panic") }) as ParJob,
-            Box::new(move || {
+            test_job(|| -> () { panic!("intentional measurement-job panic") }),
+            test_job(move || {
                 completed_job.store(true, std::sync::atomic::Ordering::Release);
-            }) as ParJob,
+            }),
         ]);
 
         let worker_completed = completed.clone();
@@ -38738,12 +39796,12 @@ mod tests {
         let observed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         pool.submit_many((0..4).map(|id| {
             let observed = observed.clone();
-            Box::new(move || observed.lock().unwrap().push(id)) as ParJob
+            test_job(move || observed.lock().unwrap().push(id))
         }));
 
-        let mut queue = pool.queue.lock().unwrap();
-        while let Some(job) = queue.jobs.pop_front() {
-            job();
+        let jobs = std::mem::take(&mut pool.queue.lock().unwrap().jobs);
+        for job in jobs {
+            pool.run_job(job);
         }
         assert_eq!(*observed.lock().unwrap(), vec![0, 1, 2, 3]);
     }
@@ -38778,6 +39836,83 @@ mod tests {
             slots.push(slot);
         }
         (tg, slots)
+    }
+
+    #[test]
+    fn tg_arena_growth_keeps_slots_live_across_spills() {
+        // Promotion by ordinary growth, including a large first request. Its
+        // block stays active and the next floor is capped at 16 KiB.
+        for (n, next) in [(1023, 4096), (1024, 4100), (65_536, 16_384)] {
+            let group = align_rt_tg_begin();
+            let p = unsafe { align_rt_tg_alloc(group, n, 1) };
+            assert!(!p.is_null());
+            unsafe { p.write(9) };
+            assert!(!unsafe { align_rt_tg_alloc(group, 2, 1) }.is_null());
+            let TgEntries::Heap(items) = (unsafe { &(*group).chunks }) else { panic!() };
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[0].as_ptr(), p.cast_const());
+            assert_eq!(items[1].len(), next);
+            assert_eq!(unsafe { p.read() }, 9);
+            unsafe { align_rt_tg_end(group) };
+        }
+
+        let tg = align_rt_tg_begin();
+        let alloc = |n, align| unsafe { align_rt_tg_alloc(tg, n, align) };
+        assert_eq!(alloc(0, 3).addr(), 4);
+        assert!(alloc(-1, 8).is_null());
+        assert!(alloc(8, -1).is_null());
+        assert!(matches!(unsafe { &(*tg).chunks }, TgEntries::Inline(None)));
+
+        let spawn = |env| {
+            let slot = alloc(8, 8);
+            assert!(!slot.is_null());
+            unsafe { align_rt_tg_register(tg, double_tramp, std::ptr::null(), env, slot, std::ptr::null_mut(), None) };
+            slot
+        };
+        let seed = alloc(8, 8);
+        assert!(!seed.is_null());
+        unsafe { seed.cast::<i64>().write(21) };
+        let first_result = spawn(seed);
+        assert!(unsafe { align_rt_tg_wait(tg) }.is_null());
+
+        let mut slots = Vec::new();
+        let mut fill = |n: i64, align: i64, mark: u8| {
+            let p = alloc(n, align);
+            assert!(!p.is_null());
+            assert_eq!(p.addr() % safe_len(align).unwrap(), 0);
+            let bytes = unsafe { std::slice::from_raw_parts_mut(p, safe_len(n).unwrap()) };
+            assert!(bytes.iter().all(|&b| b == 0));
+            bytes.fill(mark);
+            slots.push((p, bytes.len(), mark));
+            p
+        };
+        let first = fill(16, 1, 1);
+        let base = match unsafe { &(*tg).chunks } {
+            TgEntries::Inline(Some(chunk)) => chunk.as_ptr(),
+            _ => panic!(),
+        };
+        fill(65_536, 4096, 2);
+        let TgEntries::Heap(items) = (unsafe { &(*tg).chunks }) else { panic!() };
+        assert_eq!(items[1].as_ptr(), base);
+        assert_eq!(fill(16, 1, 3), first.wrapping_add(16));
+        // Each request misses but is smaller than the expected new block.
+        for kib in [4, 16, 16] {
+            fill(kib * 512 + 1, 1, 4);
+        }
+        fill(20_000, 1, 5);
+        let TgEntries::Heap(items) = (unsafe { &(*tg).chunks }) else { panic!() };
+        assert_eq!(items[1].as_ptr(), base);
+        let second_result = spawn(first_result);
+        assert!(unsafe { align_rt_tg_wait(tg) }.is_null());
+        assert_eq!(unsafe { first_result.cast::<i64>().read() }, 42);
+        assert_eq!(unsafe { second_result.cast::<i64>().read() }, 84);
+        let TgEntries::Heap(items) = (unsafe { &(*tg).chunks }) else { panic!() };
+        let sizes: Vec<_> = items.iter().map(ArenaChunk::len).collect();
+        assert_eq!(sizes, [69_632, 1024, 4096, 16_384, 16_384, 20_001, 16_384]);
+        for (p, len, mark) in slots {
+            assert!(unsafe { std::slice::from_raw_parts(p, len) }.iter().all(|&b| b == mark));
+        }
+        unsafe { align_rt_tg_end(tg) };
     }
 
     #[test]
@@ -38850,7 +39985,13 @@ mod tests {
         };
         let mut task = task;
         assert!(generation.register(task(), 1));
+        assert!(matches!(&generation.state.lock().unwrap().pending, TgEntries::Inline(Some((0, _)))));
         assert!(!generation.register(task(), 1));
+        {
+            let state = generation.state.lock().unwrap();
+            assert!(matches!(&state.pending, TgEntries::Heap(items)
+                if items.iter().map(|(index, _)| *index).eq([0, 1])));
+        }
         assert!(generation.join(1).is_null());
         // The late helper sees no descriptor; no region access or extra completion is allowed.
         generation.run(true, 1);
@@ -38876,6 +40017,24 @@ mod tests {
             align_rt_tg_end(tg);
         }
         assert_eq!(output, 14);
+
+        // One cleanup stays with the group across a wait. Count invocations
+        // separately from the task result so a repeated callback also fails.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CLEANUPS: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn count(_: *mut u8) {
+            CLEANUPS.fetch_add(1, Ordering::Relaxed);
+        }
+        let group = align_rt_tg_begin();
+        unsafe {
+            align_rt_tg_register(group, double_tramp, std::ptr::null(),
+                (&raw mut input).cast(), (&raw mut output).cast(), std::ptr::null_mut(), Some(count));
+            assert!(align_rt_tg_wait(group).is_null());
+            assert!(matches!(&(*group).result_cleanup, TgEntries::Inline(Some(_))));
+            assert_eq!(CLEANUPS.load(Ordering::Relaxed), 0);
+            align_rt_tg_end(group);
+        }
+        assert_eq!(CLEANUPS.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -38920,7 +40079,7 @@ mod tests {
                     env: std::ptr::null_mut(), slot: pointer, err_slot: &raw mut error }, 0));
                 let state = unsafe { &mut *group };
                 state.generation = Some(generation);
-                state.result_cleanup.push((cleanup, pointer));
+                state.result_cleanup.push((cleanup, pointer), Vec::push);
             } else {
                 unsafe {
                     align_rt_tg_register(group, fill, std::ptr::null(), std::ptr::null_mut(),
@@ -43273,7 +44432,7 @@ mod tests {
         let (cp, cl) = view_of("/nonexistent/definitely-not-a-real-binary");
         let argv = argv_of(&["/nonexistent/definitely-not-a-real-binary"]);
         let rc = unsafe { align_rt_process_exec(cp, cl, argv.as_ptr(), argv.len() as i64) };
-        assert_ne!(rc, 0, "a failed execvp returns a mapped errno-status (never 0)");
+        assert_eq!(rc, AL_NOT_FOUND);
         // Bad-args rejections (shared with spawn's marshalling): empty cmd / empty argv / interior NUL.
         let (ep, el) = view_of("");
         assert_eq!(unsafe { align_rt_process_exec(ep, el, argv.as_ptr(), argv.len() as i64) }, AL_INVALID, "empty cmd");
@@ -44093,7 +45252,7 @@ mod tests {
         let got = unsafe { safe_slice(out.ptr, out.len) };
         assert_eq!(got, content, "the view bytes match the file");
         // The mapping was registered on the arena for munmap at end.
-        assert_eq!(unsafe { (*arena).maps.len() }, 1, "one mapping registered");
+        assert_eq!(unsafe { (*arena).resources.len() }, 1, "one mapping registered");
         // arena_end munmaps it (and frees the arena) — must not crash / double free.
         unsafe { align_rt_arena_end(arena) };
         let _ = std::fs::remove_file(&path);
@@ -44109,7 +45268,7 @@ mod tests {
         let mut out = AlignStr { ptr: std::ptr::null(), len: 0 };
         assert_eq!(unsafe { align_rt_fs_read_file_view(pp, pl, arena, &mut out) }, 0);
         assert_eq!(out.len, 0, "empty file -> empty view");
-        assert_eq!(unsafe { (*arena).maps.len() }, 0, "no mapping for a zero-length file");
+        assert_eq!(unsafe { (*arena).resources.len() }, 0, "no mapping for a zero-length file");
         unsafe { align_rt_arena_end(arena) };
         let _ = std::fs::remove_file(&path);
     }
@@ -44138,7 +45297,7 @@ mod tests {
         let mut out = AlignStr { ptr: std::ptr::null(), len: 0 };
         assert_eq!(unsafe { align_rt_fs_read_file_view(pp, pl, arena, &mut out) }, 0);
         assert!(out.len > 0, "the proc file has real content via the fallback");
-        assert_eq!(unsafe { (*arena).maps.len() }, 0, "a size-0 special file is not mmapped");
+        assert_eq!(unsafe { (*arena).resources.len() }, 0, "a size-0 special file is not mmapped");
         unsafe { align_rt_arena_end(arena) };
     }
 
@@ -44147,7 +45306,7 @@ mod tests {
     /// Differential-test every SIMD validator path against the scalar oracle (`std::str::from_utf8`),
     /// across the cases that break naive SIMD: isolated continuations, truncated multibyte sequences,
     /// overlong encodings, surrogates, out-of-range 4-byte leads, and sequences straddling the 16/32
-    /// byte block boundaries + the zero-padded tail. Same discipline as the decode-index SIMD test.
+    /// byte block boundaries and padded or overlapping tails.
     #[test]
     fn utf8_validate_simd_matches_scalar_oracle() {
         let check = |bytes: &[u8]| {
@@ -44207,6 +45366,37 @@ mod tests {
                 let mut end = vec![b'z'; pad];
                 end.extend_from_slice(s); // snippet at the very end → incompleteness matters
                 check(&end);
+            }
+        }
+
+        // The initial pair can reject before vector setup. Complete
+        // three- and four-byte leads so a false rejection is observable.
+        #[cfg(target_arch = "aarch64")]
+        {
+            let mut pair = [b'a'; 64];
+            for code in 0..=u16::MAX {
+                let [first, second] = code.to_be_bytes();
+                pair[0] = first;
+                pair[1] = second;
+                pair[2] = if first >= 0xe0 { 0x80 } else { b'a' };
+                pair[3] = if first >= 0xf0 { 0x80 } else { b'a' };
+                check(&pair);
+            }
+            // Cover all load alignments, carry into ASCII, adjacent
+            // non-ASCII groups and every possible overlap at EOF.
+            for offset in 0..16 {
+                let mut backing = [b'a'; 256];
+                let buf = &mut backing[offset..];
+                for at in [15, 31, 63, 127] {
+                    for &snippet in snippets {
+                        buf.fill(b'a');
+                        buf[at..at + snippet.len()].copy_from_slice(snippet);
+                        for end in at..=at + 33 {
+                            check(&buf[..end]);
+                        }
+                        check(&buf[..224]);
+                    }
+                }
             }
         }
 
@@ -44297,7 +45487,7 @@ mod tests {
         let mut out = AlignStr { ptr: std::ptr::null(), len: 0 };
         assert_eq!(unsafe { align_rt_fs_read_file_view(pp, pl, arena, &mut out) }, AL_INVALID);
         assert!(out.ptr.is_null());
-        assert_eq!(unsafe { (*arena).maps.len() }, 0, "the invalid mapping was munmapped, not registered");
+        assert_eq!(unsafe { (*arena).resources.len() }, 0, "the invalid mapping was munmapped, not registered");
         unsafe { align_rt_arena_end(arena) };
 
         // Valid multibyte content maps fine and reads back intact.
@@ -44405,12 +45595,8 @@ mod tests {
             values[values.len() / 2]
         }
 
-        fn compare(bytes: &[u8]) -> (f64, f64, f64) {
+        fn compare(bytes: &[u8], iters: usize) -> (f64, f64, f64) {
             type ValidationPath = fn(&[u8]) -> bool;
-
-            // About 4 MiB per sample for non-tiny inputs, capped so 0–8 byte cases measure path
-            // latency rather than spending most of the probe in the harness loop.
-            let iters = ((4 * 1024 * 1024) / bytes.len().max(1)).clamp(20_000, 200_000);
             let mut samples: [Vec<f64>; 3] = std::array::from_fn(|_| Vec::with_capacity(7));
             for trial in 0..7 {
                 // Rotate the order so a consistently warmer/cooler later path cannot decide a close
@@ -44463,7 +45649,8 @@ mod tests {
                 ("bad-first", invalid_first.as_slice()),
                 ("bad-last", invalid_last.as_slice()),
             ] {
-                let (scalar_ns, simd_ns, dispatch_ns) = compare(bytes);
+                let iters = ((4 * 1024 * 1024) / bytes.len().max(1)).clamp(20_000, 200_000);
+                let (scalar_ns, simd_ns, dispatch_ns) = compare(bytes, iters);
                 assert_eq!(scalar(bytes), simd(bytes), "probe paths disagree for {name}/{len}");
                 assert_eq!(scalar(bytes), dispatched(bytes), "probe paths disagree for {name}/{len}");
                 println!(
@@ -44491,22 +45678,7 @@ mod tests {
 
         // The codec probes report 1 MiB separately, so retain the same scale point here without
         // forcing the short-latency helper's 20K-iteration floor over a large buffer.
-        let compare_bulk = |bytes: &[u8]| {
-            let iters = ((64 * 1024 * 1024) / bytes.len().max(1)).clamp(16, 1024);
-            let mut scalar_samples = Vec::with_capacity(7);
-            let mut simd_samples = Vec::with_capacity(7);
-            for trial in 0..7 {
-                if trial % 2 == 0 {
-                    scalar_samples.push(ns_per_call(scalar, bytes, iters));
-                    simd_samples.push(ns_per_call(simd, bytes, iters));
-                } else {
-                    simd_samples.push(ns_per_call(simd, bytes, iters));
-                    scalar_samples.push(ns_per_call(scalar, bytes, iters));
-                }
-            }
-            (median(scalar_samples), median(simd_samples))
-        };
-        println!("1 MiB UTF-8 core crossover (median of 7; candidate speedup versus scalar):");
+        println!("1 MiB UTF-8 crossover (median of 7, shipped speedup versus scalar)");
         let ascii_1m = vec![b'a'; 1024 * 1024];
         let multibyte_1m = valid_multibyte(1024 * 1024);
         let mut invalid_first_1m = ascii_1m.clone();
@@ -44520,11 +45692,10 @@ mod tests {
             ("bad-first", invalid_first_1m.as_slice()),
             ("bad-last", invalid_last_1m.as_slice()),
         ] {
-            let (scalar_ns, simd_ns) = compare_bulk(bytes);
-            let candidate_gib = bytes.len() as f64 / (1024.0 * 1024.0 * 1024.0) / (simd_ns * 1e-9);
+            let (scalar_ns, simd_ns, dispatch_ns) = compare(bytes, 64);
             println!(
-                "  {name:10}: scalar {scalar_ns:9.1} ns | candidate {simd_ns:9.1} ns | {:6.2}x | {candidate_gib:5.1} GiB/s",
-                scalar_ns / simd_ns
+                "  {name:10}: scalar {scalar_ns:9.1} ns | candidate {simd_ns:9.1} ns | shipped {dispatch_ns:9.1} ns | {:6.2}x",
+                scalar_ns / dispatch_ns
             );
         }
 
@@ -44546,7 +45717,7 @@ mod tests {
                 black_box(f());
                 best = best.min(t.elapsed().as_secs_f64());
             }
-            mb / 1024.0 / best // GB/s
+            mb / 1024.0 / best // GiB/s
         };
         let candidate = time(Box::new(|| simd(bytes)));
         let shipped = time(Box::new(|| validate_utf8(bytes)));
@@ -44564,7 +45735,7 @@ mod tests {
         };
         assert!(validate_utf8(bytes), "the probe buffer is valid UTF-8");
         println!(
-            "utf8 validate over {:.0} MiB: candidate {candidate:.1} GB/s | scalar {scalar:.1} GB/s | shipped {shipped:.1} GB/s | memcpy {memcpy:.1} GB/s | candidate/memcpy {:.0}%",
+            "utf8 validate over {:.0} MiB: candidate {candidate:.1} GiB/s | scalar {scalar:.1} GiB/s | shipped {shipped:.1} GiB/s | memcpy {memcpy:.1} GiB/s | candidate/memcpy {:.0}%",
             mb,
             candidate / memcpy * 100.0
         );
@@ -44914,9 +46085,22 @@ mod tests {
             let component = bytes[..end].rsplit(|&byte| byte == b'/').next().expect("one component");
             let dot = component.iter().rposition(|&byte| byte == b'.').filter(|&i| i != 0);
             let (offset, length) = dot.map_or((0, 0), |i| (end - component.len() + i, component.len() - i));
-            let out = unsafe { align_rt_path_ext(bytes.as_ptr(), i64::try_from(bytes.len()).expect("bounded fixture")) };
-            assert_eq!(out.ptr, bytes[offset..].as_ptr(), "{bytes:?}");
-            assert_eq!(out.len, i64::try_from(length).expect("bounded fixture"), "{bytes:?}");
+            let ptr = bytes.as_ptr();
+            let len = i64::try_from(bytes.len()).expect("bounded fixture");
+            let check_view = |out: AlignStr, start: usize, size: usize| {
+                assert_eq!(out.ptr, bytes[start..].as_ptr(), "{bytes:?}");
+                assert_eq!(out.len, i64::try_from(size).expect("bounded fixture"), "{bytes:?}");
+            };
+            check_view(unsafe { align_rt_path_ext(ptr, len) }, offset, length);
+            let start = end - component.len();
+            let root = usize::from(end == 0 && !bytes.is_empty());
+            check_view(unsafe { align_rt_path_base(ptr, len) }, start, component.len() + root);
+            let dir = if start == 0 {
+                root
+            } else {
+                bytes[..start].iter().rposition(|&byte| byte != b'/').map_or(1, |i| i + 1)
+            };
+            check_view(unsafe { align_rt_path_dir(ptr, len) }, 0, dir);
         };
         // Exhaust every short arrangement of both delimiters and ordinary data.
         for width in 0..=9 {
@@ -44928,6 +46112,14 @@ mod tests {
                     value /= 3;
                 }
                 check(&bytes);
+            }
+        }
+        for count in 1..=67 {
+            let separators = "/".repeat(count);
+            check(separators.as_bytes());
+            for width in [1, 7, 8, 9, 15, 16, 17, 65] {
+                let text = format!("界{separators}a\0{}{separators}", "b".repeat(width));
+                check(text.as_bytes());
             }
         }
         // Exercise aligned and misaligned long tails around vector/word boundaries.
@@ -46807,6 +47999,96 @@ mod tests {
         }
     }
 
+    fn feed_response_prefix(
+        d: &mut HttpResponseDecoder,
+        bytes: &[u8],
+    ) -> Result<(usize, bool), HttpParseErr> {
+        if d.streaming { d.feed_head(bytes) } else { d.feed(bytes) }
+    }
+
+    #[test]
+    fn http_response_prefix_rejects_on_exact_byte_across_refills() {
+        // The supplied last byte is the first invalid prefix. A leading zero
+        // status is rejected at CR, a bad decimal length only at LF.
+        for raw in [
+            b"HTTP/1.1 000 OK\r".as_slice(),
+            b"HTTP/1.1 200 reason\x7f",
+            b"HTTP/1.1 200 reason\r\r",
+            b"HTTP/1.1 200 OK\r\n:",
+            b"HTTP/1.1 200 OK\r\nX-Bad ",
+            b"HTTP/1.1 200 OK\r\nMissing\r",
+            b"HTTP/1.1 200 OK\r\nA::\t\x80\x00",
+            b"HTTP/1.1 200 OK\r\nA:ok\rx",
+            b"HTTP/1.1 200 OK\r\nA:ok\r\n:",
+            b"HTTP/1.1 200 OK\r\nA:ok\r\n\rx",
+            b"HTTP/1.1 200 OK\r\nContent-Length: nope\r\n",
+            b"HTTP/1.1 103 Early\r\nX: z\r\n\r\nHTTP/1.1 200 \r\nBad ",
+        ] {
+            for stream in [false, true] {
+                for split in 0..raw.len() {
+                    let mut d = HttpResponseDecoder::new_mode(false, None, stream);
+                    assert_eq!(feed_response_prefix(&mut d, &raw[..split]), Ok((split, false)), "{raw:?}");
+                    for (i, byte) in raw[split..].iter().enumerate() {
+                        let expected = if split + i + 1 == raw.len() {
+                            Err(HttpParseErr::Invalid)
+                        } else {
+                            Ok((1, false))
+                        };
+                        assert_eq!(feed_response_prefix(&mut d, std::slice::from_ref(byte)), expected, "{raw:?} at {split}+{i}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn http_response_prefix_scan_is_linear_across_growth_and_interim_heads() {
+        let pad = "z".repeat(35_000);
+        let interim = "HTTP/1.1 103 Early\r\nX: v\r\n\r\n";
+        let head = format!("HTTP/1.1 200 {pad}\r\n{pad}:\t{pad}::\r\nContent-Length: 1\r\n\r\n");
+        let raw = format!("{interim}{head}");
+        for stream in [false, true] {
+            for width in [1, 13, 4095, 32_768] {
+                let mut d = HttpResponseDecoder::new_mode(false, None, stream);
+                let mut read = 0;
+                for part in raw.as_bytes().chunks(width) {
+                    read += part.len();
+                    let done = stream && read == raw.len();
+                    assert_eq!(feed_response_prefix(&mut d, part), Ok((part.len(), done)));
+                }
+                assert_eq!(d.acc.as_slice(), head.as_bytes());
+                assert!(matches!(d.state, HttpDecodeState::Fixed { remaining: 1 }));
+                // Each fragment once, the line again at CR, and at most
+                // 1 + ... + 12 extra bytes per fixed status prefix.
+                assert!(d.head_prefix_bytes <= 2 * raw.len() + 2 * 78);
+                if width == 1 {
+                    assert!(d.head_prefix_bytes >= raw.len());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn http_response_prefix_preserves_exact_header_budget() {
+        for stream in [false, true] {
+            for (suffix, outcome) in [
+                (b"v".as_slice(), Err(HttpParseErr::Invalid)),
+                (b"\r\n", Ok((HTTP_MAX_HEADER_BLOCK, false))),
+                (b"\r\n\r\n", Ok((HTTP_MAX_HEADER_BLOCK, true))),
+            ] {
+                let mut raw = b"HTTP/1.1 204 OK\r\nX:".to_vec();
+                raw.resize(HTTP_MAX_HEADER_BLOCK - suffix.len(), b'x');
+                raw.extend_from_slice(suffix);
+                let mut d = HttpResponseDecoder::new_mode(false, None, stream);
+                assert_eq!(feed_response_prefix(&mut d, &raw), outcome);
+                if outcome == Ok((HTTP_MAX_HEADER_BLOCK, false)) {
+                    assert_eq!(d.next_read_limit(), 0);
+                    assert_eq!(feed_response_prefix(&mut d, b"\r"), Err(HttpParseErr::Invalid));
+                }
+            }
+        }
+    }
+
     /// Every non-101 informational response is discarded, including when the final head shares the
     /// same read. Framing fields on an interim response and 101 are always invalid.
     #[test]
@@ -48155,6 +49437,104 @@ event: first\nevent:\ndata: x\n\n";
         assert_eq!(status, 0);
         assert!(!stream.0.is_null());
         stream
+    }
+
+    #[test]
+    fn http_read_stream_direct_fixed_windows() {
+        const N: usize = HTTP_CLIENT_READ_CHUNK;
+        for (capacity, length) in [(N - 1, N + 1), (N, N - 1), (N, N), (N, N + 1), (2 * N, 3 * N + 17)] {
+            let body: Vec<_> = (0u8..=255).cycle().take(length).collect();
+            let (url, mut peer) = sse_read_window_peer(body.clone(), "fixed");
+            let client = HttpClientTestHandle(align_rt_http_client_new());
+            unsafe { align_rt_http_client_timeout(client.0, 1_000_000_000) };
+            let stream = guarded_read_window_stream(&client, &url);
+            let output = BufferTestHandle(align_rt_buffer_filled(capacity as i64, 0xab, 1, 0));
+            let base = unsafe { (*output.0).data.as_ptr() };
+            peer.release_body();
+            let mut pos = 0;
+            while pos < length {
+                let remaining = length - pos;
+                let direct = capacity >= N && remaining > N;
+                let expected_width = (remaining.min(capacity) + usize::from(remaining <= capacity)).min(N);
+                let trace = HttpReadWindowTrace::new();
+                // No co-read body at construction. A scratch receive must overwrite this byte.
+                let live = unsafe { &mut *stream.0 };
+                assert_eq!(live.scratch_start, live.scratch_end);
+                live.scratch[0] = !body[pos];
+                let mut count = -1;
+                assert_eq!(unsafe { align_rt_http_read_stream_read(stream.0, output.0, &mut count) }, 0);
+                let n = usize::try_from(count).unwrap();
+                assert!(n > 0 && n <= capacity && n <= remaining);
+                assert_eq!(trace.observed(), (expected_width, n));
+                let live = unsafe { &*stream.0 };
+                assert_eq!(live.scratch[0], if direct { !body[pos] } else { body[pos] });
+                let out = unsafe { &*output.0 };
+                assert_eq!((out.cap, out.len, out.data.as_ptr()), (capacity, n, base));
+                assert_eq!(out.data.as_slice(), &body[pos..pos + n]);
+                if capacity > N {
+                    // SAFETY: the filled buffer initialized this tail and still owns its allocation.
+                    let tail = unsafe { core::slice::from_raw_parts(out.data.as_ptr().add(N), capacity - N) };
+                    assert!(tail.iter().all(|&byte| byte == 0xab));
+                }
+                pos += n;
+                assert_eq!(live.decoder.streamed_body_len, pos as u64);
+                if pos < length {
+                    assert!(live.decoder.state == HttpDecodeState::Fixed { remaining: (length - pos) as u64 });
+                }
+            }
+            let mut count = -1;
+            assert_eq!(unsafe { align_rt_http_read_stream_read(stream.0, output.0, &mut count) }, 0);
+            assert_eq!((count, unsafe { align_rt_buffer_len(output.0) }), (0, 0));
+            peer.finish();
+        }
+    }
+
+    #[test]
+    fn http_read_stream_direct_fixed_failure() {
+        let length = 2 * HTTP_CLIENT_READ_CHUNK;
+        for (charged, limit, status) in [
+            (0, None, AL_INVALID),
+            (u64::MAX, None, AL_INVALID),
+            (0, Some(0), AL_HTTP_BODY_LIMIT),
+        ] {
+            // Withhold the suffix. The first byte must make progress before any EOF observation.
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n").into_bytes();
+            let (url, mut peer) = read_window_peer(head, vec![0x51]);
+            let client = HttpClientTestHandle(align_rt_http_client_new());
+            unsafe { align_rt_http_client_timeout(client.0, 1_000_000_000) };
+            let stream = guarded_read_window_stream(&client, &url);
+            let output = BufferTestHandle(align_rt_buffer_filled(length as i64, 0xab, 1, 0));
+            // Inject otherwise unreachable accounting errors after admission of the fixed head.
+            let live = unsafe { &mut *stream.0 };
+            live.decoder.streamed_body_len = charged;
+            live.decoder.explicit_body_limit = limit;
+            let trace = HttpReadWindowTrace::new();
+            peer.release_body();
+            let mut count = -1;
+            let short = charged == 0 && limit.is_none();
+            if short {
+                assert_eq!(unsafe { align_rt_http_read_stream_read(stream.0, output.0, &mut count) }, 0);
+                assert_eq!(count, 1);
+                let live = unsafe { &*stream.0 };
+                assert_eq!(live.decoder.streamed_body_len, 1);
+                assert!(live.decoder.state == HttpDecodeState::Fixed { remaining: length as u64 - 1 });
+                let out = unsafe { &*output.0 };
+                assert_eq!(out.data.as_slice(), &[0x51]);
+                // SAFETY: all bytes were initialized before the short read.
+                let tail = unsafe { core::slice::from_raw_parts(out.data.as_ptr().add(1), length - 1) };
+                assert!(tail.iter().all(|&byte| byte == 0xab));
+            }
+            for _ in 0..2 {
+                count = -1;
+                assert_eq!(unsafe { align_rt_http_read_stream_read(stream.0, output.0, &mut count) }, status);
+                assert_eq!((count, unsafe { align_rt_buffer_len(output.0) }), (0, 0));
+                assert_eq!(trace.observed(), (HTTP_CLIENT_READ_CHUNK, 1));
+                let live = unsafe { &*stream.0 };
+                assert!(live.state == HttpReadStreamState::Failed(status) && live.conn.is_none());
+                assert_eq!(live.decoder.streamed_body_len, if short { 1 } else { charged });
+            }
+            peer.finish();
+        }
     }
 
     #[test]
@@ -50545,6 +51925,47 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
         }
         unsafe { align_rt_http_client_free(client) };
         assert_eq!(server.join().unwrap(), 1, "terminal trailers permit reuse of one TLS connection");
+    }
+
+    #[test]
+    fn https_read_stream_direct_fixed() {
+        let _net_guard = GET_MANY_SERVER_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        tls_test_setup();
+        let body = vec![0x71; 3 * HTTP_CLIENT_READ_CHUNK + 17];
+        let mut response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+        response.extend_from_slice(&body);
+        let (port, server) = tls_serve(TLS_GOOD_CERT, TLS_GOOD_KEY, response, 1, false);
+        let result = std::panic::catch_unwind(|| {
+            let client = HttpClientTestHandle(align_rt_http_client_new());
+            unsafe { align_rt_http_client_timeout(client.0, 2_000_000_000) };
+            let url = format!("https://127.0.0.1:{port}/large");
+            let output = BufferTestHandle(align_rt_buffer_new(65_536, 1, 0));
+            for _ in 0..2 {
+                let stream = guarded_read_window_stream(&client, &url);
+                let mut direct_bytes = 0;
+                let mut pos = 0;
+                loop {
+                    let live = unsafe { &mut *stream.0 };
+                    let direct = live.scratch_start == live.scratch_end && body.len() - pos > HTTP_CLIENT_READ_CHUNK;
+                    if direct { live.scratch[0] = 0; }
+                    let mut count = -1;
+                    assert_eq!(unsafe { align_rt_http_read_stream_read(stream.0, output.0, &mut count) }, 0);
+                    let n = usize::try_from(count).unwrap();
+                    if n == 0 { break; }
+                    if direct {
+                        assert_eq!(unsafe { (&*stream.0).scratch[0] }, 0);
+                        direct_bytes += n;
+                    }
+                    assert_eq!(unsafe { (*output.0).data.as_slice() }, &body[pos..pos + n]);
+                    pos += n;
+                }
+                assert!(direct_bytes > 0);
+                assert_eq!(pos, body.len());
+            }
+        });
+        let accepted = server.join().unwrap();
+        if let Err(panic) = result { std::panic::resume_unwind(panic); }
+        assert_eq!(accepted, 1, "both completed streams reuse one TLS connection");
     }
 
     #[test]
@@ -53909,20 +55330,22 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
         let mut v1 = 0i64;
         unsafe { align_rt_json_doc_as_i64(oh[1].tape, oh[1].node, &mut v1) };
         assert_eq!((v0, v1), (1, 2));
-        // elems() of a scalar → empty.
-        let n = get("n");
-        let mut esl = AlignStr { ptr: core::ptr::null(), len: 7 };
-        unsafe { align_rt_json_doc_elems(n.tape, n.node, arena, &mut esl) };
-        assert_eq!(esl.len, 0);
+        for n in [get("n"), get("missing")] {
+            let mut esl = AlignStr { ptr: sl.ptr, len: 7 };
+            unsafe { align_rt_json_doc_elems(n.tape, n.node, arena, &mut esl) };
+            assert!(esl.ptr.is_null());
+            assert_eq!(esl.len, 0);
+        }
         unsafe { align_rt_arena_end(arena) };
+    }
+
+    struct ArenaOwner(*mut Arena);
+    impl Drop for ArenaOwner {
+        fn drop(&mut self) { unsafe { align_rt_arena_end(self.0) }; }
     }
 
     #[test]
     fn json_doc_keys_order_decoding_arena_and_empty_matrix() {
-        struct ArenaOwner(*mut Arena);
-        impl Drop for ArenaOwner {
-            fn drop(&mut self) { unsafe { align_rt_arena_end(self.0) }; }
-        }
         let empty = || AlignStr { ptr: core::ptr::null(), len: -1 };
         let bytes = |view: &AlignStr| unsafe {
             core::slice::from_raw_parts(view.ptr, usize::try_from(view.len).unwrap())
@@ -53966,6 +55389,7 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
             let mut values = empty();
             unsafe { align_rt_json_doc_elems(root.tape, root.node, destination, &mut values) };
             assert_eq!(values.len, keys.len);
+            assert!(belongs(values.ptr, expected.len() * core::mem::size_of::<DocHandle>()));
             let values = unsafe { core::slice::from_raw_parts(values.ptr.cast::<DocHandle>(), expected.len()) };
             for (index, value) in values.iter().enumerate() {
                 if index == 9 {
@@ -54012,6 +55436,50 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
 
     #[test]
     fn json_doc_uniform_and_mixed_widths() -> Result<(), Box<dyn std::error::Error>> {
+        // Count tape positions independently for a container at node 2.
+        // Its following sibling must never be included in the materialized level.
+        for (body, stride, expected) in [
+            (r#"[[0,1],{"x":1},[[],{}],{"y":null}]"#, 3, [3, 6, 9, 12]),
+            ("[1,[2],3,4]", 0, [3, 4, 6, 7]),
+            (r#"{"a":[0],"\u0062":[1],"b":[2],"\u0000":[3]}"#, 3, [4, 7, 10, 13]),
+            (r#"{"a":0,"\u0062":[1],"b":2,"\u0000":3}"#, 0, [4, 6, 9, 11]),
+        ] {
+            let src = format!("[false,{body},null]");
+            let (arena, root) = unsafe { doc_parse(&src) }.ok_or("nested")?;
+            let t = root.tape;
+            let parent = unsafe { doc_node(t, 2) }.ok_or("parent")?;
+            assert_eq!(parent.b, stride);
+            let destination = align_rt_arena_begin();
+            let mut view = AlignStr { ptr: core::ptr::null(), len: -1 };
+            unsafe { align_rt_json_doc_elems(t, 2, destination, &mut view) };
+            assert_eq!(view.len, i64::try_from(expected.len())?);
+            let handles = unsafe { safe_slice(view.ptr.cast::<DocHandle>(), view.len) };
+            assert_eq!(handles.len(), expected.len());
+            for (item, want) in handles.iter().zip(expected) {
+                assert_eq!((item.tape, item.node), (t, want));
+            }
+            if parent.tag == DOC_OBJECT {
+                unsafe { align_rt_json_doc_keys(t, 2, destination, &mut view) };
+                assert_eq!(view.len, 4);
+                let keys = unsafe { safe_slice(view.ptr.cast::<AlignStr>(), view.len) };
+                assert_eq!(keys.len(), expected.len());
+                for (i, (key, want)) in keys.iter().zip(["a", "b", "b", "\0"]).enumerate() {
+                    let mut single = AlignStr { ptr: core::ptr::null(), len: -1 };
+                    assert_eq!(unsafe { align_rt_json_doc_key(t, 2, i64::try_from(i)?, &mut single) }, 1);
+                    for observed in [key, &single] {
+                        assert_eq!(unsafe { safe_slice(observed.ptr, observed.len) }, want.as_bytes());
+                    }
+                }
+                // The escaped spelling precedes its clean duplicate.
+                for (key, want) in [("b", expected[1]), ("\0", expected[3]), (r"\u0062", -1)] {
+                    let mut item = root;
+                    unsafe { align_rt_json_doc_get(t, 2, key.as_ptr(), i64::try_from(key.len())?, &mut item) };
+                    assert_eq!((item.tape, item.node), (t, want));
+                }
+            }
+            unsafe { align_rt_arena_end(destination) };
+            unsafe { align_rt_arena_end(arena) };
+        }
         for (src, stride, expected) in [
             ("[[1],[2],[3],[4]]", 2, [1, 3, 5, 7]),
             ("[1,[],{},4]", 1, [1, 2, 3, 4]),
@@ -54112,11 +55580,86 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
     }
 
     #[test]
-    fn json_doc_failures_publish_only_invalid_and_recover() {
-        struct ArenaOwner(*mut Arena);
-        impl Drop for ArenaOwner {
-            fn drop(&mut self) { unsafe { align_rt_arena_end(self.0) }; }
+    fn json_doc_large_storage() -> Result<(), Box<dyn std::error::Error>> {
+        let threshold = CHUNK / core::mem::size_of::<DocNode>();
+        let array = |n: usize| format!(r#"[{}"a\nb"]"#, "0,".repeat(n - 2));
+        let small = array(threshold - 1);
+        let dense = array(threshold);
+        let sparse = array(threshold + 1);
+        let bad = format!("{sparse}!");
+        let fixture = FileFixtureDir::new("large-doc");
+        let path = fixture.0.join("input.json");
+        std::fs::write(&path, &dense)?;
+        let name = path.display().to_string();
+        let (pp, pl) = view_of(&name);
+        let arena = align_rt_arena_begin();
+        let mut owner = Some(ArenaOwner(arena));
+        ARENA_UNMAPS.with(|log| log.borrow_mut().clear());
+        for reset in [true, false] {
+            let dirty = unsafe { &mut *arena }.alloc_uninit(3, 1);
+            unsafe { dirty.write(99) };
+            let mut roots = Vec::new();
+            let mut mappings = Vec::new();
+            for i in 0..16 {
+                let mut mapped = AlignStr { ptr: core::ptr::null(), len: 0 };
+                let (ptr, len, n) = match i % 4 {
+                    0 => {
+                        assert_eq!(unsafe { align_rt_fs_read_file_view(pp, pl, arena, &mut mapped) }, 0);
+                        mappings.push((mapped.ptr.addr(), usize::try_from(mapped.len)?, 0));
+                        (mapped.ptr, mapped.len, threshold)
+                    }
+                    1 => (sparse.as_ptr(), i64::try_from(sparse.len())?, threshold + 1),
+                    2 => (dense.as_ptr(), i64::try_from(dense.len())?, threshold),
+                    _ => (small.as_ptr(), i64::try_from(small.len())?, threshold - 1),
+                };
+                let state = || unsafe { ((*arena).resources.len(), (*arena).chunks.len(), (*arena).off) };
+                let before = state();
+                let mut out = DocHandle { tape: core::ptr::null(), node: 0 };
+                assert_eq!(unsafe { align_rt_json_doc_parse(ptr, len, arena, &mut out) }, 0);
+                let tape = unsafe { &*out.tape };
+                assert_eq!(tape.nodes_len, n);
+                if n >= threshold {
+                    assert_eq!(state().0, before.0 + 1);
+                    assert_eq!(state().1, before.1);
+                    let padding = state().2 - before.2 - core::mem::size_of::<DocTape>();
+                    assert!(padding < core::mem::align_of::<DocTape>());
+                    let Some(ArenaResource::DocNodes { _nodes: nodes }) = (unsafe { &*arena }).resources.last() else {
+                        return Err("missing typed owner".into());
+                    };
+                    assert_eq!((nodes.as_ptr(), nodes.len(), nodes.capacity()), (tape.nodes, n, n));
+                } else {
+                    assert_eq!(state().0, before.0);
+                }
+                roots.push((out.tape, n));
+                let saved = state();
+                assert_eq!(unsafe { align_rt_json_doc_parse(bad.as_ptr(), i64::try_from(bad.len())?, arena, &mut out) }, AL_INVALID);
+                assert!(out.tape.is_null());
+                assert_eq!(out.node, 0);
+                assert_eq!(state(), saved);
+            }
+            let zero = unsafe { &mut *arena }.alloc_zeroed(37, 8);
+            assert_eq!(unsafe { core::slice::from_raw_parts(zero, 37) }, &[0u8; 37]);
+            for (tape, n) in roots {
+                let mut last = DocHandle { tape: core::ptr::null(), node: 0 };
+                unsafe { align_rt_json_doc_at(tape, 0, i64::try_from(n - 2)?, &mut last) };
+                assert_eq!(doc_str(last.tape, last.node).as_deref(), Some("a\nb"));
+            }
+            assert_eq!(unsafe { dirty.read() }, 99);
+            if reset {
+                unsafe { align_rt_arena_reset(arena) };
+                assert!(unsafe { &*arena }.resources.is_empty());
+                assert!(unsafe { &*arena }.chunks.is_empty());
+                assert_eq!(unsafe { (*arena).off }, 0);
+            } else {
+                drop(owner.take());
+            }
+            assert_eq!(ARENA_UNMAPS.with(|log| log.take()), mappings);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn json_doc_failures_publish_only_invalid_and_recover() {
         let arena = ArenaOwner(align_rt_arena_begin());
         let mut out = DocHandle { tape: core::ptr::null(), node: 0 };
         let good = br#"{"nested": [1, {}]}"#;
@@ -54125,11 +55668,11 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
             // Reuse a previously successful output: rejection must not leave that handle live.
             assert_eq!(unsafe { align_rt_json_doc_parse(good.as_ptr(), good.len() as i64, arena.0, &mut out) }, 0);
             assert!(!out.tape.is_null());
-            let before = unsafe { ((*arena.0).chunks.len(), (*arena.0).off, (*arena.0).maps.len()) };
+            let before = unsafe { ((*arena.0).chunks.len(), (*arena.0).off, (*arena.0).resources.len()) };
             assert_eq!(unsafe { align_rt_json_doc_parse(input.as_ptr(), input.len() as i64, arena.0, &mut out) }, AL_INVALID);
             assert!(out.tape.is_null());
             assert_eq!(out.node, 0);
-            assert_eq!(unsafe { ((*arena.0).chunks.len(), (*arena.0).off, (*arena.0).maps.len()) }, before);
+            assert_eq!(unsafe { ((*arena.0).chunks.len(), (*arena.0).off, (*arena.0).resources.len()) }, before);
         }
         for length in [-1, i64::from(u32::MAX) + 1] {
             assert_eq!(unsafe { align_rt_json_doc_parse(good.as_ptr(), length, arena.0, &mut out) }, AL_INVALID);
@@ -54199,6 +55742,22 @@ mod regex_tests {
     fn loop_search_stale_state_never_requires_a_valid_str() {
         let h = compile("a");
         let re = &unsafe { &*h }.inner;
+        for len in [31, 32, 33, 128] {
+            let mut input = vec![b'a'; len];
+            let mut valid = 0;
+            let hit = regex_find_bytes(re, &input, 1, Some(&mut valid));
+            assert_eq!(hit.map(|m| m.range()), Some(1..2));
+            assert_eq!(valid, 1);
+            for pos in [0, len - 1] {
+                input[pos] = 0xff;
+                let mut fresh = 0;
+                assert!(regex_find_bytes(re, &input, 1, Some(&mut fresh)).is_none());
+                assert_eq!(fresh, 0);
+                assert!(regex_find_bytes(re, &input, 1, None).is_none());
+                input[pos] = b'a';
+            }
+        }
+
         let mut checked = 0;
         let mut text = *b"a\xcf\x80";
         let span = |bytes: &[u8], state: &mut u8| {
@@ -54214,6 +55773,66 @@ mod regex_tests {
         assert_eq!(span(&text, &mut fresh), None);
         assert_eq!(fresh, 0);
         unsafe { align_rt_regex_free(h) };
+    }
+
+    #[test]
+    fn one_byte_classes_match_translated_unicode_sets() {
+        for (eligible, patterns) in [
+            (true, &[
+                r"^\p{L}$", r"^\p{M}$", r"^\p{N}$", r"^\s+$", r"\A[0-9]\z",
+                r"[a-z]+?", r"(?i)^[a-z]$", r"^[a-z&&[^aeiou]]$", r"^\P{L}$",
+                r"^[0-9]{1,2}$", r"^[\x00-\x40\x7F-\x{80}]$", r"\p{Greek}",
+                r"^[\x{80}-\x{88}\x{8B}-\x{8D}\x{FE}-\x{303}\x{10FFFF}]$",
+            ][..]),
+            (false, &[
+                r"(?m)^[a-z]$", r"^[a-z]{2}$", r"[a-z]*", r"^[a-z]?$",
+                r"^(?P<c>[a-z])$", r"^[a-z]|[0-9]$", r"(?-u:^[a-z]$)", r"^x$", "",
+            ][..]),
+        ] {
+            for &pattern in patterns {
+                let reference = regex::Regex::new(pattern).unwrap();
+                let h = compile(pattern);
+                assert!(!h.is_null());
+                assert_eq!(unsafe { &*h }.scalar_class.is_some(), eligible, "{pattern}");
+                for byte in 0..=u8::MAX {
+                    let expected = std::str::from_utf8(&[byte]).is_ok_and(|s| reference.is_match(s));
+                    let actual = unsafe { align_rt_regex_is_match(h, &byte, 1) };
+                    assert_eq!(actual, i32::from(expected), "{pattern} {byte}");
+                }
+                for text in ["", "ab", "12", "  ", "a\n", "\0a", "π", "K", "東", "٣", "\u{301}", "😀"] {
+                    assert_eq!(is_match(h, text) != 0, reference.is_match(text), "{pattern} {text:?}");
+                }
+                for invalid in [&b"\xc0\x80"[..], b"\xed\xa0\x80", b"\xf4\x90\x80\x80", b"a\xff"] {
+                    let result = unsafe { align_rt_regex_is_match(h, invalid.as_ptr(), regex_offset(invalid.len())) };
+                    assert_eq!(result, 0, "{pattern} {invalid:?}");
+                }
+                for n in (0x7f..=0x304).chain([0x7ff, 0x800, 0xd7ff, 0xe000, 0xffff, 0x10000, 0x10ffff]) {
+                    let mut bytes = [0; 4];
+                    let text = char::from_u32(n).unwrap().encode_utf8(&mut bytes);
+                    assert_eq!(is_match(h, text) != 0, reference.is_match(text), "{pattern} {text:?}");
+                }
+                unsafe { align_rt_regex_free(h) };
+            }
+        }
+
+        // One partial page per character. A full byte index still admits
+        // the ASCII mask, and an overflowing one delegates longer inputs.
+        for count in [254, 255] {
+            let chars: String = (0..count).filter_map(|i| char::from_u32(0x10000 + i * 256)).collect();
+            let h = compile(&format!("^[a{chars}]$"));
+            assert!(!h.is_null());
+            let class = unsafe { &*h }.scalar_class.as_ref().unwrap();
+            assert_eq!(class.non_ascii.is_some(), count == 254);
+            assert_eq!(is_match(h, "a"), 1);
+            assert_eq!(is_match(h, "b"), 0);
+            for ch in chars.chars() {
+                let mut bytes = [0; 4];
+                assert_eq!(is_match(h, ch.encode_utf8(&mut bytes)), 1);
+                let next = char::from_u32(u32::from(ch) + 1).unwrap();
+                assert_eq!(is_match(h, next.encode_utf8(&mut bytes)), 0);
+            }
+            unsafe { align_rt_regex_free(h) };
+        }
     }
 
     #[test]
@@ -55680,6 +57299,8 @@ mod r63_tests {
             (32, "0.3", 0x3e99999a_u64, Some("0.3")),
             (32, "1.000000059604644775390625", 0x3f800000_u64, Some("1.0")),
             (32, "1.0000000596046448", 0x3f800001_u64, Some("1.0000001")),
+            (32, "-16777215", 0xcb7fffff_u64, Some("-16777215.0")),
+            (32, "16777216", 0x4b800000_u64, Some("16777216.0")),
             (32, "16777217", 0x4b800000_u64, Some("16777216.0")),
             (32, "3.4028234663852886e38", 0x7f7fffff_u64, Some("340282350000000000000000000000000000000.0")),
             (32, "3.4028235e38", 0x7f7fffff_u64, Some("340282350000000000000000000000000000000.0")),
@@ -55695,6 +57316,8 @@ mod r63_tests {
             (64, "0.3", 0x3fd3333333333333_u64, Some("0.3")),
             (64, "1.00000000000000011102230246251565404236316680908203125", 0x3ff0000000000000_u64, Some("1.0")),
             (64, "1.00000000000000011102230246251565404236316680908203126", 0x3ff0000000000001_u64, Some("1.0000000000000002")),
+            (64, "-9007199254740991", 0xc33fffffffffffff_u64, Some("-9007199254740991.0")),
+            (64, "9007199254740992", 0x4340000000000000_u64, Some("9007199254740992.0")),
             (64, "9007199254740993", 0x4340000000000000_u64, Some("9007199254740992.0")),
             (64, "1.7976931348623157e308", 0x7fefffffffffffff_u64, Some("179769313486231570000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000.0")),
             (64, "1.7976931348623158e308", 0x7fefffffffffffff_u64, Some("179769313486231570000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000.0")),
@@ -55740,6 +57363,40 @@ mod r63_tests {
         assert_eq!(JsonParser::new(b"1e999").skip_number(), Some(()));
         assert_eq!(json_number::f64(b"1e999"), None);
         assert!(json_number::f64(b"3.4028236e38").is_some());
+    }
+
+    #[test]
+    fn r63_numeric_whole_spelling_and_bounded_prefix() {
+        fn check<T: Copy + std::fmt::Display>(value: T, push: fn(&mut BuilderBuf, T)) {
+            // Reproduce the original sequence of Display writes, including
+            // partial output if a sign, trailing zeros or the suffix hits the cap.
+            for room in 0..=21 {
+                let mut expected = BuilderBuf::new_bounded(1 + room);
+                let mut actual = BuilderBuf::new_bounded(1 + room);
+                expected.push(b'[');
+                actual.push(b'[');
+                let _ = std::fmt::Write::write_fmt(&mut expected, format_args!("{value}"));
+                if !expected.failed_limit() && !expected.as_slice().contains(&b'.') {
+                    expected.extend_from_slice(b".0");
+                }
+                push(&mut actual, value);
+                assert_eq!(actual.failed_limit(), expected.failed_limit(), "{value} cap {room}");
+                assert_eq!(actual.as_slice(), expected.as_slice(), "{value} cap {room}");
+            }
+        }
+
+        for n in [0.0_f32, 0.5, 1.0, 1000.0, 16_777_216.0, 100_000_000.0] {
+            for value in [n.next_down(), n, n.next_up()] {
+                check(value, json_push_f32);
+                check(-value, json_push_f32);
+            }
+        }
+        for n in [0.0_f64, 0.5, 1.0, 1000.0, 9_007_199_254_740_992.0, 1.0e17] {
+            for value in [n.next_down(), n, n.next_up()] {
+                check(value, json_push_f64);
+                check(-value, json_push_f64);
+            }
+        }
     }
 
     #[test]

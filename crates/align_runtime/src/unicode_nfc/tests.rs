@@ -77,6 +77,76 @@ fn unicode_nfc_conformance() -> TestResult {
 }
 
 #[test]
+fn unicode_nfc_starters_match_properties() -> TestResult {
+    let mut rejected = HashSet::new();
+    for line in include_str!("../../data/unicode-16.0.0/UnicodeData.txt").lines() {
+        let mut fields = line.split(';');
+        let code = fields.next().ok_or("missing scalar")?;
+        if fields.nth(2).ok_or("missing class")? != "0" {
+            rejected.insert(u32::from_str_radix(code, 16)?);
+        }
+    }
+    assert_eq!(rejected.len(), 934);
+
+    let mut counts = [0, 0];
+    for line in include_str!("../../data/unicode-16.0.0/DerivedNormalizationProps.txt").lines() {
+        let mut fields = line
+            .split('#')
+            .next()
+            .ok_or("missing line")?
+            .split(';')
+            .map(str::trim);
+        let range = fields.next().ok_or("missing range")?;
+        if fields.next() != Some("NFC_QC") {
+            continue;
+        }
+        let index = match fields.next() {
+            Some("N") => 0,
+            Some("M") => 1,
+            _ => return Err("unknown NFC quick check".into()),
+        };
+        let (start, end) = range.split_once("..").unwrap_or((range, range));
+        for code in u32::from_str_radix(start, 16)?..=u32::from_str_radix(end, 16)? {
+            counts[index] += 1;
+            rejected.insert(code);
+        }
+    }
+    assert_eq!(counts, [1120, 132]);
+    for code in 0..=0x10ffff {
+        if let Some(value) = char::from_u32(code) {
+            assert_eq!(
+                nfc_starter(value),
+                !rejected.contains(&code),
+                "U+{code:04X}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn unicode_nfc_scratch_layout() {
+    let width = mem::size_of::<Unit>();
+    let limit = usize::MAX / 2 / width;
+    let len = limit / 4;
+    assert_eq!(scratch_layout(len, true, || Err(AL_INVALID)), Ok(None));
+    let exact = (len + 1) / 3 + 1;
+    assert_eq!(
+        scratch_layout(len + 1, true, || Ok(exact)),
+        Ok(Some((exact, exact * width)))
+    );
+    assert_eq!(
+        scratch_layout(len + 1, true, || Ok(limit + 1)),
+        Err(AL_INVALID)
+    );
+    assert_eq!(
+        scratch_layout(usize::MAX, true, || Ok(usize::MAX)),
+        Err(AL_INVALID)
+    );
+    assert_eq!(scratch_layout(3, false, || Ok(2)), Ok(Some((2, 2 * width))));
+}
+
+#[test]
 fn unicode_nfc_data_identity() {
     assert_eq!(crate::unicode_data::VERSION, "16.0.0");
     assert!(
@@ -208,8 +278,15 @@ fn unicode_nfc_allocation_lifecycle() -> TestResult {
         }
     }
     let _reset = Reset;
-    for (source, expected, allocations) in [("ASCII\0\x7f", "ASCII\0\x7f", 1), ("e\u{301}", "é", 2)]
-    {
+    for (source, expected, allocations) in [
+        ("ASCII\0\x7f", "ASCII\0\x7f", 1),
+        ("日本語\0🙂が", "日本語\0🙂が", 1),
+        ("é", "é", 1),
+        ("각", "각", 1),
+        ("e\u{301}", "é", 2),
+        ("日本語か\u{3099}", "日本語が", 2),
+        ("\u{1100}\u{1161}", "가", 2),
+    ] {
         // Fail at every allocation, then allow exactly the expected count.
         for permitted in 0..=allocations {
             let mut input = source.as_bytes().to_owned();

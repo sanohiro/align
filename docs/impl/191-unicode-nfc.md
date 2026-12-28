@@ -54,12 +54,15 @@ Ordered phases (a later failure cannot supersede an earlier one):
 3. Validate complete UTF-8 before allocating or constructing scalar references.
    Embedded NUL is ordinary text. An overlapping input is not read; output zeroing
    may overwrite it under the explicit unsafe precondition above.
-4. Count exact fully decomposed scalars with checked arithmetic and admit the
-   scratch layout. Empty succeeds immediately. For wholly ASCII input the
-   scalar count equals the byte length. After the same layout check, skip
-   scratch and copy unchanged bytes into the fallible final allocation in
-   step 6. Otherwise allocate scratch fallibly and arm its unique cleanup
-   owner before any further fallible step.
+4. Admit the scratch layout. Empty succeeds immediately. For wholly ASCII
+   input the exact scalar count equals the byte length. For non-ASCII, a
+   checked upper bound of four decomposed scalars per byte can establish
+   representability. If that bound fits and every scalar passes the
+   [whole-input NFC check](331-nfc-quick-check.md), or admitted input is
+   wholly ASCII, skip scratch and copy unchanged bytes into the fallible
+   final allocation in step 6. Otherwise count fully decomposed scalars
+   exactly with checked arithmetic, check their layout and allocate scratch
+   fallibly. Arm its unique cleanup owner before any further fallible step.
 5. Fill exact scratch, canonically order each nonstarter run using allocation-free
    sorting by `(combining_class, original_ordinal)`, and compose in place. Original
    ordinals keep equal classes stable; composition obeys starter/blocking rules.

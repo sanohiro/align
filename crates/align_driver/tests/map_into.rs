@@ -5,6 +5,9 @@
 //! scoped-`noalias` metadata), and that the metadata is actually emitted on the fused loop.
 
 mod common;
+#[cfg(unix)]
+#[path = "helpers/owned_fixture.rs"]
+mod owned_fixture;
 use common::*;
 
 // --- runtime behaviour ---
@@ -80,6 +83,54 @@ fn map_into_emits_scoped_noalias_metadata() {
     assert!(ir.contains("align.in.scale.mapinto"), "want an `in` scope node:\n{ir}");
     assert!(ir.contains("align.out.scale.mapinto"), "want an `out` scope node:\n{ir}");
     assert!(ir.contains("align.domain.scale.mapinto"), "want a shared domain node:\n{ir}");
+}
+
+#[test]
+fn map_into_bool_scopes_the_byte_load_and_store() {
+    let src = r#"
+fn transfer(src: slice<bool>, out dst: slice<bool>) { src.map_into(dst) }
+fn main() {
+  xs := [false, true]
+  mut ys := [true, false]
+  mut dst: slice<bool> := ys
+  transfer(xs, dst)
+  print(ys[0])
+  print(ys[1])
+}
+"#;
+    let ir = emit_llvm(src);
+    let find = |part: &str| {
+        ir.lines()
+            .map(str::trim)
+            .find(|line| line.contains(part))
+            .unwrap_or_else(|| panic!("missing {part} in:\n{ir}"))
+    };
+    let result = |part: &str| find(part).split_once(" = ").unwrap().0;
+    let load = find(" = load i8, ptr %slcidx");
+    let byte = load.split_once(" = ").unwrap().0;
+    let flag = result(&format!(" = trunc i8 {byte} to i1"));
+    let widened = result(&format!(" = zext i1 {flag} to i8"));
+    let store = find(&format!("store i8 {widened}, ptr %ptrstore"));
+    fn scopes(line: &str) -> (&str, &str) {
+        assert!(line.contains(", align 1,"), "{line}");
+        let tag = |name: &str| {
+            line.split(", ")
+                .find_map(|part| part.strip_prefix(name))
+                .unwrap_or_else(|| panic!("missing {name} in {line}"))
+        };
+        (tag("!alias.scope "), tag("!noalias "))
+    }
+    let (input, output) = scopes(load);
+    assert_ne!(input, output, "{load}");
+    assert_eq!(scopes(store), (output, input), "{store}");
+    #[cfg(unix)]
+    if backend_available() {
+        owned_fixture::run("map_into_bool_scopes_the_byte_load_and_store", |_| {
+            let out = build_and_run("mi-bool", src);
+            assert!(out.status.success());
+            assert_eq!(out.stdout, b"false\ntrue\n");
+        });
+    }
 }
 
 #[test]

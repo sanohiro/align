@@ -1,12 +1,13 @@
 //! Destination-width JSON decimal conversion using integer significands and rounding.
 //!
 //! Native floating-point multiply/divide fast paths depend on the caller's rounding mode.
-//! Use minimal-lexical's integer Eisel-Lemire path and bounded stack bigint fallback instead.
+//! Convert exactly representable integers directly. Other inputs use minimal-lexical's
+//! integer Eisel-Lemire path and bounded stack bigint fallback.
 //! The pinned dependency exposes these components; grammar is owned by JsonParser::number_span.
 use minimal_lexical::{Float, extended_float::extended_to_float, number::Number};
 
 #[inline]
-fn magnitude<F: Float>(bytes: &[u8]) -> F {
+fn significand<const BLOCKS: bool>(bytes: &[u8]) -> (u64, i128, Option<usize>, usize) {
     let mut mantissa = 0_u64;
     let mut kept = 0_u32;
     let mut discarded = 0_i128;
@@ -19,6 +20,17 @@ fn magnitude<F: Float>(bytes: &[u8]) -> F {
         if digit == b'.' {
             point = Some(end);
         } else if kept != 0 || digit != b'0' {
+            // A group cannot straddle the point, the exponent or the 19-digit limit.
+            if BLOCKS
+                && kept <= 11
+                && let Some(group) = bytes[end..].first_chunk::<8>()
+                && let Some(block) = super::eight_decimal_digits(*group)
+            {
+                mantissa = mantissa * 100_000_000 + block;
+                kept += 8;
+                end += 8;
+                continue;
+            }
             if kept < 19 {
                 mantissa = mantissa * 10 + u64::from(digit - b'0');
                 kept += 1;
@@ -27,6 +39,22 @@ fn magnitude<F: Float>(bytes: &[u8]) -> F {
             }
         }
         end += 1;
+    }
+    (mantissa, discarded, point, end)
+}
+
+#[inline]
+fn magnitude<F: Float>(bytes: &[u8]) -> F {
+    // Keep short tokens free of the block test on every digit.
+    let (mantissa, discarded, point, end) = if bytes.len() >= 8 {
+        significand::<true>(bytes)
+    } else {
+        significand::<false>(bytes)
+    };
+    // An integer through 2^precision is exact under every rounding mode.
+    // A truncated significand or a decimal scale still needs the rounding path.
+    if end == bytes.len() && point.is_none() && discarded == 0 && mantissa <= F::MAX_MANTISSA_FAST_PATH {
+        return F::from_u64(mantissa);
     }
     let mut exponent = 0_i128;
     if end < bytes.len() {
@@ -138,6 +166,22 @@ mod tests {
                 mode,
                 "conversion does not mutate caller state"
             );
+        }
+    }
+
+    #[test]
+    fn r63_numeric_grouped_significands_match_scalar() {
+        // Move the point and exponent across each group and rounding boundary.
+        let digits = "123456789012345678901234567890";
+        for left in 0..=digits.len() {
+            for right in 1..=digits.len() {
+                let integer = if left == 0 { "0" } else { &digits[..left] };
+                for zeros in ["", "000000000"] {
+                    let text = format!("{integer}.{zeros}{}e-12", &digits[..right]);
+                    let bytes = text.as_bytes();
+                    assert_eq!(super::significand::<true>(bytes), super::significand::<false>(bytes), "{text}");
+                }
+            }
         }
     }
 

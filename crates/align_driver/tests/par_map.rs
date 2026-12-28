@@ -46,6 +46,57 @@ fn par_map_pure_function() {
 }
 
 #[test]
+fn par_map_bool_workers_convert_bytes_at_the_element_boundary() {
+    let src = r#"
+import core.json
+fn flip(x: bool) -> bool = !x
+fn keep(x: bool) -> bool = x
+fn main() -> Result<(), Error> {
+  mapped := [true, false, false].par_map(flip)
+  selected := mapped.where(keep).par_map(flip)
+  print(json.encode(mapped)?)
+  print(json.encode(selected)?)
+  return Ok(())
+}
+"#;
+    let ir = emit_llvm(src);
+    // The count kernel tests the predicate but produces no mapped element.
+    for mode in [0, 2, 3] {
+        let kernel = parallel_kernel(&ir, mode).expect("missing bool range kernel");
+        let kernel = kernel.split_once("\n}\n").unwrap().0;
+        let result = |part: &str| {
+            kernel.lines()
+                .find_map(|line| line.trim().split_once(part).map(|(name, _)| name))
+                .unwrap_or_else(|| panic!("missing {part} in:\n{kernel}"))
+        };
+        let byte = result(" = load i8, ptr %in.elem, align 1");
+        let flag = result(&format!(" = trunc i8 {byte} to i1"));
+        let call = |name: &str| {
+            let symbol = align_symbol(name);
+            result(&format!(" = call zeroext i1 @\"{symbol}\"(i1 zeroext {flag})"))
+        };
+        if mode != 0 {
+            let predicate = call("keep");
+            assert!(kernel.contains(&format!("br i1 {predicate},")), "{kernel}");
+        }
+        if mode != 2 {
+            let value = call("flip");
+            let output = result(&format!(" = zext i1 {value} to i8"));
+            let store = format!("store i8 {output}, ptr %out.elem, align 1");
+            assert!(kernel.contains(&store), "{kernel}");
+        }
+    }
+    #[cfg(unix)]
+    if backend_available() {
+        owned_fixture::run("par_map_bool_workers_convert_bytes_at_the_element_boundary", |_| {
+            let out = build_and_run("pm-bool", src);
+            assert!(out.status.success());
+            assert_eq!(out.stdout, b"[false,true,true]\n[false,false]\n");
+        });
+    }
+}
+
+#[test]
 fn par_map_capturing_lambda_uses_parallel_range_kernel() {
     if !backend_available() {
         return;
@@ -783,6 +834,42 @@ fn chunks_par_map_then_reduce() {
     let out = build_and_run("pm-chunks-reduce", src);
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(String::from_utf8_lossy(&out.stdout), "21\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn chunks_par_map_slice_sums_wrap_across_ranges_and_short_tails() {
+    // 65,538 logical chunks, with two elements in the last one.
+    let src = r#"fn sig(xs: slice<i8>) -> i8 = xs.sum()
+fn uns(xs: slice<u8>) -> u8 = xs.sum()
+fn main() -> Result<(), Error> {
+  mut a: array_builder<i8> := array_builder()
+  mut b: array_builder<u8> := array_builder()
+  mut i := 0
+  loop {
+    a.push(127)
+    b.push(255)
+    i = i + 1
+    if i >= 196613 { break }
+  }
+  xs := a.build()
+  ys := b.build()
+  print(xs.chunks(3).par_map(sig).sum())
+  print(ys.chunks(3).par_map(uns).sum())
+  print(ys.chunks(9223372036854775807).par_map(uns).sum())
+  print(xs.chunks(0).par_map(sig).sum())
+  return Ok(())
+}
+"#;
+    if !backend_available() {
+        return;
+    }
+    owned_fixture::run("chunks_par_map_slice_sums_wrap_across_ranges_and_short_tails", |_| {
+        let out = build_and_run("pm-chunks-sum-tail", src);
+        assert!(out.status.success(), "{out:?}");
+        // 196,613 is 5 modulo 256.
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "123\n251\n251\n0\n");
+    });
 }
 
 #[test]

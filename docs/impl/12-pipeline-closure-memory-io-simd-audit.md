@@ -1058,7 +1058,7 @@ The x86-64 runtime dispatches inputs of at least 32 bytes to a two-lane AVX2 byt
 Native Apple-M1 measurements independently cleared the baseline-NEON backend for both Base64 and
 Base64url at 48 bytes, the first complete NEON input block. Shorter inputs retain the scalar oracle.
 Every path writes the same exact destination. This positive codec result is separate from the native
-aarch64 UTF-8 run, whose named ASCII/invalid regressions kept UTF-8 production scalar.
+aarch64 UTF-8 run that ruled out the original length-only crossover.
 
 The balanced median-of-nine x86 probe measured the following scalar/candidate ratios:
 
@@ -1161,7 +1161,7 @@ whose chunk-vector growth may free old metadata.
 
 | Operation | Small-transfer behavior | Large-transfer behavior | Assessment |
 |---|---|---|---|
-| `fs.read_file` regular known-size file | open/metadata/read path; exact final allocation | exact allocation + direct `read_exact`; target-gated UTF-8 validation; measured about 1.8x over Vec+copy at 128 MiB | **GOOD**; x86 uses AVX2, while native Apple-M1 measurement keeps aarch64 scalar |
+| `fs.read_file` regular known-size file | open/metadata/read path; exact final allocation | exact allocation + direct `read_exact`; target-gated UTF-8 validation; measured about 1.8x over Vec+copy at 128 MiB | **GOOD**; x86 uses AVX2 and [AArch64 uses NEON](342-neon-utf8-blocks.md) above their crossovers |
 | `fs.read_file_view` / bytes view | any nonzero regular file may mmap; zero/special/failure falls back to arena copy | same arena-scoped mmap path; no payload copy | **GOOD** copy avoidance, not nonblocking I/O: string view immediately UTF-8-scans/faults pages; bytes view may fault later |
 | buffered `writer` | accumulates into 64 KiB, amortizing syscalls | flushes then writes a chunk >=64 KiB directly, avoiding double copy | **GOOD** for both sizes; `print` remains the deliberately slow debug rail |
 | buffered `reader.read_line` | `memchr` finds newline; one payload append per lookahead span | 64 KiB lookahead; long lines may append several spans and reallocate while growing | **GOOD** baseline; scoped zero-copy line callback is already planned if copying dominates |
@@ -1269,7 +1269,7 @@ ordinary scalar call.
 | Workload | Current mechanism | Disposition |
 |---|---|---|
 | known-schema struct-array/SoA JSON structural indexing | simdjson-style 64-byte stage 1; AVX2+pclmul on x86, NEON on arm64, scalar oracle | **SHIPPED / GOOD** for its live consumers |
-| UTF-8 validation | Lemire lookup method; x86 AVX2, aarch64 scalar production, NEON/scalar differential tests | **SHIPPED / MEASURED**; Apple-M1 NEON closed below gate |
+| UTF-8 validation | Lemire lookup method, x86 AVX2 and AArch64 NEON with scalar differential tests | **SHIPPED** in [Plan 342](342-neon-utf8-blocks.md) |
 | JSON quote/backslash scan | short scalar prefix, then `memchr2` runtime dispatch | **SHIPPED / GOOD** |
 | substring contains/find/rfind | `memchr::memmem` with mature runtime dispatch | **SHIPPED / GOOD** |
 | `read_line` newline search | `memchr` | **SHIPPED / GOOD** |

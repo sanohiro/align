@@ -7,6 +7,9 @@
 //! kernel needs externally-provided column data); these tests pin the type/projection rules.
 
 mod common;
+#[cfg(unix)]
+#[path = "helpers/owned_fixture.rs"]
+mod owned_fixture;
 use common::*;
 
 fn ok(src: &str) -> bool {
@@ -1111,6 +1114,53 @@ fn soa_indexed_field_reads_one_column() {
         ),
     );
     assert_eq!(out.status.code(), Some(16));
+}
+
+#[test]
+fn soa_bool_column_mutation_agrees_with_projected_slice_and_gather() {
+    let src = r#"
+Row { active: bool, id: i64 }
+fn main() {
+  arena {
+    rows := [Row{active: false, id: 10}, Row{active: false, id: 20}]
+    mut s := rows.to_soa()
+    s[1].active = !s[1].active
+    flags := s.active
+    row := s[1]
+    print(flags[0])
+    print(flags[1])
+    print(row.active)
+    print(row.id)
+  }
+}
+"#;
+    let ir = emit_llvm(src);
+    for pointer in ["%colelem", "%slcidx", "%gcolelem"] {
+        let load = format!(" = load i8, ptr {pointer}");
+        let line = ir.lines()
+            .find(|line| line.contains(&load))
+            .unwrap_or_else(|| panic!("missing {load} in:\n{ir}"));
+        let byte = line.trim().split_once(" = ").unwrap().0;
+        assert!(line.contains("align 1"), "{line}");
+        assert!(ir.contains(&format!("trunc i8 {byte} to i1")), "{ir}");
+    }
+    // Transposition and mutation each write a canonical byte.
+    let stores = ir.lines().filter_map(|line| {
+        line.trim().strip_prefix("store i8 ")?.split_once(", ptr %colelem")
+    });
+    assert_eq!(stores.clone().count(), 2, "{ir}");
+    for (value, address) in stores {
+        assert!(ir.contains(&format!("{value} = zext i1 ")), "{ir}");
+        assert!(address.contains("align 1"), "{address}");
+    }
+    #[cfg(unix)]
+    if backend_available() {
+        owned_fixture::run("soa_bool_column_mutation_agrees_with_projected_slice_and_gather", |_| {
+            let out = build_and_run("soa-bool", src);
+            assert!(out.status.success());
+            assert_eq!(out.stdout, b"false\ntrue\ntrue\n20\n");
+        });
+    }
 }
 
 #[test]

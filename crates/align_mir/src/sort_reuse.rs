@@ -1,4 +1,4 @@
-//! Closed scalar sort specializations (doc-300).
+//! Closed scalar sort specializations (docs 300, 332 and 362).
 
 use super::{Slot, Ty, donation_scalar_bytes, hir};
 use align_sema::BodyEvent;
@@ -30,6 +30,17 @@ pub(super) fn identity_key(f: &hir::Fn) -> bool {
 struct Uses {
     references: usize,
     builder_operations: usize,
+}
+
+fn direct_sort_source(expr: &hir::Expr) -> Option<Slot> {
+    let (source, stages) = match &expr.kind {
+        E::ArraySort { source, stages, .. }
+        | E::ArraySortBy { source, stages, .. }
+        | E::ArraySortCmp { source, stages, .. } => (source, stages),
+        _ => return None,
+    };
+    let E::Local(id) = source.kind else { return None };
+    (stages.is_empty() && source.ty == expr.ty).then_some(id)
 }
 
 /// Count every occurrence, including aliases, captures and writes, even on other paths.
@@ -86,7 +97,7 @@ pub(super) fn single_use_sources(f: &hir::Fn) -> HashSet<Slot> {
                     blocks.extend([then, els]);
                     continue;
                 }
-                E::Block(block) => {
+                E::Block(block) | E::Loop { body: block, .. } => {
                     blocks.push(block);
                     continue;
                 }
@@ -99,9 +110,9 @@ pub(super) fn single_use_sources(f: &hir::Fn) -> HashSet<Slot> {
 
     // Require straight-line sibling declarations in this order. No owner joins,
     // parameters or builder reassignments can supply the source. The lowering site
-    // additionally excludes enclosing loops and arenas.
+    // additionally checks the innermost iteration owner and excludes arenas.
     for block in blocks {
-        let mut builders = HashSet::new();
+        let mut builders = HashMap::new();
         let mut frozen = HashMap::new();
         for stmt in &block.stmts {
             let S::Let { local, init } = stmt else {
@@ -114,33 +125,42 @@ pub(super) fn single_use_sources(f: &hir::Fn) -> HashSet<Slot> {
                     && f.drop_individual_exprs.get(&init.span) != Some(&false)
             };
             match &init.kind {
-                E::ArrayBuilderNew { region: None, .. }
+                E::ArrayBuilderNew { region: None, capacity, .. }
                     if usage.references == usage.builder_operations + 1 && owned() =>
                 {
-                    builders.insert(*local);
+                    builders.insert(*local, matches!(capacity.kind, E::Int(0)));
                 }
                 E::ArrayBuilderBuild(builder)
                     if usage.references == 1 && !f.locals[*local as usize].is_mut && owned() =>
                 {
                     if let E::Local(id) = builder.kind
-                        && builders.contains(&id)
+                        && let Some(&zero_start) = builders.get(&id)
                     {
-                        frozen.insert(*local, init.ty);
+                        frozen.insert(*local, (init.ty, zero_start));
                     }
                 }
-                E::ArraySort { source, stages, .. }
-                | E::ArraySortBy { source, stages, .. }
-                | E::ArraySortCmp { source, stages, .. }
-                    if stages.is_empty() =>
-                {
-                    if let E::Local(id) = source.kind
-                        && frozen.get(&id) == Some(&init.ty)
-                        && source.ty == init.ty
+                _ => {
+                    if let Some(id) = direct_sort_source(init)
+                        && frozen.get(&id).is_some_and(|&(ty, _)| ty == init.ty)
                     {
                         sources.insert(id);
                     }
                 }
-                _ => {}
+            }
+        }
+
+        // An escaping result can keep unused capacity live in the caller.
+        // Restrict new return sites to growth from zero, never an arbitrary reserve.
+        if std::ptr::eq(block, &f.body) && f.return_cleanup == hir::ReturnCleanupAbi::DynamicBit {
+            let result = match (block.value.as_deref(), block.stmts.last()) {
+                (Some(value), _) | (None, Some(S::Return(Some(value)))) => value,
+                _ => continue,
+            };
+            if result.ty == f.ret
+                && let Some(id) = direct_sort_source(result)
+                && frozen.get(&id) == Some(&(result.ty, true))
+            {
+                sources.insert(id);
             }
         }
     }

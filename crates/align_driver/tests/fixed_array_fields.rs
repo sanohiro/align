@@ -1,6 +1,9 @@
 //! Plan 73 owner: nameable fixed arrays and inline record-field operations.
 
 mod common;
+#[cfg(unix)]
+#[path = "helpers/owned_fixture.rs"]
+mod owned_fixture;
 use common::*;
 use std::process::Command;
 
@@ -80,6 +83,58 @@ fn fixed_array_parameters_results_zero_and_37_fields_execute() {
     );
     let output = build_and_run("fixed-array-field-boundaries", &source);
     assert_eq!(output.status.code(), Some(42));
+}
+
+#[test]
+fn fixed_bool_arrays_share_byte_storage_with_slices() {
+    if !backend_available() {
+        return;
+    }
+    let values = ["false", "true"].repeat(16).join(", ");
+    let source = format!(
+        r#"Flags {{ marked: bool, bits: [bool; 32], empty: [bool; 0] }}
+fn patch(values: [bool; 32], enabled: bool) -> [bool; 32] {{
+  mut bits := values
+  bits[1] = !enabled
+  mut window := bits[1..3]
+  window[1] = !window[0]
+  print(window[1]); print(bits[2])
+  mut flags := Flags {{ marked: enabled, bits: bits, empty: [] }}
+  flags.bits[2] = !flags.marked
+  view := flags.bits[1..3]
+  print(view[1]); print(flags.empty.len())
+  return flags.bits
+}}
+fn main() {{
+  pooled := [{values}]
+  result := patch(pooled, true)
+  print(result[1]); print(result[2]); print(result[31]); print(pooled[1])
+}}
+"#
+    );
+    let ir = emit_llvm(&source);
+    assert!(ir.contains("type { i1, [32 x i8], [0 x i8] }"), "{ir}");
+    assert!(
+        ir.lines().any(|line| line.starts_with("@const_arr")
+            && line.contains("constant [32 x i8]")),
+        "{ir}"
+    );
+    assert!(!ir.contains("[32 x i1]"), "{ir}");
+    let (load, _) = ir.lines()
+        .find_map(|line| line.trim().split_once(" = load i8, ptr %elemptr"))
+        .expect("fixed index must load a byte");
+    assert!(ir.contains(&format!("trunc i8 {load} to i1")), "{ir}");
+    let (store, _) = ir.lines()
+        .find_map(|line| line.trim().strip_prefix("store i8 ")?.split_once(", ptr %elemptr"))
+        .expect("fixed index must store a byte");
+    assert!(ir.contains(&format!("{store} = zext i1 ")), "{ir}");
+
+    #[cfg(unix)]
+    owned_fixture::run("fixed_bool_arrays_share_byte_storage_with_slices", |_| {
+        let output = build_and_run("fixed-array-bool-slices", &source);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(output.stdout, b"true\ntrue\nfalse\n0\nfalse\nfalse\ntrue\ntrue\n");
+    });
 }
 
 #[test]

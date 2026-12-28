@@ -69,6 +69,34 @@ fn observe(source: &[u8], soa: bool) -> (i32, Vec<i64>, bool) {
 }
 
 #[test]
+fn indexed_json_staging_hint() {
+    assert_eq!(json_staging_hint(500, 0, 16), 0);
+    assert_eq!(json_staging_hint(500, 5, 0), 0);
+    assert_eq!(json_staging_hint(53_057_608, 1_000_000, 32), 32_000_000);
+    assert_eq!(json_staging_hint(240, 15, 8), 80);
+    assert_eq!(json_staging_hint(48, 2, 1 << 30), 1 << 30);
+    assert_eq!(json_staging_hint(48, 2, usize::MAX), 1 << 30);
+}
+
+#[test]
+fn indexed_json_raw_key() {
+    for (prefix, key, matches) in [
+        (br#"{"ab" "#.as_slice(), b"ab".as_slice(), true),
+        (br#"{"a\"b""#, br#"a\"b"#, true),
+        (br#"{"a\"b""#, b"b", false),
+        (br#"{"\u0069d""#, b"id", false),
+        (br#"{"""#, b"", true),
+        (br#"{"""#, b"longer", false),
+    ] {
+        assert_eq!(raw_key_matches(prefix, 0, prefix.len(), key), matches);
+        // Even an exact spelling cannot compare across a structural boundary.
+        if matches {
+            assert!(!raw_key_matches(prefix, 2, prefix.len(), key));
+        }
+    }
+}
+
+#[test]
 fn indexed_json_record_array_grammar_matrix() {
     let valid: &[(&[u8], &[i64])] = &[
         (b"[]", &[]),
@@ -80,6 +108,23 @@ fn indexed_json_record_array_grammar_matrix() {
         ),
         (br#"[{"\u0069d":1},{"id":2}]"#, &[1, 2]),
         (br#"[{"id":1,"x":0,"x":1},{"x":{},"id":2,"x":[]}]"#, &[1, 2]),
+        (br#"[{"id":1,"":1},{"id":2,"" : {"id":3}}]"#, &[1, 2]),
+        (
+            br#"[{"z\"q":0,"id":1},{"z\"q":[],"id":2},{"q":3,"id":4}]"#,
+            &[1, 2, 4],
+        ),
+        (
+            br#"[{"id":1,"skip":{}},{"id":2,"skip":[{"id":9}]},{"id":3}]"#,
+            &[1, 2, 3],
+        ),
+        (
+            br#"[{"id":1},{"id":2,"extra":{}},{"id":3,"other":0}]"#,
+            &[1, 2, 3],
+        ),
+        (
+            br#"[{"aaa":0,"aaaaaaaaa":0,"aaaaaaaaaaaaaaa":0,"id":1},{"aaa":0,"x":0,"x":0,"id":2}]"#,
+            &[1, 2],
+        ),
     ];
     let invalid: &[&[u8]] = &[
         b"",
@@ -133,6 +178,9 @@ fn indexed_json_record_array_grammar_matrix() {
         br#"[{"id":9223372036854775808}]"#,
         br#"[{"id":1,"skip":0},{"id":2,"skip":bogus}]"#,
         br#"[{"id":1,"skip":0},{"id":2,"id":3}]"#,
+        br#"[{"id":1,"skip":0},{"id":2,"\u0069d":3}]"#,
+        br#"[{"id":1,"skip":0},{"x\"id":2,"skip":3}]"#,
+        br#"[{"id":1},{}]"#,
         br#"[{"id":1},{"id":2.5}]"#,
         br#"[{"id":1},{"id":2e3}]"#,
         br#"[{"id":1},{"id":2}] trailing"#,
@@ -157,6 +205,22 @@ fn indexed_json_record_array_grammar_matrix() {
         assert_eq!(observe(nested.as_bytes(), soa).0, 0);
         let malformed = nested.replacen('0', "0,", 1);
         assert_eq!(observe(malformed.as_bytes(), soa).0, 1);
+
+        // Each unwind visits siblings in both kinds of container before
+        // reaching a second row. Neither closer is legal after a comma.
+        let prefix = r#"[{"skip":"#.to_owned() + &r#"[{"a":"#.repeat(1024);
+        let suffix = r#","b":2},true]"#.repeat(1024) + r#","id":7},{"id":8}]"#;
+        let mixed = format!("{prefix}0{suffix}");
+        let (status, values, _) = observe(mixed.as_bytes(), soa);
+        assert_eq!(status, 0);
+        assert_eq!(values, [7, 8]);
+        for bad in ["2],true}", "2,},true]", "2},true,]"] {
+            let malformed = mixed.replacen("2},true]", bad, 1);
+            assert_eq!(json_record_array_count(malformed.as_bytes()), None);
+            let (status, _, untouched) = observe(malformed.as_bytes(), soa);
+            assert_eq!(status, 1);
+            assert!(untouched);
+        }
     }
 }
 
@@ -222,6 +286,16 @@ fn indexed_json_record_array_grammar_and_schema_cleanup() {
     let Some(_isolated) = crate::allocation_test::enter() else {
         return;
     };
+    // The grammar scratch vector only grows for nonempty nested values.
+    // Count Rust allocations too, including any temporary Vec storage.
+    let before = global_alloc_count();
+    let rows = json_record_array_count(br#"[{"k":"a\tb","n":-1.2e3,"t":true},{"x":[],"y":{}},{}]"#);
+    let after = global_alloc_count();
+    assert_eq!(rows, Some(3));
+    assert_eq!(after, before);
+    assert_eq!(json_record_array_count(br#"[{"x":[0]}]"#), Some(1));
+    assert!(global_alloc_count() > after);
+
     align_rt_requested_live_reset();
     let descs = [
         JsonField {

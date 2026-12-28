@@ -53,8 +53,20 @@ fn delimiter_scan_requires_a_closed_reduction() {
     }
 }
 
+const JOIN: &str = r#"pub fn join(left: str, right: str) -> string {
+    b := builder()
+    b.write(left)
+    b.write("日")
+    b.write(right)
+    return b.to_string()
+}
+"#;
+
 #[test]
 fn adjacent_writes_preserve_barriers_and_triples() {
+    assert!(mir(JOIN).contains("builder_new(cap=%"));
+    let barrier = JOIN.replace("b.write(right)", "print(b.len()); b.write(right)");
+    assert!(mir(&barrier).contains("builder_new(cap=0_i64)"));
     let src = r#"pub fn f(x: str) -> i64 {
         b := builder()
         b.write(x)
@@ -93,7 +105,7 @@ fn imported_scans_and_writes_agree_with_byte_oracle_in(_: &std::path::Path) {
     if !backend_available() {
         return;
     }
-    let lib = format!("module lib\n{FIRST}\n{}\n", last())
+    let lib = format!("module lib\n{FIRST}\n{JOIN}\n{}\n", last())
         + r#"
 pub fn show(s: str) {
     i := first(s, s)
@@ -107,10 +119,34 @@ pub fn show(s: str) {
     b.write(right)
     text := b.to_string()
     print(text)
+    print(join(left, right))
 }
 "#;
-    let mut main = String::from("module main\nimport lib\nfn main() {\n");
-    let mut expected = String::new();
+    let mut main = String::from(r#"module main
+import lib
+fn replace() {
+    mut text := builder(8)
+    mut numbers: array_builder<i64> := array_builder(2)
+    mut i := 0
+    loop {
+        text.write("value=")
+        text.write_int(i)
+        text.write("!")
+        numbers.push(i)
+        if i == 3 { break }
+        text = builder(16)
+        numbers = array_builder(4)
+        i = i + 1
+    }
+    print(text.to_string())
+    first := numbers[0]
+    print(numbers.build().len())
+    print(first)
+}
+fn main() {
+    replace()
+"#);
+    let mut expected = String::from("value=3!\n1\n3\n");
     for sample in [
         "",
         "abc",
@@ -133,7 +169,7 @@ pub fn show(s: str) {
         let start = j.map_or(0, |n| n + 1);
         let index = j.map_or_else(|| "-1".to_owned(), |n| n.to_string());
         expected.push_str(&format!(
-            "{i}\n{index}\n{}{}\n",
+            "{i}\n{index}\n{0}{1}\n{0}日{1}\n",
             &sample[..i],
             &sample[start..]
         ));

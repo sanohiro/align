@@ -627,7 +627,7 @@ pub unsafe extern "C" fn align_rt_command_image(
     }
     let result = (|| {
         supported()?;
-        let (_, arguments, _) =
+        let (_, arguments) =
             unsafe { super::marshal_cmd_argv(b"image".as_ptr(), 5, argv, argc) }?;
         let fd = duplicate(unsafe { &(*image).fd }, 3)?;
         Ok(Box::new(Command {

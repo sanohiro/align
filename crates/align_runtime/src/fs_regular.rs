@@ -61,6 +61,24 @@ fn acquire(path: &std::ffi::CStr) -> Result<BeneathFd, i32> {
     Ok(fd)
 }
 
+// Include the terminator in the stack budget. The descriptor does not retain the path.
+fn acquire_path(bytes: &[u8]) -> Result<BeneathFd, i32> {
+    const STACK_BYTES: usize = 384;
+    std::str::from_utf8(bytes).map_err(|_| AL_INVALID)?;
+    if bytes.len() < STACK_BYTES {
+        let mut storage = [0u8; STACK_BYTES];
+        storage[..bytes.len()].copy_from_slice(bytes);
+        let path = std::ffi::CStr::from_bytes_with_nul(&storage[..=bytes.len()])
+            .map_err(|_| AL_INVALID)?;
+        return acquire(path);
+    }
+    if bytes.contains(&0) {
+        return Err(AL_INVALID);
+    }
+    let path = std::ffi::CString::new(bytes).map_err(|_| AL_INVALID)?;
+    acquire(&path)
+}
+
 /// Numerical preflight precedes every byte read and output write. Live ranges remain the caller's
 /// unsafe obligation. An invalid range/overlap leaves output untouched; later errors leave null.
 pub(super) unsafe fn open(path: *const u8, len: i64, out: *mut *mut Reader) -> i32 {
@@ -109,13 +127,7 @@ unsafe fn open_with<T>(
         // SAFETY: positive input is nonnull and numerically bounded; liveness is the ABI contract.
         unsafe { core::slice::from_raw_parts(path, n) }
     };
-    if std::str::from_utf8(bytes).is_err() || bytes.contains(&0) {
-        return AL_INVALID;
-    }
-    let Ok(path) = std::ffi::CString::new(bytes) else {
-        return AL_INVALID;
-    };
-    match acquire(&path) {
+    match acquire_path(bytes) {
         Ok(fd) => {
             let owner = Box::new(publish(fd));
             unsafe {
@@ -284,7 +296,11 @@ mod tests {
                 unsafe { publisher.open(b"x".as_ptr(), 1, bytes.add(1).cast()) },
                 AL_INVALID
             );
-            for bytes in [&b"a\0b"[..], &b"\xff"[..]] {
+            for (len, invalid) in [1, 3, 383, 384, 385].into_iter()
+                .flat_map(|len| [(len, 0), (len, 0xff)])
+            {
+                let mut bytes = vec![b'a'; len];
+                bytes[len / 2] = invalid;
                 test_state::CALLS.with(|calls| calls.set(0));
                 let mut out = sentinel;
                 assert_eq!(
@@ -383,6 +399,13 @@ mod tests {
         std::os::unix::fs::symlink(&root, root.join("ancestor")).unwrap();
         let cwd = std::env::current_dir().unwrap();
         std::env::set_current_dir(&root).unwrap(); // isolated single-test child owns cwd
+        // Exercise both sides of the path scratch threshold with the same file.
+        for len in [383, 384, 385] {
+            let path = format!(".{}data", "/".repeat(len - 5));
+            let (status, owner) = open_path(publisher, std::path::Path::new(&path));
+            assert_eq!(status, 0, "path length {len}");
+            assert!(!owner.pointer.is_null());
+        }
         for (path, size) in [
             ("data", 5),
             ("./data", 5),

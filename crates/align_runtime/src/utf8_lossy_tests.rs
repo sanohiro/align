@@ -64,6 +64,63 @@ fn valid_and_mixed_boundaries_publish_independent_exact_text() {
     assert_output(&decode(&input), &input);
 }
 
+#[test]
+fn failed_block_recovers_exact_scalar_and_replacement() {
+    fn check(input: &[u8]) {
+        let split = core::str::from_utf8(input).err().map(|error| {
+            let end = error.valid_up_to();
+            let next = error.error_len().map_or(input.len(), |n| end + n);
+            (&input[..end], &input[next..])
+        });
+        assert_eq!(utf8_lossy_split(input), split);
+        assert_output(&decode(input), String::from_utf8_lossy(input).as_bytes());
+    }
+
+    // A lead in a previous block may first be rejected in the next
+    // block or by the incomplete-scalar check at exact EOF.
+    for seam in [64, 128, 192, 256] {
+        for byte in 0x80..=0xff {
+            let mut input = vec![b'a'; seam - 1];
+            input.push(byte);
+            check(&input);
+            for tail in [&b"\x80"[..], b"\x9f\x80", b"\x90\x80\x80", b"!", b"\xff"] {
+                input.truncate(seam);
+                input.extend_from_slice(tail);
+                check(&input);
+                input.resize(seam + 64, b'a');
+                check(&input);
+            }
+        }
+        for scalar in ["é", "日", "🦀"] {
+            for part in 1..=scalar.len() {
+                let mut input = vec![b'a'; seam - part];
+                input.extend_from_slice(&scalar.as_bytes()[..part]);
+                input.extend_from_slice(b"\xff");
+                input.extend_from_slice("文".repeat(64).as_bytes());
+                check(&input);
+                input.push(0xe2);
+                check(&input);
+            }
+        }
+    }
+}
+
+#[test]
+fn malformed_runs_stop_at_possible_scalar_leads() {
+    // First error enters the suffix path. Check both sides of each byte
+    // range, including continuations that belong to an interrupted scalar.
+    for (tail, expected) in [
+        (&b"\x7f\x80\xbf\xc0\xc1\xc2\x80"[..], "\x7f����\u{80}"),
+        (&b"\xf4\x8f\xbf\xbf\xf5\xfe\xff\0"[..], "\u{10ffff}���\0"),
+        (&b"\x80\xe1\x80\xc1\xf0\x90\x80\xf5"[..], "�����"),
+        (&b"\xff\xed\xa0\x80\xe0\xa0"[..], "�����"),
+    ] {
+        let mut input = vec![0xff];
+        input.extend_from_slice(tail);
+        assert_output(&decode(&input), format!("�{expected}").as_bytes());
+    }
+}
+
 #[cfg(feature = "alloc-count")]
 #[test]
 fn exact_payload_allocation_and_drop_are_unchanged() {

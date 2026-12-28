@@ -255,6 +255,14 @@ fn main() -> Result<(), Error> {\n\
     pkg.web.get(\"/files/special\", h),\n\
     pkg.web.get(\"/assets/*file\", h),\n\
     pkg.web.get(\"/:cat/:slug\", h),\n\
+    pkg.web.types.Route { method: \"GET\", prefix: \"/api\", pattern: \"/one\", middleware: None, stream_type: \"\", handler: pkg.web.types.Handler.Respond(h), upgrade_values: [] },\n\
+    pkg.web.get(\"/api/two\", h),\n\
+    pkg.web.get(\"/k00x\", h),\n\
+    pkg.web.get(\"/k10x\", h),\n\
+    pkg.web.get(\"/金\", h),\n\
+    pkg.web.get(\"/雪\", h),\n\
+    pkg.web.get(\"/foo/\", h),\n\
+    pkg.web.get(\"/foo//end\", h),\n\
   ]\n\
   paths := [\"/\", \"/v1/models\", \"/v1/models/42\", \"/v1/models/featured\", \"/v1/models/42/versions\", \"/files/a/b/c\", \"/files/x\", \"/users/7/posts/9\", \"/health\", \"/nope\", \"/v1\", \"/v1/models/\", \"/users/7/posts\", \"/files\", \"/v1/models/featured/versions\", \"/files/special\", \"/files/special/deep\", \"/assets/logo\", \"/x/y\", \"/assets/a/b\"]\n\
   mut mism := 0\n\
@@ -264,6 +272,17 @@ fn main() -> Result<(), Error> {\n\
     mism = mism + check(routes, paths[i], i)\n\
     i = i + 1\n\
   }\n\
+  // Same length and endpoint bytes, a colliding miss, UTF-8 and empty segments.\n\
+  mism = mism + check(routes, \"/k00x\", 40)\n\
+  mism = mism + check(routes, \"/k10x\", 41)\n\
+  mism = mism + check(routes, \"/金\", 42)\n\
+  mism = mism + check(routes, \"/雪\", 43)\n\
+  mism = mism + check(routes, \"/foo/\", 44)\n\
+  mism = mism + check(routes, \"/foo//end\", 45)\n\
+  mism = mism + check(routes, \"/k20x\", 46)\n\
+  // Share a static edge across prefix and pattern, including during insertion.\n\
+  mism = mism + check(routes, \"/api/one\", 47)\n\
+  mism = mism + check(routes, \"/api/two\", 48)\n\
   // The EMPTY table walks the cap=2 boundary (root-only columns): both sides must say -1.\n\
   empty := routes[0..0]\n\
   mism = mism + check(empty, \"/\", 100)\n\

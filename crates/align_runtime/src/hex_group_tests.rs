@@ -179,3 +179,17 @@ fn hex_group_allocates_exact_nonempty_payload_once_and_rejects_odd_before_reserv
         assert_eq!((allocations, bytes), (0, 0));
     }
 }
+
+#[test]
+fn hex_group_second_block_every_lane_and_tail_matches_oracle() {
+    // Include an unaligned first pair, a complete preceding block and a short tail.
+    let mut storage = [b'F'; 71];
+    let input = &mut storage[1..];
+    for index in 32..input.len() {
+        for byte in 0..=u8::MAX {
+            input[index] = byte;
+            assert_eq!(hex_decode_impl(input), oracle(input), "index={index} byte={byte}");
+        }
+        input[index] = b'F';
+    }
+}

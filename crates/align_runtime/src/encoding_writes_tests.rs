@@ -17,6 +17,17 @@ fn escaped_prefix_inputs() -> Vec<Vec<u8>> {
             }
         }
     }
+    // Multiple expanding blocks, ordinary runs between them and a partial
+    // final block. Include the exact density cutoff and one escape beyond it.
+    for seed in [b"a".as_slice(), b"/", b" A0~"] {
+        for count in [3, 4, 5] {
+            let mut input: Vec<u8> = seed.iter().copied().cycle().take(1025).collect();
+            for (&index, byte) in [0, 384, 1024, 513, 127].iter().zip([b'+', 0, 255, b'%', b'?']).take(count) {
+                input[index] = byte;
+            }
+            inputs.push(input);
+        }
+    }
     inputs
 }
 

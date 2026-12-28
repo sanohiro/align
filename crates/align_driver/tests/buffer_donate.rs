@@ -190,6 +190,31 @@ fn named_sort(tail: &str) -> String {
 }}\n")
 }
 
+fn returned_sort(tail: &str) -> String {
+    named_sort(tail)
+        .replace("array_builder(3)", "array_builder()")
+        .replace("  return sorted\n", "")
+}
+
+const ITERATION_SORT: &str = r#"pub fn f(n: i64) -> array<i64> {
+  mut pass := 0
+  result := loop {
+    mut b: array_builder<i64> := array_builder(3)
+    mut i := 3
+    loop {
+      if i == 0 { break }
+      i = i - 1
+      b.push(pass + i)
+    }
+    ids := b.build()
+    sorted := ids.sort()
+    if pass == n { break sorted }
+    pass = pass + 1
+  }
+  return result
+}
+"#;
+
 #[test]
 fn named_sort_reuse() {
     #[cfg(unix)]
@@ -209,6 +234,34 @@ fn named_sort_reuse_in(stage: &std::path::Path) {
     let (_, after_move) = after_capture.split_once("drop_move_out _2 flag").expect("ids transfer");
     assert!(after_move.contains("call program f$lambda"));
     assert!(!disabled.contains("drop_move_out _2 flag"));
+
+    for ret in ["return ", ""] {
+        let src = returned_sort(&format!(
+            "ids := b.build(); view: slice<i64> := values; {ret}ids.sort_by_key(fn t {{ view[t] }})"
+        ));
+        let enabled = fn_f_body(&mir_of("returned_key", &src));
+        let disabled = mir_without_donation(stage, &src);
+        assert_eq!(enabled.matches("heap_alloc(").count(), 3);
+        assert_eq!(disabled.matches("heap_alloc(").count(), 4);
+        assert_eq!(enabled.matches("drop_move_out _2 flag").count(), 1);
+        assert!(!disabled.contains("drop_move_out _2 flag"));
+        let (_, captured) = enabled.split_once("load _3").expect("key capture");
+        let (_, moved) = captured.split_once("drop_move_out _2 flag").expect("ids transfer");
+        assert!(moved.contains("call program f$lambda"));
+        for expr in ["ids.sort()", "ids.sort_by(fn x, y { x < y })"] {
+            let src = returned_sort(&format!("ids := b.build(); {ret}{expr}"));
+            let body = fn_f_body(&mir_of("returned_sort", &src));
+            assert_eq!(body.matches("heap_alloc(").count(), 1);
+            assert_eq!(body.matches("drop_move_out _2 flag").count(), 1);
+        }
+    }
+
+    let enabled = fn_f_body(&mir_of("iteration_sort", ITERATION_SORT));
+    let disabled = mir_without_donation(stage, ITERATION_SORT);
+    assert_eq!(enabled.matches("heap_alloc(").count(), 1);
+    assert_eq!(disabled.matches("heap_alloc(").count(), 2);
+    assert!(enabled.contains("drop_move_out _4 flag"));
+    assert!(!disabled.contains("drop_move_out _4 flag"));
 }
 
 #[test]
@@ -226,6 +279,31 @@ fn named_sort_exclusions() {
     ] {
         let body = fn_f_body(&mir_of(name, &named_sort(tail)));
         assert_eq!(body.matches("heap_alloc(").count(), sites, "{name}");
+    }
+    let direct = returned_sort("ids := b.build(); return ids.sort()");
+    for src in [
+        direct.replace("array_builder()", "array_builder(3)"),
+        direct.replace("array_builder()", "array_builder(values.len())"),
+        direct.replace("ids :=", "mut ids :="),
+        direct.replace("return ids", "print(ids[0]); return ids"),
+        direct.replace("return ids", "v: slice<i64> := ids; print(v[0]); return ids"),
+        direct.replace("ids :=", "b = array_builder(); ids :="),
+        direct.replace("ids.sort()", "ids.map(fn x { x + 1 }).sort()"),
+        direct.replace("return ids.sort()", "v: slice<i64> := ids; return ids.sort_by(fn x, y { v[x] < v[y] })"),
+        direct.replace("return ids.sort()", "return { ids.sort() }"),
+    ] {
+        let body = fn_f_body(&mir_of("excluded_return", &src));
+        assert_eq!(body.matches("heap_alloc(").count(), 2, "{src}");
+        assert!(!body.contains("drop_move_out _2 flag"), "{src}");
+    }
+    for (name, replacement) in [
+        ("iteration_alias", "view: slice<i64> := ids; sorted := ids.sort(); print(view[0])"),
+        ("outer_source", "sorted := loop { inner := ids.sort(); break inner }"),
+    ] {
+        let src = ITERATION_SORT.replace("sorted := ids.sort()", replacement);
+        let body = fn_f_body(&mir_of(name, &src));
+        assert_eq!(body.matches("heap_alloc(").count(), 2, "{name}");
+        assert!(!body.contains("drop_move_out _4 flag"), "{name}");
     }
     // A caller-provided region is active even without an enclosing local arena block.
     let src = named_sort("ids := b.build(); sorted := ids.sort()")
@@ -366,6 +444,32 @@ fn main() -> i32 {
 }
 "#);
     run_pair(stage, &src, "9\n2\n1\n0\n");
+
+    for ret in ["return ", ""] {
+        let returned = src.replace("array_builder(3)", "array_builder()")
+            .replace("sorted := ids.sort_by_key", &format!("{ret}ids.sort_by_key"))
+            .replace("  return sorted\n", "");
+        run_pair(stage, &returned, "9\n2\n1\n0\n");
+    }
+
+    let mut src = ITERATION_SORT.replace(
+        "sorted :=",
+        "if n < 0 { return [9].to_array() }; sorted :=",
+    );
+    src.push_str(r#"
+fn main() -> i32 {
+  mut xs := f(-1)
+  print(xs[0])
+  xs = f(0)
+  print(xs[0])
+  xs = f(1000)
+  print(xs[0])
+  print(xs[1])
+  print(xs[2])
+  return 0
+}
+"#);
+    run_pair(stage, &src, "9\n0\n1000\n1001\n1002\n");
 }
 
 fn run_pair(dir: &std::path::Path, src: &str, reference: &str) {

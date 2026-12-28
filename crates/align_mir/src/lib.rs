@@ -32,6 +32,8 @@ mod text_batch;
 mod operand_inputs;
 pub mod loop_facts;
 mod canonical_graph;
+mod chunk_sum;
+pub use chunk_sum::is_wrapping_slice_sum;
 mod generated_id;
 mod group_source;
 mod group_backing;
@@ -46,6 +48,7 @@ mod runtime_key;
 mod sort_reuse;
 mod source_shape;
 mod validate_hir;
+mod weighted_scan;
 
 pub use canonical_graph::{
     CanonicalCodecError, CanonicalFnAbi, CanonicalTy, FunctionTypeDef, ProgramCall,
@@ -3893,7 +3896,10 @@ fn lower_program_unchecked_with_plans(
     let fn_types: Rc<[hir::FnTy]> = program.fn_types.clone().into();
     let loop_parameters = higher_order_choice::loop_parameters(program);
     let total_integer_callables = Rc::new(program.fns.iter()
-        .filter_map(|f| total_integer_callable_cost(f).map(|cost| (f.name.clone(), cost)))
+        .filter_map(|f| total_integer_callable(f).map(|facts| (f.name.clone(), facts)))
+        .collect());
+    let slice_sums = Rc::new(program.fns.iter()
+        .filter_map(|f| chunk_sum::direct_sum(f).map(|ty| (f.name.clone(), ty)))
         .collect());
     let identity_keys = Rc::new(program.fns.iter()
         .filter(|f| sort_reuse::identity_key(f))
@@ -4001,6 +4007,7 @@ fn lower_program_unchecked_with_plans(
             &program.tagged_types,
             &fn_types,
             &loop_parameters,
+            &slice_sums,
             &identity_keys,
             &total_integer_callables,
             &named_return_cleanup,
@@ -4015,7 +4022,6 @@ fn lower_program_unchecked_with_plans(
         // every function `internal` for byte-identity.
         mf.exportable = per_unit && f.origin.is_exportable();
         mf.available_externally = per_unit && f.origin == hir::FnOrigin::ImportedInline;
-        fuse_builder_writes(&mut mf);
         fns.push(mf);
     }
     let drop_state_effects = derive_drop_state_effects(&mut fns, &program.imported_fns);
@@ -5372,13 +5378,13 @@ enum BuilderKey {
 /// the value was produced by `Load(slot)`), so repeated `Load(slot)` operands compare equal.
 fn builder_key(
     op: &Operand,
-    loads: &std::collections::HashMap<ValueId, Slot>,
+    loads: &std::collections::HashMap<ValueId, (Slot, usize)>,
 ) -> Option<BuilderKey> {
     match op {
         Operand::Value(v) => Some(
             loads
                 .get(v)
-                .map(|s| BuilderKey::Slot(*s))
+                .map(|&(slot, _)| BuilderKey::Slot(slot))
                 .unwrap_or(BuilderKey::Value(*v)),
         ),
         Operand::Arg(i) => Some(BuilderKey::Arg(*i)),
@@ -5405,16 +5411,17 @@ fn is_movable_stmt(s: &Stmt) -> bool {
 
 /// Merge adjacent string writes. Prefer str/int/str whenever a pair would
 /// consume the first operand of the existing triplet optimization.
-fn fuse_builder_writes(f: &mut Function) {
+fn fuse_builder_writes(f: &mut Function, receivers: &[(ValueId, ValueId)]) {
     for block in &mut f.blocks {
         if block.stmts.iter().filter(|s| matches!(s, Stmt::Let(_, Rvalue::BuilderWriteStr(..)))).nth(1).is_none() {
             continue;
         }
-        let loads: std::collections::HashMap<ValueId, Slot> = block
+        let loads: std::collections::HashMap<ValueId, (Slot, usize)> = block
             .stmts
             .iter()
-            .filter_map(|s| match s {
-                Stmt::Let(v, Rvalue::Load(slot)) => Some((*v, *slot)),
+            .enumerate()
+            .filter_map(|(index, s)| match s {
+                Stmt::Let(v, Rvalue::Load(slot)) => Some((*v, (*slot, index))),
                 _ => None,
             })
             .collect();
@@ -5480,7 +5487,19 @@ fn fuse_builder_writes(f: &mut Function) {
                 *slot = rv;
             }
         }
-        let drop: std::collections::HashSet<usize> = removed.into_iter().collect();
+        // Remove only fresh single-use local loads belonging to erased
+        // writes in this block. A stray load defeats the escape check.
+        let mut drop = std::collections::HashSet::new();
+        for i in removed {
+            drop.insert(i);
+            if let Stmt::Let(write, Rvalue::BuilderWriteStr(Operand::Value(load), _)
+                | Rvalue::BuilderWriteInt(Operand::Value(load), _)) = &block.stmts[i]
+                && receivers.binary_search(&(*write, *load)).is_ok()
+                && let Some(&(_, index)) = loads.get(load)
+            {
+                drop.insert(index);
+            }
+        }
         let mut idx = 0;
         block.stmts.retain(|_| {
             let keep = !drop.contains(&idx);
@@ -5514,7 +5533,7 @@ fn find_next_write(
     stmts: &[Stmt],
     start: usize,
     end: usize,
-    loads: &std::collections::HashMap<ValueId, Slot>,
+    loads: &std::collections::HashMap<ValueId, (Slot, usize)>,
     key: BuilderKey,
     shape: WriteShape,
 ) -> Option<(usize, Operand)> {
@@ -5626,6 +5645,8 @@ struct BuilderCtx {
     synthetic_drop_slots: Vec<Slot>,
     /// Hidden owners keeping each SSA borrowed view alive.
     value_borrow_owners: Vec<Vec<Slot>>,
+    /// (write, local load) pairs in ascending write ID order, private to MIR construction.
+    write_receivers: Vec<(ValueId, ValueId)>,
     /// Borrow-owner unions accumulated for value-carrying control-flow result slots.
     slot_borrow_owners: std::collections::HashMap<Slot, Vec<Slot>>,
     /// Evaluated source transfers selected by a deferred control result. These are private
@@ -5640,10 +5661,12 @@ struct BuilderCtx {
     /// Sema function-type facts used to make function-value and indirect-call signatures explicit
     /// in MIR. Kept behind the existing box to preserve recursive lowering stack headroom.
     fn_types: Rc<[hir::FnTy]>,
+    /// Direct wrapping slice sums in this unit, keyed by their checked callable.
+    slice_sums: Rc<std::collections::HashMap<String, Ty>>,
     /// Checked, capture-free scalar identity closures in this unit.
     identity_keys: Rc<std::collections::HashSet<String>>,
-    /// Expression sizes for provably total integer and Boolean callables (plan 302).
-    total_integer_callables: Rc<std::collections::HashMap<String, usize>>,
+    /// Checked bodies of total integer and Boolean callables (plans 302, 315).
+    total_integer_callables: Rc<std::collections::HashMap<String, TotalIntegerCallable>>,
     /// Named, single-use heap buffers whose only consumer is a direct sort.
     sort_sources: std::collections::HashSet<Slot>,
     /// Producer-owned physical return facts for every named callable visible to this unit.
@@ -5741,6 +5764,7 @@ enum ChunksConsumer {
     DirectLen,
     DirectIndex,
     Pipeline,
+    WrappingSum,
     Parallel,
     ParallelVirtual,
     StoredOrBoundary,
@@ -5782,7 +5806,7 @@ fn chunks_plan(consumer: ChunksConsumer) -> ChunksPlan {
             PlanStrategy::VirtualIndex,
             PlanReason::DirectIndex,
         )),
-        ChunksConsumer::Pipeline => ChunksPlan::VirtualRangeViews(decision(
+        ChunksConsumer::Pipeline | ChunksConsumer::WrappingSum => ChunksPlan::VirtualRangeViews(decision(
             PlanStrategy::VirtualRangeViews,
             PlanReason::PipelineConsumer,
         )),
@@ -6293,8 +6317,9 @@ fn lower_fn(
     tagged_types: &[hir::TaggedType],
     fn_types: &Rc<[hir::FnTy]>,
     loop_parameters: &std::collections::HashMap<&str, usize>,
+    slice_sums: &Rc<std::collections::HashMap<String, Ty>>,
     identity_keys: &Rc<std::collections::HashSet<String>>,
-    total_integer_callables: &Rc<std::collections::HashMap<String, usize>>,
+    total_integer_callables: &Rc<std::collections::HashMap<String, TotalIntegerCallable>>,
     named_return_cleanup: &Rc<std::collections::HashMap<String, hir::ReturnCleanupAbi>>,
     named_param_modes: &Rc<std::collections::HashMap<String, Vec<align_ast::ParamMode>>>,
     sqlite_callback_targets: &Rc<std::collections::HashMap<String, SqliteCallbackDescriptor>>,
@@ -6355,6 +6380,7 @@ fn lower_fn(
             value_temp_drop_flags: Vec::new(),
             synthetic_drop_slots: Vec::new(),
             value_borrow_owners: Vec::new(),
+            write_receivers: Vec::new(),
             slot_borrow_owners: std::collections::HashMap::new(),
             slot_pending_moves: Default::default(),
             value_pending_moves: Default::default(),
@@ -6370,6 +6396,7 @@ fn lower_fn(
                 malformed: false,
             }),
             fn_types: Rc::clone(fn_types),
+            slice_sums: Rc::clone(slice_sums),
             identity_keys: Rc::clone(identity_keys),
             total_integer_callables: Rc::clone(total_integer_callables),
             sort_sources: sort_reuse::single_use_sources(f),
@@ -6492,7 +6519,7 @@ fn lower_fn(
         || (Vec::new(), false),
         |plans| (plans.records, plans.malformed),
     );
-    let function = Function {
+    let mut function = Function {
         name: ProgramCall::from_validated(&f.name),
         params,
         param_modes: f.param_modes.clone(),
@@ -6512,6 +6539,7 @@ fn lower_fn(
         exportable: false,
         available_externally: false,
     };
+    fuse_builder_writes(&mut function, &b.ctx.write_receivers);
     (function, plans, plan_malformed)
 }
 
@@ -6886,19 +6914,7 @@ fn lower_block_for_result_mode(
     block: &hir::Block,
     mode: ControlResultMode,
 ) -> Option<Operand> {
-    if !lowering_continues(b) {
-        return None;
-    }
-    for statement in &block.stmts {
-        lower_stmt(b, statement);
-        if !lowering_continues(b) {
-            return None;
-        }
-    }
-    block.value.as_deref().map(|value| {
-        b.set_span(value.span);
-        lower_expr_for_result_mode(b, value, mode)
-    })
+    lower_block_contents(b, block, mode, None)
 }
 
 /// Lower an owned expression used only through a borrow. Fresh unbound values move into a hidden
@@ -7326,73 +7342,94 @@ fn rng_slot(rng: &hir::Expr) -> Slot {
     }
 }
 
+/// Emit a proven whole-run operation on (skip_through, max] and
+/// preserve the original loop, including all checked reads, otherwise.
+fn lower_guarded_copy(
+    b: &mut Builder,
+    index: Slot,
+    count: Operand,
+    skip_through: i128,
+    max: Operand,
+    fallback: &hir::Stmt,
+    bulk: impl FnOnce(&mut Builder),
+) {
+    let enough = b.fresh_value(Ty::Bool);
+    let cutoff = Operand::Const(Const::Int(skip_through, i64_ty()));
+    b.push(Stmt::Let(enough, Rvalue::Bin(BinOp::Gt, count.clone(), cutoff)));
+    let fits = b.fresh_value(Ty::Bool);
+    b.push(Stmt::Let(fits, Rvalue::Bin(BinOp::Le, count.clone(), max)));
+    let take = b.fresh_value(Ty::Bool);
+    b.push(Stmt::Let(take, Rvalue::Bin(BinOp::And, Operand::Value(enough), Operand::Value(fits))));
+    let fast = b.new_block();
+    let scalar = b.new_block();
+    let join = b.new_block();
+    b.terminate(Term::Branch(Operand::Value(take), fast, scalar));
+
+    b.cur = fast;
+    bulk(b);
+    b.push(Stmt::Store(index, count));
+    b.terminate(Term::Goto(join));
+
+    b.cur = scalar;
+    lower_stmt(b, fallback, None);
+    b.terminate(Term::Goto(join));
+    b.cur = join;
+}
+
 fn lower_function_body(b: &mut Builder, f: &hir::Fn) -> Option<Operand> {
-    let mut stmts = f.body.stmts.as_slice();
-    if stmts.len() < 3 {
-        return lower_block(b, &f.body);
-    }
+    lower_block_contents(b, &f.body, ControlResultMode::Move, Some(f))
+}
+
+/// Stop at divergence, including before an unreachable tail. Only function
+/// bodies carry the metadata for whole-function statement optimizations.
+fn lower_block_contents(
+    b: &mut Builder,
+    block: &hir::Block,
+    mode: ControlResultMode,
+    function: Option<&hir::Fn>,
+) -> Option<Operand> {
+    let mut stmts = block.stmts.as_slice();
     let mut refs = None;
+    let mut declarations = None;
     while let Some((first, rest)) = stmts.split_first() {
         if !lowering_continues(b) {
             return None;
         }
-        if let Some(consumed) = counted_buffer::lower(b, stmts)
-            .or_else(|| text_batch::lower(b, f, stmts, &mut refs))
-        {
+        if let Some(consumed) = counted_builder::lower_prefix(b, block, stmts, &mut declarations) {
             stmts = &stmts[consumed..];
-        } else {
-            lower_stmt(b, first);
-            stmts = rest;
+            continue;
         }
+        let mut hint = None;
+        if let Some(f) = function.filter(|_| block.stmts.len() >= 2) {
+            if let Some(consumed) = counted_builder::lower_append(b, f, stmts)
+                .or_else(|| counted_buffer::lower_slice_put(b, f, stmts))
+                .or_else(|| counted_buffer::lower(b, stmts))
+                .or_else(|| text_batch::lower(b, f, stmts, &mut refs))
+            {
+                stmts = &stmts[consumed..];
+                continue;
+            }
+            hint = text_batch::concat_capacity(b, stmts, block.value.as_deref());
+        }
+        lower_stmt(b, first, hint);
+        stmts = rest;
     }
     if !lowering_continues(b) {
         return None;
     }
-    f.body.value.as_ref().map(|e| {
-        b.set_span(e.span);
-        lower_expr(b, e)
+    block.value.as_deref().map(|value| {
+        b.set_span(value.span);
+        lower_expr_for_result_mode(b, value, mode)
     })
 }
 
-/// Lower a block; returns its trailing value operand if any. If a statement diverges
-/// (e.g. `return`), the current block becomes terminated and the rest of the block —
-/// including its trailing value — is dead code and is not lowered.
 fn lower_block(b: &mut Builder, block: &hir::Block) -> Option<Operand> {
-    if !lowering_continues(b) {
-        return None;
-    }
-    for s in &block.stmts {
-        lower_stmt(b, s);
-        if !lowering_continues(b) {
-            return None;
-        }
-    }
-    block.value.as_ref().map(|e| {
-        // Anchor the block's trailing value to its own line — this is where a single-expression
-        // function body's pipeline lives (`fn run() -> T = xs.map(f).sum()`), so it carries the
-        // pipeline's source line into every instruction the value lowers.
-        b.set_span(e.span);
-        lower_expr(b, e)
-    })
+    lower_block_for_result_mode(b, block, ControlResultMode::Move)
 }
 
-/// Lower a borrow-transparent block while preserving borrowing semantics through its tail.
-/// Statements still use their ordinary ownership rules; only the value delivered by the block is
-/// borrowed by the enclosing expression.
+/// Statements keep ordinary ownership rules. Only the tail is borrowed.
 fn lower_block_for_borrow(b: &mut Builder, block: &hir::Block) -> Option<Operand> {
-    if !lowering_continues(b) {
-        return None;
-    }
-    for s in &block.stmts {
-        lower_stmt(b, s);
-        if !lowering_continues(b) {
-            return None;
-        }
-    }
-    block.value.as_ref().map(|e| {
-        b.set_span(e.span);
-        lower_expr_for_borrow(b, e)
-    })
+    lower_block_for_result_mode(b, block, ControlResultMode::Borrow)
 }
 
 /// A representative source span for a statement — the span of its primary expression, used to
@@ -7414,7 +7451,13 @@ fn stmt_span(s: &hir::Stmt) -> Option<Span> {
     }
 }
 
-fn lower_stmt(b: &mut Builder, s: &hir::Stmt) {
+fn new_text_builder(b: &mut Builder, capacity: Operand) -> Operand {
+    let value = b.fresh_value(Ty::Builder);
+    b.push(Stmt::Let(value, Rvalue::BuilderNew { capacity }));
+    Operand::Value(value)
+}
+
+fn lower_stmt(b: &mut Builder, s: &hir::Stmt, builder_hint: Option<Operand>) {
     if !lowering_continues(b) {
         return;
     }
@@ -7480,7 +7523,12 @@ fn lower_stmt(b: &mut Builder, s: &hir::Stmt) {
                     }
                 }
                 _ => {
-                    let op = lower_required!(b, lower_expr(b, init), ());
+                    let op = if let Some(capacity) = builder_hint {
+                        debug_assert!(matches!(init.kind, hir::ExprKind::BuilderNew { capacity: None }));
+                        new_text_builder(b, capacity)
+                    } else {
+                        lower_required!(b, lower_expr(b, init), ())
+                    };
                     inherited_flag = lowered_drop_flag(b, init, &op);
                     b.push(Stmt::Store(*local, op));
                     // If the initializer moved an owned local, clear its storage and runtime flag.
@@ -11108,11 +11156,10 @@ fn lower_expr_recursive(b: &mut Builder, e: &hir::Expr) -> Operand {
                     Some(c) => lower_required!(b, lower_expr(b, c), Operand::Const(Const::Unit)),
                     None => Operand::Const(Const::Int(0, i64_ty())),
                 };
-                let v = b.fresh_value(e.ty);
-                b.push(Stmt::Let(v, Rvalue::BuilderNew { capacity: cap }));
-                Operand::Value(v)
+                new_text_builder(b, cap)
             }
             hir::ExprKind::BuilderWrite { builder, arg, kind } => {
+                let first = b.value_tys.len();
                 lower_required_binding!(
                     b,
                     bop = lower_borrowed_owned(b, builder),
@@ -11120,6 +11167,16 @@ fn lower_expr_recursive(b: &mut Builder, e: &hir::Expr) -> Operand {
                 );
                 lower_required_binding!(b, aop = lower_expr(b, arg), Operand::Const(Const::Unit));
                 let v = b.fresh_value(Ty::Unit);
+                // A direct local read creates a new value solely for this
+                // receiver. The write returns unit and never exports it.
+                if matches!(kind, hir::BuilderWriteKind::Str | hir::BuilderWriteKind::Int)
+                    && matches!(builder.kind, hir::ExprKind::Local(_))
+                    && let Operand::Value(load) = &bop
+                    && usize::try_from(*load) == Ok(first)
+                    && b.borrow_owners(&bop).is_empty()
+                {
+                    b.ctx.write_receivers.push((v, *load));
+                }
                 let rv = match kind {
                     hir::BuilderWriteKind::Str => Rvalue::BuilderWriteStr(bop.clone(), aop.clone()),
                     hir::BuilderWriteKind::Int => Rvalue::BuilderWriteInt(bop.clone(), aop.clone()),
@@ -11210,6 +11267,9 @@ fn lower_expr_recursive(b: &mut Builder, e: &hir::Expr) -> Operand {
                 stages,
                 float_mode,
             } => {
+                if stages.is_empty() && let Some(sum) = weighted_scan::lower(b, source, e.ty) {
+                    break 'lower_expr sum;
+                }
                 // An explicitly parallel, directly-consumed integer map can fold its result in the
                 // range kernel. This removes the full transformed array and the serial reread while
                 // preserving the existing `par_map` Pure boundary and wrapping integer semantics.
@@ -13266,7 +13326,7 @@ fn lower_vec_div(
     Operand::Value(v)
 }
 
-/// The unsigned twin of [`i64_ty`], used only as the fused bounds predicate's compare type.
+/// The unsigned twin of [`i64_ty`], used by fused bounds checks and packed writes.
 fn u64_ty() -> Ty {
     Ty::Int(IntTy {
         bits: 64,
@@ -13714,11 +13774,18 @@ fn lower_buffer_put(b: &mut Builder, buffer: &hir::Expr, value: &hir::Expr, be: 
     if let Some(cursor) = b.ctx.put_cursor
         && matches!(buffer.kind, hir::ExprKind::Local(id) if id == cursor.owner)
     {
-        let at = b.fresh_value(i64_ty());
-        b.push(Stmt::Let(at, Rvalue::Load(cursor.offset)));
         let val = lower_required!(b, lower_expr(b, value), Operand::Const(Const::Unit));
-        let next = emit_bytes_set(b, Operand::Value(cursor.bytes), Operand::Value(at), val, scalar, be);
-        b.push(Stmt::Store(cursor.offset, next));
+        match cursor.target {
+            counted_buffer::Target::Indexed { bytes, offset } => {
+                let at = b.fresh_value(i64_ty());
+                b.push(Stmt::Let(at, Rvalue::Load(offset)));
+                let next = emit_bytes_set(b, Operand::Value(bytes), Operand::Value(at), val, scalar, be);
+                b.push(Stmt::Store(offset, next));
+            }
+            counted_buffer::Target::Packed { word, index, end } => {
+                counted_buffer::pack_byte(b, cursor.owner, word, index, end, val);
+            }
+        }
         return Operand::Const(Const::Unit);
     }
     let bufop = lower_required!(b, lower_expr(b, buffer), Operand::Const(Const::Unit));
@@ -15354,9 +15421,24 @@ fn setup_source(
         let len = b.fresh_value(i64_ty());
         b.push(Stmt::Let(len, Rvalue::SliceLen(base.clone())));
         let len = Operand::Value(len);
-        let bound = lower_chunks_count(b, len.clone(), width.clone());
         // Only synthetic owners attached to the base are released. A borrowed base has none.
         let temp_free = (!b.borrow_owners(&base).is_empty()).then(|| base.clone());
+        if chunks_consumer == ChunksConsumer::WrappingSum {
+            // For every positive width the ranges partition the whole input,
+            // even with a short tail. Nonpositive widths yield no ranges.
+            let zero = Operand::Const(Const::Int(0, i64_ty()));
+            let positive = b.fresh_value(Ty::Bool);
+            b.push(Stmt::Let(positive, Rvalue::Bin(BinOp::Gt, width, zero.clone())));
+            let count = b.fresh_value(i64_ty());
+            b.push(Stmt::Let(count, Rvalue::Select {
+                cond: Operand::Value(positive), a: len, b: zero,
+            }));
+            return Some(SrcSetup {
+                slot: 0, slice_val: Some(base), bound: Operand::Value(count), scalar_slot: false,
+                struct_view: None, temp_free, zip: None, virtual_chunks: None,
+            });
+        }
+        let bound = lower_chunks_count(b, len.clone(), width.clone());
         return Some(SrcSetup {
             slot: 0, slice_val: None, bound, scalar_slot: false, struct_view: None,
             temp_free, zip: None,
@@ -15861,10 +15943,15 @@ fn par_map_form_decision(
     (decision, elem_in)
 }
 
+struct TotalIntegerCallable {
+    cost: usize,
+    adds_pair: Option<IntTy>,
+}
+
 /// Pure functions may still trap or diverge. Count only checked bodies built entirely from
 /// integer/Boolean scalar operations with defined results for every input. Walk iteratively
 /// so deep expression trees consume no additional lowering stack.
-fn total_integer_callable_cost(f: &hir::Fn) -> Option<usize> {
+fn total_integer_callable(f: &hir::Fn) -> Option<TotalIntegerCallable> {
     use hir::ExprKind as E;
     let result = match (f.body.stmts.as_slice(), f.body.value.as_deref()) {
         ([], Some(value)) | ([hir::Stmt::Return(Some(value))], None) => value,
@@ -15898,7 +15985,10 @@ fn total_integer_callable_cost(f: &hir::Fn) -> Option<usize> {
             _ => return None,
         }
     }
-    Some(cost)
+    Some(TotalIntegerCallable {
+        cost,
+        adds_pair: weighted_scan::addition_type(f, result),
+    })
 }
 
 fn staged_integer_sum(
@@ -16034,6 +16124,14 @@ fn lower_array_reduce(
     reducer: ReducerSpec<'_>,
 ) -> Operand {
     let elem_ty = acc_ty;
+    let (consumer, stages) = if matches!(init, ReduceInit::Identity)
+        && matches!(reducer, ReducerSpec::Sum(_))
+        && chunk_sum::covers_input(b, source, stages, acc_ty)
+    {
+        (ChunksConsumer::WrappingSum, &stages[..0])
+    } else {
+        (ChunksConsumer::Pipeline, stages)
+    };
     let Some(SrcSetup {
         slot,
         slice_val,
@@ -16043,7 +16141,7 @@ fn lower_array_reduce(
         temp_free,
         zip,
         virtual_chunks,
-    }) = setup_source(b, source, ChunksConsumer::Pipeline)
+    }) = setup_source(b, source, consumer)
     else {
         return Operand::Const(Const::Unit);
     };
@@ -16139,6 +16237,7 @@ fn lower_array_reduce(
     } else if let Some(sv) = &slice_val {
         let src_elem = match source.ty {
             Ty::Slice(s) | Ty::DynArray(s) => align_sema::scalar_to_ty(s),
+            Ty::DynSliceArray(_) if consumer == ChunksConsumer::WrappingSum => acc_ty,
             Ty::DynSliceArray(p) => Ty::Slice(align_sema::prim_to_scalar(p)),
             _ => elem_ty,
         };
@@ -16744,7 +16843,7 @@ fn lower_json_scan_reduce(
     Operand::Value(r)
 }
 
-/// What a materializing collect loop appends per surviving element.
+/// How the collect loop consumes each surviving element.
 enum CollectKind<'a> {
     /// `to_array`: append the element itself.
     Collect,
@@ -16762,6 +16861,8 @@ enum CollectKind<'a> {
         init: &'a hir::Expr,
         captures: &'a [hir::Expr],
     },
+    /// A direct sum can consume a proven additive scan without storing its prefixes.
+    AdditiveScanSum { init: &'a hir::Expr },
 }
 
 enum PreparedCollectKind {
@@ -16775,6 +16876,7 @@ enum PreparedCollectKind {
         init: Operand,
         captures: Vec<Operand>,
     },
+    AdditiveScanSum(weighted_scan::ScanSum),
 }
 
 struct CollectPlanInputs<'a> {
@@ -16783,10 +16885,9 @@ struct CollectPlanInputs<'a> {
     chunks_consumer: ChunksConsumer,
 }
 
-/// `source.….to_array()` / `.scan(init, f)` — the fused loop, but each surviving element is
-/// appended to a freshly allocated buffer (arena-bump inside an arena, else heap) instead of
-/// folded into a scalar. Yields an owned `array<T>` value `{ ptr, len }` where `len` is the
-/// survivor count. (MMv2 slice 3 `to_array`; slice 5 adds `scan`.)
+/// `source.….to_array()` / `.scan(init, f)` — reserve a buffer and append surviving elements
+/// to produce an owned `array<T>`. An additive scan sum keeps the same reservation, initializes
+/// no output elements and drops the empty owner before yielding its scalar (plans 315 and 318).
 fn lower_array_collect(
     b: &mut Builder,
     source: &hir::Expr,
@@ -16824,6 +16925,13 @@ fn lower_array_collect(
     };
     let kind = match kind {
         CollectKind::Collect => PreparedCollectKind::Collect,
+        CollectKind::AdditiveScanSum { init } => {
+            let init = lower_expr(b, init);
+            if !lowering_continues(b) {
+                return (Operand::Const(Const::Unit), Vec::new());
+            }
+            PreparedCollectKind::AdditiveScanSum(weighted_scan::ScanSum::new(b, elem, bound.clone(), init))
+        }
         CollectKind::Map { func, captures } => {
             let mut lowered = Vec::with_capacity(captures.len());
             for capture in captures {
@@ -16868,10 +16976,12 @@ fn lower_array_collect(
         }
     }
 
-    // A named slot qualifies only for a direct sort at its sole use (doc-300).
+    // A direct sort at the sole use of a fresh builder result (docs 300, 332 and 362).
+    // A repeated use must receive fresh storage on every innermost iteration.
     let named_sort = matches!(source.kind, hir::ExprKind::Local(slot)
-        if b.ctx.sort_sources.contains(&slot))
-        && b.loops.is_empty() && stages.is_empty()
+        if b.ctx.sort_sources.contains(&slot)
+            && b.loops.last().is_none_or(|frame| frame.iter_drops.contains(&slot)))
+        && stages.is_empty()
         && matches!(kind, PreparedCollectKind::Collect)
         && temp_free.is_none();
     // Unique-buffer donation (doc-10 §8.1 / doc-13 §8.5): when the source is a uniquely owned,
@@ -16955,7 +17065,9 @@ fn lower_array_collect(
             b.push(Stmt::Store(s, init.clone()));
             Some(s)
         }
-        PreparedCollectKind::Collect | PreparedCollectKind::Map { .. } => None,
+        PreparedCollectKind::Collect
+        | PreparedCollectKind::Map { .. }
+        | PreparedCollectKind::AdditiveScanSum(_) => None,
     };
 
     let header = b.new_block();
@@ -16971,7 +17083,7 @@ fn lower_array_collect(
     let cond = b.fresh_value(Ty::Bool);
     b.push(Stmt::Let(
         cond,
-        Rvalue::Bin(BinOp::Lt, Operand::Value(i_val), bound),
+        Rvalue::Bin(BinOp::Lt, Operand::Value(i_val), bound.clone()),
     ));
     b.terminate(Term::Branch(Operand::Value(cond), body, exit));
 
@@ -17138,34 +17250,38 @@ fn lower_array_collect(
             ))
         }
     };
-    let value = match (&kind, scan_acc) {
-        (PreparedCollectKind::Map { func, captures }, _) => {
-            emit_named_call(b, func.clone(), stage_call_args(cur, captures), elem)
-        }
-        (PreparedCollectKind::Scan { func, captures, .. }, Some(acc_slot)) => {
-            let prev = b.fresh_value(elem);
-            b.push(Stmt::Let(prev, Rvalue::Load(acc_slot)));
-            let mut args = vec![Operand::Value(prev), cur];
-            args.extend(captures.iter().cloned());
-            let folded = emit_named_call(b, func.clone(), args, elem);
-            b.push(Stmt::Store(acc_slot, folded.clone()));
-            folded
-        }
-        _ => cur,
-    };
-    let out_idx = b.fresh_value(i64_ty());
-    b.push(Stmt::Let(out_idx, Rvalue::Load(acc)));
-    b.push(Stmt::PtrStore(
-        Operand::Value(out_ptr),
-        Operand::Value(out_idx),
-        value,
-    ));
-    let next = b.fresh_value(i64_ty());
-    b.push(Stmt::Let(
-        next,
-        Rvalue::Bin(BinOp::Add, Operand::Value(out_idx), index_const(1)),
-    ));
-    b.push(Stmt::Store(acc, Operand::Value(next)));
+    if let PreparedCollectKind::AdditiveScanSum(scan) = &kind {
+        scan.accumulate(b, bound, index, cur);
+    } else {
+        let value = match (&kind, scan_acc) {
+            (PreparedCollectKind::Map { func, captures }, _) => {
+                emit_named_call(b, func.clone(), stage_call_args(cur, captures), elem)
+            }
+            (PreparedCollectKind::Scan { func, captures, .. }, Some(acc_slot)) => {
+                let prev = b.fresh_value(elem);
+                b.push(Stmt::Let(prev, Rvalue::Load(acc_slot)));
+                let mut args = vec![Operand::Value(prev), cur];
+                args.extend(captures.iter().cloned());
+                let folded = emit_named_call(b, func.clone(), args, elem);
+                b.push(Stmt::Store(acc_slot, folded.clone()));
+                folded
+            }
+            _ => cur,
+        };
+        let out_idx = b.fresh_value(i64_ty());
+        b.push(Stmt::Let(out_idx, Rvalue::Load(acc)));
+        b.push(Stmt::PtrStore(
+            Operand::Value(out_ptr),
+            Operand::Value(out_idx),
+            value,
+        ));
+        let next = b.fresh_value(i64_ty());
+        b.push(Stmt::Let(
+            next,
+            Rvalue::Bin(BinOp::Add, Operand::Value(out_idx), index_const(1)),
+        ));
+        b.push(Stmt::Store(acc, Operand::Value(next)));
+    }
     b.terminate(Term::Goto(cont));
 
     // cont: i += 1; loop.
@@ -17201,6 +17317,13 @@ fn lower_array_collect(
         } else {
             drop_borrow_owners(b, &tmp);
         }
+    }
+    if let PreparedCollectKind::AdditiveScanSum(scan) = kind {
+        // The append count stayed zero. Drop the reservation without reading its payload.
+        b.push(Stmt::DropValue(Operand::Value(arr)));
+        let sum = b.fresh_value(elem);
+        b.push(Stmt::Let(sum, Rvalue::Load(scan.total)));
+        return (Operand::Value(sum), lowered_terminal_captures);
     }
     (Operand::Value(arr), lowered_terminal_captures)
 }
@@ -25833,6 +25956,77 @@ mod tests {
     }
 
     #[test]
+    fn sequential_chunk_sum_requires_the_whole_stage() {
+        for ty in ["i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "f32", "f64"] {
+            let program = lower(&format!(
+                "fn total(part: slice<{ty}>) -> {ty} = part.sum()\n\
+                 fn run(xs: slice<{ty}>, w: i64) -> {ty} = xs.chunks(w).map(total).sum()\n"
+            ));
+            let flat = !ty.starts_with('f');
+            assert_eq!(any_rvalue_in(&program, "run", |r| matches!(r, Rvalue::SliceIndex(..))), flat, "{ty}");
+            assert_eq!(any_rvalue_in(&program, "run", |r| matches!(r, Rvalue::SubSlice { .. })), !flat, "{ty}");
+            assert_eq!(any_rvalue_in(&program, "run", |r| matches!(r, Rvalue::Call(..))), !flat, "{ty}");
+        }
+
+        for (pipeline, flat) in [
+            ("map(fn p { p.sum() }).sum()", true),
+            ("map(fn p { p.sum() + 1 }).sum()", false),
+            ("map(fn p { p.sum() + w }).sum()", false),
+            ("map(fn p { p.sum() / w }).sum()", false),
+            ("map(fn p { p.map(fn x { x + 1 }).sum() }).sum()", false),
+            ("map(fn p { print(1); p.sum() }).sum()", false),
+            ("map(fn p { p.sum() }).map(fn x { x + 1 }).sum()", false),
+            ("map(fn p { p.sum() }).max()", false),
+        ] {
+            let program = lower(&format!(
+                "fn run(xs: slice<i64>, w: i64) -> i64 = xs.chunks(w).{pipeline}\n"
+            ));
+            assert_eq!(any_rvalue_in(&program, "run", |r| matches!(r, Rvalue::SubSlice { .. })), !flat, "{pipeline}");
+        }
+
+        let mut diagnostics = Diagnostics::new();
+        let tokens = tokenize(0, "fn total(p: slice<i64>) -> i64 = p.sum()\n", &mut diagnostics);
+        let file = parse_file(tokens, &mut diagnostics);
+        let mut program = check_file(&file, &mut diagnostics);
+        assert!(!diagnostics.has_errors());
+        let f = &mut program.fns[0];
+        assert_eq!(chunk_sum::direct_sum(f), Some(i64_ty()));
+        for origin in [hir::FnOrigin::ImportedInline, hir::FnOrigin::Lifted { capture_count: 1 }] {
+            f.origin = origin;
+            assert_eq!(chunk_sum::direct_sum(f), None);
+        }
+    }
+
+    #[test]
+    fn chunk_sum_proof_requires_the_complete_wrapping_loop() {
+        for ty in ["i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64"] {
+            let program = lower(&format!("fn total(xs:slice<{ty}>) -> {ty} = xs.sum()\n"));
+            let f = &program.fns[0];
+            assert!(is_wrapping_slice_sum(f), "{ty}: {f:?}");
+            let reject = |change: fn(&mut Function)| {
+                let mut bad = f.clone();
+                change(&mut bad);
+                assert!(!is_wrapping_slice_sum(&bad), "{bad:?}");
+            };
+            reject(|f| f.entry = 1);
+            reject(|f| f.available_externally = true);
+            reject(|f| f.blocks[1].id = 3);
+            reject(|f| f.blocks[0].stmts[3] = Stmt::Store(1, Operand::Const(Const::Int(1, f.ret))));
+            reject(|f| f.blocks[1].term = Term::Branch(Operand::Value(3), 4, 2));
+            reject(|f| f.blocks[2].stmts[0] = Stmt::Let(4, Rvalue::Load(1)));
+            reject(|f| f.blocks[2].stmts[3] = Stmt::Let(7, Rvalue::Bin(
+                BinOp::Sub, Operand::Value(6), Operand::Value(5),
+            )));
+            reject(|f| f.blocks[3].stmts[1] = Stmt::Let(9, Rvalue::Bin(
+                BinOp::Add, Operand::Value(8), Operand::Const(Const::Int(2, i64_ty())),
+            )));
+            reject(|f| f.blocks[4].stmts.push(Stmt::Store(1, Operand::Value(10))));
+            reject(|f| f.blocks[4].term = Term::Return(Some(Operand::Value(1))));
+            reject(|f| f.value_tys[6] = Ty::Bool);
+        }
+    }
+
+    #[test]
     fn malformed_checked_hir_string_matches_fail_closed() {
         let mut diagnostics = Diagnostics::new();
         let tokens = tokenize(
@@ -26518,6 +26712,11 @@ mod tests {
                 PlanReason::ParallelConsumer,
             ),
             (
+                "fn f(xs: slice<i64>) -> i64 = xs.chunks(2).map(fn p { p.sum() }).sum()\n",
+                PlanStrategy::VirtualRangeViews,
+                PlanReason::PipelineConsumer,
+            ),
+            (
                 "fn size(xs: slice<i64>) -> i64 = xs.len()\nfn f(xs: slice<i64>) -> i64 = xs.chunks(2).map(size).sum()\n",
                 PlanStrategy::VirtualRangeViews,
                 PlanReason::PipelineConsumer,
@@ -26636,8 +26835,97 @@ mod tests {
     }
 
     #[test]
+    fn weighted_scan_drops_an_empty_reservation_and_narrows_only_weights() {
+        let source = "fn add(a:i32, x:i32)->i32 = a + x\nfn f(xs:slice<i32>, seed:i32)->i32 = xs.scan(seed, add).sum()\n";
+        assert_weighted_scan_header(source);
+        assert_weighted_scan_header(&source.replace("i32", "i64"));
+    }
+
+    fn assert_weighted_scan_header(source: &str) {
+        let (program, _) = lower_current_plan(source);
+        assert_eq!(print::program_to_string(&program), print::program_to_string(&lower(source)));
+        let f = program.fns.iter().find(|f| f.name.as_str() == "f")
+            .unwrap_or_else(|| panic!("missing weighted scan kernel"));
+        let statements = || f.blocks.iter().flat_map(|block| &block.stmts);
+        let definition = |id| statements().find_map(|s| match s {
+            Stmt::Let(v, rv) if *v == id => Some(rv),
+            _ => None,
+        });
+        let drops = statements().filter_map(|s| match s {
+            Stmt::DropValue(value) => Some(value),
+            _ => None,
+        }).collect::<Vec<_>>();
+        let [Operand::Value(owner)] = drops.as_slice() else {
+            panic!("expected exactly one dropped owner: {drops:?}");
+        };
+        let Some(Rvalue::MakeDynArray { ptr: Operand::Value(ptr), len: Operand::Value(len) }) =
+            definition(*owner) else { panic!("reservation has no array header") };
+        let Some(Rvalue::Load(count)) = definition(*len) else { panic!("missing append count") };
+        let writes = statements().filter_map(|s| match s {
+            Stmt::Store(slot, value) if slot == count => Some(value),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert!(matches!(writes.as_slice(), [Operand::Const(Const::Int(0, _))]));
+        assert!(!statements().any(|s| matches!(s, Stmt::PtrStore(..))));
+        let Some(Rvalue::HeapAllocBuf { count: Operand::Value(n), elem }) =
+            definition(*ptr) else { panic!("missing reservation") };
+        assert_eq!(*elem, f.ret);
+        assert!(matches!(definition(*n), Some(Rvalue::SliceLen(_))));
+        if f.ret == i64_ty() {
+            assert!(!statements().any(|s| matches!(s,
+                Stmt::Let(_, Rvalue::Bin(BinOp::Mul, ..) | Rvalue::Cast { .. }))));
+            return;
+        }
+        let mut weights = Vec::new();
+        for s in statements() {
+            if let Stmt::Let(_, Rvalue::Bin(BinOp::Mul, Operand::Value(weight), _)) = s {
+                let Some(Rvalue::Cast { operand: Operand::Value(v), from, to }) =
+                    definition(*weight) else { panic!("missing i32 coefficient cast") };
+                assert_eq!((*from, *to), (i64_ty(), f.ret));
+                weights.push(*v);
+            }
+        }
+        let [seed_weight, element_weight] = weights.as_slice() else {
+            panic!("expected two weights: {weights:?}");
+        };
+        assert_eq!(seed_weight, n);
+        assert!(matches!(definition(*element_weight),
+            Some(Rvalue::Bin(BinOp::Sub, Operand::Value(bound), Operand::Value(index)))
+            if bound == n && statements().any(|s| matches!(s,
+                Stmt::Let(_, Rvalue::SliceIndex(_, Operand::Value(i))) if i == index))));
+    }
+
+    #[test]
+    fn weighted_scan_coefficients_wrap_at_i32_boundaries() {
+        // Sparse conceptual input with nonzero values only at 0, 1 and n-1.
+        // Sum its three constant prefix runs exactly, independently of the weights.
+        let (seed, x, y, z) = (i32::MAX, i32::MIN, -7_i32, 13_i32);
+        let first = i128::from(seed) + i128::from(x);
+        let middle = first + i128::from(y);
+        let last = middle + i128::from(z);
+        for boundary in [1_i128 << 31, 1_i128 << 32] {
+            for n in [boundary - 1, boundary, boundary + 1] {
+                let weight = |k: i128| {
+                    let [a, b, c, d, ..] = k.to_le_bytes();
+                    i32::from_le_bytes([a, b, c, d])
+                };
+                let total = weight(n).wrapping_mul(seed)
+                    .wrapping_add(weight(n).wrapping_mul(x))
+                    .wrapping_add(weight(n - 1).wrapping_mul(y))
+                    .wrapping_add(z);
+                assert_eq!(total, weight(first + (n - 2) * middle + last), "n={n}");
+            }
+        }
+    }
+
+    #[test]
     fn current_plan_donation_rows_are_the_decisions_consumed_by_collectors() {
         let cases = [
+            (
+                "fn add(a:i32, x:i32)->i32 = a + x\nfn f(xs:slice<i32>, seed:i32)->i32 = xs.scan(seed, add).sum()\n",
+                PlanState::Rejected,
+                PlanReason::SourceNotUniqueDead,
+            ),
             (
                 "fn make() -> array<i64> = [1, 2].to_array()\nfn dbl(x: i64) -> i64 = x * 2\nfn f() -> array<i64> = make().map(dbl).to_array()\n",
                 PlanState::Selected,
@@ -26686,16 +26974,26 @@ mod tests {
     #[test]
     fn current_plan_sort_terminals_use_the_shared_donation_selector() {
         let named = "fn f() -> array<i64> { mut b: array_builder<i64> := array_builder(1); b.push(1); ids := b.build(); sorted := ids.sort(); return sorted }\n";
-        let (program, _) = lower_current_plan(named);
-        let record = one_kind_in(&program, "f", PlanKind::BufferDonation);
-        assert_eq!(
-            (record.state, record.strategy, record.reason),
-            (PlanState::Selected, PlanStrategy::ReuseSourceBuffer, PlanReason::EligibleUniqueSource),
-        );
+        let repeated = named.replace("{ mut b", "{ loop { mut b").replace("return sorted", "return sorted }");
+        let direct = named.replace("sorted := ids.sort(); return sorted", "return ids.sort()");
+        let zero = direct.replace("array_builder(1)", "array_builder(0)");
+        let tail = zero.replace("return ids.sort()", "ids.sort()");
+        for source in [named, &repeated, &zero, &tail] {
+            let (program, _) = lower_current_plan(source);
+            let record = one_kind_in(&program, "f", PlanKind::BufferDonation);
+            assert_eq!(
+                (record.state, record.strategy, record.reason),
+                (PlanState::Selected, PlanStrategy::ReuseSourceBuffer, PlanReason::EligibleUniqueSource),
+                "{source}"
+            );
+        }
+        let outer = named.replace("sorted :=", "loop { sorted :=").replace("return sorted", "return sorted }");
         let aliased = named.replace("sorted :=", "view: slice<i64> := ids; sorted :=")
             .replace("return sorted", "print(view[0]); return sorted");
         let cases = [
             aliased.as_str(),
+            outer.as_str(),
+            direct.as_str(),
             "fn f(xs: array<i64>) -> array<i64> = xs.sort()\n",
             "fn key(value: i64) -> i64 = -value\nfn f(xs: array<i64>) -> array<i64> = xs.sort_by_key(key)\n",
             "fn cmp(a:i64,b:i64)->bool = a < b\nfn f(xs:array<i64>)->array<i64> = xs.sort_by(cmp)\n",
@@ -26998,6 +27296,7 @@ mod tests {
     #[test]
     fn current_plan_emits_no_row_before_a_selector_decision_is_reached() {
         let cases = [
+            "fn add(a:i32, x:i32)->i32 = a + x\nfn f(xs:slice<i32>, seed:i32)->i32 = xs.scan({ return seed; seed }, add).sum()\n",
             "fn f(xs: slice<i64>) -> i64 = { return 0; xs }.chunks(2).len()\n",
             "fn f(xs: slice<i64>) -> i64 = xs.chunks({ return 0; 2 }).len()\n",
             "fn f(xs: slice<i64>) -> i64 = xs.chunks(2)[{ return 0; 0 }].len()\n",
@@ -28145,12 +28444,14 @@ fn main() -> i32 {
                 value_temp_drop_flags: Vec::new(),
                 synthetic_drop_slots: Vec::new(),
                 value_borrow_owners: Vec::new(),
+                write_receivers: Vec::new(),
                 slot_borrow_owners: Default::default(),
                 slot_pending_moves: Default::default(),
                 value_pending_moves: Default::default(),
                 dbg: None,
                 plans: None,
                 fn_types: Rc::from(Vec::<hir::FnTy>::new()),
+                slice_sums: Rc::new(std::collections::HashMap::new()),
                 identity_keys: Rc::new(std::collections::HashSet::new()),
                 total_integer_callables: Rc::new(std::collections::HashMap::new()),
                 sort_sources: std::collections::HashSet::new(),
@@ -32799,6 +33100,46 @@ fn main() -> i32 = 0
     }
 
     #[test]
+    fn builder_capacity_requires_an_uninterrupted_string_result() {
+        let src = r#"fn join(a: str, z: str) -> string {
+            b := builder()
+            b.write(a)
+            b.write("日")
+            b.write(z)
+            return b.to_string()
+        }
+"#;
+        let hinted = |p: &Program| count_stmts(p, |s| matches!(
+            s, Stmt::Let(_, Rvalue::BuilderNew { capacity: Operand::Value(_) })
+        ));
+        for valid in [src.to_string(), src.replace("return ", ""), src.replace("write(z)", "write(a)")] {
+            let p = lower(&valid);
+            assert_eq!(hinted(&p), 1, "{valid}");
+            assert_eq!(count_stmts(&p, |s| matches!(s, Stmt::Let(_, Rvalue::SliceLen(_)))), 2);
+            assert_eq!(count_stmts(&p, |s| matches!(s,
+                Stmt::Let(_, Rvalue::Bin(BinOp::Add, _, Operand::Const(Const::Int(3, _))))
+            )), 1);
+            assert_eq!(count_stmts(&p, |s| matches!(s, Stmt::Let(_, Rvalue::BuilderWritePair(..)))), 1);
+        }
+        let two = src.replace("b := builder()", "other := builder(); b := builder()");
+        for excluded in [
+            src.replace("builder()", "builder(9)"),
+            src.replace("builder()", "builder(0)"),
+            src.replace("b.write(z)", ""),
+            src.replace("b.write(z)", "b.write_int(4)"),
+            src.replace("b.write(z)", "b.write(z[0..z.len()])"),
+            src.replace("b.write(z)", "print(b.len()); b.write(z)"),
+            src.replace("b.write(z)", "if z.len() > 0 { b.write(z) }"),
+            two.replace("b.write(z)", "other.write(z)"),
+            two.replace("return b.to_string()", "return other.to_string()"),
+            src.replace("return b.", "b.write_int(7); return b."),
+            src.replace("return b.to_string()", "text := b.to_string(); return text"),
+        ] {
+            assert_eq!(hinted(&lower(&excluded)), 0, "{excluded}");
+        }
+    }
+
+    #[test]
     fn builder_str_int_str_is_fused() {
         let p = lower(BUILDER_WRITE_SRC);
         // The `str,int,str` triple collapses to one fused write; the two component writes are gone.
@@ -32823,6 +33164,27 @@ fn main() -> i32 = 0
             )),
             0
         );
+    }
+
+    #[test]
+    fn builder_fusion_preserves_surviving_lines_and_loads() {
+        let src = "fn show(a: str, b: str) -> string {\n  out := builder()\n  out.write(a)\n  out.write(b)\n  out.write(a)\n  out.write_int(3)\n  out.write(b)\n  return out.to_string()\n}\n";
+        let (program, _) = lower_current_plan(src);
+        let f = &program.fns[0];
+        let mut lines = Vec::new();
+        let mut loads = 0;
+        for block in &f.blocks {
+            assert_eq!(block.stmts.len(), block.stmt_lines.len());
+            for (stmt, &(line, _)) in block.stmts.iter().zip(&block.stmt_lines) {
+                match stmt {
+                    Stmt::Let(_, Rvalue::BuilderWritePair(..) | Rvalue::BuilderWriteStrIntStr(..)) => lines.push(line),
+                    Stmt::Let(_, Rvalue::Load(2)) => loads += 1,
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(lines, [4, 7]);
+        assert_eq!(loads, 3, "one receiver per batch and finish");
     }
 
     #[test]
