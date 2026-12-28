@@ -4,7 +4,7 @@
 
 ## Overview
 
-An HTTP/1.1 primitive, NOT a framework (draft §18.2). Built on std.net sockets. Members: request,
+HTTP/1.1 primitives and explicit HTTP/2 client requests (draft §18.2). Built on std.net sockets. Members: request,
 response, header, method, status, client, server primitive. Connection reuse per the net rail.
 **HTTPS/TLS on the client is SHIPPED** (Slice 5): `https://` works transparently through
 `cl.get/post/request` + `cl.get_many` over OpenSSL libssl (mandatory verification against the system
@@ -31,6 +31,42 @@ A nonempty CRL list requires explicit trust. Every new connection verifies the p
 
 When `resume_sessions` is true, supply explicit roots and an empty CRL list. On a fresh TCP connection the client may offer one TLS 1.2 session or TLS 1.3 ticket from a completed request to the same origin. Each issuance is single-use. The original certificate validity, the native session lifetime and 90 seconds of monotonic time bound reuse. A server can select a new verified handshake. Before sending HTTP data, this mode checks the peer chain and all configured client certificates again, including credentials the peer did not request. [Session resumption contract](../270-http-session-resumption.md)
 
+## HTTP/2
+
+`cl.request_http2(req)` borrows a bound client and consumes one request, including on error.
+It opens a fresh verified HTTPS connection and requires ALPN `h2`. It uses the same
+origin, trust, client identity, CRL and per-operation timeout policy as `cl.request`.
+A positive request timeout overrides the client timeout. Zero inherits it.
+While a socket write is stalled, the client continues receiving responses.
+Incoming frames cannot renew the write deadline. A valid final response can
+complete during upload. The client attempts one nonblocking TLS close_notify
+when earlier ciphertext has cleared, without waiting for the peer.
+HTTP/2 leaves the HTTP/1.1 pool and TLS sessions untouched. The other request
+methods and `req.serialize()` keep their HTTP/1.1 behavior.
+
+Supply a token method other than CONNECT and a visible ASCII path without a
+fragment. A missing path means `/` or `*` for OPTIONS. TRACE cannot carry a body.
+The runtime supplies the pseudo-fields, lowercases ordinary names and generates
+Content-Length for an explicit body. Omit Host, Content-Length, Connection,
+Keep-Alive, Proxy-Connection, Transfer-Encoding, Upgrade, HTTP2-Settings, TE and
+Trailer. Avoid leading or trailing space or tab in field values.
+
+A success owns the final status, headers and binary body, including for 4xx and 5xx.
+Informational headers and trailers count toward the limits and remain hidden.
+Each direction allows 128 ordinary fields and 256 KiB including pseudo-fields
+and 32 bytes per field. A name or value can occupy up to 65,536 bytes.
+The smaller positive client or request body limit applies (`Error.Code(-1)`
+on excess). The default is 1 GiB. The incoming HTTP/2 byte budget adds 8 MiB
+to the selected body limit for framing, controls and compressed headers.
+The budget ends at the final END_STREAM. Later bytes in the same TLS record
+cannot invalidate completion. A protocol failure before completion is
+`Error.Invalid` even if the upload is waiting to write.
+Plain HTTP on an ordinary client, missing ALPN, malformed frames, incomplete
+responses and default or wire limit violations yield `Error.Invalid`. Scoped
+clients still deny other origins. No downgrade, retries, multiplexing, push,
+streaming or server mode. See [Plan279](../279-http2-client.md) and the
+[runnable client](../../../examples/http2_client.align).
+
 ## Signatures
 
 The S3 capability's [H1 ledger](../pkg-design/s3.md) implements explicit-body framing:
@@ -50,6 +86,7 @@ cl.max_response_body_bytes(limit: i64)      // 0 = whole-body fixed default / st
 cl.get(url: str) -> Result<response, Error>
 cl.post(url: str, body: bytes) -> Result<response, Error>
 cl.request(req: request) -> Result<response, Error>
+cl.request_http2(req: http_request) -> Result<http_response, Error>
 cl.request_stream(req: request) -> Result<http_read_stream, Error>
                                              // consumes req; returned Move stream borrows cl
 stream.status() -> i64
@@ -1283,7 +1320,7 @@ ambient configuration, or package API.
 
 | Surface / state | Exact contract |
 |---|---|
-| Public methods | `cl.max_response_body_bytes(limit: i64) -> ()` mutates a bound `http.client`; `r.max_response_body_bytes(limit: i64) -> ()` mutates a bound `http.request`. Like the existing timeout/header/body configuration methods, both are Pure setters that borrow rather than consume their Move receiver and perform no I/O. A request remains consumed only by `cl.request(r)`. |
+| Public methods | `cl.max_response_body_bytes(limit: i64) -> ()` mutates a bound `http.client`; `r.max_response_body_bytes(limit: i64) -> ()` mutates a bound `http.request`. Like the existing timeout/header/body configuration methods, both are Pure setters that borrow rather than consume their Move receiver and perform no I/O. The whole-body calls `cl.request(r)` and `cl.request_http2(r)` both consume the request. |
 | Input and defaults | `limit == 0` clears the stored value. A cleared client means fixed `HTTP_MAX_BODY = 1,073,741,824`; a cleared request inherits its client. A positive value must be `1..=HTTP_MAX_BODY` and target-`usize` representable. A negative, larger, unrepresentable, or null-handle input aborts before changing the previous value and before network work. No ambient input participates. |
 | Selection | `get` and `post` use the client value. `request` uses `min(positive client or HTTP_MAX_BODY, positive request or HTTP_MAX_BODY)`. A bound is *explicit* when either stored value is positive, including positive `HTTP_MAX_BODY`; zero/unset is not explicit. `get_many` snapshots the client value once before workers start and passes it to every exchange. Source borrowing excludes a concurrent setter; atomic native storage makes the worker snapshot race-free. |
 | Success and ownership | Exact-limit payload succeeds and returns the existing Move `response`; `status()`, `header()`, and `body()` remain region-bound zero-copy views. An explicitly bounded response owns separate fixed header and body allocations until Drop; the opaque handle ABI and source ownership do not change. Neither setter retains an input view. |

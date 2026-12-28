@@ -192,3 +192,19 @@ void align_tls_sessions_complete(SSL *ssl, const struct clock_pair *clock) {
     }
     SSL_SESSION_free(issue.session);
 }
+
+/* h2 uses a fresh SSL without preparing an issuance. Recheck the complete certificate
+ * interval (including an unrequested client identity) without touching the session slot. */
+int align_tls_http2_verified(SSL *ssl, const struct clock_pair *clock) {
+    struct interval auth;
+    struct clock_pair now;
+    const unsigned char *protocol = NULL;
+    unsigned int len = 0;
+    if (SSL_session_reused(ssl) || SSL_get_verify_result(ssl) != X509_V_OK) return denied;
+    if (!read_clock(clock, &now)) return engine_error;
+    int status = check_certificates(ssl, &auth, now);
+    ERR_clear_error();
+    if (status) return status;
+    SSL_get0_alpn_selected(ssl, &protocol, &len);
+    return len == 2 && protocol && protocol[0] == 'h' && protocol[1] == '2' ? 0 : 2;
+}

@@ -77,6 +77,14 @@ pub fn main(args: array<str>) -> Result<(), Error> {
 
 `cl.get_many(urls, degree)` は、入力順を保ちつつ、指定した上限内で複数のブロッキング I/O を並行して進めます。サーバー側には `http.serve`、`accept`、リクエストビュー、`http.response`、`respond` などの基本操作があります。SSE などでボディをストリーミングする場合は `respond_stream` が `http_stream` を返します。リクエストコンテキストは借用された spent 状態になり、内容のビューは引き続き参照できます。チャンクを `send` で送り、正常に完了するには `finish` を呼びます。最初の `send` より前なら、`reject(rb)` で通常のエラーレスポンスに切り替えることもできます。
 
+### HTTP/2 を指定する
+
+HTTP/2 を必須とする接続先には `req := http.request("GET", url)` と
+`resp := cl.request_http2(req)?` を使います。[実行例](../../../examples/http2_client.align)
+は `--url` を受け取り、最終ステータスと本文サイズを出力します。証明書を検証した HTTPS 接続で
+ALPN の `h2` を必須とし、HTTP/1.1 への切り替えは行いません。
+上限とエラーは [HTTP/2 の仕様](../../impl/std-design/ja/http.md#http2) を参照してください。
+
 ### リスナーを所有し、リクエストビューをキャプチャする
 
 `http.serve` が返すリスナーは Move 型の `http_server` です。呼び出し元が所有したまま、

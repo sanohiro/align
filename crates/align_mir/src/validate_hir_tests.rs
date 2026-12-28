@@ -14956,6 +14956,7 @@ fn hir_body_validator_native() {
         "native_http_client_request",
         body_test_expr(
             hir::ExprKind::HttpClientRequest {
+                http2: false,
                 client: Box::new(native_local(0, Ty::HttpClient)),
                 req: Box::new(native_local(1, Ty::HttpRequest)),
             },

@@ -243,6 +243,7 @@ key|HttpClientMaxResponseBodyBytes|http_client_max_response_body_bytes|HostState
 key|HttpClientNew|http_client_new|AllocNew|declare noalias ptr @align_rt_http_client_new() #0
 key|HttpClientPost|http_client_post|HostState|declare i32 @align_rt_http_client_post(ptr, ptr, i64, ptr, i64, ptr) #2
 key|HttpClientRequest|http_client_request|HostState|declare i32 @align_rt_http_client_request(ptr, ptr, ptr) #2
+key|HttpClientRequestHttp2|http_client_request_http2|HostState|declare i32 @align_rt_http_client_request_http2(ptr, ptr, ptr) #2
 key|HttpClientRequestStream|http_client_request_stream|HostState|declare i32 @align_rt_http_client_request_stream(ptr, ptr, ptr) #2
 key|HttpClientTimeout|http_client_timeout|HostState|declare void @align_rt_http_client_timeout(ptr, i64) #2
 key|HttpCtxBody|http_ctx_body|HostState|declare { ptr, i64 } @align_rt_http_ctx_body(ptr) #2

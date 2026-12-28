@@ -19040,13 +19040,14 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     .map_err(|e| self.err(e))?
                     .try_as_basic_value().basic().expect("http_client_post returns i32 status")
             }
-            Rvalue::HttpClientRequest { client, req, out } => {
+            Rvalue::HttpClientRequest { client, req, out, http2 } => {
+                let key = if *http2 { RuntimeKey::HttpClientRequestHttp2 } else { RuntimeKey::HttpClientRequest };
                 let c = self.operand(client)?.into_pointer_value();
                 let r = self.operand(req)?.into_pointer_value();
                 let out_ptr = self.slots[out];
                 self.builder.build_store(out_ptr, self.ctx.ptr_type(AddressSpace::default()).const_null()).map_err(|e| self.err(e))?;
                 self.builder
-                    .build_call(self.runtime(RuntimeKey::HttpClientRequest), &[c.into(), r.into(), out_ptr.into()], "httpreqcall")
+                    .build_call(self.runtime(key), &[c.into(), r.into(), out_ptr.into()], "httpreqcall")
                     .map_err(|e| self.err(e))?
                     .try_as_basic_value().basic().expect("http_client_request returns i32 status")
             }

@@ -161,3 +161,43 @@ int align_tls_crls_current(SSL_CTX *ctx, const time_t *at) {
     X509_STORE_unlock(store);
     return valid;
 }
+
+/* Per-connection HTTP/2 policy (RFC 9113 section 9.2). Keep the shared contexts
+ * and their HTTP/1.1 callers unchanged, including their session callbacks. */
+int align_tls_http2_setup(SSL *ssl) {
+    static const unsigned char alpn[] = {2, 'h', '2'};
+    const uint64_t flags = SSL_OP_NO_COMPRESSION | SSL_OP_NO_RENEGOTIATION;
+    SSL_set_post_handshake_auth(ssl, 0);
+    return (SSL_set_options(ssl, flags) & flags) == flags &&
+        SSL_set_cipher_list(ssl,
+            "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:"
+            "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:"
+            "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305") == 1 &&
+        SSL_set_alpn_protos(ssl, alpn, sizeof(alpn)) == 0;
+}
+
+/* The read BIO stays on the socket. Queue encrypted output independently, so
+ * a full send buffer cannot block reception of SETTINGS, WINDOW_UPDATE or a
+ * complete early response. SSL_free releases both BIO references. */
+int align_tls_http2_buffer_output(SSL *ssl) {
+    BIO *output = BIO_new(BIO_s_mem());
+    if (!output) return 0;
+    SSL_set0_wbio(ssl, output);
+    return 1;
+}
+
+int align_tls_http2_drain(SSL *ssl, unsigned char *buf, int capacity) {
+    BIO *output = SSL_get_wbio(ssl);
+    size_t pending = BIO_ctrl_pending(output);
+    if (pending > 512 * 1024) return -1;
+    return pending && capacity > 0 ? BIO_read(output, buf, capacity) : 0;
+}
+
+/* Restore the socket as the write BIO only after all earlier ciphertext
+ * has left both output queues. SSL_set0_wbio consumes its own reference.
+ * The shared teardown makes one nonblocking attempt to send close_notify. */
+void align_tls_http2_restore_output(SSL *ssl) {
+    BIO *socket = SSL_get_rbio(ssl);
+    if (BIO_ctrl_pending(SSL_get_wbio(ssl)) == 0 && socket && BIO_up_ref(socket))
+        SSL_set0_wbio(ssl, socket);
+}

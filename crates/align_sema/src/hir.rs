@@ -2411,7 +2411,7 @@ pub enum ExprKind {
     /// `cl.request(req)` — perform the fully-built request `req` over a fresh connection, yielding
     /// `Result<response, Error>`. `cl` is a bound local (borrowed); `req` is a
     /// [`crate::Ty::HttpRequest`] **consumed** (moved into the call — the runtime frees it). **Impure**.
-    HttpClientRequest { client: Box<Expr>, req: Box<Expr> },
+    HttpClientRequest { client: Box<Expr>, req: Box<Expr>, http2: bool },
     /// `cl.request_stream(req)` — consume the request, complete and validate the final response
     /// head, and return a dependent raw body stream tied to `client`. Impure network I/O.
     HttpClientRequestStream { client: Box<Expr>, req: Box<Expr> },

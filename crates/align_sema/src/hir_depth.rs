@@ -697,6 +697,7 @@ fn walk_body_records<'a>(
                 | ExprKind::HttpClientRequest {
                     client: lhs,
                     req: rhs,
+                    ..
                 }
                 | ExprKind::HttpClientRequestStream {
                     client: lhs,

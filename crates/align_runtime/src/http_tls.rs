@@ -99,6 +99,10 @@ impl Origin {
     }
 }
 
+pub(super) fn validate_authority(authority: &str) -> Result<(), i32> {
+    Origin::parse(authority, HttpScheme::Https).map(|_| ())
+}
+
 pub(super) fn destination<'a>(
     client: Option<&'a HttpClient>,
     req: HttpRequestView<'a>,
@@ -150,6 +154,8 @@ struct SessionClock {
 }
 
 unsafe extern "C" {
+    pub(super) fn align_tls_http2_setup(ssl: *mut c_void) -> i32;
+    fn align_tls_http2_verified(ssl: *mut c_void, clock: *const SessionClock) -> i32;
     fn align_tls_sessions_enable(ctx: *mut c_void) -> i32;
     fn align_tls_sessions_prepare(ssl: *mut c_void, clock: *const SessionClock) -> i32;
     fn align_tls_sessions_verified(ssl: *mut c_void, clock: *const SessionClock) -> i32;
@@ -162,6 +168,11 @@ unsafe extern "C" {
         count: usize,
     ) -> i32;
     fn align_tls_crls_current(ctx: *mut c_void, at: *const libc::time_t) -> i32;
+}
+
+pub(super) fn verify_http2(ssl: *mut c_void, policy: Option<&Policy>) -> i32 {
+    let clock = policy.and_then(Policy::clock);
+    unsafe { align_tls_http2_verified(ssl, clock.as_ref().map_or(ptr::null(), ptr::from_ref)) }
 }
 
 impl Policy {

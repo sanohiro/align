@@ -11,7 +11,7 @@ macro_rules! runtime_keys {
         }
 
         impl RuntimeKey {
-            pub const ALL: [Self; 517] = [$(Self::$variant,)*];
+            pub const ALL: [Self; 518] = [$(Self::$variant,)*];
 
             pub const fn logical_name(self) -> &'static str {
                 match self {
@@ -268,6 +268,7 @@ runtime_keys! {
     HttpClientNew => "http_client_new",
     HttpClientPost => "http_client_post",
     HttpClientRequest => "http_client_request",
+    HttpClientRequestHttp2 => "http_client_request_http2",
     HttpClientRequestStream => "http_client_request_stream",
     HttpClientTimeout => "http_client_timeout",
     HttpCtxBody => "http_ctx_body",
@@ -542,7 +543,7 @@ runtime_keys! {
     XmlText => "xml_text",
 }
 
-const _: [(); 517] = [(); RuntimeKey::ALL.len()];
+const _: [(); 518] = [(); RuntimeKey::ALL.len()];
 
 #[cfg(test)]
 mod tests {
@@ -551,7 +552,7 @@ mod tests {
 
     #[test]
     fn runtime_keys_are_complete_unique_and_alphabetical() {
-        assert_eq!(RuntimeKey::ALL.len(), 517);
+        assert_eq!(RuntimeKey::ALL.len(), 518);
         let names: Vec<_> = RuntimeKey::ALL
             .iter()
             .map(|key| key.logical_name())

@@ -4,7 +4,7 @@
 
 ## Overview
 
-HTTP/1.1 のプリミティブであり、フレームワークではない(draft §18.2)。std.net のソケットの上に構築す
+HTTP/1.1 の基本操作と明示的な HTTP/2 クライアント呼び出しを提供する（draft §18.2）。std.net のソケットの上に構築す
 る。メンバーは request、response、header、method、status、client、server プリミティブ。コネクション再利用
 は net の基盤（レール）に従う。**クライアント側の HTTPS/TLS は出荷済み**(スライス 5):`https://` は
 `cl.get/post/request` + `cl.get_many` を通じてそのまま動作し、OpenSSL libssl 上で(システム信頼ストアに
@@ -31,6 +31,38 @@ CRL を指定する場合は信頼ルートも明示する。リクエストご�
 
 `resume_sessions` を有効にするには、信頼ルートを明示し、CRL を空にする。新しい TCP 接続では、同じ接続先への完了済みリクエストで発行された TLS 1.2 セッションまたは TLS 1.3 チケットを 1 回だけ提示できる。元の証明書の有効期間、セッションの有効期間、最初の認証から単調時計で 90 秒のうち、最も早い期限が適用される。サーバーが新しいハンドシェイクを選んだ場合も、HTTP データの送信前に相手の証明書チェーンと設定済みのすべてのクライアント証明書の有効期間を再確認する。相手が提示を要求しなかったクライアント証明書も対象になる。[セッション再開の仕様](../../270-http-session-resumption.md)
 
+## HTTP/2
+
+`cl.request_http2(req)` は変数に束縛したクライアントを借用し、エラー時もリクエストを消費する。
+毎回新しい HTTPS 接続で証明書を検証し、ALPN で `h2` の選択を必須とする。
+オリジン、信頼ルート、クライアント証明書、CRL、操作ごとのタイムアウトは `cl.request` と共通。
+リクエストの正のタイムアウトを優先し、ゼロならクライアントの値を引き継ぐ。
+ソケットへの書き込みが停止しても応答の受信を続ける。受信によって送信期限は延びない。
+アップロード中でも有効な最終応答が完結した時点で成功する。先行する暗号文の送信が
+済んでいれば、相手の応答を待たずに TLS の close_notify を非ブロッキングで一度だけ試みる。
+HTTP/1.1 の接続プールと TLS セッションには触れない。ほかのリクエストメソッドと
+`req.serialize()` は引き続き HTTP/1.1 を使う。
+
+メソッドには CONNECT 以外のトークン、パスにはフラグメントを含まない可視 ASCII を指定する。
+パス省略時は `/`、OPTIONS のみ `*` を送る。TRACE には本文を指定できない。
+ランタイムが疑似ヘッダーを設定し、通常の名前を小文字化する。本文を指定すると
+Content-Length も生成する。Host、Content-Length、Connection、Keep-Alive、
+Proxy-Connection、Transfer-Encoding、Upgrade、HTTP2-Settings、TE、Trailer は指定できない。
+値の先頭と末尾には空白やタブを置けない。
+
+4xx と 5xx も成功値として最終ステータス、ヘッダー、バイナリ本文を所有する。
+中間応答のヘッダーとトレーラーは上限に数えるが公開しない。送受信それぞれで通常フィールドは
+128 個まで。疑似ヘッダーと各フィールドの 32 バイトを含めて計 256 KiB までで、名前や値は
+個別に 65,536 バイトまで。本文にはクライアントとリクエストの正の上限のうち小さい方を適用し、
+超過時は `Error.Code(-1)` を返す。既定値は 1 GiB。HTTP/2 の受信総量はフレーム、制御、
+圧縮ヘッダーを含めて本文上限に 8 MiB を加えた値までとする。
+上限は最終応答の END_STREAM までに適用する。同じ TLS レコードの後続バイトは完了を
+取り消さない。完了前にプロトコルエラーを検出すると、送信待ちでも `Error.Invalid` を返す。
+通常のクライアントでの平文 HTTP、ALPN 不成立、不正フレーム、不完全な応答、既定の本文上限や
+受信総量の超過は `Error.Invalid`。オリジンを限定したクライアントはほかの接続先を拒否する。
+ダウングレード、再試行、多重化、プッシュ、ストリーミング、サーバーには対応しない。
+[Plan279](../../279-http2-client.md) と [実行例](../../../../examples/http2_client.align) を参照。
+
 ## Signatures
 
 S3 機能の [H1 台帳](../../pkg-design/ja/s3.md) は明示 body framing を実装する。
@@ -49,6 +81,7 @@ cl.max_response_body_bytes(limit: i64)      // 0 = whole-body 固定既定値 / 
 cl.get(url: str) -> Result<response, Error>
 cl.post(url: str, body: bytes) -> Result<response, Error>
 cl.request(req: request) -> Result<response, Error>
+cl.request_http2(req: http_request) -> Result<http_response, Error>
 cl.request_stream(req: request) -> Result<http_read_stream, Error>
                                              // req を consume。返る Move stream は cl を borrow
 stream.status() -> i64
@@ -1239,7 +1272,7 @@ API は加えない。
 
 | Surface / state | 厳密な契約 |
 |---|---|
-| Public methods | `cl.max_response_body_bytes(limit: i64) -> ()` は bound `http.client`、`r.max_response_body_bytes(limit: i64) -> ()` は bound `http.request` を mutate する。既存の timeout/header/body 設定メソッドと同じく、どちらも I/O を行わない Pure setter で、Move receiver を consume せず borrow する。request を consume するのは `cl.request(r)` だけ。 |
+| Public methods | `cl.max_response_body_bytes(limit: i64) -> ()` は bound `http.client`、`r.max_response_body_bytes(limit: i64) -> ()` は bound `http.request` を mutate する。既存の timeout/header/body 設定メソッドと同じく、どちらも I/O を行わない Pure setter で、Move receiver を consume せず borrow する。本文全体を返す `cl.request(r)` と `cl.request_http2(r)` はどちらもリクエストを消費する。 |
 | Input and defaults | `limit == 0` は stored value を clear する。clear client は fixed `HTTP_MAX_BODY = 1,073,741,824`、clear request は client を inherit する。positive は `1..=HTTP_MAX_BODY` かつ target-`usize` representable。negative/larger/unrepresentable/null handle は previous value と network work より前に abort。ambient input は無い。 |
 | Selection | `get`/`post` は client value、`request` は `min(positive client or HTTP_MAX_BODY, positive request or HTTP_MAX_BODY)`。どちらかが positive なら positive `HTTP_MAX_BODY` 自体も *explicit*、zero/unset は non-explicit。`get_many` は worker start 前に client value を一度 snapshot。source borrow が concurrent setter を除外し、native atomic storage が race-free snapshot を保つ。 |
 | Success and ownership | exact-limit payload は既存 Move `response` を返し、`status()`/`header()`/`body()` は region-bound zero-copy view のまま。explicitly bounded response は fixed header/body allocation を別々に Drop まで所有するが opaque handle ABI/source ownership は不変。setter は input view を保持しない。 |

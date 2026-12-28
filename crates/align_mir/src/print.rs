@@ -1271,7 +1271,10 @@ fn rvalue_str(rv: &Rvalue) -> String {
         Rvalue::HttpClientPost { client, url, body, out } => {
             format!("http_client_post({}, {}, {}, -> _{out})", operand_str(client), operand_str(url), operand_str(body))
         }
-        Rvalue::HttpClientRequest { client, req, out } => format!("http_client_request({}, {}, -> _{out})", operand_str(client), operand_str(req)),
+        Rvalue::HttpClientRequest { client, req, out, http2 } => {
+            let op = if *http2 { "http_client_request_http2" } else { "http_client_request" };
+            format!("{op}({}, {}, -> _{out})", operand_str(client), operand_str(req))
+        }
         Rvalue::HttpClientRequestStream { client, req, out } => format!("http_client_request_stream({}, {}, -> _{out})", operand_str(client), operand_str(req)),
         Rvalue::HttpReadStreamStatus { stream } => format!("http_read_stream_status({})", operand_str(stream)),
         Rvalue::HttpReadStreamHeader { stream, name, out } => format!("http_read_stream_header({}, {}, -> _{out})", operand_str(stream), operand_str(name)),

@@ -10236,7 +10236,7 @@ impl<'a> BodyValidator<'a> {
                     && byte_view(body.ty))
                     .then(|| result(Ty::HttpResponse, &[client, url, body]))?
             }
-            hir::ExprKind::HttpClientRequest { client, req } => {
+            hir::ExprKind::HttpClientRequest { client, req, .. } => {
                 (local(client, Ty::HttpClient)
                     && client.ty == Ty::HttpClient
                     && req.ty == Ty::HttpRequest)

@@ -2005,7 +2005,7 @@ pub fn native_owner_mir_contract<'a>(
                 (body, byte_view(body), read),
             ];
         }
-        Rvalue::HttpClientRequest { client, req, out }
+        Rvalue::HttpClientRequest { client, req, out, .. }
         | Rvalue::HttpClientRequestStream { client, req, out } => {
             contract.result = i32_ty;
             contract.outputs = vec![(
