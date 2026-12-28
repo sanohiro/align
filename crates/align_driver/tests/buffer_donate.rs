@@ -215,6 +215,37 @@ const ITERATION_SORT: &str = r#"pub fn f(n: i64) -> array<i64> {
 }
 "#;
 
+const INDEX_SORT: &str = r#"pub fn f(borrow values: array<i64>, passes: i64) -> i64 {
+  mut pass := 0
+  mut total := 0
+  loop {
+    mut b: array_builder<i64> := array_builder(values.len())
+    mut i := 0
+    loop {
+      if i >= values.len() { break }
+      b.push(i)
+      i = i + 1
+    }
+    ids := b.build()
+    if passes < 0 { return i }
+    view: slice<i64> := values
+    sorted := ids.sort_by_key(fn t { view[t] })
+    total = total + i
+    pass = pass + 1
+    if pass >= passes {
+      mut j := 0
+      loop {
+        if j == sorted.len() { break }
+        print(sorted[j])
+        j = j + 1
+      }
+      break
+    }
+  }
+  return total
+}
+"#;
+
 #[test]
 fn named_sort_reuse() {
     #[cfg(unix)]
@@ -262,6 +293,15 @@ fn named_sort_reuse_in(stage: &std::path::Path) {
     assert_eq!(disabled.matches("heap_alloc(").count(), 2);
     assert!(enabled.contains("drop_move_out _4 flag"));
     assert!(!disabled.contains("drop_move_out _4 flag"));
+
+    // The fill always allocates one payload. Only donation moves ids into sorted.
+    let enabled = fn_f_body(&mir_of("index_sort", INDEX_SORT));
+    let disabled = mir_without_donation(stage, INDEX_SORT);
+    for (body, moves) in [(&enabled, 1), (&disabled, 0)] {
+        assert!(!body.contains("array_builder_"), "{body}");
+        assert_eq!(body.matches("heap_alloc(").count(), 5 - moves, "{body}");
+        assert_eq!(body.matches("drop_move_out ").count(), moves, "{body}");
+    }
 }
 
 #[test]
@@ -470,6 +510,17 @@ fn main() -> i32 {
 }
 "#);
     run_pair(stage, &src, "9\n0\n1000\n1001\n1002\n");
+
+    let mut src = INDEX_SORT.to_owned();
+    src.push_str(r#"
+fn main() {
+  values := [4, 2, 2, 3].to_array()
+  print(f(values, -1))
+  print(f(values, 1000))
+  print(values[0])
+}
+"#);
+    run_pair(stage, &src, "4\n1\n2\n3\n0\n4000\n4\n");
 }
 
 fn run_pair(dir: &std::path::Path, src: &str, reference: &str) {

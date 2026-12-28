@@ -7395,7 +7395,9 @@ fn lower_block_contents(
         if !lowering_continues(b) {
             return None;
         }
-        if let Some(consumed) = counted_builder::lower_prefix(b, block, stmts, &mut declarations) {
+        if let Some(consumed) = counted_builder::lower_indices(b, block, stmts)
+            .or_else(|| counted_builder::lower_prefix(b, block, stmts, &mut declarations))
+        {
             stmts = &stmts[consumed..];
             continue;
         }

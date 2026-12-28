@@ -1,5 +1,5 @@
 //! Direct collection and bulk appends for loops with one push per passing index.
-//! See Plans 287, 323, 324, 338, 339, 344, 345, 347, 363 and 367. Recognition is read-only. No partial lowering on a near match.
+//! See Plans 287, 323, 324, 338, 339, 344, 345, 347, 363, 367 and 374. Recognition is read-only. No partial lowering on a near match.
 
 use super::*;
 use hir::{ExprKind as E, Stmt as S};
@@ -444,6 +444,118 @@ fn recognize(f: &hir::Fn) -> Option<Factory<'_>> {
     })
 }
 
+/// Allocate exactly count elements and store one per index from zero. The
+/// caller supplies a nonnegative count or one the allocation must reject.
+fn emit_fill(
+    b: &mut Builder,
+    index: Slot,
+    count: &Operand,
+    elem: Ty,
+    span: Span,
+    element: impl FnOnce(&mut Builder, Operand) -> Operand,
+) -> Operand {
+    // Use collect's checked, target-stride allocation and matching ownership ABI.
+    let ptr = b.fresh_value(Ty::Box(scalar_of(elem)));
+    b.push(Stmt::Let(ptr, Rvalue::HeapAllocBuf { count: count.clone(), elem }));
+    b.push(Stmt::Store(index, index_const(0)));
+    let header = b.new_block();
+    let body = b.new_block();
+    let end = b.new_block();
+    b.terminate(Term::Goto(header));
+
+    b.cur = header;
+    let at = b.fresh_value(i64_ty());
+    b.push(Stmt::Let(at, Rvalue::Load(index)));
+    let done = b.fresh_value(Ty::Bool);
+    b.push(Stmt::Let(done, Rvalue::Bin(BinOp::Ge, Operand::Value(at), count.clone())));
+    b.terminate(Term::Branch(Operand::Value(done), end, body));
+
+    // 0 <= at < count <= i64::MAX. The only back edge increments exactly once,
+    // so the pointer is in bounds and the induction update cannot wrap.
+    b.cur = body;
+    b.set_span(span);
+    let value = element(b, Operand::Value(at));
+    b.push(Stmt::PtrStore(Operand::Value(ptr), Operand::Value(at), value));
+    let next = b.fresh_value(i64_ty());
+    b.push(Stmt::Let(next, Rvalue::Bin(BinOp::Add, Operand::Value(at), index_const(1))));
+    b.push(Stmt::Store(index, Operand::Value(next)));
+    b.terminate(Term::Goto(header));
+
+    b.cur = end;
+    Operand::Value(ptr)
+}
+
+// Positions of a direct dynamic array, built and bound without any other
+// statement between. Nothing can observe or abandon the partial payload, so
+// the builder is never created and its cleanup bit stays false. See Plan 374.
+pub(super) fn lower_indices(b: &mut Builder, block: &hir::Block, stmts: &[S]) -> Option<usize> {
+    let [
+        S::Let { local: builder, init },
+        S::Let { local: index, init: start },
+        S::Expr(repeat),
+        S::Let { local: output, init: finish },
+        ..
+    ] = stmts else {
+        return None;
+    };
+    let E::ArrayBuilderNew {
+        elem: align_sema::ArrayBuilderElem::Scalar(element),
+        region: None,
+        capacity,
+    } = &init.kind else {
+        return None;
+    };
+    let (E::Len(source), E::ArrayBuilderBuild(built)) = (&capacity.kind, &finish.kind) else { return None };
+    let (E::Local(input), Ty::DynArray(_)) = (&source.kind, source.ty) else { return None };
+    let builder_ty = Ty::ArrayBuilder(*element);
+    let slot_is = |slot: Slot, ty| usize::try_from(slot).ok().and_then(|i| b.slots.get(i)) == Some(&ty);
+    let owned = |slot: &Slot, e: &hir::Expr| {
+        b.drop_locals.contains(slot)
+            && b.drop_individual_locals.contains(slot)
+            && b.drop_individual_exprs.get(&e.span) != Some(&false)
+    };
+    if align_sema::scalar_to_ty(*element) != i64_ty()
+        || init.ty != builder_ty
+        || capacity.ty != i64_ty()
+        || !int(start, 0)
+        || repeat.ty != Ty::Unit
+        || finish.ty != Ty::DynArray(*element)
+        || !local(built, *builder, builder_ty)
+        || [builder, index, output].contains(&input)
+        || builder == index || builder == output || index == output
+        || !slot_is(*input, source.ty)
+        || !slot_is(*builder, builder_ty)
+        || !slot_is(*index, i64_ty())
+        || !slot_is(*output, finish.ty)
+        || b.borrowed_bindings.contains_key(input)
+        || !owned(builder, init)
+        || !owned(output, finish)
+    {
+        return None;
+    }
+    let PushLoop { receiver, value, bound, .. } = push_loop(repeat, *index)?;
+    if !local(receiver, *builder, builder_ty)
+        || !local(value, *index, i64_ty())
+        || !matches!(&bound.kind, E::Len(xs) if local(xs, *input, source.ty))
+        // A later assignment would become the slot's only constructor store.
+        // The stack header proof reads one store as one declaration.
+        || align_sema::body_events(block).into_iter().any(|event| matches!(event,
+            align_sema::BodyEvent::StmtEnter(S::Assign { local, .. }) if local == builder))
+    {
+        return None;
+    }
+
+    b.set_span(capacity.span);
+    let array = lower_borrowed_owned(b, source);
+    let len = b.fresh_value(i64_ty());
+    b.push(Stmt::Let(len, Rvalue::SliceLen(array)));
+    let len = Operand::Value(len);
+    let ptr = emit_fill(b, *index, &len, value.ty, value.span, |b, _| lower_expr(b, value));
+    b.set_span(finish.span);
+    bind_local(b, *output, Rvalue::MakeDynArray { ptr, len }, None);
+    Some(4)
+}
+
 /// On entry only the ordinary parameter stores and cleared owner flags exist.
 /// Leave the builder slot uninitialized and its flag false throughout.
 pub(super) fn lower(b: &mut Builder, f: &hir::Fn) -> bool {
@@ -490,59 +602,22 @@ pub(super) fn lower(b: &mut Builder, f: &hir::Fn) -> bool {
             (Operand::Value(count), None)
         }
     };
-    // Use collect's checked, target-stride allocation and matching ownership ABI.
-    let ptr = b.fresh_value(Ty::Box(scalar_of(value.ty)));
-    b.push(Stmt::Let(
-        ptr,
-        Rvalue::HeapAllocBuf {
-            count: count.clone(),
-            elem: value.ty,
-        },
-    ));
-    b.push(Stmt::Store(index, index_const(0)));
-    let header = b.new_block();
-    let body = b.new_block();
-    let end = b.new_block();
-    b.terminate(Term::Goto(header));
-
-    b.cur = header;
-    let at = b.fresh_value(i64_ty());
-    b.push(Stmt::Let(at, Rvalue::Load(index)));
-    let done = b.fresh_value(Ty::Bool);
-    b.push(Stmt::Let(
-        done,
-        Rvalue::Bin(BinOp::Ge, Operand::Value(at), count.clone()),
-    ));
-    b.terminate(Term::Branch(Operand::Value(done), end, body));
-
-    // 0 <= at < count <= i64::MAX. The only back edge increments exactly once,
-    // so the pointer is in bounds and the induction update cannot wrap.
-    b.cur = body;
-    b.set_span(value.span);
-    let element = if let Some(array) = source {
-        // The same at < count test guards the borrowed load and the owned store.
-        let loaded = b.fresh_value(value.ty);
-        b.push(Stmt::Let(loaded, Rvalue::SliceIndex(array, Operand::Value(at))));
-        Operand::Value(loaded)
-    } else {
-        lower_expr(b, value)
-    };
-    b.push(Stmt::PtrStore(Operand::Value(ptr), Operand::Value(at), element));
-    let next = b.fresh_value(i64_ty());
-    b.push(Stmt::Let(
-        next,
-        Rvalue::Bin(BinOp::Add, Operand::Value(at), index_const(1)),
-    ));
-    b.push(Stmt::Store(index, Operand::Value(next)));
-    b.terminate(Term::Goto(header));
-
-    b.cur = end;
+    let ptr = emit_fill(b, index, &count, value.ty, value.span, |b, at| {
+        if let Some(array) = source {
+            // The same at < count test guards the borrowed load and the owned store.
+            let loaded = b.fresh_value(value.ty);
+            b.push(Stmt::Let(loaded, Rvalue::SliceIndex(array, at)));
+            Operand::Value(loaded)
+        } else {
+            lower_expr(b, value)
+        }
+    });
     b.set_span(finish);
     let result = b.fresh_value(f.ret);
     b.push(Stmt::Let(
         result,
         Rvalue::MakeDynArray {
-            ptr: Operand::Value(ptr),
+            ptr,
             len: count,
         },
     ));

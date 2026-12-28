@@ -1523,6 +1523,191 @@ fn main() -> Result<(), Error> {
     });
 }
 
+const INDEX_FILL: &str = r#"
+  mut b: array_builder<i64> := array_builder(values.len())
+  mut i := 0
+  loop {
+    if i >= values.len() { break }
+    b.push(i)
+    i = i + 1
+  }
+  ids := b.build()
+"#;
+
+#[test]
+fn local_index_fill() {
+    use align_mir::{Const, Operand, Operand::Value, Rvalue, Stmt};
+    let direct = format!("fn count(borrow values: array<f64>) -> i64 {{{INDEX_FILL}  return ids.len() + i\n}}");
+    let verify = |source: &str, admitted: bool| {
+        let mut sm = SourceMap::new();
+        let checked = check(&mut sm, "local-index", source);
+        assert!(!checked.diags.has_errors(), "{source}\n{}", align_driver::format_diagnostics(&sm, &checked.diags));
+        let mir = lower_to_mir(&checked.hir);
+        let [f] = mir.fns.as_slice() else { panic!("expected only count") };
+        let statements = || f.blocks.iter().flat_map(|b| &b.stmts);
+        let pushes = statements().any(|s| matches!(s,
+            Stmt::Let(_, Rvalue::ArrayBuilderPush { .. } | Rvalue::ArrayBuilderPushStr { .. })));
+        assert_eq!(pushes, !admitted, "{source}");
+        if !admitted {
+            return;
+        }
+        let def = |id| statements().find_map(|s| match s {
+            Stmt::Let(v, rhs) if *v == id => Some(rhs),
+            _ => None,
+        });
+        let stores = statements().filter(|s| matches!(s, Stmt::PtrStore(..))).collect::<Vec<_>>();
+        let [Stmt::PtrStore(Value(dst), Value(at), Value(element))] = stores.as_slice()
+            else { panic!("expected one index store: {source}\n{stores:?}") };
+        assert!(matches!((def(*at), def(*element)), (Some(Rvalue::Load(i)), Some(Rvalue::Load(j))) if i == j));
+        let Some(Rvalue::HeapAllocBuf { count: Value(n), .. }) = def(*dst) else { panic!("{source}") };
+        let Some(Rvalue::SliceLen(Value(xs))) = def(*n) else { panic!("{source}") };
+        let slot = |name: &str| checked.hir.fns[0].locals.iter().find(|l| l.name == name).unwrap().id;
+        assert!(matches!(def(*xs), Some(Rvalue::Load(input)) if *input == slot("values")));
+        assert!(statements().any(|s| matches!(s,
+            Stmt::Let(_, Rvalue::MakeDynArray { ptr: Value(ptr), len: Value(len) }) if ptr == dst && len == n)));
+        // Of the two declared owners, only the finished array is armed.
+        for (owner, armed) in [(slot("b"), 0), (slot("ids"), 1)] {
+            let flag = f.blocks.iter().flat_map(|b| b.stmts.windows(2)).find_map(|pair| match pair {
+                [Stmt::DropFlagInit(local), Stmt::Store(flag, Operand::Const(Const::Bool(false)))]
+                    if *local == owner => Some(*flag),
+                _ => None,
+            }).expect("initially disarmed owner");
+            assert_eq!(statements().filter(|s| matches!(s,
+                Stmt::Store(dst, Operand::Const(Const::Bool(true))) if *dst == flag)).count(), armed);
+        }
+        assert!(!statements().any(|s| matches!(s,
+            Stmt::Let(_, Rvalue::ArrayBuilderNew { .. } | Rvalue::ArrayBuilderBuild { .. }))));
+    };
+    verify(&direct, true);
+    verify(&direct.replace(">=", "=="), true);
+    let branch = format!("fn count(input: array<f64>) -> i64 {{
+  if input.len() > 0 {{
+    values := input
+    {INDEX_FILL}
+    return ids.len() + i
+  }}
+  return 0
+}}");
+    verify(&branch, true);
+    for (from, to) in [
+        ("array_builder(values.len())", "array_builder()"),
+        ("array_builder(values.len())", "array_builder(values.len() + 1)"),
+        ("array<f64>", "slice<f64>"),
+        ("mut i := 0", "mut i := 1"),
+        ("mut i := 0", "b.push(1); mut i := 0"),
+        ("i >= values.len()", "i > values.len()"),
+        ("i >= values.len()", "i >= values.len() - 1"),
+        ("i + 1", "i + 2"),
+        ("b.push(i)", "b.push(i + 1)"),
+        ("b.push(i)", "if i == 2 { break }; b.push(i)"),
+        ("b.push(i)", "print(i); b.push(i)"),
+        ("ids :=", "print(i); ids :="),
+        ("ids := b.build()", "alias := b; ids := alias.build()"),
+        ("ids := b.build()", "ids := b.build(); b = array_builder(4); b.push(1)"),
+        ("ids := b.build()", "ids := b.build(); if i > 1 { loop { b = array_builder(4); b.push(i); break } }"),
+    ] {
+        verify(&direct.replace(from, to), false);
+    }
+    let pair = direct.replace("borrow values", "borrow other: array<f64>, borrow values");
+    verify(&pair.replace(">= values.len()", ">= other.len()"), false);
+    let projected = direct.replace("array<f64>", "Row").replace("values.len()", "values.data.len()");
+    verify(&format!("Row {{ data: array<f64> }}\n{projected}"), false);
+    verify(&direct.replace("mut b:", "mut i := 3; mut b:").replace("mut i := 0", "i = 0"), false);
+    let assigned = direct.replace("mut b:", "mut ids := [1].to_array(); mut b:").replace("ids := b", "ids = b");
+    verify(&assigned, false);
+    let bound = "Held { Some(array<f64>), Empty }\nfn count(borrow held: Held) -> i64 { return match held { Some(values) => {".to_owned()
+        + INDEX_FILL + "  ids.len() + i\n}, Empty => 0 } }";
+    verify(&bound, false);
+    let region = direct.replace("borrow values", "out: region, borrow values");
+    verify(&region.replace("array_builder(values", "array_builder(out, values"), false);
+    verify(&direct.replace("<i64>", "<string>").replace("push(i)", "push(\"x\".clone())"), false);
+}
+
+#[test]
+fn local_index_fill_keeps_byte_guard_proofs() {
+    if !backend_available() {
+        return;
+    }
+    let source = format!("fn count(borrow values: array<f64>, borrow data: slice<u8>) -> i64 {{{INDEX_FILL}
+  n := data.len() / 4
+  mut at := 0
+  mut sum := ids.len()
+  loop {{
+    if at >= n {{ break }}
+    sum = sum + data.u32_le(at * 4) as i64
+    at = at + 1
+  }}
+  return sum
+}}
+");
+    let guards = |source: &str| {
+        let ir = emit_llvm_optimized(source, &["count"]);
+        assert!(!ir.contains("array_builder_"), "{ir}");
+        ir.matches("call void @align_rt_range_fail(").count()
+    };
+    assert_eq!(guards(&source), 0);
+    // The same reads after an unknown effect keep their guard.
+    assert_eq!(guards(&source.replace("  mut at", "  print(i)\n  mut at")), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn local_index_fill_lifetimes() {
+    const SOURCE: &str = r#"
+extern "C" fn align_rt_requested_live_reset()
+extern "C" fn align_rt_requested_live_bytes() -> i64
+fn reuse(borrow values: array<f64>) -> i64 {
+FILL
+  mut k := 0
+  loop {
+    if k >= 3 { break }
+    b = array_builder(4)
+    b.push(k)
+    k = k + 1
+  }
+  return ids.len()
+}
+fn fails(n: i64) -> Result<i64, Error> {
+  if n > 2 { return Err(Error.Invalid) }
+  return Ok(n)
+}
+fn leave(borrow values: array<f64>, rounds: i64) -> Result<array<i64>, Error> {
+  mut round := 0
+  loop {
+FILL
+    last := fails(round)?
+    if last == rounds { return Ok(ids.sort_by_key(fn t { -t })) }
+    round = round + 1
+  }
+  return Err(Error.Invalid)
+}
+fn main() -> i32 {
+  values := [1.0, 2.0, 3.0].to_array()
+  mut empty: array_builder<f64> := array_builder(0)
+  none := empty.build()
+  unsafe { align_rt_requested_live_reset() }
+  print(reuse(values))
+  print(reuse(none))
+  ranked := leave(values, 2) else { return 1 }
+  print(ranked[0])
+  ranked_none := leave(none, 0) else { return 2 }
+  print(ranked_none.len())
+  match leave(values, 9) { Ok(_) => { return 4 }, Err(_) => {} }
+  // Only the three ranked IDs are alive.
+  print(unsafe { align_rt_requested_live_bytes() })
+  return 0
+}
+"#;
+    let source = SOURCE.replace("FILL", INDEX_FILL);
+    owned_fixture::run("local_index_fill_lifetimes", |_| {
+        if !backend_available() || !cc_available() {
+            return;
+        }
+        let out = build_and_run("local-index-lifetimes", &source);
+        assert_eq!((code(&out), out.stdout.as_slice()), (Some(0), &b"3\n0\n2\n0\n24\n"[..]), "{out:?}");
+    });
+}
+
 fn array_prefix() -> String {
     BORROWED_COPY
         .replace("duplicate(borrow xs: array<i64>)", "prefix(borrow xs: array<i64>, n: i64)")
@@ -1954,7 +2139,8 @@ fn counted_builder_whole_units_and_cache_in(_stage: &std::path::Path) {
         return;
     }
     let module = format!(
-        "module tables\npub {fill}\npub {reserved}\npub {indices}\npub {duplicate}\npub {pixels}\npub {copy}\npub {offset}\npub {zeros}\npub {widen}\npub {flags}\npub {prefix}",
+        "module tables\npub {fill}\npub {reserved}\npub {indices}\npub {duplicate}\npub {pixels}\npub {copy}\npub {offset}\npub {zeros}\npub {widen}\npub {flags}\npub {prefix}\n\
+         pub fn positions<T>(borrow values: array<T>) -> array<i64> {{{INDEX_FILL}  return ids\n}}",
         prefix = array_prefix().trim(),
         flags = explicit_counted()
             .trim()
@@ -2054,6 +2240,15 @@ fn main() {
   print(copied[0])
   print(data[1])
   print(copied[2])
+  copied = tables.positions(data)
+  print(copied.len())
+  print(copied[0])
+  print(copied[4])
+  copied[1] = 88
+  print(data[1])
+  data = tables.fill(0, 0)
+  copied = tables.positions(data)
+  print(copied.len())
 }
 "#;
     let files = [("main.align", source), ("tables.align", &module)];
@@ -2062,6 +2257,7 @@ fn main() {
         "0\n9223372036854775807\n-9223372036854775808\n-9223372036854775807\n2147483648\n",
         "128\n255\n255\n0\n0\ntrue\nfalse\n",
         "3\n0\n1\n2\n",
+        "5\n0\n4\n1\n0\n",
     );
     let whole = build_and_run_multi("counted-factory", &files, "main.align");
     assert!(whole.status.success(), "{whole:?}");
