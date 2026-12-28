@@ -152,6 +152,7 @@ dependencies = [
  "minimal-lexical",
  "regex",
  "regex-automata",
+ "regex-syntax",
 ]
 
 [[package]]

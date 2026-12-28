@@ -10012,6 +10012,39 @@ const REGEX_COMPILED_MAX_BYTES: usize = 10 * 1024 * 1024;
 /// [`align_rt_regex_free`].
 pub struct RegexHandle {
     inner: regex_automata::meta::Regex,
+    ascii_class: Option<[u64; 2]>,
+}
+
+// On a one-byte UTF-8 input, a nonempty match consumes the whole string.
+// A class or a repetition starting at one therefore needs one membership
+// test, with or without whole-input anchors. Use the translated ranges for
+// Unicode properties, folding and set operations.
+fn regex_ascii_class(hir: &regex_syntax::hir::Hir) -> Option<[u64; 2]> {
+    use regex_syntax::hir::{Class, HirKind, Look};
+    let mut body = hir.kind();
+    if let HirKind::Concat(parts) = body {
+        let [start, middle, end] = parts.as_slice() else { return None };
+        if !matches!(start.kind(), HirKind::Look(Look::Start))
+            || !matches!(end.kind(), HirKind::Look(Look::End))
+        {
+            return None;
+        }
+        body = middle.kind();
+    }
+    if let HirKind::Repetition(rep) = body && rep.min == 1 {
+        body = rep.sub.kind();
+    }
+    let HirKind::Class(Class::Unicode(class)) = body else { return None };
+    let mut mask = [0_u64; 2];
+    for range in class.iter() {
+        if !range.start().is_ascii() {
+            break;
+        }
+        for byte in u32::from(range.start())..=u32::from(range.end()).min(127) {
+            mask[usize::from(byte >= 64)] |= 1 << (byte & 63);
+        }
+    }
+    Some(mask)
 }
 
 /// ABI layout of the builtin Copy `regex_match { start: i64, end: i64 }` struct.
@@ -10105,22 +10138,22 @@ pub unsafe extern "C" fn align_rt_regex_compile(
         .hybrid_cache_capacity(2 * (1 << 20))
         .match_kind(MatchKind::LeftmostFirst)
         .utf8_empty(true);
-    let Ok(inner) = Regex::builder()
-        .configure(config)
-        .syntax(syntax::Config::new().utf8(true))
-        .build(pattern)
-    else {
+    let Ok(hir) = syntax::parse_with(pattern, &syntax::Config::new().utf8(true)) else {
         return AL_INVALID;
     };
-    unsafe { *out = Box::into_raw(Box::new(RegexHandle { inner })) };
+    let Ok(inner) = Regex::builder().configure(config).build_from_hir(&hir) else {
+        return AL_INVALID;
+    };
+    let ascii_class = regex_ascii_class(&hir);
+    unsafe { *out = Box::into_raw(Box::new(RegexHandle { inner, ascii_class })) };
     0
 }
 
-/// Return 1 iff `text` has a match, else 0. The handle and text are borrowed.
+/// Return 1 iff `text` has a match. An invalid UTF-8 view returns 0.
 ///
 /// # Safety
-/// `handle` must point to a live compiled regex. `text_ptr`/`text_len` must describe a readable UTF-8
-/// range when non-empty.
+/// `handle` must be null or point to a live compiled regex. A non-null `text_ptr` with positive
+/// `text_len` must describe that many readable bytes. Both arguments are borrowed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_regex_is_match(
     handle: *const RegexHandle,
@@ -10130,10 +10163,16 @@ pub unsafe extern "C" fn align_rt_regex_is_match(
     if handle.is_null() || text_len < 0 || (text_len > 0 && text_ptr.is_null()) {
         return 0;
     }
+    let regex = unsafe { &*handle };
+    if text_len == 1 && let Some(mask) = &regex.ascii_class {
+        // The non-null range holds one readable byte. It is valid UTF-8 iff ASCII.
+        let byte = unsafe { *text_ptr };
+        return i32::from(byte.is_ascii() && mask[usize::from(byte >= 64)] & (1 << (byte & 63)) != 0);
+    }
     let Some(text) = (unsafe { abi_str_view(text_ptr, text_len) }) else {
         return 0;
     };
-    i32::from(unsafe { &*handle }.inner.is_match(text))
+    i32::from(regex.inner.is_match(text))
 }
 
 /// Find the first match at or after UTF-8 byte offset `start`. Returns 1 and writes the half-open
@@ -55129,6 +55168,37 @@ mod regex_tests {
         assert_eq!(span(&text, &mut fresh), None);
         assert_eq!(fresh, 0);
         unsafe { align_rt_regex_free(h) };
+    }
+
+    #[test]
+    fn one_byte_classes_match_translated_unicode_sets() {
+        for (eligible, patterns) in [
+            (true, &[
+                r"^\p{L}$", r"^\p{M}$", r"^\p{N}$", r"^\s+$", r"\A[0-9]\z",
+                r"[a-z]+?", r"(?i)^[a-z]$", r"^[a-z&&[^aeiou]]$", r"^\P{L}$",
+                r"^[0-9]{1,2}$", r"^[\x00-\x40\x7F-\x{80}]$", r"\p{Greek}",
+            ][..]),
+            (false, &[
+                r"(?m)^[a-z]$", r"^[a-z]{2}$", r"[a-z]*", r"^[a-z]?$",
+                r"^(?P<c>[a-z])$", r"^[a-z]|[0-9]$", r"(?-u:^[a-z]$)", r"^x$", "",
+            ][..]),
+        ] {
+            for &pattern in patterns {
+                let reference = regex::Regex::new(pattern).unwrap();
+                let h = compile(pattern);
+                assert!(!h.is_null());
+                assert_eq!(unsafe { &*h }.ascii_class.is_some(), eligible, "{pattern}");
+                for byte in 0..=u8::MAX {
+                    let expected = std::str::from_utf8(&[byte]).is_ok_and(|s| reference.is_match(s));
+                    let actual = unsafe { align_rt_regex_is_match(h, &byte, 1) };
+                    assert_eq!(actual, i32::from(expected), "{pattern} {byte}");
+                }
+                for text in ["", "ab", "12", "  ", "a\n", "\0a", "π", "K", "東", "٣", "\u{301}", "😀"] {
+                    assert_eq!(is_match(h, text) != 0, reference.is_match(text), "{pattern} {text:?}");
+                }
+                unsafe { align_rt_regex_free(h) };
+            }
+        }
     }
 
     #[test]
