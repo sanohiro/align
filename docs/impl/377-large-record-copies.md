@@ -4,7 +4,7 @@ Lowering moves a record with one aggregate load and one aggregate store.
 LLVM splits such a pair into its scalars, and its block-copy pass runs too
 late to see it. The cost follows the number of scalars and is worst for long
 inline arrays: a function that only returns its argument, an `i64` and 2,048
-bytes, took 7.4 s to compile and 96 KB of code.
+bytes, took 9 s to compile and 96 KB of code.
 Records that hold several fixed columns and return by value have this shape.
 
 After the return and parameter transport has settled
@@ -34,13 +34,14 @@ Otherwise emit `memmove`: a load and store pair may overlap.
 ## Decision
 
 Keep it. Apple M1, macOS arm64, LLVM 22, baseline CPU, release profile,
-runtime LTO off. The baseline is this branch before the change.
+runtime LTO off. The baseline is this branch before the change. Compile
+times are medians of three runs of the whole command.
 
 | Object | Compile before | after | Text before | after |
 | --- | ---: | ---: | ---: | ---: |
-| return a 2,056-byte argument, 2,049 scalars | 7.37 s | 0.47 s | 96,480 | 112 |
-| return an 8,200-byte argument, 1,025 scalars | 2.67 s | 0.03 s | 37,064 | 120 |
-| four 72-word columns filled, returned, read | 0.29 s | 0.05 s | 2,560 | 696 |
+| return a 2,056-byte argument, 2,049 scalars | 8.95 s | 0.08 s | 96,480 | 112 |
+| return an 8,200-byte argument, 1,025 scalars | 3.19 s | 0.04 s | 37,064 | 120 |
+| four 72-word columns filled, returned, read | 0.36 s | 0.06 s | 2,560 | 696 |
 | align-media `vace` | | | 160,040 | 155,664 |
 | align-llm `safetensors` | | | 96,532 | 92,156 |
 
