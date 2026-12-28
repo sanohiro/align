@@ -17948,9 +17948,11 @@ impl Arena {
 }
 
 const CHUNK: usize = 64 * 1024;
+const TG_FIRST_CHUNK: usize = 1024;
+const TG_MAX_FLOOR: usize = 16 * 1024;
 
 impl Arena {
-    fn alloc_class(&mut self, size: usize, align: usize, zeroed: bool) -> *mut u8 {
+    fn alloc_class<const FIRST: usize>(&mut self, size: usize, align: usize, zeroed: bool) -> *mut u8 {
         // The bit-trick below requires a power-of-two alignment; normalize so a future
         // ABI passing odd alignments stays correct.
         let align = align.max(1).next_power_of_two();
@@ -17977,6 +17979,7 @@ impl Arena {
             let addr = (base + off + align - 1) & !(align - 1);
             addr - base
         };
+        let mut floor = FIRST;
         if let Some(chunk) = self.chunks.last_mut() {
             let off = aligned_off(chunk.as_ptr() as usize, self.off);
             if off + need <= chunk.len() {
@@ -17988,12 +17991,17 @@ impl Arena {
                 }
                 return ptr;
             }
+            // Task groups often need only a few slots. Grow from the active block
+            // on a miss, ignoring intervening spills. Ordinary arenas stay at CHUNK.
+            if FIRST < CHUNK {
+                floor = chunk.len().saturating_mul(4).min(TG_MAX_FLOOR);
+            }
         }
         // A fresh chunk: size it so an aligned `need` always fits (+align worst case).
         let Some(cap) = need.checked_add(align) else {
             align_rt_alloc_size_fail();
         };
-        let cap = CHUNK.max(cap);
+        let cap = floor.max(cap);
         let chunk = if zeroed {
             // Preserve the platform allocator's lazy-zero/calloc behavior for a fresh large
             // conservative allocation. An explicit exact-range memset here would fault every page.
@@ -18023,13 +18031,13 @@ impl Arena {
 
     /// Allocate raw arena storage. The caller must initialize every byte it can later observe.
     fn alloc_uninit(&mut self, size: usize, align: usize) -> *mut u8 {
-        self.alloc_class(size, align, false)
+        self.alloc_class::<CHUNK>(size, align, false)
     }
 
     /// Conservative allocation class: initialize exactly the requested range, never the chunk's
     /// untouched spare capacity.
     fn alloc_zeroed(&mut self, size: usize, align: usize) -> *mut u8 {
-        self.alloc_class(size, align, true)
+        self.alloc_class::<CHUNK>(size, align, true)
     }
 }
 
@@ -18253,7 +18261,7 @@ pub unsafe extern "C" fn align_rt_tg_alloc(tg: *mut TaskGroup, size: i64, align:
     }
     let Ok(size_u) = safe_len(size) else { return core::ptr::null_mut() };
     let Ok(align_u) = safe_len(align) else { return core::ptr::null_mut() };
-    unsafe { &mut *tg }.arena.alloc_zeroed(size_u, align_u)
+    unsafe { &mut *tg }.arena.alloc_class::<TG_FIRST_CHUNK>(size_u, align_u, true)
 }
 
 /// Publish one fully initialized task for execution before returning to the caller.
@@ -36642,7 +36650,7 @@ mod tests {
             let mut ranges = Vec::new();
             for i in 0..64u8 {
                 for (size, align, init) in [(256, 8, zeroed || i % 2 == 1), (CHUNK, 64, !zeroed)] {
-                    let p = arena.alloc_class(size, align, init);
+                    let p = arena.alloc_class::<CHUNK>(size, align, init);
                     assert_eq!(p.addr() % align, 0);
                     if init {
                         assert!(unsafe { std::slice::from_raw_parts(p, size) }.iter().all(|&v| v == 0));
@@ -39154,6 +39162,58 @@ mod tests {
             slots.push(slot);
         }
         (tg, slots)
+    }
+
+    #[test]
+    fn tg_arena_growth_keeps_slots_live_across_spills() {
+        let tg = align_rt_tg_begin();
+        let alloc = |n, align| unsafe { align_rt_tg_alloc(tg, n, align) };
+        assert_eq!(alloc(0, 3).addr(), 4);
+        assert!(alloc(-1, 8).is_null());
+        assert!(alloc(8, -1).is_null());
+        assert!(unsafe { &*tg }.arena.chunks.is_empty());
+
+        let spawn = |env| {
+            let slot = alloc(8, 8);
+            assert!(!slot.is_null());
+            unsafe { align_rt_tg_register(tg, double_tramp, std::ptr::null(), env, slot, std::ptr::null_mut(), None) };
+            slot
+        };
+        let seed = alloc(8, 8);
+        assert!(!seed.is_null());
+        unsafe { seed.cast::<i64>().write(21) };
+        let first_result = spawn(seed);
+        assert!(unsafe { align_rt_tg_wait(tg) }.is_null());
+
+        let mut slots = Vec::new();
+        let mut fill = |n: i64, align: i64, mark: u8| {
+            let p = alloc(n, align);
+            assert!(!p.is_null());
+            assert_eq!(p.addr() % safe_len(align).unwrap(), 0);
+            let bytes = unsafe { std::slice::from_raw_parts_mut(p, safe_len(n).unwrap()) };
+            assert!(bytes.iter().all(|&b| b == 0));
+            bytes.fill(mark);
+            slots.push((p, bytes.len(), mark));
+            p
+        };
+        let first = fill(16, 1, 1);
+        fill(65_536, 4096, 2);
+        assert_eq!(fill(16, 1, 3), first.wrapping_add(16));
+        // Each request misses but is smaller than the expected new block.
+        for kib in [4, 16, 16] {
+            fill(kib * 512 + 1, 1, 4);
+        }
+        fill(20_000, 1, 5);
+        let second_result = spawn(first_result);
+        assert!(unsafe { align_rt_tg_wait(tg) }.is_null());
+        assert_eq!(unsafe { first_result.cast::<i64>().read() }, 42);
+        assert_eq!(unsafe { second_result.cast::<i64>().read() }, 84);
+        let sizes: Vec<_> = unsafe { &*tg }.arena.chunks.iter().map(ArenaChunk::len).collect();
+        assert_eq!(sizes, [69_632, 1024, 4096, 16_384, 16_384, 20_001, 16_384]);
+        for (p, len, mark) in slots {
+            assert!(unsafe { std::slice::from_raw_parts(p, len) }.iter().all(|&b| b == mark));
+        }
+        unsafe { align_rt_tg_end(tg) };
     }
 
     #[test]
