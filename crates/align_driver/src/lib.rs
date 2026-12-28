@@ -31,6 +31,7 @@ pub mod db_migrate;
 pub mod db_migrate_native;
 mod db_postgres_status;
 pub mod explain;
+mod frontend_diagnostics;
 pub mod memo;
 mod query_meta_codegen;
 pub mod static_artifacts;
@@ -3228,7 +3229,7 @@ fn walk_inner(
     // transitive dependency's summary once per importer — O(N^2) in the DAG's fan-in.
     // The rendered source is retained alongside the AST: it is the exact text sema consumes for that
     // dependency, and therefore the per-unit memo's dependency key material (`memo::unit_key`).
-    let mut interface_ast_cache: HashMap<String, (String, align_ast::File)> = HashMap::new();
+    let mut rendered = frontend_diagnostics::Rendered::new();
     // File ids for the compiler-produced interfaces above. Located current-plan lowering uses this
     // registry to withhold synthetic anchors instead of trusting a bare numeric `FileId`.
     let mut interface_fids: HashMap<String, align_span::FileId> = HashMap::new();
@@ -3262,10 +3263,7 @@ fn walk_inner(
         let tdeps = closure_of(unit_path, &direct_deps, &mut closures);
 
         // The S3 cache key input: this unit's transitive dependency interface hashes.
-        let hset: Vec<(String, align_interface::Hash128)> = tdeps
-            .iter()
-            .filter_map(|d| summaries.get(d).map(|s| (d.clone(), s.interface_hash)))
-            .collect();
+        let hset = frontend_diagnostics::present(&tdeps, &summaries);
         dep_interface_hashes.push((unit_path.clone(), hset));
         let hset = &dep_interface_hashes
             .last()
@@ -3304,24 +3302,18 @@ fn walk_inner(
             prefix.key(&u.path, u.is_entry, &u.src, deps)
         });
 
-        // ---- persistent lookup -------------------------------------------------------------
+        let sources = frontend_diagnostics::Sources {
+            unit: u, deps: hset, summaries: &summaries, closures: &closures,
+        };
+        // All locations are validated before final cache authorization. A corrupt
+        // candidate cannot register files or emit a prefix of its diagnostics.
         let mut frontend_reason: Option<FirstDiff> = None;
         if let (Some(_root), Some(key)) = (reuse_root.as_ref(), unit_key.as_ref()) {
-            match cache.lookup_unit(key, u.src.len()) {
-                unit_cache::UnitLookup::Hit(hit) => {
+            let candidate = cache.lookup_unit(key, &mut |records| sources.validate(records, &mut rendered));
+            match candidate {
+                unit_cache::UnitLookup::Hit(hit)
+                    if sources.replay(&hit.entry.diagnostics, &mut rendered, source_map, &mut diags) => {
                     let hit = *hit;
-                    // Replay the unit's diagnostics FIRST, in the position a recomputed unit would
-                    // occupy, with each span reattached to this walk's own file id for the unit.
-                    // Only a descriptor-free unit is ever stored, so nothing else has to be
-                    // replayed: the publication lock, static-input resolution, and artifact build
-                    // are all no-ops for an empty descriptor set.
-                    for diagnostic in &hit.entry.diagnostics {
-                        diags.push(align_diag::Diagnostic {
-                            severity: diagnostic.severity,
-                            message: diagnostic.message.clone(),
-                            span: Some(align_span::Span::new(u.fid, diagnostic.lo, diagnostic.hi)),
-                        });
-                    }
                     // The manifest is a re-encoding of the summary for a descriptor-free unit:
                     // `resolution_digest` is `codegen_impl_hash` of the MIR before installation, and
                     // installation is a no-op with no descriptors, so it equals `impl_hash`.
@@ -3355,6 +3347,7 @@ fn walk_inner(
                     );
                     continue;
                 }
+                unit_cache::UnitLookup::Hit(_) => frontend_reason = Some(FirstDiff::CorruptEntry),
                 unit_cache::UnitLookup::Miss { reason } => frontend_reason = reason,
             }
         }
@@ -3369,7 +3362,7 @@ fn walk_inner(
         let mut all_deps_rendered = true;
 
         // Reconstruct each transitive dependency as an interface-only module from its summary,
-        // reusing (or populating) `interface_ast_cache` so each dependency is rendered and parsed
+        // reusing (or populating) `rendered` so each dependency is rendered and parsed
         // exactly once across the whole bottom-up walk, not once per importer.
         let mut external_effects: HashMap<String, align_sema::FnEffect> = HashMap::new();
         let mut external_return_provenance = align_sema::ExternalReturnProvenance::new();
@@ -3377,34 +3370,28 @@ fn walk_inner(
         let mut external_resource_hooks = align_sema::ExternalResourceHookFacts::new();
         for d in &tdeps {
             let Some(dep_summary) = summaries.get(d) else { continue };
-            if !interface_ast_cache.contains_key(d) {
-                // Render using `d`'s OWN transitive closure (never the importer's `tdeps`): that
-                // is what makes the rendered source, and therefore the parsed AST, independent of
-                // which importer triggered the parse — and so safe to cache and share.
-                let d_tdeps = closure_of(d, &direct_deps, &mut closures);
-                let d_tdep_refs: Vec<&str> = d_tdeps.iter().map(|s| s.as_str()).collect();
-                let source = match align_interface::summary_to_source(dep_summary, &d_tdep_refs) {
-                    Ok(source) => source,
-                    Err(error) => {
-                        let fid =
-                            source_map.add_file(format!("<interface:{d}>"), String::new());
-                        interface_fids.insert(d.clone(), fid);
-                        diags.error(
-                            format!("cannot import interface `{d}`: {error}"),
-                            align_span::Span::new(fid, 0, 0),
-                        );
-                        all_deps_rendered = false;
-                        continue;
+            match frontend_diagnostics::render(&mut rendered, d, dep_summary, &closures) {
+                Ok(interface) => {
+                    // A warm warning may already have registered this file.
+                    // Parse once, even with many transitive importers.
+                    if interface.ast.is_none() {
+                        let fid = interface.register(source_map, d);
+                        if located {
+                            interface_fids.insert(d.clone(), fid);
+                        }
+                        interface.parse(fid);
                     }
-                };
-                // Parse the synthesized surface with the real parser (one resolution path). Synthesized
-                // source is compiler-internal and always well-formed; its parse diagnostics are discarded.
-                let mut sink = Diagnostics::new();
-                let fid = source_map.add_file(format!("<interface:{d}>"), source.clone());
-                interface_fids.insert(d.clone(), fid);
-                let toks = align_lexer::tokenize(fid, &source, &mut sink);
-                let ast = align_parser::parse_file(toks, &mut sink);
-                interface_ast_cache.insert(d.clone(), (source, ast));
+                }
+                Err(error) => {
+                    let fid = source_map.add_file(format!("<interface:{d}>"), String::new());
+                    interface_fids.insert(d.clone(), fid);
+                    diags.error(
+                        format!("cannot import interface `{d}`: {error}"),
+                        align_span::Span::new(fid, 0, 0),
+                    );
+                    all_deps_rendered = false;
+                    continue;
+                }
             }
             external_effects.extend(align_interface::summary_effects(dep_summary, false));
             external_return_provenance.extend(align_interface::summary_return_provenance(
@@ -3427,9 +3414,7 @@ fn walk_inner(
         let interfaces: Vec<(&str, &str)> = tdeps
             .iter()
             .filter_map(|d| {
-                interface_ast_cache
-                    .get(d)
-                    .map(|(source, _)| (d.as_str(), source.as_str()))
+                rendered.get(d).map(|interface| (d.as_str(), interface.source.as_str()))
             })
             .collect();
         // `located` lowering resolves every statement's (line, column) through THIS walk's
@@ -3439,7 +3424,7 @@ fn walk_inner(
         // A production memo record deliberately owns only the frozen prefix. Test mode must form
         // the combined overlay in this walk; serving a prefix-only hit would leave `test: None`
         // and make the private test projection depend on which API ran first in this process.
-        let memo_keyed = (!located && !test_mode && memo::enabled()).then(|| {
+        let memo_keyed = (all_deps_rendered && !located && !test_mode && memo::enabled()).then(|| {
             memo::unit_key(
                 &u.path,
                 u.is_entry,
@@ -3455,19 +3440,9 @@ fn walk_inner(
         });
         if let Some((key, _)) = memo_keyed
             && let Some(hit) = memo::unit_lookup(key)
+            && sources.validate(&hit.diagnostics, &mut rendered)
+            && sources.replay(&hit.diagnostics, &mut rendered, source_map, &mut diags)
         {
-            // Replay the unit's diagnostics first, in the same position in `diags` a recomputed unit
-            // would occupy, with each span reattached to this walk's file id for the unit. Only a
-            // unit that owns NO static descriptors is retained, so nothing else has to be replayed:
-            // the publication lock, static-input resolution, and artifact build are all no-ops for
-            // an empty descriptor set.
-            for diagnostic in &hit.diagnostics {
-                diags.push(align_diag::Diagnostic {
-                    severity: diagnostic.severity,
-                    message: diagnostic.message.clone(),
-                    span: Some(align_span::Span::new(u.fid, diagnostic.lo, diagnostic.hi)),
-                });
-            }
             // A memo hit still PUBLISHES when the disk stage missed. The memo answers "this
             // process already computed this unit", which says nothing about whether the persistent
             // store has it: the earlier computation may have happened on a reuse-forbidden walk, or
@@ -3493,16 +3468,7 @@ fn walk_inner(
                     key,
                     &unit_cache::UnitEntry {
                         summary_bytes: align_interface::serialize(&hit.summary),
-                        diagnostics: hit
-                            .diagnostics
-                            .iter()
-                            .map(|diagnostic| unit_cache::CachedDiagnostic {
-                                severity: diagnostic.severity,
-                                message: diagnostic.message.clone(),
-                                lo: diagnostic.lo,
-                                hi: diagnostic.hi,
-                            })
-                            .collect(),
+                        diagnostics: hit.diagnostics.clone(),
                         link_libs: hit.mir.link_libs.clone(),
                     },
                 );
@@ -3531,7 +3497,7 @@ fn walk_inner(
         let mut modules: Vec<align_sema::Module> = tdeps
             .iter()
             .filter_map(|d| {
-                interface_ast_cache.get(d).map(|(_, ast)| align_sema::Module {
+                rendered.get(d)?.ast.as_ref().map(|ast| align_sema::Module {
                     path: d.clone(),
                     file: ast,
                     is_entry: false,
@@ -3562,10 +3528,10 @@ fn walk_inner(
         } = checked;
         let had_errors = u_diags.has_errors();
         // The unit's diagnostics in replayable form, or `None` when one of them cannot be
-        // reattached in another walk (see `memo::unit_diagnostics`). A clean unit routinely warns —
+        // reattached in another walk (see `frontend_diagnostics::capture`). A clean unit routinely warns —
         // `pkg.db` emits sixteen `lossy conversion` warnings — so warnings are replayed rather than
         // used to disqualify the unit, which would exclude exactly the expensive modules.
-        let replayable_diags = unit_cache::replayable_diagnostics(&u_diags, u.fid);
+        let replayable_diags = frontend_diagnostics::capture(&u_diags, u, hset, &rendered);
         for d in u_diags.iter() {
             let test_catalog_import = test_mode
                 && d.severity == align_diag::Severity::Warning
@@ -3820,8 +3786,12 @@ fn walk_inner(
                 }
                 // Cache soundness boundary: hash the exact structural MIR program that a miss hands
                 // to codegen, including generated descriptor bodies and producer-owned data.
-                s.impl_hash = align_interface::codegen_impl_hash(&mir);
-                if !static_descriptors.is_empty() {
+                if static_descriptors.is_empty() {
+                    // Installation is a no-op on an empty set. No other step
+                    // has mutated MIR since computing the resolution digest.
+                    s.impl_hash = resolution_digest;
+                } else {
+                    s.impl_hash = align_interface::codegen_impl_hash(&mir);
                     match static_implementation_hash(
                         s.impl_hash,
                         &static_descriptors,
@@ -4081,24 +4051,13 @@ fn walk_inner(
         })
         .collect();
 
-    // Everything a later single-unit rehydration needs, and nothing else. `scratch` is seeded with
-    // the loaded units in FILE-ID order so ids `0..N` mean the same file there as in the caller's
-    // map; only `<interface:…>` pseudo-files (ids >= N) can ever diverge, and nothing observable
-    // references those. See `docs/impl/10-cache-first-optimization.md` §6.7 F-1..F-4.
-    let mut scratch = SourceMap::new();
-    let mut by_fid: Vec<&LoadedUnit> = loaded.iter().collect();
-    by_fid.sort_by_key(|unit| unit.fid);
-    for unit in &by_fid {
-        let scratch_id = scratch.add_file(unit.file.clone(), unit.src.clone());
-        // F-2: seeding must reproduce the caller's id assignment exactly, or a pseudo-file could
-        // land on a real unit's id and the own-file diagnostic filter would accept it.
-        debug_assert_eq!(scratch_id, unit.fid, "the rehydration map must mirror caller-space ids");
-    }
+    // Rehydration only needs a fresh id allocator. Reserve every caller
+    // id, including pre-existing files and already-rendered interfaces.
     let rehydrate = RehydrateCtx {
         summaries,
         closures,
-        rendered: interface_ast_cache,
-        scratch,
+        rendered,
+        next_fid: source_map.files().len(),
         replayed: replayed_diagnostics,
         keys: unit_keys,
         root: reuse_root,
@@ -4409,22 +4368,15 @@ impl std::fmt::Display for RehydrateFailure {
 
 /// Everything one unit needs to be re-checked later, and nothing else.
 ///
-/// **`FileId` space (`docs/impl/10-cache-first-optimization.md` §6.7 F-1..F-4).** `load_units`
-/// tokenizes every unit against the CALLER's `SourceMap` and registers all `N` of them before
-/// anything else, so a retained AST's spans are caller-space and real units occupy exactly `0..N`
-/// while every `<interface:…>` pseudo-file lands at `>= N`. `scratch` is therefore SEEDED with the
-/// same `N` files in file-id order rather than started empty: a fresh map would hand the first
-/// pseudo-file id `0`, which caller-side denotes unit 0, and the own-file diagnostic filter would
-/// then accept a pseudo-file span as the unit's own. Divergence between the two maps is confined to
-/// ids `>= N`, which no retained artifact, no published diagnostic, and no MIR references — the
-/// last because non-located lowering consumes no `SourceMap` at all, which is exactly why a located
-/// walk never reuses.
+/// Keep all real and rendered AST ids unchanged. New private ids begin
+/// after the complete caller map. Only normalized origins are compared
+/// across builds (Plan 10 §6.7 F-1 through F-4).
 struct RehydrateCtx {
     loaded: Vec<LoadedUnit>,
     summaries: std::collections::HashMap<String, align_interface::InterfaceSummary>,
     closures: std::collections::HashMap<String, Vec<String>>,
-    rendered: std::collections::HashMap<String, (String, align_ast::File)>,
-    scratch: SourceMap,
+    rendered: frontend_diagnostics::Rendered,
+    next_fid: usize,
     replayed: std::collections::HashMap<String, Vec<unit_cache::CachedDiagnostic>>,
     keys: std::collections::HashMap<String, unit_cache::UnitKey>,
     root: Option<std::path::PathBuf>,
@@ -4698,45 +4650,34 @@ impl RehydrateCtx {
         let Some(position) = self.loaded.iter().position(|unit| unit.path == unit_name) else {
             return Err(RehydrateFailure::Errors);
         };
-        let tdeps = self.closures.get(unit_name).cloned().unwrap_or_default();
-
-        // RENDER path, memoized per module exactly as the walk memoizes it. Pseudo-files go into
-        // `scratch`, whose ids `0..N` already mean the same files as the caller's map.
+        let key = self.keys.get(unit_name).ok_or(RehydrateFailure::Summary)?;
+        let present = key.present_dependencies();
         let mut external_effects: HashMap<String, align_sema::FnEffect> = HashMap::new();
         let mut external_return_provenance = align_sema::ExternalReturnProvenance::new();
         let mut external_resources = align_sema::ExternalResourceFacts::new();
         let mut external_resource_hooks = align_sema::ExternalResourceHookFacts::new();
-        for dep in &tdeps {
-            let Some(dep_summary) = self.summaries.get(dep).cloned() else { continue };
-            if !self.rendered.contains_key(dep) {
-                let dep_closure = self.closures.get(dep).cloned().unwrap_or_default();
-                let refs: Vec<&str> = dep_closure.iter().map(String::as_str).collect();
-                let Ok(source) = align_interface::summary_to_source(&dep_summary, &refs) else {
-                    // The walk refuses to publish a unit whose closure failed to render, so an entry
-                    // whose render now fails is itself the disagreement.
-                    return Err(RehydrateFailure::Summary);
-                };
-                let mut sink = Diagnostics::new();
-                let fid = self.scratch.add_file(format!("<interface:{dep}>"), source.clone());
-                let toks = align_lexer::tokenize(fid, &source, &mut sink);
-                let ast = align_parser::parse_file(toks, &mut sink);
-                self.rendered.insert(dep.clone(), (source, ast));
-            }
-            external_effects.extend(align_interface::summary_effects(&dep_summary, false));
+        for (dep, hash) in &present {
+            let dep_summary = self.summaries.get(dep).ok_or(RehydrateFailure::Summary)?;
+            if dep_summary.interface_hash != *hash { return Err(RehydrateFailure::Summary); }
+            frontend_diagnostics::render(&mut self.rendered, dep, dep_summary, &self.closures)
+                .map_err(|_| RehydrateFailure::Summary)?
+                .rehydrate(&mut self.next_fid)
+                .ok_or(RehydrateFailure::Summary)?;
+            external_effects.extend(align_interface::summary_effects(dep_summary, false));
             external_return_provenance
-                .extend(align_interface::summary_return_provenance(&dep_summary, false));
-            external_resources.extend(align_interface::summary_resource_facts(&dep_summary));
+                .extend(align_interface::summary_return_provenance(dep_summary, false));
+            external_resources.extend(align_interface::summary_resource_facts(dep_summary));
             external_resource_hooks
-                .extend(align_interface::summary_resource_hook_facts(&dep_summary, false));
+                .extend(align_interface::summary_resource_hook_facts(dep_summary, false));
         }
 
         let unit = &self.loaded[position];
         // The memo key is keyed on the exact rendered source each dependency was parsed from, in
         // the order they are passed to sema — the same material `walk_inner` builds.
-        let interfaces: Vec<(&str, &str)> = tdeps
+        let interfaces: Vec<(&str, &str)> = present
             .iter()
-            .filter_map(|dep| {
-                self.rendered.get(dep).map(|(source, _)| (dep.as_str(), source.as_str()))
+            .filter_map(|(dep, _)| {
+                self.rendered.get(dep).map(|i| (dep.as_str(), i.source.as_str()))
             })
             .collect();
         let memo_key = memo::enabled().then(|| {
@@ -4768,10 +4709,10 @@ impl RehydrateCtx {
                 memo_key: None, // already retained; re-storing would be a no-op insert
             });
         }
-        let mut modules: Vec<align_sema::Module> = tdeps
+        let mut modules: Vec<align_sema::Module> = present
             .iter()
-            .filter_map(|dep| {
-                self.rendered.get(dep).map(|(_, ast)| align_sema::Module {
+            .filter_map(|(dep, _)| {
+                self.rendered.get(dep)?.ast.as_ref().map(|ast| align_sema::Module {
                     path: dep.clone(),
                     file: ast,
                     is_entry: false,
@@ -4842,7 +4783,7 @@ impl RehydrateCtx {
         // F-3: the filter target is always the CALLER-space id `load_units` assigned. `None` means
         // the recomputation produced a diagnostic that could not have been stored, which is a
         // mismatch, never "no diagnostics".
-        let Some(diagnostics) = unit_cache::replayable_diagnostics(&u_diags, unit.fid) else {
+        let Some(diagnostics) = frontend_diagnostics::capture(&u_diags, unit, &present, &self.rendered) else {
             return Err(RehydrateFailure::Diagnostics);
         };
         Ok(Recomputed { mir, summary, diagnostics, mir_impl_hash, memo_key })
@@ -10486,15 +10427,12 @@ mod walk_tests {
 
     /// P33 / F-1, F-2, F-4: the `FileId` space.
     ///
-    /// `load_units` registers every real unit against the CALLER's `SourceMap` before anything else
-    /// is added, so real units occupy exactly `0..N` and every later `<interface:…>` pseudo-file
-    /// lands at `>= N`. That partition is what lets the rehydration map diverge above `N` without
-    /// any observable consequence — and what makes seeding it with the same `N` files mandatory.
+    /// Real units and rendered ASTs retain their caller ids. All new
+    /// rehydration ids must start beyond the complete caller namespace.
     #[test]
     fn load_units_owns_the_low_file_id_space() {
-        let dir = std::env::temp_dir().join(format!("align-fidspace-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create");
+        let scratch = PlanScratch::new("fidspace");
+        let dir = scratch.path();
         std::fs::write(dir.join("leaf.align"), "module leaf\n\npub fn one() -> i64 = 1\n").unwrap();
         std::fs::write(
             dir.join("mid.align"),
@@ -10530,31 +10468,93 @@ mod walk_tests {
             "a pseudo-file must never collide with a real unit's id"
         );
 
-        // F-2, negative: a FRESH map hands out id 0, which caller-side denotes unit 0. This is
-        // precisely why `RehydrateCtx::scratch` is seeded with the N unit files instead of started
-        // empty — an empty scratch map would make the own-file diagnostic filter accept a
-        // pseudo-file span as the unit's own.
+        // F-2, negative: a fresh map would assign id 0 again.
         let mut fresh = SourceMap::new();
-        assert_eq!(fresh.add_file("<interface:leaf>".to_string(), String::new()), 0);
+        assert_eq!(fresh.add_file("<interface:leaf>", ""), 0);
+        let real = &loaded[0];
+        let capture = |span| {
+            let mut diagnostics = Diagnostics::new();
+            diagnostics.push(align_diag::Diagnostic {
+                severity: align_diag::Severity::Warning, message: "warning".into(), span,
+            });
+            frontend_diagnostics::capture(&diagnostics, real, &[], &HashMap::new())
+        };
+        assert!(capture(None).is_none());
+        // Even the exact spelling is insufficient without a registered dependency.
+        assert!(capture(Some(align_span::Span::new(pseudo, 0, 0))).is_none());
+        let eof = u32::try_from(real.src.len()).unwrap();
+        assert!(capture(Some(align_span::Span::new(real.fid, eof, eof))).is_some());
 
-        // F-4: a seeded map agrees with the caller's map on `0..N` and only diverges above it.
-        let mut seeded = SourceMap::new();
-        let mut by_fid: Vec<&LoadedUnit> = loaded.iter().collect();
-        by_fid.sort_by_key(|unit| unit.fid);
-        for unit in &by_fid {
-            seeded.add_file(unit.file.clone(), unit.src.clone());
-        }
-        for unit in &loaded {
-            assert_eq!(
-                seeded.get(unit.fid).src,
-                source_map.get(unit.fid).src,
-                "id {} must mean the same source in both maps",
-                unit.fid
-            );
-        }
-        assert!(seeded.add_file("<interface:mid>".to_string(), String::new()) >= n as align_span::FileId);
+        let build = build_package(
+            &mut source_map,
+            &entry.display().to_string(),
+            entry_src,
+            &CacheContext::Disabled,
+            UnitReuse::Forbidden,
+        );
+        assert!(!build.diags.has_errors());
+        assert_eq!(build.rehydrate.next_fid, source_map.files().len());
+        assert!(build.rehydrate.next_fid > n * 2);
+    }
 
-        std::fs::remove_dir_all(&dir).ok();
+    #[test]
+    fn a_rejected_primary_diagnostic_never_registers_a_file_before_packaged_fallback() {
+        use unit_cache::{CachedDiagnostic, DiagnosticOrigin};
+        let scratch = PlanScratch::new("diagnostic-fallback");
+        std::fs::write(
+            scratch.path().join("leaf.align"),
+            "module leaf\npub fn add(n:i64) -> i64 = n + 1\n",
+        )
+        .unwrap();
+        let main = scratch.path().join("main.align").display().to_string();
+        let src = "import leaf\nfn main() { print(leaf.add(8)) }\n";
+        let primary = scratch.path().join("primary");
+        let packaged = scratch.path().join("packaged");
+        let cold = build_package(
+            &mut SourceMap::new(),
+            &main,
+            src,
+            &CacheContext::at(packaged.clone()),
+            UnitReuse::Allowed,
+        );
+        assert!(!cold.diags.has_errors());
+        let key = &cold.rehydrate.keys["main"];
+        let unit_cache::UnitLookup::Hit(hit) =
+            unit_cache::lookup(&packaged, key, &mut |d| d.is_empty())
+        else {
+            panic!("clean package")
+        };
+        let mut entry = hit.entry;
+        let leaf = &cold.rehydrate.rendered["leaf"].source;
+        let warning = CachedDiagnostic {
+            origin: DiagnosticOrigin::Interface {
+                ordinal: 0,
+                source_digest: align_interface::Hash128::of(leaf.as_bytes()),
+            },
+            severity: align_diag::Severity::Warning,
+            message: "never delivered".into(),
+            lo: 0,
+            hi: 0,
+        };
+        entry.diagnostics.push(warning.clone());
+        entry.diagnostics.push(CachedDiagnostic {
+            hi: u32::MAX,
+            ..warning
+        });
+        unit_cache::publish(&primary, key, &entry);
+        let mut cache = CacheContext::at(primary);
+        if let CacheContext::Enabled { packaged: root, .. } = &mut cache {
+            *root = Some(packaged);
+        }
+        let mut map = SourceMap::new();
+        let warm = build_package(&mut map, &main, src, &cache, UnitReuse::Allowed);
+        assert!(warm.units.iter().all(BuiltUnit::is_reused));
+        assert_eq!(warm.diags.iter().count(), 0);
+        assert_eq!(
+            map.files().len(),
+            2,
+            "a rejected candidate must leave no synthetic file"
+        );
     }
 
     #[test]

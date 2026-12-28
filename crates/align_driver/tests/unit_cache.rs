@@ -15,14 +15,11 @@ use align_driver::{
 };
 use align_span::SourceMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 // ---- harness ---------------------------------------------------------------------------------
 //
 // Deliberately local rather than reaching into `tests/common/mod.rs`: this is a leaf owner test,
 // and the shared harness is code-tier infrastructure that one file's needs must not reshape.
-
-static NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// Serializes every test in this file.
 ///
@@ -35,22 +32,23 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn unique(tag: &str) -> PathBuf {
-    let n = NONCE.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("align-unitcache-{}-{}-{tag}", std::process::id(), n))
-}
-
 /// A temp project plus its own cache root, both removed on drop.
 struct Proj {
     dir: PathBuf,
     cache: PathBuf,
+    _stage: align_driver::ArtifactStage,
 }
 
 impl Proj {
     fn new(tag: &str, files: &[(&str, &str)]) -> Proj {
-        let root = unique(tag);
-        let proj = Proj { dir: root.join("proj"), cache: root.join("cache") };
-        std::fs::create_dir_all(&proj.dir).expect("create project dir");
+        let stage = align_driver::ArtifactStage::temp(&format!("align-unitcache-{tag}"))
+            .expect("claim project root");
+        let proj = Proj {
+            dir: stage.path().join("proj"),
+            cache: stage.path().join("cache"),
+            _stage: stage,
+        };
+        std::fs::create_dir(&proj.dir).expect("create project dir");
         for (name, src) in files {
             proj.write(name, src);
         }
@@ -104,12 +102,6 @@ impl Proj {
     fn clear_objects(&self) {
         let _ = std::fs::remove_dir_all(self.cache.join("actions").join("codegen"));
         let _ = std::fs::remove_dir_all(self.cache.join("cas"));
-    }
-}
-
-impl Drop for Proj {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(self.dir.parent().unwrap_or(&self.dir));
     }
 }
 
@@ -298,18 +290,19 @@ fn the_same_package_in_a_different_directory_hits() {
 
     // A different project directory, a different entry path, the SAME sources — and the same cache
     // root. No absolute path may enter the key, so every unit must hit.
-    let second = Proj::new(
+    let mut relocated = Proj::new(
         "relocate-b",
         &[
             ("lib.align", "module lib\n\npub fn twice(n: i64) -> i64 = n * 2\n\nfn helper() -> i64 = 1\n"),
             ("main.align", "import lib\n\nfn main() {\n    print(lib.twice(21))\n}\n"),
         ],
     );
-    std::fs::create_dir_all(&second.cache).ok();
-    // Point the second project at the first project's cache root.
-    let relocated = Proj { dir: second.dir.clone(), cache: first.cache.clone() };
+    // The relocated project owns its own stage. The first still owns the cache.
+    relocated.cache.clone_from(&first.cache);
     let warm = relocated.build(UnitReuse::Allowed);
     assert!(hit(&warm, "lib") && hit(&warm, "main"), "the key must be content-only");
+    drop(relocated);
+    assert!(first.cache.is_dir(), "dropping a borrower must preserve the original cache");
 }
 
 // ---- P4: a dependency's own closure is key material ------------------------------------------
@@ -706,6 +699,188 @@ fn warnings_replay_verbatim_and_exactly_once() {
     );
 }
 
+// Plan 290. The inline body is checked once in each importing unit.
+fn interface_warnings(tag: &str) -> Proj {
+    Proj::new(
+        tag,
+        &[
+            (
+                "leaf.align",
+                "module leaf\npub fn ratio(n:i64) -> f64 = (n as f64) / ((n + 1) as f64)\n",
+            ),
+            (
+                "mid.align",
+                "module mid\nimport leaf\npub fn result(n:i64) -> f64 = leaf.ratio(n)\n",
+            ),
+            ("aux.align", "module aux\npub fn one() -> i64 = 8\n"),
+            (
+                "main.align",
+                "import aux\nimport mid\n// 水\nfn main() { print(mid.result(aux.one())) }\n",
+            ),
+        ],
+    )
+}
+
+#[test]
+fn rendered_interface_warnings_survive_every_cache_path() {
+    let _serial = serial();
+    let proj = interface_warnings("interfaces");
+    let run = |reuse, prefix: usize| {
+        let src = std::fs::read_to_string(proj.dir.join("main.align")).unwrap();
+        let mut map = SourceMap::new();
+        for _ in 0..prefix {
+            map.add_file("<interface:leaf>", "unrelated");
+        }
+        let build = build_package(&mut map, &proj.entry(), &src, &proj.context(), reuse);
+        let text = align_driver::format_diagnostics(&map, &build.diags);
+        assert!(!build.diags.has_errors(), "{text}");
+        assert_eq!(text.matches("<interface:leaf>:").count(), 4, "{text}");
+        assert_eq!(
+            map.files()
+                .iter()
+                .filter(|f| f.name == "<interface:leaf>")
+                .count(),
+            prefix + 1
+        );
+        let warnings: Vec<_> = build
+            .diags
+            .iter()
+            .map(|d| {
+                let span = d.span.unwrap();
+                assert!(span.file as usize >= prefix);
+                let file = map.get(span.file);
+                assert_ne!(file.src, "unrelated");
+                assert!(file.src.get(span.lo as usize..span.hi as usize).is_some());
+                (
+                    file.name.clone(),
+                    span.lo,
+                    span.hi,
+                    d.severity,
+                    d.message.clone(),
+                )
+            })
+            .collect();
+        (build, map, (text, warnings))
+    };
+
+    align_driver::memo::clear();
+    let (cold, _, expected) = run(UnitReuse::Allowed, 0);
+    for unit in &cold.units {
+        let digest = align_interface::codegen_impl_hash(unit.mir().unwrap());
+        assert_eq!(unit.summary.impl_hash, digest);
+        assert_eq!(unit.static_inputs.resolution_digest, digest);
+    }
+    align_driver::memo::clear();
+    let (mut warm, map, observed) = run(UnitReuse::Allowed, 8);
+    assert!(warm.units.iter().all(|unit| unit.is_reused()));
+    assert_eq!(expected, observed);
+    assert!(
+        map.files()
+            .iter()
+            .all(|file| file.name != "<interface:mid>")
+    );
+    // The leaf has a registered file, but mid gets a fresh private id here.
+    for index in (0..warm.units.len()).rev() {
+        warm.materialize(index)
+            .expect("full rehydration, including warning identity");
+    }
+    assert_eq!(
+        align_driver::format_diagnostics(&map, &warm.diags),
+        expected.0
+    );
+    let before = align_driver::memo::stats();
+    let (_, _, from_memo) = run(UnitReuse::Forbidden, 2);
+    assert_eq!(from_memo, expected);
+    assert_eq!(align_driver::memo::stats().unit_hits - before.unit_hits, 4);
+
+    align_driver::memo::clear();
+    // The first importer is hot. A later cold importer must parse the same
+    // interface once without allocating another id for its warnings.
+    proj.write(
+        "main.align",
+        "import mid\nfn main() { print(mid.result(9)) }\n",
+    );
+    let (mixed, _, after_edit) = run(UnitReuse::Allowed, 1);
+    assert!(hit(&mixed, "mid") && !hit(&mixed, "main"));
+    assert_eq!(after_edit, expected);
+}
+
+#[test]
+fn invalid_interface_locations_never_replay_a_prefix() {
+    use unit_cache::DiagnosticOrigin;
+    let _serial = serial();
+    let proj = interface_warnings("invalid-interface");
+    let (_, expected) = proj.build_dirty(UnitReuse::Allowed);
+    let (key, entry) = proj
+        .unit_entries()
+        .into_iter()
+        .find_map(|path| {
+            unit_cache::decode_manifest(&std::fs::read(path).unwrap())
+                .filter(|(k, _)| k.unit == "main")
+        })
+        .expect("main cached");
+    assert_eq!(entry.diagnostics.len(), 2);
+    assert!(matches!(
+        entry.diagnostics[0].origin,
+        DiagnosticOrigin::Interface { ordinal: 1, .. }
+    ));
+    let src = std::fs::read_to_string(proj.dir.join("main.align")).unwrap();
+    let water = u32::try_from(src.find('水').unwrap()).unwrap();
+    for defect in 0..7 {
+        let mut damaged = entry.clone();
+        damaged.diagnostics[0].message = "never replay this prefix".into();
+        let last = &mut damaged.diagnostics[1];
+        let DiagnosticOrigin::Interface {
+            ordinal,
+            source_digest,
+        } = &mut last.origin
+        else {
+            panic!("inline body warning")
+        };
+        match defect {
+            0 => *ordinal = u32::MAX,
+            1 => source_digest.lo ^= 1,
+            2 => last.hi = u32::MAX,
+            3 => last.hi = last.lo - 1,
+            4 => last.severity = align_diag::Severity::Error,
+            5 => *ordinal = 0, // valid dependency, different rendering
+            _ => {
+                last.origin = DiagnosticOrigin::Unit;
+                last.lo = water + 1;
+                last.hi = water + 2;
+            }
+        }
+        unit_cache::publish(&proj.cache, &key, &damaged);
+        let (build, observed) = proj.build_dirty(UnitReuse::Allowed);
+        assert_eq!(observed, expected, "defect {defect}");
+        let outcome = build
+            .units
+            .iter()
+            .find(|u| u.unit == "main")
+            .unwrap()
+            .frontend
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            outcome.miss_reason,
+            Some(align_driver::FirstDiff::CorruptEntry),
+            "{defect}"
+        );
+    }
+    let mut mismatch = entry;
+    mismatch.diagnostics[0].hi -= 1;
+    unit_cache::publish(&proj.cache, &key, &mismatch);
+    align_driver::memo::clear();
+    let mut reused = proj.build(UnitReuse::Allowed);
+    let index = reused.units.iter().position(|u| u.unit == "main").unwrap();
+    assert!(reused.units[index].is_reused());
+    assert!(matches!(
+        reused.materialize(index),
+        Err(align_driver::RehydrateFailure::Diagnostics)
+    ));
+    assert!(!hit(&proj.build(UnitReuse::Allowed), "main"));
+}
+
 // ---- P12: an error is never published ---------------------------------------------------------
 
 #[test]
@@ -874,6 +1049,7 @@ fn rehydration_rejects_tampered_diagnostics() {
     let _serial = serial();
     tamper_and_expect_rejection("tamper-diags", |entry| {
         entry.diagnostics.push(unit_cache::CachedDiagnostic {
+            origin: unit_cache::DiagnosticOrigin::Unit,
             severity: align_diag::Severity::Warning,
             message: "fabricated".to_string(),
             lo: 0,
@@ -1604,10 +1780,9 @@ fn a_cold_build_and_an_all_hit_build_produce_the_same_executable() {
     // signature, so two links differing only in destination NAME differ in bytes no matter what the
     // cache did (doc-10 §7 scopes the byte-identity row for exactly this reason).
     let cold = Proj::new("artifact-cold", sources);
-    let second = Proj::new("artifact-warm", sources);
-    // Borrow the second project's directory but the FIRST project's cache root. `second` stays alive
-    // for the whole test; dropping it early would remove the directory out from under the build.
-    let warm = Proj { dir: second.dir.clone(), cache: cold.cache.clone() };
+    let mut warm = Proj::new("artifact-warm", sources);
+    // The first project owns the cache through both builds.
+    warm.cache.clone_from(&cold.cache);
     let run_build = |proj: &Proj| -> std::process::Output {
         std::process::Command::new(exe)
             .args(["build", &proj.entry(), "--cache-stats"])
@@ -1640,7 +1815,6 @@ fn a_cold_build_and_an_all_hit_build_produce_the_same_executable() {
     assert_eq!(cold_run.stdout, warm_run.stdout);
     assert_eq!(cold_run.status.code(), warm_run.status.code());
     assert_eq!(String::from_utf8_lossy(&cold_run.stdout).trim(), "42");
-    drop(second);
 }
 
 #[test]
@@ -1685,10 +1859,7 @@ fn borrowed_projection_reads_survive_private_edit_and_cache_restore() {
 #[test]
 fn named_time_generic_templates_survive_cache_change_and_restore() {
     let _serial = serial();
-    let root = unique("named-time");
-    std::fs::create_dir(&root).expect("exclusively acquire time cache test directory");
-    let project = Proj { dir: root.join("proj"), cache: root.join("cache") };
-    std::fs::create_dir(&project.dir).expect("create owned project");
+    let project = Proj::new("named-time", &[]);
     let source = "module lib\nimport std.time\nimport std.encoding\npub fn render<T>(marker: T, ns: i64) -> Result<string, Error> = time.rfc3339(ns)\npub fn parse(input: str) -> Result<i64, Error> = time.parse_rfc3339(input)\npub fn path(input: str) -> string = encoding.percent_encode_path(input)\n";
     project.write("lib.align", source);
     project.write("main.align", "import lib\npub fn main() -> Result<(), Error> {\n  text := lib.render(true, -1)?\n  print(lib.parse(text)?)\n  print(lib.path(text))\n  return Ok(())\n}\n");

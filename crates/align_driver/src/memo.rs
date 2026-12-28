@@ -83,14 +83,8 @@ pub(crate) struct CachedUnit {
     pub(crate) summary: InterfaceSummary,
     pub(crate) mir: align_mir::Program,
     pub(crate) static_inputs: crate::static_inputs::StaticInputManifest,
-    /// The unit's diagnostics, in emission order, with the file component of each span REMOVED.
-    ///
-    /// A clean unit can still warn — `pkg.db` alone emits sixteen `lossy conversion` warnings — and
-    /// dropping those on a replay would make the memo observable, so they are replayed rather than
-    /// used to disqualify the unit. Only the byte offsets are stored: the `FileId` is an index into
-    /// the walk's own `SourceMap` and is reattached from the unit's file in the replaying walk. A
-    /// unit whose diagnostics do not all point into its OWN source file is not retained at all
-    /// (`crate::unit_cache::replayable_diagnostics`), because no such reattachment would be correct.
+    /// Emission order, byte ranges and stable source identities. The walk
+    /// supplies the real and generated file ids on each replay.
     pub(crate) diagnostics: Vec<CachedDiagnostic>,
     /// Always `true`: [`unit_store`]'s precondition is a descriptor-free unit. Carried as data so a
     /// consumer that must exclude descriptor-owning units (the persistent cache's publish path) can
@@ -100,9 +94,7 @@ pub(crate) struct CachedUnit {
 
 /// One replayable diagnostic: everything but the `FileId`, which the replaying walk supplies.
 ///
-/// Shared with the persistent cache rather than duplicated: the two stages store the same three
-/// fields under the same own-file rule, and a second copy of that rule is a second place for it to
-/// drift. See [`crate::unit_cache::replayable_diagnostics`], the single filter.
+/// Shared by both caches to preserve exactly the same diagnostic origins.
 pub(crate) use crate::unit_cache::CachedDiagnostic;
 
 /// Hit/miss and retention counters. Cumulative for the process (or since the last [`clear`]).
@@ -530,7 +522,7 @@ pub(crate) fn unit_lookup(key: Hash128) -> Option<CachedUnit> {
 
 /// Retain one per-unit result. The caller must have established that the unit checked without
 /// errors, owns no static descriptors, and has replayable diagnostics
-/// ([`crate::unit_cache::replayable_diagnostics`]).
+/// ([`crate::frontend_diagnostics::capture`]).
 /// `key_material_len` is the length of the canonical key material [`unit_key`] already built: it
 /// contains the unit's full source and every dependency interface it was checked against, which is
 /// what the retained summary and MIR are derived from.
