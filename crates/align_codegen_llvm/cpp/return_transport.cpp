@@ -15,6 +15,7 @@
 #include "llvm/Analysis/OptimizationRemarkEmitter.h"
 #include "llvm/Analysis/CFG.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
@@ -941,6 +942,62 @@ bool splitTaggedResultLoads(Module &M, std::string &Error) {
   return true;
 }
 
+// LLVM splits a load and store of an aggregate into its scalars before it looks
+// for block copies. Compile time and code then grow faster than the size.
+// Emit the block copy here when the load has no other use.
+void copyLargeAggregates(Module &M) {
+  const DataLayout &DL = M.getDataLayout();
+  for (Function &F : M) for (BasicBlock &B : F)
+    for (Instruction &I : make_early_inc_range(B)) {
+      auto *Store = dyn_cast<StoreInst>(&I);
+      auto *Load = Store ? dyn_cast<LoadInst>(Store->getValueOperand()) : nullptr;
+      if (!Load || !Load->getType()->isAggregateType() || !Store->isSimple() ||
+          !Load->isSimple() || !Load->hasOneUse() || Load->getParent() != &B)
+        continue;
+      TypeSize Size = DL.getTypeStoreSize(Load->getType());
+      if (Size.isScalable() || Size.getFixedValue() <= 64) continue;
+      Value *To = Store->getPointerOperand(), *From = Load->getPointerOperand();
+      const Value *Source = getUnderlyingObject(From);
+      // A lifetime marker for another object leaves the source unchanged.
+      auto IsElsewhere = [&](const IntrinsicInst &Marker) {
+        const Value *Slot = Marker.getArgOperand(Marker.arg_size() - 1);
+        return Slot != Source && isa<AllocaInst>(Slot) &&
+               isa<AllocaInst, Argument, GlobalVariable>(Source);
+      };
+      IntrinsicInst *End = nullptr;
+      bool Unchanged = true;
+      for (Instruction *Next = Load->getNextNode(); Next != Store && Unchanged;
+           Next = Next->getNextNode()) {
+        auto *Marker = dyn_cast<IntrinsicInst>(Next);
+        if (Marker && Marker->isLifetimeStartOrEnd()) {
+          if (IsElsewhere(*Marker)) continue;
+          Unchanged = !End && Marker->getIntrinsicID() == Intrinsic::lifetime_end &&
+                      Marker->getArgOperand(Marker->arg_size() - 1) == Source;
+          End = Marker;
+        } else {
+          Unchanged = !Next->mayWriteToMemory() && Next->willReturn();
+        }
+      }
+      if (!Unchanged) continue;
+      // The source must stay alive until the copy.
+      if (End) End->moveAfter(Store);
+      auto Whole = [&](Value *Pointer) {
+        auto *Slot = dyn_cast<AllocaInst>(Pointer);
+        return Slot && Slot->getAllocatedType() == Load->getType() &&
+               !Slot->isArrayAllocation();
+      };
+      IRBuilder<> Builder(Store);
+      // Nothing can overlap part of a slot that the copy covers. Any other
+      // pair may overlap, as the load and store pair allowed.
+      if (Whole(To) || Whole(From))
+        Builder.CreateMemCpy(To, Store->getAlign(), From, Load->getAlign(), Size);
+      else
+        Builder.CreateMemMove(To, Store->getAlign(), From, Load->getAlign(), Size);
+      Store->eraseFromParent();
+      Load->eraseFromParent();
+    }
+}
+
 bool normalize(Module &M, TargetMachine &TM, ArrayRef<LLVMValueRef> Owned,
                std::string &Error) {
   if (M.getDataLayout() != TM.createDataLayout() ||
@@ -1306,6 +1363,7 @@ bool normalize(Module &M, TargetMachine &TM, ArrayRef<LLVMValueRef> Owned,
   }
   if (!normalizeParameters(M, TM, ParameterOwners, Error)) return false;
   if (!splitTaggedResultLoads(M, Error)) return false;
+  copyLargeAggregates(M);
   // Source-owned markers are invocation-local and never enter bitcode/cache.
   for (Function &F : M) for (BasicBlock &B : F) for (Instruction &I : B)
     if (auto *Call = dyn_cast<CallBase>(&I)) {

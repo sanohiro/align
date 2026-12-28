@@ -732,11 +732,12 @@ attributes #0 = { "align.program.parameters" }
                 .contains("module and target return context disagree")
         );
         assert_eq!(module.print_to_string().to_string(), before);
-        for store in [
-            "store %Big %r, ptr %destination, align 8",
-            "store volatile %Big %r, ptr %local, align 8",
-            "call void @effect()\n store %Big %r, ptr %local, align 8",
-            "%field = getelementptr { i64, %Big }, ptr %outer, i32 0, i32 1\n store %Big %r, ptr %field, align 8",
+        // The result always completes its own storage first. A block copy may then move it.
+        for (store, copied) in [
+            ("store %Big %r, ptr %destination, align 8", true),
+            ("store volatile %Big %r, ptr %local, align 8", false),
+            ("call void @effect()\n store %Big %r, ptr %local, align 8", false),
+            ("%field = getelementptr { i64, %Big }, ptr %outer, i32 0, i32 1\n store %Big %r, ptr %field, align 8", true),
         ] {
             let ctx = Context::create();
             let source = format!(
@@ -761,13 +762,11 @@ entry:
                 .map_err(|error| error.to_string())?;
             let text = module.print_to_string().to_string();
             assert!(
-                text.contains("load %Big, ptr %call.result.storage"),
-                "{text}"
-            );
-            assert!(
-                !text.contains("llvm.memcpy"),
+                text.contains("call void @make(ptr sret(%Big) align 8 captures(none) %call.result.storage)"),
                 "not a sole adjacent local materialization: {text}"
             );
+            assert_eq!(text.contains("load %Big, ptr %call.result.storage"), !copied, "{text}");
+            assert_eq!(text.contains("ptr align 8 %call.result.storage, i64 216"), copied, "{text}");
         }
         Ok(())
     }
@@ -835,6 +834,96 @@ entry:
         assert!(raw.contains("call.tag = load i8"), "{raw}");
         assert!(!raw.contains("llvm.lifetime.end.p0(i64 256"), "{raw}");
         assert!(module.verify().is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn large_aggregate_copies_become_block_copies_only_when_the_source_is_unchanged()
+    -> Result<(), String> {
+        const BIG: &str = "%Big = type { [9 x i64] }";
+        // (name, type, body, expected copy). Every body moves one value from %from to %to.
+        let cases = [
+            ("overlap", "%Big", "%v = load %Big, ptr %from, align 8
+  store %Big %v, ptr %to, align 8", Some("memmove")),
+            ("from_slot", "%Big", "call void @fill(ptr %slot)
+  %v = load %Big, ptr %slot, align 8
+  store %Big %v, ptr %to, align 8", Some("memcpy")),
+            ("to_slot", "%Big", "%v = load %Big, ptr %from, align 8
+  store %Big %v, ptr %slot, align 8
+  call void @fill(ptr %slot)", Some("memcpy")),
+            ("part_of_slot", "%Big", "call void @fill(ptr %wide)
+  %part = getelementptr i8, ptr %wide, i64 8
+  %v = load %Big, ptr %part, align 8
+  store %Big %v, ptr %wide, align 8
+  call void @fill(ptr %wide)", Some("memmove")),
+            ("source_ends", "%Big", "call void @fill(ptr %slot)
+  %v = load %Big, ptr %slot, align 8
+  call void @llvm.lifetime.end.p0(ptr %slot)
+  store %Big %v, ptr %to, align 8", Some("memcpy")),
+            ("other_slot_restarts", "%Big", "%v = load %Big, ptr %from, align 8
+  call void @llvm.lifetime.end.p0(ptr %slot)
+  call void @llvm.lifetime.start.p0(ptr %slot)
+  store %Big %v, ptr %to, align 8
+  call void @fill(ptr %slot)", Some("memmove")),
+            ("source_restarts", "%Big", "call void @fill(ptr %slot)
+  %v = load %Big, ptr %slot, align 8
+  call void @llvm.lifetime.end.p0(ptr %slot)
+  call void @llvm.lifetime.start.p0(ptr %slot)
+  store %Big %v, ptr %to, align 8", None),
+            ("source_changes", "%Big", "%v = load %Big, ptr %from, align 8
+  store i64 7, ptr %from, align 8
+  store %Big %v, ptr %to, align 8", None),
+            ("call_between", "%Big", "%v = load %Big, ptr %from, align 8
+  call void @fill(ptr %from)
+  store %Big %v, ptr %to, align 8", None),
+            ("two_uses", "%Big", "%v = load %Big, ptr %from, align 8
+  store %Big %v, ptr %to, align 8
+  store %Big %v, ptr %slot, align 8
+  call void @fill(ptr %slot)", None),
+            ("volatile_load", "%Big", "%v = load volatile %Big, ptr %from, align 8
+  store %Big %v, ptr %to, align 8", None),
+            ("volatile_store", "%Big", "%v = load %Big, ptr %from, align 8
+  store volatile %Big %v, ptr %to, align 8", None),
+            ("other_block", "%Big", "%v = load %Big, ptr %from, align 8
+  br label %next
+next:
+  store %Big %v, ptr %to, align 8", None),
+            ("short", "[8 x i64]", "%v = load [8 x i64], ptr %from, align 8
+  store [8 x i64] %v, ptr %to, align 8", None),
+        ];
+        let tm = target()?;
+        for (name, ty, body, expected) in cases {
+            let ctx = Context::create();
+            let module = parse(
+                &ctx,
+                &format!(
+                    "{BIG}
+declare void @fill(ptr)
+declare void @llvm.lifetime.start.p0(ptr)
+declare void @llvm.lifetime.end.p0(ptr)
+define void @probe(ptr %from, ptr %to) {{
+  %slot = alloca %Big, align 8
+  %wide = alloca [2 x %Big], align 8
+  {body}
+  ret void
+}}
+"
+                ),
+            )?;
+            module.set_data_layout(&tm.get_target_data().get_data_layout());
+            module.set_triple(&tm.get_triple());
+            let owned: Vec<_> = module.get_functions().collect();
+            normalize(&module, &tm, &owned).map_err(|error| error.to_string())?;
+            let text = module.print_to_string().to_string();
+            for copy in ["memcpy", "memmove"] {
+                let call = format!("call void @llvm.{copy}.");
+                assert_eq!(text.contains(&call), expected == Some(copy), "{name}: {text}");
+            }
+            assert_eq!(text.contains(&format!("store {ty} %v")) || text.contains(&format!("store volatile {ty} %v")), expected.is_none(), "{name}: {text}");
+            if name == "source_ends" {
+                assert!(text.find("@llvm.memcpy") < text.find("call void @llvm.lifetime.end"), "{text}");
+            }
+        }
         Ok(())
     }
 

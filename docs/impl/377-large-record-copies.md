@@ -1,0 +1,64 @@
+# Block copies for large records
+
+Lowering moves a record with one aggregate load and one aggregate store.
+LLVM's first pass over a function splits that pair into one load, insert,
+extract and store per scalar. Its block-copy pass runs later and no longer
+sees a pair. The cost is worst for long inline arrays: a function that only
+returns its 2,056-byte argument took 7.4 s to compile and 96 KB of code.
+Records that hold several fixed columns and return by value have this shape.
+
+After the return and parameter transport has settled
+([Plan 71](71-aggregate-layout-transport-drop-state-plan.md)), replace such a
+pair with a block copy at the store. Take it only when:
+
+* the value is an aggregate of more than 64 bytes with a fixed size;
+* the store is the only use of the load, in the same block;
+* neither access is volatile or atomic;
+* nothing between them writes memory or may fail to return. Lifetime markers
+  of another local slot do not count as writes. One end marker of the source
+  slot moves behind the copy.
+
+Emit `memcpy` when the source or the destination is a whole local slot of the
+copied type, because the other side is then the same slot or a disjoint one.
+Otherwise emit `memmove`: a load and store pair may overlap.
+
+## Closure matrix
+
+| Boundary | Rule and owner |
+| --- | --- |
+| Value semantics | The copy reads the source at the store. Every write, call and restart of the source slot in between refuses. Owners `large_aggregate_copies_become_block_copies_only_when_the_source_is_unchanged` and `struct_by_value::long_records_keep_value_semantics`, on both sides of the size limit. |
+| Result transport | A call still completes its own storage first and writes a destination directly only under the Plan 71 proof. Owner `target_mismatch_and_nonlocal_materialization_do_not_guess`. |
+| Ownership and control | No change to MIR, moves, nulling, Drop, evaluation order, layout or ABI. |
+| Refusal | An unmatched pair keeps its load and store. |
+
+## Decision
+
+Keep it. Apple M1, macOS arm64, LLVM 22, baseline CPU, release profile,
+runtime LTO off. The baseline is this branch before the change.
+
+| Object | Compile before | after | Text before | after |
+| --- | ---: | ---: | ---: | ---: |
+| return a 2,056-byte argument | 7.37 s | 0.47 s | 96,480 | 112 |
+| return an 8,200-byte argument | 2.67 s | 0.03 s | 37,064 | 120 |
+| four 72-word columns filled, returned, read | 0.29 s | 0.05 s | 2,560 | 696 |
+| align-media `vace` | | | 160,040 | 155,664 |
+| align-llm `safetensors` | | | 96,532 | 92,156 |
+
+A recursive helper that takes and returns a record by value and changes one
+word, nanoseconds per call, median of 14 alternating processes with equal
+results:
+
+| Record | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| 72 bytes | 5.21 | 5.19 | 0% |
+| 128 bytes | 6.50 | 5.75 | −12% |
+| 192 bytes | 10.00 | 6.89 | −31% |
+| 264 bytes | 17.41 | 10.05 | −42% |
+| 512 bytes | 39.39 | 16.28 | −59% |
+| 1,152 bytes | 101.98 | 34.04 | −67% |
+
+Limits of 0, 33, 65 and 129 bytes gave the two consumer objects within 260
+bytes of each other. The limit leaves short records to register promotion.
+
+Not covered: a payload placed into a tagged union is still built as one
+value. Other targets were not measured.

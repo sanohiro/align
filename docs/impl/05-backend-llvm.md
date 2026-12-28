@@ -65,6 +65,9 @@ have explicit omitted mappings and synthesize their valueless/empty result
 without storage. There is no niche representation. Plan 71 owns the representation,
 transport and cleanup contract and its regression matrix.
 
+A record of more than 64 bytes that is only loaded and stored moves as one
+block copy ([Plan 377](377-large-record-copies.md)).
+
 ### Target-selected indirect results
 
 After ordinary module formation and verification, the shared emission path

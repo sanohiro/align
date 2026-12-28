@@ -287,3 +287,46 @@ fn main() -> i32 = probe(10) as i32
         "only final records remain: {ir}"
     );
 }
+
+/// Long records move with block copies (Plan 377). Each move must read its source before a later
+/// write to it: a swap, a call result assigned over its own argument, and overlapping fields.
+#[test]
+fn long_records_keep_value_semantics() {
+    if !backend_available() {
+        return;
+    }
+    for length in [7, 8, 9, 40, 700] {
+        let ones = vec!["1"; length].join(", ");
+        let twos = vec!["2"; length].join(", ");
+        let source = format!(
+            "Record {{ id: i64, values: [i64; {length}] }}\n\
+             Pair {{ left: Record, right: Record }}\n\
+             fn same(value: Record) -> Record {{ return value }}\n\
+             fn next(value: Record) -> Record {{\n\
+             \x20 mut out := value\n\
+             \x20 out.id = value.id + 1\n\
+             \x20 out.values[0] = value.values[{length} - 1] + 10\n\
+             \x20 return out\n\
+             }}\n\
+             fn swap(value: Pair) -> Pair = Pair {{ left: value.right, right: value.left }}\n\
+             fn main() -> i32 {{\n\
+             \x20 mut a := Record {{ id: 1, values: [{ones}] }}\n\
+             \x20 mut b := Record {{ id: 2, values: [{twos}] }}\n\
+             \x20 saved := a\n\
+             \x20 a = b\n\
+             \x20 b = saved\n\
+             \x20 if a.id != 2 || b.id != 1 || a.values.sum() != {length} * 2 || b.values.sum() != {length} {{ return 1 }}\n\
+             \x20 a = next(a)\n\
+             \x20 a = same(a)\n\
+             \x20 if a.id != 3 || a.values[0] != 12 || a.values[{length} - 1] != 2 || saved.values[0] != 1 {{ return 2 }}\n\
+             \x20 mut pair := swap(Pair {{ left: a, right: b }})\n\
+             \x20 pair.left = pair.right\n\
+             \x20 pair.right = b\n\
+             \x20 if pair.left.id != 3 || pair.left.values[0] != 12 || pair.right.id != 1 || pair.right.values.sum() != {length} {{ return 3 }}\n\
+             \x20 return 42\n\
+             }}\n"
+        );
+        let output = build_and_run(&format!("long-records-{length}"), &source);
+        assert_eq!(output.status.code(), Some(42), "{length}: {}", String::from_utf8_lossy(&output.stderr));
+    }
+}
