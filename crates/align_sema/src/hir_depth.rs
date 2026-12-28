@@ -44,8 +44,9 @@ pub(crate) enum CloneEvent<'a> {
     RecordExit { id: usize },
 }
 
+/// Statement and expression boundaries in a checked function body.
 #[derive(Clone, Copy)]
-pub(crate) enum BodyEvent<'a> {
+pub enum BodyEvent<'a> {
     StmtEnter(&'a Stmt),
     StmtExit(&'a Stmt),
     ExprEnter(&'a Expr),
@@ -1531,7 +1532,8 @@ pub fn direct_expr_children(root: &Expr) -> Vec<&Expr> {
     children
 }
 
-pub(crate) fn body_events(root: &Block) -> Vec<BodyEvent<'_>> {
+/// Walk every syntactic occurrence, including captures and unreachable code.
+pub fn body_events(root: &Block) -> Vec<BodyEvent<'_>> {
     let mut events = Vec::new();
     let valid = walk_body_records(
         BodyRecord::Block(root),

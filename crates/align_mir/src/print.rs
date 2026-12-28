@@ -663,6 +663,7 @@ fn rvalue_str(rv: &Rvalue) -> String {
         Rvalue::BuilderWriteBool(b, v) => format!("builder_write_bool({}, {})", operand_str(b), operand_str(v)),
         Rvalue::BuilderWriteChar(b, c) => format!("builder_write_char({}, {})", operand_str(b), operand_str(c)),
         Rvalue::BuilderWriteFloat(b, x) => format!("builder_write_float({}, {})", operand_str(b), operand_str(x)),
+        Rvalue::BuilderWritePair(b, s1, s2) => format!("builder_write_pair({}, {}, {})", operand_str(b), operand_str(s1), operand_str(s2)),
         Rvalue::BuilderWriteStrIntStr(b, s1, n, s2) => format!(
             "builder_write_str_int_str({}, {}, {}, {})",
             operand_str(b),

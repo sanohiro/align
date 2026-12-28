@@ -25,7 +25,7 @@ mod replay_clone;
 mod task_wait;
 mod known_bits;
 pub use hir_depth::{
-    MAX_CHECKED_HIR_DEPTH, checked_hir_body_depth_is_valid, direct_expr_children,
+    BodyEvent, MAX_CHECKED_HIR_DEPTH, body_events, checked_hir_body_depth_is_valid, direct_expr_children,
 };
 mod type_layout;
 pub use type_layout::{TypeLayoutCache, ty_abi_layout};

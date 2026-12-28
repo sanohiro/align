@@ -7217,6 +7217,7 @@ impl<'a> XmlAccessAnalyzer<'a> {
             | Rvalue::BuilderWriteBool(..)
             | Rvalue::BuilderWriteChar(..)
             | Rvalue::BuilderWriteFloat(..)
+            | Rvalue::BuilderWritePair(..)
             | Rvalue::BuilderWriteStrIntStr(..)
             | Rvalue::TemplateHtmlWrite { .. }
             | Rvalue::TemplateHtmlRaw { .. }
@@ -9692,7 +9693,7 @@ fn builder_read_action(value: &Rvalue) -> Option<(BuilderReadAction, &Operand)> 
         Rvalue::BuilderToString(builder) | Rvalue::ArrayBuilderBuild { builder } => (Retire, builder),
         Rvalue::BuilderWriteStr(builder, _) | Rvalue::BuilderWriteInt(builder, _)
         | Rvalue::BuilderWriteBool(builder, _) | Rvalue::BuilderWriteChar(builder, _)
-        | Rvalue::BuilderWriteFloat(builder, _) | Rvalue::BuilderWriteStrIntStr(builder, ..)
+        | Rvalue::BuilderWriteFloat(builder, _) | Rvalue::BuilderWritePair(builder, ..) | Rvalue::BuilderWriteStrIntStr(builder, ..)
         | Rvalue::ArrayBuilderPush { builder, .. } | Rvalue::ArrayBuilderPushStr { builder, .. }
         | Rvalue::ArrayBuilderAppend { builder, .. } => (Change, builder),
         _ => return None,

@@ -238,9 +238,13 @@ impl BufferStorage {
             crate::panic_abort("buffer allocation failed");
         }
     }
+    #[inline]
     pub(super) fn extend_from_slice(&mut self, bytes: &[u8]) {
-        self.reserve(bytes.len());
-        // SAFETY: reserve proved the full suffix fits; a live slice cannot overlap an exclusive
+        // Fixed-width puts usually fit. Keep growth out of that path.
+        if bytes.len() > self.capacity - self.len {
+            self.reserve(bytes.len());
+        }
+        // SAFETY: spare capacity or reserve proved the suffix fits. A live slice cannot overlap an exclusive
         // owner. The native append entrypoint routes raw aliases through a snapshot or offset.
         unsafe {
             core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.writable.add(self.len), bytes.len())

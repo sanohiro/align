@@ -10526,7 +10526,7 @@ fn stack_header_plan(f: &Function) -> StackHeaderPlan {
                         | Rvalue::BuilderToString(b) | Rvalue::BuilderLen(b) | Rvalue::BuilderBytes(b) => {
                             allow_loaded(b, &load_defs, &owner, &mut allowed_loads, &mut bad)
                         }
-                        Rvalue::BuilderWriteStrIntStr(b, _, _, _) => {
+                        Rvalue::BuilderWritePair(b, ..) | Rvalue::BuilderWriteStrIntStr(b, _, _, _) => {
                             allow_loaded(b, &load_defs, &owner, &mut allowed_loads, &mut bad)
                         }
                         Rvalue::WriterWriteBuilder(_, b) | Rvalue::FsWriteFileBuilder { builder: b, .. } => {
@@ -16995,6 +16995,15 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 };
                 self.builder
                     .build_call(self.runtime(RuntimeKey::BuilderWriteInt), &[b, wide.into()], "")
+                    .map_err(|e| self.err(e))?;
+                return Ok(None);
+            }
+            Rvalue::BuilderWritePair(bld, s1, s2) => {
+                let b = self.operand(bld)?.into();
+                let (p1, l1) = self.split_str(s1)?;
+                let (p2, l2) = self.split_str(s2)?;
+                self.builder
+                    .build_call(self.runtime(RuntimeKey::BuilderWritePair), &[b, p1.into(), l1.into(), p2.into(), l2.into()], "")
                     .map_err(|e| self.err(e))?;
                 return Ok(None);
             }

@@ -194,16 +194,79 @@ fn json_string_root_grammar_and_cleanup() -> Result<(), Box<dyn std::error::Erro
     Ok(())
 }
 
+#[test]
+fn json_decode_array_inline_and_spill_bytes() -> Result<(), Box<dyn std::error::Error>> {
+    for (tag, token, element) in [
+        (0x101, "true", vec![1]),
+        (0x204, "-1.5", (-1.5_f32).to_le_bytes().to_vec()),
+        (0x208, "1.25", 1.25_f64.to_le_bytes().to_vec()),
+        (1, "255", vec![255]),
+        (0x10002, "-257", (-257_i16).to_le_bytes().to_vec()),
+        (4, "65537", 65537_u32.to_le_bytes().to_vec()),
+        (8, "18446744073709551615", u64::MAX.to_le_bytes().to_vec()),
+    ] {
+        let boundary = 32 / element.len();
+        for n in [boundary, boundary + 1] {
+            let array = format!("[ {} ]", vec![token; n].join(", "));
+            let mut output = AlignStr { ptr: core::ptr::null(), len: 0 };
+            for (text, expected) in [(format!("{array} x"), 1), (array, 0)] {
+                let status = unsafe {
+                    align_rt_json_decode_array(text.as_ptr(), i64::try_from(text.len())?, tag, &mut output)
+                };
+                assert_eq!(status, expected);
+                if status != 0 {
+                    assert!(output.ptr.is_null() && output.len == 0);
+                }
+            }
+            assert_eq!(output.len, i64::try_from(n)?);
+            let bytes = element.repeat(n);
+            assert_eq!(unsafe { safe_slice(output.ptr, i64::try_from(bytes.len())?) }, bytes);
+            unsafe { align_rt_free(output.ptr.cast_mut()) };
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "alloc-count")]
+fn json_array_inline_staging() -> Result<(), Box<dyn std::error::Error>> {
+    for (tag, input, count) in [
+        (0x810, br#"["a","b","c","d"]"#.as_slice(), 4),
+        (0x810, br#"["a","b","c","d","e"]"#, 5),
+        (0x10008, b"[1,2,3,4]", 4),
+        (0x10008, b"[1,2,3,4,5]", 5),
+    ] {
+        let mut out = AlignStr { ptr: core::ptr::null(), len: 0 };
+        let before = global_alloc_count();
+        let status = unsafe {
+            align_rt_json_decode_array(input.as_ptr(), i64::try_from(input.len())?, tag, &mut out)
+        };
+        assert_eq!(global_alloc_count() - before, u64::from(count > 4));
+        assert_eq!((status, out.len), (0, count));
+        if tag == 0x810 {
+            for text in unsafe { safe_slice(out.ptr.cast::<AlignStr>(), count) } {
+                unsafe { align_rt_free(text.ptr.cast_mut()) };
+            }
+        } else {
+            assert_eq!(unsafe { safe_slice(out.ptr.cast::<i64>(), count) }, &(1..=count).collect::<Vec<_>>());
+        }
+        unsafe { align_rt_free(out.ptr.cast_mut()) };
+    }
+    Ok(())
+}
+
 #[cfg(feature = "alloc-count")]
 #[test]
 fn json_string_array_root_grammar_and_cleanup() -> Result<(), Box<dyn std::error::Error>> {
     let Some(_isolated) = crate::allocation_test::enter() else {
         return Ok(());
     };
+    // The requested-live map uses Rust allocations. Check staging before activating it.
+    json_array_inline_staging()?;
     align_rt_requested_live_reset();
     let success: &[(&[u8], &[&[u8]])] = &[
         (b"[]", &[]),
         (b" \n[\"\"]\t", &[b""]),
+        (br#"["a","b","","c","d"]"#, &[b"a", b"b", b"", b"c", b"d"]),
         (
             "[\"が\",\"voice\",\"が\"]".as_bytes(),
             &["が".as_bytes(), b"voice", "が".as_bytes()],
@@ -265,6 +328,7 @@ fn json_string_array_root_grammar_and_cleanup() -> Result<(), Box<dyn std::error
         (br#"[7]"#, 0),
         (br#"["a",7]"#, 1),
         (br#"["a","b",null]"#, 2),
+        (br#"["a","b","c","d","e",null]"#, 5),
         (br#"["a",[]]"#, 1),
         (br#"["a",{}]"#, 1),
         (br#"["a" "b"]"#, 1),

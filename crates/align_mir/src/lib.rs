@@ -24,6 +24,7 @@ pub mod byte_ranges;
 pub mod byte_prepare;
 mod cold;
 mod counted_builder;
+mod text_batch;
 #[macro_use]
 mod operand_inputs;
 pub mod loop_facts;
@@ -39,6 +40,7 @@ mod socket_observation;
 mod query_meta_layout;
 pub use query_meta_layout::QueryMetaTypes;
 mod runtime_key;
+mod sort_reuse;
 mod source_shape;
 mod validate_hir;
 
@@ -1703,6 +1705,8 @@ pub enum Rvalue {
     BuilderWriteChar(Operand, Operand),
     /// `b.write_float(x)` — append an `f32`/`f64` (codegen picks the width). Yields unit.
     BuilderWriteFloat(Operand, Operand),
+    /// Two adjacent string writes to one builder. Yields unit.
+    BuilderWritePair(Operand, Operand, Operand),
     /// `b.write(s1); b.write_int(n); b.write(s2)` fused into one runtime call — the common
     /// `literal + int + literal` append sequence (e.g. a `reduce`-builder body). Operands are
     /// `(builder, str1, int, str2)`; codegen passes both `str`s as `ptr,len` and widens the int to
@@ -3886,6 +3890,10 @@ fn lower_program_unchecked_with_plans(
     // Function signature facts are immutable during MIR lowering. Materialize the shared table once
     // so lowering F functions does not deep-clone all T entries F times.
     let fn_types: Rc<[hir::FnTy]> = program.fn_types.clone().into();
+    let identity_keys = Rc::new(program.fns.iter()
+        .filter(|f| sort_reuse::identity_key(f))
+        .map(|f| f.name.clone())
+        .collect());
     let named_return_cleanup = Rc::new(
         program
             .fns
@@ -3987,6 +3995,7 @@ fn lower_program_unchecked_with_plans(
             &program.enums,
             &program.tagged_types,
             &fn_types,
+            &identity_keys,
             &named_return_cleanup,
             &named_param_modes,
             &sqlite_callback_targets,
@@ -5399,12 +5408,13 @@ fn is_movable_stmt(s: &Stmt) -> bool {
     )
 }
 
-/// Peephole: fuse `b.write(str1); b.write_int(n); b.write(str2)` into one
-/// [`Rvalue::BuilderWriteStrIntStr`] runtime call, removing two per-element FFI boundaries from the
-/// builder hot path (the `reduce`-builder body). Narrow on purpose — only the `str,int,str` shape on
-/// one builder, with nothing but pure operand materialization between the three writes.
+/// Merge adjacent string writes. Prefer str/int/str whenever a pair would
+/// consume the first operand of the existing triplet optimization.
 fn fuse_builder_writes(f: &mut Function) {
     for block in &mut f.blocks {
+        if block.stmts.iter().filter(|s| matches!(s, Stmt::Let(_, Rvalue::BuilderWriteStr(..)))).nth(1).is_none() {
+            continue;
+        }
         let loads: std::collections::HashMap<ValueId, Slot> = block
             .stmts
             .iter()
@@ -5437,6 +5447,15 @@ fn fuse_builder_writes(f: &mut Function) {
             // Find the next `write_int` on the same builder, allowing only movable statements between.
             let int_idx = find_next_write(&block.stmts, i + 1, n, &loads, key1, WriteShape::Int);
             let Some((j, n_op)) = int_idx else {
+                if let Some((j, s2)) = find_next_write(&block.stmts, i + 1, n, &loads, key1, WriteShape::Str)
+                    && find_next_write(&block.stmts, j + 1, n, &loads, key1, WriteShape::Int).is_none()
+                    && let Stmt::Let(_, Rvalue::BuilderWriteStr(b2, _)) = &block.stmts[j]
+                {
+                    fused.push((j, Rvalue::BuilderWritePair(b2.clone(), s1, s2)));
+                    removed.push(i);
+                    i = j + 1;
+                    continue;
+                }
                 i += 1;
                 continue;
             };
@@ -5624,6 +5643,10 @@ struct BuilderCtx {
     /// Sema function-type facts used to make function-value and indirect-call signatures explicit
     /// in MIR. Kept behind the existing box to preserve recursive lowering stack headroom.
     fn_types: Rc<[hir::FnTy]>,
+    /// Checked, capture-free scalar identity closures in this unit.
+    identity_keys: Rc<std::collections::HashSet<String>>,
+    /// Named, single-use heap buffers whose only consumer is a direct sort.
+    sort_sources: std::collections::HashSet<Slot>,
     /// Producer-owned physical return facts for every named callable visible to this unit.
     named_return_cleanup: Rc<std::collections::HashMap<String, hir::ReturnCleanupAbi>>,
     /// Checked physical parameter modes for direct named calls.
@@ -6269,6 +6292,7 @@ fn lower_fn(
     enums: &[hir::EnumDef],
     tagged_types: &[hir::TaggedType],
     fn_types: &Rc<[hir::FnTy]>,
+    identity_keys: &Rc<std::collections::HashSet<String>>,
     named_return_cleanup: &Rc<std::collections::HashMap<String, hir::ReturnCleanupAbi>>,
     named_param_modes: &Rc<std::collections::HashMap<String, Vec<align_ast::ParamMode>>>,
     sqlite_callback_targets: &Rc<std::collections::HashMap<String, SqliteCallbackDescriptor>>,
@@ -6342,6 +6366,8 @@ fn lower_fn(
                 malformed: false,
             }),
             fn_types: Rc::clone(fn_types),
+            identity_keys: Rc::clone(identity_keys),
+            sort_sources: sort_reuse::single_use_sources(f),
             named_return_cleanup: Rc::clone(named_return_cleanup),
             named_param_modes: Rc::clone(named_param_modes),
             sqlite_callback_targets: Rc::clone(sqlite_callback_targets),
@@ -6379,7 +6405,7 @@ fn lower_fn(
     let tail = if counted_builder::lower(&mut b, f) {
         None // The closed factory emitted its complete return edge.
     } else {
-        lower_block(&mut b, &f.body)
+        text_batch::lower(&mut b, f)
     };
     if lowering_continues(&mut b) {
         // Fall-through end of the body: if the trailing value moves an owned local out (the
@@ -16750,6 +16776,12 @@ fn lower_array_collect(
         }
     }
 
+    // A named slot qualifies only for a direct sort at its sole use (doc-300).
+    let named_sort = matches!(source.kind, hir::ExprKind::Local(slot)
+        if b.ctx.sort_sources.contains(&slot))
+        && b.loops.is_empty() && stages.is_empty()
+        && matches!(kind, PreparedCollectKind::Collect)
+        && temp_free.is_none();
     // Unique-buffer donation (doc-10 §8.1 / doc-13 §8.5): when the source is a uniquely owned,
     // provably-dead heap temporary (`temp_free` present ⇒ a hidden owner guards its one release),
     // sitting outside any arena, over a scalar `{ptr,len}` buffer whose element layout is identical
@@ -16765,7 +16797,7 @@ fn lower_array_collect(
         arena_active: arena.is_some(),
         source: source.ty,
         output_element: elem,
-        source_is_unique_dead: temp_free.is_some(),
+        source_is_unique_dead: temp_free.is_some() || named_sort,
         has_struct_view: struct_view.is_some(),
         has_zip: zip.is_some(),
         stages,
@@ -16806,6 +16838,18 @@ fn lower_array_collect(
         }
     };
     b.push(Stmt::Let(out_ptr, alloc));
+
+    if donate && named_sort {
+        // All captures completed with the old owner still armed. Move the unchanged
+        // header into the result without emitting a self-copy loop.
+        let arr = b.fresh_value(source.ty);
+        b.push(Stmt::Let(arr, Rvalue::MakeDynArray {
+            ptr: Operand::Value(out_ptr),
+            len: bound,
+        }));
+        null_moved_source(b, source);
+        return (Operand::Value(arr), lowered_terminal_captures);
+    }
 
     // `acc` is the running output index (= final length); `iv` is the source index.
     let acc = b.new_slot(i64_ty());
@@ -18794,6 +18838,13 @@ fn lower_array_sort(
     order: SortOrder<'_>,
     terminal: &hir::Expr,
 ) -> Operand {
+    // Reuse the direct sort's comparisons and ping buffer instead of decorating each
+    // element with an identical key. Effectful and captured keys still run exactly once.
+    let order = match order {
+        SortOrder::Key { ref func, captures: [], key_ty }
+            if key_ty == elem && b.ctx.identity_keys.contains(func.as_str()) => SortOrder::Direct,
+        other => other,
+    };
     let terminal_captures = match &order {
         SortOrder::Direct => &[][..],
         SortOrder::Key { captures, .. } | SortOrder::Comparator { captures, .. } => *captures,
@@ -27946,6 +27997,8 @@ fn main() -> i32 {
                 dbg: None,
                 plans: None,
                 fn_types: Rc::from(Vec::<hir::FnTy>::new()),
+                identity_keys: Rc::new(std::collections::HashSet::new()),
+                sort_sources: std::collections::HashSet::new(),
                 named_return_cleanup: Rc::new(std::collections::HashMap::new()),
                 named_param_modes: Rc::new(std::collections::HashMap::new()),
                 sqlite_callback_targets: Rc::new(std::collections::HashMap::new()),
@@ -28105,6 +28158,7 @@ fn main() -> i32 = 0
                             | Rvalue::BuilderWriteBool(..)
                             | Rvalue::BuilderWriteChar(..)
                             | Rvalue::BuilderWriteFloat(..)
+                            | Rvalue::BuilderWritePair(..)
                             | Rvalue::BuilderWriteStrIntStr(..)
                     )
                 ),

@@ -74,6 +74,7 @@ struct Script {
     calls: Vec<&'static str>,
     writes: VecDeque<SocketCallOutcome>,
     output: Vec<u8>,
+    initial_body: Option<(usize, usize)>,
     flags: i32,
     sets: Vec<i32>,
     fail_get: bool,
@@ -133,6 +134,9 @@ impl HttpStreamWriteOps for Script {
         }
     }
     fn send_parts(&mut self, _: i32, parts: &[libc::iovec], flags: i32) -> SocketCallOutcome {
+        if self.output.is_empty() {
+            self.initial_body = parts.get(1).map(|part| (part.iov_base.addr(), part.iov_len));
+        }
         self.calls.push("write");
         if self.expire_after == Some("write") {
             self.expire_at = Some(self.clocks);
@@ -213,19 +217,26 @@ fn http_response_budget_partial_retry_head_and_mode_restoration() {
                     .into(),
                     ..Script::default()
                 };
-                assert_eq!(scripted(ctx, response(), i64::MAX, &mut script), 0);
-                assert_eq!(script.starts, 1);
                 let body = if method == "HEAD" { "" } else { "hello" };
                 let connection = if persistent {
                     ""
                 } else {
                     "Connection: close\r\n"
                 };
-                assert_eq!(
-                    script.output,
-                    format!("HTTP/1.1 200 OK\r\n{connection}Content-Length: 5\r\n\r\n{body}")
-                        .as_bytes()
-                );
+                let header = format!("HTTP/1.1 200 OK\r\n{connection}Content-Length: 5\r\n\r\n");
+                let builder = response();
+                let expected_body = builder.body.as_ref().filter(|_| method != "HEAD")
+                    .map(|bytes| (bytes.as_ptr().addr(), bytes.len()));
+                if expected_body.is_some() {
+                    // After the initial three bytes, resume across the head/body boundary.
+                    script.writes.push_back(SocketCallOutcome::returned(
+                        isize::try_from(header.len() - 3 + 2).unwrap(),
+                    ));
+                }
+                assert_eq!(scripted(ctx, builder, i64::MAX, &mut script), 0);
+                assert_eq!(script.starts, 1);
+                assert_eq!(script.initial_body, expected_body);
+                assert_eq!(script.output, format!("{header}{body}").as_bytes());
                 assert_eq!(
                     script.sets,
                     if darwin {

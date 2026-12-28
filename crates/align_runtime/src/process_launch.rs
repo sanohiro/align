@@ -1,7 +1,8 @@
 //! One parent-marshalled native launch path. Bootstrap performs no application callbacks.
 use super::process_live::{NativeChild, disjoint, valid_pointer};
 use super::{AL_INVALID, AL_TIMEOUT, Command, Writer, WriterSink, io_error_to_status};
-use std::ffi::{CString, OsString};
+use std::borrow::Cow;
+use std::ffi::{CString, OsStr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::sync::Mutex;
@@ -140,7 +141,7 @@ fn standard_output(
 }
 struct Prepared {
     argv: Vec<*const libc::c_char>,
-    environment: Vec<CString>,
+    environment: Vec<u8>,
     envp: Vec<*const libc::c_char>,
     candidates: Vec<CString>,
     #[cfg(target_os = "linux")]
@@ -150,19 +151,19 @@ struct Prepared {
 }
 impl Prepared {
     fn new(command: &Command) -> Result<Self, i32> {
-        let mut variables: Vec<(OsString, OsString)> = if command.env_clear {
-            Vec::new()
+        // Keep native inherited bytes and borrow validated overrides until packing.
+        let mut variables: Vec<(Cow<'_, OsStr>, Cow<'_, OsStr>)> = if command.env_clear {
+            Vec::with_capacity(command.env.len())
         } else {
-            std::env::vars_os().collect()
+            std::env::vars_os().map(|(k, v)| (Cow::Owned(k), Cow::Owned(v))).collect()
         };
         for (key, value) in &command.env {
-            let key = OsString::from(std::str::from_utf8(key.as_bytes()).map_err(|_| AL_INVALID)?);
-            let value =
-                OsString::from(std::str::from_utf8(value.as_bytes()).map_err(|_| AL_INVALID)?);
-            if let Some(entry) = variables.iter_mut().find(|(name, _)| *name == key) {
-                entry.1 = value;
+            let key = OsStr::new(std::str::from_utf8(key.as_bytes()).map_err(|_| AL_INVALID)?);
+            let value = OsStr::new(std::str::from_utf8(value.as_bytes()).map_err(|_| AL_INVALID)?);
+            if let Some(entry) = variables.iter_mut().find(|(name, _)| name.as_bytes() == key.as_bytes()) {
+                entry.1 = Cow::Borrowed(value);
             } else {
-                variables.push((key, value));
+                variables.push((Cow::Borrowed(key), Cow::Borrowed(value)));
             }
         }
         // Direct paths and retained images do not need PATH-search scratch.
@@ -173,7 +174,7 @@ impl Prepared {
         } else {
             match variables
                 .iter()
-                .find(|(key, _)| key == "PATH")
+                .find(|(key, _)| key.as_bytes() == b"PATH")
                 .map(|(_, value)| value.as_bytes().to_vec())
             {
                 Some(value) => value,
@@ -192,16 +193,26 @@ impl Prepared {
                 }
             }
         };
-        let environment = variables
-            .into_iter()
-            .map(|(name, value)| {
-                let mut bytes = name.as_bytes().to_vec();
-                bytes.push(b'=');
-                bytes.extend_from_slice(value.as_bytes());
-                CString::new(bytes).map_err(|_| AL_INVALID)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut envp: Vec<_> = environment.iter().map(|entry| entry.as_ptr()).collect();
+        let size = variables.iter().try_fold(0_usize, |size, (name, value)| {
+            size.checked_add(name.as_bytes().len())?.checked_add(value.as_bytes().len())?.checked_add(2)
+        }).ok_or(AL_INVALID)?;
+        let mut environment = Vec::new();
+        environment.try_reserve_exact(size).map_err(|_| AL_INVALID)?;
+        let count = variables.len();
+        let mut envp = Vec::new();
+        envp.try_reserve_exact(count.checked_add(1).ok_or(AL_INVALID)?).map_err(|_| AL_INVALID)?;
+        for (name, value) in variables {
+            environment.extend_from_slice(name.as_bytes());
+            environment.push(b'=');
+            environment.extend_from_slice(value.as_bytes());
+            environment.push(0);
+        }
+        // Only derive pointers after the byte block is frozen. An extra separator
+        // would be an interior NUL, rejected just as in a standalone CString.
+        for entry in environment.split_inclusive(|byte| *byte == 0) {
+            if envp.len() == count { return Err(AL_INVALID); }
+            envp.push(entry.as_ptr().cast::<libc::c_char>());
+        }
         envp.push(core::ptr::null());
         let mut argv: Vec<_> = command.argv.iter().map(|entry| entry.as_ptr()).collect();
         argv.push(core::ptr::null());
@@ -383,8 +394,8 @@ fn launch_inner(command: &Command, capture: bool, force_group: bool, scoped: boo
     drop(stdin);
     drop(stdout);
     drop(stderr);
-    // Keep marshalled string allocations alive until after the native launch call.
-    debug_assert_eq!(prepared.envp.len(), prepared.environment.len() + 1);
+    // Prepared owns the packed bytes through the native launch call.
+    debug_assert_eq!(prepared.envp.len() == 1, prepared.environment.is_empty());
     if let Err(failure) = acquisition()
         .and_then(|()| handshake(&mut child, error_read.as_raw_fd(), command.timeout_ns))
     {
@@ -1117,6 +1128,25 @@ pub(crate) mod tests {
         }
     }
     #[test]
+    fn prepared_environment_block() {
+        let mut configuration = command("exit 0");
+        configuration.env_clear = true;
+        let empty = Prepared::new(&configuration).unwrap();
+        assert!(empty.environment.is_empty());
+        assert_eq!(empty.envp, [core::ptr::null()]);
+        for (name, value) in [("A", "old"), ("B", ""), ("A", "x=y"), ("C", "λ")] {
+            configuration.env.push((CString::new(name).unwrap(), CString::new(value).unwrap()));
+        }
+        let prepared = Prepared::new(&configuration).unwrap();
+        drop(configuration);
+        assert_eq!(prepared.environment, "A=x=y\0B=\0C=λ\0".as_bytes());
+        assert_eq!(prepared.envp.len(), 4);
+        for (ptr, offset) in prepared.envp.iter().zip([0, 6, 9]) {
+            assert_eq!(*ptr, prepared.environment[offset..].as_ptr().cast());
+        }
+        assert!(prepared.envp[3].is_null());
+    }
+    #[test]
     fn prepared_target_search_and_environment() {
         for (target, path, expected) in [
             ("/bin/sh", "a::/b", vec!["/bin/sh"]),
@@ -1133,7 +1163,7 @@ pub(crate) mod tests {
                 prepared.candidates.iter().map(|candidate| candidate.to_str().unwrap()).collect::<Vec<_>>(),
                 expected,
             );
-            assert_eq!(prepared.environment[0].as_bytes(), format!("PATH={path}").as_bytes());
+            assert_eq!(prepared.environment, format!("PATH={path}\0").as_bytes());
             assert_eq!(prepared.argv.len(), configuration.argv.len() + 1);
             assert_eq!(prepared.envp.len(), 2);
             assert_eq!(prepared.argv.last().copied(), Some(core::ptr::null()));
@@ -1179,6 +1209,20 @@ pub(crate) mod tests {
         let before = super::super::global_alloc_count();
         std::hint::black_box(vec![17_u8; 64]);
         assert!(super::super::global_alloc_count() > before, "allocator probe is active");
+        let mut counts = [0; 2];
+        for (count, n) in counts.iter_mut().zip([1, 128]) {
+            let mut configuration = command("exit 0");
+            configuration.env_clear = true;
+            for i in 0..n {
+                configuration.env.push((CString::new(format!("VAR_{i}")).unwrap(), c"value".to_owned()));
+            }
+            let before = super::super::global_alloc_count();
+            let prepared = std::hint::black_box(Prepared::new(&configuration).unwrap());
+            *count = super::super::global_alloc_count() - before;
+            assert_eq!(prepared.envp.len(), n + 1);
+            println!("prepared variables={n}: {count} Rust allocation/reallocation calls");
+        }
+        assert_eq!(counts[0], counts[1], "packing overrides must not allocate per entry");
         for image in [false, true] {
             if image && !cfg!(target_os = "linux") { continue; }
             let mut configuration = command("exit 0");
@@ -1193,7 +1237,7 @@ pub(crate) mod tests {
             let before = super::super::global_alloc_count();
             let prepared = std::hint::black_box(Prepared::new(&configuration).unwrap());
             let allocations = super::super::global_alloc_count() - before;
-            assert_eq!(prepared.environment[0].as_bytes(), format!("PATH={path}").as_bytes());
+            assert_eq!(prepared.environment, format!("PATH={path}\0").as_bytes());
             assert_eq!(prepared.argv.last().copied(), Some(core::ptr::null()));
             assert_eq!(prepared.envp.last().copied(), Some(core::ptr::null()));
             assert_eq!(prepared.candidates.len(), if image { 0 } else { 1 });
