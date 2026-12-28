@@ -257,6 +257,21 @@ fn definition_attribute_groups(ir: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+// Look at all function attributes, including the runtime helper definitions. The
+// only string the consuming compiler supplies in this suite is a fixed cost model
+// on the arm64 macOS baseline. A producer string (even another tune) still fails.
+fn check_target_attributes(target: &BuildTarget, ir: &str) {
+    let tuned = cfg!(all(target_arch = "aarch64", target_os = "macos"))
+        && matches!(target, BuildTarget::Baseline);
+    let groups = definition_attribute_groups(ir);
+    assert!(!groups.is_empty());
+    for (id, group) in groups {
+        let strings: Vec<_> = group.split_ascii_whitespace().filter(|attr| attr.contains('"')).collect();
+        let expected: &[&str] = if tuned { &[r#""tune-cpu"="apple-m1""#] } else { &[] };
+        assert_eq!(strings, expected, "{target:?}: unexpected string in group {id}: {group}");
+    }
+}
+
 // -- Gate 1: positive IR-shape (both directions) ------------------------------------------------
 
 #[test]
@@ -470,9 +485,7 @@ fn rt_lto_guarded_bodies_meet_the_artifact_budget() {
     // P4 is checked after the production string-attribute shedder, the same stage consumed by
     // users. Keep one real merged-artifact observation beside the P3/P5 checks.
     let merged = ir("artifact_budget", GUARDED_KERNEL, &["counts"], false, true);
-    for (_, group) in definition_attribute_groups(&merged) {
-        assert!(!group.contains('"'), "merged guarded body kept a producer string attribute: {group}");
-    }
+    check_target_attributes(&BuildTarget::Baseline, &merged);
 }
 
 // -- Gate 4: attribute xor over all align_rt_* fns ----------------------------------------------
@@ -661,6 +674,56 @@ fn gate10_constant_predicate_chains_specialize() {
     }
 }
 
+#[test]
+fn gate11_single_use_predicates() {
+    use align_driver::Profile;
+    if !backend() {
+        return;
+    }
+    // Two independently exported callers retain two raw uses even if LLVM
+    // subsequently merges them. Neither should force a shared helper inline.
+    let single = "pub fn both(h: str, n: str) -> bool = h.starts_with(n) && h.ends_with(n) && h == n\n";
+    let shared = format!("{single}pub fn more(h: str, n: str) -> bool = h.ends_with(n) || h.starts_with(n)\n");
+    let asymmetric = "pub fn prefix(h: str, n: str) -> bool = h.starts_with(n) || h.eq_ignore_ascii_case(n)\n";
+    for (source, exports) in [
+        (single, vec!["both".to_string()]),
+        (asymmetric, vec!["prefix".to_string()]),
+        (shared.as_str(), vec!["both".to_string(), "more".to_string()]),
+    ] {
+        let mut sm = SourceMap::new();
+        let checked = check(&mut sm, "predicates", source);
+        assert!(!checked.diags.has_errors(), "{}", align_driver::format_diagnostics(&sm, &checked.diags));
+        let mir = lower_to_mir(&checked.hir);
+        let emit = |profile, opt, enabled| {
+            emit_llvm_ir(&mir, BuildTarget::Baseline, profile, opt, &exports, enabled).expect("predicate IR")
+        };
+        for profile in [Profile::Release, Profile::Fast, Profile::Dev, Profile::Small, Profile::Tiny] {
+            let raw = emit(profile, false, true);
+            let attrs = definition_attribute_groups(&raw);
+            for symbol in GUARDED_SYMBOLS {
+                let name = format!("@{symbol}(");
+                let definition = raw.lines().find(|l| l.starts_with("define ") && l.contains(&name)).unwrap();
+                let forced = attrs.iter().any(|(id, group)| {
+                    definition.split_whitespace().any(|arg| arg == id)
+                        && group.split_whitespace().any(|arg| arg == "alwaysinline")
+                });
+                let predicate = matches!(symbol, "align_rt_str_starts_with" | "align_rt_str_ends_with");
+                let expected = predicate && call_sites(&raw, symbol) == 1
+                    && matches!(profile, Profile::Release | Profile::Fast);
+                assert_eq!(forced, expected, "{profile:?} {exports:?} {definition}");
+            }
+        }
+        if source == single {
+            for enabled in [false, true] {
+                let out = emit(Profile::Release, true, enabled);
+                for symbol in ["align_rt_str_starts_with", "align_rt_str_ends_with"] {
+                    assert_eq!(call_sites(&out, symbol), usize::from(!enabled), "{symbol}");
+                }
+            }
+        }
+    }
+}
+
 // -- Gate 9: the merged module is target-independent, at every --target-cpu (#1069) -------------
 
 #[test]
@@ -668,11 +731,7 @@ fn gate9_merged_definitions_carry_no_producer_target_attributes() {
     if !backend() {
         return;
     }
-    // The strings `rustc` was observed to bake into `str_prims.bc`, named here only so a failure
-    // reads plainly. The assertion below is the general one: no string attribute at all.
-    let observed = ["target-cpu", "target-features", "tune-cpu", "probe-stack", "frame-pointer"];
     for target in cpu_matrix() {
-        let label = format!("{target:?}");
         for optimized in [false, true] {
             // Raw = the merged pre-opt module (bodies present, attrs shed); optimized = after O2,
             // where a surviving `probe-stack` would have propagated into the Align callers it was
@@ -685,21 +744,7 @@ fn gate9_merged_definitions_carry_no_producer_target_attributes() {
                 optimized,
                 /*rt_lto*/ true,
             );
-            for (id, group) in definition_attribute_groups(&out) {
-                for attr in observed {
-                    assert!(
-                        !group.contains(attr),
-                        "--target-cpu {label} (optimized={optimized}): a definition's attribute \
-                         group {id} still carries {attr:?}: {group}"
-                    );
-                }
-                assert!(
-                    !group.contains('"'),
-                    "--target-cpu {label} (optimized={optimized}): a definition's attribute group \
-                     {id} carries a string attribute, so a merged body did not inherit the \
-                     program's target machine: {group}"
-                );
-            }
+            check_target_attributes(&target, &out);
         }
     }
 }

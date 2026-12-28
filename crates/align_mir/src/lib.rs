@@ -23,6 +23,7 @@ pub mod byte_storage;
 pub mod byte_ranges;
 pub mod byte_prepare;
 mod cold;
+mod counted_builder;
 #[macro_use]
 mod operand_inputs;
 pub mod loop_facts;
@@ -6375,7 +6376,11 @@ fn lower_fn(
         }
     }
 
-    let tail = lower_block(&mut b, &f.body);
+    let tail = if counted_builder::lower(&mut b, f) {
+        None // The closed factory emitted its complete return edge.
+    } else {
+        lower_block(&mut b, &f.body)
+    };
     if lowering_continues(&mut b) {
         // Fall-through end of the body: if the trailing value moves an owned local out (the
         // function returns it), clear that local's slot and flag — the caller now owns the value —

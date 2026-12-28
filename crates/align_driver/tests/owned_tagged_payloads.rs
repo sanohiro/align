@@ -2388,3 +2388,112 @@ fn main() -> i32 {
         &per_unit.link_libs_union(), Profile::Release).unwrap();
     assert_owned_return_execution(&exe, "copied-scalar/per-unit", 234, "");
 }
+
+// Plan288. The same wide carrier crosses generic, branch, loop,
+// ownership, unit and cache boundaries. Keep a separate ABI control.
+const WIDE_LIBRARY: &str = r#"module packet
+
+pub Payload { flag: u8, words: [i64; 9], text: string }
+pub fn identity<T>(v: T) -> T = v
+pub fn create(i: i64) -> Result<Payload, i64> {
+    if i == 0 { return Err(77) }
+    flag: u8 := 12
+    return Ok(Payload { flag: flag, words: [i,2,3,4,5,6,7,8,i + 9], text: "packet".clone() })
+}
+pub fn unwrap(i: i64) -> Result<i64, i64> {
+    p := identity(create(i))?
+    return Ok((p.flag as i64) + p.words[0] + p.words[8] + p.text.len())
+}
+"#;
+const WIDE_APP: &str = r#"module main
+import packet
+fn nested(has: bool) -> Option<Result<packet.Payload, i64>> {
+    if has { return Some(packet.create(9)) }
+    return None
+}
+fn check_nested(has: bool) -> i64 {
+    value := packet.identity(nested(has)) else { return -2 }
+    inner := value else { return -1 }
+    return inner.words[8] + inner.text.len()
+}
+pub fn main() {
+    print(check_nested(false))
+    print(check_nested(true))
+    mut i := 0
+    mut last := packet.create(0)
+    loop {
+        if i == 4 { break }
+        last = packet.create(i)
+        result := packet.unwrap(i)
+        match result {
+            Ok(value) => print(value),
+            Err(code) => print(code),
+        }
+        i = i + 1
+    }
+    p := last else { return }
+    print(p.text)
+    print(p.words[8])
+}
+"#;
+
+#[test]
+#[cfg(unix)]
+fn wide_tagged_storage() {
+    owned_fixture::run("wide_tagged_storage", |_| {
+        if !backend_available() {
+            return;
+        }
+        let files = [("main.align", WIDE_APP), ("packet.align", WIDE_LIBRARY)];
+        let expected = "-2\n24\n77\n29\n31\n33\npacket\n12\n";
+        let verify = |out: std::process::Output| {
+            assert!(
+                out.status.success(),
+                "{:?}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(out.stdout, expected.as_bytes());
+        };
+        verify(build_and_run_multi("wide-tagged", &files, "main.align"));
+        let units = build_per_unit_multi("wide-tagged", &files, "main.align");
+        verify(units.link_and_run());
+        let proj = Proj::new("wide-tags", &files, "main.align");
+        let cache = proj.cache();
+        for phase in ["cold", "warm"] {
+            let build = thin_build(&proj, &cache, 1);
+            assert_eq!(build.all_hit(), phase == "warm");
+            let objects: Vec<_> = build.objs.iter().map(|p| p.as_path()).collect();
+            let exe = proj.dir.join(phase);
+            align_driver::link_objects(
+                &align_driver::CDriver::default(),
+                &objects,
+                &exe,
+                &build.link_libs,
+                align_driver::Profile::Release,
+            )
+            .unwrap();
+            verify(std::process::Command::new(exe).output().unwrap());
+        }
+    });
+}
+
+#[test]
+fn wide_tagged_export() {
+    if !backend_available() {
+        return;
+    }
+    let ir = emit_llvm_with_exports(
+        r#"pub Payload { flag: u8, words: [i64; 9] }
+pub fn pass(v: Result<Payload, i64>) -> Result<Payload, i64> = v
+"#,
+        &["pass"],
+    );
+    let exported = ir
+        .lines()
+        .find(|l| l.starts_with("define ") && l.contains("@pass("))
+        .unwrap();
+    assert!(exported.contains("sret("), "{exported}");
+    assert!(exported.contains("byval("), "{exported}");
+    assert_eq!(exported.matches("[10 x <8 x i8>]").count(), 2, "{exported}");
+}

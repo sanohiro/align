@@ -514,6 +514,31 @@ pub fn llvm_version() -> String {
 /// (`Profile::pipeline()`). Object emission and both inspection lenses use the
 /// same profile's [`Profile::codegen_opt_level`].
 fn create_target_machine(target: &BuildTarget, opt: OptimizationLevel) -> Result<TargetMachine, CodegenError> {
+    target_machine_and_tuning(target, opt).map(|(machine, _)| machine)
+}
+
+// This is a cost model, independent of ISA selection. It uses only resolved target inputs
+// present in every backend cache key. An explicit CPU equivalent to baseline must agree.
+fn portable_tuning(triple: &str, cpu: &str, features: &str) -> Option<&'static std::ffi::CStr> {
+    let mut parts = triple.split('-');
+    if cpu == "generic"
+        && features.is_empty()
+        && matches!(parts.next(), Some("arm64" | "aarch64"))
+        && parts.next() == Some("apple")
+        && parts.next().is_some()
+        && parts.next().is_none()
+        && target_identity::apple_platform(triple)?.canonical_os == "macosx"
+    {
+        Some(c"apple-m1")
+    } else {
+        None
+    }
+}
+
+fn target_machine_and_tuning(
+    target: &BuildTarget,
+    opt: OptimizationLevel,
+) -> Result<(TargetMachine, Option<&'static std::ffi::CStr>), CodegenError> {
     ensure_target_initialized()?;
     // The normalized identity, not LLVM's raw host default: the machine's triple is what every
     // module copies (`module.set_triple(&tm.get_triple())`) and what `LC_BUILD_VERSION` is derived
@@ -523,7 +548,7 @@ fn create_target_machine(target: &BuildTarget, opt: OptimizationLevel) -> Result
     let t = Target::from_triple(&triple)
         .map_err(|e| CodegenError::Target(format!("triple resolution: {e}")))?;
     let (cpu, features) = resolve_cpu_features(target, &triple_str.to_ascii_lowercase())?;
-    t.create_target_machine(
+    let tm = t.create_target_machine(
         &triple,
         &cpu,
         &features,
@@ -532,7 +557,16 @@ fn create_target_machine(target: &BuildTarget, opt: OptimizationLevel) -> Result
         RelocMode::PIC,
         CodeModel::Default,
     )
-    .ok_or_else(|| CodegenError::Target("failed to create TargetMachine".to_string()))
+    .ok_or_else(|| CodegenError::Target("failed to create TargetMachine".to_string()))?;
+    Ok((tm, portable_tuning(&triple_str, &cpu, &features)))
+}
+
+#[derive(Clone, Copy)]
+enum CodegenStage {
+    Final(Profile),
+    // The prelink cache intentionally excludes CPU and features. The backend tunes all
+    // definitions *after* import, with the consuming machine's scheduling model.
+    ThinPrelink(Profile),
 }
 
 /// Write the program as an object file.
@@ -565,13 +599,16 @@ fn build_program_module<'c>(
     ctx: &'c Context,
     program: &Program,
     target: &BuildTarget,
-    profile: Profile,
+    stage: CodegenStage,
     exports: &[String],
     rt_lto: Option<&[u8]>,
     scope: ModuleScope<'_>,
 ) -> Result<(Module<'c>, TargetMachine), CodegenError> {
     let module = ctx.create_module("align");
-    let tm = create_target_machine(target, profile.codegen_opt_level())?;
+    let profile = match stage {
+        CodegenStage::Final(profile) | CodegenStage::ThinPrelink(profile) => profile,
+    };
+    let (tm, tuning) = target_machine_and_tuning(target, profile.codegen_opt_level())?;
     // Probe the baked bitcode before deciding whether to skip curating the guarded declares.
     let rt_module = rt_lto.and_then(|bc| probe_rt_lto(ctx, bc));
     let runtime = build_module(
@@ -588,9 +625,16 @@ fn build_program_module<'c>(
         // On a datalayout mismatch `link_in_rt_lto` falls back on its own (loud diagnostic, guarded
         // declares re-curated, no merge) — see its doc comment; nothing left to do here either way.
         link_in_rt_lto(ctx, &module, rt, &runtime)?;
+        if matches!(profile, Profile::Release | Profile::Fast) {
+            inline_single_use_predicates(ctx, &module, &runtime);
+        }
     }
     // The raw IR lens and object path observe the same pre-optimization profile attributes.
-    apply_profile_attrs(ctx, &module, profile);
+    let tuning = match stage {
+        CodegenStage::Final(_) => tuning,
+        CodegenStage::ThinPrelink(_) => None,
+    };
+    apply_profile_attrs(ctx, &module, profile, tuning);
     Ok((module, tm))
 }
 
@@ -600,7 +644,7 @@ pub fn emit_object(program: &Program, out: &Path, target: &BuildTarget, profile:
         &ctx,
         program,
         target,
-        profile,
+        CodegenStage::Final(profile),
         exports,
         rt_lto,
         ModuleScope::Whole,
@@ -689,7 +733,7 @@ pub fn emit_test_object(
         &ctx,
         program,
         target,
-        profile,
+        CodegenStage::Final(profile),
         &[],
         rt_lto,
         ModuleScope::Test { roots: &roots },
@@ -720,7 +764,7 @@ pub fn emit_test_harness_object(
 
     let ctx = Context::create();
     let module = ctx.create_module("align.test.harness");
-    let tm = create_target_machine(target, profile.codegen_opt_level())?;
+    let (tm, tuning) = target_machine_and_tuning(target, profile.codegen_opt_level())?;
     let target_data = tm.get_target_data();
     module.set_data_layout(&target_data.get_data_layout());
     module.set_triple(&tm.get_triple());
@@ -1043,7 +1087,7 @@ pub fn emit_test_harness_object(
             "generated test harness failed LLVM verification: {error}"
         ))
     })?;
-    apply_profile_attrs(&ctx, &module, profile);
+    apply_profile_attrs(&ctx, &module, profile, tuning);
     write_object(&module, out, &tm, profile.pipeline())
 }
 
@@ -1074,7 +1118,7 @@ pub fn emit_object_pgo(
         &ctx,
         program,
         target,
-        profile,
+        CodegenStage::Final(profile),
         exports,
         rt_lto,
         ModuleScope::Whole,
@@ -1116,7 +1160,7 @@ pub fn emit_prelink_bc(
         &ctx,
         program,
         target,
-        profile,
+        CodegenStage::ThinPrelink(profile),
         exports,
         rt_lto,
         ModuleScope::Whole,
@@ -1353,7 +1397,7 @@ pub fn emit_function_prelink_bc(
         &ctx,
         &program,
         target,
-        profile,
+        CodegenStage::ThinPrelink(profile),
         &[],
         rt_lto,
         ModuleScope::Function {
@@ -1497,7 +1541,7 @@ pub fn emit_llvm_ir(program: &Program, target: &BuildTarget, profile: Profile,
     let (module, tm) = build_program_module(
         &ctx, program,
         target,
-        profile, exports,
+        CodegenStage::Final(profile), exports,
         rt_lto,
         ModuleScope::Whole,
     )?;
@@ -1747,7 +1791,7 @@ pub fn collect_opt_inspection(
     let inventory = math_visibility_inventory(program);
     let ctx = Context::create();
     let module = ctx.create_module("align");
-    let tm = create_target_machine(target, profile.codegen_opt_level())?;
+    let (tm, tuning) = target_machine_and_tuning(target, profile.codegen_opt_level())?;
 
     // Heap-box the sink so its address is stable while it is registered as the handler userdata.
     let mut sink: Box<Vec<String>> = Box::default();
@@ -1775,7 +1819,7 @@ pub fn collect_opt_inspection(
         ModuleScope::Whole,
     );
     let ran = built.and_then(|_| {
-        apply_profile_attrs(&ctx, &module, profile);
+        apply_profile_attrs(&ctx, &module, profile, tuning);
         run_opt_pipeline(&module, &tm, profile.pipeline())
     });
 
@@ -7491,10 +7535,27 @@ fn union_shape<'c>(
         let anchor = anchor.unwrap_or_else(|| payload_structs[0]);
         let bytes = u32::try_from(maximum_size)
             .map_err(|_| CodegenError::Lowering("tagged payload storage exceeds LLVM array limits".into()))?;
-        let storage = ctx.struct_type(
-            &[anchor.array_type(0).into(), ctx.i8_type().array_type(bytes).into()],
-            false,
-        );
+        // Large scalar byte arrays become thousands of independent results
+        // in SelectionDAG. Keep byte-wise freeze semantics (including padding)
+        // but let LLVM move naturally aligned groups together. Plan288.
+        let carrier = if bytes >= 64 && bytes.is_multiple_of(8) && maximum_align >= 8 {
+            let group = ctx.i8_type().vec_type(8);
+            if target_data.get_store_size(&group) == 8 && target_data.get_abi_size(&group) == 8
+                && target_data.get_abi_alignment(&group) <= maximum_align
+            {
+                group.array_type(bytes / 8)
+            } else {
+                ctx.i8_type().array_type(bytes)
+            }
+        } else {
+            ctx.i8_type().array_type(bytes)
+        };
+        let storage = ctx.struct_type(&[anchor.array_type(0).into(), carrier.into()], false);
+        if target_data.get_abi_size(&carrier) != maximum_size
+            || target_data.offset_of_element(&storage, 1) != Some(0)
+        {
+            return Err(CodegenError::Lowering("tagged payload byte extent disagrees with its variants".into()));
+        }
         if target_data.get_abi_alignment(&storage) != maximum_align {
             return Err(CodegenError::Lowering("tagged payload storage alignment disagrees with its anchor".into()));
         }
@@ -9616,6 +9677,27 @@ fn link_in_rt_lto<'c>(
         .map_err(|e| CodegenError::Target(format!("--rt-lto: merged module failed verification: {e}")))
 }
 
+/// Keep a cold dynamic prefix or suffix from retaining its own out-of-line
+/// copy when there is only one use. Count every IR use, including address
+/// uses. Leave shared helpers to LLVM's cost model (Plan282).
+fn inline_single_use_predicates(ctx: &Context, module: &Module<'_>, runtime: &RuntimeDeclarations) {
+    for key in [RuntimeKey::StrStartsWith, RuntimeKey::StrEndsWith] {
+        let Some(function) = runtime.physical_names.get(&key).and_then(|name| module.get_function(name)) else {
+            continue;
+        };
+        // A rejected artifact has only declarations. Use the captured typed
+        // handle's name even when LLVM had to uniquify it at declaration.
+        let loc = inkwell::attributes::AttributeLoc::Function;
+        if function.get_linkage() == Linkage::Internal && function.count_basic_blocks() != 0
+            && function.get_enum_attribute(loc, enum_kind_id("noinline")).is_none()
+            && function.as_global_value().as_pointer_value().get_first_use()
+                .is_some_and(|first| first.get_next_use().is_none())
+        {
+            add_enum_attr(ctx, function, loc, "alwaysinline");
+        }
+    }
+}
+
 /// Apply function attributes selected by the build `profile` to Align-generated definitions.
 /// `small` gets `optsize`; `tiny` gets `optsize` + `minsize` (`minsize` implies `optsize`, but clang
 /// `-Oz` emits both explicitly, so we do too). Release and fast mark only authenticated imported
@@ -9625,16 +9707,30 @@ fn link_in_rt_lto<'c>(
 /// Filters to definitions (`count_basic_blocks() > 0`), so it never touches a native declaration.
 /// Called on the object path (after `build_module`, before the opt pipeline);
 /// Raw IR and LLVM remarks use the same selected profile attributes.
-fn apply_profile_attrs<'c>(ctx: &'c Context, module: &Module<'c>, profile: Profile) {
+fn apply_profile_attrs<'c>(
+    ctx: &'c Context,
+    module: &Module<'c>,
+    profile: Profile,
+    tuning: Option<&std::ffi::CStr>,
+) {
     let size_names: &[&str] = match profile {
         Profile::Small => &["optsize"],
         Profile::Tiny => &["optsize", "minsize"],
         _ => &[],
     };
     let mandatory_import_inline = matches!(profile, Profile::Release | Profile::Fast);
+    // Producer attributes must already have been shed and verified. Stamp the same
+    // schedule on every local and merged body, never on an external declaration.
+    let tune_attr = tuning
+        .filter(|_| matches!(profile, Profile::Release | Profile::Fast))
+        .and_then(|cpu| cpu.to_str().ok())
+        .map(|cpu| ctx.create_string_attribute("tune-cpu", cpu));
     for f in module.get_functions() {
         if f.count_basic_blocks() == 0 {
             continue; // a declaration (`align_rt_*`, an extern) — never a profile-attr target
+        }
+        if let Some(attr) = tune_attr {
+            f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr);
         }
         for &name in size_names {
             add_enum_attr(ctx, f, inkwell::attributes::AttributeLoc::Function, name);
@@ -10550,6 +10646,12 @@ fn codec_load_needs_swap(bit_width: u32, byte_ordering: ByteOrdering) -> bool {
     bit_width > 8 && byte_ordering == ByteOrdering::BigEndian
 }
 
+/// Largest valid logical count. A zero stride still rejects negative counts.
+fn allocation_count_limit(stride: u64) -> u64 {
+    let max_bytes = i64::MAX.unsigned_abs();
+    max_bytes.checked_div(stride).unwrap_or(max_bytes)
+}
+
 impl<'c, 'a> FnGen<'c, 'a> {
     fn err(&self, e: impl std::fmt::Display) -> CodegenError {
         CodegenError::Lowering(e.to_string())
@@ -11356,27 +11458,24 @@ impl<'c, 'a> FnGen<'c, 'a> {
         Ok(self.builder.build_select(valid, count, zero, "chunks.count.selected").map_err(|e| self.err(e))?.into_int_value())
     }
 
-    /// Checked non-negative `a * b` for an allocator byte count. `umul.with.overflow` catches the
-    /// full-width wrap; the signed-negative checks reject a negative logical count and a product
-    /// above `i64::MAX`, which the signed allocator ABI would otherwise interpret as non-positive.
+    /// Only a nonnegative count up to the signed byte limit divided by the target
+    /// stride can fit. Interpreting a negative count as unsigned rejects it too.
     fn checked_allocation_mul(
         &self,
-        a: inkwell::values::IntValue<'c>,
-        b: inkwell::values::IntValue<'c>,
+        count: inkwell::values::IntValue<'c>,
+        stride: u64,
         name: &str,
     ) -> Result<inkwell::values::IntValue<'c>, CodegenError> {
-        let ty = a.get_type();
-        let agg = self
-            .call_overflow_intrinsic("llvm.umul.with.overflow", ty, a, b)?
-            .into_struct_value();
-        let product = self.builder.build_extract_value(agg, 0, name).map_err(|e| self.err(e))?.into_int_value();
-        let overflow = self.builder.build_extract_value(agg, 1, "alloc.mul.overflow").map_err(|e| self.err(e))?.into_int_value();
-        let a_negative = self.builder.build_int_compare(IntPredicate::SLT, a, ty.const_zero(), "alloc.count.negative").map_err(|e| self.err(e))?;
-        let product_negative = self.builder.build_int_compare(IntPredicate::SLT, product, ty.const_zero(), "alloc.product.negative").map_err(|e| self.err(e))?;
-        let invalid = self.builder.build_or(overflow, a_negative, "alloc.mul.invalid").map_err(|e| self.err(e))?;
-        let invalid = self.builder.build_or(invalid, product_negative, "alloc.mul.invalid").map_err(|e| self.err(e))?;
+        let ty = count.get_type();
+        if ty.get_bit_width() != 64 {
+            return Err(self.err("allocation count must be an i64"));
+        }
+        let limit = ty.const_int(allocation_count_limit(stride), false);
+        let invalid = self.builder
+            .build_int_compare(IntPredicate::UGT, count, limit, "alloc.count.too.large")
+            .map_err(|e| self.err(e))?;
         self.guard_allocation_size(invalid)?;
-        Ok(product)
+        self.builder.build_int_mul(count, ty.const_int(stride, false), name).map_err(|e| self.err(e))
     }
 
     /// Checked addition for an allocator byte count, including the alignment bump. Inputs are
@@ -11414,7 +11513,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
         let ty = len.get_type();
         let mut off = ty.const_zero();
         for j in 1..=field {
-            let adv = self.checked_allocation_mul(len, ty.const_int(sizes[j - 1], false), "coladv")?;
+            let adv = self.checked_allocation_mul(len, sizes[j - 1], "coladv")?;
             let sum = self.checked_allocation_add(off, adv, "colend")?;
             let align = sizes[j];
             off = if align > 1 {
@@ -15859,7 +15958,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 // not necessarily a power of two, so it cannot double as an allocator alignment).
                 let i64t = self.ctx.i64_type();
                 let elem_ty = self.llvm_type(*elem);
-                let elem_bytes = i64t.const_int(self.element_allocation_size(elem_ty), false);
+                let elem_bytes = self.element_allocation_size(elem_ty);
                 let elem_align = i64t.const_int(self.target_data.get_abi_alignment(&elem_ty) as u64, false);
                 let count_v = self.operand(count)?.into_int_value();
                 let bytes = self.checked_allocation_mul(count_v, elem_bytes, "bytes")?;
@@ -15872,8 +15971,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
             }
             Rvalue::HeapAllocBuf { count, elem } => {
                 // bytes = count * sizeof(elem); heap-allocate (freed by a later Drop).
-                let i64t = self.ctx.i64_type();
-                let elem_bytes = i64t.const_int(self.element_allocation_size(self.llvm_type(*elem)), false);
+                let elem_bytes = self.element_allocation_size(self.llvm_type(*elem));
                 let count_v = self.operand(count)?.into_int_value();
                 let bytes = self.checked_allocation_mul(count_v, elem_bytes, "bytes")?;
                 self.builder
@@ -15894,7 +15992,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 let last = sizes.len().checked_sub(1).ok_or_else(|| self.err("empty soa struct"))?;
                 let i64t = self.ctx.i64_type();
                 let last_off = self.soa_allocation_column_offset(len_v, &sizes, last)?;
-                let last_bytes = self.checked_allocation_mul(len_v, i64t.const_int(sizes[last], false), "lastcol")?;
+                let last_bytes = self.checked_allocation_mul(len_v, sizes[last], "lastcol")?;
                 let total = self.checked_allocation_add(last_off, last_bytes, "soabytes")?;
                 let max_align = sizes.iter().copied().max().unwrap_or(1);
                 self.builder
@@ -27233,7 +27331,7 @@ mod tests {
             &ctx,
             &program,
             &BuildTarget::Baseline,
-            Profile::Release,
+            CodegenStage::Final(Profile::Release),
             &[],
             None,
             ModuleScope::Whole,
@@ -29462,7 +29560,7 @@ fn main() -> i32 = 0
             &ctx,
             &partition_program,
             &BuildTarget::Baseline,
-            Profile::Release,
+            CodegenStage::ThinPrelink(Profile::Release),
             &[],
             None,
             ModuleScope::Function {
@@ -29904,7 +30002,7 @@ fn main() -> i32 = 0
                 &ctx,
                 &program,
                 &BuildTarget::Baseline,
-                Profile::Release,
+                CodegenStage::ThinPrelink(Profile::Release),
                 &[],
                 None,
                 ModuleScope::Function {
@@ -30836,7 +30934,7 @@ fn main() -> i32 = 0
     /// the function, the return, and a parameter.
     #[test]
     fn runtime_abi_rt_lto_merge_sheds_producer_string_attributes_everywhere() {
-        let program = mir("fn main() -> i32 = 0\n");
+        let program = mir(r#"fn main() -> i32 = if "aa".starts_with("a") && "aa".ends_with("a") { 1 } else { 0 }"#);
         let ctx = Context::create();
         let module = ctx.create_module("align");
         let tm = create_target_machine(&BuildTarget::Baseline, OptimizationLevel::Default).unwrap();
@@ -30890,9 +30988,22 @@ fn main() -> i32 = 0
             let value = call.try_as_basic_value().basic().expect("helper returns i32");
             builder.build_return(Some(&value)).unwrap();
             baked(function);
+            // Enum attributes survive the producer string sweep. They must
+            // stay compatible with the subsequent single-use selection.
+            add_enum_attr(&ctx, function, inkwell::attributes::AttributeLoc::Function, "noinline");
         }
 
         link_in_rt_lto(&ctx, &module, rt, &runtime).expect("the merge must succeed");
+
+        inline_single_use_predicates(&ctx, &module, &runtime);
+        assert!(module.verify().is_ok(), "runtime noinline must never conflict with alwaysinline");
+        for key in [RuntimeKey::StrStartsWith, RuntimeKey::StrEndsWith] {
+            let f = module.get_function(&runtime.physical_names[&key]).unwrap_or_else(|| panic!("missing {key:?}"));
+            let loc = inkwell::attributes::AttributeLoc::Function;
+            assert!(f.as_global_value().as_pointer_value().get_first_use().is_some());
+            assert!(f.get_enum_attribute(loc, enum_kind_id("noinline")).is_some());
+            assert!(f.get_enum_attribute(loc, enum_kind_id("alwaysinline")).is_none());
+        }
 
         let mut checked_helper = false;
         for function in module.get_functions() {
@@ -31246,7 +31357,7 @@ fn main() -> i32 = 0
         let module = ctx.create_module("align");
         let tm = create_target_machine(&BuildTarget::Baseline, OptimizationLevel::Default).unwrap();
         build_module(&ctx, &module, &program, &tm, None, &[], false, ModuleScope::Whole).unwrap();
-        apply_profile_attrs(&ctx, &module, profile);
+        apply_profile_attrs(&ctx, &module, profile, None);
 
         let optsize = inkwell::attributes::Attribute::get_named_enum_kind_id("optsize");
         let minsize = inkwell::attributes::Attribute::get_named_enum_kind_id("minsize");
@@ -31263,6 +31374,44 @@ fn main() -> i32 = 0
                 (name, is_decl, has_optsize, has_minsize, has_alwaysinline)
             })
             .collect()
+    }
+
+    #[test]
+    fn portable_tuning_keeps_the_isa_and_prelink_independent() -> Result<(), CodegenError> {
+        for triple in ["arm64-apple-macosx11.0", "aarch64-apple-macosx27.2"] {
+            assert_eq!(portable_tuning(triple, "generic", ""), Some(c"apple-m1"));
+            assert_eq!(portable_tuning(triple, "generic", "+sve"), None);
+            assert_eq!(portable_tuning(triple, "apple-m2", ""), None);
+        }
+        for triple in [
+            "arm64-apple-ios18.0", "arm64-apple-ios18.0-macabi", "arm64-apple-macosx11.0-macabi",
+            "arm64e-apple-macosx13.0", "aarch64-unknown-linux-gnu", "x86_64-apple-macosx14.0",
+        ] {
+            assert_eq!(portable_tuning(triple, "generic", ""), None, "{triple}");
+        }
+        let program = mir("fn main() { print(1) }\n");
+        for profile in [Profile::Dev, Profile::Release, Profile::Fast, Profile::Small, Profile::Tiny] {
+            for stage in [CodegenStage::Final(profile), CodegenStage::ThinPrelink(profile)] {
+                let ctx = Context::create();
+                let (module, tm) = build_program_module(
+                    &ctx, &program, &BuildTarget::Baseline, stage, &[], None, ModuleScope::Whole,
+                )?;
+                let expect_tune = cfg!(all(target_os = "macos", target_arch = "aarch64"))
+                    && matches!(stage, CodegenStage::Final(Profile::Release | Profile::Fast));
+                let loc = inkwell::attributes::AttributeLoc::Function;
+                for f in module.get_functions() {
+                    let attrs = runtime_abi::string_attribute_keys(f, loc);
+                    if expect_tune && f.count_basic_blocks() > 0 {
+                        assert_eq!(tm.get_cpu().to_str(), Ok("generic"));
+                        assert_eq!(attrs.len(), 1);
+                        assert!(f.get_string_attribute(loc, "tune-cpu").is_some());
+                    } else {
+                        assert!(attrs.is_empty(), "unexpected string on {:?}", f.get_name());
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -40586,7 +40735,7 @@ fn main() -> i32 = 0
         structs: Vec<StructDef>,
         optimized: bool,
         count_arg: bool,
-    ) -> String {
+    ) -> Result<String, CodegenError> {
         let mut program = Program::default();
         program.fns = vec![Function {
                 name: program_call(if count_arg { "allocation_probe" } else { "main" }),
@@ -40616,7 +40765,7 @@ fn main() -> i32 = 0
                 available_externally: false,
             }];
         program.structs = structs;
-        emit_llvm_ir(&program, &BuildTarget::Baseline, Profile::Release, optimized, &[], None).unwrap()
+        emit_llvm_ir(&program, &BuildTarget::Baseline, Profile::Release, optimized, &[], None)
     }
 
     fn function_body<'a>(ir: &'a str, name: &str) -> &'a str {
@@ -40739,23 +40888,47 @@ fn main() -> i32 = 0
     }
 
     #[test]
-    fn dynamic_allocation_sizes_are_checked_before_allocator_calls() {
+    fn allocation_count_limits_match_full_precision_products() {
+        let max = i64::MAX.unsigned_abs();
+        for stride in [0, 1, 2, 3, 4, 8, 16, 24, 64, max - 1, max, max + 1, u64::MAX] {
+            let limit = allocation_count_limit(stride);
+            for count in [0, 1, limit.saturating_sub(1), limit, limit.saturating_add(1), max, max + 1, u64::MAX] {
+                let valid = count <= max && u128::from(count) * u128::from(stride) <= u128::from(max);
+                assert_eq!(count <= limit, valid, "count bits {count}, stride {stride}");
+            }
+        }
+    }
+
+    #[test]
+    fn dynamic_allocation_sizes_are_checked_before_allocator_calls() -> Result<(), CodegenError> {
         let i64_ty = Ty::Int(IntTy { bits: 64, signed: true });
+        let malformed = allocation_case_ir(
+            Rvalue::HeapAllocBuf {
+                count: Operand::Const(Const::Int(3, Ty::Int(IntTy { bits: 32, signed: true }))),
+                elem: Ty::Str,
+            },
+            Ty::Box(Scalar::Str),
+            vec![],
+            false,
+            false,
+        );
+        assert!(matches!(malformed, Err(CodegenError::Lowering(_))));
         let dynamic = allocation_case_ir(
             Rvalue::HeapAllocBuf { count: Operand::Arg(0), elem: Ty::Str },
             Ty::Box(Scalar::Str),
             vec![],
             false,
             true,
-        );
-        assert!(dynamic.contains("@llvm.umul.with.overflow.i64"), "missing checked multiply:\n{dynamic}");
-        assert!(dynamic.contains("icmp slt i64 %0, 0"), "missing negative-count guard:\n{dynamic}");
+        )?;
+        let check = "icmp ugt i64 %0, 576460752303423487";
+        assert!(dynamic.contains(check), "missing unsigned limit for a 16-byte element:\n{dynamic}");
+        assert!(dynamic.contains("mul i64 %0, 16"), "wrong target stride:\n{dynamic}");
         assert!(dynamic.contains("@align_rt_alloc_size_fail"), "missing cold allocation failure:\n{dynamic}");
 
         let arena = arena_allocation_case_ir();
         let arena_name = encoded_program_symbol(&program_call("arena_allocation_probe"));
         let arena_body = function_body(&arena, &arena_name);
-        assert!(arena_body.contains("@llvm.umul.with.overflow.i64"), "arena allocation lacks checked multiply:\n{arena_body}");
+        assert!(arena_body.contains(check), "arena allocation lacks checked multiply:\n{arena_body}");
         assert!(arena_body.contains("@align_rt_alloc_size_fail"), "arena allocation lacks overflow failure:\n{arena_body}");
 
         let fit = i64::MAX as i128 / 16;
@@ -40765,7 +40938,7 @@ fn main() -> i32 = 0
             vec![],
             true,
             false,
-        );
+        )?;
         let fit_body = function_body(&fit_ir, "main");
         assert!(fit_body.contains("@align_rt_alloc(i64 9223372036854775792)"), "largest fitting str allocation changed:\n{fit_body}");
         assert!(!fit_body.contains("@align_rt_alloc_size_fail"), "largest fitting count must not fail:\n{fit_body}");
@@ -40776,7 +40949,7 @@ fn main() -> i32 = 0
             vec![],
             true,
             false,
-        );
+        )?;
         assert!(function_body(&over_ir, "main").contains("@align_rt_alloc_size_fail"), "one-over-limit must fail:\n{over_ir}");
 
         for count in [-1i128, 0] {
@@ -40786,7 +40959,7 @@ fn main() -> i32 = 0
                 vec![],
                 true,
                 false,
-            );
+            )?;
             let body = function_body(&out, "main");
             if count < 0 {
                 assert!(body.contains("@align_rt_alloc_size_fail"), "negative count must fail:\n{body}");
@@ -40807,7 +40980,10 @@ fn main() -> i32 = 0
         };
         let soa_dynamic = soa_allocation_case_ir(Operand::Arg(0), row.clone(), false);
         let soa_dynamic_body = function_body(&soa_dynamic, "soa_allocation_probe");
-        assert_eq!(soa_dynamic_body.matches("@llvm.umul.with.overflow.i64").count(), 2, "SoA allocation must check both column products:\n{soa_dynamic_body}");
+        for limit in [i64::MAX, i64::MAX / 8] {
+            assert!(soa_dynamic_body.contains(&format!("icmp ugt i64 %0, {limit}")),
+                "SoA allocation must check both column products:\n{soa_dynamic_body}");
+        }
         assert_eq!(soa_dynamic_body.matches("@llvm.uadd.with.overflow.i64").count(), 3, "SoA allocation must check column end, alignment bump, and total size:\n{soa_dynamic_body}");
 
         let soa = soa_allocation_case_ir(
@@ -40816,6 +40992,36 @@ fn main() -> i32 = 0
             true,
         );
         assert!(function_body(&soa, "main").contains("@align_rt_alloc_size_fail"), "SoA alignment bump overflow must fail:\n{soa}");
+        Ok(())
+    }
+
+    #[test]
+    fn wide_tagged_storage_preserves_extent_and_alignment() -> Result<(), String> {
+        let ctx = Context::create();
+        let tm = create_target_machine(&BuildTarget::Baseline, OptimizationLevel::Default)
+            .map_err(|e| e.to_string())?;
+        let data = tm.get_target_data();
+        for (size, anchor, grouped) in [(56, true, false), (64, false, false), (65, true, false),
+                                        (64, true, true), (80, true, true), (5184, true, true)] {
+            let byte = Scalar::Int(IntTy { bits: 8, signed: false });
+            let word = Scalar::Int(IntTy { bits: 64, signed: false });
+            let aligned = if anchor { vec![(word, ctx.i64_type().into())] } else { Vec::new() };
+            let shape = union_shape(
+                &ctx, ctx.i8_type().into(),
+                &[aligned, vec![(byte, ctx.i8_type().array_type(size).into())]], &data,
+            ).map_err(|e| e.to_string())?;
+            let fields = shape.body.get_field_types();
+            let storage = fields[1].into_struct_type();
+            let payload = storage.get_field_types()[1].into_array_type();
+            let align = if anchor { 8 } else { 1 };
+            assert_eq!(payload.get_element_type().is_vector_type(), grouped);
+            assert_eq!(data.get_abi_size(&payload), u64::from(size));
+            assert_eq!(data.get_abi_alignment(&storage), align);
+            assert_eq!(data.offset_of_element(&storage, 1), Some(0));
+            assert_eq!(data.offset_of_element(&shape.body, 1), Some(u64::from(align)));
+            assert_eq!(data.get_abi_size(&shape.body), u64::from(size.next_multiple_of(align) + align));
+        }
+        Ok(())
     }
 
     #[test]
@@ -42092,11 +42298,18 @@ fn main() -> i32 = 0
         // unwind tables, enables more inlining). Every Align-defined function carries it...
         let out = ir("fn sq(x: i64) -> i64 = x * x\nfn main() -> i32 = sq(7) as i32\n");
         // `sq` is a non-exported program fn → `internal` (M13 Slice 1); `main` is the C entry →
-        // external (no linkage word). Both still carry the `#0` nounwind attribute group.
+        // external (no linkage word). Resolve each function's own attribute group.
         let sq = encoded_program_symbol(&program_call("sq"));
-        assert!(out.contains(&format!("define internal i64 @\"{sq}\"(i64 %0) #0")));
-        assert!(out.contains("define i32 @main() #0"));
-        assert!(out.contains("attributes #0 = { nounwind }"));
+        assert!(out.contains(&format!("define internal i64 @\"{sq}\"(i64 %0) ")));
+        assert!(out.contains("define i32 @main() "));
+        let group = if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+            r#"{ nounwind "tune-cpu"="apple-m1" }"#
+        } else {
+            "{ nounwind }"
+        };
+        for symbol in [sq.as_str(), "main"] {
+            assert_eq!(definition_attr_group_of(&out, symbol), group, "{symbol}");
+        }
         // The runtime boundary is also nounwind: every Rust export aborts rather than unwinding
         // across its C ABI, and the per-symbol effects record now owns that universal promise.
         let out2 = ir("fn main() -> i32 {\n  print(1)\n  return 0\n}\n");
@@ -42853,22 +43066,22 @@ fn main() -> i32 = 0
     }
 
     fn attr_group_of_header(ir: &str, sym: &str, prefix: &str) -> String {
+        let plain = format!("@{sym}(");
+        let quoted = format!("@\"{sym}\"(");
         let header = ir
             .lines()
-            .find(|line| line.starts_with(prefix) && line.contains(&format!("@{sym}(")))
+            .find(|line| line.starts_with(prefix) && (line.contains(&plain) || line.contains(&quoted)))
             .unwrap_or_else(|| panic!("{prefix}header for {sym} not found:\n{ir}"));
-        let Some(n) = header
-            .rsplit('#')
-            .next()
-            .and_then(|s| s.split_whitespace().next())
-            .and_then(|s| s.parse::<u32>().ok())
-        else {
+        let Some(group) = header.split_ascii_whitespace().find(|token| token.starts_with('#')) else {
             return String::new();
         };
+        // The number is local to the module. Preserve all contents, including string
+        // attributes, and reject a dangling reference rather than treating it as absent.
+        let label = format!("attributes {group} = ");
         ir.lines()
-            .find(|l| l.starts_with(&format!("attributes #{n} = ")))
-            .unwrap_or("")
-            .to_string()
+            .find_map(|line| line.strip_prefix(&label))
+            .unwrap_or_else(|| panic!("missing attribute group for {header}"))
+            .to_owned()
     }
 
     #[test]

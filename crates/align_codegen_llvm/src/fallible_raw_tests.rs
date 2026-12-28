@@ -72,7 +72,7 @@ fn fallible_raw_native_result_and_malformed_mir() -> Result<(), String> {
     let program = tests::mir(SOURCE);
     let context = Context::create();
     let (module, machine) = build_program_module(&context, &program, &BuildTarget::Baseline,
-        Profile::Release, &[], None, ModuleScope::Whole).map_err(|e| e.to_string())?;
+        CodegenStage::Final(Profile::Release), &[], None, ModuleScope::Whole).map_err(|e| e.to_string())?;
     module.verify().map_err(|e| e.to_string())?;
     let runtime = module.get_function("align_rt_raw_try_alloc").ok_or("runtime function")?;
     assert_eq!(runtime.get_type().print_to_string().to_string(), "i32 (i64, ptr)");

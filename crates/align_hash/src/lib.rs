@@ -152,6 +152,22 @@ impl WyHashStream {
 
         let mut cursor = 0;
         while cursor < bytes.len() && self.processed + self.block_len < self.process_bytes {
+            // Complete split blocks in scratch first. A contiguous run of
+            // whole triples can then be mixed directly from the caller's
+            // window, with no per-block staging copy or boundary dispatch.
+            if self.block_len == 0 && self.processed < self.triple_bytes {
+                let available = (self.triple_bytes - self.processed).min(bytes.len() - cursor);
+                let (blocks, _) = bytes[cursor..cursor + available].as_chunks::<48>();
+                if !blocks.is_empty() {
+                    for block in blocks {
+                        self.mix_triple(block);
+                    }
+                    let used = blocks.len() * 48;
+                    cursor += used;
+                    self.advance(used);
+                    continue;
+                }
+            }
             let target = if self.processed < self.triple_bytes { 48 } else { 16 };
             let remaining_prefix = self.process_bytes - self.processed - self.block_len;
             let take = (target - self.block_len)
@@ -162,7 +178,13 @@ impl WyHashStream {
             self.block_len += take;
             cursor += take;
             if self.block_len == target {
-                self.process_block(target);
+                if target == 48 {
+                    let block = self.block;
+                    self.mix_triple(&block);
+                } else {
+                    self.seed = wymix(wyr8(&self.block) ^ WY_SECRET[1], wyr8(&self.block[8..]) ^ self.seed);
+                }
+                self.advance(target);
             }
         }
         true
@@ -212,20 +234,14 @@ impl WyHashStream {
         self.tail_len = keep + bytes.len();
     }
 
-    fn process_block(&mut self, size: usize) {
-        if size == 48 {
-            self.seed = wymix(wyr8(&self.block) ^ WY_SECRET[1], wyr8(&self.block[8..]) ^ self.seed);
-            self.see1 = wymix(
-                wyr8(&self.block[16..]) ^ WY_SECRET[2],
-                wyr8(&self.block[24..]) ^ self.see1,
-            );
-            self.see2 = wymix(
-                wyr8(&self.block[32..]) ^ WY_SECRET[3],
-                wyr8(&self.block[40..]) ^ self.see2,
-            );
-        } else {
-            self.seed = wymix(wyr8(&self.block) ^ WY_SECRET[1], wyr8(&self.block[8..]) ^ self.seed);
-        }
+    #[inline]
+    fn mix_triple(&mut self, block: &[u8; 48]) {
+        self.seed = wymix(wyr8(block) ^ WY_SECRET[1], wyr8(&block[8..]) ^ self.seed);
+        self.see1 = wymix(wyr8(&block[16..]) ^ WY_SECRET[2], wyr8(&block[24..]) ^ self.see1);
+        self.see2 = wymix(wyr8(&block[32..]) ^ WY_SECRET[3], wyr8(&block[40..]) ^ self.see2);
+    }
+
+    fn advance(&mut self, size: usize) {
         self.processed += size;
         self.block_len = 0;
         if self.triple_bytes != 0 && self.processed == self.triple_bytes {

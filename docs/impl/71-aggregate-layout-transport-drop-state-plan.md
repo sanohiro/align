@@ -98,10 +98,16 @@ Exact type        Tag is i32 for a user sum and i8 for Option/Result. Each
                   allocation size and alignment. Let S=max(S_v), A_p=max(A_v),
                   A=max(tag ABI alignment,A_p), and P=align_up(tag size,A_p).
                   When S>0 the sum is { Tag, U }, where U is
-                  { [0 x Anchor], [S x i8] }; Anchor is the first P_v in
+                  { [0 x Anchor], B }; Anchor is the first P_v in
                   declaration order whose ABI alignment is A_p. The zero-sized
-                  anchor gives U alignment A_p without occupying storage. The
-                  outer ABI size is align_up(P+S,A). When every P_v has S_v=0,
+                  anchor gives U alignment A_p without occupying storage.
+                  B is [S x i8] except for Plan288: if S fits u32, S >= 64,
+                  S is divisible by eight, A_p >= 8, and <8 x i8> has
+                  store size and stride eight and alignment at most A_p,
+                  B is [S/8 x <8 x i8>]. Both spellings store exactly S
+                  byte lanes at offset zero. Apply the same representation
+                  to exports and all internal boundaries. Reject S outside u32.
+                  The outer ABI size is align_up(P+S,A). When every P_v has S_v=0,
                   the sum is { Tag } and has no U field. OmittedUnit and
                   OmittedZero entries have S_v=0, A_v=1 and do not by
                   themselves create storage, including mixed and all-zero
@@ -113,7 +119,7 @@ Exact type        Tag is i32 for a user sum and i8 for Option/Result. Each
                   encoding is admitted.
 
 Inputs/defaults   complete reachable type graph plus the selected target data
-                  layout. There is no ambient or byte-threshold default.
+                  layout. No ambient input. Plan288 fixes the grouping threshold.
 Errors            reject before module publication on an incomplete/recursive
                   layout, arithmetic overflow, unsupported address space,
                   unavailable target layout, or inconsistent semantic and LLVM
@@ -137,7 +143,7 @@ Artifact/cache    structural over the complete reachable type-definition graph,
                   interface continues to serialize semantic enum definitions;
                   no physical-layout certificate is added.
 Prerequisite      checked, finite, non-recursive types and the selected target.
-Acceptance        §5 PR 1 matrix and exact semantic/LLVM layout twins on every
+Acceptance        Plan288 wide storage owners, §5 PR 1 matrix and exact semantic/LLVM layout twins on every
                   supported native CI target.
 Benchmark         required local representation measurement: allocation size
                   and construction stores for small and largest variants. No
