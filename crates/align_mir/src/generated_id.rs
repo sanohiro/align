@@ -105,6 +105,9 @@ pub enum GeneratedId {
 
 impl GeneratedId {
     pub fn to_canonical_bytes(&self) -> Result<Box<[u8]>, CanonicalCodecError> {
+        if let Self::Parallel(value) = self {
+            validate_parallel_prefix(value)?;
+        }
         validate_generated(self)?;
         let mut out = Vec::new();
         out.push(2);
@@ -332,7 +335,9 @@ fn validate_generated(value: &GeneratedId) -> Result<(), CanonicalCodecError> {
                 Err(CanonicalCodecError::InvalidGraph)
             }
         }
-        GeneratedId::Parallel(value) => validate_parallel(value),
+        // Both entry points validate the parallel prefix before its final field.
+        GeneratedId::Parallel(value) if matches!(value.work_weight, 1 | 2 | 4) => Ok(()),
+        GeneratedId::Parallel(_) => Err(CanonicalCodecError::InvalidGraph),
     }
 }
 
@@ -410,7 +415,7 @@ fn valid_reduction_chain(value: &ParallelGeneratedId) -> bool {
     value.terminal_input.definition_free_root() == Some(current)
 }
 
-fn validate_parallel(value: &ParallelGeneratedId) -> Result<(), CanonicalCodecError> {
+fn validate_parallel_prefix(value: &ParallelGeneratedId) -> Result<(), CanonicalCodecError> {
     validate_call(&value.terminal)?;
     checked_count(value.terminal_captures.len())?;
     checked_count(value.stages.len())?;
@@ -427,7 +432,7 @@ fn validate_parallel(value: &ParallelGeneratedId) -> Result<(), CanonicalCodecEr
         ParallelKernelMode::Reduce => valid_reduction_chain(value),
         ParallelKernelMode::FilterCount | ParallelKernelMode::FilterScatter => has_filter,
     };
-    if !mode_valid || !matches!(value.work_weight, 1 | 2 | 4) {
+    if !mode_valid {
         return Err(CanonicalCodecError::InvalidGraph);
     }
     for stage in &value.stages {
@@ -613,8 +618,7 @@ impl<'a> IdentityCursor<'a> {
         for _ in 0..count {
             stages.push(self.stage()?);
         }
-        let work_weight = self.byte()?;
-        Ok(ParallelGeneratedId {
+        let mut value = ParallelGeneratedId {
             mode,
             source,
             terminal_input,
@@ -623,8 +627,12 @@ impl<'a> IdentityCursor<'a> {
             terminal_abi,
             terminal_captures,
             stages,
-            work_weight,
-        })
+            work_weight: 0,
+        };
+        // A complete invalid stage chain takes precedence over a missing weight.
+        validate_parallel_prefix(&value)?;
+        value.work_weight = self.byte()?;
+        Ok(value)
     }
 
     fn stage(&mut self) -> Result<ParallelStageId, CanonicalCodecError> {
@@ -712,6 +720,9 @@ mod tests {
         // Bypass the public encoder's semantic check to exercise the decoder independently.
         let mut wire = vec![2, 3];
         assert_eq!(encode_parallel(&mut wire, &value), Ok(()));
+        assert_eq!(GeneratedId::decode(&wire), Err(CanonicalCodecError::InvalidGraph));
+        // Invalid stages precede a missing weight in canonical field order.
+        assert_eq!(wire.pop(), Some(value.work_weight));
         assert_eq!(GeneratedId::decode(&wire), Err(CanonicalCodecError::InvalidGraph));
         assert_eq!(
             GeneratedId::Parallel(value).to_canonical_bytes(),
@@ -827,6 +838,10 @@ mod tests {
             "030000000000014003000000000001400000000004",
         ));
         assert_eq!(roundtrip(GeneratedId::Parallel(sum.clone())), expected);
+        assert_eq!(
+            GeneratedId::decode(&expected[..expected.len() - 1]),
+            Err(CanonicalCodecError::Truncated)
+        );
 
         let stages = vec![
             ParallelStageId::Map {

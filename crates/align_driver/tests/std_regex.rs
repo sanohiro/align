@@ -633,6 +633,14 @@ fn loop_search_selects_only_stable_owned_input() {
                 .expect("loop search IR");
             assert_eq!(ir.contains("call i32 @align_rt_regex_find_loop("), eligible, "{src}");
             assert_ne!(ir.contains("call i32 @align_rt_regex_find("), eligible, "{src}");
+            if eligible {
+                let init = "store i8 0, ptr %regex.validated";
+                assert_eq!(ir.matches(init).count(), 1, "{src}");
+                let (before, after) = ir.split_once(init).unwrap();
+                let entry = before.rsplit_once("define ").unwrap().1;
+                assert!(!entry.contains("  br "), "validation reset after entry: {src}");
+                assert!(after.contains("call i32 @align_rt_regex_find_loop("));
+            }
         }
     }
 }

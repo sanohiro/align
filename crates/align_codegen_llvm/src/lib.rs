@@ -5294,6 +5294,8 @@ fn validate_parallel_callable(
         .ok_or_else(|| callable_target_error(name))?;
     if declaration.classes.contains(&ProgramDeclarationClass::Extern)
         || declaration.signature.params != params
+        || declaration.signature.modes.len() != params.len()
+        || declaration.signature.modes.iter().any(|mode| *mode != align_ast::ParamMode::ByValue)
         || declaration.signature.ret != ret
     {
         return Err(callable_target_error(name).into());

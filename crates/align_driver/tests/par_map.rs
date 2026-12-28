@@ -364,6 +364,42 @@ fn par_map_chained_into_reduction_fuses_intermediate() {
 }
 
 #[test]
+fn staged_integer_sum_rejects_borrowed_workers_before_codegen() {
+    use align_codegen_llvm::validate_thin_partition_program;
+    use align_mir::{Rvalue, Stmt};
+    if !backend_available() {
+        return;
+    }
+    let src = "fn square(x:i64) -> i64 = x*x
+fn inc(x:i64) -> i64 = x+1
+pub fn borrowed(borrow x:i64) -> i64 = x
+pub fn mapped(xs:slice<i64>) -> i64 = xs.map(inc).par_map(square).sum()
+fn main() -> i32 = 0
+";
+    let checked = check(&mut SourceMap::new(), "pm-worker-modes", src);
+    assert!(!checked.diags.has_errors());
+    let valid = lower_to_mir(&checked.hir);
+    validate_thin_partition_program(&valid, &[]).unwrap();
+    let borrowed = valid.fns.iter().find(|f| f.name.as_str() == "borrowed").unwrap();
+    for stage in [true, false] {
+        let mut mir = valid.clone();
+        let (stages, terminal) = mir.fns.iter_mut().flat_map(|f| &mut f.blocks)
+            .flat_map(|b| &mut b.stmts).find_map(|stmt| match stmt {
+                Stmt::Let(_, Rvalue::ParMapReduce { stages, func, .. }) => Some((stages, func)),
+                _ => None,
+            }).unwrap();
+        assert_eq!(stages.len(), 1);
+        if stage {
+            stages[0].func = Some(borrowed.name.clone());
+        } else {
+            *terminal = borrowed.name.clone();
+        }
+        let error = validate_thin_partition_program(&mir, &[]).unwrap_err();
+        assert!(error.to_string().contains("callable target invalid"), "{error}");
+    }
+}
+
+#[test]
 fn staged_integer_sum_kernels() {
     let src = r#"fn square(x:i64) -> i64 = x*x
 fn inc(x:i64) -> i64 = x+1

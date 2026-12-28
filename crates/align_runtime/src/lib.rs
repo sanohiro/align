@@ -53954,14 +53954,22 @@ mod regex_tests {
 
     #[test]
     fn loop_search_stale_state_never_requires_a_valid_str() {
-        let h = compile("π");
+        let h = compile("a");
         let re = &unsafe { &*h }.inner;
         let mut checked = 0;
-        let mut text = *b"\xcf\x80";
-        assert!(regex_find_bytes(re, &text, 0, Some(&mut checked)).is_some());
+        let mut text = *b"a\xcf\x80";
+        let span = |bytes: &[u8], state: &mut u8| {
+            regex_find_bytes(re, bytes, 0, Some(state)).map(|m| m.range())
+        };
+        assert_eq!(span(&text, &mut checked), Some(0..1));
         assert_eq!(checked, 1);
-        text[1] = 0xff;
-        assert!(regex_find_bytes(re, &text, 0, Some(&mut checked)).is_none());
+        // Only a stale hint can skip validation here. Exercise the safe helper
+        // directly because changing the input violates the native loop contract.
+        text[2] = 0xff;
+        assert_eq!(span(&text, &mut checked), Some(0..1));
+        let mut fresh = 0;
+        assert_eq!(span(&text, &mut fresh), None);
+        assert_eq!(fresh, 0);
         unsafe { align_rt_regex_free(h) };
     }
 
