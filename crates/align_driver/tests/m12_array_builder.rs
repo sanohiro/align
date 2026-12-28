@@ -1451,6 +1451,132 @@ fn main() -> Result<(), Error> {
     });
 }
 
+fn array_prefix() -> String {
+    BORROWED_COPY
+        .replace("duplicate(borrow xs: array<i64>)", "prefix(borrow xs: array<i64>, n: i64)")
+        .replace("xs.len()", "n")
+}
+
+const RESET_PREFIX: &str = r#"fn prefix(n: i64, enabled: bool) -> array<i64> {
+  if enabled {
+    mut i := 3
+    xs := [8, 3, 5].sort()
+    mut result: array_builder<i64> := array_builder(n)
+    i = 0
+    loop {
+      if i >= n { break }
+      result.push(xs[i])
+      i = i + 1
+    }
+    print(i)
+    print(xs[2])
+    return result.build()
+  }
+  return [0].to_array()
+}
+"#;
+
+#[test]
+fn counted_builder_array_prefix() {
+    let prefix = array_prefix();
+    // Full-length copies must use the fast edge too. Both paths have
+    // identical output for in-range lengths, so check the predicate in MIR.
+    for source in [prefix.as_str(), RESET_PREFIX] {
+        use align_ast::BinOp;
+        use align_mir::{Const, Operand, Operand::Value, Rvalue, Stmt, Term};
+        let mut sm = SourceMap::new();
+        let checked = check(&mut sm, "prefix-guard", source);
+        let mir = lower_to_mir(&checked.hir);
+        let [f] = mir.fns.as_slice() else { panic!("expected only prefix") };
+        let def = |id| f.blocks.iter().flat_map(|block| &block.stmts).find_map(|stmt| match stmt {
+            Stmt::Let(v, rhs) if *v == id => Some(rhs),
+            _ => None,
+        });
+        assert!(f.blocks.iter().any(|block| {
+            let Term::Branch(Value(guard), yes, _) = &block.term else { return false };
+            let Some(Rvalue::Bin(BinOp::And, Value(positive), Value(fits))) = def(*guard) else { return false };
+            let Some(Rvalue::Bin(BinOp::Gt, Value(n), Operand::Const(Const::Int(0, _)))) = def(*positive) else { return false };
+            let Some(Rvalue::Bin(BinOp::Le, Value(count), Value(len))) = def(*fits) else { return false };
+            let Some(Rvalue::SliceLen(Value(source))) = def(*len) else { return false };
+            let fast = &f.blocks[usize::try_from(*yes).unwrap()];
+            n == count && fast.stmts.iter().any(|stmt| {
+                let Stmt::Let(_, Rvalue::ArrayBuilderAppend { data: Value(data), .. }) = stmt else { return false };
+                matches!(def(*data), Some(Rvalue::SubSlice { base: Value(base), len: Value(len), .. }) if base == source && len == n)
+            })
+        }), "{source}");
+    }
+    let check = |src: &str, bulk: bool| {
+        let body = function_ir(&emit_llvm(src), "prefix");
+        assert_eq!(body.matches("call void @align_rt_array_builder_append(").count(), usize::from(bulk), "{src}\n{body}");
+        // A short input must still take the indexed loop.
+        assert!(body.contains("call void @align_rt_array_builder_push("), "{src}\n{body}");
+    };
+    for ty in ["i64", "u8", "f32", "char"] {
+        check(&prefix.replace("<i64>", &format!("<{ty}>")), true);
+    }
+    check(RESET_PREFIX, true);
+    for (from, to) in [
+        ("<i64>", "<bool>"),
+        ("xs: array", "xs: slice"),
+        ("array_builder(n)", "array_builder()"),
+        ("array_builder(n)", "array_builder(n + 1)"),
+        ("mut i := 0", "result.push(1); mut i := 0"),
+        ("mut i := 0", "mut i := 1"),
+        ("i >= n", "i > n"),
+        ("i + 1", "i + 2"),
+        ("xs[i]", "xs[i + 1]"),
+        ("result.push", "print(i); result.push"),
+    ] {
+        check(&prefix.replace(from, to), false);
+    }
+    let second = prefix.replace("n: i64", "other: i64, n: i64");
+    check(&second.replace("i >= n", "i >= other"), false);
+    let field = prefix.replace("xs: array<i64>", "xs: Row").replace("xs[i]", "xs.items[i]");
+    check(&format!("Row {{ items: array<i64> }}\n{field}"), false);
+    let outer = RESET_PREFIX.replace("if enabled {\n    mut i := 3", "mut i := 3\n  if enabled {");
+    check(&outer, false);
+    check(&RESET_PREFIX.replace("array_builder(n)", "array_builder(i)").replace("i >= n", "i >= i"), false);
+}
+
+#[cfg(unix)]
+#[test]
+fn counted_builder_array_prefix_bounds() {
+    use std::os::unix::process::ExitStatusExt;
+    owned_fixture::run("counted_builder_array_prefix_bounds", |_| {
+        if !backend_available() || !cc_available() {
+            return;
+        }
+        let source = format!(r#"{RESET_PREFIX}
+fn main(args: array<str>) -> Result<(), Error> {{
+  n := args[1].parse_i64()?
+  values := prefix(n, true)
+  print(values.len())
+  print(values.sum())
+  return Ok(())
+}}
+"#);
+        let program = build_exe("array-prefix", &source);
+        let run = |n: i64| {
+            std::process::Command::new(&program.exe).arg(n.to_string()).output().unwrap()
+        };
+        for (n, expected) in [(0, "0\n8\n0\n0\n"), (2, "2\n8\n2\n8\n"), (3, "3\n8\n3\n16\n")] {
+            let out = run(n);
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(out.stdout, expected.as_bytes(), "{n}");
+        }
+        for (n, expected) in [
+            (-1, "allocation size overflow"),
+            (i64::MAX / 8 + 1, "allocation size overflow"),
+            (4, "index out of bounds: the len is 3 but the index is 3"),
+            (8, "index out of bounds: the len is 3 but the index is 3"),
+        ] {
+            let out = run(n);
+            assert_eq!(out.status.signal(), Some(libc::SIGABRT), "{out:?}");
+            assert!(out.stdout.is_empty() && String::from_utf8_lossy(&out.stderr).contains(expected), "{out:?}");
+        }
+    });
+}
+
 const WIDEN_BYTES: &str = r#"
 fn widened(borrow src: slice<u8>, base: i64, n: i64) -> array<i32> {
   mut values: array_builder<i32> := array_builder(n)
@@ -1756,7 +1882,8 @@ fn counted_builder_whole_units_and_cache_in(_stage: &std::path::Path) {
         return;
     }
     let module = format!(
-        "module tables\npub {fill}\npub {reserved}\npub {indices}\npub {duplicate}\npub {pixels}\npub {copy}\npub {offset}\npub {zeros}\npub {widen}\npub {flags}",
+        "module tables\npub {fill}\npub {reserved}\npub {indices}\npub {duplicate}\npub {pixels}\npub {copy}\npub {offset}\npub {zeros}\npub {widen}\npub {flags}\npub {prefix}",
+        prefix = array_prefix().trim(),
         flags = explicit_counted()
             .trim()
             .replace("fill(n: i64, x: i64)", "flags(n: i64, x: bool)")
@@ -1847,6 +1974,14 @@ fn main() {
   print(flags[63])
   flags = tables.flags(17, false)
   print(flags[16])
+  data = tables.indices(5)
+  copied = tables.prefix(data, 3)
+  data[0] = 9
+  copied[1] = 8
+  print(copied.len())
+  print(copied[0])
+  print(data[1])
+  print(copied[2])
 }
 "#;
     let files = [("main.align", source), ("tables.align", &module)];
@@ -1854,6 +1989,7 @@ fn main() {
         "0\n0\n0\n1025\n-11\n-11275\n19\n-3\n-57\n0\n16\n136\n0\n16\n219\n99\n1025\n7\n7\n0\n13\n3\n15\n33\n",
         "0\n9223372036854775807\n-9223372036854775808\n-9223372036854775807\n2147483648\n",
         "128\n255\n255\n0\n0\ntrue\nfalse\n",
+        "3\n0\n1\n2\n",
     );
     let whole = build_and_run_multi("counted-factory", &files, "main.align");
     assert!(whole.status.success(), "{whole:?}");

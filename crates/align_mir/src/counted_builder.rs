@@ -1,5 +1,5 @@
 //! Direct collection and bulk appends for loops with one push per passing index.
-//! See Plans 287, 323, 324, 338, 339, 344, 345, 347 and 363. Recognition is read-only. No partial lowering on a near match.
+//! See Plans 287, 323, 324, 338, 339, 344, 345, 347, 363 and 367. Recognition is read-only. No partial lowering on a near match.
 
 use super::*;
 use hir::{ExprKind as E, Stmt as S};
@@ -176,16 +176,29 @@ fn push_loop(repeat: &hir::Expr, index: Slot) -> Option<PushLoop<'_>> {
     Some(PushLoop { guard: *guard, bound, receiver, value })
 }
 
+fn index_init(first: &S) -> Option<(Slot, &hir::Expr)> {
+    Some(match first {
+        S::Let { local, init } => (*local, init),
+        S::Assign { local, value, drop_old, drop_new } if !drop_old.get() && !drop_new.get() => (*local, value),
+        _ => return None,
+    })
+}
+
+fn can_append(element: Scalar) -> bool {
+    // Indexed boolean loads normalize the payload. A raw byte copy would skip that.
+    matches!(element,
+        Scalar::Int(IntTy { bits: 8 | 16 | 32 | 64, .. })
+        | Scalar::Float(align_sema::FloatTy { bits: 32 | 64 })
+        | Scalar::Char
+    )
+}
+
 // A complete immutable slice can feed the existing A73 append even when
 // the caller owns the builder. The checked loop moves no owners and the
 // builder cannot expose a view of its unfinished storage.
 pub(super) fn lower_append(b: &mut Builder, f: &hir::Fn, stmts: &[S]) -> Option<usize> {
     let [first, S::Expr(repeat), ..] = stmts else { return None };
-    let (index, start) = match first {
-        S::Let { local, init } => (*local, init),
-        S::Assign { local, value, drop_old, drop_new } if !drop_old.get() && !drop_new.get() => (*local, value),
-        _ => return None,
-    };
+    let (index, start) = index_init(first)?;
     if !int(start, 0) || repeat.ty != Ty::Unit || !matches!(repeat.kind, E::Loop { .. }) {
         return None;
     }
@@ -196,12 +209,7 @@ pub(super) fn lower_append(b: &mut Builder, f: &hir::Fn, stmts: &[S]) -> Option<
         return None;
     };
     let (E::Local(input), Ty::Slice(element)) = (&source.kind, source.ty) else { return None };
-    // Indexed boolean loads normalize the payload. A raw byte copy would skip that.
-    if !matches!(element,
-        Scalar::Int(IntTy { bits: 8 | 16 | 32 | 64, .. })
-        | Scalar::Float(align_sema::FloatTy { bits: 32 | 64 })
-        | Scalar::Char
-    ) || receiver.ty != Ty::ArrayBuilder(element)
+    if !can_append(element) || receiver.ty != Ty::ArrayBuilder(element)
         || value.ty != align_sema::scalar_to_ty(element)
         || !local(recv, *input, source.ty)
         || !local(at, index, i64_ty())
@@ -232,6 +240,94 @@ pub(super) fn lower_append(b: &mut Builder, f: &hir::Fn, stmts: &[S]) -> Option<
     b.push(Stmt::Let(unit, Rvalue::ArrayBuilderAppend { builder, data }));
     b.push(Stmt::Store(index, Operand::Value(len)));
     Some(2)
+}
+
+// A direct dynamic array can supply the prefix of a new builder. Validate
+// the requested extent after construction. Preserve the scalar loop on
+// failure, including its indexed diagnostic and all earlier pushes.
+pub(super) fn lower_prefix(
+    b: &mut Builder,
+    block: &hir::Block,
+    stmts: &[S],
+    declarations: &mut Option<std::collections::HashSet<Slot>>,
+) -> Option<usize> {
+    let [new @ S::Let { local: output, init }, first, fallback @ S::Expr(repeat), ..] = stmts else {
+        return None;
+    };
+    let E::ArrayBuilderNew {
+        elem: align_sema::ArrayBuilderElem::Scalar(element),
+        region: None,
+        capacity,
+    } = &init.kind else {
+        return None;
+    };
+    let E::Local(limit) = capacity.kind else { return None };
+    let (index, start) = index_init(first)?;
+    if index == limit || !int(start, 0) || repeat.ty != Ty::Unit || capacity.ty != i64_ty() {
+        return None;
+    }
+    let PushLoop { receiver, value, bound, .. } = push_loop(repeat, index)?;
+    let E::Index { recv, index: at } = &value.kind else { return None };
+    let E::Local(input) = recv.kind else { return None };
+    let builder_ty = Ty::ArrayBuilder(*element);
+    if !can_append(*element)
+        || init.ty != builder_ty
+        || !local(receiver, *output, builder_ty)
+        || !local(bound, limit, i64_ty())
+        || !local(at, index, i64_ty())
+        || recv.ty != Ty::DynArray(*element)
+        || value.ty != align_sema::scalar_to_ty(*element)
+        || [input, limit, index].iter().any(|slot| b.borrowed_bindings.contains_key(slot))
+    {
+        return None;
+    }
+    // Checked HIR admits assignments only after declaration. Build the
+    // block's set once, and only for an otherwise eligible reset.
+    if matches!(first, S::Assign { .. })
+        && !declarations.get_or_insert_with(|| block.stmts.iter().filter_map(|s| {
+            if let S::Let { local, .. } = s { Some(*local) } else { None }
+        }).collect()).contains(&index)
+    {
+        return None;
+    }
+
+    lower_stmt(b, new, None);
+    lower_stmt(b, first, None);
+    b.set_span(repeat.span);
+    let count = lower_local(b, limit, i64_ty());
+    let array = lower_borrowed_owned(b, recv);
+    let base = lower_view_retype(b, array, Ty::Slice(*element));
+    let len = b.fresh_value(i64_ty());
+    b.push(Stmt::Let(len, Rvalue::SliceLen(base.clone())));
+    let zero = Operand::Const(Const::Int(0, i64_ty()));
+    let positive = b.fresh_value(Ty::Bool);
+    b.push(Stmt::Let(positive, Rvalue::Bin(BinOp::Gt, count.clone(), zero.clone())));
+    let fits = b.fresh_value(Ty::Bool);
+    b.push(Stmt::Let(fits, Rvalue::Bin(BinOp::Le, count.clone(), Operand::Value(len))));
+    let take = b.fresh_value(Ty::Bool);
+    b.push(Stmt::Let(take, Rvalue::Bin(BinOp::And, Operand::Value(positive), Operand::Value(fits))));
+    let bulk = b.new_block();
+    let scalar = b.new_block();
+    let join = b.new_block();
+    b.terminate(Term::Branch(Operand::Value(take), bulk, scalar));
+
+    b.cur = bulk;
+    b.set_span(value.span);
+    let data = b.fresh_value(Ty::Slice(*element));
+    b.push(Stmt::Let(data, Rvalue::SubSlice {
+        base, start: zero, len: count.clone(), elem: value.ty,
+    }));
+    let builder = lower_local(b, *output, builder_ty);
+    let unit = b.fresh_value(Ty::Unit);
+    b.push(Stmt::Let(unit, Rvalue::ArrayBuilderAppend { builder, data: Operand::Value(data) }));
+    b.push(Stmt::Store(index, count));
+    b.terminate(Term::Goto(join));
+
+    b.cur = scalar;
+    lower_stmt(b, fallback, None);
+    b.terminate(Term::Goto(join));
+    b.cur = join;
+    Some(3)
 }
 
 fn recognize(f: &hir::Fn) -> Option<Factory<'_>> {

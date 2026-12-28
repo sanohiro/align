@@ -6914,19 +6914,7 @@ fn lower_block_for_result_mode(
     block: &hir::Block,
     mode: ControlResultMode,
 ) -> Option<Operand> {
-    if !lowering_continues(b) {
-        return None;
-    }
-    for statement in &block.stmts {
-        lower_stmt(b, statement, None);
-        if !lowering_continues(b) {
-            return None;
-        }
-    }
-    block.value.as_deref().map(|value| {
-        b.set_span(value.span);
-        lower_expr_for_result_mode(b, value, mode)
-    })
+    lower_block_contents(b, block, mode, None)
 }
 
 /// Lower an owned expression used only through a borrow. Fresh unbound values move into a hidden
@@ -7355,74 +7343,58 @@ fn rng_slot(rng: &hir::Expr) -> Slot {
 }
 
 fn lower_function_body(b: &mut Builder, f: &hir::Fn) -> Option<Operand> {
-    let mut stmts = f.body.stmts.as_slice();
-    if stmts.len() < 2 {
-        return lower_block(b, &f.body);
-    }
+    lower_block_contents(b, &f.body, ControlResultMode::Move, Some(f))
+}
+
+/// Stop at divergence, including before an unreachable tail. Only function
+/// bodies carry the metadata for whole-function statement optimizations.
+fn lower_block_contents(
+    b: &mut Builder,
+    block: &hir::Block,
+    mode: ControlResultMode,
+    function: Option<&hir::Fn>,
+) -> Option<Operand> {
+    let mut stmts = block.stmts.as_slice();
     let mut refs = None;
+    let mut declarations = None;
     while let Some((first, rest)) = stmts.split_first() {
         if !lowering_continues(b) {
             return None;
         }
-        if let Some(consumed) = counted_builder::lower_append(b, f, stmts)
-            .or_else(|| counted_buffer::lower(b, stmts))
-            .or_else(|| text_batch::lower(b, f, stmts, &mut refs))
-        {
+        if let Some(consumed) = counted_builder::lower_prefix(b, block, stmts, &mut declarations) {
             stmts = &stmts[consumed..];
-        } else {
-            let hint = text_batch::concat_capacity(b, stmts, f.body.value.as_deref());
-            lower_stmt(b, first, hint);
-            stmts = rest;
+            continue;
         }
+        let mut hint = None;
+        if let Some(f) = function.filter(|_| block.stmts.len() >= 2) {
+            if let Some(consumed) = counted_builder::lower_append(b, f, stmts)
+                .or_else(|| counted_buffer::lower(b, stmts))
+                .or_else(|| text_batch::lower(b, f, stmts, &mut refs))
+            {
+                stmts = &stmts[consumed..];
+                continue;
+            }
+            hint = text_batch::concat_capacity(b, stmts, block.value.as_deref());
+        }
+        lower_stmt(b, first, hint);
+        stmts = rest;
     }
     if !lowering_continues(b) {
         return None;
     }
-    f.body.value.as_ref().map(|e| {
-        b.set_span(e.span);
-        lower_expr(b, e)
+    block.value.as_deref().map(|value| {
+        b.set_span(value.span);
+        lower_expr_for_result_mode(b, value, mode)
     })
 }
 
-/// Lower a block; returns its trailing value operand if any. If a statement diverges
-/// (e.g. `return`), the current block becomes terminated and the rest of the block —
-/// including its trailing value — is dead code and is not lowered.
 fn lower_block(b: &mut Builder, block: &hir::Block) -> Option<Operand> {
-    if !lowering_continues(b) {
-        return None;
-    }
-    for s in &block.stmts {
-        lower_stmt(b, s, None);
-        if !lowering_continues(b) {
-            return None;
-        }
-    }
-    block.value.as_ref().map(|e| {
-        // Anchor the block's trailing value to its own line — this is where a single-expression
-        // function body's pipeline lives (`fn run() -> T = xs.map(f).sum()`), so it carries the
-        // pipeline's source line into every instruction the value lowers.
-        b.set_span(e.span);
-        lower_expr(b, e)
-    })
+    lower_block_for_result_mode(b, block, ControlResultMode::Move)
 }
 
-/// Lower a borrow-transparent block while preserving borrowing semantics through its tail.
-/// Statements still use their ordinary ownership rules; only the value delivered by the block is
-/// borrowed by the enclosing expression.
+/// Statements keep ordinary ownership rules. Only the tail is borrowed.
 fn lower_block_for_borrow(b: &mut Builder, block: &hir::Block) -> Option<Operand> {
-    if !lowering_continues(b) {
-        return None;
-    }
-    for s in &block.stmts {
-        lower_stmt(b, s, None);
-        if !lowering_continues(b) {
-            return None;
-        }
-    }
-    block.value.as_ref().map(|e| {
-        b.set_span(e.span);
-        lower_expr_for_borrow(b, e)
-    })
+    lower_block_for_result_mode(b, block, ControlResultMode::Borrow)
 }
 
 /// A representative source span for a statement — the span of its primary expression, used to
