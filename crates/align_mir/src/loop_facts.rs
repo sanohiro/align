@@ -411,6 +411,48 @@ enum RvalueFacts<'a> {
     Unknown,
 }
 
+/// Every operand `rv` uses, or `None` for a variant nobody has audited. A caller proving that a
+/// value never reaches an unknown use must treat `None` as a use of every value. This says nothing
+/// about effects: the second group writes memory or allocates, so this pass keeps it unmodelled.
+/// List every `Operand` field by name. An omitted one would hide a use.
+pub fn audited_operands(rv: &Rvalue) -> Option<Vec<&Operand>> {
+    match rvalue_facts(rv) {
+        RvalueFacts::Pure(uses) | RvalueFacts::Call(uses) | RvalueFacts::GuardedByteRead(uses) => return Some(uses),
+        RvalueFacts::Unknown => {}
+    }
+    Some(match rv {
+        Rvalue::ArenaBegin => Vec::new(),
+        Rvalue::BufferBytes(a) | Rvalue::BufferLen(a) | Rvalue::BufferCapacity(a) | Rvalue::StrClone(a) => vec![a],
+        Rvalue::MakeError { enum_id: _, tag, code } => vec![tag, code],
+        Rvalue::StrPredicate { kind: _, haystack, needle } => vec![haystack, needle],
+        Rvalue::StrTrim { kind: _, recv } => vec![recv],
+        Rvalue::StrParseI64 { input, out: _ } => vec![input],
+        Rvalue::Utf8Valid { data } => vec![data],
+        Rvalue::BytesAsStr { bytes, out: _ } => vec![bytes],
+        Rvalue::BytesSet { bytes, offset, value, scalar: _, be: _ } => vec![bytes, offset, value],
+        Rvalue::BytesFill { bytes, value, scalar: _, be: _ } => vec![bytes, value],
+        Rvalue::BytesCopyFrom { dst, src } => vec![dst, src],
+        Rvalue::BufferNew { capacity, fill, alignment, pages }
+        | Rvalue::BufferTryNew { capacity, fill, alignment, pages, out: _ } => {
+            [capacity, alignment, pages].into_iter().chain(fill).collect()
+        }
+        Rvalue::BufferPut { buffer, value, scalar: _, be: _ } => vec![buffer, value],
+        Rvalue::BufferAppend { buffer, data } => vec![buffer, data],
+        Rvalue::BufferAppendFilled { buffer, length, value } => vec![buffer, length, value],
+        Rvalue::HeapAllocBuf { count, elem: _ } => vec![count],
+        Rvalue::ArenaAlloc { handle, count, elem: _ } => vec![handle, count],
+        Rvalue::MakeDynArray { ptr, len } => vec![ptr, len],
+        Rvalue::IndexPtr { base, index, struct_id: _ } => vec![base, index],
+        Rvalue::JsonDoc { input, arena, out: _ } => vec![input, arena],
+        Rvalue::JsonDocKind { doc } | Rvalue::JsonDocLen { doc } => vec![doc],
+        Rvalue::JsonDocGet { doc, key, out: _ } => vec![doc, key],
+        Rvalue::JsonDocAt { doc, index, out: _ } | Rvalue::JsonDocKey { doc, index, out: _ } => vec![doc, index],
+        Rvalue::JsonDocAsStr { doc, out: _ } | Rvalue::JsonDocAsScalar { scalar: _, doc, out: _ } => vec![doc],
+        Rvalue::JsonDocCollect { kind: _, doc, arena, out: _ } => vec![doc, arena],
+        _ => return None,
+    })
+}
+
 /// The complete [`Rvalue`] classification. **Exhaustive, no wildcard arm.** Every whitelisted arm
 /// lists *all* of its `Operand` fields explicitly rather than using `..`: an omitted operand would
 /// under-report uses and make the escape check unsound.

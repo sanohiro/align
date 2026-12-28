@@ -394,6 +394,70 @@ fn unfinished_move_record_builder_drops_initialized_prefix() {
     assert_eq!(code(&out), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
 }
 
+#[cfg(unix)]
+#[test]
+fn stack_headers_across_fallible_loops() {
+    owned_fixture::run("stack_headers_across_fallible_loops", |_| {
+        if !backend_available() || !cc_available() {
+            return;
+        }
+        let out = build_and_run("stack-headers-fallible", r#"
+extern "C" fn align_rt_requested_live_bytes() -> i64
+Row { ids: array<i64>, name: string }
+fn next(x: i64) -> Result<i64, Error> {
+  if x < 0 { return Err(Error.Invalid) }
+  return Ok(x + 1)
+}
+fn rows(borrow row: Row, rounds: i64) -> Result<array<string>, Error> {
+  mut names: array_builder<string> := array_builder()
+  mut round := 0
+  loop {
+    if round == rounds { break }
+    mut ids: array_builder<i64> := array_builder(1)
+    text := builder()
+    mut index := 0
+    loop {
+      if index == row.ids.len() { break }
+      ids.push(next(row.ids[index] - round)?)
+      text.write(row.name)
+      text.write_int(row.ids[index])
+      index = index + 1
+    }
+    if round != 1 {
+      sorted := ids.build().sort()
+      text.write_int(sorted[0])
+      names.push(text.to_string())
+    }
+    round = round + 1
+  }
+  return Ok(names.build())
+}
+fn nested(borrow row: Row, depth: i64) -> i64 {
+  mut own: array_builder<i64> := array_builder(1)
+  own.push(depth)
+  below := if depth == 0 { 0 } else { nested(row, depth - 1) }
+  own.push(row.ids[0])
+  done := own.build()
+  return below + done[0] + done[1]
+}
+fn exercise() -> i64 {
+  row := Row { ids: [3, 2, 5].to_array(), name: "long enough to grow ".clone() }
+  good := rows(row, 3) else { return -1 }
+  failed := rows(row, 4) else { return good.len() * 1000 + good[0].len() + good[1].len() + nested(row, 9) }
+  return failed.len()
+}
+fn main() -> i32 {
+  live := unsafe { align_rt_requested_live_bytes() }
+  print(exercise())
+  if unsafe { align_rt_requested_live_bytes() } != live { return 3 }
+  return 0
+}
+"#);
+        // Two names of 3 * (20 + 1) + 1 bytes, then 0 + ... + 9 and ten reads of 3.
+        assert_eq!((code(&out), out.stdout.as_slice()), (Some(0), &b"2203\n"[..]), "{out:?}");
+    });
+}
+
 #[test]
 fn record_builder_abandonment_all_exit_kinds() {
     if !backend_available() {
