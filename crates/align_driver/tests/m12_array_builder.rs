@@ -1227,6 +1227,37 @@ fn explicit_counted() -> String {
     COUNTED.replace("array_builder()", "array_builder(n)")
 }
 
+const LITERAL_FILL: &str = r#"
+fn pixels() -> array<u8> {
+  mut result: array_builder<u8> := array_builder(1025)
+  mut i := 0
+  loop { if i == 1025 { break }; result.push(7); i = i + 1 }
+  return result.build()
+}
+"#;
+
+#[test]
+fn counted_builder_literal_fill() {
+    for source in [
+        LITERAL_FILL.to_owned(),
+        LITERAL_FILL.replace("==", ">="),
+        LITERAL_FILL.replace("1025", "0"),
+        LITERAL_FILL.replace("array_builder(1025)", "array_builder()"),
+    ] {
+        let body = function_ir(&emit_llvm_with_exports(&source, &["pixels"]), "pixels");
+        assert!(!body.contains("@align_rt_array_builder_"), "{source}\n{body}");
+        assert!(body.contains("store i8 7, ptr %ptrstore"), "{source}\n{body}");
+    }
+    for source in [
+        LITERAL_FILL.replace("array_builder(1025)", "array_builder(1024)"),
+        LITERAL_FILL.replace("== 1025", "== -1"),
+        LITERAL_FILL.replace("array_builder(1025)", "array_builder()").replace("== 1025", "== -1"),
+    ] {
+        let body = function_ir(&emit_llvm_with_exports(&source, &["pixels"]), "pixels");
+        assert!(body.contains("@align_rt_array_builder_push("), "{source}\n{body}");
+    }
+}
+
 const BORROWED_COPY: &str = r#"
 fn duplicate(borrow xs: array<i64>) -> array<i64> {
   mut result: array_builder<i64> := array_builder(xs.len())
@@ -1295,6 +1326,7 @@ fn counted_builder_borrowed_copy() {
     let second = BORROWED_COPY.replace("borrow xs", "borrow ys: array<i64>, borrow xs");
     for source in [
         BORROWED_COPY.replace("array_builder(xs.len())", "array_builder()"),
+        BORROWED_COPY.replace(">=", "=="),
         BORROWED_COPY.replace(">= xs.len()", ">= xs.len() - 1"),
         BORROWED_COPY.replace("xs[i]", "xs[i + 1]"),
         BORROWED_COPY.replace("xs[i]", "xs[i] as u8 as i64"),
@@ -1392,6 +1424,7 @@ fn counted_builder_precision_and_storage() {
         ("array_builder()", "array_builder(n + 0)"),
         ("mut i := 0", "mut i := 1"),
         ("i >= n", "i > n"),
+        ("i >= n", "i == n"),
         ("i >= n", "i >= i"),
         ("i + 1", "i + 2"),
         ("i + 1", "i + x"),
@@ -1430,22 +1463,28 @@ fn counted_builder_precision_and_storage() {
 #[cfg(unix)]
 #[test]
 fn counted_builder_explicit_capacity() {
+    owned_fixture::run("counted_builder_explicit_capacity", |_| {
+        if backend_available() && cc_available() {
+            let factory = explicit_counted();
+            check_explicit_capacity(&factory);
+            check_explicit_capacity(&factory.replace(">=", "=="));
+        }
+    });
+}
+
+#[cfg(unix)]
+fn check_explicit_capacity(factory: &str) {
     use std::os::unix::process::ExitStatusExt;
 
-    owned_fixture::run("counted_builder_explicit_capacity", |_| {
-        if !backend_available() || !cc_available() {
-            return;
-        }
-        let factory = explicit_counted();
-        let body = function_ir(&emit_llvm_with_exports(&factory, &["fill"]), "fill");
-        let limit = i64::MAX / 8;
-        let (entry, guard) = body.split_once("icmp ugt i64 ").expect("unsigned size guard");
-        let (count, bound) = guard.split_once(", ").expect("capacity and stride limit");
-        assert_eq!(bound.lines().next().unwrap(), limit.to_string(), "{body}");
-        assert!(!entry.contains("select i1 "), "explicit capacity must not be clamped: {body}");
-        assert!(body.contains(&format!("mul i64 {count}, 8")), "{body}");
-        let src = format!(
-            r#"{factory}
+    let body = function_ir(&emit_llvm_with_exports(factory, &["fill"]), "fill");
+    let limit = i64::MAX / 8;
+    let (entry, guard) = body.split_once("icmp ugt i64 ").expect("unsigned size guard");
+    let (count, bound) = guard.split_once(", ").expect("capacity and stride limit");
+    assert_eq!(bound.lines().next().unwrap(), limit.to_string(), "{body}");
+    assert!(!entry.contains("select i1 "), "explicit capacity must not be clamped: {body}");
+    assert!(body.contains(&format!("mul i64 {count}, 8")), "{body}");
+    let src = format!(
+        r#"{factory}
 fn main(args: array<str>) -> Result<(), Error> {{
   n := args[1].parse_i64()?
   values := fill(n, 42)
@@ -1453,24 +1492,23 @@ fn main(args: array<str>) -> Result<(), Error> {{
   return Ok(())
 }}
 "#
+    );
+    let program = build_exe("counted-explicit", &src);
+    let run = |n: i64| {
+        std::process::Command::new(&program.exe).arg(n.to_string()).output().unwrap()
+    };
+    let zero = run(0);
+    assert!(zero.status.success(), "{zero:?}");
+    assert_eq!(zero.stdout, b"0\n");
+    for n in [-1, limit + 1] {
+        let output = run(n);
+        assert_eq!(output.status.signal(), Some(libc::SIGABRT), "{n}: {output:?}");
+        assert!(output.stdout.is_empty(), "{n}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("align: panic: allocation size overflow"),
+            "{n}: {output:?}"
         );
-        let program = build_exe("counted-explicit", &src);
-        let run = |n: i64| {
-            std::process::Command::new(&program.exe).arg(n.to_string()).output().unwrap()
-        };
-        let zero = run(0);
-        assert!(zero.status.success(), "{zero:?}");
-        assert_eq!(zero.stdout, b"0\n");
-        for n in [-1, limit + 1] {
-            let output = run(n);
-            assert_eq!(output.status.signal(), Some(libc::SIGABRT), "{n}: {output:?}");
-            assert!(output.stdout.is_empty(), "{n}: {output:?}");
-            assert!(
-                String::from_utf8_lossy(&output.stderr).contains("align: panic: allocation size overflow"),
-                "{n}: {output:?}"
-            );
-        }
-    });
+    }
 }
 
 #[cfg(unix)]
@@ -1485,7 +1523,8 @@ fn counted_builder_whole_units_and_cache_in(_stage: &std::path::Path) {
         return;
     }
     let module = format!(
-        "module tables\npub {fill}\npub {reserved}\npub {indices}\npub {duplicate}",
+        "module tables\npub {fill}\npub {reserved}\npub {indices}\npub {duplicate}\npub {pixels}",
+        pixels = LITERAL_FILL.trim(),
         fill = COUNTED.trim(),
         reserved = explicit_counted().trim().replace("fn fill", "fn reserved"),
         duplicate = BORROWED_COPY.trim(),
@@ -1523,10 +1562,14 @@ fn main() {
   print(copied.sum())
   data = tables.fill(1, 42)
   print(copied[16])
+  image := tables.pixels()
+  print(image.len())
+  print(image[0])
+  print(image[1024])
 }
 "#;
     let files = [("main.align", source), ("tables.align", &module)];
-    let expected = "0\n0\n0\n1025\n-11\n-11275\n19\n-3\n-57\n0\n16\n136\n0\n16\n219\n99\n";
+    let expected = "0\n0\n0\n1025\n-11\n-11275\n19\n-3\n-57\n0\n16\n136\n0\n16\n219\n99\n1025\n7\n7\n";
     let whole = build_and_run_multi("counted-factory", &files, "main.align");
     assert!(whole.status.success(), "{whole:?}");
     assert_eq!(whole.stdout, expected.as_bytes());

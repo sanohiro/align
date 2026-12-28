@@ -1,5 +1,5 @@
 //! Direct collection for a closed factory that pushes once per passing index.
-//! See Plans 287, 323 and 324. Recognition is read-only. No partial lowering on a near match.
+//! See Plans 287, 323, 324 and 338. Recognition is read-only. No partial lowering on a near match.
 
 use super::*;
 use hir::{ExprKind as E, Stmt as S};
@@ -117,7 +117,7 @@ fn recognize(f: &hir::Fn) -> Option<Factory<'_>> {
         return None;
     };
     let E::Binary {
-        op: BinOp::Ge,
+        op: guard @ (BinOp::Ge | BinOp::Eq),
         lhs: at,
         rhs: bound,
         ..
@@ -174,7 +174,8 @@ fn recognize(f: &hir::Fn) -> Option<Factory<'_>> {
             return None;
         };
         let param = f.locals.get(*id as usize)?;
-        if !param.is_param
+        if *guard != BinOp::Ge
+            || !param.is_param
             || param.ty != f.ret
             || capacity.ty != i64_ty()
             || !local(source, *id, f.ret)
@@ -197,10 +198,14 @@ fn recognize(f: &hir::Fn) -> Option<Factory<'_>> {
         {
             return None;
         }
+        // Starting at zero and stepping by one, equality reaches the same
+        // exit as >= only for a nonnegative bound. An identical explicit
+        // capacity checks this before the first iteration, even for a parameter.
+        let nonnegative = matches!(bound.kind, E::Int(n) if n >= 0);
         match bound.kind {
-            _ if int(capacity, 0) => Count::LoopLimit(bound),
-            // The bound is a checked by-value parameter and cannot change in this body.
             E::Local(id) if local(capacity, id, i64_ty()) => Count::ExplicitCapacity(capacity),
+            E::Int(n) if nonnegative && int(capacity, n) => Count::ExplicitCapacity(capacity),
+            _ if int(capacity, 0) && (*guard == BinOp::Ge || nonnegative) => Count::LoopLimit(bound),
             _ => return None,
         }
     };
