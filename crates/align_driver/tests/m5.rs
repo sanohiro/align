@@ -1,15 +1,21 @@
 //! M5 end-to-end: strings (literals + `print`). Requires LLVM/cc, so skip where absent.
 
 
+#[cfg(unix)]
+#[path = "helpers/owned_fixture.rs"]
+mod owned_fixture;
+
 mod common;
 use common::*;
 
 #[test]
+#[cfg(unix)]
 fn primitive_output() {
-    if !backend_available() {
-        return;
-    }
-    let src = r#"pub fn main() {
+    owned_fixture::run("primitive_output", |_| {
+        if !backend_available() {
+            return;
+        }
+        let src = r#"pub fn main() {
     low: i64 := -9223372036854775807 - 1
     high: u64 := 18446744073709551615
     print(low)
@@ -23,9 +29,10 @@ fn primitive_output() {
     print(3.25)
 }
 "#;
-    let out = build_and_run("primitive-output", src);
-    assert!(out.status.success());
-    assert_eq!(out.stdout, "-9223372036854775808\n18446744073709551615\n0\nfalse\ntrue\n\na\0b\nあ\n3.25\n".as_bytes());
+        let out = build_and_run("primitive-output", src);
+        assert!(out.status.success());
+        assert_eq!(out.stdout, "-9223372036854775808\n18446744073709551615\n0\nfalse\ntrue\n\na\0b\nあ\n3.25\n".as_bytes());
+    });
 }
 
 /// Build `src` and run it, forwarding `prog_args` to the program (its `main(args)`); argv[0] is

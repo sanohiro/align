@@ -13,15 +13,7 @@ pub(super) fn complete(bytes: &[u8]) {
 }
 
 fn write_record(fd: libc::c_int, bytes: &[u8], append_lf: bool) {
-    // SAFETY: a statically initialized, immovable mutex with process lifetime.
-    // Only pthread accesses its storage. No reference to the mutex is formed.
-    let mutex = &raw mut PRINT_LOCK;
-    if unsafe { libc::pthread_mutex_lock(mutex) } != 0 {
-        return;
-    }
-    // Every failure returns from drain to this point. No allocation, panic,
-    // user callback or recursive print can occur while holding the lock.
-    drain(
+    write_locked(
         bytes,
         append_lf,
         usize::try_from(i32::MAX).unwrap_or(usize::MAX),
@@ -55,6 +47,23 @@ fn write_record(fd: libc::c_int, bytes: &[u8], append_lf: bool) {
             Err(error)
         },
     );
+}
+
+fn write_locked(
+    bytes: &[u8],
+    append_lf: bool,
+    limit: usize,
+    write: impl FnMut(&[u8], bool) -> Result<usize, i32>,
+) {
+    // SAFETY: a statically initialized, immovable mutex with process lifetime.
+    // Only pthread accesses its storage. No reference to the mutex is formed.
+    let mutex = &raw mut PRINT_LOCK;
+    if unsafe { libc::pthread_mutex_lock(mutex) } != 0 {
+        return;
+    }
+    // Every failure returns from drain to this point. No allocation, panic,
+    // user callback or recursive print can occur while holding the lock.
+    drain(bytes, append_lf, limit, write);
     // SAFETY: this thread acquired the lock above and has not released it.
     unsafe { libc::pthread_mutex_unlock(mutex) };
 }
@@ -179,11 +188,44 @@ mod print_line_tests {
     }
 
     #[test]
+    #[cfg(feature = "alloc-count")]
     fn full_lines_survive_contention_and_a_failed_descriptor() {
         use std::io::Read;
         use std::os::fd::AsRawFd;
         use std::os::unix::net::UnixStream;
+        let Some(_guard) = crate::allocation_test::enter() else {
+            return;
+        };
         write_record(-1, b"bad fd", false);
+        // Force separate transfers and synchronize a competitor at every
+        // boundary, including the payload/LF split. No scheduler assumptions.
+        let mut pieces = Vec::new();
+        write_locked(b"abcd", true, 2, |bytes, lf| {
+            let status = std::thread::spawn(|| {
+                // SAFETY: the process mutex is live throughout this test.
+                let mutex = &raw mut PRINT_LOCK;
+                let rc = unsafe { libc::pthread_mutex_trylock(mutex) };
+                if rc == 0 {
+                    // SAFETY: undo an unexpected acquisition on this thread.
+                    unsafe { libc::pthread_mutex_unlock(mutex) };
+                }
+                rc
+            })
+            .join()
+            .unwrap();
+            assert_eq!(status, libc::EBUSY);
+            pieces.push((bytes.to_vec(), lf));
+            Ok(bytes.len() + usize::from(lf))
+        });
+        assert_eq!(
+            pieces,
+            [
+                (b"ab".to_vec(), false),
+                (b"cd".to_vec(), false),
+                (vec![], true)
+            ]
+        );
+        let before = crate::align_rt_alloc_count();
         let (mut reader, writer) = UnixStream::pair().unwrap();
         let sink = std::thread::spawn(move || {
             let mut bytes = Vec::new();
@@ -208,5 +250,6 @@ mod print_line_tests {
         }
         ids.sort_unstable();
         assert_eq!(ids, b"abcd");
+        assert_eq!(crate::align_rt_alloc_count(), before);
     }
 }
