@@ -84,7 +84,6 @@ invented exact counts here.
 | #1486 | `8d5d3dff` | P2 | `validation-phase-completeness` | Parallel callable admission needed to reject borrowed physical signatures before worker reservation. The negative owner covers borrowed workers. |
 | #1486 | `8d5d3dff` | P2 | `validation-phase-completeness` | Missing work weight masked a bad Reduce stage relation. The multi-invalid owner checks precedence. |
 | #1486 | `8d5d3dff` | P2 | `owner-test-topology` | A stale validation fixture lost the only match. Keep a decisive match and assert a single entry initializer in the generated IR. |
-
 | #1472 | `841ec46d` | P1 | `resource-bound-completeness` | HTTP/2 inbound traffic reset a blocked upload deadline. Keep independent stalls. The socketpair owner exercises incoming controls during actual kernel backpressure. |
 | #1472 | `841ec46d` | P2 | `error-contract-identity` | nghttp2 can queue a terminal frame without rejecting the input call. Detect local protocol termination before polling for writes. Cover the malformed length and graceful peer GOAWAY together. |
 | #1472 | `841ec46d` | P2 | `validation-phase-completeness` | Wire admission charged an entire TLS read past valid completion. Admit only the available prefix. The exact-limit owner crosses split or coalesced resets and a one-byte deficit. |
