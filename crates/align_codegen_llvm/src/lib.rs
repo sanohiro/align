@@ -10444,6 +10444,12 @@ fn stack_header_plan(f: &Function) -> StackHeaderPlan {
     // aliasing it rejects every destination rather than trying to prove mutually-exclusive lives.
     let mut owner = HashMap::<ValueId, Slot>::new();
     for (&slot, values) in &stores {
+        // Assignment constructs the replacement before dropping the old
+        // value. One stack header per slot cannot hold both at once.
+        if values.len() != 1 {
+            bad.insert(slot);
+        }
+        // Still reject aliases in other slots even if this one is boxed.
         for &value in values {
             if let Some(other) = owner.insert(value, slot) {
                 bad.insert(slot);
@@ -42767,6 +42773,10 @@ fn main() -> i32 = 0
             "fn main() -> i32 {\n\
                b := builder()\n\
                b.write(\"x\")\n\
+               b.write(\"y\")\n\
+               b.write(\"n=\")\n\
+               b.write_int(7)\n\
+               b.write(\".\")\n\
                before := b.len()\n\
                s := b.to_string()\n\
                mut a: array_builder<i64> := array_builder()\n\
@@ -42776,6 +42786,8 @@ fn main() -> i32 = 0
                return (before + count + s.len() + xs.len()) as i32\n\
              }\n",
         );
+        assert!(out.contains("call void @align_rt_builder_write_pair("), "{out}");
+        assert!(out.contains("call void @align_rt_builder_write_str_int_str("), "{out}");
         assert!(out.contains("call ptr @align_rt_builder_init_stack("), "local builder should use stack init:\n{out}");
         assert!(
             out.contains("call { ptr, i64 } @align_rt_builder_into_string_stack("),
@@ -42927,31 +42939,28 @@ fn main() -> i32 = 0
     }
 
     #[test]
-    fn stack_header_reassignment_reuses_storage_after_drop() {
-        let out = ir(
-            "fn main() -> i32 {\n\
-               mut b := builder()\n\
-               b.write(\"old\")\n\
-               b = builder()\n\
-               b.write(\"new\")\n\
-               return 0\n\
-             }\n",
-        );
-        assert_eq!(
-            out.matches("alloca [64 x i8], align 16").count(),
-            1,
-            "one local must reuse one header buffer:\n{out}"
-        );
-        assert_eq!(
-            out.matches("call ptr @align_rt_builder_init_stack(").count(),
-            2,
-            "both assignments must initialize the reusable header:\n{out}"
-        );
-        assert!(
-            out.matches("call void @align_rt_builder_free_stack(").count() >= 2,
-            "the old value and final unfinished value must both be dropped in place:\n{out}"
-        );
-        assert!(!out.contains("call ptr @align_rt_builder_new("), "reassignment must not fall back to Box:\n{out}");
+    fn stack_header_reassignment_keeps_live_storage_distinct() {
+        let out = ir(r#"fn main() {
+            mut b := builder(8)
+            b.write("ol")
+            b.write("d")
+            b = builder(16)
+            b.write("new")
+            print(b.to_string())
+            mut nums: array_builder<i64> := array_builder(2)
+            nums.push(1)
+            nums = array_builder(3)
+            nums.push(2)
+            print(nums.build().len())
+        }"#);
+        assert!(out.contains("call void @align_rt_builder_write_pair("), "{out}");
+        for family in ["builder", "array_builder"] {
+            assert_eq!(out.matches(&format!("call ptr @align_rt_{family}_new(")).count(), 2, "{out}");
+            assert!(out.contains(&format!("call void @align_rt_{family}_free(")), "{out}");
+            assert!(!out.contains(&format!("call ptr @align_rt_{family}_init_stack(")), "{out}");
+        }
+        assert!(out.contains("call { ptr, i64 } @align_rt_builder_into_string("), "{out}");
+        assert!(out.contains("call { ptr, i64 } @align_rt_array_builder_build("), "{out}");
     }
 
     #[test]

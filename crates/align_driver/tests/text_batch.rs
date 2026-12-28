@@ -109,8 +109,31 @@ pub fn show(s: str) {
     print(text)
 }
 "#;
-    let mut main = String::from("module main\nimport lib\nfn main() {\n");
-    let mut expected = String::new();
+    let mut main = String::from(r#"module main
+import lib
+fn replace() {
+    mut text := builder(8)
+    mut numbers: array_builder<i64> := array_builder(2)
+    mut i := 0
+    loop {
+        text.write("value=")
+        text.write_int(i)
+        text.write("!")
+        numbers.push(i)
+        if i == 3 { break }
+        text = builder(16)
+        numbers = array_builder(4)
+        i = i + 1
+    }
+    print(text.to_string())
+    first := numbers[0]
+    print(numbers.build().len())
+    print(first)
+}
+fn main() {
+    replace()
+"#);
+    let mut expected = String::from("value=3!\n1\n3\n");
     for sample in [
         "",
         "abc",

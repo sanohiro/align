@@ -4022,7 +4022,6 @@ fn lower_program_unchecked_with_plans(
         // every function `internal` for byte-identity.
         mf.exportable = per_unit && f.origin.is_exportable();
         mf.available_externally = per_unit && f.origin == hir::FnOrigin::ImportedInline;
-        fuse_builder_writes(&mut mf);
         fns.push(mf);
     }
     let drop_state_effects = derive_drop_state_effects(&mut fns, &program.imported_fns);
@@ -5379,13 +5378,13 @@ enum BuilderKey {
 /// the value was produced by `Load(slot)`), so repeated `Load(slot)` operands compare equal.
 fn builder_key(
     op: &Operand,
-    loads: &std::collections::HashMap<ValueId, Slot>,
+    loads: &std::collections::HashMap<ValueId, (Slot, usize)>,
 ) -> Option<BuilderKey> {
     match op {
         Operand::Value(v) => Some(
             loads
                 .get(v)
-                .map(|s| BuilderKey::Slot(*s))
+                .map(|&(slot, _)| BuilderKey::Slot(slot))
                 .unwrap_or(BuilderKey::Value(*v)),
         ),
         Operand::Arg(i) => Some(BuilderKey::Arg(*i)),
@@ -5412,16 +5411,17 @@ fn is_movable_stmt(s: &Stmt) -> bool {
 
 /// Merge adjacent string writes. Prefer str/int/str whenever a pair would
 /// consume the first operand of the existing triplet optimization.
-fn fuse_builder_writes(f: &mut Function) {
+fn fuse_builder_writes(f: &mut Function, receivers: &[(ValueId, ValueId)]) {
     for block in &mut f.blocks {
         if block.stmts.iter().filter(|s| matches!(s, Stmt::Let(_, Rvalue::BuilderWriteStr(..)))).nth(1).is_none() {
             continue;
         }
-        let loads: std::collections::HashMap<ValueId, Slot> = block
+        let loads: std::collections::HashMap<ValueId, (Slot, usize)> = block
             .stmts
             .iter()
-            .filter_map(|s| match s {
-                Stmt::Let(v, Rvalue::Load(slot)) => Some((*v, *slot)),
+            .enumerate()
+            .filter_map(|(index, s)| match s {
+                Stmt::Let(v, Rvalue::Load(slot)) => Some((*v, (*slot, index))),
                 _ => None,
             })
             .collect();
@@ -5487,7 +5487,19 @@ fn fuse_builder_writes(f: &mut Function) {
                 *slot = rv;
             }
         }
-        let drop: std::collections::HashSet<usize> = removed.into_iter().collect();
+        // Remove only fresh single-use local loads belonging to erased
+        // writes in this block. A stray load defeats the escape check.
+        let mut drop = std::collections::HashSet::new();
+        for i in removed {
+            drop.insert(i);
+            if let Stmt::Let(write, Rvalue::BuilderWriteStr(Operand::Value(load), _)
+                | Rvalue::BuilderWriteInt(Operand::Value(load), _)) = &block.stmts[i]
+                && receivers.binary_search(&(*write, *load)).is_ok()
+                && let Some(&(_, index)) = loads.get(load)
+            {
+                drop.insert(index);
+            }
+        }
         let mut idx = 0;
         block.stmts.retain(|_| {
             let keep = !drop.contains(&idx);
@@ -5521,7 +5533,7 @@ fn find_next_write(
     stmts: &[Stmt],
     start: usize,
     end: usize,
-    loads: &std::collections::HashMap<ValueId, Slot>,
+    loads: &std::collections::HashMap<ValueId, (Slot, usize)>,
     key: BuilderKey,
     shape: WriteShape,
 ) -> Option<(usize, Operand)> {
@@ -5633,6 +5645,8 @@ struct BuilderCtx {
     synthetic_drop_slots: Vec<Slot>,
     /// Hidden owners keeping each SSA borrowed view alive.
     value_borrow_owners: Vec<Vec<Slot>>,
+    /// (write, local load) pairs in ascending write ID order, private to MIR construction.
+    write_receivers: Vec<(ValueId, ValueId)>,
     /// Borrow-owner unions accumulated for value-carrying control-flow result slots.
     slot_borrow_owners: std::collections::HashMap<Slot, Vec<Slot>>,
     /// Evaluated source transfers selected by a deferred control result. These are private
@@ -6366,6 +6380,7 @@ fn lower_fn(
             value_temp_drop_flags: Vec::new(),
             synthetic_drop_slots: Vec::new(),
             value_borrow_owners: Vec::new(),
+            write_receivers: Vec::new(),
             slot_borrow_owners: std::collections::HashMap::new(),
             slot_pending_moves: Default::default(),
             value_pending_moves: Default::default(),
@@ -6504,7 +6519,7 @@ fn lower_fn(
         || (Vec::new(), false),
         |plans| (plans.records, plans.malformed),
     );
-    let function = Function {
+    let mut function = Function {
         name: ProgramCall::from_validated(&f.name),
         params,
         param_modes: f.param_modes.clone(),
@@ -6524,6 +6539,7 @@ fn lower_fn(
         exportable: false,
         available_externally: false,
     };
+    fuse_builder_writes(&mut function, &b.ctx.write_receivers);
     (function, plans, plan_malformed)
 }
 
@@ -11125,6 +11141,7 @@ fn lower_expr_recursive(b: &mut Builder, e: &hir::Expr) -> Operand {
                 Operand::Value(v)
             }
             hir::ExprKind::BuilderWrite { builder, arg, kind } => {
+                let first = b.value_tys.len();
                 lower_required_binding!(
                     b,
                     bop = lower_borrowed_owned(b, builder),
@@ -11132,6 +11149,16 @@ fn lower_expr_recursive(b: &mut Builder, e: &hir::Expr) -> Operand {
                 );
                 lower_required_binding!(b, aop = lower_expr(b, arg), Operand::Const(Const::Unit));
                 let v = b.fresh_value(Ty::Unit);
+                // A direct local read creates a new value solely for this
+                // receiver. The write returns unit and never exports it.
+                if matches!(kind, hir::BuilderWriteKind::Str | hir::BuilderWriteKind::Int)
+                    && matches!(builder.kind, hir::ExprKind::Local(_))
+                    && let Operand::Value(load) = &bop
+                    && usize::try_from(*load) == Ok(first)
+                    && b.borrow_owners(&bop).is_empty()
+                {
+                    b.ctx.write_receivers.push((v, *load));
+                }
                 let rv = match kind {
                     hir::BuilderWriteKind::Str => Rvalue::BuilderWriteStr(bop.clone(), aop.clone()),
                     hir::BuilderWriteKind::Int => Rvalue::BuilderWriteInt(bop.clone(), aop.clone()),
@@ -28388,6 +28415,7 @@ fn main() -> i32 {
                 value_temp_drop_flags: Vec::new(),
                 synthetic_drop_slots: Vec::new(),
                 value_borrow_owners: Vec::new(),
+                write_receivers: Vec::new(),
                 slot_borrow_owners: Default::default(),
                 slot_pending_moves: Default::default(),
                 value_pending_moves: Default::default(),
@@ -33067,6 +33095,27 @@ fn main() -> i32 = 0
             )),
             0
         );
+    }
+
+    #[test]
+    fn builder_fusion_preserves_surviving_lines_and_loads() {
+        let src = "fn show(a: str, b: str) -> string {\n  out := builder()\n  out.write(a)\n  out.write(b)\n  out.write(a)\n  out.write_int(3)\n  out.write(b)\n  return out.to_string()\n}\n";
+        let (program, _) = lower_current_plan(src);
+        let f = &program.fns[0];
+        let mut lines = Vec::new();
+        let mut loads = 0;
+        for block in &f.blocks {
+            assert_eq!(block.stmts.len(), block.stmt_lines.len());
+            for (stmt, &(line, _)) in block.stmts.iter().zip(&block.stmt_lines) {
+                match stmt {
+                    Stmt::Let(_, Rvalue::BuilderWritePair(..) | Rvalue::BuilderWriteStrIntStr(..)) => lines.push(line),
+                    Stmt::Let(_, Rvalue::Load(2)) => loads += 1,
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(lines, [4, 7]);
+        assert_eq!(loads, 3, "one receiver per batch and finish");
     }
 
     #[test]
