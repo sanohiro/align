@@ -1,11 +1,16 @@
 //! Direct collection for a closed factory that pushes once per passing index.
-//! See Plan287. Recognition is read-only. No partial lowering on a near match.
+//! See Plans 287 and 323. Recognition is read-only. No partial lowering on a near match.
 
 use super::*;
 use hir::{ExprKind as E, Stmt as S};
 
+enum Count<'a> {
+    LoopLimit(&'a hir::Expr),
+    ExplicitCapacity(&'a hir::Expr),
+}
+
 struct Factory<'a> {
-    bound: &'a hir::Expr,
+    count: Count<'a>,
     index: Slot,
     value: &'a hir::Expr,
     finish: Span,
@@ -88,7 +93,6 @@ fn recognize(f: &hir::Fn) -> Option<Factory<'_>> {
         || f.drop_individual_locals != [*builder]
         || *elem != element
         || init.ty != builder_ty
-        || !int(capacity, 0)
         || !int(start, 0)
         || !local(result, *builder, builder_ty)
         || finish.ty != f.ret
@@ -166,8 +170,14 @@ fn recognize(f: &hir::Fn) -> Option<Factory<'_>> {
     {
         return None;
     }
+    let count = match bound.kind {
+        _ if int(capacity, 0) => Count::LoopLimit(bound),
+        // The bound is a checked by-value parameter and cannot change in this body.
+        E::Local(id) if local(capacity, id, i64_ty()) => Count::ExplicitCapacity(capacity),
+        _ => return None,
+    };
     Some(Factory {
-        bound,
+        count,
         index: *index,
         value,
         finish: finish.span,
@@ -178,7 +188,7 @@ fn recognize(f: &hir::Fn) -> Option<Factory<'_>> {
 /// Leave the builder slot uninitialized and its flag false throughout.
 pub(super) fn lower(b: &mut Builder, f: &hir::Fn) -> bool {
     let Some(Factory {
-        bound,
+        count,
         index,
         value,
         finish,
@@ -186,28 +196,39 @@ pub(super) fn lower(b: &mut Builder, f: &hir::Fn) -> bool {
     else {
         return false;
     };
-    b.set_span(bound.span);
-    let limit = lower_expr(b, bound);
-    let positive = b.fresh_value(Ty::Bool);
-    b.push(Stmt::Let(
-        positive,
-        Rvalue::Bin(BinOp::Gt, limit.clone(), index_const(0)),
-    ));
-    let count = b.fresh_value(i64_ty());
-    b.push(Stmt::Let(
-        count,
-        Rvalue::Select {
-            cond: Operand::Value(positive),
-            a: limit,
-            b: index_const(0),
-        },
-    ));
+    // A negative loop limit yields no iterations, but a negative constructor
+    // capacity must reach the checked allocation and fail before any store.
+    let count = match count {
+        Count::ExplicitCapacity(capacity) => {
+            b.set_span(capacity.span);
+            lower_expr(b, capacity)
+        }
+        Count::LoopLimit(bound) => {
+            b.set_span(bound.span);
+            let limit = lower_expr(b, bound);
+            let positive = b.fresh_value(Ty::Bool);
+            b.push(Stmt::Let(
+                positive,
+                Rvalue::Bin(BinOp::Gt, limit.clone(), index_const(0)),
+            ));
+            let count = b.fresh_value(i64_ty());
+            b.push(Stmt::Let(
+                count,
+                Rvalue::Select {
+                    cond: Operand::Value(positive),
+                    a: limit,
+                    b: index_const(0),
+                },
+            ));
+            Operand::Value(count)
+        }
+    };
     // Use collect's checked, target-stride allocation and matching ownership ABI.
     let ptr = b.fresh_value(Ty::Box(scalar_of(value.ty)));
     b.push(Stmt::Let(
         ptr,
         Rvalue::HeapAllocBuf {
-            count: Operand::Value(count),
+            count: count.clone(),
             elem: value.ty,
         },
     ));
@@ -223,7 +244,7 @@ pub(super) fn lower(b: &mut Builder, f: &hir::Fn) -> bool {
     let done = b.fresh_value(Ty::Bool);
     b.push(Stmt::Let(
         done,
-        Rvalue::Bin(BinOp::Ge, Operand::Value(at), Operand::Value(count)),
+        Rvalue::Bin(BinOp::Ge, Operand::Value(at), count.clone()),
     ));
     b.terminate(Term::Branch(Operand::Value(done), end, body));
 
@@ -248,7 +269,7 @@ pub(super) fn lower(b: &mut Builder, f: &hir::Fn) -> bool {
         result,
         Rvalue::MakeDynArray {
             ptr: Operand::Value(ptr),
-            len: Operand::Value(count),
+            len: count,
         },
     ));
     b.emit_exit_cleanup();

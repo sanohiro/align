@@ -1,6 +1,6 @@
 # Counted buffer writes
 
-Rely on the same principle as [Rust's exact-length Vec extension](https://github.com/rust-lang/rust/blob/1.85.0/library/alloc/src/vec/mod.rs#L3555-L3579).
+Rely on the same principle as [Rust's exact-length Vec extension](https://github.com/rust-lang/rust/blob/1.85.0/library/alloc/src/vec/mod.rs#L3430-L3450).
 Here a successful fallible constructor already guarantees enough space.
 Use an initialized span and checked byte writes. Keep the runtime handle opaque.
 

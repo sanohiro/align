@@ -133,8 +133,8 @@ fn main() -> i32 { mut b: array_builder<i64> := array_builder(1)\n b.push(7)\n r
 #[test]
 fn reserved_loop_keeps_the_handle_in_ssa_and_the_call_off_the_fast_edge() {
     let source = "\
-pub fn fill(n: i64) -> array<i64> {
-  mut b: array_builder<i64> := array_builder(n)
+pub fn fill(capacity: i64, n: i64) -> array<i64> {
+  mut b: array_builder<i64> := array_builder(capacity)
   mut i := 0
   loop {
     if i >= n { break }
@@ -1223,11 +1223,21 @@ fn fill(n: i64, x: i64) -> array<i64> {
 }
 "#;
 
+fn explicit_counted() -> String {
+    COUNTED.replace("array_builder()", "array_builder(n)")
+}
+
 #[test]
 fn counted_builder_returns_owned_storage() {
     use align_mir::{Const, Operand, Rvalue, Stmt, Term};
 
-    for source in [COUNTED.to_owned(), COUNTED.replace("return out_values", "out_values")] {
+    let explicit = explicit_counted();
+    for source in [
+        COUNTED.to_owned(),
+        COUNTED.replace("return out_values", "out_values"),
+        explicit.replace("return out_values", "out_values"),
+        explicit,
+    ] {
         let mut sm = SourceMap::new();
         let checked = check(&mut sm, "owned-counted", &source);
         assert!(!checked.diags.has_errors(), "{}", align_driver::format_diagnostics(&sm, &checked.diags));
@@ -1252,16 +1262,20 @@ fn counted_builder_returns_owned_storage() {
 
 #[test]
 fn counted_builder_precision_and_storage() {
-    for (ty, storage) in [
-        ("i64", "i64"),
-        ("u8", "i8"),
-        ("i16", "i16"),
-        ("u32", "i32"),
-        ("f32", "float"),
-        ("f64", "double"),
-        ("char", "i32"),
+    let explicit = explicit_counted();
+    for (factory, ty, storage) in [
+        (COUNTED, "i64", "i64"),
+        (COUNTED, "u8", "i8"),
+        (COUNTED, "i16", "i16"),
+        (COUNTED, "u32", "i32"),
+        (COUNTED, "f32", "float"),
+        (COUNTED, "f64", "double"),
+        (COUNTED, "char", "i32"),
+        (explicit.as_str(), "i64", "i64"),
+        (explicit.as_str(), "u8", "i8"),
+        (explicit.as_str(), "f32", "float"),
     ] {
-        let source = COUNTED
+        let source = factory
             .replace("x: i64", &format!("x: {ty}"))
             .replace("<i64>", &format!("<{ty}>"));
         let ir = emit_llvm_with_exports(&source, &["fill"]);
@@ -1291,7 +1305,8 @@ fn counted_builder_precision_and_storage() {
     }
     for (from, to) in [
         ("array_builder()", "array_builder(1)"),
-        ("array_builder()", "array_builder(n)"),
+        ("array_builder()", "array_builder(x)"),
+        ("array_builder()", "array_builder(n + 0)"),
         ("mut i := 0", "mut i := 1"),
         ("i >= n", "i > n"),
         ("i >= n", "i >= i"),
@@ -1331,6 +1346,52 @@ fn counted_builder_precision_and_storage() {
 
 #[cfg(unix)]
 #[test]
+fn counted_builder_explicit_capacity() {
+    use std::os::unix::process::ExitStatusExt;
+
+    owned_fixture::run("counted_builder_explicit_capacity", |_| {
+        if !backend_available() || !cc_available() {
+            return;
+        }
+        let factory = explicit_counted();
+        let body = function_ir(&emit_llvm_with_exports(&factory, &["fill"]), "fill");
+        let limit = i64::MAX / 8;
+        let (entry, guard) = body.split_once("icmp ugt i64 ").expect("unsigned size guard");
+        let (count, bound) = guard.split_once(", ").expect("capacity and stride limit");
+        assert_eq!(bound.lines().next().unwrap(), limit.to_string(), "{body}");
+        assert!(!entry.contains("select i1 "), "explicit capacity must not be clamped: {body}");
+        assert!(body.contains(&format!("mul i64 {count}, 8")), "{body}");
+        let src = format!(
+            r#"{factory}
+fn main(args: array<str>) -> Result<(), Error> {{
+  n := args[1].parse_i64()?
+  values := fill(n, 42)
+  print(values.len())
+  return Ok(())
+}}
+"#
+        );
+        let program = build_exe("counted-explicit", &src);
+        let run = |n: i64| {
+            std::process::Command::new(&program.exe).arg(n.to_string()).output().unwrap()
+        };
+        let zero = run(0);
+        assert!(zero.status.success(), "{zero:?}");
+        assert_eq!(zero.stdout, b"0\n");
+        for n in [-1, limit + 1] {
+            let output = run(n);
+            assert_eq!(output.status.signal(), Some(libc::SIGABRT), "{n}: {output:?}");
+            assert!(output.stdout.is_empty(), "{n}: {output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("align: panic: allocation size overflow"),
+                "{n}: {output:?}"
+            );
+        }
+    });
+}
+
+#[cfg(unix)]
+#[test]
 fn counted_builder_whole_units_and_cache() {
     owned_fixture::run("counted_builder_whole_units_and_cache", counted_builder_whole_units_and_cache_in);
 }
@@ -1341,8 +1402,9 @@ fn counted_builder_whole_units_and_cache_in(_stage: &std::path::Path) {
         return;
     }
     let module = format!(
-        "module tables\npub {fill}\npub {indices}",
+        "module tables\npub {fill}\npub {reserved}\npub {indices}",
         fill = COUNTED.trim(),
+        reserved = explicit_counted().trim().replace("fn fill", "fn reserved"),
         indices = COUNTED
             .trim()
             .replace("fill(n: i64, x: i64)", "indices(n: i64)")
@@ -1359,6 +1421,10 @@ fn main() {
   print(data.len())
   print(data[1024])
   print(data.sum())
+  data = tables.reserved(19, -3)
+  print(data.len())
+  print(data[18])
+  print(data.sum())
   data = tables.indices(17)
   print(data[0])
   print(data[16])
@@ -1366,7 +1432,7 @@ fn main() {
 }
 "#;
     let files = [("main.align", source), ("tables.align", &module)];
-    let expected = "0\n0\n1025\n-11\n-11275\n0\n16\n136\n";
+    let expected = "0\n0\n1025\n-11\n-11275\n19\n-3\n-57\n0\n16\n136\n";
     let whole = build_and_run_multi("counted-factory", &files, "main.align");
     assert!(whole.status.success(), "{whole:?}");
     assert_eq!(whole.stdout, expected.as_bytes());
