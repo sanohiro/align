@@ -7342,6 +7342,40 @@ fn rng_slot(rng: &hir::Expr) -> Slot {
     }
 }
 
+/// Emit a proven whole-run operation on (skip_through, max] and
+/// preserve the original loop, including all checked reads, otherwise.
+fn lower_guarded_copy(
+    b: &mut Builder,
+    index: Slot,
+    count: Operand,
+    skip_through: i128,
+    max: Operand,
+    fallback: &hir::Stmt,
+    bulk: impl FnOnce(&mut Builder),
+) {
+    let enough = b.fresh_value(Ty::Bool);
+    let cutoff = Operand::Const(Const::Int(skip_through, i64_ty()));
+    b.push(Stmt::Let(enough, Rvalue::Bin(BinOp::Gt, count.clone(), cutoff)));
+    let fits = b.fresh_value(Ty::Bool);
+    b.push(Stmt::Let(fits, Rvalue::Bin(BinOp::Le, count.clone(), max)));
+    let take = b.fresh_value(Ty::Bool);
+    b.push(Stmt::Let(take, Rvalue::Bin(BinOp::And, Operand::Value(enough), Operand::Value(fits))));
+    let fast = b.new_block();
+    let scalar = b.new_block();
+    let join = b.new_block();
+    b.terminate(Term::Branch(Operand::Value(take), fast, scalar));
+
+    b.cur = fast;
+    bulk(b);
+    b.push(Stmt::Store(index, count));
+    b.terminate(Term::Goto(join));
+
+    b.cur = scalar;
+    lower_stmt(b, fallback, None);
+    b.terminate(Term::Goto(join));
+    b.cur = join;
+}
+
 fn lower_function_body(b: &mut Builder, f: &hir::Fn) -> Option<Operand> {
     lower_block_contents(b, &f.body, ControlResultMode::Move, Some(f))
 }
@@ -7368,6 +7402,7 @@ fn lower_block_contents(
         let mut hint = None;
         if let Some(f) = function.filter(|_| block.stmts.len() >= 2) {
             if let Some(consumed) = counted_builder::lower_append(b, f, stmts)
+                .or_else(|| counted_buffer::lower_slice_put(b, f, stmts))
                 .or_else(|| counted_buffer::lower(b, stmts))
                 .or_else(|| text_batch::lower(b, f, stmts, &mut refs))
             {

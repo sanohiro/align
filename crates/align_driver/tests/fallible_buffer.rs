@@ -131,6 +131,8 @@ fn build(stage: &std::path::Path, source: &str, per_unit: bool, name: &str) -> P
         .unwrap()
         .replace("@align_rt_buffer_try_new(", "@probe_buffer_try_new(")
         .replace("@align_rt_buffer_try_filled(", "@probe_buffer_try_filled(")
+        .replace("@align_rt_buffer_append(", "@probe_buffer_append(")
+        .replace("@align_rt_buffer_put(", "@probe_buffer_put(")
         .replace("@align_rt_buffer_free(", "@probe_buffer_free(");
         let input = stage.join(format!("{name}-{index}.ll"));
         std::fs::write(&input, ir).unwrap();
@@ -197,10 +199,22 @@ fn control_and_cleanup(stage: &std::path::Path) {
 extern int32_t align_rt_buffer_try_new(int64_t, int64_t, int32_t, void **);
 extern int32_t align_rt_buffer_try_filled(int64_t, uint8_t, int64_t, int32_t, void **);
 extern void align_rt_buffer_free(void *);
+extern void align_rt_buffer_append(void *, const uint8_t *, int64_t);
+extern void align_rt_buffer_put(void *, uint64_t, int64_t, int32_t);
+static int64_t appends, puts_count;
+void probe_buffer_append(void *b, const uint8_t *src, int64_t len) {
+    ++appends;
+    align_rt_buffer_append(b, src, len);
+}
+void probe_buffer_put(void *b, uint64_t bits, int64_t width, int32_t be) {
+    ++puts_count;
+    align_rt_buffer_put(b, bits, width, be);
+}
+int64_t align_buffer_calls(void) { return 100 * appends + puts_count; }
 static void *live[128];
 static int acquired, freed;
 static void verify_cleanup(void) {
-    if (acquired != 45 || freed != acquired) { fprintf(stderr, "buffer cleanup: acquired=%d freed=%d expected=45\n", acquired, freed); abort(); }
+    if (acquired != 50 || freed != acquired) { fprintf(stderr, "buffer cleanup: acquired=%d freed=%d expected=50\n", acquired, freed); abort(); }
     for (int i = 0; i < 128; ++i) if (live[i]) abort();
 }
 static int32_t track(int32_t status, void *p) {
@@ -214,7 +228,7 @@ static int32_t track(int32_t status, void *p) {
 int32_t probe_buffer_try_new(int64_t capacity, int64_t alignment, int32_t pages, void **out) {
     if (*out) abort();
     /* ABI-only refusal proves Code(ENOMEM) mapping; native owners inject actual allocation sites. */
-    if (capacity == 12345) return 17;
+    if (capacity == 12345 || (capacity == 24 && alignment == 4096)) return 17;
     int32_t status = align_rt_buffer_try_new(capacity, alignment, pages, out);
     return track(status, *out);
 }
@@ -261,6 +275,7 @@ extern "C" {
   fn align_buffer_probe(bytes: slice<u8>, alignment: i64) -> i32
   fn align_buffer_mark(value: i64) -> i64
   fn align_buffer_order() -> i64
+  fn align_buffer_calls() -> i64
 }
 fn aligned(borrow b: buffer, alignment: i64) -> bool = unsafe { align_buffer_probe(b.bytes(), alignment) == 1 }
 fn first() -> i32 { b := buffer.try_new({ return 11; 1 }, 0); return 0 }
@@ -284,7 +299,35 @@ fn control(mode: i64) -> Result<buffer, Error> {
   chosen := loop { break buffer.try_filled(2, 5, 64)? }
   return Ok(chosen)
 }
+fn words_match(borrow output: buffer, words: slice<i64>) -> bool {
+  if output.len() != words.len() * 8 || output.capacity() != output.len() { return false }
+  mut index := 0
+  loop {
+    if index == words.len() { break }
+    if output.bytes().i64_le(index * 8) != words[index] { return false }
+    index = index + 1
+  }
+  return true
+}
 fn main() -> Result<(), Error> {
+  input := [99, -1, 127, 65536, 4097].to_array()
+  invalid := serialize(input[1..4], 3)
+  rejected := match invalid { Ok(b) => false, Err(e) => match e { Invalid => true, _ => false } }
+  if !rejected { return Err(Error.Invalid) }
+  refusal := serialize(input[1..4], 4096)
+  refused := match refusal { Ok(b) => false, Err(e) => match e { Code(code) => code == 12, _ => false } }
+  if !refused || unsafe { align_buffer_calls() } != 0 { return Err(Error.Invalid) }
+  none := serialize(input[1..1], 64)?
+  one := serialize(input[1..2], 64)?
+  two := serialize(input[1..3], 64)?
+  three := serialize(input[1..4], 64)?
+  if !words_match(none, input[1..1]) || !words_match(one, input[1..2]) { return Err(Error.Invalid) }
+  if !words_match(two, input[1..3]) || !words_match(three, input[1..4]) { return Err(Error.Invalid) }
+  if unsafe { align_buffer_calls() } != 103 { return Err(Error.Invalid) }
+  patterns := [0x3ff0000000000000, -9223372036854775808, 0x7ff8000000000123, 1].to_array()
+  floats: slice<f64> := patterns[..].as_bytes().view_le() else { return Err(Error.Invalid) }
+  raw := serialize_float(floats, 64)?
+  if !words_match(raw, patterns[..]) || unsafe { align_buffer_calls() } != 203 { return Err(Error.Invalid) }
   encoded := encode("abc".bytes(), true)?
   if encoded.len() != 42 || encoded.capacity() != 48 { return Err(Error.Invalid) }
   bytes := encoded.bytes()
@@ -318,7 +361,9 @@ fn main() -> Result<(), Error> {
   return Ok(())
 }
 "#;
-    let source = source.to_owned() + COUNTED_PUT;
+    let floats = SLICE_PUT.replace("serialize(", "serialize_float(")
+        .replace("<i64>", "<f64>").replace("put_i64", "put_f64");
+    let source = source.to_owned() + COUNTED_PUT + SLICE_PUT + &floats;
     for per_unit in [false, true] {
         let executable = build(
             stage,
@@ -334,6 +379,65 @@ fn main() -> Result<(), Error> {
             "unit={per_unit}"
         );
     }
+}
+
+const SLICE_PUT: &str = r#"fn serialize(xs: slice<i64>, alignment: i64) -> Result<buffer, Error> {
+  mut out := buffer.try_new(xs.len() * 8, alignment)?
+  mut i := 0
+  loop {
+    if i == xs.len() { break }
+    out.put_i64_le(xs[i])
+    i = i + 1
+  }
+  if i != xs.len() { return Err(Error.Invalid) }
+  return Ok(out)
+}
+"#;
+
+#[test]
+fn numeric_slice_put_admission() {
+    use align_mir::{Rvalue, Stmt};
+    let admits = |src: &str, expected: bool| {
+        let mut sm = SourceMap::new();
+        let checked = check(&mut sm, "slice-put", src);
+        assert!(!checked.diags.has_errors(), "{}", align_driver::format_diagnostics(&sm, &checked.diags));
+        let mir = lower_to_mir(&checked.hir);
+        let mut counts = (0, 0, 0);
+        for stmt in mir.fns.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.stmts) {
+            match stmt {
+                Stmt::Let(_, Rvalue::SliceAsBytes { .. }) => counts.0 += 1,
+                Stmt::Let(_, Rvalue::BufferAppend { .. }) => counts.1 += 1,
+                Stmt::Let(_, Rvalue::BufferPut { .. }) => counts.2 += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(counts, if expected { (1, 1, 1) } else { (0, 0, 1) }, "{src}");
+    };
+    for (ty, width) in [
+        ("i16", 2), ("u16", 2), ("i32", 4), ("u32", 4),
+        ("i64", 8), ("u64", 8), ("f32", 4), ("f64", 8),
+    ] {
+        let src = SLICE_PUT.replace("<i64>", &format!("<{ty}>"))
+            .replace("put_i64", &format!("put_{ty}"))
+            .replace("* 8", &format!("* {width}"));
+        admits(&src, cfg!(target_endian = "little"));
+        admits(&src.replace("_le", "_be"), cfg!(target_endian = "big"));
+    }
+    for (from, to) in [
+        ("xs: slice", "borrow xs: slice"),
+        ("xs.len() * 8", "xs.len() * 4"),
+        ("i == xs.len()", "i == xs.len() + 1"),
+        ("i := 0", "i := 1"),
+        ("i + 1", "i + 2"),
+        ("xs[i]", "xs[i + 1]"),
+        ("xs[i]", "xs[i] + out.len()"),
+        ("out.put", "if i == 1 { return Ok(out) }; out.put"),
+    ] {
+        admits(&SLICE_PUT.replace(from, to), false);
+    }
+    let two = SLICE_PUT.replace("xs: slice", "ys: slice<i64>, xs: slice");
+    admits(&two.replace("xs[i]", "ys[i]"), false);
+    admits(&two.replace("xs.len() *", "ys.len() *"), false);
 }
 
 const COUNTED_PUT: &str = r#"fn encode(input: slice<u8>, pick: bool) -> Result<buffer, Error> {
@@ -479,7 +583,7 @@ fn fallible_buffer_cache_identity() {
     let stage = align_driver::ArtifactStage::temp("fallible-buffer-cache").unwrap();
     let entry = stage.path().join("main.align");
     let helper = stage.path().join("helper.align");
-    let main = "import helper\nfn main() -> Result<(), Error> { b := helper.make(true)?; print(b.capacity()); return Ok(()) }\n";
+    let main = "import helper\nfn main() -> Result<(), Error> { b := helper.make(true)?; print(b.capacity()); raw := helper.serialize([1, 2, 3][..], 64)?; print(raw.len()); return Ok(()) }\n";
     std::fs::write(&entry, main).unwrap();
     let context = align_driver::CacheContext::at(stage.path().join("cache"));
     let mut snapshots = Vec::new();
@@ -496,7 +600,7 @@ fn fallible_buffer_cache_identity() {
         std::fs::write(
             &helper,
             format!(
-                "module helper\npub fn make<T>(marker: T) -> Result<buffer, Error> = {}\n",
+                "module helper\npub fn make<T>(marker: T) -> Result<buffer, Error> = {}\npub {SLICE_PUT}\n",
                 if filled {
                     format!("buffer.try_filled(3, 0, {alignment})")
                 } else {
@@ -533,6 +637,7 @@ fn fallible_buffer_cache_identity() {
         let snapshot: Vec<_> = (0..built.units.len())
             .map(|index| align_mir::print::program_to_string(built.materialize(index).unwrap()))
             .collect();
+        assert!(snapshot.iter().any(|unit| unit.contains("slice_as_bytes<")));
         match round {
             1 | 4 => assert_eq!(snapshot, snapshots[0]),
             2 | 3 => assert_ne!(snapshot, snapshots[0]),

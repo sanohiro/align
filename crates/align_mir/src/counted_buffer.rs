@@ -1,4 +1,4 @@
-//! Turn counted writes to a fresh, reserved buffer into checked indexed stores.
+//! Lower counted writes to a reserved buffer with indexed stores or a whole-slice append.
 //! No source rewriting, unchecked access, owner substitution or ABI knowledge.
 use super::*;
 use hir::{ExprKind as E, Stmt as S};
@@ -54,10 +54,7 @@ fn scalar(e: &hir::Expr, depth: u8) -> bool {
     }
 }
 
-fn count(index: Slot, repeat: &hir::Expr, owner: Slot, depth: u8) -> Option<i64> {
-    if depth == 0 {
-        return None;
-    }
+fn counted_steps(index: Slot, repeat: &hir::Expr) -> Option<(&hir::Expr, &[S])> {
     let E::Loop {
         body,
         diverges: false,
@@ -90,9 +87,7 @@ fn count(index: Slot, repeat: &hir::Expr, owner: Slot, depth: u8) -> Option<i64>
     else {
         return None;
     };
-    let trips = number(limit)?;
-    if trips <= 0
-        || repeat.ty != Ty::Unit
+    if repeat.ty != Ty::Unit
         || body.value.is_some()
         || !matches!(
             &then.stmts[..],
@@ -109,6 +104,18 @@ fn count(index: Slot, repeat: &hir::Expr, owner: Slot, depth: u8) -> Option<i64>
         || !reads(lhs, index, i64_ty())
         || number(rhs) != Some(1)
     {
+        return None;
+    }
+    Some((limit, steps))
+}
+
+fn count(index: Slot, repeat: &hir::Expr, owner: Slot, depth: u8) -> Option<i64> {
+    if depth == 0 {
+        return None;
+    }
+    let (limit, steps) = counted_steps(index, repeat)?;
+    let trips = number(limit)?;
+    if trips <= 0 {
         return None;
     }
     let mut width = 0i64;
@@ -148,6 +155,71 @@ fn count(index: Slot, repeat: &hir::Expr, owner: Slot, depth: u8) -> Option<i64>
         remaining = rest;
     }
     width.checked_mul(trips)
+}
+
+// A fresh fixed-capacity buffer and the complete immutable input cannot
+// overlap. Preserve the original fallible constructor and all its arguments.
+pub(super) fn lower_slice_put(b: &mut Builder, f: &hir::Fn, stmts: &[S]) -> Option<usize> {
+    let [
+        new @ S::Let { local: owner, init },
+        first @ S::Let { local: index, init: start },
+        fallback @ S::Expr(repeat), ..
+    ] = stmts else { return None };
+    let E::Try(inner) = &init.kind else { return None };
+    let E::BufferTryNew { capacity, fill: None, .. } = &inner.kind else { return None };
+    let E::Binary { op: BinOp::Mul, lhs, rhs, .. } = &capacity.kind else { return None };
+    let E::Len(source) = &lhs.kind else { return None };
+    let (E::Local(input), Ty::Slice(elem)) = (&source.kind, source.ty) else { return None };
+    let src = f.locals.get(usize::try_from(*input).ok()?)?;
+    if !matches!(elem, Scalar::Int(IntTy { bits: 16 | 32 | 64, .. })
+        | Scalar::Float(FloatTy { bits: 32 | 64 }))
+        || src.ty != source.ty || src.is_mut
+        || (src.is_param && !f.params.iter().zip(&f.param_modes).any(|(id, mode)| {
+            id == input && *mode == align_ast::ParamMode::ByValue
+        }))
+        || b.borrowed_bindings.contains_key(input)
+        || number(start) != Some(0)
+    {
+        return None;
+    }
+
+    let (limit, [S::Expr(put)]) = counted_steps(*index, repeat)? else { return None };
+    let E::Len(bound) = &limit.kind else { return None };
+    let E::BufferPut { buffer, value, be } = &put.kind else { return None };
+    let E::Index { recv, index: at } = &value.kind else { return None };
+    let scalar = align_sema::scalar_to_ty(elem);
+    let width = i64::try_from(binary_scalar_width(scalar)).ok()?;
+    // The target is the host triple for every CPU profile. A future
+    // cross-compiler must use the resolved target byte order here.
+    if *be != cfg!(target_endian = "big")
+        || value.ty != scalar || number(rhs) != Some(width)
+        || !reads(buffer, *owner, Ty::Buffer) || !reads(at, *index, i64_ty())
+        || !reads(recv, *input, source.ty) || !reads(bound, *input, source.ty)
+    {
+        return None;
+    }
+
+    lower_stmt(b, new, None);
+    if !lowering_continues(b) {
+        return Some(3);
+    }
+    lower_stmt(b, first, None);
+    b.set_span(repeat.span);
+    let slice = lower_local(b, *input, source.ty);
+    let len = b.fresh_value(i64_ty());
+    b.push(Stmt::Let(len, Rvalue::SliceLen(slice.clone())));
+    // Keep short puts inline with the scalar path. Exclude wrapped lengths
+    // before forming the view even if the capacity expression wrapped.
+    let max = Operand::Const(Const::Int(i128::from(i64::MAX / width), i64_ty()));
+    lower_guarded_copy(b, *index, Operand::Value(len), 2, max, fallback, |b| {
+        b.set_span(put.span);
+        let buffer = lower_local(b, *owner, Ty::Buffer);
+        let data = b.fresh_value(BYTES);
+        b.push(Stmt::Let(data, Rvalue::SliceAsBytes { slice, elem: scalar }));
+        let unit = b.fresh_value(Ty::Unit);
+        b.push(Stmt::Let(unit, Rvalue::BufferAppend { buffer, data: Operand::Value(data) }));
+    });
+    Some(3)
 }
 
 fn recognize(stmts: &[S]) -> Option<(Slot, usize, i64)> {

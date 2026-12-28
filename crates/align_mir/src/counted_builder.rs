@@ -299,34 +299,16 @@ pub(super) fn lower_prefix(
     let base = lower_view_retype(b, array, Ty::Slice(*element));
     let len = b.fresh_value(i64_ty());
     b.push(Stmt::Let(len, Rvalue::SliceLen(base.clone())));
-    let zero = Operand::Const(Const::Int(0, i64_ty()));
-    let positive = b.fresh_value(Ty::Bool);
-    b.push(Stmt::Let(positive, Rvalue::Bin(BinOp::Gt, count.clone(), zero.clone())));
-    let fits = b.fresh_value(Ty::Bool);
-    b.push(Stmt::Let(fits, Rvalue::Bin(BinOp::Le, count.clone(), Operand::Value(len))));
-    let take = b.fresh_value(Ty::Bool);
-    b.push(Stmt::Let(take, Rvalue::Bin(BinOp::And, Operand::Value(positive), Operand::Value(fits))));
-    let bulk = b.new_block();
-    let scalar = b.new_block();
-    let join = b.new_block();
-    b.terminate(Term::Branch(Operand::Value(take), bulk, scalar));
-
-    b.cur = bulk;
-    b.set_span(value.span);
-    let data = b.fresh_value(Ty::Slice(*element));
-    b.push(Stmt::Let(data, Rvalue::SubSlice {
-        base, start: zero, len: count.clone(), elem: value.ty,
-    }));
-    let builder = lower_local(b, *output, builder_ty);
-    let unit = b.fresh_value(Ty::Unit);
-    b.push(Stmt::Let(unit, Rvalue::ArrayBuilderAppend { builder, data: Operand::Value(data) }));
-    b.push(Stmt::Store(index, count));
-    b.terminate(Term::Goto(join));
-
-    b.cur = scalar;
-    lower_stmt(b, fallback, None);
-    b.terminate(Term::Goto(join));
-    b.cur = join;
+    lower_guarded_copy(b, index, count.clone(), 0, Operand::Value(len), fallback, |b| {
+        b.set_span(value.span);
+        let data = b.fresh_value(Ty::Slice(*element));
+        b.push(Stmt::Let(data, Rvalue::SubSlice {
+            base, start: Operand::Const(Const::Int(0, i64_ty())), len: count, elem: value.ty,
+        }));
+        let builder = lower_local(b, *output, builder_ty);
+        let unit = b.fresh_value(Ty::Unit);
+        b.push(Stmt::Let(unit, Rvalue::ArrayBuilderAppend { builder, data: Operand::Value(data) }));
+    });
     Some(3)
 }
 
