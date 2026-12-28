@@ -102,7 +102,8 @@ Exact type        Tag is i32 for a user sum and i8 for Option/Result. Each
                   declaration order whose ABI alignment is A_p. The zero-sized
                   anchor gives U alignment A_p without occupying storage.
                   Let W=min(A_p,8). B is [S/W x iW*8] when S is divisible
-                  by W and every P_v has at most 16 scalar parts and no
+                  by W and every P_v has at most 24 parts, counting scalars
+                  and nested aggregates, with whole-byte scalars and no
                   padding inside a field (Plan 376). Otherwise, if S is
                   divisible by eight, A_p >= 8, and <8 x i8> has store size
                   and stride eight and alignment at most A_p, B is

@@ -162,30 +162,18 @@ fn finish_union_value<'c>(
     }
 }
 
-/// Whether a value has more than `*budget` scalar parts. An aggregate freeze costs
-/// one operation per part.
+/// Whether a value has more than `*budget` parts, counting every scalar and every
+/// aggregate visited. An aggregate freeze costs one operation per scalar, and
+/// counting the aggregates bounds the walk over repeated empty types.
 fn exceeds_parts(ty: BasicTypeEnum<'_>, budget: &mut u32) -> bool {
+    let Some(rest) = budget.checked_sub(1) else {
+        return true;
+    };
+    *budget = rest;
     match ty {
         BasicTypeEnum::StructType(ty) => ty.get_field_types().into_iter().any(|field| exceeds_parts(field, budget)),
-        BasicTypeEnum::ArrayType(ty) => {
-            for _ in 0..ty.len() {
-                let before = *budget;
-                if exceeds_parts(ty.get_element_type(), budget) {
-                    return true;
-                }
-                if *budget == before {
-                    break; // Elements without parts cost nothing at any length.
-                }
-            }
-            false
-        }
-        _ => match budget.checked_sub(1) {
-            Some(rest) => {
-                *budget = rest;
-                false
-            }
-            None => true,
-        },
+        BasicTypeEnum::ArrayType(ty) => (0..ty.len()).any(|_| exceeds_parts(ty.get_element_type(), budget)),
+        _ => false,
     }
 }
 
@@ -193,7 +181,7 @@ fn exceeds_parts(ty: BasicTypeEnum<'_>, budget: &mut u32) -> bool {
 /// then leaves only defined bytes in a frozen base. Padding would be undefined
 /// again, and long payloads are cheaper to freeze in groups after it.
 fn freezes_before_store(target_data: &inkwell::targets::TargetData, mapping: &[PhysicalPayload<'_>]) -> bool {
-    let mut parts = 16;
+    let mut parts = 24;
     mapping.iter().all(|entry| match entry {
         PhysicalPayload::Stored { llvm_type, .. } => {
             !exceeds_parts(*llvm_type, &mut parts) && covers_every_byte(target_data, *llvm_type)
@@ -41503,6 +41491,14 @@ fn main() -> i32 = 0
             ctx.struct_type(&[word.into(), tail.into()], false).into(),
             ctx.bool_type().vec_type(8).into(),
         ];
+        // Doubling an empty struct thirty times must not be walked in full.
+        let mut empty = ctx.struct_type(&[], false);
+        for _ in 0..30 {
+            empty = ctx.struct_type(&[empty.into(), empty.into()], false);
+        }
+        assert!(exceeds_parts(empty.into(), &mut 16));
+        assert!(exceeds_parts(word.array_type(u32::MAX).into(), &mut 16));
+        assert!(!exceeds_parts(word.array_type(15).into(), &mut 16));
         for ty in covered {
             assert!(covers_every_byte(&data, ty), "{ty}");
         }
