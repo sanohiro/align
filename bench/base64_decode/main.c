@@ -33,7 +33,7 @@ static size_t encode(const unsigned char *raw, size_t n, int url, unsigned char 
     return written;
 }
 int main(void) {
-    const size_t sizes[] = {0, 1, 2, 3, 8, 31, 32, 1024, 65536};
+    const size_t sizes[] = {0, 1, 2, 3, 8, 31, 32, 47, 48, 49, 95, 96, 97, 1024, 65536};
     const Decode decoders[] = {align_rt_base64_decode, align_rt_base64url_decode};
     /* Warm the allocator and CPU before the first short-input measurement. */
     for (size_t i = 0; i < 2000000; ++i) {

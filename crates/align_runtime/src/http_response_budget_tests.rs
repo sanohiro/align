@@ -50,7 +50,7 @@ fn request(method: &str, persistent: bool) -> Request {
 fn response() -> Box<ResponseBuilder> {
     Box::new(ResponseBuilder {
         status: 200,
-        headers: Vec::new(),
+        headers: Default::default(),
         body: Some(b"hello".to_vec()),
     })
 }
@@ -494,7 +494,7 @@ fn http_response_budget_null_spent_and_invalid_response_cleanup() {
     let mut stream = core::ptr::null_mut();
     let header = Box::new(ResponseBuilder {
         status: 200,
-        headers: Vec::new(),
+        headers: Default::default(),
         body: None,
     });
     assert_eq!(

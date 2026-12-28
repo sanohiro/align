@@ -221,32 +221,16 @@ fn emit(b: &mut Builder, scan: &Scan) {
     b.cur = done;
 }
 
-pub(super) fn lower(b: &mut Builder, f: &hir::Fn) -> Option<Operand> {
-    let mut stmts = f.body.stmts.as_slice();
-    if stmts.len() < 9 {
-        return lower_block(b, &f.body);
+pub(super) fn lower(
+    b: &mut Builder,
+    f: &hir::Fn,
+    stmts: &[S],
+    refs: &mut Option<Vec<usize>>,
+) -> Option<usize> {
+    let scan = recognize(f, stmts, refs)?;
+    if let Some(span) = stmt_span(&stmts[0]) {
+        b.set_span(span);
     }
-    let mut refs = None;
-    while let Some((first, rest)) = stmts.split_first() {
-        if !lowering_continues(b) {
-            return None;
-        }
-        if let Some(scan) = recognize(f, stmts, &mut refs) {
-            if let Some(span) = stmt_span(first) {
-                b.set_span(span);
-            }
-            emit(b, &scan);
-            stmts = &stmts[scan.consumed..];
-        } else {
-            lower_stmt(b, first);
-            stmts = rest;
-        }
-    }
-    if !lowering_continues(b) {
-        return None;
-    }
-    f.body.value.as_ref().map(|e| {
-        b.set_span(e.span);
-        lower_expr(b, e)
-    })
+    emit(b, &scan);
+    Some(scan.consumed)
 }

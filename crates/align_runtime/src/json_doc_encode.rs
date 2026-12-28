@@ -96,9 +96,10 @@ fn write_node(
     if next < first || next > nodes.len() {
         return None;
     }
-    match node.kind {
+    let kind = node.kind();
+    match kind {
         DOC_OBJECT | DOC_ARRAY => {
-            let object = node.kind == DOC_OBJECT;
+            let object = kind == DOC_OBJECT;
             buf.push(if object { b'{' } else { b'[' });
             let mut child = first;
             for ordinal in 0..node.a {
@@ -113,7 +114,7 @@ fn write_node(
                 }
                 if object {
                     let key = nodes.get(child)?;
-                    if key.kind != DOC_STR {
+                    if key.kind() != DOC_STR {
                         return None;
                     }
                     // Keys do not increase JSON value depth, matching DocBuilder::object.
@@ -143,7 +144,7 @@ fn write_node(
             let start = usize::try_from(node.a).ok()?;
             let len = usize::try_from(node.b).ok()?;
             let raw = input.get(start..start.checked_add(len)?)?;
-            let string = node.kind == DOC_STR;
+            let string = kind == DOC_STR;
             if string && flags & 4 != 0 {
                 write_reescaped(buf, raw)?;
                 return Some(next);
@@ -514,49 +515,55 @@ mod tests {
         let input = b"0";
         for node in [
             DocNode {
-                kind: DOC_NUMBER,
+                tag: DOC_NUMBER,
                 next: 0,
                 a: 0,
                 b: 1,
             },
             DocNode {
-                kind: DOC_NUMBER,
+                tag: DOC_NUMBER,
                 next: 2,
                 a: 0,
                 b: 1,
             },
             DocNode {
-                kind: DOC_NUMBER,
+                tag: DOC_NUMBER,
                 next: 1,
                 a: u32::MAX,
                 b: 1,
             },
             DocNode {
-                kind: DOC_NUMBER,
+                tag: DOC_NUMBER,
                 next: 1,
                 a: 0,
                 b: u32::MAX,
             },
             DocNode {
-                kind: DOC_ARRAY,
+                tag: DOC_ARRAY,
                 next: 1,
                 a: 1,
                 b: 0,
             },
             DocNode {
-                kind: DOC_OBJECT,
+                tag: DOC_OBJECT,
                 next: 1,
                 a: u32::MAX,
                 b: 0,
             },
             DocNode {
-                kind: DOC_BOOL,
+                tag: DOC_BOOL,
                 next: 1,
                 a: 2,
                 b: 0,
             },
             DocNode {
-                kind: u32::MAX,
+                tag: DOC_ESCAPE_BASE + 1,
+                next: 1,
+                a: 0,
+                b: 1,
+            },
+            DocNode {
+                tag: u32::MAX,
                 next: 1,
                 a: 0,
                 b: 0,
@@ -581,19 +588,19 @@ mod tests {
         // An unreadable second node is never inspected once the first token exceeds the cap.
         let nodes = [
             DocNode {
-                kind: DOC_ARRAY,
+                tag: DOC_ARRAY,
                 next: 3,
                 a: 2,
                 b: 0,
             },
             DocNode {
-                kind: DOC_NUMBER,
+                tag: DOC_NUMBER,
                 next: 2,
                 a: 0,
                 b: 1,
             },
             DocNode {
-                kind: u32::MAX,
+                tag: u32::MAX,
                 next: 3,
                 a: u32::MAX,
                 b: u32::MAX,

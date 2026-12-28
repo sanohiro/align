@@ -235,7 +235,7 @@ cl.get_many(urls: slice<str>, max_concurrency: i64) -> Result<array<response>, E
   handle and both copies would free it.
 
   This is sound because the builder **owns every byte it holds and borrows nothing** —
-  `rb.header(name, value)` stores `String::from_utf8_lossy(..).into_owned()` and `rb.body(data)`
+  `rb.header(name, value)` copies both fields into owned storage with UTF-8 replacement and `rb.body(data)`
   stores `data.to_vec()`. That is what lets a builder outlive the locals its header/body were built
   from, and why it is not region-tracked. **A zero-copy `rb.body` would therefore be a breaking
   change, not an optimization**; `response_builder_payload.rs` pins the copy semantics from both

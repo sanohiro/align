@@ -23,6 +23,7 @@ pub mod byte_storage;
 pub mod byte_ranges;
 pub mod byte_prepare;
 mod cold;
+mod counted_buffer;
 mod counted_builder;
 mod higher_order_choice;
 pub mod regex_loop;
@@ -5607,6 +5608,7 @@ struct Builder {
 /// `Builder::dbg`. `lower_expr` is deeply recursive, so growing `Builder` itself by even a few words
 /// multiplies across the accepted expression-depth limit and can overflow the test thread stack.
 struct BuilderCtx {
+    put_cursor: Option<counted_buffer::Cursor>,
     regex_owners: std::collections::HashSet<Slot>,
     /// Values this function has proved non-negative at their definition: every `Rvalue::SliceLen`
     /// result, every fixed-array constant length, and `lower_chunks_count`'s guarded count. This is
@@ -6346,6 +6348,7 @@ fn lower_fn(
         alias_scope: 0,
         loops: Vec::new(),
         ctx: Box::new(BuilderCtx {
+            put_cursor: None,
             regex_owners: regex_loop::owners(f),
             non_negative_lengths: std::collections::HashSet::new(),
             reachable_blocks: Vec::new(),
@@ -6409,7 +6412,7 @@ fn lower_fn(
     {
         None // The selected lowering emitted every return edge.
     } else {
-        text_batch::lower(&mut b, f)
+        lower_function_body(&mut b, f)
     };
     if lowering_continues(&mut b) {
         // Fall-through end of the body: if the trailing value moves an owned local out (the
@@ -7321,6 +7324,34 @@ fn rng_slot(rng: &hir::Expr) -> Slot {
         hir::ExprKind::Local(id) => *id,
         _ => unreachable!("an rng method receiver is a bound mut local (sema-checked)"),
     }
+}
+
+fn lower_function_body(b: &mut Builder, f: &hir::Fn) -> Option<Operand> {
+    let mut stmts = f.body.stmts.as_slice();
+    if stmts.len() < 3 {
+        return lower_block(b, &f.body);
+    }
+    let mut refs = None;
+    while let Some((first, rest)) = stmts.split_first() {
+        if !lowering_continues(b) {
+            return None;
+        }
+        if let Some(consumed) = counted_buffer::lower(b, stmts)
+            .or_else(|| text_batch::lower(b, f, stmts, &mut refs))
+        {
+            stmts = &stmts[consumed..];
+        } else {
+            lower_stmt(b, first);
+            stmts = rest;
+        }
+    }
+    if !lowering_continues(b) {
+        return None;
+    }
+    f.body.value.as_ref().map(|e| {
+        b.set_span(e.span);
+        lower_expr(b, e)
+    })
 }
 
 /// Lower a block; returns its trailing value operand if any. If a statement diverges
@@ -13422,10 +13453,23 @@ fn lower_bytes_set(
     be: bool,
 ) -> Operand {
     let scalar = value.ty;
-    let width = binary_scalar_width(scalar);
     let sv = lower_required!(b, lower_expr(b, bytes), Operand::Const(Const::Unit));
     let off = lower_required!(b, lower_expr(b, offset), Operand::Const(Const::Unit));
     let val = lower_required!(b, lower_expr(b, value), Operand::Const(Const::Unit));
+    emit_bytes_set(b, sv, off, val, scalar, be);
+    Operand::Const(Const::Unit)
+}
+
+/// A checked scalar store. Its exclusive end is the next offset for a counted write.
+fn emit_bytes_set(
+    b: &mut Builder,
+    sv: Operand,
+    off: Operand,
+    val: Operand,
+    scalar: Ty,
+    be: bool,
+) -> Operand {
+    let width = binary_scalar_width(scalar);
     let len = b.fresh_value(i64_ty());
     b.push(Stmt::Let(len, Rvalue::SliceLen(sv.clone())));
     let end = b.fresh_value(i64_ty());
@@ -13449,7 +13493,7 @@ fn lower_bytes_set(
             be,
         },
     ));
-    Operand::Const(Const::Unit)
+    Operand::Value(end)
 }
 
 /// `bytes.fill(val)` / `bytes.fill_<scalar>_<le|be>(val)` → in-place fill of a `slice<u8>` view (Plan 65 Rows M & P).
@@ -13667,6 +13711,16 @@ fn lower_array_builder_expr(b: &mut Builder, e: &hir::Expr) -> Operand {
 
 fn lower_buffer_put(b: &mut Builder, buffer: &hir::Expr, value: &hir::Expr, be: bool) -> Operand {
     let scalar = value.ty;
+    if let Some(cursor) = b.ctx.put_cursor
+        && matches!(buffer.kind, hir::ExprKind::Local(id) if id == cursor.owner)
+    {
+        let at = b.fresh_value(i64_ty());
+        b.push(Stmt::Let(at, Rvalue::Load(cursor.offset)));
+        let val = lower_required!(b, lower_expr(b, value), Operand::Const(Const::Unit));
+        let next = emit_bytes_set(b, Operand::Value(cursor.bytes), Operand::Value(at), val, scalar, be);
+        b.push(Stmt::Store(cursor.offset, next));
+        return Operand::Const(Const::Unit);
+    }
     let bufop = lower_required!(b, lower_expr(b, buffer), Operand::Const(Const::Unit));
     let val = lower_required!(b, lower_expr(b, value), Operand::Const(Const::Unit));
     let t = b.fresh_value(Ty::Unit);
@@ -28084,6 +28138,7 @@ fn main() -> i32 {
             alias_scope: 0,
             loops: Vec::new(),
             ctx: Box::new(BuilderCtx {
+                put_cursor: None,
                 regex_owners: Default::default(),
                 non_negative_lengths: std::collections::HashSet::new(),
                 reachable_blocks: Vec::new(),

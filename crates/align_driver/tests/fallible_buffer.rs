@@ -200,7 +200,7 @@ extern void align_rt_buffer_free(void *);
 static void *live[128];
 static int acquired, freed;
 static void verify_cleanup(void) {
-    if (acquired != 44 || freed != acquired) { fprintf(stderr, "buffer cleanup: acquired=%d freed=%d expected=44\n", acquired, freed); abort(); }
+    if (acquired != 45 || freed != acquired) { fprintf(stderr, "buffer cleanup: acquired=%d freed=%d expected=45\n", acquired, freed); abort(); }
     for (int i = 0; i < 128; ++i) if (live[i]) abort();
 }
 static int32_t track(int32_t status, void *p) {
@@ -285,6 +285,10 @@ fn control(mode: i64) -> Result<buffer, Error> {
   return Ok(chosen)
 }
 fn main() -> Result<(), Error> {
+  encoded := encode("abc".bytes(), true)?
+  if encoded.len() != 42 || encoded.capacity() != 48 { return Err(Error.Invalid) }
+  bytes := encoded.bytes()
+  if bytes.u8(35) != 1 || bytes.i16_be(36) != 2 || bytes.f32_le(38) != 49.5 { return Err(Error.Invalid) }
   empty := buffer.try_new(0)?
   default_fill := buffer.try_filled(4, 255)?
   if empty.capacity() != 0 || empty.len() != 0 || default_fill.bytes()[0] != 255 { return Err(Error.Invalid) }
@@ -314,10 +318,11 @@ fn main() -> Result<(), Error> {
   return Ok(())
 }
 "#;
+    let source = source.to_owned() + COUNTED_PUT;
     for per_unit in [false, true] {
         let executable = build(
             stage,
-            source,
+            &source,
             per_unit,
             if per_unit { "unit" } else { "whole" },
         );
@@ -327,6 +332,89 @@ fn main() -> Result<(), Error> {
                 .unwrap()
                 .success(),
             "unit={per_unit}"
+        );
+    }
+}
+
+const COUNTED_PUT: &str = r#"fn encode(input: slice<u8>, pick: bool) -> Result<buffer, Error> {
+  mut out := buffer.try_new(48, 64)?
+  factor: f32 := 0.5
+  mut row := 0
+  loop {
+    if row == 2 { break }
+    mut col := 0
+    loop {
+      if col >= 3 { break }
+      byte := input.u8(col)
+      sample: f32 := if pick { byte as f32 * factor } else { 0.0 }
+      out.put_u8(row as u8)
+      out.put_i16_be(col as i16)
+      out.put_f32_le(sample)
+      col = col + 1
+    }
+    row = row + 1
+  }
+  return Ok(out)
+}
+"#;
+
+#[test]
+fn counted_put_admission() {
+    use align_mir::{Rvalue, Stmt};
+    for (from, to, selected) in [
+        ("48, 64", "48, 64", true),
+        ("48, 64", "42, 64", true),
+        ("48, 64", "41, 64", false),
+        ("row == 2", "row == 9223372036854775807", false),
+        ("col >= 3", "col > 3", false),
+        ("col >= 3", "col >= 2", false),
+        ("col := 0", "col := 1", false),
+        ("col + 1", "col + 2", false),
+        ("input.u8(col)", "input.u8(out.len())", false),
+        (
+            "input.u8(col)",
+            "{ if pick { return Ok(out) }; input.u8(col) }",
+            false,
+        ),
+        (
+            "out.put_f32_le(sample)",
+            "if pick { out.put_f32_le(sample) }",
+            false,
+        ),
+        (
+            "out.put_f32_le(sample)",
+            "if pick { break }; out.put_f32_le(sample)",
+            false,
+        ),
+        ("row := 0", "row := out.bytes().len()", false),
+    ] {
+        let src = COUNTED_PUT.replace(from, to);
+        let mut sm = SourceMap::new();
+        let checked = check(&mut sm, "counted-put", &src);
+        assert!(
+            !checked.diags.has_errors(),
+            "{}",
+            align_driver::format_diagnostics(&sm, &checked.diags)
+        );
+        let mir = lower_to_mir(&checked.hir);
+        let mut probes = (0, 0, 0);
+        for stmt in mir
+            .fns
+            .iter()
+            .flat_map(|f| &f.blocks)
+            .flat_map(|b| &b.stmts)
+        {
+            match stmt {
+                Stmt::Let(_, Rvalue::BufferAppendFilled { .. }) => probes.0 += 1,
+                Stmt::Let(_, Rvalue::BytesSet { .. }) => probes.1 += 1,
+                Stmt::Let(_, Rvalue::BufferPut { .. }) => probes.2 += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(
+            probes,
+            if selected { (1, 3, 0) } else { (0, 0, 3) },
+            "{src}"
         );
     }
 }
