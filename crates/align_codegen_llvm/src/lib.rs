@@ -17749,6 +17749,9 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 let mut native_args = Vec::new();
                 for (input,operand) in kind.inputs().iter().zip(args) {
                     match input {
+                        Input::Window(action) => {
+                            return self.shm_window(*action, native_args, operand, *out).map(Some);
+                        }
                         Input::OutBytes | Input::Bytes | Input::Text | Input::Argv => {
                             let (pointer,length) = self.split_str(operand)?;
                             native_args.push(pointer.into()); native_args.push(length.into());
@@ -17812,6 +17815,9 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     ProcessLiveKind::ScopeChildren => RuntimeKey::ScopeChildren,
                     ProcessLiveKind::ScopeReap => RuntimeKey::ScopeReap,
                     ProcessLiveKind::ScopeRelease => RuntimeKey::ScopeRelease,
+                    ProcessLiveKind::ShmInspect | ProcessLiveKind::ShmEdit => {
+                        return Err(self.err("missing shared memory action"));
+                    }
                     ProcessLiveKind::ShmCreate => RuntimeKey::ShmCreate,
                     ProcessLiveKind::ShmGeneration => RuntimeKey::ShmGeneration,
                     ProcessLiveKind::ShmLen => RuntimeKey::ShmLen,
@@ -23285,6 +23291,78 @@ impl<'c, 'a> FnGen<'c, 'a> {
         let result = self.builder.build_phi(sty, "error.make").map_err(|e| self.err(e))?;
         result.add_incoming(&[(&with_code, code_end), (&category, category_end)]);
         Ok(result.as_basic_value())
+    }
+
+    // A grant and its generation remain private to this instruction. Only a
+    // distinct (data, count) descriptor is passed to the ordinary Align action.
+    fn shm_window(
+        &mut self,
+        action: align_sema::process_live::WindowAction,
+        mut args: Vec<BasicMetadataValueEnum<'c>>,
+        callback: &Operand,
+        out: Option<Slot>,
+    ) -> Result<BasicValueEnum<'c>, CodegenError> {
+        use align_sema::process_live::WindowAction;
+        let [BasicMetadataValueEnum::PointerValue(region), _, BasicMetadataValueEnum::IntValue(count), ..] =
+            args.as_slice() else { return Err(self.err("invalid shared memory action arguments")); };
+        let (region, count) = (*region, *count);
+        let output = out.and_then(|slot| self.slots.get(&slot).copied())
+            .ok_or_else(|| self.err("missing shared memory action output"))?;
+        let closure = self.operand(callback)?.into_struct_value();
+        let code = self.builder.build_extract_value(closure, 0, "shm.fn")
+            .map_err(|e| self.err(e))?.into_pointer_value();
+        let env = self.builder.build_extract_value(closure, 1, "shm.env").map_err(|e| self.err(e))?;
+        let ptr_ty = self.ctx.ptr_type(AddressSpace::default());
+        let int_ty = self.ctx.i64_type();
+        let descriptor = slice_struct_type(self.ctx);
+        let grant = self.alloca_at_entry(descriptor.into(), "shm.grant")?;
+        args.push(grant.into());
+        let key = match action {
+            WindowAction::Inspect => RuntimeKey::ShmInspect,
+            WindowAction::Edit => RuntimeKey::ShmEdit,
+        };
+        self.builder.build_store(output, int_ty.const_zero()).map_err(|e| self.err(e))?;
+        let call = self.builder.build_call(self.runtime(key), &args, "shm.begin").map_err(|e| self.err(e))?;
+        self.apply_native_call_attributes(key, call);
+        let status = call.try_as_basic_value().basic().ok_or_else(|| self.err("missing window status"))?
+            .into_int_value();
+        let ready = self.builder.build_int_compare(IntPredicate::EQ, status, self.ctx.i32_type().const_zero(),
+            "shm.acquired").map_err(|e| self.err(e))?;
+        let active = self.ctx.append_basic_block(self.func, "shm.active");
+        let done = self.ctx.append_basic_block(self.func, "shm.done");
+        self.builder.build_conditional_branch(ready, active, done).map_err(|e| self.err(e))?;
+        self.builder.position_at_end(active);
+        let granted = self.builder.build_load(descriptor, grant, "shm.granted")
+            .map_err(|e| self.err(e))?.into_struct_value();
+        let generation = self.builder.build_extract_value(granted, 1, "shm.generation").map_err(|e| self.err(e))?;
+        let view = self.builder.build_insert_value(granted, count, 1, "shm.view")
+            .map_err(|e| self.err(e))?.into_struct_value();
+        let result = match action {
+            WindowAction::Inspect => {
+                let sig = int_ty.fn_type(&[ptr_ty.into(), descriptor.into(), int_ty.into()], false);
+                let call = return_transport::build_indirect_call(
+                    self.ctx, self.builder, sig, code, &[env.into(), view.into(), generation.into()],
+                    "shm.inspect", false,
+                ).map_err(|e| self.err(e))?;
+                call.try_as_basic_value().basic().ok_or_else(|| self.err("missing inspection result"))?
+            }
+            WindowAction::Edit => {
+                let mutable = self.alloca_at_entry(descriptor.into(), "shm.edit")?;
+                self.builder.build_store(mutable, view).map_err(|e| self.err(e))?;
+                let sig = self.ctx.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false);
+                return_transport::build_indirect_call(
+                    self.ctx, self.builder, sig, code, &[env.into(), mutable.into()], "", false,
+                ).map_err(|e| self.err(e))?;
+                generation
+            }
+        };
+        let finish = self.builder.build_call(self.runtime(RuntimeKey::ShmFinish),
+            &[region.into(), generation.into()], "").map_err(|e| self.err(e))?;
+        self.apply_native_call_attributes(RuntimeKey::ShmFinish, finish);
+        self.builder.build_store(output, result).map_err(|e| self.err(e))?;
+        self.builder.build_unconditional_branch(done).map_err(|e| self.err(e))?;
+        self.builder.position_at_end(done);
+        Ok(status.into())
     }
 
     // The status belongs to the operation. The private pointer is never a

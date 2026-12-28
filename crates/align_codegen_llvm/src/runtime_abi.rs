@@ -793,8 +793,11 @@ fn runtime_effects(id: RuntimeAbiId) -> RuntimeEffects {
         RuntimeAbiId::Keyed(RuntimeKey::ScopeReap) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0, 2], releases: Release::None, returns_fresh: false, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::ScopeRelease) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0, 1], releases: Release::None, returns_fresh: false, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::ShmCreate) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0, 3], releases: Release::None, returns_fresh: false, diverges: false },
+        RuntimeAbiId::Keyed(RuntimeKey::ShmEdit) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0, 4], releases: Release::None, returns_fresh: false, diverges: false },
+        RuntimeAbiId::Keyed(RuntimeKey::ShmFinish) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0], releases: Release::None, returns_fresh: false, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::ShmFree) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0], releases: Release::HandleOnly, returns_fresh: false, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::ShmGeneration) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0, 1], releases: Release::None, returns_fresh: false, diverges: false },
+        RuntimeAbiId::Keyed(RuntimeKey::ShmInspect) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0, 3], releases: Release::None, returns_fresh: false, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::ShmLen) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0], releases: Release::None, returns_fresh: false, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::ShmOpen) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0, 2], releases: Release::None, returns_fresh: false, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::ShmReadInto) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0, 2, 4], releases: Release::None, returns_fresh: false, diverges: false },
@@ -1478,8 +1481,11 @@ pub(super) fn runtime_abi(key: RuntimeKey) -> RuntimeAbi {
         RuntimeKey::ScopeReap => RuntimeAbi { key, symbol:"align_rt_scope_reap", shape:RuntimeAbiShape::A08 },
         RuntimeKey::ScopeRelease => RuntimeAbi { key, symbol:"align_rt_scope_release", shape:RuntimeAbiShape::A19 },
         RuntimeKey::ShmCreate => RuntimeAbi { key, symbol: "align_rt_shm_create", shape: RuntimeAbiShape::A07 },
+        RuntimeKey::ShmEdit => RuntimeAbi { key, symbol: "align_rt_shm_edit", shape: RuntimeAbiShape::A06 },
+        RuntimeKey::ShmFinish => RuntimeAbi { key, symbol: "align_rt_shm_finish", shape: RuntimeAbiShape::A66 },
         RuntimeKey::ShmFree => RuntimeAbi { key, symbol: "align_rt_shm_free", shape: RuntimeAbiShape::A62 },
         RuntimeKey::ShmGeneration => RuntimeAbi { key, symbol: "align_rt_shm_generation", shape: RuntimeAbiShape::A19 },
+        RuntimeKey::ShmInspect => RuntimeAbi { key, symbol: "align_rt_shm_inspect", shape: RuntimeAbiShape::A07 },
         RuntimeKey::ShmLen => RuntimeAbi { key, symbol: "align_rt_shm_len", shape: RuntimeAbiShape::A29 },
         RuntimeKey::ShmOpen => RuntimeAbi { key, symbol: "align_rt_shm_open", shape: RuntimeAbiShape::A08 },
         RuntimeKey::ShmReadInto => RuntimeAbi { key, symbol: "align_rt_shm_read_into", shape: RuntimeAbiShape::A12 },
@@ -3316,15 +3322,15 @@ fn validate_effects(abi: RuntimeAbi, effects: RuntimeEffects) -> Result<(), Stri
 }
 
 pub(super) fn validate_registry() -> Result<(), String> {
-    if RuntimeKey::ALL.len() != 518 || keyed_runtime_abis().len() != 518 {
+    if RuntimeKey::ALL.len() != 521 || keyed_runtime_abis().len() != 521 {
         return Err("runtime ABI registry invariant: key-count".to_string());
     }
-    if runtime_abis().count() != 536 {
+    if runtime_abis().count() != 539 {
         return Err("runtime ABI registry invariant: base-count".to_string());
     }
 
     let mut keys = HashSet::with_capacity(RuntimeKey::ALL.len());
-    let mut symbols = HashSet::with_capacity(536);
+    let mut symbols = HashSet::with_capacity(539);
     for abi in keyed_runtime_abis() {
         validate_effects(abi, runtime_effects(abi.key))?;
         let key = abi
@@ -4682,17 +4688,17 @@ mod tests {
         );
         validate_registry().unwrap_or_else(|error| panic!("valid runtime registry: {error}"));
         let rows: Vec<_> = runtime_abis().collect();
-        assert_eq!(rows.len(), 536);
+        assert_eq!(rows.len(), 539);
         assert_eq!(
             rows.iter().map(|row| row.key).collect::<HashSet<_>>().len(),
-            536
+            539
         );
         assert_eq!(
             rows.iter()
                 .map(|row| row.symbol)
                 .collect::<HashSet<_>>()
                 .len(),
-            536
+            539
         );
         for (key, row) in RuntimeKey::ALL.into_iter().zip(keyed_runtime_abis()) {
             assert_eq!(row.key, RuntimeAbiId::Keyed(key));
@@ -4742,7 +4748,7 @@ mod tests {
     #[test]
     fn runtime_effects_registry_is_total_and_structurally_valid() {
         validate_registry().unwrap();
-        assert_eq!(runtime_abis().map(|abi| runtime_effects(abi.key)).count(), 536);
+        assert_eq!(runtime_abis().map(|abi| runtime_effects(abi.key)).count(), 539);
 
         let expect_rule = |abi, effects, rule: &str| {
             let error = validate_effects(abi, effects).unwrap_err();
@@ -4869,7 +4875,7 @@ mod tests {
     fn runtime_abi_extern_type_matrix_is_exact_for_every_row_and_ordinal() {
         let ctx = inkwell::context::Context::create();
         let rows: Vec<_> = runtime_abis().collect();
-        assert_eq!(rows.len(), 536);
+        assert_eq!(rows.len(), 539);
 
         for row in rows {
             let symbol = row.symbol;

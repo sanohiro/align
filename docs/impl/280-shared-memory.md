@@ -1,12 +1,16 @@
 # 280 — Named shared memory for local processes
 
+[Plan 283](283-shared-memory-windows.md) extends this baseline with
+callback-scoped views while holding the same region claim. These copy
+operations and the private layout are unchanged.
+
 ## Public contract
 
 `import std.shm` names one opaque Move type, `shm.region`. On Linux x86-64 /
 arm64 and macOS arm64 it attaches a fixed-size System V shared memory segment.
 All calls evaluate arguments once, left to right, with no optional arguments.
-Each read or write copies one explicitly bounded byte window. No shared view,
-raw pointer, implicit retry, wait, resize, implicit unlink or new error type.
+Each read or write copies one explicitly bounded byte window. These methods
+provide no shared view, raw pointer, implicit retry, wait, resize, implicit unlink or new error type.
 
 | Surface | Contract |
 |---|---|
@@ -96,8 +100,9 @@ payload byte. The independently computed UID 501, name
 `414c53484d303031000000000000000000100000000000000664656d6f2d31`
 followed by 57 zero bytes. Validate the entire header identity on open.
 Cooperating processes use aligned native lock-free atomics on coherent
-shared pages on x86-64 and arm64. Header initialization and payload
-byte accesses use atomic bytes. The two atomic words are accessed at full
+shared pages on x86-64 and arm64. Header initialization and copying transfers use
+atomic bytes. Scoped operations under Plan 283 can use ordinary payload
+accesses under the same lock. The two atomic words are accessed at full
 width only. No Rust slice or ordinary reference into concurrently mutable
 payload storage. This process-local protocol has no serialized compiler
 artifact or user-managed interchange format.
@@ -155,8 +160,10 @@ misaligned handles and overlapping shell/byte/output ranges before forming
 any reference. Zero-length data may be null. Invalid native locations, spans or
 overlap return Invalid without storing. Service errors leave valid output zero.
 Non-null shell lifetime, valid memory, initialization, exclusive writable
-destinations and disjointness from shared mappings are unsafe caller
-obligations. No shared pointer reaches Align. No error channel on len or Drop.
+destinations and disjointness throughout each successful transfer are unsafe
+caller obligations. A different locked region may back a Plan 283 input view.
+An attempt on the same region fails as busy before any payload access.
+These copy methods return no shared pointer to Align. No error channel on len or Drop.
 
 ## Implementation closure and acceptance
 

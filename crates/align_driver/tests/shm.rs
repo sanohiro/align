@@ -1,4 +1,4 @@
-//! Plan 280 — named memory, ownership, publication and independent processes.
+//! Plans 280 and 283 — named memory, ownership, publication and independent processes.
 #![cfg(unix)]
 #[path = "helpers/owned_fixture.rs"]
 mod owned_fixture;
@@ -28,6 +28,19 @@ fn check(source: &str, accepted: bool) {
 fn formation_and_loans() {
     check("fn bad(r:shm.region) {}\nfn main() {}", false);
     for f in [
+        "fn bad(r:shm.region) { _ := r.inspect(0,1) }",
+        "fn bad(r:shm.region) { _ := r.edit(0,1,0,3) }",
+        "fn bad(r:shm.region, act:fn(borrow mut slice<u8>)->()) { _ := r.edit(0,1,act) }",
+        "fn bad(borrow r:shm.region, act:fn(borrow mut slice<u8>)->()) { _ := r.edit(0,1,0,act) }",
+        "fn bad(r:shm.region, act:fn(slice<u8>)->()) { _ := r.edit(0,1,0,act) }",
+        "fn bad(r:shm.region, act:fn(borrow mut slice<u8>,i64)->i64) { _ := r.inspect(0,1,act) }",
+        "fn bad(r:shm.region, act:fn(slice<u8>,i64)->i32) { _ := r.inspect(0,1,act) }",
+        "fn leak(b:slice<u8>,g:i64)->slice<u8> = b\nfn bad(r:shm.region) { _ := r.inspect(0,1,leak) }",
+        "fn leak(b:slice<u8>,g:i64)->Option<slice<u8>> = Some(b)\nfn bad(r:shm.region) { _ := r.inspect(0,1,leak) }",
+        "fn bad(r:shm.region, prior:slice<u8>) { mut saved := prior; action := fn b:slice<u8>,g:i64 { saved = b; g }; _ := r.inspect(0,1,action) }",
+        "fn corrupt(b:slice<u8>,g:i64)->i64 { mut t:slice<u32> := b.view_le() else { return 0 }; t[0] = 3; g }\nfn bad(r:shm.region) { _ := r.inspect(0,4,corrupt) }",
+        "fn bad(r:shm.region,act:fn(slice<u8>,i64)->i64) { _ := r.inspect(0,1,{ moved := r; act }) }",
+        "fn bad(r:shm.region,act:fn(borrow mut slice<u8>)->()) { _ := r.edit(0,1,{ moved := r; 0 },act) }",
         "fn bad(r:shm.region<i64>) {}",
         "fn bad(borrow r:shm.region) -> Result<(),Error> = r.unlink()",
         "fn bad(borrow r:shm.region) -> Result<i64,Error> = r.write(0,0,\"x\")",
@@ -87,11 +100,57 @@ pub fn consume(borrow r:shm.region, early:bool) -> Result<i64,Error> {
     mut bytes := [0 as u8]
     r.read_into({ if early { return Ok(11) }; 0 },bytes)
 }
+fn joined(bytes:slice<u8>,generation:i64) -> i64 {
+    values:slice<u32> := bytes.view_le() else { return -1 }
+    task_group {
+        probe := spawn(fn { values[0] as i64 })
+        wait()
+        probe.get() + generation
+    }
+}
+fn inspect(borrow r:shm.region, action:fn(slice<u8>,i64)->i64) -> Result<i64,Error> =
+    r.inspect(0,r.len(),action)
+fn early_action(borrow r:shm.region, early:bool) -> Result<i64,Error> =
+    r.inspect(0,1,{ if early { return Ok(11) }; joined })
+fn forbidden(borrow mut bytes:slice<u8>) { bytes[0] = 44 }
+fn no_op(borrow mut view:slice<u8>) {
+    if view.len() == 0 { return }
+    view[0] = 33
+}
+fn rebind(borrow mut view:slice<u8>) {
+    view = view[2..]
+    view[0] = 33
+}
+fn busy(name:str)->i64 {
+    peer := shm.open(name) else { return -1 }
+    match peer.generation() {
+        Ok(_) => 0
+        Err(error) => match error { Code(n) => n as i64, _ => -1 }
+    }
+}
+pub fn late(borrow mut r:shm.region,name:str) -> Result<(),Error> {
+    nested := fn b:slice<u8>,g:i64 { busy(name) }
+    if r.inspect(0,4,nested)? <= 0 { return Err(Error.Invalid) }
+    if r.edit(4,0,2,no_op)? != 3 { return Err(Error.Invalid) }
+    if r.generation()? != 3 { return Err(Error.Invalid) }
+    if r.edit(0,4,3,rebind)? != 4 { return Err(Error.Invalid) }
+    verify := fn b:slice<u8>,g:i64 { (b[2] as i64) + g }
+    if r.inspect(0,4,verify)? != 37 { return Err(Error.Invalid) }
+    Ok(())
+}
 pub fn exercise(name:str) -> Result<(),Error> {
     mut r := acquire(name,true)?
     r = identity(shm.open(name)?)
     if r.len() != 4 || r.generation()? != 0 { return Err(Error.Invalid) }
     if consume(r,true)? != 11 { return Err(Error.Invalid) }
+    if early_action(r,true)? != 11 { return Err(Error.Invalid) }
+    if inspect(r,joined)? != 0 { return Err(Error.Invalid) }
+    if r.inspect(1,3,joined)? != -1 { return Err(Error.Invalid) }
+    match r.edit(0,0,1,forbidden) { Ok(_) => { return Err(Error.Invalid) }, Err(_) => {} }
+    match r.edit(4,1,0,forbidden) { Ok(_) => { return Err(Error.Invalid) }, Err(_) => {} }
+    bias:i64 := 7
+    captured := fn bytes:slice<u8>,g:i64 { bytes.len() + g - bias }
+    if r.inspect(4,0,captured)? != -7 { return Err(Error.Invalid) }
     mut data := [0 as u8,0 as u8,0 as u8].to_array()
     mut alias := data[1..3]
     if r.read_into(0,alias)? != 0 { return Err(Error.Invalid) }
@@ -205,6 +264,28 @@ fn cross_process_publication() {
             align_driver::format_diagnostics(&sm, &checked.diags)
         );
         let mir = align_mir::lower_program_checked(&checked.hir, false, Some(&sm)).unwrap();
+        // The child receives the mapped window directly. Neither operation
+        // stages a byte array or calls a copy transfer under the hood.
+        let ir = align_driver::emit_llvm_ir(
+            &mir,
+            align_driver::BuildTarget::Baseline,
+            align_driver::Profile::Release,
+            false,
+            &[],
+            false,
+        )
+        .unwrap();
+        let child = ir
+            .split("define ")
+            .filter_map(|part| part.split_once("\n}"))
+            .find(|(body, _)| body.contains("call i32 @align_rt_shm_inspect("))
+            .expect("inspection in the child")
+            .0;
+        assert_eq!(child.matches("call i32 @align_rt_shm_edit(").count(), 1);
+        assert_eq!(child.matches("call void @align_rt_shm_finish(").count(), 2);
+        for symbol in ["shm_read_into", "shm_write", "alloc"] {
+            assert!(!child.contains(&format!("@align_rt_{symbol}(")), "{child}");
+        }
         let object = stage.join("sample.o");
         let binary = stage.join("sample");
         align_driver::emit_object_file(
@@ -244,7 +325,14 @@ fn cross_process_publication() {
                 "helper.exercise(name)?\n    region.write(0, 0, \"ping\")?"
             )
         );
-        assert!(imported.contains("helper.exercise(name)?"));
+        let imported = imported.replace(
+            "print(message)",
+            "print(message)\n  helper.late(region,name)?",
+        );
+        assert!(
+            imported.contains("helper.exercise(name)?")
+                && imported.contains("helper.late(region,name)?")
+        );
         fs::write(stage.join("main.align"), &imported).unwrap();
         for thin in [false, true] {
             for warm in [false, true] {
@@ -314,6 +402,8 @@ fn branch(key:str, condition:bool) -> Result<i64,Error> {
     Ok(r.len())
 }
 fn read(borrow r:shm.region,out data:slice<u8>) -> Result<i64,Error> = r.read_into(0,data)
+fn scoped(borrow r:shm.region, ok:fn(slice<u8>,i64)->i64, wrong:fn(borrow mut slice<u8>)->()) -> Result<i64,Error> =
+    r.inspect(0,4,ok)
 fn use_region(key:str,other:bool) -> Result<i64,Error> {
     r := shm.create(key,4)?
     Ok(r.len())
@@ -344,6 +434,16 @@ fn main() {}
             }
             assert!(align_mir::lower_program_checked(&bad, per_unit, Some(&sm)).is_err());
         }
+        let mut bad = checked.hir.clone();
+        let scoped = bad.fns.iter_mut().find(|f| f.name == "scoped").unwrap();
+        let call = scoped.body.value.as_mut().unwrap();
+        let hir::ExprKind::ProcessLive { args, .. } = &mut call.kind else {
+            panic!("scoped")
+        };
+        let wrong = scoped.params[2];
+        args[3].kind = hir::ExprKind::Local(wrong);
+        args[3].ty = scoped.locals[wrong as usize].ty;
+        assert!(align_mir::lower_program_checked(&bad, per_unit, Some(&sm)).is_err());
         let definitions = good.fns.iter().map(|f| f.name.clone()).collect();
         let validate = |program: &align_mir::Program| {
             (
@@ -406,7 +506,7 @@ fn main() {}
                 "{defect}, per_unit={per_unit}"
             );
         }
-        for mutation in 0..7 {
+        for mutation in 0..10 {
             let mut bad = good.clone();
             let mut changed = false;
             for function in &mut bad.fns {
@@ -446,6 +546,9 @@ fn main() {}
                                 function.param_modes[1] = align_ast::ParamMode::Borrow
                             }
                             (6, ProcessLiveKind::ShmOpen) => args.clear(),
+                            (7, ProcessLiveKind::ShmInspect) => args[3] = Operand::Arg(2),
+                            (8, ProcessLiveKind::ShmInspect) => *out = None,
+                            (9, ProcessLiveKind::ShmInspect) => *kind = ProcessLiveKind::ShmEdit,
                             _ => continue,
                         }
                         changed = true;

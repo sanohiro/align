@@ -67259,6 +67259,19 @@ impl<'a, 't> Checker<'a, 't> {
             checked.push(receiver);
         }
         for (argument,input) in args.iter().zip(&kind.inputs()[offset..]) {
+            if let Input::Window(action) = input {
+                let value = self.check_call_argument_for_mode(argument, None, ast::ParamMode::ByValue, None);
+                if !hir_expr_diverges(&value) && !action.accepts_hir(self.resolve(value.ty), self.fn_types) {
+                    self.diags.error(match action {
+                        process_live::WindowAction::Inspect => "inspect expects fn(slice<u8>, i64) -> i64",
+                        process_live::WindowAction::Edit => "edit expects fn(borrow mut slice<u8>) -> ()",
+                    }.to_string(), argument.span);
+                    return invalid;
+                }
+                self.validate_borrow_argument(&value, ast::ParamMode::ByValue, "shared memory action");
+                checked.push(value);
+                continue;
+            }
             let Some(expected) = process_live::input_type(*input,self.structs,self.enums) else { return invalid; };
             let mode = if *input == Input::OutBytes { ast::ParamMode::Out } else if matches!(input,Input::Owner(_)) { ast::ParamMode::Borrow } else { ast::ParamMode::ByValue };
             let value = match input {

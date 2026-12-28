@@ -2619,3 +2619,7 @@ schemas for exact arity, native inputs, local owner mode, writable byte roots
 and public result. Create and open return a typed Result as a single producer.
 MIR permits no constructor output slot or unguarded Result extraction.
 Byte reads invalidate derived observations even on failure or empty output.
+[Plan 283](283-shared-memory-windows.md) adds ShmInspect and ShmEdit. The
+last input is a callable with exact slice mode, argument types, scalar or
+unit result and no dynamic cleanup. MIR publishes one complete operation
+with a checked i64 output, never a separately observable grant.

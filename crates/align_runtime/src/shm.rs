@@ -1,5 +1,6 @@
-//! Fixed-size, named System V mappings. No borrowed Rust or Align slice into
-//! shared bytes. An attachment pins its exact segment even after IPC_RMID.
+//! Named System V mappings pinned by attachments even after IPC_RMID.
+//! The payload is accessible only under the shared state word. Scoped
+//! actions get a raw address, never a Rust reference into the mapping.
 use super::process_live::{disjoint, valid_pointer, valid_range};
 use super::{AL_CODE, AL_DENIED, AL_INVALID, io_error_to_status};
 use std::ffi::c_void;
@@ -260,8 +261,23 @@ impl Region {
         Ok(next)
     }
 
-    // data is valid for count bytes in the indicated direction, with no Rust
-    // aliases or shared mappings. There are no fallible calls under the lock.
+    // The pinned size includes HEADER. Check bounds before acquisition, so
+    // every successful caller can publish without a fallible intermediate step.
+    fn claim(&self, offset: i64, count: usize, expected: Option<i64>) -> Result<(usize, i64), i32> {
+        let start = usize::try_from(offset).map_err(|_| AL_INVALID)?;
+        if start > self.len || count > self.len - start || expected.is_some_and(|g| g < 0) {
+            return Err(AL_INVALID);
+        }
+        Ok((HEADER + start, self.acquire(expected)?))
+    }
+
+    fn finish(&self, generation: i64) {
+        self.word(8)
+            .store(generation.cast_unsigned(), Ordering::Release);
+    }
+
+    // data is valid for count bytes in the indicated direction. A window
+    // supplied by another action remains locked throughout this transfer.
     unsafe fn transfer(
         &self,
         offset: i64,
@@ -269,13 +285,9 @@ impl Region {
         data: *mut u8,
         count: usize,
     ) -> Result<i64, i32> {
-        let start = usize::try_from(offset).map_err(|_| AL_INVALID)?;
-        if start > self.len || count > self.len - start || expected.is_some_and(|g| g < 0) {
-            return Err(AL_INVALID);
-        }
-        let next = self.acquire(expected)?;
+        let (start, next) = self.claim(offset, count, expected)?;
         for n in 0..count {
-            let byte = self.byte(HEADER + start + n);
+            let byte = self.byte(start + n);
             if expected.is_some() {
                 byte.store(unsafe { data.add(n).read() }, Ordering::Relaxed);
             } else {
@@ -284,7 +296,7 @@ impl Region {
                 }
             }
         }
-        self.word(8).store(next.cast_unsigned(), Ordering::Release);
+        self.finish(next);
         Ok(next)
     }
 }
@@ -387,7 +399,7 @@ pub unsafe extern "C" fn align_rt_shm_generation(region: *const c_void, out: *mu
 
 /// # Safety
 /// The live owner, writable destination and output are valid, disjoint
-/// and private to this process. No shared pointer crosses this boundary.
+/// and not accessed concurrently during this operation.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_shm_read_into(
     region: *const c_void,
@@ -405,7 +417,7 @@ pub unsafe extern "C" fn align_rt_shm_read_into(
 
 /// # Safety
 /// The live owner, initialized input and writable output are valid, disjoint
-/// and private to this process.
+/// and not accessed concurrently during this operation.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_shm_write(
     region: *mut c_void,
@@ -419,6 +431,90 @@ pub unsafe extern "C" fn align_rt_shm_write(
         run(region, out, data.cast_mut(), n, |r, count| {
             r.transfer(offset, Some(expected), data.cast_mut(), count)
         })
+    }
+}
+
+// Compiler-private stack output. The action gets a different descriptor,
+// with its requested count instead of the generation to release.
+#[repr(C)]
+struct Window {
+    data: *mut u8,
+    generation: i64,
+}
+
+unsafe fn begin(
+    region: *const c_void,
+    offset: i64,
+    count: i64,
+    expected: Option<i64>,
+    out: *mut c_void,
+) -> i32 {
+    let region = region.cast::<Region>();
+    let out = out.cast::<Window>();
+    if !valid_pointer(region) || !valid_pointer(out) || !disjoint(region, out) {
+        return AL_INVALID;
+    }
+    unsafe {
+        out.write(Window {
+            data: ptr::null_mut(),
+            generation: 0,
+        });
+    }
+    let Ok(count) = usize::try_from(count) else {
+        return AL_INVALID;
+    };
+    let owner = unsafe { &*region };
+    let (start, generation) = match owner.claim(offset, count, expected) {
+        Ok(claim) => claim,
+        Err(status) => return status,
+    };
+    // The maximum size includes the header and fits isize on all targets.
+    // This is at most one past the pinned segment, even for an empty view.
+    unsafe {
+        out.write(Window {
+            data: owner.base.add(start),
+            generation,
+        });
+    }
+    0
+}
+
+/// # Safety
+/// A live region and a disjoint, private writable Window output are required.
+/// On success use exactly the requested range for reading only and finish
+/// once with the returned generation. Keep the mapping pinned until then.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn align_rt_shm_inspect(
+    region: *const c_void,
+    offset: i64,
+    count: i64,
+    out: *mut c_void,
+) -> i32 {
+    unsafe { begin(region, offset, count, None, out) }
+}
+
+/// # Safety
+/// As for inspect, except the range may also be written. No payload access
+/// may escape past finish, including through other tasks or nested calls.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn align_rt_shm_edit(
+    region: *mut c_void,
+    offset: i64,
+    count: i64,
+    expected: i64,
+    out: *mut c_void,
+) -> i32 {
+    unsafe { begin(region, offset, count, Some(expected), out) }
+}
+
+/// # Safety
+/// The live attachment holds a successful, still-active grant. Supply its
+/// private generation once, after all accesses through the window have ended.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn align_rt_shm_finish(region: *const c_void, generation: i64) {
+    let region = region.cast::<Region>();
+    if valid_pointer(region) && generation >= 0 {
+        unsafe { (*region).finish(generation) };
     }
 }
 
@@ -671,6 +767,97 @@ mod tests {
             assert_eq!(align_rt_shm_read_into(region, 13, ptr, 3, slot), 0);
             assert_eq!(&bytes[..3], b"a\0z");
             assert_eq!(generation, i64::MAX);
+        }
+    }
+
+    #[test]
+    fn windows() {
+        assert_eq!(size_of::<Window>(), 16);
+        assert_eq!(align_of::<Window>(), 8);
+        assert_eq!(std::mem::offset_of!(Window, generation), 8);
+        let mut fixture = Fixture::new();
+        let peer = fixture.open().unwrap();
+        let owner = (&raw mut fixture.1).cast::<c_void>();
+        let second = (&raw const peer).cast::<c_void>();
+        let mut window = Window {
+            data: ptr::dangling_mut(),
+            generation: -1,
+        };
+        let out = (&raw mut window).cast::<c_void>();
+        let mut declined = Window {
+            data: ptr::null_mut(),
+            generation: 0,
+        };
+        let reentrant = (&raw mut declined).cast::<c_void>();
+        // SAFETY: the fixture pins both attachments. Invalid addresses fail
+        // before access. Payload access stays strictly inside one grant.
+        unsafe {
+            for bad in [
+                ptr::null_mut(),
+                owner,
+                out.byte_add(1),
+                ptr::without_provenance_mut(usize::MAX - 7),
+            ] {
+                assert_eq!(align_rt_shm_inspect(owner, -1, -1, bad), AL_INVALID);
+            }
+            assert_eq!(
+                align_rt_shm_edit(ptr::null_mut(), 0, 0, -1, out),
+                AL_INVALID
+            );
+            assert_eq!(window.generation, -1);
+            for (start, n) in [(-1, 1), (0, -1), (16, 1), (17, 0), (1, i64::MAX)] {
+                assert_eq!(align_rt_shm_inspect(owner, start, n, out), AL_INVALID);
+                assert!(window.data.is_null());
+                assert_eq!(window.generation, 0);
+            }
+            assert_eq!(align_rt_shm_edit(owner, 0, 1, -1, out), AL_INVALID);
+            assert_eq!(
+                align_rt_shm_edit(owner, 3, 13, 1, out),
+                AL_CODE + libc::EAGAIN
+            );
+            assert_eq!(align_rt_shm_edit(owner, 3, 13, 0, out), 0);
+            assert_eq!(window.data, fixture.1.base.add(HEADER + 3));
+            assert_eq!(window.generation, 1);
+            window.data.write(7);
+            window.data.add(12).write(99);
+            assert_eq!(align_rt_shm_inspect(second, 16, 0, reentrant), LOCKED);
+            assert_eq!(align_rt_shm_inspect(owner, 3, 1, reentrant), LOCKED);
+            assert_eq!(align_rt_shm_inspect(second, 16, 1, reentrant), AL_INVALID);
+            assert!(declined.data.is_null());
+            assert_eq!(peer.generation(), Err(LOCKED));
+            align_rt_shm_finish(owner, window.generation);
+            assert_eq!(align_rt_shm_inspect(second, 0, 16, out), 0);
+            assert_eq!(window.data, peer.base.add(HEADER));
+            assert_eq!(window.data.add(2).read(), 0);
+            assert_eq!(window.data.add(3).read(), 7);
+            assert_eq!(window.data.add(15).read(), 99);
+            assert_eq!(align_rt_shm_edit(owner, 0, 0, 0, reentrant), LOCKED);
+            assert_eq!(fixture.1.unlink(), 0);
+            let fresh = Fixture(
+                fixture.0.clone(),
+                Region::connect(fixture.0.as_bytes(), Some(16)).unwrap(),
+            );
+            assert_eq!(fresh.1.generation(), Ok(0));
+            assert_eq!(window.data.add(3).read(), 7);
+            align_rt_shm_finish(second, window.generation);
+            assert_eq!(peer.generation(), Ok(1));
+            assert_eq!(align_rt_shm_edit(owner, 16, 0, 1, out), 0);
+            assert_eq!(window.data, fixture.1.base.add(HEADER + 16));
+            assert_eq!(peer.generation(), Err(LOCKED));
+            align_rt_shm_finish(owner, window.generation);
+            assert_eq!(peer.generation(), Ok(2));
+            fixture
+                .1
+                .word(8)
+                .store(i64::MAX.cast_unsigned(), Ordering::Release);
+            assert_eq!(
+                align_rt_shm_edit(owner, 0, 1, i64::MAX, out),
+                AL_CODE + libc::EOVERFLOW
+            );
+            assert_eq!(align_rt_shm_inspect(second, 0, 0, out), 0);
+            assert_eq!(window.generation, i64::MAX);
+            align_rt_shm_finish(second, window.generation);
+            assert_eq!(peer.generation(), Ok(i64::MAX));
         }
     }
 
