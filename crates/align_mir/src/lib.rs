@@ -15867,7 +15867,7 @@ fn par_map_form_decision(
 
 struct TotalIntegerCallable {
     cost: usize,
-    adds_i32_pair: bool,
+    adds_pair: Option<IntTy>,
 }
 
 /// Pure functions may still trap or diverge. Count only checked bodies built entirely from
@@ -15909,7 +15909,7 @@ fn total_integer_callable(f: &hir::Fn) -> Option<TotalIntegerCallable> {
     }
     Some(TotalIntegerCallable {
         cost,
-        adds_i32_pair: weighted_scan::is_addition(f, result),
+        adds_pair: weighted_scan::addition_type(f, result),
     })
 }
 
@@ -16775,7 +16775,7 @@ enum CollectKind<'a> {
         captures: &'a [hir::Expr],
     },
     /// A direct sum can consume a proven additive scan without storing its prefixes.
-    WeightedScanSum { init: &'a hir::Expr },
+    AdditiveScanSum { init: &'a hir::Expr },
 }
 
 enum PreparedCollectKind {
@@ -16789,7 +16789,7 @@ enum PreparedCollectKind {
         init: Operand,
         captures: Vec<Operand>,
     },
-    WeightedScanSum { total: Slot },
+    AdditiveScanSum(weighted_scan::ScanSum),
 }
 
 struct CollectPlanInputs<'a> {
@@ -16799,8 +16799,8 @@ struct CollectPlanInputs<'a> {
 }
 
 /// `source.….to_array()` / `.scan(init, f)` — reserve a buffer and append surviving elements
-/// to produce an owned `array<T>`. A weighted scan sum keeps the same reservation, initializes
-/// no output elements and drops the empty owner before yielding its scalar (plan 315).
+/// to produce an owned `array<T>`. An additive scan sum keeps the same reservation, initializes
+/// no output elements and drops the empty owner before yielding its scalar (plans 315 and 318).
 fn lower_array_collect(
     b: &mut Builder,
     source: &hir::Expr,
@@ -16838,15 +16838,12 @@ fn lower_array_collect(
     };
     let kind = match kind {
         CollectKind::Collect => PreparedCollectKind::Collect,
-        CollectKind::WeightedScanSum { init } => {
+        CollectKind::AdditiveScanSum { init } => {
             let init = lower_expr(b, init);
             if !lowering_continues(b) {
                 return (Operand::Const(Const::Unit), Vec::new());
             }
-            let total = b.new_slot(elem);
-            let seed = weighted_scan::product(b, bound.clone(), init);
-            b.push(Stmt::Store(total, seed));
-            PreparedCollectKind::WeightedScanSum { total }
+            PreparedCollectKind::AdditiveScanSum(weighted_scan::ScanSum::new(b, elem, bound.clone(), init))
         }
         CollectKind::Map { func, captures } => {
             let mut lowered = Vec::with_capacity(captures.len());
@@ -16981,7 +16978,7 @@ fn lower_array_collect(
         }
         PreparedCollectKind::Collect
         | PreparedCollectKind::Map { .. }
-        | PreparedCollectKind::WeightedScanSum { .. } => None,
+        | PreparedCollectKind::AdditiveScanSum(_) => None,
     };
 
     let header = b.new_block();
@@ -17164,8 +17161,8 @@ fn lower_array_collect(
             ))
         }
     };
-    if let PreparedCollectKind::WeightedScanSum { total } = &kind {
-        weighted_scan::accumulate(b, *total, bound, index, cur);
+    if let PreparedCollectKind::AdditiveScanSum(scan) = &kind {
+        scan.accumulate(b, bound, index, cur);
     } else {
         let value = match (&kind, scan_acc) {
             (PreparedCollectKind::Map { func, captures }, _) => {
@@ -17232,11 +17229,11 @@ fn lower_array_collect(
             drop_borrow_owners(b, &tmp);
         }
     }
-    if let PreparedCollectKind::WeightedScanSum { total } = kind {
+    if let PreparedCollectKind::AdditiveScanSum(scan) = kind {
         // The append count stayed zero. Drop the reservation without reading its payload.
         b.push(Stmt::DropValue(Operand::Value(arr)));
         let sum = b.fresh_value(elem);
-        b.push(Stmt::Let(sum, Rvalue::Load(total)));
+        b.push(Stmt::Let(sum, Rvalue::Load(scan.total)));
         return (Operand::Value(sum), lowered_terminal_captures);
     }
     (Operand::Value(arr), lowered_terminal_captures)
@@ -26675,6 +26672,11 @@ mod tests {
     #[test]
     fn weighted_scan_drops_an_empty_reservation_and_narrows_only_weights() {
         let source = "fn add(a:i32, x:i32)->i32 = a + x\nfn f(xs:slice<i32>, seed:i32)->i32 = xs.scan(seed, add).sum()\n";
+        assert_weighted_scan_header(source);
+        assert_weighted_scan_header(&source.replace("i32", "i64"));
+    }
+
+    fn assert_weighted_scan_header(source: &str) {
         let (program, _) = lower_current_plan(source);
         assert_eq!(print::program_to_string(&program), print::program_to_string(&lower(source)));
         let f = program.fns.iter().find(|f| f.name.as_str() == "f")
@@ -26704,9 +26706,16 @@ mod tests {
             definition(*ptr) else { panic!("missing reservation") };
         assert_eq!(*elem, f.ret);
         assert!(matches!(definition(*n), Some(Rvalue::SliceLen(_))));
+        if f.ret == i64_ty() {
+            assert!(!statements().any(|s| matches!(s,
+                Stmt::Let(_, Rvalue::Bin(BinOp::Mul, ..) | Rvalue::Cast { .. }))));
+            return;
+        }
         let mut weights = Vec::new();
         for s in statements() {
-            if let Stmt::Let(_, Rvalue::Cast { operand: Operand::Value(v), from, to }) = s {
+            if let Stmt::Let(_, Rvalue::Bin(BinOp::Mul, Operand::Value(weight), _)) = s {
+                let Some(Rvalue::Cast { operand: Operand::Value(v), from, to }) =
+                    definition(*weight) else { panic!("missing i32 coefficient cast") };
                 assert_eq!((*from, *to), (i64_ty(), f.ret));
                 weights.push(*v);
             }
