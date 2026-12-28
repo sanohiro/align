@@ -588,6 +588,9 @@ fn build_program_module<'c>(
         // On a datalayout mismatch `link_in_rt_lto` falls back on its own (loud diagnostic, guarded
         // declares re-curated, no merge) — see its doc comment; nothing left to do here either way.
         link_in_rt_lto(ctx, &module, rt, &runtime)?;
+        if matches!(profile, Profile::Release | Profile::Fast) {
+            inline_single_use_predicates(ctx, &module, &runtime);
+        }
     }
     // The raw IR lens and object path observe the same pre-optimization profile attributes.
     apply_profile_attrs(ctx, &module, profile);
@@ -9613,6 +9616,25 @@ fn link_in_rt_lto<'c>(
     module
         .verify()
         .map_err(|e| CodegenError::Target(format!("--rt-lto: merged module failed verification: {e}")))
+}
+
+/// Keep a cold dynamic prefix or suffix from retaining its own out-of-line
+/// copy when there is only one use. Count every IR use, including address
+/// uses. Leave shared helpers to LLVM's cost model (Plan282).
+fn inline_single_use_predicates(ctx: &Context, module: &Module<'_>, runtime: &RuntimeDeclarations) {
+    for key in [RuntimeKey::StrStartsWith, RuntimeKey::StrEndsWith] {
+        let Some(function) = runtime.physical_names.get(&key).and_then(|name| module.get_function(name)) else {
+            continue;
+        };
+        // A rejected artifact has only declarations. Use the captured typed
+        // handle's name even when LLVM had to uniquify it at declaration.
+        if function.get_linkage() == Linkage::Internal && function.count_basic_blocks() != 0
+            && function.as_global_value().as_pointer_value().get_first_use()
+                .is_some_and(|first| first.get_next_use().is_none())
+        {
+            add_enum_attr(ctx, function, inkwell::attributes::AttributeLoc::Function, "alwaysinline");
+        }
+    }
 }
 
 /// Apply function attributes selected by the build `profile` to Align-generated definitions.

@@ -661,6 +661,53 @@ fn gate10_constant_predicate_chains_specialize() {
     }
 }
 
+#[test]
+fn gate11_single_use_predicates() {
+    use align_driver::Profile;
+    if !backend() {
+        return;
+    }
+    // Two independently exported callers retain two raw uses even if LLVM
+    // subsequently merges them. Neither should force a shared helper inline.
+    let single = "pub fn both(h: str, n: str) -> bool = h.starts_with(n) && h.ends_with(n) && h == n\n";
+    let shared = format!("{single}pub fn more(h: str, n: str) -> bool = h.ends_with(n) || h.starts_with(n)\n");
+    for (source, exports) in [
+        (single, vec!["both".to_string()]),
+        (shared.as_str(), vec!["both".to_string(), "more".to_string()]),
+    ] {
+        let mut sm = SourceMap::new();
+        let checked = check(&mut sm, "predicates", source);
+        assert!(!checked.diags.has_errors(), "{}", align_driver::format_diagnostics(&sm, &checked.diags));
+        let mir = lower_to_mir(&checked.hir);
+        let emit = |profile, opt, enabled| {
+            emit_llvm_ir(&mir, BuildTarget::Baseline, profile, opt, &exports, enabled).expect("predicate IR")
+        };
+        for profile in [Profile::Release, Profile::Fast, Profile::Dev, Profile::Small, Profile::Tiny] {
+            let raw = emit(profile, false, true);
+            let attrs = definition_attribute_groups(&raw);
+            for symbol in GUARDED_SYMBOLS {
+                let name = format!("@{symbol}(");
+                let definition = raw.lines().find(|l| l.starts_with("define ") && l.contains(&name)).unwrap();
+                let forced = attrs.iter().any(|(id, group)| {
+                    definition.split_whitespace().any(|arg| arg == id)
+                        && group.split_whitespace().any(|arg| arg == "alwaysinline")
+                });
+                let predicate = matches!(symbol, "align_rt_str_starts_with" | "align_rt_str_ends_with");
+                let expected = predicate && exports.len() == 1 && matches!(profile, Profile::Release | Profile::Fast);
+                assert_eq!(forced, expected, "{profile:?} {exports:?} {definition}");
+            }
+        }
+        if exports.len() == 1 {
+            for enabled in [false, true] {
+                let out = emit(Profile::Release, true, enabled);
+                for symbol in ["align_rt_str_starts_with", "align_rt_str_ends_with"] {
+                    assert_eq!(call_sites(&out, symbol), usize::from(!enabled), "{symbol}");
+                }
+            }
+        }
+    }
+}
+
 // -- Gate 9: the merged module is target-independent, at every --target-cpu (#1069) -------------
 
 #[test]
