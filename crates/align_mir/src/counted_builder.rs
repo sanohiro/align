@@ -1,5 +1,5 @@
 //! Direct collection for a closed factory that pushes once per passing index.
-//! See Plans 287 and 323. Recognition is read-only. No partial lowering on a near match.
+//! See Plans 287, 323 and 324. Recognition is read-only. No partial lowering on a near match.
 
 use super::*;
 use hir::{ExprKind as E, Stmt as S};
@@ -7,6 +7,7 @@ use hir::{ExprKind as E, Stmt as S};
 enum Count<'a> {
     LoopLimit(&'a hir::Expr),
     ExplicitCapacity(&'a hir::Expr),
+    CopyFrom(&'a hir::Expr),
 }
 
 struct Factory<'a> {
@@ -77,13 +78,7 @@ fn recognize(f: &hir::Fn) -> Option<Factory<'_>> {
         hir::FnOrigin::Source { .. } | hir::FnOrigin::Monomorph | hir::FnOrigin::ImportedInline
     ) || f.return_cleanup != hir::ReturnCleanupAbi::DynamicBit
         || f.params.len() != f.param_modes.len()
-        || f.param_modes.iter().any(|mode| *mode != align_ast::ParamMode::ByValue)
         || f.locals.len() != f.params.len().checked_add(2)?
-        || !f.params.iter().all(|id| {
-            f.locals
-                .get(*id as usize)
-                .is_some_and(|l| l.is_param && matches!(l.ty, Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char))
-        })
         || builder == index
         || f.params.contains(builder)
         || f.params.contains(index)
@@ -160,21 +155,54 @@ fn recognize(f: &hir::Fn) -> Option<Factory<'_>> {
         || els.value.is_some()
         || !local(at, *index, i64_ty())
         || bound.ty != i64_ty()
-        || !immediate(f, bound)
         || !local(receiver, *builder, builder_ty)
         || value.ty != align_sema::scalar_to_ty(element)
-        || !(immediate(f, value) || local(value, *index, i64_ty()))
         || updated != index
         || !local(lhs, *index, i64_ty())
         || !int(rhs, 1)
     {
         return None;
     }
-    let count = match bound.kind {
-        _ if int(capacity, 0) => Count::LoopLimit(bound),
-        // The bound is a checked by-value parameter and cannot change in this body.
-        E::Local(id) if local(capacity, id, i64_ty()) => Count::ExplicitCapacity(capacity),
-        _ => return None,
+    let count = if let ([id], [align_ast::ParamMode::Borrow]) =
+        (f.params.as_slice(), f.param_modes.as_slice())
+    {
+        // Copy the entire borrowed array in order. The constructor and loop test
+        // must read the same descriptor that supplies each indexed element.
+        let (E::Len(source), E::Len(limit), E::Index { recv, index: offset }) =
+            (&capacity.kind, &bound.kind, &value.kind)
+        else {
+            return None;
+        };
+        let param = f.locals.get(*id as usize)?;
+        if !param.is_param
+            || param.ty != f.ret
+            || capacity.ty != i64_ty()
+            || !local(source, *id, f.ret)
+            || !local(limit, *id, f.ret)
+            || !local(recv, *id, f.ret)
+            || !local(offset, *index, i64_ty())
+        {
+            return None;
+        }
+        Count::CopyFrom(source)
+    } else {
+        if f.param_modes.iter().any(|mode| *mode != align_ast::ParamMode::ByValue)
+            || !f.params.iter().all(|id| {
+                f.locals
+                    .get(*id as usize)
+                    .is_some_and(|l| l.is_param && matches!(l.ty, Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char))
+            })
+            || !immediate(f, bound)
+            || !(immediate(f, value) || local(value, *index, i64_ty()))
+        {
+            return None;
+        }
+        match bound.kind {
+            _ if int(capacity, 0) => Count::LoopLimit(bound),
+            // The bound is a checked by-value parameter and cannot change in this body.
+            E::Local(id) if local(capacity, id, i64_ty()) => Count::ExplicitCapacity(capacity),
+            _ => return None,
+        }
     };
     Some(Factory {
         count,
@@ -198,10 +226,17 @@ pub(super) fn lower(b: &mut Builder, f: &hir::Fn) -> bool {
     };
     // A negative loop limit yields no iterations, but a negative constructor
     // capacity must reach the checked allocation and fail before any store.
-    let count = match count {
+    let (count, source) = match count {
+        Count::CopyFrom(source) => {
+            b.set_span(source.span);
+            let array = lower_borrowed_owned(b, source);
+            let len = b.fresh_value(i64_ty());
+            b.push(Stmt::Let(len, Rvalue::SliceLen(array.clone())));
+            (Operand::Value(len), Some(array))
+        }
         Count::ExplicitCapacity(capacity) => {
             b.set_span(capacity.span);
-            lower_expr(b, capacity)
+            (lower_expr(b, capacity), None)
         }
         Count::LoopLimit(bound) => {
             b.set_span(bound.span);
@@ -220,7 +255,7 @@ pub(super) fn lower(b: &mut Builder, f: &hir::Fn) -> bool {
                     b: index_const(0),
                 },
             ));
-            Operand::Value(count)
+            (Operand::Value(count), None)
         }
     };
     // Use collect's checked, target-stride allocation and matching ownership ABI.
@@ -252,7 +287,14 @@ pub(super) fn lower(b: &mut Builder, f: &hir::Fn) -> bool {
     // so the pointer is in bounds and the induction update cannot wrap.
     b.cur = body;
     b.set_span(value.span);
-    let element = lower_expr(b, value);
+    let element = if let Some(array) = source {
+        // The same at < count test guards the borrowed load and the owned store.
+        let loaded = b.fresh_value(value.ty);
+        b.push(Stmt::Let(loaded, Rvalue::SliceIndex(array, Operand::Value(at))));
+        Operand::Value(loaded)
+    } else {
+        lower_expr(b, value)
+    };
     b.push(Stmt::PtrStore(Operand::Value(ptr), Operand::Value(at), element));
     let next = b.fresh_value(i64_ty());
     b.push(Stmt::Let(

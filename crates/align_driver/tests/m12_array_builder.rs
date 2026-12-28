@@ -1227,6 +1227,89 @@ fn explicit_counted() -> String {
     COUNTED.replace("array_builder()", "array_builder(n)")
 }
 
+const BORROWED_COPY: &str = r#"
+fn duplicate(borrow xs: array<i64>) -> array<i64> {
+  mut result: array_builder<i64> := array_builder(xs.len())
+  mut i := 0
+  loop {
+    if i >= xs.len() { break }
+    result.push(xs[i])
+    i = i + 1
+  }
+  return result.build()
+}
+"#;
+
+#[test]
+fn counted_builder_borrowed_copy() {
+    use align_ast::{BinOp, ParamMode};
+    use align_mir::{Const, Operand, Operand::Value, Rvalue, Stmt, Term};
+
+    for (ty, storage) in [("i64", "i64"), ("u8", "i8")] {
+        let source = BORROWED_COPY.replace("<i64>", &format!("<{ty}>"));
+        let mut sm = SourceMap::new();
+        let checked = check(&mut sm, "borrowed-copy", &source);
+        assert!(!checked.diags.has_errors(), "{}", align_driver::format_diagnostics(&sm, &checked.diags));
+        let mir = lower_to_mir(&checked.hir);
+        let [f] = mir.fns.as_slice() else { panic!("expected only duplicate") };
+        assert_eq!(f.param_modes, [ParamMode::Borrow]);
+        assert_eq!(f.slots.iter().filter(|&&ty| ty == f.ret).count(), 1, "temporary owner");
+        let statements = || f.blocks.iter().flat_map(|b| &b.stmts);
+        let definition = |id| statements().find_map(|s| match s {
+            Stmt::Let(v, rhs) if *v == id => Some(rhs),
+            _ => None,
+        });
+        let returned = f.blocks.iter().find_map(|b| match &b.term {
+            Term::ReturnWithCleanup(pair) => Some(pair.as_ref()),
+            _ => None,
+        });
+        let Some((Value(array), Operand::Const(Const::Bool(true)))) = returned else {
+            panic!("expected an owned result: {returned:?}");
+        };
+        let Some(Rvalue::MakeDynArray { ptr: Value(ptr), len: Value(len) }) = definition(*array)
+            else { panic!("expected a direct array return") };
+        assert!(matches!(definition(*ptr), Some(Rvalue::HeapAllocBuf { count: Value(n), .. }) if n == len));
+        let Some(Rvalue::SliceLen(Value(xs))) = definition(*len)
+            else { panic!("expected original source length") };
+        assert!(matches!(definition(*xs), Some(Rvalue::Load(slot)) if *slot == f.params[0]));
+        assert!(!statements().any(|s| matches!(s,
+            Stmt::Drop(slot) | Stmt::DropFlagMoveOut { slot, .. } if *slot == f.params[0])));
+        let stores = statements().filter(|s| matches!(s, Stmt::PtrStore(..))).collect::<Vec<_>>();
+        let [Stmt::PtrStore(Value(dst), Value(index), Value(element))] = stores.as_slice()
+            else { panic!("expected one element store: {stores:?}") };
+        assert_eq!(ptr, dst);
+        assert!(matches!(definition(*element), Some(Rvalue::SliceIndex(Value(src), Value(i)))
+            if src == xs && i == index));
+        assert!(statements().any(|s| matches!(s,
+            Stmt::Let(_, Rvalue::Bin(BinOp::Ge, Value(i), Value(n))) if i == index && n == len)));
+
+        let ir = emit_llvm_ir(&mir, BuildTarget::Baseline, Profile::Release, false, &[], false).unwrap();
+        let body = function_ir(&ir, "duplicate");
+        assert_eq!(body.matches("call ptr @align_rt_alloc(").count(), 1, "{body}");
+        assert!(body.contains("call void @align_rt_alloc_size_fail("), "{body}");
+        assert!(body.contains(&format!("store {storage} %slcload, ptr %ptrstore")), "{body}");
+        assert!(!body.contains("@align_rt_array_builder_push("), "{body}");
+        assert!(!body.contains("@align_rt_bounds_fail("), "{body}");
+    }
+
+    let second = BORROWED_COPY.replace("borrow xs", "borrow ys: array<i64>, borrow xs");
+    for source in [
+        BORROWED_COPY.replace("array_builder(xs.len())", "array_builder()"),
+        BORROWED_COPY.replace(">= xs.len()", ">= xs.len() - 1"),
+        BORROWED_COPY.replace("xs[i]", "xs[i + 1]"),
+        BORROWED_COPY.replace("xs[i]", "xs[i] as u8 as i64"),
+        BORROWED_COPY.replace("result.push", "if i == 3 { break }; result.push"),
+        BORROWED_COPY.replace("borrow xs", "borrow mut xs"),
+        BORROWED_COPY.replace("borrow xs", "xs"),
+        BORROWED_COPY.replace("xs: array", "xs: slice"),
+        BORROWED_COPY.replace("<i64>", "<bool>"),
+        second.replace("xs[i]", "ys[i]"),
+    ] {
+        let body = function_ir(&emit_llvm(&source), "duplicate");
+        assert!(body.contains("call void @align_rt_array_builder_push("), "{source}\n{body}");
+    }
+}
+
 #[test]
 fn counted_builder_returns_owned_storage() {
     use align_mir::{Const, Operand, Rvalue, Stmt, Term};
@@ -1402,9 +1485,10 @@ fn counted_builder_whole_units_and_cache_in(_stage: &std::path::Path) {
         return;
     }
     let module = format!(
-        "module tables\npub {fill}\npub {reserved}\npub {indices}",
+        "module tables\npub {fill}\npub {reserved}\npub {indices}\npub {duplicate}",
         fill = COUNTED.trim(),
         reserved = explicit_counted().trim().replace("fn fill", "fn reserved"),
+        duplicate = BORROWED_COPY.trim(),
         indices = COUNTED
             .trim()
             .replace("fill(n: i64, x: i64)", "indices(n: i64)")
@@ -1415,6 +1499,8 @@ fn counted_builder_whole_units_and_cache_in(_stage: &std::path::Path) {
 fn main() {
   mut data := tables.fill(-4, 7)
   print(data.len())
+  mut copied := tables.duplicate(data)
+  print(copied.len())
   data = tables.fill(0, 3)
   print(data.len())
   data = tables.fill(1025, -11)
@@ -1429,10 +1515,18 @@ fn main() {
   print(data[0])
   print(data[16])
   print(data.sum())
+  copied = tables.duplicate(data)
+  data[0] = -1
+  copied[16] = 99
+  print(copied[0])
+  print(data[16])
+  print(copied.sum())
+  data = tables.fill(1, 42)
+  print(copied[16])
 }
 "#;
     let files = [("main.align", source), ("tables.align", &module)];
-    let expected = "0\n0\n1025\n-11\n-11275\n19\n-3\n-57\n0\n16\n136\n";
+    let expected = "0\n0\n0\n1025\n-11\n-11275\n19\n-3\n-57\n0\n16\n136\n0\n16\n219\n99\n";
     let whole = build_and_run_multi("counted-factory", &files, "main.align");
     assert!(whole.status.success(), "{whole:?}");
     assert_eq!(whole.stdout, expected.as_bytes());
