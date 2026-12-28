@@ -101,8 +101,8 @@ Exact type        Tag is i32 for a user sum and i8 for Option/Result. Each
                   { [0 x Anchor], B }; Anchor is the first P_v in
                   declaration order whose ABI alignment is A_p. The zero-sized
                   anchor gives U alignment A_p without occupying storage.
-                  B is [S x i8] except for Plan288: if S fits u32, S >= 64,
-                  S is divisible by eight, A_p >= 8, and <8 x i8> has
+                  B is [S x i8] except for Plans 288 and 376: if S fits u32,
+                  S > 0 is divisible by eight, A_p >= 8, and <8 x i8> has
                   store size and stride eight and alignment at most A_p,
                   B is [S/8 x <8 x i8>]. Both spellings store exactly S
                   byte lanes at offset zero. Apply the same representation
@@ -119,7 +119,7 @@ Exact type        Tag is i32 for a user sum and i8 for Option/Result. Each
                   encoding is admitted.
 
 Inputs/defaults   complete reachable type graph plus the selected target data
-                  layout. No ambient input. Plan288 fixes the grouping threshold.
+                  layout. No ambient input.
 Errors            reject before module publication on an incomplete/recursive
                   layout, arithmetic overflow, unsupported address space,
                   unavailable target layout, or inconsistent semantic and LLVM
@@ -496,7 +496,7 @@ cases.
 | Cell | Required closure and owner |
 | --- | --- |
 | Formation/validation | user sums, Option, Result, tag-only, Unit-only, non-Unit zero-sized, mixed/all-zero variants, mixed alignment, nested tagged payload, generic instantiation, overflow and malformed graphs; semantic identity includes the constructor and each payload's Unit-versus-value storage class as well as its resolved LLVM identity; exact logical-to-physical map cardinality and semantic type-layout plus LLVM layout twins; zero-sized Drop/alignment rejection across user sums and direct or nested builtin Option/Result formation |
-| Construction/move-in | every variant writes one tag and only active Stored fields; one completion authority freezes every value whose aggregate type owns union storage before the first store and again at publication, including a variant whose own active payloads are all omitted and payload-bearing None; tag-only values have no inactive storage to freeze; OmittedUnit and OmittedZero values are evaluated once and synthesized without storage; Copy and Move payloads, nested records/arrays/strings; enum/option/result construction owners, defined-before-store IR owner, optimized IR store-count owner, omitted-active-payload reverse control, and optimized nested tagged aggregate owner preserving offset-zero pointer bytes through local assignment and return |
+| Construction/move-in | every variant writes one tag and only active Stored fields; one completion authority freezes every value whose aggregate type owns union storage before the first store and makes it fully defined at publication, by freezing active payloads without padding before their store and the completed value otherwise ([Plan 376](376-small-tagged-values.md)), including a variant whose own active payloads are all omitted and payload-bearing None; tag-only values have no inactive storage to freeze; OmittedUnit and OmittedZero values are evaluated once and synthesized without storage; Copy and Move payloads, nested records/arrays/strings; enum/option/result construction owners, defined-before-store IR owner, optimized IR store-count owner, omitted-active-payload reverse control, and optimized nested tagged aggregate owner preserving offset-zero pointer bytes through local assignment and return |
 | Move-out/source nulling | active payload moves clear only its source ownership state; union bytes need no deterministic zero; existing move and owned-match owners |
 | Drop/replacement/return | tag-directed exactly-once Drop for every ordinal, old-value replacement after RHS, direct/indirect returns and cleanup payloads; large-drop, enum-drop, reassign, move-return owners |
 | Control flow | if/match/else/?/map_err, wildcard/or-pattern, branch/loop joins, early return and divergence; value-control and tagged-match owners |

@@ -485,12 +485,31 @@ fn move_return_cleanup_executes_none_some_try_and_map_err_paths() {
     );
 }
 
+/// The same program with payloads too large for any target's result registers.
+fn wide(source: &str) -> String {
+    let body = source
+        .replace("<string, string>", "<Wide, Wide>")
+        .replace("<string>", "<Wide>")
+        .replace("(string)", "(Wide)")
+        .replace("message: string) -> string", "message: Wide) -> Wide")
+        .replace("text.len()", "text.text.len()")
+        .replace("(\"", "(widen(\"")
+        .replace(".clone()", ".clone())");
+    format!(
+        "Wide {{ text: string, words: [i64; 9] }}
+fn widen(text: string) -> Wide = Wide {{ text: text, words: [1, 2, 3, 4, 5, 6, 7, 8, 9] }}
+{body}"
+    )
+}
+
 #[test]
 fn indirect_cleanup_results_use_final_value_slots_and_byte_outputs() {
     if !backend_available() {
         return;
     }
-    let ir = emit_llvm(SOURCE);
+    let source = wide(SOURCE);
+    assert_eq!(build_and_run("wide-move-return-cleanup", &source).status.code(), Some(25));
+    let ir = emit_llvm(&source);
     assert!(
         ir.contains("cleanup.destination") && ir.contains("call.cleanup.storage"),
         "dynamic cleanup must use its independent byte channel:\n{ir}"
@@ -520,7 +539,8 @@ fn indirect_tagged_result_reads_the_tag_before_selected_payload() {
     if !backend_available() {
         return;
     }
-    let ir = emit_llvm(TAG_ONLY_SOURCE);
+    let source = wide(TAG_ONLY_SOURCE);
+    let ir = emit_llvm(&source);
     let inspect = ir
         .split("define ")
         .find(|body| body.lines().next().is_some_and(|line| line.contains("@\"align_fn$7$696e7370656374\"")))
@@ -540,14 +560,12 @@ fn indirect_tagged_result_reads_the_tag_before_selected_payload() {
         !inspect.contains("llvm.lifetime.end.p0(ptr %call.value.storage)"),
         "a selected-arm reload must remain inside its storage lifetime:\n{inspect}"
     );
-    assert_eq!(
-        build_and_run("tag-only-cleanup-result", TAG_ONLY_SOURCE)
-            .status
-            .code(),
-        Some(5)
-    );
+    for source in [TAG_ONLY_SOURCE, source.as_str()] {
+        assert_eq!(build_and_run("tag-only-cleanup-result", source).status.code(), Some(5));
+    }
 
-    let sum_ir = emit_llvm(USER_SUM_TAG_ONLY_SOURCE);
+    let source = wide(USER_SUM_TAG_ONLY_SOURCE);
+    let sum_ir = emit_llvm(&source);
     let inspect_sum = sum_ir
         .split("define ")
         .find(|body| body.lines().next().is_some_and(|line| line.contains("@\"align_fn$11$696e73706563745f73756d\"")))
@@ -564,12 +582,9 @@ fn indirect_tagged_result_reads_the_tag_before_selected_payload() {
         !sum_before_branch.contains("call.value = load"),
         "a user-sum payload must not be loaded before its tag branch:\n{inspect_sum}"
     );
-    assert_eq!(
-        build_and_run("user-sum-tag-only-cleanup-result", USER_SUM_TAG_ONLY_SOURCE)
-            .status
-            .code(),
-        Some(9)
-    );
+    for source in [USER_SUM_TAG_ONLY_SOURCE, source.as_str()] {
+        assert_eq!(build_and_run("user-sum-tag-only-cleanup-result", source).status.code(), Some(9));
+    }
 }
 
 #[test]

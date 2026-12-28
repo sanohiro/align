@@ -1003,7 +1003,10 @@ pub fn main() -> Result<(), Error> {
         assert!(block.lines().any(|line| {
             line.contains("insertvalue { i8,")
                 && line.ends_with(&format!("poison, i8 {some_tag}, 0"))
-        }) && block.contains(&format!("store %xml.event {payload}, ptr %union.payload")), "XML {arm} must construct Some with its selected event payload:\n{block}");
+        }) && block.lines().any(|line| {
+            line.trim().strip_suffix(&format!(" = freeze %xml.event {payload}"))
+                .is_some_and(|value| block.contains(&format!("store %xml.event {value}, ptr %union.payload")))
+        }), "XML {arm} must construct Some with its selected event payload:\n{block}");
     }
     assert!(llvm.lines().any(|line| line.contains("%xml.next.result = phi") && ["%xml.next.start", "%xml.next.end", "%xml.next.text"].iter().all(|arm| line.contains(arm))), "all event arms must join in the Option result:\n{llvm}");
     for operation in [

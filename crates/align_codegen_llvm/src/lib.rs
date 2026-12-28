@@ -162,6 +162,33 @@ fn finish_union_value<'c>(
     }
 }
 
+/// Whether storing a value of this type writes every byte of its allocation.
+/// Freezing such a value before the store leaves no undefined payload byte.
+fn covers_every_byte(target_data: &inkwell::targets::TargetData, ty: BasicTypeEnum<'_>) -> bool {
+    match ty {
+        BasicTypeEnum::IntType(ty) => matches!(ty.get_bit_width(), 8 | 16 | 32 | 64),
+        BasicTypeEnum::FloatType(_) | BasicTypeEnum::PointerType(_) => true,
+        BasicTypeEnum::ArrayType(ty) => ty.is_empty() || covers_every_byte(target_data, ty.get_element_type()),
+        BasicTypeEnum::StructType(ty) => {
+            let mut end = 0;
+            for (index, field) in ty.get_field_types().into_iter().enumerate() {
+                let offset = u32::try_from(index).ok().and_then(|index| target_data.offset_of_element(&ty, index));
+                if offset != Some(end) || !covers_every_byte(target_data, field) {
+                    return false;
+                }
+                end += target_data.get_abi_size(&field);
+            }
+            end == target_data.get_abi_size(&ty)
+        }
+        BasicTypeEnum::VectorType(ty) => {
+            ty.get_element_type().is_int_type()
+                && ty.get_element_type().into_int_type().get_bit_width() == 8
+                && target_data.get_store_size(&ty) == target_data.get_abi_size(&ty)
+        }
+        BasicTypeEnum::ScalableVectorType(_) => false,
+    }
+}
+
 type ColumnBatchLayout<'c> = (
     Vec<IntValue<'c>>,
     Vec<Option<IntValue<'c>>>,
@@ -7532,10 +7559,11 @@ fn union_shape<'c>(
         let anchor = anchor.unwrap_or_else(|| payload_structs[0]);
         let bytes = u32::try_from(maximum_size)
             .map_err(|_| CodegenError::Lowering("tagged payload storage exceeds LLVM array limits".into()))?;
-        // Large scalar byte arrays become thousands of independent results
-        // in SelectionDAG. Keep byte-wise freeze semantics (including padding)
-        // but let LLVM move naturally aligned groups together. Plan288.
-        let carrier = if bytes >= 64 && bytes.is_multiple_of(8) && maximum_align >= 8 {
+        // Separate byte lanes cost one scalar operation each: thousands in a
+        // large carrier, and a split and rebuild per element of a hot loop in a
+        // small one. Keep byte-wise freeze semantics (including padding) but
+        // let LLVM move naturally aligned groups together. Plans 288 and 376.
+        let carrier = if bytes >= 8 && bytes.is_multiple_of(8) && maximum_align >= 8 {
             let group = ctx.i8_type().vec_type(8);
             if target_data.get_store_size(&group) == 8 && target_data.get_abi_size(&group) == 8
                 && target_data.get_abi_alignment(&group) <= maximum_align
@@ -10762,38 +10790,8 @@ impl<'c, 'a> FnGen<'c, 'a> {
         mapping: &[PhysicalPayload<'c>],
         operands: &[Operand],
     ) -> Result<StructValue<'c>, CodegenError> {
-        if mapping.len() != operands.len() {
-            return Err(self.err("tagged payload map arity mismatch"));
-        }
-        let base = self
-            .builder
-            .build_insert_value(aggregate_type.get_poison(), tag, 0, "union.tag")
-            .map_err(|e| self.err(e))?
-            .into_struct_value();
-        let base = finish_union_value(self.builder, base, "union.base.frozen")?;
-        if !mapping.iter().any(|entry| matches!(entry, PhysicalPayload::Stored { .. })) {
-            for operand in operands {
-                let _ = self.operand(operand)?;
-            }
-            return Ok(base);
-        }
-        let scratch = self.alloca_at_entry(aggregate_type.into(), "union.write")?;
-        self.builder.build_store(scratch, base).map_err(|e| self.err(e))?;
-        for (&entry, operand) in mapping.iter().zip(operands) {
-            let value = self.operand(operand)?;
-            if let Some(pointer) = self.union_payload_ptr(aggregate_type, scratch, entry, "union.payload")? {
-                self.builder.build_store(pointer, value).map_err(|e| self.err(e))?;
-            }
-        }
-        finish_union_value(
-            self.builder,
-            self
-            .builder
-            .build_load(aggregate_type, scratch, "union.value")
-            .map_err(|e| self.err(e))?
-            .into_struct_value(),
-            "union.frozen",
-        )
+        let values = operands.iter().map(|operand| self.operand(operand)).collect::<Result<Vec<_>, _>>()?;
+        self.build_union_from_values(aggregate_type, tag, mapping, &values)
     }
 
     fn build_union_from_values(
@@ -10815,18 +10813,31 @@ impl<'c, 'a> FnGen<'c, 'a> {
         if !mapping.iter().any(|entry| matches!(entry, PhysicalPayload::Stored { .. })) {
             return Ok(base);
         }
+        // The base is frozen, so the finished storage is defined once the active
+        // payloads are. Freezing them before the store leaves a value SROA can
+        // forward whole. Padding would become undefined again: freeze it after.
+        let defined = mapping.iter().all(|entry| match entry {
+            PhysicalPayload::Stored { llvm_type, .. } => covers_every_byte(self.target_data, *llvm_type),
+            _ => true,
+        });
         let scratch = self.alloca_at_entry(aggregate_type.into(), "union.write")?;
         self.builder.build_store(scratch, base).map_err(|e| self.err(e))?;
         for (&entry, &value) in mapping.iter().zip(values) {
             if let Some(pointer) = self.union_payload_ptr(aggregate_type, scratch, entry, "union.payload")? {
+                let value = if defined {
+                    freeze_basic_value(self.builder, value, "union.payload.frozen")?
+                } else {
+                    value
+                };
                 self.builder.build_store(pointer, value).map_err(|e| self.err(e))?;
             }
         }
-        finish_union_value(
-            self.builder,
-            self.builder.build_load(aggregate_type, scratch, "union.value").map_err(|e| self.err(e))?.into_struct_value(),
-            "union.frozen",
-        )
+        let completed = self
+            .builder
+            .build_load(aggregate_type, scratch, "union.value")
+            .map_err(|e| self.err(e))?
+            .into_struct_value();
+        if defined { Ok(completed) } else { finish_union_value(self.builder, completed, "union.frozen") }
     }
 
     fn option_none_value(&self, payload: Scalar) -> Result<StructValue<'c>, CodegenError> {
@@ -41208,8 +41219,8 @@ fn main() -> i32 = 0
         let tm = create_target_machine(&BuildTarget::Baseline, OptimizationLevel::Default)
             .map_err(|e| e.to_string())?;
         let data = tm.get_target_data();
-        for (size, anchor, grouped) in [(56, true, false), (64, false, false), (65, true, false),
-                                        (64, true, true), (80, true, true), (5184, true, true)] {
+        for (size, anchor, grouped) in [(8, false, false), (12, true, false), (65, true, false),
+                                        (8, true, true), (56, true, true), (80, true, true), (5184, true, true)] {
             let byte = Scalar::Int(IntTy { bits: 8, signed: false });
             let word = Scalar::Int(IntTy { bits: 64, signed: false });
             let aligned = if anchor { vec![(word, ctx.i64_type().into())] } else { Vec::new() };
@@ -41260,8 +41271,8 @@ fn main() -> i32 = 0
         let storage = shape.body.get_field_types()[1].into_struct_type();
         assert_eq!(
             storage.print_to_string().to_string(),
-            "{ [0 x { i8, i64 }], [16 x i8] }",
-            "the leading zero-length anchor must align the following byte array without occupying storage"
+            "{ [0 x { i8, i64 }], [2 x <8 x i8>] }",
+            "the leading zero-length anchor must align the following byte groups without occupying storage"
         );
         assert_eq!((data.get_abi_size(&shape.body), data.get_abi_alignment(&shape.body)), (24, 8));
 
@@ -41305,10 +41316,9 @@ fn main() -> i32 = 0
                     assert!(!body.contains("getelementptr i8, ptr %union.bytes, i64 8"), "the inactive second payload must not be addressed:\n{body}");
                 }
                 if optimized {
-                    assert_eq!(
-                        body.lines().filter(|line| line.trim_start().starts_with("store %Choice ")).count(),
-                        1,
-                        "optimized code may write the returned aggregate once:\n{body}"
+                    assert!(
+                        !body.contains("store ") && !body.contains("alloca ") && !body.contains(" to i8"),
+                        "optimized code must return the value without memory or byte splitting:\n{body}"
                     );
                 } else {
                     assert_eq!(
@@ -41339,7 +41349,8 @@ fn main() -> i32 = 0
         )
         .unwrap_or_else(|error| panic!("joined Option<string> must lower: {error}"));
         let body = function_body(&llvm, "selected");
-        assert!(body.contains("union.frozen.freeze.1 = freeze"), "Some must freeze inactive payload bytes before the join:\n{body}");
+        assert!(body.contains("union.base.frozen.freeze.1 = freeze"), "Some must freeze inactive payload bytes before the join:\n{body}");
+        assert!(body.contains("union.payload.frozen = freeze"), "Some must freeze its active payload before the store:\n{body}");
         assert!(body.contains("option.none.frozen.freeze.1 = freeze"), "None must use the same frozen construction boundary:\n{body}");
     }
 
@@ -41370,8 +41381,8 @@ fn main() -> i32 = 0
             let body = function_body(&llvm, name);
             assert_eq!(
                 body.matches(" = freeze ").count(),
-                6,
-                "both arms must freeze tag and storage and the stored arm must finalize them in {name}:\n{body}"
+                5,
+                "both arms must freeze tag and storage and the stored arm its payload in {name}:\n{body}"
             );
             let base_freeze = body.find("union.base.frozen.freeze.1 = freeze").unwrap_or_else(|| {
                 panic!("{name} must define inactive bytes before scratch initialization:\n{body}")
@@ -41390,6 +41401,56 @@ fn main() -> i32 = 0
             0,
             "tag-only unions have no inactive storage to freeze:\n{tag_only}"
         );
+    }
+
+    #[test]
+    fn padded_payloads_freeze_the_completed_union() {
+        let source = "Dense { a: i64, b: i64 }\n\
+            Tail { a: i64, b: i8 }\n\
+            fn dense(v: Dense) -> Option<Dense> = Some(v)\n\
+            fn tail(v: Tail) -> Option<Tail> = Some(v)\n\
+            fn flag(v: bool) -> Option<bool> = Some(v)\n\
+            fn nested(v: Option<i32>) -> Result<Option<i32>, i64> = Ok(v)\n\
+            fn main() -> i32 = 0\n";
+        let program = mir(source);
+        let exports = ["dense", "tail", "flag", "nested"].map(String::from);
+        let llvm = emit_llvm_ir(&program, &BuildTarget::Baseline, Profile::Release, false, &exports, None)
+            .unwrap_or_else(|error| panic!("optional payloads must lower: {error}"));
+        for (name, padded) in [("dense", false), ("tail", true), ("flag", true), ("nested", true)] {
+            let body = function_body(&llvm, name);
+            assert_eq!(body.contains("union.frozen.freeze.1 = freeze"), padded, "{name}:\n{body}");
+            assert_eq!(body.contains("union.payload.frozen = freeze"), !padded, "{name}:\n{body}");
+        }
+    }
+
+    #[test]
+    fn every_byte_coverage_rejects_padding() {
+        let ctx = Context::create();
+        let tm = create_target_machine(&BuildTarget::Baseline, OptimizationLevel::Default)
+            .unwrap_or_else(|error| panic!("target machine: {error}"));
+        let data = tm.get_target_data();
+        let (byte, half, word) = (ctx.i8_type(), ctx.i32_type(), ctx.i64_type());
+        let pointer = ctx.ptr_type(AddressSpace::default());
+        let tail = ctx.struct_type(&[word.into(), byte.into()], false);
+        let covered: [BasicTypeEnum; 9] = [
+            byte.into(), half.into(), ctx.f32_type().into(), ctx.f64_type().into(), pointer.into(),
+            byte.vec_type(8).into(),
+            ctx.struct_type(&[pointer.into(), word.into()], false).into(),
+            ctx.struct_type(&[half.into(), byte.array_type(4).into()], false).into(),
+            tail.array_type(0).into(),
+        ];
+        let padded: [BasicTypeEnum; 7] = [
+            ctx.bool_type().into(), ctx.custom_width_int_type(std::num::NonZeroU32::new(24).unwrap()).unwrap().into(),
+            tail.into(), ctx.struct_type(&[byte.into(), word.into()], false).into(), tail.array_type(2).into(),
+            ctx.struct_type(&[word.into(), tail.into()], false).into(),
+            ctx.bool_type().vec_type(8).into(),
+        ];
+        for ty in covered {
+            assert!(covers_every_byte(&data, ty), "{ty}");
+        }
+        for ty in padded {
+            assert!(!covers_every_byte(&data, ty), "{ty}");
+        }
     }
 
     #[test]
