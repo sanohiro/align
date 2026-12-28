@@ -17,8 +17,9 @@ the equation for the next leaf still rebuilt all checks.
 * One analysis builds the whole check of a value or argument with a given type
   once. All equations hold a reference to the same list of inputs.
 * The solver treats this list as one group. It becomes ready when its last
-  input does, and it fails when one input is absent, unreadable or invalid.
-  Each event visits the users of the group once.
+  input does, and it fails when one input is unreadable or invalid. A leaf that
+  is known to be absent, such as the payload of `None`, satisfies the check as
+  before. Each event visits the users of the group once.
 * After a complete solve, an operand whose inputs are all final, present and
   readable is recorded in the graph's result cache. Later equations omit its
   check. Plan 248 already admits exactly such results as unconditional seeds,
@@ -31,11 +32,11 @@ The set of accepted programs, diagnostics, MIR and objects does not change.
 
 | Boundary | Invariant and owner |
 | --- | --- |
-| Solver | Groups and repeated inputs have equal values and equal invalid nodes. `shared_whole_checks_solve_like_repeated_checks` compares both on 20,000 generated graphs with cycles, absence, guards, copied bits and seed inputs. |
+| Solver | Groups and repeated inputs have equal values and equal invalid nodes. `shared_whole_checks_solve_like_repeated_checks` compares both on 20,000 generated graphs with absence, guards, copied bits, partial seed inputs, empty groups and inputs without a producer. Half have cycles. Only the acyclic half contains unreadable seeds: a cycle of those has no unique solution, with or without groups. |
 | Identity | The key is the operand kind, its index and the expected type. `whole_checks_are_built_once_per_stored_operand` compares every leaf of every record slot with the repeated form, for valid stores, an unreadable argument and a value with one missing field. |
 | Reuse | Cold and warm queries agree in both orders. `producer_query_cache_preserves_complete_results` uses the repeated form as its reference and gains a record joined in a loop. Call position stays outside the cache: `producer_query_cache_preserves_call_position`. |
 | Seed inputs | Element-wise and native producers still list each input of a group separately. Existing producer owners. |
-| Work | Querying 24 leaves builds no more whole checks than querying one. Same owner as Identity. |
+| Work | The first query builds one check per stored operand, and querying 23 more leaves builds none. Same owner as Identity. |
 | Malformed input | All existing producer rejections remain. `align_mir` library tests. |
 
 ## Decision

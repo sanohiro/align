@@ -453,6 +453,8 @@ struct XmlAccessEquation {
     requires_inputs: bool,
     // Storage joins can have several action-derived seeds. None also permits an
     // independent entry/ordinary-store seed; Some retains each action's own inputs.
+    // Each input is also a check. Inputs of a whole check appear all together: the solver
+    // looks at this equation again when the check completes, not at each of its inputs.
     seed_inputs: Option<Vec<Vec<XmlAccessNode>>>,
     copied_bits: bool,
     seed: Option<XmlAccessProvenance>,
@@ -2551,7 +2553,10 @@ struct XmlAccessCache {
     #[cfg(test)]
     solved_nodes: usize,
     #[cfg(test)]
-    whole_inputs: usize,
+    whole_builds: usize,
+    /// The distinct whole checks of the last analysis.
+    #[cfg(test)]
+    distinct_whole_checks: usize,
 }
 
 /// An operand whose whole check depends only on the graph, with its expected type.
@@ -3169,7 +3174,7 @@ impl<'a> XmlAccessAnalyzer<'a> {
         }
         #[cfg(test)]
         {
-            self.graph.access_cache.borrow_mut().whole_inputs += leaves.len();
+            self.graph.access_cache.borrow_mut().whole_builds += 1;
             if self.expands_whole_checks {
                 for (selected, path) in leaves.iter() {
                     let source = self.source(operand, *selected, path.clone());
@@ -8577,6 +8582,11 @@ impl<'a> XmlAccessAnalyzer<'a> {
             self.equations.insert(node, equation);
         }
 
+        #[cfg(test)]
+        {
+            self.graph.access_cache.borrow_mut().distinct_whole_checks =
+                self.whole_checks.len();
+        }
         let (values, invalid) = solve_xml_access_equations(&self.equations);
         let result = |node: &XmlAccessNode| {
             if invalid.contains(node) { XmlProducerState::Invalid }
@@ -13919,24 +13929,32 @@ mod tests {
                 slot_stores: &stores, primary_definitions: &counts, auxiliary_definitions: &vec![0; counts.len()],
             };
             let joined = (0..function.slots.len()).find(|slot| stores.roots[*slot].len() == 3).ok_or("joined slot")?;
-            let mut valid = 0;
+            let (mut valid, mut largest) = (0, 0);
             for slot in (0..function.slots.len()).filter(|slot| function.slots[*slot] == function.slots[joined]) {
                 let slot = u32::try_from(slot)?;
+                // One analysis builds the check of each stored operand once, not once per leaf.
+                graph.access_cache.replace(XmlAccessCache::default());
+                let mut single = XmlAccessAnalyzer::new(&graph);
+                let root = single.queue(XmlAccessNode::Slot(slot, vec![XmlAccessPathSegment::StructField(0)]));
+                single.build(root, None);
+                let work = graph.access_cache.take();
+                largest = largest.max(work.distinct_whole_checks);
+                assert_eq!(work.whole_builds, work.distinct_whole_checks, "{corruption}: slot {slot}");
                 let mut built = Vec::new();
                 for field in 0..24 {
                     let path = vec![XmlAccessPathSegment::StructField(field)];
                     let state = xml_slot_path_access(&graph, slot, Ty::String, path.clone());
-                    built.push(graph.access_cache.borrow().whole_inputs);
+                    built.push(graph.access_cache.borrow().whole_builds);
                     let mut reference = XmlAccessAnalyzer::new(&graph);
                     reference.expands_whole_checks = true;
                     let root = reference.queue(XmlAccessNode::Slot(slot, path));
                     assert_eq!(state, reference.build(root, None), "{corruption}: slot {slot} field {field}");
-                    graph.access_cache.borrow_mut().whole_inputs = built.last().copied().unwrap_or(0);
+                    graph.access_cache.borrow_mut().whole_builds = built.last().copied().unwrap_or(0);
                     if slot as usize == joined { valid += usize::from(state != XmlProducerState::Invalid); }
                 }
                 if corruption == "none" { assert_eq!(built.first(), built.last(), "slot {slot}: {built:?}"); }
             }
-            assert!(graph.access_cache.borrow().whole_inputs > 0);
+            assert!(largest >= 24, "{largest}");
             assert_eq!(valid, if corruption == "none" { 24 } else { 0 }, "{corruption}");
         }
         Ok(())
@@ -13952,21 +13970,28 @@ mod tests {
             state ^= state << 17;
             u32::try_from(state >> 33).unwrap_or(0) % limit
         };
-        // An unreadable value behind a read-only edge is not monotone, so an artificial cycle
-        // of them has no unique solution to compare.
         let accesses = [XmlAccessProvenance::Owned, XmlAccessProvenance::Shared, XmlAccessProvenance::Exclusive,
             XmlAccessProvenance::Owned, XmlAccessProvenance::Shared, XmlAccessProvenance::Exclusive,
-            XmlAccessProvenance::Mixed];
+            XmlAccessProvenance::Mixed, XmlAccessProvenance::Unreadable];
         let (mut valid, mut rejected) = (0, 0);
         for _ in 0..20_000 {
-            let count = 3 + below(8);
+            let count = 4 + below(8);
+            // An unreadable value behind a read-only edge is not monotone, so an artificial cycle
+            // of them has no unique solution to compare. Only acyclic graphs contain them.
+            let acyclic = below(2) == 0;
+            let grouped = if acyclic { count / 2 } else { count };
             let node = |id: u32| XmlAccessNode::Value(id, Vec::new());
             let groups = (0..1 + below(3))
-                .map(|_| (0..1 + below(4)).map(|_| node(below(count))).collect::<Rc<[_]>>())
+                .map(|_| (0..below(5)).map(|_| node(below(grouped))).collect::<Rc<[_]>>())
                 .collect::<Vec<_>>();
             let mut shared = HashMap::new();
             let mut repeated = HashMap::new();
             for id in 0..count {
+                // An input past `count` or before the first node has no equation.
+                let inputs = if acyclic { id } else { count };
+                let mut input = || node(if inputs == 0 || below(40) == 0 { count } else { below(inputs) });
+                let edges = [0, 1].map(|_| [input(), input()]);
+                let checked = input();
                 let build = |checks, whole_checks, facts: &[u32; 7], dependencies: &[Vec<XmlAccessNode>; 2], seed_inputs| XmlAccessEquation {
                     requires_inputs: facts[0] < 3,
                     seed_inputs,
@@ -13981,12 +14006,20 @@ mod tests {
                     require_present: facts[5] == 0,
                     guarded_absence: facts[6] == 0,
                 };
-                let facts = [below(6), below(6), below(9), below(60), below(9), below(6), below(2)];
-                let dependencies = [0, 1].map(|_| (0..below(3)).map(|_| node(below(count))).collect::<Vec<_>>());
-                let checks = (0..below(2)).map(|_| (node(below(count)), OperandRequirement::READ)).collect::<Vec<_>>();
-                let whole = groups.iter().filter(|_| below(3) == 0).cloned().collect::<Vec<_>>();
-                let equation = build(checks.clone(), whole.clone(), &facts, &dependencies, None);
-                let seed_inputs = (below(4) == 0).then(|| vec![equation.checked_inputs(0, 0)]);
+                let facts = [below(6), below(6), below(if acyclic { 10 } else { 9 }), below(60), below(9), below(6), below(2)];
+                let facts = if !acyclic && facts[2] == 7 { [facts[0], facts[1], 8, facts[3], facts[4], facts[5], facts[6]] } else { facts };
+                let dependencies = edges.map(|edge| edge.into_iter().take(below(3) as usize).collect::<Vec<_>>());
+                let checks = (0..below(2)).map(|_| (checked.clone(), OperandRequirement::READ)).collect::<Vec<_>>();
+                let whole = groups.iter().filter(|_| (!acyclic || id >= grouped) && below(3) == 0).cloned().collect::<Vec<_>>();
+                let seed_inputs = (below(4) == 0).then(|| {
+                    // Alternatives of a slot each cover a part of its checks, but only whole groups.
+                    (0..1 + below(3)).map(|_| {
+                        let mut part = build(checks.clone(), whole.clone(), &facts, &dependencies, None);
+                        part.checks.retain(|_| below(3) != 0);
+                        part.whole_checks.retain(|_| below(3) != 0);
+                        part.checked_inputs(0, 0)
+                    }).collect()
+                });
                 let mut expanded = checks.clone();
                 expanded.extend(whole.iter().flat_map(|group| group.iter()).map(|input| (input.clone(), OperandRequirement::READ)));
                 shared.insert(node(id), build(checks, whole, &facts, &dependencies, seed_inputs.clone()));
