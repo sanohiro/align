@@ -108,7 +108,7 @@ implementation before the authoritative prose is updated.
   all-true/cyclic comparisons, actual Request27 span/index captures, scalar domains,
   stages, repeat materialization and imported generic bodies. It executes whole,
   per-unit and frontend-cache-hit MIR; cold/hit identities are asserted.
-  `sort_comparator_effects` pins the exact 33-element stage/comparison trace and
+  `sort_comparator_effects` pins the exact 65-element stage/comparison trace and
   rejects enclosing parallel effects, including through a captured callable.
 - `comparator_sort_lifetimes_and_control` covers caller-owned views, comparator-only
   local captures, local/stage view escapes, replace/move/truncate, arena and loop
@@ -119,7 +119,8 @@ implementation before the authoritative prose is updated.
   captured output view from a source-byte invalidating write. Existing out-parameter
   unread-content restrictions remain; no new output/capture ownership is added.
 - `comparator_sort_uses_shared_storage_and_calls` checks ordinary two-input/capture
-  calls, exactly two comparator call sites and result/scratch-only spines. Shared
+  calls, one insertion site and both merge directions (Plan294), one shared
+  capture and result/scratch-only spines. Shared
   donation and terminating-capture owners include `sort_by`. The executable
   `comparator_sort_scratch_and_drop` measures exact allocations/frees at lengths
   1/32/33/65 under both adaptive settings; no throughput claim or timing benchmark.

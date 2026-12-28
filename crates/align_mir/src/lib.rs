@@ -18752,8 +18752,8 @@ fn sort_copy_step(
 ///
 /// The sort is a **stable, bottom-up merge sort** (O(n log n)) with an insertion-sort base case for
 /// short runs ([`SORT_INSERTION_THRESHOLD`]). It runs in place over the collected buffer `arr`,
-/// using one heap scratch buffer `tmp` of the same size (each merge pass merges `arr` into `tmp`,
-/// then copies back, so the result always lands in `arr`). Stability comes from taking the left run
+/// alternating merge passes between `arr` and a same-sized heap scratch buffer `tmp`. Only an odd
+/// pass count needs a final copy back into `arr`. Stability comes from taking the left run
 /// first on equal keys (insertion shifts only on a strict `>`; merge takes the right run only on a
 /// strict `<`).
 ///
@@ -18769,7 +18769,7 @@ fn sort_copy_step(
 /// `(right_head, left_head)` during merge. It has no key column or adaptive probes; even
 /// Impure callbacks follow this fixed procedure. Scratch stays delayed in diagnostic off-mode.
 ///
-/// Elements are always Copy scalars, including borrowed `str` headers. The result and scratch
+/// Elements are Copy scalars or records, including borrowed `str` headers. The result and scratch
 /// spines never own string bytes, so no element needs a deep move/drop. Reads use `SliceIndex`; writes use
 /// `PtrStore` through a buffer pointer (`SlicePtr`).
 ///
@@ -18779,7 +18779,7 @@ fn sort_copy_step(
 /// decoration, a whole-input ordered scan returns `arr` untouched — allocating no ping buffer — when
 /// it is already sorted. (2) On merge passes at least [`SORT_BOUNDARY_MIN_WIDTH`] wide (i.e. from
 /// pass 2 — the narrow pass-1 check is skipped as measured-net-negative), a pass copies an adjacent
-/// run pair straight into `tmp` (no comparison) when its boundary is already ordered
+/// run pair straight into its destination (no comparison) when its boundary is already ordered
 /// (`!(cmp_src[mid] < cmp_src[mid-1])`) or the right run is empty, which yields the identical stable
 /// output.
 ///
@@ -18993,7 +18993,7 @@ fn lower_array_sort(
         b.cur = dexit;
     }
 
-    // The comparison-key column read by the ordered precheck and the ordered run-boundary test:
+    // The comparison-key column read by the ordered precheck:
     // the decorated `keys` when sorting by key, else the collected elements themselves. Reading it
     // never re-calls the key function (keys are already decorated), so the key evaluation count is
     // unchanged. Owned (cloned) so later `DropValue(keys_val)` / `arr` moves stay unentangled.
@@ -19187,32 +19187,113 @@ fn lower_array_sort(
         upfront_scratch.expect("upfront scratch is allocated when !delay_scratch")
     };
 
-    // Merge passes: while width < len, merge adjacent run pairs of `width` into `tmp`, copy back.
+    // Emit passes in pairs so every PtrStore keeps its direct allocation provenance.
+    // A completed pair always leaves both columns in the original buffers.
     let ww = b.new_slot(i64_ty());
     b.push(Stmt::Store(ww, index_const(SORT_INSERTION_THRESHOLD)));
     let pass_head = b.new_block();
-    let pass_body = b.new_block();
+    let forward = b.new_block();
+    let reverse = b.new_block();
+    let copyback = b.new_block();
     let merge_free = b.new_block();
     b.terminate(Term::Goto(pass_head));
 
     b.cur = pass_head;
-    let wv = sort_load(b, ww);
-    let pcond = sort_cmp(b, BinOp::Lt, wv, len.clone());
-    b.terminate(Term::Branch(pcond, pass_body, merge_free));
-
-    b.cur = pass_body;
     let width = sort_load(b, ww);
+    let needed = sort_cmp(b, BinOp::Lt, width.clone(), len.clone());
+    b.terminate(Term::Branch(needed, forward, merge_free));
+
+    b.cur = forward;
+    sort_merge_pass(
+        b, width.clone(), &len, elem, kty, has_keys, emit_boundary,
+        (&arr, &keys_val), (&tmp_ptr, &ktmp_ptr), &compare,
+    );
+    let next_width = sort_int(b, BinOp::Mul, width, index_const(2));
+    let more = sort_cmp(b, BinOp::Lt, next_width.clone(), len.clone());
+    b.terminate(Term::Branch(more, reverse, copyback));
+
+    b.cur = reverse;
+    sort_merge_pass(
+        b, next_width.clone(), &len, elem, kty, has_keys, emit_boundary,
+        (&tmp_val, &ktmp_val), (&arr_ptr, &keys_ptr), &compare,
+    );
+    let next = sort_int(b, BinOp::Mul, next_width, index_const(2));
+    b.push(Stmt::Store(ww, next));
+    b.terminate(Term::Goto(pass_head));
+
+    // Odd pass count. Return the collected array and leave the unused keys in scratch.
+    b.cur = copyback;
+    let cb = b.new_slot(i64_ty());
+    b.push(Stmt::Store(cb, index_const(0)));
+    let cb_head = b.new_block();
+    let cb_body = b.new_block();
+    b.terminate(Term::Goto(cb_head));
+
+    b.cur = cb_head;
+    let cbv = sort_load(b, cb);
+    let cbc = sort_cmp(b, BinOp::Lt, cbv, len.clone());
+    b.terminate(Term::Branch(cbc, cb_body, merge_free));
+
+    b.cur = cb_body;
+    let cbi = sort_load(b, cb);
+    let te = sort_read(b, &tmp_val, cbi.clone(), elem);
+    b.push(Stmt::PtrStore(arr_ptr.clone(), cbi.clone(), te));
+    let cbn = sort_int(b, BinOp::Add, cbi, index_const(1));
+    b.push(Stmt::Store(cb, cbn));
+    b.terminate(Term::Goto(cb_head));
+
+    // merge_free: shallow-spine free of the ping buffers (only allocated on the `len > 32` path, so
+    // only freed here). Never `arr`, which is returned. Falls into `free_keys`.
+    b.cur = merge_free;
+    b.push(Stmt::DropValue(tmp_val));
+    if has_keys {
+        b.push(Stmt::DropValue(ktmp_val));
+    }
+    b.terminate(Term::Goto(free_keys));
+
+    // free_keys: free the `sort_by_key` decorate buffer (shallow spine — `str` keys are Copy views).
+    // Reached by every post-decorate exit (ordered early exit, the `len <= 32` gate, and the merge
+    // path via `merge_free`); the pre-decorate empty/unkeyed-singleton exit skips it (nothing allocated).
+    b.cur = free_keys;
+    if has_keys {
+        b.push(Stmt::DropValue(keys_val));
+    }
+    if let Some((_, owners, _)) = key_owners {
+        b.push(Stmt::DropValue(owners));
+    }
+    b.terminate(Term::Goto(ret));
+
+    b.cur = ret;
+    arr
+}
+
+/// Merge one pass from the current array headers into distinct raw output pointers.
+/// The same schedule handles the return pass, including boundary checks on its own source.
+#[allow(clippy::too_many_arguments)]
+fn sort_merge_pass(
+    b: &mut Builder,
+    width: Operand,
+    len: &Operand,
+    elem: Ty,
+    kty: Ty,
+    has_keys: bool,
+    emit_boundary: bool,
+    (arr, keys_val): (&Operand, &Operand),
+    (tmp_ptr, ktmp_ptr): (&Operand, &Operand),
+    compare: &impl Fn(&mut Builder, BinOp, Operand, Operand) -> Operand,
+) {
+    let cmp_src = if has_keys { keys_val } else { arr };
     let lo = b.new_slot(i64_ty());
     b.push(Stmt::Store(lo, index_const(0)));
     let lo_head = b.new_block();
     let lo_body = b.new_block();
-    let copyback = b.new_block();
+    let pass_done = b.new_block();
     b.terminate(Term::Goto(lo_head));
 
     b.cur = lo_head;
     let lov = sort_load(b, lo);
     let lcond = sort_cmp(b, BinOp::Lt, lov, len.clone());
-    b.terminate(Term::Branch(lcond, lo_body, copyback));
+    b.terminate(Term::Branch(lcond, lo_body, pass_done));
 
     b.cur = lo_body;
     let lo_start = sort_load(b, lo);
@@ -19222,7 +19303,7 @@ fn lower_array_sort(
     };
     let two_w = sort_int(b, BinOp::Mul, width.clone(), index_const(2));
     let hi = {
-        let h = sort_int(b, BinOp::Add, lo_start.clone(), two_w.clone());
+        let h = sort_int(b, BinOp::Add, lo_start.clone(), two_w);
         sort_min(b, h, len.clone())
     };
     // Both the (2) straight-copy path and the comparison merge converge on `merge_done` (advance to
@@ -19261,8 +19342,8 @@ fn lower_array_sort(
         // bnd_check: boundary ordered iff NOT (cmp_src[mid] < cmp_src[mid-1]) (Lt + negate, no `Le`).
         b.cur = bnd_check;
         let mid_m1 = sort_int(b, BinOp::Sub, mid.clone(), index_const(1));
-        let k_at_mid = sort_read(b, &cmp_src, mid.clone(), kty);
-        let k_at_prev = sort_read(b, &cmp_src, mid_m1, kty);
+        let k_at_mid = sort_read(b, cmp_src, mid.clone(), kty);
+        let k_at_prev = sort_read(b, cmp_src, mid_m1, kty);
         let inverted = sort_cmp(b, BinOp::Lt, k_at_mid, k_at_prev);
         let ordered = sort_not(b, inverted);
         b.terminate(Term::Branch(ordered, sc_head, do_merge));
@@ -19275,10 +19356,10 @@ fn lower_array_sort(
 
         b.cur = sc_body;
         let sci = sort_load(b, sck);
-        let se = sort_read(b, &arr, sci.clone(), elem);
+        let se = sort_read(b, arr, sci.clone(), elem);
         b.push(Stmt::PtrStore(tmp_ptr.clone(), sci.clone(), se));
         if has_keys {
-            let sk = sort_read(b, &keys_val, sci.clone(), kty);
+            let sk = sort_read(b, keys_val, sci.clone(), kty);
             b.push(Stmt::PtrStore(ktmp_ptr.clone(), sci.clone(), sk));
         }
         let scn = sort_int(b, BinOp::Add, sci, index_const(1));
@@ -19320,28 +19401,20 @@ fn lower_array_sort(
     b.cur = m_cmp;
     let ci = sort_load(b, mi);
     let cj = sort_load(b, mj);
-    let key_i = if has_keys {
-        sort_read(b, &keys_val, ci.clone(), kty)
-    } else {
-        sort_read(b, &arr, ci.clone(), elem)
-    };
-    let key_j = if has_keys {
-        sort_read(b, &keys_val, cj.clone(), kty)
-    } else {
-        sort_read(b, &arr, cj.clone(), elem)
-    };
+    let key_i = sort_read(b, cmp_src, ci, kty);
+    let key_j = sort_read(b, cmp_src, cj, kty);
     let take_right = compare(b, BinOp::Lt, key_j, key_i);
     b.terminate(Term::Branch(take_right, take_r, take_l));
 
     b.cur = take_r;
     sort_copy_step(
-        b, has_keys, elem, kty, &arr, &keys_val, &tmp_ptr, &ktmp_ptr, mj, mk,
+        b, has_keys, elem, kty, arr, keys_val, tmp_ptr, ktmp_ptr, mj, mk,
     );
     b.terminate(Term::Goto(m_head));
 
     b.cur = take_l;
     sort_copy_step(
-        b, has_keys, elem, kty, &arr, &keys_val, &tmp_ptr, &ktmp_ptr, mi, mk,
+        b, has_keys, elem, kty, arr, keys_val, tmp_ptr, ktmp_ptr, mi, mk,
     );
     b.terminate(Term::Goto(m_head));
 
@@ -19353,7 +19426,7 @@ fn lower_array_sort(
 
     b.cur = drain_l_body;
     sort_copy_step(
-        b, has_keys, elem, kty, &arr, &keys_val, &tmp_ptr, &ktmp_ptr, mi, mk,
+        b, has_keys, elem, kty, arr, keys_val, tmp_ptr, ktmp_ptr, mi, mk,
     );
     b.terminate(Term::Goto(drain_l_head));
 
@@ -19365,71 +19438,16 @@ fn lower_array_sort(
 
     b.cur = drain_r_body;
     sort_copy_step(
-        b, has_keys, elem, kty, &arr, &keys_val, &tmp_ptr, &ktmp_ptr, mj, mk,
+        b, has_keys, elem, kty, arr, keys_val, tmp_ptr, ktmp_ptr, mj, mk,
     );
     b.terminate(Term::Goto(drain_r_head));
 
-    // merge_done: advance to the next run pair (lo += 2*width).
+    // Continue at the end of the run pair.
     b.cur = merge_done;
-    let lonext = sort_int(b, BinOp::Add, lo_start, two_w);
-    b.push(Stmt::Store(lo, lonext));
+    b.push(Stmt::Store(lo, hi));
     b.terminate(Term::Goto(lo_head));
 
-    // copyback: arr[k] = tmp[k] (and keys[k] = ktmp[k]) for k in 0..len — the pass result lands in
-    // arr so the next pass reads a fully-written source.
-    b.cur = copyback;
-    let cb = b.new_slot(i64_ty());
-    b.push(Stmt::Store(cb, index_const(0)));
-    let cb_head = b.new_block();
-    let cb_body = b.new_block();
-    let pass_next = b.new_block();
-    b.terminate(Term::Goto(cb_head));
-
-    b.cur = cb_head;
-    let cbv = sort_load(b, cb);
-    let cbc = sort_cmp(b, BinOp::Lt, cbv, len.clone());
-    b.terminate(Term::Branch(cbc, cb_body, pass_next));
-
-    b.cur = cb_body;
-    let cbi = sort_load(b, cb);
-    let te = sort_read(b, &tmp_val, cbi.clone(), elem);
-    b.push(Stmt::PtrStore(arr_ptr.clone(), cbi.clone(), te));
-    if has_keys {
-        let tk = sort_read(b, &ktmp_val, cbi.clone(), kty);
-        b.push(Stmt::PtrStore(keys_ptr.clone(), cbi.clone(), tk));
-    }
-    let cbn = sort_int(b, BinOp::Add, cbi, index_const(1));
-    b.push(Stmt::Store(cb, cbn));
-    b.terminate(Term::Goto(cb_head));
-
-    b.cur = pass_next;
-    let wn = sort_int(b, BinOp::Mul, width, index_const(2));
-    b.push(Stmt::Store(ww, wn));
-    b.terminate(Term::Goto(pass_head));
-
-    // merge_free: shallow-spine free of the ping buffers (only allocated on the `len > 32` path, so
-    // only freed here). Never `arr`, which is returned. Falls into `free_keys`.
-    b.cur = merge_free;
-    b.push(Stmt::DropValue(tmp_val));
-    if has_keys {
-        b.push(Stmt::DropValue(ktmp_val));
-    }
-    b.terminate(Term::Goto(free_keys));
-
-    // free_keys: free the `sort_by_key` decorate buffer (shallow spine — `str` keys are Copy views).
-    // Reached by every post-decorate exit (ordered early exit, the `len <= 32` gate, and the merge
-    // path via `merge_free`); the pre-decorate empty/unkeyed-singleton exit skips it (nothing allocated).
-    b.cur = free_keys;
-    if has_keys {
-        b.push(Stmt::DropValue(keys_val));
-    }
-    if let Some((_, owners, _)) = key_owners {
-        b.push(Stmt::DropValue(owners));
-    }
-    b.terminate(Term::Goto(ret));
-
-    b.cur = ret;
-    arr
+    b.cur = pass_done;
 }
 
 /// `a.dot(b)` — the inner product `Σ a[i]*b[i]` of two fixed-length scalar arrays of equal

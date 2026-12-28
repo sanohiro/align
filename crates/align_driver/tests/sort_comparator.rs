@@ -137,13 +137,15 @@ pub fn noisy(a: i64, b: i64) -> bool { print(a); print(b); return a < b }
 pub fn compare(a: i64, b: i64) -> bool = noisy(a, b)
 "#;
     let mut source = String::from("module main\nimport ordering\nfn main() {\n");
-    let values: Vec<_> = (1..=32).chain([0]).collect();
-    source.push_str(&format!("sorted := {}.map(fn n {{ print(n + 100); n }}).sort_by(ordering.compare)\nprint(sorted[0]); print(sorted[32])\n", ints(&values)));
+    let values: Vec<_> = (1..=64).chain([0]).collect();
+    source.push_str(&format!("sorted := {}.map(fn n {{ print(n + 100); n }}).sort_by(ordering.compare)\nprint(sorted[0]); print(sorted[64])\n", ints(&values)));
     source.push_str("empty := [0][0..0].sort_by(ordering.compare)\none := [5].sort_by(ordering.compare)\nprint(empty.len()); print(one[0])\n}\n");
     let mut expected = values.iter().map(|v| format!("{}\n", v + 100)).collect::<String>();
-    // Independent fixed trace: one increasing 32-run, one singleton, then one right-head choice.
-    for i in 2..=32 { expected.push_str(&format!("{i}\n{}\n", i - 1)); }
-    expected.push_str("0\n1\n0\n32\n0\n5\n");
+    // Two increasing runs. The first pass repeatedly compares 33 against the left
+    // head. The return pass takes the trailing singleton in one comparison.
+    for i in (2..=32).chain(34..=64) { expected.push_str(&format!("{i}\n{}\n", i - 1)); }
+    for i in 1..=32 { expected.push_str(&format!("33\n{i}\n")); }
+    expected.push_str("0\n1\n0\n64\n0\n5\n");
     if backend_available() {
         let files = [("main.align", source.as_str()), ("ordering.align", helpers)];
         for output in [build_and_run_multi("comparator-trace", &files, "main.align"), build_per_unit_multi("comparator-trace-unit", &files, "main.align").link_and_run()] {
