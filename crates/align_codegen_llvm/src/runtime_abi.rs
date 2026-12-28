@@ -584,6 +584,13 @@ fn runtime_effects(id: RuntimeAbiId) -> RuntimeEffects {
         RuntimeAbiId::Keyed(RuntimeKey::HexDecode) => RuntimeEffects { class: EffectClass::IndirectStorage, argmem: ArgMem::Unstated, params: &[], escapes: &[0, 2], releases: Release::None, returns_fresh: false, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::HexEncode) => RuntimeEffects { class: EffectClass::ArgRead, argmem: ArgMem::Read, params: &[ParamEffect { ordinal: 0, mode: ParamMode::Read }], escapes: &[], releases: Release::None, returns_fresh: false, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::HtmlEscape) => RuntimeEffects { class: EffectClass::ArgRead, argmem: ArgMem::Read, params: &[ParamEffect { ordinal: 0, mode: ParamMode::Read }], escapes: &[], releases: Release::None, returns_fresh: false, diverges: false },
+        RuntimeAbiId::Keyed(RuntimeKey::Http2Ended) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0], releases: Release::None, returns_fresh: false, diverges: false },
+        RuntimeAbiId::Keyed(RuntimeKey::Http2Free) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0], releases: Release::HandleOnly, returns_fresh: false, diverges: false },
+        RuntimeAbiId::Keyed(RuntimeKey::Http2Header) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0, 1, 3], releases: Release::None, returns_fresh: false, diverges: false },
+        RuntimeAbiId::Keyed(RuntimeKey::Http2Next) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0, 1, 2], releases: Release::None, returns_fresh: false, diverges: false },
+        RuntimeAbiId::Keyed(RuntimeKey::Http2Open) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0, 1, 2], releases: Release::None, returns_fresh: false, diverges: false },
+        RuntimeAbiId::Keyed(RuntimeKey::Http2Status) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0], releases: Release::None, returns_fresh: false, diverges: false },
+        RuntimeAbiId::Keyed(RuntimeKey::Http2Submit) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0, 1, 2], releases: Release::None, returns_fresh: false, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::HttpAccept) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0, 1], releases: Release::None, returns_fresh: false, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::HttpServerMaxRequestBodyBytes) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0], releases: Release::None, returns_fresh: false, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::HttpBody) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0, 1], releases: Release::None, returns_fresh: false, diverges: false },
@@ -2069,6 +2076,41 @@ pub(super) fn runtime_abi(key: RuntimeKey) -> RuntimeAbi {
             symbol: "align_rt_html_escape",
             shape: RuntimeAbiShape::A84,
         },
+        RuntimeKey::Http2Ended => RuntimeAbi {
+            key,
+            symbol: "align_rt_http2_ended",
+            shape: RuntimeAbiShape::A03,
+        },
+        RuntimeKey::Http2Free => RuntimeAbi {
+            key,
+            symbol: "align_rt_http2_free",
+            shape: RuntimeAbiShape::A62,
+        },
+        RuntimeKey::Http2Header => RuntimeAbi {
+            key,
+            symbol: "align_rt_http2_header",
+            shape: RuntimeAbiShape::A22,
+        },
+        RuntimeKey::Http2Next => RuntimeAbi {
+            key,
+            symbol: "align_rt_http2_next",
+            shape: RuntimeAbiShape::A24,
+        },
+        RuntimeKey::Http2Open => RuntimeAbi {
+            key,
+            symbol: "align_rt_http2_open",
+            shape: RuntimeAbiShape::A24,
+        },
+        RuntimeKey::Http2Status => RuntimeAbi {
+            key,
+            symbol: "align_rt_http2_status",
+            shape: RuntimeAbiShape::A29,
+        },
+        RuntimeKey::Http2Submit => RuntimeAbi {
+            key,
+            symbol: "align_rt_http2_submit",
+            shape: RuntimeAbiShape::A24,
+        },
         RuntimeKey::HttpAccept => RuntimeAbi {
             key,
             symbol: "align_rt_http_accept",
@@ -3322,15 +3364,15 @@ fn validate_effects(abi: RuntimeAbi, effects: RuntimeEffects) -> Result<(), Stri
 }
 
 pub(super) fn validate_registry() -> Result<(), String> {
-    if RuntimeKey::ALL.len() != 521 || keyed_runtime_abis().len() != 521 {
+    if RuntimeKey::ALL.len() != 528 || keyed_runtime_abis().len() != 528 {
         return Err("runtime ABI registry invariant: key-count".to_string());
     }
-    if runtime_abis().count() != 539 {
+    if runtime_abis().count() != 546 {
         return Err("runtime ABI registry invariant: base-count".to_string());
     }
 
     let mut keys = HashSet::with_capacity(RuntimeKey::ALL.len());
-    let mut symbols = HashSet::with_capacity(539);
+    let mut symbols = HashSet::with_capacity(546);
     for abi in keyed_runtime_abis() {
         validate_effects(abi, runtime_effects(abi.key))?;
         let key = abi
@@ -4688,17 +4730,17 @@ mod tests {
         );
         validate_registry().unwrap_or_else(|error| panic!("valid runtime registry: {error}"));
         let rows: Vec<_> = runtime_abis().collect();
-        assert_eq!(rows.len(), 539);
+        assert_eq!(rows.len(), 546);
         assert_eq!(
             rows.iter().map(|row| row.key).collect::<HashSet<_>>().len(),
-            539
+            546
         );
         assert_eq!(
             rows.iter()
                 .map(|row| row.symbol)
                 .collect::<HashSet<_>>()
                 .len(),
-            539
+            546
         );
         for (key, row) in RuntimeKey::ALL.into_iter().zip(keyed_runtime_abis()) {
             assert_eq!(row.key, RuntimeAbiId::Keyed(key));
@@ -4748,7 +4790,7 @@ mod tests {
     #[test]
     fn runtime_effects_registry_is_total_and_structurally_valid() {
         validate_registry().unwrap();
-        assert_eq!(runtime_abis().map(|abi| runtime_effects(abi.key)).count(), 539);
+        assert_eq!(runtime_abis().map(|abi| runtime_effects(abi.key)).count(), 546);
 
         let expect_rule = |abi, effects, rule: &str| {
             let error = validate_effects(abi, effects).unwrap_err();
@@ -4875,7 +4917,7 @@ mod tests {
     fn runtime_abi_extern_type_matrix_is_exact_for_every_row_and_ordinal() {
         let ctx = inkwell::context::Context::create();
         let rows: Vec<_> = runtime_abis().collect();
-        assert_eq!(rows.len(), 539);
+        assert_eq!(rows.len(), 546);
 
         for row in rows {
             let symbol = row.symbol;

@@ -394,7 +394,7 @@ impl<V: SourceShapeView + ?Sized, O: SourceShapeObserver + ?Sized> SourceShapeCo
             | Scalar::Child
             | Scalar::File
             | Scalar::HttpClient
-            | Scalar::HttpRequest
+            | Scalar::HttpRequest | Scalar::Http2Streams
             | Scalar::HttpResponse
             | Scalar::HttpServer
             | Scalar::HttpRequestCtx
@@ -554,7 +554,7 @@ impl<V: SourceShapeView + ?Sized, O: SourceShapeObserver + ?Sized> SourceShapeCo
             | Ty::Command
             | Ty::RunOutput
             | Ty::RunBytes
-            | Ty::HttpRequest
+            | Ty::HttpRequest | Ty::Http2Streams
             | Ty::HttpResponse
             | Ty::HttpClient
             | Ty::HttpServer

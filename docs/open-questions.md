@@ -21,6 +21,9 @@ current callable surface use `draft.md` / `language-spec.md`; for current subsys
 
 `cl.request_http2(req)` selects one whole response over verified HTTPS. It requires ALPN `h2`
 and keeps HTTP/1.1 pooling and resumption separate. [Plan279](impl/279-http2-client.md)
+`cl.request_stream_http2(req)` creates an independent Move owner for an explicit same-origin
+set. Queue requests before reading, then pull interleaved status, data and completion events
+into caller storage. [Plan284](impl/284-http2-streams.md)
 
 ### Origin-scoped client TLS
 

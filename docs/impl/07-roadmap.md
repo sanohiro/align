@@ -4052,7 +4052,8 @@ pending. This section records their sequencing and status; it does not lock an u
      supports S3 / Azure Storage / CloudFront / Route53 / SigV4 integration
      (encoding.percent_encode and '/'-preserving percent_encode_path are implemented)
 4. Transport: mTLS, filesystem Unix streams (Plan 278), and explicit HTTPS HTTP/2
-     client requests with whole responses (Plan 279) implemented. Proxy remains planned.
+     client requests with whole responses (Plan 279) and multiplexed response streams
+     (Plan 284) implemented. Proxy remains planned.
      prerequisites for Kubernetes, Docker, corporate networks, and gRPC-family services
 ```
 

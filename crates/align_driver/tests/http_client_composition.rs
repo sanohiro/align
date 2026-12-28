@@ -229,7 +229,7 @@ fn main() -> Result<(), Error> {
 
 #[test]
 fn formation_and_carrier_matrix() {
-    for name in ["http_client", "http_request", "http_response"] {
+    for name in ["http_client", "http_request", "http_response", "http2_streams"] {
         for shape in [
             format!("{name}<i64>"),
             format!("slice<{name}>"),
@@ -301,7 +301,7 @@ fn formation_and_carrier_matrix() {
             ),
             false,
         );
-        for other in ["http_client", "http_request", "http_response"] {
+        for other in ["http_client", "http_request", "http_response", "http2_streams"] {
             if name != other {
                 check_both(
                     "http-nominal-identity",
@@ -803,7 +803,7 @@ fn main() -> Result<(), Error> {
 "#,
         "200\nabc\n0\n",
     );
-    for name in ["http_client", "http_request", "http_response"] {
+    for name in ["http_client", "http_request", "http_response", "http2_streams"] {
         check_both(
             "http-shared-replacement",
             &format!(

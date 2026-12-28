@@ -94,6 +94,8 @@ metadata!(
     hir::FrameJoinKind,
     hir::GroupOp,
     hir::HashAlgo,
+    hir::HttpRequestOp,
+    hir::HttpStreamInfo,
     hir::JsonDocCollection,
     hir::JsonOwnedRoot,
     hir::OwnedJsonGraphPlanV4,

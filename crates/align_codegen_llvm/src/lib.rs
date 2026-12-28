@@ -7723,7 +7723,7 @@ fn tagged_child(payload: Scalar) -> Option<u32> {
         | Scalar::Child
         | Scalar::File
         | Scalar::HttpClient
-        | Scalar::HttpRequest
+        | Scalar::HttpRequest | Scalar::Http2Streams
         | Scalar::HttpResponse
         | Scalar::HttpServer
         | Scalar::HttpRequestCtx
@@ -8496,7 +8496,7 @@ fn scalar_bytes(s: Scalar) -> u64 {
         Scalar::File => unreachable!("a file handle is not a box/array payload"),
         Scalar::CliParsed => unreachable!("a cli parsed handle is not a box/array payload"),
         // Source formation rejects handle collections; malformed MIR sizing stays total.
-        Scalar::HttpClient | Scalar::HttpRequest | Scalar::HttpResponse => 8,
+        Scalar::HttpClient | Scalar::HttpRequest | Scalar::Http2Streams | Scalar::HttpResponse => 8,
         Scalar::HttpServer => unreachable!("an http_server handle is not a box/array payload"),
         Scalar::HttpRequestCtx => unreachable!("an http_request_ctx handle is not a box/array payload"),
         Scalar::ResponseBuilder => unreachable!("a response_builder handle is not a box/array payload"),
@@ -8621,6 +8621,7 @@ fn handle_free_key(ty: Ty) -> Option<RuntimeKey> {
         Ty::RunOutput => RuntimeKey::RunOutputFree,
         Ty::RunBytes => RuntimeKey::RunBytesFree,
         Ty::HttpRequest => RuntimeKey::HttpRequestFree,
+        Ty::Http2Streams => RuntimeKey::Http2Free,
         Ty::HttpResponse => RuntimeKey::HttpRespFree,
         Ty::HttpClient => RuntimeKey::HttpClientFree,
         Ty::HttpServer => RuntimeKey::HttpServerFree,
@@ -19144,16 +19145,26 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     .map_err(|e| self.err(e))?
                     .try_as_basic_value().basic().expect("http_client_post returns i32 status")
             }
-            Rvalue::HttpClientRequest { client, req, out, http2 } => {
-                let key = if *http2 { RuntimeKey::HttpClientRequestHttp2 } else { RuntimeKey::HttpClientRequest };
+            Rvalue::HttpClientRequest { client, req, out, op } => {
+                use align_sema::hir::HttpRequestOp;
+                let key = match op {
+                    HttpRequestOp::Request => RuntimeKey::HttpClientRequest,
+                    HttpRequestOp::RequestHttp2 => RuntimeKey::HttpClientRequestHttp2,
+                    HttpRequestOp::OpenHttp2 => RuntimeKey::Http2Open,
+                    HttpRequestOp::SubmitHttp2 => RuntimeKey::Http2Submit,
+                };
                 let c = self.operand(client)?.into_pointer_value();
                 let r = self.operand(req)?.into_pointer_value();
                 let out_ptr = self.slots[out];
-                self.builder.build_store(out_ptr, self.ctx.ptr_type(AddressSpace::default()).const_null()).map_err(|e| self.err(e))?;
+                if *op == HttpRequestOp::SubmitHttp2 {
+                    self.builder.build_store(out_ptr, self.ctx.i64_type().const_zero()).map_err(|e| self.err(e))?;
+                } else {
+                    self.builder.build_store(out_ptr, self.ctx.ptr_type(AddressSpace::default()).const_null()).map_err(|e| self.err(e))?;
+                }
                 self.builder
                     .build_call(self.runtime(key), &[c.into(), r.into(), out_ptr.into()], "httpreqcall")
                     .map_err(|e| self.err(e))?
-                    .try_as_basic_value().basic().expect("http_client_request returns i32 status")
+                    .try_as_basic_value().basic().ok_or_else(|| self.err("HTTP request returned no status"))?
             }
             Rvalue::HttpClientRequestStream { client, req, out } => {
                 let c = self.operand(client)?.into_pointer_value();
@@ -19167,34 +19178,49 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     .basic()
                     .ok_or_else(|| self.err("http_client_request_stream returned no status value"))?
             }
-            Rvalue::HttpReadStreamStatus { stream } => {
+            Rvalue::HttpReadStreamStatus { stream, info } => {
+                use align_sema::hir::HttpStreamInfo;
+                let key = match info {
+                    HttpStreamInfo::Status => RuntimeKey::HttpReadStreamStatus,
+                    HttpStreamInfo::Http2Status => RuntimeKey::Http2Status,
+                    HttpStreamInfo::Http2Ended => RuntimeKey::Http2Ended,
+                };
                 let stream = self.operand(stream)?.into_pointer_value();
-                self.builder
-                    .build_call(self.runtime(RuntimeKey::HttpReadStreamStatus), &[stream.into()], "httpreadstatus")
+                let result = self.builder
+                    .build_call(self.runtime(key), &[stream.into()], "httpreadstatus")
                     .map_err(|e| self.err(e))?
                     .try_as_basic_value()
                     .basic()
-                    .ok_or_else(|| self.err("http_read_stream_status returned no value"))?
+                    .ok_or_else(|| self.err("stream observation returned no value"))?;
+                if *info == HttpStreamInfo::Http2Ended {
+                    self.builder.build_int_compare(
+                        IntPredicate::NE, result.into_int_value(), self.ctx.i32_type().const_zero(), "http2ended",
+                    ).map_err(|e| self.err(e))?.into()
+                } else {
+                    result
+                }
             }
-            Rvalue::HttpReadStreamHeader { stream, name, out } => {
+            Rvalue::HttpReadStreamHeader { stream, name, out, http2 } => {
+                let key = if *http2 { RuntimeKey::Http2Header } else { RuntimeKey::HttpReadStreamHeader };
                 let stream = self.operand(stream)?.into_pointer_value();
                 let out_ptr = self.slots[out];
                 self.builder.build_store(out_ptr, slice_struct_type(self.ctx).const_zero()).map_err(|e| self.err(e))?;
                 let (np, nl) = self.split_str(name)?;
                 self.builder
-                    .build_call(self.runtime(RuntimeKey::HttpReadStreamHeader), &[stream.into(), np.into(), nl.into(), out_ptr.into()], "httpreadheader")
+                    .build_call(self.runtime(key), &[stream.into(), np.into(), nl.into(), out_ptr.into()], "httpreadheader")
                     .map_err(|e| self.err(e))?
                     .try_as_basic_value()
                     .basic()
                     .ok_or_else(|| self.err("http_read_stream_header returned no presence value"))?
             }
-            Rvalue::HttpReadStreamRead { stream, buffer, out } => {
+            Rvalue::HttpReadStreamRead { stream, buffer, out, http2 } => {
+                let key = if *http2 { RuntimeKey::Http2Next } else { RuntimeKey::HttpReadStreamRead };
                 let stream = self.operand(stream)?.into_pointer_value();
                 let buffer = self.operand(buffer)?.into_pointer_value();
                 let out_ptr = self.slots[out];
                 self.builder.build_store(out_ptr, self.ctx.i64_type().const_zero()).map_err(|e| self.err(e))?;
                 self.builder
-                    .build_call(self.runtime(RuntimeKey::HttpReadStreamRead), &[stream.into(), buffer.into(), out_ptr.into()], "httpread")
+                    .build_call(self.runtime(key), &[stream.into(), buffer.into(), out_ptr.into()], "httpread")
                     .map_err(|e| self.err(e))?
                     .try_as_basic_value()
                     .basic()
@@ -32117,10 +32143,13 @@ fn main() -> i32 = 0
                 | Rvalue::XmlText { reader } => *reader = Operand::Arg(0),
                 _ => panic!("XML parameter operation changed shape"),
             }
-            assert!(
-                validate_resource_rvalues(&direct_arg).is_ok(),
-                "a raw argument with the operation's canonical mode must remain valid"
-            );
+            // A readable borrowed reader still needs a load. Using the raw
+            // argument would pass the address of the handle slot to XML.
+            if function != parse {
+                assert_xml_producer_rejected(&direct_arg, "XML raw borrowed reader address");
+                direct_arg.fns[function].param_modes[0] = align_ast::ParamMode::ByValue;
+            }
+            assert!(validate_resource_rvalues(&direct_arg).is_ok(), "direct value argument");
         }
     }
 
@@ -33377,7 +33406,7 @@ fn main() -> i32 = 0
 
     #[test]
     fn http_mixed_carriers_preserve_recursive_ownership_proof() {
-        for owner in ["http_client", "http_request", "http_response"] {
+        for owner in ["http_client", "http_request", "http_response", "http2_streams"] {
             for carrier in [
                 owner.to_owned(),
                 "Mixed".into(),
@@ -33456,8 +33485,8 @@ fn main() -> i32 = 0
                 }
             }
         }
-        for target in [Ty::HttpClient, Ty::HttpRequest, Ty::HttpResponse] {
-            for source in [Ty::Raw, Ty::HttpClient, Ty::HttpRequest, Ty::HttpResponse] {
+        for target in [Ty::HttpClient, Ty::HttpRequest, Ty::Http2Streams, Ty::HttpResponse] {
+            for source in [Ty::Raw, Ty::HttpClient, Ty::HttpRequest, Ty::Http2Streams, Ty::HttpResponse] {
                 if target == source {
                     continue;
                 }
@@ -33493,6 +33522,7 @@ fn main() -> i32 = 0
         for owner in [
             Ty::HttpClient,
             Ty::HttpRequest,
+            Ty::Http2Streams,
             Ty::HttpResponse,
             Ty::DynResponseArray,
         ] {
@@ -33541,7 +33571,7 @@ fn main() -> i32 = 0
         }
         // Specialized aggregate decoders must obey the same selected-leaf boundary as the
         // generic native-out fallback; nominally valid record metadata is not an HTTP producer.
-        for owner in ["http_client", "http_request", "http_response"] {
+        for owner in ["http_client", "http_request", "http_response", "http2_streams"] {
             let mut program = mir(&format!(
                 "Record {{ owner: {owner} }}\nfn fabricate(value: Record) -> Record = value\nfn main() -> i32 = 0\n"
             ));
@@ -33590,6 +33620,7 @@ fn main() -> i32 = 0
         for (name, symbol) in [
             ("http_client", "align_rt_http_client_free"),
             ("http_request", "align_rt_http_request_free"),
+            ("http2_streams", "align_rt_http2_free"),
             ("http_response", "align_rt_http_resp_free"),
         ] {
             for shape in [
@@ -34416,7 +34447,7 @@ fn main() -> i32 = 0
     }
 
     #[test]
-    fn http_mir_gate_preserves_owner_identity_and_authority() {
+    fn http_mir_gate_preserves_owner_identity_and_authority() -> Result<(), &'static str> {
         let base = mir("import std.http\n\
                  fn client() -> http_client = http.client()\n\
                  fn request() -> http_request = http.request(\"GET\", \"http://example.com\")\n\
@@ -34430,6 +34461,12 @@ fn main() -> i32 = 0
                  fn get(borrow client: http_client) -> Result<http_response, Error> = client.get(\"http://example.com\")\n\
                  fn post(borrow client: http_client) -> Result<http_response, Error> = client.post(\"http://example.com\", \"x\")\n\
                  fn stream(borrow client: http_client, req: http_request) -> Result<http_read_stream, Error> = client.request_stream(req)\n\
+                 fn multiplex(borrow client: http_client, req: http_request) -> Result<http2_streams, Error> = client.request_stream_http2(req)\n\
+                 fn queue(borrow mut streams: http2_streams, req: http_request) -> Result<i64, Error> = streams.submit(req)\n\
+                 fn advance(borrow mut streams: http2_streams, borrow mut out: buffer) -> Result<i64, Error> = streams.next(out)\n\
+                 fn code(borrow streams: http2_streams) -> i64 = streams.status()\n\
+                 fn ended(borrow streams: http2_streams) -> bool = streams.ended()\n\
+                 fn field(borrow streams: http2_streams, borrow name: str) -> Option<str> = streams.header(name)\n\
                  fn batch(borrow client: http_client, urls: slice<str>) -> Result<array<http_response>, Error> = client.get_many(urls, 2)\n\
                  fn configure(borrow mut client: http_client) { client.timeout(1) }\n\
                  fn prepare(borrow mut request: http_request) { request.body(\"x\") }\n\
@@ -34448,7 +34485,7 @@ fn main() -> i32 = 0
                 };
                 operations += 1;
                 let mut wrong_result = base.clone();
-                wrong_result.fns[index].value_tys[*value as usize] = Ty::Bool;
+                wrong_result.fns[index].value_tys[*value as usize] = if contract.result == Ty::Bool { Ty::Str } else { Ty::Bool };
                 assert_xml_producer_rejected(
                     &wrong_result,
                     &format!("{} native result", function.name),
@@ -34479,16 +34516,68 @@ fn main() -> i32 = 0
             }
         }
         assert_eq!(
-            operations, 17,
+            operations, 23,
             "every client-family native row needs a malformed control"
         );
+        // Borrow parameters are ABI addresses. Test direct operands and
+        // aliases with the same apparent type and read/write provenance.
+        for (name, arg) in [
+            ("multiplex", 0), ("queue", 0), ("advance", 0), ("advance", 1),
+            ("code", 0), ("ended", 0), ("field", 0), ("field", 1),
+        ] {
+            for alias in [false, true] {
+                let mut bad = base.clone();
+                let f = &mut bad.fns[xml_test_function(&base, name)];
+                let ty = f.slots[f.params[arg as usize] as usize];
+                let mut source = Operand::Arg(arg);
+                if alias {
+                    let id = u32::try_from(f.value_tys.len()).map_err(|_| "fixture value count")?;
+                    f.value_tys.push(ty);
+                    let entry = &mut f.blocks[f.entry as usize];
+                    entry.stmts.insert(0, Stmt::Let(id, Rvalue::Use(source)));
+                    if !entry.stmt_lines.is_empty() { entry.stmt_lines.insert(0, (0, 0)); }
+                    source = Operand::Value(id);
+                }
+                let target = f.blocks.iter_mut().flat_map(|b| &mut b.stmts).find_map(|stmt| {
+                    match stmt {
+                        Stmt::Let(_, Rvalue::HttpClientRequest { client, .. }) => Some(client),
+                        Stmt::Let(_, Rvalue::HttpReadStreamStatus { stream, .. }) => Some(stream),
+                        Stmt::Let(_, Rvalue::HttpReadStreamRead { stream, buffer, .. }) =>
+                            Some(if arg == 0 { stream } else { buffer }),
+                        Stmt::Let(_, Rvalue::HttpReadStreamHeader { stream, name, .. }) =>
+                            Some(if arg == 0 { stream } else { name }),
+                        _ => None,
+                    }
+                }).ok_or("HTTP/2 borrowed operand")?;
+                *target = source;
+                assert_xml_producer_rejected(&bad, &format!("HTTP/2 {name} argument {arg} alias {alias}"));
+            }
+        }
+        for name in ["multiplex", "queue", "advance", "code", "ended", "field"] {
+            let mut bad = base.clone();
+            let index = xml_test_function(&base, name);
+            let mut changed = false;
+            for statement in bad.fns[index].blocks.iter_mut().flat_map(|b| &mut b.stmts) {
+                let Stmt::Let(_, op) = statement else { continue };
+                match op {
+                    Rvalue::HttpClientRequest { op, .. } => *op = align_sema::hir::HttpRequestOp::RequestHttp2,
+                    Rvalue::HttpReadStreamStatus { info, .. } => *info = align_sema::hir::HttpStreamInfo::Status,
+                    Rvalue::HttpReadStreamRead { http2, .. } | Rvalue::HttpReadStreamHeader { http2, .. } => *http2 = false,
+                    _ => continue,
+                }
+                changed = true;
+            }
+            assert!(changed);
+            assert_xml_producer_rejected(&bad, name);
+        }
         for (name, expected) in [
             ("configure", Ty::HttpClient),
             ("prepare", Ty::HttpRequest),
             ("inspect", Ty::HttpResponse),
+            ("code", Ty::Http2Streams),
         ] {
             let index = xml_test_function(&base, name);
-            for sibling in [Ty::HttpClient, Ty::HttpRequest, Ty::HttpResponse, Ty::Raw] {
+            for sibling in [Ty::HttpClient, Ty::HttpRequest, Ty::Http2Streams, Ty::HttpResponse, Ty::Raw] {
                 if sibling == expected {
                     continue;
                 }
@@ -34501,12 +34590,13 @@ fn main() -> i32 = 0
                 );
             }
         }
-        for (name, parameter) in [("configure", 0), ("prepare", 0), ("send", 1)] {
+        for (name, parameter) in [("configure", 0), ("prepare", 0), ("send", 1), ("queue", 0), ("queue", 1), ("advance", 0), ("advance", 1)] {
             let index = xml_test_function(&base, name);
             let mut malformed = base.clone();
             malformed.fns[index].param_modes[parameter] = align_ast::ParamMode::Borrow;
             assert_xml_producer_rejected(&malformed, "HTTP borrowed mutation/consumption");
         }
+        Ok(())
     }
 
     #[test]
@@ -34913,6 +35003,14 @@ fn main() -> i32 = 0
 
     #[test]
     fn xml_mir_gate_projects_only_the_selected_structural_path() {
+        fn parameter(function: &mut Function, index: usize) -> Operand {
+            let slot = function.params[index];
+            let ty = function.slots[slot as usize];
+            let value = xml_test_value(function, ty);
+            insert_before_xml_test_operation(function, vec![Stmt::Let(value, Rvalue::Load(slot))]);
+            Operand::Value(value)
+        }
+
         let base = mir(
             r#"import std.xml
 fn next_pair(borrow mut reader: xml.reader, borrow peer: xml.reader) -> Option<xml.event> = reader.next()
@@ -34928,18 +35026,20 @@ fn main() -> i32 = 0
         tuple.tuples.push(hir::TupleDef {
             elems: vec![Scalar::XmlReader, Scalar::Str],
         });
+        let primary = parameter(&mut tuple.fns[function], 0);
+        let peer = parameter(&mut tuple.fns[function], 1);
         let peer_name = xml_test_value(&mut tuple.fns[function], Ty::Str);
         let carrier = xml_test_value(&mut tuple.fns[function], Ty::Tuple(tuple_id));
         let reader = xml_test_value(&mut tuple.fns[function], Ty::XmlReader);
         insert_before_xml_test_operation(
             &mut tuple.fns[function],
             vec![
-                Stmt::Let(peer_name, Rvalue::XmlName { reader: Operand::Arg(1) }),
+                Stmt::Let(peer_name, Rvalue::XmlName { reader: peer }),
                 Stmt::Let(
                     carrier,
                     Rvalue::MakeTuple {
                         tuple_id,
-                        elems: vec![Operand::Arg(0), Operand::Value(peer_name)],
+                        elems: vec![primary, Operand::Value(peer_name)],
                     },
                 ),
                 Stmt::Let(
@@ -34967,19 +35067,21 @@ fn main() -> i32 = 0
                 field_base: 1,
             }],
         });
+        let primary = parameter(&mut enum_carrier.fns[function], 0);
+        let peer = parameter(&mut enum_carrier.fns[function], 1);
         let peer_name = xml_test_value(&mut enum_carrier.fns[function], Ty::Str);
         let carrier = xml_test_value(&mut enum_carrier.fns[function], Ty::Enum(enum_id));
         let reader = xml_test_value(&mut enum_carrier.fns[function], Ty::XmlReader);
         insert_before_xml_test_operation(
             &mut enum_carrier.fns[function],
             vec![
-                Stmt::Let(peer_name, Rvalue::XmlName { reader: Operand::Arg(1) }),
+                Stmt::Let(peer_name, Rvalue::XmlName { reader: peer }),
                 Stmt::Let(
                     carrier,
                     Rvalue::MakeEnum {
                         enum_id,
                         variant: 0,
-                        payload: vec![Operand::Arg(0), Operand::Value(peer_name)],
+                        payload: vec![primary, Operand::Value(peer_name)],
                     },
                 ),
                 Stmt::Let(
@@ -35001,15 +35103,17 @@ fn main() -> i32 = 0
 
         let mut selected = base;
         let function = xml_test_function(&selected, "parse_select");
+        let second = parameter(&mut selected.fns[function], 1);
+        let condition = parameter(&mut selected.fns[function], 2);
         let source = xml_test_value(&mut selected.fns[function], Ty::String);
         insert_before_xml_test_operation(
             &mut selected.fns[function],
             vec![Stmt::Let(
                 source,
                 Rvalue::Select {
-                    cond: Operand::Arg(2),
+                    cond: condition,
                     a: Operand::Arg(0),
-                    b: Operand::Arg(1),
+                    b: second,
                 },
             )],
         );
@@ -35450,6 +35554,7 @@ fn main() -> i32 = 0
             (
                 "http.read_stream.header",
                 Rvalue::HttpReadStreamHeader {
+                    http2: false,
                     stream: Operand::Arg(0),
                     name: Operand::Arg(1),
                     out: 2,

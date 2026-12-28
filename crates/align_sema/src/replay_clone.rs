@@ -1550,8 +1550,8 @@ fn clone_expr_kind(clones: &mut ChildValues, kind: &ExprKind) -> Option<ExprKind
             url: boxed!(url),
             body: boxed!(body),
         },
-        ExprKind::HttpClientRequest { client, req, http2 } => ExprKind::HttpClientRequest {
-            http2: *http2,
+        ExprKind::HttpClientRequest { client, req, op } => ExprKind::HttpClientRequest {
+            op: *op,
             client: boxed!(client),
             req: boxed!(req),
         },
@@ -1561,7 +1561,8 @@ fn clone_expr_kind(clones: &mut ChildValues, kind: &ExprKind) -> Option<ExprKind
                 req: boxed!(req),
             }
         }
-        ExprKind::HttpReadStreamStatus { stream } => ExprKind::HttpReadStreamStatus {
+        ExprKind::HttpReadStreamStatus { stream, info } => ExprKind::HttpReadStreamStatus {
+            info: *info,
             stream: boxed!(stream),
         },
         ExprKind::HttpReadStreamHeader { stream, name } => ExprKind::HttpReadStreamHeader {
@@ -2924,7 +2925,7 @@ fn drop_expr_kind(kind: ExprKind, work: &mut Vec<DropWork>) {
         | ExprKind::HttpParse { data: recv }
         | ExprKind::HttpRespStatus { resp: recv }
         | ExprKind::HttpRespBody { resp: recv }
-        | ExprKind::HttpReadStreamStatus { stream: recv }
+        | ExprKind::HttpReadStreamStatus { stream: recv, .. }
         | ExprKind::HttpReadStreamSse { stream: recv }
         | ExprKind::HttpSseStreamLastEventId { stream: recv }
         | ExprKind::HttpSseStreamRetryMs { stream: recv }

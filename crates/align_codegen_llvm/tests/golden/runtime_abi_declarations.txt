@@ -235,6 +235,13 @@ key|Hash64|hash64|PureArgRead|declare i64 @align_rt_hash64(ptr readonly captures
 key|HexDecode|hex_decode|IndirectStorage|declare i32 @align_rt_hex_decode(ptr, i64, ptr) #2
 key|HexEncode|hex_encode|ArgRead|declare { ptr, i64 } @align_rt_hex_encode(ptr readonly captures(none), i64) #3
 key|HtmlEscape|html_escape|ArgRead|declare { ptr, i64 } @align_rt_html_escape(ptr readonly captures(none), i64) #3
+key|Http2Ended|http2_ended|HostState|declare i32 @align_rt_http2_ended(ptr) #2
+key|Http2Free|http2_free|HostState|declare void @align_rt_http2_free(ptr) #2
+key|Http2Header|http2_header|HostState|declare i32 @align_rt_http2_header(ptr, ptr, i64, ptr) #2
+key|Http2Next|http2_next|HostState|declare i32 @align_rt_http2_next(ptr, ptr, ptr) #2
+key|Http2Open|http2_open|HostState|declare i32 @align_rt_http2_open(ptr, ptr, ptr) #2
+key|Http2Status|http2_status|HostState|declare i64 @align_rt_http2_status(ptr) #2
+key|Http2Submit|http2_submit|HostState|declare i32 @align_rt_http2_submit(ptr, ptr, ptr) #2
 key|HttpAccept|http_accept|HostState|declare i32 @align_rt_http_accept(ptr, ptr) #2
 key|HttpBody|http_body|HostState|declare void @align_rt_http_body(ptr, ptr, i64) #2
 key|HttpClientFree|http_client_free|HostState|declare void @align_rt_http_client_free(ptr) #2

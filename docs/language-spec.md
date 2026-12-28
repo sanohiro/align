@@ -2226,7 +2226,18 @@ generation. The full platform/mode contract is in `docs/impl/std-design/http.md`
 `cl.request_http2(req: http_request) -> Result<http_response, Error>` borrows a bound client,
 consumes the request and returns a complete owned response. It requires fresh verified HTTPS
 and ALPN `h2`, with the same origin, identity, CRL, timeout and body-limit policy.
-The HTTP/1.1 pool and session slots stay independent. Other methods retain HTTP/1.1.
+The HTTP/1.1 pool and session slots stay independent.
+`cl.request_stream_http2(req: http_request) -> Result<http2_streams, Error>` opens one
+such connection and queues stream 1. The independent Move owner accepts up to 32 same-origin
+requests, all with the same effective timeout. With offline CRLs, only stream 1 is allowed.
+Before advancing, `s.submit(req: http_request) -> Result<i64, Error>` queues another request
+and returns its stream ID. Both methods consume their request even on failure.
+`s.next(out: mut buffer) -> Result<i64, Error>` returns the ID for each final head, body
+piece and end event, then zero on complete success. Reuse a positive-capacity buffer.
+`s.status() -> i64`, `s.header(name: str) -> Option<str>` and `s.ended() -> bool` observe
+the current event. Header views borrow the owner across advances. Each response has its
+own limit. An exchange failure ends the set. All these operations are impure.
+[Multiplexed response streams](impl/284-http2-streams.md) and
 [HTTP/2 client contract](impl/279-http2-client.md)
 
 `std.http` HTTP/1.1 whole-body clients expose

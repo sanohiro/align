@@ -983,7 +983,7 @@ fn walk_body_records<'a>(
                 | ExprKind::HttpParse { data: recv }
                 | ExprKind::HttpRespStatus { resp: recv }
                 | ExprKind::HttpRespBody { resp: recv }
-                | ExprKind::HttpReadStreamStatus { stream: recv }
+                | ExprKind::HttpReadStreamStatus { stream: recv, .. }
                 | ExprKind::HttpReadStreamSse { stream: recv }
                 | ExprKind::HttpSseStreamLastEventId { stream: recv }
                 | ExprKind::HttpSseStreamRetryMs { stream: recv }

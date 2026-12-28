@@ -6,7 +6,10 @@ An HTTPS client with explicit credentials binds the parsed trust roots, optional
 
 HTTP/2 is an explicit client operation. Selecting the protocol at the call keeps the
 wire format predictable, leaves HTTP/1.1 pooling intact and makes ALPN failure visible.
-A single fresh connection keeps the TLS policy and response lifetime local to the call.
+A whole response belongs to one call. A multiplexed request set owns one fresh connection.
+Pulling one event into caller storage lets a program process interleaved responses with
+a single buffer. Closing admission before the first read bounds both the number of live
+streams and the space for persistent header views. [Stream ownership](impl/284-http2-streams.md)
 [HTTP/2 client](impl/279-http2-client.md)
 
 A datagram carries its sender as an ordinary Move record. Owning the numeric host lets callers keep a peer after another receive or after closing the socket. Looking up the bound port on the same handle removes the race between probing a free port and opening the listener.

@@ -1084,6 +1084,7 @@ fn builtin_spelling_ownership_matches_the_producer_for_every_interface_spelling(
         "child",
         "http_client",
         "http_request",
+        "http2_streams",
         "http_response",
         "http_request_ctx",
         "response_builder",

@@ -1335,7 +1335,7 @@ fn xml_inline_array_element(program: &Program, ty: Ty) -> Option<Ty> {
 }
 
 fn http_client_owner_leaf(ty: Ty) -> bool {
-    matches!(ty, Ty::HttpClient | Ty::HttpRequest | Ty::HttpResponse | Ty::DynResponseArray)
+    matches!(ty, Ty::HttpClient | Ty::HttpRequest | Ty::Http2Streams | Ty::HttpResponse | Ty::DynResponseArray)
 }
 
 fn xml_owned_leaf_paths(
@@ -1705,6 +1705,15 @@ pub fn native_owner_mir_contract<'a>(
         Some(ty) if ty == bytes => ty,
         _ => Ty::Error,
     };
+    let stream_observer = |operand, http2| {
+        if http2 {
+            return Ty::Http2Streams;
+        }
+        match xml_operand_base_ty(function, operand) {
+            Some(ty @ (Ty::HttpReadStream | Ty::HttpSseStream)) => ty,
+            _ => Ty::Error,
+        }
+    };
     let request_read = |operand| match xml_operand_base_ty(function, operand) {
         Some(ty @ (Ty::HttpRequestCtx | Ty::HttpRequestView)) => ty,
         _ => Ty::Error,
@@ -2009,19 +2018,34 @@ pub fn native_owner_mir_contract<'a>(
         }
         Rvalue::HttpClientRequest { client, req, out, .. }
         | Rvalue::HttpClientRequestStream { client, req, out } => {
+            use hir::HttpRequestOp;
+            let (receiver, access, output) = match value {
+                Rvalue::HttpClientRequestStream { .. } => (Ty::HttpClient, read, Ty::HttpReadStream),
+                Rvalue::HttpClientRequest { op: HttpRequestOp::OpenHttp2, .. } => (Ty::HttpClient, read, Ty::Http2Streams),
+                Rvalue::HttpClientRequest { op: HttpRequestOp::SubmitHttp2, .. } => (Ty::Http2Streams, write, i64_ty),
+                _ => (Ty::HttpClient, read, Ty::HttpResponse),
+            };
             contract.result = i32_ty;
-            contract.outputs = vec![(
-                *out,
-                if matches!(value, Rvalue::HttpClientRequestStream { .. }) {
-                    Ty::HttpReadStream
-                } else {
-                    Ty::HttpResponse
-                },
-            )];
-            contract.operands = vec![
-                (client, Ty::HttpClient, read),
-                (req, Ty::HttpRequest, consume),
-            ];
+            contract.outputs = vec![(*out, output)];
+            contract.operands = vec![(client, receiver, access), (req, Ty::HttpRequest, consume)];
+        }
+        Rvalue::HttpReadStreamStatus { stream, info } => {
+            let ty = stream_observer(stream, *info != hir::HttpStreamInfo::Status);
+            contract.result = if *info == hir::HttpStreamInfo::Http2Ended { Ty::Bool } else { i64_ty };
+            contract.operands = vec![(stream, ty, read)];
+        }
+        Rvalue::HttpReadStreamHeader { stream, name, out, http2 } => {
+            let ty = stream_observer(stream, *http2);
+            contract.result = i32_ty;
+            contract.outputs = vec![(*out, Ty::Str)];
+            contract.operands = vec![(stream, ty, read), (name, Ty::Str, read)];
+            contract.access = XmlAccessProvenance::Shared;
+        }
+        Rvalue::HttpReadStreamRead { stream, buffer, out, http2 } => {
+            let ty = if *http2 { Ty::Http2Streams } else { Ty::HttpReadStream };
+            contract.result = i32_ty;
+            contract.outputs = vec![(*out, i64_ty)];
+            contract.operands = vec![(stream, ty, write), (buffer, Ty::Buffer, write)];
         }
         Rvalue::HttpTlsClient { views, resume, out } => {
             let valid = views.len() == 5 && views.iter().all(|v| match v {
@@ -7841,19 +7865,6 @@ impl<'a> XmlAccessAnalyzer<'a> {
                 self.check_operand(equation, arena, Ty::ArenaHandle);
                 (*out, XmlAccessProvenance::Shared)
             }
-            Rvalue::HttpReadStreamHeader { stream, name, out } => {
-                if slot_ty != Ty::Str
-                    || xml_operand_base_ty(self.graph.function, stream)
-                        != Some(Ty::HttpReadStream)
-                    || xml_operand_base_ty(self.graph.function, name) != Some(Ty::Str)
-                {
-                    equation.invalid = true;
-                    return;
-                }
-                self.check_operand(equation, stream, Ty::HttpReadStream);
-                self.check_operand(equation, name, Ty::Str);
-                (*out, XmlAccessProvenance::Shared)
-            }
             Rvalue::HttpCtxHeader { ctx, name, out } => {
                 if slot_ty != Ty::Str
                     || xml_operand_base_ty(self.graph.function, ctx) != Some(Ty::HttpHeaders)
@@ -11820,7 +11831,7 @@ fn validate_tagged_program_inner(
                 | Scalar::Child
                 | Scalar::File
                 | Scalar::HttpClient
-                | Scalar::HttpRequest
+                | Scalar::HttpRequest | Scalar::Http2Streams
                 | Scalar::HttpResponse
                 | Scalar::HttpServer
                 | Scalar::HttpRequestCtx
@@ -11986,7 +11997,7 @@ fn validate_tagged_program_inner(
                         | Ty::Command
                         | Ty::RunOutput
                         | Ty::RunBytes
-                        | Ty::HttpRequest
+                        | Ty::HttpRequest | Ty::Http2Streams
                         | Ty::HttpResponse
                         | Ty::HttpClient
                         | Ty::HttpServer
@@ -13082,9 +13093,33 @@ fn validate_operand_availability(function: &Function) -> Result<(), ProducerErro
     let check_all = function.blocks.iter().any(|block| block.stmts.iter()
         .any(|stmt| matches!(stmt, Stmt::Let(_, Rvalue::Bitset { .. }))
             || matches!(stmt, Stmt::Let(_, Rvalue::ProcessLive { kind, .. }) if kind.module() == "std.shm")));
+    // A Borrow or BorrowMut argument carries the caller's slot address.
+    // Only the matching prologue binding may name it directly. Check uses
+    // before provenance analysis so Use, stores and aggregates cannot hide
+    // an address behind a well-typed SSA value. Out has the value ABI.
+    let borrowed = function.param_modes.iter().any(|mode| matches!(
+        mode, align_ast::ParamMode::Borrow | align_ast::ParamMode::BorrowMut
+    ));
+    let mut value_input = |operand: &Operand| match operand {
+        Operand::Arg(i) => direct_value_form(function, operand)
+            || function.param_modes.get(*i as usize) == Some(&align_ast::ParamMode::Out),
+        _ => true,
+    };
+    let raw_borrow = || ProducerError::Lowering(format!(
+        "borrowed argument address used as a value in '{}'", function.name
+    ));
     let mut pending = Vec::new();
     for block in &function.blocks {
+        if borrowed && !block.term.operands_satisfy(&mut value_input) {
+            return Err(raw_borrow());
+        }
         for (index, stmt) in block.stmts.iter().enumerate() {
+            if borrowed && !stmt.operands_satisfy(&mut value_input)
+                && !matches!(stmt, Stmt::Store(slot, Operand::Arg(arg))
+                    if block.id == function.entry && function.params.get(*arg as usize) == Some(slot))
+            {
+                return Err(raw_borrow());
+            }
             if check_all {
                 pending.push((block.id, index));
                 continue;

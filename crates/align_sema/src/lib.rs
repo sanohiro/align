@@ -317,6 +317,8 @@ pub enum Scalar {
     HttpClient,
     /// An owned HTTP request builder in an ordinary owning carrier.
     HttpRequest,
+    /// A Move owner of one independent multiplexed HTTP/2 connection and retained heads.
+    Http2Streams,
     /// A `response` payload (`Result<response, Error>` from `http.parse`). An owned **Move** handle
     /// (one raw byte buffer + an offset table); the enclosing `Result`'s `Drop` frees it. Opaque
     /// pointer, like [`Scalar::Buffer`] — owned, never region-tracked.
@@ -386,7 +388,7 @@ impl Scalar {
     /// the I/O handles `reader`/`writer`, a decoded `buffer`, a `cli parsed`, a `tcp_conn`, a
     /// `tcp_listener`, a `udp_socket`, or a package-defined resource.
     pub fn is_move(self) -> bool {
-        matches!(self, Scalar::String | Scalar::DynArray(_) | Scalar::DynStructArray(_) | Scalar::DynResponseArray | Scalar::Reader | Scalar::Writer | Scalar::Logger | Scalar::XmlReader | Scalar::CryptoDigest | Scalar::FsDirectory | Scalar::FsDirCursor | Scalar::FsWatcher | Scalar::ProcessSignalSubscription | Scalar::ProcessChildScope | Scalar::ProcessMember | Scalar::FsMemoryWriter | Scalar::FsSealedFile | Scalar::ShmRegion | Scalar::ProcessImage | Scalar::ProcessUserNamespace | Scalar::Command | Scalar::CodecEncoder | Scalar::Buffer | Scalar::SignatureKey(_) | Scalar::Regex | Scalar::Captures | Scalar::CliParsed | Scalar::TcpConn | Scalar::TcpListener | Scalar::UnixConn | Scalar::UnixListener | Scalar::UdpSocket | Scalar::Child | Scalar::File | Scalar::HttpClient | Scalar::HttpRequest | Scalar::HttpResponse | Scalar::HttpServer | Scalar::HttpRequestCtx | Scalar::HttpStream | Scalar::HttpUpgrade | Scalar::HttpReadStream | Scalar::HttpSseStream | Scalar::ResponseBuilder | Scalar::RunOutput | Scalar::RunBytes | Scalar::Resource(_))
+        matches!(self, Scalar::String | Scalar::DynArray(_) | Scalar::DynStructArray(_) | Scalar::DynResponseArray | Scalar::Reader | Scalar::Writer | Scalar::Logger | Scalar::XmlReader | Scalar::CryptoDigest | Scalar::FsDirectory | Scalar::FsDirCursor | Scalar::FsWatcher | Scalar::ProcessSignalSubscription | Scalar::ProcessChildScope | Scalar::ProcessMember | Scalar::FsMemoryWriter | Scalar::FsSealedFile | Scalar::ShmRegion | Scalar::ProcessImage | Scalar::ProcessUserNamespace | Scalar::Command | Scalar::CodecEncoder | Scalar::Buffer | Scalar::SignatureKey(_) | Scalar::Regex | Scalar::Captures | Scalar::CliParsed | Scalar::TcpConn | Scalar::TcpListener | Scalar::UnixConn | Scalar::UnixListener | Scalar::UdpSocket | Scalar::Child | Scalar::File | Scalar::HttpClient | Scalar::HttpRequest | Scalar::Http2Streams | Scalar::HttpResponse | Scalar::HttpServer | Scalar::HttpRequestCtx | Scalar::HttpStream | Scalar::HttpUpgrade | Scalar::HttpReadStream | Scalar::HttpSseStream | Scalar::ResponseBuilder | Scalar::RunOutput | Scalar::RunBytes | Scalar::Resource(_))
     }
 }
 
@@ -824,6 +826,8 @@ pub enum Ty {
     /// internal codec, the network client is Slice 2). Opaque pointer; owning carriers use
     /// `Scalar::HttpRequest`.
     HttpRequest,
+    /// A Move owner of one independent multiplexed HTTP/2 connection and retained heads.
+    Http2Streams,
     /// An `http response` (`std.http`) — a parsed HTTP/1.1 response, the `Ok` payload of `http.parse`'s
     /// `Result<response, Error>`. An owned **Move** handle owning ONE raw byte buffer + an offset table
     /// (zero-copy, http.md R1), `Drop`-freed. `resp.status()` reads the code; `resp.header(name)`
@@ -1024,7 +1028,7 @@ const fn variant_sweep_tripwire(ty: &Ty, scalar: &Scalar) {
         | Ty::Command
         | Ty::RunOutput
         | Ty::RunBytes
-        | Ty::HttpRequest
+        | Ty::HttpRequest | Ty::Http2Streams
         | Ty::HttpResponse
         | Ty::HttpClient
         | Ty::HttpServer
@@ -1093,7 +1097,7 @@ const fn variant_sweep_tripwire(ty: &Ty, scalar: &Scalar) {
         | Scalar::Child
         | Scalar::File
         | Scalar::HttpClient
-        | Scalar::HttpRequest
+        | Scalar::HttpRequest | Scalar::Http2Streams
         | Scalar::HttpResponse
         | Scalar::HttpServer
         | Scalar::HttpRequestCtx
@@ -1190,6 +1194,7 @@ pub fn ty_to_scalar(ty: Ty) -> Option<Scalar> {
         // HTTP client owners share the ordinary recursive owning carrier representation.
         Ty::HttpClient => Some(Scalar::HttpClient),
         Ty::HttpRequest => Some(Scalar::HttpRequest),
+        Ty::Http2Streams => Some(Scalar::Http2Streams),
         Ty::HttpResponse => Some(Scalar::HttpResponse),
         // A `http_server` / `http_request_ctx` owned handle as the `Result` Ok payload of `http.serve`
         // / `srv.accept()`. (A `response_builder` is never a payload — it has no `Scalar`, `None` here.)
@@ -1340,6 +1345,7 @@ pub fn scalar_to_ty(s: Scalar) -> Ty {
         Scalar::Child => Ty::Child,
         Scalar::HttpClient => Ty::HttpClient,
         Scalar::HttpRequest => Ty::HttpRequest,
+        Scalar::Http2Streams => Ty::Http2Streams,
         Scalar::HttpResponse => Ty::HttpResponse,
         Scalar::HttpServer => Ty::HttpServer,
         Scalar::HttpRequestCtx => Ty::HttpRequestCtx,
@@ -2769,7 +2775,7 @@ pub fn drop_plan(
                         | Ty::UdpSocket
                         | Ty::Child
                         | Ty::File
-                        | Ty::HttpRequest
+                        | Ty::HttpRequest | Ty::Http2Streams
                         | Ty::HttpResponse
                         | Ty::HttpClient
                         | Ty::HttpServer
@@ -2914,7 +2920,7 @@ fn tuple_element_is_supported(scalar: Scalar) -> bool {
             | Scalar::Resource(_)
             | Scalar::ResourceRef(_)
             | Scalar::HttpClient
-            | Scalar::HttpRequest
+            | Scalar::HttpRequest | Scalar::Http2Streams
             | Scalar::HttpResponse
     )
 }
@@ -3179,7 +3185,7 @@ pub fn ty_contains_restricted_collection_owner(root: Ty, structs: &[StructDef], 
 }
 
 
-/// Whether a reachable value type contains an HTTP client's pooled-connection owner.
+/// Whether a reachable type owns a client connection pool or an independent HTTP/2 session.
 /// MIR uses this for Drop-only link capabilities, including imported aggregate carriers.
 pub fn ty_contains_http_client(
     root: Ty,
@@ -3188,7 +3194,7 @@ pub fn ty_contains_http_client(
     enums: &[hir::EnumDef],
     tagged_types: &[hir::TaggedType],
 ) -> bool {
-    ty_contains_leaf(root, structs, tuples, enums, tagged_types, |ty| ty == Ty::HttpClient)
+    ty_contains_leaf(root, structs, tuples, enums, tagged_types, |ty| matches!(ty, Ty::HttpClient | Ty::Http2Streams))
 }
 
 pub fn ty_contains_leaf(
@@ -3321,7 +3327,7 @@ pub fn ty_contains_leaf(
             | Ty::Command
             | Ty::RunOutput
             | Ty::RunBytes
-            | Ty::HttpRequest
+            | Ty::HttpRequest | Ty::Http2Streams
             | Ty::HttpResponse
             | Ty::HttpClient
             | Ty::HttpServer
@@ -3708,7 +3714,7 @@ fn ty_contains_http_upgrade(
             | Ty::Command
             | Ty::RunOutput
             | Ty::RunBytes
-            | Ty::HttpRequest
+            | Ty::HttpRequest | Ty::Http2Streams
             | Ty::HttpResponse
             | Ty::HttpClient
             | Ty::HttpServer
@@ -3826,7 +3832,7 @@ fn ty_contains_http_receive_stream(
             | Scalar::Child
             | Scalar::File
             | Scalar::HttpClient
-            | Scalar::HttpRequest
+            | Scalar::HttpRequest | Scalar::Http2Streams
             | Scalar::HttpResponse
             | Scalar::HttpServer
             | Scalar::HttpRequestCtx
@@ -3974,7 +3980,7 @@ fn ty_contains_http_receive_stream(
             | Ty::Command
             | Ty::RunOutput
             | Ty::RunBytes
-            | Ty::HttpRequest
+            | Ty::HttpRequest | Ty::Http2Streams
             | Ty::HttpResponse
             | Ty::HttpClient
             | Ty::HttpServer
@@ -4058,7 +4064,7 @@ pub fn http_stream_carrier_class(
             | Scalar::Child
             | Scalar::File
             | Scalar::HttpClient
-            | Scalar::HttpRequest
+            | Scalar::HttpRequest | Scalar::Http2Streams
             | Scalar::HttpResponse
             | Scalar::HttpServer
             | Scalar::HttpRequestCtx
@@ -4210,7 +4216,7 @@ pub fn http_stream_carrier_class(
             | Ty::Command
             | Ty::RunOutput
             | Ty::RunBytes
-            | Ty::HttpRequest
+            | Ty::HttpRequest | Ty::Http2Streams
             | Ty::HttpResponse
             | Ty::HttpClient
             | Ty::HttpServer
@@ -5445,6 +5451,7 @@ pub const BUILTIN_SPELLING_TYS: &[(&str, Ty)] = &[
     ("run_bytes", Ty::RunBytes),
     ("http_client", Ty::HttpClient),
     ("http_request", Ty::HttpRequest),
+    ("http2_streams", Ty::Http2Streams),
     ("http_response", Ty::HttpResponse),
     ("http_server", Ty::HttpServer),
     ("http_request_ctx", Ty::HttpRequestCtx),
@@ -10415,6 +10422,7 @@ pub fn check_program_with_all_interface_facts_and_static_descriptors(
                     // Opaque HTTP owners retain tag-switched, null-safe cleanup in sums.
                     Ty::HttpClient => payload.push(Scalar::HttpClient),
                     Ty::HttpRequest => payload.push(Scalar::HttpRequest),
+                    Ty::Http2Streams => payload.push(Scalar::Http2Streams),
                     Ty::HttpResponse => payload.push(Scalar::HttpResponse),
                     Ty::ResponseBuilder => payload.push(Scalar::ResponseBuilder),
                     // `log.logger` may cross a sum-type boundary as an owned tagged carrier.
@@ -18153,8 +18161,12 @@ impl EffectScan<'_> {
                 walk!(req);
                 self.impure_direct = true;
             }
-            ExprKind::HttpReadStreamStatus { stream } => walk!(stream),
+            ExprKind::HttpReadStreamStatus { stream, .. } => {
+                walk!(stream);
+                self.impure_direct |= stream.ty == Ty::Http2Streams;
+            }
             ExprKind::HttpReadStreamHeader { stream, name } => {
+                self.impure_direct |= stream.ty == Ty::Http2Streams;
                 walk!(stream);
                 walk!(name);
             }
@@ -22017,7 +22029,7 @@ impl<'a> EscapeCheck<'a> {
             | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ShmRegion | Ty::ProcessImage | Ty::ProcessUserNamespace
             | Ty::CodecEncoder
             | Ty::Child
-            | Ty::HttpRequest
+            | Ty::HttpRequest | Ty::Http2Streams
             | Ty::HttpResponse
             | Ty::HttpClient
             | Ty::HttpServer
@@ -24240,7 +24252,7 @@ impl<'a> EscapeCheck<'a> {
             | Ty::TcpListener | Ty::UnixConn | Ty::UnixListener
             | Ty::UdpSocket
             | Ty::Child
-            | Ty::HttpRequest
+            | Ty::HttpRequest | Ty::Http2Streams
             | Ty::HttpResponse
             | Ty::HttpClient
             | Ty::HttpServer
@@ -30607,7 +30619,7 @@ impl<'a> EscapeCheck<'a> {
                 self.walk(client, depth);
                 self.walk(req, depth);
             }
-            ExprKind::HttpReadStreamStatus { stream } => self.walk(stream, depth),
+            ExprKind::HttpReadStreamStatus { stream, .. } => self.walk(stream, depth),
             ExprKind::HttpReadStreamHeader { stream, name } => {
                 self.walk(stream, depth);
                 self.walk(name, depth);
@@ -41816,7 +41828,8 @@ impl<'a> MoveCheck<'a> {
             | ExprKind::HttpGetMany { client, .. }
             | ExprKind::HttpClientTimeout { client, .. }
             | ExprKind::HttpClientMaxResponseBodyBytes { client, .. } => Some(client),
-            ExprKind::HttpStreamWriteTimeoutNs { stream, .. } => Some(stream.as_ref()),
+            ExprKind::HttpStreamWriteTimeoutNs { stream, .. }
+            | ExprKind::HttpReadStreamHeader { stream, .. } => Some(stream.as_ref()),
             ExprKind::HttpServerAcceptTimeoutNs { server, .. } => Some(server.as_ref()),
             _ => None,
         }
@@ -51564,7 +51577,7 @@ impl<'a> MoveCheck<'a> {
                 move_expr!(self, client, moved, false, false);
                 move_expr!(self, req, moved, true, true);
             }
-            ExprKind::HttpReadStreamStatus { stream } => {
+            ExprKind::HttpReadStreamStatus { stream, .. } => {
                 move_expr!(self, stream, moved, false, false);
             }
             ExprKind::HttpReadStreamHeader { stream, name } => {
@@ -58900,6 +58913,9 @@ impl<'a, 't> Checker<'a, 't> {
             if let Some(kind) = fs_tree::FsTreeKind::from_method(recv_expr.ty, method) {
                 return self.check_fs_tree(kind, Some(recv_expr), args, span);
             }
+            if recv_expr.ty == Ty::Http2Streams && method == "next" {
+                return self.check_http_read_stream_method(recv_expr, method, args, span);
+            }
             if recv_expr.ty == Ty::HttpSseStream && method == "next" {
                 return self.check_http_sse_stream_method(recv_expr, method, args, span);
             }
@@ -59165,10 +59181,16 @@ impl<'a, 't> Checker<'a, 't> {
             // `std.http` (Slice 2) client requests on an `http client`: `cl.get(url)` /
             // `cl.post(url, body)` / `cl.request(req)` each yield `Result<response, Error>`. Impure
             // (network). Type-guarded, same as the response getters above.
-            "get" | "post" | "request" | "request_http2" | "request_stream" | "get_many" | "timeout" | "max_response_body_bytes"
+            "get" | "post" | "request" | "request_http2" | "request_stream_http2" | "request_stream" | "get_many" | "timeout" | "max_response_body_bytes"
                 if recv_ty == Ty::HttpClient =>
             {
                 self.check_http_client_method(recv_expr, method, args, span)
+            }
+            "submit" if recv_ty == Ty::Http2Streams => {
+                self.check_http_client_method(recv_expr, method, args, span)
+            }
+            "status" | "header" | "ended" if recv_ty == Ty::Http2Streams => {
+                self.check_http_read_stream_method(recv_expr, method, args, span)
             }
             "status" | "header" | "read" | "sse" if recv_ty == Ty::HttpReadStream => {
                 self.check_http_read_stream_method(recv_expr, method, args, span)
@@ -62075,7 +62097,7 @@ impl<'a, 't> Checker<'a, 't> {
                 | Ty::UdpSocket
                 | Ty::Child
                 | Ty::File
-                | Ty::HttpRequest
+                | Ty::HttpRequest | Ty::Http2Streams
                 | Ty::HttpResponse
                 | Ty::HttpClient
                 | Ty::HttpServer
@@ -69898,7 +69920,11 @@ impl<'a, 't> Checker<'a, 't> {
         if !matches!(recv_expr.kind, ExprKind::Local(_)) {
             if recv_expr.ty != Ty::Error {
                 self.diags.error(
-                    "bind the http client to a local first, then call the method (`cl := http.client()` then `cl.get(url)`) — a temporary owned client handle is not dropped yet".to_string(),
+                    if recv_expr.ty == Ty::Http2Streams {
+                        "bind the http2_streams to a local before submitting".to_string()
+                    } else {
+                        "bind the http client to a local first, then call the method (`cl := http.client()` then `cl.get(url)`) — a temporary owned client handle is not dropped yet".to_string()
+                    },
                     span,
                 );
             }
@@ -69938,7 +69964,19 @@ impl<'a, 't> Checker<'a, 't> {
                     span,
                 }
             }
-            "request" | "request_http2" => {
+            "request" | "request_http2" | "request_stream_http2" | "submit" => {
+                use hir::HttpRequestOp;
+                let (op, payload) = match method {
+                    "submit" => {
+                        if !self.require_exclusive_handle_receiver(&recv_expr, "http2_streams", method, "submit") {
+                            return err;
+                        }
+                        (HttpRequestOp::SubmitHttp2, Scalar::Int(IntTy { bits: 64, signed: true }))
+                    }
+                    "request_stream_http2" => (HttpRequestOp::OpenHttp2, Scalar::Http2Streams),
+                    "request_http2" => (HttpRequestOp::RequestHttp2, Scalar::HttpResponse),
+                    _ => (HttpRequestOp::Request, Scalar::HttpResponse),
+                };
                 if args.len() != 1 {
                     self.diags.error(format!("'.{method}()' takes 1 argument (an http request), got {}", args.len()), span);
                     return err;
@@ -69958,9 +69996,9 @@ impl<'a, 't> Checker<'a, 't> {
                     kind: ExprKind::HttpClientRequest {
                         client: Box::new(recv_expr),
                         req: Box::new(req),
-                        http2: method == "request_http2",
+                        op,
                     },
-                    ty: result_ty,
+                    ty: Ty::Result(payload, Scalar::Enum(self.error_enum_id)),
                     span,
                 }
             }
@@ -70043,7 +70081,7 @@ impl<'a, 't> Checker<'a, 't> {
                 }
             }
             _ => {
-                self.diags.error(format!("'.{method}()' is not a method on an http client (try get / post / request / request_http2 / request_stream / get_many / timeout / max_response_body_bytes)"), span);
+                self.diags.error(format!("'.{method}()' is not a method on an http client (try get / post / request / request_http2 / request_stream_http2 / request_stream / get_many / timeout / max_response_body_bytes)"), span);
                 err
             }
         }
@@ -70060,7 +70098,7 @@ impl<'a, 't> Checker<'a, 't> {
         if !matches!(recv_expr.kind, ExprKind::Local(_)) {
             if recv_expr.ty != Ty::Error {
                 self.diags.error(
-                    "bind the http_read_stream to a local before reading it".to_string(),
+                    format!("bind the {} to a local before reading it", ty_name(recv_expr.ty)),
                     span,
                 );
             }
@@ -70068,14 +70106,21 @@ impl<'a, 't> Checker<'a, 't> {
         }
         let i64_ty = Ty::Int(IntTy { bits: 64, signed: true });
         match method {
-            "status" => {
+            "status" | "ended" => {
                 if !args.is_empty() {
-                    self.diags.error(format!("'.status()' takes no arguments, got {}", args.len()), span);
+                    self.diags.error(format!("'.{method}()' takes no arguments, got {}", args.len()), span);
                     return err;
                 }
+                let info = if method == "ended" {
+                    hir::HttpStreamInfo::Http2Ended
+                } else if recv_expr.ty == Ty::Http2Streams {
+                    hir::HttpStreamInfo::Http2Status
+                } else {
+                    hir::HttpStreamInfo::Status
+                };
                 Expr {
-                    kind: ExprKind::HttpReadStreamStatus { stream: Box::new(recv_expr) },
-                    ty: i64_ty,
+                    kind: ExprKind::HttpReadStreamStatus { stream: Box::new(recv_expr), info },
+                    ty: if method == "ended" { Ty::Bool } else { i64_ty },
                     span,
                 }
             }
@@ -70097,9 +70142,9 @@ impl<'a, 't> Checker<'a, 't> {
                     span,
                 }
             }
-            "read" => {
+            "read" | "next" => {
                 if args.len() != 1 {
-                    self.diags.error(format!("'.read()' takes 1 argument (a mut buffer), got {}", args.len()), span);
+                    self.diags.error(format!("'.{method}()' takes 1 argument (a mut buffer), got {}", args.len()), span);
                     return err;
                 }
                 let buffer = self.check_expr(&args[0], Some(Ty::Buffer));
@@ -70107,13 +70152,14 @@ impl<'a, 't> Checker<'a, 't> {
                     return err;
                 }
                 if buffer.ty != Ty::Buffer {
-                    self.diags.error(format!("'.read()' fills a buffer, got {}", ty_name(buffer.ty)), args[0].span);
+                    self.diags.error(format!("'.{method}()' fills a buffer, got {}", ty_name(buffer.ty)), args[0].span);
                     return err;
                 }
-                if !self.require_mut_buffer_local(&args[0], ".read()") {
+                let action = if method == "next" { ".next()" } else { ".read()" };
+                if !self.require_mut_buffer_local(&args[0], action) {
                     return err;
                 }
-                if !self.require_http_stream_cursor(&recv_expr, "http_read_stream", ".read()") {
+                if !self.require_http_stream_cursor(&recv_expr, if method == "next" { "http2_streams" } else { "http_read_stream" }, action) {
                     return err;
                 }
                 Expr {
@@ -70192,6 +70238,7 @@ impl<'a, 't> Checker<'a, 't> {
                 }
                 Expr {
                     kind: ExprKind::HttpReadStreamStatus {
+                        info: hir::HttpStreamInfo::Status,
                         stream: Box::new(recv_expr),
                     },
                     ty: i64_ty,
@@ -74705,7 +74752,7 @@ impl<'a, 't> Checker<'a, 't> {
                 self.finalize_expr(client);
                 self.finalize_expr(req);
             }
-            ExprKind::HttpReadStreamStatus { stream } => self.finalize_expr(stream),
+            ExprKind::HttpReadStreamStatus { stream, .. } => self.finalize_expr(stream),
             ExprKind::HttpReadStreamHeader { stream, name } => {
                 self.finalize_expr(stream);
                 self.finalize_expr(name);
@@ -76044,6 +76091,7 @@ fn ty_name(ty: Ty) -> String {
         Ty::RunOutput => "run output".to_string(),
         Ty::RunBytes => "run_bytes".to_string(),
         Ty::HttpRequest => "http_request".to_string(),
+        Ty::Http2Streams => "http2_streams".to_string(),
         Ty::HttpResponse => "http_response".to_string(),
         Ty::HttpClient => "http_client".to_string(),
         Ty::HttpServer => "http_server".to_string(),
@@ -76493,6 +76541,7 @@ fn resolved_type_source_spelling(
             Ty::RunOutput => "run_output".to_string(),
             Ty::RunBytes => "run_bytes".to_string(),
             Ty::HttpRequest => "http_request".to_string(),
+            Ty::Http2Streams => "http2_streams".to_string(),
             Ty::HttpResponse => "http_response".to_string(),
             Ty::HttpClient => "http_client".to_string(),
             Ty::HttpServer => "http_server".to_string(),
@@ -77618,7 +77667,7 @@ fn scalar_arg(
         );
         return None;
     }
-    if matches!(ty, Ty::CliCommand) || (matches!(ty, Ty::Command | Ty::Reader | Ty::Writer | Ty::Logger | Ty::XmlReader | Ty::CodecBatch | Ty::CodecI64Column | Ty::CodecF64Column | Ty::CodecBoolColumn | Ty::CodecStrColumn | Ty::CryptoDigest | Ty::FsDirectory | Ty::FsDirCursor | Ty::FsWatcher | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ShmRegion | Ty::ProcessImage | Ty::ProcessUserNamespace | Ty::CodecEncoder | Ty::Buffer | Ty::Regex | Ty::Captures | Ty::CliParsed | Ty::TcpConn | Ty::TcpListener | Ty::UnixConn | Ty::UnixListener | Ty::UdpSocket | Ty::Child | Ty::File | Ty::HttpRequest | Ty::HttpResponse | Ty::HttpClient | Ty::HttpServer | Ty::HttpRequestCtx | Ty::HttpStream | Ty::HttpReadStream | Ty::HttpSseStream | Ty::ResponseBuilder | Ty::RunOutput | Ty::RunBytes) && !allow_param) {
+    if matches!(ty, Ty::CliCommand) || (matches!(ty, Ty::Command | Ty::Reader | Ty::Writer | Ty::Logger | Ty::XmlReader | Ty::CodecBatch | Ty::CodecI64Column | Ty::CodecF64Column | Ty::CodecBoolColumn | Ty::CodecStrColumn | Ty::CryptoDigest | Ty::FsDirectory | Ty::FsDirCursor | Ty::FsWatcher | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ShmRegion | Ty::ProcessImage | Ty::ProcessUserNamespace | Ty::CodecEncoder | Ty::Buffer | Ty::Regex | Ty::Captures | Ty::CliParsed | Ty::TcpConn | Ty::TcpListener | Ty::UnixConn | Ty::UnixListener | Ty::UdpSocket | Ty::Child | Ty::File | Ty::HttpRequest | Ty::Http2Streams | Ty::HttpResponse | Ty::HttpClient | Ty::HttpServer | Ty::HttpRequestCtx | Ty::HttpStream | Ty::HttpReadStream | Ty::HttpSseStream | Ty::ResponseBuilder | Ty::RunOutput | Ty::RunBytes) && !allow_param) {
         diags.error(
             format!("{what} cannot be `{}` — an owned I/O handle/buffer is bound to one local, not collected into an array/slice/box (bind it to a local)", ty_name(ty)),
             span,
@@ -77704,7 +77753,7 @@ fn collection_scalar_type(ty: Ty) -> Option<Scalar> {
         Ty::Buffer
             | Ty::SignatureKey(_)
             | Ty::CliCommand
-            | Ty::HttpRequest
+            | Ty::HttpRequest | Ty::Http2Streams
             | Ty::Command
             | Ty::Reader
             | Ty::Writer
@@ -78715,7 +78764,7 @@ fn resolve_type(
             }
             Ty::RunBytes
         }
-        "http_client" | "http_request" | "http_response" | "http_server" => {
+        "http_client" | "http_request" | "http2_streams" | "http_response" | "http_server" => {
             if !args.is_empty() {
                 diags.error(format!("{name} takes no type arguments"), span);
                 return Ty::Error;
@@ -78723,6 +78772,7 @@ fn resolve_type(
             match name {
                 "http_client" => Ty::HttpClient,
                 "http_request" => Ty::HttpRequest,
+                "http2_streams" => Ty::Http2Streams,
                 "http_server" => Ty::HttpServer,
                 _ => Ty::HttpResponse,
             }
@@ -79329,6 +79379,7 @@ pub const MOVE_HANDLE_TYPES: &[Ty] = &[
     Ty::Child,
     Ty::File,
     Ty::HttpRequest,
+    Ty::Http2Streams,
     Ty::HttpResponse,
     Ty::HttpClient,
     Ty::HttpServer,
@@ -79755,7 +79806,7 @@ fn enum_payload_ok(
         // Opaque handles admitted by concrete Pass 0c must remain legal after generic
         // substitution too. Their active sum arm owns exactly one null-safe Drop leaf.
         Scalar::HttpClient
-        | Scalar::HttpRequest
+        | Scalar::HttpRequest | Scalar::Http2Streams
         | Scalar::HttpResponse
         | Scalar::ResponseBuilder
         | Scalar::Logger

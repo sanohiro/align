@@ -1,0 +1,38 @@
+module main
+
+import std.cli
+import std.http
+
+// Fetch two paths on the same HTTPS origin. Reuse one window for both bodies.
+pub fn main(args: array<str>) -> Result<(), Error> {
+    command := cli.command("http2_streams")
+    command.flag_str("url", "")
+    command.flag_str("second", "")
+    parsed := command.parse(args)?
+    url := parsed.get_str("url")
+    second := parsed.get_str("second")
+    if url.len() == 0 || second.len() == 0 { return Err(Error.Invalid) }
+
+    client := http.client()
+    client.timeout(10000000000)
+    streams := client.request_stream_http2(http.request("GET", url))?
+    other := streams.submit(http.request("GET", second))?
+    mut out := buffer(8192)
+    mut first_bytes := 0
+    mut second_bytes := 0
+    loop {
+        id := streams.next(out)?
+        if id == 0 { break }
+        if streams.ended() {
+            print(id)
+            print(streams.status())
+        } else if id == 1 {
+            first_bytes = first_bytes + out.bytes().len()
+        } else if id == other {
+            second_bytes = second_bytes + out.bytes().len()
+        }
+    }
+    print(first_bytes)
+    print(second_bytes)
+    return Ok(())
+}

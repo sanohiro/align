@@ -1493,7 +1493,10 @@ merely because its `Ty` matches.
 | `HttpClientTimeout` | `env[]; child[client,ns]`; `LocalHandle(HttpClient,client),i64; result Unit; client native state mutated without source mut; Pure`. |
 | `HttpClientGet` | `env[]; child[client,url]`; `HttpClient,Str; result ERR(HttpResponse); borrowed client/url, fresh owned response; Impure`. |
 | `HttpClientPost` | `env[]; child[client,url,body]`; `HttpClient,Str,byte-view; result ERR(HttpResponse); operands borrowed, fresh owned response; Impure`. |
-| `HttpClientRequest` | `env[http2: bool]; child[client,req]`; `HttpClient,HttpRequest; result ERR(HttpResponse); client borrowed, req consumed once, fresh response; Impure`. |
+| `HttpClientRequest` | `env[op: HttpRequestOp]`, children `client,req`. `Request` and `RequestHttp2` borrow a local HttpClient and return ERR(HttpResponse). `OpenHttp2` borrows a local HttpClient and returns ERR(Http2Streams). `SubmitHttp2` requires an exclusive local Http2Streams and returns ERR(i64). All consume HttpRequest once on call entry. Impure. |
+| `HttpReadStreamStatus` | Local receiver. `HttpStreamInfo::Status` reads HttpReadStream or HttpSseStream and returns i64, Pure. `Http2Status` and `Http2Ended` observe Http2Streams and return i64 or Bool respectively, Impure. |
+| `HttpReadStreamHeader` | Local HttpReadStream, HttpSseStream or Http2Streams followed by Str. Option(Str) retains the receiver. Impure for Http2Streams, otherwise Pure. |
+| `HttpReadStreamRead` | Exclusive local HttpReadStream or Http2Streams with a writable local Buffer. ERR(i64) carries the HTTP/1.1 byte count or the HTTP/2 event ID respectively. Old buffer views expire. Impure. |
 | `HttpGetMany` | `env[]; child[client,urls,max_concurrency]`; `HttpClient,Slice(Str),i64; result ERR(DynResponseArray); inputs borrowed, deep-owned response array; Impure`. |
 | `HttpServe` | `env[shared]`; `child[host,port]`; `Str,i64; result ERR(HttpServer); shared selects SO_REUSEPORT only; new owned listener; Impure`. |
 | `HttpAccept` | `env[]; child[server]`; `HttpServer; result ERR(HttpRequestCtx); server borrowed, result owns accepted fd/request; Impure`. |

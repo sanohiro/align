@@ -184,6 +184,9 @@ fn receive_peer(
             Err(error) => panic!("accept HTTP example: {error}"),
         }
     };
+    // macOS accepts with the listener's O_NONBLOCK flag. Restore blocking
+    // mode so the bounded reads wait for a request after accept.
+    socket.set_nonblocking(false).expect("blocking fixture peer");
     socket
         .set_read_timeout(Some(std::time::Duration::from_secs(2)))
         .expect("bound fixture read");

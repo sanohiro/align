@@ -1707,6 +1707,7 @@ const BUILTIN_CAPABILITIES: &[(&str, usize, BuiltinCapability)] = &[
     ("run_bytes", 0, BuiltinCapability::Opaque),
     ("http_client", 0, BuiltinCapability::Opaque),
     ("http_request", 0, BuiltinCapability::Opaque),
+    ("http2_streams", 0, BuiltinCapability::Opaque),
     ("http_response", 0, BuiltinCapability::Opaque),
     ("http_server", 0, BuiltinCapability::Opaque),
     ("http_request_ctx", 0, BuiltinCapability::Opaque),
