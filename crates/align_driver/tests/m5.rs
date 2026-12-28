@@ -4,6 +4,30 @@
 mod common;
 use common::*;
 
+#[test]
+fn primitive_output() {
+    if !backend_available() {
+        return;
+    }
+    let src = r#"pub fn main() {
+    low: i64 := -9223372036854775807 - 1
+    high: u64 := 18446744073709551615
+    print(low)
+    print(high)
+    print(0)
+    print(false)
+    print(true)
+    print("")
+    print("a\0b")
+    print('あ')
+    print(3.25)
+}
+"#;
+    let out = build_and_run("primitive-output", src);
+    assert!(out.status.success());
+    assert_eq!(out.stdout, "-9223372036854775808\n18446744073709551615\n0\nfalse\ntrue\n\na\0b\nあ\n3.25\n".as_bytes());
+}
+
 /// Build `src` and run it, forwarding `prog_args` to the program (its `main(args)`); argv[0] is
 /// the executable, then `prog_args`.
 #[test]
