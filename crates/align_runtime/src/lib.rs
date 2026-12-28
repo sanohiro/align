@@ -20343,10 +20343,14 @@ unsafe fn array_builder_free_strings_value(b: ArrayBuilder) {
         let base = b.data as *const AlignStr;
         for i in 0..b.len {
             let entry = unsafe { core::ptr::read_unaligned(base.add(i)) };
+            #[cfg(feature = "alloc-count")]
+            requested_live_remove(0, entry.ptr as *mut u8);
             unsafe { owned_raw_free(entry.ptr as *mut u8) };
             #[cfg(test)]
             LIVE_ARRAY_BUILDER_STRINGS.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
         }
+        #[cfg(feature = "alloc-count")]
+        requested_live_remove(0, b.data);
         unsafe { owned_raw_free(b.data) };
     }
 }

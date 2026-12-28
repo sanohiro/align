@@ -10445,7 +10445,9 @@ fn stack_header_plan(f: &Function) -> StackHeaderPlan {
     let mut owner = HashMap::<ValueId, Slot>::new();
     for (&slot, values) in &stores {
         // Assignment constructs the replacement before dropping the old
-        // value. One stack header per slot cannot hold both at once.
+        // value. One stack header per slot cannot hold both at once. A
+        // single store must therefore be the declaration: a lowering that
+        // elides a declaration's store has to reject later assignments.
         if values.len() != 1 {
             bad.insert(slot);
         }
@@ -42833,14 +42835,59 @@ fn main() -> i32 = 0
             slots.sort_unstable();
             slots
         };
-        for wrap in [
-            Rvalue::OptionSome(Operand::Value(1)),
-            Rvalue::OptionSome(Operand::Value(0)),
-            Rvalue::MakeTuple { tuple_id: 0, elems: vec![Operand::Value(1)] },
-            Rvalue::HeapAllocBuf { count: Operand::Value(1), elem: i64_ty },
-        ] {
-            f.blocks[0].stmts[5] = Stmt::Let(2, wrap);
-            assert_eq!(slots(&f), [1], "{f:?}");
+        // The loaded header is also caught by the final unconsumed-load check. The constructor's
+        // own value and a borrowed place are caught only by the operand list.
+        let place = Operand::BorrowedPlace(Box::new(align_mir::BorrowedPlace {
+            slot: 0,
+            path: vec![],
+            ty: Ty::Builder,
+            cleanup: None,
+        }));
+        for header in [Operand::Value(1), Operand::Value(0), place] {
+            for at in 0..4 {
+                let op = |i| if i == at { header.clone() } else { Operand::Const(Const::Int(0, i64_ty)) };
+                let (scalar, elem, be, out) = (i64_ty, i64_ty, false, 0);
+                for (operands, wrap) in [
+                    (1, Rvalue::OptionSome(op(0))),
+                    (2, Rvalue::MakeTuple { tuple_id: 0, elems: vec![op(0), op(1)] }),
+                    (1, Rvalue::StrClone(op(0))),
+                    (1, Rvalue::BufferBytes(op(0))),
+                    (1, Rvalue::BufferLen(op(0))),
+                    (1, Rvalue::BufferCapacity(op(0))),
+                    (2, Rvalue::MakeError { enum_id: 0, tag: op(0), code: op(1) }),
+                    (2, Rvalue::StrPredicate { kind: hir::StrPredKind::Contains, haystack: op(0), needle: op(1) }),
+                    (1, Rvalue::StrTrim { kind: hir::StrTrimKind::Both, recv: op(0) }),
+                    (1, Rvalue::StrParseI64 { input: op(0), out }),
+                    (1, Rvalue::Utf8Valid { data: op(0) }),
+                    (1, Rvalue::BytesAsStr { bytes: op(0), out }),
+                    (3, Rvalue::BytesSet { bytes: op(0), offset: op(1), value: op(2), scalar, be }),
+                    (2, Rvalue::BytesFill { bytes: op(0), value: op(1), scalar, be }),
+                    (2, Rvalue::BytesCopyFrom { dst: op(0), src: op(1) }),
+                    (4, Rvalue::BufferNew { capacity: op(0), fill: Some(op(1)), alignment: op(2), pages: op(3) }),
+                    (4, Rvalue::BufferTryNew { capacity: op(0), fill: Some(op(1)), alignment: op(2), pages: op(3), out }),
+                    (2, Rvalue::BufferPut { buffer: op(0), value: op(1), scalar, be }),
+                    (2, Rvalue::BufferAppend { buffer: op(0), data: op(1) }),
+                    (3, Rvalue::BufferAppendFilled { buffer: op(0), length: op(1), value: op(2) }),
+                    (1, Rvalue::HeapAllocBuf { count: op(0), elem }),
+                    (2, Rvalue::ArenaAlloc { handle: op(0), count: op(1), elem }),
+                    (2, Rvalue::MakeDynArray { ptr: op(0), len: op(1) }),
+                    (2, Rvalue::IndexPtr { base: op(0), index: op(1), struct_id: 0 }),
+                    (2, Rvalue::JsonDoc { input: op(0), arena: op(1), out }),
+                    (1, Rvalue::JsonDocKind { doc: op(0) }),
+                    (1, Rvalue::JsonDocLen { doc: op(0) }),
+                    (2, Rvalue::JsonDocGet { doc: op(0), key: op(1), out }),
+                    (2, Rvalue::JsonDocAt { doc: op(0), index: op(1), out }),
+                    (2, Rvalue::JsonDocKey { doc: op(0), index: op(1), out }),
+                    (1, Rvalue::JsonDocAsStr { doc: op(0), out }),
+                    (1, Rvalue::JsonDocAsScalar { scalar, doc: op(0), out }),
+                    (2, Rvalue::JsonDocCollect { kind: hir::JsonDocCollection::Values, doc: op(0), arena: op(1), out }),
+                ] {
+                    if at < operands {
+                        f.blocks[0].stmts[5] = Stmt::Let(2, wrap);
+                        assert_eq!(slots(&f), [1], "{:?}", f.blocks[0].stmts[5]);
+                    }
+                }
+            }
         }
         f.blocks[0].stmts[5] = Stmt::Let(4, Rvalue::TimeNow);
         assert!(slots(&f).is_empty(), "an unaudited rvalue must retain the boxed ABI");

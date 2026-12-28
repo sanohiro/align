@@ -413,7 +413,7 @@ enum RvalueFacts<'a> {
 
 /// Every operand `rv` uses, or `None` for a variant nobody has audited. A caller proving that a
 /// value never reaches an unknown use must treat `None` as a use of every value. This says nothing
-/// about effects: the second group writes memory or allocates, so this pass keeps it unmodelled.
+/// about effects, which this pass leaves unmodelled for the second group.
 /// List every `Operand` field by name. An omitted one would hide a use.
 pub fn audited_operands(rv: &Rvalue) -> Option<Vec<&Operand>> {
     match rvalue_facts(rv) {

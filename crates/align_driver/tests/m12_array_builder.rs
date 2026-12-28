@@ -397,11 +397,8 @@ fn unfinished_move_record_builder_drops_initialized_prefix() {
 #[cfg(unix)]
 #[test]
 fn stack_headers_across_fallible_loops() {
-    owned_fixture::run("stack_headers_across_fallible_loops", |_| {
-        if !backend_available() || !cc_available() {
-            return;
-        }
-        let out = build_and_run("stack-headers-fallible", r#"
+    const HEADERS: &str = r#"
+extern "C" fn align_rt_requested_live_reset()
 extern "C" fn align_rt_requested_live_bytes() -> i64
 Row { ids: array<i64>, name: string }
 fn next(x: i64) -> Result<i64, Error> {
@@ -447,12 +444,23 @@ fn exercise() -> i64 {
   return failed.len()
 }
 fn main() -> i32 {
-  live := unsafe { align_rt_requested_live_bytes() }
+  unsafe { align_rt_requested_live_reset() }
   print(exercise())
-  if unsafe { align_rt_requested_live_bytes() } != live { return 3 }
+  if unsafe { align_rt_requested_live_bytes() } != 0 { return 3 }
   return 0
 }
-"#);
+"#;
+    owned_fixture::run("stack_headers_across_fallible_loops", |_| {
+        if !backend_available() || !cc_available() {
+            return;
+        }
+        // Two loop-local builders, the array of names, and one per recursive call.
+        let ir = emit_llvm(HEADERS);
+        for (family, stack) in [("builder", 1), ("array_builder", 3)] {
+            assert_eq!(ir.matches(&format!("call ptr @align_rt_{family}_init_stack(")).count(), stack, "{ir}");
+            assert!(!ir.contains(&format!("call ptr @align_rt_{family}_new(")), "{ir}");
+        }
+        let out = build_and_run("stack-headers-fallible", HEADERS);
         // Two names of 3 * (20 + 1) + 1 bytes, then 0 + ... + 9 and ten reads of 3.
         assert_eq!((code(&out), out.stdout.as_slice()), (Some(0), &b"2203\n"[..]), "{out:?}");
     });
