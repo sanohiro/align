@@ -6854,34 +6854,19 @@ pub unsafe extern "C" fn align_rt_group_multi_str(
     let Ok(cap) = safe_len(cap) else { return -1 };
     let (Ok(stride), Ok(key_off)) = (safe_len(stride), safe_len(key_off)) else { return -1 };
     let specs: &[GroupMultiSpec] = if k == 0 { &[] } else { unsafe { std::slice::from_raw_parts(specs, k) } };
-    // Per aggregate: the value reader (a row pointer → i64; `count` reads `1`) and the combine op. The
-    // combine is selected once per aggregate (not per row) so the inner fold is a small fixed match.
-    let ops: Vec<i64> = specs.iter().map(|s| s.op).collect();
-    let val_offs: Vec<usize> = specs.iter().map(|s| usize::try_from(s.val_off).unwrap_or(0)).collect();
-
     let initial = n.min(cap).min(1024);
     let mut ids: HashMap<WyKey, usize, WyBuildHasher> = HashMap::with_capacity_and_hasher(initial, WyBuildHasher::default());
     // Accumulators, row-major per group: `acc[id*k + j]`. One contiguous buffer keeps a group's K
     // accumulators adjacent (cache-friendly on the update).
     let mut acc: Vec<i64> = Vec::with_capacity(initial.saturating_mul(k));
     let mut reprs: Vec<AlignStr> = Vec::with_capacity(initial);
-    // Read aggregate `j`'s value for the row at `row` (`count` contributes 1). `j < k` and
-    // `ops`/`val_offs` have length `k`, so the unchecked index is in bounds — eliminating a bounds
-    // check on every K-way per-row fold.
-    let read = |row: *const u8, j: usize| -> i64 {
-        if unsafe { *ops.get_unchecked(j) } == OP_COUNT {
+    // The caller already supplies a stable descriptor table. Count has no value field.
+    let read = |row: *const u8, spec: &GroupMultiSpec| -> i64 {
+        if spec.op == OP_COUNT {
             1
         } else {
-            unsafe { (row.add(*val_offs.get_unchecked(j)) as *const i64).read_unaligned() }
-        }
-    };
-    // Fold value `v` into accumulator `cur` per aggregate `j`'s op (`j < k`, see `read`).
-    let combine = |cur: i64, v: i64, j: usize| -> i64 {
-        match unsafe { *ops.get_unchecked(j) } {
-            OP_MIN => cur.min(v),
-            OP_MAX => cur.max(v),
-            // sum (OP_SUM) and count (OP_COUNT) both add (count's `v` is 1).
-            _ => cur.wrapping_add(v),
+            let offset = usize::try_from(spec.val_off).unwrap_or(0);
+            unsafe { row.add(offset).cast::<i64>().read_unaligned() }
         }
     };
     for i in 0..n {
@@ -6891,13 +6876,16 @@ pub unsafe extern "C" fn align_rt_group_multi_str(
         match ids.entry(key) {
             std::collections::hash_map::Entry::Occupied(e) => {
                 let id = *e.get();
-                // `id < reprs.len()` and `acc.len() == reprs.len() * k`, so `g + j < acc.len()`.
-                let g = id * k;
-                for j in 0..k {
-                    unsafe {
-                        let slot = acc.get_unchecked_mut(g + j);
-                        *slot = combine(*slot, read(row, j), j);
-                    }
+                let start = id * k;
+                // The row at start was seeded with one value per descriptor.
+                for (j, spec) in specs.iter().enumerate() {
+                    let slot = unsafe { acc.get_unchecked_mut(start + j) };
+                    *slot = match spec.op {
+                        OP_COUNT => slot.wrapping_add(1),
+                        OP_MIN => (*slot).min(read(row, spec)),
+                        OP_MAX => (*slot).max(read(row, spec)),
+                        _ => slot.wrapping_add(read(row, spec)),
+                    };
                 }
             }
             std::collections::hash_map::Entry::Vacant(e) => {
@@ -6911,9 +6899,7 @@ pub unsafe extern "C" fn align_rt_group_multi_str(
                 e.insert(id);
                 reprs.push(ks);
                 // Seed each accumulator with the group's first row value.
-                for j in 0..k {
-                    acc.push(read(row, j));
-                }
+                acc.extend(specs.iter().map(|spec| read(row, spec)));
             }
         }
     }
@@ -35020,6 +35006,59 @@ mod tests {
             unsafe { align_rt_group_multi_str(std::ptr::null(), n, stride, key_off, specs.as_ptr(), specs.len() as i64, out_keys.as_mut_ptr(), n) },
             0
         );
+    }
+
+    #[test]
+    fn group_multi_str_descriptor_boundaries() {
+        #[repr(C, packed)]
+        struct Row {
+            pad: u8,
+            key: AlignStr,
+            value: i64,
+        }
+        let first = [b'a', 0];
+        let duplicate = [b'a', 0];
+        let key = |s: &[u8]| AlignStr { ptr: s.as_ptr(), len: 2 };
+        let empty = AlignStr { ptr: std::ptr::null(), len: 0 };
+        let rows = [
+            Row { pad: 0, key: key(&first), value: i64::MAX },
+            Row { pad: 0, key: empty, value: -2 },
+            Row { pad: 0, key: key(&duplicate), value: 1 },
+        ];
+        let sentinel = AlignStr { ptr: b"!".as_ptr(), len: 1 };
+        let mut keys = [sentinel; 3];
+        let views = |keys: [AlignStr; 3]| keys.map(|s| (s.ptr, s.len));
+        let published = views([key(&first), empty, sentinel]);
+        let (mut sums, mut mins, mut counts) = ([99; 3], [99; 3], [99; 3]);
+        let stride = i64::try_from(std::mem::size_of::<Row>()).unwrap();
+        let value_off = i64::try_from(std::mem::offset_of!(Row, value)).unwrap();
+        let mut specs = [
+            GroupMultiSpec { val_off: value_off, op: OP_SUM, out_vals: sums.as_mut_ptr() },
+            GroupMultiSpec { val_off: value_off, op: OP_MIN, out_vals: mins.as_mut_ptr() },
+            GroupMultiSpec { val_off: i64::MAX, op: OP_COUNT, out_vals: counts.as_mut_ptr() },
+        ];
+        let run = |table, k, cap, output| unsafe {
+            align_rt_group_multi_str(rows.as_ptr().cast(), 3, stride, 1, table, k, output, cap)
+        };
+        assert_eq!(run(specs.as_ptr(), 3, 1, keys.as_mut_ptr()), -1);
+        assert_eq!(views(keys), views([sentinel; 3]));
+        assert_eq!((sums, mins, counts), ([99; 3], [99; 3], [99; 3]));
+        assert_eq!(run(specs.as_ptr(), 3, 2, keys.as_mut_ptr()), 2);
+        assert_eq!(views(keys), published);
+        assert_eq!(sums, [i64::MIN, -2, 99]);
+        assert_eq!(mins, [1, -2, 99]);
+        assert_eq!(counts, [2, 1, 99]);
+
+        // Publication visits columns in order, even when a later output is null.
+        keys.fill(sentinel);
+        specs[1].out_vals = specs[0].out_vals;
+        specs[2].out_vals = std::ptr::null_mut();
+        assert_eq!(run(specs.as_ptr(), 3, 2, keys.as_mut_ptr()), -1);
+        assert_eq!(views(keys), published);
+        assert_eq!(sums, [1, -2, 99]);
+        keys.fill(sentinel);
+        assert_eq!(run(std::ptr::null(), 0, 2, keys.as_mut_ptr()), 2);
+        assert_eq!(views(keys), published);
     }
 
     #[test]
