@@ -205,6 +205,22 @@ fn indexed_json_record_array_grammar_matrix() {
         assert_eq!(observe(nested.as_bytes(), soa).0, 0);
         let malformed = nested.replacen('0', "0,", 1);
         assert_eq!(observe(malformed.as_bytes(), soa).0, 1);
+
+        // Each unwind visits siblings in both kinds of container before
+        // reaching a second row. Neither closer is legal after a comma.
+        let prefix = r#"[{"skip":"#.to_owned() + &r#"[{"a":"#.repeat(1024);
+        let suffix = r#","b":2},true]"#.repeat(1024) + r#","id":7},{"id":8}]"#;
+        let mixed = format!("{prefix}0{suffix}");
+        let (status, values, _) = observe(mixed.as_bytes(), soa);
+        assert_eq!(status, 0);
+        assert_eq!(values, [7, 8]);
+        for bad in ["2],true}", "2,},true]", "2},true,]"] {
+            let malformed = mixed.replacen("2},true]", bad, 1);
+            assert_eq!(json_record_array_count(malformed.as_bytes()), None);
+            let (status, _, untouched) = observe(malformed.as_bytes(), soa);
+            assert_eq!(status, 1);
+            assert!(untouched);
+        }
     }
 }
 
@@ -270,6 +286,16 @@ fn indexed_json_record_array_grammar_and_schema_cleanup() {
     let Some(_isolated) = crate::allocation_test::enter() else {
         return;
     };
+    // The grammar scratch vector only grows for nonempty nested values.
+    // Count Rust allocations too, including any temporary Vec storage.
+    let before = global_alloc_count();
+    let rows = json_record_array_count(br#"[{"k":"a\tb","n":-1.2e3,"t":true},{"x":[],"y":{}},{}]"#);
+    let after = global_alloc_count();
+    assert_eq!(rows, Some(3));
+    assert_eq!(after, before);
+    assert_eq!(json_record_array_count(br#"[{"x":[0]}]"#), Some(1));
+    assert!(global_alloc_count() > after);
+
     align_rt_requested_live_reset();
     let descs = [
         JsonField {

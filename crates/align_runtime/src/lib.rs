@@ -7626,100 +7626,40 @@ fn validate_json_string_grammar(src: &[u8]) -> bool {
     let mut pos = 0;
     while let Some(rel) = memchr::memchr(b'"', &src[pos..]) {
         let start = pos + rel;
-        let Some((_, end)) = json_string_span(src, start) else { return false };
+        let Some(end) = json_string::json_string_end(src, start) else { return false };
         pos = end;
     }
     true
 }
 
-#[derive(Clone, Copy)]
-enum JsonGrammarState {
-    ArrayValue { empty: bool },
-    ArrayDelimiter,
-    ObjectKey { empty: bool },
-    ObjectColon,
-    ObjectValue,
-    ObjectDelimiter,
-}
-
 /// Validate one complete object array before indexed decoding and count its
 /// direct rows. Lexical skipping converts no numbers and materializes no text.
-/// The explicit state stack is bounded by input nesting, not native stack depth.
 fn json_record_array_count(src: &[u8]) -> Option<usize> {
-    use JsonGrammarState::*;
     let mut p = JsonParser { src, pos: 0, arena: core::ptr::null_mut() };
     p.ws();
     p.expect(b'[')?;
-    let mut stack = vec![ArrayValue { empty: true }];
+    p.ws();
     let mut rows = 0usize;
-    while let Some(&state) = stack.last() {
-        p.ws();
-        match state {
-            ArrayValue { empty: true } if p.peek() == Some(b']') => {
+    if p.peek() != Some(b']') {
+        let mut parents = Vec::new();
+        loop {
+            p.expect(b'{')?;
+            rows = rows.checked_add(1)?;
+            p.ws();
+            if p.peek() == Some(b'}') {
                 p.pos += 1;
-                stack.pop();
+            } else {
+                p.skip_record_members(&mut parents)?;
             }
-            ArrayValue { .. } | ObjectValue => {
-                if stack.len() == 1 {
-                    if p.peek() != Some(b'{') { return None; }
-                    rows = rows.checked_add(1)?;
-                }
-                *stack.last_mut()? = match state {
-                    ArrayValue { .. } => ArrayDelimiter,
-                    _ => ObjectDelimiter,
-                };
-                match p.peek()? {
-                    b'[' => {
-                        p.pos += 1;
-                        stack.push(ArrayValue { empty: true });
-                    }
-                    b'{' => {
-                        p.pos += 1;
-                        stack.push(ObjectKey { empty: true });
-                    }
-                    b'"' => p.skip_string()?,
-                    b'-' | b'0'..=b'9' => p.skip_number()?,
-                    b't' | b'f' => { p.boolean()?; }
-                    b'n' => p.skip_null()?,
-                    _ => return None,
-                }
+            p.ws();
+            if p.peek() != Some(b',') {
+                break;
             }
-            ArrayDelimiter => match p.peek()? {
-                b',' => {
-                    p.pos += 1;
-                    *stack.last_mut()? = ArrayValue { empty: false };
-                }
-                b']' => {
-                    p.pos += 1;
-                    stack.pop();
-                }
-                _ => return None,
-            },
-            ObjectKey { empty: true } if p.peek() == Some(b'}') => {
-                p.pos += 1;
-                stack.pop();
-            }
-            ObjectKey { .. } => {
-                p.skip_string()?;
-                *stack.last_mut()? = ObjectColon;
-            }
-            ObjectColon => {
-                p.expect(b':')?;
-                *stack.last_mut()? = ObjectValue;
-            }
-            ObjectDelimiter => match p.peek()? {
-                b',' => {
-                    p.pos += 1;
-                    *stack.last_mut()? = ObjectKey { empty: false };
-                }
-                b'}' => {
-                    p.pos += 1;
-                    stack.pop();
-                }
-                _ => return None,
-            },
+            p.pos += 1;
+            p.ws();
         }
     }
+    p.expect(b']')?;
     p.ws();
     (p.pos == src.len()).then_some(rows)
 }
@@ -8056,7 +7996,8 @@ impl<'a> JsonParser<'a> {
     /// path covers ignored keys and values, so malformed escapes are rejected without scratch
     /// allocation proportional to the token.
     fn skip_string(&mut self) -> Option<()> {
-        self.string_body().map(|_| ())
+        self.pos = json_string::json_string_end(self.src, self.pos)?;
+        Some(())
     }
     fn skip_null(&mut self) -> Option<()> {
         if self.src[self.pos..].starts_with(b"null") {
@@ -8066,6 +8007,52 @@ impl<'a> JsonParser<'a> {
             None
         }
     }
+    /// After the opening brace of a nonempty row. A nested value always
+    /// returns to its parent's delimiter check, so only the closer is saved.
+    fn skip_record_members(&mut self, parents: &mut Vec<u8>) -> Option<()> {
+        let mut close = b'}';
+        loop {
+            if close == b'}' {
+                self.skip_string()?;
+                self.ws();
+                self.expect(b':')?;
+                self.ws();
+            }
+            match self.peek()? {
+                b'"' => self.skip_string()?,
+                b'-' | b'0'..=b'9' => self.skip_number()?,
+                b't' | b'f' => { self.boolean()?; }
+                b'n' => self.skip_null()?,
+                open @ (b'[' | b'{') => {
+                    let child = if open == b'[' { b']' } else { b'}' };
+                    self.pos += 1;
+                    self.ws();
+                    // An empty container is legal only here, never after a comma.
+                    if self.peek() != Some(child) {
+                        parents.push(close);
+                        close = child;
+                        continue;
+                    }
+                    self.pos += 1;
+                }
+                _ => return None,
+            }
+            loop {
+                self.ws();
+                if self.peek() == Some(b',') {
+                    self.pos += 1;
+                    self.ws();
+                    break;
+                }
+                self.expect(close)?;
+                let Some(parent) = parents.pop() else {
+                    return Some(());
+                };
+                close = parent;
+            }
+        }
+    }
+
     /// Skip a value of an unknown key — number / string / bool / null / nested object / nested
     /// array — so a narrow struct decodes from JSON carrying fields it does not declare (the
     /// "declare only what you need" projection rail). Recursion is depth-bounded so adversarially
