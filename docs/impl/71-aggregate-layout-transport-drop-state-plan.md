@@ -101,12 +101,15 @@ Exact type        Tag is i32 for a user sum and i8 for Option/Result. Each
                   { [0 x Anchor], B }; Anchor is the first P_v in
                   declaration order whose ABI alignment is A_p. The zero-sized
                   anchor gives U alignment A_p without occupying storage.
-                  B is [S x i8] except for Plans 288 and 376: if S fits u32,
-                  S > 0 is divisible by eight, A_p >= 8, and <8 x i8> has
-                  store size and stride eight and alignment at most A_p,
-                  B is [S/8 x <8 x i8>]. Both spellings store exactly S
-                  byte lanes at offset zero. Apply the same representation
-                  to exports and all internal boundaries. Reject S outside u32.
+                  Let W=min(A_p,8). B is [S/W x iW*8] when S is divisible
+                  by W and every P_v has at most 16 scalar parts and no
+                  padding inside a field (Plan 376). Otherwise, if S is
+                  divisible by eight, A_p >= 8, and <8 x i8> has store size
+                  and stride eight and alignment at most A_p, B is
+                  [S/8 x <8 x i8>] (Plan 288). Otherwise B is [S x i8].
+                  Every spelling stores exactly S bytes at offset zero.
+                  Apply the same representation to exports and all internal
+                  boundaries. Reject S outside u32.
                   The outer ABI size is align_up(P+S,A). When every P_v has S_v=0,
                   the sum is { Tag } and has no U field. OmittedUnit and
                   OmittedZero entries have S_v=0, A_v=1 and do not by
@@ -496,7 +499,7 @@ cases.
 | Cell | Required closure and owner |
 | --- | --- |
 | Formation/validation | user sums, Option, Result, tag-only, Unit-only, non-Unit zero-sized, mixed/all-zero variants, mixed alignment, nested tagged payload, generic instantiation, overflow and malformed graphs; semantic identity includes the constructor and each payload's Unit-versus-value storage class as well as its resolved LLVM identity; exact logical-to-physical map cardinality and semantic type-layout plus LLVM layout twins; zero-sized Drop/alignment rejection across user sums and direct or nested builtin Option/Result formation |
-| Construction/move-in | every variant writes one tag and only active Stored fields; one completion authority freezes every value whose aggregate type owns union storage before the first store and makes it fully defined at publication, by freezing active payloads without padding before their store and the completed value otherwise ([Plan 376](376-small-tagged-values.md)), including a variant whose own active payloads are all omitted and payload-bearing None; tag-only values have no inactive storage to freeze; OmittedUnit and OmittedZero values are evaluated once and synthesized without storage; Copy and Move payloads, nested records/arrays/strings; enum/option/result construction owners, defined-before-store IR owner, optimized IR store-count owner, omitted-active-payload reverse control, and optimized nested tagged aggregate owner preserving offset-zero pointer bytes through local assignment and return |
+| Construction/move-in | every variant writes one tag and only active Stored fields; one completion authority freezes every value whose aggregate type owns union storage before the first store and makes it fully defined at publication, by freezing short active payloads without padding before their store and the completed value otherwise ([Plan 376](376-small-tagged-values.md)), including a variant whose own active payloads are all omitted and payload-bearing None; tag-only values have no inactive storage to freeze; OmittedUnit and OmittedZero values are evaluated once and synthesized without storage; Copy and Move payloads, nested records/arrays/strings; enum/option/result construction owners, defined-before-store IR owner, optimized IR store-count owner, omitted-active-payload reverse control, and optimized nested tagged aggregate owner preserving offset-zero pointer bytes through local assignment and return |
 | Move-out/source nulling | active payload moves clear only its source ownership state; union bytes need no deterministic zero; existing move and owned-match owners |
 | Drop/replacement/return | tag-directed exactly-once Drop for every ordinal, old-value replacement after RHS, direct/indirect returns and cleanup payloads; large-drop, enum-drop, reassign, move-return owners |
 | Control flow | if/match/else/?/map_err, wildcard/or-pattern, branch/loop joins, early return and divergence; value-control and tagged-match owners |
@@ -739,7 +742,7 @@ representations:
 | Finding | Redesigned boundary | Closing owner |
 | --- | --- | --- |
 | Unit and i32 both use an LLVM `i32` value type, but Unit is omitted while i32 owns storage, so an LLVM-type-only semantic key could still merge their shells. | Both predeclaration and resolved lookup key every payload as Unit or Value(LLVM identity); nested tagged children use their canonical logical class during predeclaration. Physical storage never decides semantic identity. | Option/Result Unit-versus-i32 collision owner plus nested and source-spelling identity owners. |
-| Stored-payload constructors wrote a poison-bearing base into scratch before freezing the reloaded result. | The shared completion authority runs before every scratch initialization store and again after active fields are written. Callback construction uses the same ordering. | Raw IR order owner requiring freeze before the first aggregate store for enum, Option/Result and callback paths. |
+| Stored-payload constructors wrote a poison-bearing base into scratch before freezing the reloaded result. | The shared completion authority runs before every scratch initialization store and again after active fields are written, unless Plan 376 froze those fields first. Callback construction uses the same ordering. | Raw IR order owner requiring freeze before the first aggregate store for enum, Option/Result and callback paths. |
 | Explicitly aligned zero-sized structs were rejected through user-sum payloads but remained admissible in direct or nested builtin Option/Result formation. | One recursive aligned-payload predicate is consumed by user-sum closure and by Option/Result type resolution, including generic substitution; inference constructors retain the same checked type boundary. | Direct parameter/local/return Option/Result rejection, nested builtin rejection and existing user-sum/generic controls. |
 
 Issue #1157 reopened one PR 2 ownership-operation cell. The correction keeps

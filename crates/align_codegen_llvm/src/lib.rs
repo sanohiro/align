@@ -162,12 +162,53 @@ fn finish_union_value<'c>(
     }
 }
 
+/// Whether a value has more than `*budget` scalar parts. An aggregate freeze costs
+/// one operation per part.
+fn exceeds_parts(ty: BasicTypeEnum<'_>, budget: &mut u32) -> bool {
+    match ty {
+        BasicTypeEnum::StructType(ty) => ty.get_field_types().into_iter().any(|field| exceeds_parts(field, budget)),
+        BasicTypeEnum::ArrayType(ty) => {
+            for _ in 0..ty.len() {
+                let before = *budget;
+                if exceeds_parts(ty.get_element_type(), budget) {
+                    return true;
+                }
+                if *budget == before {
+                    break; // Elements without parts cost nothing at any length.
+                }
+            }
+            false
+        }
+        _ => match budget.checked_sub(1) {
+            Some(rest) => {
+                *budget = rest;
+                false
+            }
+            None => true,
+        },
+    }
+}
+
+/// Whether the payloads of one variant are frozen before their store. The store
+/// then leaves only defined bytes in a frozen base. Padding would be undefined
+/// again, and long payloads are cheaper to freeze in groups after it.
+fn freezes_before_store(target_data: &inkwell::targets::TargetData, mapping: &[PhysicalPayload<'_>]) -> bool {
+    let mut parts = 16;
+    mapping.iter().all(|entry| match entry {
+        PhysicalPayload::Stored { llvm_type, .. } => {
+            !exceeds_parts(*llvm_type, &mut parts) && covers_every_byte(target_data, *llvm_type)
+        }
+        PhysicalPayload::OmittedUnit | PhysicalPayload::OmittedZero { .. } => true,
+    })
+}
+
 /// Whether storing a value of this type writes every byte of its allocation.
-/// Freezing such a value before the store leaves no undefined payload byte.
 fn covers_every_byte(target_data: &inkwell::targets::TargetData, ty: BasicTypeEnum<'_>) -> bool {
     match ty {
         BasicTypeEnum::IntType(ty) => matches!(ty.get_bit_width(), 8 | 16 | 32 | 64),
-        BasicTypeEnum::FloatType(_) | BasicTypeEnum::PointerType(_) => true,
+        // The x87 format stores ten bytes of a wider slot.
+        BasicTypeEnum::FloatType(ty) => target_data.get_bit_size(&ty) == 8 * target_data.get_abi_size(&ty),
+        BasicTypeEnum::PointerType(_) => true,
         BasicTypeEnum::ArrayType(ty) => ty.is_empty() || covers_every_byte(target_data, ty.get_element_type()),
         BasicTypeEnum::StructType(ty) => {
             let mut end = 0;
@@ -7561,9 +7602,21 @@ fn union_shape<'c>(
             .map_err(|_| CodegenError::Lowering("tagged payload storage exceeds LLVM array limits".into()))?;
         // Separate byte lanes cost one scalar operation each: thousands in a
         // large carrier, and a split and rebuild per element of a hot loop in a
-        // small one. Keep byte-wise freeze semantics (including padding) but
-        // let LLVM move naturally aligned groups together. Plans 288 and 376.
-        let carrier = if bytes >= 8 && bytes.is_multiple_of(8) && maximum_align >= 8 {
+        // small one. Integer lanes avoid that, but one undefined byte would
+        // spoil its whole lane, so they need payloads that define every byte.
+        // Vectors of bytes keep each byte apart for the rest. Plans 288, 376.
+        let lane = u32::try_from(maximum_align.min(8))
+            .map_err(|_| CodegenError::Lowering("tagged payload alignment exceeds LLVM limits".into()))?;
+        let defined = physical.iter().all(|mapping| freezes_before_store(target_data, mapping));
+        let carrier = if defined && bytes.is_multiple_of(lane) {
+            let word = match lane {
+                8 => ctx.i64_type(),
+                4 => ctx.i32_type(),
+                2 => ctx.i16_type(),
+                _ => ctx.i8_type(),
+            };
+            word.array_type(bytes / lane)
+        } else if bytes >= 8 && bytes.is_multiple_of(8) && maximum_align >= 8 {
             let group = ctx.i8_type().vec_type(8);
             if target_data.get_store_size(&group) == 8 && target_data.get_abi_size(&group) == 8
                 && target_data.get_abi_alignment(&group) <= maximum_align
@@ -10815,11 +10868,8 @@ impl<'c, 'a> FnGen<'c, 'a> {
         }
         // The base is frozen, so the finished storage is defined once the active
         // payloads are. Freezing them before the store leaves a value SROA can
-        // forward whole. Padding would become undefined again: freeze it after.
-        let defined = mapping.iter().all(|entry| match entry {
-            PhysicalPayload::Stored { llvm_type, .. } => covers_every_byte(self.target_data, *llvm_type),
-            _ => true,
-        });
+        // forward whole. Integer lanes require it.
+        let defined = freezes_before_store(self.target_data, mapping);
         let scratch = self.alloca_at_entry(aggregate_type.into(), "union.write")?;
         self.builder.build_store(scratch, base).map_err(|e| self.err(e))?;
         for (&entry, &value) in mapping.iter().zip(values) {
@@ -41219,8 +41269,14 @@ fn main() -> i32 = 0
         let tm = create_target_machine(&BuildTarget::Baseline, OptimizationLevel::Default)
             .map_err(|e| e.to_string())?;
         let data = tm.get_target_data();
-        for (size, anchor, grouped) in [(8, false, false), (12, true, false), (65, true, false),
-                                        (8, true, true), (56, true, true), (80, true, true), (5184, true, true)] {
+        let (byte_type, word_type) = (ctx.i8_type(), ctx.i64_type());
+        let group = byte_type.vec_type(8);
+        for (size, anchor, lane) in [
+            (8, false, byte_type.into()), (64, false, byte_type.into()), (12, true, byte_type.into()),
+            (65, true, byte_type.into()), (8, true, word_type.into()), (16, true, word_type.into()),
+            (24, true, group.into()), (64, true, group.into()), (80, true, group.into()), (5184, true, group.into()),
+        ] {
+            let lane: BasicTypeEnum = lane;
             let byte = Scalar::Int(IntTy { bits: 8, signed: false });
             let word = Scalar::Int(IntTy { bits: 64, signed: false });
             let aligned = if anchor { vec![(word, ctx.i64_type().into())] } else { Vec::new() };
@@ -41232,7 +41288,7 @@ fn main() -> i32 = 0
             let storage = fields[1].into_struct_type();
             let payload = storage.get_field_types()[1].into_array_type();
             let align = if anchor { 8 } else { 1 };
-            assert_eq!(payload.get_element_type().is_vector_type(), grouped);
+            assert_eq!(payload.get_element_type(), lane);
             assert_eq!(data.get_abi_size(&payload), u64::from(size));
             assert_eq!(data.get_abi_alignment(&storage), align);
             assert_eq!(data.offset_of_element(&storage, 1), Some(0));
@@ -41271,8 +41327,8 @@ fn main() -> i32 = 0
         let storage = shape.body.get_field_types()[1].into_struct_type();
         assert_eq!(
             storage.print_to_string().to_string(),
-            "{ [0 x { i8, i64 }], [2 x <8 x i8>] }",
-            "the leading zero-length anchor must align the following byte groups without occupying storage"
+            "{ [0 x { i8, i64 }], [2 x i64] }",
+            "the leading zero-length anchor must align the following words without occupying storage"
         );
         assert_eq!((data.get_abi_size(&shape.body), data.get_abi_alignment(&shape.body)), (24, 8));
 
@@ -41317,8 +41373,8 @@ fn main() -> i32 = 0
                 }
                 if optimized {
                     assert!(
-                        !body.contains("store ") && !body.contains("alloca ") && !body.contains(" to i8"),
-                        "optimized code must return the value without memory or byte splitting:\n{body}"
+                        !body.contains("store ") && !body.contains("alloca ") && !body.contains("bitcast"),
+                        "optimized code must return the value without memory or repacking:\n{body}"
                     );
                 } else {
                     assert_eq!(
@@ -41404,19 +41460,21 @@ fn main() -> i32 = 0
     }
 
     #[test]
-    fn padded_payloads_freeze_the_completed_union() {
+    fn padded_and_long_payloads_freeze_the_completed_union() {
         let source = "Dense { a: i64, b: i64 }\n\
             Tail { a: i64, b: i8 }\n\
             fn dense(v: Dense) -> Option<Dense> = Some(v)\n\
             fn tail(v: Tail) -> Option<Tail> = Some(v)\n\
             fn flag(v: bool) -> Option<bool> = Some(v)\n\
             fn nested(v: Option<i32>) -> Result<Option<i32>, i64> = Ok(v)\n\
+            Packet { id: i64, bytes: [u8; 5184] }\n\
+            fn long(v: Packet) -> Option<Packet> = Some(v)\n\
             fn main() -> i32 = 0\n";
         let program = mir(source);
-        let exports = ["dense", "tail", "flag", "nested"].map(String::from);
+        let exports = ["dense", "tail", "flag", "nested", "long"].map(String::from);
         let llvm = emit_llvm_ir(&program, &BuildTarget::Baseline, Profile::Release, false, &exports, None)
             .unwrap_or_else(|error| panic!("optional payloads must lower: {error}"));
-        for (name, padded) in [("dense", false), ("tail", true), ("flag", true), ("nested", true)] {
+        for (name, padded) in [("dense", false), ("tail", true), ("flag", true), ("nested", true), ("long", true)] {
             let body = function_body(&llvm, name);
             assert_eq!(body.contains("union.frozen.freeze.1 = freeze"), padded, "{name}:\n{body}");
             assert_eq!(body.contains("union.payload.frozen = freeze"), !padded, "{name}:\n{body}");
@@ -41440,7 +41498,7 @@ fn main() -> i32 = 0
             tail.array_type(0).into(),
         ];
         let padded: [BasicTypeEnum; 7] = [
-            ctx.bool_type().into(), ctx.custom_width_int_type(std::num::NonZeroU32::new(24).unwrap()).unwrap().into(),
+            ctx.bool_type().into(), ctx.i128_type().into(),
             tail.into(), ctx.struct_type(&[byte.into(), word.into()], false).into(), tail.array_type(2).into(),
             ctx.struct_type(&[word.into(), tail.into()], false).into(),
             ctx.bool_type().vec_type(8).into(),

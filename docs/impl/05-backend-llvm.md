@@ -55,7 +55,8 @@ arguments ill-formed; #670 did exactly that for nested tagged values and it went
 
 [Plan 71](71-aggregate-layout-transport-drop-state-plan.md) replaced flattened tagged bodies with one explicit tag
 and max-variant union storage. [Plan 288](288-wide-tagged-storage.md) and
-[Plan 376](376-small-tagged-values.md) group suitably aligned storage into vectors of eight individual byte lanes,
+[Plan 376](376-small-tagged-values.md) store it in integer lanes when no payload has padding,
+and otherwise in vectors of eight individual byte lanes where aligned,
 including at exported boundaries. The storage has the maximum payload size and
 alignment; construction writes only the active payload, and projection and Drop
 switch on the tag before accessing it. Inactive bytes and padding are
