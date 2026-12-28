@@ -34183,6 +34183,43 @@ fn main() -> i32 = 0
     }
 
     #[test]
+    fn builder_text_writes_require_exact_operands_and_result() -> Result<(), &'static str> {
+        for (tail, arity) in [("", 2), ("b.write(s);", 3), ("b.write_int(1); b.write(s);", 4)] {
+            let base = mir(&format!(
+                "pub fn append(borrow mut b: builder, s: str) {{ b.write(s); {tail} }}\nfn main() {{}}\n"
+            ));
+            assert!(validate_mir_producers(&base).is_ok());
+            assert!(emit_llvm_ir(&base, &BuildTarget::Baseline, Profile::Release, false, &[], None).is_ok());
+            for axis in 0..=arity {
+                let mut bad = base.clone();
+                let mut changed = false;
+                for f in &mut bad.fns {
+                    for stmt in f.blocks.iter_mut().flat_map(|block| &mut block.stmts) {
+                        let Stmt::Let(id, rv) = stmt else { continue; };
+                        let mut args = match rv {
+                            Rvalue::BuilderWriteStr(b, s) => vec![b, s],
+                            Rvalue::BuilderWritePair(b, s, t) => vec![b, s, t],
+                            Rvalue::BuilderWriteStrIntStr(b, s, n, t) => vec![b, s, n, t],
+                            _ => continue,
+                        };
+                        assert_eq!(args.len(), arity);
+                        if axis == arity {
+                            *f.value_tys.get_mut(usize::try_from(*id).map_err(|_| "value index")?).ok_or("value type")? = Ty::Bool;
+                        } else {
+                            *args[axis] = Operand::Const(Const::Bool(true));
+                        }
+                        changed = true;
+                    }
+                }
+                assert!(changed);
+                assert!(validate_mir_producers(&bad).is_err(), "publication {arity}/{axis}");
+                assert!(emit_llvm_ir(&bad, &BuildTarget::Baseline, Profile::Release, false, &[], None).is_err(), "emission {arity}/{axis}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn builder_length_mir_requires_exact_owner_and_i64() -> Result<(), &'static str> {
         for ty in ["builder", "array_builder<i64>", "array_builder<vec4<i32>>",
             "array_builder<mask4<i32>>", "array_builder<[i64; 2]>", "array_builder<[Row; 1]>"] {

@@ -26560,7 +26560,17 @@ mod tests {
 
     #[test]
     fn current_plan_sort_terminals_use_the_shared_donation_selector() {
+        let named = "fn f() -> array<i64> { mut b: array_builder<i64> := array_builder(1); b.push(1); ids := b.build(); sorted := ids.sort(); return sorted }\n";
+        let (program, _) = lower_current_plan(named);
+        let record = one_kind_in(&program, "f", PlanKind::BufferDonation);
+        assert_eq!(
+            (record.state, record.strategy, record.reason),
+            (PlanState::Selected, PlanStrategy::ReuseSourceBuffer, PlanReason::EligibleUniqueSource),
+        );
+        let aliased = named.replace("sorted :=", "view: slice<i64> := ids; sorted :=")
+            .replace("return sorted", "print(view[0]); return sorted");
         let cases = [
+            aliased.as_str(),
             "fn f(xs: array<i64>) -> array<i64> = xs.sort()\n",
             "fn key(value: i64) -> i64 = -value\nfn f(xs: array<i64>) -> array<i64> = xs.sort_by_key(key)\n",
             "fn cmp(a:i64,b:i64)->bool = a < b\nfn f(xs:array<i64>)->array<i64> = xs.sort_by(cmp)\n",
@@ -32671,8 +32681,8 @@ fn main() -> i32 = 0
     }
 
     #[test]
-    fn builder_int_str_str_is_not_fused() {
-        // Wrong shape (`int,str,str`): the peephole only fuses `str,int,str`, so nothing collapses.
+    fn builder_int_str_str_fuses_only_the_trailing_pair() {
+        // The leading integer must stay separate and precede the two batched strings.
         let src = "pub fn build() -> i64 {\n  b := builder()\n  b.write_int(1)\n  b.write(\"-a-\")\n  b.write(\"-b-\")\n  res := b.to_string()\n  return res.len()\n}\n";
         let p = lower(src);
         assert_eq!(
@@ -32694,7 +32704,11 @@ fn main() -> i32 = 0
                 s,
                 Stmt::Let(_, Rvalue::BuilderWriteStr(..))
             )),
-            2
+            0
+        );
+        assert_eq!(
+            count_stmts(&p, |s| matches!(s, Stmt::Let(_, Rvalue::BuilderWritePair(..)))),
+            1
         );
     }
 }

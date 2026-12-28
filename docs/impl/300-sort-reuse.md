@@ -13,6 +13,9 @@ entry points or ordering semantics. The two optimizations are independent.
 | Reuse authority | Keep the existing arena, layout, measurement toggle and plan gates. Disabled or unproven cases keep ordinary allocation and copying. No change to capture order, abort behavior, runtime allocator or borrowed input handling. | `buffer_donate::named_sort_reuse`, `buffer_donate::named_sort_execution` |
 | Compilation modes | Recompute from validated local bodies after monomorphization in whole-program and per-unit lowering. No imported declaration proves identity or uniqueness. Validation and malformed-input rejection remain upstream. | `buffer_donate`, shared checked-HIR validation |
 
+The Plan 09 selector and `current_plan_sort_terminals_use_the_shared_donation_selector`
+cover both positive and aliased named sources.
+
 Measure the generated scalar identity and index-sort binaries against the
 same inputs before the change. Inspect allocation sites and elapsed time
 separately from correctness tests.

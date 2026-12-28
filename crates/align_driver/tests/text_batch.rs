@@ -1,4 +1,7 @@
 //! End-to-end checks for ordinary literal delimiter scans and builder appends.
+#[cfg(unix)]
+#[path = "helpers/owned_fixture.rs"]
+mod owned_fixture;
 mod common;
 use common::*;
 
@@ -80,6 +83,13 @@ fn adjacent_writes_preserve_barriers_and_triples() {
 
 #[test]
 fn imported_scans_and_writes_agree_with_byte_oracle() {
+    #[cfg(unix)]
+    owned_fixture::run("imported_scans_and_writes_agree_with_byte_oracle", imported_scans_and_writes_agree_with_byte_oracle_in);
+    #[cfg(not(unix))]
+    imported_scans_and_writes_agree_with_byte_oracle_in(align_driver::ArtifactStage::temp("fixture").unwrap().path());
+}
+
+fn imported_scans_and_writes_agree_with_byte_oracle_in(_: &std::path::Path) {
     if !backend_available() {
         return;
     }

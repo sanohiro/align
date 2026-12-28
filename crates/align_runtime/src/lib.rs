@@ -5997,7 +5997,8 @@ pub unsafe extern "C" fn align_rt_json_decode_array(
             0x101 => bytes.push(u8::from(p.boolean()?)),
             0x204 => bytes.extend_from_slice(&p.number_f32()?.to_le_bytes()),
             0x208 => bytes.extend_from_slice(&p.number()?.to_le_bytes()),
-            8 | 0x10008 => bytes.extend_from_slice(&p.integer_field(8, signed)?.to_le_bytes()),
+            8 => bytes.extend_from_slice(&p.integer_field(8, false)?.to_le_bytes()),
+            0x10008 => bytes.extend_from_slice(&p.integer_field(8, true)?.to_le_bytes()),
             _ => bytes.extend_from_slice(&p.integer_field(width, signed)?.to_le_bytes()[..width]),
         }
         count += 1;
@@ -27908,11 +27909,8 @@ fn http_reason_phrase(status: i64) -> &'static str {
 /// `Connection: close\r\n` (no trailing `\r\n`) — or at the last caller header when `persistent`
 /// (the keep-alive path: no `Connection` header at all, since absence IS persistent in HTTP/1.1).
 ///
-/// `extra` is what the CALLER will append after the head — its framing header, the blank line and
-/// any body. The head's own size is computed exactly ([`http_head_len`]), so the whole message
-/// lands in **one** allocation with no `realloc`: a natural `Vec::new()` doubles 8→16→32→64→128 on
-/// the way to a plaintext response, and each of those four growth events measured ≈206 ns on
-/// `bench/http_path`.
+/// Reserve framing, the blank line and any stream terminator in the head allocation.
+/// A buffered body stays in its builder and is sent as a separate slice.
 fn http_serialize_head(rb: &ResponseBuilder, persistent: bool, extra: usize) -> Result<Vec<u8>, i32> {
     // A valid HTTP status code is `100..=599`.
     if !(100..=599).contains(&rb.status) {

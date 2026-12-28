@@ -16,6 +16,9 @@
 //!   catches a double free — it aborts — and a use-after-donate — it corrupts the result). The pure
 //!   leak is closed by the alloc-count harness in `bench/buffer_donate`.
 
+#[cfg(unix)]
+#[path = "helpers/owned_fixture.rs"]
+mod owned_fixture;
 mod common;
 use common::*;
 
@@ -128,20 +131,25 @@ fn no_donation_for_str_element() {
 
 #[test]
 fn toggle_off_reverts_to_allocate_and_free() {
+    #[cfg(unix)]
+    owned_fixture::run("toggle_off_reverts_to_allocate_and_free", toggle_off_reverts_to_allocate_and_free_in);
+    #[cfg(not(unix))]
+    toggle_off_reverts_to_allocate_and_free_in(align_driver::ArtifactStage::temp("fixture").unwrap().path());
+}
+
+fn toggle_off_reverts_to_allocate_and_free_in(stage: &std::path::Path) {
     // ALIGN_BUFFER_DONATE=off restores allocate-then-free even on the positive shape. The toggle is
     // read in MIR lowering (process env), so this drives a fresh `alignc emit-mir` SUBPROCESS with
     // the var set in the CHILD env — never mutating this process's env (which would race the parallel
     // in-process MIR tests above). Its default (ON) counterpart is `donation_fires_on_fresh_owned_map`.
     let src = format!("{MAKE}pub fn f() -> array<i64> = make().map(dbl).to_array()\n");
-    let body = mir_without_donation("map", &src);
+    let body = mir_without_donation(stage, &src);
     assert!(!body.contains("slice_ptr("), "toggle off must NOT donate:\n{body}");
     assert!(body.contains("heap_alloc"), "toggle off allocates fresh:\n{body}");
     assert!(body.contains("drop _"), "toggle off frees the source:\n{body}");
 }
 
-fn mir_without_donation(name: &str, src: &str) -> String {
-    let dir = std::env::temp_dir().join(format!("align_donate_toggle_{name}_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("mkdir");
+fn mir_without_donation(dir: &std::path::Path, src: &str) -> String {
     let path = dir.join("toggle_off.align");
     std::fs::write(&path, src).expect("write source");
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_alignc"))
@@ -150,7 +158,6 @@ fn mir_without_donation(name: &str, src: &str) -> String {
         .env("ALIGN_BUFFER_DONATE", "off")
         .output()
         .expect("spawn alignc emit-mir");
-    let _ = std::fs::remove_dir_all(&dir);
     assert!(out.status.success(), "emit-mir failed: {}", String::from_utf8_lossy(&out.stderr));
     fn_f_body(&String::from_utf8_lossy(&out.stdout))
 }
@@ -185,9 +192,16 @@ fn named_sort(tail: &str) -> String {
 
 #[test]
 fn named_sort_reuse() {
+    #[cfg(unix)]
+    owned_fixture::run("named_sort_reuse", named_sort_reuse_in);
+    #[cfg(not(unix))]
+    named_sort_reuse_in(align_driver::ArtifactStage::temp("fixture").unwrap().path());
+}
+
+fn named_sort_reuse_in(stage: &std::path::Path) {
     let src = named_sort("ids := b.build(); view: slice<i64> := values; sorted := ids.sort_by_key(fn t { view[t] })");
     let enabled = fn_f_body(&mir_of("named_sort", &src));
-    let disabled = mir_without_donation("sort", &src);
+    let disabled = mir_without_donation(stage, &src);
     assert_eq!(enabled.matches("heap_alloc(").count(), 3);
     assert_eq!(disabled.matches("heap_alloc(").count(), 4);
     // The result takes the array after loading the unrelated capture, before decoration.
@@ -249,6 +263,13 @@ fn run_prog(name: &str, body: &str) -> String {
 
 #[test]
 fn donation_execution_matches_reference() {
+    #[cfg(unix)]
+    owned_fixture::run("donation_execution_matches_reference", donation_execution_matches_reference_in);
+    #[cfg(not(unix))]
+    donation_execution_matches_reference_in(align_driver::ArtifactStage::temp("fixture").unwrap().path());
+}
+
+fn donation_execution_matches_reference_in(_: &std::path::Path) {
     if !backend_available() {
         return;
     }
@@ -281,6 +302,13 @@ fn donation_execution_matches_reference() {
 /// donation must be observationally invisible.
 #[test]
 fn donation_on_and_off_execute_identically() {
+    #[cfg(unix)]
+    owned_fixture::run("donation_on_and_off_execute_identically", donation_on_and_off_execute_identically_in);
+    #[cfg(not(unix))]
+    donation_on_and_off_execute_identically_in(align_driver::ArtifactStage::temp("fixture").unwrap().path());
+}
+
+fn donation_on_and_off_execute_identically_in(stage: &std::path::Path) {
     if !backend_available() {
         return;
     }
@@ -299,11 +327,18 @@ fn donation_on_and_off_execute_identically() {
          \x20 print(ws.sum())\n\
          \x20 return Ok(())\n}}\n"
     );
-    run_pair("pipeline", &src, "1001000\n2000\n501000\n4\n171700\n");
+    run_pair(stage, &src, "1001000\n2000\n501000\n4\n171700\n");
 }
 
 #[test]
 fn named_sort_execution() {
+    #[cfg(unix)]
+    owned_fixture::run("named_sort_execution", named_sort_execution_in);
+    #[cfg(not(unix))]
+    named_sort_execution_in(align_driver::ArtifactStage::temp("fixture").unwrap().path());
+}
+
+fn named_sort_execution_in(stage: &std::path::Path) {
     if !backend_available() {
         return;
     }
@@ -330,17 +365,15 @@ fn main() -> i32 {
   return 0
 }
 "#);
-    run_pair("sort", &src, "9\n2\n1\n0\n");
+    run_pair(stage, &src, "9\n2\n1\n0\n");
 }
 
-fn run_pair(name: &str, src: &str, reference: &str) {
-    let dir = std::env::temp_dir().join(format!("align_donate_exec_{name}_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("mkdir");
+fn run_pair(dir: &std::path::Path, src: &str, reference: &str) {
     let path = dir.join("ab.align");
     std::fs::write(&path, src).expect("write source");
     let run = |off: bool| {
         let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_alignc"));
-        cmd.arg("run").arg(&path).env("ALIGNC_CACHE", "off").current_dir(&dir);
+        cmd.arg("run").arg(&path).env("ALIGNC_CACHE", "off").env_remove("ALIGN_BUFFER_DONATE").current_dir(dir);
         if off {
             cmd.env("ALIGN_BUFFER_DONATE", "off");
         }
@@ -350,7 +383,6 @@ fn run_pair(name: &str, src: &str, reference: &str) {
     };
     let on = run(false);
     let off = run(true);
-    let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(on, off, "donation must be observationally invisible");
     // And the outputs are the hand-computed reference, not merely mutually wrong.
     assert_eq!(
