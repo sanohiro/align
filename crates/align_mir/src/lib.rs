@@ -16961,7 +16961,7 @@ fn lower_array_collect(
         }
     }
 
-    // A direct sort at the sole use of a fresh builder result (docs 300 and 332).
+    // A direct sort at the sole use of a fresh builder result (docs 300, 332 and 362).
     // A repeated use must receive fresh storage on every innermost iteration.
     let named_sort = matches!(source.kind, hir::ExprKind::Local(slot)
         if b.ctx.sort_sources.contains(&slot)
@@ -26960,7 +26960,10 @@ mod tests {
     fn current_plan_sort_terminals_use_the_shared_donation_selector() {
         let named = "fn f() -> array<i64> { mut b: array_builder<i64> := array_builder(1); b.push(1); ids := b.build(); sorted := ids.sort(); return sorted }\n";
         let repeated = named.replace("{ mut b", "{ loop { mut b").replace("return sorted", "return sorted }");
-        for source in [named, &repeated] {
+        let direct = named.replace("sorted := ids.sort(); return sorted", "return ids.sort()");
+        let zero = direct.replace("array_builder(1)", "array_builder(0)");
+        let tail = zero.replace("return ids.sort()", "ids.sort()");
+        for source in [named, &repeated, &zero, &tail] {
             let (program, _) = lower_current_plan(source);
             let record = one_kind_in(&program, "f", PlanKind::BufferDonation);
             assert_eq!(
@@ -26975,6 +26978,7 @@ mod tests {
         let cases = [
             aliased.as_str(),
             outer.as_str(),
+            direct.as_str(),
             "fn f(xs: array<i64>) -> array<i64> = xs.sort()\n",
             "fn key(value: i64) -> i64 = -value\nfn f(xs: array<i64>) -> array<i64> = xs.sort_by_key(key)\n",
             "fn cmp(a:i64,b:i64)->bool = a < b\nfn f(xs:array<i64>)->array<i64> = xs.sort_by(cmp)\n",
