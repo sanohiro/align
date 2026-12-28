@@ -2386,9 +2386,38 @@ pub unsafe extern "C" fn align_rt_chunks(src: *const u8, src_len: i64, n: i64, e
     AlignStr { ptr: buf as *const u8, len: count }
 }
 
-/// A process-lifetime FIFO pool shared by data-parallel operations and tasks.
-/// Start workers on demand up to `available_parallelism`, then reuse them.
-type ParJob = Box<dyn FnOnce() + Send + 'static>;
+// A helper consumes one reference to the shared descriptor. Keep dispatch
+// on the submitted type so a map-only executable need not link task code.
+type ParJob = std::sync::Arc<dyn ParWork>;
+
+trait ParWork: Send + Sync {
+    fn execute(self: std::sync::Arc<Self>, workers: usize);
+}
+
+impl ParWork for ParMapWork {
+    fn execute(self: std::sync::Arc<Self>, _workers: usize) {
+        drain_par_map(&self);
+    }
+}
+
+impl ParWork for TgGeneration {
+    fn execute(self: std::sync::Arc<Self>, workers: usize) {
+        self.run(true, workers);
+    }
+}
+
+#[cfg(test)]
+fn test_job<F: FnOnce() + Send + 'static>(job: F) -> ParJob {
+    // Tests can submit an arbitrary single-use closure, including a channel receiver.
+    struct Once<F>(std::sync::Mutex<F>);
+    impl<F: FnOnce() + Send> ParWork for Once<F> {
+        fn execute(self: std::sync::Arc<Self>, _workers: usize) {
+            let job = std::sync::Arc::into_inner(self).expect("unique test job").0.into_inner().unwrap();
+            job();
+        }
+    }
+    std::sync::Arc::new(Once(std::sync::Mutex::new(job)))
+}
 
 #[derive(Default)]
 struct ParQueue {
@@ -2411,6 +2440,8 @@ impl ParQueue {
     }
 }
 
+/// A process-lifetime FIFO pool shared by data-parallel operations and tasks.
+/// Start workers on demand up to `available_parallelism`, then reuse them.
 struct ParPool {
     limit: usize,
     queue: std::sync::Mutex<ParQueue>,
@@ -2440,6 +2471,11 @@ impl ParPool {
             #[cfg(feature = "task-group-probe")]
             panicked: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    // Each queued helper owns exactly one reference to the same descriptor.
+    fn submit_helpers<T: ParWork + 'static>(&'static self, work: &std::sync::Arc<T>, count: usize) {
+        self.submit_many((0..count).map(|_| -> ParJob { work.clone() }));
     }
 
     /// Publish a batch and account for all queued and running work under the
@@ -2481,10 +2517,7 @@ impl ParPool {
             };
             queue.busy += 1;
             drop(queue);
-            #[cfg(feature = "task-group-probe")]
             self.run_job(job);
-            #[cfg(not(feature = "task-group-probe"))]
-            job();
             queue = self.queue.lock().unwrap();
             queue.busy -= 1;
         }
@@ -2511,9 +2544,14 @@ impl ParPool {
         !self.panicked.load(Ordering::Acquire)
     }
 
+    #[cfg(not(feature = "task-group-probe"))]
+    fn run_job(&self, job: ParJob) {
+        job.execute(self.limit);
+    }
+
     #[cfg(feature = "task-group-probe")]
     fn run_job(&self, job: ParJob) {
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || job.execute(self.limit)));
         if result.is_err() {
             // Pool jobs are detached, so there is no caller to which this panic can be resumed.
             // Keep the measurement-only worker alive so queued jobs still drain; `wait_idle`
@@ -2838,10 +2876,7 @@ fn run_par_map_ranges_with_output(
         barrier: std::sync::Mutex::new(ParMapBarrier { remaining: nchunks, waiting: false, panic: None }),
         complete: std::sync::Condvar::new(),
     });
-    pool.submit_many((0..nchunks - 1).map(|_| {
-        let work = work.clone();
-        Box::new(move || drain_par_map(&work)) as ParJob
-    }));
+    pool.submit_helpers(&work, nchunks - 1);
     drain_par_map(&work);
 
     let mut state = work.barrier.lock().unwrap();
@@ -18390,8 +18425,7 @@ pub unsafe extern "C" fn align_rt_tg_register(
     let generation = tg.generation.get_or_insert_with(Default::default);
     let (pool, workers) = par_pool();
     if generation.register(TgTask { tramp, thunk, env, slot, err_slot }, workers) {
-        let generation = generation.clone();
-        pool.submit_many(std::iter::once(Box::new(move || generation.run(true, workers)) as ParJob));
+        pool.submit_helpers(generation, 1);
     }
 }
 
@@ -39081,17 +39115,84 @@ mod tests {
     }
 
     #[test]
+    fn par_pool_queues_shared_descriptors_and_retires_late_helpers() {
+        use std::sync::Arc;
+
+        assert_eq!(std::mem::size_of::<ParJob>(), 2 * std::mem::size_of::<usize>());
+        // No background workers. Pop the same jobs a worker would execute.
+        let pool: &'static ParPool = Box::leak(Box::new(ParPool::new(0)));
+        pool.queue.lock().unwrap().jobs.reserve(3);
+        // The first notification can allocate the platform condvar (macOS).
+        pool.available.notify_one();
+        let input = 21_i64;
+        let mut mapped = 0_i64;
+        let work = Arc::new(ParMapWork {
+            next_range: std::sync::atomic::AtomicUsize::new(0),
+            ranges: 1,
+            per: 1,
+            count: 1,
+            context_addr: 0,
+            in_addr: (&raw const input).expose_provenance(),
+            out_addr: (&raw mut mapped).expose_provenance(),
+            range_output_stride: 0,
+            range_output_offsets_addr: 0,
+            kernel: par_map_double,
+            barrier: std::sync::Mutex::new(ParMapBarrier { remaining: 1, waiting: false, panic: None }),
+            complete: std::sync::Condvar::new(),
+        });
+        let generation = Arc::new(TgGeneration::default());
+        let mut env = 9_i64;
+        let mut output = 0_i64;
+        assert!(generation.register(TgTask {
+            tramp: double_tramp,
+            thunk: std::ptr::null(),
+            env: (&raw mut env).cast(),
+            slot: (&raw mut output).cast(),
+            err_slot: std::ptr::null_mut(),
+        }, 1));
+
+        #[cfg(feature = "alloc-count")]
+        let before = (global_alloc_count(), global_alloc_bytes());
+        pool.submit_helpers(&work, 2);
+        pool.submit_helpers(&generation, 1);
+        #[cfg(feature = "alloc-count")]
+        assert_eq!((global_alloc_count(), global_alloc_bytes()), before);
+        assert_eq!(Arc::strong_count(&work), 3);
+        assert_eq!(Arc::strong_count(&generation), 2);
+
+        let run = || {
+            let job = pool.queue.lock().unwrap().jobs.pop_front().unwrap();
+            pool.run_job(job);
+        };
+        run(); // First range helper does the work without caller assistance.
+        assert_eq!(mapped, 42);
+        assert_eq!(work.barrier.lock().unwrap().remaining, 0);
+        mapped = -1;
+        run(); // The exhausted helper must never touch output again.
+        assert_eq!(mapped, -1);
+        assert_eq!(Arc::strong_count(&work), 1);
+        assert!(generation.join(1).is_null());
+        assert_eq!(output, 18);
+        output = -1;
+        run(); // Task helper retires after the caller has joined.
+        assert_eq!(output, -1);
+        assert_eq!(Arc::strong_count(&generation), 1);
+        let state = generation.state.lock().unwrap();
+        assert_eq!((state.registered, state.completed, state.helpers), (1, 1, 0));
+    }
+
+    #[test]
     fn par_pool_reserves_only_unserved_demand() {
         let mut queue = ParQueue::default();
         assert_eq!(queue.reserve_workers(2), 0);
-        queue.jobs.push_back(Box::new(|| {}));
+        queue.jobs.push_back(test_job(|| {}));
         assert_eq!(queue.reserve_workers(2), 1);
         assert_eq!(queue.reserve_workers(2), 0, "already starting");
         let _first = queue.jobs.pop_front().unwrap();
         queue.busy = 1;
-        queue.jobs.push_back(Box::new(|| {}));
+        queue.jobs.push_back(test_job(|| {}));
         assert_eq!(queue.reserve_workers(2), 1, "first worker still busy");
-        queue.jobs.push_back(Box::new(|| {}));
+        queue.jobs.push_back(test_job(|| {}));
         assert_eq!(queue.reserve_workers(2), 0, "at capacity");
         queue.busy = 0;
         assert_eq!(queue.reserve_workers(2), 0, "reuse both workers");
@@ -39104,12 +39205,12 @@ mod tests {
         let state = std::sync::Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
         pool.submit_many((0..total).map(|_| {
             let state = state.clone();
-            Box::new(move || {
+            test_job(move || {
                 let (lock, ready) = &*state;
                 let mut done = lock.lock().unwrap();
                 *done += 1;
                 ready.notify_one();
-            }) as ParJob
+            })
         }));
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -39129,15 +39230,14 @@ mod tests {
         let pool: &'static ParPool = Box::leak(Box::new(ParPool::new(0)));
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
-        pool.submit_many(std::iter::once(Box::new(move || {
+        pool.submit_many(std::iter::once(test_job(move || {
             started_tx.send(()).unwrap();
             release_rx.recv().unwrap();
-        }) as ParJob));
+        })));
 
         let worker = std::thread::spawn(move || {
             let job = pool.queue.lock().unwrap().jobs.pop_front().unwrap();
-            job();
-            pool.job_finished();
+            pool.run_job(job);
         });
         started_rx
             .recv_timeout(std::time::Duration::from_secs(1))
@@ -39173,10 +39273,10 @@ mod tests {
         let completed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let completed_job = completed.clone();
         pool.submit_many([
-            Box::new(|| -> () { panic!("intentional measurement-job panic") }) as ParJob,
-            Box::new(move || {
+            test_job(|| -> () { panic!("intentional measurement-job panic") }),
+            test_job(move || {
                 completed_job.store(true, std::sync::atomic::Ordering::Release);
-            }) as ParJob,
+            }),
         ]);
 
         let worker_completed = completed.clone();
@@ -39205,12 +39305,12 @@ mod tests {
         let observed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         pool.submit_many((0..4).map(|id| {
             let observed = observed.clone();
-            Box::new(move || observed.lock().unwrap().push(id)) as ParJob
+            test_job(move || observed.lock().unwrap().push(id))
         }));
 
-        let mut queue = pool.queue.lock().unwrap();
-        while let Some(job) = queue.jobs.pop_front() {
-            job();
+        let jobs = std::mem::take(&mut pool.queue.lock().unwrap().jobs);
+        for job in jobs {
+            pool.run_job(job);
         }
         assert_eq!(*observed.lock().unwrap(), vec![0, 1, 2, 3]);
     }
