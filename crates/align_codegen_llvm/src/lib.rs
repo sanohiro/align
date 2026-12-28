@@ -55,6 +55,7 @@ mod fallible_raw_tests;
 /// Instrument-PGO driver-facing surface (production): the safe wrapper over the
 /// C++ shim's `align_pgo_run_pipeline` entry for `--pgo-instrument` / `--pgo-use`.
 pub mod pgo;
+mod integer_options;
 mod return_transport;
 #[cfg(test)]
 mod tuple_nulling_tests;
@@ -4919,6 +4920,8 @@ fn lower_prepared_module<'c>(
             slots: HashMap::new(),
             borrow_mut_cleanup_ptrs: HashMap::new(),
             values: HashMap::new(),
+            integer_options: HashMap::new(),
+            has_index_checks: None,
             byte_storage_plan: align_mir::byte_storage::plan(f, &byte_calls),
             byte_storage: HashMap::new(),
             stack_header_slots: stack_headers.slots,
@@ -9976,6 +9979,12 @@ impl BorrowedElementValidationIndex {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ViewHeaderSource {
+    Borrowed,
+    Field,
+}
+
 struct FnGen<'c, 'a> {
     ctx: &'c Context,
     module: &'a Module<'c>,
@@ -10025,6 +10034,9 @@ struct FnGen<'c, 'a> {
     /// logical parameter slots.
     borrow_mut_cleanup_ptrs: HashMap<Slot, inkwell::values::PointerValue<'c>>,
     values: HashMap<ValueId, BasicValueEnum<'c>>,
+    /// Exact completed SSA value and its already available Some integer (Plan292).
+    integer_options: HashMap<ValueId, (BasicValueEnum<'c>, IntValue<'c>)>,
+    has_index_checks: Option<bool>,
     /// Complete bounded byte objects selected by MIR; storage never reaches the native Buffer ABI.
     byte_storage_plan: align_mir::byte_storage::ByteStoragePlan,
     byte_storage: HashMap<Slot, inkwell::values::PointerValue<'c>>,
@@ -11039,15 +11051,15 @@ impl<'c, 'a> FnGen<'c, 'a> {
         Ok(())
     }
 
-    /// Load one `{ptr,len}` header field through `pointer`, carrying the header alias fact and —
-    /// for the length field — its non-negativity. Indexed owning fields use the same length
-    /// fact without the header alias metadata.
+    /// A record length has the same range as a borrowed length. It does not inherit
+    /// the alias class of a borrowed header.
     fn load_view_part(
         &self,
         pointer: inkwell::values::PointerValue<'c>,
         index: u32,
         view_ty: Ty,
         name: &str,
+        source: ViewHeaderSource,
     ) -> Result<BasicValueEnum<'c>, CodegenError> {
         let field = self
             .builder
@@ -11065,7 +11077,9 @@ impl<'c, 'a> FnGen<'c, 'a> {
         let instruction = value
             .as_instruction_value()
             .ok_or_else(|| self.err("view header field load is not an instruction"))?;
-        self.tag_view_header_access(instruction)?;
+        if matches!(source, ViewHeaderSource::Borrowed) {
+            self.tag_view_header_access(instruction)?;
+        }
         if index == 1 {
             self.tag_length_nonnegative(instruction, view_ty)?;
         }
@@ -11094,8 +11108,8 @@ impl<'c, 'a> FnGen<'c, 'a> {
             if self.llvm_type(slot_ty) != header_ty {
                 continue;
             }
-            let data = self.load_view_part(pointer, 0, slot_ty, "view.ptr")?;
-            let length = self.load_view_part(pointer, 1, slot_ty, "view.len")?;
+            let data = self.load_view_part(pointer, 0, slot_ty, "view.ptr", ViewHeaderSource::Borrowed)?;
+            let length = self.load_view_part(pointer, 1, slot_ty, "view.len", ViewHeaderSource::Borrowed)?;
             let header = self
                 .builder
                 .build_insert_value(slice_struct_type(self.ctx).get_poison(), data, 0, "view.hdr.ptr")
@@ -11132,15 +11146,19 @@ impl<'c, 'a> FnGen<'c, 'a> {
             .then_some(ty)
     }
 
-    /// Read an uncached borrowed header at its use. Splitting the aggregate read leaves the
-    /// pointer mutable while putting `!range` on the actual scalar length load.
-    fn load_uncached_borrowed_length_header(
+    /// Split the read at its original use so the scalar length can carry `!range`.
+    fn load_uncached_length_header(
         &self,
         pointer: inkwell::values::PointerValue<'c>,
         ty: Ty,
+        source: ViewHeaderSource,
     ) -> Result<BasicValueEnum<'c>, CodegenError> {
-        let data = self.load_view_part(pointer, 0, ty, "uncached.view.ptr")?;
-        let length = self.load_view_part(pointer, 1, ty, "uncached.view.len")?;
+        let (ptr_name, len_name) = match source {
+            ViewHeaderSource::Borrowed => ("uncached.view.ptr", "uncached.view.len"),
+            ViewHeaderSource::Field => ("field.view.ptr", "field.view.len"),
+        };
+        let data = self.load_view_part(pointer, 0, ty, ptr_name, source)?;
+        let length = self.load_view_part(pointer, 1, ty, len_name, source)?;
         let header = self
             .builder
             .build_insert_value(slice_struct_type(self.ctx).get_poison(), data, 0, "uncached.view.hdr.ptr")
@@ -14504,7 +14522,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     header
                 } else if let Some(ty) = self.borrowed_length_header_ty(*slot) {
                     let pointer = *self.slots.get(slot).ok_or_else(|| self.err("borrowed header slot is missing"))?;
-                    self.load_uncached_borrowed_length_header(pointer, ty)?
+                    self.load_uncached_length_header(pointer, ty, ViewHeaderSource::Borrowed)?
                 } else {
                     let slot_ty = *self.f.slots.get(*slot as usize).ok_or_else(|| self.err("load slot type is missing"))?;
                     let pointer = *self.slots.get(slot).ok_or_else(|| self.err("load slot is missing"))?;
@@ -14590,6 +14608,16 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 a,
                 b,
             } => {
+                let Ty::Int(integer @ IntTy { bits: 8 | 16 | 32 | 64, .. }) = *int_ty else {
+                    return Err(self.err("integer arithmetic requires a supported integer type"));
+                };
+                let expected = match mode {
+                    align_sema::ArithMode::Checked => Ty::Option(Scalar::Int(integer)),
+                    align_sema::ArithMode::Saturating => *int_ty,
+                };
+                if result_ty != expected {
+                    return Err(self.err("integer arithmetic result does not match its mode"));
+                }
                 let llvm_int = int_type(self.ctx, *int_ty);
                 let signed = is_signed(*int_ty);
                 let sign = if signed { 's' } else { 'u' };
@@ -14599,8 +14627,8 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     BinOp::Mul => "mul",
                     _ => return Err(self.err("IntArith op must be add/sub/mul")),
                 };
-                let av = self.operand(a)?.into_int_value();
-                let bv = self.operand(b)?.into_int_value();
+                let av = self.integer_arithmetic_operand(a, *int_ty)?;
+                let bv = self.integer_arithmetic_operand(b, *int_ty)?;
                 match mode {
                     align_sema::ArithMode::Saturating if *op != BinOp::Mul => {
                         // add/sub: LLVM has the saturating intrinsic directly.
@@ -14631,9 +14659,6 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     // `checked_*`: the `with.overflow` intrinsic returns `{ iN result, i1 overflow }`;
                     // build `Option<iN>` — tag 0 (None) on overflow, else tag 1 (Some) with the result.
                     align_sema::ArithMode::Checked => {
-                        let Ty::Option(s) = result_ty else {
-                            return Err(self.err("checked result is not an Option"));
-                        };
                         let name = format!("llvm.{sign}{opname}.with.overflow");
                         let agg = self
                             .call_overflow_intrinsic(&name, llvm_int, av, bv)?
@@ -14651,7 +14676,15 @@ impl<'c, 'a> FnGen<'c, 'a> {
                             .builder
                             .build_not(ovf, "checked.some")
                             .map_err(|e| self.err(e))?;
-                        self.conditional_option_with(is_some, s, "checked.result", |_| Ok(res))?
+                        let BasicValueEnum::IntValue(res) = res else {
+                            return Err(self.err("checked arithmetic returned a non-integer"));
+                        };
+                        let value = freeze_basic_value(self.builder, res.into(), "checked.value")?.into_int_value();
+                        let option = self.conditional_option_with(
+                            is_some, Scalar::Int(integer), "checked.result", |_| Ok(value.into()),
+                        )?;
+                        self.integer_options.insert(result_id, (option, value));
+                        option
                     }
                 }
             }
@@ -14792,17 +14825,16 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 }
             }
             Rvalue::Field(slot, path) => {
-                let fty = abi_type(
-                    self.ctx,
-                    self.field_path_ty(*slot, path),
-                    self.struct_types,
-                    self.enum_types,
-                    self.tagged_types,
-                );
-                let field_ptr = self.field_path_ptr(*slot, path)?;
-                self.builder
-                    .build_load(fty, field_ptr, "fld")
-                    .map_err(|e| self.err(e))?
+                let (field_ptr, ty) = self.resolve_field_path(*slot, path, "fldptr", "Field")?;
+                let fty = abi_type(self.ctx, ty, self.struct_types, self.enum_types, self.tagged_types);
+                if ty == result_ty
+                    && view_len_field_is_a_length(ty)
+                    && fty == slice_struct_type(self.ctx).into()
+                {
+                    self.load_uncached_length_header(field_ptr, ty, ViewHeaderSource::Field)?
+                } else {
+                    self.builder.build_load(fty, field_ptr, "fld").map_err(|e| self.err(e))?
+                }
             }
             Rvalue::SoaColumn { base, struct_id, field } => {
                 // Load the soa `{ ptr, len }`, then view the `field`-th column: the buffer is
@@ -14850,7 +14882,9 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     }
                     self.borrowed_sum_tag(place)?
                 } else {
-                    let agg = self.operand(op)?.into_struct_value();
+                    let BasicValueEnum::StructValue(agg) = self.operand(op)? else {
+                        return Err(self.err("Option tag test requires a tagged value"));
+                    };
                     self.builder
                         .build_extract_value(agg, 0, "tag")
                         .map_err(|e| self.err(e))?
@@ -14871,10 +14905,21 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     payload.ty = result_ty;
                     self.operand_by_value(&Operand::BorrowedPlace(Box::new(payload)))?
                 } else {
-                    let agg = self.operand(op)?.into_struct_value();
-                    let Ty::Option(s) = align_sema::expand_tagged_ty(self.f.operand_ty(op), self.tagged_defs) else {
+                    let Ty::Option(s) = align_sema::expand_tagged_ty(self.checked_operand_ty(op)?, self.tagged_defs) else {
                         return Err(self.err("Option unwrap has the wrong input type"));
                     };
+                    let BasicValueEnum::StructValue(agg) = self.operand(op)? else {
+                        return Err(self.err("Option unwrap requires a tagged value"));
+                    };
+                    if let Operand::Value(id) = op
+                        && let Some(&(original, value)) = self.integer_options.get(id)
+                        && original == BasicValueEnum::StructValue(agg)
+                    {
+                        if result_ty != scalar_to_ty(s) || self.llvm_type(result_ty) != BasicTypeEnum::IntType(value.get_type()) {
+                            return Err(self.err("integer Option projection has the wrong result type"));
+                        }
+                        return Ok(Some(value.into()));
+                    }
                     let shape = self.option_union_shape(s)?;
                     self.union_payload_value(agg, agg.get_type(), shape.payload(1, 0)?, "some")?
                         .ok_or_else(|| self.err("Option payload did not produce a value"))?
@@ -16823,8 +16868,8 @@ impl<'c, 'a> FnGen<'c, 'a> {
             Rvalue::StrPredicate { kind, haystack, needle } => {
                 use align_sema::hir::StrPredKind;
                 // Extract both `{ptr,len}` views; the runtime call + result shaping differ per kind.
-                let ha = self.operand_by_value(haystack)?.into_struct_value();
-                let ne = self.operand_by_value(needle)?.into_struct_value();
+                let ha = self.string_predicate_operand(haystack)?;
+                let ne = self.string_predicate_operand(needle)?;
                 let hp = self.builder.build_extract_value(ha, 0, "hp").map_err(|e| self.err(e))?;
                 let hl = self.builder.build_extract_value(ha, 1, "hl").map_err(|e| self.err(e))?;
                 let np = self.builder.build_extract_value(ne, 0, "np").map_err(|e| self.err(e))?;
@@ -16842,14 +16887,18 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 match kind {
                     // The bool scans: an `i32` (0/1) returned as a `bool` (`i1`).
                     StrPredKind::Contains | StrPredKind::StartsWith | StrPredKind::EndsWith | StrPredKind::EqIgnoreCase => {
-                        let r = self
+                        if result_ty != Ty::Bool {
+                            return Err(self.err("boolean string predicate requires a bool result"));
+                        }
+                        let Some(BasicValueEnum::IntValue(r)) = self
                             .builder
                             .build_call(self.runtime(key), &args, "strpred")
                             .map_err(|e| self.err(e))?
                             .try_as_basic_value()
                             .basic()
-                            .expect("str predicate returns i32")
-                            .into_int_value();
+                        else {
+                            return Err(self.err("string predicate must return an integer"));
+                        };
                         let zero = self.ctx.i32_type().const_zero();
                         self.builder
                             .build_int_compare(IntPredicate::NE, r, zero, "strpredb")
@@ -16858,24 +16907,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     }
                     // Searches return an `i64` byte index (`-1` = absent) shaped into an `Option<i64>`.
                     StrPredKind::Find | StrPredKind::Rfind | StrPredKind::FindAny => {
-                        let Ty::Option(s) = result_ty else {
-                            return Err(self.err("find result is not an Option"));
-                        };
-                        let idx = self
-                            .builder
-                            .build_call(self.runtime(key), &args, "strfind")
-                            .map_err(|e| self.err(e))?
-                            .try_as_basic_value()
-                            .basic()
-                            .expect("str_find returns i64")
-                            .into_int_value();
-                        let i64t = self.ctx.i64_type();
-                        // found = idx >= 0; tag = found as i8; payload = found ? idx : 0.
-                        let found = self
-                            .builder
-                            .build_int_compare(IntPredicate::SGE, idx, i64t.const_zero(), "found")
-                            .map_err(|e| self.err(e))?;
-                        self.conditional_option_with(found, s, "str.find.result", |_| Ok(idx.into()))?
+                        self.search_option(result_id, result_ty, key, [hp, hl, np, nl])?
                     }
                 }
             }
@@ -19802,8 +19834,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                             1, "indexed.view.len").map_err(|error| self.err(error))?.into_struct_value().into()
                     }
                     Ty::DynArray(_) | Ty::DynStructArray(_, align_sema::Layout::Aos) =>
-                        self.builder.build_load(slice_struct_type(self.ctx), field, "indexed.view")
-                            .map_err(|error| self.err(error))?,
+                        self.load_uncached_length_header(field, place.element_ty, ViewHeaderSource::Field)?,
                     _ => return Err(self.err("indexed field view has an unsupported layout")),
                 }
             }
@@ -21406,52 +21437,64 @@ impl<'c, 'a> FnGen<'c, 'a> {
         slot: Slot,
         path: &[u32],
     ) -> Result<(inkwell::values::PointerValue<'c>, Ty), CodegenError> {
+        self.resolve_field_path(slot, path, "drop.field.ptr", "DropField")
+    }
+
+    /// Select the physical address and its declared type in the same checked walk.
+    fn resolve_field_path(
+        &self,
+        slot: Slot,
+        path: &[u32],
+        name: &str,
+        operation: &str,
+    ) -> Result<(inkwell::values::PointerValue<'c>, Ty), CodegenError> {
+        let error = |detail: &str| self.err(format!("{operation} {detail}"));
         if path.is_empty() {
-            return Err(self.err("DropField has an empty field path"));
+            return Err(error("has an empty field path"));
         }
         let mut sid = match self.f.slots.get(slot as usize).copied() {
             Some(Ty::Struct(id)) => id,
-            Some(_) => return Err(self.err("DropField destination is not a struct slot")),
-            None => return Err(self.err("DropField destination slot is out of bounds")),
+            Some(_) => return Err(error("destination is not a struct slot")),
+            None => return Err(error("destination slot is out of bounds")),
         };
         let mut pointer = self
             .slots
             .get(&slot)
             .copied()
-            .ok_or_else(|| self.err("DropField destination has no storage"))?;
+            .ok_or_else(|| error("destination has no storage"))?;
         for (depth, &logical) in path.iter().enumerate() {
             let definition = self
                 .structs
                 .get(sid as usize)
-                .ok_or_else(|| self.err(format!("DropField struct definition id {sid} is missing")))?;
+                .ok_or_else(|| self.err(format!("{operation} struct definition id {sid} is missing")))?;
             let field = definition
                 .fields
                 .get(logical as usize)
-                .ok_or_else(|| self.err("DropField field index is out of bounds"))?;
+                .ok_or_else(|| error("field index is out of bounds"))?;
             let llvm_ty = self
                 .struct_types
                 .get(sid as usize)
                 .copied()
-                .ok_or_else(|| self.err(format!("DropField LLVM struct id {sid} is missing")))?;
+                .ok_or_else(|| self.err(format!("{operation} LLVM struct id {sid} is missing")))?;
             let physical = self
                 .field_perm
                 .get(sid as usize)
                 .and_then(|permutation| permutation.get(logical as usize))
                 .copied()
-                .ok_or_else(|| self.err("DropField layout entry is missing"))?;
+                .ok_or_else(|| error("layout entry is missing"))?;
             pointer = self
                 .builder
-                .build_struct_gep(llvm_ty, pointer, physical, "drop.field.ptr")
+                .build_struct_gep(llvm_ty, pointer, physical, name)
                 .map_err(|error| self.err(error))?;
             if depth + 1 == path.len() {
                 return Ok((pointer, field.ty));
             }
             sid = match field.ty {
                 Ty::Struct(id) => id,
-                _ => return Err(self.err("DropField path crosses a non-struct field")),
+                _ => return Err(error("path crosses a non-struct field")),
             };
         }
-        Err(self.err("DropField path is incomplete"))
+        Err(error("path is incomplete"))
     }
 
     /// Drop one initialized, untaken result using the same canonical Drop plan as its caller.
@@ -27127,7 +27170,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
             return Ok(value);
         }
         let ptr = self.borrowed_place_ptr(place)?;
-        self.load_view_part(ptr, index, place.ty, name)
+        self.load_view_part(ptr, index, place.ty, name, ViewHeaderSource::Borrowed)
     }
 
     fn borrowed_sum_tag(
@@ -27231,7 +27274,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     && self.borrowed_length_header_ty(place.slot) == Some(place.ty)
                 {
                     let pointer = self.borrowed_place_ptr(place)?;
-                    self.load_uncached_borrowed_length_header(pointer, place.ty)?
+                    self.load_uncached_length_header(pointer, place.ty, ViewHeaderSource::Borrowed)?
                 } else {
                     let pointer = self.borrowed_place_ptr(place)?;
                     self.builder
@@ -41254,6 +41297,146 @@ fn main() -> i32 = 0
     }
 
     #[test]
+    fn search_result_projection_preserves_bounds_and_failure_edges() -> Result<(), CodegenError> {
+        let names: Vec<String> = [
+            "first", "last", "members", "other", "past", "empty", "dynamic", "stored", "missing",
+        ].into_iter().map(String::from).collect();
+        let program = mir(r#"
+pub fn first(text: str) -> str {
+  index := text.find(", ") else { return "" }
+  return text[0..index]
+}
+pub fn last(text: str) -> str {
+  index := text.rfind(":") else { return "" }
+  return text[index+1..text.len()]
+}
+pub fn members(text: str) -> str {
+  index := text.find_any("ab") else { return "" }
+  return text[0..index]
+}
+pub fn other(text: str, shorter: str) -> str {
+  index := text.find(":") else { return "" }
+  return shorter[0..index]
+}
+pub fn past(text: str) -> str {
+  index := text.find(":") else { return "" }
+  return text[0..index+2]
+}
+pub fn missing(text: str) -> i64 = text.rfind(".") else -1
+pub fn empty(text: str) -> str {
+  index := text.rfind("") else { return "" }
+  return text[0..index]
+}
+pub fn dynamic(text: str, needle: str) -> str {
+  index := text.rfind(needle) else { return "" }
+  return text[0..index]
+}
+pub fn stored(text: str) -> i64 {
+  pos := text.find("a")
+  return pos else 17
+}
+fn main() -> i32 = 0
+"#);
+        let emit = |optimized| emit_llvm_ir(
+            &program, &BuildTarget::Baseline, Profile::Release, optimized, &names, None,
+        );
+        let raw = emit(false)?;
+        for name in &names {
+            let body = function_body(&raw, name);
+            let Some(search) = body.lines().find(|line| line.contains("call ") && line.contains("@align_rt_str_")) else {
+                panic!("expected search call in {name}:\n{body}");
+            };
+            let general = matches!(name.as_str(), "empty" | "dynamic");
+            assert_eq!(search.contains("!range"), !general, "{body}");
+            let predicate = if general || matches!(name.as_str(), "stored" | "missing") {
+                "icmp sge i64 %strfind, 0"
+            } else {
+                "icmp ult i64 %strfind, %hl"
+            };
+            assert!(body.contains(predicate), "{body}");
+            assert!(!body.contains("@llvm.assume("), "{body}");
+            assert_eq!(body.contains("load i64, ptr %union.payload"), name == "stored", "{body}");
+        }
+        let llvm = emit(true)?;
+        for name in ["first", "last", "members", "other", "past"] {
+            let body = function_body(&llvm, name);
+            assert!(!body.contains("trunc i64 %strfind"), "{body}");
+            assert_eq!(body.contains("@align_rt_range_fail("), matches!(name, "other" | "past"), "{body}");
+            assert!(body.contains("@align_rt_utf8_boundary_fail("), "{body}");
+        }
+        let miss = function_body(&llvm, "missing");
+        assert!(miss.contains("ret i64 %strfind") && !miss.contains("llvm.smax"), "{miss}");
+        Ok(())
+    }
+
+    #[test]
+    fn string_predicate_accepts_a_borrowed_owned_payload() -> Result<(), CodegenError> {
+        let program = mir(r#"
+pub Record { label: Option<string> }
+pub fn nested(borrow row: Record, key: str) -> i64 = match row.label {
+  Some(value) => if value.starts_with(key) { value.find(key) else -1 } else { -2 },
+  None => -3,
+}
+fn main() -> i32 = 0
+"#);
+        let raw = emit_llvm_ir(
+            &program, &BuildTarget::Baseline, Profile::Release, false, &["nested".into()], None,
+        )?;
+        let body = function_body(&raw, "nested");
+        assert!(body.contains("@align_rt_str_starts_with(") && body.contains("@align_rt_str_find("));
+        Ok(())
+    }
+
+    #[test]
+    fn integer_option_projection_rejects_malformed_types() {
+        let source = r#"
+pub fn find(text: str) -> i64 = text.find(",") else 99
+pub fn checked(a: i64, b: i64) -> i64 = a.checked_add(b) else 0
+fn main() -> i32 = 0
+"#;
+        for fault in [
+            "needle", "haystack", "search kind", "search result", "tag input", "unwrap",
+            "arithmetic input", "arithmetic mode", "arithmetic result",
+        ] {
+            let mut program = mir(source);
+            let mut changed = false;
+            'functions: for function in &mut program.fns {
+                for stmt in function.blocks.iter_mut().flat_map(|block| &mut block.stmts) {
+                    let Stmt::Let(id, value) = stmt else { continue };
+                    match (fault, value) {
+                        ("needle", Rvalue::StrPredicate { needle, .. }) =>
+                            *needle = Operand::Const(Const::Int(0, Ty::Str)),
+                        ("haystack", Rvalue::StrPredicate { haystack, .. }) =>
+                            *haystack = Operand::Const(Const::Bool(false)),
+                        ("search kind", Rvalue::StrPredicate { kind, .. }) =>
+                            *kind = align_sema::hir::StrPredKind::Contains,
+                        ("tag input", Rvalue::OptionIsSome(input)) =>
+                            *input = Operand::Const(Const::Bool(true)),
+                        ("arithmetic mode", Rvalue::IntArith { mode, .. }) =>
+                            *mode = align_sema::ArithMode::Saturating,
+                        ("arithmetic input", Rvalue::IntArith { a, .. }) =>
+                            *a = Operand::Const(Const::Bool(true)),
+                        ("unwrap", Rvalue::OptionUnwrap(_)) =>
+                            function.value_tys[*id as usize] = Ty::Bool,
+                        ("search result", Rvalue::StrPredicate { .. })
+                        | ("arithmetic result", Rvalue::IntArith { .. }) =>
+                            function.value_tys[*id as usize] = Ty::Option(Scalar::Bool),
+                        _ => continue,
+                    }
+                    changed = true;
+                    break 'functions;
+                }
+            }
+            assert!(changed, "{fault}");
+            let result = emit_llvm_ir(
+                &program, &BuildTarget::Baseline, Profile::Release, false,
+                &["find".to_string(), "checked".to_string()], None,
+            );
+            assert!(result.is_err(), "accepted {fault}");
+        }
+    }
+
+    #[test]
     fn conditional_option_joins_promote_scalar_results() -> Result<(), CodegenError> {
         let mut source = String::from(
             "pub fn first(text: str, needle: str) -> i64 = text.find(needle) else -1\n\
@@ -41275,6 +41458,14 @@ fn main() -> i32 = 0
         }
         source.push_str("fn main() -> i32 = 0\n");
         let program = mir(&source);
+        let raw = emit_llvm_ir(
+            &program, &BuildTarget::Baseline, Profile::Release, false, &names, None,
+        )?;
+        for name in names.iter().filter(|name| name.starts_with("checked_")) {
+            let body = function_body(&raw, name);
+            assert!(body.contains("checked.value = freeze i"), "{body}");
+            assert!(!body.contains("ptr %union.read"), "{body}");
+        }
         let llvm = emit_llvm_ir(
             &program, &BuildTarget::Baseline, Profile::Release, true, &names, None,
         )?;

@@ -2975,6 +2975,67 @@ fn str_find_then_slice_splits_key_value() {
 }
 
 #[test]
+#[cfg(unix)]
+fn str_find_slice_preserves_search_boundaries() {
+    use std::os::unix::process::ExitStatusExt;
+
+    owned_fixture::run("str_find_slice_preserves_search_boundaries", |stage| {
+        if !backend_available() {
+            return;
+        }
+        // One release executable, with runtime inputs for the haystack and the shorter view.
+        // The delimiter set is four bytes, but the matched scalar occupies only three.
+        let src = r#"fn main(args: array<str>) -> Result<(), Error> {
+  mode := args[1]
+  text := args[2]
+  other := args[3]
+  sep := text.rfind(":") else { return Ok(()) }
+  if mode == "other" { print(other[..sep]); return Ok(()) }
+  hit := text.find("界") else { return Ok(()) }
+  if mode == "overrun" { print(text[..hit + 4]); return Ok(()) }
+  scalar := text.find_any("x界") else { return Ok(()) }
+  if mode == "set-width" { print(text[..scalar + 4]); return Ok(()) }
+  if mode == "split" { print(text[scalar + 1..]); return Ok(()) }
+  miss := text.find("!") else -1
+  if mode == "miss" { print(text[..miss]); return Ok(()) }
+  fallback := text.find_any("!") else 2
+  end := text.rfind("") else { return Ok(()) }
+  print(text[..sep])
+  print(text[hit + 3..].len())
+  print(text[scalar..])
+  print(text[miss + 1..])
+  print(text[..fallback])
+  print(text[end..].len())
+  return Ok(())
+}
+"#;
+        let program = build_exe("str-find-slice-bounds", src);
+        let run = |mode: &str| {
+            std::process::Command::new(&program.exe)
+                .args([mode, "a:b:界", "x"])
+                .current_dir(stage)
+                .output()
+                .expect("run search slice fixture")
+        };
+        let out = run("valid");
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, "a:b\n0\n界\na:b:界\na:\n0\n".as_bytes());
+        for (mode, diagnostic) in [
+            ("other", "0..3 is not within length 1"),
+            ("overrun", "0..8 is not within length 7"),
+            ("set-width", "0..8 is not within length 7"),
+            ("split", "index 5 is not a UTF-8 boundary within length 7"),
+            ("miss", "0..-1 is not within length 7"),
+        ] {
+            let out = run(mode);
+            assert_eq!(out.status.signal(), Some(libc::SIGABRT), "{mode}: {out:?}");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.contains(diagnostic), "{mode}: {err}");
+        }
+    });
+}
+
+#[test]
 fn str_find_on_owned_string() {
     if !backend_available() {
         return;
