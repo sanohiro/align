@@ -7616,13 +7616,19 @@ unsafe fn validate_utf8_avx2(input: &[u8]) -> bool {
 
 /// AArch64 baseline NEON. Classify 64 bytes together and check non-ASCII blocks
 /// in four lanes of 16 bytes, carrying the last vector across block boundaries.
+/// Report the first failing block start, including the possibly empty final
+/// tail for an incomplete scalar. This offset need not be a scalar boundary.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 #[inline(never)]
-unsafe fn validate_utf8_neon(input: &[u8]) -> bool {
+unsafe fn check_utf8_neon<R>(input: &[u8], valid: R, fail: impl FnOnce(usize) -> R) -> R {
     use core::arch::aarch64::*;
     let Some(last) = input.last_chunk::<32>() else {
-        return input.is_ascii() || validate_utf8_scalar(input);
+        return if input.is_ascii() || validate_utf8_scalar(input) {
+            valid
+        } else {
+            fail(0)
+        };
     };
     let b1h = unsafe { vld1q_u8(utf8_tbl::B1H.as_ptr()) };
     let b1l = unsafe { vld1q_u8(utf8_tbl::B1L.as_ptr()) };
@@ -7651,7 +7657,7 @@ unsafe fn validate_utf8_neon(input: &[u8]) -> bool {
 
     let (blocks, tail) = input.as_chunks::<64>();
     let mut prev = vdupq_n_u8(0);
-    for block in blocks {
+    for (index, block) in blocks.iter().enumerate() {
         // Four adjacent vectors cover exactly one complete 64-byte block.
         let uint8x16x4_t(a, b, c, d) = unsafe { vld1q_u8_x4(block.as_ptr()) };
         let high = vmaxvq_u8(vmaxq_u8(vmaxq_u8(a, b), vmaxq_u8(c, d)));
@@ -7659,7 +7665,7 @@ unsafe fn validate_utf8_neon(input: &[u8]) -> bool {
             // ASCII cannot complete a character from the preceding block.
             vqsubq_u8(prev, inc_max)
         } else if high > 0xf4 {
-            return false;
+            return fail(index * 64);
         } else {
             vorrq_u8(
                 vorrq_u8(block_err(a, prev), block_err(b, a)),
@@ -7667,7 +7673,7 @@ unsafe fn validate_utf8_neon(input: &[u8]) -> bool {
             )
         };
         if vmaxvq_u8(error) != 0 {
-            return false;
+            return fail(index * 64);
         }
         prev = d;
     }
@@ -7690,7 +7696,18 @@ unsafe fn validate_utf8_neon(input: &[u8]) -> bool {
         err = vorrq_u8(err, block_err(cur, before));
         prev = cur;
     }
-    vmaxvq_u8(vorrq_u8(err, vqsubq_u8(prev, inc_max))) == 0
+    if vmaxvq_u8(vorrq_u8(err, vqsubq_u8(prev, inc_max))) == 0 {
+        valid
+    } else {
+        fail(input.len() - tail.len())
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn validate_utf8_neon(input: &[u8]) -> bool {
+    unsafe { check_utf8_neon(input, true, |_| false) }
 }
 
 /// Validate UTF-8 before publishing a string view (draft §7/§12).
@@ -14353,12 +14370,50 @@ fn utf8_lossy_parts(mut data: &[u8], mut emit: impl FnMut(&[u8])) {
     }
 }
 
-/// Reuse the first validation error for this exact input, then visit its remaining suffix.
-fn utf8_lossy_after_error(data: &[u8], error: core::str::Utf8Error, mut emit: impl FnMut(&[u8])) {
-    let (valid, rest) = data.split_at(error.valid_up_to());
-    emit(valid);
+/// Split at the first maximal ill-formed subpart, omitting its bytes.
+/// A valid input has no split. Both output runs borrow the same input.
+#[inline(always)]
+fn utf8_lossy_split(data: &[u8]) -> Option<(&[u8], &[u8])> {
+    #[cfg(target_arch = "aarch64")]
+    let start = if data.len() >= 128 {
+        // SAFETY: NEON is part of the supported AArch64 baseline.
+        let block = unsafe { check_utf8_neon(data, None, Some) }?;
+        // A lead byte in the previous block can first fail in this one,
+        // including at EOF. Revisit the scalar containing the preceding
+        // byte. The prefix before that scalar passed every check.
+        let mut start = block.saturating_sub(1);
+        while start > 0 && data[start] & 0xc0 == 0x80 {
+            start -= 1;
+        }
+        start
+    } else {
+        0
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    let start = 0;
+    let error = core::str::from_utf8(&data[start..]).err()?;
+    let (clean, rest) = data.split_at(start + error.valid_up_to());
+    Some((clean, &rest[error.error_len().unwrap_or(rest.len())..]))
+}
+
+fn utf8_lossy_after_error((clean, mut suffix): (&[u8], &[u8]), mut emit: impl FnMut(&[u8])) {
+    emit(clean);
     emit(b"\xef\xbf\xbd");
-    utf8_lossy_parts(&rest[error.error_len().unwrap_or(rest.len())..], emit);
+    // One isolated error can leave a long valid suffix. Try the vector
+    // path once more without repeated setup on dense malformed runs.
+    if cfg!(target_arch = "aarch64")
+        && suffix.len() >= 128
+        && !matches!(suffix[0], 0x80..=0xc1 | 0xf5..=0xff)
+    {
+        let Some((next, tail)) = utf8_lossy_split(suffix) else {
+            emit(suffix);
+            return;
+        };
+        emit(next);
+        emit(b"\xef\xbf\xbd");
+        suffix = tail;
+    }
+    utf8_lossy_parts(suffix, emit);
 }
 
 /// UTF-8 maximal-subpart replacement, returned as independently owned text.
@@ -14367,20 +14422,20 @@ fn utf8_lossy_after_error(data: &[u8], error: core::str::Utf8Error, mut emit: im
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_utf8_decode_lossy(ptr: *const u8, len: i64) -> AlignStr {
     let data=unsafe { bytes_view(ptr,len) };
-    let validated = core::str::from_utf8(data).map(|_| ());
+    let split = utf8_lossy_split(data);
     let mut count=Some(data.len());
-    if let Err(error) = validated {
+    if let Some(parts) = split {
         count=Some(0usize);
-        utf8_lossy_after_error(data,error,|part| { count=count.and_then(|n| n.checked_add(part.len())); });
+        utf8_lossy_after_error(parts,|part| { count=count.and_then(|n| n.checked_add(part.len())); });
     }
     let Some(count)=count.filter(|n| *n <= isize::MAX.unsigned_abs() && i64::try_from(*n).is_ok()) else { align_rt_alloc_size_fail(); };
     unsafe { owned_str_exact(count,|out| {
-        let Err(error) = validated else {
+        let Some(parts) = split else {
             for (destination, byte) in out.iter_mut().zip(data) { destination.write(*byte); }
             return;
         };
         let mut offset=0;
-        utf8_lossy_after_error(data,error,|part| {
+        utf8_lossy_after_error(parts,|part| {
             for (destination,byte) in out[offset..][..part.len()].iter_mut().zip(part) { destination.write(*byte); }
             offset+=part.len();
         });
