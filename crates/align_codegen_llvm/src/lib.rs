@@ -10604,6 +10604,12 @@ fn codec_load_needs_swap(bit_width: u32, byte_ordering: ByteOrdering) -> bool {
     bit_width > 8 && byte_ordering == ByteOrdering::BigEndian
 }
 
+/// Largest valid logical count. A zero stride still rejects negative counts.
+fn allocation_count_limit(stride: u64) -> u64 {
+    let max_bytes = i64::MAX.unsigned_abs();
+    max_bytes.checked_div(stride).unwrap_or(max_bytes)
+}
+
 impl<'c, 'a> FnGen<'c, 'a> {
     fn err(&self, e: impl std::fmt::Display) -> CodegenError {
         CodegenError::Lowering(e.to_string())
@@ -11410,27 +11416,24 @@ impl<'c, 'a> FnGen<'c, 'a> {
         Ok(self.builder.build_select(valid, count, zero, "chunks.count.selected").map_err(|e| self.err(e))?.into_int_value())
     }
 
-    /// Checked non-negative `a * b` for an allocator byte count. `umul.with.overflow` catches the
-    /// full-width wrap; the signed-negative checks reject a negative logical count and a product
-    /// above `i64::MAX`, which the signed allocator ABI would otherwise interpret as non-positive.
+    /// Only a nonnegative count up to the signed byte limit divided by the target
+    /// stride can fit. Interpreting a negative count as unsigned rejects it too.
     fn checked_allocation_mul(
         &self,
-        a: inkwell::values::IntValue<'c>,
-        b: inkwell::values::IntValue<'c>,
+        count: inkwell::values::IntValue<'c>,
+        stride: u64,
         name: &str,
     ) -> Result<inkwell::values::IntValue<'c>, CodegenError> {
-        let ty = a.get_type();
-        let agg = self
-            .call_overflow_intrinsic("llvm.umul.with.overflow", ty, a, b)?
-            .into_struct_value();
-        let product = self.builder.build_extract_value(agg, 0, name).map_err(|e| self.err(e))?.into_int_value();
-        let overflow = self.builder.build_extract_value(agg, 1, "alloc.mul.overflow").map_err(|e| self.err(e))?.into_int_value();
-        let a_negative = self.builder.build_int_compare(IntPredicate::SLT, a, ty.const_zero(), "alloc.count.negative").map_err(|e| self.err(e))?;
-        let product_negative = self.builder.build_int_compare(IntPredicate::SLT, product, ty.const_zero(), "alloc.product.negative").map_err(|e| self.err(e))?;
-        let invalid = self.builder.build_or(overflow, a_negative, "alloc.mul.invalid").map_err(|e| self.err(e))?;
-        let invalid = self.builder.build_or(invalid, product_negative, "alloc.mul.invalid").map_err(|e| self.err(e))?;
+        let ty = count.get_type();
+        if ty.get_bit_width() != 64 {
+            return Err(self.err("allocation count must be an i64"));
+        }
+        let limit = ty.const_int(allocation_count_limit(stride), false);
+        let invalid = self.builder
+            .build_int_compare(IntPredicate::UGT, count, limit, "alloc.count.too.large")
+            .map_err(|e| self.err(e))?;
         self.guard_allocation_size(invalid)?;
-        Ok(product)
+        self.builder.build_int_mul(count, ty.const_int(stride, false), name).map_err(|e| self.err(e))
     }
 
     /// Checked addition for an allocator byte count, including the alignment bump. Inputs are
@@ -11468,7 +11471,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
         let ty = len.get_type();
         let mut off = ty.const_zero();
         for j in 1..=field {
-            let adv = self.checked_allocation_mul(len, ty.const_int(sizes[j - 1], false), "coladv")?;
+            let adv = self.checked_allocation_mul(len, sizes[j - 1], "coladv")?;
             let sum = self.checked_allocation_add(off, adv, "colend")?;
             let align = sizes[j];
             off = if align > 1 {
@@ -15913,7 +15916,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 // not necessarily a power of two, so it cannot double as an allocator alignment).
                 let i64t = self.ctx.i64_type();
                 let elem_ty = self.llvm_type(*elem);
-                let elem_bytes = i64t.const_int(self.element_allocation_size(elem_ty), false);
+                let elem_bytes = self.element_allocation_size(elem_ty);
                 let elem_align = i64t.const_int(self.target_data.get_abi_alignment(&elem_ty) as u64, false);
                 let count_v = self.operand(count)?.into_int_value();
                 let bytes = self.checked_allocation_mul(count_v, elem_bytes, "bytes")?;
@@ -15926,8 +15929,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
             }
             Rvalue::HeapAllocBuf { count, elem } => {
                 // bytes = count * sizeof(elem); heap-allocate (freed by a later Drop).
-                let i64t = self.ctx.i64_type();
-                let elem_bytes = i64t.const_int(self.element_allocation_size(self.llvm_type(*elem)), false);
+                let elem_bytes = self.element_allocation_size(self.llvm_type(*elem));
                 let count_v = self.operand(count)?.into_int_value();
                 let bytes = self.checked_allocation_mul(count_v, elem_bytes, "bytes")?;
                 self.builder
@@ -15948,7 +15950,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 let last = sizes.len().checked_sub(1).ok_or_else(|| self.err("empty soa struct"))?;
                 let i64t = self.ctx.i64_type();
                 let last_off = self.soa_allocation_column_offset(len_v, &sizes, last)?;
-                let last_bytes = self.checked_allocation_mul(len_v, i64t.const_int(sizes[last], false), "lastcol")?;
+                let last_bytes = self.checked_allocation_mul(len_v, sizes[last], "lastcol")?;
                 let total = self.checked_allocation_add(last_off, last_bytes, "soabytes")?;
                 let max_align = sizes.iter().copied().max().unwrap_or(1);
                 self.builder
@@ -40548,7 +40550,7 @@ fn main() -> i32 = 0
         structs: Vec<StructDef>,
         optimized: bool,
         count_arg: bool,
-    ) -> String {
+    ) -> Result<String, CodegenError> {
         let mut program = Program::default();
         program.fns = vec![Function {
                 name: program_call(if count_arg { "allocation_probe" } else { "main" }),
@@ -40578,7 +40580,7 @@ fn main() -> i32 = 0
                 available_externally: false,
             }];
         program.structs = structs;
-        emit_llvm_ir(&program, &BuildTarget::Baseline, Profile::Release, optimized, &[], None).unwrap()
+        emit_llvm_ir(&program, &BuildTarget::Baseline, Profile::Release, optimized, &[], None)
     }
 
     fn function_body<'a>(ir: &'a str, name: &str) -> &'a str {
@@ -40701,23 +40703,47 @@ fn main() -> i32 = 0
     }
 
     #[test]
-    fn dynamic_allocation_sizes_are_checked_before_allocator_calls() {
+    fn allocation_count_limits_match_full_precision_products() {
+        let max = i64::MAX.unsigned_abs();
+        for stride in [0, 1, 2, 3, 4, 8, 16, 24, 64, max - 1, max, max + 1, u64::MAX] {
+            let limit = allocation_count_limit(stride);
+            for count in [0, 1, limit.saturating_sub(1), limit, limit.saturating_add(1), max, max + 1, u64::MAX] {
+                let valid = count <= max && u128::from(count) * u128::from(stride) <= u128::from(max);
+                assert_eq!(count <= limit, valid, "count bits {count}, stride {stride}");
+            }
+        }
+    }
+
+    #[test]
+    fn dynamic_allocation_sizes_are_checked_before_allocator_calls() -> Result<(), CodegenError> {
         let i64_ty = Ty::Int(IntTy { bits: 64, signed: true });
+        let malformed = allocation_case_ir(
+            Rvalue::HeapAllocBuf {
+                count: Operand::Const(Const::Int(3, Ty::Int(IntTy { bits: 32, signed: true }))),
+                elem: Ty::Str,
+            },
+            Ty::Box(Scalar::Str),
+            vec![],
+            false,
+            false,
+        );
+        assert!(matches!(malformed, Err(CodegenError::Lowering(_))));
         let dynamic = allocation_case_ir(
             Rvalue::HeapAllocBuf { count: Operand::Arg(0), elem: Ty::Str },
             Ty::Box(Scalar::Str),
             vec![],
             false,
             true,
-        );
-        assert!(dynamic.contains("@llvm.umul.with.overflow.i64"), "missing checked multiply:\n{dynamic}");
-        assert!(dynamic.contains("icmp slt i64 %0, 0"), "missing negative-count guard:\n{dynamic}");
+        )?;
+        let check = "icmp ugt i64 %0, 576460752303423487";
+        assert!(dynamic.contains(check), "missing unsigned limit for a 16-byte element:\n{dynamic}");
+        assert!(dynamic.contains("mul i64 %0, 16"), "wrong target stride:\n{dynamic}");
         assert!(dynamic.contains("@align_rt_alloc_size_fail"), "missing cold allocation failure:\n{dynamic}");
 
         let arena = arena_allocation_case_ir();
         let arena_name = encoded_program_symbol(&program_call("arena_allocation_probe"));
         let arena_body = function_body(&arena, &arena_name);
-        assert!(arena_body.contains("@llvm.umul.with.overflow.i64"), "arena allocation lacks checked multiply:\n{arena_body}");
+        assert!(arena_body.contains(check), "arena allocation lacks checked multiply:\n{arena_body}");
         assert!(arena_body.contains("@align_rt_alloc_size_fail"), "arena allocation lacks overflow failure:\n{arena_body}");
 
         let fit = i64::MAX as i128 / 16;
@@ -40727,7 +40753,7 @@ fn main() -> i32 = 0
             vec![],
             true,
             false,
-        );
+        )?;
         let fit_body = function_body(&fit_ir, "main");
         assert!(fit_body.contains("@align_rt_alloc(i64 9223372036854775792)"), "largest fitting str allocation changed:\n{fit_body}");
         assert!(!fit_body.contains("@align_rt_alloc_size_fail"), "largest fitting count must not fail:\n{fit_body}");
@@ -40738,7 +40764,7 @@ fn main() -> i32 = 0
             vec![],
             true,
             false,
-        );
+        )?;
         assert!(function_body(&over_ir, "main").contains("@align_rt_alloc_size_fail"), "one-over-limit must fail:\n{over_ir}");
 
         for count in [-1i128, 0] {
@@ -40748,7 +40774,7 @@ fn main() -> i32 = 0
                 vec![],
                 true,
                 false,
-            );
+            )?;
             let body = function_body(&out, "main");
             if count < 0 {
                 assert!(body.contains("@align_rt_alloc_size_fail"), "negative count must fail:\n{body}");
@@ -40769,7 +40795,10 @@ fn main() -> i32 = 0
         };
         let soa_dynamic = soa_allocation_case_ir(Operand::Arg(0), row.clone(), false);
         let soa_dynamic_body = function_body(&soa_dynamic, "soa_allocation_probe");
-        assert_eq!(soa_dynamic_body.matches("@llvm.umul.with.overflow.i64").count(), 2, "SoA allocation must check both column products:\n{soa_dynamic_body}");
+        for limit in [i64::MAX, i64::MAX / 8] {
+            assert!(soa_dynamic_body.contains(&format!("icmp ugt i64 %0, {limit}")),
+                "SoA allocation must check both column products:\n{soa_dynamic_body}");
+        }
         assert_eq!(soa_dynamic_body.matches("@llvm.uadd.with.overflow.i64").count(), 3, "SoA allocation must check column end, alignment bump, and total size:\n{soa_dynamic_body}");
 
         let soa = soa_allocation_case_ir(
@@ -40778,6 +40807,7 @@ fn main() -> i32 = 0
             true,
         );
         assert!(function_body(&soa, "main").contains("@align_rt_alloc_size_fail"), "SoA alignment bump overflow must fail:\n{soa}");
+        Ok(())
     }
 
     #[test]

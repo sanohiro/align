@@ -35,3 +35,56 @@ At LLM `6958b50e`, the standalone `residency_sim` module has 203 direct
 IR bounds failures before and 99 after direct collection. Its runtime
 builder push sites fall from 63 to 20. Standalone counts do not measure
 the linked product’s complete sign-test target.
+
+## Allocation-product guard extension
+
+On the historical simulator, direct collection alone removed 104 optimized
+IR bounds failures but added five arm64 bit-63 test branches. LLVM kept
+both an unsigned overflow guard and a signed result guard on the same
+allocation. Every producer of this checked product already supplies a
+constant target-layout stride, enabling one equivalent limit comparison.
+
+| Boundary | Decision and owner |
+| --- | --- |
+| Admissible inputs | At the existing LLVM allocation-size helper, receive the original i64 count and a u64 target stride. Reject a malformed count width. Keep all earlier evaluation, MIR guards, heap, arena, SoA, alignment and ownership decisions. No new source, MIR, ABI, profile or cache inputs. |
+| Limit proof | Compare the i64 bit pattern as unsigned against `floor(i64::MAX / stride)` for positive strides, or `i64::MAX` if zero. All negative counts have the high bit set and fail in either case. At zero stride every nonnegative count has product zero. For all larger strides the test is precisely equivalent to representability of the nonnegative product in signed i64, including a stride exceeding i64::MAX where only zero fits. Use no runtime division or unchecked assumption. Only multiply on the success edge. Codegen `dynamic_allocation_sizes_are_checked_before_allocator_calls` owns limit, one-over, zero, negative, size-16, arena and SoA. A direct limit-table test compares the predicate with widened u128 products at both sides of each boundary. |
+| Scope | Replace only allocation products. Keep checked SoA column ends, padding and total addition, dynamic virtual chunk offsets, byte-view conversion, user arithmetic, and the existing failure hook and location. The driver `par_map_over_padded_aos_uses_abi_stride` checks the exact folded byte count. Other `par_map` and `runway_a2_binary_codec` owners continue to pin independent overflow intrinsics. No changes to drops, moves, serialization, return, monomorphization or caller guards. Whole programs, cached objects and ThinLTO use the same lowering. Compiler identity separates artifacts. |
+| Measurement | Recount direct calls and arm64 sign-test branches in the same old and current source modules. Retain the native boundary probes above. |
+
+### Joint qualification
+
+Compare `5b0cf37a` with direct collection, the limit guard and Plan285 on
+Apple M1, LLVM 22.1.8, release profile and baseline CPU. The two exported
+fill callers shrink from 508 to 480 bytes of arm64 text. The store loop
+uses paired NEON stores. In a separate fixture the last-index caller
+after an explicit positive length check loses its bounds failure. An
+arbitrary index still has one.
+The native fault probe reached the allocation hook with
+`8 * floor(i64::MAX / 8)` bytes and failed before allocation at the next
+count. A separate arithmetic probe compared the old and new predicates
+over 90,117 cases including signed extremes, zero and u64::MAX strides.
+
+Median thread CPU ns for a fill, checked sum and release, nine alternating
+pairs, `floor(16,000,000 / cells)` calls per sample, matching checksums.
+These are focused kernel observations under concurrent builds.
+
+| Cells | Before | After |
+| ---: | ---: | ---: |
+| 134 | 940.77 | 68.73 |
+| 1,024 | 4,232.41 | 352.81 |
+| 131,072 | 409,882.52 | 45,812.50 |
+
+For LLM R109, compile the listed module as the entry point with
+`emit-llvm --stage optimized --profile release --target-cpu baseline`.
+Count direct bounds failure calls and signed i64 less-than-zero comparisons
+in Align functions. Separately count arm64 branch-and-link instructions
+to the bounds failure and bit-63 test branches after `llc -mcpu=generic`.
+Inlining, shared failure blocks and numerous other uses of sign tests
+make the counts distinct. No consumer source changes.
+
+| LLM and module | IR bounds | IR signed zero | arm64 bounds calls | arm64 bit 63 |
+| --- | ---: | ---: | ---: | ---: |
+| `6958b50e` residency_sim | 203 → 99 | 26 → 20 | 149 → 64 | 29 → 21 |
+| `525be941` residency_sim | 190 → 110 | 25 → 19 | 129 → 68 | 28 → 20 |
+| `6958b50e` expert_trace | 63 → 52 | 45 → 35 | 32 → 23 | 78 → 68 |
+| `525be941` expert_trace | 63 → 52 | 45 → 35 | 32 → 23 | 78 → 68 |
