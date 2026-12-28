@@ -388,11 +388,14 @@ fn validate_cdata(bytes: &[u8], start: usize, end: usize) -> bool {
     true
 }
 
+// Share the vector search between document admission, events and CDATA getters.
+#[inline(never)]
+fn find_byte(needle: u8, bytes: &[u8]) -> Option<usize> {
+    memchr::memchr(needle, bytes)
+}
+
 fn scan_ordinary_end(bytes: &[u8], start: usize) -> usize {
-    bytes[start..]
-        .iter()
-        .position(|byte| *byte == b'<')
-        .map_or(bytes.len(), |offset| start + offset)
+    find_byte(b'<', &bytes[start..]).map_or(bytes.len(), |offset| start + offset)
 }
 
 fn parse_comment(bytes: &[u8], start: usize) -> Option<usize> {
@@ -725,6 +728,33 @@ fn validate_document(bytes: &[u8]) -> bool {
     seen_root && root_done && depth == 0
 }
 
+// Both passes have handled the first byte's mode-specific escapes. Search
+// after it so a run always advances. ASCII delimiters cannot split a scalar.
+#[inline]
+fn literal_len(raw: &[u8], mode: DecodeMode) -> Option<usize> {
+    let (&first, rest) = raw.split_first()?;
+    // Avoid search and decoder setup for isolated ASCII between escapes.
+    if first.is_ascii() && matches!(rest.first(), None | Some(b'&' | b'\r' | b'\n' | b'\t')) {
+        return Some(1);
+    }
+    literal_run(raw, mode)
+}
+
+#[inline(never)]
+fn literal_run(raw: &[u8], mode: DecodeMode) -> Option<usize> {
+    let rest = raw.get(1..)?;
+    let stop = match mode {
+        DecodeMode::Ordinary => memchr::memchr2(b'&', b'\r', rest),
+        DecodeMode::Cdata => find_byte(b'\r', rest),
+        DecodeMode::Attribute => rest
+            .iter()
+            .position(|b| matches!(b, b'&' | b'\r' | b'\n' | b'\t')),
+    };
+    let len = 1 + stop.unwrap_or(rest.len());
+    core::str::from_utf8(&raw[..len]).ok()?;
+    Some(len)
+}
+
 fn normalized_len(raw: &[u8], mode: DecodeMode) -> Option<usize> {
     #[cfg(test)]
     XML_WORK.with(|work| work.set_normalize_passes(work.normalize_passes() + 1));
@@ -750,9 +780,9 @@ fn normalized_len(raw: &[u8], mode: DecodeMode) -> Option<usize> {
             output = output.checked_add(1)?;
             continue;
         }
-        let (ch, next) = next_char(raw, pos)?;
-        output = output.checked_add(ch.len_utf8())?;
-        pos = next;
+        let count = literal_len(&raw[pos..], mode)?;
+        output = output.checked_add(count)?;
+        pos += count;
     }
     Some(output)
 }
@@ -805,16 +835,15 @@ fn normalize_into(raw: &[u8], mode: DecodeMode, output: &mut [u8], expected_len:
             pos += 1;
             continue;
         }
-        let Some((_, next)) = next_char(raw, pos) else {
+        let Some(count) = literal_len(&raw[pos..], mode) else {
             return false;
         };
-        let count = next - pos;
         if written.checked_add(count).is_none_or(|end| end > output.len()) {
             return false;
         }
-        output[written..written + count].copy_from_slice(&raw[pos..next]);
+        output[written..written + count].copy_from_slice(&raw[pos..pos + count]);
         written += count;
-        pos = next;
+        pos += count;
     }
     written == output.len()
 }
@@ -1570,6 +1599,40 @@ mod tests {
         }
         for source in ["<a>\0</a>", "<a x='\x01'/>", "<a><!--\x0b--></a>", "<a><![CDATA[\x1f]]></a>"] {
             unsafe { assert_eq!(parse(source.as_bytes()), Err(-1), "{source:?}") };
+        }
+    }
+
+    #[test]
+    fn literal_runs_are_checked_in_both_normalization_passes() {
+        let run = "abc雪é".repeat(17);
+        let input = format!("{run}\t{run}\n{run}\r\n{run}&amp;&#9;&#10;&#13;{run}\r");
+        for (mode, expected) in [
+            (
+                DecodeMode::Ordinary,
+                format!("{run}\t{run}\n{run}\n{run}&\t\n\r{run}\n"),
+            ),
+            (
+                DecodeMode::Cdata,
+                format!("{run}\t{run}\n{run}\n{run}&amp;&#9;&#10;&#13;{run}\n"),
+            ),
+            (
+                DecodeMode::Attribute,
+                format!("{run} {run} {run} {run}&\t\n\r{run} "),
+            ),
+        ] {
+            let len = expected.len();
+            let mut output = vec![0; len];
+            assert_eq!(normalized_len(input.as_bytes(), mode), Some(len));
+            assert!(normalize_into(input.as_bytes(), mode, &mut output, len));
+            assert_eq!(output, expected.as_bytes());
+            assert!(!normalize_into(input.as_bytes(), mode, &mut output[..8], 8));
+
+            for suffix in [&b"\r\x80\r"[..], b"\xe0\x80\x80", b"\xc2\r"] {
+                let malformed = [run.as_bytes(), suffix].concat();
+                let n = malformed.len();
+                assert_eq!(normalized_len(&malformed, mode), None);
+                assert!(!normalize_into(&malformed, mode, &mut output[..n], n));
+            }
         }
     }
 
