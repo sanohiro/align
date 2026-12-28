@@ -5467,19 +5467,16 @@ struct DecodeCtx<'a, D: FieldDst> {
     arena: *mut Arena,
 }
 
-/// Write field `d`'s value into `dst` during the index-driven (Mison-style) decode. `k` is the
-/// colon's position in the structural index `idx`; a `str` value's delimiter quotes are
-/// `idx[k+1]`/`idx[k+2]`, a scalar is parsed from the first non-space byte after the `:`. `fi` is the
-/// field's descriptor index (used by SoA to pick its column). Matches [`parse_object`]'s per-kind
-/// writes exactly.
+/// Decode the value after the record-level colon at byte offset `colon`.
+/// The descriptor index `fi` selects the SoA column. Field writes match
+/// [`parse_object`] for both destinations.
 ///
 /// # Safety
 /// `dst` must resolve to `width` writable bytes for the field.
 #[inline]
 unsafe fn write_field_indexed<D: FieldDst>(
     src: &[u8],
-    idx: &[u32],
-    k: usize,
+    colon: usize,
     fi: usize,
     d: &JsonField,
     dst: &D,
@@ -5488,7 +5485,6 @@ unsafe fn write_field_indexed<D: FieldDst>(
     let kind = (d.tag >> 8) & 0xff;
     let width = field_width(d, kind)?;
     let p = unsafe { dst.field_ptr(fi, d, width)? };
-    let colon = idx[k] as usize;
     // `None` is the speculation mode: it must not publish an arena allocation before fallback has
     // confirmed the complete record. `Some(null)` remains a real decode with no caller arena and
     // therefore rejects selected escaped strings in `write_value`.
@@ -5511,55 +5507,60 @@ unsafe fn write_field_indexed<D: FieldDst>(
     matches!(vp.peek(), Some(b',' | b'}')).then_some(())
 }
 
-/// Mison **speculation** fast path: the record's colon count matched the learned pattern, so for each
-/// declared field at its learned ordinal, **verify** the key (a byte compare) and write the value —
-/// no `find_field` hashing, and the unqueried fields' *values* are never parsed. Returns `false` on
-/// any key mismatch (the caller then falls back); a partial write is harmless (the fallback overwrites
-/// the slot or errors). `rec_cols[o]` is the index position of the record's o-th colon; `pat_field[o]`
-/// is the declared field at ordinal `o`, or `-1` for an unqueried position.
+// Ordinal prediction borrows key spellings from the immutable input.
+// Only full semantic lookup in fallback can establish a skipped key.
+enum LearnedKey<'a> {
+    Declared(usize),
+    Skipped(&'a [u8]),
+}
+
+/// Verify each predicted ordinal before writing its value. A projected
+/// position can become a declared key (including a duplicate). Identical
+/// raw spellings are still undeclared. On drift, check the whole key
+/// semantically and let fallback handle declared hits or malformed keys.
 ///
-/// **Duplicate-key soundness (the strict `json.decode` contract, `docs/open-questions.md`):** at a
-/// queried ordinal a duplicated declared field displaces some declared field and trips its key verify
-/// → fallback → error, so those are already caught. The one gap was an *unqueried* position: the
-/// pattern learned it from an undeclared key, but a later record can put a **declared** field name
-/// there — a duplicate of the field already written at its own ordinal — which the strict contract
-/// must reject. So an unqueried position is not skipped blindly: its key is delimited and checked
-/// against the declared set, and on a declared hit (or a key that can't be cleanly delimited, which
-/// the fallback also rejects) speculation returns `false` so [`json_fallback`] surfaces it as a decode
-/// error. The projection win is preserved — an ordinary undeclared key delimits cleanly and
-/// `find_field` returns `None` (one PHF probe into an empty/mismatched slot), so the fast path
-/// continues without parsing that field's value.
+/// A failed prediction can have written earlier fields. The AoS caller
+/// drops partial owners before fallback reuses the row.
 ///
 /// # Safety
 /// `dst` must resolve to writable bytes for every written field.
 unsafe fn json_speculate<D: FieldDst>(
     src: &[u8],
-    idx: &[u32],
-    rec_cols: &[usize],
-    pat_field: &[i32],
+    mut boundary: usize,
+    rec_cols: &[u32],
+    pat_field: &[LearnedKey<'_>],
     ctx: &DecodeCtx<D>,
 ) -> bool {
-    for (o, &k) in rec_cols.iter().enumerate() {
-        let fi = pat_field[o];
-        if fi < 0 {
-            // An unqueried position (projection): still confirm its key is a plain, *undeclared* key,
-            // or fall back so the strict duplicate/missing/malformed contract is enforced there.
-            match key_before_colon(src, idx[k] as usize) {
-                Some(key) if unsafe { find_field_token(ctx.descs, key, ctx.phf, ctx.phf_seed) }.is_none() => continue,
-                _ => return false,
+    if rec_cols.len() != pat_field.len() {
+        return false;
+    }
+    for (&offset, predicted) in rec_cols.iter().zip(pat_field) {
+        let Ok(colon) = usize::try_from(offset) else { return false };
+        // A changed key length must not rescan earlier fields. The first
+        // boundary is the record opener, then the previous direct colon.
+        let start = boundary + 1;
+        boundary = colon;
+        let fi = match *predicted {
+            LearnedKey::Declared(fi) => fi,
+            LearnedKey::Skipped(raw) => {
+                if raw_key_matches(src, start, colon, raw) {
+                    continue;
+                }
+                let Some(key) = key_before_colon(src, colon) else { return false };
+                if unsafe { find_field_token(ctx.descs, key, ctx.phf, ctx.phf_seed) }.is_some() {
+                    return false;
+                }
+                continue;
             }
-        }
-        let Ok(fi) = usize::try_from(fi) else {
-            return false;
         };
         let d = &ctx.descs[fi];
-        if !key_matches_before_colon(src, idx[k] as usize, unsafe { field_name(d) }) {
+        if !key_matches_before_colon(src, start, colon, unsafe { field_name(d) }) {
             return false; // structure drifted from the pattern — fall back
         }
         // Do not publish an arena materialization from speculation: a later key/value mismatch
         // would make fallback decode the same selected escaped string a second time. Returning
         // false for that row keeps the single materialization in the fallback path.
-        if unsafe { write_field_indexed(src, idx, k, fi, d, ctx.dst, None) }.is_none() {
+        if unsafe { write_field_indexed(src, colon, fi, d, ctx.dst, None) }.is_none() {
             return false;
         }
     }
@@ -5568,32 +5569,34 @@ unsafe fn json_speculate<D: FieldDst>(
 
 /// Mison fallback / learn path: scan the record's colons with `find_field` (enforcing unknown-skip,
 /// duplicate-reject, all-declared-present), writing each declared field, and **(re)learn** the
-/// pattern into `pat_field` (ordinal → declared field, `-1` for unqueried) for subsequent speculation.
+/// pattern of declared fields and raw skipped keys for subsequent speculation.
 /// Returns `None` on a duplicate or a missing declared field (the strict decode semantics).
 ///
 /// # Safety
 /// `dst` must resolve to writable bytes for every written field.
-unsafe fn json_fallback<D: FieldDst>(
-    src: &[u8],
-    idx: &[u32],
-    rec_cols: &[usize],
+unsafe fn json_fallback<'a, D: FieldDst>(
+    src: &'a [u8],
+    rec_cols: &[u32],
     ctx: &DecodeCtx<D>,
     seen: &mut SeenSet,
-    pat_field: &mut Vec<i32>,
+    pat_field: &mut Vec<LearnedKey<'a>>,
 ) -> Option<()> {
     *seen = SeenSet::new(ctx.descs.len());
     pat_field.clear();
-    pat_field.resize(rec_cols.len(), -1);
-    for (o, &k) in rec_cols.iter().enumerate() {
-        let Some(key) = key_before_colon(src, idx[k] as usize) else {
+    pat_field.reserve(rec_cols.len());
+    for &offset in rec_cols {
+        let colon = usize::try_from(offset).ok()?;
+        let Some(key) = key_before_colon(src, colon) else {
             return None; // a `:` not preceded by a `"..."` key — malformed object
         };
         if let Some(fi) = unsafe { find_field_token(ctx.descs, key, ctx.phf, ctx.phf_seed) } {
             if !seen.mark(fi) {
                 return None; // duplicate field
             }
-            pat_field[o] = fi as i32;
-            unsafe { write_field_indexed(src, idx, k, fi, &ctx.descs[fi], ctx.dst, Some(ctx.arena))? };
+            pat_field.push(LearnedKey::Declared(fi));
+            unsafe { write_field_indexed(src, colon, fi, &ctx.descs[fi], ctx.dst, Some(ctx.arena))? };
+        } else {
+            pat_field.push(LearnedKey::Skipped(key));
         }
     }
     if seen.all_required_seen(ctx.descs) {
@@ -5601,6 +5604,12 @@ unsafe fn json_fallback<D: FieldDst>(
     } else {
         None // a declared field is missing
     }
+}
+
+// Keep the existing budget on early schema errors. Long values or skipped
+// fields must not inflate the staging hint beyond the validated row count.
+fn json_staging_hint(len: usize, rows: usize, stride: usize) -> usize {
+    rows.min(len / 24).saturating_mul(stride).min(1 << 30)
 }
 
 /// Parse the JSON array of objects in `input` into a freshly heap-allocated owned `array<Struct>`
@@ -5633,7 +5642,8 @@ pub unsafe extern "C" fn align_rt_json_decode_struct_array(
     }
     // The lean SIMD index omits commas and value tokens. Authenticate complete
     // syntax and direct-object membership before any decoded owner is staged.
-    let Some(expected_rows) = json_record_array_count(src).and_then(|n| i64::try_from(n).ok()) else {
+    let Some(rows) = json_record_array_count(src) else { return 1 };
+    let Ok(expected_rows) = i64::try_from(rows) else {
         return 1;
     };
     let descs: &[JsonField] = unsafe { safe_slice(fields, n_fields) };
@@ -5644,21 +5654,19 @@ pub unsafe extern "C" fn align_rt_json_decode_struct_array(
     let mut count: i64 = 0;
 
     // Stage 1: index the whole input once (SIMD); stage 2 is a Mison-style speculative walk.
-    // Pre-reserve so per-element growth never reallocates; decoded `str` fields point into `src`,
-    // not `buf`, so a reallocation would not invalidate them anyway.
+    // Borrowed strings point into src, so growing a short reservation is safe.
     let mut idx: Vec<u32> = Vec::new();
     json_decode_index(src, &mut idx);
-    if esz > 0 {
-        buf.reserve((src.len() / 24).saturating_mul(esz).min(1 << 30));
-    }
+    buf.reserve_exact(json_staging_hint(src.len(), rows, esz));
 
     // Bracket depth tracks structure (1 = the array, 2 = a record, 3+ = a nested value). A record's
-    // colon index-positions accumulate in `rec_cols`; at its `}` the record decodes by **speculation**
-    // (jump to each declared field's learned colon ordinal, verify the key — no `find_field`) when its
-    // colon count matches the learned `pat`, else by the `find_field` fallback (which also relearns).
-    let mut pat_ncol: i64 = -1;
-    let mut pat_field: Vec<i32> = Vec::new();
-    let mut rec_cols: Vec<usize> = Vec::new();
+    // direct colon offsets use the consumed index prefix as scratch. There
+    // cannot be more direct colons than index entries consumed. Neither
+    // destination needs the old positions after reaching the record end.
+    let mut learned = false;
+    let mut pat_field = Vec::new();
+    let mut record_start = 0;
+    let mut ncols = 0;
     let mut seen = SeenSet::new(descs.len());
     let mut eoff = 0usize;
     let mut depth: i32 = 0;
@@ -5679,24 +5687,29 @@ pub unsafe extern "C" fn align_rt_json_decode_struct_array(
                     if depth == 2 {
                         eoff = buf.len();
                         buf.resize(eoff + esz, 0);
-                        rec_cols.clear();
+                        record_start = pos;
+                        ncols = 0;
                     }
                 }
-                b':' if depth == 2 => rec_cols.push(k),
+                b':' if depth == 2 => {
+                    idx[ncols] = idx[k];
+                    ncols += 1;
+                }
                 b'}' => {
                     if depth == 2 {
                         let eptr = unsafe { buf.as_mut_ptr().add(eoff) };
                         let dst = AosDst { eptr, esz: esz as i64 };
                         let ctx = DecodeCtx { descs, dst: &dst, phf, phf_seed, arena };
-                        let spec = pat_ncol == rec_cols.len() as i64
-                            && unsafe { json_speculate(src, &idx, &rec_cols, &pat_field, &ctx) };
+                        let rec_cols = &idx[..ncols];
+                        let spec = learned
+                            && unsafe { json_speculate(src, record_start, rec_cols, &pat_field, &ctx) };
                         if !spec {
                             // Speculation can have written one or more owning fields before a key or
                             // value disproves the learned layout. Fallback reuses the same row slot;
                             // release those partial owners before it writes again.
                             unsafe { drop_decoded_owned(eptr, descs, None) };
-                            unsafe { json_fallback(src, &idx, &rec_cols, &ctx, &mut seen, &mut pat_field)? };
-                            pat_ncol = rec_cols.len() as i64;
+                            unsafe { json_fallback(src, rec_cols, &ctx, &mut seen, &mut pat_field)? };
+                            learned = true;
                         }
                         count += 1;
                     }
@@ -5903,10 +5916,11 @@ pub unsafe extern "C" fn align_rt_json_decode_soa(
     }
     let base = unsafe { (&mut *arena).alloc_uninit(total, max_align.max(1)) };
 
-    // Pass 2: decode each record's values directly into its columns.
-    let mut pat_ncol: i64 = -1;
-    let mut pat_field: Vec<i32> = Vec::new();
-    let mut rec_cols: Vec<usize> = Vec::new();
+    // As in AoS, collect direct colons into the consumed index prefix.
+    let mut learned = false;
+    let mut pat_field = Vec::new();
+    let mut record_start = 0;
+    let mut ncols = 0;
     let mut seen = SeenSet::new(descs.len());
     let mut row: usize = 0;
     let mut depth: i32 = 0;
@@ -5918,19 +5932,24 @@ pub unsafe extern "C" fn align_rt_json_decode_soa(
                 b'{' => {
                     depth += 1;
                     if depth == 2 {
-                        rec_cols.clear();
+                        record_start = pos;
+                        ncols = 0;
                     }
                 }
-                b':' if depth == 2 => rec_cols.push(k),
+                b':' if depth == 2 => {
+                    idx[ncols] = idx[k];
+                    ncols += 1;
+                }
                 b'}' => {
                     if depth == 2 {
                         let dst = SoaDst { base, row, cols: &cols };
                         let ctx = DecodeCtx { descs, dst: &dst, phf, phf_seed, arena };
-                        let spec = pat_ncol == rec_cols.len() as i64
-                            && unsafe { json_speculate(src, &idx, &rec_cols, &pat_field, &ctx) };
+                        let rec_cols = &idx[..ncols];
+                        let spec = learned
+                            && unsafe { json_speculate(src, record_start, rec_cols, &pat_field, &ctx) };
                         if !spec {
-                            unsafe { json_fallback(src, &idx, &rec_cols, &ctx, &mut seen, &mut pat_field)? };
-                            pat_ncol = rec_cols.len() as i64;
+                            unsafe { json_fallback(src, rec_cols, &ctx, &mut seen, &mut pat_field)? };
+                            learned = true;
                         }
                         row += 1;
                     }
@@ -7750,31 +7769,32 @@ fn key_before_colon(src: &[u8], cpos: usize) -> Option<&[u8]> {
     Some(raw)
 }
 
-/// Speculation-path key verify: is the key right before the colon at `cpos` semantically equal to
-/// `name`? Clean keys use the bounded direct compare; escaped keys are decoded on the comparison path
-/// without materializing them. Any drift returns `false` and lets the caller use the fallback.
+// Compare only a complete quoted spelling. A quote escaped inside a
+// longer key cannot stand in for the opening delimiter.
 #[inline]
-fn key_matches_before_colon(src: &[u8], cpos: usize, name: &[u8]) -> bool {
+fn raw_key_matches(src: &[u8], start: usize, cpos: usize, name: &[u8]) -> bool {
     // Skip whitespace between the key string and the colon (`"k" :` is legal).
     let mut e = cpos;
     while e > 0 && matches!(src[e - 1], b' ' | b'\t' | b'\n' | b'\r') {
         e -= 1;
     }
     let nl = name.len();
-    // Need room for `"` + name + `"`; the closing quote sits at `e-1`, the key at `[ks..e-1]`, the
-    // opening quote at `ks-1`. `e >= nl + 2` keeps every index below in bounds (`ks >= 1`).
-    if e >= nl + 2 && src[e - 1] == b'"' {
-        let ks = e - 1 - nl; // key start
-        if src[ks - 1] == b'"'
-            && (ks < 2 || src[ks - 2] != b'\\')
-            // Equal-length compare against the known `name`; short and bounded, so it inlines (no
-            // memcmp call).
-            && src[ks..e - 1] == *name
-        {
-            return true;
-        }
-    }
+    let Some(open) = e.checked_sub(nl + 2) else { return false };
+    open >= start
+        && src[open] == b'"'
+        && (open == 0 || src[open - 1] != b'\\')
+        && src[e - 1] == b'"'
+        && src[open + 1..e - 1] == *name
+}
 
+/// Speculation-path key verify: is the key right before the colon at `cpos` semantically equal to
+/// `name`? Clean keys use the bounded direct compare; escaped keys are decoded on the comparison path
+/// without materializing them. Any drift returns `false` and lets the caller use the fallback.
+#[inline]
+fn key_matches_before_colon(src: &[u8], start: usize, cpos: usize, name: &[u8]) -> bool {
+    if raw_key_matches(src, start, cpos, name) {
+        return true;
+    }
     // Only a key that could contain an escape needs the slower semantic matcher. The direct clean-key
     // match above is the normal Mison path; malformed or structurally mismatched keys fall through
     // so an escaped key that decodes to `name` still succeeds and every other drift falls back.
