@@ -119,6 +119,10 @@ read, or build-time database connection is introduced.
 
 ## Document Index
 
+For performance investigations, see [Optimization references for Align](optimization-references.md).
+It links observed costs in generated programs to upstream source, relevant
+Align implementation notes and local comparisons.
+
 ```text
 00-overview.md        this document. Overall strategy
 01-pipeline.md        pipeline stages and IR boundaries
