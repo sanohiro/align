@@ -3208,9 +3208,23 @@ impl BuilderBuf {
     }
 
     fn reserve(&mut self, additional: usize) -> bool {
+        self.reserve_with_slack(additional, 0)
+    }
+
+    #[inline]
+    fn reserve_with_slack(&mut self, additional: usize, slack: usize) -> bool {
+        // Bounded capacity starts at zero and growth clamps it to the limit.
         if self.encode_failed {
             return false;
         }
+        if additional <= self.cap - self.len {
+            return true;
+        }
+        self.grow(additional, slack)
+    }
+
+    #[inline(never)]
+    fn grow(&mut self, additional: usize, slack: usize) -> bool {
         let Some(required) = self.len.checked_add(additional) else {
             panic_abort("builder allocation too large");
         };
@@ -3218,15 +3232,16 @@ impl BuilderBuf {
             self.encode_failed = true;
             return false;
         }
-        if required <= self.cap {
-            return true;
-        }
         let max = isize::MAX as usize;
         if required > max {
             panic_abort("builder allocation too large");
         }
-        let doubled = self.cap.saturating_mul(2).min(max);
-        let desired = required.max(doubled).max(8);
+        let doubled = self.cap.saturating_mul(2).clamp(8, max);
+        let desired = if required >= doubled {
+            required.saturating_add(slack).min(max)
+        } else {
+            doubled
+        };
         let new_cap = self.limit.map_or(desired, |limit| desired.min(limit));
         self.ptr = unsafe { align_rt_realloc(self.ptr, new_cap as i64) };
         self.cap = new_cap;
@@ -3236,6 +3251,14 @@ impl BuilderBuf {
     #[inline]
     fn extend_from_slice(&mut self, bytes: &[u8]) {
         self.append_parts([bytes]);
+    }
+
+    // A large clean run can exceed even twice the current capacity.
+    // Leave room for the closing quote and delimiters on that growth.
+    // Only actual output participates in the sticky limit check.
+    #[inline]
+    fn append_json_tail(&mut self, bytes: &[u8]) {
+        self.append_with_slack([bytes], 4);
     }
 
     #[inline]
@@ -3254,10 +3277,15 @@ impl BuilderBuf {
     // covers every copy, including when the input slices overlap one another.
     #[inline]
     fn append_parts<const N: usize>(&mut self, parts: [&[u8]; N]) {
+        self.append_with_slack(parts, 0);
+    }
+
+    #[inline]
+    fn append_with_slack<const N: usize>(&mut self, parts: [&[u8]; N], slack: usize) {
         let Some(total) = parts.iter().try_fold(0usize, |n, part| n.checked_add(part.len())) else {
             panic_abort("builder allocation too large");
         };
-        if total == 0 || !self.reserve(total) {
+        if total == 0 || !self.reserve_with_slack(total, slack) {
             return;
         }
         let mut end = self.len;
@@ -4088,7 +4116,7 @@ fn json_needs_escape(c: u8) -> bool {
 }
 
 /// Scalar JSON-string body writer, and the differential oracle for the SIMD paths. Copies each clean
-/// run in bulk (`extend_from_slice`) instead of pushing byte by byte, escaping the rare bytes.
+/// run in bulk instead of pushing byte by byte, escaping the rare bytes.
 fn write_json_str_scalar(buf: &mut BuilderBuf, bytes: &[u8]) {
     let mut start = 0;
     for (i, &c) in bytes.iter().enumerate() {
@@ -4105,7 +4133,7 @@ fn write_json_str_scalar(buf: &mut BuilderBuf, bytes: &[u8]) {
         }
     }
     if start < bytes.len() {
-        buf.extend_from_slice(&bytes[start..]);
+        buf.append_json_tail(&bytes[start..]);
     }
 }
 
@@ -4282,7 +4310,7 @@ fn write_json_str_tail(buf: &mut BuilderBuf, bytes: &[u8], mut start: usize, i: 
         j += 1;
     }
     if start < bytes.len() {
-        buf.extend_from_slice(&bytes[start..]);
+        buf.append_json_tail(&bytes[start..]);
     }
 }
 
@@ -34546,6 +34574,46 @@ mod tests {
             cases.push(v);
         }
         cases
+    }
+
+    #[test]
+    fn json_body_growth_leaves_room_for_delimiters_within_limit() {
+        for write in [write_json_str_body as fn(&mut BuilderBuf, &[u8]), write_json_str_scalar] {
+            for len in [15, 16, 31, 32, 1024] {
+                let body = vec![b'a'; len];
+                let suffix = b"\"}]}";
+                let bytes = [b"\"".as_slice(), &body, suffix].concat();
+                let exact = i64::try_from(bytes.len()).unwrap();
+                for limit in [exact, exact + 32, exact - 1] {
+                    let mut buf = BuilderBuf::new_bounded(limit);
+                    buf.push(b'"');
+                    write(&mut buf, &body);
+                    let cap = buf.cap;
+                    for byte in suffix {
+                        buf.push(*byte);
+                    }
+                    assert_eq!(buf.cap, cap);
+                    let limit_bytes = usize::try_from(limit).unwrap();
+                    assert!(cap <= limit_bytes);
+                    assert_eq!(buf.failed_limit(), limit < exact);
+                    assert_eq!(buf.as_slice(), &bytes[..limit_bytes.min(bytes.len())]);
+                }
+
+                let body_end = i64::try_from(len + 1).unwrap();
+                let mut short = BuilderBuf::new_bounded(body_end - 1);
+                short.push(b'"');
+                write(&mut short, &body);
+                short.push(b'"');
+                assert!(short.failed_limit());
+                assert_eq!(short.as_slice(), b"\"");
+
+                let mut fits = BuilderBuf::new(body_end);
+                fits.push(b'"');
+                write(&mut fits, &body);
+                assert_eq!(fits.cap, len + 1);
+                assert_eq!(fits.as_slice(), &bytes[..len + 1]);
+            }
+        }
     }
 
     #[test]
