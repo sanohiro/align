@@ -149,6 +149,7 @@ fn eager_children_stop_before_parent_actions() {
                         | Rvalue::BuilderWriteBool(..)
                         | Rvalue::BuilderWriteChar(..)
                         | Rvalue::BuilderWriteFloat(..)
+                        | Rvalue::BuilderWritePair(..)
                         | Rvalue::BuilderWriteStrIntStr(..)
                 )
             ),

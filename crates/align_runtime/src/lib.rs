@@ -681,8 +681,55 @@ pub unsafe extern "C" fn align_rt_fs_rename_no_replace(
 
 /// RAII staging for an `array<string>` whose payloads are already in their final allocations.
 /// Until publication, `Drop` owns every payload; publication transfers them to the header array.
-#[derive(Default)]
-struct OwnedStringList(Vec<AlignStr>);
+struct OwnedStringList(StagedArray<AlignStr, 4>);
+
+impl Default for OwnedStringList {
+    fn default() -> Self {
+        Self(StagedArray::new(AlignStr { ptr: core::ptr::null(), len: 0 }))
+    }
+}
+
+/// Keep short arrays local through validation. Longer arrays spill once and
+/// retain the original growable storage. Only initialized entries are exposed.
+enum StagedArray<T, const N: usize> {
+    Inline { slots: [T; N], used: usize },
+    Heap(Vec<T>),
+}
+
+impl<T: Copy, const N: usize> StagedArray<T, N> {
+    fn new(empty: T) -> Self {
+        Self::Inline { slots: [empty; N], used: 0 }
+    }
+
+    fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Inline { slots, used } => &slots[..*used],
+            Self::Heap(values) => values,
+        }
+    }
+
+    fn push(&mut self, value: T) {
+        self.extend_from_slice(core::slice::from_ref(&value));
+    }
+
+    #[inline]
+    fn extend_from_slice(&mut self, more: &[T]) {
+        match self {
+            Self::Inline { slots, used } if more.len() <= N - *used => {
+                let end = *used + more.len();
+                slots[*used..end].copy_from_slice(more);
+                *used = end;
+            }
+            Self::Inline { slots, used } => {
+                let mut values = Vec::with_capacity(N * 2);
+                values.extend_from_slice(&slots[..*used]);
+                values.extend_from_slice(more);
+                *self = Self::Heap(values);
+            }
+            Self::Heap(values) => values.extend_from_slice(more),
+        }
+    }
+}
 
 impl OwnedStringList {
     fn push(&mut self, bytes: &[u8]) -> Result<(), ()> {
@@ -696,7 +743,7 @@ impl OwnedStringList {
     }
 
     fn contains(&self, bytes: &[u8]) -> bool {
-        self.0.iter().any(|s| unsafe { safe_slice(s.ptr, s.len) } == bytes)
+        self.0.as_slice().iter().any(|s| unsafe { safe_slice(s.ptr, s.len) } == bytes)
     }
 
     fn push_owned(&mut self, value: AlignStr) {
@@ -706,7 +753,7 @@ impl OwnedStringList {
     /// Publish the header array and transfer every payload to its generic deep-drop owner.
     /// On any size error, `Drop` frees all payloads accumulated so far.
     fn into_array(mut self) -> Result<AlignStr, ()> {
-        let n = self.0.len();
+        let n = self.0.as_slice().len();
         if n == 0 {
             return Ok(AlignStr { ptr: core::ptr::null(), len: 0 });
         }
@@ -716,8 +763,11 @@ impl OwnedStringList {
             .ok_or(())?;
         let len = i64::try_from(n).map_err(|_| ())?;
         let hdr = align_rt_alloc(hdr_bytes) as *mut AlignStr;
-        unsafe { core::ptr::copy_nonoverlapping(self.0.as_ptr(), hdr, n) };
-        self.0.clear();
+        unsafe { core::ptr::copy_nonoverlapping(self.0.as_slice().as_ptr(), hdr, n) };
+        match &mut self.0 {
+            StagedArray::Inline { used, .. } => *used = 0,
+            StagedArray::Heap(values) => values.clear(),
+        }
         Ok(AlignStr { ptr: hdr as *const u8, len })
     }
 
@@ -732,7 +782,7 @@ impl OwnedStringList {
 
 impl Drop for OwnedStringList {
     fn drop(&mut self) {
-        for item in &self.0 {
+        for item in self.0.as_slice() {
             unsafe { align_rt_free(item.ptr as *mut u8) };
         }
     }
@@ -954,7 +1004,7 @@ pub unsafe extern "C" fn align_rt_dns_resolve(host: *const u8, host_len: i64, ou
     }
     unsafe { freeaddrinfo(res) };
 
-    if ips.0.is_empty() {
+    if ips.0.as_slice().is_empty() {
         // The name resolved but yielded no usable A/AAAA address — a definitive no-address.
         return AL_INVALID;
     }
@@ -3126,6 +3176,18 @@ impl BuilderBuf {
         self.append_parts([bytes]);
     }
 
+    #[inline]
+    fn append_writes<const N: usize>(&mut self, parts: [&[u8]; N]) {
+        if self.limit.is_some() {
+            // Bounded writers commit each fitting piece before a sticky failure.
+            for part in parts {
+                self.extend_from_slice(part);
+            }
+        } else {
+            self.append_parts(parts);
+        }
+    }
+
     // All sources must stay readable through growth (Plan210). The checked sum
     // covers every copy, including when the input slices overlap one another.
     #[inline]
@@ -3809,6 +3871,20 @@ pub unsafe extern "C" fn align_rt_builder_write_uint(b: *mut Builder, v: u64) {
     builder_push_u64(&mut b.buf, v);
 }
 
+/// Append two adjacent writes, sharing the growth check for unbounded builders.
+///
+/// # Safety
+/// The builder must be null or exclusively writable. Both ranges must stay
+/// readable across growth and cannot point into the builder storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn align_rt_builder_write_pair(b: *mut Builder, p1: *const u8, l1: i64, p2: *const u8, l2: i64) {
+    if b.is_null() { return; }
+    let b = unsafe { &mut *b };
+    if !b.buf.failed_limit() {
+        b.buf.append_writes([unsafe { safe_slice(p1, l1) }, unsafe { safe_slice(p2, l2) }]);
+    }
+}
+
 /// Append `prefix + decimal integer + suffix` in one runtime call. This is the batched form of the
 /// common generated pattern `b.write("..."); b.write_int(x); b.write("...")`.
 ///
@@ -3824,16 +3900,7 @@ pub unsafe extern "C" fn align_rt_builder_write_str_int_str(b: *mut Builder, p1:
     }
     let prefix = unsafe { safe_slice(p1, l1) };
     let suffix = unsafe { safe_slice(p2, l2) };
-    with_decimal_i64(v, |digits| {
-        if b.buf.limit.is_some() {
-            // Bounded JSON writers commit each fitting piece before a sticky failure.
-            for part in [prefix, digits, suffix] {
-                b.buf.extend_from_slice(part);
-            }
-        } else {
-            b.buf.append_parts([prefix, digits, suffix]);
-        }
-    });
+    with_decimal_i64(v, |digits| b.buf.append_writes([prefix, digits, suffix]));
 }
 
 /// Append `true`/`false`.
@@ -5919,85 +5986,29 @@ pub unsafe extern "C" fn align_rt_json_decode_array(
         }
         return unsafe { items.publish(out) }.map_or(1, |()| 0);
     }
-    let kind = (elem_tag >> 8) & 0xff;
     let width = (elem_tag & 0xff) as usize;
     let signed = (elem_tag & 0x1_0000) != 0;
-    let mut bytes: Vec<u8> = Vec::new();
-    let mut count: i64 = 0;
-
+    let mut bytes = StagedArray::<u8, 32>::new(0);
+    let mut count = 0;
     let mut p = JsonParser::new(src);
-    let ok = (|| -> Option<()> {
-        p.ws();
-        p.expect(b'[')?;
-        p.ws();
-        if p.peek() == Some(b']') {
-            p.pos += 1;
-        } else {
-            loop {
-                p.ws();
-                match kind {
-                    1 => {
-                        // bool — always one byte.
-                        if width != 1 {
-                            return None;
-                        }
-                        bytes.push(p.boolean()? as u8);
-                    }
-                    2 => {
-                        // float — f32 (4) or f64 (8).
-                        match width {
-                            4 => bytes.extend_from_slice(&p.number_f32()?.to_le_bytes()),
-                            8 => bytes.extend_from_slice(&p.number()?.to_le_bytes()),
-                            _ => return None,
-                        }
-                    }
-                    _ => {
-                        // int — write the low `width` bytes of the i64 (two's-complement LE),
-                        // matching how struct int fields are written.
-                        if !matches!(width, 1 | 2 | 4 | 8) {
-                            return None;
-                        }
-                        // Parse + range-check per the element's (width, sign); `u64` uses the
-                        // full-range path — see `parse_object` / `JsonParser::integer_field`. Rejects
-                        // out-of-range instead of silently truncating/sign-wrapping.
-                        let v = p.integer_field(width, signed)?;
-                        bytes.extend_from_slice(&v.to_le_bytes()[..width]);
-                    }
-                }
-                count += 1;
-                p.ws();
-                match p.peek() {
-                    Some(b',') => {
-                        p.pos += 1;
-                        continue;
-                    }
-                    Some(b']') => {
-                        p.pos += 1;
-                        break;
-                    }
-                    _ => return None,
-                }
-            }
+    // The validated tag fixes both the range check and the append width.
+    let parsed = parse_array_elements(&mut p, |p| {
+        match elem_tag {
+            0x101 => bytes.push(u8::from(p.boolean()?)),
+            0x204 => bytes.extend_from_slice(&p.number_f32()?.to_le_bytes()),
+            0x208 => bytes.extend_from_slice(&p.number()?.to_le_bytes()),
+            8 => bytes.extend_from_slice(&p.integer_field(8, false)?.to_le_bytes()),
+            0x10008 => bytes.extend_from_slice(&p.integer_field(8, true)?.to_le_bytes()),
+            _ => bytes.extend_from_slice(&p.integer_field(width, signed)?.to_le_bytes()[..width]),
         }
-        p.ws();
-        // Trailing garbage after the array is an error.
-        if p.pos != src.len() {
-            return None;
-        }
+        count += 1;
         Some(())
-    })();
-    if ok.is_none() {
+    });
+    p.ws();
+    if parsed.is_none() || p.pos != src.len() {
         return 1;
     }
-
-    // Materialize into a fresh heap buffer (owned; freed by the generated `Drop`). An empty
-    // array allocates nothing — `align_rt_alloc(0)` returns null and `free(null)` is a no-op.
-    let total = bytes.len() as i64;
-    let dst = align_rt_alloc(total);
-    if total > 0 {
-        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
-    }
-    unsafe { *out = AlignStr { ptr: dst, len: count } };
+    unsafe { out.write(publish_scalar_array(bytes.as_slice(), count)) };
     0
 }
 
@@ -8066,7 +8077,8 @@ struct DocNode {
     /// Object/Array: the member / element count. Str/Number: the byte start into the input (the raw
     /// span, escapes included for a `str`). Bool: 0 or 1. Null: unused.
     a: u32,
-    /// Str/Number: the raw byte length into the input. Unused for the other kinds.
+    /// Str/Number: the raw byte length. Object/Array: nodes per member (including
+    /// its key) or element, zero for empty or variable-width containers.
     b: u32,
 }
 
@@ -8259,16 +8271,24 @@ impl<'a> DocBuilder<'a> {
         self.nodes.push(DocNode { kind, next, a, b });
     }
 
+    // A mismatch is permanent since every child occupies at least one node.
+    fn child_stride(&self, start: usize, count: u32, previous: u32) -> Option<u32> {
+        let width = u32::try_from(self.nodes.len() - start).ok()?;
+        Some(if count == 0 || width == previous { width } else { 0 })
+    }
+
     fn object(&mut self, depth: u32) -> Option<()> {
         let oi = self.nodes.len();
         self.nodes.push(DocNode { kind: DOC_OBJECT, next: 0, a: 0, b: 0 }); // patched below
         self.p.expect(b'{')?;
         self.p.ws();
         let mut count = 0u32;
+        let mut stride = 0;
         if self.p.peek() == Some(b'}') {
             self.p.pos += 1;
         } else {
             loop {
+                let start = self.nodes.len();
                 self.p.ws();
                 // Member key: an emitted `Str` node immediately preceding the value subtree. Its
                 // `next` points at the value (`idx + 1`), so a whole member is `[key, value…]`.
@@ -8277,6 +8297,7 @@ impl<'a> DocBuilder<'a> {
                 self.p.ws();
                 self.p.expect(b':')?;
                 self.value(depth + 1)?;
+                stride = self.child_stride(start, count, stride)?;
                 count = count.checked_add(1)?;
                 self.p.ws();
                 match self.p.peek() {
@@ -8292,6 +8313,7 @@ impl<'a> DocBuilder<'a> {
         let end = self.nodes.len() as u32;
         self.nodes[oi].next = end;
         self.nodes[oi].a = count;
+        self.nodes[oi].b = stride;
         Some(())
     }
 
@@ -8301,11 +8323,14 @@ impl<'a> DocBuilder<'a> {
         self.p.expect(b'[')?;
         self.p.ws();
         let mut count = 0u32;
+        let mut stride = 0;
         if self.p.peek() == Some(b']') {
             self.p.pos += 1;
         } else {
             loop {
+                let start = self.nodes.len();
                 self.value(depth + 1)?; // element subtree (skips leading ws itself)
+                stride = self.child_stride(start, count, stride)?;
                 count = count.checked_add(1)?;
                 self.p.ws();
                 match self.p.peek() {
@@ -8321,6 +8346,7 @@ impl<'a> DocBuilder<'a> {
         let end = self.nodes.len() as u32;
         self.nodes[ai].next = end;
         self.nodes[ai].a = count;
+        self.nodes[ai].b = stride;
         Some(())
     }
 }
@@ -8448,7 +8474,7 @@ pub unsafe extern "C" fn align_rt_json_doc_get(tape: *const DocTape, node: i64, 
         for _ in 0..n.a {
             let kn = unsafe { &*t.nodes.add(mi) };
             let raw = &input[kn.a as usize..kn.a as usize + kn.b as usize];
-            if doc_key_eq(raw, want) {
+            if json_string_equals(raw, want) {
                 result.node = kn.next as i64; // the value node
                 break;
             }
@@ -8459,10 +8485,14 @@ pub unsafe extern "C" fn align_rt_json_doc_get(tape: *const DocTape, node: i64, 
     unsafe { out.write(result) };
 }
 
-/// Compare a raw JSON key span (escapes possible) to a plain wanted key. Fast path: no `\` → a byte
-/// compare. Escaped keys unescape into a temporary before comparing.
-fn doc_key_eq(raw: &[u8], want: &[u8]) -> bool {
-    json_string_equals(raw, want)
+/// On a uniform container all n.a complete strides fit before n.next.
+/// A stride includes the key of an object member and its entire value.
+fn doc_uniform_child(n: &DocNode, index: i64) -> Option<usize> {
+    if n.b == 0 {
+        return None;
+    }
+    let from_end = n.a.checked_sub(u32::try_from(index).ok()?)?;
+    usize::try_from(n.next.checked_sub(from_end.checked_mul(n.b)?)?).ok()
 }
 
 /// `d.at(index)` — element `index` of an array, or `Missing` (out of range / not an array / already
@@ -8482,10 +8512,13 @@ pub unsafe extern "C" fn align_rt_json_doc_at(tape: *const DocTape, node: i64, i
         && (index as u64) < n.a as u64
     {
         let t = unsafe { &*tape };
-        let mut ei = node as usize + 1;
-        for _ in 0..index {
-            ei = unsafe { &*t.nodes.add(ei) }.next as usize;
-        }
+        let ei = doc_uniform_child(n, index).unwrap_or_else(|| {
+            let mut ei = node as usize + 1;
+            for _ in 0..index {
+                ei = unsafe { &*t.nodes.add(ei) }.next as usize;
+            }
+            ei
+        });
         result.node = ei as i64;
     }
     unsafe { out.write(result) };
@@ -8557,13 +8590,14 @@ pub unsafe extern "C" fn align_rt_json_doc_key(tape: *const DocTape, node: i64, 
         return 0;
     }
     let t = unsafe { &*tape };
-    // Walk to the index-th member's key node: `[key, value…]` per member, so a member's next key is
-    // `value.next` (the same sibling-skip `get` uses).
-    let mut mi = node as usize + 1;
-    for _ in 0..index {
-        let vi = unsafe { &*t.nodes.add(mi) }.next as usize; // the member's value
-        mi = unsafe { &*t.nodes.add(vi) }.next as usize; // the next member's key
-    }
+    let mi = doc_uniform_child(n, index).unwrap_or_else(|| {
+        let mut mi = node as usize + 1;
+        for _ in 0..index {
+            let vi = unsafe { &*t.nodes.add(mi) }.next as usize; // the member's value
+            mi = unsafe { &*t.nodes.add(vi) }.next as usize; // the next member's key
+        }
+        mi
+    });
     let kn = unsafe { &*t.nodes.add(mi) };
     unsafe { doc_write_str(t, kn.a, kn.b, t.arena, out) }
 }
@@ -8663,7 +8697,7 @@ pub unsafe extern "C" fn align_rt_json_doc_elems(tape: *const DocTape, node: i64
 }
 
 /// The raw number-token bytes of a `Number` doc, or `None` if not a number.
-unsafe fn doc_number_span<'a>(tape: *const DocTape, node: i64) -> Option<&'a str> {
+unsafe fn doc_number_span<'a>(tape: *const DocTape, node: i64) -> Option<&'a [u8]> {
     let n = unsafe { doc_node(tape, node) }?;
     if n.kind != DOC_NUMBER {
         return None;
@@ -8671,7 +8705,7 @@ unsafe fn doc_number_span<'a>(tape: *const DocTape, node: i64) -> Option<&'a str
     let t = unsafe { &*tape };
     let input = unsafe { doc_input(t) };
     // The span was validated as a JSON number over UTF-8-validated input, so it is valid ASCII.
-    core::str::from_utf8(&input[n.a as usize..n.a as usize + n.b as usize]).ok()
+    Some(&input[n.a as usize..n.a as usize + n.b as usize])
 }
 
 /// `d.as_i64()` — `Some(i64)` if this doc is a JSON number in **integer lexical form** within `i64`
@@ -8683,7 +8717,7 @@ unsafe fn doc_number_span<'a>(tape: *const DocTape, node: i64) -> Option<&'a str
 /// `tape` must be null or a live [`DocTape`]; `out` must point to a writable `i64`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_json_doc_as_i64(tape: *const DocTape, node: i64, out: *mut i64) -> i32 {
-    match unsafe { doc_number_span(tape, node) }.and_then(|s| s.parse::<i64>().ok()) {
+    match unsafe { doc_number_span(tape, node) }.and_then(parse_decimal_i64) {
         Some(v) => {
             unsafe { out.write(v) };
             1
@@ -8692,17 +8726,13 @@ pub unsafe extern "C" fn align_rt_json_doc_as_i64(tape: *const DocTape, node: i6
     }
 }
 
-fn parse_json_f64(text: &str) -> Option<f64> {
-    json_number::f64(text.as_bytes())
-}
-
 /// `d.as_f64()` — `Some(f64)` if this doc is a JSON number, else `None`. Returns 1/0.
 ///
 /// # Safety
 /// `tape` must be null or a live [`DocTape`]; `out` must point to a writable `f64`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_json_doc_as_f64(tape: *const DocTape, node: i64, out: *mut f64) -> i32 {
-    match unsafe { doc_number_span(tape, node) }.and_then(parse_json_f64) {
+    match unsafe { doc_number_span(tape, node) }.and_then(json_number::f64) {
         Some(v) => {
             unsafe { out.write(v) };
             1
@@ -12055,15 +12085,23 @@ pub unsafe extern "C" fn align_rt_buffer_put(b: *mut Buffer, bits: u64, width: i
         _ => return,
     };
     let b = unsafe { &mut *b };
-    b.data.with_mut(|data| data.truncate(b.len));
-    let le = bits.to_le_bytes();
-    if be != 0 {
-        let mut tmp = le;
-        tmp[..w].reverse();
-        b.data.with_mut(|data| data.extend_from_slice(&tmp[..w]));
+    // Put the requested low bytes at the start of the array in either order.
+    let bytes = if be != 0 {
+        (bits << ((8 - w) * 8)).to_be_bytes()
     } else {
-        b.data.with_mut(|data| data.extend_from_slice(&le[..w]));
-    }
+        bits.to_le_bytes()
+    };
+    b.data.with_mut(|data| {
+        data.truncate(b.len);
+        // Constant lengths let LLVM use unaligned stores at the logical cursor.
+        match w {
+            1 => data.extend_from_slice(&bytes[..1]),
+            2 => data.extend_from_slice(&bytes[..2]),
+            4 => data.extend_from_slice(&bytes[..4]),
+            8 => data.extend_from_slice(&bytes),
+            _ => data.extend_from_slice(&bytes[..w]),
+        }
+    });
     b.len = b.data.len();
     b.cap = b.cap.max(b.len);
 }
@@ -15618,12 +15656,20 @@ pub unsafe extern "C" fn align_rt_str_parse_i64(data: *const u8, len: i64, out: 
     let Ok(len) = usize::try_from(len) else { return AL_INVALID; };
     if len == 0 || len > isize::MAX.unsigned_abs() || data.is_null() { return AL_INVALID; }
     let bytes = unsafe { core::slice::from_raw_parts(data, len) };
-    let (negative, mut digits) = match bytes[0] {
+    let Some(value) = parse_decimal_i64(bytes) else { return AL_INVALID; };
+    unsafe { out.write(value); }
+    0
+}
+
+// JSON callers have already validated the lexical grammar, including sign
+// and leading-zero restrictions. A fraction or exponent fails the digit check.
+fn parse_decimal_i64(bytes: &[u8]) -> Option<i64> {
+    let (negative, mut digits) = match *bytes.first()? {
         b'-' => (true, &bytes[1..]),
         b'+' => (false, &bytes[1..]),
         _ => (false, bytes),
     };
-    if digits.is_empty() { return AL_INVALID; }
+    if digits.is_empty() { return None; }
     if digits.len() > 19 {
         // Only proven ASCII zeroes may be discarded. The nonempty original
         // slice can become empty only when all its bytes represent zero.
@@ -15632,7 +15678,7 @@ pub unsafe extern "C" fn align_rt_str_parse_i64(data: *const u8, len: i64, out: 
     }
     // The largest 19-digit magnitude fits u64. More significant digits cannot fit
     // either signed limit, and every malformed spelling has the same error status.
-    if digits.len() > 19 { return AL_INVALID; }
+    if digits.len() > 19 { return None; }
     let mut value = 0_u64;
     let (groups, tail) = digits.as_chunks::<8>();
     for &bytes in groups {
@@ -15641,7 +15687,7 @@ pub unsafe extern "C" fn align_rt_str_parse_i64(data: *const u8, len: i64, out: 
         // bytes (all ASCII digits). One of the two high bits must be set.
         let d = word.wrapping_sub(0x3030_3030_3030_3030);
         if (d | word.wrapping_add(0x4646_4646_4646_4646)) & 0x8080_8080_8080_8080 != 0 {
-            return AL_INVALID;
+            return None;
         }
         // Each pair fits a byte (<=99) and each quartet fits two (<=9999).
         // No product or sum crosses its lane before masking.
@@ -15651,17 +15697,15 @@ pub unsafe extern "C" fn align_rt_str_parse_i64(data: *const u8, len: i64, out: 
         value = value * 100_000_000 + block;
     }
     for &byte in tail {
-        if !byte.is_ascii_digit() { return AL_INVALID; }
+        if !byte.is_ascii_digit() { return None; }
         value = value * 10 + u64::from(byte - b'0');
     }
     let limit = if negative { i64::MIN.unsigned_abs() } else { i64::MAX.unsigned_abs() };
-    if value > limit { return AL_INVALID; }
+    if value > limit { return None; }
     // Only the negative limit may set the sign bit. Its two's-complement
     // representation is already i64::MIN and wrapping negation preserves it.
     let value = value.cast_signed();
-    let value = if negative { value.wrapping_neg() } else { value };
-    unsafe { out.write(value); }
-    0
+    Some(if negative { value.wrapping_neg() } else { value })
 }
 
 /// `s.find(needle)` (M5, `core.string`) — the byte index of `needle`'s first occurrence in `s`, or
@@ -27856,8 +27900,8 @@ fn http_reason_phrase(status: i64) -> &'static str {
 
 /// Serialize the **head** of a response — the status line, the caller headers, and the auto
 /// `Connection: close` line — into a fresh buffer, WITHOUT the terminating blank line or any framing
-/// header. **Single source** shared by [`http_serialize_response`] (which appends `Content-Length` +
-/// the blank line + body) and [`align_rt_http_respond_stream`] (which appends the transfer-framing
+/// header. **Single source** shared by [`http_serialize_response_inner`] (which appends `Content-Length` +
+/// the blank line) and [`align_rt_http_respond_stream`] (which appends the transfer-framing
 /// header — `Transfer-Encoding: chunked` for a 1.1 client — + the blank line). Rejects the same
 /// caller-supplied framing / connection-management headers (`Content-Length` / `Transfer-Encoding` /
 /// `Connection` — all auto-generated; a duplicate is a response-smuggling vector) and validates the
@@ -27865,11 +27909,8 @@ fn http_reason_phrase(status: i64) -> &'static str {
 /// `Connection: close\r\n` (no trailing `\r\n`) — or at the last caller header when `persistent`
 /// (the keep-alive path: no `Connection` header at all, since absence IS persistent in HTTP/1.1).
 ///
-/// `extra` is what the CALLER will append after the head — its framing header, the blank line and
-/// any body. The head's own size is computed exactly ([`http_head_len`]), so the whole message
-/// lands in **one** allocation with no `realloc`: a natural `Vec::new()` doubles 8→16→32→64→128 on
-/// the way to a plaintext response, and each of those four growth events measured ≈206 ns on
-/// `bench/http_path`.
+/// Reserve framing, the blank line and any stream terminator in the head allocation.
+/// A buffered body stays in its builder and is sent as a separate slice.
 fn http_serialize_head(rb: &ResponseBuilder, persistent: bool, extra: usize) -> Result<Vec<u8>, i32> {
     // A valid HTTP status code is `100..=599`.
     if !(100..=599).contains(&rb.status) {
@@ -27966,21 +28007,14 @@ fn http_decimal_len(mut n: usize) -> usize {
     d
 }
 
-/// The `extra` [`http_serialize_response_inner`] appends after the head: the framing header (when
-/// the status may carry a body), the terminating blank line, and the body bytes actually SENT (a
-/// HEAD writes the length but not the bytes). Named so the writer's own reservation is the thing a
-/// test can assert against — a formula re-typed in a test pins nothing.
-fn http_response_extra(rb: &ResponseBuilder, suppress_body: bool) -> usize {
+/// Reserve just the framing header and blank line. The body stays in the builder.
+fn http_response_extra(rb: &ResponseBuilder) -> usize {
     let body_len = rb.body.as_ref().map_or(0, Vec::len);
     let framing = match http_status_allows_a_body(rb.status) {
         true => HTTP_CONTENT_LENGTH_PREFIX.len() + http_decimal_len(body_len) + 2,
         false => 0,
     };
-    let sent_body = match suppress_body {
-        true => 0, // HEAD: the length is written, the bytes are not
-        false => body_len,
-    };
-    framing.saturating_add(2).saturating_add(sent_body)
+    framing + 2
 }
 
 /// The `extra` the STREAMING head needs — and it is not only what
@@ -28004,17 +28038,25 @@ fn http_status_allows_a_body(status: i64) -> bool {
     !(100..200).contains(&status) && status != 204 && status != 304
 }
 
-/// Render a response builder into ONE contiguous buffer (http.md R4): the shared head
-/// ([`http_serialize_head`]) plus the `Content-Length` + the blank line + the body.
-/// `Err(AL_INVALID)` on a bad status / caller framing header (delegated to the head serializer).
-fn http_serialize_response(rb: &ResponseBuilder) -> Result<Vec<u8>, i32> {
-    http_serialize_response_inner(rb, false, false)
+struct HttpResponseParts<'a> {
+    head: Vec<u8>,
+    body: &'a [u8],
 }
 
-/// The body-suppressing form behind [`http_serialize_response`]: with `suppress_body` the
-/// `Content-Length` of the (unsent) body is still written — RFC 9110 §9.3.2's HEAD contract: same
-/// headers a GET would get, no body bytes. Only `respond` passes `true` (for a HEAD request);
-/// every other caller goes through the plain wrapper.
+impl HttpResponseParts<'_> {
+    fn write<O: HttpStreamWriteOps>(&self, fd: i32, budget: Option<MonotonicTimeoutBudget>, nonblocking: bool, ops: &mut O) -> i32 {
+        let Some(total) = self.head.len().checked_add(self.body.len()).filter(|&n| n <= isize::MAX.unsigned_abs()) else { return AL_INVALID };
+        let mut parts = [
+            libc::iovec { iov_base: self.head.as_ptr().cast_mut().cast(), iov_len: self.head.len() },
+            libc::iovec { iov_base: self.body.as_ptr().cast_mut().cast(), iov_len: self.body.len() },
+        ];
+        let count = if self.body.is_empty() { 1 } else { 2 };
+        http_stream_write_parts(fd, &mut parts[..count], total, budget, nonblocking, ops)
+    }
+}
+
+/// The builder owns the body throughout the synchronous write. With `suppress_body` the
+/// `Content-Length` of the (unsent) body is still written — RFC 9110 §9.3.2's HEAD contract.
 ///
 /// **Every response this renders is self-delimiting.** A set body frames as its length (a
 /// set-but-empty body as `0`); a body that was never set frames as `Content-Length: 0`. The
@@ -28031,26 +28073,21 @@ fn http_serialize_response(rb: &ResponseBuilder) -> Result<Vec<u8>, i32> {
 /// function, a caller-supplied `Content-Length` already gets — both are framing mistakes the
 /// builder could have avoided. (HEAD is different and stays silent: `suppress_body` is driven by the
 /// REQUEST, which the response builder cannot see, so the RFC's rule is applied for the caller.)
-fn http_serialize_response_inner(rb: &ResponseBuilder, suppress_body: bool, persistent: bool) -> Result<Vec<u8>, i32> {
+fn http_serialize_response_inner(rb: &ResponseBuilder, suppress_body: bool, persistent: bool) -> Result<HttpResponseParts<'_>, i32> {
     let bodiless_status = !http_status_allows_a_body(rb.status);
     if bodiless_status && rb.body.is_some() {
         return Err(AL_INVALID);
     }
     let body_len = rb.body.as_ref().map_or(0, Vec::len);
-    // Size the buffer for the WHOLE response up front, so nothing appended below can `realloc`.
-    let mut buf = http_serialize_head(rb, persistent, http_response_extra(rb, suppress_body))?;
+    let mut buf = http_serialize_head(rb, persistent, http_response_extra(rb))?;
     if !bodiless_status {
         buf.extend_from_slice(HTTP_CONTENT_LENGTH_PREFIX);
         http_push_decimal(&mut buf, body_len);
         buf.extend_from_slice(b"\r\n");
     }
     buf.extend_from_slice(b"\r\n");
-    if !suppress_body
-        && let Some(body) = &rb.body
-    {
-        buf.extend_from_slice(body);
-    }
-    Ok(buf)
+    let body = if suppress_body { &[][..] } else { rb.body.as_deref().unwrap_or_default() };
+    Ok(HttpResponseParts { head: buf, body })
 }
 
 /// `ctx.respond(rb)` — serialize `rb` and write it to the accepted connection in ONE write (http.md R4).
@@ -28127,15 +28164,15 @@ unsafe fn http_respond_impl<O: HttpStreamWriteOps>(ctx: *mut HttpRequestCtx, rb:
     let persistent = matches!(slot.as_deref(), Some(ParkSlot::Live(_)));
     let serialized = http_serialize_response_inner(&r, head_only, persistent);
     if http_response_expired(budget.as_ref(), ops) { return AL_TIMEOUT; }
-    let bytes = match serialized {
-        Ok(bytes) => bytes,
+    let response = match serialized {
+        Ok(response) => response,
         Err(status) => return status,
     };
     let status = if let Some(budget) = budget {
-        http_response_write(c.fd, &bytes, budget, persistent, ops)
+        http_response_write(c.fd, &response, budget, persistent, ops)
     } else {
         // Preserve ordinary respond's clock-free blocking path.
-        unsafe { http_send_all(c.fd, &bytes) }
+        response.write(c.fd, None, false, ops)
     };
     if http_response_expired(budget.as_ref(), ops) { return AL_TIMEOUT; }
     if status == 0
@@ -28182,7 +28219,7 @@ fn http_response_lock<'a, O: HttpStreamWriteOps>(park: &'a std::sync::Mutex<Park
     }
 }
 
-fn http_response_write<O: HttpStreamWriteOps>(fd: i32, bytes: &[u8], budget: MonotonicTimeoutBudget, persistent: bool, ops: &mut O) -> i32 {
+fn http_response_write<O: HttpStreamWriteOps>(fd: i32, response: &HttpResponseParts<'_>, budget: MonotonicTimeoutBudget, persistent: bool, ops: &mut O) -> i32 {
     let original_flags = if ops.requires_nonblocking_mode() {
         if ops.remaining(&budget).is_none() { return AL_TIMEOUT; }
         let got = ops.get_flags(fd);
@@ -28199,8 +28236,7 @@ fn http_response_write<O: HttpStreamWriteOps>(fd: i32, bytes: &[u8], budget: Mon
         }
         Some(flags)
     } else { None };
-    let mut parts = [libc::iovec { iov_base: bytes.as_ptr().cast_mut().cast(), iov_len: bytes.len() }];
-    let status = http_stream_write_parts(fd, &mut parts, bytes.len(), Some(budget), original_flags.is_some(), ops);
+    let status = response.write(fd, Some(budget), original_flags.is_some(), ops);
     if status != 0 { return status; }
     if persistent && let Some(flags) = original_flags {
         if ops.remaining(&budget).is_none() { return AL_TIMEOUT; }
@@ -29154,15 +29190,13 @@ pub unsafe extern "C" fn align_rt_http_stream_write_timeout_ns(s: *mut HttpStrea
     0
 }
 
-fn http_stream_write_bytes<O: HttpStreamWriteOps>(st: &mut HttpStream, bytes: &[u8], ops: &mut O) -> i32 {
-    if bytes.is_empty() { return 0; }
+fn http_stream_write_response<O: HttpStreamWriteOps>(st: &mut HttpStream, response: HttpResponseParts<'_>, ops: &mut O) -> i32 {
     let budget = ops.start_budget(st.write_timeout_ns);
     if let Some(budget) = budget.as_ref() {
         let status = http_stream_arm_nonblocking(st, budget, ops);
         if status != 0 { st.poisoned = true; return status; }
     }
-    let mut parts = [libc::iovec { iov_base: bytes.as_ptr().cast_mut().cast(), iov_len: bytes.len() }];
-    http_stream_write_parts(st.fd, &mut parts, bytes.len(), budget, st.nonblocking, ops)
+    response.write(st.fd, budget, st.nonblocking, ops)
 }
 
 /// `s.finish()` — the SOLE clean terminator. **Consumes** `s` (the language moved it in, nulling the
@@ -29199,7 +29233,7 @@ fn http_stream_finish_with<O: HttpStreamWriteOps>(mut st: Box<HttpStream>, ops: 
     if buf.is_empty() {
         0 // raw mode, head already written: close (via `Drop`) IS the terminator
     } else {
-        http_stream_write_bytes(&mut st, &buf, ops)
+        http_stream_write_response(&mut st, HttpResponseParts { head: buf, body: &[] }, ops)
     }
 }
 
@@ -29207,7 +29241,7 @@ fn http_stream_finish_with<O: HttpStreamWriteOps>(mut st: Box<HttpStream>, ops: 
 /// stream route's only pre-stream 4xx/5xx window (http.md item 8 ③). **Consumes BOTH** `s` and `rb`
 /// (the language moved them in, nulling both caller slots — the runtime frees them). Legal only
 /// while the lazy head is still pending (nothing sent): discards the stored head, serializes `rb`
-/// via `respond`'s serializer ([`http_serialize_response`] — `Content-Length` + body), writes it in
+/// via `respond`'s serializer ([`http_serialize_response_inner`] — `Content-Length` + body), writes it in
 /// one write, and closes (via `Drop`). After the first send — or on a poisoned stream — returns
 /// `AL_INVALID` and just closes (abrupt close; the committed head cannot be unsaid). A serialize
 /// error (bad status / caller framing header) closes with nothing written.
@@ -29234,11 +29268,11 @@ fn http_stream_reject_with<O: HttpStreamWriteOps>(mut st: Box<HttpStream>, r: Bo
     if st.pending_head.take().is_none() {
         return AL_INVALID;
     }
-    let bytes = match http_serialize_response(&r) {
-        Ok(b) => b,
+    let response = match http_serialize_response_inner(&r, false, false) {
+        Ok(response) => response,
         Err(code) => return code, // `st` drops → the fd closes, nothing was written
     };
-    http_stream_write_bytes(&mut st, &bytes, ops) // `st` drops → close after the write
+    http_stream_write_response(&mut st, response, ops) // `st` drops → close after the write
 }
 
 /// Free a `http_stream`, closing its socket fd (via `Drop`, close-only — NO terminal write). Null-safe.
@@ -32112,6 +32146,31 @@ mod tests {
         );
         assert_eq!(unsafe { align_rt_buffer_len(b) } as usize, bref.len);
         unsafe { align_rt_buffer_free(b) };
+    }
+
+    #[test]
+    fn buffer_put_widths_at_logical_cursor() {
+        let bits = 0x9182_7364_5546_3728_u64;
+        for cap in [1, 64] {
+            for be in [0, -1] {
+                for w in 1..=8 {
+                    let b = BufferTestHandle(align_rt_buffer_filled(cap, 0xaa, 64, 0));
+                    unsafe {
+                        // A short read can leave initialized storage after the cursor.
+                        (*b.0).len = 1;
+                        align_rt_buffer_put(b.0, bits, w, be);
+                        let actual = &*b.0;
+                        let mut expected = vec![0xaa];
+                        for i in 0..w {
+                            let byte = if be == 0 { i } else { w - i - 1 };
+                            expected.push(u8::try_from((bits >> (byte * 8)) & 0xff).unwrap());
+                        }
+                        assert_eq!(&actual.data[..actual.len], &expected);
+                        assert_eq!(actual.cap, usize::try_from(cap).unwrap().max(expected.len()));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -35143,6 +35202,35 @@ mod tests {
                 format!("{value}"),
                 "write_uint({value})"
             );
+        }
+    }
+
+    #[test]
+    fn builder_write_pair_preserves_each_bounded_prefix() {
+        let input = b"abcd\0ef";
+        for (left, right) in [(0, 0), (0, 5), (5, 0), (6, 5)] {
+            let append = |b: &mut Builder| unsafe {
+                align_rt_builder_write_pair(b, input.as_ptr(), left, input[2..].as_ptr(), right);
+            };
+            let mut fresh = builder_value(core::ptr::null_mut(), 0);
+            append(&mut fresh);
+            let a = &input[..usize::try_from(left).unwrap()];
+            let z = &input[2..][..usize::try_from(right).unwrap()];
+            assert_eq!(fresh.buf.as_slice(), [a, z].concat());
+            let total = a.len() + z.len();
+            assert_eq!(fresh.buf.cap, if total == 0 { 0 } else { total.max(8) });
+            for limit in 0..=initialized_builder_len(a.len() + z.len()) + 1 {
+                let mut pair = bounded_builder_value(limit);
+                let mut separate = bounded_builder_value(limit);
+                for _ in 0..2 {
+                    append(&mut pair);
+                    separate.buf.extend_from_slice(a);
+                    separate.buf.extend_from_slice(z);
+                    assert_eq!(pair.buf.failed_limit(), separate.buf.failed_limit());
+                    assert_eq!(pair.buf.as_slice(), separate.buf.as_slice());
+                    assert_eq!(pair.buf.cap, separate.buf.cap);
+                }
+            }
         }
     }
 
@@ -51363,6 +51451,13 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
         assert_eq!(enc(0xdead_beef), "deadbeef");
     }
 
+    // Flatten only for wire-format assertions.
+    fn http_serialize_response(rb: &ResponseBuilder) -> Result<Vec<u8>, i32> {
+        let HttpResponseParts { mut head, body } = http_serialize_response_inner(rb, false, false)?;
+        head.extend_from_slice(body);
+        Ok(head)
+    }
+
     /// The shared head serializer (`http_serialize_head`) is single-sourced: `http_serialize_response`
     /// must be byte-identical to the pre-refactor inline serialize. Pins the exact wire bytes so the
     /// refactor cannot silently drift the output (the header order `Connection: close` before
@@ -51382,7 +51477,7 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
 
     /// **One allocation per response, and no `realloc`.** The invariant asserted first is the real
     /// one and it depends on no allocator behaviour: **the size functions equal the bytes actually
-    /// written** (`http_head_len` + the production `http_response_extra` == `out.len()`). Any drift
+    /// written** (`http_head_len` + the production `http_response_extra` == `out.head.len()`). Any drift
     /// — a header line's separator, a framing prefix, the blank line — fails it, whether it leaves
     /// the buffer short (a `realloc`, the ≈206 ns cost this exists to remove) or long.
     ///
@@ -51413,10 +51508,15 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
         ];
         for (rb, suppress, persistent) in &cases {
             let out = http_serialize_response_inner(rb, *suppress, *persistent).unwrap();
-            let sized = http_head_len(rb, *persistent) + http_response_extra(rb, *suppress);
+            let sized = http_head_len(rb, *persistent) + http_response_extra(rb);
             let what = format!("status {} suppress={suppress} persistent={persistent}", rb.status);
-            assert_eq!(out.len(), sized, "{what}: sized {sized} for {} written bytes", out.len());
-            assert_eq!(out.capacity(), out.len(), "{what}: one allocation, no growth");
+            assert_eq!(out.head.len(), sized, "{what}");
+            assert_eq!(out.head.capacity(), sized, "{what}: one allocation, no growth");
+            if !suppress && let Some(body) = &rb.body {
+                assert!(core::ptr::eq(out.body, body.as_slice()), "{what}: borrow the original body");
+            } else {
+                assert!(out.body.is_empty());
+            }
         }
     }
 
@@ -52974,12 +53074,12 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
         let rb = ResponseBuilder { status: 200, headers: vec![], body: Some(b"hello".to_vec()) };
         let full = http_serialize_response_inner(&rb, false, false).unwrap();
         let head = http_serialize_response_inner(&rb, true, false).unwrap();
-        let full_s = String::from_utf8(full.clone()).unwrap();
-        assert!(full_s.contains("Content-Length: 5\r\n") && full_s.ends_with("hello"));
-        let head_s = String::from_utf8(head.clone()).unwrap();
+        assert_eq!(full.body, b"hello");
+        assert!(head.body.is_empty());
+        let head_s = std::str::from_utf8(&head.head).unwrap();
         assert!(head_s.contains("Content-Length: 5\r\n"), "HEAD keeps the CL: {head_s:?}");
         assert!(head_s.ends_with("\r\n\r\n"), "HEAD sends no body bytes: {head_s:?}");
-        assert_eq!(&full[..head.len()], &head[..], "HEAD = the GET response minus the body bytes");
+        assert_eq!(full.head, head.head, "HEAD = the GET response minus the body bytes");
     }
 
     #[test]
@@ -53580,6 +53680,46 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
     }
 
     #[test]
+    fn json_doc_uniform_and_mixed_widths() -> Result<(), Box<dyn std::error::Error>> {
+        for (src, stride, expected) in [
+            ("[[1],[2],[3],[4]]", 2, [1, 3, 5, 7]),
+            ("[1,[],{},4]", 1, [1, 2, 3, 4]),
+            ("[1,[2],3,4]", 0, [1, 2, 4, 5]),
+        ] {
+            let (arena, root) = unsafe { doc_parse(src) }.ok_or("array")?;
+            let t = root.tape;
+            assert_eq!(unsafe { doc_node(t, 0) }.ok_or("root")?.b, stride);
+            for (i, node) in expected.into_iter().enumerate() {
+                let mut item = DocHandle { tape: t, node: -1 };
+                unsafe { align_rt_json_doc_at(t, 0, i64::try_from(i)?, &mut item) };
+                assert_eq!(item.node, node);
+            }
+            unsafe { align_rt_arena_end(arena) };
+        }
+        for (src, stride) in [
+            (r#"{"a":[0],"\u0062":[1],"\u0000":[2],"d":[3]}"#, 3),
+            (r#"{"a":0,"\u0062":[1],"\u0000":2,"d":3}"#, 0),
+        ] {
+            let (arena, root) = unsafe { doc_parse(src) }.ok_or("object")?;
+            let t = root.tape;
+            assert_eq!(unsafe { doc_node(t, 0) }.ok_or("root")?.b, stride);
+            for (i, want) in ["a", "b", "\0", "d"].into_iter().enumerate() {
+                let mut key = AlignStr { ptr: core::ptr::null(), len: 0 };
+                assert_eq!(unsafe { align_rt_json_doc_key(t, 0, i64::try_from(i)?, &mut key) }, 1);
+                assert_eq!(unsafe { safe_slice(key.ptr, key.len) }, want.as_bytes());
+                let mut item = DocHandle { tape: t, node: -1 };
+                unsafe { align_rt_json_doc_get(t, 0, want.as_ptr(), 1, &mut item) };
+                assert!(item.node > 0);
+            }
+            let mut miss = DocHandle { tape: t, node: 0 };
+            unsafe { align_rt_json_doc_get(t, 0, br"\u0062".as_ptr(), 6, &mut miss) };
+            assert_eq!(miss.node, -1);
+            unsafe { align_rt_arena_end(arena) };
+        }
+        Ok(())
+    }
+
+    #[test]
     fn json_doc_duplicate_key_first_wins() {
         // Lazy-view semantics: get() returns the FIRST occurrence of a duplicated key (simdjson
         // on-demand), deliberately distinct from json.decode's last-wins. Pinned so it can't drift.
@@ -53596,7 +53736,10 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
     #[test]
     fn json_doc_number_form_selects_accessor() {
         // `42.0` and `1e3` are integer-VALUED but in fractional/exponent FORM → as_i64 None, as_f64 Some.
-        let (arena, root) = unsafe { doc_parse(r#"[42.0, 1e3, 7]"#) }.expect("parse");
+        let (arena, root) = unsafe { doc_parse(concat!(
+            "[42.0,1e3,7,-9223372036854775808,9223372036854775807,",
+            "-9223372036854775809,9223372036854775808,12345678901234567890,-0]"
+        )) }.expect("parse");
         let t = root.tape;
         let get = |i: i64| {
             let mut e = DocHandle { tape: core::ptr::null(), node: 0 };
@@ -53612,6 +53755,17 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
         let e2 = get(2); // 7 is integer form → both work
         assert_eq!(unsafe { align_rt_json_doc_as_i64(e2.tape, e2.node, &mut iv) }, 1);
         assert_eq!(iv, 7);
+        for (i, want) in [(3, i64::MIN), (4, i64::MAX), (8, 0)] {
+            let e = get(i);
+            assert_eq!(unsafe { align_rt_json_doc_as_i64(t, e.node, &mut iv) }, 1);
+            assert_eq!(iv, want);
+        }
+        for i in [1, 5, 6, 7] {
+            let e = get(i);
+            iv = 101;
+            assert_eq!(unsafe { align_rt_json_doc_as_i64(t, e.node, &mut iv) }, 0);
+            assert_eq!(iv, 101);
+        }
         unsafe { align_rt_arena_end(arena) };
     }
 
@@ -55144,8 +55298,8 @@ mod r63_tests {
             assert!(JsonParser::new(token.as_bytes()).integer_unsigned().is_none());
         }
         assert_eq!(JsonParser::new(b"1e999").skip_number(), Some(()));
-        assert_eq!(parse_json_f64("1e999"), None);
-        assert!(parse_json_f64("3.4028236e38").is_some());
+        assert_eq!(json_number::f64(b"1e999"), None);
+        assert!(json_number::f64(b"3.4028236e38").is_some());
     }
 
     #[test]

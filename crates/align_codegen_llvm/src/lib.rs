@@ -10526,7 +10526,7 @@ fn stack_header_plan(f: &Function) -> StackHeaderPlan {
                         | Rvalue::BuilderToString(b) | Rvalue::BuilderLen(b) | Rvalue::BuilderBytes(b) => {
                             allow_loaded(b, &load_defs, &owner, &mut allowed_loads, &mut bad)
                         }
-                        Rvalue::BuilderWriteStrIntStr(b, _, _, _) => {
+                        Rvalue::BuilderWritePair(b, ..) | Rvalue::BuilderWriteStrIntStr(b, _, _, _) => {
                             allow_loaded(b, &load_defs, &owner, &mut allowed_loads, &mut bad)
                         }
                         Rvalue::WriterWriteBuilder(_, b) | Rvalue::FsWriteFileBuilder { builder: b, .. } => {
@@ -16995,6 +16995,15 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 };
                 self.builder
                     .build_call(self.runtime(RuntimeKey::BuilderWriteInt), &[b, wide.into()], "")
+                    .map_err(|e| self.err(e))?;
+                return Ok(None);
+            }
+            Rvalue::BuilderWritePair(bld, s1, s2) => {
+                let b = self.operand(bld)?.into();
+                let (p1, l1) = self.split_str(s1)?;
+                let (p2, l2) = self.split_str(s2)?;
+                self.builder
+                    .build_call(self.runtime(RuntimeKey::BuilderWritePair), &[b, p1.into(), l1.into(), p2.into(), l2.into()], "")
                     .map_err(|e| self.err(e))?;
                 return Ok(None);
             }
@@ -34169,6 +34178,43 @@ fn main() -> i32 = 0
             assert!(ir.contains(if borrowed { "call ptr @align_rt_array_builder_new(" }
                 else { "call ptr @align_rt_array_builder_init_stack(" }), "{borrowed}: {ir}");
             assert!(ir.contains("call ptr @align_rt_array_builder_at("));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn builder_text_writes_require_exact_operands_and_result() -> Result<(), &'static str> {
+        for (tail, arity) in [("", 2), ("b.write(s);", 3), ("b.write_int(1); b.write(s);", 4)] {
+            let base = mir(&format!(
+                "pub fn append(borrow mut b: builder, s: str) {{ b.write(s); {tail} }}\nfn main() {{}}\n"
+            ));
+            assert!(validate_mir_producers(&base).is_ok());
+            assert!(emit_llvm_ir(&base, &BuildTarget::Baseline, Profile::Release, false, &[], None).is_ok());
+            for axis in 0..=arity {
+                let mut bad = base.clone();
+                let mut changed = false;
+                for f in &mut bad.fns {
+                    for stmt in f.blocks.iter_mut().flat_map(|block| &mut block.stmts) {
+                        let Stmt::Let(id, rv) = stmt else { continue; };
+                        let mut args = match rv {
+                            Rvalue::BuilderWriteStr(b, s) => vec![b, s],
+                            Rvalue::BuilderWritePair(b, s, t) => vec![b, s, t],
+                            Rvalue::BuilderWriteStrIntStr(b, s, n, t) => vec![b, s, n, t],
+                            _ => continue,
+                        };
+                        assert_eq!(args.len(), arity);
+                        if axis == arity {
+                            *f.value_tys.get_mut(usize::try_from(*id).map_err(|_| "value index")?).ok_or("value type")? = Ty::Bool;
+                        } else {
+                            *args[axis] = Operand::Const(Const::Bool(true));
+                        }
+                        changed = true;
+                    }
+                }
+                assert!(changed);
+                assert!(validate_mir_producers(&bad).is_err(), "publication {arity}/{axis}");
+                assert!(emit_llvm_ir(&bad, &BuildTarget::Baseline, Profile::Release, false, &[], None).is_err(), "emission {arity}/{axis}");
+            }
         }
         Ok(())
     }

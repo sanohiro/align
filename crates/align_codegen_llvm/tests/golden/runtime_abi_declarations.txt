@@ -52,6 +52,7 @@ key|BuilderWriteF32|builder_write_f32|IndirectStorage|declare void @align_rt_bui
 key|BuilderWriteF64|builder_write_f64|IndirectStorage|declare void @align_rt_builder_write_f64(ptr, double) #2
 key|BuilderWriteInt|builder_write_int|IndirectStorage|declare void @align_rt_builder_write_int(ptr, i64) #2
 key|BuilderWriteJsonStr|builder_write_json_str|IndirectStorage|declare void @align_rt_builder_write_json_str(ptr, ptr, i64) #2
+key|BuilderWritePair|builder_write_pair|IndirectStorage|declare void @align_rt_builder_write_pair(ptr, ptr, i64, ptr, i64) #2
 key|BuilderWriteStrIntStr|builder_write_str_int_str|IndirectStorage|declare void @align_rt_builder_write_str_int_str(ptr, ptr, i64, i64, ptr, i64) #2
 key|BuilderWriteUint|builder_write_uint|IndirectStorage|declare void @align_rt_builder_write_uint(ptr, i64) #2
 key|BytesAsStr|bytes_as_str|IndirectStorage|declare i32 @align_rt_bytes_as_str(ptr, i64, ptr) #2

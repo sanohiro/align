@@ -16,6 +16,9 @@
 //!   catches a double free — it aborts — and a use-after-donate — it corrupts the result). The pure
 //!   leak is closed by the alloc-count harness in `bench/buffer_donate`.
 
+#[cfg(unix)]
+#[path = "helpers/owned_fixture.rs"]
+mod owned_fixture;
 mod common;
 use common::*;
 
@@ -30,8 +33,8 @@ fn mir_of(name: &str, src: &str) -> String {
 /// The body of `fn f` (or `fn f(...)`) only — donation-shape assertions must not pick up allocations
 /// inside helper functions (`make`, `mk`).
 fn fn_f_body(mir: &str) -> String {
-    let start = mir.find("\nfn f").expect("fn f present");
-    let rest = &mir[start + 1..];
+    let start = mir.find("fn f(").expect("fn f present");
+    let rest = &mir[start..];
     let end = rest.find("\n}").expect("fn f closes") + 2;
     rest[..end].to_string()
 }
@@ -128,27 +131,109 @@ fn no_donation_for_str_element() {
 
 #[test]
 fn toggle_off_reverts_to_allocate_and_free() {
+    #[cfg(unix)]
+    owned_fixture::run("toggle_off_reverts_to_allocate_and_free", toggle_off_reverts_to_allocate_and_free_in);
+    #[cfg(not(unix))]
+    toggle_off_reverts_to_allocate_and_free_in(align_driver::ArtifactStage::temp("fixture").unwrap().path());
+}
+
+fn toggle_off_reverts_to_allocate_and_free_in(stage: &std::path::Path) {
     // ALIGN_BUFFER_DONATE=off restores allocate-then-free even on the positive shape. The toggle is
     // read in MIR lowering (process env), so this drives a fresh `alignc emit-mir` SUBPROCESS with
     // the var set in the CHILD env — never mutating this process's env (which would race the parallel
     // in-process MIR tests above). Its default (ON) counterpart is `donation_fires_on_fresh_owned_map`.
     let src = format!("{MAKE}pub fn f() -> array<i64> = make().map(dbl).to_array()\n");
-    let dir = std::env::temp_dir().join(format!("align_donate_toggle_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("mkdir");
+    let body = mir_without_donation(stage, &src);
+    assert!(!body.contains("slice_ptr("), "toggle off must NOT donate:\n{body}");
+    assert!(body.contains("heap_alloc"), "toggle off allocates fresh:\n{body}");
+    assert!(body.contains("drop _"), "toggle off frees the source:\n{body}");
+}
+
+fn mir_without_donation(dir: &std::path::Path, src: &str) -> String {
     let path = dir.join("toggle_off.align");
-    std::fs::write(&path, &src).expect("write source");
+    std::fs::write(&path, src).expect("write source");
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_alignc"))
         .arg("emit-mir")
         .arg(&path)
         .env("ALIGN_BUFFER_DONATE", "off")
         .output()
         .expect("spawn alignc emit-mir");
-    let _ = std::fs::remove_dir_all(&dir);
     assert!(out.status.success(), "emit-mir failed: {}", String::from_utf8_lossy(&out.stderr));
-    let body = fn_f_body(&String::from_utf8_lossy(&out.stdout));
-    assert!(!body.contains("slice_ptr("), "toggle off must NOT donate:\n{body}");
-    assert!(body.contains("heap_alloc"), "toggle off allocates fresh:\n{body}");
-    assert!(body.contains("drop _"), "toggle off frees the source:\n{body}");
+    fn_f_body(&String::from_utf8_lossy(&out.stdout))
+}
+
+#[test]
+fn identity_sort_key() {
+    for (name, key, sites) in [
+        ("identity", "x", 2),
+        ("changed", "-x", 4),
+        ("effect", "print(x); x", 4),
+        ("capture", "x + bias", 4),
+    ] {
+        let src = format!(
+            "pub fn f(xs: array<f64>, bias: f64) -> array<f64> = xs.sort_by_key(fn x {{ {key} }})\n"
+        );
+        let body = fn_f_body(&mir_of(name, &src));
+        assert_eq!(body.matches("heap_alloc(").count(), sites, "{name}");
+        assert_eq!(body.contains("call program f$lambda"), sites == 4, "{name}");
+    }
+}
+
+fn named_sort(tail: &str) -> String {
+    format!("pub fn f(borrow values: array<i64>) -> array<i64> {{
+  mut b: array_builder<i64> := array_builder(3)
+  b.push(2)
+  b.push(0)
+  b.push(1)
+  {tail}
+  return sorted
+}}\n")
+}
+
+#[test]
+fn named_sort_reuse() {
+    #[cfg(unix)]
+    owned_fixture::run("named_sort_reuse", named_sort_reuse_in);
+    #[cfg(not(unix))]
+    named_sort_reuse_in(align_driver::ArtifactStage::temp("fixture").unwrap().path());
+}
+
+fn named_sort_reuse_in(stage: &std::path::Path) {
+    let src = named_sort("ids := b.build(); view: slice<i64> := values; sorted := ids.sort_by_key(fn t { view[t] })");
+    let enabled = fn_f_body(&mir_of("named_sort", &src));
+    let disabled = mir_without_donation(stage, &src);
+    assert_eq!(enabled.matches("heap_alloc(").count(), 3);
+    assert_eq!(disabled.matches("heap_alloc(").count(), 4);
+    // The result takes the array after loading the unrelated capture, before decoration.
+    let (_, after_capture) = enabled.split_once("load _3").expect("key capture");
+    let (_, after_move) = after_capture.split_once("drop_move_out _2 flag").expect("ids transfer");
+    assert!(after_move.contains("call program f$lambda"));
+    assert!(!disabled.contains("drop_move_out _2 flag"));
+}
+
+#[test]
+fn named_sort_exclusions() {
+    for (name, tail, sites) in [
+        ("read", "ids := b.build(); sorted := ids.sort(); print(ids[0])", 2),
+        ("branch", "ids := b.build(); if values.len() < 3 { print(ids[1]) }; sorted := ids.sort()", 2),
+        ("alias", "ids := b.build(); view: slice<i64> := ids; sorted := ids.sort(); print(view[0])", 2),
+        ("capture", "ids := b.build(); view: slice<i64> := ids; sorted := ids.sort_by_key(fn t { view[t] })", 4),
+        ("cmp", "ids := b.build(); view: slice<i64> := ids; sorted := ids.sort_by(fn x, y { view[x] < view[y] })", 2),
+        ("loop", "ids := b.build(); sorted := loop { if values.len() > 0 { result := ids.sort(); break result } }", 2),
+        ("mutable", "mut ids := b.build(); sorted := ids.sort()", 2),
+        ("reassigned", "b = array_builder(2); b.push(0); ids := b.build(); sorted := ids.sort()", 2),
+        ("stages", "ids := b.build(); sorted := ids.map(fn x { x * 2 }).sort()", 2),
+    ] {
+        let body = fn_f_body(&mir_of(name, &named_sort(tail)));
+        assert_eq!(body.matches("heap_alloc(").count(), sites, "{name}");
+    }
+    // A caller-provided region is active even without an enclosing local arena block.
+    let src = named_sort("ids := b.build(); sorted := ids.sort()")
+        .replace("borrow values: array<i64>", "out: region")
+        .replace("array_builder(3)", "array_builder(out)");
+    let body = fn_f_body(&mir_of("region", &src));
+    assert_eq!(body.matches("heap_alloc(").count(), 2);
+    assert!(!body.contains("drop_move_out _2 flag"));
 }
 
 // ── Differential execution: donation-on vs donation-off compute identical results ────────────────
@@ -178,6 +263,13 @@ fn run_prog(name: &str, body: &str) -> String {
 
 #[test]
 fn donation_execution_matches_reference() {
+    #[cfg(unix)]
+    owned_fixture::run("donation_execution_matches_reference", donation_execution_matches_reference_in);
+    #[cfg(not(unix))]
+    donation_execution_matches_reference_in(align_driver::ArtifactStage::temp("fixture").unwrap().path());
+}
+
+fn donation_execution_matches_reference_in(_: &std::path::Path) {
     if !backend_available() {
         return;
     }
@@ -210,6 +302,13 @@ fn donation_execution_matches_reference() {
 /// donation must be observationally invisible.
 #[test]
 fn donation_on_and_off_execute_identically() {
+    #[cfg(unix)]
+    owned_fixture::run("donation_on_and_off_execute_identically", donation_on_and_off_execute_identically_in);
+    #[cfg(not(unix))]
+    donation_on_and_off_execute_identically_in(align_driver::ArtifactStage::temp("fixture").unwrap().path());
+}
+
+fn donation_on_and_off_execute_identically_in(stage: &std::path::Path) {
     if !backend_available() {
         return;
     }
@@ -228,13 +327,53 @@ fn donation_on_and_off_execute_identically() {
          \x20 print(ws.sum())\n\
          \x20 return Ok(())\n}}\n"
     );
-    let dir = std::env::temp_dir().join(format!("align_donate_exec_ab_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("mkdir");
+    run_pair(stage, &src, "1001000\n2000\n501000\n4\n171700\n");
+}
+
+#[test]
+fn named_sort_execution() {
+    #[cfg(unix)]
+    owned_fixture::run("named_sort_execution", named_sort_execution_in);
+    #[cfg(not(unix))]
+    named_sort_execution_in(align_driver::ArtifactStage::temp("fixture").unwrap().path());
+}
+
+fn named_sort_execution_in(stage: &std::path::Path) {
+    if !backend_available() {
+        return;
+    }
+    let mut src = named_sort("ids := b.build(); if values.len() < 3 { return [9].to_array() }; view: slice<i64> := values; sorted := ids.sort_by_key(fn t { view[t] })");
+    src.push_str(r#"
+fn main() -> i32 {
+  short := [1].to_array()
+  full := [4, 2, 2].to_array()
+  mut selected := f(short)
+  print(selected[0])
+  selected = f(full)
+  print(selected[0])
+  print(selected[1])
+  print(selected[2])
+  xs := [-0.0, 0.0, 0.0 / 0.0, 2.0, -1.0]
+  direct := xs.sort()
+  keyed := xs.sort_by_key(fn x { x })
+  mut i := 0
+  loop {
+    if i == xs.len() { break }
+    if direct[i].to_bits() != keyed[i].to_bits() { return 1 }
+    i = i + 1
+  }
+  return 0
+}
+"#);
+    run_pair(stage, &src, "9\n2\n1\n0\n");
+}
+
+fn run_pair(dir: &std::path::Path, src: &str, reference: &str) {
     let path = dir.join("ab.align");
-    std::fs::write(&path, &src).expect("write source");
+    std::fs::write(&path, src).expect("write source");
     let run = |off: bool| {
         let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_alignc"));
-        cmd.arg("run").arg(&path).env("ALIGNC_CACHE", "off").current_dir(&dir);
+        cmd.arg("run").arg(&path).env("ALIGNC_CACHE", "off").env_remove("ALIGN_BUFFER_DONATE").current_dir(dir);
         if off {
             cmd.env("ALIGN_BUFFER_DONATE", "off");
         }
@@ -244,12 +383,11 @@ fn donation_on_and_off_execute_identically() {
     };
     let on = run(false);
     let off = run(true);
-    let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(on, off, "donation must be observationally invisible");
     // And the outputs are the hand-computed reference, not merely mutually wrong.
     assert_eq!(
         String::from_utf8_lossy(&on),
-        "1001000\n2000\n501000\n4\n171700\n",
+        reference,
         "bound + escaping donated results must match the reference values"
     );
 }

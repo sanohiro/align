@@ -1834,8 +1834,9 @@ Linux writes use per-call MSG_DONTWAIT and SIGPIPE suppression. Darwin checks
 F_GETFL/F_SETFL and reasserts O_NONBLOCK before output, preserving other flags;
 checked restoration of original flags precedes parking. Setup/restoration failure
 or timeout closes without further I/O/restoration. No descriptor alias escapes.
-Existing builder storage, contiguous serialization allocation and bounded parked
-set remain; no new retained view or payload copy is introduced. Content generation
+Ordinary and timed responses serialize the head into one contiguous allocation.
+The synchronous write pairs that head with any transmitted body borrowed from
+the builder. No view escapes and the parked set stays bounded. Content generation
 and cancellation stay caller policy. Plan241 owns the ledger and closure matrix.
 
 ## Non-consuming peer EOF observation (Plan243)

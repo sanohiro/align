@@ -80,6 +80,11 @@ pub(super) fn json_unescape_to(raw: &[u8], dst: &mut [u8]) -> Option<usize> {
 }
 
 pub(super) fn json_string_equals(raw: &[u8], mut target: &[u8]) -> bool {
+    // Every escape consumes strictly more bytes than its UTF-8 spelling.
+    // Only a clean, byte-identical span can match at equal length.
+    if raw.len() <= target.len() {
+        return raw == target && first_json_special(raw).is_none();
+    }
     json_unescape_chunks(raw, |bytes| {
         target = target.strip_prefix(bytes)?;
         Some(())

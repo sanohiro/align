@@ -469,10 +469,16 @@ it. Reasons are tested in this exact first-match order:
 |---:|---|---|---|---|
 | 1 | `NotApplicable` | `arena-output` | `arena-owned-output` | An arena is active: “the output is arena-owned, so source-buffer reuse does not apply” |
 | 2 | `NotApplicable` | `fresh-output` | `unsupported-source-or-stage-shape` | Zip, struct view, chunks headers, Move/nonuniform scalar, another non-donatable source representation, or a stage outside the current in-place-safe set: “this source or stage shape cannot reuse the source buffer” |
-| 3 | `Rejected` | `fresh-output` | `source-not-unique-dead` | No individually owned, unbound, provably dead heap temporary is available: “the source is not a unique dead heap temporary” |
+| 3 | `Rejected` | `fresh-output` | `source-not-unique-dead` | Neither an individually owned, provably dead heap temporary nor an eligible single-use sort source from [Plan 300](300-sort-reuse.md) is available: “the source is not a unique dead heap temporary” |
 | 4 | `Rejected` | `fresh-output` | `layout-mismatch` | Source and result scalar size/alignment are not identical: “source and result element layouts are not identical” |
 | 5 | `Unavailable` | `fresh-output` | `measurement-disabled` | The existing exact value `ALIGN_BUFFER_DONATE=off` disabled the otherwise eligible choice: “the measurement override disabled an otherwise eligible reuse; this is not the default plan” |
 | 6 | `Selected` | `reuse-source-buffer` | `eligible-unique-source` | Every existing eligibility check passed: “a unique dead heap source with an identical layout is reused as the result buffer” |
+
+For direct sorts a named immutable scalar array can also supply the unique
+source. Its sole use must be this sort and it must come from the checked
+straight-line heap builder chain in Plan 300. A second use or a borrowed
+alias rules out this proof. The arena, layout and measurement checks apply
+to both proofs.
 
 `scan` remains eligible because the accumulator is the terminal rather than a
 pipeline stage; its output index equals its input index. The decision helper

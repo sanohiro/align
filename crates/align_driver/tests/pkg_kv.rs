@@ -1704,7 +1704,12 @@ fn accept_before(listener: &TcpListener, deadline: Instant) -> TcpStream {
         .expect("nonblocking listener");
     loop {
         match listener.accept() {
-            Ok((socket, _)) => return socket,
+            Ok((socket, _)) => {
+                // macOS can inherit the listener's nonblocking mode. The scripted
+                // exchanges below rely on blocking I/O with per-operation timeouts.
+                socket.set_nonblocking(false).expect("blocking scripted peer");
+                return socket;
+            }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 assert!(
                     Instant::now() < deadline,

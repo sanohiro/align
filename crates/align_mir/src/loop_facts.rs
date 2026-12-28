@@ -275,7 +275,7 @@ macro_rules! unmodelled_rvalues {
         Rvalue::CloneIn { .. } | Rvalue::StrSplit { .. } | Rvalue::StrPredicate { .. } | Rvalue::StrFinderNew { .. } |
         Rvalue::StrFinderFind { .. } | Rvalue::StrTrim { .. } | Rvalue::BuilderNew { .. } |
         Rvalue::BuilderWriteStr { .. } | Rvalue::BuilderWriteInt { .. } | Rvalue::BuilderWriteBool { .. } |
-        Rvalue::BuilderWriteChar { .. } | Rvalue::BuilderWriteFloat { .. } | Rvalue::BuilderWriteStrIntStr { .. } |
+        Rvalue::BuilderWriteChar { .. } | Rvalue::BuilderWriteFloat { .. } | Rvalue::BuilderWritePair { .. } | Rvalue::BuilderWriteStrIntStr { .. } |
         Rvalue::BuilderToString { .. } | Rvalue::TemplateHtmlNew { .. } | Rvalue::TemplateHtmlWrite { .. } |
         Rvalue::TemplateHtmlRaw { .. } | Rvalue::TemplateHtmlToString { .. } | Rvalue::Template { .. } |
         Rvalue::JsonEncode { .. } | Rvalue::JsonDecode { .. } | Rvalue::JsonOwnedDecode { .. } |

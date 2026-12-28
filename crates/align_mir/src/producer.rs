@@ -1759,6 +1759,22 @@ pub fn native_owner_mir_contract<'a>(
             contract.operands.push((alignment, i64_ty, read));
             contract.operands.push((pages, i32_ty, read));
         }
+        Rvalue::BuilderWriteStr(builder, text) => {
+            contract.operands = vec![(builder, Ty::Builder, write), (text, Ty::Str, read)];
+        }
+        Rvalue::BuilderWritePair(builder, left, right) => {
+            contract.operands = vec![(builder, Ty::Builder, write), (left, Ty::Str, read), (right, Ty::Str, read)];
+        }
+        Rvalue::BuilderWriteStrIntStr(builder, left, number, right) => {
+            let integer = match xml_operand_base_ty(function, number) {
+                Some(ty @ Ty::Int(_)) if xml_numeric_scalar_ty(ty) => ty,
+                _ => Ty::Error,
+            };
+            contract.operands = vec![
+                (builder, Ty::Builder, write), (left, Ty::Str, read),
+                (number, integer, read), (right, Ty::Str, read),
+            ];
+        }
         Rvalue::BuilderBytes(builder) => {
             contract.result = Ty::Slice(align_sema::Scalar::Int(IntTy { bits: 8, signed: false }));
             contract.operands = vec![(builder, Ty::Builder, read)];
@@ -7217,6 +7233,7 @@ impl<'a> XmlAccessAnalyzer<'a> {
             | Rvalue::BuilderWriteBool(..)
             | Rvalue::BuilderWriteChar(..)
             | Rvalue::BuilderWriteFloat(..)
+            | Rvalue::BuilderWritePair(..)
             | Rvalue::BuilderWriteStrIntStr(..)
             | Rvalue::TemplateHtmlWrite { .. }
             | Rvalue::TemplateHtmlRaw { .. }
@@ -9692,7 +9709,7 @@ fn builder_read_action(value: &Rvalue) -> Option<(BuilderReadAction, &Operand)> 
         Rvalue::BuilderToString(builder) | Rvalue::ArrayBuilderBuild { builder } => (Retire, builder),
         Rvalue::BuilderWriteStr(builder, _) | Rvalue::BuilderWriteInt(builder, _)
         | Rvalue::BuilderWriteBool(builder, _) | Rvalue::BuilderWriteChar(builder, _)
-        | Rvalue::BuilderWriteFloat(builder, _) | Rvalue::BuilderWriteStrIntStr(builder, ..)
+        | Rvalue::BuilderWriteFloat(builder, _) | Rvalue::BuilderWritePair(builder, ..) | Rvalue::BuilderWriteStrIntStr(builder, ..)
         | Rvalue::ArrayBuilderPush { builder, .. } | Rvalue::ArrayBuilderPushStr { builder, .. }
         | Rvalue::ArrayBuilderAppend { builder, .. } => (Change, builder),
         _ => return None,
