@@ -221,7 +221,7 @@ fn skip_space(bytes: &[u8], pos: &mut usize) {
 fn next_char(bytes: &[u8], pos: usize) -> Option<(char, usize)> {
     let first = *bytes.get(pos)?;
     let width = match first {
-        0x00..=0x7f => 1,
+        0x00..=0x7f => return Some((char::from(first), pos + 1)),
         0xc2..=0xdf => 2,
         0xe0..=0xef => 3,
         0xf0..=0xf4 => 4,
@@ -1555,6 +1555,21 @@ mod tests {
             assert_eq!(align_rt_xml_next(reader), 0);
             assert_eq!(align_rt_xml_next(reader), 0);
             align_rt_xml_free(reader);
+        }
+    }
+
+    #[test]
+    fn ascii_scalars_preserve_xml_character_checks() {
+        for byte in 0u8..=0x7f {
+            let bytes = [b'x', byte];
+            assert_eq!(next_char(&bytes, 1), Some((char::from(byte), 2)));
+        }
+        assert_eq!(next_char(b"x", 1), None);
+        for bytes in [&b"\x80"[..], b"\xc2", b"\xe0\x80\x80", b"\xf4\x90\x80\x80"] {
+            assert_eq!(next_char(bytes, 0), None);
+        }
+        for source in ["<a>\0</a>", "<a x='\x01'/>", "<a><!--\x0b--></a>", "<a><![CDATA[\x1f]]></a>"] {
+            unsafe { assert_eq!(parse(source.as_bytes()), Err(-1), "{source:?}") };
         }
     }
 
