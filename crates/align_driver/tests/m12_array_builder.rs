@@ -1370,6 +1370,92 @@ fn counted_builder_borrowed_copy() {
     }
 }
 
+const WIDEN_BYTES: &str = r#"
+fn widened(borrow src: slice<u8>, base: i64, n: i64) -> array<i32> {
+  mut values: array_builder<i32> := array_builder(n)
+  mut i := 0
+  loop {
+    if i >= n { break }
+    values.push(src.u8(base + i) as i32)
+    i = i + 1
+  }
+  return values.build()
+}
+"#;
+
+#[test]
+fn counted_builder_byte_widening() {
+    for ty in ["i16", "u16", "i32", "u32", "i64", "u64"] {
+        for factory in [WIDEN_BYTES.to_owned(), WIDEN_BYTES.replace(">=", "==").replace("base + i", "i + base")] {
+            let source = factory.replace("i32", ty);
+            let body = function_ir(&emit_llvm_with_exports(&source, &["widened"]), "widened");
+            assert!(body.contains("zext i8") && body.contains("%ptrstore"), "{source}\n{body}");
+            assert!(body.contains("@align_rt_range_fail("), "{source}\n{body}");
+            assert!(!body.contains("@align_rt_array_builder_"), "{source}\n{body}");
+        }
+    }
+    for (from, to) in [
+        ("array_builder(n)", "array_builder()"),
+        ("array_builder(n)", "array_builder(n + 1)"),
+        ("array_builder(n)", "array_builder(base)"),
+        ("base + i", "n + i"),
+        ("base + i", "base - i"),
+        ("base + i", "base + i + 1"),
+        ("src.u8", "src.i8"),
+        ("src.u8", "src.u16_le"),
+        ("borrow src", "src"),
+        ("as i32", "as i16 as i32"),
+    ] {
+        let source = WIDEN_BYTES.replace(from, to);
+        let body = function_ir(&emit_llvm_with_exports(&source, &["widened"]), "widened");
+        assert!(body.contains("@align_rt_array_builder_push("), "{source}\n{body}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn counted_builder_byte_widening_failures() {
+    use std::os::unix::process::ExitStatusExt;
+    owned_fixture::run("counted_builder_byte_widening_failures", |_| {
+        if !backend_available() || !cc_available() {
+            return;
+        }
+        let source = format!(
+            r#"{WIDEN_BYTES}
+fn main(args: array<str>) -> Result<(), Error> {{
+  base := args[1].parse_i64()?
+  n := args[2].parse_i64()?
+  source := "abc".bytes()
+  values := widened(source, base, n)
+  print(values.len())
+  return Ok(())
+}}
+"#
+        );
+        let program = build_exe("counted-widened", &source);
+        let run = |base: i64, n: i64| {
+            std::process::Command::new(&program.exe)
+                .args([base.to_string(), n.to_string()])
+                .output()
+                .unwrap()
+        };
+        let empty = run(-1, 0);
+        assert!(empty.status.success(), "{empty:?}");
+        assert_eq!(empty.stdout, b"0\n");
+        for (base, n, expected) in [
+            (-1, -1, "allocation size overflow"),
+            (-1, i64::MAX / 4 + 1, "allocation size overflow"),
+            (-1, 1, "-1..0 is not within length 3"),
+            (1, 3, "3..4 is not within length 3"),
+            (i64::MAX, 1, "9223372036854775807..-9223372036854775808 is not within length 3"),
+        ] {
+            let out = run(base, n);
+            assert_eq!(out.status.signal(), Some(libc::SIGABRT), "{out:?}");
+            assert!(out.stdout.is_empty() && String::from_utf8_lossy(&out.stderr).contains(expected), "{out:?}");
+        }
+    });
+}
+
 #[test]
 fn counted_builder_returns_owned_storage() {
     use align_mir::{Const, Operand, Rvalue, Stmt, Term};
@@ -1562,7 +1648,8 @@ fn counted_builder_whole_units_and_cache_in(_stage: &std::path::Path) {
         return;
     }
     let module = format!(
-        "module tables\npub {fill}\npub {reserved}\npub {indices}\npub {duplicate}\npub {pixels}\npub {copy}\npub {offset}\npub {zeros}",
+        "module tables\npub {fill}\npub {reserved}\npub {indices}\npub {duplicate}\npub {pixels}\npub {copy}\npub {offset}\npub {zeros}\npub {widen}",
+        widen = WIDEN_BYTES.trim(),
         offset = COUNTED.trim().replace("fn fill", "fn offset").replace("push(x)", "push(x + i)"),
         zeros = explicit_counted()
             .trim()
@@ -1631,12 +1718,24 @@ fn main() {
   print(data[2])
   zeros := tables.zeros(65)
   print(zeros[64].to_bits())
+  mut bytes: [u8; 5] := [7, 8, 128, 255, 9]
+  shifted := bytes[1..4]
+  mut row := tables.widened(shifted, 1, 2)
+  bytes[2] = 0
+  print(row[0])
+  print(row[1])
+  row[1] = 3
+  print(bytes[3])
+  empty := bytes[1..1]
+  row = tables.widened(empty, -1, 0)
+  print(row.len())
 }
 "#;
     let files = [("main.align", source), ("tables.align", &module)];
     let expected = concat!(
         "0\n0\n0\n1025\n-11\n-11275\n19\n-3\n-57\n0\n16\n136\n0\n16\n219\n99\n1025\n7\n7\n0\n13\n3\n15\n33\n",
         "0\n9223372036854775807\n-9223372036854775808\n-9223372036854775807\n2147483648\n",
+        "128\n255\n255\n0\n",
     );
     let whole = build_and_run_multi("counted-factory", &files, "main.align");
     assert!(whole.status.success(), "{whole:?}");

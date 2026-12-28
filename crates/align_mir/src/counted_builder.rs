@@ -1,5 +1,5 @@
 //! Direct collection for a closed factory that pushes once per passing index.
-//! See Plans 287, 323, 324, 338, 339 and 344. Recognition is read-only. No partial lowering on a near match.
+//! See Plans 287, 323, 324, 338, 339, 344 and 347. Recognition is read-only. No partial lowering on a near match.
 
 use super::*;
 use hir::{ExprKind as E, Stmt as S};
@@ -52,6 +52,50 @@ fn fill_value(f: &hir::Fn, value: &hir::Expr, index: Slot) -> bool {
         }
         _ => immediate(f, value) || local(value, index, i64_ty()),
     }
+}
+
+// Keep the original checked read and cast inside the loop. Unlike an
+// entire-view copy, the requested count need not fit the input.
+fn widens_bytes(f: &hir::Fn, value: &hir::Expr, index: Slot, bound: &hir::Expr) -> bool {
+    use align_ast::ParamMode::{Borrow, ByValue};
+    let E::Cast(read) = &value.kind else {
+        return false;
+    };
+    let E::BytesRead { bytes, offset, .. } = &read.kind else {
+        return false;
+    };
+    let E::Binary {
+        op: BinOp::Add,
+        lhs,
+        rhs,
+        ..
+    } = &offset.kind
+    else {
+        return false;
+    };
+    let (start, at) = if local(lhs, index, i64_ty()) { (rhs, lhs) } else { (lhs, rhs) };
+    let (E::Local(source), E::Local(base), E::Local(count)) = (&bytes.kind, &start.kind, &bound.kind) else {
+        return false;
+    };
+    let byte = IntTy { bits: 8, signed: false };
+    let param = |slot: Slot, mode, ty| {
+        f.params.iter().zip(&f.param_modes).any(|(&id, &m)| id == slot && m == mode)
+            && usize::try_from(slot)
+                .ok()
+                .and_then(|i| f.locals.get(i))
+                .is_some_and(|l| l.is_param && l.ty == ty)
+    };
+    matches!(value.ty, Ty::Int(IntTy { bits: 16 | 32 | 64, .. }))
+        && read.ty == Ty::Int(byte)
+        && bytes.ty == Ty::Slice(Scalar::Int(byte))
+        && offset.ty == i64_ty()
+        && start.ty == i64_ty()
+        && local(at, index, i64_ty())
+        && base != count
+        && f.params.len() == 3
+        && param(*source, Borrow, bytes.ty)
+        && param(*base, ByValue, start.ty)
+        && param(*count, ByValue, bound.ty)
 }
 
 fn recognize(f: &hir::Fn) -> Option<Factory<'_>> {
@@ -210,6 +254,10 @@ fn recognize(f: &hir::Fn) -> Option<Factory<'_>> {
             return None;
         }
         Count::CopyFrom(source)
+    } else if matches!(bound.kind, E::Local(id) if local(capacity, id, i64_ty()))
+        && widens_bytes(f, value, *index, bound)
+    {
+        Count::ExplicitCapacity(capacity)
     } else {
         if f.param_modes.iter().any(|mode| *mode != align_ast::ParamMode::ByValue)
             || !f.params.iter().all(|id| {
