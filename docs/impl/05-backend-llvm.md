@@ -514,7 +514,9 @@ a scalable ISA is handled by predicated scalable codegen instead, which is why M
 
 > Status note: the default build now targets the **portable per-arch baseline** (`x86-64-v2` on
 > amd64, `generic`/`armv8-a` on arm64) via `BuildTarget` in `align_codegen_llvm`; `--target-cpu
-> native` opts into the host CPU. The backend still builds **scalar** IR and leans on the LLVM `-O2`
+> native` opts into the host CPU. On arm64 macOS, the portable release and fast profiles use
+> [Plan285](285-portable-vector-tuning.md)'s Apple M1 scheduling model with the same generic
+> ISA. The backend still builds **scalar** IR and leans on the LLVM `-O2`
 > pipeline (SLP / loop vectorizer) for the actual SIMD. Branchless `where` is implemented for the
 > inactive-lane-safe reducing suffix: MIR folds predicates into a mask and emits identity-select for
 > `sum`/`count` (`0`) and `min`/`max` (`+∞`/`−∞`). `min`/`max` further lower to the

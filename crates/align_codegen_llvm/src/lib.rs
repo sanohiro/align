@@ -514,6 +514,31 @@ pub fn llvm_version() -> String {
 /// (`Profile::pipeline()`). Object emission and both inspection lenses use the
 /// same profile's [`Profile::codegen_opt_level`].
 fn create_target_machine(target: &BuildTarget, opt: OptimizationLevel) -> Result<TargetMachine, CodegenError> {
+    target_machine_and_tuning(target, opt).map(|(machine, _)| machine)
+}
+
+// This is a cost model, independent of ISA selection. It uses only resolved target inputs
+// present in every backend cache key. An explicit CPU equivalent to baseline must agree.
+fn portable_tuning(triple: &str, cpu: &str, features: &str) -> Option<&'static std::ffi::CStr> {
+    let mut parts = triple.split('-');
+    if cpu == "generic"
+        && features.is_empty()
+        && matches!(parts.next(), Some("arm64" | "aarch64"))
+        && parts.next() == Some("apple")
+        && parts.next().is_some()
+        && parts.next().is_none()
+        && target_identity::apple_platform(triple)?.canonical_os == "macosx"
+    {
+        Some(c"apple-m1")
+    } else {
+        None
+    }
+}
+
+fn target_machine_and_tuning(
+    target: &BuildTarget,
+    opt: OptimizationLevel,
+) -> Result<(TargetMachine, Option<&'static std::ffi::CStr>), CodegenError> {
     ensure_target_initialized()?;
     // The normalized identity, not LLVM's raw host default: the machine's triple is what every
     // module copies (`module.set_triple(&tm.get_triple())`) and what `LC_BUILD_VERSION` is derived
@@ -523,7 +548,7 @@ fn create_target_machine(target: &BuildTarget, opt: OptimizationLevel) -> Result
     let t = Target::from_triple(&triple)
         .map_err(|e| CodegenError::Target(format!("triple resolution: {e}")))?;
     let (cpu, features) = resolve_cpu_features(target, &triple_str.to_ascii_lowercase())?;
-    t.create_target_machine(
+    let tm = t.create_target_machine(
         &triple,
         &cpu,
         &features,
@@ -532,7 +557,16 @@ fn create_target_machine(target: &BuildTarget, opt: OptimizationLevel) -> Result
         RelocMode::PIC,
         CodeModel::Default,
     )
-    .ok_or_else(|| CodegenError::Target("failed to create TargetMachine".to_string()))
+    .ok_or_else(|| CodegenError::Target("failed to create TargetMachine".to_string()))?;
+    Ok((tm, portable_tuning(&triple_str, &cpu, &features)))
+}
+
+#[derive(Clone, Copy)]
+enum CodegenStage {
+    Final(Profile),
+    // The prelink cache intentionally excludes CPU and features. The backend tunes all
+    // definitions *after* import, with the consuming machine's scheduling model.
+    ThinPrelink(Profile),
 }
 
 /// Write the program as an object file.
@@ -565,13 +599,16 @@ fn build_program_module<'c>(
     ctx: &'c Context,
     program: &Program,
     target: &BuildTarget,
-    profile: Profile,
+    stage: CodegenStage,
     exports: &[String],
     rt_lto: Option<&[u8]>,
     scope: ModuleScope<'_>,
 ) -> Result<(Module<'c>, TargetMachine), CodegenError> {
     let module = ctx.create_module("align");
-    let tm = create_target_machine(target, profile.codegen_opt_level())?;
+    let profile = match stage {
+        CodegenStage::Final(profile) | CodegenStage::ThinPrelink(profile) => profile,
+    };
+    let (tm, tuning) = target_machine_and_tuning(target, profile.codegen_opt_level())?;
     // Probe the baked bitcode before deciding whether to skip curating the guarded declares.
     let rt_module = rt_lto.and_then(|bc| probe_rt_lto(ctx, bc));
     let runtime = build_module(
@@ -590,7 +627,11 @@ fn build_program_module<'c>(
         link_in_rt_lto(ctx, &module, rt, &runtime)?;
     }
     // The raw IR lens and object path observe the same pre-optimization profile attributes.
-    apply_profile_attrs(ctx, &module, profile);
+    let tuning = match stage {
+        CodegenStage::Final(_) => tuning,
+        CodegenStage::ThinPrelink(_) => None,
+    };
+    apply_profile_attrs(ctx, &module, profile, tuning);
     Ok((module, tm))
 }
 
@@ -600,7 +641,7 @@ pub fn emit_object(program: &Program, out: &Path, target: &BuildTarget, profile:
         &ctx,
         program,
         target,
-        profile,
+        CodegenStage::Final(profile),
         exports,
         rt_lto,
         ModuleScope::Whole,
@@ -689,7 +730,7 @@ pub fn emit_test_object(
         &ctx,
         program,
         target,
-        profile,
+        CodegenStage::Final(profile),
         &[],
         rt_lto,
         ModuleScope::Test { roots: &roots },
@@ -720,7 +761,7 @@ pub fn emit_test_harness_object(
 
     let ctx = Context::create();
     let module = ctx.create_module("align.test.harness");
-    let tm = create_target_machine(target, profile.codegen_opt_level())?;
+    let (tm, tuning) = target_machine_and_tuning(target, profile.codegen_opt_level())?;
     let target_data = tm.get_target_data();
     module.set_data_layout(&target_data.get_data_layout());
     module.set_triple(&tm.get_triple());
@@ -1043,7 +1084,7 @@ pub fn emit_test_harness_object(
             "generated test harness failed LLVM verification: {error}"
         ))
     })?;
-    apply_profile_attrs(&ctx, &module, profile);
+    apply_profile_attrs(&ctx, &module, profile, tuning);
     write_object(&module, out, &tm, profile.pipeline())
 }
 
@@ -1074,7 +1115,7 @@ pub fn emit_object_pgo(
         &ctx,
         program,
         target,
-        profile,
+        CodegenStage::Final(profile),
         exports,
         rt_lto,
         ModuleScope::Whole,
@@ -1116,7 +1157,7 @@ pub fn emit_prelink_bc(
         &ctx,
         program,
         target,
-        profile,
+        CodegenStage::ThinPrelink(profile),
         exports,
         rt_lto,
         ModuleScope::Whole,
@@ -1353,7 +1394,7 @@ pub fn emit_function_prelink_bc(
         &ctx,
         &program,
         target,
-        profile,
+        CodegenStage::ThinPrelink(profile),
         &[],
         rt_lto,
         ModuleScope::Function {
@@ -1497,7 +1538,7 @@ pub fn emit_llvm_ir(program: &Program, target: &BuildTarget, profile: Profile,
     let (module, tm) = build_program_module(
         &ctx, program,
         target,
-        profile, exports,
+        CodegenStage::Final(profile), exports,
         rt_lto,
         ModuleScope::Whole,
     )?;
@@ -1747,7 +1788,7 @@ pub fn collect_opt_inspection(
     let inventory = math_visibility_inventory(program);
     let ctx = Context::create();
     let module = ctx.create_module("align");
-    let tm = create_target_machine(target, profile.codegen_opt_level())?;
+    let (tm, tuning) = target_machine_and_tuning(target, profile.codegen_opt_level())?;
 
     // Heap-box the sink so its address is stable while it is registered as the handler userdata.
     let mut sink: Box<Vec<String>> = Box::default();
@@ -1775,7 +1816,7 @@ pub fn collect_opt_inspection(
         ModuleScope::Whole,
     );
     let ran = built.and_then(|_| {
-        apply_profile_attrs(&ctx, &module, profile);
+        apply_profile_attrs(&ctx, &module, profile, tuning);
         run_opt_pipeline(&module, &tm, profile.pipeline())
     });
 
@@ -9624,16 +9665,30 @@ fn link_in_rt_lto<'c>(
 /// Filters to definitions (`count_basic_blocks() > 0`), so it never touches a native declaration.
 /// Called on the object path (after `build_module`, before the opt pipeline);
 /// Raw IR and LLVM remarks use the same selected profile attributes.
-fn apply_profile_attrs<'c>(ctx: &'c Context, module: &Module<'c>, profile: Profile) {
+fn apply_profile_attrs<'c>(
+    ctx: &'c Context,
+    module: &Module<'c>,
+    profile: Profile,
+    tuning: Option<&std::ffi::CStr>,
+) {
     let size_names: &[&str] = match profile {
         Profile::Small => &["optsize"],
         Profile::Tiny => &["optsize", "minsize"],
         _ => &[],
     };
     let mandatory_import_inline = matches!(profile, Profile::Release | Profile::Fast);
+    // Producer attributes must already have been shed and verified. Stamp the same
+    // schedule on every local and merged body, never on an external declaration.
+    let tune_attr = tuning
+        .filter(|_| matches!(profile, Profile::Release | Profile::Fast))
+        .and_then(|cpu| cpu.to_str().ok())
+        .map(|cpu| ctx.create_string_attribute("tune-cpu", cpu));
     for f in module.get_functions() {
         if f.count_basic_blocks() == 0 {
             continue; // a declaration (`align_rt_*`, an extern) — never a profile-attr target
+        }
+        if let Some(attr) = tune_attr {
+            f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr);
         }
         for &name in size_names {
             add_enum_attr(ctx, f, inkwell::attributes::AttributeLoc::Function, name);
@@ -27129,7 +27184,7 @@ mod tests {
             &ctx,
             &program,
             &BuildTarget::Baseline,
-            Profile::Release,
+            CodegenStage::Final(Profile::Release),
             &[],
             None,
             ModuleScope::Whole,
@@ -29358,7 +29413,7 @@ fn main() -> i32 = 0
             &ctx,
             &partition_program,
             &BuildTarget::Baseline,
-            Profile::Release,
+            CodegenStage::ThinPrelink(Profile::Release),
             &[],
             None,
             ModuleScope::Function {
@@ -29800,7 +29855,7 @@ fn main() -> i32 = 0
                 &ctx,
                 &program,
                 &BuildTarget::Baseline,
-                Profile::Release,
+                CodegenStage::ThinPrelink(Profile::Release),
                 &[],
                 None,
                 ModuleScope::Function {
@@ -31142,7 +31197,7 @@ fn main() -> i32 = 0
         let module = ctx.create_module("align");
         let tm = create_target_machine(&BuildTarget::Baseline, OptimizationLevel::Default).unwrap();
         build_module(&ctx, &module, &program, &tm, None, &[], false, ModuleScope::Whole).unwrap();
-        apply_profile_attrs(&ctx, &module, profile);
+        apply_profile_attrs(&ctx, &module, profile, None);
 
         let optsize = inkwell::attributes::Attribute::get_named_enum_kind_id("optsize");
         let minsize = inkwell::attributes::Attribute::get_named_enum_kind_id("minsize");
@@ -31159,6 +31214,44 @@ fn main() -> i32 = 0
                 (name, is_decl, has_optsize, has_minsize, has_alwaysinline)
             })
             .collect()
+    }
+
+    #[test]
+    fn portable_tuning_keeps_the_isa_and_prelink_independent() -> Result<(), CodegenError> {
+        for triple in ["arm64-apple-macosx11.0", "aarch64-apple-macosx27.2"] {
+            assert_eq!(portable_tuning(triple, "generic", ""), Some(c"apple-m1"));
+            assert_eq!(portable_tuning(triple, "generic", "+sve"), None);
+            assert_eq!(portable_tuning(triple, "apple-m2", ""), None);
+        }
+        for triple in [
+            "arm64-apple-ios18.0", "arm64-apple-ios18.0-macabi", "arm64-apple-macosx11.0-macabi",
+            "arm64e-apple-macosx13.0", "aarch64-unknown-linux-gnu", "x86_64-apple-macosx14.0",
+        ] {
+            assert_eq!(portable_tuning(triple, "generic", ""), None, "{triple}");
+        }
+        let program = mir("fn main() { print(1) }\n");
+        for profile in [Profile::Dev, Profile::Release, Profile::Fast, Profile::Small, Profile::Tiny] {
+            for stage in [CodegenStage::Final(profile), CodegenStage::ThinPrelink(profile)] {
+                let ctx = Context::create();
+                let (module, tm) = build_program_module(
+                    &ctx, &program, &BuildTarget::Baseline, stage, &[], None, ModuleScope::Whole,
+                )?;
+                let expect_tune = cfg!(all(target_os = "macos", target_arch = "aarch64"))
+                    && matches!(stage, CodegenStage::Final(Profile::Release | Profile::Fast));
+                let loc = inkwell::attributes::AttributeLoc::Function;
+                for f in module.get_functions() {
+                    let attrs = runtime_abi::string_attribute_keys(f, loc);
+                    if expect_tune && f.count_basic_blocks() > 0 {
+                        assert_eq!(tm.get_cpu().to_str(), Ok("generic"));
+                        assert_eq!(attrs.len(), 1);
+                        assert!(f.get_string_attribute(loc, "tune-cpu").is_some());
+                    } else {
+                        assert!(attrs.is_empty(), "unexpected string on {:?}", f.get_name());
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

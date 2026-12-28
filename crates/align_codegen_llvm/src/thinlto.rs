@@ -18,7 +18,7 @@ use llvm_sys::target_machine::LLVMTargetMachineRef;
 
 use align_mir::Program;
 
-use crate::{create_target_machine, symbol_name, BuildTarget, CodegenError, Profile};
+use crate::{target_machine_and_tuning, symbol_name, BuildTarget, CodegenError, Profile};
 
 // ---- shim FFI ------------------------------------------------------------
 
@@ -65,6 +65,7 @@ unsafe extern "C" {
         exp_guids: *const u64,
         n_exports: usize,
         tm: LLVMTargetMachineRef,
+        tune_cpu: *const c_char,
         ir_opt_level: c_int,
         out_obj: *const c_char,
     ) -> c_int;
@@ -310,7 +311,11 @@ pub fn backend(
     let exp_guids: Vec<u64> = exports.iter().map(|e| e.guid).collect();
 
     // The driver's TargetMachine — kept alive across the FFI call.
-    let tm = create_target_machine(target, profile.codegen_opt_level())?;
+    let (tm, tuning) = target_machine_and_tuning(target, profile.codegen_opt_level())?;
+    // The shim borrows a static NUL-terminated compiler literal, or null, for this call.
+    let tune_cpu = tuning
+        .filter(|_| matches!(profile, Profile::Release | Profile::Fast))
+        .map_or(std::ptr::null(), |cpu| cpu.as_ptr());
 
     let rc = unsafe {
         align_thinlto_backend(
@@ -329,6 +334,7 @@ pub fn backend(
             exp_guids.as_ptr(),
             exp_mod_ptrs.len(),
             tm.as_mut_ptr(),
+            tune_cpu,
             ir_opt_level(profile),
             c_out.as_ptr(),
         )

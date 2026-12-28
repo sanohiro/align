@@ -321,7 +321,7 @@ extern "C" int align_thinlto_backend(
     const char *const *imp_src_ids, const uint64_t *imp_guids,
     const int *imp_kinds, size_t n_imports, const char *const *exp_mods,
     const uint64_t *exp_guids, size_t n_exports, LLVMTargetMachineRef tm_ref,
-    int ir_opt_level, const char *out_obj) {
+    const char *tune_cpu, int ir_opt_level, const char *out_obj) {
   if (own_idx >= n_modules || !tm_ref || !own_id || !out_obj)
     return 30;
 
@@ -413,6 +413,13 @@ extern "C" int align_thinlto_backend(
     consumeError(Imported.takeError());
     return 32;
   }
+
+  // Prelink remains CPU-independent. Match the ordinary profile sweep only
+  // after importing the final set of definitions. LLVM interns the value.
+  if (tune_cpu)
+    for (Function &F : *Own)
+      if (!F.isDeclaration())
+        F.addFnAttr("tune-cpu", tune_cpu);
 
   // The driver's own TargetMachine: reinterpret the C handle to the C++ type for
   // the PassBuilder, and reuse the handle for object emission.

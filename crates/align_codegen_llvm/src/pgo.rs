@@ -236,7 +236,7 @@ pub unsafe fn run_pgo_pipeline(
 mod tests {
     use super::*;
     use crate::{
-        apply_profile_attrs, build_module, create_target_machine, BuildTarget, ModuleScope, Profile,
+        apply_profile_attrs, build_module, create_target_machine, target_machine_and_tuning, BuildTarget, ModuleScope, Profile,
     };
     use align_diag::Diagnostics;
     use align_lexer::tokenize;
@@ -348,10 +348,10 @@ fn main() -> i32 {\n\
         let program = to_mir(BRANCHY);
         let ctx = Context::create();
         let module = ctx.create_module("align");
-        let tm = create_target_machine(&BuildTarget::Baseline, Profile::Release.codegen_opt_level())
+        let (tm, tuning) = target_machine_and_tuning(&BuildTarget::Baseline, Profile::Release.codegen_opt_level())
             .unwrap();
         build_module(&ctx, &module, &program, &tm, None, &[], false, ModuleScope::Whole).unwrap();
-        apply_profile_attrs(&ctx, &module, Profile::Release);
+        apply_profile_attrs(&ctx, &module, Profile::Release, tuning);
         let report = unsafe {
             run_pgo_pipeline(module.as_mut_ptr(), tm.as_mut_ptr(), opt_o2(), PgoAction::Instrument)
         }
@@ -367,10 +367,10 @@ fn main() -> i32 {\n\
         let program = to_mir(BRANCHY);
         let ctx = Context::create();
         let module = ctx.create_module("align");
-        let tm = create_target_machine(&BuildTarget::Baseline, Profile::Release.codegen_opt_level())
+        let (tm, tuning) = target_machine_and_tuning(&BuildTarget::Baseline, Profile::Release.codegen_opt_level())
             .unwrap();
         build_module(&ctx, &module, &program, &tm, None, &[], false, ModuleScope::Whole).unwrap();
-        apply_profile_attrs(&ctx, &module, Profile::Release);
+        apply_profile_attrs(&ctx, &module, Profile::Release, tuning);
 
         let report = unsafe {
             run_pgo_pipeline(module.as_mut_ptr(), tm.as_mut_ptr(), opt_o2(), PgoAction::Instrument)
@@ -400,10 +400,10 @@ fn main() -> i32 {\n\
         let program = to_mir(BRANCHY);
         let ctx = Context::create();
         let module = ctx.create_module("align");
-        let tm = create_target_machine(&BuildTarget::Baseline, Profile::Release.codegen_opt_level())
+        let (tm, tuning) = target_machine_and_tuning(&BuildTarget::Baseline, Profile::Release.codegen_opt_level())
             .unwrap();
         build_module(&ctx, &module, &program, &tm, None, &[], false, ModuleScope::Whole).unwrap();
-        apply_profile_attrs(&ctx, &module, Profile::Release);
+        apply_profile_attrs(&ctx, &module, Profile::Release, tuning);
         module.run_passes("default<O2>", &tm, PassBuilderOptions::create()).unwrap();
         let ir = module.print_to_string().to_string();
         assert!(!ir.contains("__profc_"), "control IR unexpectedly has __profc_ counters");
@@ -511,10 +511,10 @@ fn main() -> i32 {\n\
         let program = to_mir(BRANCHY);
         let ctx = Context::create();
         let module = ctx.create_module("align");
-        let tm = create_target_machine(&BuildTarget::Baseline, Profile::Release.codegen_opt_level())
+        let (tm, tuning) = target_machine_and_tuning(&BuildTarget::Baseline, Profile::Release.codegen_opt_level())
             .unwrap();
         build_module(&ctx, &module, &program, &tm, None, &[], false, ModuleScope::Whole).unwrap();
-        apply_profile_attrs(&ctx, &module, Profile::Release);
+        apply_profile_attrs(&ctx, &module, Profile::Release, tuning);
         let report = unsafe {
             run_pgo_pipeline(module.as_mut_ptr(), tm.as_mut_ptr(), opt_o2(), PgoAction::Use(&profdata))
         }

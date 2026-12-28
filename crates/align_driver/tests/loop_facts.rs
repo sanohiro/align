@@ -5,9 +5,8 @@
 //! **emitted (raw) LLVM IR** at `BuildTarget::Baseline`, so it pins the promise itself — the
 //! metadata names, the parameter attribute text, one header materialization per borrowed view, and
 //! `!range` on the length load — and never a vector width. That makes this suite arch-neutral: it
-//! runs identically on x86-64 and on aarch64, which is the host every measurement in 1079/1080 was
-//! taken on. Vector widths are a target property and stay in `vectorize_shapes.rs`, which pins its
-//! CPU tier; acceptance here is IR shape, not vectorization.
+//! runs on x86-64 and aarch64. Plan285 additionally checks that the indexed scan widens
+//! on its tuned macOS baseline. Specific vector widths stay in `vectorize_shapes.rs`.
 //!
 //! The facts, and why each is sound:
 //!
@@ -455,6 +454,9 @@ fn scan(borrow rows: array<Row>, i: i64) -> i64 {
     assert_eq!(scan.matches("@align_rt_bounds_fail(").count(), 1, "{scan}");
     let get = function_ir(&optimized, "get");
     assert_eq!(get.matches("@align_rt_bounds_fail(").count(), 2, "{get}");
+    if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+        assert!(scan.contains("load <") && scan.contains("llvm.vector.reduce.add."), "{scan}");
+    }
 }
 
 /// Allocation disables the whole-body header cache, but cannot erase the independent length
