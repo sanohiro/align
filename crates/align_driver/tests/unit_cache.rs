@@ -15,14 +15,11 @@ use align_driver::{
 };
 use align_span::SourceMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 // ---- harness ---------------------------------------------------------------------------------
 //
 // Deliberately local rather than reaching into `tests/common/mod.rs`: this is a leaf owner test,
 // and the shared harness is code-tier infrastructure that one file's needs must not reshape.
-
-static NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// Serializes every test in this file.
 ///
@@ -35,22 +32,23 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn unique(tag: &str) -> PathBuf {
-    let n = NONCE.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("align-unitcache-{}-{}-{tag}", std::process::id(), n))
-}
-
 /// A temp project plus its own cache root, both removed on drop.
 struct Proj {
     dir: PathBuf,
     cache: PathBuf,
+    _stage: align_driver::ArtifactStage,
 }
 
 impl Proj {
     fn new(tag: &str, files: &[(&str, &str)]) -> Proj {
-        let root = unique(tag);
-        let proj = Proj { dir: root.join("proj"), cache: root.join("cache") };
-        std::fs::create_dir_all(&proj.dir).expect("create project dir");
+        let stage = align_driver::ArtifactStage::temp(&format!("align-unitcache-{tag}"))
+            .expect("claim project root");
+        let proj = Proj {
+            dir: stage.path().join("proj"),
+            cache: stage.path().join("cache"),
+            _stage: stage,
+        };
+        std::fs::create_dir(&proj.dir).expect("create project dir");
         for (name, src) in files {
             proj.write(name, src);
         }
@@ -104,12 +102,6 @@ impl Proj {
     fn clear_objects(&self) {
         let _ = std::fs::remove_dir_all(self.cache.join("actions").join("codegen"));
         let _ = std::fs::remove_dir_all(self.cache.join("cas"));
-    }
-}
-
-impl Drop for Proj {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(self.dir.parent().unwrap_or(&self.dir));
     }
 }
 
@@ -298,18 +290,19 @@ fn the_same_package_in_a_different_directory_hits() {
 
     // A different project directory, a different entry path, the SAME sources — and the same cache
     // root. No absolute path may enter the key, so every unit must hit.
-    let second = Proj::new(
+    let mut relocated = Proj::new(
         "relocate-b",
         &[
             ("lib.align", "module lib\n\npub fn twice(n: i64) -> i64 = n * 2\n\nfn helper() -> i64 = 1\n"),
             ("main.align", "import lib\n\nfn main() {\n    print(lib.twice(21))\n}\n"),
         ],
     );
-    std::fs::create_dir_all(&second.cache).ok();
-    // Point the second project at the first project's cache root.
-    let relocated = Proj { dir: second.dir.clone(), cache: first.cache.clone() };
+    // The relocated project owns its own stage. The first still owns the cache.
+    relocated.cache.clone_from(&first.cache);
     let warm = relocated.build(UnitReuse::Allowed);
     assert!(hit(&warm, "lib") && hit(&warm, "main"), "the key must be content-only");
+    drop(relocated);
+    assert!(first.cache.is_dir(), "dropping a borrower must preserve the original cache");
 }
 
 // ---- P4: a dependency's own closure is key material ------------------------------------------
@@ -1787,10 +1780,9 @@ fn a_cold_build_and_an_all_hit_build_produce_the_same_executable() {
     // signature, so two links differing only in destination NAME differ in bytes no matter what the
     // cache did (doc-10 §7 scopes the byte-identity row for exactly this reason).
     let cold = Proj::new("artifact-cold", sources);
-    let second = Proj::new("artifact-warm", sources);
-    // Borrow the second project's directory but the FIRST project's cache root. `second` stays alive
-    // for the whole test; dropping it early would remove the directory out from under the build.
-    let warm = Proj { dir: second.dir.clone(), cache: cold.cache.clone() };
+    let mut warm = Proj::new("artifact-warm", sources);
+    // The first project owns the cache through both builds.
+    warm.cache.clone_from(&cold.cache);
     let run_build = |proj: &Proj| -> std::process::Output {
         std::process::Command::new(exe)
             .args(["build", &proj.entry(), "--cache-stats"])
@@ -1823,7 +1815,6 @@ fn a_cold_build_and_an_all_hit_build_produce_the_same_executable() {
     assert_eq!(cold_run.stdout, warm_run.stdout);
     assert_eq!(cold_run.status.code(), warm_run.status.code());
     assert_eq!(String::from_utf8_lossy(&cold_run.stdout).trim(), "42");
-    drop(second);
 }
 
 #[test]
@@ -1868,10 +1859,7 @@ fn borrowed_projection_reads_survive_private_edit_and_cache_restore() {
 #[test]
 fn named_time_generic_templates_survive_cache_change_and_restore() {
     let _serial = serial();
-    let root = unique("named-time");
-    std::fs::create_dir(&root).expect("exclusively acquire time cache test directory");
-    let project = Proj { dir: root.join("proj"), cache: root.join("cache") };
-    std::fs::create_dir(&project.dir).expect("create owned project");
+    let project = Proj::new("named-time", &[]);
     let source = "module lib\nimport std.time\nimport std.encoding\npub fn render<T>(marker: T, ns: i64) -> Result<string, Error> = time.rfc3339(ns)\npub fn parse(input: str) -> Result<i64, Error> = time.parse_rfc3339(input)\npub fn path(input: str) -> string = encoding.percent_encode_path(input)\n";
     project.write("lib.align", source);
     project.write("main.align", "import lib\npub fn main() -> Result<(), Error> {\n  text := lib.render(true, -1)?\n  print(lib.parse(text)?)\n  print(lib.path(text))\n  return Ok(())\n}\n");

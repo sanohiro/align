@@ -10431,9 +10431,8 @@ mod walk_tests {
     /// rehydration ids must start beyond the complete caller namespace.
     #[test]
     fn load_units_owns_the_low_file_id_space() {
-        let dir = std::env::temp_dir().join(format!("align-fidspace-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create");
+        let scratch = PlanScratch::new("fidspace");
+        let dir = scratch.path();
         std::fs::write(dir.join("leaf.align"), "module leaf\n\npub fn one() -> i64 = 1\n").unwrap();
         std::fs::write(
             dir.join("mid.align"),
@@ -10496,8 +10495,6 @@ mod walk_tests {
         assert!(!build.diags.has_errors());
         assert_eq!(build.rehydrate.next_fid, source_map.files().len());
         assert!(build.rehydrate.next_fid > n * 2);
-
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

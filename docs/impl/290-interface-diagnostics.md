@@ -36,6 +36,11 @@ numeric file id, pathname lookup, profile option or environment switch.
   own dependency sequence. Reject absent spans, unknown files, malformed
   ranges, non-UTF-8 boundaries, and ambiguous identities. Zero-width spans
   at character boundaries, including EOF, are valid.
+* At the first interface warning in a capture, index registered file ids
+  once in present-dependency order. Duplicate ids stay ambiguous for the
+  entire capture. Local-only diagnostics require no index. Construction
+  plus lookups take expected linear work in dependencies and warnings,
+  apart from hashing the referenced texts once per walk.
 * On lookup keep version, phase, key comparison, value decode and integrity,
   exact end and summary validation before diagnostic validation. Check the
   entire vector against this walk's texts, ordinals and digests before
@@ -62,6 +67,7 @@ numeric file id, pathname lookup, profile option or environment switch.
 | Capture, replay and lifetime | `walk_inner` and `frontend_diagnostics` share renderings and normalized diagnostics. `rendered_interface_warnings_survive_every_cache_path` and `load_units_owns_the_low_file_id_space` cover own and transitive warnings, repeated importers, cold and warm maps, changed ids, identical spelling, mixed hits and missing spans. `a_rejected_primary_diagnostic_never_registers_a_file_before_packaged_fallback` covers rejected candidates. No raw references cross a build. |
 | Rehydration and replacement | `RehydrateCtx` and existing verified promotion. The same integration pair exercises retained and newly parsed interfaces together, changed diagnostic content rejection, memo and fresh materialization parity. Reuse existing rejection, packaged and cache-disabled owners. |
 | Hash and modes | Compare the empty-descriptor hash to final structural MIR in the integration owner. Keep existing static descriptor, failed render, located, test and generic dependency controls. No changes to language, Drop, FFI, control-flow lowering, generic specialization, target or optimization. |
+| Normalization and fixtures | `interface_capture_rejects_ambiguous_ids` covers repeated warnings and two or more registrations of the same id. The cache fixtures and file-id owner acquire private scratch directories exclusively. Relocation tests borrow a cache path while the original owner remains alive. |
 | Performance | Verify frontend and object outcomes and diagnostic parity on repeated builds. Parent integration measures the same large release workload. No timing threshold. |
 
 One change covers codec, authorization, memo, rendering and rehydration.

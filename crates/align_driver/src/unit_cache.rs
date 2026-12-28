@@ -1103,14 +1103,8 @@ mod tests {
 
     #[test]
     fn oversized_packaged_frontend_manifest_is_an_immutable_clean_miss() {
-        let root = std::env::temp_dir().join(format!(
-            "align-unit-cache-bound-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let stage = crate::ArtifactStage::temp("align-unit-cache-bound").unwrap();
+        let root = stage.path().to_owned();
         let key = sample_key();
         let path = action_path(&root, key.full_digest());
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1130,19 +1124,12 @@ mod tests {
             cache::CACHE_MANIFEST_MAX_BYTES + 1,
             "packaged rejection must not mutate installer-owned bytes"
         );
-        std::fs::remove_dir_all(root).ok();
     }
 
     #[test]
     fn rejected_key_marker_blocks_later_frontend_publication() {
-        let root = std::env::temp_dir().join(format!(
-            "align-unit-cache-rejected-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let stage = crate::ArtifactStage::temp("align-unit-cache-rejected").unwrap();
+        let root = stage.path().to_owned();
         let key = sample_key();
         let entry = sample_valid_entry(&key.unit);
         publish(&root, &key, &entry);
@@ -1158,19 +1145,12 @@ mod tests {
             !action_path(&root, key.full_digest()).exists(),
             "a later producer cannot republish under the rejected key"
         );
-        std::fs::remove_dir_all(root).ok();
     }
 
     #[test]
     fn rejection_wins_after_a_frontend_action_was_already_read() {
-        let base = std::env::temp_dir().join(format!(
-            "align-unit-cache-rejected-read-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let stage = crate::ArtifactStage::temp("align-unit-cache-rejected-read").unwrap();
+        let base = stage.path().to_owned();
         let key = sample_key();
         for (label, policy) in [
             ("primary", ReadPolicy::Writable),
@@ -1202,19 +1182,12 @@ mod tests {
                 "{label} candidate must lose to rejection after its value read"
             );
         }
-        std::fs::remove_dir_all(base).ok();
     }
 
     #[test]
     fn rejection_wins_after_a_frontend_publication_passed_its_early_check() {
-        let root = std::env::temp_dir().join(format!(
-            "align-unit-cache-rejected-publish-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let stage = crate::ArtifactStage::temp("align-unit-cache-rejected-publish").unwrap();
+        let root = stage.path().to_owned();
         let key = sample_key();
         assert!(!is_rejected(&root, &key), "publisher's early check");
         reject(&root, &key);
@@ -1226,7 +1199,6 @@ mod tests {
         assert!(!action_path(&root, key.full_digest()).exists());
         assert!(!slot_path(&root, key.slot_digest()).exists());
         assert!(is_rejected(&root, &key));
-        std::fs::remove_dir_all(root).ok();
     }
 
     #[test]

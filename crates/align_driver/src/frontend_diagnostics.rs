@@ -101,12 +101,33 @@ fn valid_span(source: &str, lo: u32, hi: u32) -> bool {
     source.get(lo as usize..hi as usize).is_some()
 }
 
+/// Build once per capture, only when a warning needs an interface.
+/// None marks an ambiguous file id, even if it occurs more than twice.
+fn origins_by_file<'a>(
+    deps: &Present,
+    rendered: &'a Rendered,
+) -> HashMap<FileId, Option<(usize, &'a Interface)>> {
+    let mut origins = HashMap::with_capacity(deps.len());
+    for (ordinal, (module, _)) in deps.iter().enumerate() {
+        let Some(interface) = rendered.get(module) else {
+            continue;
+        };
+        let Some(fid) = interface.fid else { continue };
+        origins
+            .entry(fid)
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some((ordinal, interface)));
+    }
+    origins
+}
+
 pub(super) fn capture(
     diags: &Diagnostics,
     unit: &LoadedUnit,
     deps: &Present,
     rendered: &Rendered,
 ) -> Option<Vec<CachedDiagnostic>> {
+    let mut origins = None;
     diags
         .iter()
         .map(|diagnostic| {
@@ -120,12 +141,9 @@ pub(super) fn capture(
                 }
                 DiagnosticOrigin::Unit
             } else {
-                let mut matching = deps.iter().enumerate().filter_map(|(index, (module, _))| {
-                    let interface = rendered.get(module)?;
-                    (interface.fid == Some(span.file)).then_some((index, interface))
-                });
-                let (index, interface) = matching.next()?;
-                if matching.next().is_some() || !valid_span(&interface.source, span.lo, span.hi) {
+                let by_file = origins.get_or_insert_with(|| origins_by_file(deps, rendered));
+                let (index, interface) = by_file.get(&span.file).copied().flatten()?;
+                if !valid_span(&interface.source, span.lo, span.hi) {
                     return None;
                 }
                 DiagnosticOrigin::Interface {
@@ -217,5 +235,66 @@ impl Sources<'_> {
             diags.push(diagnostic);
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interface_capture_rejects_ambiguous_ids() {
+        let mut map = SourceMap::new();
+        let mut diags = Diagnostics::new();
+        let loaded = crate::load_units(&mut map, "main.align", "fn main() {}", &mut diags, None);
+        let unit = &loaded[0];
+        let shared = map.add_file("<interface:first>", "abc");
+        let other = map.add_file("<interface:second>", "abc");
+        let mut deps = Vec::new();
+        let mut rendered = Rendered::new();
+        let digest = Hash128::of(b"abc");
+        let warnings = |file| {
+            let mut diags = Diagnostics::new();
+            for lo in 0..3 {
+                diags.push(Diagnostic {
+                    severity: Severity::Warning,
+                    message: "warning".into(),
+                    span: Some(Span::new(file, lo, lo + 1)),
+                });
+            }
+            diags
+        };
+        for (module, fid) in [
+            ("first", shared),
+            ("second", other),
+            ("third", shared),
+            ("fourth", shared),
+        ] {
+            deps.push((module.to_owned(), digest));
+            rendered.insert(
+                module.to_owned(),
+                Interface {
+                    source: "abc".into(),
+                    digest: OnceLock::new(),
+                    fid: Some(fid),
+                    ast: None,
+                },
+            );
+            let result = capture(&warnings(shared), unit, &deps, &rendered);
+            if deps.len() <= 2 {
+                assert_eq!(result.unwrap().len(), 3);
+            } else {
+                assert!(result.is_none(), "ambiguous id at {module}");
+            }
+            if deps.len() >= 2 {
+                let unique = capture(&warnings(other), unit, &deps, &rendered).unwrap();
+                assert_eq!(unique.len(), 3);
+                assert!(unique.iter().all(|warning| warning.origin
+                    == DiagnosticOrigin::Interface {
+                        ordinal: 1,
+                        source_digest: digest,
+                    }));
+            }
+        }
     }
 }
