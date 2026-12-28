@@ -5294,6 +5294,8 @@ fn validate_parallel_callable(
         .ok_or_else(|| callable_target_error(name))?;
     if declaration.classes.contains(&ProgramDeclarationClass::Extern)
         || declaration.signature.params != params
+        || declaration.signature.modes.len() != params.len()
+        || declaration.signature.modes.iter().any(|mode| *mode != align_ast::ParamMode::ByValue)
         || declaration.signature.ret != ret
     {
         return Err(callable_target_error(name).into());
@@ -5429,7 +5431,7 @@ fn validate_parallel_request(
     }
 
     if reduce {
-        if !stages.is_empty() || !matches!(elem_out, Ty::Int(_)) || result != elem_out {
+        if !matches!(elem_out, Ty::Int(_)) || result != elem_out {
             return Err(callable_metadata_error().into());
         }
     } else {
@@ -5446,6 +5448,10 @@ fn validate_parallel_request(
     let mut stage_input = elem_in;
     for stage in stages {
         if stage.elem_in != stage_input
+            || (reduce
+                && (!matches!(stage.kind, ParMapStageKind::Map | ParMapStageKind::Filter)
+                    || !matches!(stage.elem_in, Ty::Int(_))
+                    || !matches!(stage.elem_out, Ty::Int(_))))
             || stage.captures.len() != stage.capture_tys.len()
             || stage
                 .captures
@@ -6282,50 +6288,18 @@ fn callable_preflight(
                         elem_in,
                         elem_out,
                         work_weight,
-                    } => {
-                        let result = function
-                            .value_tys
-                            .get(*value as usize)
-                            .copied()
-                            .ok_or_else(callable_metadata_error)?;
-                        validate_parallel_request(
-                            program,
-                            &declarations,
-                            function,
-                            result,
-                            src,
-                            func,
-                            stages,
-                            captures,
-                            capture_tys,
-                            *elem_in,
-                            *elem_out,
-                            *work_weight,
-                            false,
-                        )?;
-                        generated.extend(parallel_generated_ids(
-                            program,
-                            &declarations,
-                            function,
-                            src,
-                            func,
-                            stages,
-                            capture_tys,
-                            *elem_in,
-                            *elem_out,
-                            *work_weight,
-                            false,
-                        )?);
                     }
-                    Rvalue::ParMapReduce {
+                    | Rvalue::ParMapReduce {
                         src,
                         func,
+                        stages,
                         captures,
                         capture_tys,
                         elem_in,
                         elem_out,
                         work_weight,
                     } => {
+                        let reduce = matches!(rvalue, Rvalue::ParMapReduce { .. });
                         let result = function
                             .value_tys
                             .get(*value as usize)
@@ -6338,13 +6312,13 @@ fn callable_preflight(
                             result,
                             src,
                             func,
-                            &[],
+                            stages,
                             captures,
                             capture_tys,
                             *elem_in,
                             *elem_out,
                             *work_weight,
-                            true,
+                            reduce,
                         )?;
                         generated.extend(parallel_generated_ids(
                             program,
@@ -6352,12 +6326,12 @@ fn callable_preflight(
                             function,
                             src,
                             func,
-                            &[],
+                            stages,
                             capture_tys,
                             *elem_in,
                             *elem_out,
                             *work_weight,
-                            true,
+                            reduce,
                         )?);
                     }
                     Rvalue::StaticData(data) => {
@@ -12967,21 +12941,14 @@ impl<'c, 'a> FnGen<'c, 'a> {
         let filter = matches!(mode, ParMapKernelMode::FilterCount | ParMapKernelMode::FilterScatter);
         let filter_count = mode == ParMapKernelMode::FilterCount;
         let filter_scatter = mode == ParMapKernelMode::FilterScatter;
-        if reduce && !stages.is_empty() {
-            return Err(self.err("par_map reduction kernels cannot contain prior stages"));
-        }
-        if filter
-            && !stages
-                .iter()
-                .any(|stage| matches!(stage.kind, ParMapStageKind::Filter | ParMapStageKind::FilterStrContains | ParMapStageKind::FilterField { .. }))
-        {
+        let has_filter = stages.iter().any(|stage| matches!(
+            stage.kind,
+            ParMapStageKind::Filter | ParMapStageKind::FilterStrContains | ParMapStageKind::FilterField { .. }
+        ));
+        if filter && !has_filter {
             return Err(self.err("par_map filter kernels require a filter stage"));
         }
-        if mode == ParMapKernelMode::Materialize
-            && stages
-                .iter()
-                .any(|stage| matches!(stage.kind, ParMapStageKind::Filter | ParMapStageKind::FilterStrContains | ParMapStageKind::FilterField { .. }))
-        {
+        if mode == ParMapKernelMode::Materialize && has_filter {
             return Err(self.err("par_map materialize kernels cannot contain filter stages"));
         }
         self.validate_par_map_input_type(elem_in)?;
@@ -13145,8 +13112,8 @@ impl<'c, 'a> FnGen<'c, 'a> {
         let head = self.ctx.append_basic_block(kernel, "head");
         let body = self.ctx.append_basic_block(kernel, "body");
         let done = self.ctx.append_basic_block(kernel, "done");
-        let reject = filter.then(|| self.ctx.append_basic_block(kernel, "filter.reject"));
-        let cont = filter.then(|| self.ctx.append_basic_block(kernel, "filter.cont"));
+        let reject = has_filter.then(|| self.ctx.append_basic_block(kernel, "filter.reject"));
+        let cont = has_filter.then(|| self.ctx.append_basic_block(kernel, "filter.cont"));
         self.builder.position_at_end(entry);
         let context = kernel.get_nth_param(0).unwrap().into_pointer_value();
         let in_base = kernel.get_nth_param(1).unwrap().into_pointer_value();
@@ -13495,10 +13462,19 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 .try_as_basic_value()
                 .basic()
                 .ok_or_else(|| self.err("par_map function must return a value"))?;
-            let body_end = self
-                .builder
-                .get_insert_block()
-                .ok_or_else(|| self.err("par_map body predecessor is absent"))?;
+            // A rejected element bypasses every later call. Join only the integer contribution
+            // here, without any survivor count, scatter cursor or output element address.
+            let (body_end, r) = if let (Some(reject), Some(cont)) = (reject, cont) {
+                self.builder.build_unconditional_branch(cont).map_err(|e| self.err(e))?;
+                self.builder.position_at_end(reject);
+                self.builder.build_unconditional_branch(cont).map_err(|e| self.err(e))?;
+                self.builder.position_at_end(cont);
+                let contribution = self.builder.build_phi(out_ty, "contribution").map_err(|e| self.err(e))?;
+                contribution.add_incoming(&[(&r, survivor_block), (&out_ty.const_zero(), reject)]);
+                (cont, contribution.as_basic_value())
+            } else {
+                (survivor_block, r)
+            };
             if let Some(acc_phi) = &acc_phi {
                 let r = match r {
                     BasicValueEnum::IntValue(v) => v,
@@ -16332,7 +16308,9 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     .basic()
                     .expect("align_rt_chunks returns a {ptr,len}")
             }
-            Rvalue::ParMapParallel { src, func, stages, captures, capture_tys, elem_in, elem_out, work_weight } => {
+            Rvalue::ParMapParallel { src, func, stages, captures, capture_tys, elem_in, elem_out, work_weight }
+            | Rvalue::ParMapReduce { src, func, stages, captures, capture_tys, elem_in, elem_out, work_weight } => {
+                let reduce = matches!(rv, Rvalue::ParMapReduce { .. });
                 // Build one call-scoped immutable context for all prior map and terminal captures,
                 // then run the complete scalar chain in one range kernel. The runtime call is
                 // synchronous, so the entry alloca remains live until every worker has stopped
@@ -16350,7 +16328,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 let Some(output_scalar) = ty_to_scalar(*elem_out).filter(|scalar| matches!(scalar, Scalar::Int(_) | Scalar::Float(_) | Scalar::Bool | Scalar::Char)) else {
                     return Err(self.err("par_map range output must be a non-owning primitive scalar"));
                 };
-                let expected_result_ty = Ty::DynArray(output_scalar);
+                let expected_result_ty = if reduce { *elem_out } else { Ty::DynArray(output_scalar) };
                 if result_ty != expected_result_ty {
                     return Err(self.err(format!(
                         "par_map result container {result_ty:?} does not match declared output {expected_result_ty:?}"
@@ -16517,9 +16495,52 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     *elem_in,
                     *elem_out,
                     *work_weight,
-                    false,
+                    reduce,
                 )?;
-                if has_filter {
+                if reduce {
+                    let out_int = match out_ty {
+                        BasicTypeEnum::IntType(ty) => ty,
+                        _ => return Err(self.err("par_map reduction result must be an integer")),
+                    };
+                    let reduce_id = generated_ids
+                        .first()
+                        .ok_or_else(|| self.err("parallel reduce identity was not collected"))?;
+                    let kernel = self.par_map_range_kernel(
+                        reduce_id,
+                        func,
+                        src,
+                        in_ty,
+                        out_ty,
+                        *elem_in,
+                        *elem_out,
+                        &all_capture_tys,
+                        ParMapKernelMode::Reduce,
+                        stages,
+                    )?;
+                    // A39 returns the wrapping sum bits in i64. Restore the source width.
+                    let raw = self
+                        .builder
+                        .build_call(
+                            self.runtime(RuntimeKey::ParMapReduce),
+                            &[context.into(), in_ptr.into(), count.into(), in_stride.into(), out_stride.into(), work_weight_value.into(), kernel.into()],
+                            "parsum",
+                        )
+                        .map_err(|e| self.err(e))?
+                        .try_as_basic_value()
+                        .basic()
+                        .ok_or_else(|| self.err("align_rt_par_map_reduce returned no value"))?;
+                    let BasicValueEnum::IntValue(raw) = raw else {
+                        return Err(self.err("align_rt_par_map_reduce returned a non-integer value"));
+                    };
+                    if out_int.get_bit_width() == 64 {
+                        raw.into()
+                    } else {
+                        self.builder
+                            .build_int_truncate(raw, out_int, "parsum_narrow")
+                            .map_err(|e| self.err(e))?
+                            .into()
+                    }
+                } else if has_filter {
                     let count_id = generated_ids
                         .iter()
                         .find(|id| {
@@ -16625,169 +16646,6 @@ impl<'c, 'a> FnGen<'c, 'a> {
                         .build_insert_value(r, count, 1, "pmlen")
                         .map_err(|e| self.err(e))?
                         .into_struct_value()
-                        .into()
-                }
-            }
-            Rvalue::ParMapReduce { src, func, captures, capture_tys, elem_in, elem_out, work_weight } => {
-                // The reduction kernel writes one wrapping integer partial per claimed range;
-                // the runtime combines those partials and returns the result bits in i64. The
-                // final truncation restores the source integer width without adding signed
-                // overflow flags.
-                if captures.len() != capture_tys.len() {
-                    return Err(self.err(format!(
-                        "par_map reduction capture operand/type count mismatch: {} operands, {} types",
-                        captures.len(),
-                        capture_tys.len()
-                    )));
-                }
-                if result_ty != *elem_out {
-                    return Err(self.err(format!(
-                        "par_map reduction result {result_ty:?} does not match declared output {elem_out:?}"
-                    )));
-                }
-                self.validate_par_map_input_type(*elem_in)?;
-                self.validate_par_map_kernel_type(*elem_out)?;
-                for (op, ty) in captures.iter().zip(capture_tys) {
-                    let actual = self.checked_operand_ty(op)?;
-                    if actual != *ty {
-                        return Err(self.err(format!("par_map reduction capture has type {actual:?}, declared {ty:?}")));
-                    }
-                    self.validate_par_map_capture_type(*ty)?;
-                }
-                let Some((_physical_source_ty, source_elem_ty)) = preflight_parallel_source(self.f, src) else {
-                    return Err(self.err("par_map reduction source shape could not be resolved"));
-                };
-                if source_elem_ty != *elem_in {
-                    return Err(self.err(format!(
-                        "par_map reduction source element type {source_elem_ty:?} does not match declared input {elem_in:?}"
-                    )));
-                }
-                let (agg, virtual_width) = match src.as_ref() {
-                    ParallelSource::Materialized(source) => {
-                        let agg = match self.operand(source)? {
-                            BasicValueEnum::StructValue(value) => value,
-                            _ => return Err(self.err("par_map reduction source view is not an LLVM aggregate")),
-                        };
-                        (agg, None)
-                    }
-                    ParallelSource::VirtualChunks { base, width, .. } => {
-                        let agg = match self.operand(base)? {
-                            BasicValueEnum::StructValue(value) => value,
-                            _ => return Err(self.err("virtual chunks reduction base view is not an LLVM aggregate")),
-                        };
-                        let width = match self.operand(width)? {
-                            BasicValueEnum::IntValue(value) if value.get_type().get_bit_width() == 64 => value,
-                            _ => return Err(self.err("virtual chunks reduction width is not i64")),
-                        };
-                        (agg, Some(width))
-                    }
-                };
-                let in_ptr = self.builder.build_extract_value(agg, 0, "inptr").map_err(|e| self.err(e))?;
-                let source_count = match self.builder.build_extract_value(agg, 1, "incnt").map_err(|e| self.err(e))? {
-                    BasicValueEnum::IntValue(value) => value,
-                    _ => return Err(self.err("par_map reduction source view length is not an integer")),
-                };
-                let in_ptr = match in_ptr {
-                    BasicValueEnum::PointerValue(value) => value,
-                    _ => return Err(self.err("par_map reduction source view pointer is not a pointer")),
-                };
-                let count = if let Some(width) = virtual_width {
-                    self.virtual_chunks_count(in_ptr, source_count, width)?
-                } else {
-                    source_count
-                };
-                let in_ty = self.llvm_type(*elem_in);
-                let out_ty = self.llvm_type(*elem_out);
-                let out_int = match out_ty {
-                    BasicTypeEnum::IntType(ty) => ty,
-                    _ => return Err(self.err("par_map reduction result must be an integer")),
-                };
-                let i64t = self.ctx.i64_type();
-                let in_stride = i64t.const_int(self.element_allocation_size(in_ty), false);
-                let out_stride = i64t.const_int(self.element_allocation_size(out_ty), false);
-                let work_weight_value = i64t.const_int(u64::from(*work_weight), false);
-                let context = if capture_tys.is_empty() && virtual_width.is_none() {
-                    self.ctx.ptr_type(AddressSpace::default()).const_null()
-                } else {
-                    let mut fields: Vec<BasicTypeEnum<'c>> = Vec::with_capacity(capture_tys.len() + usize::from(virtual_width.is_some()) * 2);
-                    if virtual_width.is_some() {
-                        fields.push(i64t.into());
-                        fields.push(i64t.into());
-                    }
-                    fields.extend(capture_tys.iter().map(|ty| self.llvm_type(*ty)));
-                    let context_ty = self.ctx.struct_type(&fields, false);
-                    let context = self.alloca_at_entry(context_ty.into(), "par_map_reduce_context")?;
-                    let mut context_index = 0usize;
-                    if let Some(width) = virtual_width {
-                        for value in [
-                            BasicValueEnum::IntValue(width),
-                            BasicValueEnum::IntValue(source_count),
-                        ] {
-                            let field = self
-                                .builder
-                                .build_struct_gep(context_ty, context, context_index as u32, "chunks.context")
-                                .map_err(|e| self.err(e))?;
-                            self.builder.build_store(field, value).map_err(|e| self.err(e))?;
-                            context_index += 1;
-                        }
-                    }
-                    for (i, op) in captures.iter().enumerate() {
-                        let value = self.operand(op)?;
-                        let field = self
-                            .builder
-                            .build_struct_gep(context_ty, context, (i + context_index) as u32, "parcap")
-                            .map_err(|e| self.err(e))?;
-                        self.builder.build_store(field, value).map_err(|e| self.err(e))?;
-                    }
-                    context
-                };
-                let kernel = self.par_map_range_kernel(
-                    &parallel_generated_ids(
-                        self.program,
-                        &self.callable_preflight.declarations,
-                        self.f,
-                        src,
-                        func,
-                        &[],
-                        capture_tys,
-                        *elem_in,
-                        *elem_out,
-                        *work_weight,
-                        true,
-                    )?
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| self.err("parallel reduce identity was not collected"))?,
-                    func,
-                    src,
-                    in_ty,
-                    out_ty,
-                    *elem_in,
-                    *elem_out,
-                    capture_tys,
-                    ParMapKernelMode::Reduce,
-                    &[],
-                )?;
-                let raw = self
-                    .builder
-                    .build_call(
-                        self.runtime(RuntimeKey::ParMapReduce),
-                        &[context.into(), in_ptr.into(), count.into(), in_stride.into(), out_stride.into(), work_weight_value.into(), kernel.into()],
-                        "parsum",
-                    )
-                    .map_err(|e| self.err(e))?
-                    .try_as_basic_value()
-                    .basic()
-                    .ok_or_else(|| self.err("align_rt_par_map_reduce returned no value"))?;
-                let BasicValueEnum::IntValue(raw) = raw else {
-                    return Err(self.err("align_rt_par_map_reduce returned a non-integer value"));
-                };
-                if out_int.get_bit_width() == 64 {
-                    raw.into()
-                } else {
-                    self.builder
-                        .build_int_truncate(raw, out_int, "parsum_narrow")
-                        .map_err(|e| self.err(e))?
                         .into()
                 }
             }
@@ -19042,12 +18900,29 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 let (tp, tl) = self.split_str(text)?;
                 let sv = self.operand(start)?;
                 let out_ptr = self.slots[out];
-                self.builder
-                    .build_call(
+                let call = if align_mir::regex_loop::reusable_input(self.f, self.structs, text, result_id) {
+                    // A separate byte per site and invocation. Insert its initialization
+                    // next to the alloca, never at the call inside the loop.
+                    let byte = self.ctx.i8_type();
+                    let flag = self.alloca_at_entry(byte.into(), "regex.validated")?;
+                    let init = self.ctx.create_builder();
+                    let next = flag.as_instruction_value().and_then(|i| i.get_next_instruction())
+                        .ok_or_else(|| self.err("missing regex loop preheader"))?;
+                    init.position_before(&next);
+                    init.build_store(flag, byte.const_zero()).map_err(|e| self.err(e))?;
+                    self.builder.build_call(
+                        self.runtime(RuntimeKey::RegexFindLoop),
+                        &[re.into(), tp.into(), tl.into(), sv.into(), out_ptr.into(), flag.into()],
+                        "refind",
+                    )
+                } else {
+                    self.builder.build_call(
                         self.runtime(RuntimeKey::RegexFind),
                         &[re.into(), tp.into(), tl.into(), sv.into(), out_ptr.into()],
                         "refind",
                     )
+                };
+                call
                     .map_err(|e| self.err(e))?
                     .try_as_basic_value().basic().expect("regex_find returns i32 flag")
             }
@@ -39895,6 +39770,7 @@ fn main() -> i32 = 0
                 Stmt::Let(
                     2,
                     Rvalue::ParMapReduce {
+                        stages: vec![],
                         src: Box::new(ParallelSource::Materialized(Operand::Value(0))),
                         func: program_call("unreachable_worker"),
                         captures: vec![Operand::Value(1)],
@@ -40323,6 +40199,7 @@ fn main() -> i32 = 0
                 Stmt::Let(
                     1,
                     Rvalue::ParMapReduce {
+                        stages: vec![],
                         src: Box::new(ParallelSource::Materialized(Operand::Value(0))),
                         func: program_call("return_i64"),
                         captures: vec![],
@@ -40511,6 +40388,7 @@ fn main() -> i32 = 0
             vec![Stmt::Let(
                 0,
                 Rvalue::ParMapReduce {
+                    stages: vec![],
                     src: Box::new(ParallelSource::Materialized(Operand::Const(Const::Int(0, i64_ty)))),
                     func: program_call("return_i64"),
                     captures: vec![],
@@ -40609,30 +40487,43 @@ fn main() -> i32 = 0
             available_externally: false,
         };
         let source_ty = Ty::Slice(Scalar::Int(IntTy { bits: 64, signed: true }));
-        let err = codegen_program(
-            vec![
-                Stmt::Let(0, Rvalue::Load(0)),
-                Stmt::Let(
-                    1,
-                    Rvalue::ParMapReduce {
-                        src: Box::new(ParallelSource::Materialized(Operand::Value(0))),
-                        func: program_call("return_i64"),
-                        captures: vec![Operand::Const(Const::Float(0.0, f64_ty))],
-                        capture_tys: vec![i64_ty],
-                        elem_in: i64_ty,
-                        elem_out: i64_ty,
-                        work_weight: 1,
-                    },
-                ),
-            ],
-            vec![source_ty, i64_ty],
-            vec![source_ty],
-            vec![],
-            vec![],
-            vec![return_i64],
-        )
-        .expect_err("a reduction capture operand/type mismatch must fail before context lowering");
-        assert_lowering(err, "callable metadata invalid:InvalidGraph");
+        let bad = Operand::Const(Const::Float(0.0, f64_ty));
+        let good = Operand::Const(Const::Int(1, i64_ty));
+        let stage = ParMapStage {
+            kind: ParMapStageKind::Map,
+            func: Some(program_call("return_i64")),
+            captures: vec![bad.clone()],
+            capture_tys: vec![i64_ty],
+            elem_in: i64_ty,
+            elem_out: i64_ty,
+        };
+        for (stages, capture) in [(vec![], bad), (vec![stage], good)] {
+            let err = codegen_program(
+                vec![
+                    Stmt::Let(0, Rvalue::Load(0)),
+                    Stmt::Let(
+                        1,
+                        Rvalue::ParMapReduce {
+                            stages,
+                            src: Box::new(ParallelSource::Materialized(Operand::Value(0))),
+                            func: program_call("return_i64"),
+                            captures: vec![capture],
+                            capture_tys: vec![i64_ty],
+                            elem_in: i64_ty,
+                            elem_out: i64_ty,
+                            work_weight: 1,
+                        },
+                    ),
+                ],
+                vec![source_ty, i64_ty],
+                vec![source_ty],
+                vec![],
+                vec![],
+                vec![return_i64.clone()],
+            )
+            .expect_err("a reduction capture operand/type mismatch must fail before context lowering");
+            assert_lowering(err, "callable metadata invalid:InvalidGraph");
+        }
     }
 
     #[test]
@@ -40665,6 +40556,7 @@ fn main() -> i32 = 0
                 Stmt::Let(
                     1,
                     Rvalue::ParMapReduce {
+                        stages: vec![],
                         src: Box::new(ParallelSource::Materialized(Operand::Value(0))),
                         func: program_call("return_u64"),
                         captures: vec![],

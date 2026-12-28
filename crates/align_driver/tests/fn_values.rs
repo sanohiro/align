@@ -3,6 +3,9 @@
 //! environment yet (lambda-as-value and captures are later slices).
 
 mod common;
+#[cfg(unix)]
+#[path = "helpers/owned_fixture.rs"]
+mod owned_fixture;
 use common::*;
 
 #[test]
@@ -366,4 +369,176 @@ fn main() -> Result<(), Error> {
     assert_eq!(out.status.code(), Some(0));
     // (1+1) + (2+1) + (3+1) = 9
     assert_eq!(String::from_utf8_lossy(&out.stdout), "9\n");
+}
+
+// The callback identity must reach the loop before the two paths join.
+const LOOP_CHOICE: &str = r#"
+fn square(x: i64) -> i64 = x * x
+fn inc(x: i64) -> i64 = x + 1
+fn apply(xs: slice<i64>, f: fn(i64) -> i64) -> i64 {
+  mut n := 0
+  mut i := 0
+  loop {
+    if i >= xs.len() { break }
+    n = n + f(xs[i])
+    i = i + 1
+  }
+  return n
+}
+pub fn choose(xs: slice<i64>, mode: i64) -> i64 {
+  f: fn(i64) -> i64 := if mode == 0 { square } else { inc }
+  return apply(xs, f)
+}
+"#;
+
+fn choice_with(from: &str, to: &str) -> String {
+    assert_eq!(LOOP_CHOICE.matches(from).count(), 1, "{from}");
+    let source = LOOP_CHOICE.replacen(from, to, 1);
+    assert_ne!(source, LOOP_CHOICE);
+    source
+}
+
+fn observed_choice() -> String {
+    choice_with("if mode == 0", "if select_mode(mode)")
+        + "\nfn select_mode(m: i64) -> bool { print(m); return m == 0 }\n"
+}
+
+#[test]
+fn loop_choice_shapes() {
+    let cases = [
+        (LOOP_CHOICE.to_owned(), 2),
+        (choice_with("return apply", "apply"), 2),
+        (choice_with("  f: fn", "  mut f: fn"), 1),
+        (choice_with("{ square }", "{ fn x: i64 { x + mode } }"), 1),
+        (choice_with("{ square }", "{ print(mode); square }"), 1),
+        (choice_with("{ square }", "{ inc }"), 1),
+        (choice_with("x * x", "x / x"), 1),
+        (choice_with("x * x", "x+x+x+x+x+x+x+x+x"), 1),
+        (choice_with("f(xs[i])", "f(f(xs[i]))"), 1),
+        (choice_with("n = n + f", "loop { break }; n = n + f"), 1),
+        (
+            choice_with("return apply(xs, f)", "g := f; return apply(xs, g)"),
+            1,
+        ),
+        (observed_choice(), 2),
+        (
+            choice_with("n + f", &format!("n{} + f", " + i".repeat(24))),
+            1,
+        ),
+        (
+            choice_with("return apply(xs, f)", "return apply(xs, f) + apply(xs, f)"),
+            2,
+        ),
+    ];
+    for (source, expected) in cases {
+        let mut sm = SourceMap::new();
+        let checked = check(&mut sm, "loop-choice", &source);
+        assert!(
+            !checked.diags.has_errors(),
+            "{source}\n{}",
+            align_driver::format_diagnostics(&sm, &checked.diags)
+        );
+        for mir in [
+            lower_to_mir(&checked.hir),
+            lower_to_mir_per_unit(&checked.hir),
+        ] {
+            let caller = mir
+                .fns
+                .iter()
+                .find(|f| f.name.as_str() == "choose")
+                .expect("caller");
+            let body = align_mir::print::function_to_string(caller);
+            assert_eq!(
+                body.matches("call program apply(").count(),
+                expected,
+                "{source}\n{body}"
+            );
+        }
+    }
+}
+
+#[test]
+fn loop_choice_requires_bodies() {
+    #[cfg(unix)]
+    owned_fixture::run("loop_choice_requires_bodies", |_| {
+        loop_choice_requires_bodies_in()
+    });
+    #[cfg(not(unix))]
+    loop_choice_requires_bodies_in();
+}
+
+fn loop_choice_requires_bodies_in() {
+    let src = choice_with("return apply(", "return iterate.apply(");
+    let (targets, rest) = src.split_once("fn apply").expect("helper");
+    let (helper, selector) = rest.split_once("pub fn choose").expect("caller");
+    let dep = format!("module iterate\npub fn apply{helper}");
+    let caller = format!("module main\nimport iterate\n{targets}pub fn choose{selector}");
+    let project = build_per_unit_multi(
+        "loop-choice-import",
+        &[("iterate.align", &dep), ("main.align", &caller)],
+        "main.align",
+    );
+    let body = align_mir::print::program_to_string(&project.unit("main").mir);
+    assert_eq!(
+        body.matches("call program iterate$apply(").count(),
+        1,
+        "{body}"
+    );
+}
+
+#[test]
+fn loop_choice_optimized() {
+    if !backend_available() {
+        return;
+    }
+    let mut sm = SourceMap::new();
+    let checked = check(&mut sm, "loop-choice-opt", LOOP_CHOICE);
+    for mir in [
+        lower_to_mir(&checked.hir),
+        lower_to_mir_per_unit(&checked.hir),
+    ] {
+        let ir = emit_llvm_ir(
+            &mir,
+            BuildTarget::Baseline,
+            Profile::Release,
+            true,
+            &["choose".into()],
+            false,
+        )
+        .expect("optimized choice");
+        assert!(ir.contains("mul ") && ir.contains("add "), "{ir}");
+        assert!(
+            !ir.contains("call i64 %") && !ir.contains("align_gen$fnval"),
+            "{ir}"
+        );
+    }
+}
+
+#[test]
+fn loop_choice_execution() {
+    #[cfg(unix)]
+    owned_fixture::run("loop_choice_execution", |_| loop_choice_execution_in());
+    #[cfg(not(unix))]
+    loop_choice_execution_in();
+}
+
+fn loop_choice_execution_in() {
+    if !backend_available() {
+        return;
+    }
+    let mut src = observed_choice();
+    src.push_str(
+        r#"
+fn main() -> i32 {
+  data := [3, -4, 5]
+  print(choose(data[..], 0))
+  print(choose(data[..], 1))
+  print(choose(data[0..0], 2))
+  return 0
+}
+"#,
+    );
+    let out = build_and_run("loop-choice-run", &src);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "0\n50\n1\n7\n2\n0\n");
 }

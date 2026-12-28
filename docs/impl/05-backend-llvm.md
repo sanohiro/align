@@ -568,7 +568,7 @@ ParMapParallel { src, func, stages, captures, capture_tys, elem_in, elem_out, wo
 
 task_group → align_rt_tg_begin / tg_alloc / tg_register / tg_wait / tg_end
 
-ParMapReduce { src, func, captures, capture_tys, elem_in, elem_out, work_weight }
+ParMapReduce { src, func, stages, captures, capture_tys, elem_in, elem_out, work_weight }
   → synthesize one typed reducing range kernel (context, start..<end)
   → align_rt_par_map_reduce(capture_ctx, in_buf, count, in_stride, result_stride, work_weight, kernel)
   → integer result bits, narrowed to elem_out
@@ -593,7 +593,7 @@ forms retain materialized headers. [Plan32 §11](32-post-xml-consolidation-plan.
 owns this boundary. For `ParMapReduce`, the typed loop keeps an integer accumulator, uses
 plain wrapping addition, and stores one partial at the range output pointer; the runtime combines the
 partials and returns the result bits. Primitive-scalar length-preserving `map` stages are emitted in
-the same ordered range kernel. Callable primitive-scalar `where` stages emit a count kernel and a
+the same ordered range kernel. When materializing, callable primitive-scalar `where` stages emit a count kernel and a
 scatter kernel; the runtime prefix-sums per-range survivor counts and passes each scatter range its
 stable output offset. The Pure chain is intentionally evaluated in both passes. AoS projection and
 field-filter stages, plus the compiler-recognised invariant `str.contains`
@@ -602,8 +602,9 @@ and other unsupported staged forms use the sequential pipeline fallback.
 `work_weight` is a bounded MIR hint (`1`, `2`, or `4`) materialized as an `i64` argument; it is
 combined with the concrete input/output strides by the runtime and does not change the source or
 language ABI.
-The fused node covers a direct stage-free integer map from either a scalar/AoS source or a chunk
-source. It still excludes floating-point sums, staged reductions, and arbitrary reducers. There is
+The fused node covers direct scalar or chunk sources and [Plan302](302-staged-parallel-sums.md)
+integer stages. A rejected element skips subsequent calls and contributes zero to the partial.
+Floating-point sums and arbitrary reducers remain excluded. There is
 no generic parallel-reduce lowering in the current surface. The ABI is in `06`.
 
 ---

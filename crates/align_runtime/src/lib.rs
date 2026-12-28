@@ -9940,7 +9940,7 @@ const REGEX_COMPILED_MAX_BYTES: usize = 10 * 1024 * 1024;
 /// Opaque owned compiled-regex handle. Align sees only a pointer and frees it through
 /// [`align_rt_regex_free`].
 pub struct RegexHandle {
-    inner: regex::Regex,
+    inner: regex_automata::meta::Regex,
 }
 
 /// ABI layout of the builtin Copy `regex_match { start: i64, end: i64 }` struct.
@@ -10026,9 +10026,18 @@ pub unsafe extern "C" fn align_rt_regex_compile(
     if pattern.len() > REGEX_PATTERN_MAX_BYTES {
         return AL_INVALID;
     }
-    let Ok(inner) = regex::RegexBuilder::new(pattern)
-        .size_limit(REGEX_COMPILED_MAX_BYTES)
-        .build()
+    // Mirror RegexBuilder for Unicode strings. The byte-oriented search API
+    // lets a repeated find keep the full input without unchecked str views.
+    use regex_automata::{MatchKind, meta::Regex, util::syntax};
+    let config = Regex::config()
+        .nfa_size_limit(Some(REGEX_COMPILED_MAX_BYTES))
+        .hybrid_cache_capacity(2 * (1 << 20))
+        .match_kind(MatchKind::LeftmostFirst)
+        .utf8_empty(true);
+    let Ok(inner) = Regex::builder()
+        .configure(config)
+        .syntax(syntax::Config::new().utf8(true))
+        .build(pattern)
     else {
         return AL_INVALID;
     };
@@ -10071,34 +10080,75 @@ pub unsafe extern "C" fn align_rt_regex_find(
     start: i64,
     out: *mut AlignRegexMatch,
 ) -> i32 {
+    unsafe { regex_find(handle, text_ptr, text_len, start, out, None) }
+}
+
+/// Search a single immutable owned string repeatedly within one caller frame.
+///
+/// # Safety
+/// Same handle and output requirements as [`align_rt_regex_find`]. `validated`
+/// must point to an exclusive byte initially zero, disjoint from all other
+/// arguments. Its lifetime is scoped to one unchanged, live input. Only this
+/// function may set the byte. No pointer or view is retained between calls.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn align_rt_regex_find_loop(
+    handle: *const RegexHandle,
+    text_ptr: *const u8,
+    text_len: i64,
+    start: i64,
+    out: *mut AlignRegexMatch,
+    validated: *mut u8,
+) -> i32 {
+    unsafe { regex_find(handle, text_ptr, text_len, start, out, validated.as_mut()) }
+}
+
+#[inline]
+unsafe fn regex_find(
+    handle: *const RegexHandle,
+    text_ptr: *const u8,
+    text_len: i64,
+    start: i64,
+    out: *mut AlignRegexMatch,
+    validated: Option<&mut u8>,
+) -> i32 {
     if handle.is_null() || out.is_null() || text_len < 0 || (text_len > 0 && text_ptr.is_null()) {
         return 0;
     }
     unsafe { out.write(AlignRegexMatch { start: 0, end: 0 }) };
-    let Some(text) = (unsafe { abi_str_view(text_ptr, text_len) }) else {
+    let Ok(n) = safe_len(text_len) else { return 0 };
+    let bytes = if n == 0 { &[] } else { unsafe { std::slice::from_raw_parts(text_ptr, n) } };
+    let Some(m) = regex_find_bytes(&unsafe { &*handle }.inner, bytes, start, validated) else {
         return 0;
     };
-    let Ok(start_usize) = usize::try_from(start) else {
+    unsafe { out.write(AlignRegexMatch { start: regex_offset(m.start()), end: regex_offset(m.end()) }) };
+    1
+}
+
+// A validation flag is never proof for unsafe code. Even if a producer supplies
+// stale state, the search consumes bytes and never constructs an invalid str.
+fn regex_find_bytes(
+    re: &regex_automata::meta::Regex,
+    bytes: &[u8],
+    start: i64,
+    validated: Option<&mut u8>,
+) -> Option<regex_automata::Match> {
+    if validated.as_deref() != Some(&1) {
+        std::str::from_utf8(bytes).ok()?;
+        if let Some(flag) = validated {
+            *flag = 1;
+        }
+    }
+    let Ok(offset) = usize::try_from(start) else {
         panic_abort("regex.find_at: start must be a non-negative UTF-8 byte offset");
     };
-    if start_usize > text.len() {
+    if offset > bytes.len() {
         panic_abort("regex.find_at: start is past the end of the input");
     }
-    if !text.is_char_boundary(start_usize) {
+    // The only interior non-boundaries in UTF-8 are continuation bytes.
+    if bytes.get(offset).is_some_and(|b| b & 0xc0 == 0x80) {
         panic_abort("regex.find_at: start is not a UTF-8 character boundary");
     }
-    let Some(m) = unsafe { &*handle }.inner.find_at(text, start_usize) else {
-        return 0;
-    };
-    unsafe {
-        out.write(AlignRegexMatch {
-            start: i64::try_from(m.start())
-                .unwrap_or_else(|_| panic_abort("regex match offset exceeds i64")),
-            end: i64::try_from(m.end())
-                .unwrap_or_else(|_| panic_abort("regex match offset exceeds i64")),
-        })
-    };
-    1
+    re.find(regex_automata::Input::new(bytes).span(offset..bytes.len()))
 }
 
 /// Find every leftmost, non-overlapping match and materialize an owned `array<regex_match>` into
@@ -10212,9 +10262,7 @@ pub unsafe extern "C" fn align_rt_regex_replace(
         return empty;
     };
     let re = &unsafe { &*handle }.inner;
-    // `replace`/`replacen` return a Cow; a borrowed (no-match) Cow still points into `text`, so we
-    // must copy in every case to return an independently owned, `align_rt_free`-compatible buffer.
-    let out = if all == 0 { re.replace(text, repl) } else { re.replace_all(text, repl) };
+    let out = regex_replace(re, text, repl, all != 0);
     let bytes = out.as_bytes();
     if bytes.is_empty() {
         return empty;
@@ -10223,6 +10271,43 @@ pub unsafe extern "C" fn align_rt_regex_replace(
     let dst = align_rt_alloc(len);
     unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
     AlignStr { ptr: dst, len }
+}
+
+fn regex_replace<'a>(
+    re: &regex_automata::meta::Regex,
+    text: &'a str,
+    repl: &str,
+    all: bool,
+) -> std::borrow::Cow<'a, str> {
+    use regex_automata::{Match, util::captures::Captures};
+
+    let mut output = None;
+    let mut end = 0;
+    let mut append = |m: Match, groups: Option<&Captures>| {
+        let out = output.get_or_insert_with(|| String::with_capacity(text.len()));
+        out.push_str(&text[end..m.start()]);
+        if let Some(caps) = groups {
+            caps.interpolate_string_into(text, repl, out);
+        } else {
+            out.push_str(repl);
+        }
+        end = m.end();
+    };
+    let limit = if all { usize::MAX } else { 1 };
+    if repl.contains('$') {
+        for groups in re.captures_iter(text).take(limit) {
+            if let Some(m) = groups.get_match() {
+                append(m, Some(&groups));
+            }
+        }
+    } else {
+        for m in re.find_iter(text).take(limit) {
+            append(m, None);
+        }
+    }
+    let Some(mut out) = output else { return std::borrow::Cow::Borrowed(text) };
+    out.push_str(&text[end..]);
+    std::borrow::Cow::Owned(out)
 }
 
 /// Opaque owned handle for one match's capture-group spans. `spans` holds `2 * group_count` `i64`s
@@ -10264,8 +10349,8 @@ pub unsafe extern "C" fn align_rt_regex_group_index(
     };
     unsafe { &*handle }
         .inner
-        .capture_names()
-        .position(|n| n == Some(name))
+        .group_info()
+        .to_index(regex_automata::PatternID::ZERO, name)
         .map_or(-1, regex_offset)
 }
 
@@ -10293,15 +10378,18 @@ pub unsafe extern "C" fn align_rt_regex_captures(
     let Some(text) = (unsafe { abi_str_view(text_ptr, text_len) }) else {
         return 0;
     };
-    let Some(caps) = unsafe { &*handle }.inner.captures(text) else {
+    let re = &unsafe { &*handle }.inner;
+    let mut caps = re.create_captures();
+    re.captures(text, &mut caps);
+    if !caps.is_match() {
         return 0;
-    };
-    let mut spans: Vec<i64> = Vec::with_capacity(caps.len() * 2);
-    for i in 0..caps.len() {
-        match caps.get(i) {
+    }
+    let mut spans: Vec<i64> = Vec::with_capacity(caps.group_len() * 2);
+    for i in 0..caps.group_len() {
+        match caps.get_group(i) {
             Some(m) => {
-                spans.push(regex_offset(m.start()));
-                spans.push(regex_offset(m.end()));
+                spans.push(regex_offset(m.start));
+                spans.push(regex_offset(m.end));
             }
             None => {
                 spans.push(-1);
@@ -53829,6 +53917,31 @@ mod regex_tests {
         out
     }
 
+    #[test]
+    fn loop_search_checks_once_and_preserves_whole_text_context() {
+        let h = compile(r"^a|\bword|π|$");
+        let mut m = AlignRegexMatch { start: 99, end: 99 };
+        let mut checked = 0;
+        let text = "aπ word";
+        for (start, expected) in [(1, (1, 3)), (4, (4, 8)), (3, (4, 8)), (8, (8, 8)), (0, (0, 1))] {
+            let found = unsafe {
+                align_rt_regex_find_loop(h, text.as_ptr(), 8, start, &mut m, &mut checked)
+            };
+            assert_eq!((checked, found, (m.start, m.end)), (1, 1, expected));
+        }
+        for (ptr, len) in [(b"\xff".as_ptr(), 1), (core::ptr::null(), 1), (text.as_ptr(), -1)] {
+            let mut fresh = 0;
+            let found = unsafe { align_rt_regex_find_loop(h, ptr, len, 0, &mut m, &mut fresh) };
+            assert_eq!((fresh, found), (0, 0));
+        }
+        let mut empty = 0;
+        let found = unsafe {
+            align_rt_regex_find_loop(h, core::ptr::null(), 0, 0, &mut m, &mut empty)
+        };
+        assert_eq!((empty, found, m.start, m.end), (1, 1, 0, 0));
+        unsafe { align_rt_regex_free(h) };
+    }
+
     fn is_match(h: *const RegexHandle, text: &str) -> i32 {
         unsafe { align_rt_regex_is_match(h, text.as_ptr(), text.len() as i64) }
     }
@@ -53837,6 +53950,60 @@ mod regex_tests {
         let mut m = AlignRegexMatch { start: 0, end: 0 };
         let flag = unsafe { align_rt_regex_find(h, text.as_ptr(), text.len() as i64, start, &mut m) };
         if flag == 1 { Some((m.start, m.end)) } else { None }
+    }
+
+    #[test]
+    fn loop_search_stale_state_never_requires_a_valid_str() {
+        let h = compile("a");
+        let re = &unsafe { &*h }.inner;
+        let mut checked = 0;
+        let mut text = *b"a\xcf\x80";
+        let span = |bytes: &[u8], state: &mut u8| {
+            regex_find_bytes(re, bytes, 0, Some(state)).map(|m| m.range())
+        };
+        assert_eq!(span(&text, &mut checked), Some(0..1));
+        assert_eq!(checked, 1);
+        // Only a stale hint can skip validation here. Exercise the safe helper
+        // directly because changing the input violates the native loop contract.
+        text[2] = 0xff;
+        assert_eq!(span(&text, &mut checked), Some(0..1));
+        let mut fresh = 0;
+        assert_eq!(span(&text, &mut fresh), None);
+        assert_eq!(fresh, 0);
+        unsafe { align_rt_regex_free(h) };
+    }
+
+    #[test]
+    fn byte_engine_matches_string_api() {
+        for pattern in [
+            r"(?m)^a|π$|\bword", "", r"\w*", r"(?P<key>\w+)(?:=(\d+))?",
+            r"(?-u:.)", r"a{1000}{1000}{1000}", "(", r"(?-u:\b)",
+        ] {
+            let reference = regex::RegexBuilder::new(pattern)
+                .size_limit(REGEX_COMPILED_MAX_BYTES)
+                .build();
+            let h = compile(pattern);
+            assert_eq!(!h.is_null(), reference.is_ok(), "{pattern}");
+            let Ok(re) = reference else { continue };
+            for text in ["", "πa word\nabc=42 π", "aπ", " 🐈 ", "a\0b"] {
+                assert_eq!(is_match(h, text) != 0, re.is_match(text));
+                for start in (0..=text.len()).rev().filter(|&i| text.is_char_boundary(i)) {
+                    let expected = re.find_at(text, start)
+                        .map(|m| (regex_offset(m.start()), regex_offset(m.end())));
+                    assert_eq!(find(h, text, regex_offset(start)), expected, "{pattern} {text:?}");
+                }
+                let groups = re.captures(text).map(|caps| {
+                    caps.iter().map(|m| m.map(|m| (regex_offset(m.start()), regex_offset(m.end()))))
+                        .collect::<Vec<_>>()
+                });
+                assert_eq!(captures(h, text), groups, "{pattern} {text:?}");
+                for repl in ["", "π", "$$:$0:$1:$2", "$key/${key}/$unknown"] {
+                    assert_eq!(replace(h, text, repl, false), re.replace(text, repl));
+                    assert_eq!(replace(h, text, repl, true), re.replace_all(text, repl));
+                }
+            }
+            unsafe { align_rt_regex_free(h) };
+        }
     }
 
     #[test]

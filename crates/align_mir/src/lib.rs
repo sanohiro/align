@@ -24,6 +24,8 @@ pub mod byte_ranges;
 pub mod byte_prepare;
 mod cold;
 mod counted_builder;
+mod higher_order_choice;
+pub mod regex_loop;
 mod text_batch;
 #[macro_use]
 mod operand_inputs;
@@ -610,16 +612,14 @@ fn annotate_par_map_work(fns: &mut [Function]) {
                         stages,
                         work_weight,
                         ..
+                    }
+                    | Rvalue::ParMapReduce {
+                        func,
+                        stages,
+                        work_weight,
+                        ..
                     } => {
                         *work_weight = combined_par_map_stage_work_weight(stages, func, &weights);
-                    }
-                    Rvalue::ParMapReduce {
-                        func, work_weight, ..
-                    } => {
-                        *work_weight = weights
-                            .get(func)
-                            .copied()
-                            .unwrap_or(PAR_MAP_DEFAULT_WORK_WEIGHT);
                     }
                     _ => {}
                 }
@@ -845,10 +845,9 @@ pub enum Stmt {
 }
 }
 
-/// A length-preserving stage in a fused staged `par_map` range kernel. Captures are flattened into
-/// the surrounding [`Rvalue::ParMapParallel`] context in stage order. `Filter`, `FilterField`, and
-/// `FilterStrContains` stages keep the current element only when their predicate is true; the
-/// runtime uses a stable two-pass compaction for those nodes. `Project` extracts one logical field
+/// A stage in a fused `par_map` range kernel. Captures are flattened into the call context
+/// in stage order. Filters gate every later stage and the terminal. Materialization uses stable
+/// two-pass compaction, while integer reduction skips rejected elements. `Project` extracts one logical field
 /// from the current AoS struct value using the backend's logical-to-physical layout map.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ParMapStageKind {
@@ -1581,16 +1580,17 @@ pub enum Rvalue {
         elem_out: Ty,
         work_weight: u8,
     },
-    /// `par_map(f).sum()` over a direct, stage-free scalar or chunk source whose result is an
-    /// integer: apply the Pure `func` in parallel and combine one wrapping partial sum per claimed
+    /// `par_map(f).sum()` over a scalar or chunk source, optionally preceded by total integer
+    /// map/filter stages. Apply the Pure `func` and combine one wrapping partial sum per claimed
     /// range, without materializing the transformed array. A materialized chunk source retains its
     /// owned header array through the synchronous reduction; an immediate virtual chunk source
     /// derives borrowed slice headers inside the kernel and constructs no collection. `elem_in` is
-    /// the function parameter type and `elem_out` is the integer result/fold type. The generated
+    /// the source element type and `elem_out` is the integer result/fold type. The generated
     /// range kernel writes one partial value to the per-range output slot supplied by the runtime.
     ParMapReduce {
         src: Box<ParallelSource>,
         func: ProgramCall,
+        stages: Vec<ParMapStage>,
         captures: Vec<Operand>,
         capture_tys: Vec<Ty>,
         elem_in: Ty,
@@ -3890,6 +3890,10 @@ fn lower_program_unchecked_with_plans(
     // Function signature facts are immutable during MIR lowering. Materialize the shared table once
     // so lowering F functions does not deep-clone all T entries F times.
     let fn_types: Rc<[hir::FnTy]> = program.fn_types.clone().into();
+    let loop_parameters = higher_order_choice::loop_parameters(program);
+    let total_integer_callables = Rc::new(program.fns.iter()
+        .filter_map(|f| total_integer_callable_cost(f).map(|cost| (f.name.clone(), cost)))
+        .collect());
     let identity_keys = Rc::new(program.fns.iter()
         .filter(|f| sort_reuse::identity_key(f))
         .map(|f| f.name.clone())
@@ -3995,7 +3999,9 @@ fn lower_program_unchecked_with_plans(
             &program.enums,
             &program.tagged_types,
             &fn_types,
+            &loop_parameters,
             &identity_keys,
+            &total_integer_callables,
             &named_return_cleanup,
             &named_param_modes,
             &sqlite_callback_targets,
@@ -4420,19 +4426,10 @@ pub fn function_embedded_types(f: &Function) -> Vec<Ty> {
                         elem_in,
                         elem_out,
                         ..
-                    } => {
-                        if let ParallelSource::VirtualChunks { elem, .. } = src.as_ref() {
-                            types.push(*elem);
-                        }
-                        for stage in stages {
-                            push_stage(&mut types, stage);
-                        }
-                        types.extend(capture_tys.iter().copied());
-                        types.push(*elem_in);
-                        types.push(*elem_out);
                     }
-                    Rvalue::ParMapReduce {
+                    | Rvalue::ParMapReduce {
                         src,
+                        stages,
                         capture_tys,
                         elem_in,
                         elem_out,
@@ -4440,6 +4437,9 @@ pub fn function_embedded_types(f: &Function) -> Vec<Ty> {
                     } => {
                         if let ParallelSource::VirtualChunks { elem, .. } = src.as_ref() {
                             types.push(*elem);
+                        }
+                        for stage in stages {
+                            push_stage(&mut types, stage);
                         }
                         types.extend(capture_tys.iter().copied());
                         types.push(*elem_in);
@@ -4865,19 +4865,10 @@ fn remap_function_embedded_types(
                         elem_in,
                         elem_out,
                         ..
-                    } => {
-                        if let ParallelSource::VirtualChunks { elem, .. } = src.as_mut() {
-                            remap_ty(elem, remap);
-                        }
-                        for stage in stages {
-                            remap_stage(stage);
-                        }
-                        remap_vec(capture_tys);
-                        remap_ty(elem_in, remap);
-                        remap_ty(elem_out, remap);
                     }
-                    Rvalue::ParMapReduce {
+                    | Rvalue::ParMapReduce {
                         src,
+                        stages,
                         capture_tys,
                         elem_in,
                         elem_out,
@@ -4885,6 +4876,9 @@ fn remap_function_embedded_types(
                     } => {
                         if let ParallelSource::VirtualChunks { elem, .. } = src.as_mut() {
                             remap_ty(elem, remap);
+                        }
+                        for stage in stages {
+                            remap_stage(stage);
                         }
                         remap_vec(capture_tys);
                         remap_ty(elem_in, remap);
@@ -5613,6 +5607,7 @@ struct Builder {
 /// `Builder::dbg`. `lower_expr` is deeply recursive, so growing `Builder` itself by even a few words
 /// multiplies across the accepted expression-depth limit and can overflow the test thread stack.
 struct BuilderCtx {
+    regex_owners: std::collections::HashSet<Slot>,
     /// Values this function has proved non-negative at their definition: every `Rvalue::SliceLen`
     /// result, every fixed-array constant length, and `lower_chunks_count`'s guarded count. This is
     /// the per-guard precondition plan 69 §3.1 states for the fused unsigned bounds predicate — it
@@ -5645,6 +5640,8 @@ struct BuilderCtx {
     fn_types: Rc<[hir::FnTy]>,
     /// Checked, capture-free scalar identity closures in this unit.
     identity_keys: Rc<std::collections::HashSet<String>>,
+    /// Expression sizes for provably total integer and Boolean callables (plan 302).
+    total_integer_callables: Rc<std::collections::HashMap<String, usize>>,
     /// Named, single-use heap buffers whose only consumer is a direct sort.
     sort_sources: std::collections::HashSet<Slot>,
     /// Producer-owned physical return facts for every named callable visible to this unit.
@@ -5845,6 +5842,7 @@ impl PlanCollector {
 
 /// A `loop` being lowered — the target of a `break` inside its body. See [`Builder::loops`].
 struct LoopFrame {
+    preheader: BlockId,
     exit: BlockId,
     result_slot: Option<Slot>,
     /// Owned locals declared inside the loop body (a subset of `drop_locals`). Their live flags are
@@ -6292,7 +6290,9 @@ fn lower_fn(
     enums: &[hir::EnumDef],
     tagged_types: &[hir::TaggedType],
     fn_types: &Rc<[hir::FnTy]>,
+    loop_parameters: &std::collections::HashMap<&str, usize>,
     identity_keys: &Rc<std::collections::HashSet<String>>,
+    total_integer_callables: &Rc<std::collections::HashMap<String, usize>>,
     named_return_cleanup: &Rc<std::collections::HashMap<String, hir::ReturnCleanupAbi>>,
     named_param_modes: &Rc<std::collections::HashMap<String, Vec<align_ast::ParamMode>>>,
     sqlite_callback_targets: &Rc<std::collections::HashMap<String, SqliteCallbackDescriptor>>,
@@ -6346,6 +6346,7 @@ fn lower_fn(
         alias_scope: 0,
         loops: Vec::new(),
         ctx: Box::new(BuilderCtx {
+            regex_owners: regex_loop::owners(f),
             non_negative_lengths: std::collections::HashSet::new(),
             reachable_blocks: Vec::new(),
             value_temp_drop_flags: Vec::new(),
@@ -6367,6 +6368,7 @@ fn lower_fn(
             }),
             fn_types: Rc::clone(fn_types),
             identity_keys: Rc::clone(identity_keys),
+            total_integer_callables: Rc::clone(total_integer_callables),
             sort_sources: sort_reuse::single_use_sources(f),
             named_return_cleanup: Rc::clone(named_return_cleanup),
             named_param_modes: Rc::clone(named_param_modes),
@@ -6402,8 +6404,10 @@ fn lower_fn(
         }
     }
 
-    let tail = if counted_builder::lower(&mut b, f) {
-        None // The closed factory emitted its complete return edge.
+    let tail = if counted_builder::lower(&mut b, f)
+        || higher_order_choice::lower(&mut b, f, loop_parameters)
+    {
+        None // The selected lowering emitted every return edge.
     } else {
         text_batch::lower(&mut b, f)
     };
@@ -11178,25 +11182,26 @@ fn lower_expr_recursive(b: &mut Builder, e: &hir::Expr) -> Operand {
                 // An explicitly parallel, directly-consumed integer map can fold its result in the
                 // range kernel. This removes the full transformed array and the serial reread while
                 // preserving the existing `par_map` Pure boundary and wrapping integer semantics.
-                // Keep staged maps on their existing paths: they are not yet a whole-range reduction.
-                // A direct `chunks(...).par_map(...)` is now eligible because its borrowed slice
-                // headers are safe range-kernel values and the integer reducer already accepts any
-                // fixed-width input stride.
+                // A staged filter otherwise completes a count pass before any terminal call.
+                // Interleave only proven total bodies, with no other consumer of the array.
                 if stages.is_empty()
                     && let hir::ExprKind::ArrayParMap {
                         source: map_source,
                         stages: map_stages,
                         func,
-                        captures,
-                        elem,
+                        elem: Ty::Int(_),
+                        ..
                     } = &source.kind
-                    && map_stages.is_empty()
-                    && matches!(elem, Ty::Int(_))
                     && let Some(elem_in) = direct_par_map_elem_in(map_source.ty)
+                    && (map_stages.is_empty()
+                        || staged_integer_sum(b, map_source.ty, elem_in, map_stages, func))
                 {
-                    return lower_array_par_map_reduce(
-                        b, source, map_source, func, captures, elem_in, *elem,
-                    );
+                    return lower_range_par_map(b, source, elem_in, PlanDecision {
+                        kind: PlanKind::ParMap,
+                        state: PlanState::RuntimeSelected,
+                        strategy: PlanStrategy::RangeReduce,
+                        reason: PlanReason::DirectIntegerSum,
+                    });
                 }
                 // A `json.scanner<Row>` source streams rows (no materialized array); the terminal is
                 // `Result<T, Error>` (e.ty), so the scan lowering seeds/reduces on the Ok scalar (J5).
@@ -11530,86 +11535,7 @@ fn lower_expr_recursive(b: &mut Builder, e: &hir::Expr) -> Operand {
                 // SoA and unsupported aggregate layouts retain the sequential collect loop.
                 let (form, elem_in) = par_map_form_decision(b, source.ty, stages);
                 if form.strategy == PlanStrategy::RangeMaterialize {
-                    let Some((src, release_src)) =
-                        lower_parallel_source(b, source, elem_in, stages.is_empty())
-                    else {
-                        return Operand::Const(Const::Unit);
-                    };
-                    let mut stage_records = Vec::with_capacity(stages.len());
-                    let mut stage_elem_in = elem_in;
-                    for stage in stages {
-                        let (kind, func, captures) = match &stage.kind {
-                            hir::StageKind::Map { func, captures } => (
-                                ParMapStageKind::Map,
-                                Some(ProgramCall::from_validated(func)),
-                                captures.as_slice(),
-                            ),
-                            hir::StageKind::Where { func, captures } => (
-                                ParMapStageKind::Filter,
-                                Some(ProgramCall::from_validated(func)),
-                                captures.as_slice(),
-                            ),
-                            hir::StageKind::Project { field } => {
-                                (ParMapStageKind::Project { field: *field }, None, &[][..])
-                            }
-                            hir::StageKind::WhereField { field } => (
-                                ParMapStageKind::FilterField { field: *field },
-                                None,
-                                &[][..],
-                            ),
-                            hir::StageKind::WhereStrContains { needle } => (
-                                ParMapStageKind::FilterStrContains,
-                                None,
-                                std::slice::from_ref(needle),
-                            ),
-                        };
-                        let capture_tys: Vec<Ty> = captures.iter().map(|c| c.ty).collect();
-                        let mut capture_ops = Vec::with_capacity(captures.len());
-                        for capture in captures {
-                            capture_ops.push(lower_expr(b, capture));
-                            if !lowering_continues(b) {
-                                return Operand::Const(Const::Unit);
-                            }
-                        }
-                        stage_records.push(ParMapStage {
-                            kind,
-                            func,
-                            captures: capture_ops,
-                            capture_tys,
-                            elem_in: stage_elem_in,
-                            elem_out: stage.out_ty,
-                        });
-                        stage_elem_in = stage.out_ty;
-                    }
-                    let capture_tys: Vec<Ty> = captures.iter().map(|c| c.ty).collect();
-                    let mut capture_ops = Vec::with_capacity(captures.len());
-                    for capture in captures {
-                        capture_ops.push(lower_expr(b, capture));
-                        if !lowering_continues(b) {
-                            return Operand::Const(Const::Unit);
-                        }
-                    }
-                    b.record_plan(e, form);
-                    // Free the source buffer if it is an owned temporary the runtime just consumed.
-                    // A call returning `slice<T>` is a borrow and must never be classified as one.
-                    let v = b.fresh_value(e.ty);
-                    b.push(Stmt::Let(
-                        v,
-                        Rvalue::ParMapParallel {
-                            src: src.clone(),
-                            func: ProgramCall::from_validated(func),
-                            stages: stage_records,
-                            captures: capture_ops,
-                            capture_tys,
-                            elem_in,
-                            elem_out: *elem,
-                            work_weight: PAR_MAP_DEFAULT_WORK_WEIGHT,
-                        },
-                    ));
-                    if release_src {
-                        drop_borrow_owners(b, parallel_source_borrowed_operand(&src));
-                    }
-                    return Operand::Value(v);
+                    return lower_range_par_map(b, e, elem_in, form);
                 }
                 // Keep original HIR identities: the eager-expression cache outlives this
                 // terminal while sibling branches lower. Temporary cloned captures could reuse
@@ -15881,21 +15807,128 @@ fn par_map_form_decision(
     (decision, elem_in)
 }
 
-/// Lower the directly consumed integer `par_map(...).sum()` shape. The source is consumed by the
-/// runtime read, but only a source that owns a fresh heap buffer is dropped here; named arrays and
-/// slices remain borrowed exactly as they do on the ordinary parallel map path.
-fn lower_array_par_map_reduce(
-    b: &mut Builder,
-    plan_expression: &hir::Expr,
-    source: &hir::Expr,
-    func: &str,
-    captures: &[hir::Expr],
+/// Pure functions may still trap or diverge. Count only checked bodies built entirely from
+/// integer/Boolean scalar operations with defined results for every input. Walk iteratively
+/// so deep expression trees consume no additional lowering stack.
+fn total_integer_callable_cost(f: &hir::Fn) -> Option<usize> {
+    use hir::ExprKind as E;
+    let result = match (f.body.stmts.as_slice(), f.body.value.as_deref()) {
+        ([], Some(value)) | ([hir::Stmt::Return(Some(value))], None) => value,
+        _ => return None,
+    };
+    if f.param_modes.iter().any(|mode| *mode != align_ast::ParamMode::ByValue)
+        || f.locals.iter().any(|local| !matches!(local.ty, Ty::Int(_) | Ty::Bool))
+    {
+        return None;
+    }
+    let mut pending = vec![result];
+    let mut cost = 0;
+    while let Some(expr) = pending.pop() {
+        if !matches!(expr.ty, Ty::Int(_) | Ty::Bool) {
+            return None;
+        }
+        cost += 1;
+        match &expr.kind {
+            E::Int(_) | E::Bool(_) | E::Local(_) => {}
+            E::Unary { expr, .. } | E::Cast(expr) => pending.push(expr),
+            E::Binary { op, lhs, rhs, .. } => {
+                match op {
+                    BinOp::Div | BinOp::Rem if matches!(rhs.kind, E::Int(n) if n > 0) => {}
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Eq | BinOp::Ne
+                    | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::And | BinOp::Or
+                    | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {}
+                    _ => return None,
+                }
+                pending.extend([lhs.as_ref(), rhs.as_ref()]);
+            }
+            _ => return None,
+        }
+    }
+    Some(cost)
+}
+
+fn staged_integer_sum(
+    b: &Builder,
+    source: Ty,
     elem_in: Ty,
-    elem_out: Ty,
+    stages: &[hir::Stage],
+    terminal: &str,
+) -> bool {
+    let total = &b.ctx.total_integer_callables;
+    matches!(elem_in, Ty::Int(_))
+        && total.contains_key(terminal)
+        && stages.iter().all(|stage| match &stage.kind {
+            hir::StageKind::Map { func, .. } | hir::StageKind::Where { func, .. } => {
+                matches!(stage.out_ty, Ty::Int(_)) && total.contains_key(func)
+            }
+            _ => false,
+        })
+        && par_map_form_decision(b, source, stages).0.strategy == PlanStrategy::RangeMaterialize
+}
+
+/// The source owner and capture evaluation order are identical for a materialized map and a
+/// directly consumed sum. Keep the source alive through the synchronous range operation.
+fn lower_range_par_map(
+    b: &mut Builder,
+    e: &hir::Expr,
+    elem_in: Ty,
+    form: PlanDecision,
 ) -> Operand {
-    let Some((src, release_src)) = lower_parallel_source(b, source, elem_in, true) else {
+    let hir::ExprKind::ArrayParMap { source, stages, func, captures, elem } = &e.kind else {
+        b.terminate(Term::Unreachable);
+        return terminated_operand();
+    };
+    let Some((src, release_src)) =
+        lower_parallel_source(b, source, elem_in, stages.is_empty())
+    else {
         return Operand::Const(Const::Unit);
     };
+    let mut stage_records = Vec::with_capacity(stages.len());
+    let mut stage_elem_in = elem_in;
+    for stage in stages {
+        let (kind, func, captures) = match &stage.kind {
+            hir::StageKind::Map { func, captures } => (
+                ParMapStageKind::Map,
+                Some(ProgramCall::from_validated(func)),
+                captures.as_slice(),
+            ),
+            hir::StageKind::Where { func, captures } => (
+                ParMapStageKind::Filter,
+                Some(ProgramCall::from_validated(func)),
+                captures.as_slice(),
+            ),
+            hir::StageKind::Project { field } => {
+                (ParMapStageKind::Project { field: *field }, None, &[][..])
+            }
+            hir::StageKind::WhereField { field } => (
+                ParMapStageKind::FilterField { field: *field },
+                None,
+                &[][..],
+            ),
+            hir::StageKind::WhereStrContains { needle } => (
+                ParMapStageKind::FilterStrContains,
+                None,
+                std::slice::from_ref(needle),
+            ),
+        };
+        let capture_tys: Vec<Ty> = captures.iter().map(|c| c.ty).collect();
+        let mut capture_ops = Vec::with_capacity(captures.len());
+        for capture in captures {
+            capture_ops.push(lower_expr(b, capture));
+            if !lowering_continues(b) {
+                return Operand::Const(Const::Unit);
+            }
+        }
+        stage_records.push(ParMapStage {
+            kind,
+            func,
+            captures: capture_ops,
+            capture_tys,
+            elem_in: stage_elem_in,
+            elem_out: stage.out_ty,
+        });
+        stage_elem_in = stage.out_ty;
+    }
     let capture_tys: Vec<Ty> = captures.iter().map(|c| c.ty).collect();
     let mut capture_ops = Vec::with_capacity(captures.len());
     for capture in captures {
@@ -15904,30 +15937,35 @@ fn lower_array_par_map_reduce(
             return Operand::Const(Const::Unit);
         }
     }
-    b.record_plan(
-        plan_expression,
-        PlanDecision {
-            kind: PlanKind::ParMap,
-            state: PlanState::RuntimeSelected,
-            strategy: PlanStrategy::RangeReduce,
-            reason: PlanReason::DirectIntegerSum,
-        },
-    );
-    let v = b.fresh_value(elem_out);
-    b.push(Stmt::Let(
-        v,
+    let reduce = form.strategy == PlanStrategy::RangeReduce;
+    b.record_plan(e, form);
+    let v = b.fresh_value(if reduce { *elem } else { e.ty });
+    let func = ProgramCall::from_validated(func);
+    let value = if reduce {
         Rvalue::ParMapReduce {
             src: src.clone(),
-            func: ProgramCall::from_validated(func),
+            func,
+            stages: stage_records,
             captures: capture_ops,
             capture_tys,
             elem_in,
-            elem_out,
+            elem_out: *elem,
             work_weight: PAR_MAP_DEFAULT_WORK_WEIGHT,
-        },
-    ));
+        }
+    } else {
+        Rvalue::ParMapParallel {
+            src: src.clone(),
+            func,
+            stages: stage_records,
+            captures: capture_ops,
+            capture_tys,
+            elem_in,
+            elem_out: *elem,
+            work_weight: PAR_MAP_DEFAULT_WORK_WEIGHT,
+        }
+    };
+    b.push(Stmt::Let(v, value));
     if release_src {
-        // The reduction has consumed the source bytes before returning its scalar result.
         drop_borrow_owners(b, parallel_source_borrowed_operand(&src));
     }
     Operand::Value(v)
@@ -23344,7 +23382,7 @@ fn lower_regex_expr(b: &mut Builder, e: &hir::Expr) -> Operand {
             };
             let out = b.new_slot(Ty::Struct(match_id));
             let re = lower_required!(b, lower_expr(b, regex), Operand::Const(Const::Unit));
-            let t = lower_required!(b, lower_expr(b, text), Operand::Const(Const::Unit));
+            let t = lower_required!(b, regex_loop::lower_text(b, text), Operand::Const(Const::Unit));
             let start = start
                 .as_ref()
                 .map(|s| lower_expr(b, s))
@@ -25358,9 +25396,11 @@ fn lower_loop(b: &mut Builder, e: &hir::Expr) -> Operand {
     let iter_drops = loop_iter_drops(b, body_locals);
     let header = b.new_block();
     let exit = b.new_block();
+    let preheader = b.cur;
     b.terminate(Term::Goto(header));
     b.cur = header;
     b.loops.push(LoopFrame {
+        preheader,
         exit,
         result_slot,
         iter_drops,
@@ -26594,6 +26634,18 @@ mod tests {
     fn current_plan_par_map_rows_follow_the_consumed_execution_form() {
         let cases = [
             (
+                "fn inc(x: i64) -> i64 = x+1\nfn f(xs:slice<i64>) -> i64 = xs.map(inc).where(fn x { x%2==0 }).par_map(inc).sum()\n",
+                PlanState::RuntimeSelected,
+                PlanStrategy::RangeReduce,
+                PlanReason::DirectIntegerSum,
+            ),
+            (
+                "fn inv(x: i64) -> i64 = 10/x\nfn f(xs:slice<i64>) -> i64 = xs.where(fn x { x!=0 }).par_map(inv).sum()\n",
+                PlanState::RuntimeSelected,
+                PlanStrategy::RangeMaterialize,
+                PlanReason::SupportedRangeKernel,
+            ),
+            (
                 "fn dbl(x: i64) -> i64 = x * 2\nfn f() -> i64 = [1, 2].par_map(dbl).sum()\n",
                 PlanState::RuntimeSelected,
                 PlanStrategy::RangeReduce,
@@ -26741,38 +26793,43 @@ mod tests {
         );
         assert!(par_map.plan_records.is_empty(), "par-map capture precedes its decision");
 
-        // Nested records use the sequential fallback. Neither a prior stage nor the terminal
-        // capture may start its collect allocation or publish decisions after an early exit.
-        for terminal_capture in [false, true] {
-            let sequential = lower_with_terminating_capture(
-                "Inner { value:i64 }\nOuter { inner:Inner }\nfn f(xs:array<Outer>,k:i64)->i64 = xs.inner.value.map(fn x:i64 {x+k}).par_map(fn x:i64 {x-k}).sum()\n",
-                |terminal| {
-                    let hir::ExprKind::ArraySum { source, .. } = &mut terminal.kind else {
-                        panic!("sequential sum terminal");
-                    };
-                    let hir::ExprKind::ArrayParMap { stages, captures, .. } = &mut source.kind else {
-                        panic!("sequential par-map source");
-                    };
-                    let returned = captures[0].clone();
-                    let capture = if terminal_capture {
-                        &mut captures[0]
-                    } else {
-                        let Some(capture) = stages.iter_mut().find_map(|stage| match &mut stage.kind {
-                            hir::StageKind::Map { captures, .. } => captures.first_mut(),
-                            _ => None,
-                        }) else {
-                            panic!("fixture lacks its sequential map capture");
+        // Check both the sequential nested-record fallback and the staged range reduction.
+        // A terminating capture must stop before allocation or plan publication.
+        for source in [
+            "Inner { value:i64 }\nOuter { inner:Inner }\nfn f(xs:array<Outer>,k:i64)->i64 = xs.inner.value.map(fn x:i64 {x+k}).par_map(fn x:i64 {x-k}).sum()\n",
+            "fn f(xs:array<i64>,k:i64)->i64 = xs.map(fn x:i64 {x+k}).par_map(fn x:i64 {x-k}).sum()\n",
+        ] {
+            for terminal_capture in [false, true] {
+                let stopped = lower_with_terminating_capture(
+                    source,
+                    |terminal| {
+                        let hir::ExprKind::ArraySum { source, .. } = &mut terminal.kind else {
+                            panic!("sum terminal");
                         };
-                        capture
-                    };
-                    replace_capture_with_return(capture, returned);
-                },
-            );
-            assert!(sequential.plan_records.is_empty());
-            assert!(!any_rvalue(&sequential, |rvalue| matches!(rvalue,
-                Rvalue::HeapAllocBuf { .. } | Rvalue::ArenaAlloc { .. }
-                    | Rvalue::ParMapParallel { .. } | Rvalue::ParMapReduce { .. }
-            )));
+                        let hir::ExprKind::ArrayParMap { stages, captures, .. } = &mut source.kind else {
+                            panic!("par-map source");
+                        };
+                        let returned = captures[0].clone();
+                        let capture = if terminal_capture {
+                            &mut captures[0]
+                        } else {
+                            let Some(capture) = stages.iter_mut().find_map(|stage| match &mut stage.kind {
+                                hir::StageKind::Map { captures, .. } => captures.first_mut(),
+                                _ => None,
+                            }) else {
+                                panic!("fixture lacks its map capture");
+                            };
+                            capture
+                        };
+                        replace_capture_with_return(capture, returned);
+                    },
+                );
+                assert!(stopped.plan_records.is_empty());
+                assert!(!any_rvalue(&stopped, |rvalue| matches!(rvalue,
+                    Rvalue::HeapAllocBuf { .. } | Rvalue::ArenaAlloc { .. }
+                        | Rvalue::ParMapParallel { .. } | Rvalue::ParMapReduce { .. }
+                )));
+            }
         }
 
         let chunks = lower_with_terminating_capture(
@@ -27996,6 +28053,7 @@ fn main() -> i32 {
             alias_scope: 0,
             loops: Vec::new(),
             ctx: Box::new(BuilderCtx {
+                regex_owners: Default::default(),
                 non_negative_lengths: std::collections::HashSet::new(),
                 reachable_blocks: Vec::new(),
                 value_temp_drop_flags: Vec::new(),
@@ -28008,6 +28066,7 @@ fn main() -> i32 {
                 plans: None,
                 fn_types: Rc::from(Vec::<hir::FnTy>::new()),
                 identity_keys: Rc::new(std::collections::HashSet::new()),
+                total_integer_callables: Rc::new(std::collections::HashMap::new()),
                 sort_sources: std::collections::HashSet::new(),
                 named_return_cleanup: Rc::new(std::collections::HashMap::new()),
                 named_param_modes: Rc::new(std::collections::HashMap::new()),

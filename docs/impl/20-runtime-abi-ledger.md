@@ -8,8 +8,12 @@ ownership. Six native-observation rows and the lossy/SHA-1 rows are implemented.
 returning independently owned pointer/length results from borrowed bytes. Canonical leaf tags are unchanged. R88 adds the ordinary-path regular-reader row (plan 58). Plan 65's
 SIMD-surface consistency capability adds `BufferAppendFilled`. Unsigned integer display adds `PrintU64`, a non-retaining `u64` input with
 `void(i64)` native ABI and the same stdout/flush behavior as signed display.
-Current inventory: 529 keyed,
-547 base, 554 alloc-count, 551 par-map-probe and 558 maximum exports.
+Current inventory: 530 keyed,
+548 base, 555 alloc-count, 552 par-map-probe and 559 maximum exports.
+
+[Plan 301](301-loop-regex-validation.md) adds A140 for repeated searches.
+The trailing exclusive validation byte belongs to one generated search
+site and one immutable owned input per caller frame. No pointer is retained.
 
 [Plan 297](297-text-batching.md) adds the A77 builder append pair. Both inputs
 are borrowed and may overlap each other. Neither aliases the output buffer.
@@ -98,7 +102,7 @@ owned JSON, exclusive filesystem publication, retained-root regular-file access,
 lifecycle, HTTP client
 raw/SSE receive streaming, asymmetric signatures, `std.log`, `core.codec`, `pkg.frame`, `pkg.kv`,
 `pkg.csv`, `pkg.ws`, `pkg.template`, named time/path wire formats, incremental SHA-256 host observation and ordinary directory operations, there
-are 529 `RuntimeKey` variants and a one-to-one native-symbol record. Relative to Am-c1, F-B added
+are 530 `RuntimeKey` variants and a one-to-one native-symbol record. Relative to Am-c1, F-B added
 `ArrayBuilderNewIn` and `ArrayBuilderPushBytes`; the four
 AEAD symbols that were previously selected from `AeadCipher × AeadDir` become
 ordinary typed keys; they may no longer bypass the registry. Eighteen always-built
@@ -111,7 +115,7 @@ runtime records have no `RuntimeKey` and instead use the eighteen-variant
 `align_rt_f64_from_bits`, `align_rt_f32_text_len`, `align_rt_f64_text_len`,
 `align_rt_f32_text_write`, and `align_rt_f64_text_write`, plus the four compiler-private
 `core.test` child-control rows recorded below and the package-internal checked TCP timeout row
-`align_rt_tcp_conn_set_io_timeout`. The base native registry therefore has 547 records. R63 replaces Request 12's two bounded-only rows with four unified JSON builder rows
+`align_rt_tcp_conn_set_io_timeout`. The base native registry therefore has 548 records. R63 replaces Request 12's two bounded-only rows with four unified JSON builder rows
 (A127–A130), including separate finite-only f32/f64 writers.
 The explicit `alloc-count` runtime feature may expose seven
 test/benchmark-only definitions: the allocation/free and finder counters plus
@@ -123,10 +127,10 @@ test/benchmark-only definitions: the allocation/free and finder counters plus
 `i64 @align_rt_test_par_map_workers()`. `task-group-probe` and
 `crypto-asymmetric-probe` change internal Rust state only and add no unmangled native export.
 
-The compiler-visible native registry is always exactly the 547 base records.
+The compiler-visible native registry is always exactly the 548 base records.
 There is no target option, environment variable, Cargo feature, linked-runtime
 inspection, or other ambient input that changes it. The eleven optional probe
-records extend only the verification-time maximum runtime-export table to 558.
+records extend only the verification-time maximum runtime-export table to 559.
 They never gain a `RuntimeKey`, callable/declaration policy, collision
 reservation, or compatible-extern reuse. Their spellings remain ordinary
 program/extern/export identities in a normal build. Probe-feature runtime
@@ -145,14 +149,14 @@ added six keyed rows, `core.codec` then added eight, `pkg.frame` added two, `pkg
 source-reachable unkeyed row, `pkg.csv` added one keyed row, `pkg.ws` added eleven keyed rows, and
 `pkg.template` added five keyed rows. Their runtime
 definitions and registry entries activated atomically at their respective capability boundaries: the current exact counts
-are 529 keyed records, 547 base records, and 558 records in the maximum optional-probe export table.
+are 530 keyed records, 548 base records, and 559 records in the maximum optional-probe export table.
 No new probe category was introduced. The implemented `pkg.kv` row reuses an existing ABI shape. Its two
 independently useful prerequisites first hardened the shared TCP timeout substrate and existing
 TCP-derived writers without changing a symbol, key, shape, attribute, or count.
 
 ## Runtime effect classification
 
-Every one of the 547 base rows has one `RuntimeEffects` record in
+Every one of the 548 base rows has one `RuntimeEffects` record in
 `align_codegen_llvm::runtime_abi`. The record is a total match over
 `RuntimeAbiId`; there is no unclassified/default arm. Its exact fields are
 `class`, `argmem`, per-pointer `params`, `escapes`, `releases`,
@@ -592,6 +596,7 @@ declaration golden owns the emitted declaration and the class token together.
 | `RegexCompile` | `align_rt_regex_compile` | `IndirectStorage` |
 | `RegexFind` | `align_rt_regex_find` | `IndirectStorage` |
 | `RegexFindAll` | `align_rt_regex_find_all` | `IndirectStorage` |
+| `RegexFindLoop` | `align_rt_regex_find_loop` | `IndirectStorage` |
 | `RegexFree` | `align_rt_regex_free` | `IndirectStorage` |
 | `RegexGroupCount` | `align_rt_regex_group_count` | `IndirectStorage` |
 | `RegexGroupIndex` | `align_rt_regex_group_index` | `IndirectStorage` |
@@ -1664,6 +1669,7 @@ from the bodies. A merged body also carries no producer string attribute.
 | A133 | `i64 @SYM(i32)` | `align_rt_process_signal_number` |
 | A134 | `i32 @SYM(i32, ptr)` | `align_rt_process_signals` |
 | A135 | `i32 @SYM(i32, i64, ptr)` | `align_rt_fs_memory_file` |
+| A140 | `i32 @SYM(ptr, ptr, i64, i64, ptr, ptr)` | `align_rt_regex_find_loop` |
 | A139 | `i64 @SYM(ptr, i64, ptr, i64)` | `align_rt_io_file_read_at` |
 | A138 | `i64 @SYM(ptr, ptr, i64, i64, i64)` | `align_rt_io_file_pread_into` |
 | A20 | `i32 @SYM(ptr, ptr, i64)` | `align_rt_io_writer_write`, `align_rt_cli_get_bool`, `align_rt_regex_is_match`, `align_rt_http_stream_send`, `align_rt_http_stream_send_event`, `align_rt_unicode_nfc` |
@@ -1866,24 +1872,24 @@ LLVM construction and receives no runtime-feature input.
 
 Tests compare:
 
-- all 529 keys, mapped symbols, LLVM declaration types, and derived effects
+- all 530 keys, mapped symbols, LLVM declaration types, and derived effects
   against this table through the checked-in
   `crates/align_codegen_llvm/tests/golden/runtime_abi_declarations.txt`;
-- the 547 base native symbols against default-feature `align_runtime` exports,
+- the 548 base native symbols against default-feature `align_runtime` exports,
   plus every actual Rust definition's normalized native return and ordered
   parameter types against the declaration golden, failing on either direction's
   difference through `scripts/test-runtime-abi-exports.sh`;
-- the 554 `alloc-count` and 551 `par-map-probe` native symbols against
+- the 555 `alloc-count` and 552 `par-map-probe` native symbols against
   `align_runtime` built with each feature separately, including the eleven exact
   probe signatures above;
-- the 558 maximum native symbols against `align_runtime` built with
+- the 559 maximum native symbols against `align_runtime` built with
   `alloc-count,par-map-probe,task-group-probe`, while proving
   `task-group-probe` adds no unmangled export;
 - rt-LTO off/on attributes for every guarded symbol, with missing,
   declaration-only, wrong-type, internal, private, available-externally, and
   non-C-calling-convention artifact negatives;
-- all 547 identities through the one `RuntimeAbiId`-keyed row iterator and all
-  547 exact registry function types through the production compatibility
+- all 548 identities through the one `RuntimeAbiId`-keyed row iterator and all
+  548 exact registry function types through the production compatibility
   predicate, one return mutation per row, and one mutation of every parameter
   ordinal; source-valid compatible reuse for a keyed builtin and the thirteen
   source-reachable unkeyed rows; explicit `ArgsBuild` exact status/out-pointer source

@@ -2717,8 +2717,9 @@ stored stage types; their canonical reachable nominal definitions supply field l
 `Project.field` and `FilterField.field` are logical field ordinals. A string-filter needle is
 runtime data, so identity carries its type but not its bytes. Capture values likewise do not affect
 generated code; their ordered types do. `work_weight` is exactly `1`, `2`, or `4`.
-`Materialize` requires no filtering stage, `Reduce` requires the stage-free integer reduction form,
-and a chain containing any Filter/FilterStrContains/FilterField produces one `FilterCount` and one
+`Materialize` requires no filtering stage. `Reduce` accepts the stage-free integer reduction or
+the total integer Map/Filter chains in [Plan302](302-staged-parallel-sums.md).
+A materialized chain containing any Filter/FilterStrContains/FilterField produces one `FilterCount` and one
 `FilterScatter` identity with otherwise identical fields. No raw nominal, tuple, tagged, or
 function-table id is present.
 
@@ -3833,8 +3834,8 @@ The parallel mode/stage/collection matrix is exact:
 | Ordered stage list | Materialize | Reduce | FilterCount | FilterScatter | Collection rule |
 |---|---|---|---|---|---|
 | empty | valid one record | valid only for the stage-free integer reduction form | unavailable | unavailable | no pair |
-| one or more `Map`/`Project`, no filter-kind stage | valid one record | unavailable | unavailable | unavailable | no pair |
-| contains `Filter`, `FilterStrContains`, or `FilterField`, optionally interleaved with `Map`/`Project` | unavailable | unavailable | valid individual record | valid individual record | exactly one otherwise-identical count/scatter pair after dedupe |
+| one or more `Map`/`Project`, no filter-kind stage | valid one record | only Plan302 integer `Map` chains | unavailable | unavailable | no pair |
+| contains `Filter`, `FilterStrContains`, or `FilterField`, optionally interleaved with `Map`/`Project` | unavailable | only Plan302 integer `Map`/`Filter` chains | valid individual record | valid individual record | one Reduce record for a fused sum, otherwise exactly one otherwise-identical count/scatter pair after dedupe |
 | any unknown stage, invalid ordinal/type/signature, invalid work weight, or other mode/stage combination | reject | reject | reject | reject | reject before reservation |
 
 Canonical-type owners cross every current root tag `0..=59`, scalar tag `0..=35`, primitive tag `0..=5`,

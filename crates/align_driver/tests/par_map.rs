@@ -10,6 +10,9 @@
 
 
 mod common;
+#[cfg(unix)]
+#[path = "helpers/owned_fixture.rs"]
+mod owned_fixture;
 use common::*;
 
 fn lowercase_hex(value: &str) -> String {
@@ -358,6 +361,198 @@ fn par_map_chained_into_reduction_fuses_intermediate() {
     let text = align_mir::print::program_to_string(&mir);
     assert!(text.contains("par_map_reduce[dbl]"), "the direct chain must use the fused reduction:\n{text}");
     assert!(!text.contains("par_map[dbl]"), "the fused chain must not materialize the map result:\n{text}");
+}
+
+#[test]
+fn staged_integer_sum_rejects_borrowed_workers_before_codegen() {
+    use align_codegen_llvm::validate_thin_partition_program;
+    use align_mir::{Rvalue, Stmt};
+    if !backend_available() {
+        return;
+    }
+    let src = "fn square(x:i64) -> i64 = x*x
+fn inc(x:i64) -> i64 = x+1
+pub fn borrowed(borrow x:i64) -> i64 = x
+pub fn mapped(xs:slice<i64>) -> i64 = xs.map(inc).par_map(square).sum()
+fn main() -> i32 = 0
+";
+    let checked = check(&mut SourceMap::new(), "pm-worker-modes", src);
+    assert!(!checked.diags.has_errors());
+    let valid = lower_to_mir(&checked.hir);
+    validate_thin_partition_program(&valid, &[]).unwrap();
+    let borrowed = valid.fns.iter().find(|f| f.name.as_str() == "borrowed").unwrap();
+    for stage in [true, false] {
+        let mut mir = valid.clone();
+        let (stages, terminal) = mir.fns.iter_mut().flat_map(|f| &mut f.blocks)
+            .flat_map(|b| &mut b.stmts).find_map(|stmt| match stmt {
+                Stmt::Let(_, Rvalue::ParMapReduce { stages, func, .. }) => Some((stages, func)),
+                _ => None,
+            }).unwrap();
+        assert_eq!(stages.len(), 1);
+        if stage {
+            stages[0].func = Some(borrowed.name.clone());
+        } else {
+            *terminal = borrowed.name.clone();
+        }
+        let error = validate_thin_partition_program(&mir, &[]).unwrap_err();
+        assert!(error.to_string().contains("callable target invalid"), "{error}");
+    }
+}
+
+#[test]
+fn staged_integer_sum_kernels() {
+    let src = r#"fn square(x:i64) -> i64 = x*x
+fn inc(x:i64) -> i64 = x+1
+fn even(x:i64) -> bool = x%2 == 0
+pub fn mapped(xs:slice<i64>) -> i64 = xs.map(inc).par_map(square).sum()
+pub fn filtered(xs:slice<i64>) -> i64 = xs.where(even).par_map(square).sum()
+fn main() -> i32 = 0
+"#;
+    let mir = lower_to_mir(&check(&mut SourceMap::new(), "pm-staged-sum", src).hir);
+    let text = align_mir::print::program_to_string(&mir);
+    assert!(text.lines().any(|line| line.contains("par_map_reduce[inc -> square]") && line.contains("work=2")), "{text}");
+    assert!(text.contains("par_map_reduce[where even -> square]"), "{text}");
+    if !backend_available() {
+        return;
+    }
+    let ir = emit_llvm(src);
+    assert_eq!(ir.matches("call i64 @align_rt_par_map_reduce(").count(), 2, "{ir}");
+    assert!(!ir.lines().any(|line| line.contains("call ")
+        && (line.contains("@align_rt_par_map(") || line.contains("@align_rt_par_map_filter("))), "{ir}");
+    let kernels: Vec<_> = ir.split("define ")
+        .filter(|part| part.lines().next().is_some_and(|line| line.contains("align_gen$par$1$")))
+        .map(|part| part.split_once("\n}\n").unwrap().0)
+        .collect();
+    assert_eq!(kernels.len(), 2, "same terminal, distinct stages:\n{ir}");
+    for kernel in kernels {
+        let call = kernel.find(&align_symbol("square")).unwrap();
+        if let Some(predicate) = kernel.find(&align_symbol("even")) {
+            assert!(predicate < call && kernel[predicate..call].contains("br i1"), "{kernel}");
+            assert!(kernel.contains("[ 0, %filter.reject ]") && kernel[..call].contains("filter.pass.0:"), "{kernel}");
+        } else {
+            assert!(kernel[..call].contains(&align_symbol("inc")), "{kernel}");
+        }
+        assert_eq!(kernel.matches("store i64").count(), 1, "{kernel}");
+        assert!(kernel.contains("acc.next = add i64") && !kernel.contains("out.elem"), "{kernel}");
+    }
+}
+
+#[test]
+fn staged_integer_sum_execution() {
+    let src = r#"fn make() -> array<i64> = [-2,-1,0,1,2,3].to_array()
+fn even(x:i64) -> bool = x%2 == 0
+fn narrow(x:i64) -> i8 = x as i8
+fn scaled(x:i8) -> i8 = x*2
+fn sum(limit:i64, shift:i64, bias:i64) -> i64 =
+  make().map(fn x { x+shift }).where(even).where(fn x { x>limit }).par_map(fn x { x*x+bias }).sum()
+fn main() {
+  print(sum(0,1,3))
+  print(sum(99,1,3))
+  mut empty: array_builder<i64> := array_builder()
+  print(empty.build().where(even).par_map(narrow).sum())
+  mut b: array_builder<i64> := array_builder()
+  mut i := 0
+  loop {
+    b.push(i)
+    i = i+1
+    if i >= 65539 { break }
+  }
+  xs := b.build()
+  print(xs.where(even).map(narrow).par_map(scaled).sum())
+  print(xs.map(narrow).par_map(scaled).sum())
+  print(xs.len())
+}
+"#;
+    let mut sm = SourceMap::new();
+    let checked = check(&mut sm, "pm-staged-run", src);
+    assert!(!checked.diags.has_errors(), "{}", align_driver::format_diagnostics(&sm, &checked.diags));
+    let mir = lower_to_mir(&checked.hir);
+    let text = align_mir::print::program_to_string(&mir);
+    assert_eq!(text.matches("par_map_reduce[").count(), 4, "{text}");
+    let sum = mir.fns.iter().find(|f| f.name.as_str() == "sum").unwrap();
+    let drops = sum.blocks.iter().flat_map(|b| &b.stmts).filter(|s| matches!(s, align_mir::Stmt::Drop(_)));
+    assert_eq!(drops.count(), 2, "fresh source has a guarded exit and synchronous release:\n{text}");
+    #[cfg(unix)]
+    if backend_available() {
+        owned_fixture::run("staged_integer_sum_execution", |_| {
+            let out = build_and_run("pm-staged-run", src);
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "26\n0\n0\n4\n6\n65539\n");
+        });
+    }
+}
+
+#[test]
+fn staged_integer_sum_exclusions() {
+    let src = r#"fn inc(x:i64) -> i64 = x+1
+fn inv(x:i64) -> i64 = 10/x
+fn nz(x:i64) -> bool = x!=0
+fn check_div(x:i64) -> bool = 10%x == 0
+fn helper(x:i64) -> i64 = inc(x)
+fn fp(x:i64) -> f64 = x as f64
+fn a(xs:slice<i64>) -> i64 = xs.where(nz).par_map(inv).sum()
+fn b(xs:slice<i64>) -> i64 = xs.where(check_div).par_map(inc).sum()
+fn c(xs:slice<i64>) -> i64 = xs.map(helper).par_map(inc).sum()
+fn d(xs:slice<i64>) -> f64 = xs.map(inc).par_map(fp).sum()
+fn e(xs:slice<i64>) -> i64 = xs.map(inc).par_map(inc).map(inc).sum()
+fn f(xs:slice<i64>) -> i64 {
+  ys := xs.where(nz).par_map(inc)
+  return ys.sum()+ys.len()
+}
+fn g(xs:slice<i64>) -> i64 = xs.map(fn x { xs[x] }).par_map(inc).sum()
+fn main() { print(a([0,2])) }
+"#;
+    let mut sm = SourceMap::new();
+    let checked = check(&mut sm, "pm-staged-exclusions", src);
+    assert!(!checked.diags.has_errors(), "{}", align_driver::format_diagnostics(&sm, &checked.diags));
+    let text = align_mir::print::program_to_string(&lower_to_mir(&checked.hir));
+    assert_eq!(text.matches("par_map[").count(), 7, "{text}");
+    assert!(!text.contains("par_map_reduce["), "{text}");
+    #[cfg(unix)]
+    if backend_available() {
+        owned_fixture::run("staged_integer_sum_exclusions", |_| {
+            let out = build_and_run("pm-staged-exclusions", src);
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "5\n");
+        });
+    }
+}
+
+#[test]
+fn staged_integer_sum_compilation_modes() {
+    let library = "module ops\npub fn inc(x:i64) -> i64 = x+1\npub fn dup<T>(x:T) -> T = x\n";
+    let main = r#"module main
+import ops
+fn square(x:i64) -> i64 = x*x
+fn sum(x:i64) -> i64 = [x,x].map(fn y { y+1 }).par_map(square).sum()
+fn main() {
+  print(sum(ops.dup(2)))
+  print([1,2].map(ops.inc).par_map(square).sum())
+}
+"#;
+    let check_modes = || {
+        let files = &[("ops.align", library), ("main.align", main)];
+        let whole = whole_mir_multi("pm-sum-whole", files, "main.align");
+        let per_unit = build_per_unit_multi("pm-sum-unit", files, "main.align");
+        let entry = &per_unit.unit("main").mir;
+        let per = align_mir::print::program_to_string(entry);
+        assert_eq!(whole.matches("par_map_reduce[").count(), 2, "{whole}");
+        // Interface-only purity proves neither termination nor absence of integer traps.
+        let body_available = entry.fns.iter().any(|f| f.name.as_str() == "ops$inc");
+        assert_eq!(per.matches("par_map_reduce[").count(), 1 + usize::from(body_available), "{per}");
+        #[cfg(unix)]
+        if backend_available() {
+            let a = build_and_run_multi("pm-sum-whole", files, "main.align");
+            let b = per_unit.link_and_run();
+            assert!(a.status.success() && b.status.success(), "{a:?} {b:?}");
+            assert_eq!(a.stdout, b.stdout);
+            assert_eq!(a.stdout, b"18\n13\n");
+        }
+    };
+    #[cfg(unix)]
+    owned_fixture::run("staged_integer_sum_compilation_modes", |_| check_modes());
+    #[cfg(not(unix))]
+    check_modes();
 }
 
 #[test]

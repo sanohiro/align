@@ -7530,12 +7530,10 @@ fn referenced_program_calls(
                 Rvalue::Closure { lifted, .. } | Rvalue::SpawnTask { lifted, .. } => {
                     targets.insert(lifted.clone());
                 }
-                Rvalue::ParMapParallel { func, stages, .. } => {
+                Rvalue::ParMapParallel { func, stages, .. }
+                | Rvalue::ParMapReduce { func, stages, .. } => {
                     targets.insert(func.clone());
                     targets.extend(stages.iter().filter_map(|stage| stage.func.clone()));
-                }
-                Rvalue::ParMapReduce { func, .. } => {
-                    targets.insert(func.clone());
                 }
                 Rvalue::StaticData(data) => collect_static_function_targets(data, &mut targets),
                 _ => {}

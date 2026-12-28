@@ -3,8 +3,8 @@
 > 🌐 **English** · [Japanese](./ja/regex.md)
 
 Status: **implemented 2026-07-24**. Both surfaces below ship, including iteration,
-replacement, splitting and capture access. The runtime archive contains `regex`
-1.13.1; `regex_tests` and `std_regex.rs` cover the operations and their ownership
+replacement, splitting and capture access. The runtime archive contains
+`regex-automata` 0.4.16. `regex_tests` and `std_regex.rs` cover the operations and their ownership
 and error behavior. Capture iteration, callback replacement and `rx"..."`
 literals remain outside the implemented surface.
 
@@ -60,7 +60,8 @@ before `k = 1`), while `\bword` sees the byte before `k` as boundary context. Sl
 
 ## Engine and resource contract
 
-The runtime uses Rust `regex` 1.13.1 with Unicode enabled by default. This engine excludes
+The runtime uses the UTF-8 engine and default Unicode settings of Rust `regex` 1.13.1.
+The runtime tests compare the two APIs directly. This engine excludes
 look-around and backreferences and guarantees automata-style worst-case search complexity rather
 than backtracking blowups. Align exposes that restricted pattern language as the v1 contract.
 

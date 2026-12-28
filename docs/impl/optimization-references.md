@@ -5,10 +5,12 @@ specific implementations or first-party descriptions. The last column gives
 experiments and limits for Align. These are research notes, with no new
 dependency, language decision or performance guarantee.
 
-For the next experiments, prioritize repeated UTF-8 validation in tokenizers
-and intermediate arrays in parallel integer sums. Both costs grow with the
-input, and both have a [measured comparison](#local-comparisons). Treat
-specialization of two possible callees as a separate size-sensitive choice.
+The [baseline comparisons](#local-comparisons) motivated three compiler
+changes. See [repeated regex search](301-loop-regex-validation.md),
+[parallel integer sums](302-staged-parallel-sums.md) and
+[two-target higher-order calls](303-higher-order-choice.md) for eligibility
+and fallback rules. The [same-source measurements](301-loop-regex-validation.md#matched-measurements-for-plans-301303)
+include generated code size and compilation time.
 
 | Observed cost | Start here |
 | --- | --- |
@@ -168,7 +170,7 @@ the cost of allocation.
   For 64 KiB and 4,096 matches, checking the entire input on every call
   took 9.720 ms versus 0.323 ms once per scan. At 4 KiB the same pair
   took 57.8 and 20.5 microseconds. These are medians of 15 alternating
-  batches of three scans after warmup. The current Align runtime took
+  batches of three scans after warmup. The baseline Align runtime took
   10.026 ms for the 64 KiB repeated search through its ABI. This input
   emphasizes validation cost and excludes tokenization and model execution.
 - **Task startup.** Export the body of the [single-task fixture](../../bench/startup/fixtures/task-group-single.align)

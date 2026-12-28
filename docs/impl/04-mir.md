@@ -449,10 +449,10 @@ staged scalar/AoS map/filter/project chain
                                 → Rvalue::ParMapParallel { src, func, stages, captures, capture_tys, elem_in, elem_out, work_weight }
 recognised invariant `str.contains` filter chain
                                 → Rvalue::ParMapParallel { stages: [..., FilterStrContains], captures, ... }
-direct stage-free integer par_map(f).sum()
-                                → Rvalue::ParMapReduce { src, func, captures, capture_tys, elem_in, elem_out, work_weight }
+direct or admitted staged integer par_map(f).sum()
+                                → Rvalue::ParMapReduce { src, func, stages, captures, capture_tys, elem_in, elem_out, work_weight }
 direct stage-free integer chunks(n).par_map(f).sum()
-                                → Rvalue::ParMapReduce { src: array<slice<T>>, func, captures, capture_tys, elem_in: slice<T>, elem_out, work_weight }
+                                → Rvalue::ParMapReduce { src: array<slice<T>>, func, stages: [], captures, capture_tys, elem_in: slice<T>, elem_out, work_weight }
 unsupported filtered par_map    → sequential pipeline fallback, preserving capture semantics
 source.chunks(n)                 → Rvalue::Chunks (a collection/view operation, not a loop hint)
 task_group                       → TgBegin; SpawnTask…; TgWait/TgWaitResult; TgEnd
@@ -476,8 +476,9 @@ compiler-generated `FilterStrContains` stage with one literal/free-variable `str
 calls the existing `str_contains` ABI in both stable-filter passes. The runtime schedules
 disjoint `[start,end)` ranges. A chunk source loads each borrowed `slice<T>` header as one range
 element; the owned chunk-header buffer remains materialized by `Rvalue::Chunks` and is dropped after
-the synchronous consumer. The specialized `ParMapReduce` node covers direct, stage-free integer
-`par_map(f).sum()` for scalar and chunk sources; its generated kernel folds each range with plain
+the synchronous consumer. The specialized `ParMapReduce` node covers direct integer
+`par_map(f).sum()` for scalar and chunk sources and the total integer `map`/`where` chains
+in [Plan302](302-staged-parallel-sums.md). Its generated kernel folds each range with plain
 wrapping integer addition and publishes one partial result per range, so no transformed result
 array is materialized. SoA projections, richer string-search expressions, floating-point sums, and
 arbitrary reducers remain on their existing paths. This does not add a generic `ParLoop(reduce=…)` node or silently
@@ -562,7 +563,7 @@ They are Pure, allocation-free and do not introduce a runtime ABI call.
 ```
 
 Monomorphization is already settled: it happens before MIR construction (`03 §9`). The implemented
-`ParMapReduce` path in §6 handles directly consumed, stage-free integer `par_map(...).sum()`,
+`ParMapReduce` path in §6 handles directly consumed integer `par_map(...).sum()`,
 including admitted chunk sources. A general parallel-reduction surface remains future work.
 Borrow/resource/region/static-Query lowering is implemented; its ownership boundaries and
 exhaustive-pass verification are recorded in `17-library-boundary-prerequisites.md` §§8–10.

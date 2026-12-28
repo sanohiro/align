@@ -151,6 +151,7 @@ dependencies = [
  "memchr",
  "minimal-lexical",
  "regex",
+ "regex-automata",
 ]
 
 [[package]]
