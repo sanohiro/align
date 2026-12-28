@@ -61,12 +61,10 @@ pub(crate) fn infer(program: &mut Program) {
                         address_taken.insert(descriptor.target.clone());
                     }
                     Rvalue::StaticData(data) => collect_static_targets(data, &mut address_taken),
-                    Rvalue::ParMapParallel { func, stages, .. } => {
+                    Rvalue::ParMapParallel { func, stages, .. }
+                    | Rvalue::ParMapReduce { func, stages, .. } => {
                         address_taken.insert(func.clone());
                         address_taken.extend(stages.iter().filter_map(|stage| stage.func.clone()));
-                    }
-                    Rvalue::ParMapReduce { func, .. } => {
-                        address_taken.insert(func.clone());
                     }
                     _ => {}
                 }

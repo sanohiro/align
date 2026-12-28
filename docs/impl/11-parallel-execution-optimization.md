@@ -44,8 +44,8 @@ Do the work in this order:
    latch; batch queue submission too.~~ **SHIPPED 2026-07-26** in #648 and #650.
 6. ~~Fuse integer `par_map(...).sum()` so the parallel operation never writes and rereads its full
    intermediate array.~~ **SHIPPED 2026-07-26; expanded 2026-07-27.** Direct, stage-free scalar
-   and `chunks` maps now use a reduction range kernel with one wrapping partial per claimed range;
-   staged reduction remains on its existing path.
+   and `chunks` maps use a reduction range kernel with one wrapping partial per claimed range.
+   [Plan302](302-staged-parallel-sums.md) extends this to total integer stages.
 7. ~~Parallelize length-preserving staged pipelines first.~~ **SHIPPED 2026-07-27 (map, callable-
    filter, AoS field slices, and recognised invariant string filters);** primitive-scalar `map`
    stages before `par_map` execute in one ordered range kernel. Callable primitive-scalar `where`,
@@ -524,9 +524,11 @@ small indexed partial array.
 The shipped slice covers wrapping `i8`–`i64` and `u8`–`u64` `sum`. Align defines integer overflow
 as two's-complement wrap, so addition is associative modulo the integer width and regrouping across
 worker/range counts is bit-exact. The MIR rewrite applies only when the `par_map` is directly
-consumed and has no prior stages. Its source may be a scalar array/slice or the `array<slice<T>>`
+consumed. Its source may be a scalar array/slice or the `array<slice<T>>`
 header array produced by `chunks`; the latter passes each borrowed chunk view to the same generated
-range kernel. Floating sum, arbitrary reducers, and staged shapes remain excluded. Generated partial
+range kernel. A scalar integer source may also carry the proven total `map` and `where` stages
+in [Plan302](302-staged-parallel-sums.md). Other staged shapes, floating sum and arbitrary
+reducers remain excluded. Generated partial
 additions are plain wrapping IR operations — never `nsw`/`nuw`.
 
 This is distinct from silently parallelizing ordinary reduction:
@@ -949,8 +951,8 @@ nested progress remain pinned.
 ### Slice P3 — widening and cost model
 
 - ~~Fuse wrapping-integer `par_map(...).sum()` and eliminate its full intermediate array.~~
-  **SHIPPED 2026-07-26; expanded to direct `chunks` sources 2026-07-27;** staged reductions and
-  elimination of the producer's own chunk-header allocation remain later slices.
+  **SHIPPED 2026-07-26; expanded to direct `chunks` sources 2026-07-27.**
+  See §7.4 for staged integer sums and §7.5 for virtual chunk headers.
 - ~~Require every callable prior stage in a parallelized `ArrayParMap` to be Pure, then parallelize
   length-preserving staged pipelines.~~ **SHIPPED 2026-07-27 (primitive-scalar and AoS map,
   projection, filter, and recognised invariant string-filter slices).** Count/prefix/scatter

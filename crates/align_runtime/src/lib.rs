@@ -10071,12 +10071,53 @@ pub unsafe extern "C" fn align_rt_regex_find(
     start: i64,
     out: *mut AlignRegexMatch,
 ) -> i32 {
+    unsafe { regex_find(handle, text_ptr, text_len, start, out, None) }
+}
+
+/// Search a single immutable owned string repeatedly within one caller frame.
+///
+/// # Safety
+/// Same handle and output requirements as [`align_rt_regex_find`]. `validated`
+/// must point to an exclusive byte initially zero, disjoint from all other
+/// arguments. Its lifetime is scoped to one unchanged, live input. Only this
+/// function may set the byte. No pointer or view is retained between calls.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn align_rt_regex_find_loop(
+    handle: *const RegexHandle,
+    text_ptr: *const u8,
+    text_len: i64,
+    start: i64,
+    out: *mut AlignRegexMatch,
+    validated: *mut u8,
+) -> i32 {
+    unsafe { regex_find(handle, text_ptr, text_len, start, out, validated.as_mut()) }
+}
+
+#[inline]
+unsafe fn regex_find(
+    handle: *const RegexHandle,
+    text_ptr: *const u8,
+    text_len: i64,
+    start: i64,
+    out: *mut AlignRegexMatch,
+    validated: Option<&mut u8>,
+) -> i32 {
     if handle.is_null() || out.is_null() || text_len < 0 || (text_len > 0 && text_ptr.is_null()) {
         return 0;
     }
     unsafe { out.write(AlignRegexMatch { start: 0, end: 0 }) };
-    let Some(text) = (unsafe { abi_str_view(text_ptr, text_len) }) else {
-        return 0;
+    let Ok(n) = safe_len(text_len) else { return 0 };
+    let bytes = if n == 0 { &[] } else { unsafe { std::slice::from_raw_parts(text_ptr, n) } };
+    let text = if validated.as_deref() == Some(&1) {
+        // The dominating SSA view refers to the same immutable string for
+        // every visit. Only a successful check below can establish this fact.
+        unsafe { std::str::from_utf8_unchecked(bytes) }
+    } else {
+        let Ok(text) = std::str::from_utf8(bytes) else { return 0 };
+        if let Some(flag) = validated {
+            *flag = 1;
+        }
+        text
     };
     let Ok(start_usize) = usize::try_from(start) else {
         panic_abort("regex.find_at: start must be a non-negative UTF-8 byte offset");
@@ -53827,6 +53868,31 @@ mod regex_tests {
             assert!(out.is_null(), "rejection must leave the out pointer null");
         }
         out
+    }
+
+    #[test]
+    fn loop_search_checks_once_and_preserves_whole_text_context() {
+        let h = compile(r"^a|\bword|π|$");
+        let mut m = AlignRegexMatch { start: 99, end: 99 };
+        let mut checked = 0;
+        let text = "aπ word";
+        for (start, expected) in [(1, (1, 3)), (4, (4, 8)), (3, (4, 8)), (8, (8, 8)), (0, (0, 1))] {
+            let found = unsafe {
+                align_rt_regex_find_loop(h, text.as_ptr(), 8, start, &mut m, &mut checked)
+            };
+            assert_eq!((checked, found, (m.start, m.end)), (1, 1, expected));
+        }
+        for (ptr, len) in [(b"\xff".as_ptr(), 1), (core::ptr::null(), 1), (text.as_ptr(), -1)] {
+            let mut fresh = 0;
+            let found = unsafe { align_rt_regex_find_loop(h, ptr, len, 0, &mut m, &mut fresh) };
+            assert_eq!((fresh, found), (0, 0));
+        }
+        let mut empty = 0;
+        let found = unsafe {
+            align_rt_regex_find_loop(h, core::ptr::null(), 0, 0, &mut m, &mut empty)
+        };
+        assert_eq!((empty, found, m.start, m.end), (1, 1, 0, 0));
+        unsafe { align_rt_regex_free(h) };
     }
 
     fn is_match(h: *const RegexHandle, text: &str) -> i32 {

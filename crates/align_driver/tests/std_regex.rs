@@ -9,6 +9,10 @@
 //! the `Result` Err path, and Move / Drop soundness (no double-free / leak). (roadmap Post-M15
 //! std.regex; `draft.md` §18.2; `docs/impl/std-design/regex.md`.)
 
+#[cfg(unix)]
+#[path = "helpers/owned_fixture.rs"]
+mod owned_fixture;
+
 mod common;
 use common::*;
 
@@ -574,4 +578,118 @@ pub fn main() -> Result<(), Error> {
     assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     // group 1 = "aaa" (3) each iteration * 1000.
     assert_eq!(String::from_utf8_lossy(&out.stdout), "3000\n");
+}
+
+const LOOP_SEARCH: &str = r#"
+import std.regex
+fn scan(input: str) -> i64 {
+  re := regex.compile("a") else { return -1 }
+  text := input.clone()
+  mut start := 0
+  mut total := 0
+  loop {
+    if start >= text.len() { break }
+    m := re.find_at(text, start) else { break }
+    total = total + m.start
+    start = m.end
+  }
+  return total
+}
+pub fn main() -> i32 {
+  print(scan("πa_a"))
+  print(scan(""))
+  return 0
+}
+"#;
+
+#[test]
+fn loop_search_selects_only_stable_owned_input() {
+    if !backend_available() {
+        return;
+    }
+    let owned = rewrite(LOOP_SEARCH, "input: str", "text: string");
+    let owned = rewrite(&owned, "text := input.clone()", "");
+    let owned = rewrite(&owned, "print(scan(\"πa_a\"))", "one := \"πa_a\".clone()\n  print(scan(one))");
+    let owned = rewrite(&owned, "print(scan(\"\"))", "two := \"\".clone()\n  print(scan(two))");
+    let mapped = rewrite(LOOP_SEARCH, "import std.regex", "import std.regex\nimport std.fs");
+    let mapped = rewrite(&mapped, "text := input.clone()", "arena {\n  text := fs.read_file_view(input) else { return -1 }");
+    let loop_local = rewrite(LOOP_SEARCH, "text := input.clone()", "");
+    for (src, eligible) in [
+        (LOOP_SEARCH.to_owned(), true),
+        (rewrite(&owned, "scan(text: string)", "scan(borrow text: string)"), false),
+        (owned, true),
+        (rewrite(LOOP_SEARCH, "text := input.clone()", "text := input"), false),
+        (rewrite(LOOP_SEARCH, "text :=", "mut text :="), false),
+        (rewrite(&loop_local, "loop {", "loop {\n    text := input.clone()"), false),
+        (rewrite(&mapped, "return total", "return total\n  }"), false),
+    ] {
+        let mut sm = SourceMap::new();
+        let checked = check(&mut sm, "loop-search", &src);
+        assert!(!checked.diags.has_errors(), "{src}\n{}", align_driver::format_diagnostics(&sm, &checked.diags));
+        for mir in [lower_to_mir(&checked.hir), lower_to_mir_per_unit(&checked.hir)] {
+            let ir = emit_llvm_ir(&mir, BuildTarget::Baseline, Profile::Release, false, &[], false)
+                .expect("loop search IR");
+            assert_eq!(ir.contains("call i32 @align_rt_regex_find_loop("), eligible, "{src}");
+            assert_ne!(ir.contains("call i32 @align_rt_regex_find("), eligible, "{src}");
+        }
+    }
+}
+
+fn rewrite(source: &str, from: &str, to: &str) -> String {
+    assert_eq!(source.matches(from).count(), 1, "{from}");
+    source.replacen(from, to, 1)
+}
+
+#[test]
+fn loop_search_proof_rejects_changed_mir() {
+    use align_mir::{Operand, Rvalue, Stmt, Term, regex_loop::reusable_input};
+
+    let mut sm = SourceMap::new();
+    let checked = check(&mut sm, "regex-proof", LOOP_SEARCH);
+    let mir = lower_to_mir(&checked.hir);
+    let f = mir.fns.iter().find(|f| f.name.as_str() == "scan").unwrap();
+    let (result, text) = f.blocks.iter().flat_map(|b| &b.stmts).find_map(|stmt| match stmt {
+        Stmt::Let(id, Rvalue::RegexFind { text, .. }) => Some((*id, text)),
+        _ => None,
+    }).unwrap();
+    assert!(reusable_input(f, text, result));
+    let Operand::Value(view) = text else { panic!("expected SSA input") };
+    let (index, stmt) = f.blocks.iter().enumerate().find_map(|(i, b)| {
+        b.stmts.iter().find(|s| matches!(s, Stmt::Let(v, _) if v == view)).map(|s| (i, s))
+    }).unwrap();
+    let mut duplicate = f.clone();
+    duplicate.blocks[index].stmts.push(stmt.clone());
+    assert!(!reusable_input(&duplicate, text, result));
+
+    let mut wrong_type = f.clone();
+    let Stmt::Let(_, Rvalue::Use(Operand::Value(owner))) = stmt else { panic!("expected owned input") };
+    wrong_type.value_tys[*owner as usize] = align_sema::Ty::Str;
+    assert!(!reusable_input(&wrong_type, text, result));
+
+    let mut cycle = f.clone();
+    let id = cycle.blocks[index].id;
+    let Term::Goto(next) = cycle.blocks[index].term else { panic!("expected preheader") };
+    cycle.blocks[index].term = Term::Branch(Operand::Const(align_mir::Const::Bool(false)), id, next);
+    assert!(!reusable_input(&cycle, text, result));
+}
+
+#[test]
+fn loop_search_execution_and_later_invalid_start() {
+    #[cfg(unix)]
+    owned_fixture::run("loop_search_execution_and_later_invalid_start", |_| loop_search_execution_in());
+    #[cfg(not(unix))]
+    loop_search_execution_in();
+}
+
+fn loop_search_execution_in() {
+    if !backend_available() {
+        return;
+    }
+    let out = build_and_run("regex-loop", LOOP_SEARCH);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "6\n0\n");
+    let invalid = rewrite(LOOP_SEARCH, "start = m.end", "start = 1");
+    let out = build_and_run("regex-loop-boundary", &invalid);
+    assert_eq!(out.status.code(), None);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("UTF-8 character boundary"));
 }

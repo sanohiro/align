@@ -427,6 +427,7 @@ key|RegexCapturesGroup|regex_captures_group|IndirectStorage|declare i32 @align_r
 key|RegexCompile|regex_compile|IndirectStorage|declare i32 @align_rt_regex_compile(ptr, i64, ptr) #2
 key|RegexFind|regex_find|IndirectStorage|declare i32 @align_rt_regex_find(ptr, ptr, i64, i64, ptr) #2
 key|RegexFindAll|regex_find_all|IndirectStorage|declare i32 @align_rt_regex_find_all(ptr, ptr, i64, ptr) #2
+key|RegexFindLoop|regex_find_loop|IndirectStorage|declare i32 @align_rt_regex_find_loop(ptr, ptr, i64, i64, ptr, ptr) #2
 key|RegexFree|regex_free|IndirectStorage|declare void @align_rt_regex_free(ptr) #2
 key|RegexGroupCount|regex_group_count|IndirectStorage|declare i64 @align_rt_regex_group_count(ptr) #2
 key|RegexGroupIndex|regex_group_index|IndirectStorage|declare i64 @align_rt_regex_group_index(ptr, ptr, i64) #2

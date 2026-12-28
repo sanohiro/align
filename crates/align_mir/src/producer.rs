@@ -13207,7 +13207,7 @@ fn validate_operand_availability(function: &Function) -> Result<(), ProducerErro
 /// A string dispatch may read only an argument or one exactly-once SSA definition that dominates
 /// the terminator. This is intentionally independent of LLVM's verifier: cached or handcrafted MIR
 /// must fail before backend construction rather than publish an invalid cross-block SSA use.
-fn str_match_operand_dominates(function: &Function, operand: &Operand, use_block: BlockId) -> bool {
+pub(crate) fn str_match_operand_dominates(function: &Function, operand: &Operand, use_block: BlockId) -> bool {
     let definition = match operand {
         Operand::Arg(index) => {
             return usize::try_from(*index)
@@ -13257,8 +13257,21 @@ fn mir_block_reachable_without(
     target: BlockId,
     avoided: impl Fn(BlockId) -> bool,
 ) -> Option<bool> {
+    reachable_from(function, target, vec![function.entry], avoided)
+}
+
+pub(crate) fn on_cycle(function: &Function, block: &Block) -> Option<bool> {
+    let successors = crate::byte_ranges::successors(&block.term);
+    reachable_from(function, block.id, successors, |_| false)
+}
+
+fn reachable_from(
+    function: &Function,
+    target: BlockId,
+    mut pending: Vec<BlockId>,
+    avoided: impl Fn(BlockId) -> bool,
+) -> Option<bool> {
     let mut seen = vec![false; function.blocks.len()];
-    let mut pending = vec![function.entry];
     while let Some(block) = pending.pop() {
         if avoided(block) {
             continue;

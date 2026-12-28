@@ -390,7 +390,9 @@ fn validate_parallel(value: &ParallelGeneratedId) -> Result<(), CanonicalCodecEr
     });
     let mode_valid = match value.mode {
         ParallelKernelMode::Materialize => !has_filter,
-        ParallelKernelMode::Reduce => value.stages.is_empty(),
+        ParallelKernelMode::Reduce => value.stages.iter().all(|stage| {
+            matches!(stage, ParallelStageId::Map { .. } | ParallelStageId::Filter { .. })
+        }),
         ParallelKernelMode::FilterCount | ParallelKernelMode::FilterScatter => has_filter,
     };
     if !mode_valid || !matches!(value.work_weight, 1 | 2 | 4) {
@@ -752,6 +754,37 @@ mod tests {
         assert_eq!(roundtrip(parallel.clone()), expected);
         assert_eq!(GeneratedId::decode(&expected).unwrap(), parallel);
 
+        let GeneratedId::Parallel(mut sum) = parallel else {
+            panic!("parallel fixture changed variant")
+        };
+        sum.mode = ParallelKernelMode::Reduce;
+        sum.work_weight = 4;
+        sum.stages = vec![
+            ParallelStageId::Map {
+                target: call("m"),
+                abi: sum.terminal_abi.clone(),
+                input: i64_ty.clone(),
+                output: i64_ty.clone(),
+                captures: vec![],
+            },
+            ParallelStageId::Filter {
+                target: call("p"),
+                abi: abi("0101000000000300000000000140030000000002000000"),
+                input: i64_ty.clone(),
+                output: i64_ty.clone(),
+                captures: vec![],
+            },
+        ];
+        let expected = hex(concat!(
+            "02030103000000000d00014003000000000001400300000000000140",
+            "0100000066010100000000030000000000014003000000000001400000000000000002000000",
+            "00010000006d01010000000003000000000001400300000000000140000000",
+            "0300000000000140030000000000014000000000",
+            "0101000000700101000000000300000000000140030000000002000000",
+            "030000000000014003000000000001400000000004",
+        ));
+        assert_eq!(roundtrip(GeneratedId::Parallel(sum.clone())), expected);
+
         let stages = vec![
             ParallelStageId::Map {
                 target: call("map"),
@@ -783,6 +816,13 @@ mod tests {
                 field: 4,
             },
         ];
+        for excluded in &stages[2..] {
+            sum.stages = vec![excluded.clone()];
+            assert_eq!(
+                GeneratedId::Parallel(sum.clone()).to_canonical_bytes(),
+                Err(CanonicalCodecError::InvalidGraph)
+            );
+        }
         for mode in [
             ParallelKernelMode::FilterCount,
             ParallelKernelMode::FilterScatter,

@@ -511,14 +511,15 @@ range executed.
 
 | State | Strategy | Reason | Exact condition and rendered explanation |
 |---|---|---|---|
-| `RuntimeSelected` | `range-reduce` | `direct-integer-sum` | The existing direct, unstaged integer `par_map(...).sum()` specialization fires: “the runtime chooses caller-only or shared-pool range reduction from the input length, element layouts, conservative work hint, and process-lifetime worker availability” |
+| `RuntimeSelected` | `range-reduce` | `direct-integer-sum` | The directly consumed integer `par_map(...).sum()` specialization fires: “the runtime chooses caller-only or shared-pool range reduction from the input length, element layouts, conservative work hint, and process-lifetime worker availability” |
 | `RuntimeSelected` | `range-materialize` | `supported-range-kernel` | The existing `par_map_parallelizable` predicate and input-element formation accept the source/stages: “the runtime chooses caller-only or shared-pool range materialization from the input length, element layouts, conservative work hint, and process-lifetime worker availability” |
 | `Rejected` | `sequential-collect` | `unsupported-source-representation` | The source cannot form the range-kernel input element: “the source representation has no current range-kernel form, so the explicit operation uses the sequential collector” |
 | `Rejected` | `sequential-collect` | `unsupported-stage-or-value-shape` | Input formation succeeds but the shared parallelizable predicate rejects a stage/value shape: “a stage or value shape has no current range-kernel form, so the explicit operation uses the sequential collector” |
 
-The direct-reduction condition is evaluated first and is exactly the existing
-outer empty-stage `sum`, empty-stage `par_map`, integer result, and supported
-direct input test. The ordinary materializing path then tests input formation
+The direct-reduction condition is evaluated first. It requires an outer empty-stage
+`sum`, integer result, supported direct input, and either an empty-stage `par_map`
+or the [Plan302](302-staged-parallel-sums.md) total integer stages.
+The ordinary materializing path then tests input formation
 before the shared `par_map_parallelizable` predicate solely to select one of the
 two rejection explanations; either refusal uses the existing sequential
 collector. The helper that supplies the record also supplies the
