@@ -16,6 +16,48 @@ impl Drop for RegionOwner {
     fn drop(&mut self) { if !self.0.is_null() { unsafe { align_rt_arena_end(self.0) } } }
 }
 
+#[test]
+fn heap_append_matches_individual_pushes() {
+    let data: Vec<u8> = (0..=255).collect();
+    for stack in [false, true] {
+        for stride in [1, 2, 4, 8] {
+            let bytes = usize::try_from(stride).unwrap();
+            for n in [1, 2, 3, 4, 8, 17] {
+                for prefix in [0, 3] {
+                    for capacity in [prefix, prefix + n, prefix + n + 1] {
+                        let mut header = Header([0; 64]);
+                        let bulk = ArrayOwner(if stack {
+                            unsafe { align_rt_array_builder_init_stack(header.0.as_mut_ptr(), stride, capacity) }
+                        } else {
+                            align_rt_array_builder_new(stride, capacity)
+                        }, stack);
+                        let scalar = ArrayOwner(align_rt_array_builder_new(stride, capacity), false);
+                        let skip = usize::try_from(prefix).unwrap() * bytes;
+                        let end = skip + usize::try_from(n).unwrap() * bytes;
+                        let source = &data[1..=end];
+                        for row in source.chunks_exact(bytes) {
+                            unsafe { align_rt_array_builder_push_bytes(scalar.0, row.as_ptr()) };
+                        }
+                        for row in source[..skip].chunks_exact(bytes) {
+                            unsafe { align_rt_array_builder_push_bytes(bulk.0, row.as_ptr()) };
+                        }
+                        let before = unsafe { (*bulk.0).data };
+                        unsafe { align_rt_array_builder_append(bulk.0, source[skip..].as_ptr(), n) };
+                        let actual = unsafe { &*bulk.0 };
+                        let expected = unsafe { &*scalar.0 };
+                        assert_eq!((actual.len, actual.cap), (expected.len, expected.cap));
+                        if capacity >= prefix + n {
+                            assert_eq!(actual.data, before);
+                        }
+                        assert_eq!(unsafe { core::slice::from_raw_parts(actual.data, end) },
+                            unsafe { core::slice::from_raw_parts(expected.data, end) });
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn observe(owner: &ArrayOwner, index: i64, expected: &[u8]) {
     let b = unsafe { &*owner.0 };
     let state = (b.data, b.len, b.cap, b.elem_size, b.arena, b.head, b.tail, b.elem_align);
@@ -160,7 +202,7 @@ fn array_builder_read_failure_probe() {
             (*owner.0).cap = isize::MAX.unsigned_abs();
             align_rt_array_builder_append(owner.0, [1u8, 2].as_ptr(), 2);
         }
-        panic!("region append exceeded the signed count");
+        panic!("append exceeded the signed count");
     }
     if matches!(mode, "push-overflow" | "append-overflow") {
         unsafe { (*owner.0).len = isize::MAX.unsigned_abs(); (*owner.0).cap = isize::MAX.unsigned_abs(); }
@@ -217,6 +259,7 @@ fn array_builder_read_failures() {
     for mode in ["null", "empty", "negative", "high", "overflow", "stall",
         "heap:empty", "heap:negative", "heap:high", "stack:empty", "stack:negative", "stack:high",
         "heap:push-overflow", "heap:append-overflow", "stack:push-overflow", "stack:append-overflow",
+        "heap:append-tail-overflow", "stack:append-tail-overflow",
         "region:push-overflow", "region:append-overflow", "region:append-tail-overflow",
         "heap:stride-overflow", "stack:stride-overflow"] {
         let process = std::process::Command::new(std::env::current_exe().unwrap())

@@ -20145,7 +20145,11 @@ pub unsafe extern "C" fn align_rt_array_builder_append(b: *mut ArrayBuilder, src
         "heap append elements must fit the scalar ABI"
     );
     if b.arena.is_null() {
-        unsafe { b.reserve(n) };
+        // For positive strides the entire heap capacity fits in isize
+        // bytes. A run fitting the spare slots also fits the signed count.
+        if n > b.cap.saturating_sub(b.len) {
+            unsafe { b.reserve(n) };
+        }
         unsafe {
             let dst = b.data.add(b.len * b.elem_size);
             core::ptr::copy_nonoverlapping(src, dst, bytes);
