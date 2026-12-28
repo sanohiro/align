@@ -19601,8 +19601,9 @@ pub unsafe extern "C" fn align_rt_array_builder_push_bytes(
 /// Null-safe.
 ///
 /// # Safety
-/// `b` must be null or a valid [`ArrayBuilder`]; `src`/`count` must describe a
-/// readable run of `count` elements of `elem_size` bytes each (or be null / `<= 0`).
+/// A non-null `b` must be a live, exclusively borrowed builder. An accepted source
+/// must remain readable for the call and disjoint from builder writes, including
+/// across growth. A separate allocation in the same arena is valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_array_builder_append(b: *mut ArrayBuilder, src: *const u8, count: i64) {
     if b.is_null() {
@@ -19639,11 +19640,27 @@ pub unsafe extern "C" fn align_rt_array_builder_append(b: *mut ArrayBuilder, src
         }
         b.len += n;
     } else {
-        for index in 0..n {
-            let source = unsafe { src.add(index * b.elem_size) };
-            let destination = unsafe { b.push_destination() };
-            unsafe { core::ptr::copy_nonoverlapping(source, destination, b.elem_size) };
-            b.len += 1;
+        let mut copied = 0;
+        while copied < n {
+            // Grow at exactly the same boundaries and capacities as individual pushes.
+            if b.tail.is_null() || unsafe { (*b.tail).len == (*b.tail).cap } {
+                unsafe { b.reserve(1) };
+            }
+            let tail = unsafe { &mut *b.tail };
+            // Stop before the first element that would overflow the signed count.
+            let room = isize::MAX.unsigned_abs().saturating_sub(b.len);
+            let run = (n - copied).min(tail.cap - tail.len).min(room);
+            if run == 0 { align_rt_alloc_size_fail(); }
+            // The input and chunk byte extents were checked before use. This run fits
+            // both, and the spare tail is disjoint from the readable source.
+            unsafe {
+                let source = src.add(copied * b.elem_size);
+                let destination = tail.data.add(tail.len * b.elem_size);
+                core::ptr::copy_nonoverlapping(source, destination, run * b.elem_size);
+            }
+            tail.len += run;
+            b.len += run;
+            copied += run;
         }
     }
 }
@@ -36235,6 +36252,52 @@ mod tests {
     }
 
     #[test]
+    fn region_array_builder_append_preserves_push_chunks() {
+        let _serial = REGION_ARRAY_BUILDER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let expected: [[u64; 2]; 66] = std::array::from_fn(|index| {
+            let value = u64::try_from(index).unwrap();
+            [value, !value]
+        });
+        for (capacity, prefix) in [(0, 0), (1, 1), (3, 2), (7, 3), (65, 0), (80, 4)] {
+            let arena = align_rt_arena_begin();
+            let bulk = unsafe { align_rt_array_builder_new_in(arena, 16, 8, capacity) };
+            let pushed = unsafe { align_rt_array_builder_new_in(arena, 16, 8, capacity) };
+            // A separate source in the same arena must survive all chunk allocations.
+            let source = unsafe { align_rt_arena_alloc(arena, 16 * 66, 8) }.cast::<[u64; 2]>();
+            unsafe { core::ptr::copy_nonoverlapping(expected.as_ptr(), source, expected.len()) };
+            for index in 0..65 {
+                let row = unsafe { source.add(index).cast() };
+                unsafe { align_rt_array_builder_push_bytes(pushed, row) };
+                if index < prefix { unsafe { align_rt_array_builder_push_bytes(bulk, row) }; }
+            }
+            unsafe {
+                align_rt_array_builder_append(bulk, source.add(prefix).cast(), i64::try_from(65 - prefix).unwrap());
+            }
+            assert_eq!(unsafe { align_rt_array_builder_len(bulk) }, 65);
+            assert_eq!(unsafe { (*bulk).cap }, unsafe { (*pushed).cap });
+            let mut actual = unsafe { (*bulk).head };
+            let mut reference = unsafe { (*pushed).head };
+            while !reference.is_null() {
+                assert!(!actual.is_null());
+                let (a, r) = unsafe { (&*actual, &*reference) };
+                assert_eq!((a.len, a.cap), (r.len, r.cap));
+                actual = a.next;
+                reference = r.next;
+            }
+            assert!(actual.is_null());
+            for (index, row) in expected[..65].iter().enumerate() {
+                let ptr = unsafe { align_rt_array_builder_at(bulk, i64::try_from(index).unwrap()) };
+                assert_eq!(unsafe { ptr.cast::<[u64; 2]>().read_unaligned() }, *row);
+            }
+            unsafe { align_rt_array_builder_push_bytes(bulk, source.add(65).cast()) };
+            let frozen = unsafe { align_rt_array_builder_build(bulk) };
+            assert_eq!(frozen.len, 66);
+            assert_eq!(unsafe { core::slice::from_raw_parts(frozen.ptr.cast::<[u64; 2]>(), 66) }, expected);
+            unsafe { align_rt_arena_end(arena) };
+        }
+    }
+
+    #[test]
     fn region_array_builder_preserves_zero_sized_element_count() {
         let _serial = REGION_ARRAY_BUILDER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let arena = align_rt_arena_begin();
@@ -36267,9 +36330,22 @@ mod tests {
         }
         let valid = unsafe { align_rt_array_builder_new_in(arena, 8, 8, 0) };
         assert!(!valid.is_null(), "an earlier invalid request must not poison the arena");
-        let byte = 0u8;
-        unsafe {
-            align_rt_array_builder_append(valid, &byte, i64::MAX);
+        let value = 42u64.to_le_bytes();
+        let source = value.as_ptr();
+        let state = || {
+            let (b, a) = unsafe { (&*valid, &*arena) };
+            (b.len, b.cap, b.head, b.tail, a.chunks.len(), a.off)
+        };
+        let before = state();
+        for (builder, ptr, count) in [
+            (core::ptr::null_mut(), source, 1),
+            (valid, core::ptr::null(), 1),
+            (valid, source, 0),
+            (valid, source, -1),
+            (valid, source, i64::MAX),
+        ] {
+            unsafe { align_rt_array_builder_append(builder, ptr, count) };
+            assert_eq!(state(), before, "invalid append changed storage for count {count}");
         }
         let empty = unsafe { align_rt_array_builder_build(valid) };
         assert_eq!(empty.len, 0, "overflowing append size must be rejected");

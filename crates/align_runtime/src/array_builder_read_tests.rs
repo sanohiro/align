@@ -147,12 +147,21 @@ fn array_builder_read_failure_probe() {
     if mode == "null" { unsafe { align_rt_array_builder_at(core::ptr::null(), 0) }; }
     let arena = RegionOwner(if storage == "region" { align_rt_arena_begin() } else { core::ptr::null_mut() });
     let mut header = Header([0; 64]);
-    let stride = if mode == "stride-overflow" { -1 } else { 0 };
+    let stride = match mode { "stride-overflow" => -1, "append-tail-overflow" => 1, _ => 0 };
     let owner = ArrayOwner(match storage {
         "heap" => align_rt_array_builder_new(stride, 64),
         "stack" => unsafe { align_rt_array_builder_init_stack(header.0.as_mut_ptr(), stride, 64) },
         _ => unsafe { align_rt_array_builder_new_in(arena.0, stride, 8, 64) },
     }, storage == "stack");
+    if mode == "append-tail-overflow" {
+        // Seed the logical count near the limit with real space for both incoming bytes.
+        unsafe {
+            (*owner.0).len = isize::MAX.unsigned_abs() - 1;
+            (*owner.0).cap = isize::MAX.unsigned_abs();
+            align_rt_array_builder_append(owner.0, [1u8, 2].as_ptr(), 2);
+        }
+        panic!("region append exceeded the signed count");
+    }
     if matches!(mode, "push-overflow" | "append-overflow") {
         unsafe { (*owner.0).len = isize::MAX.unsigned_abs(); (*owner.0).cap = isize::MAX.unsigned_abs(); }
         let source = core::ptr::NonNull::<u8>::dangling().as_ptr();
@@ -208,7 +217,8 @@ fn array_builder_read_failures() {
     for mode in ["null", "empty", "negative", "high", "overflow", "stall",
         "heap:empty", "heap:negative", "heap:high", "stack:empty", "stack:negative", "stack:high",
         "heap:push-overflow", "heap:append-overflow", "stack:push-overflow", "stack:append-overflow",
-        "region:push-overflow", "region:append-overflow", "heap:stride-overflow", "stack:stride-overflow"] {
+        "region:push-overflow", "region:append-overflow", "region:append-tail-overflow",
+        "heap:stride-overflow", "stack:stride-overflow"] {
         let process = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--ignored", "--exact", "array_builder_read_tests::array_builder_read_failure_probe", "--nocapture"])
             .env("ALIGN_BUILDER_READ_FAILURE", mode)
