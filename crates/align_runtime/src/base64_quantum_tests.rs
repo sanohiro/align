@@ -210,3 +210,19 @@ fn base64_quantum_allocates_only_nonempty_output_once() {
         }
     }
 }
+
+#[test]
+fn base64_quantum_unaligned_second_block_matches_oracle_in_every_lane() {
+    for url in [false, true] {
+        let mut storage = [b'A'; 133];
+        let input = &mut storage[1..];
+        for i in 64..128 {
+            for symbol in 0..=u8::MAX {
+                input[i] = symbol;
+                assert_eq!(base64_decode_impl(input, url), oracle(input, url),
+                    "url={url} position={i} byte={symbol}");
+            }
+            input[i] = b'A';
+        }
+    }
+}

@@ -105,7 +105,7 @@ fn http_peer_eof_live_half_close_and_queued_bytes() {
     assert_eq!(observe(&ctx), (0, 1));
     assert_eq!((ctx.buf.clone(), ctx.keep_alive, ctx.upgrade_ready,
         unsafe { libc::fcntl(ctx.fd, libc::F_GETFL) }), before);
-    let response = Box::new(ResponseBuilder { status: 200, headers: Vec::new(), body: Some(b"ok".to_vec()) });
+    let response = Box::new(ResponseBuilder { status: 200, headers: Default::default(), body: Some(b"ok".to_vec()) });
     assert_eq!(unsafe { align_rt_http_respond_timeout_ns(Box::into_raw(ctx), Box::into_raw(response), 1_000_000_000) }, 0);
     let mut bytes = Vec::new();
     peer.read_to_end(&mut bytes).unwrap();

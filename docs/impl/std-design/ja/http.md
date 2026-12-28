@@ -225,7 +225,7 @@ cl.get_many(urls: slice<str>, max_concurrency: i64) -> Result<array<response>, E
   コピーするので、両方のコピーが解放してしまうためである。
   
   これが健全なのは、ビルダーが**保持するバイト列をすべて所有し、何も借用しない**からである —
-  `rb.header(name, value)` は `String::from_utf8_lossy(..).into_owned()` を、`rb.body(data)` は
+  `rb.header(name, value)` は不正な UTF-8 を置換した名前と値を所有領域にコピーし、`rb.body(data)` は
   `data.to_vec()` を格納する。これによりビルダーは、そのヘッダー/ボディの生成元となったローカルより長生き
   でき、リージョン追跡の対象にならない。**したがってゼロコピーな `rb.body` は最適化ではなく破壊的変更で
   ある**。`response_builder_payload.rs` がこのコピー意味論を両側から固定している(プログラムが生存すること、

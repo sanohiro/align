@@ -2386,14 +2386,34 @@ pub unsafe extern "C" fn align_rt_chunks(src: *const u8, src_len: i64, n: i64, e
     AlignStr { ptr: buf as *const u8, len: count }
 }
 
-/// A process-lifetime worker pool for data-parallel runtime ops. The first parallel call lazily
-/// spawns `available_parallelism` workers that park on a job queue; subsequent calls submit jobs
-/// instead of spawning fresh OS threads (raw per-call `thread::spawn` — ~tens of µs each — dominated
-/// small `par_map`s). Workers are detached and die when the process exits.
+/// A process-lifetime FIFO pool shared by data-parallel operations and tasks.
+/// Start workers on demand up to `available_parallelism`, then reuse them.
 type ParJob = Box<dyn FnOnce() + Send + 'static>;
 
+#[derive(Default)]
+struct ParQueue {
+    jobs: std::collections::VecDeque<ParJob>,
+    /// Includes workers reserved under the lock but still starting.
+    started: usize,
+    /// Workers that have claimed a job and have not returned to the queue.
+    busy: usize,
+}
+
+impl ParQueue {
+    fn reserve_workers(&mut self, limit: usize) -> usize {
+        if self.started == limit {
+            return 0;
+        }
+        let demand = self.jobs.len().saturating_add(self.busy).min(limit);
+        let extra = demand.saturating_sub(self.started);
+        self.started += extra;
+        extra
+    }
+}
+
 struct ParPool {
-    queue: std::sync::Mutex<std::collections::VecDeque<ParJob>>,
+    limit: usize,
+    queue: std::sync::Mutex<ParQueue>,
     available: std::sync::Condvar,
     #[cfg(feature = "task-group-probe")]
     pending: std::sync::atomic::AtomicUsize,
@@ -2406,20 +2426,33 @@ struct ParPool {
 }
 
 impl ParPool {
-    /// Publish a group of jobs under one queue lock, then wake one parked worker per job.
-    ///
-    /// The queue remains the deliberately simple FIFO used by both `par_map` and `task_group`.
-    /// Batching only removes repeated producer-side lock/unlock pairs; it does not change job
-    /// ordering, caller participation, or the worker loop's claim semantics.
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            queue: std::sync::Mutex::new(ParQueue::default()),
+            available: std::sync::Condvar::new(),
+            #[cfg(feature = "task-group-probe")]
+            pending: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(feature = "task-group-probe")]
+            idle_lock: std::sync::Mutex::new(()),
+            #[cfg(feature = "task-group-probe")]
+            idle: std::sync::Condvar::new(),
+            #[cfg(feature = "task-group-probe")]
+            panicked: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Publish a batch and account for all queued and running work under the
+    /// same lock. A concurrent submitter sees even the workers about to start.
     fn submit_many<I>(&'static self, jobs: I)
     where
         I: IntoIterator<Item = ParJob>,
     {
         let mut count = 0usize;
-        {
+        let start = {
             let mut queue = self.queue.lock().unwrap();
             for job in jobs {
-                queue.push_back(job);
+                queue.jobs.push_back(job);
                 count += 1;
             }
             #[cfg(feature = "task-group-probe")]
@@ -2427,9 +2460,33 @@ impl ParPool {
                 self.pending
                     .fetch_add(count, std::sync::atomic::Ordering::Relaxed);
             }
-        }
-        for _ in 0..count {
+            queue.reserve_workers(self.limit)
+        };
+        for _ in start..count {
             self.available.notify_one();
+        }
+        for _ in 0..start {
+            // A failed start cannot leave a reserved worker and unserved jobs.
+            std::thread::Builder::new().spawn(move || self.work())
+                .unwrap_or_else(|_| panic_abort("could not start parallel worker"));
+        }
+    }
+
+    fn work(&self) {
+        let mut queue = self.queue.lock().unwrap();
+        loop {
+            let Some(job) = queue.jobs.pop_front() else {
+                queue = self.available.wait(queue).unwrap();
+                continue;
+            };
+            queue.busy += 1;
+            drop(queue);
+            #[cfg(feature = "task-group-probe")]
+            self.run_job(job);
+            #[cfg(not(feature = "task-group-probe"))]
+            job();
+            queue = self.queue.lock().unwrap();
+            queue.busy -= 1;
         }
     }
 
@@ -2546,37 +2603,7 @@ pub extern "C" fn align_rt_test_par_map_workers() -> i64 {
 fn par_pool() -> (&'static ParPool, usize) {
     *PAR_POOL.get_or_init(|| {
         let n = par_worker_count();
-        let p: &'static ParPool = Box::leak(Box::new(ParPool {
-            queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
-            available: std::sync::Condvar::new(),
-            #[cfg(feature = "task-group-probe")]
-            pending: std::sync::atomic::AtomicUsize::new(0),
-            #[cfg(feature = "task-group-probe")]
-            idle_lock: std::sync::Mutex::new(()),
-            #[cfg(feature = "task-group-probe")]
-            idle: std::sync::Condvar::new(),
-            #[cfg(feature = "task-group-probe")]
-            panicked: std::sync::atomic::AtomicBool::new(false),
-        }));
-        for _ in 0..n {
-            std::thread::spawn(move || {
-                loop {
-                    let job = {
-                        let mut q = p.queue.lock().unwrap();
-                        loop {
-                            match q.pop_front() {
-                                Some(j) => break j,
-                                None => q = p.available.wait(q).unwrap(),
-                            }
-                        }
-                    };
-                    #[cfg(feature = "task-group-probe")]
-                    p.run_job(job);
-                    #[cfg(not(feature = "task-group-probe"))]
-                    job(); // run outside the lock so other workers can keep pulling
-                }
-            });
-        }
+        let p: &'static ParPool = Box::leak(Box::new(ParPool::new(n)));
         (p, n)
     })
 }
@@ -6459,7 +6486,7 @@ unsafe fn read_key_slice<'a>(row: *const u8, key_off: usize) -> (&'a [u8], Align
 ///
 /// # Safety
 /// `p` must point at a valid `AlignStr` whose `{ptr,len}` describe a live byte range (they borrow the
-/// source key column, exactly as written by [`group_agg_str_thresh`]).
+/// source key column, as written by [`group_agg_str_thresh`] or [`align_rt_dict_encode_str`]).
 #[inline]
 unsafe fn rep_bytes<'a>(p: *const AlignStr) -> &'a [u8] {
     let s = unsafe { &*p };
@@ -6932,10 +6959,48 @@ pub unsafe extern "C" fn align_rt_dict_encode_str(base: *const u8, n: i64, strid
         return -1;
     }
 
+    // A one-byte index per bucket addresses the already-written representatives.
+    // On a collision, promote once and retry the same row in the general table.
+    let bucket = |key: &[u8]| usize::from(wyhash(key, WY_SEED).to_le_bytes()[0]);
+    let mut indices = [0u8; 256];
+    indices[bucket(first)] = 1;
+    let mut count = 1u8;
+    while start < n {
+        let (bytes, ks) = unsafe { read_key_slice(base.add(start * stride), key_off) };
+        let slot = &mut indices[bucket(bytes)];
+        let id = if *slot == 0 {
+            if usize::from(count) >= cap {
+                return -1;
+            }
+            let Some(next) = count.checked_add(1) else { break };
+            let id = count;
+            unsafe { out_dict.add(usize::from(id)).write(ks) };
+            count = next;
+            *slot = next;
+            id
+        } else {
+            let id = *slot - 1;
+            // SAFETY: every nonzero slot follows a write to this dictionary index.
+            if unsafe { rep_bytes(out_dict.add(usize::from(id))) } != bytes {
+                break;
+            }
+            id
+        };
+        unsafe { out_ids.add(start).write(i64::from(id)) };
+        start += 1;
+    }
+    if start == n {
+        return i64::from(count);
+    }
+
     let initial = (n - start + 1).min(cap).min(1024);
     let mut ids: HashMap<WyKey, i64, WyBuildHasher> = HashMap::with_capacity_and_hasher(initial, WyBuildHasher::default());
-    ids.insert(WyKey::new(first), 0);
-    let mut count = 1usize;
+    for id in 0..count {
+        // SAFETY: these first-seen representatives are all initialized.
+        let key = unsafe { rep_bytes(out_dict.add(usize::from(id))) };
+        ids.insert(WyKey::new(key), i64::from(id));
+    }
+    let mut count = usize::from(count);
     for i in start..n {
         let row = unsafe { base.add(i * stride) };
         let (bytes, ks) = unsafe { read_key_slice(row, key_off) };
@@ -7228,9 +7293,22 @@ unsafe fn json_decode_index_neon(src: &[u8], out: &mut Vec<u32>) {
         string_carry = (in_string as i64 >> 63) as u64;
 
         let mut bits = op & !in_string;
-        while bits != 0 {
-            out.push(i as u32 + bits.trailing_zeros());
-            bits &= bits - 1;
+        if bits != 0 {
+            // Dense NEON blocks can amortize the Vec capacity check across
+            // eight real positions. Never publish padding for a partial batch.
+            let base = i as u32; // full block below the checked 4 GiB limit
+            while bits.count_ones() >= 8 {
+                let batch: [u32; 8] = core::array::from_fn(|_| {
+                    let pos = base + bits.trailing_zeros();
+                    bits &= bits - 1;
+                    pos
+                });
+                out.extend_from_slice(&batch);
+            }
+            while bits != 0 {
+                out.push(base + bits.trailing_zeros());
+                bits &= bits - 1;
+            }
         }
         i += 64;
     }
@@ -8068,9 +8146,9 @@ impl<'a> JsonParser<'a> {
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct DocNode {
-    /// 0 Object, 1 Array, 2 Str, 3 Number, 4 Bool, 5 Null. `Missing` (6) is never a node — it is a
-    /// `node < 0` handle. Matches the `json.kind` enum's variant order exactly.
-    kind: u32,
+    /// Public kind for ordinary nodes. Escaped strings store the byte savings
+    /// above the reserved tags. Only `kind()` crosses the ABI.
+    tag: u32,
     /// Index of the node following this one's WHOLE subtree (sibling skip). For a scalar this is
     /// `idx + 1`; for a container it is the index one past its last member/element's subtree.
     next: u32,
@@ -8091,6 +8169,41 @@ const DOC_NULL: u32 = 5;
 /// The `json.kind` tag for a `Missing` doc (an absent member / out-of-range index / non-container
 /// navigation). Never stored in a node; returned by [`align_rt_json_doc_kind`] for a `node < 0`.
 const DOC_MISSING: i32 = 6;
+const DOC_ESCAPE_BASE: u32 = DOC_NULL + 1;
+
+impl DocNode {
+    /// Every escape shrinks, by at most five bytes per decoded byte (\\u0000).
+    /// This leaves room for the reserved tags even for a 4 GiB input.
+    fn string_tag(raw: u32, decoded: u32) -> Option<u32> {
+        let saved = raw.checked_sub(decoded)?;
+        if saved == 0 || decoded < raw.div_ceil(6) {
+            return None;
+        }
+        DOC_ESCAPE_BASE.checked_add(saved)
+    }
+
+    fn string_len(&self) -> Option<u32> {
+        match self.tag {
+            DOC_STR => Some(self.b),
+            tag if tag > DOC_ESCAPE_BASE => {
+                let decoded = self.b.checked_sub(tag - DOC_ESCAPE_BASE)?;
+                (decoded >= self.b.div_ceil(6)).then_some(decoded)
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn kind(&self) -> u32 {
+        if self.tag <= DOC_NULL {
+            self.tag
+        } else if self.string_len().is_some() {
+            DOC_STR
+        } else {
+            DOC_ESCAPE_BASE // invalid metadata, reported as Missing
+        }
+    }
+}
 
 /// The arena-resident tape header the Align-side `{ tape, node }` handle's `tape` pointer addresses.
 /// Holds the input view (for the byte spans nodes reference), the node array, and the arena (for the
@@ -8124,110 +8237,25 @@ fn json_hex4(raw: &[u8], i: usize) -> Option<u32> {
     Some(v)
 }
 
-/// Decode the JSON string body `raw` (the bytes between the quotes, escapes present) into `out`,
-/// honoring the RFC 8259 short escapes and `\uXXXX` (with surrogate pairs). Returns `false` on any
-/// malformed escape — the tape builder validates escapes at parse time (via this same routine over a
-/// scratch buffer), so a live `as_str` never fails, but it stays total. `out` is appended to.
-fn json_unescape_into(raw: &[u8], out: &mut Vec<u8>) -> bool {
-    let mut i = 0;
-    while i < raw.len() {
-        let b = raw[i];
-        if b != b'\\' {
-            if b < 0x20 || b == b'"' {
-                return false;
-            }
-            out.push(b);
-            i += 1;
-            continue;
-        }
-        i += 1;
-        let Some(&e) = raw.get(i) else { return false };
-        i += 1;
-        match e {
-            b'"' => out.push(b'"'),
-            b'\\' => out.push(b'\\'),
-            b'/' => out.push(b'/'),
-            b'b' => out.push(0x08),
-            b'f' => out.push(0x0c),
-            b'n' => out.push(b'\n'),
-            b'r' => out.push(b'\r'),
-            b't' => out.push(b'\t'),
-            b'u' => {
-                let Some(cp) = json_hex4(raw, i) else { return false };
-                i += 4;
-                let scalar = if (0xD800..=0xDBFF).contains(&cp) {
-                    // A high surrogate must be followed by a `\uXXXX` low surrogate.
-                    if raw.get(i) != Some(&b'\\') || raw.get(i + 1) != Some(&b'u') {
-                        return false;
-                    }
-                    let Some(lo) = json_hex4(raw, i + 2) else { return false };
-                    if !(0xDC00..=0xDFFF).contains(&lo) {
-                        return false;
-                    }
-                    i += 6;
-                    0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
-                } else if (0xDC00..=0xDFFF).contains(&cp) {
-                    return false; // a lone low surrogate
-                } else {
-                    cp
-                };
-                let Some(c) = char::from_u32(scalar) else { return false };
-                let mut buf = [0u8; 4];
-                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
-            }
-            _ => return false,
-        }
-    }
-    true
-}
-
-/// The recursive tape builder: walks the input with a [`JsonParser`], validating the JSON grammar
-/// (and every string escape), and emits one [`DocNode`] per value. `None` on any malformed input.
+/// Validate and emit one node per value, including object keys. No decoded
+/// string storage is needed until an escaped string is actually selected.
 struct DocBuilder<'a> {
     p: JsonParser<'a>,
     nodes: Vec<DocNode>,
-    /// Reused scratch for validating a string's escapes at parse time (cleared per string).
-    scratch: Vec<u8>,
 }
 
 impl<'a> DocBuilder<'a> {
-    /// Scan a `"..."` string, returning the raw content span `(start, len)` (escapes included) and
-    /// advancing past the closing quote. Validates every escape (so `as_str` can always unescape).
-    fn scan_string(&mut self) -> Option<(u32, u32)> {
-        if self.p.peek() == Some(b'"') {
-            let start = self.p.pos;
-            let raw = self.p.string_body()?;
-            let start = u32::try_from(start.checked_add(1)?).ok()?;
-            let len = u32::try_from(raw.len()).ok()?;
-            return Some((start, len));
-        }
-        self.p.expect(b'"')?;
-        let start = self.p.pos;
-        loop {
-            let off = find_quote_or_escape(&self.p.src[self.p.pos..])?;
-            self.p.pos += off;
-            match self.p.src[self.p.pos] {
-                b'"' => {
-                    let end = self.p.pos;
-                    self.p.pos += 1;
-                    let raw = &self.p.src[start..end];
-                    if raw.contains(&b'\\') {
-                        self.scratch.clear();
-                        if !json_unescape_into(raw, &mut self.scratch) {
-                            return None; // a malformed escape → malformed document
-                        }
-                    }
-                    return Some((start as u32, (end - start) as u32));
-                }
-                // A `\`: step over the backslash and its escaped byte; the escape's validity is
-                // confirmed by the whole-span `json_unescape_into` above once the quote is found.
-                _ => {
-                    self.p.pos += 1;
-                    self.p.peek()?;
-                    self.p.pos += 1;
-                }
-            }
-        }
+    #[inline]
+    fn push_string(&mut self) -> Option<()> {
+        let start = u32::try_from(self.p.pos.checked_add(1)?).ok()?;
+        let token = self.p.string_token()?;
+        let len = u32::try_from(token.raw.len()).ok()?;
+        let tag = match token.escaped_len {
+            None => DOC_STR,
+            Some(decoded) => DocNode::string_tag(len, u32::try_from(decoded).ok()?)?,
+        };
+        self.push(tag, start, len);
+        Some(())
     }
 
     /// Parse one JSON value at the cursor, emitting its subtree. Depth-bounded like [`skip_value`].
@@ -8240,11 +8268,7 @@ impl<'a> DocBuilder<'a> {
         match self.p.peek()? {
             b'{' => self.object(depth),
             b'[' => self.array(depth),
-            b'"' => {
-                let (a, b) = self.scan_string()?;
-                self.push(DOC_STR, a, b);
-                Some(())
-            }
+            b'"' => self.push_string(),
             b't' | b'f' => {
                 let v = self.p.boolean()?;
                 self.push(DOC_BOOL, v as u32, 0);
@@ -8266,9 +8290,9 @@ impl<'a> DocBuilder<'a> {
     }
 
     /// Push a scalar/leaf node whose subtree is just itself (`next = idx + 1`).
-    fn push(&mut self, kind: u32, a: u32, b: u32) {
+    fn push(&mut self, tag: u32, a: u32, b: u32) {
         let next = self.nodes.len() as u32 + 1;
-        self.nodes.push(DocNode { kind, next, a, b });
+        self.nodes.push(DocNode { tag, next, a, b });
     }
 
     // A mismatch is permanent since every child occupies at least one node.
@@ -8279,7 +8303,7 @@ impl<'a> DocBuilder<'a> {
 
     fn object(&mut self, depth: u32) -> Option<()> {
         let oi = self.nodes.len();
-        self.nodes.push(DocNode { kind: DOC_OBJECT, next: 0, a: 0, b: 0 }); // patched below
+        self.nodes.push(DocNode { tag: DOC_OBJECT, next: 0, a: 0, b: 0 }); // patched below
         self.p.expect(b'{')?;
         self.p.ws();
         let mut count = 0u32;
@@ -8292,8 +8316,7 @@ impl<'a> DocBuilder<'a> {
                 self.p.ws();
                 // Member key: an emitted `Str` node immediately preceding the value subtree. Its
                 // `next` points at the value (`idx + 1`), so a whole member is `[key, value…]`.
-                let (ka, kb) = self.scan_string()?;
-                self.push(DOC_STR, ka, kb);
+                self.push_string()?;
                 self.p.ws();
                 self.p.expect(b':')?;
                 self.value(depth + 1)?;
@@ -8319,7 +8342,7 @@ impl<'a> DocBuilder<'a> {
 
     fn array(&mut self, depth: u32) -> Option<()> {
         let ai = self.nodes.len();
-        self.nodes.push(DocNode { kind: DOC_ARRAY, next: 0, a: 0, b: 0 }); // patched below
+        self.nodes.push(DocNode { tag: DOC_ARRAY, next: 0, a: 0, b: 0 }); // patched below
         self.p.expect(b'[')?;
         self.p.ws();
         let mut count = 0u32;
@@ -8375,7 +8398,7 @@ pub unsafe extern "C" fn align_rt_json_doc_parse(input: *const u8, input_len: i6
     if !validate_utf8(src) {
         return AL_INVALID;
     }
-    let mut db = DocBuilder { p: JsonParser::new(src), nodes: Vec::new(), scratch: Vec::new() };
+    let mut db = DocBuilder { p: JsonParser::new(src), nodes: Vec::new() };
     let ok = (|| -> Option<()> {
         db.value(0)?;
         db.p.ws();
@@ -8445,7 +8468,7 @@ unsafe fn doc_node<'a>(tape: *const DocTape, node: i64) -> Option<&'a DocNode> {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_json_doc_kind(tape: *const DocTape, node: i64) -> i32 {
     match unsafe { doc_node(tape, node) } {
-        Some(n) => n.kind as i32,
+        Some(n) => i32::try_from(n.kind()).unwrap_or(DOC_MISSING),
         None => DOC_MISSING,
     }
 }
@@ -8465,7 +8488,7 @@ pub unsafe extern "C" fn align_rt_json_doc_get(tape: *const DocTape, node: i64, 
     }
     let mut result = DocHandle { tape, node: -1 };
     if let Some(n) = unsafe { doc_node(tape, node) }
-        && n.kind == DOC_OBJECT
+        && n.tag == DOC_OBJECT
     {
         let t = unsafe { &*tape };
         let want: &[u8] = unsafe { safe_slice(key, key_len) };
@@ -8474,8 +8497,9 @@ pub unsafe extern "C" fn align_rt_json_doc_get(tape: *const DocTape, node: i64, 
         for _ in 0..n.a {
             let kn = unsafe { &*t.nodes.add(mi) };
             let raw = &input[kn.a as usize..kn.a as usize + kn.b as usize];
-            if json_string_equals(raw, want) {
-                result.node = kn.next as i64; // the value node
+            let matches = if kn.tag == DOC_STR { raw == want } else { json_string_equals(raw, want) };
+            if matches {
+                result.node = i64::from(kn.next);
                 break;
             }
             let vi = kn.next as usize;
@@ -8507,7 +8531,7 @@ pub unsafe extern "C" fn align_rt_json_doc_at(tape: *const DocTape, node: i64, i
     }
     let mut result = DocHandle { tape, node: -1 };
     if let Some(n) = unsafe { doc_node(tape, node) }
-        && n.kind == DOC_ARRAY
+        && n.tag == DOC_ARRAY
         && index >= 0
         && (index as u64) < n.a as u64
     {
@@ -8533,35 +8557,30 @@ pub unsafe extern "C" fn align_rt_json_doc_at(tape: *const DocTape, node: i64, i
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_json_doc_as_str(tape: *const DocTape, node: i64, out: *mut AlignStr) -> i32 {
     let Some(n) = (unsafe { doc_node(tape, node) }) else { return 0 };
-    if n.kind != DOC_STR {
-        return 0;
-    }
     let t = unsafe { &*tape };
-    unsafe { doc_write_str(t, n.a, n.b, t.arena, out) }
+    unsafe { doc_write_str(t, n, t.arena, out) }
 }
 
-/// Write the JSON string body at input byte-range `[start, start+len)` into `out` as a `str` view:
-/// zero-copy when escape-free, else unescaped into the arena (bulk-freed at arena end). Returns 1
-/// (written) or 0 (a malformed escape — parse validated escapes, so this is defensive only). Shared
-/// by `as_str`, `key` and `keys`. The caller chooses the live destination arena;
-/// legacy individual accessors use the parse arena, collection uses its call arena.
-unsafe fn doc_write_str(t: &DocTape, start: u32, len: u32, arena: *mut Arena, out: *mut AlignStr) -> i32 {
-    let input = unsafe { doc_input(t) };
-    let raw = &input[start as usize..start as usize + len as usize];
-    if !raw.contains(&b'\\') {
-        unsafe { out.write(AlignStr { ptr: raw.as_ptr(), len: raw.len() as i64 }) };
-        return 1;
-    }
-    let Some(decoded_len) = json_unescaped_len(raw) else {
+/// The caller supplies the parse arena for individual views and the call
+/// arena for keys(). Only publish escaped bytes after a checked exact write.
+unsafe fn doc_write_str(t: &DocTape, node: &DocNode, arena: *mut Arena, out: *mut AlignStr) -> i32 {
+    let Some(len) = node.string_len() else { return 0 };
+    let (Ok(start), Ok(size), Ok(decoded_len)) = (usize::try_from(node.a), usize::try_from(node.b), usize::try_from(len)) else {
         return 0;
     };
+    let input = unsafe { doc_input(t) };
+    let Some(raw) = start.checked_add(size).and_then(|end| input.get(start..end)) else { return 0 };
+    if node.tag == DOC_STR {
+        unsafe { out.write(AlignStr { ptr: raw.as_ptr(), len: i64::from(len) }) };
+        return 1;
+    }
     let arena_ref = unsafe { &mut *arena };
     let dst = arena_ref.alloc_uninit(decoded_len, 1);
     let output = unsafe { core::slice::from_raw_parts_mut(dst, decoded_len) };
     if json_unescape_to(raw, output).is_none() {
         return 0;
     }
-    unsafe { out.write(AlignStr { ptr: dst, len: decoded_len as i64 }) };
+    unsafe { out.write(AlignStr { ptr: dst, len: i64::from(len) }) };
     1
 }
 
@@ -8572,7 +8591,7 @@ unsafe fn doc_write_str(t: &DocTape, start: u32, len: u32, arena: *mut Arena, ou
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_json_doc_len(tape: *const DocTape, node: i64) -> i64 {
     match unsafe { doc_node(tape, node) } {
-        Some(n) if n.kind == DOC_OBJECT || n.kind == DOC_ARRAY => n.a as i64,
+        Some(n) if n.tag == DOC_OBJECT || n.tag == DOC_ARRAY => n.a as i64,
         _ => 0,
     }
 }
@@ -8586,7 +8605,7 @@ pub unsafe extern "C" fn align_rt_json_doc_len(tape: *const DocTape, node: i64) 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_json_doc_key(tape: *const DocTape, node: i64, index: i64, out: *mut AlignStr) -> i32 {
     let Some(n) = (unsafe { doc_node(tape, node) }) else { return 0 };
-    if n.kind != DOC_OBJECT || index < 0 || (index as u64) >= n.a as u64 {
+    if n.tag != DOC_OBJECT || index < 0 || (index as u64) >= n.a as u64 {
         return 0;
     }
     let t = unsafe { &*tape };
@@ -8599,7 +8618,7 @@ pub unsafe extern "C" fn align_rt_json_doc_key(tape: *const DocTape, node: i64, 
         mi
     });
     let kn = unsafe { &*t.nodes.add(mi) };
-    unsafe { doc_write_str(t, kn.a, kn.b, t.arena, out) }
+    unsafe { doc_write_str(t, kn, t.arena, out) }
 }
 
 /// `d.keys()` — materialize object keys in document order as `slice<str>`.
@@ -8622,7 +8641,7 @@ pub unsafe extern "C" fn align_rt_json_doc_keys(tape: *const DocTape, node: i64,
         unsafe { out.write(empty) };
         return;
     };
-    if n.kind != DOC_OBJECT || n.a == 0 {
+    if n.tag != DOC_OBJECT || n.a == 0 {
         unsafe { out.write(empty) };
         return;
     }
@@ -8637,7 +8656,7 @@ pub unsafe extern "C" fn align_rt_json_doc_keys(tape: *const DocTape, node: i64,
         .unwrap_or_else(|| align_rt_alloc_size_fail());
     for i in 0..count {
         let key = unsafe { &*t.nodes.add(ki) };
-        if unsafe { doc_write_str(t, key.a, key.b, arena, buf.add(i)) } != 1 {
+        if unsafe { doc_write_str(t, key, arena, buf.add(i)) } != 1 {
             // A live parser-produced tape has already validated every key. Never publish
             // a successful truncated collection if that private invariant is violated.
             std::process::abort();
@@ -8668,7 +8687,7 @@ pub unsafe extern "C" fn align_rt_json_doc_elems(tape: *const DocTape, node: i64
         unsafe { out.write(empty) };
         return;
     };
-    if (n.kind != DOC_OBJECT && n.kind != DOC_ARRAY) || n.a == 0 {
+    if (n.tag != DOC_OBJECT && n.tag != DOC_ARRAY) || n.a == 0 {
         unsafe { out.write(empty) };
         return;
     }
@@ -8685,7 +8704,7 @@ pub unsafe extern "C" fn align_rt_json_doc_elems(tape: *const DocTape, node: i64
     // the value is `key.next` and the next member's key is `value.next` (the `get`/`key` sibling-skip).
     let mut ci = node as usize + 1;
     for i in 0..count {
-        let vi = if n.kind == DOC_ARRAY {
+        let vi = if n.tag == DOC_ARRAY {
             ci // an array element IS the child
         } else {
             unsafe { &*t.nodes.add(ci) }.next as usize // an object member's value = key.next
@@ -8699,7 +8718,7 @@ pub unsafe extern "C" fn align_rt_json_doc_elems(tape: *const DocTape, node: i64
 /// The raw number-token bytes of a `Number` doc, or `None` if not a number.
 unsafe fn doc_number_span<'a>(tape: *const DocTape, node: i64) -> Option<&'a [u8]> {
     let n = unsafe { doc_node(tape, node) }?;
-    if n.kind != DOC_NUMBER {
+    if n.tag != DOC_NUMBER {
         return None;
     }
     let t = unsafe { &*tape };
@@ -8749,7 +8768,7 @@ pub unsafe extern "C" fn align_rt_json_doc_as_f64(tape: *const DocTape, node: i6
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_json_doc_as_bool(tape: *const DocTape, node: i64, out: *mut u8) -> i32 {
     match unsafe { doc_node(tape, node) } {
-        Some(n) if n.kind == DOC_BOOL => {
+        Some(n) if n.tag == DOC_BOOL => {
             unsafe { out.write(n.a as u8) };
             1
         }
@@ -13787,11 +13806,53 @@ fn hex_encode_into(data: &[u8], out: &mut [core::mem::MaybeUninit<u8>]) {
     hex_encode_into_scalar(data, out);
 }
 
+/// Decode 16 quanta at a time. The same reverse table drives both paths.
+/// Each lane outside both ASCII halves keeps the invalid sentinel.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn base64_decode_blocks<'a>(
+    content: &'a [u8],
+    table: &[u8; 256],
+    out: &mut Vec<u8>,
+) -> Option<&'a [u8]> {
+    use core::arch::aarch64::*;
+
+    // SAFETY: each load covers 64 bytes within the 256-byte table.
+    let lo = unsafe { vld1q_u8_x4(table.as_ptr()) };
+    let hi = unsafe { vld1q_u8_x4(table.as_ptr().add(64)) };
+    let lookup = |x| {
+        let low = vqtbx4q_u8(vdupq_n_u8(0xff), lo, x);
+        vqtbx4q_u8(low, hi, vsubq_u8(x, vdupq_n_u8(64)))
+    };
+    let (blocks, rest) = content.as_chunks::<64>();
+    for block in blocks {
+        // SAFETY: the deinterleaving load reads exactly this block.
+        let input = unsafe { vld4q_u8(block.as_ptr()) };
+        let a = lookup(input.0);
+        let b = lookup(input.1);
+        let c = lookup(input.2);
+        let d = lookup(input.3);
+        if vmaxvq_u8(vorrq_u8(vorrq_u8(a, b), vorrq_u8(c, d))) == 0xff {
+            return None;
+        }
+        let triples = uint8x16x3_t(
+            vorrq_u8(vshlq_n_u8(a, 2), vshrq_n_u8(b, 4)),
+            vorrq_u8(vshlq_n_u8(b, 4), vshrq_n_u8(c, 2)),
+            vorrq_u8(vshlq_n_u8(c, 6), d),
+        );
+        let mut bytes = [0u8; 48];
+        // SAFETY: interleaving three 16-byte vectors fills the array exactly.
+        unsafe { vst3q_u8(bytes.as_mut_ptr(), triples) };
+        out.extend_from_slice(&bytes);
+    }
+    Some(rest)
+}
+
 /// Decode a Base64 `input` (accepting `url`-safe or standard alphabet by the flag). `None` on any
 /// invalid input: a symbol outside the chosen alphabet, a stray `=` before the trailing padding,
 /// a length whose non-pad remainder is 1 (impossible group), inconsistent padding, or non-zero
 /// trailing bits (non-canonical). Padding is optional when absent; when present it must complete a
-/// 4-char group. Scalar quantum implementation.
+/// 4-char group.
 fn base64_decode_impl(input: &[u8], url: bool) -> Option<Vec<u8>> {
     // The reverse table is built once at compile time (see `base64_decode_table`), so a decode is a
     // pure table lookup — no per-call setup.
@@ -13820,7 +13881,7 @@ fn base64_decode_impl(input: &[u8], url: bool) -> Option<Vec<u8>> {
     if pads > 0 && !(content.len() + pads).is_multiple_of(4) {
         return None;
     }
-    let mut quanta = content.chunks_exact(4);
+    let quanta = content.chunks_exact(4);
     let (tail, tail_len) = match quanta.remainder() {
         [] => ([0, 0], 0),
         [a, b] => {
@@ -13840,7 +13901,14 @@ fn base64_decode_impl(input: &[u8], url: bool) -> Option<Vec<u8>> {
     };
     let out_len = quanta.len().checked_mul(3)?.checked_add(tail_len)?;
     let mut out = Vec::with_capacity(out_len);
-    for quantum in &mut quanta {
+    #[cfg(target_arch = "aarch64")]
+    let content = if content.len() >= 64 {
+        // SAFETY: NEON is baseline on the supported AArch64 targets.
+        unsafe { base64_decode_blocks(content, table, &mut out)? }
+    } else {
+        content
+    };
+    for quantum in content.chunks_exact(4) {
         let a = table[usize::from(quantum[0])];
         let b = table[usize::from(quantum[1])];
         let c = table[usize::from(quantum[2])];
@@ -24562,79 +24630,39 @@ impl HttpSseBytes {
 
 const SSE_REPLACEMENT: &[u8; 3] = b"\xef\xbf\xbd";
 
-/// Allocation-free UTF-8 replacement iterator. Valid runs are checked once and then yielded one
-/// scalar at a time; malformed maximal subparts use the same `Utf8Error::error_len` partition as
-/// `String::from_utf8_lossy`, but without constructing a `Cow`.
-struct HttpSseUtf8<'a> {
-    input: &'a [u8],
-    pos: usize,
-    valid_end: usize,
-}
-
-impl<'a> HttpSseUtf8<'a> {
-    fn new(input: &'a [u8]) -> Self {
-        Self {
-            input,
-            pos: 0,
-            valid_end: 0,
+/// Pass each valid run and one U+FFFD per malformed subpart to the consumer,
+/// matching `String::from_utf8_lossy` without allocating a temporary string.
+fn http_sse_lossy_runs(input: &[u8], mut emit: impl FnMut(&[u8]) -> Result<(), i32>) -> Result<(), i32> {
+    for chunk in input.utf8_chunks() {
+        if !chunk.valid().is_empty() {
+            emit(chunk.valid().as_bytes())?;
+        }
+        if !chunk.invalid().is_empty() {
+            emit(SSE_REPLACEMENT)?;
         }
     }
-
-    fn next_bytes(&mut self) -> Option<&'a [u8]> {
-        loop {
-            if self.pos < self.valid_end {
-                let width = match self.input[self.pos] {
-                    0x00..=0x7f => 1,
-                    0xc2..=0xdf => 2,
-                    0xe0..=0xef => 3,
-                    0xf0..=0xf4 => 4,
-                    _ => return None,
-                };
-                let start = self.pos;
-                self.pos += width;
-                return Some(&self.input[start..self.pos]);
-            }
-            if self.pos == self.input.len() {
-                return None;
-            }
-            let rest = &self.input[self.pos..];
-            match core::str::from_utf8(rest) {
-                Ok(_) => {
-                    self.valid_end = self.input.len();
-                }
-                Err(error) if error.valid_up_to() != 0 => {
-                    self.valid_end = self.pos + error.valid_up_to();
-                }
-                Err(error) => {
-                    let consumed = error.error_len().unwrap_or(rest.len());
-                    self.pos += consumed;
-                    return Some(SSE_REPLACEMENT);
-                }
-            }
-        }
-    }
+    Ok(())
 }
 
 fn http_sse_lossy_len(input: &[u8]) -> Result<usize, i32> {
-    let mut decoded = HttpSseUtf8::new(input);
     let mut length = 0usize;
-    while let Some(bytes) = decoded.next_bytes() {
+    http_sse_lossy_runs(input, |bytes| {
         length = length.checked_add(bytes.len()).ok_or(AL_INVALID)?;
-    }
+        Ok(())
+    })?;
     Ok(length)
 }
 
 fn http_sse_write_lossy(input: &[u8], output: &mut [core::mem::MaybeUninit<u8>], cursor: &mut usize) -> Result<(), i32> {
-    let mut decoded = HttpSseUtf8::new(input);
-    while let Some(bytes) = decoded.next_bytes() {
+    http_sse_lossy_runs(input, |bytes| {
         let end = cursor.checked_add(bytes.len()).ok_or(AL_INVALID)?;
         let Some(target) = output.get_mut(*cursor..end) else {
             return Err(AL_HTTP_BODY_LIMIT);
         };
         target.write_copy_of_slice(bytes);
         *cursor = end;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -26563,13 +26591,46 @@ impl Drop for HttpRequestCtx {
     }
 }
 
+/// Own wire-ready lines together. Record field boundaries at insertion so
+/// validation never has to infer the original fields from delimiters.
+#[derive(Default)]
+struct ResponseHeaders {
+    lines: String,
+    ends: Vec<(usize, usize)>,
+}
+
+impl ResponseHeaders {
+    fn push(&mut self, name: &str, value: &str) {
+        // Start at one small block on the first field. Empty builders allocate
+        // nothing for headers and short consecutive fields share the block.
+        let extra = name.len().saturating_add(value.len()).saturating_add(4);
+        self.lines.reserve(if self.lines.is_empty() { extra.max(64) } else { extra });
+        self.lines.push_str(name);
+        let name_end = self.lines.len();
+        self.lines.push_str(": ");
+        self.lines.push_str(value);
+        self.ends.push((name_end, self.lines.len()));
+        self.lines.push_str("\r\n");
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        let mut start = 0;
+        self.ends.iter().map(move |&(name_end, value_end)| {
+            let name = &self.lines[start..name_end];
+            let value = &self.lines[name_end + 2..value_end];
+            start = value_end + 2;
+            (name, value)
+        })
+    }
+}
+
 /// A `response_builder` (`std.http`) — the build-dual of [`HttpRequest`] (a Move handle), owning a
 /// status code, a header list (insertion order preserved), and an optional body. Deliberately a
 /// distinct type from the parsed read-view [`HttpResponse`]: build (header-list → serialize) and parse
 /// (offset-table → views) never share a usage site. `Drop`-freed by [`align_rt_http_response_free`].
 pub struct ResponseBuilder {
     status: i64,
-    headers: Vec<(String, String)>,
+    headers: ResponseHeaders,
     /// `Some` iff `rb.body(...)` was called. Either way the response is FRAMED: a set body (even an
     /// empty one) frames as its length, and an unset body frames as `Content-Length: 0` unless the
     /// status cannot carry a body (`1xx`/`204`/`304`) — see `http_serialize_response_inner`.
@@ -27923,7 +27984,7 @@ pub unsafe extern "C" fn align_rt_http_ctx_free(ctx: *mut HttpRequestCtx) {
 /// copied in.
 #[unsafe(no_mangle)]
 pub extern "C" fn align_rt_http_response_new(status: i64) -> *mut ResponseBuilder {
-    Box::into_raw(Box::new(ResponseBuilder { status, headers: Vec::new(), body: None }))
+    Box::into_raw(Box::new(ResponseBuilder { status, headers: ResponseHeaders::default(), body: None }))
 }
 
 /// `rb.header(name, value)` — append a response header. **Aborts** (http.md P6) if the name or value
@@ -27954,10 +28015,7 @@ pub unsafe extern "C" fn align_rt_http_rb_header(
         http_header_abort("value");
     }
     let r = unsafe { &mut *rb };
-    r.headers.push((
-        String::from_utf8_lossy(name).into_owned(),
-        String::from_utf8_lossy(value).into_owned(),
-    ));
+    r.headers.push(&String::from_utf8_lossy(name), &String::from_utf8_lossy(value));
 }
 
 /// `rb.body(data)` — set the response body to a copy of `data` (replacing any prior body). Setting the
@@ -28046,7 +28104,7 @@ fn http_serialize_head(rb: &ResponseBuilder, persistent: bool, extra: usize) -> 
         return Err(AL_INVALID);
     }
     // Reject a caller-supplied framing / connection header — all auto-generated.
-    for (name, _) in &rb.headers {
+    for (name, _) in rb.headers.iter() {
         if name.eq_ignore_ascii_case("content-length")
             || name.eq_ignore_ascii_case("transfer-encoding")
             || name.eq_ignore_ascii_case("connection")
@@ -28063,12 +28121,7 @@ fn http_serialize_head(rb: &ResponseBuilder, persistent: bool, extra: usize) -> 
     buf.push(b' ');
     buf.extend_from_slice(http_reason_phrase(rb.status).as_bytes());
     buf.extend_from_slice(b"\r\n");
-    for (name, value) in &rb.headers {
-        buf.extend_from_slice(name.as_bytes());
-        buf.extend_from_slice(b": ");
-        buf.extend_from_slice(value.as_bytes());
-        buf.extend_from_slice(b"\r\n");
-    }
+    buf.extend_from_slice(rb.headers.lines.as_bytes());
     // Closing the connection after the response is signalled explicitly (RFC 9112 §9.6). A response
     // that KEEPS the connection (`persistent` — the keep-alive path in `respond`) emits no
     // `Connection` header at all: absence IS persistent in HTTP/1.1, and the leanest bytes on the
@@ -28099,10 +28152,7 @@ const HTTP_CHUNKED_TERMINATOR: &[u8] = b"0\r\n\r\n";
 fn http_head_len(rb: &ResponseBuilder, persistent: bool) -> usize {
     // status line: prefix + 3 digits + SP + reason + CRLF
     let mut n = HTTP_STATUS_LINE_PREFIX.len() + 3 + 1 + http_reason_phrase(rb.status).len() + 2;
-    for (name, value) in &rb.headers {
-        // `name` + ": " + `value` + CRLF
-        n = n.saturating_add(name.len()).saturating_add(2).saturating_add(value.len()).saturating_add(2);
-    }
+    n = n.saturating_add(rb.headers.lines.len());
     if !persistent {
         n = n.saturating_add(HTTP_CONNECTION_CLOSE.len());
     }
@@ -28400,17 +28450,8 @@ std::thread_local! {
 #[cfg(test)]
 fn response_builder_requested_bytes(rb: &ResponseBuilder) -> usize {
     core::mem::size_of::<ResponseBuilder>()
-        .saturating_add(
-            rb.headers
-                .capacity()
-                .saturating_mul(core::mem::size_of::<(String, String)>()),
-        )
-        .saturating_add(
-            rb.headers
-                .iter()
-                .map(|(name, value)| name.capacity().saturating_add(value.capacity()))
-                .sum::<usize>(),
-        )
+        .saturating_add(rb.headers.lines.capacity())
+        .saturating_add(rb.headers.ends.capacity().saturating_mul(core::mem::size_of::<(usize, usize)>()))
         .saturating_add(rb.body.as_ref().map_or(0, Vec::capacity))
 }
 
@@ -28541,28 +28582,22 @@ fn http_upgrade_has_token(value: &[u8], token: &[u8]) -> bool {
 }
 
 fn http_upgrade_head_len(rb: &ResponseBuilder) -> Option<usize> {
-    let mut len = b"HTTP/1.1 101 Switching Protocols\r\n".len();
-    for (name, value) in &rb.headers {
-        len = len
-            .checked_add(name.len())?
-            .checked_add(2)?
-            .checked_add(value.len())?
-            .checked_add(2)?;
-    }
-    len.checked_add(2)
+    b"HTTP/1.1 101 Switching Protocols\r\n".len()
+        .checked_add(rb.headers.lines.len())?
+        .checked_add(2)
 }
 
 fn http_validate_upgrade_response(rb: &ResponseBuilder) -> Result<usize, i32> {
     if rb.status != 101 || rb.body.is_some() {
         return Err(AL_INVALID);
     }
-    for (name, value) in &rb.headers {
+    for (name, value) in rb.headers.iter() {
         if !http_is_token(name.as_bytes()) || !http_upgrade_header_value_valid(value.as_bytes()) {
             return Err(AL_INVALID);
         }
     }
     let mut upgrade_value: Option<&[u8]> = None;
-    for (name, value) in &rb.headers {
+    for (name, value) in rb.headers.iter() {
         if name.eq_ignore_ascii_case("upgrade") {
             if upgrade_value.is_some() {
                 return Err(AL_INVALID);
@@ -28577,7 +28612,7 @@ fn http_validate_upgrade_response(rb: &ResponseBuilder) -> Result<usize, i32> {
         return Err(AL_INVALID);
     }
     let mut connection_value: Option<&[u8]> = None;
-    for (name, value) in &rb.headers {
+    for (name, value) in rb.headers.iter() {
         if name.eq_ignore_ascii_case("connection") {
             if connection_value.is_some() {
                 return Err(AL_INVALID);
@@ -28605,12 +28640,7 @@ fn http_validate_upgrade_response(rb: &ResponseBuilder) -> Result<usize, i32> {
 fn http_serialize_upgrade_response(rb: &ResponseBuilder, head_len: usize) -> Vec<u8> {
     let mut head = Vec::with_capacity(head_len);
     head.extend_from_slice(b"HTTP/1.1 101 Switching Protocols\r\n");
-    for (name, value) in &rb.headers {
-        head.extend_from_slice(name.as_bytes());
-        head.extend_from_slice(b": ");
-        head.extend_from_slice(value.as_bytes());
-        head.extend_from_slice(b"\r\n");
-    }
+    head.extend_from_slice(rb.headers.lines.as_bytes());
     head.extend_from_slice(b"\r\n");
     debug_assert_eq!(head.len(), head_len);
     head
@@ -34534,6 +34564,15 @@ mod tests {
             check(c);
         }
 
+        // Exercise every batch and tail count at a nonzero block offset.
+        for count in 0..=64 {
+            let mut src = [b' '; 129];
+            src[..64].fill(b'{');
+            src[64..64 + count].fill(b':');
+            src[128] = b']';
+            check(&src);
+        }
+
         // Block-boundary stress across the first two 64-byte seams (escape + string carries).
         for pad in 55..75usize {
             let mut s = Vec::new();
@@ -34629,6 +34668,55 @@ mod tests {
                 assert_eq!((dict[id].ptr, dict[id].len), (rep.ptr, rep.len));
             }
             assert!(dict[cap..].iter().all(|s| s.len == -1));
+        }
+    }
+
+    #[test]
+    fn dict_encode_str_retries_collision_and_exhaustion_in_order() {
+        // Pick a representative per low hash byte and a distinct colliding key.
+        let bucket = |s: &[u8]| usize::from(wyhash(s, WY_SEED).to_le_bytes()[0]);
+        let mut keys = [None; 256];
+        let mut collision = None;
+        for value in 0..65536u32 {
+            let bytes = value.to_le_bytes();
+            let i = bucket(&bytes);
+            if keys[i].is_some() {
+                collision = Some(bytes);
+            } else {
+                keys[i] = Some(bytes);
+            }
+        }
+        let keys = keys.map(Option::unwrap);
+        let collision = collision.unwrap();
+        let view = |s: &[u8; 4]| AlignStr { ptr: s.as_ptr(), len: 4 };
+        let pair = [keys[bucket(&collision)], collision];
+        let stride = i64::try_from(std::mem::size_of::<AlignStr>()).unwrap();
+        for input in [keys.as_slice(), pair.as_slice()] {
+            let distinct = input.len();
+            // Same bytes, different addresses after promotion.
+            let copies = [input[0], input[distinct - 1]];
+            let rows: Vec<_> = input.iter().chain(&copies).map(view).collect();
+            for cap in [distinct - 1, distinct] {
+                let mut ids = vec![-1; rows.len()];
+                let mut dict = vec![AlignStr { ptr: std::ptr::null(), len: -1 }; distinct + 1];
+                let size = unsafe {
+                    align_rt_dict_encode_str(rows.as_ptr().cast(), i64::try_from(rows.len()).unwrap(),
+                        stride, 0, ids.as_mut_ptr(), dict.as_mut_ptr(), i64::try_from(cap).unwrap())
+                };
+                for i in 0..cap {
+                    assert_eq!(ids[i], i64::try_from(i).unwrap());
+                    assert_eq!(dict[i].ptr, rows[i].ptr);
+                    assert_eq!(dict[i].len, 4);
+                }
+                assert!(dict[cap..].iter().all(|s| s.len == -1));
+                if cap < distinct {
+                    assert_eq!(size, -1);
+                    assert!(ids[cap..].iter().all(|&id| id == -1));
+                } else {
+                    assert_eq!(size, i64::try_from(distinct).unwrap());
+                    assert_eq!(ids[distinct..], [0, size - 1]);
+                }
+            }
         }
     }
 
@@ -38526,6 +38614,23 @@ mod tests {
     }
 
     #[test]
+    fn par_pool_reserves_only_unserved_demand() {
+        let mut queue = ParQueue::default();
+        assert_eq!(queue.reserve_workers(2), 0);
+        queue.jobs.push_back(Box::new(|| {}));
+        assert_eq!(queue.reserve_workers(2), 1);
+        assert_eq!(queue.reserve_workers(2), 0, "already starting");
+        let _first = queue.jobs.pop_front().unwrap();
+        queue.busy = 1;
+        queue.jobs.push_back(Box::new(|| {}));
+        assert_eq!(queue.reserve_workers(2), 1, "first worker still busy");
+        queue.jobs.push_back(Box::new(|| {}));
+        assert_eq!(queue.reserve_workers(2), 0, "at capacity");
+        queue.busy = 0;
+        assert_eq!(queue.reserve_workers(2), 0, "reuse both workers");
+    }
+
+    #[test]
     fn par_pool_submit_many_executes_all_jobs() {
         let (pool, _) = par_pool();
         let total = 32usize;
@@ -38554,14 +38659,7 @@ mod tests {
     #[cfg(feature = "task-group-probe")]
     #[test]
     fn par_pool_wait_idle_waits_for_running_job() {
-        let pool: &'static ParPool = Box::leak(Box::new(ParPool {
-            queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
-            available: std::sync::Condvar::new(),
-            pending: std::sync::atomic::AtomicUsize::new(0),
-            idle_lock: std::sync::Mutex::new(()),
-            idle: std::sync::Condvar::new(),
-            panicked: std::sync::atomic::AtomicBool::new(false),
-        }));
+        let pool: &'static ParPool = Box::leak(Box::new(ParPool::new(0)));
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         pool.submit_many(std::iter::once(Box::new(move || {
@@ -38570,7 +38668,7 @@ mod tests {
         }) as ParJob));
 
         let worker = std::thread::spawn(move || {
-            let job = pool.queue.lock().unwrap().pop_front().unwrap();
+            let job = pool.queue.lock().unwrap().jobs.pop_front().unwrap();
             job();
             pool.job_finished();
         });
@@ -38604,14 +38702,7 @@ mod tests {
     #[cfg(feature = "task-group-probe")]
     #[test]
     fn par_pool_wait_idle_drains_after_panicking_job() {
-        let pool: &'static ParPool = Box::leak(Box::new(ParPool {
-            queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
-            available: std::sync::Condvar::new(),
-            pending: std::sync::atomic::AtomicUsize::new(0),
-            idle_lock: std::sync::Mutex::new(()),
-            idle: std::sync::Condvar::new(),
-            panicked: std::sync::atomic::AtomicBool::new(false),
-        }));
+        let pool: &'static ParPool = Box::leak(Box::new(ParPool::new(0)));
         let completed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let completed_job = completed.clone();
         pool.submit_many([
@@ -38623,7 +38714,7 @@ mod tests {
 
         let worker_completed = completed.clone();
         let worker = std::thread::spawn(move || loop {
-            let job = pool.queue.lock().unwrap().pop_front().unwrap();
+            let job = pool.queue.lock().unwrap().jobs.pop_front().unwrap();
             pool.run_job(job);
             if worker_completed.load(std::sync::atomic::Ordering::Acquire) {
                 break;
@@ -38640,20 +38731,9 @@ mod tests {
 
     #[test]
     fn par_pool_submit_many_preserves_fifo_and_empty_input() {
-        let pool: &'static ParPool = Box::leak(Box::new(ParPool {
-            queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
-            available: std::sync::Condvar::new(),
-            #[cfg(feature = "task-group-probe")]
-            pending: std::sync::atomic::AtomicUsize::new(0),
-            #[cfg(feature = "task-group-probe")]
-            idle_lock: std::sync::Mutex::new(()),
-            #[cfg(feature = "task-group-probe")]
-            idle: std::sync::Condvar::new(),
-            #[cfg(feature = "task-group-probe")]
-            panicked: std::sync::atomic::AtomicBool::new(false),
-        }));
+        let pool: &'static ParPool = Box::leak(Box::new(ParPool::new(0)));
         pool.submit_many(std::iter::empty());
-        assert!(pool.queue.lock().unwrap().is_empty());
+        assert!(pool.queue.lock().unwrap().jobs.is_empty());
 
         let observed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         pool.submit_many((0..4).map(|id| {
@@ -38662,7 +38742,7 @@ mod tests {
         }));
 
         let mut queue = pool.queue.lock().unwrap();
-        while let Some(job) = queue.pop_front() {
+        while let Some(job) = queue.jobs.pop_front() {
             job();
         }
         assert_eq!(*observed.lock().unwrap(), vec![0, 1, 2, 3]);
@@ -47595,6 +47675,33 @@ mod tests {
     }
 
     #[test]
+    fn http_sse_lossy_runs_match_standard_replacement() {
+        let valid = "x日本語🦀".repeat(512);
+        let mut runs = Vec::new();
+        http_sse_lossy_runs(valid.as_bytes(), |bytes| {
+            runs.push(bytes.len());
+            Ok(())
+        }).unwrap();
+        assert_eq!(runs, [valid.len()]);
+        for input in [
+            b"".as_slice(),
+            valid.as_bytes(),
+            b"before\xe2\x82!after\xf0\x9f\x92",
+            b"\xff\xff\xed\xa0\x80\xc0\xaf",
+            b"\x80a\xe3\x81\x82\xfe",
+        ] {
+            let expected = String::from_utf8_lossy(input);
+            assert_eq!(http_sse_lossy_len(input), Ok(expected.len()));
+            let mut bytes = Vec::new();
+            http_sse_lossy_runs(input, |run| {
+                bytes.extend_from_slice(run);
+                Ok(())
+            }).unwrap();
+            assert_eq!(bytes, expected.as_bytes());
+        }
+    }
+
+    #[test]
     fn http_sse_utf8_replacement_and_output_capacity_are_byte_exact() {
         let body = b"event:\xff\ndata:a\xffb\nid:\xff\n\n";
         let replacement = "\u{fffd}".as_bytes();
@@ -51128,15 +51235,38 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
         }
     }
 
+    fn response_headers(fields: &[(&str, &str)]) -> ResponseHeaders {
+        let mut headers = ResponseHeaders::default();
+        for &(name, value) in fields {
+            headers.push(name, value);
+        }
+        headers
+    }
+
     fn upgrade_response(headers: Vec<(&str, &str)>) -> ResponseBuilder {
         ResponseBuilder {
             status: 101,
-            headers: headers
-                .into_iter()
-                .map(|(name, value)| (name.to_string(), value.to_string()))
-                .collect(),
+            headers: response_headers(&headers),
             body: None,
         }
+    }
+
+    #[test]
+    fn http_response_header_storage_preserves_wire_and_ownership() {
+        let raw = align_rt_http_response_new(200);
+        let mut name = *b"X-Tag";
+        let mut value = *b"v: \xff";
+        unsafe { align_rt_http_rb_header(raw, name.as_ptr(), 5, value.as_ptr(), 4) };
+        name.fill(b'a');
+        value.fill(b'b');
+        let mut rb = unsafe { Box::from_raw(raw) };
+        rb.headers.push("X-Tag", "");
+        rb.headers.push("X-Next", "β");
+        assert!(rb.headers.iter().eq([("X-Tag", "v: �"), ("X-Tag", ""), ("X-Next", "β")]));
+        assert_eq!(http_serialize_head(&rb, true, 0).unwrap(),
+            "HTTP/1.1 200 OK\r\nX-Tag: v: �\r\nX-Tag: \r\nX-Next: β\r\n".as_bytes());
+        rb.headers.push("cOnNeCtIoN", "close");
+        assert_eq!(http_serialize_head(&rb, true, 0), Err(AL_INVALID));
     }
 
     #[test]
@@ -51369,7 +51499,7 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
         let mut ctx = http_test_ctx(fd, b"GET / HTTP/1.1\r\nHost: h\r\n\r\n", true);
         let bad = Box::into_raw(Box::new(ResponseBuilder {
             status: 200,
-            headers: Vec::new(),
+            headers: ResponseHeaders::default(),
             body: None,
         }));
         let mut out = core::ptr::NonNull::<HttpUpgrade>::dangling().as_ptr();
@@ -51621,13 +51751,13 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
     /// `Content-Length`, the blank-line terminator, the body append).
     #[test]
     fn http_serialize_response_shared_head_parity() {
-        let mut rb = ResponseBuilder { status: 200, headers: Vec::new(), body: None };
-        rb.headers.push(("X-Tag".to_string(), "v".to_string()));
+        let mut rb = ResponseBuilder { status: 200, headers: ResponseHeaders::default(), body: None };
+        rb.headers.push("X-Tag", "v");
         rb.body = Some(b"hello".to_vec());
         let out = String::from_utf8(http_serialize_response(&rb).unwrap()).unwrap();
         assert_eq!(out, "HTTP/1.1 200 OK\r\nX-Tag: v\r\nConnection: close\r\nContent-Length: 5\r\n\r\nhello");
         // Header-only: no Content-Length line at all.
-        let hdr_only = ResponseBuilder { status: 204, headers: Vec::new(), body: None };
+        let hdr_only = ResponseBuilder { status: 204, headers: ResponseHeaders::default(), body: None };
         let out2 = String::from_utf8(http_serialize_response(&hdr_only).unwrap()).unwrap();
         assert_eq!(out2, "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
     }
@@ -51645,23 +51775,22 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
     /// why it is the second assertion and not the only one.
     #[test]
     fn http_serialize_reserves_exactly_what_it_writes() {
-        let hdr = |n: &str, v: &str| (n.to_string(), v.to_string());
         let cases: Vec<(ResponseBuilder, bool, bool)> = vec![
             // (builder, suppress_body, persistent)
-            (ResponseBuilder { status: 200, headers: vec![], body: None }, false, false),
-            (ResponseBuilder { status: 200, headers: vec![], body: None }, false, true),
-            (ResponseBuilder { status: 200, headers: vec![hdr("Content-Type", "text/plain")], body: Some(b"Hello, World!".to_vec()) }, false, true),
-            (ResponseBuilder { status: 200, headers: vec![hdr("A", "1"), hdr("B", "2"), hdr("C", "3")], body: Some(vec![b'x'; 1000]) }, false, false),
+            (ResponseBuilder { status: 200, headers: ResponseHeaders::default(), body: None }, false, false),
+            (ResponseBuilder { status: 200, headers: ResponseHeaders::default(), body: None }, false, true),
+            (ResponseBuilder { status: 200, headers: response_headers(&[("Content-Type", "text/plain")]), body: Some(b"Hello, World!".to_vec()) }, false, true),
+            (ResponseBuilder { status: 200, headers: response_headers(&[("A", "1"), ("B", "2"), ("C", "3")]), body: Some(vec![b'x'; 1000]) }, false, false),
             // HEAD: the length is written for a body whose bytes are not.
-            (ResponseBuilder { status: 200, headers: vec![], body: Some(vec![b'y'; 12345]) }, true, false),
+            (ResponseBuilder { status: 200, headers: ResponseHeaders::default(), body: Some(vec![b'y'; 12345]) }, true, false),
             // A set-but-empty body still frames as `0`.
-            (ResponseBuilder { status: 201, headers: vec![], body: Some(vec![]) }, false, false),
+            (ResponseBuilder { status: 201, headers: ResponseHeaders::default(), body: Some(vec![]) }, false, false),
             // Bodiless statuses: no framing header at all.
-            (ResponseBuilder { status: 204, headers: vec![], body: None }, false, true),
-            (ResponseBuilder { status: 304, headers: vec![], body: None }, false, false),
-            (ResponseBuilder { status: 100, headers: vec![], body: None }, false, false),
+            (ResponseBuilder { status: 204, headers: ResponseHeaders::default(), body: None }, false, true),
+            (ResponseBuilder { status: 304, headers: ResponseHeaders::default(), body: None }, false, false),
+            (ResponseBuilder { status: 100, headers: ResponseHeaders::default(), body: None }, false, false),
             // An unknown status has an empty reason phrase.
-            (ResponseBuilder { status: 599, headers: vec![hdr("X", "")], body: Some(b"z".to_vec()) }, false, false),
+            (ResponseBuilder { status: 599, headers: response_headers(&[("X", "")]), body: Some(b"z".to_vec()) }, false, false),
         ];
         for (rb, suppress, persistent) in &cases {
             let out = http_serialize_response_inner(rb, *suppress, *persistent).unwrap();
@@ -51687,7 +51816,6 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
     #[test]
     fn http_stream_head_reserves_room_for_the_terminator() {
         use std::os::unix::io::IntoRawFd;
-        let hdr = |n: &str, v: &str| (n.to_string(), v.to_string());
         for http11 in [false, true] {
             let (a, _b) = std::os::unix::net::UnixStream::pair().expect("socketpair");
             let mut ctx = HttpRequestCtx {
@@ -51707,7 +51835,7 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
             };
             let rb = Box::into_raw(Box::new(ResponseBuilder {
                 status: 200,
-                headers: vec![hdr("X-Tag", "v")],
+                headers: response_headers(&[("X-Tag", "v")]),
                 body: None,
             }));
             let mut out: *mut HttpStream = core::ptr::null_mut();
@@ -51721,7 +51849,7 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
             };
             assert_eq!(slack, want, "http11={http11}: {slack} spare bytes in the stored head, want {want}");
             // And the head itself is the size function's answer — the writer and the sizer agree.
-            let rb_view = ResponseBuilder { status: 200, headers: vec![hdr("X-Tag", "v")], body: None };
+            let rb_view = ResponseBuilder { status: 200, headers: response_headers(&[("X-Tag", "v")]), body: None };
             assert_eq!(head.capacity(), http_head_len(&rb_view, false) + http_stream_head_extra(st.framed));
             assert_eq!(unsafe { align_rt_http_stream_finish(out) }, 0, "finish writes cleanly");
         }
@@ -51756,7 +51884,7 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
     #[test]
     fn http_stream_head_serialize_contract() {
         // A 1.1 streaming head appends `Transfer-Encoding: chunked` after `Connection: close`.
-        let rb = ResponseBuilder { status: 200, headers: Vec::new(), body: None };
+        let rb = ResponseBuilder { status: 200, headers: ResponseHeaders::default(), body: None };
         let mut head = http_serialize_head(&rb, false, 0).unwrap();
         head.extend_from_slice(b"Transfer-Encoding: chunked\r\n\r\n");
         assert_eq!(
@@ -51764,11 +51892,11 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
             "HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n"
         );
         // A caller framing header is rejected by the shared serializer (same as `respond`).
-        let mut bad = ResponseBuilder { status: 200, headers: Vec::new(), body: None };
-        bad.headers.push(("Content-Length".to_string(), "5".to_string()));
+        let mut bad = ResponseBuilder { status: 200, headers: ResponseHeaders::default(), body: None };
+        bad.headers.push("Content-Length", "5");
         assert_eq!(http_serialize_head(&bad, false, 0), Err(AL_INVALID));
         // A bad status is rejected too.
-        let badstatus = ResponseBuilder { status: 999, headers: Vec::new(), body: None };
+        let badstatus = ResponseBuilder { status: 999, headers: ResponseHeaders::default(), body: None };
         assert_eq!(http_serialize_head(&badstatus, false, 0), Err(AL_INVALID));
     }
 
@@ -51994,7 +52122,7 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
             pending_head: Some(b"STREAMHEAD\r\n\r\n".to_vec()), write_timeout_ns: 0, nonblocking: false, }));
         let rb = Box::into_raw(Box::new(ResponseBuilder {
             status: 400,
-            headers: Vec::new(),
+            headers: ResponseHeaders::default(),
             body: Some(b"bad".to_vec()),
         }));
         assert_eq!(unsafe { align_rt_http_stream_reject(s, rb) }, 0);
@@ -52009,7 +52137,7 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
         let (a2, mut b2) = std::os::unix::net::UnixStream::pair().expect("socketpair");
         let fd2 = a2.into_raw_fd();
         let s2 = Box::into_raw(Box::new(HttpStream { fd: fd2, framed: false, poisoned: false, pending_head: None, write_timeout_ns: 0, nonblocking: false, }));
-        let rb2 = Box::into_raw(Box::new(ResponseBuilder { status: 400, headers: Vec::new(), body: None }));
+        let rb2 = Box::into_raw(Box::new(ResponseBuilder { status: 400, headers: ResponseHeaders::default(), body: None }));
         assert_eq!(unsafe { align_rt_http_stream_reject(s2, rb2) }, AL_INVALID);
         assert_eq!(unsafe { close(fd2) }, -1, "reject consumed the stream even on Err");
         let mut got2 = Vec::new();
@@ -52043,7 +52171,7 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
         // A bad rb (caller framing header) fails WITHOUT spending the ctx.
         let bad = Box::into_raw(Box::new(ResponseBuilder {
             status: 200,
-            headers: vec![("Content-Length".to_string(), "5".to_string())],
+            headers: response_headers(&[("Content-Length", "5")]),
             body: None,
         }));
         let mut out: *mut HttpStream = core::ptr::null_mut();
@@ -52051,20 +52179,20 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
         assert!(out.is_null());
         assert_eq!(ctx.fd, fd, "a validation error leaves the ctx unspent");
         // Success lifts the fd (ctx spent) and stores the head unwritten.
-        let rb = Box::into_raw(Box::new(ResponseBuilder { status: 200, headers: Vec::new(), body: None }));
+        let rb = Box::into_raw(Box::new(ResponseBuilder { status: 200, headers: ResponseHeaders::default(), body: None }));
         assert_eq!(unsafe { align_rt_http_respond_stream(&mut ctx, rb, &mut out) }, 0);
         assert!(!out.is_null());
         assert_eq!(ctx.fd, -1, "success spends the ctx (fd lifted into the stream)");
         assert!(unsafe { &*out }.pending_head.is_some(), "the head is lazy — nothing written yet");
         // A later respond_stream on the spent ctx is a plain Err (rb still freed).
-        let rb2 = Box::into_raw(Box::new(ResponseBuilder { status: 200, headers: Vec::new(), body: None }));
+        let rb2 = Box::into_raw(Box::new(ResponseBuilder { status: 200, headers: ResponseHeaders::default(), body: None }));
         let mut out2: *mut HttpStream = core::ptr::null_mut();
         assert_eq!(unsafe { align_rt_http_respond_stream(&mut ctx, rb2, &mut out2) }, AL_INVALID);
         assert!(out2.is_null());
         // A later respond on the spent ctx is a plain Err too (respond consumes the ctx — box it
         // like the language would; its Drop must skip the lifted fd).
         let boxed = Box::into_raw(Box::new(ctx));
-        let rb3 = Box::into_raw(Box::new(ResponseBuilder { status: 200, headers: Vec::new(), body: None }));
+        let rb3 = Box::into_raw(Box::new(ResponseBuilder { status: 200, headers: ResponseHeaders::default(), body: None }));
         assert_eq!(unsafe { align_rt_http_respond(boxed, rb3) }, AL_INVALID);
         unsafe { align_rt_http_stream_free(out) };
         drop(b);
@@ -52495,18 +52623,18 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
     fn http_bodiless_status_rejects_a_body_that_was_set() {
         for status in [204i64, 304, 100, 199] {
             // Bodiless is fine and frames itself (no Content-Length at all).
-            let bare = ResponseBuilder { status, headers: vec![], body: None };
+            let bare = ResponseBuilder { status, headers: ResponseHeaders::default(), body: None };
             let out = String::from_utf8(http_serialize_response(&bare).unwrap()).unwrap();
             assert!(!out.to_ascii_lowercase().contains("content-length"), "{status} emits no CL: {out:?}");
             assert!(out.ends_with("\r\n\r\n"), "{status} sends no body bytes: {out:?}");
             // A body SET on one is a framing mistake — rejected like a caller-supplied
             // Content-Length, never silently dropped (those bytes would be read as the next
             // response on a kept-alive connection).
-            let bodied = ResponseBuilder { status, headers: vec![], body: Some(b"XYZ".to_vec()) };
+            let bodied = ResponseBuilder { status, headers: ResponseHeaders::default(), body: Some(b"XYZ".to_vec()) };
             assert_eq!(http_serialize_response(&bodied), Err(AL_INVALID), "{status} with a body is rejected");
         }
         // The next status up carries the body normally — the rule is exactly the RFC's set.
-        let ok = ResponseBuilder { status: 205, headers: vec![], body: Some(b"XYZ".to_vec()) };
+        let ok = ResponseBuilder { status: 205, headers: ResponseHeaders::default(), body: Some(b"XYZ".to_vec()) };
         let out = String::from_utf8(http_serialize_response(&ok).unwrap()).unwrap();
         assert!(out.contains("Content-Length: 3\r\n") && out.ends_with("XYZ"), "205 keeps its body: {out:?}");
     }
@@ -53228,7 +53356,7 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
     fn http_serialize_response_head_suppression_keeps_content_length() {
         // The HEAD form (RFC 9110 §9.3.2): the body's Content-Length is still written, the body
         // bytes are not; a body-less builder is unchanged.
-        let rb = ResponseBuilder { status: 200, headers: vec![], body: Some(b"hello".to_vec()) };
+        let rb = ResponseBuilder { status: 200, headers: ResponseHeaders::default(), body: Some(b"hello".to_vec()) };
         let full = http_serialize_response_inner(&rb, false, false).unwrap();
         let head = http_serialize_response_inner(&rb, true, false).unwrap();
         assert_eq!(full.body, b"hello");
@@ -53244,30 +53372,30 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
         // A never-set body on a body-allowed status is framed as CL 0 (never left unframed — an
         // unframed response is "read until close", which forbids keep-alive); so is a set-but-empty
         // body. A status that cannot carry a body (1xx/204/304) gets no framing header at all.
-        let hdr_only = ResponseBuilder { status: 200, headers: vec![], body: None };
+        let hdr_only = ResponseBuilder { status: 200, headers: ResponseHeaders::default(), body: None };
         let s = String::from_utf8(http_serialize_response(&hdr_only).unwrap()).unwrap();
         assert!(s.contains("Content-Length: 0\r\n"), "a bodiless 200 is framed as CL 0: {s:?}");
         assert!(s.ends_with("\r\n\r\n"), "and sends no body bytes: {s:?}");
-        let empty_body = ResponseBuilder { status: 200, headers: vec![], body: Some(vec![]) };
+        let empty_body = ResponseBuilder { status: 200, headers: ResponseHeaders::default(), body: Some(vec![]) };
         let s2 = String::from_utf8(http_serialize_response(&empty_body).unwrap()).unwrap();
         assert!(s2.contains("Content-Length: 0\r\n"), "set-but-empty body frames as CL 0: {s2:?}");
         for bodiless in [204i64, 304, 100, 199] {
-            let rb = ResponseBuilder { status: bodiless, headers: vec![], body: None };
+            let rb = ResponseBuilder { status: bodiless, headers: ResponseHeaders::default(), body: None };
             let out = String::from_utf8(http_serialize_response(&rb).unwrap()).unwrap();
             assert!(!out.to_ascii_lowercase().contains("content-length"), "{bodiless} carries no body → no CL: {out:?}");
         }
         // Out-of-range status rejected.
         for bad in [0i64, 99, 600, -5, 1000] {
-            let rb = ResponseBuilder { status: bad, headers: vec![], body: None };
+            let rb = ResponseBuilder { status: bad, headers: ResponseHeaders::default(), body: None };
             assert_eq!(http_serialize_response(&rb), Err(AL_INVALID), "status {bad} rejected");
         }
         // An unknown-but-valid status serializes with an empty reason phrase.
-        let odd = ResponseBuilder { status: 250, headers: vec![], body: None };
+        let odd = ResponseBuilder { status: 250, headers: ResponseHeaders::default(), body: None };
         let s3 = String::from_utf8(http_serialize_response(&odd).unwrap()).unwrap();
         assert!(s3.starts_with("HTTP/1.1 250 \r\n"), "empty reason phrase: {s3:?}");
         // The alloc-free 3-digit status render is exact at both range extremes.
         for st in [100i64, 599] {
-            let rb = ResponseBuilder { status: st, headers: vec![], body: None };
+            let rb = ResponseBuilder { status: st, headers: ResponseHeaders::default(), body: None };
             let out = String::from_utf8(http_serialize_response(&rb).unwrap()).unwrap();
             assert!(out.starts_with(&format!("HTTP/1.1 {st} ")), "3-digit render at {st}: {out:?}");
         }
@@ -53666,6 +53794,52 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
         unsafe { align_rt_json_doc_get(t, root.node, "kA".as_ptr(), 2, &mut v) };
         assert_eq!(doc_str(v.tape, v.node).as_deref(), Some("a\tbé😀"));
         unsafe { align_rt_arena_end(arena) };
+    }
+
+    #[test]
+    fn json_doc_string_metadata() -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(core::mem::size_of::<DocNode>(), 16);
+        for (raw, decoded) in [
+            ("", ""), ("é😀", "é😀"), (r"\t", "\t"), (r"\u0000", "\0"),
+            (r"\uD83D\uDE00", "😀"), (r"a\/\u00E9b", "a/éb"),
+        ] {
+            let src = format!(r#""{raw}""#);
+            let (arena, root) = unsafe { doc_parse(&src) }.ok_or("parse")?;
+            let node = unsafe { doc_node(root.tape, 0) }.ok_or("node")?;
+            assert_eq!(unsafe { align_rt_json_doc_kind(root.tape, 0) }, i32::try_from(DOC_STR)?);
+            assert_eq!(node.b, u32::try_from(raw.len())?);
+            assert_eq!(node.string_len(), Some(u32::try_from(decoded.len())?));
+            let mut out = AlignStr { ptr: core::ptr::null(), len: -1 };
+            assert_eq!(unsafe { align_rt_json_doc_as_str(root.tape, 0, &mut out) }, 1);
+            assert_eq!(unsafe { safe_slice(out.ptr, out.len) }, decoded.as_bytes());
+            assert_eq!(out.ptr == src[1..].as_ptr(), raw == decoded);
+            unsafe { align_rt_arena_end(arena) };
+        }
+
+        let src = r#"{"ab\u0061":"first","aba":"second"}"#;
+        let (arena, root) = unsafe { doc_parse(src) }.ok_or("object")?;
+        let mut value = root;
+        unsafe { align_rt_json_doc_get(root.tape, 0, b"aba".as_ptr(), 3, &mut value) };
+        assert_eq!(doc_str(value.tape, value.node).as_deref(), Some("first"));
+
+        // Impossible savings and in-range but incorrect lengths publish no view.
+        let tape = unsafe { &*root.tape };
+        let key = *unsafe { doc_node(root.tape, 1) }.ok_or("key")?;
+        let mut out = AlignStr { ptr: core::ptr::null(), len: -1 };
+        for tag in [DOC_ESCAPE_BASE, DOC_ESCAPE_BASE + 4, DOC_ESCAPE_BASE + 6, DOC_ESCAPE_BASE + 8, u32::MAX] {
+            let invalid = DocNode { tag, ..key };
+            assert_eq!(unsafe { doc_write_str(tape, &invalid, arena, &mut out) }, 0);
+            assert!(out.ptr.is_null() && out.len == -1);
+        }
+        unsafe { align_rt_arena_end(arena) };
+
+        let raw = u32::MAX - 2;
+        let decoded = raw.div_ceil(6);
+        let tag = DocNode::string_tag(raw, decoded).ok_or("largest span")?;
+        let node = DocNode { tag, next: 1, a: 1, b: raw };
+        assert_eq!(node.string_len(), Some(decoded));
+        assert_eq!(DocNode::string_tag(raw, decoded - 1), None);
+        Ok(())
     }
 
     #[test]
