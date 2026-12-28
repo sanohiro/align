@@ -14090,16 +14090,24 @@ pub unsafe extern "C" fn align_rt_base64url_encode(ptr: *const u8, len: i64) -> 
 
 /// Visit exact valid runs and maximal ill-formed subparts without allocating intermediate text.
 fn utf8_lossy_parts(mut data: &[u8], mut emit: impl FnMut(&[u8])) {
-    while !data.is_empty() {
-        match core::str::from_utf8(data) {
-            Ok(_) => { emit(data); break; }
-            Err(error) => {
-                let (valid,rest)=data.split_at(error.valid_up_to());
-                emit(valid);
-                emit(b"\xef\xbf\xbd");
-                data=&rest[error.error_len().unwrap_or(rest.len())..];
-            }
+    while let Some((&first, tail)) = data.split_first() {
+        // At a scalar boundary these bytes can only form one-byte errors.
+        // Leave possible leads and their entire suffix to the strict validator.
+        if matches!(first, 0x80..=0xc1 | 0xf5..=0xff) {
+            emit(b"\xef\xbf\xbd");
+            data = tail;
+            continue;
         }
+        let Err(error) = core::str::from_utf8(data) else {
+            emit(data);
+            break;
+        };
+        let (valid, rest) = data.split_at(error.valid_up_to());
+        if !valid.is_empty() {
+            emit(valid);
+        }
+        emit(b"\xef\xbf\xbd");
+        data = &rest[error.error_len().unwrap_or(rest.len())..];
     }
 }
 
@@ -21081,14 +21089,17 @@ enum CliValue {
 }
 
 /// A `cli parsed` — the resolved name→value map (one entry per registered flag, defaults filled in).
-/// Owns its `String`s (`get_str` returns a zero-copy view into them), freed by
+/// Owns packed name bytes and separate string values borrowed by `get_str`, freed by
 /// [`align_rt_cli_parsed_free`].
 pub struct CliParsed {
     values: Vec<CliEntry>,
+    names: Vec<u8>,
 }
 
 struct CliEntry {
-    name: String,
+    // Registration index during compaction, then a byte offset before publication.
+    name_start: usize,
+    name_len: usize,
     value: CliValue,
     occurrences: i64,
 }
@@ -21233,7 +21244,7 @@ pub unsafe extern "C" fn align_rt_cli_parse(cmd: *mut CliCommand, argv: *const A
     let slots = || {
         let mut values = Vec::with_capacity(c.flags.len());
         values.resize_with(c.flags.len(), || CliEntry {
-            name: String::new(), value: CliValue::Bool(false), occurrences: 0,
+            name_start: 0, name_len: 0, value: CliValue::Bool(false), occurrences: 0,
         });
         values
     };
@@ -21272,11 +21283,14 @@ pub unsafe extern "C" fn align_rt_cli_parse(cmd: *mut CliCommand, argv: *const A
     // Only the first registration can have an explicit value. Keep those slots
     // in registration order, compacting across any shadowed duplicates in place.
     let mut values = parsed.unwrap_or_else(slots);
+    let mut name_bytes = 0usize;
     let mut seen = 0_u64;
     let mut unique = 0;
     for (index, flag) in c.flags.iter().enumerate() {
         let bit = cli_name_bit(flag.name.as_bytes());
-        if seen & bit != 0 && values[..unique].iter().any(|entry| entry.name == flag.name) {
+        if seen & bit != 0 && values[..unique].iter().any(|entry| {
+            entry.name_len == flag.name.len() && c.flags[entry.name_start].name == flag.name
+        }) {
             continue;
         }
         seen |= bit;
@@ -21285,7 +21299,12 @@ pub unsafe extern "C" fn align_rt_cli_parse(cmd: *mut CliCommand, argv: *const A
         }
         let entry = &mut values[unique];
         unique += 1;
-        entry.name = flag.name.clone();
+        entry.name_start = index;
+        entry.name_len = flag.name.len();
+        let Some(next) = name_bytes.checked_add(entry.name_len).filter(|n| isize::try_from(*n).is_ok()) else {
+            align_rt_alloc_size_fail();
+        };
+        name_bytes = next;
         if entry.occurrences == 0 {
             entry.value = match &flag.default {
                 CliDefault::Bool => CliValue::Bool(false),
@@ -21301,7 +21320,14 @@ pub unsafe extern "C" fn align_rt_cli_parse(cmd: *mut CliCommand, argv: *const A
     if unique < values.capacity().div_ceil(2) {
         values.shrink_to_fit();
     }
-    unsafe { *out = Box::into_raw(Box::new(CliParsed { values })) };
+    // Copy only selected names. Keep embedded NUL, empty names and UTF-8 bytes verbatim.
+    let mut names = Vec::with_capacity(name_bytes);
+    for entry in &mut values {
+        let key = &c.flags[entry.name_start].name;
+        entry.name_start = names.len();
+        names.extend_from_slice(key.as_bytes());
+    }
+    unsafe { *out = Box::into_raw(Box::new(CliParsed { values, names })) };
     0
 }
 
@@ -21316,7 +21342,9 @@ unsafe fn cli_lookup<'a>(parsed: *const CliParsed, what: &str, name_ptr: *const 
         cli_get_abort(what, name, "the parsed result is null");
     }
     let p = unsafe { &*parsed };
-    match p.values.iter().find(|entry| entry.name.as_bytes() == name) {
+    match p.values.iter().find(|entry| {
+        entry.name_len == name.len() && &p.names[entry.name_start..][..entry.name_len] == name
+    }) {
         Some(entry) => (entry, name),
         None => cli_get_abort(what, name, "no such flag was registered"),
     }

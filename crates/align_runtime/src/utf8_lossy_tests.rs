@@ -64,6 +64,22 @@ fn valid_and_mixed_boundaries_publish_independent_exact_text() {
     assert_output(&decode(&input), &input);
 }
 
+#[test]
+fn malformed_runs_stop_at_possible_scalar_leads() {
+    // First error enters the suffix path. Check both sides of each byte
+    // range, including continuations that belong to an interrupted scalar.
+    for (tail, expected) in [
+        (&b"\x7f\x80\xbf\xc0\xc1\xc2\x80"[..], "\x7f����\u{80}"),
+        (&b"\xf4\x8f\xbf\xbf\xf5\xfe\xff\0"[..], "\u{10ffff}���\0"),
+        (&b"\x80\xe1\x80\xc1\xf0\x90\x80\xf5"[..], "�����"),
+        (&b"\xff\xed\xa0\x80\xe0\xa0"[..], "�����"),
+    ] {
+        let mut input = vec![0xff];
+        input.extend_from_slice(tail);
+        assert_output(&decode(&input), format!("�{expected}").as_bytes());
+    }
+}
+
 #[cfg(feature = "alloc-count")]
 #[test]
 fn exact_payload_allocation_and_drop_are_unchanged() {
