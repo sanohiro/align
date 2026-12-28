@@ -459,6 +459,56 @@ fn scan(borrow rows: array<Row>, i: i64) -> i64 {
     }
 }
 
+/// Ordinary record fields and retained indexed views carry the length fact at the read.
+/// Neither field access acquires the borrowed header's alias class.
+#[test]
+fn g1_len_range_on_record_fields_and_retained_views() {
+    let source = r#"
+Cell { x: i64 }
+Row { values: array<i64>, cells: array<Cell>, view: slice<i64>, name: str, label: string, delta: i64, fixed: [i64; 2] }
+fn same(borrow row: Row) -> bool = row.name == row.label
+fn size(borrow row: Row) -> i64 = row.values.len() + row.cells.len() + row.view.len() + row.delta
+fn selected(borrow rows: array<Row>, i: i64) -> i64 {
+  a := rows[i].values[..]
+  b := rows[i].cells[..]
+  c := rows[i].fixed[..]
+  return a.len() + b.len() + c.len()
+}
+"#;
+    let raw = emit_llvm_with_exports(source, &["same", "size", "selected"]);
+    let range = raw
+        .lines()
+        .find_map(|line| line.strip_suffix(" = !{i64 0, i64 -9223372036854775808}"))
+        .expect("missing non-negative i64 range");
+    let fact = format!("!range {range}");
+    // The retained fixed field has a constant length. Only the two dynamic fields load it.
+    for (name, expected) in [("same", 2), ("size", 3), ("selected", 2)] {
+        let body = function_ir(&raw, name);
+        for (load, length) in [
+            ("load ptr, ptr %field.view.ptr", false),
+            ("load i64, ptr %field.view.len", true),
+        ] {
+            let reads: Vec<_> = body.lines().filter(|line| line.contains(load)).collect();
+            assert_eq!(reads.len(), expected, "{name}: expected {load}\n{body}");
+            for read in reads {
+                assert!(!read.contains("!tbaa"), "{name}: {read}");
+                if length {
+                    assert!(read.split(", ").any(|item| item == fact), "{name}: {read}");
+                } else {
+                    assert!(!read.contains("!range"), "{name}: {read}");
+                }
+            }
+        }
+    }
+    let size = function_ir(&raw, "size");
+    let delta = size
+        .lines()
+        .find(|line| line.contains("load i64, ptr") && !line.contains("%field.view.len"))
+        .expect("missing signed delta field load");
+    assert!(!delta.contains("!range"), "the signed delta field can be negative: {delta}");
+    assert!(function_ir(&raw, "selected").contains("@align_rt_bounds_fail("));
+}
+
 /// Allocation disables the whole-body header cache, but cannot erase the independent length
 /// invariant on a borrowed slice. This is the second #1080 client residual.
 #[test]

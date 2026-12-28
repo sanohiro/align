@@ -9,7 +9,7 @@
 //! swapped for a SIMD itoa without touching the compiler (`open-questions.md` Future).
 
 // The `memcmp`-class fast-path string primitives (`str_eq`/`starts_with`/`ends_with`/
-// `eq_ignore_case`) + their sole helper `safe_slice` live in their own file so the driver's
+// `eq_ignore_case`) and their helpers live in their own file so the driver's
 // `build.rs` can compile exactly them to a standalone bitcode artifact for `--rt-lto` (M14 Slice 2,
 // `docs/impl/07-roadmap.md`). ONE source of truth: this same file is compiled into the staticlib
 // here. `pub use` re-exports `safe_slice` (used by `str_cmp`/`str_contains`/… below) and the four
@@ -38033,6 +38033,48 @@ mod tests {
         // A null / zero-length view degrades to an empty operand (no UB), so it orders as "".
         assert_eq!(unsafe { align_rt_str_cmp(core::ptr::null(), 0, b"a".as_ptr(), 1) }, -1);
         assert_eq!(unsafe { align_rt_str_cmp(b"a".as_ptr(), 1, core::ptr::null(), 0) }, 1);
+    }
+
+    #[test]
+    fn str_equality_range_matrix() {
+        let bytes = b"aZ\0-\x80\xff0x".repeat(12);
+        let predicates: [unsafe extern "C" fn(*const u8, i64, *const u8, i64) -> i32; 2] = [
+            align_rt_str_eq, align_rt_str_eq_ignore_case,
+        ];
+        for (fold, predicate) in predicates.into_iter().enumerate() {
+            for offset in [0, 1, 7] {
+                for length in 0..=65 {
+                    let a = &bytes[offset..offset + length];
+                    let copy = a.to_vec();
+                    let upper = a.to_ascii_uppercase();
+                    let mut changed = copy.clone();
+                    if let Some(last) = changed.last_mut() { *last ^= 0x80; }
+                    let shifted = &bytes[offset + 8..offset + 8 + length];
+                    let longer = &bytes[offset..offset + length + 1];
+                    for b in [a, &copy, &upper, &changed, shifted, longer] {
+                        let expected = if fold == 1 { a.eq_ignore_ascii_case(b) } else { a == b };
+                        let actual = unsafe { predicate(a.as_ptr(), a.len() as i64, b.as_ptr(), b.len() as i64) };
+                        assert_eq!(actual, i32::from(expected), "fold={fold} offset={offset} length={length}");
+                    }
+                }
+            }
+
+            // Null views and negative lengths exercise defensive normalization only.
+            let ptr = bytes.as_ptr();
+            let null = std::ptr::null();
+            for (a, b) in [(null, null), (ptr, ptr), (null, ptr), (ptr, null)] {
+                for (alen, blen, expected) in [
+                    (i64::MIN, i64::MIN, 0), (-1, -1, 0), (-1, 0, 0), (0, -1, 0),
+                    (0, 0, 1), (0, 1, 0), (1, 0, 0), (1, 1, i32::from(a == b)), (1, 2, 0),
+                ] {
+                    assert_eq!(unsafe { predicate(a, alen, b, blen) }, expected);
+                }
+            }
+            assert_eq!(unsafe { predicate(null, i64::MAX, null, i64::MAX) }, 1);
+            assert_eq!(unsafe { predicate(null, i64::MAX, null, i64::MAX - 1) }, 0);
+            #[cfg(target_pointer_width = "32")]
+            assert_eq!(unsafe { predicate(null, i64::MAX, ptr, i64::MAX) }, 1);
+        }
     }
 
     #[test]

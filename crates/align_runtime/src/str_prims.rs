@@ -1,6 +1,6 @@
 //! Fast-path string primitives (`memcmp`-class) shared as ONE source, compiled TWICE.
 //!
-//! These four `align_rt_str_*` functions plus their sole private helper [`safe_slice`] are the
+//! These four `align_rt_str_*` functions and their helpers are the
 //! guarded set for the M14 Slice-2 runtime-bitcode LTO (`docs/impl/07-roadmap.md`). They live in
 //! their own file so the driver's `build.rs` can compile exactly them — dependency-free (slice ops
 //! only, no `align_hash`/`memchr`) — to a standalone LLVM-bitcode artifact that `alignc --rt-lto`
@@ -30,29 +30,44 @@ pub unsafe fn safe_slice<'a, T>(ptr: *const T, len: i64) -> &'a [T] {
     unsafe { std::slice::from_raw_parts(ptr, n) }
 }
 
+/// Resolve equality of the two ranges before normalizing either one to an empty slice.
+///
+/// # Safety
+/// Each nonnull pointer with a positive length representable as `isize` must
+/// address that many initialized bytes readable for the duration of the call.
+unsafe fn equal_bytes(
+    a: *const u8,
+    alen: i64,
+    b: *const u8,
+    blen: i64,
+    compare: impl FnOnce(&[u8], &[u8]) -> bool,
+) -> i32 {
+    if alen != blen {
+        return 0;
+    }
+    // Equal negative lengths must fail even for identical pointers. Empty views and
+    // identical nonnegative views agree. On a narrow host, an oversized positive
+    // length makes both safe_slice results empty regardless of the pointers.
+    if alen <= 0 || a == b || isize::try_from(alen).is_err() {
+        return i32::from(alen >= 0);
+    }
+    // Exactly one null would leave just one side empty. Otherwise both ranges
+    // have the same positive length and need no substitute pointers.
+    if a.is_null() || b.is_null() {
+        return 0;
+    }
+    let (x, y) = unsafe { (safe_slice(a, alen), safe_slice(b, blen)) };
+    i32::from(compare(x, y))
+}
+
 /// Byte-equality of two `str` views (M5). Returns 1 if equal, else 0.
 ///
 /// # Safety
-/// Both `ptr`/`len` pairs must describe valid byte ranges for the call.
+/// Each nonnull pointer with a positive length representable as `isize` must
+/// address that many initialized bytes readable for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_str_eq(a: *const u8, alen: i64, b: *const u8, blen: i64) -> i32 {
-    // `alen < 0` guards the FFI boundary the same way as `eq_ignore_case`: an equal-and-negative
-    // length would otherwise wrap to a huge `usize` in `from_raw_parts` (UB). Real lengths are >= 0.
-    if alen != blen || alen < 0 {
-        return 0;
-    }
-    // Same view, or both empty: equal without touching memory. This also avoids
-    // `from_raw_parts` on a (possibly null) pointer of a zero-length view, which is UB.
-    if a == b || alen == 0 {
-        return 1;
-    }
-    let (x, y) = unsafe {
-        (
-            safe_slice(a, alen),
-            safe_slice(b, blen),
-        )
-    };
-    (x == y) as i32
+    unsafe { equal_bytes(a, alen, b, blen, |x, y| x == y) }
 }
 
 /// `s.eq_ignore_ascii_case(other)` (M5, `core.string`) — 1 if the two byte runs are equal with ASCII
@@ -60,25 +75,11 @@ pub unsafe extern "C" fn align_rt_str_eq(a: *const u8, alen: i64, b: *const u8, 
 /// case-folding (that stays package-level). Backed by `[u8]::eq_ignore_ascii_case`.
 ///
 /// # Safety
-/// Both `ptr`/`len` pairs must describe valid byte ranges for the call.
+/// Each nonnull pointer with a positive length representable as `isize` must
+/// address that many initialized bytes readable for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_str_eq_ignore_case(aptr: *const u8, alen: i64, bptr: *const u8, blen: i64) -> i32 {
-    // `alen < 0` guards the FFI boundary: a (never-expected) negative length would otherwise survive
-    // the `alen != blen` check when both are equal-and-negative, then wrap to a huge `usize` in
-    // `from_raw_parts` (UB). Real `str` lengths are always >= 0; this is pure defense in depth.
-    if alen != blen || alen < 0 {
-        return 0;
-    }
-    if aptr == bptr || alen == 0 {
-        return 1;
-    }
-    let (a, b) = unsafe {
-        (
-            safe_slice(aptr, alen),
-            safe_slice(bptr, blen),
-        )
-    };
-    a.eq_ignore_ascii_case(b) as i32
+    unsafe { equal_bytes(aptr, alen, bptr, blen, |x, y| x.eq_ignore_ascii_case(y)) }
 }
 
 /// `s.starts_with(prefix)` (M5, `core.string`) — 1 if `s` begins with `prefix`'s bytes, else 0.
