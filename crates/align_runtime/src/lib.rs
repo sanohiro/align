@@ -7399,11 +7399,8 @@ fn json_decode_index(src: &[u8], out: &mut Vec<u32>) {
 // an arena-owned decoded escape; invalid input fails rather than producing a malformed `str`. Binary
 // reads take the `reader.read(buffer)` path instead (`bytes`/`buffer` carry no UTF-8 invariant, draft
 // §18.2).
-// (aarch64) / scalar paths. The scalar path is `std::str::from_utf8` — the correctness reference and
-// the oracle the SIMD paths are differentially tested against (same discipline as the decode index).
 
-/// Scalar reference validator (and the SIMD oracle): `bytes` is well-formed UTF-8. This is also the
-/// production aarch64 path after the native Apple-M1 NEON crossover failed its named controls.
+/// Scalar reference for short inputs and differential tests of both SIMD paths.
 #[inline]
 #[cfg_attr(not(test), allow(dead_code))]
 fn validate_utf8_scalar(bytes: &[u8]) -> bool {
@@ -7549,14 +7546,16 @@ unsafe fn validate_utf8_avx2(input: &[u8]) -> bool {
     _mm256_testz_si256(err, err) == 1
 }
 
-/// NEON UTF-8 validator — the aarch64 counterpart to [`validate_utf8_avx2`], 16-byte blocks. NEON is
-/// ARMv8-A baseline (no runtime detection). `vqtbl1q_u8` does the 16-entry table lookup directly (no
-/// lane duplication). Same carry / tail / incompleteness logic; bytewise-equal to the scalar oracle.
+/// AArch64 baseline NEON. Classify 64 bytes together and check non-ASCII blocks
+/// in four lanes of 16 bytes, carrying the last vector across block boundaries.
 #[cfg(target_arch = "aarch64")]
-#[cfg_attr(not(test), allow(dead_code))]
 #[target_feature(enable = "neon")]
+#[inline(never)]
 unsafe fn validate_utf8_neon(input: &[u8]) -> bool {
     use core::arch::aarch64::*;
+    let Some(last) = input.last_chunk::<32>() else {
+        return input.is_ascii() || validate_utf8_scalar(input);
+    };
     let b1h = unsafe { vld1q_u8(utf8_tbl::B1H.as_ptr()) };
     let b1l = unsafe { vld1q_u8(utf8_tbl::B1L.as_ptr()) };
     let b2h = unsafe { vld1q_u8(utf8_tbl::B2H.as_ptr()) };
@@ -7582,44 +7581,54 @@ unsafe fn validate_utf8_neon(input: &[u8]) -> bool {
         veorq_u8(must23_80, sc)
     };
 
-    let n = input.len();
-    let ptr = input.as_ptr();
+    let (blocks, tail) = input.as_chunks::<64>();
+    let mut prev = vdupq_n_u8(0);
+    for block in blocks {
+        // Four adjacent vectors cover exactly one complete 64-byte block.
+        let uint8x16x4_t(a, b, c, d) = unsafe { vld1q_u8_x4(block.as_ptr()) };
+        let high = vmaxvq_u8(vmaxq_u8(vmaxq_u8(a, b), vmaxq_u8(c, d)));
+        let error = if high < 0x80 {
+            // ASCII cannot complete a character from the preceding block.
+            vqsubq_u8(prev, inc_max)
+        } else if high > 0xf4 {
+            return false;
+        } else {
+            vorrq_u8(
+                vorrq_u8(block_err(a, prev), block_err(b, a)),
+                vorrq_u8(block_err(c, b), block_err(d, c)),
+            )
+        };
+        if vmaxvq_u8(error) != 0 {
+            return false;
+        }
+        prev = d;
+    }
+    let (vectors, rest) = tail.as_chunks::<16>();
     let mut err = vdupq_n_u8(0);
-    let mut prev_input = vdupq_n_u8(0);
-    let mut prev_incomplete = vdupq_n_u8(0);
-    let mut i = 0usize;
-    while i + 16 <= n {
-        let cur = unsafe { vld1q_u8(ptr.add(i)) };
-        if vmaxvq_u8(cur) < 0x80 {
-            err = vorrq_u8(err, prev_incomplete);
-            prev_incomplete = vdupq_n_u8(0);
+    for vector in vectors {
+        let cur = unsafe { vld1q_u8(vector.as_ptr()) };
+        let error = if vmaxvq_u8(cur) < 0x80 {
+            vqsubq_u8(prev, inc_max)
         } else {
-            err = vorrq_u8(err, block_err(cur, prev_input));
-            prev_incomplete = vqsubq_u8(cur, inc_max);
-        }
-        prev_input = cur;
-        i += 16;
+            block_err(cur, prev)
+        };
+        err = vorrq_u8(err, error);
+        prev = cur;
     }
-    if i < n {
-        let mut buf = [0u8; 16];
-        unsafe { core::ptr::copy_nonoverlapping(ptr.add(i), buf.as_mut_ptr(), n - i) };
-        let cur = unsafe { vld1q_u8(buf.as_ptr()) };
-        if vmaxvq_u8(cur) < 0x80 {
-            // Match the full-block ASCII fast path; zero padding cannot introduce a new error.
-            err = vorrq_u8(err, prev_incomplete);
-            prev_incomplete = vdupq_n_u8(0);
-        } else {
-            err = vorrq_u8(err, block_err(cur, prev_input));
-            prev_incomplete = vqsubq_u8(cur, inc_max);
-        }
+    if !rest.is_empty() {
+        // Recheck the last 16 bytes with their actual predecessor. Each
+        // lane sees the same three preceding bytes as in a linear pass.
+        let uint8x16x2_t(before, cur) = unsafe { vld1q_u8_x2(last.as_ptr()) };
+        err = vorrq_u8(err, block_err(cur, before));
+        prev = cur;
     }
-    err = vorrq_u8(err, prev_incomplete);
-    vmaxvq_u8(err) == 0
+    vmaxvq_u8(vorrq_u8(err, vqsubq_u8(prev, inc_max))) == 0
 }
 
-/// Validate that `bytes` is well-formed UTF-8 (draft §7/§12). Runtime-dispatched: AVX2 on x86_64 when
-/// present and above its measured crossover; scalar on aarch64 and other targets. The retained NEON
-/// candidate remains byte-identical but did not pass the native Apple-M1 no-regression gate.
+/// Validate UTF-8 before publishing a string view (draft §7/§12).
+/// Use AVX2 when available on x86_64, baseline NEON on AArch64 and
+/// the scalar reference below the measured crossover or elsewhere.
+#[cfg_attr(target_arch = "aarch64", inline)]
 fn validate_utf8(bytes: &[u8]) -> bool {
     // Empty input is valid without feature detection or SIMD table setup on every target.
     if bytes.is_empty() {
@@ -7646,11 +7655,30 @@ fn validate_utf8(bytes: &[u8]) -> bool {
     }
     #[cfg(target_arch = "aarch64")]
     {
-        // Native Apple-M1 measurement (2026-07-16) found no length-only crossover that satisfies
-        // the no-regression gate: NEON wins decisively on multibyte input but loses on large ASCII,
-        // late-invalid, and early-invalid input. Keep the measured candidate test-only until a
-        // materially different content-adaptive design clears all named controls.
-        validate_utf8_scalar(bytes)
+        let first = bytes[0];
+        if bytes.len() == 1 {
+            return first.is_ascii();
+        }
+        let invalid_starter = |byte| (0x80..0xc2).contains(&byte) || byte > 0xf4;
+        if invalid_starter(first) {
+            return false;
+        }
+        // After an ASCII byte the second byte must be a valid starter.
+        // Otherwise this pair is a lead and its first continuation, with
+        // no earlier carry. Use the same tables as the vector path.
+        let second = bytes[1];
+        if first.is_ascii() {
+            if invalid_starter(second) {
+                return false;
+            }
+        } else if utf8_tbl::B1H[usize::from(first >> 4)]
+            & utf8_tbl::B1L[usize::from(first & 15)]
+            & utf8_tbl::B2H[usize::from(second >> 4)] != 0
+        {
+            return false;
+        }
+        // NEON is part of the supported AArch64 baseline.
+        unsafe { validate_utf8_neon(bytes) }
     }
     #[cfg(not(target_arch = "aarch64"))]
     validate_utf8_scalar(bytes)
@@ -44805,7 +44833,7 @@ mod tests {
     /// Differential-test every SIMD validator path against the scalar oracle (`std::str::from_utf8`),
     /// across the cases that break naive SIMD: isolated continuations, truncated multibyte sequences,
     /// overlong encodings, surrogates, out-of-range 4-byte leads, and sequences straddling the 16/32
-    /// byte block boundaries + the zero-padded tail. Same discipline as the decode-index SIMD test.
+    /// byte block boundaries and padded or overlapping tails.
     #[test]
     fn utf8_validate_simd_matches_scalar_oracle() {
         let check = |bytes: &[u8]| {
@@ -44865,6 +44893,37 @@ mod tests {
                 let mut end = vec![b'z'; pad];
                 end.extend_from_slice(s); // snippet at the very end → incompleteness matters
                 check(&end);
+            }
+        }
+
+        // The initial pair can reject before vector setup. Complete
+        // three- and four-byte leads so a false rejection is observable.
+        #[cfg(target_arch = "aarch64")]
+        {
+            let mut pair = [b'a'; 64];
+            for code in 0..=u16::MAX {
+                let [first, second] = code.to_be_bytes();
+                pair[0] = first;
+                pair[1] = second;
+                pair[2] = if first >= 0xe0 { 0x80 } else { b'a' };
+                pair[3] = if first >= 0xf0 { 0x80 } else { b'a' };
+                check(&pair);
+            }
+            // Cover all load alignments, carry into ASCII, adjacent
+            // non-ASCII groups and every possible overlap at EOF.
+            for offset in 0..16 {
+                let mut backing = [b'a'; 256];
+                let buf = &mut backing[offset..];
+                for at in [15, 31, 63, 127] {
+                    for &snippet in snippets {
+                        buf.fill(b'a');
+                        buf[at..at + snippet.len()].copy_from_slice(snippet);
+                        for end in at..=at + 33 {
+                            check(&buf[..end]);
+                        }
+                        check(&buf[..224]);
+                    }
+                }
             }
         }
 
@@ -45063,12 +45122,8 @@ mod tests {
             values[values.len() / 2]
         }
 
-        fn compare(bytes: &[u8]) -> (f64, f64, f64) {
+        fn compare(bytes: &[u8], iters: usize) -> (f64, f64, f64) {
             type ValidationPath = fn(&[u8]) -> bool;
-
-            // About 4 MiB per sample for non-tiny inputs, capped so 0–8 byte cases measure path
-            // latency rather than spending most of the probe in the harness loop.
-            let iters = ((4 * 1024 * 1024) / bytes.len().max(1)).clamp(20_000, 200_000);
             let mut samples: [Vec<f64>; 3] = std::array::from_fn(|_| Vec::with_capacity(7));
             for trial in 0..7 {
                 // Rotate the order so a consistently warmer/cooler later path cannot decide a close
@@ -45121,7 +45176,8 @@ mod tests {
                 ("bad-first", invalid_first.as_slice()),
                 ("bad-last", invalid_last.as_slice()),
             ] {
-                let (scalar_ns, simd_ns, dispatch_ns) = compare(bytes);
+                let iters = ((4 * 1024 * 1024) / bytes.len().max(1)).clamp(20_000, 200_000);
+                let (scalar_ns, simd_ns, dispatch_ns) = compare(bytes, iters);
                 assert_eq!(scalar(bytes), simd(bytes), "probe paths disagree for {name}/{len}");
                 assert_eq!(scalar(bytes), dispatched(bytes), "probe paths disagree for {name}/{len}");
                 println!(
@@ -45149,22 +45205,7 @@ mod tests {
 
         // The codec probes report 1 MiB separately, so retain the same scale point here without
         // forcing the short-latency helper's 20K-iteration floor over a large buffer.
-        let compare_bulk = |bytes: &[u8]| {
-            let iters = ((64 * 1024 * 1024) / bytes.len().max(1)).clamp(16, 1024);
-            let mut scalar_samples = Vec::with_capacity(7);
-            let mut simd_samples = Vec::with_capacity(7);
-            for trial in 0..7 {
-                if trial % 2 == 0 {
-                    scalar_samples.push(ns_per_call(scalar, bytes, iters));
-                    simd_samples.push(ns_per_call(simd, bytes, iters));
-                } else {
-                    simd_samples.push(ns_per_call(simd, bytes, iters));
-                    scalar_samples.push(ns_per_call(scalar, bytes, iters));
-                }
-            }
-            (median(scalar_samples), median(simd_samples))
-        };
-        println!("1 MiB UTF-8 core crossover (median of 7; candidate speedup versus scalar):");
+        println!("1 MiB UTF-8 crossover (median of 7, shipped speedup versus scalar)");
         let ascii_1m = vec![b'a'; 1024 * 1024];
         let multibyte_1m = valid_multibyte(1024 * 1024);
         let mut invalid_first_1m = ascii_1m.clone();
@@ -45178,11 +45219,10 @@ mod tests {
             ("bad-first", invalid_first_1m.as_slice()),
             ("bad-last", invalid_last_1m.as_slice()),
         ] {
-            let (scalar_ns, simd_ns) = compare_bulk(bytes);
-            let candidate_gib = bytes.len() as f64 / (1024.0 * 1024.0 * 1024.0) / (simd_ns * 1e-9);
+            let (scalar_ns, simd_ns, dispatch_ns) = compare(bytes, 64);
             println!(
-                "  {name:10}: scalar {scalar_ns:9.1} ns | candidate {simd_ns:9.1} ns | {:6.2}x | {candidate_gib:5.1} GiB/s",
-                scalar_ns / simd_ns
+                "  {name:10}: scalar {scalar_ns:9.1} ns | candidate {simd_ns:9.1} ns | shipped {dispatch_ns:9.1} ns | {:6.2}x",
+                scalar_ns / dispatch_ns
             );
         }
 
@@ -45204,7 +45244,7 @@ mod tests {
                 black_box(f());
                 best = best.min(t.elapsed().as_secs_f64());
             }
-            mb / 1024.0 / best // GB/s
+            mb / 1024.0 / best // GiB/s
         };
         let candidate = time(Box::new(|| simd(bytes)));
         let shipped = time(Box::new(|| validate_utf8(bytes)));
@@ -45222,7 +45262,7 @@ mod tests {
         };
         assert!(validate_utf8(bytes), "the probe buffer is valid UTF-8");
         println!(
-            "utf8 validate over {:.0} MiB: candidate {candidate:.1} GB/s | scalar {scalar:.1} GB/s | shipped {shipped:.1} GB/s | memcpy {memcpy:.1} GB/s | candidate/memcpy {:.0}%",
+            "utf8 validate over {:.0} MiB: candidate {candidate:.1} GiB/s | scalar {scalar:.1} GiB/s | shipped {shipped:.1} GiB/s | memcpy {memcpy:.1} GiB/s | candidate/memcpy {:.0}%",
             mb,
             candidate / memcpy * 100.0
         );

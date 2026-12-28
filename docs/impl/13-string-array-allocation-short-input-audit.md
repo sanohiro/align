@@ -55,7 +55,7 @@ The strongest problems are instead ownership and fixed-cost gaps:
 | unbound owned temporaries | synthetic path-local owner; scalar early-drop, view retention | **FIXED 2026-07-15**; control flow and loops pinned |
 | moved slots | MIR prunes cleanup edges whose drop flag is definitely false | **FIXED 2026-07-15**; no known-null destructor call |
 | filesystem/path ABI views | Rust consumers borrow; C consumers construct `CString` directly | **SHIPPED 2026-07-16**; redundant allocation/copy removed |
-| UTF-8 validation | x86 uses AVX2 from 32 bytes; native Apple-M1 NEON has no no-regression length crossover | **MEASURED / CLOSED**; aarch64 production remains scalar |
+| UTF-8 validation | x86 uses AVX2 from 32 bytes, AArch64 classifies 64-byte blocks with NEON from 32 bytes | **SHIPPED** in [Plan 342](342-neon-utf8-blocks.md) after the original length-only rejection |
 | `builder.to_string()` | allocator-compatible grow buffer transfers into owned result | **SHIPPED 2026-07-16**; no final allocation/copy |
 | `array_builder` | header allocation + payload allocation + per-push ABI call | **CONFIRMED P1** for tiny builders; zero-copy freeze is good |
 | `chunks(n)` | direct `.len()` / `[i]` are virtual; stored and pipeline values materialize | **SHIPPED 2026-07-16** for direct consumers |
@@ -309,8 +309,8 @@ GB/s versus 4.0 GB/s scalar and 18.4 GB/s memcpy.
 
 The shipped x86-64 dispatch therefore returns empty immediately, uses scalar below 32 bytes, and
 keeps AVX2 from 32 onward. A narrow 33–63-byte all-ASCII proof avoids the otherwise-visible padded
-tail setup without imposing a second scan on long invalid/multibyte inputs; AVX2 and NEON tails now
-share their full-block ASCII fast path. This changes no language surface. Do **not** infer an aarch64
+tail setup without imposing a second scan on long invalid/multibyte inputs. The AVX2 tail
+shares the full-block ASCII fast path. This changes no language surface. Do **not** infer an aarch64
 threshold from the 32-byte AVX2 result.
 
 **Measured aarch64 (2026-07-16, native Apple M1, macOS 26.3.1, rustc 1.96.1 / LLVM 22.1.8):**
@@ -330,10 +330,9 @@ distribution was excluded. That short result did not survive the required large 
 At 1 KiB, the corresponding speedups were approximately 0.96x, 6.4x, 0.08x, and 1.05x. The 64 MiB
 realistic mixed-text candidate reached 15.1 GB/s versus 3.1 GB/s scalar, but a length-only threshold
 cannot retain that gain without the repeatable ASCII, late-invalid, and early-invalid regressions.
-The aarch64 production dispatcher therefore uses `std::str::from_utf8`; the baseline-NEON backend,
-scalar oracle, full-block/tail logic, and differential suite remain for a materially different
-content-adaptive candidate. This native portability item is closed as a negative result rather than
-shipping a benchmark-specific threshold.
+That length-only candidate was rejected. [Plan 342](342-neon-utf8-blocks.md)
+subsequently passed the same controls with content-sensitive block
+classification, early exits and an overlapping tail on AArch64.
 
 ### 6.3 SHIPPED 2026-07-16 — owned builder freeze transfers allocator-compatible storage
 
@@ -957,8 +956,8 @@ AoS/SoA conversion, or a second substring-search algorithm.
    `hash64` benefited from native tuning rather than LTO visibility; M14 Slice 2 shipped the guarded
    memcmp-class set behind `--rt-lto`.
 4. Establish the UTF-8 scalar/SIMD crossover per target. **DONE 2026-07-16:** x86-64 uses scalar
-   below 32; native Apple-M1 NEON had no no-regression length-only crossover, so aarch64 production
-   remains scalar and the negative result is closed.
+   below 32; the original Apple M1 length-only crossover failed. The
+   [block classifier](342-neon-utf8-blocks.md) supersedes that result.
 5. ~~Prototype nonescaping builder/array-builder headers separately from payload changes.~~ **DONE
    2026-07-16.** Proven local and compiler-internal template headers use aligned entry storage;
    escaping/call-crossing values remain boxed. Payload changes remain a separate P2 item.
