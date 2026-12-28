@@ -1,5 +1,5 @@
 //! Direct collection for a closed factory that pushes once per passing index.
-//! See Plans 287, 323, 324, 338, 339, 344 and 347. Recognition is read-only. No partial lowering on a near match.
+//! See Plans 287, 323, 324, 338, 339, 344, 345 and 347. Recognition is read-only. No partial lowering on a near match.
 
 use super::*;
 use hir::{ExprKind as E, Stmt as S};
@@ -50,6 +50,7 @@ fn fill_value(f: &hir::Fn, value: &hir::Expr, index: Slot) -> bool {
             (local(lhs, index, value.ty) && immediate(f, rhs))
                 || (local(rhs, index, value.ty) && immediate(f, lhs))
         }
+        E::Bool(_) => value.ty == Ty::Bool,
         _ => immediate(f, value) || local(value, index, i64_ty()),
     }
 }
@@ -99,13 +100,13 @@ fn widens_bytes(f: &hir::Fn, value: &hir::Expr, index: Slot, bound: &hir::Expr) 
 }
 
 fn recognize(f: &hir::Fn) -> Option<Factory<'_>> {
-    // Bool builder payloads require a canonical i8 store. Keep their existing path.
     let Ty::DynArray(
         element @ (Scalar::Int(align_sema::IntTy {
             bits: 8 | 16 | 32 | 64, ..
         })
         | Scalar::Float(align_sema::FloatTy { bits: 32 | 64 })
-        | Scalar::Char),
+        | Scalar::Char
+        | Scalar::Bool),
     ) = f.ret
     else {
         return None;
@@ -229,6 +230,11 @@ fn recognize(f: &hir::Fn) -> Option<Factory<'_>> {
         return None;
     }
     let count = if let E::Len(source) = &bound.kind {
+        // Keep boolean copies on the ordinary path. A fill only writes
+        // canonical bytes and needs no assumptions about a source payload.
+        if element == Scalar::Bool {
+            return None;
+        }
         // Copy one entire view. The same descriptor supplies the nonnegative
         // trip count and the indexed read, so both guards stop at its length.
         let ([id], [mode]) = (f.params.as_slice(), f.param_modes.as_slice()) else {

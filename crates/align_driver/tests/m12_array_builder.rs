@@ -92,7 +92,7 @@ fn main() -> i32 = 0
         );
         assert!(!body.contains("alwaysinline") && !body.contains("inlinehint"));
         if name == "push_bool" {
-            assert!(body.contains("zext i1") && body.contains("%ab.bool.byte"), "{body}");
+            assert!(body.contains("zext i1") && body.contains("%elem.bool.byte"), "{body}");
         }
     }
 }
@@ -1363,6 +1363,7 @@ fn counted_builder_borrowed_copy() {
         BORROWED_COPY.replace("borrow xs", "xs"),
         BORROWED_COPY.replace("xs: array", "xs: slice"),
         BORROWED_COPY.replace("<i64>", "<bool>"),
+        slice.replace("<i64>", "<bool>"),
         second.replace("xs[i]", "ys[i]"),
     ] {
         let body = function_ir(&emit_llvm(&source), "duplicate");
@@ -1578,11 +1579,38 @@ fn counted_builder_precision_and_storage() {
         );
     }
     let booleans = COUNTED.replace("x: i64", "x: bool").replace("<i64>", "<bool>");
-    let body = function_ir(&emit_llvm_with_exports(&booleans, &["fill"]), "fill");
-    assert!(
-        body.contains("%ab.bool.byte"),
-        "canonical boolean storage must survive: {body}"
-    );
+    for (expr, byte) in [("x", "%elem.bool.byte"), ("true", "1"), ("false", "0")] {
+        let source = booleans.replace("push(x)", &format!("push({expr})"));
+        let body = function_ir(&emit_llvm_with_exports(&source, &["fill"]), "fill");
+        assert!(!body.contains("@align_rt_array_builder_"), "{body}");
+        assert!(body.contains("ptrstore = getelementptr inbounds i8,"), "{body}");
+        assert!(body.contains(&format!("store i8 {byte}, ptr %ptrstore")), "{body}");
+        if expr == "x" {
+            assert!(body.contains("elem.bool.byte = zext i1"), "{body}");
+        }
+    }
+    let body = function_ir(&emit_llvm(&booleans.replace("push(x)", "push(i == 0)")), "fill");
+    assert!(body.contains("@align_rt_array_builder_push("), "{body}");
+}
+
+#[test]
+fn bool_slice_storage_keeps_element_alias_tags() {
+    let src = "fn invert(borrow mut xs: slice<bool>) { xs[0] = !xs[0] }\n";
+    let ir = emit_llvm_with_exports(src, &["invert"]);
+    let body = function_ir(&ir, "invert");
+    let access = |needle: &str| {
+        body.lines()
+            .find(|line| line.contains(needle))
+            .and_then(|line| line.trim().split_once(", !tbaa "))
+            .unwrap_or_else(|| panic!("missing tagged {needle} in {body}"))
+    };
+    let (load, tag) = access("load i8, ptr %slcidx");
+    let (store, out_tag) = access("store i8 %elem.bool.byte, ptr %ptrstore");
+    assert_eq!(tag, out_tag, "{body}");
+    assert!(store.contains("align 1"), "{store}");
+    let byte = load.split_once(" = ").expect("byte load").0;
+    assert!(body.contains(&format!("trunc i8 {byte} to i1")), "{body}");
+    assert!(body.contains("elem.bool.byte = zext i1"), "{body}");
 }
 
 #[cfg(unix)]
@@ -1648,7 +1676,11 @@ fn counted_builder_whole_units_and_cache_in(_stage: &std::path::Path) {
         return;
     }
     let module = format!(
-        "module tables\npub {fill}\npub {reserved}\npub {indices}\npub {duplicate}\npub {pixels}\npub {copy}\npub {offset}\npub {zeros}\npub {widen}",
+        "module tables\npub {fill}\npub {reserved}\npub {indices}\npub {duplicate}\npub {pixels}\npub {copy}\npub {offset}\npub {zeros}\npub {widen}\npub {flags}",
+        flags = explicit_counted()
+            .trim()
+            .replace("fill(n: i64, x: i64)", "flags(n: i64, x: bool)")
+            .replace("<i64>", "<bool>"),
         widen = WIDEN_BYTES.trim(),
         offset = COUNTED.trim().replace("fn fill", "fn offset").replace("push(x)", "push(x + i)"),
         zeros = explicit_counted()
@@ -1729,13 +1761,19 @@ fn main() {
   empty := bytes[1..1]
   row = tables.widened(empty, -1, 0)
   print(row.len())
+  mut flags := tables.flags(0, true)
+  print(flags.len())
+  flags = tables.flags(64, true)
+  print(flags[63])
+  flags = tables.flags(17, false)
+  print(flags[16])
 }
 "#;
     let files = [("main.align", source), ("tables.align", &module)];
     let expected = concat!(
         "0\n0\n0\n1025\n-11\n-11275\n19\n-3\n-57\n0\n16\n136\n0\n16\n219\n99\n1025\n7\n7\n0\n13\n3\n15\n33\n",
         "0\n9223372036854775807\n-9223372036854775808\n-9223372036854775807\n2147483648\n",
-        "128\n255\n255\n0\n",
+        "128\n255\n255\n0\n0\ntrue\nfalse\n",
     );
     let whole = build_and_run_multi("counted-factory", &files, "main.align");
     assert!(whole.status.success(), "{whole:?}");

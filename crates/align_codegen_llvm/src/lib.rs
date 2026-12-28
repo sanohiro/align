@@ -8026,6 +8026,13 @@ fn closure_struct_type<'c>(ctx: &'c Context) -> StructType<'c> {
     ctx.struct_type(&[p.into(), p.into()], false)
 }
 
+// Array elements are addressable through both typed views and native byte
+// readers. LLVM requires a non-byte load to match the original store type.
+// Keep scalar SSA and standalone slots as i1, and use i8 in element storage.
+fn element_storage_type<'c>(ctx: &'c Context, ty: BasicTypeEnum<'c>) -> BasicTypeEnum<'c> {
+    if ty == ctx.bool_type().into() { ctx.i8_type().into() } else { ty }
+}
+
 /// LLVM type for a function parameter/return (scalars + `Option`/`Result`/`slice`/`str`,
 /// and structs/struct-arrays by value).
 fn abi_type<'c>(
@@ -8070,7 +8077,7 @@ fn abi_type<'c>(
         // A function value is a closure `{fn_ptr, env_ptr}` here too — matching `llvm_type`, so an
         // `Ty::Fn` in an ABI position (later: fn-typed parameters/returns) is not silently `i32`.
         Ty::Fn(_) => closure_struct_type(ctx).into(),
-        Ty::Array(element, length) => scalar_type(ctx, scalar_to_ty(element), sx, ex, tx)
+        Ty::Array(element, length) => element_storage_type(ctx, scalar_type(ctx, scalar_to_ty(element), sx, ex, tx))
             .array_type(length)
             .into(),
         Ty::StructArray(id, length) => sx[id as usize].array_type(length).into(),
@@ -8735,13 +8742,6 @@ fn abi_map_ty<'c>(
         Ty::Struct(id) => struct_types[id as usize].into(),
         Ty::StructArray(id, n) => struct_types[id as usize].array_type(n).into(),
         Ty::Tuple(id) => tuple_types[id as usize].into(),
-        // No array-typed params/returns arise yet (arrays coerce to slices at calls),
-        // but mirror `llvm_type` so it stays correct once array annotations land.
-        Ty::Array(s, n) => {
-            scalar_type(ctx, scalar_to_ty(s), struct_types, enum_types, tagged_types)
-                .array_type(n)
-                .into()
-        }
         Ty::Enum(id) => enum_types[id as usize].into(),
         Ty::Tagged(id) => tagged_types.shell(id).into(),
         _ => abi_type(ctx, ty, struct_types, enum_types, tagged_types),
@@ -12124,7 +12124,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
             let column = self.column_batch_byte_ptr(fixed, offsets[logical], "batch.row.column")?;
             let element = unsafe {
                 self.builder
-                    .build_in_bounds_gep(llvm_ty, column, &[index], "batch.row.element")
+                    .build_in_bounds_gep(element_storage_type(self.ctx, llvm_ty), column, &[index], "batch.row.element")
                     .map_err(|error| self.err(error))?
             };
             let value = if nullable {
@@ -12190,10 +12190,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     self.tagged_types,
                 );
                 self.builder.position_at_end(some_block);
-                let loaded = self
-                    .builder
-                    .build_load(llvm_ty, element, "batch.row.value")
-                    .map_err(|error| self.err(error))?;
+                let loaded = self.load_element(llvm_ty, element, "batch.row.value")?.0;
                 let some = self.option_some_value(payload_scalar, loaded)?;
                 self.builder
                     .build_unconditional_branch(join)
@@ -12219,9 +12216,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 phi.add_incoming(&[(&some, some_end), (&none, none_end)]);
                 phi.as_basic_value()
             } else {
-                self.builder
-                    .build_load(llvm_ty, element, "batch.row.value")
-                    .map_err(|error| self.err(error))?
+                self.load_element(llvm_ty, element, "batch.row.value")?.0
             };
             row = self
                 .builder
@@ -12478,7 +12473,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
             let column = self.column_batch_byte_ptr(fixed, offsets[field_index], "batch.append.column")?;
             let element = unsafe {
                 self.builder
-                    .build_in_bounds_gep(llvm_ty, column, &[len], "batch.append.element")
+                    .build_in_bounds_gep(element_storage_type(self.ctx, llvm_ty), column, &[len], "batch.append.element")
                     .map_err(|error| self.err(error))?
             };
             let present = if view {
@@ -12648,7 +12643,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     .union_payload_value(option, option.get_type(), shape.payload(1, 0)?, "batch.scalar.value")?
                     .ok_or_else(|| self.err("nullable scalar batch payload did not produce a value"))?;
                 self.builder
-                    .build_store(element, value)
+                    .build_store(element, self.stored_element(value)?)
                     .map_err(|error| self.err(error))?;
                 self.builder
                     .build_unconditional_branch(store_join)
@@ -13216,9 +13211,9 @@ impl<'c, 'a> FnGen<'c, 'a> {
             }
             ParallelSource::Materialized(_) => {
                 let in_p = unsafe {
-                    self.builder.build_in_bounds_gep(in_ty, in_base, &[i], "in.elem").map_err(|e| self.err(e))?
+                    self.builder.build_in_bounds_gep(element_storage_type(self.ctx, in_ty), in_base, &[i], "in.elem").map_err(|e| self.err(e))?
                 };
-                self.builder.build_load(in_ty, in_p, "x").map_err(|e| self.err(e))?
+                self.load_element(in_ty, in_p, "x")?.0
             }
             ParallelSource::VirtualChunks { elem, .. } => {
                 let width = virtual_width.ok_or_else(|| self.err("virtual chunks kernel is missing its width"))?;
@@ -13441,9 +13436,9 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     .ok_or_else(|| self.err("par_map function must return a value"))?;
                 let out_index = output_index_phi.expect("filter scatter output index").as_basic_value().into_int_value();
                 let out_p = unsafe {
-                    self.builder.build_in_bounds_gep(out_ty, out_base, &[out_index], "out.elem").map_err(|e| self.err(e))?
+                    self.builder.build_in_bounds_gep(element_storage_type(self.ctx, out_ty), out_base, &[out_index], "out.elem").map_err(|e| self.err(e))?
                 };
-                self.builder.build_store(out_p, r).map_err(|e| self.err(e))?;
+                self.builder.build_store(out_p, self.stored_element(r)?).map_err(|e| self.err(e))?;
             }
             self.builder
                 .build_unconditional_branch(cont.expect("filter continuation block"))
@@ -13528,9 +13523,9 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 acc_phi.add_incoming(&[(&next_acc, body_end)]);
             } else {
                 let out_p = unsafe {
-                    self.builder.build_in_bounds_gep(out_ty, out_base, &[i], "out.elem").map_err(|e| self.err(e))?
+                    self.builder.build_in_bounds_gep(element_storage_type(self.ctx, out_ty), out_base, &[i], "out.elem").map_err(|e| self.err(e))?
                 };
-                self.builder.build_store(out_p, r).map_err(|e| self.err(e))?;
+                self.builder.build_store(out_p, self.stored_element(r)?).map_err(|e| self.err(e))?;
             }
             let next = if combine_chunks {
                 end
@@ -13763,7 +13758,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 }
                 Stmt::StoreIndex(slot, idx, op) => {
                     let ep = self.elem_ptr(*slot, idx)?;
-                    let val = self.operand(op)?;
+                    let val = self.stored_element(self.operand(op)?)?;
                     self.builder.build_store(ep, val).map_err(|e| self.err(e))?;
                 }
                 Stmt::StoreConstArray { slot, elems, elem } => {
@@ -13835,7 +13830,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     // the stored value's type (opaque pointers, so the ptr carries none).
                     let p = self.operand(ptr)?.into_pointer_value();
                     let index = self.operand(idx)?.into_int_value();
-                    let val = self.operand(op)?;
+                    let val = self.stored_element(self.operand(op)?)?;
                     let p = self.element_storage_base(val.get_type(), p)?;
                     let ep = unsafe {
                         self.builder
@@ -13851,7 +13846,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     // load. `alias.scope = {out}`, `noalias = {in}`.
                     let p = self.operand(ptr)?.into_pointer_value();
                     let idx = self.operand(index)?.into_int_value();
-                    let val = self.operand(value)?;
+                    let val = self.stored_element(self.operand(value)?)?;
                     let p = self.element_storage_base(val.get_type(), p)?;
                     let ep = unsafe {
                         self.builder
@@ -13912,9 +13907,9 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     );
                     let idx_v = self.operand(index)?.into_int_value();
                     let ep = unsafe {
-                        self.builder.build_in_bounds_gep(fty, col_base, &[idx_v], "colelem").map_err(|e| self.err(e))?
+                        self.builder.build_in_bounds_gep(element_storage_type(self.ctx, fty), col_base, &[idx_v], "colelem").map_err(|e| self.err(e))?
                     };
-                    let val = self.operand(value)?;
+                    let val = self.stored_element(self.operand(value)?)?;
                     self.builder.build_store(ep, val).map_err(|e| self.err(e))?;
                 }
                 Stmt::ArenaEnd(op) => {
@@ -15702,9 +15697,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
             Rvalue::Index(slot, idx) => {
                 let ep = self.elem_ptr(*slot, idx)?;
                 let ty = self.llvm_type(result_ty);
-                self.builder
-                    .build_load(ty, ep, "idx")
-                    .map_err(|e| self.err(e))?
+                self.load_element(ty, ep, "idx")?.0
             }
             Rvalue::IndexField(slot, idx, path) => {
                 let ep = self.elem_field_ptr(*slot, idx, path)?;
@@ -15894,7 +15887,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 );
                 let index = self.operand(index)?.into_int_value();
                 let ep = unsafe {
-                    self.builder.build_in_bounds_gep(fty, col_base, &[index], "colelem").map_err(|e| self.err(e))?
+                    self.builder.build_in_bounds_gep(element_storage_type(self.ctx, fty), col_base, &[index], "colelem").map_err(|e| self.err(e))?
                 };
                 let ty = abi_type(
                     self.ctx,
@@ -15903,9 +15896,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     self.enum_types,
                     self.tagged_types,
                 );
-                self.builder
-                    .build_load(ty, ep, "idxcol")
-                    .map_err(|e| self.err(e))?
+                self.load_element(ty, ep, "idxcol")?.0
             }
             // `s[index]` — gather a whole struct from a soa: load every column's element at `index`
             // and build the struct aggregate (the multi-column counterpart of `IndexColumn`).
@@ -15931,9 +15922,9 @@ impl<'c, 'a> FnGen<'c, 'a> {
                         self.tagged_types,
                     );
                     let ep = unsafe {
-                        self.builder.build_in_bounds_gep(fty, col_base, &[index], "gcolelem").map_err(|e| self.err(e))?
+                        self.builder.build_in_bounds_gep(element_storage_type(self.ctx, fty), col_base, &[index], "gcolelem").map_err(|e| self.err(e))?
                     };
-                    let val = self.builder.build_load(fty, ep, "gload").map_err(|e| self.err(e))?;
+                    let val = self.load_element(fty, ep, "gload")?.0;
                     // Column `f` is logical (soa layout is declaration-ordered); insert it at its
                     // physical slot in the reordered AoS struct aggregate.
                     acc = self.builder.build_insert_value(acc, val, self.pfield(*struct_id, f as u32), "ginsert").map_err(|e| self.err(e))?.into_struct_value();
@@ -17355,11 +17346,8 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 if self.element_allocation_size(element) == 0 {
                     element.const_zero()
                 } else {
-                    let loaded = self.builder.build_load(element, address, "builder.copy")
-                        .map_err(|error| self.err(error))?;
-                    loaded.as_instruction_value()
-                        .ok_or_else(|| self.err("builder copy is not a load"))?
-                        .set_alignment(1).map_err(|error| self.err(error))?;
+                    let (loaded, inst) = self.load_element(element, address, "builder.copy")?;
+                    inst.set_alignment(1).map_err(|error| self.err(error))?;
                     loaded
                 }
             }
@@ -19837,13 +19825,11 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 let index = self.operand(idx)?.into_int_value();
                 let ep = unsafe {
                     self.builder
-                        .build_in_bounds_gep(ty, ptr, &[index], "slcidx")
+                        .build_in_bounds_gep(element_storage_type(self.ctx, ty), ptr, &[index], "slcidx")
                         .map_err(|e| self.err(e))?
                 };
-                let load = self.builder.build_load(ty, ep, "slcload").map_err(|e| self.err(e))?;
-                if let Some(instruction) = load.as_instruction_value() {
-                    self.tag_view_element_access(instruction, physical_ty)?;
-                }
+                let (load, inst) = self.load_element(ty, ep, "slcload")?;
+                self.tag_view_element_access(inst, physical_ty)?;
                 load
             }
             Rvalue::SliceIndexNoalias { slice, index, scope } => {
@@ -19867,16 +19853,13 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 let idx = self.operand(index)?.into_int_value();
                 let ep = unsafe {
                     self.builder
-                        .build_in_bounds_gep(ty, ptr, &[idx], "slcidx")
+                        .build_in_bounds_gep(element_storage_type(self.ctx, ty), ptr, &[idx], "slcidx")
                         .map_err(|e| self.err(e))?
                 };
-                let load = self.builder.build_load(ty, ep, "slcload").map_err(|e| self.err(e))?;
+                let (load, inst) = self.load_element(ty, ep, "slcload")?;
                 let (in_list, out_list) = self.alias_scope_lists(*scope);
                 let scope_kind = self.ctx.get_kind_id("alias.scope");
                 let noalias_kind = self.ctx.get_kind_id("noalias");
-                let inst = load
-                    .as_instruction_value()
-                    .ok_or_else(|| self.err("slice load is not an instruction"))?;
                 inst.set_metadata(in_list, scope_kind).map_err(|_| self.err("set alias.scope"))?;
                 inst.set_metadata(out_list, noalias_kind).map_err(|_| self.err("set noalias"))?;
                 load
@@ -20579,15 +20562,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 self.ctx.ptr_type(AddressSpace::default()).into()
             }
             Ty::Fn(_) => closure_struct_type(self.ctx).into(),
-            Ty::Array(s, n) => scalar_type(
-                self.ctx,
-                scalar_to_ty(s),
-                self.struct_types,
-                self.enum_types,
-                self.tagged_types,
-            )
-            .array_type(n)
-            .into(),
+            Ty::Array(..) => abi_type(self.ctx, ty, self.struct_types, self.enum_types, self.tagged_types),
             Ty::StructArray(id, n) => self.struct_types[id as usize].array_type(n).into(),
             Ty::Slice(_) | Ty::Soa(_) | Ty::Str | Ty::String | Ty::DynArray(_)
             | Ty::DynVecArray(..) | Ty::DynMaskArray(..) | Ty::DynFixedArray(..)
@@ -21108,6 +21083,40 @@ impl<'c, 'a> FnGen<'c, 'a> {
             .map_err(|e| self.err(e))?
             .into_struct_value()
             .into())
+    }
+
+    fn stored_element(&self, value: BasicValueEnum<'c>) -> Result<BasicValueEnum<'c>, CodegenError> {
+        if let BasicValueEnum::IntValue(v) = value
+            && v.get_type() == self.ctx.bool_type()
+        {
+            return self.builder
+                .build_int_z_extend(v, self.ctx.i8_type(), "elem.bool.byte")
+                .map(Into::into)
+                .map_err(|e| self.err(e));
+        }
+        Ok(value)
+    }
+
+    // Return the actual load separately. Alignment, TBAA and scoped alias
+    // metadata belong on the memory operation, never the SSA conversion.
+    fn load_element(
+        &self,
+        ty: BasicTypeEnum<'c>,
+        ptr: PointerValue<'c>,
+        name: &str,
+    ) -> Result<(BasicValueEnum<'c>, inkwell::values::InstructionValue<'c>), CodegenError> {
+        let storage = element_storage_type(self.ctx, ty);
+        let load = self.builder.build_load(storage, ptr, name).map_err(|e| self.err(e))?;
+        let inst = load.as_instruction_value().ok_or_else(|| self.err("expected an element load"))?;
+        let value = if storage == ty {
+            load
+        } else {
+            self.builder
+                .build_int_truncate(load.into_int_value(), self.ctx.bool_type(), "elem.bool")
+                .map_err(|e| self.err(e))?
+                .into()
+        };
+        Ok((value, inst))
     }
 
     /// Zero-stride arrays have a logical prefix but may have no payload pointer. Materialize
@@ -21868,7 +21877,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
             }
             // Int / Bool / Char — all lower to an LLVM integer of the element width.
             _ => {
-                let it = int_type(self.ctx, elem);
+                let it = if elem == Ty::Bool { self.ctx.i8_type() } else { int_type(self.ctx, elem) };
                 let signed = is_signed(elem);
                 let vals: Vec<_> = elems
                     .iter()
@@ -25567,17 +25576,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 .build_gep(self.ctx.i8_type(), data, &[byte_offset], "ab.destination")
                 .map_err(|error| self.err(error))?
         };
-        // LLVM `store i1` leaves the high seven bits of its one-byte memory slot unspecified.
-        // The runtime fallback writes a canonical 0/1 byte, and byte-oriented consumers read the
-        // full slot, so preserve that representation on the fast edge as well.
-        let stored_value = if scalar == Ty::Bool {
-            self.builder
-                .build_int_z_extend(value.into_int_value(), self.ctx.i8_type(), "ab.bool.byte")
-                .map_err(|error| self.err(error))?
-                .into()
-        } else {
-            value
-        };
+        let stored_value = self.stored_element(value)?;
         self.builder
             .build_store(destination, stored_value)
             .map_err(|error| self.err(error))?;
@@ -26204,6 +26203,9 @@ impl<'c, 'a> FnGen<'c, 'a> {
         }
         let element_ty = align_sema::shared_index_element_type(base_ty)
             .ok_or_else(|| self.err("borrowed element place base is not an ordinary array or slice"))?;
+        if element_ty == Ty::Bool {
+            return Err(self.err("boolean array elements cannot supply scalar borrow pointers"));
+        }
         let selected = if place.field_path.is_empty() {
             element_ty
         } else {
@@ -28821,6 +28823,39 @@ fn main() -> i32 {
         ] {
             assert_borrowed_element_guard_rejects_mutations(source);
         }
+
+        // Retype the caller, length witness and callee together so the guard stays valid.
+        let mut forged = mir(
+            "fn inspect(borrow value: string) -> i64 = 0\n\
+             fn use(borrow records: [string; 2]) -> i64 = inspect(records[0])\n\
+             fn main() -> i32 = 0\n",
+        );
+        let array = Ty::Array(Scalar::Bool, 2);
+        let place = borrowed_element_place_mut(&mut forged);
+        place.base.ty = array;
+        place.element_ty = Ty::Bool;
+        for function in &mut forged.fns {
+            match function.name.as_str() {
+                "inspect" => function.slots[0] = Ty::Bool,
+                "use" => function.slots[0] = array,
+                _ => continue,
+            }
+            for statement in function.blocks.iter_mut().flat_map(|block| &mut block.stmts) {
+                if let Stmt::Let(_, Rvalue::SliceLen(Operand::BorrowedPlace(base))) = statement {
+                    base.ty = array;
+                }
+            }
+        }
+        let invalid_call = "callable target invalid:696e7370656374";
+        assert_lowering(
+            validate_thin_partition_program(&forged, &[]).expect_err("borrow must fail at preflight"),
+            invalid_call,
+        );
+        assert_lowering(
+            emit_llvm_ir(&forged, &BuildTarget::Baseline, Profile::Release, false, &[], None)
+                .expect_err("a byte-backed element cannot be borrowed as a scalar bool"),
+            invalid_call,
+        );
     }
 
     fn assert_borrowed_element_guard_rejects_mutations(source: &str) {
@@ -34040,7 +34075,7 @@ fn main() -> i32 = 0
 
     #[test]
     fn builder_copy_read_native_layout() -> Result<(), &'static str> {
-        for (element, load) in [("bool", "load i1"), ("u8", "load i8"),
+        for (element, load) in [("bool", "load i8"), ("u8", "load i8"),
             ("i16", "load i16"), ("i64", "load i64"), ("f32", "load float"),
             ("vec4<i32>", "load <4 x i32>"), ("mask4<i32>", "load <4 x i1>"),
             ("Row", "load %Row"), ("[i64; 2]", "load [2 x i64]")] {
@@ -34048,6 +34083,9 @@ fn main() -> i32 = 0
             let ir = emit_llvm_ir(&base, &BuildTarget::Baseline, Profile::Release, false, &[], None).map_err(|_| "read layout")?;
             assert!(ir.contains("call ptr @align_rt_array_builder_at("), "{element}: {ir}");
             assert!(ir.lines().any(|line| line.contains(load) && line.contains("align 1")), "{element}: {ir}");
+            if element == "bool" {
+                assert!(ir.contains("builder.copy = load i8") && ir.contains("trunc i8 %builder.copy to i1"), "{ir}");
+            }
         }
         let zero = mir("Zero { value: [i64; 0] }\nfn query(borrow b: array_builder<Zero>) -> Zero = b[0]\nfn main() {}");
         let ir = emit_llvm_ir(&zero, &BuildTarget::Baseline, Profile::Release, false, &[], None).map_err(|_| "zero read")?;
@@ -37801,6 +37839,44 @@ fn main() -> i32 = 0
             batch_read(true, "pkg.db$batch$S3_Row", row.clone()),
         ] {
             assert!(valid.is_ok(), "valid batch read rejected: {valid:?}");
+        }
+        // Both readers supply Option<bool>. Follow the column payload separately from the bitmap.
+        let option = Ty::Option(Scalar::Bool);
+        for field in [Ty::Bool, option] {
+            let mut flags = row.clone();
+            flags.fields[0].ty = field;
+            let append = codegen_program(
+                vec![
+                    Stmt::Let(0, Rvalue::ColumnBatchCreate {
+                        max_rows: Operand::Const(Const::Int(1, i64_ty)),
+                        struct_id: 0,
+                    }),
+                    Stmt::Let(1, Rvalue::OptionSome(Operand::Const(Const::Bool(true)))),
+                    Stmt::Let(2, Rvalue::ColumnBatchAppend {
+                        payload: Operand::Value(0),
+                        inputs: vec![ColumnBatchInput::Scalar(Operand::Value(1))],
+                        struct_id: 0,
+                    }),
+                    Stmt::ColumnBatchDrop { payload: Operand::Value(0), struct_id: 0 },
+                ],
+                vec![Ty::Raw, option, i32_ty],
+                vec![],
+                vec![flags.clone()],
+                vec![],
+                vec![],
+            ).unwrap_or_else(|error| panic!("batch append {field:?}: {error}"));
+            assert!(
+                append.contains("%elem.bool.byte = zext i1 %batch.scalar.value to i8")
+                    && append.contains("store i8 %elem.bool.byte, ptr %batch.append.element, align 1"),
+                "noncanonical batch append {field:?}: {append}"
+            );
+            let read = batch_read(false, "pkg.db$batch$S3_Row", flags)
+                .unwrap_or_else(|error| panic!("batch row {field:?}: {error}"));
+            assert!(
+                read.contains("%batch.row.value = load i8, ptr %batch.row.element, align 1")
+                    && read.contains("trunc i8 %batch.row.value to i1"),
+                "noncanonical batch row {field:?}: {read}"
+            );
         }
         for malformed in [
             batch_read(false, "pkg.db$batch$S5_Other", row.clone()),

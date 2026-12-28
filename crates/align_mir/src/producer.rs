@@ -13487,7 +13487,10 @@ fn operands_match_modes(
                 (Operand::BorrowedElementPlace(place), align_ast::ParamMode::Borrow) => {
                     // Caller-side element type versus callee-side parameter type: one source
                     // type can spell them with different monomorph ids.
+                    // A boolean element is a byte, not a scalar borrow slot.
+                    // A projected record field retains ordinary scalar storage.
                     place.base.cleanup.is_none()
+                        && (place.element_ty != Ty::Bool || !place.field_path.is_empty())
                         && xml_source_ty_matches(program, place.element_ty, *ty)
                 }
                 (Operand::BorrowedFixedElementPlace(place), align_ast::ParamMode::Borrow) => {

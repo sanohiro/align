@@ -46,6 +46,57 @@ fn par_map_pure_function() {
 }
 
 #[test]
+fn par_map_bool_workers_convert_bytes_at_the_element_boundary() {
+    let src = r#"
+import core.json
+fn flip(x: bool) -> bool = !x
+fn keep(x: bool) -> bool = x
+fn main() -> Result<(), Error> {
+  mapped := [true, false, false].par_map(flip)
+  selected := mapped.where(keep).par_map(flip)
+  print(json.encode(mapped)?)
+  print(json.encode(selected)?)
+  return Ok(())
+}
+"#;
+    let ir = emit_llvm(src);
+    // The count kernel tests the predicate but produces no mapped element.
+    for mode in [0, 2, 3] {
+        let kernel = parallel_kernel(&ir, mode).expect("missing bool range kernel");
+        let kernel = kernel.split_once("\n}\n").unwrap().0;
+        let result = |part: &str| {
+            kernel.lines()
+                .find_map(|line| line.trim().split_once(part).map(|(name, _)| name))
+                .unwrap_or_else(|| panic!("missing {part} in:\n{kernel}"))
+        };
+        let byte = result(" = load i8, ptr %in.elem, align 1");
+        let flag = result(&format!(" = trunc i8 {byte} to i1"));
+        let call = |name: &str| {
+            let symbol = align_symbol(name);
+            result(&format!(" = call zeroext i1 @\"{symbol}\"(i1 zeroext {flag})"))
+        };
+        if mode != 0 {
+            let predicate = call("keep");
+            assert!(kernel.contains(&format!("br i1 {predicate},")), "{kernel}");
+        }
+        if mode != 2 {
+            let value = call("flip");
+            let output = result(&format!(" = zext i1 {value} to i8"));
+            let store = format!("store i8 {output}, ptr %out.elem, align 1");
+            assert!(kernel.contains(&store), "{kernel}");
+        }
+    }
+    #[cfg(unix)]
+    if backend_available() {
+        owned_fixture::run("par_map_bool_workers_convert_bytes_at_the_element_boundary", |_| {
+            let out = build_and_run("pm-bool", src);
+            assert!(out.status.success());
+            assert_eq!(out.stdout, b"[false,true,true]\n[false,false]\n");
+        });
+    }
+}
+
+#[test]
 fn par_map_capturing_lambda_uses_parallel_range_kernel() {
     if !backend_available() {
         return;

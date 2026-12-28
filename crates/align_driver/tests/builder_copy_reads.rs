@@ -262,12 +262,42 @@ fn imports_and_cache() {
 fn imports_and_cache_in(stage: &Path) {
     let entry = stage.join("main.align");
     let helper = stage.join("helper.align");
-    let main = "import helper\nfn main() { mut a: array_builder<i64> := array_builder(); a.push(7); print(helper.read(a)); print(helper.generic(a)); mut rows: array_builder<helper.Row> := array_builder(); rows.push(helper.Row { value: Some(17) }); row := helper.record(rows); finished := rows.build(); print(row.value else 0) }\n";
-    let helper_source = |ty: &str| format!("module helper\npub Row {{ value: Option<i64> }}\npub fn record(borrow rows: array_builder<Row>) -> Row = rows[0]\npub fn read(borrow a: array_builder<i64>) -> {ty} {{ value: {ty} := a[0] as {ty}; return value }}\npub fn generic<T: RegionPlain>(borrow a: array_builder<T>) -> T = a[0]\n");
+    let main = r#"import helper
+fn main() {
+  mut a: array_builder<i64> := array_builder()
+  a.push(7)
+  print(helper.read(a)); print(helper.generic(a))
+  mut rows: array_builder<helper.Row> := array_builder()
+  rows.push(helper.Row { value: Some(17) })
+  row := helper.record(rows)
+  finished := rows.build()
+  print(row.value else 0)
+  flags := [false, true]
+  copy := helper.snapshot(flags)
+  print(copy[0]); print(copy[1])
+}
+"#;
+    let helper_source = |ty: &str| format!(r#"module helper
+pub Row {{ value: Option<i64> }}
+pub fn record(borrow rows: array_builder<Row>) -> Row = rows[0]
+pub fn read(borrow a: array_builder<i64>) -> {ty} {{ value: {ty} := a[0] as {ty}; return value }}
+pub fn generic<T: RegionPlain>(borrow a: array_builder<T>) -> T = a[0]
+pub fn snapshot(flags: [bool; 2]) -> [bool; 2] {{
+  return arena out {{
+    mut b: array_builder<[bool; 2]> := array_builder(out, 1)
+    b.push(flags)
+    saved := b[0]
+    other := [true, false]
+    b.push(other)
+    saved
+  }}
+}}
+"#);
+    let expected = "7\n7\n17\nfalse\ntrue\n";
     for per_unit in [false, true] {
         if let Some(output) = execute(stage, &[("main.align", main), ("helper.align", &helper_source("i64"))], per_unit) {
             assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-            assert_eq!(String::from_utf8_lossy(&output.stdout), "7\n7\n17\n");
+            assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
         }
     }
     let context = align_driver::CacheContext::at(stage.join("cache"));
@@ -308,7 +338,7 @@ fn imports_and_cache_in(stage: &Path) {
                 &executable, &libraries, Profile::Release).unwrap();
             let output = std::process::Command::new(executable).output().unwrap();
             assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-            assert_eq!(String::from_utf8_lossy(&output.stdout), "7\n7\n17\n");
+            assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
         }
     }
     let bad = "import helper\nfn main() { arena out { mut a: array_builder<str> := array_builder(out); a.push(\"view\"); print(helper.generic(a)) } }\n";
