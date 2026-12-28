@@ -43088,7 +43088,7 @@ fn main() -> i32 = 0
         assert!(!sf.contains("memory("), "str_find (memchr dispatch cache) must not claim a memory effect:\n{sf}");
 
         // PathExt's memrchr2 also reaches the x86 dispatch cache. Base/Dir remain
-        // scalar argument-only readers. All three return an input subview, so
+        // argument-only readers. All three return an input subview, so
         // readonly remains valid but captures(none) would misdescribe the result.
         for (sym, argument_only) in [
             ("align_rt_path_base", true),

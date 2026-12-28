@@ -16327,6 +16327,56 @@ unsafe fn bytes_view<'a>(ptr: *const u8, len: i64) -> &'a [u8] {
     }
 }
 
+// Use only compile-time CPU features. Both path.base and path.dir are
+// argument-only reads and cannot touch a dynamic dispatch cache.
+#[inline(never)]
+fn path_long_component_start(bytes: &[u8]) -> usize {
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    {
+        #[cfg(target_arch = "aarch64")]
+        use memchr::arch::aarch64::neon::memchr::One;
+        #[cfg(target_arch = "x86_64")]
+        use memchr::arch::x86_64::sse2::memchr::One;
+
+        if let Some(slash) = One::new(b'/') {
+            return slash.rfind(bytes).map_or(0, |index| index + 1);
+        }
+    }
+    bytes.iter().rposition(|&byte| byte == b'/').map_or(0, |index| index + 1)
+}
+
+#[inline]
+fn path_component_start(bytes: &[u8]) -> usize {
+    if bytes.len() >= 16 {
+        return path_long_component_start(bytes);
+    }
+    let mut start = bytes.len();
+    while start > 0 && bytes[start - 1] != b'/' {
+        start -= 1;
+    }
+    start
+}
+
+#[inline]
+fn path_trim_slashes(bytes: &[u8]) -> usize {
+    let mut end = bytes.len();
+    if end > 0 && bytes[end - 1] == b'/' {
+        end -= 1;
+        while let Some(tail) = bytes[..end].last_chunk::<8>() {
+            // The last path byte is the low byte on every host.
+            let diff = u64::from_be_bytes(*tail) ^ u64::from_be_bytes([b'/'; 8]);
+            if diff != 0 {
+                return end - usize::try_from(diff.trailing_zeros() / 8).unwrap_or(0);
+            }
+            end -= 8;
+        }
+        while end > 0 && bytes[end - 1] == b'/' {
+            end -= 1;
+        }
+    }
+    end
+}
+
 /// `path.base(p)` — the final path component as a **borrowed** sub-`str` `{ptr,len}` of `p` (no
 /// allocation; aliases `p`'s bytes). Trailing `/` are stripped; an all-`/` path yields `/`; an empty
 /// path yields an empty view. View-safe (always a substring of `p`).
@@ -16339,18 +16389,12 @@ pub unsafe extern "C" fn align_rt_path_base(ptr: *const u8, len: i64) -> AlignSt
     if b.is_empty() {
         return AlignStr { ptr, len: 0 };
     }
-    let mut end = b.len();
-    while end > 0 && b[end - 1] == b'/' {
-        end -= 1;
-    }
+    let end = path_trim_slashes(b);
     if end == 0 {
         // All slashes → "/" (a 1-byte view of a separator).
         return str_subview(&b[0..1]);
     }
-    let mut start = end;
-    while start > 0 && b[start - 1] != b'/' {
-        start -= 1;
-    }
+    let start = path_component_start(&b[..end]);
     str_subview(&b[start..end])
 }
 
@@ -45398,9 +45442,22 @@ mod tests {
             let component = bytes[..end].rsplit(|&byte| byte == b'/').next().expect("one component");
             let dot = component.iter().rposition(|&byte| byte == b'.').filter(|&i| i != 0);
             let (offset, length) = dot.map_or((0, 0), |i| (end - component.len() + i, component.len() - i));
-            let out = unsafe { align_rt_path_ext(bytes.as_ptr(), i64::try_from(bytes.len()).expect("bounded fixture")) };
-            assert_eq!(out.ptr, bytes[offset..].as_ptr(), "{bytes:?}");
-            assert_eq!(out.len, i64::try_from(length).expect("bounded fixture"), "{bytes:?}");
+            let ptr = bytes.as_ptr();
+            let len = i64::try_from(bytes.len()).expect("bounded fixture");
+            let check_view = |out: AlignStr, start: usize, size: usize| {
+                assert_eq!(out.ptr, bytes[start..].as_ptr(), "{bytes:?}");
+                assert_eq!(out.len, i64::try_from(size).expect("bounded fixture"), "{bytes:?}");
+            };
+            check_view(unsafe { align_rt_path_ext(ptr, len) }, offset, length);
+            let start = end - component.len();
+            let root = usize::from(end == 0 && !bytes.is_empty());
+            check_view(unsafe { align_rt_path_base(ptr, len) }, start, component.len() + root);
+            let dir = if start == 0 {
+                root
+            } else {
+                bytes[..start].iter().rposition(|&byte| byte != b'/').map_or(1, |i| i + 1)
+            };
+            check_view(unsafe { align_rt_path_dir(ptr, len) }, 0, dir);
         };
         // Exhaust every short arrangement of both delimiters and ordinary data.
         for width in 0..=9 {
@@ -45412,6 +45469,14 @@ mod tests {
                     value /= 3;
                 }
                 check(&bytes);
+            }
+        }
+        for count in 1..=67 {
+            let separators = "/".repeat(count);
+            check(separators.as_bytes());
+            for width in [1, 7, 8, 9, 15, 16, 17, 65] {
+                let text = format!("界{separators}a\0{}{separators}", "b".repeat(width));
+                check(text.as_bytes());
             }
         }
         // Exercise aligned and misaligned long tails around vector/word boundaries.
