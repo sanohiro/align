@@ -785,6 +785,42 @@ fn chunks_par_map_then_reduce() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "21\n");
 }
 
+#[cfg(unix)]
+#[test]
+fn chunks_par_map_slice_sums_wrap_across_ranges_and_short_tails() {
+    // 65,538 logical chunks, with two elements in the last one.
+    let src = r#"fn sig(xs: slice<i8>) -> i8 = xs.sum()
+fn uns(xs: slice<u8>) -> u8 = xs.sum()
+fn main() -> Result<(), Error> {
+  mut a: array_builder<i8> := array_builder()
+  mut b: array_builder<u8> := array_builder()
+  mut i := 0
+  loop {
+    a.push(127)
+    b.push(255)
+    i = i + 1
+    if i >= 196613 { break }
+  }
+  xs := a.build()
+  ys := b.build()
+  print(xs.chunks(3).par_map(sig).sum())
+  print(ys.chunks(3).par_map(uns).sum())
+  print(ys.chunks(9223372036854775807).par_map(uns).sum())
+  print(xs.chunks(0).par_map(sig).sum())
+  return Ok(())
+}
+"#;
+    if !backend_available() {
+        return;
+    }
+    owned_fixture::run("chunks_par_map_slice_sums_wrap_across_ranges_and_short_tails", |_| {
+        let out = build_and_run("pm-chunks-sum-tail", src);
+        assert!(out.status.success(), "{out:?}");
+        // 196,613 is 5 modulo 256.
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "123\n251\n251\n0\n");
+    });
+}
+
 #[test]
 fn chunks_par_map_reduction_crosses_runtime_floor() {
     // 65,537 one-element chunks cross the caller-only floor, so this exercises virtual slice-view

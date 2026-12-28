@@ -32,6 +32,8 @@ mod text_batch;
 mod operand_inputs;
 pub mod loop_facts;
 mod canonical_graph;
+mod chunk_sum;
+pub use chunk_sum::is_wrapping_slice_sum;
 mod generated_id;
 mod group_source;
 mod group_backing;
@@ -25864,6 +25866,35 @@ mod tests {
             d.iter().map(|diag| &diag.message).collect::<Vec<_>>()
         );
         lower_program(&hir)
+    }
+
+    #[test]
+    fn chunk_sum_proof_requires_the_complete_wrapping_loop() {
+        for ty in ["i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64"] {
+            let program = lower(&format!("fn total(xs:slice<{ty}>) -> {ty} = xs.sum()\n"));
+            let f = &program.fns[0];
+            assert!(is_wrapping_slice_sum(f), "{ty}: {f:?}");
+            let reject = |change: fn(&mut Function)| {
+                let mut bad = f.clone();
+                change(&mut bad);
+                assert!(!is_wrapping_slice_sum(&bad), "{bad:?}");
+            };
+            reject(|f| f.entry = 1);
+            reject(|f| f.available_externally = true);
+            reject(|f| f.blocks[1].id = 3);
+            reject(|f| f.blocks[0].stmts[3] = Stmt::Store(1, Operand::Const(Const::Int(1, f.ret))));
+            reject(|f| f.blocks[1].term = Term::Branch(Operand::Value(3), 4, 2));
+            reject(|f| f.blocks[2].stmts[0] = Stmt::Let(4, Rvalue::Load(1)));
+            reject(|f| f.blocks[2].stmts[3] = Stmt::Let(7, Rvalue::Bin(
+                BinOp::Sub, Operand::Value(6), Operand::Value(5),
+            )));
+            reject(|f| f.blocks[3].stmts[1] = Stmt::Let(9, Rvalue::Bin(
+                BinOp::Add, Operand::Value(8), Operand::Const(Const::Int(2, i64_ty())),
+            )));
+            reject(|f| f.blocks[4].stmts.push(Stmt::Store(1, Operand::Value(10))));
+            reject(|f| f.blocks[4].term = Term::Return(Some(Operand::Value(1))));
+            reject(|f| f.value_tys[6] = Ty::Bool);
+        }
     }
 
     #[test]

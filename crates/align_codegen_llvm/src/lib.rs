@@ -1960,6 +1960,7 @@ struct ProgramDeclaration {
 struct CallablePreflight {
     declarations: HashMap<ProgramCall, ProgramDeclaration>,
     generated_names: HashMap<GeneratedId, String>,
+    chunk_sums: HashSet<GeneratedId>,
 }
 
 fn sqlite_callback_bytes_global<'c>(
@@ -5911,6 +5912,8 @@ fn callable_preflight(
     scope: ModuleScope<'_>,
 ) -> Result<CallablePreflight, CodegenError> {
     let mut generated = Vec::new();
+    let sum_bodies = std::cell::OnceCell::new();
+    let mut chunk_sums = HashSet::new();
     for function in program.fns.iter().filter(|function| scope.defines(function)) {
         for block in &function.blocks {
             for statement in &block.stmts {
@@ -6320,7 +6323,7 @@ fn callable_preflight(
                             *work_weight,
                             reduce,
                         )?;
-                        generated.extend(parallel_generated_ids(
+                        let ids = parallel_generated_ids(
                             program,
                             &declarations,
                             function,
@@ -6332,7 +6335,23 @@ fn callable_preflight(
                             *elem_out,
                             *work_weight,
                             reduce,
-                        )?);
+                        )?;
+                        if reduce && matches!(src.as_ref(), ParallelSource::VirtualChunks { .. })
+                            && stages.is_empty() && captures.is_empty() && capture_tys.is_empty()
+                        {
+                            // A thin partition can see peer MIR whose body is absent from its
+                            // cache key. Only consult definitions owned by this emission scope.
+                            let sums = sum_bodies.get_or_init(|| {
+                                program.fns.iter()
+                                    .filter(|f| scope.defines(f) && align_mir::is_wrapping_slice_sum(f))
+                                    .map(|f| &f.name)
+                                    .collect::<HashSet<_>>()
+                            });
+                            if sums.contains(func) {
+                                chunk_sums.extend(ids.iter().cloned());
+                            }
+                        }
+                        generated.extend(ids);
                     }
                     Rvalue::StaticData(data) => {
                         validate_static_data_record(
@@ -6423,6 +6442,7 @@ fn callable_preflight(
     Ok(CallablePreflight {
         declarations,
         generated_names,
+        chunk_sums,
     })
 }
 
@@ -13053,6 +13073,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
         }
         let ptr_t = self.ctx.ptr_type(AddressSpace::default());
         let i64t = self.ctx.i64_type();
+        let combine_chunks = self.callable_preflight.chunk_sums.contains(generated_id);
         let virtual_source = matches!(source, ParallelSource::VirtualChunks { .. });
         let mut context_fields: Vec<BasicTypeEnum<'c>> = Vec::with_capacity(capture_tys.len() + usize::from(virtual_source) * 2);
         if virtual_source {
@@ -13149,7 +13170,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
         };
         self.builder.build_unconditional_branch(head).map_err(|e| self.err(e))?;
 
-        // head: i = phi [start, entry], [i+1, cont/body]; enter while i < end. Filter kernels
+        // Enter while i < end. Advance to end for a certified sum, i+1 otherwise. Filter kernels
         // also carry a stable survivor/output index for the current range.
         self.builder.position_at_end(head);
         let phi = self.builder.build_phi(i64t, "i").map_err(|e| self.err(e))?;
@@ -13203,29 +13224,49 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 let width = virtual_width.ok_or_else(|| self.err("virtual chunks kernel is missing its width"))?;
                 let element_count = virtual_element_count.ok_or_else(|| self.err("virtual chunks kernel is missing its element count"))?;
                 let physical_ty = self.llvm_type(*elem);
-                let product = self
-                    .call_overflow_intrinsic("llvm.umul.with.overflow", i64t, i, width)?
-                    .into_struct_value();
-                let chunk_start = self.builder.build_extract_value(product, 0, "chunks.start").map_err(|e| self.err(e))?.into_int_value();
-                let start_overflow = self.builder.build_extract_value(product, 1, "chunks.start.overflow").map_err(|e| self.err(e))?.into_int_value();
-                let start_negative = self.builder.build_int_compare(IntPredicate::SLT, chunk_start, i64t.const_zero(), "chunks.start.negative").map_err(|e| self.err(e))?;
-                let start_past_end = self.builder.build_int_compare(IntPredicate::UGT, chunk_start, element_count, "chunks.start.past.end").map_err(|e| self.err(e))?;
-                let invalid = self.builder.build_or(start_overflow, start_negative, "chunks.start.invalid").map_err(|e| self.err(e))?;
-                let invalid = self.builder.build_or(invalid, start_past_end, "chunks.start.invalid").map_err(|e| self.err(e))?;
-                self.guard_allocation_size_in(kernel, invalid)?;
+                let elem_size = i64t.const_int(self.element_allocation_size(physical_ty), false);
+                let checked_start = |index| -> Result<_, CodegenError> {
+                    let product = self
+                        .call_overflow_intrinsic("llvm.umul.with.overflow", i64t, index, width)?
+                        .into_struct_value();
+                    let chunk_start = self.builder.build_extract_value(product, 0, "chunks.start").map_err(|e| self.err(e))?.into_int_value();
+                    let start_overflow = self.builder.build_extract_value(product, 1, "chunks.start.overflow").map_err(|e| self.err(e))?.into_int_value();
+                    let start_negative = self.builder.build_int_compare(IntPredicate::SLT, chunk_start, i64t.const_zero(), "chunks.start.negative").map_err(|e| self.err(e))?;
+                    let start_past_end = self.builder.build_int_compare(IntPredicate::UGT, chunk_start, element_count, "chunks.start.past.end").map_err(|e| self.err(e))?;
+                    let invalid = self.builder.build_or(start_overflow, start_negative, "chunks.start.invalid").map_err(|e| self.err(e))?;
+                    let invalid = self.builder.build_or(invalid, start_past_end, "chunks.start.invalid").map_err(|e| self.err(e))?;
+                    self.guard_allocation_size_in(kernel, invalid)?;
 
-                let remaining = self.builder.build_int_sub(element_count, chunk_start, "chunks.remaining").map_err(|e| self.err(e))?;
+                    let byte_product = self
+                        .call_overflow_intrinsic("llvm.umul.with.overflow", i64t, chunk_start, elem_size)?
+                        .into_struct_value();
+                    let byte_offset = self.builder.build_extract_value(byte_product, 0, "chunks.byte.offset").map_err(|e| self.err(e))?.into_int_value();
+                    let byte_overflow = self.builder.build_extract_value(byte_product, 1, "chunks.byte.overflow").map_err(|e| self.err(e))?.into_int_value();
+                    let byte_negative = self.builder.build_int_compare(IntPredicate::SLT, byte_offset, i64t.const_zero(), "chunks.byte.negative").map_err(|e| self.err(e))?;
+                    let invalid = self.builder.build_or(byte_overflow, byte_negative, "chunks.byte.invalid").map_err(|e| self.err(e))?;
+                    self.guard_allocation_size_in(kernel, invalid)?;
+                    Ok((chunk_start, byte_offset))
+                };
+                let (chunk_start, byte_offset) = checked_start(i)?;
+                // The range is nonempty here. Check both endpoint offsets before forming
+                // any pointer. Even for a valid short tail, end * width may exceed i64.
+                let last = if combine_chunks {
+                    let index = self.builder.build_int_sub(end, i64t.const_int(1, false), "chunks.last").map_err(|e| self.err(e))?;
+                    checked_start(index)?.0
+                } else {
+                    chunk_start
+                };
+                let remaining = self.builder.build_int_sub(element_count, last, "chunks.remaining").map_err(|e| self.err(e))?;
                 let short = self.builder.build_int_compare(IntPredicate::ULT, remaining, width, "chunks.short").map_err(|e| self.err(e))?;
                 let chunk_len = self.builder.build_select(short, remaining, width, "chunks.len").map_err(|e| self.err(e))?.into_int_value();
-                let elem_size = i64t.const_int(self.element_allocation_size(physical_ty), false);
-                let byte_product = self
-                    .call_overflow_intrinsic("llvm.umul.with.overflow", i64t, chunk_start, elem_size)?
-                    .into_struct_value();
-                let byte_offset = self.builder.build_extract_value(byte_product, 0, "chunks.byte.offset").map_err(|e| self.err(e))?.into_int_value();
-                let byte_overflow = self.builder.build_extract_value(byte_product, 1, "chunks.byte.overflow").map_err(|e| self.err(e))?.into_int_value();
-                let byte_negative = self.builder.build_int_compare(IntPredicate::SLT, byte_offset, i64t.const_zero(), "chunks.byte.negative").map_err(|e| self.err(e))?;
-                let invalid = self.builder.build_or(byte_overflow, byte_negative, "chunks.byte.invalid").map_err(|e| self.err(e))?;
-                self.guard_allocation_size_in(kernel, invalid)?;
+                let chunk_len = if combine_chunks {
+                    // Positive width gives start <= last. Adding at most count - last
+                    // keeps the combined length within count - start.
+                    let prefix = self.builder.build_int_sub(last, chunk_start, "chunks.prefix").map_err(|e| self.err(e))?;
+                    self.builder.build_int_add(prefix, chunk_len, "chunks.range.len").map_err(|e| self.err(e))?
+                } else {
+                    chunk_len
+                };
                 let chunk_ptr = unsafe {
                     self.builder.build_gep(self.ctx.i8_type(), in_base, &[byte_offset], "chunks.ptr").map_err(|e| self.err(e))?
                 };
@@ -13491,7 +13532,11 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 };
                 self.builder.build_store(out_p, r).map_err(|e| self.err(e))?;
             }
-            let next = self.builder.build_int_add(i, i64t.const_int(1, false), "next").map_err(|e| self.err(e))?;
+            let next = if combine_chunks {
+                end
+            } else {
+                self.builder.build_int_add(i, i64t.const_int(1, false), "next").map_err(|e| self.err(e))?
+            };
             phi.add_incoming(&[(&next, body_end)]);
             self.builder.build_unconditional_branch(head).map_err(|e| self.err(e))?;
         }
@@ -39789,6 +39834,70 @@ fn main() -> i32 = 0
         )
         .expect_err("par_map metadata must reject a direct region capability before publication");
         assert_lowering(par_error, "callable metadata invalid:InvalidGraph");
+    }
+
+    #[test]
+    fn chunk_sum_kernel_only_combines_proved_local_definitions() -> Result<(), CodegenError> {
+        let src = "fn total(xs: slice<i64>) -> i64 = xs.sum()\n\
+                   fn run(xs: slice<i64>, w: i64) -> i64 {\n\
+                     a := xs.chunks(w).par_map(total).sum()\n\
+                     b := xs.chunks(3).par_map(total).sum()\n\
+                     return a + b\n}\n";
+        let p = mir(src);
+        let text = emit_llvm_ir(&p, &BuildTarget::Baseline, Profile::Release, false, &[], None)?;
+        assert_eq!(text.matches("define private void @\"align_gen$par$1$").count(), 1);
+        let (before, _) = text.split_once("%chunks.ptr = getelementptr i8")
+            .unwrap_or_else(|| panic!("missing range pointer: {text}"));
+        assert_eq!(before.matches("br i1 %chunks.byte.invalid").count(), 2);
+        assert_eq!(before.matches("br i1 %chunks.start.invalid").count(), 2);
+        assert!(text.contains("%chunks.range.len = add i64") && text.contains("%chunks.last = sub i64 %4, 1"));
+        assert!(text.contains("%i = phi i64 [ %3, %entry ], [ %4,"));
+        let ordinary = ir(&src.replace("xs.sum()", "xs.sum() + 1"));
+        assert!(!ordinary.contains("chunks.range.len") && ordinary.contains("%next = add i64 %i, 1"));
+
+        // Declaration-only and transported callbacks must not affect the caller's cache key.
+        let plan = |program: &Program, scope: ModuleScope<'_>| {
+            callable_preflight(program, &[], callable_declarations(program)?, scope)
+        };
+        let mut unit = p.clone();
+        unit.fns[0].exportable = true;
+        assert_eq!(plan(&unit, ModuleScope::Whole)?.chunk_sums.len(), 1);
+        unit.fns[0].available_externally = true;
+        assert!(plan(&unit, ModuleScope::Whole)?.chunk_sums.is_empty());
+        let total = unit.fns.remove(0);
+        unit.imported_fns.push(align_mir::ImportedFn {
+            name: total.name.clone(), params: vec![total.slots[0]], param_modes: total.param_modes,
+            ret: total.ret, return_borrow: total.return_borrow, return_region: total.return_region,
+            return_cleanup: total.return_cleanup,
+            drop_state_effects: vec![hir::DropStateEffect::NotApplicable],
+            mutable_view_effect: None, producer_certified: true,
+        });
+        assert!(plan(&unit, ModuleScope::Whole)?.chunk_sums.is_empty());
+        let descriptor = |f: &Function| -> Result<_, CodegenError> {
+            Ok(ThinPeerDeclaration {
+                logical: f.name.clone(), abi: partition_function_abi(f, &p)?,
+                symbol: format!("__align_unit${}", f.name), linkage: ThinFunctionLinkage::UnitLocal,
+            })
+        };
+        let thin = plan(&p, ModuleScope::Function {
+            selected: &p.fns[1].name, definition: &descriptor(&p.fns[1])?, peers: &[descriptor(&p.fns[0])?],
+        })?;
+        assert_eq!(thin.generated_names.len(), 1);
+        assert!(thin.chunk_sums.is_empty());
+
+        // The first site must not authorize reuse for a malformed second site.
+        let mut bad = p;
+        let mut sites = bad.fns[1].blocks.iter_mut().flat_map(|b| &mut b.stmts)
+            .filter_map(|s| match s {
+                Stmt::Let(_, Rvalue::ParMapReduce { src, .. }) => Some(src),
+                _ => None,
+            });
+        let Some(ParallelSource::VirtualChunks { width, .. }) = sites.nth(1).map(Box::as_mut) else {
+            panic!("expected two virtual reductions");
+        };
+        *width = Operand::Const(Const::Bool(true));
+        assert!(plan(&bad, ModuleScope::Whole).is_err());
+        Ok(())
     }
 
     #[test]

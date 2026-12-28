@@ -538,8 +538,11 @@ xs.map(f).sum()       stays a sequential fused pipeline
 xs.par_map(f).sum()   already exposes parallel execution; the compiler removes its intermediate
 ```
 
-The range kernel still executes every `f` exactly once, preserving traps/abort behavior of a Pure
-body. It writes only one aligned partial slot per range instead of every transformed element. The
+The range kernel executes `f` once per input, preserving any traps or aborts. The sole
+exception is a [certified virtual chunk sum](327-parallel-chunk-sums.md). Its entire body
+is a total same-width integer sum, so one call over the contiguous range visits every
+element exactly once and preserves the wrapping partial. The kernel writes only one
+aligned partial slot per range instead of every transformed element. The
 runtime joins all ranges and resumes the lowest-index worker panic before reading partials. The
 implementation is pinned by:
 
@@ -595,7 +598,8 @@ together.
 
 Plan 32 §11 admits one next slice: an immediate, stage-free `chunks(...).par_map(...)` whose
 existing selector chooses range materialization or direct integer reduction may pass the borrowed
-element buffer directly and derive each logical chunk view in the generated range kernel. No
+element buffer directly and derive each logical chunk view in the generated range kernel.
+The exact sum in §7.4 can instead use one combined view per nonempty range. No
 source-level collection value escapes, and all other consumers retain the shipped header array.
 
 A39 `align_rt_par_map_reduce` and A46 `align_rt_par_map` retain their exact declarations. For these

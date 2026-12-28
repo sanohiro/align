@@ -419,6 +419,13 @@ existing Pure callable. Arithmetic failure reaches the existing generated-code
 allocation-size abort boundary; it never wraps into a pointer. Empty and
 nonpositive-width inputs schedule no kernel and form no pointer.
 
+For the [certified integer sum](327-parallel-chunk-sums.md) only, derive
+one view for the assigned nonempty interval. Check both the first and last
+chunk starts and byte offsets before the GEP. Add the distance between
+starts to the last chunk length. The combined length is at most the
+remaining element count from the first start. All other callables still
+receive individual views.
+
 The current-plan table in `09-explain-opt.md` gains the exact
 `virtual-range-views / parallel-consumer` tuple. The old
 `materialized-headers / parallel-consumer` tuple remains valid for all explicit-
