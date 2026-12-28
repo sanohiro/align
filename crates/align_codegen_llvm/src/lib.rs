@@ -7494,10 +7494,27 @@ fn union_shape<'c>(
         let anchor = anchor.unwrap_or_else(|| payload_structs[0]);
         let bytes = u32::try_from(maximum_size)
             .map_err(|_| CodegenError::Lowering("tagged payload storage exceeds LLVM array limits".into()))?;
-        let storage = ctx.struct_type(
-            &[anchor.array_type(0).into(), ctx.i8_type().array_type(bytes).into()],
-            false,
-        );
+        // Large scalar byte arrays become thousands of independent results
+        // in SelectionDAG. Keep byte-wise freeze semantics (including padding)
+        // but let LLVM move naturally aligned groups together. Plan288.
+        let carrier = if bytes >= 64 && bytes.is_multiple_of(8) && maximum_align >= 8 {
+            let group = ctx.i8_type().vec_type(8);
+            if target_data.get_store_size(&group) == 8 && target_data.get_abi_size(&group) == 8
+                && target_data.get_abi_alignment(&group) <= maximum_align
+            {
+                group.array_type(bytes / 8)
+            } else {
+                ctx.i8_type().array_type(bytes)
+            }
+        } else {
+            ctx.i8_type().array_type(bytes)
+        };
+        let storage = ctx.struct_type(&[anchor.array_type(0).into(), carrier.into()], false);
+        if target_data.get_abi_size(&carrier) != maximum_size
+            || target_data.offset_of_element(&storage, 1) != Some(0)
+        {
+            return Err(CodegenError::Lowering("tagged payload byte extent disagrees with its variants".into()));
+        }
         if target_data.get_abi_alignment(&storage) != maximum_align {
             return Err(CodegenError::Lowering("tagged payload storage alignment disagrees with its anchor".into()));
         }
@@ -40722,6 +40739,35 @@ fn main() -> i32 = 0
             true,
         );
         assert!(function_body(&soa, "main").contains("@align_rt_alloc_size_fail"), "SoA alignment bump overflow must fail:\n{soa}");
+    }
+
+    #[test]
+    fn wide_tagged_storage_preserves_extent_and_alignment() -> Result<(), String> {
+        let ctx = Context::create();
+        let tm = create_target_machine(&BuildTarget::Baseline, OptimizationLevel::Default)
+            .map_err(|e| e.to_string())?;
+        let data = tm.get_target_data();
+        for (size, anchor, grouped) in [(56, true, false), (64, false, false), (65, true, false),
+                                        (64, true, true), (80, true, true), (5184, true, true)] {
+            let byte = Scalar::Int(IntTy { bits: 8, signed: false });
+            let word = Scalar::Int(IntTy { bits: 64, signed: false });
+            let aligned = if anchor { vec![(word, ctx.i64_type().into())] } else { Vec::new() };
+            let shape = union_shape(
+                &ctx, ctx.i8_type().into(),
+                &[aligned, vec![(byte, ctx.i8_type().array_type(size).into())]], &data,
+            ).map_err(|e| e.to_string())?;
+            let fields = shape.body.get_field_types();
+            let storage = fields[1].into_struct_type();
+            let payload = storage.get_field_types()[1].into_array_type();
+            let align = if anchor { 8 } else { 1 };
+            assert_eq!(payload.get_element_type().is_vector_type(), grouped);
+            assert_eq!(data.get_abi_size(&payload), u64::from(size));
+            assert_eq!(data.get_abi_alignment(&storage), align);
+            assert_eq!(data.offset_of_element(&storage, 1), Some(0));
+            assert_eq!(data.offset_of_element(&shape.body, 1), Some(u64::from(align)));
+            assert_eq!(data.get_abi_size(&shape.body), u64::from(size.next_multiple_of(align) + align));
+        }
+        Ok(())
     }
 
     #[test]

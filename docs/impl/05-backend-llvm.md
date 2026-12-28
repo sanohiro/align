@@ -54,7 +54,9 @@ arguments ill-formed; #670 did exactly that for nested tagged values and it went
 #730 made `--rt-lto`, whose merged-module verifier was the pipeline's only one, the default.
 
 [Plan 71](71-aggregate-layout-transport-drop-state-plan.md) replaced flattened tagged bodies with one explicit tag
-and max-variant union storage. The storage has the maximum payload size and
+and max-variant union storage. [Plan288](288-wide-tagged-storage.md) groups
+large, suitably aligned storage into vectors of eight individual byte lanes,
+including at exported boundaries. The storage has the maximum payload size and
 alignment; construction writes only the active payload, and projection and Drop
 switch on the tag before accessing it. Inactive bytes and padding are
 unspecified and unobservable. Unit and other zero-sized, Drop-free payloads
