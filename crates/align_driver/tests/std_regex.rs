@@ -616,6 +616,8 @@ fn loop_search_selects_only_stable_owned_input() {
     let loop_local = rewrite(LOOP_SEARCH, "text := input.clone()", "");
     for (src, eligible) in [
         (LOOP_SEARCH.to_owned(), true),
+        (rewrite(LOOP_SEARCH, "total = total", "if m.start != start || m.end != start + 1 { return -3 }\n    total = total"), true),
+        (rewrite(LOOP_SEARCH, "start = m.end", "print(m.start)\n    start = m.end"), false),
         (rewrite(&owned, "scan(text: string)", "scan(borrow text: string)"), false),
         (owned, true),
         (rewrite(LOOP_SEARCH, "text := input.clone()", "text := input"), false),
@@ -652,25 +654,101 @@ fn loop_search_proof_rejects_changed_mir() {
         Stmt::Let(id, Rvalue::RegexFind { text, .. }) => Some((*id, text)),
         _ => None,
     }).unwrap();
-    assert!(reusable_input(f, text, result));
+    let reusable = |function: &align_mir::Function| reusable_input(function, &mir.structs, text, result);
+    assert!(reusable(f));
     let Operand::Value(view) = text else { panic!("expected SSA input") };
     let (index, stmt) = f.blocks.iter().enumerate().find_map(|(i, b)| {
         b.stmts.iter().find(|s| matches!(s, Stmt::Let(v, _) if v == view)).map(|s| (i, s))
     }).unwrap();
     let mut duplicate = f.clone();
     duplicate.blocks[index].stmts.push(stmt.clone());
-    assert!(!reusable_input(&duplicate, text, result));
+    assert!(!reusable(&duplicate));
 
     let mut wrong_type = f.clone();
     let Stmt::Let(_, Rvalue::Use(Operand::Value(owner))) = stmt else { panic!("expected owned input") };
     wrong_type.value_tys[*owner as usize] = align_sema::Ty::Str;
-    assert!(!reusable_input(&wrong_type, text, result));
+    assert!(!reusable(&wrong_type));
 
     let mut cycle = f.clone();
     let id = cycle.blocks[index].id;
     let Term::Goto(next) = cycle.blocks[index].term else { panic!("expected preheader") };
     cycle.blocks[index].term = Term::Branch(Operand::Const(align_mir::Const::Bool(false)), id, next);
-    assert!(!reusable_input(&cycle, text, result));
+    assert!(!reusable(&cycle));
+
+    // A store in a different block of the cycle must also target local storage.
+    let (tail, slot) = f.blocks.iter().enumerate().find_map(|(i, b)| {
+        b.stmts.iter().find_map(|s| match s {
+            Stmt::Store(slot, _) if b.id != id && matches!(f.slots[*slot as usize], align_sema::Ty::Int(_)) => Some((i, *slot)),
+            _ => None,
+        })
+    }).unwrap();
+    let mut param = f.clone();
+    param.params.push(slot);
+    assert!(!reusable(&param));
+
+    // Validate every output slot, even for another search between visits.
+    let mut other = f.clone();
+    let mut search = f.blocks.iter().flat_map(|b| &b.stmts).find_map(|s| match s {
+        Stmt::Let(v, rv) if *v == result => Some(rv.clone()),
+        _ => None,
+    }).unwrap();
+    let Rvalue::RegexFind { out, .. } = &mut search else { panic!("expected search") };
+    let span = f.slots[*out as usize];
+    *out = u32::try_from(other.slots.len()).unwrap();
+    let output = *out;
+    other.slots.push(span);
+    let second = u32::try_from(other.value_tys.len()).unwrap();
+    other.value_tys.push(f.value_tys[result as usize]);
+    other.blocks[tail].stmts.push(Stmt::Let(second, search));
+    assert!(reusable(&other));
+    other.params.push(output);
+    assert!(!reusable(&other));
+    other.params.pop();
+    other.slots[output as usize] = align_sema::Ty::Bool;
+    assert!(!reusable(&other));
+}
+
+#[test]
+fn loop_search_rechecks_after_aliasing_pointer_store() {
+    use align_mir::{Const, Operand, Rvalue, Stmt};
+    use align_sema::{IntTy, Scalar, Ty};
+
+    if !backend_available() {
+        return;
+    }
+    let mut sm = SourceMap::new();
+    let checked = check(&mut sm, "regex-alias", LOOP_SEARCH);
+    let mut mir = lower_to_mir(&checked.hir);
+    let f = mir.fns.iter_mut().find(|f| f.name.as_str() == "scan").unwrap();
+    let (site, pos, view) = f.blocks.iter().enumerate().find_map(|(i, b)| {
+        b.stmts.iter().enumerate().find_map(|(j, s)| match s {
+            Stmt::Let(_, Rvalue::RegexFind { text: Operand::Value(v), .. }) => Some((i, j, *v)),
+            _ => None,
+        })
+    }).unwrap();
+    // Create an alias in the preheader. Only the pointer store is on a
+    // repeat path, and it changes the input without changing the descriptor.
+    let byte = IntTy { bits: 8, signed: false };
+    let slice = u32::try_from(f.value_tys.len()).unwrap();
+    f.value_tys.push(Ty::Slice(Scalar::Int(byte)));
+    let ptr = u32::try_from(f.value_tys.len()).unwrap();
+    f.value_tys.push(Ty::Box(Scalar::Int(byte)));
+    let pre = f.blocks.iter_mut().find(|b| b.stmts.iter().any(|s| matches!(s, Stmt::Let(v, _) if *v == view))).unwrap();
+    pre.stmts.push(Stmt::Let(slice, Rvalue::Use(Operand::Value(view))));
+    pre.stmts.push(Stmt::Let(ptr, Rvalue::SlicePtr(Operand::Value(slice))));
+    for at in [pos, pos + 1] {
+        let mut changed = mir.clone();
+        let f = changed.fns.iter_mut().find(|f| f.name.as_str() == "scan").unwrap();
+        f.blocks[site].stmts.insert(at, Stmt::PtrStore(
+            Operand::Value(ptr),
+            Operand::Const(Const::Int(0, Ty::Int(IntTy { bits: 64, signed: true }))),
+            Operand::Const(Const::Int(255, Ty::Int(byte))),
+        ));
+        let ir = emit_llvm_ir(&changed, BuildTarget::Baseline, Profile::Release, false, &[], false)
+            .expect("aliased loop search IR");
+        assert!(ir.contains("call i32 @align_rt_regex_find("));
+        assert!(!ir.contains("call i32 @align_rt_regex_find_loop("));
+    }
 }
 
 #[test]

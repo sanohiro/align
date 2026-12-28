@@ -952,7 +952,7 @@ nested progress remain pinned.
 
 - ~~Fuse wrapping-integer `par_map(...).sum()` and eliminate its full intermediate array.~~
   **SHIPPED 2026-07-26; expanded to direct `chunks` sources 2026-07-27.**
-  See §7.4 for staged integer sums and §7.5 for virtual chunk headers.
+  See §7.4 for staged integer sums and §7.6 for virtual chunk headers.
 - ~~Require every callable prior stage in a parallelized `ArrayParMap` to be Pure, then parallelize
   length-preserving staged pipelines.~~ **SHIPPED 2026-07-27 (primitive-scalar and AoS map,
   projection, filter, and recognised invariant string-filter slices).** Count/prefix/scatter

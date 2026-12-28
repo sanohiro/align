@@ -1,5 +1,6 @@
 use std::fmt;
 
+use align_sema::{Scalar, Ty};
 use crate::{CanonicalCodecError, CanonicalFnAbi, CanonicalTy, ProgramCall, RuntimeKey};
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -376,6 +377,39 @@ fn validate_call(value: &ProgramCall) -> Result<(), CanonicalCodecError> {
     }
 }
 
+/// Check the record-local element chain in both codec directions. The declaration registry
+/// owns callable signatures. Only staged reductions require an integer source and each
+/// filter preserves its input type, while maps may change integer width or signedness.
+fn valid_reduction_chain(value: &ParallelGeneratedId) -> bool {
+    if !matches!(value.terminal_output.definition_free_root(), Some(Ty::Int(_))) {
+        return false;
+    }
+    if value.stages.is_empty() {
+        return true;
+    }
+    let Some(Ty::Slice(Scalar::Int(elem)) | Ty::DynArray(Scalar::Int(elem))) =
+        value.source.definition_free_root()
+    else {
+        return false;
+    };
+    let mut current = Ty::Int(elem);
+    for stage in &value.stages {
+        let (input, output) = match stage {
+            ParallelStageId::Map { input, output, .. } => (input, output),
+            ParallelStageId::Filter { input, output, .. } if input == output => (input, output),
+            _ => return false,
+        };
+        if input.definition_free_root() != Some(current) {
+            return false;
+        }
+        let Some(next @ Ty::Int(_)) = output.definition_free_root() else {
+            return false;
+        };
+        current = next;
+    }
+    value.terminal_input.definition_free_root() == Some(current)
+}
+
 fn validate_parallel(value: &ParallelGeneratedId) -> Result<(), CanonicalCodecError> {
     validate_call(&value.terminal)?;
     checked_count(value.terminal_captures.len())?;
@@ -390,9 +424,7 @@ fn validate_parallel(value: &ParallelGeneratedId) -> Result<(), CanonicalCodecEr
     });
     let mode_valid = match value.mode {
         ParallelKernelMode::Materialize => !has_filter,
-        ParallelKernelMode::Reduce => value.stages.iter().all(|stage| {
-            matches!(stage, ParallelStageId::Map { .. } | ParallelStageId::Filter { .. })
-        }),
+        ParallelKernelMode::Reduce => valid_reduction_chain(value),
         ParallelKernelMode::FilterCount | ParallelKernelMode::FilterScatter => has_filter,
     };
     if !mode_valid || !matches!(value.work_weight, 1 | 2 | 4) {
@@ -676,6 +708,17 @@ mod tests {
         bytes.into()
     }
 
+    fn reject_reduction(value: ParallelGeneratedId) {
+        // Bypass the public encoder's semantic check to exercise the decoder independently.
+        let mut wire = vec![2, 3];
+        assert_eq!(encode_parallel(&mut wire, &value), Ok(()));
+        assert_eq!(GeneratedId::decode(&wire), Err(CanonicalCodecError::InvalidGraph));
+        assert_eq!(
+            GeneratedId::Parallel(value).to_canonical_bytes(),
+            Err(CanonicalCodecError::InvalidGraph)
+        );
+    }
+
     #[test]
     fn generated_identity_codec() {
         let unit = ty("030000000038");
@@ -816,13 +859,66 @@ mod tests {
                 field: 4,
             },
         ];
-        for excluded in &stages[2..] {
-            sum.stages = vec![excluded.clone()];
-            assert_eq!(
-                GeneratedId::Parallel(sum.clone()).to_canonical_bytes(),
-                Err(CanonicalCodecError::InvalidGraph)
-            );
+        // Non-integer Map and Filter are just as invalid for Reduce as field/string stages.
+        for excluded in &stages {
+            reject_reduction(ParallelGeneratedId {
+                stages: vec![excluded.clone()],
+                ..sum.clone()
+            });
         }
+        let u8_ty = ty("0300000000000008");
+        for invalid in [bool_ty.clone(), u8_ty.clone()] {
+            reject_reduction(ParallelGeneratedId {
+                terminal_input: invalid.clone(),
+                ..sum.clone()
+            });
+            // Keep all adjacent types consistent while breaking only filter preservation.
+            let mut changed = sum.clone();
+            let Some(ParallelStageId::Filter { output, .. }) = changed.stages.last_mut() else {
+                panic!("missing filter fixture")
+            };
+            *output = invalid.clone();
+            changed.terminal_input = invalid.clone();
+            reject_reduction(changed);
+            // Keep the filter consistent but disconnect its input from the map.
+            let mut disconnected = sum.clone();
+            let Some(ParallelStageId::Map { output, .. }) = disconnected.stages.first_mut() else {
+                panic!("missing map fixture")
+            };
+            *output = invalid;
+            reject_reduction(disconnected);
+        }
+        reject_reduction(ParallelGeneratedId {
+            source: ty("03000000000d02"),
+            ..sum.clone()
+        });
+        reject_reduction(ParallelGeneratedId {
+            terminal_output: bool_ty.clone(),
+            ..sum.clone()
+        });
+        let mut bool_input = ParallelGeneratedId {
+            source: ty("03000000000d02"),
+            terminal_input: bool_ty.clone(),
+            terminal_abi: abi("0101000000000300000000020300000000000140000000"),
+            stages: vec![],
+            ..sum.clone()
+        };
+        // Direct reductions may still map non-integer inputs to integers.
+        roundtrip(GeneratedId::Parallel(bool_input.clone()));
+        bool_input.terminal_output = bool_ty.clone();
+        reject_reduction(bool_input);
+        let mut narrow = sum.clone();
+        narrow.source = ty("030000000010000140");
+        narrow.stages = vec![ParallelStageId::Map {
+            target: call("narrow"),
+            abi: abi("01010000000003000000000001400300000000000008000000"),
+            input: i64_ty.clone(),
+            output: u8_ty.clone(),
+            captures: vec![],
+        }];
+        narrow.terminal_input = u8_ty;
+        narrow.terminal_abi = abi("01010000000003000000000000080300000000000140000000");
+        roundtrip(GeneratedId::Parallel(narrow));
         for mode in [
             ParallelKernelMode::FilterCount,
             ParallelKernelMode::FilterScatter,

@@ -18898,7 +18898,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 let (tp, tl) = self.split_str(text)?;
                 let sv = self.operand(start)?;
                 let out_ptr = self.slots[out];
-                let call = if align_mir::regex_loop::reusable_input(self.f, text, result_id) {
+                let call = if align_mir::regex_loop::reusable_input(self.f, self.structs, text, result_id) {
                     // A separate byte per site and invocation. Insert its initialization
                     // next to the alloca, never at the call inside the loop.
                     let byte = self.ctx.i8_type();

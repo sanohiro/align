@@ -1060,6 +1060,16 @@ impl CanonicalTy {
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }
+
+    /// A validated type without definitions has no table-local references. Read its root
+    /// directly with the canonical decoder, without rebuilding a program or allocating.
+    pub(super) fn definition_free_root(&self) -> Option<Ty> {
+        let mut cursor = DecodeCursor::new(self.as_bytes());
+        if cursor.type_node_count().ok()? != 0 {
+            return None;
+        }
+        decode_ty(&mut cursor).ok()
+    }
 }
 
 impl CanonicalFnAbi {
@@ -1219,6 +1229,13 @@ impl<'a> DecodeCursor<'a> {
         Ok(count)
     }
 
+    fn type_node_count(&mut self) -> Result<usize, CanonicalCodecError> {
+        if self.byte()? != 3 {
+            return Err(CanonicalCodecError::UnsupportedVersion);
+        }
+        self.count(1)
+    }
+
     fn text(&mut self) -> Result<String, CanonicalCodecError> {
         let len = self.count(1)?;
         let end = self
@@ -1256,10 +1273,7 @@ enum DecodedNode {
 
 pub(super) fn canonical_type_record_len(bytes: &[u8]) -> Result<usize, CanonicalCodecError> {
     let mut cursor = DecodeCursor::new(bytes);
-    if cursor.byte()? != 3 {
-        return Err(CanonicalCodecError::UnsupportedVersion);
-    }
-    let node_count = cursor.count(1)?;
+    let node_count = cursor.type_node_count()?;
     let mut nodes = Vec::with_capacity(node_count.min(1024));
     for _ in 0..node_count {
         nodes.push(decode_node(&mut cursor)?);
