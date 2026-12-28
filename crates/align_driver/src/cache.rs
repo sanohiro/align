@@ -536,7 +536,7 @@ impl CacheContext {
     pub(crate) fn lookup_unit(
         &self,
         key: &crate::unit_cache::UnitKey,
-        source_len: usize,
+        validate: &mut dyn FnMut(&[crate::unit_cache::CachedDiagnostic]) -> bool,
     ) -> crate::unit_cache::UnitLookup {
         let Some(primary) = self.root() else {
             return crate::unit_cache::UnitLookup::Miss { reason: None };
@@ -546,13 +546,13 @@ impl CacheContext {
                 reason: Some(FirstDiff::CorruptEntry),
             };
         }
-        match crate::unit_cache::lookup(primary, key, source_len) {
+        match crate::unit_cache::lookup(primary, key, validate) {
             hit @ crate::unit_cache::UnitLookup::Hit(_) => hit,
             crate::unit_cache::UnitLookup::Miss {
                 reason: primary_reason,
             } => match self.packaged_root() {
                 Some(packaged) => {
-                    match crate::unit_cache::lookup_packaged(packaged, primary, key, source_len) {
+                    match crate::unit_cache::lookup_packaged(packaged, primary, key, validate) {
                         hit @ crate::unit_cache::UnitLookup::Hit(_) => hit,
                         crate::unit_cache::UnitLookup::Miss {
                             reason: packaged_reason,

@@ -61,7 +61,7 @@ pub const UNIT_KEY_FORMAT_VERSION: u32 = 1;
 
 /// The unit manifest wire-format version. Bump on ANY change to the encoded byte layout; an old
 /// manifest then fails closed on decode (a clean miss, its bytes unreferenced).
-const UNIT_MANIFEST_FORMAT_VERSION: u32 = 2;
+const UNIT_MANIFEST_FORMAT_VERSION: u32 = 3;
 
 /// The manifest phase discriminator, disjoint from `cache.rs`'s `PHASE_TAG_PRELINK` (1) and
 /// `PHASE_TAG_BACKEND` (2), so a unit manifest can never be mis-decoded as a ThinLTO one even under
@@ -178,6 +178,15 @@ pub struct UnitKey {
 }
 
 impl UnitKey {
+    /// Recover the exact interface order from when the importing unit
+    /// was resolved, even if a missing summary became available later.
+    pub(crate) fn present_dependencies(&self) -> Vec<(String, Hash128)> {
+        self.deps.iter().filter_map(|dep| match dep.state {
+            DepState::Missing => None,
+            DepState::Present { interface_hash, .. } => Some((dep.module.clone(), interface_hash)),
+        }).collect()
+    }
+
     /// The full-key digest → the `actions/unit/<digest>` path.
     pub fn full_digest(&self) -> Hash128 {
         let mut w = Writer::new();
@@ -235,10 +244,18 @@ fn first_diff(stored: &UnitKey, current: &UnitKey) -> FirstDiff {
 
 // ---- value ----------------------------------------------------------------------------------
 
-/// One replayable diagnostic: everything but the `FileId`, which the replaying walk supplies from
-/// its own `loaded[i].fid`.
+/// Stable location within this unit's input. Interface ordinals count
+/// present dependencies in the order passed to sema, starting at zero.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DiagnosticOrigin {
+    Unit,
+    Interface { ordinal: u32, source_digest: Hash128 },
+}
+
+/// One emission. Only the current walk can supply a file id.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct CachedDiagnostic {
+    pub origin: DiagnosticOrigin,
     pub severity: align_diag::Severity,
     pub message: String,
     pub lo: u32,
@@ -264,30 +281,6 @@ pub struct UnitEntry {
     /// declares an FFI library and uses no gated builtin has a non-empty `link_libs` and an empty
     /// `capabilities`. Re-deriving would silently drop that unit's `-l` flag.
     pub link_libs: Vec<crate::NativeLibrary>,
-}
-
-/// Every diagnostic in replayable form, or `None` when this unit must not be retained.
-///
-/// A span in another file — a synthesized `<interface:…>` pseudo-file, or the `Span::new(0, 0, 0)`
-/// placeholder the walk's internal-error paths use — cannot be reattached correctly in another
-/// walk, where that id denotes a different file. `unit_file` must always be the caller-space id
-/// `load_units` assigned (`loaded[i].fid`), never an id derived locally.
-pub fn replayable_diagnostics(
-    diags: &align_diag::Diagnostics,
-    unit_file: align_span::FileId,
-) -> Option<Vec<CachedDiagnostic>> {
-    diags
-        .iter()
-        .map(|diagnostic| {
-            let span = diagnostic.span.filter(|span| span.file == unit_file)?;
-            Some(CachedDiagnostic {
-                severity: diagnostic.severity,
-                message: diagnostic.message.clone(),
-                lo: span.lo,
-                hi: span.hi,
-            })
-        })
-        .collect()
 }
 
 // ---- codec ----------------------------------------------------------------------------------
@@ -392,6 +385,14 @@ fn write_value(w: &mut Writer, entry: &UnitEntry) {
     for diagnostic in &entry.diagnostics {
         w.u8(severity_tag(diagnostic.severity));
         w.str(&diagnostic.message);
+        match diagnostic.origin {
+            DiagnosticOrigin::Unit => w.u8(0),
+            DiagnosticOrigin::Interface { ordinal, source_digest } => {
+                w.u8(1);
+                w.u32(ordinal);
+                w.h128(source_digest);
+            }
+        }
         w.u32(diagnostic.lo);
         w.u32(diagnostic.hi);
     }
@@ -415,7 +416,13 @@ fn read_value(r: &mut Reader<'_>) -> Result<UnitEntry, CacheDecodeError> {
             1 => align_diag::Severity::Warning,
             tag => return Err(CacheDecodeError::BadTag { what: "severity", tag }),
         };
-        Ok(CachedDiagnostic { severity, message: r.str()?, lo: r.u32()?, hi: r.u32()? })
+        let message = r.str()?;
+        let origin = match r.u8()? {
+            0 => DiagnosticOrigin::Unit,
+            1 => DiagnosticOrigin::Interface { ordinal: r.u32()?, source_digest: r.h128()? },
+            tag => return Err(CacheDecodeError::BadTag { what: "diagnostic origin", tag }),
+        };
+        Ok(CachedDiagnostic { origin, severity, message, lo: r.u32()?, hi: r.u32()? })
     })?;
     let link_libs = r.seq(|r| match r.u8()? {
         0 => Ok(crate::NativeLibrary::System(r.str()?)),
@@ -601,11 +608,14 @@ pub enum UnitLookup {
 /// unlinked and reported as [`FirstDiff::CorruptEntry`], while a foreign or version-skewed one is a
 /// clean miss that leaves the bytes alone.
 ///
-/// `source_len` bounds the replayed diagnostic spans: the key already pins the source by digest, so
-/// an out-of-range offset here is damage, not skew (a corrupted manifest is not bound by the key).
-/// Rejecting it is what keeps a later `format_diagnostics` from slicing past end-of-file.
-pub fn lookup(root: &Path, key: &UnitKey, source_len: usize) -> UnitLookup {
-    lookup_authorized_with_policy(root, root, key, source_len, ReadPolicy::Writable, || {})
+/// Check every span against the current unit or its exact rendered interface
+/// before authorizing reuse. The check does not publish diagnostics or file ids.
+pub(crate) fn lookup(
+    root: &Path,
+    key: &UnitKey,
+    validate: &mut dyn FnMut(&[CachedDiagnostic]) -> bool,
+) -> UnitLookup {
+    lookup_authorized_with_policy(root, root, key, validate, ReadPolicy::Writable, || {})
 }
 
 /// Immutable packaged-cache lookup. It uses the identical decoder and validation order as the
@@ -614,9 +624,9 @@ pub(crate) fn lookup_packaged(
     root: &Path,
     rejection_root: &Path,
     key: &UnitKey,
-    source_len: usize,
+    validate: &mut dyn FnMut(&[CachedDiagnostic]) -> bool,
 ) -> UnitLookup {
-    lookup_authorized_with_policy(root, rejection_root, key, source_len, ReadPolicy::Packaged, || {})
+    lookup_authorized_with_policy(root, rejection_root, key, validate, ReadPolicy::Packaged, || {})
 }
 
 /// Linearize a successfully decoded primary or packaged hit against rejection. The caller performs
@@ -642,11 +652,11 @@ fn lookup_authorized_with_policy(
     root: &Path,
     rejection_root: &Path,
     key: &UnitKey,
-    source_len: usize,
+    validate: &mut dyn FnMut(&[CachedDiagnostic]) -> bool,
     policy: ReadPolicy,
     before_authorize: impl FnOnce(),
 ) -> UnitLookup {
-    let candidate = lookup_with_policy(root, key, source_len, policy);
+    let candidate = lookup_with_policy(root, key, validate, policy);
     before_authorize();
     authorize_lookup(rejection_root, key, candidate)
 }
@@ -654,7 +664,7 @@ fn lookup_authorized_with_policy(
 fn lookup_with_policy(
     root: &Path,
     key: &UnitKey,
-    source_len: usize,
+    validate: &mut dyn FnMut(&[CachedDiagnostic]) -> bool,
     policy: ReadPolicy,
 ) -> UnitLookup {
     let path = action_path(root, key.full_digest());
@@ -686,11 +696,7 @@ fn lookup_with_policy(
             else {
                 return corrupt(&path, policy);
             };
-            if entry
-                .diagnostics
-                .iter()
-                .any(|d| d.lo > d.hi || d.hi as usize > source_len)
-            {
+            if !validate(&entry.diagnostics) {
                 return corrupt(&path, policy);
             }
             UnitLookup::Hit(Box::new(UnitHit { entry, summary }))
@@ -842,6 +848,7 @@ mod tests {
         UnitEntry {
             summary_bytes: vec![1, 2, 3, 4],
             diagnostics: vec![CachedDiagnostic {
+                origin: DiagnosticOrigin::Unit,
                 severity: align_diag::Severity::Warning,
                 message: "lossy conversion".to_string(),
                 lo: 7,
@@ -884,7 +891,7 @@ mod tests {
     /// together. The 16-byte trailer is by definition `Hash128` OF the preceding value region, so it
     /// is checked as that rule rather than as a magic constant.
     const GOLDEN_PREFIX_HEX: &str = concat!(
-        "02000000",                         // manifest_format_version = 2 (u32 LE)
+        "03000000",                         // manifest_format_version = 3 (u32 LE)
         "03",                               // phase_tag = 3
         // -- key region --
         "01000000",                         // key_format_version = 1
@@ -907,10 +914,15 @@ mod tests {
         "1e000000000000001f00000000000000",                           //   closure_digest 30/31
         // -- value region --
         "0400000001020304",                 // summary_bytes = [1,2,3,4]
-        "01000000",                         // diagnostics: 1
+        "02000000",                         // diagnostics: 2
         "01",                               // severity = 1 (Warning)
         "100000006c6f73737920636f6e76657273696f6e",                   // "lossy conversion"
+        "00",                               // real unit
         "07000000", "0b000000",             // lo = 7, hi = 11
+        "01", "03000000610062",              // Warning, "a\0b"
+        "01", "00000000",                   // first present dependency
+        "28000000000000002900000000000000", // rendered digest 40/41
+        "0c000000", "0c000000",             // zero-width span
         "02000000", "00", "0700000073716c69746533", "01",              // System("sqlite3"), Blake3Provider
     );
 
@@ -947,10 +959,20 @@ mod tests {
         UnitEntry {
             summary_bytes: vec![1, 2, 3, 4],
             diagnostics: vec![CachedDiagnostic {
+                origin: DiagnosticOrigin::Unit,
                 severity: align_diag::Severity::Warning,
                 message: "lossy conversion".to_string(),
                 lo: 7,
                 hi: 11,
+            }, CachedDiagnostic {
+                origin: DiagnosticOrigin::Interface {
+                    ordinal: 0,
+                    source_digest: Hash128 { lo: 40, hi: 41 },
+                },
+                severity: align_diag::Severity::Warning,
+                message: "a\0b".to_string(),
+                lo: 12,
+                hi: 12,
             }],
             link_libs: vec![crate::NativeLibrary::from("sqlite3"), crate::NativeLibrary::Blake3Provider],
         }
@@ -1028,8 +1050,15 @@ mod tests {
                 closure_digest: Hash128 { lo: 30, hi: 31 },
             }
         );
+        assert_eq!(key.present_dependencies(), vec![("pkg.db.sqlite".to_string(), Hash128 { lo: 20, hi: 21 })]);
         assert_eq!(entry.summary_bytes, vec![1, 2, 3, 4]);
-        assert_eq!(entry.diagnostics.len(), 1);
+        assert_eq!(entry.diagnostics.len(), 2);
+        assert_eq!(entry.diagnostics[0].origin, DiagnosticOrigin::Unit);
+        assert_eq!(entry.diagnostics[1].origin, DiagnosticOrigin::Interface {
+            ordinal: 0, source_digest: Hash128 { lo: 40, hi: 41 },
+        });
+        assert_eq!(entry.diagnostics[1].message, "a\0b");
+        assert_eq!((entry.diagnostics[1].lo, entry.diagnostics[1].hi), (12, 12));
         assert_eq!(entry.diagnostics[0].severity, align_diag::Severity::Warning);
         assert_eq!(entry.diagnostics[0].message, "lossy conversion");
         assert_eq!(entry.diagnostics[0].lo, 7);
@@ -1037,6 +1066,17 @@ mod tests {
         assert_eq!(entry.link_libs, vec![crate::NativeLibrary::from("sqlite3"), crate::NativeLibrary::Blake3Provider]);
         // And it is the same value the round-trip test builds.
         assert_eq!((key, entry), (golden_key(), golden_entry()));
+    }
+
+    #[test]
+    fn reject_unknown_diagnostic_origin_and_old_layout() {
+        // Empty summary, one warning, empty message, origin tag 2.
+        let value = from_hex("0000000001000000010000000002");
+        assert!(matches!(read_value(&mut Reader::new(&value)),
+            Err(CacheDecodeError::BadTag { what: "diagnostic origin", tag: 2 })));
+        let mut old = serialize_manifest(&sample_key(), &sample_entry());
+        old[..4].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(deserialize_manifest(&old, &sample_key()), Err(CacheDecodeError::UnknownVersion(2)));
     }
 
     #[test]
@@ -1080,7 +1120,7 @@ mod tests {
             .unwrap();
 
         assert!(matches!(
-            lookup_packaged(&root, &root, &key, 0),
+            lookup_packaged(&root, &root, &key, &mut |d| d.is_empty()),
             UnitLookup::Miss {
                 reason: Some(FirstDiff::NoPriorEntry)
             }
@@ -1151,7 +1191,7 @@ mod tests {
                         &lookup_root,
                         &rejection_root,
                         &key,
-                        usize::MAX,
+                        &mut |d| d.is_empty(),
                         policy,
                         || reject(&callback_root, &callback_key),
                     ),

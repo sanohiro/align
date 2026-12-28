@@ -547,8 +547,8 @@ load-bearing:
   diagnostic-silent units, which excluded exactly the expensive modules — `pkg.db` and friends emit
   sixteen `lossy conversion` warnings — and left the per-unit memo nearly useless. A per-unit
   diagnostic is stored WITHOUT its `FileId` (a walk-local index) and reattached to the replaying
-  walk's own unit file; a unit with any diagnostic that does not point into its own source is not
-  retained at all. A whole-program diagnostic keeps its id verbatim, because that memo is used only
+  walk's real file or a registered dependency interface as specified in §6.7.
+  A whole-program diagnostic keeps its id verbatim, because that memo is used only
   under the canonical `unit i owns FileId i` assignment that a fresh `SourceMap` produces, and the
   key pins the ordered unit list.
 - **Anything that touches the project root stays uncached.** A unit owning L5c static descriptors
@@ -668,7 +668,7 @@ order not to check that unit again:
 ```text
 summary_bytes   align_interface::serialize(&InterfaceSummary) — carries interface_hash AND
                 impl_hash, so the codegen key can be built WITHOUT the MIR
-diagnostics     the unit's own diagnostics, FileId removed, replayed on a hit
+diagnostics     ordered warnings with stable source origins and offsets, replayed on a hit
 link_libs       the unit MIR's link_libs
 ```
 
@@ -681,7 +681,7 @@ later needs its MIR, that ONE unit is rehydrated and the result verified against
 `summary.capabilities`: `align_mir::lower_program` builds it as the user-declared
 `extern "C" link("name")` libraries (validated in sema) followed by the capability-derived ones, so
 a unit that declares an FFI library and uses no gated builtin has a non-empty `link_libs` and an
-empty `capabilities`. Manifest version 2 encodes the ordered link list with a little-endian u32 count. Each entry has a one-byte tag. Tag 0 carries the usual length-prefixed UTF-8 system name and tag 1 carries the compiler-selected BLAKE3 provider with no payload. The two origins stay distinct on a hit. Unknown or incomplete entries fail decoding.
+empty `capabilities`. Manifest version 3 encodes the ordered link list with a little-endian u32 count. Each entry has a one-byte tag. Tag 0 carries the usual length-prefixed UTF-8 system name and tag 1 carries the compiler-selected BLAKE3 provider with no payload. The two origins stay distinct on a hit. Unknown or incomplete entries fail decoding.
 
 #### The key
 
@@ -732,6 +732,15 @@ One file = one manifest, at `actions/unit/<full-digest>` with a byte-identical s
 new environment variable, no second identity gate, no schema bump — the two subtrees are disjoint
 and every key carries K2.
 
+[Plan 290](290-interface-diagnostics.md) version 3 encodes diagnostic origins.
+After the summary bytes a u32 count precedes the ordered warnings. Each
+contains a u8 severity, length-prefixed UTF-8 message, u8 origin tag and
+its payload, then u32 lo and hi byte offsets. Tag 0 names the real unit
+with no payload. Tag 1 stores the u32 ordinal among **present** dependencies
+in key order, starting at zero, followed by Hash128 of the exact rendered
+UTF-8 source. Use the existing little-endian scalar codec. Unknown tags
+reject and earlier versions miss. The entire vector is in the value digest.
+
 Decoding order is fixed, first failure wins, and the **key comparison precedes every semantic
 check** (as `cache::try_hit` already does), because a manifest that does not belong to this key is
 not evidence of damage and must not unlink anything:
@@ -745,7 +754,8 @@ not evidence of damage and must not unlink anything:
 6  value_digest over the exact value byte range            -> CorruptEntry
 7  no trailing bytes
 8  summary_bytes decode via align_interface::deserialize   -> CorruptEntry
-9  every diagnostic: lo <= hi AND hi <= source length      -> CorruptEntry
+9  warnings only, valid origins, exact interface digests,
+   lo <= hi within that source at UTF-8 boundaries          -> CorruptEntry
 ```
 
 **Why `value_digest` is required.** The key covers none of the summary, diagnostics, or link
@@ -775,8 +785,10 @@ single step between the phases, materializing only those units that are both reu
 MISS. Serially, on the calling thread: sema is not audited for concurrent use, and on the common
 all-hit build there is nothing to materialize at all.
 
-Ordering with the memo: the disk lookup runs on the DIGEST path, before anything is rendered or
-parsed, so it is consulted on every fresh walk. A memo hit still PUBLISHES when the disk stage
+The disk lookup precedes the memo on every fresh walk. Only validation of
+a referenced diagnostic origin needs a rendering on the hit path. It uses
+the named dependency's own closure and no parser. A later actual check
+parses this text once. A memo hit still PUBLISHES when the disk stage
 missed — the memo answers "this process already computed this unit", which says nothing about
 whether the persistent store has it (the earlier computation may have been a reuse-forbidden walk,
 or against a different root).
@@ -803,22 +815,25 @@ the build closed instead of miscompiling.
 
 #### The `FileId` axis
 
-`load_units` tokenizes every unit against the CALLER's `SourceMap` and registers all `N` of them
-before anything else, so:
+The caller may already have files. Never match on filename spelling.
 
 ```text
-F-1  a retained AST's spans are caller-space, and rehydration reuses those exact ASTs
-F-2  real units occupy exactly 0..N; every <interface:…> pseudo-file lands at >= N. The
-     rehydration map is therefore SEEDED with the same N files in file-id order — a fresh map
-     would hand the first pseudo-file id 0, which caller-side denotes unit 0, and the own-file
-     diagnostic filter would accept a pseudo-file span as the unit's own
-F-3  the filter target is ALWAYS loaded[i].fid, on the publish, replay, and verification paths
-F-4  divergence between the two maps is confined to ids >= N, which no retained artifact, no
-     published diagnostic, and no MIR references
+F-1  load_units registers all real units in the caller's SourceMap. Preserve
+     each AST's exact id. For a fresh map the N real files occupy 0..N.
+F-2  Rendered interfaces acquire distinct ids after the real units.
+     Validate the complete candidate before registration or emission.
+     A rejected candidate can leave only independently rendered text.
+F-3  Only the current real unit and genuine rendered files in the ordered
+     present dependency list can supply origins. The disk, memo and
+     rehydration paths use that same order. Replay binds to current ids.
+F-4  Rehydration reuses all registered ids. Allocate any new private ids
+     starting after the entire caller map, including earlier renderings.
+     Compare normalized origins instead of these walk-local numbers.
 ```
 
-F-4's last clause holds because non-located lowering consumes no `SourceMap` at all — which is
-precisely why a located walk never reuses. That exclusion is a precondition, not a conservatism.
+Non-located lowering needs no source map. The next id is enough for a
+newly parsed interface and requires no second copy of the caller's files.
+Located walks continue to bypass reuse.
 
 #### Exclusions
 
@@ -827,7 +842,7 @@ precisely why a located walk never reuses. That exclusion is a precondition, not
 | a unit owning static descriptors | its result depends on files under the project root and on the metadata publication lock; a replay re-establishes neither | a later slice |
 | a `located` walk | located MIR depends on the walk's `SourceMap`, which the key does not cover, and it is the precondition above | never |
 | a unit with errors | a summary of an ill-typed unit is meaningless; dependents must see it absent | never |
-| non-replayable diagnostics | a span outside the unit's own file cannot be reattached in another walk | never |
+| non-replayable diagnostics | missing or invalid spans and files outside F-3 have no verified origin | never |
 | a closure member that failed to render | the unit was checked without it, and a later hit would skip the error the cold path reports | never |
 | `--thin-lto` | its prelink phase needs every unit's MIR, so reuse would rehydrate all of them | a later slice |
 | an unidentifiable compiler | the whole cache is already off (`compiler_build_id_available`) | never |
@@ -902,9 +917,9 @@ would fail for the changed defect.
 | P7 | key — schema/target | each component isolates | `first_diff_priority`, `slot_digest_ignores_diffable_components_and_tracks_the_core` |
 | P8 | cross-process reuse | a second PROCESS serves both units from disk | `a_second_process_reuses_the_first_process_frontend` |
 | P9 | hit == miss | unit order, canonical summary bytes (hence both hashes), and link libraries match a reuse-forbidden build — and the LINKED EXECUTABLE is byte-identical, with identical output | `a_reused_build_equals_a_cold_build`, `a_cold_build_and_an_all_hit_build_produce_the_same_executable` |
-| P10 | diagnostics | warnings replay verbatim, including rendered file and line | `warnings_replay_verbatim_and_exactly_once` |
+| P10 | diagnostics | warnings replay verbatim, including rendered file and line | `warnings_replay_verbatim_and_exactly_once`, `rendered_interface_warnings_survive_every_cache_path` |
 | P10b | exactly once | a hit followed by a rehydration emits them once | same |
-| P11 | span range | a span past end-of-source is `CorruptEntry`, not a panic | `an_out_of_range_diagnostic_span_is_rejected` |
+| P11 | span range | invalid source or span yields `CorruptEntry` | `an_out_of_range_diagnostic_span_is_rejected`, `invalid_interface_locations_never_replay_a_prefix` |
 | P12 | error paths | a failing unit is never published | `a_unit_that_fails_to_check_is_never_published` |
 | P13 | descriptor exclusion | a descriptor-owning unit is never published and never served, while its descriptor-free dependencies still are | `a_descriptor_owning_unit_is_never_cached` (the shipped `pkg.db` modules read read-only at run time, plus one real `pkg.db.query` descriptor); removing the guard makes it fail |
 | P14 | located exclusion | `build_per_unit_located` neither serves nor publishes | `a_located_walk_never_serves_or_publishes` |
