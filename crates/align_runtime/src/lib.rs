@@ -15922,13 +15922,75 @@ pub unsafe extern "C" fn align_rt_str_cmp(a: *const u8, alen: i64, b: *const u8,
     }
 }
 
+// Both positions cover the entire needle. For long inputs preserve
+// memmem's wider runtime dispatch on x86_64.
+#[inline]
+fn find_pair(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if hay.starts_with(needle) {
+        return Some(0);
+    }
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    {
+        #[cfg(target_arch = "aarch64")]
+        use memchr::arch::aarch64::neon::packedpair::Finder;
+        use memchr::arch::all::packedpair::Pair;
+        #[cfg(target_arch = "x86_64")]
+        use memchr::arch::x86_64::sse2::packedpair::Finder;
+
+        if (cfg!(target_arch = "aarch64") || hay.len() < 64)
+            && let Some(pair) = Pair::with_indices(needle, 0, 1)
+            && let Some(finder) = Finder::with_pair(needle, pair)
+            && hay.len() >= finder.min_haystack_len()
+        {
+            return finder.find(hay, needle);
+        }
+    }
+    if hay.len() < 64 {
+        hay.windows(2).position(|w| w == needle)
+    } else {
+        memchr::memmem::find(hay, needle)
+    }
+}
+
+// Eight adjacent starts per nine-byte window. Each lane sets its high
+// bit exactly when both bytes match. The low-bit mask prevents carries
+// between lanes, so a neighbouring lane cannot create a false last hit.
+#[inline]
+fn rfind_pair(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    if hay.len() < 9 {
+        return hay.windows(2).rposition(|w| w == needle);
+    }
+    if hay.ends_with(needle) {
+        return Some(hay.len() - 2);
+    }
+    let first = u64::from_ne_bytes([needle[0]; 8]);
+    let second = u64::from_ne_bytes([needle[1]; 8]);
+    let mut i = hay.len() - 9;
+    loop {
+        let a = u64::from_le_bytes(hay[i..i + 8].try_into().ok()?);
+        let b = u64::from_le_bytes(hay[i + 1..i + 9].try_into().ok()?);
+        let diff = (a ^ first) | (b ^ second);
+        let matches = !(((diff & LOW) + LOW) | diff | LOW);
+        if matches != 0 {
+            let skipped = usize::try_from(matches.leading_zeros() / 8).ok()?;
+            return Some(i + 7 - skipped);
+        }
+        if i == 0 {
+            return None;
+        }
+        // A final overlapping window stays within the input.
+        i = i.saturating_sub(8);
+    }
+}
+
 // Avoid memmem's rolling hash below its 64-byte cutoff for tiny needles.
 // Dispatch on the normalized slice so an absent range stays empty.
 #[inline]
 fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     match needle {
         [byte] => memchr::memchr(*byte, hay),
-        [_, _] if hay.len() < 64 => hay.windows(2).position(|w| w == needle),
+        [_, _] => find_pair(hay, needle),
         _ => memchr::memmem::find(hay, needle),
     }
 }
@@ -16074,7 +16136,7 @@ pub unsafe extern "C" fn align_rt_str_rfind(hptr: *const u8, hlen: i64, nptr: *c
     };
     let found = match needle {
         [byte] => memchr::memrchr(*byte, hay),
-        [_, _] if hay.len() < 64 => hay.windows(2).rposition(|w| w == needle),
+        [_, _] => rfind_pair(hay, needle),
         _ => memchr::memmem::rfind(hay, needle),
     };
     match found {
@@ -38674,7 +38736,7 @@ mod tests {
         check(b"a", b"a");
         check(b"a", b"b");
 
-        for len in [0, 1, 2, 3, 7, 8, 15, 16, 31, 32, 62, 63, 64, 65] {
+        for len in [0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 18, 31, 32, 33, 62, 63, 64, 65, 129] {
             let mut hay = vec![0; len];
             check(&hay, b"\xff");
             check(&hay, b"\0\0");
@@ -38684,6 +38746,19 @@ mod tests {
                 check(&hay, b"\0\xff");
                 check(&hay, b"\xff\0");
                 hay[i] = 0;
+            }
+        }
+
+        // Adjacent 0x01 differences must never borrow a match from
+        // the previous lane. Exercise both sides of the shared byte.
+        for len in 9..=34 {
+            let mut hay = vec![b'.'; len];
+            for start in 0..len - 1 {
+                hay[start..start + 2].fill(b'/');
+                check(&hay, b"//");
+                check(&hay, b"/.");
+                check(&hay, b"./");
+                hay[start..start + 2].fill(b'.');
             }
         }
 
