@@ -10244,14 +10244,12 @@ impl<'a> BodyValidator<'a> {
             }
             hir::ExprKind::HttpClientRequest { client, req, op } => {
                 use hir::HttpRequestOp;
-                let (receiver, output) = match op {
-                    HttpRequestOp::SubmitHttp2 => (Ty::Http2Streams, i64),
-                    HttpRequestOp::OpenHttp2 => (Ty::HttpClient, Ty::Http2Streams),
-                    HttpRequestOp::Request | HttpRequestOp::RequestHttp2 => (Ty::HttpClient, Ty::HttpResponse),
+                let (valid_receiver, output) = match op {
+                    HttpRequestOp::SubmitHttp2 => (self.exclusive_handle_place(context, client, Ty::Http2Streams), i64),
+                    HttpRequestOp::OpenHttp2 => (local(client, Ty::HttpClient), Ty::Http2Streams),
+                    HttpRequestOp::Request | HttpRequestOp::RequestHttp2 => (local(client, Ty::HttpClient), Ty::HttpResponse),
                 };
-                (local(client, receiver) && client.ty == receiver && req.ty == Ty::HttpRequest
-                    && (receiver != Ty::Http2Streams || self.exclusive_handle_place(context, client, receiver)))
-                    .then(|| result(output, &[client, req]))?
+                (valid_receiver && req.ty == Ty::HttpRequest).then(|| result(output, &[client, req]))?
             }
             hir::ExprKind::HttpClientRequestStream { client, req } => {
                 (local(client, Ty::HttpClient)

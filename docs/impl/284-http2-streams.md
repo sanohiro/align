@@ -67,6 +67,37 @@ HTTP/1 fallback, h2c, push, upload producer, implicit parallelism or worker.
   and coalesced input, exact fit, one byte short, asymmetric limits, unknown
   types and IDs, completed IDs, padding, continuation and terminal precedence.
 
+The common MIR operand traversal also checks the physical form of each
+borrowed argument. A raw Borrow or BorrowMut argument is the address of the
+caller's slot. Lowering binds it only by storing the argument in its own
+parameter slot at entry. Reading the value requires a load or a typed place.
+Check every statement and terminator, including nested inputs, because a
+well-typed alias can otherwise pass the same address to a native operation.
+ByValue and Out use the existing value ABI. Cleanup operands and borrowed
+places keep their existing checks. The whole-program and partition controls
+in `http_mir_gate_preserves_owner_identity_and_authority` replace every
+borrowed HTTP/2 operand directly and through an SSA alias. Borrow, replacement,
+projection and Out driver suites cover legal uses.
+
+The [XML producer proof](std-design/xml.md) authenticates the access of
+selected values. XML next and getter calls receive the reader handle, while
+the shared or exclusive ABI parameter holds its address. The XML owners
+retain direct ByValue inputs and exercise borrowed readers and a shared
+condition through typed loads. A negative case passes the borrowed address.
+The SoA decoder owner copies the loaded shared header, with a separate
+rejection for binding that address to the decoder's output slot. LLVM skips
+borrow bindings, so an address store alone could never perform this copy.
+Checked HIR validates both the receiver and its local through the existing
+shared or exclusive handle predicate.
+
+An advance resets both the initialized storage length and the public buffer
+length together. The interleaved TLS owner checks them after every event and
+reuses the storage with `pread_into` immediately after the end and after
+exhaustion. The failure owner checks nonempty windows on repeated errors.
+A missing output ID clears the observer selection without consuming an event.
+The interleaved owner exercises that rejection on a head and an end while
+keeping the published header loan live.
+
 ## Local measurement
 
 On an Apple M1 running macOS 27.2.1, build

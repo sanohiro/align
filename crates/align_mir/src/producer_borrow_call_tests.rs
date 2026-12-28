@@ -52,7 +52,7 @@ fn arena_decoder_buffer_malformed() -> TestResult {
         };
         let base = lower(&source)?;
         validate(&base, true, "decoder base");
-        for mutation in 0..8 {
+        for mutation in 0..9 {
             let mut bad = base.clone();
             let f = bad
                 .fns
@@ -115,8 +115,19 @@ fn arena_decoder_buffer_malformed() -> TestResult {
                     let duplicate = f.blocks[block].stmts[statement].clone();
                     f.blocks[block].stmts.insert(statement, duplicate);
                 }
+                7 => {
+                    // Materialize the shared header before copying it into the
+                    // output. Only a Copy SoA view can be assigned this way.
+                    let slot = f.params[0];
+                    let loaded = u32::try_from(f.value_tys.len())?;
+                    f.value_tys.push(f.slots[slot as usize]);
+                    f.blocks[block].stmts.splice(statement + 1..statement + 1, [
+                        Stmt::Let(loaded, Rvalue::Load(slot)),
+                        Stmt::Store(output, Operand::Value(loaded)),
+                    ]);
+                }
                 _ => {
-                    // A fresh native writer cannot upgrade a competing shared header.
+                    // A raw borrow ABI address binds only its own slot at entry.
                     f.blocks[block]
                         .stmts
                         .insert(statement + 1, Stmt::Store(output, Operand::Arg(0)));

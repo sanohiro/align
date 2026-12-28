@@ -616,6 +616,8 @@ impl Streams {
         };
         unsafe {
             crate::align_rt_buffer_bytes(self.1, &mut bytes);
+            let buffer = &*self.1;
+            assert_eq!(buffer.len, buffer.data.len());
             let status = align_rt_http2_status(self.0);
             let end = align_rt_http2_ended(self.0) == 1;
             if rc != 0 {
@@ -629,6 +631,27 @@ impl Streams {
                 crate::bytes_view(bytes.ptr, bytes.len).to_vec(),
             ))
         }
+    }
+
+    fn reject_missing_output(&mut self) {
+        let mut field = crate::AlignStr {
+            ptr: ptr::dangling(),
+            len: -1,
+        };
+        unsafe {
+            assert_eq!(
+                align_rt_http2_next(self.0, self.1, ptr::null_mut()),
+                AL_INVALID
+            );
+            assert_eq!(align_rt_http2_status(self.0), 0);
+            assert_eq!(align_rt_http2_ended(self.0), 0);
+            assert_eq!(
+                align_rt_http2_header(self.0, b"X-Key".as_ptr(), 5, &mut field),
+                0
+            );
+        }
+        assert!(field.ptr.is_null());
+        assert_eq!(field.len, 0);
     }
 
     fn header(&self) -> crate::AlignStr {
@@ -730,12 +753,14 @@ fn multiplex_one_connection_interleaved_windows_and_retained_headers() {
     let view = s.header();
     assert_eq!(s.submit(req(&url)), Err(AL_INVALID));
     assert_eq!(unsafe { align_rt_http2_status(s.0) }, 404);
+    s.reject_missing_output();
     assert_eq!(s.next(), Ok((1, 200, false, vec![])));
     assert_eq!(s.next(), Ok((3, 404, false, b"a\0b".to_vec())));
     assert_eq!(s.next(), Ok((1, 200, false, b"xy".to_vec())));
     seen.send(()).unwrap();
     assert_eq!(s.next(), Ok((3, 404, false, vec![b'!'])));
     assert_eq!(s.next(), Ok((3, 404, true, vec![])));
+    s.reject_missing_output();
     let mut length = 0;
     loop {
         let (id, status, end, data) = s.next().unwrap();
@@ -748,7 +773,18 @@ fn multiplex_one_connection_interleaved_windows_and_retained_headers() {
         length += data.len();
     }
     assert_eq!(length, 4 * 16382 + 8192);
+    // Immediately reuse the window after DATA -> End, and after exhaustion.
+    // pread_into rejects an inconsistent initialized prefix before touching the file.
+    use std::os::fd::AsRawFd;
+    let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+    let mut handle = crate::RwFile {
+        fd: file.as_raw_fd(),
+    };
     for _ in 0..2 {
+        assert_eq!(
+            unsafe { crate::align_rt_io_file_pread_into(&mut handle, s.1, 0, 1, 0) },
+            1
+        );
         assert_eq!(s.next(), Ok((0, 0, false, vec![])));
     }
     assert_eq!(unsafe { crate::bytes_view(view.ptr, view.len) }, b"keep");
@@ -817,6 +853,7 @@ fn multiplex_rejections_and_teardown() {
         assert_eq!(streams.next(), Ok((1, 200, false, vec![])));
         let view = streams.header();
         for _ in 0..2 {
+            unsafe { crate::align_rt_buffer_append(streams.1, b"x".as_ptr(), 1) };
             assert_eq!(streams.next(), Err(expected));
         }
         assert_eq!(unsafe { crate::bytes_view(view.ptr, view.len) }, b"keep");

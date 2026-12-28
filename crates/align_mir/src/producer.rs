@@ -13093,9 +13093,33 @@ fn validate_operand_availability(function: &Function) -> Result<(), ProducerErro
     let check_all = function.blocks.iter().any(|block| block.stmts.iter()
         .any(|stmt| matches!(stmt, Stmt::Let(_, Rvalue::Bitset { .. }))
             || matches!(stmt, Stmt::Let(_, Rvalue::ProcessLive { kind, .. }) if kind.module() == "std.shm")));
+    // A Borrow or BorrowMut argument carries the caller's slot address.
+    // Only the matching prologue binding may name it directly. Check uses
+    // before provenance analysis so Use, stores and aggregates cannot hide
+    // an address behind a well-typed SSA value. Out has the value ABI.
+    let borrowed = function.param_modes.iter().any(|mode| matches!(
+        mode, align_ast::ParamMode::Borrow | align_ast::ParamMode::BorrowMut
+    ));
+    let mut value_input = |operand: &Operand| match operand {
+        Operand::Arg(i) => direct_value_form(function, operand)
+            || function.param_modes.get(*i as usize) == Some(&align_ast::ParamMode::Out),
+        _ => true,
+    };
+    let raw_borrow = || ProducerError::Lowering(format!(
+        "borrowed argument address used as a value in '{}'", function.name
+    ));
     let mut pending = Vec::new();
     for block in &function.blocks {
+        if borrowed && !block.term.operands_satisfy(&mut value_input) {
+            return Err(raw_borrow());
+        }
         for (index, stmt) in block.stmts.iter().enumerate() {
+            if borrowed && !stmt.operands_satisfy(&mut value_input)
+                && !matches!(stmt, Stmt::Store(slot, Operand::Arg(arg))
+                    if block.id == function.entry && function.params.get(*arg as usize) == Some(slot))
+            {
+                return Err(raw_borrow());
+            }
             if check_all {
                 pending.push((block.id, index));
                 continue;
