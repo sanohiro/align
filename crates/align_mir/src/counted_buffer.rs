@@ -186,7 +186,7 @@ fn recognize(stmts: &[S]) -> Option<(Slot, usize, i64)> {
 pub(super) fn lower(b: &mut Builder, stmts: &[S]) -> Option<usize> {
     let (owner, at, total) = recognize(stmts)?;
     for stmt in &stmts[..at] {
-        lower_stmt(b, stmt);
+        lower_stmt(b, stmt, None);
         if !lowering_continues(b) {
             return Some(at + 1);
         }
@@ -219,7 +219,7 @@ pub(super) fn lower(b: &mut Builder, stmts: &[S]) -> Option<usize> {
         bytes,
         offset,
     });
-    lower_stmt(b, &stmts[at]);
+    lower_stmt(b, &stmts[at], None);
     b.ctx.put_cursor = None;
     Some(at + 1)
 }

@@ -1,4 +1,4 @@
-//! Lower contiguous min(find) and max(rfind) reductions to a single byte scan.
+//! Batch contiguous text searches and pre-size straight-line text writes.
 use super::*;
 use align_sema::BodyEvent;
 use hir::{ExprKind as E, Stmt as S, StrPredKind as Pred};
@@ -233,4 +233,64 @@ pub(super) fn lower(
     }
     emit(b, &scan);
     Some(scan.consumed)
+}
+
+// The first pair already reserves together. A third write can force another allocation.
+pub(super) fn concat_capacity(b: &mut Builder, stmts: &[S], tail: Option<&hir::Expr>) -> Option<Operand> {
+    let (S::Let { local, init }, rest) = stmts.split_first()? else { return None };
+    if !matches!(init.kind, E::BuilderNew { capacity: None }) {
+        return None;
+    }
+    enum Part {
+        View(Slot),
+        Bytes(i64),
+    }
+    let receiver = |e: &hir::Expr| matches!(e.kind, E::Local(id) if id == *local);
+    let parts = rest.iter().map_while(|s| {
+        let S::Expr(e) = s else { return None };
+        let E::BuilderWrite { builder, arg, kind: hir::BuilderWriteKind::Str } = &e.kind else { return None };
+        if !receiver(builder) || arg.ty != Ty::Str {
+            return None;
+        }
+        match &arg.kind {
+            E::Local(id) => Some(Part::View(*id)),
+            E::Str(word) => Some(Part::Bytes(i64::try_from(word.len()).ok()?)),
+            _ => None,
+        }
+    });
+    let count = parts.clone().count();
+    if count < 3 {
+        return None;
+    }
+    let finish = match &rest[count..] {
+        [S::Return(Some(e)), ..] => e,
+        [] => tail?,
+        _ => return None,
+    };
+    if !matches!(&finish.kind, E::BuilderToString(inner) if receiver(inner)) {
+        return None;
+    }
+    b.set_span(init.span);
+    // A wrapping total is only a reservation hint. Writes check the actual
+    // growing length and never trust the hint as a bound.
+    let mut total = None;
+    for part in parts {
+        let bytes = match part {
+            Part::View(id) => {
+                let view = lower_local(b, id, Ty::Str);
+                let len = b.fresh_value(i64_ty());
+                b.push(Stmt::Let(len, Rvalue::SliceLen(view)));
+                Operand::Value(len)
+            }
+            Part::Bytes(n) => Operand::Const(Const::Int(i128::from(n), i64_ty())),
+        };
+        total = Some(if let Some(lhs) = total {
+            let sum = b.fresh_value(i64_ty());
+            b.push(Stmt::Let(sum, Rvalue::Bin(BinOp::Add, lhs, bytes)));
+            Operand::Value(sum)
+        } else {
+            bytes
+        });
+    }
+    total
 }

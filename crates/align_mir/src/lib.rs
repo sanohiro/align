@@ -6918,7 +6918,7 @@ fn lower_block_for_result_mode(
         return None;
     }
     for statement in &block.stmts {
-        lower_stmt(b, statement);
+        lower_stmt(b, statement, None);
         if !lowering_continues(b) {
             return None;
         }
@@ -7369,7 +7369,8 @@ fn lower_function_body(b: &mut Builder, f: &hir::Fn) -> Option<Operand> {
         {
             stmts = &stmts[consumed..];
         } else {
-            lower_stmt(b, first);
+            let hint = text_batch::concat_capacity(b, stmts, f.body.value.as_deref());
+            lower_stmt(b, first, hint);
             stmts = rest;
         }
     }
@@ -7390,7 +7391,7 @@ fn lower_block(b: &mut Builder, block: &hir::Block) -> Option<Operand> {
         return None;
     }
     for s in &block.stmts {
-        lower_stmt(b, s);
+        lower_stmt(b, s, None);
         if !lowering_continues(b) {
             return None;
         }
@@ -7412,7 +7413,7 @@ fn lower_block_for_borrow(b: &mut Builder, block: &hir::Block) -> Option<Operand
         return None;
     }
     for s in &block.stmts {
-        lower_stmt(b, s);
+        lower_stmt(b, s, None);
         if !lowering_continues(b) {
             return None;
         }
@@ -7442,7 +7443,13 @@ fn stmt_span(s: &hir::Stmt) -> Option<Span> {
     }
 }
 
-fn lower_stmt(b: &mut Builder, s: &hir::Stmt) {
+fn new_text_builder(b: &mut Builder, capacity: Operand) -> Operand {
+    let value = b.fresh_value(Ty::Builder);
+    b.push(Stmt::Let(value, Rvalue::BuilderNew { capacity }));
+    Operand::Value(value)
+}
+
+fn lower_stmt(b: &mut Builder, s: &hir::Stmt, builder_hint: Option<Operand>) {
     if !lowering_continues(b) {
         return;
     }
@@ -7508,7 +7515,12 @@ fn lower_stmt(b: &mut Builder, s: &hir::Stmt) {
                     }
                 }
                 _ => {
-                    let op = lower_required!(b, lower_expr(b, init), ());
+                    let op = if let Some(capacity) = builder_hint {
+                        debug_assert!(matches!(init.kind, hir::ExprKind::BuilderNew { capacity: None }));
+                        new_text_builder(b, capacity)
+                    } else {
+                        lower_required!(b, lower_expr(b, init), ())
+                    };
                     inherited_flag = lowered_drop_flag(b, init, &op);
                     b.push(Stmt::Store(*local, op));
                     // If the initializer moved an owned local, clear its storage and runtime flag.
@@ -11136,9 +11148,7 @@ fn lower_expr_recursive(b: &mut Builder, e: &hir::Expr) -> Operand {
                     Some(c) => lower_required!(b, lower_expr(b, c), Operand::Const(Const::Unit)),
                     None => Operand::Const(Const::Int(0, i64_ty())),
                 };
-                let v = b.fresh_value(e.ty);
-                b.push(Stmt::Let(v, Rvalue::BuilderNew { capacity: cap }));
-                Operand::Value(v)
+                new_text_builder(b, cap)
             }
             hir::ExprKind::BuilderWrite { builder, arg, kind } => {
                 let first = b.value_tys.len();
@@ -33068,6 +33078,46 @@ fn main() -> i32 = 0
         assert_eq!(count_stmts(&p, |statement| matches!(statement, Stmt::Let(_, Rvalue::BuilderWriteStr(..)))), 2);
         let adjacent = lower(BUILDER_WRITE_SRC);
         assert_eq!(count_stmts(&adjacent, |statement| matches!(statement, Stmt::Let(_, Rvalue::BuilderWriteStrIntStr(..)))), 1);
+    }
+
+    #[test]
+    fn builder_capacity_requires_an_uninterrupted_string_result() {
+        let src = r#"fn join(a: str, z: str) -> string {
+            b := builder()
+            b.write(a)
+            b.write("日")
+            b.write(z)
+            return b.to_string()
+        }
+"#;
+        let hinted = |p: &Program| count_stmts(p, |s| matches!(
+            s, Stmt::Let(_, Rvalue::BuilderNew { capacity: Operand::Value(_) })
+        ));
+        for valid in [src.to_string(), src.replace("return ", ""), src.replace("write(z)", "write(a)")] {
+            let p = lower(&valid);
+            assert_eq!(hinted(&p), 1, "{valid}");
+            assert_eq!(count_stmts(&p, |s| matches!(s, Stmt::Let(_, Rvalue::SliceLen(_)))), 2);
+            assert_eq!(count_stmts(&p, |s| matches!(s,
+                Stmt::Let(_, Rvalue::Bin(BinOp::Add, _, Operand::Const(Const::Int(3, _))))
+            )), 1);
+            assert_eq!(count_stmts(&p, |s| matches!(s, Stmt::Let(_, Rvalue::BuilderWritePair(..)))), 1);
+        }
+        let two = src.replace("b := builder()", "other := builder(); b := builder()");
+        for excluded in [
+            src.replace("builder()", "builder(9)"),
+            src.replace("builder()", "builder(0)"),
+            src.replace("b.write(z)", ""),
+            src.replace("b.write(z)", "b.write_int(4)"),
+            src.replace("b.write(z)", "b.write(z[0..z.len()])"),
+            src.replace("b.write(z)", "print(b.len()); b.write(z)"),
+            src.replace("b.write(z)", "if z.len() > 0 { b.write(z) }"),
+            two.replace("b.write(z)", "other.write(z)"),
+            two.replace("return b.to_string()", "return other.to_string()"),
+            src.replace("return b.", "b.write_int(7); return b."),
+            src.replace("return b.to_string()", "text := b.to_string(); return text"),
+        ] {
+            assert_eq!(hinted(&lower(&excluded)), 0, "{excluded}");
+        }
     }
 
     #[test]
