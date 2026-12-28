@@ -32779,7 +32779,7 @@ mod tests {
                 for w in 1..=8 {
                     let b = BufferTestHandle(align_rt_buffer_filled(cap, 0xaa, 64, 0));
                     unsafe {
-                        // A short read can leave initialized storage after the cursor.
+                        // Exercise a logical cursor behind the initialized end.
                         (*b.0).len = 1;
                         align_rt_buffer_put(b.0, bits, w, be);
                         let actual = &*b.0;

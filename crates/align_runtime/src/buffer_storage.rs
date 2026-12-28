@@ -114,7 +114,11 @@ impl BufferStorage {
         self.len = 0;
     }
     pub(super) fn truncate(&mut self, len: usize) {
-        self.len = self.len.min(len);
+        // Consecutive appends already have the right cursor. Avoid a
+        // redundant length store before each write in the common case.
+        if len < self.len {
+            self.len = len;
+        }
     }
 
     /// The caller must have initialized the prefix and proved len <= capacity.
