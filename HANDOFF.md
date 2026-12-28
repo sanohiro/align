@@ -2,6 +2,10 @@
 
 ## Current direction
 
+The generated-program optimization loop is paused after Plan 373. See the
+[restart instructions](docs/impl/optimization-loop-handoff.md) for the working
+method, comparisons, stopping conditions and next unimplemented candidates.
+
 The owner's 2026-11-10 request selects R41's admitted-file startup witness.
 [Plan259](docs/impl/259-task-owned-captures.md) supplies owned captures in a
 literal `spawn` and file-bearing results, allowing the same opened file and
