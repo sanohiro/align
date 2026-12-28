@@ -2559,6 +2559,7 @@ type ParPanic = Box<dyn std::any::Any + Send + 'static>;
 
 struct ParMapBarrier {
     remaining: usize,
+    waiting: bool,
     panic: Option<(usize, ParPanic)>,
 }
 
@@ -2577,7 +2578,7 @@ struct ParMapWork {
     /// index. A non-zero value means each claimed range receives a distinct output slot at
     /// `out_addr + range * range_output_stride`; this is the partial-result shape used by the
     /// fused integer reduction. `range_output_offsets_addr` is an alternative for stable
-    /// compaction: it points to one prefix-computed byte offset per range and is used when
+    /// compaction: it points to one prefix-computed u64 byte offset per range and is used when
     /// nonzero. The offsets are call-scoped and the caller joins every range before returning.
     range_output_stride: usize,
     range_output_offsets_addr: usize,
@@ -2603,7 +2604,9 @@ fn drain_par_map(work: &ParMapWork) {
             let start = i64::try_from(start).expect("par_map range start came from an i64 count");
             let end = i64::try_from(end).expect("par_map range end came from an i64 count");
             let out_addr = if work.range_output_offsets_addr != 0 {
-                let offset = unsafe { *(work.range_output_offsets_addr as *const usize).add(range) };
+                // The count buffer now holds checked byte offsets, one u64 per range.
+                let raw = unsafe { *(work.range_output_offsets_addr as *const u64).add(range) };
+                let offset = usize::try_from(raw).expect("par_map output offset overflow");
                 work.out_addr
                     .checked_add(offset)
                     .expect("par_map range output address overflow")
@@ -2633,8 +2636,12 @@ fn drain_par_map(work: &ParMapWork) {
         {
             state.panic = Some((range, panic));
         }
-        drop(state);
-        work.complete.notify_all();
+        // Wake the caller as soon as a range completes, but only once per wait.
+        // The same lock protects its registration and the remaining count.
+        if std::mem::take(&mut state.waiting) {
+            drop(state);
+            work.complete.notify_one();
+        }
     }
 }
 
@@ -2694,7 +2701,7 @@ fn par_map_execution_plan(count: usize, in_stride: usize, out_stride: usize, wor
 struct ParMapOutput<'a> {
     base: *mut u8,
     range_output_stride: usize,
-    range_output_offsets: Option<&'a [usize]>,
+    range_output_offsets: Option<&'a [u64]>,
 }
 
 /// Run one generated range kernel over the caller-only or pooled plan.
@@ -2718,7 +2725,7 @@ fn run_par_map_ranges(
 }
 
 /// Run a generated range kernel with optional per-range output offsets. A nonempty offset slice is
-/// used by stable filtering after its prefix sum; each offset is a byte displacement from the
+/// used by pooled stable filtering after its prefix sum; each offset is a byte displacement from the
 /// final output base. The slice stays alive until the caller has joined every range.
 fn run_par_map_ranges_with_output(
     context: *const u8,
@@ -2730,14 +2737,8 @@ fn run_par_map_ranges_with_output(
 ) -> usize {
     let end = i64::try_from(count).expect("par_map count was validated from i64");
     let Some((nchunks, per)) = plan else {
-        let out = output
-            .range_output_offsets
-            .and_then(|offsets| offsets.first().copied())
-            .map_or(output.base, |offset| {
-                let address = (output.base as usize).checked_add(offset).expect("par_map output offset overflow");
-                address as *mut u8
-            });
-        kernel(context, in_buf, out, 0, end);
+        debug_assert!(output.range_output_offsets.is_none());
+        kernel(context, in_buf, output.base, 0, end);
         return 1;
     };
     if let Some(offsets) = output.range_output_offsets {
@@ -2757,7 +2758,7 @@ fn run_par_map_ranges_with_output(
         range_output_stride: output.range_output_stride,
         range_output_offsets_addr: output.range_output_offsets.map_or(0, |offsets| offsets.as_ptr() as usize),
         kernel,
-        barrier: std::sync::Mutex::new(ParMapBarrier { remaining: nchunks, panic: None }),
+        barrier: std::sync::Mutex::new(ParMapBarrier { remaining: nchunks, waiting: false, panic: None }),
         complete: std::sync::Condvar::new(),
     });
     pool.submit_many((0..nchunks - 1).map(|_| {
@@ -2768,6 +2769,7 @@ fn run_par_map_ranges_with_output(
 
     let mut state = work.barrier.lock().unwrap();
     while state.remaining > 0 {
+        state.waiting = true;
         state = work.complete.wait(state).unwrap();
     }
     if let Some((_, panic)) = state.panic.take() {
@@ -2884,8 +2886,10 @@ pub unsafe extern "C" fn align_rt_par_map_filter(
         .unwrap_or_else(|| panic_abort("par_map filter output size overflow"));
 
     let plan = par_map_execution_plan(count, in_stride, out_stride, work_weight);
-    let ranges = plan.map_or(1, |(nchunks, _)| nchunks);
-    let mut survivor_counts = vec![0_u64; ranges];
+    // A single range finishes synchronously on the caller. Its prefix is zero.
+    let mut local = [0_u64];
+    let mut pooled = plan.map(|(ranges, _)| vec![0_u64; ranges]);
+    let survivor_counts = pooled.as_deref_mut().unwrap_or(&mut local);
     run_par_map_ranges(
         context,
         in_buf,
@@ -2896,18 +2900,21 @@ pub unsafe extern "C" fn align_rt_par_map_filter(
         plan,
     );
 
-    let mut offsets = vec![0usize; ranges];
+    // All count writers have joined. Reuse their slots for the exclusive prefix
+    // sum so pooled scatter needs no second allocation.
     let mut total = 0usize;
-    for (range, &raw_count) in survivor_counts.iter().enumerate() {
-        let survivors = usize::try_from(raw_count).unwrap_or_else(|_| panic_abort("par_map filter survivor count overflow"));
+    for slot in survivor_counts {
+        let survivors = usize::try_from(*slot).unwrap_or_else(|_| panic_abort("par_map filter survivor count overflow"));
         if survivors > count {
             panic_abort("par_map filter survivor count invalid");
         }
-        offsets[range] = total
-            .checked_mul(out_stride)
-            .and_then(|bytes| isize::try_from(bytes).ok())
-            .and_then(|bytes| usize::try_from(bytes).ok())
-            .unwrap_or_else(|| panic_abort("par_map filter output offset overflow"));
+        if plan.is_some() {
+            *slot = total
+                .checked_mul(out_stride)
+                .and_then(|bytes| isize::try_from(bytes).ok())
+                .and_then(|bytes| u64::try_from(bytes).ok())
+                .unwrap_or_else(|| panic_abort("par_map filter output offset overflow"));
+        }
         total = total
             .checked_add(survivors)
             .filter(|&n| n <= count)
@@ -2927,7 +2934,7 @@ pub unsafe extern "C" fn align_rt_par_map_filter(
         in_buf,
         count,
         scatter_kernel,
-        ParMapOutput { base: out_buf, range_output_stride: 0, range_output_offsets: Some(&offsets) },
+        ParMapOutput { base: out_buf, range_output_stride: 0, range_output_offsets: pooled.as_deref() },
         plan,
     );
     let output_len = i64::try_from(total).unwrap_or_else(|_| panic_abort("par_map filter survivor count overflow"));
@@ -2977,11 +2984,11 @@ pub unsafe extern "C" fn align_rt_par_map_reduce(
         .unwrap_or_else(|| panic_abort("par_map reduction logical work span overflow"));
 
     let plan = par_map_execution_plan(count, in_stride, result_stride, work_weight);
-    let ranges = plan.map_or(1, |(nchunks, _)| nchunks);
     // A u64 slot for every range keeps the range output address naturally aligned even when the
-    // language result is i8/i16. The kernel stores only the result-width prefix; the vector is
-    // zero-initialized so reading that prefix is deterministic after every successful range.
-    let mut partials = vec![0_u64; ranges];
+    // kernel stores only an i8/i16 prefix. The caller-only slot needs no heap storage.
+    let mut local = [0_u64];
+    let mut pooled = plan.map(|(ranges, _)| vec![0_u64; ranges]);
+    let partials = pooled.as_deref_mut().unwrap_or(&mut local);
     let actual_ranges = run_par_map_ranges(
         context,
         in_buf,
@@ -2991,7 +2998,7 @@ pub unsafe extern "C" fn align_rt_par_map_reduce(
         core::mem::size_of::<u64>(),
         plan,
     );
-    debug_assert_eq!(actual_ranges, ranges);
+    debug_assert_eq!(actual_ranges, partials.len());
 
     let base = partials.as_ptr().cast::<u8>();
     let mut total = 0_u64;
@@ -3114,15 +3121,27 @@ impl BuilderBuf {
         true
     }
 
+    #[inline]
     fn extend_from_slice(&mut self, bytes: &[u8]) {
-        if bytes.is_empty() {
+        self.append_parts([bytes]);
+    }
+
+    // All sources must stay readable through growth (Plan210). The checked sum
+    // covers every copy, including when the input slices overlap one another.
+    #[inline]
+    fn append_parts<const N: usize>(&mut self, parts: [&[u8]; N]) {
+        let Some(total) = parts.iter().try_fold(0usize, |n, part| n.checked_add(part.len())) else {
+            panic_abort("builder allocation too large");
+        };
+        if total == 0 || !self.reserve(total) {
             return;
         }
-        if !self.reserve(bytes.len()) {
-            return;
+        let mut end = self.len;
+        for part in parts {
+            unsafe { core::ptr::copy_nonoverlapping(part.as_ptr(), self.ptr.add(end), part.len()) };
+            end += part.len();
         }
-        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr.add(self.len), bytes.len()) };
-        self.len += bytes.len();
+        self.len = end;
     }
 
     fn push(&mut self, byte: u8) {
@@ -3721,9 +3740,13 @@ pub unsafe extern "C" fn align_rt_json_encode_object(b: *mut Builder, base: *con
 }
 
 fn builder_push_i64(buf: &mut BuilderBuf, v: i64) {
+    with_decimal_i64(v, |digits| buf.extend_from_slice(digits));
+}
+
+#[inline]
+fn with_decimal_i64(v: i64, write: impl FnOnce(&[u8])) {
     if (-999..=999).contains(&v) {
-        // Format into a stack buffer (max = sign + 3 digits) and append in one `extend_from_slice`,
-        // so the hot path pays a single capacity check / length update rather than one per digit.
+        // Write the common sign and up to three digits from the front.
         let mut n = v;
         let mut tmp = [0u8; 4];
         let mut len = 0;
@@ -3746,8 +3769,7 @@ fn builder_push_i64(buf: &mut BuilderBuf, v: i64) {
             tmp[len] = b'0' + n as u8;
             len += 1;
         }
-        buf.extend_from_slice(&tmp[..len]);
-        return;
+        return write(&tmp[..len]);
     }
     // A signed magnitude has at most 19 digits, leaving room for the sign even
     // for i64::MIN. unsigned_abs never negates that value in the signed domain.
@@ -3757,7 +3779,7 @@ fn builder_push_i64(buf: &mut BuilderBuf, v: i64) {
         i -= 1;
         tmp[i] = b'-';
     }
-    buf.extend_from_slice(&tmp[i..]);
+    write(&tmp[i..]);
 }
 
 /// Append a decimal integer. Hand-rolled itoa straight into the buffer — no generic `write!`
@@ -3791,7 +3813,8 @@ pub unsafe extern "C" fn align_rt_builder_write_uint(b: *mut Builder, v: u64) {
 /// common generated pattern `b.write("..."); b.write_int(x); b.write("...")`.
 ///
 /// # Safety
-/// `p1`/`l1` and `p2`/`l2` must describe valid byte ranges when their lengths are positive.
+/// The builder must be null or exclusively writable. Both input ranges must
+/// stay readable across growth and may not alias the builder storage.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_builder_write_str_int_str(b: *mut Builder, p1: *const u8, l1: i64, v: i64, p2: *const u8, l2: i64) {
     if b.is_null() { return; }
@@ -3799,9 +3822,18 @@ pub unsafe extern "C" fn align_rt_builder_write_str_int_str(b: *mut Builder, p1:
     if b.buf.failed_limit() {
         return;
     }
-    b.buf.extend_from_slice(unsafe { safe_slice(p1, l1) });
-    builder_push_i64(&mut b.buf, v);
-    b.buf.extend_from_slice(unsafe { safe_slice(p2, l2) });
+    let prefix = unsafe { safe_slice(p1, l1) };
+    let suffix = unsafe { safe_slice(p2, l2) };
+    with_decimal_i64(v, |digits| {
+        if b.buf.limit.is_some() {
+            // Bounded JSON writers commit each fitting piece before a sticky failure.
+            for part in [prefix, digits, suffix] {
+                b.buf.extend_from_slice(part);
+            }
+        } else {
+            b.buf.append_parts([prefix, digits, suffix]);
+        }
+    });
 }
 
 /// Append `true`/`false`.
@@ -6866,10 +6898,34 @@ pub unsafe extern "C" fn align_rt_dict_encode_str(base: *const u8, n: i64, strid
     let Ok(n) = safe_len(n) else { return 0 };
     let Ok(cap) = safe_len(cap) else { return -1 };
     let (Ok(stride), Ok(key_off)) = (safe_len(stride), safe_len(key_off)) else { return -1 };
-    let initial = n.min(cap).min(1024);
+    if cap == 0 {
+        return -1;
+    }
+    // A constant column needs no hash table. Keep the original descriptor
+    // even when another view of the same bytes has a different address.
+    let (first, rep) = unsafe { read_key_slice(base, key_off) };
+    unsafe { out_dict.write(rep) };
+    let mut start = 1usize;
+    while start < n {
+        let (bytes, _) = unsafe { read_key_slice(base.add(start * stride), key_off) };
+        if bytes != first {
+            break;
+        }
+        start += 1;
+    }
+    unsafe { out_ids.write_bytes(0, start) };
+    if start == n {
+        return 1;
+    }
+    if cap == 1 {
+        return -1;
+    }
+
+    let initial = (n - start + 1).min(cap).min(1024);
     let mut ids: HashMap<WyKey, i64, WyBuildHasher> = HashMap::with_capacity_and_hasher(initial, WyBuildHasher::default());
-    let mut count = 0usize;
-    for i in 0..n {
+    ids.insert(WyKey::new(first), 0);
+    let mut count = 1usize;
+    for i in start..n {
         let row = unsafe { base.add(i * stride) };
         let (bytes, ks) = unsafe { read_key_slice(row, key_off) };
         let key = WyKey::new(bytes);
@@ -15515,9 +15571,19 @@ pub unsafe extern "C" fn align_rt_str_cmp(a: *const u8, alen: i64, b: *const u8,
     }
 }
 
+// Avoid memmem's rolling hash below its 64-byte cutoff for tiny needles.
+// Dispatch on the normalized slice so an absent range stays empty.
+#[inline]
+fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    match needle {
+        [byte] => memchr::memchr(*byte, hay),
+        [_, _] if hay.len() < 64 => hay.windows(2).position(|w| w == needle),
+        _ => memchr::memmem::find(hay, needle),
+    }
+}
+
 /// `s.contains(needle)` (M5, `core.string`) — 1 if `needle`'s bytes occur in `s`, else 0. An
-/// empty needle is always present. Backed by `memchr::memmem` (its own AVX2/NEON dispatch), the
-/// byte-oriented scan the spec mandates over a `chars()` walk.
+/// empty needle is always present. Scan bytes with the same dispatch as `find`.
 ///
 /// # Safety
 /// Both `ptr`/`len` pairs must describe valid byte ranges for the call.
@@ -15535,7 +15601,7 @@ pub unsafe extern "C" fn align_rt_str_contains(hptr: *const u8, hlen: i64, nptr:
             safe_slice(nptr, nlen),
         )
     };
-    memchr::memmem::find(hay, needle).is_some() as i32
+    i32::from(find_bytes(hay, needle).is_some())
 }
 
 /// Checked whole-input ASCII decimal conversion. Status 0 publishes an i64; status 2
@@ -15600,7 +15666,7 @@ pub unsafe extern "C" fn align_rt_str_parse_i64(data: *const u8, len: i64, out: 
 
 /// `s.find(needle)` (M5, `core.string`) — the byte index of `needle`'s first occurrence in `s`, or
 /// `-1` if absent (codegen turns the sentinel into `Option<i64>`: `None` for `-1`, else `Some(i)`).
-/// An empty needle is found at index 0. Backed by `memchr::memmem`.
+/// An empty needle is found at index 0.
 ///
 /// # Safety
 /// Both `ptr`/`len` pairs must describe valid byte ranges for the call.
@@ -15618,7 +15684,7 @@ pub unsafe extern "C" fn align_rt_str_find(hptr: *const u8, hlen: i64, nptr: *co
             safe_slice(nptr, nlen),
         )
     };
-    match memchr::memmem::find(hay, needle) {
+    match find_bytes(hay, needle) {
         Some(i) => i as i64,
         None => -1,
     }
@@ -15626,7 +15692,7 @@ pub unsafe extern "C" fn align_rt_str_find(hptr: *const u8, hlen: i64, nptr: *co
 
 /// `s.rfind(needle)` (M5, `core.string`) — the byte index of `needle`'s **last** occurrence in `s`,
 /// or `-1` if absent (codegen turns the sentinel into `Option<i64>`). An empty needle matches at the
-/// end (`hlen`). Backed by `memchr::memmem::rfind`.
+/// end (`hlen`).
 ///
 /// # Safety
 /// Both `ptr`/`len` pairs must describe valid byte ranges for the call.
@@ -15644,7 +15710,12 @@ pub unsafe extern "C" fn align_rt_str_rfind(hptr: *const u8, hlen: i64, nptr: *c
             safe_slice(nptr, nlen),
         )
     };
-    match memchr::memmem::rfind(hay, needle) {
+    let found = match needle {
+        [byte] => memchr::memrchr(*byte, hay),
+        [_, _] if hay.len() < 64 => hay.windows(2).rposition(|w| w == needle),
+        _ => memchr::memmem::rfind(hay, needle),
+    };
+    match found {
         Some(i) => i as i64,
         None => -1,
     }
@@ -17724,21 +17795,29 @@ impl TgGeneration {
 
     fn run(&self, helper: bool, workers: usize) {
         loop {
-            let batch = {
+            let (first, rest) = {
                 let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                if state.pending.is_empty() {
+                let pending = state.pending.len();
+                let Some(first) = state.pending.pop_front() else {
                     if helper {
                         state.helpers -= 1;
                     }
                     return;
-                }
-                let count = tg_claim_batch_size(state.pending.len(), workers);
-                state.pending.drain(..count).collect::<Vec<_>>()
+                };
+                // Claim the first descriptor by value. Only larger claims need
+                // storage to carry additional descriptors out of the lock.
+                let count = tg_claim_batch_size(pending, workers);
+                let rest = if count == 1 {
+                    Vec::new()
+                } else {
+                    state.pending.drain(..count - 1).collect()
+                };
+                (first, rest)
             };
-            let count = batch.len();
+            let count = 1 + rest.len();
             let mut error = None;
             let mut panic = None;
-            for (index, task) in batch {
+            for (index, task) in std::iter::once(first).chain(rest) {
                 let err_address = task.err_slot.expose_provenance();
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                     (task.tramp)(task.thunk, task.env, task.slot, task.err_slot)
@@ -34336,6 +34415,36 @@ mod tests {
     }
 
     #[test]
+    fn dict_encode_str_promotion_preserves_prefixes() {
+        #[repr(C, packed)]
+        struct Row(u8, AlignStr);
+        let view = |s: &[u8]| AlignStr { ptr: s.as_ptr(), len: i64::try_from(s.len()).unwrap() };
+        let empty = AlignStr { ptr: std::ptr::null(), len: 0 };
+        let copy = b"aa\0a".to_vec();
+        let keys = [view(b"aa\0a"), view(&copy), view(b"aa\0b"), view(&copy), empty, view(b"")];
+        let rows = keys.map(|key| Row(0, key));
+        let first = [0, 2, 4];
+        let expected = [0, 0, 1, 0, 2, 2];
+        let stride = i64::try_from(std::mem::size_of::<Row>()).unwrap();
+        // A constant run, then each capacity failure and the complete result.
+        for (n, cap, stop, result) in [(2, 1, 2, 1), (6, 0, 0, -1), (6, 1, 2, -1), (6, 2, 4, -1), (6, 3, 6, 3)] {
+            let mut ids = [-1; 6];
+            let mut dict = [AlignStr { ptr: std::ptr::null(), len: -1 }; 4];
+            let size = unsafe {
+                align_rt_dict_encode_str(rows.as_ptr().cast(), n, stride, 1, ids.as_mut_ptr(), dict.as_mut_ptr(), i64::try_from(cap).unwrap())
+            };
+            assert_eq!(size, result);
+            assert_eq!(ids[..stop], expected[..stop]);
+            assert!(ids[stop..].iter().all(|&id| id == -1));
+            for id in 0..cap {
+                let rep = keys[first[id]];
+                assert_eq!((dict[id].ptr, dict[id].len), (rep.ptr, rep.len));
+            }
+            assert!(dict[cap..].iter().all(|s| s.len == -1));
+        }
+    }
+
+    #[test]
     fn direct_str_outputs_stop_at_caller_capacity() {
         #[repr(C)]
         #[derive(Clone, Copy)]
@@ -35053,6 +35162,36 @@ mod tests {
             }
 
             assert_eq!(batched.buf.as_slice(), separate.buf.as_slice(), "batched writes match separate writes for {v}");
+        }
+    }
+
+    #[test]
+    fn builder_write_str_int_str_reserves_whole_append() {
+        // Prefix and suffix can be overlapping slices of the same input.
+        let text = b"item-code.wav";
+        let append = |b: &mut Builder, value| unsafe {
+            align_rt_builder_write_str_int_str(b, text.as_ptr(), 9, value, text[5..].as_ptr(), 8);
+        };
+        for value in [0, 999, -999, 1000, -1000, i64::MIN, i64::MAX] {
+            let expected = format!("item-code{value}code.wav");
+            let mut fresh = builder_value(core::ptr::null_mut(), 0);
+            append(&mut fresh, value);
+            assert_eq!(fresh.buf.as_slice(), expected.as_bytes());
+            assert_eq!(fresh.buf.cap, expected.len());
+            append(&mut fresh, value);
+            assert_eq!(fresh.buf.as_slice(), expected.repeat(2).as_bytes());
+
+            for limit in 0..=initialized_builder_len(expected.len()) + 1 {
+                let mut bounded = bounded_builder_value(limit);
+                let mut separate = bounded_builder_value(limit);
+                append(&mut bounded, value);
+                separate.buf.extend_from_slice(&text[..9]);
+                builder_push_i64(&mut separate.buf, value);
+                separate.buf.extend_from_slice(&text[5..]);
+                assert_eq!(bounded.buf.failed_limit(), separate.buf.failed_limit());
+                assert_eq!(bounded.buf.as_slice(), separate.buf.as_slice());
+                assert_eq!(bounded.buf.cap, separate.buf.cap);
+            }
         }
     }
 
@@ -37757,10 +37896,7 @@ mod tests {
     /// Differential oracle for the generic `str` search ops, in the same discipline as the JSON
     /// structural-index SIMD tests (`json_decode_index_simd_matches_scalar_oracle`).
     ///
-    /// `contains`/`find`/`rfind` are backed by `memchr::memmem`, whose substring search ships an
-    /// AVX2 path (x86_64), a NEON path (aarch64 baseline), and a scalar fallback, selected by
-    /// runtime feature detection — the same first-byte-scan-then-verify technique the JSON index
-    /// uses, in its reference form. This locks whichever path the host CPU selects against an
+    /// Cover byte scans, short two-byte windows and general memmem paths against an
     /// independent naive scalar oracle across the edges that break SIMD substring search: a needle
     /// straddling the 64-byte SIMD block boundary, prefilter decoys that must be verified and
     /// rejected before the real match, needle lengths 0/1/large, multibyte UTF-8, overlapping
@@ -37847,6 +37983,19 @@ mod tests {
         check(b"abc", b"abc");
         check(b"a", b"a");
         check(b"a", b"b");
+
+        for len in [0, 1, 2, 3, 7, 8, 15, 16, 31, 32, 62, 63, 64, 65] {
+            let mut hay = vec![0; len];
+            check(&hay, b"\xff");
+            check(&hay, b"\0\0");
+            for i in 0..len {
+                hay[i] = 0xff;
+                check(&hay, b"\xff");
+                check(&hay, b"\0\xff");
+                check(&hay, b"\xff\0");
+                hay[i] = 0;
+            }
+        }
 
         // (3) Multibyte UTF-8 haystack/needles straddling boundaries (repeat to cross 64B blocks).
         let s = "café みかん 🍎 résumé ｱｲｳｴｵ ".repeat(6);
@@ -38316,6 +38465,27 @@ mod tests {
     }
 
     #[test]
+    fn tg_claims_publish_batched_and_single_errors_in_order() {
+        // Delay the reserved helper so that the caller takes a batch, then single claims.
+        let generation = TgGeneration::default();
+        let mut inputs = [1_i64, 2, 3, 4, 5];
+        let mut errors = [0_i64; 5];
+        let first = errors.as_mut_ptr().cast::<u8>();
+        for (input, error) in inputs.iter_mut().zip(&mut errors) {
+            generation.register(TgTask {
+                tramp: err_tramp,
+                thunk: core::ptr::null(),
+                env: core::ptr::from_mut(input).cast(),
+                slot: core::ptr::null_mut(),
+                err_slot: core::ptr::from_mut(error).cast(),
+            }, 1);
+        }
+        assert_eq!(generation.join(1), first);
+        generation.run(true, 1);
+        assert_eq!(errors, inputs);
+    }
+
+    #[test]
     fn tg_single_task_progresses_before_wait_and_generations_reset() {
         extern "C" fn signal(_thunk: *const u8, env: *mut u8, _slot: *mut u8, _err: *mut u8) -> i32 {
             let sender = unsafe { &*env.cast::<std::sync::mpsc::Sender<()>>() };
@@ -38709,6 +38879,35 @@ mod tests {
     }
 
     #[test]
+    fn par_map_caller_reduces_native_width_and_handles_no_survivors() {
+        extern "C" fn write_partial(
+            _: *const u8, input: *const u8, output: *mut u8, _: i64, end: i64,
+        ) {
+            // One range with exactly the result width in bytes.
+            unsafe { core::ptr::copy_nonoverlapping(input, output, usize::try_from(end).unwrap()) };
+        }
+        let bytes = [0xff_u8; 8];
+        for (width, expected) in [(1, 255), (2, 65535), (4, 4294967295), (8, -1)] {
+            let result = unsafe {
+                align_rt_par_map_reduce(
+                    core::ptr::null(), bytes.as_ptr(), width, 1, width, 1, write_partial,
+                )
+            };
+            assert_eq!(result, expected, "width={width}");
+        }
+
+        let input = [1_i64, 2];
+        let result = unsafe {
+            align_rt_par_map_filter(
+                core::ptr::null(), input.as_ptr().cast(), 2, 8, 8, 1,
+                par_map_filter_count, par_map_filter_scatter,
+            )
+        };
+        assert!(result.ptr.is_null());
+        assert_eq!(result.len, 0);
+    }
+
+    #[test]
     fn par_map_reduce_correct_across_threshold_boundary() {
         // The reduction kernel receives a distinct 8-byte output slot for each claimed range.
         // Counts around the pool threshold exercise both the caller-only and pooled scheduler
@@ -38838,8 +39037,12 @@ mod tests {
 
     #[test]
     fn par_map_filter_stably_compacts_across_threshold_boundary() {
-        for &count in &[1_i64, 65_536, 65_537, 131_073] {
-            let input: Vec<i64> = (0..count).collect();
+        for count in [1_i64, 65_536, 65_537, 131_073, 524_288] {
+            let mut input: Vec<i64> = (0..count).collect();
+            if count == 524_288 {
+                // Empty interior ranges share offsets. Keep both outer ranges productive.
+                input[8..524_280].fill(1);
+            }
             let result = unsafe {
                 align_rt_par_map_filter(
                     core::ptr::null(),

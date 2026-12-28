@@ -265,17 +265,12 @@ fn impure_key_evaluation_count_is_exactly_n() {
     }
 }
 
-/// (5a) Float and NaN keys stay on the plain merge path — behavior identical to the merge (a correct
-/// sort of the non-NaN values; NaN is unordered, so `<` never selects it and it is carried through).
-/// `f64` `sort()` of a set including a duplicate and a NaN: the non-NaN values come out sorted, and
-/// the program still terminates (no abort — floats never trap).
+/// (5a) Plain floats with a duplicate and a keyed merge with a leading NaN.
 #[test]
 fn float_and_nan_sort_behaves_like_merge() {
     if !backend_available() {
         return;
     }
-    // A plain f64 sort with a NaN present: the finite values sort ascending; we only assert on the
-    // finite prefix (NaN's final position is unspecified but the sort must not crash or hang).
     let src = "fn main() -> Result<(), Error> {\n\
         \x20 xs := [3.5, 1.5, 2.5, 1.5, 4.5]\n\
         \x20 ys := xs.sort()\n\
@@ -290,17 +285,31 @@ fn float_and_nan_sort_behaves_like_merge() {
     assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(String::from_utf8_lossy(&out.stdout), "1.5\n1.5\n2.5\n3.5\n4.5\n");
 
-    // A float-KEY sort_by_key including NaN: classification is by the KEY return type (f64), so the
-    // adaptive path is excluded here too. `abs`-style key with a NaN input must not abort.
-    let key_src = "fn kf(x: i64) -> f64 = if x == 3 { 0.0 / 0.0 } else { (x as f64) }\n\
-        fn main() -> Result<(), Error> {\n\
-        \x20 s := [5, 1, 3, 2, 4].sort_by_key(kf)\n\
-        \x20 print(s.len())\n\
-        \x20 return Ok(())\n\
-        }\n";
+    // A leading NaN stays first because no right head is strictly less.
+    // The descending remainder crosses three passes and an incomplete run.
+    let key_src = r#"
+fn kf(x: i64) -> f64 = if x == 0 { 0.0 / 0.0 } else { x as f64 }
+fn main() -> i32 {
+  mut b: array_builder<i64> := array_builder()
+  b.push(0)
+  mut i := 128
+  loop {
+    if i == 0 { break }
+    b.push(i)
+    i = i - 1
+  }
+  s := b.build().sort_by_key(kf)
+  if s.len() != 129 { return 1 }
+  loop {
+    if i == s.len() { break }
+    if s[i] != i { return 2 }
+    i = i + 1
+  }
+  return 0
+}
+"#;
     let kout = build_and_run("adap-float-key", key_src);
     assert_eq!(kout.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&kout.stderr));
-    assert_eq!(String::from_utf8_lossy(&kout.stdout), "5\n");
 }
 
 /// (5b) Structural MIR gate: the adaptive ordered-run blocks (whose only boolean-negate `!` comes
@@ -357,6 +366,43 @@ fn mir_gate_ping_scratch_behind_len_gate() {
         *allocs.last().unwrap() > gate,
         "the ping-buffer allocation must sit behind the len>32 gate:\n{text}"
     );
+}
+
+/// A float key excludes the ordered-run shortcut. Only the final odd pass can
+/// copy a column at unchanged indices, and the key column must never be copied back.
+#[test]
+fn merge_compares_both_key_columns_and_copies_back_only_elements() {
+    use align_mir::{Operand::Value, Rvalue, Stmt};
+    use align_sema::Ty;
+
+    let src = "fn key(x: i32) -> f64 = x as f64\n\
+        pub fn f(xs: array<i32>) -> array<i32> = xs.sort_by_key(key)\n";
+    let mut sm = SourceMap::new();
+    let mir = lower_to_mir(&check(&mut sm, "merge_columns", src).hir);
+    let mut compared = std::collections::BTreeSet::new();
+    let mut copies = Vec::new();
+    for f in &mir.fns {
+        for block in &f.blocks {
+            let mut key_reads = std::collections::BTreeSet::new();
+            for stmt in &block.stmts {
+                let Stmt::Let(v, Rvalue::SliceIndex(Value(column), Value(index))) = stmt else {
+                    continue;
+                };
+                let ty = f.value_tys[*v as usize];
+                // A merge comparison reads two heads from the same key column.
+                if matches!(ty, Ty::Float(_)) && !key_reads.insert(*column) {
+                    compared.insert(*column);
+                }
+                if block.stmts.iter().any(|s| {
+                    matches!(s, Stmt::PtrStore(_, Value(i), Value(x)) if i == index && x == v)
+                }) {
+                    copies.push(ty);
+                }
+            }
+        }
+    }
+    assert_eq!(compared.len(), 2, "merge must read decorated and scratch keys");
+    assert!(matches!(copies.as_slice(), [Ty::Int(_)]), "{copies:?}");
 }
 
 /// (7) Leak / double-free: the `sort_by_key` decorate `keys` buffer must be freed exactly once on
