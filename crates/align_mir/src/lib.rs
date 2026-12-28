@@ -46,6 +46,7 @@ mod runtime_key;
 mod sort_reuse;
 mod source_shape;
 mod validate_hir;
+mod weighted_scan;
 
 pub use canonical_graph::{
     CanonicalCodecError, CanonicalFnAbi, CanonicalTy, FunctionTypeDef, ProgramCall,
@@ -3893,7 +3894,7 @@ fn lower_program_unchecked_with_plans(
     let fn_types: Rc<[hir::FnTy]> = program.fn_types.clone().into();
     let loop_parameters = higher_order_choice::loop_parameters(program);
     let total_integer_callables = Rc::new(program.fns.iter()
-        .filter_map(|f| total_integer_callable_cost(f).map(|cost| (f.name.clone(), cost)))
+        .filter_map(|f| total_integer_callable(f).map(|facts| (f.name.clone(), facts)))
         .collect());
     let identity_keys = Rc::new(program.fns.iter()
         .filter(|f| sort_reuse::identity_key(f))
@@ -5642,8 +5643,8 @@ struct BuilderCtx {
     fn_types: Rc<[hir::FnTy]>,
     /// Checked, capture-free scalar identity closures in this unit.
     identity_keys: Rc<std::collections::HashSet<String>>,
-    /// Expression sizes for provably total integer and Boolean callables (plan 302).
-    total_integer_callables: Rc<std::collections::HashMap<String, usize>>,
+    /// Checked bodies of total integer and Boolean callables (plans 302, 315).
+    total_integer_callables: Rc<std::collections::HashMap<String, TotalIntegerCallable>>,
     /// Named, single-use heap buffers whose only consumer is a direct sort.
     sort_sources: std::collections::HashSet<Slot>,
     /// Producer-owned physical return facts for every named callable visible to this unit.
@@ -6294,7 +6295,7 @@ fn lower_fn(
     fn_types: &Rc<[hir::FnTy]>,
     loop_parameters: &std::collections::HashMap<&str, usize>,
     identity_keys: &Rc<std::collections::HashSet<String>>,
-    total_integer_callables: &Rc<std::collections::HashMap<String, usize>>,
+    total_integer_callables: &Rc<std::collections::HashMap<String, TotalIntegerCallable>>,
     named_return_cleanup: &Rc<std::collections::HashMap<String, hir::ReturnCleanupAbi>>,
     named_param_modes: &Rc<std::collections::HashMap<String, Vec<align_ast::ParamMode>>>,
     sqlite_callback_targets: &Rc<std::collections::HashMap<String, SqliteCallbackDescriptor>>,
@@ -11210,6 +11211,9 @@ fn lower_expr_recursive(b: &mut Builder, e: &hir::Expr) -> Operand {
                 stages,
                 float_mode,
             } => {
+                if stages.is_empty() && let Some(sum) = weighted_scan::lower(b, source, e.ty) {
+                    break 'lower_expr sum;
+                }
                 // An explicitly parallel, directly-consumed integer map can fold its result in the
                 // range kernel. This removes the full transformed array and the serial reread while
                 // preserving the existing `par_map` Pure boundary and wrapping integer semantics.
@@ -15861,10 +15865,15 @@ fn par_map_form_decision(
     (decision, elem_in)
 }
 
+struct TotalIntegerCallable {
+    cost: usize,
+    adds_i32_pair: bool,
+}
+
 /// Pure functions may still trap or diverge. Count only checked bodies built entirely from
 /// integer/Boolean scalar operations with defined results for every input. Walk iteratively
 /// so deep expression trees consume no additional lowering stack.
-fn total_integer_callable_cost(f: &hir::Fn) -> Option<usize> {
+fn total_integer_callable(f: &hir::Fn) -> Option<TotalIntegerCallable> {
     use hir::ExprKind as E;
     let result = match (f.body.stmts.as_slice(), f.body.value.as_deref()) {
         ([], Some(value)) | ([hir::Stmt::Return(Some(value))], None) => value,
@@ -15898,7 +15907,10 @@ fn total_integer_callable_cost(f: &hir::Fn) -> Option<usize> {
             _ => return None,
         }
     }
-    Some(cost)
+    Some(TotalIntegerCallable {
+        cost,
+        adds_i32_pair: weighted_scan::is_addition(f, result),
+    })
 }
 
 fn staged_integer_sum(
@@ -16744,7 +16756,7 @@ fn lower_json_scan_reduce(
     Operand::Value(r)
 }
 
-/// What a materializing collect loop appends per surviving element.
+/// How the collect loop consumes each surviving element.
 enum CollectKind<'a> {
     /// `to_array`: append the element itself.
     Collect,
@@ -16762,6 +16774,8 @@ enum CollectKind<'a> {
         init: &'a hir::Expr,
         captures: &'a [hir::Expr],
     },
+    /// A direct sum can consume a proven additive scan without storing its prefixes.
+    WeightedScanSum { init: &'a hir::Expr },
 }
 
 enum PreparedCollectKind {
@@ -16775,6 +16789,7 @@ enum PreparedCollectKind {
         init: Operand,
         captures: Vec<Operand>,
     },
+    WeightedScanSum { total: Slot },
 }
 
 struct CollectPlanInputs<'a> {
@@ -16783,10 +16798,9 @@ struct CollectPlanInputs<'a> {
     chunks_consumer: ChunksConsumer,
 }
 
-/// `source.….to_array()` / `.scan(init, f)` — the fused loop, but each surviving element is
-/// appended to a freshly allocated buffer (arena-bump inside an arena, else heap) instead of
-/// folded into a scalar. Yields an owned `array<T>` value `{ ptr, len }` where `len` is the
-/// survivor count. (MMv2 slice 3 `to_array`; slice 5 adds `scan`.)
+/// `source.….to_array()` / `.scan(init, f)` — reserve a buffer and append surviving elements
+/// to produce an owned `array<T>`. A weighted scan sum keeps the same reservation, initializes
+/// no output elements and drops the empty owner before yielding its scalar (plan 315).
 fn lower_array_collect(
     b: &mut Builder,
     source: &hir::Expr,
@@ -16824,6 +16838,16 @@ fn lower_array_collect(
     };
     let kind = match kind {
         CollectKind::Collect => PreparedCollectKind::Collect,
+        CollectKind::WeightedScanSum { init } => {
+            let init = lower_expr(b, init);
+            if !lowering_continues(b) {
+                return (Operand::Const(Const::Unit), Vec::new());
+            }
+            let total = b.new_slot(elem);
+            let seed = weighted_scan::product(b, bound.clone(), init);
+            b.push(Stmt::Store(total, seed));
+            PreparedCollectKind::WeightedScanSum { total }
+        }
         CollectKind::Map { func, captures } => {
             let mut lowered = Vec::with_capacity(captures.len());
             for capture in captures {
@@ -16955,7 +16979,9 @@ fn lower_array_collect(
             b.push(Stmt::Store(s, init.clone()));
             Some(s)
         }
-        PreparedCollectKind::Collect | PreparedCollectKind::Map { .. } => None,
+        PreparedCollectKind::Collect
+        | PreparedCollectKind::Map { .. }
+        | PreparedCollectKind::WeightedScanSum { .. } => None,
     };
 
     let header = b.new_block();
@@ -16971,7 +16997,7 @@ fn lower_array_collect(
     let cond = b.fresh_value(Ty::Bool);
     b.push(Stmt::Let(
         cond,
-        Rvalue::Bin(BinOp::Lt, Operand::Value(i_val), bound),
+        Rvalue::Bin(BinOp::Lt, Operand::Value(i_val), bound.clone()),
     ));
     b.terminate(Term::Branch(Operand::Value(cond), body, exit));
 
@@ -17138,34 +17164,38 @@ fn lower_array_collect(
             ))
         }
     };
-    let value = match (&kind, scan_acc) {
-        (PreparedCollectKind::Map { func, captures }, _) => {
-            emit_named_call(b, func.clone(), stage_call_args(cur, captures), elem)
-        }
-        (PreparedCollectKind::Scan { func, captures, .. }, Some(acc_slot)) => {
-            let prev = b.fresh_value(elem);
-            b.push(Stmt::Let(prev, Rvalue::Load(acc_slot)));
-            let mut args = vec![Operand::Value(prev), cur];
-            args.extend(captures.iter().cloned());
-            let folded = emit_named_call(b, func.clone(), args, elem);
-            b.push(Stmt::Store(acc_slot, folded.clone()));
-            folded
-        }
-        _ => cur,
-    };
-    let out_idx = b.fresh_value(i64_ty());
-    b.push(Stmt::Let(out_idx, Rvalue::Load(acc)));
-    b.push(Stmt::PtrStore(
-        Operand::Value(out_ptr),
-        Operand::Value(out_idx),
-        value,
-    ));
-    let next = b.fresh_value(i64_ty());
-    b.push(Stmt::Let(
-        next,
-        Rvalue::Bin(BinOp::Add, Operand::Value(out_idx), index_const(1)),
-    ));
-    b.push(Stmt::Store(acc, Operand::Value(next)));
+    if let PreparedCollectKind::WeightedScanSum { total } = &kind {
+        weighted_scan::accumulate(b, *total, bound, index, cur);
+    } else {
+        let value = match (&kind, scan_acc) {
+            (PreparedCollectKind::Map { func, captures }, _) => {
+                emit_named_call(b, func.clone(), stage_call_args(cur, captures), elem)
+            }
+            (PreparedCollectKind::Scan { func, captures, .. }, Some(acc_slot)) => {
+                let prev = b.fresh_value(elem);
+                b.push(Stmt::Let(prev, Rvalue::Load(acc_slot)));
+                let mut args = vec![Operand::Value(prev), cur];
+                args.extend(captures.iter().cloned());
+                let folded = emit_named_call(b, func.clone(), args, elem);
+                b.push(Stmt::Store(acc_slot, folded.clone()));
+                folded
+            }
+            _ => cur,
+        };
+        let out_idx = b.fresh_value(i64_ty());
+        b.push(Stmt::Let(out_idx, Rvalue::Load(acc)));
+        b.push(Stmt::PtrStore(
+            Operand::Value(out_ptr),
+            Operand::Value(out_idx),
+            value,
+        ));
+        let next = b.fresh_value(i64_ty());
+        b.push(Stmt::Let(
+            next,
+            Rvalue::Bin(BinOp::Add, Operand::Value(out_idx), index_const(1)),
+        ));
+        b.push(Stmt::Store(acc, Operand::Value(next)));
+    }
     b.terminate(Term::Goto(cont));
 
     // cont: i += 1; loop.
@@ -17201,6 +17231,13 @@ fn lower_array_collect(
         } else {
             drop_borrow_owners(b, &tmp);
         }
+    }
+    if let PreparedCollectKind::WeightedScanSum { total } = kind {
+        // The append count stayed zero. Drop the reservation without reading its payload.
+        b.push(Stmt::DropValue(Operand::Value(arr)));
+        let sum = b.fresh_value(elem);
+        b.push(Stmt::Let(sum, Rvalue::Load(total)));
+        return (Operand::Value(sum), lowered_terminal_captures);
     }
     (Operand::Value(arr), lowered_terminal_captures)
 }
@@ -26636,8 +26673,85 @@ mod tests {
     }
 
     #[test]
+    fn weighted_scan_drops_an_empty_reservation_and_narrows_only_weights() {
+        let source = "fn add(a:i32, x:i32)->i32 = a + x\nfn f(xs:slice<i32>, seed:i32)->i32 = xs.scan(seed, add).sum()\n";
+        let (program, _) = lower_current_plan(source);
+        assert_eq!(print::program_to_string(&program), print::program_to_string(&lower(source)));
+        let f = program.fns.iter().find(|f| f.name.as_str() == "f")
+            .unwrap_or_else(|| panic!("missing weighted scan kernel"));
+        let statements = || f.blocks.iter().flat_map(|block| &block.stmts);
+        let definition = |id| statements().find_map(|s| match s {
+            Stmt::Let(v, rv) if *v == id => Some(rv),
+            _ => None,
+        });
+        let drops = statements().filter_map(|s| match s {
+            Stmt::DropValue(value) => Some(value),
+            _ => None,
+        }).collect::<Vec<_>>();
+        let [Operand::Value(owner)] = drops.as_slice() else {
+            panic!("expected exactly one dropped owner: {drops:?}");
+        };
+        let Some(Rvalue::MakeDynArray { ptr: Operand::Value(ptr), len: Operand::Value(len) }) =
+            definition(*owner) else { panic!("reservation has no array header") };
+        let Some(Rvalue::Load(count)) = definition(*len) else { panic!("missing append count") };
+        let writes = statements().filter_map(|s| match s {
+            Stmt::Store(slot, value) if slot == count => Some(value),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert!(matches!(writes.as_slice(), [Operand::Const(Const::Int(0, _))]));
+        assert!(!statements().any(|s| matches!(s, Stmt::PtrStore(..))));
+        let Some(Rvalue::HeapAllocBuf { count: Operand::Value(n), elem }) =
+            definition(*ptr) else { panic!("missing reservation") };
+        assert_eq!(*elem, f.ret);
+        assert!(matches!(definition(*n), Some(Rvalue::SliceLen(_))));
+        let mut weights = Vec::new();
+        for s in statements() {
+            if let Stmt::Let(_, Rvalue::Cast { operand: Operand::Value(v), from, to }) = s {
+                assert_eq!((*from, *to), (i64_ty(), f.ret));
+                weights.push(*v);
+            }
+        }
+        let [seed_weight, element_weight] = weights.as_slice() else {
+            panic!("expected two weights: {weights:?}");
+        };
+        assert_eq!(seed_weight, n);
+        assert!(matches!(definition(*element_weight),
+            Some(Rvalue::Bin(BinOp::Sub, Operand::Value(bound), Operand::Value(index)))
+            if bound == n && statements().any(|s| matches!(s,
+                Stmt::Let(_, Rvalue::SliceIndex(_, Operand::Value(i))) if i == index))));
+    }
+
+    #[test]
+    fn weighted_scan_coefficients_wrap_at_i32_boundaries() {
+        // Sparse conceptual input with nonzero values only at 0, 1 and n-1.
+        // Sum its three constant prefix runs exactly, independently of the weights.
+        let (seed, x, y, z) = (i32::MAX, i32::MIN, -7_i32, 13_i32);
+        let first = i128::from(seed) + i128::from(x);
+        let middle = first + i128::from(y);
+        let last = middle + i128::from(z);
+        for boundary in [1_i128 << 31, 1_i128 << 32] {
+            for n in [boundary - 1, boundary, boundary + 1] {
+                let weight = |k: i128| {
+                    let [a, b, c, d, ..] = k.to_le_bytes();
+                    i32::from_le_bytes([a, b, c, d])
+                };
+                let total = weight(n).wrapping_mul(seed)
+                    .wrapping_add(weight(n).wrapping_mul(x))
+                    .wrapping_add(weight(n - 1).wrapping_mul(y))
+                    .wrapping_add(z);
+                assert_eq!(total, weight(first + (n - 2) * middle + last), "n={n}");
+            }
+        }
+    }
+
+    #[test]
     fn current_plan_donation_rows_are_the_decisions_consumed_by_collectors() {
         let cases = [
+            (
+                "fn add(a:i32, x:i32)->i32 = a + x\nfn f(xs:slice<i32>, seed:i32)->i32 = xs.scan(seed, add).sum()\n",
+                PlanState::Rejected,
+                PlanReason::SourceNotUniqueDead,
+            ),
             (
                 "fn make() -> array<i64> = [1, 2].to_array()\nfn dbl(x: i64) -> i64 = x * 2\nfn f() -> array<i64> = make().map(dbl).to_array()\n",
                 PlanState::Selected,
@@ -26998,6 +27112,7 @@ mod tests {
     #[test]
     fn current_plan_emits_no_row_before_a_selector_decision_is_reached() {
         let cases = [
+            "fn add(a:i32, x:i32)->i32 = a + x\nfn f(xs:slice<i32>, seed:i32)->i32 = xs.scan({ return seed; seed }, add).sum()\n",
             "fn f(xs: slice<i64>) -> i64 = { return 0; xs }.chunks(2).len()\n",
             "fn f(xs: slice<i64>) -> i64 = xs.chunks({ return 0; 2 }).len()\n",
             "fn f(xs: slice<i64>) -> i64 = xs.chunks(2)[{ return 0; 0 }].len()\n",

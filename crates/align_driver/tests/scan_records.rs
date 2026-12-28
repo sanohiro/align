@@ -1,4 +1,4 @@
-//! Complete Copy prefix states, independent contents and ordinary array ownership.
+//! Copy prefix states, weighted integer sums and ordinary array ownership.
 #![cfg(unix)]
 mod common;
 #[path = "helpers/owned_fixture.rs"]
@@ -16,6 +16,9 @@ pub Choice {Value(i64),Empty}
 pub Acc {sum:i64,count:i64,small:u8,flag:bool,fraction:f64,meta:Meta<i64>,optional:Option<i64>,result:Result<i64,Error>,choice:Choice}
 pub Row {value:i64,keep:bool}
 pub fn identity<T>(x:T)->T = x
+pub fn combine(a:i32,x:i32)->i32 = a+x
+pub fn indirect(a:i32,x:i32)->i32 = combine(a,x)
+pub fn prefixes<T>(tag:T,xs:slice<i32>,s:i32)->i32 = xs.scan(s,combine).sum()
 pub fn state(sum:i64,count:i64)->Acc = Acc {sum:sum,count:count,small:251,flag:count%2==0,fraction:1.5,meta:Meta {value:sum+1,fixed:[sum+2,count+3],pair:(sum+4,true)},optional:if count%2==0 {Some(sum)} else {None},result:if count%2==0 {Ok(sum)} else {Err(Error.Invalid)},choice:if count%2==0 {Choice.Value(sum)} else {Choice.Empty}}
 pub fn step(a:Acc,row:Row)->Acc = state(identity(a.sum)+row.value,a.count+1)
 pub fn valid(a:Acc,sum:i64,count:i64)->bool {
@@ -40,7 +43,8 @@ fn record_scan_order_layout_and_replay() {
     owned_fixture::run("record_scan_order_layout_and_replay", |_| {
         assert!(backend_available(), "record scan owner requires LLVM");
         let mut source = String::from(
-            "module main\nimport model\nWrap {row:model.Row}\nView {text:str}\nfn main(){\n",
+            "module main\nimport model\nWrap {row:model.Row}\nView {text:str}\n\
+             fn imported(xs:slice<i32>,s:i32)->i32 = xs.scan(s,model.indirect).sum()\nfn main(){\n",
         );
         let mut expected = String::new();
         for n in [0, 1, 2, 17, 65] {
@@ -97,6 +101,9 @@ fn record_scan_order_layout_and_replay() {
     from_columns:=columns.scan(model.state(10,0),model.step)
     print(model.valid(from_columns[0],12,1) && model.valid(from_columns[1],15,2))
   }
+  input:[i32;2]:=[3,5]
+  print(model.prefixes(true,input[..],4))
+  print(imported(input[..],4))
 }
 "#,
         );
@@ -104,10 +111,27 @@ fn record_scan_order_layout_and_replay() {
         let files = [("main.align", source.as_str()), ("model.align", MODEL)];
         assert_output(
             build_and_run_multi("record-scan-whole", &files, "main.align"),
-            &expected,
+            &format!("{expected}19\n19\n"),
         );
         let project = Proj::new("record-scan-replay", &files, "main.align");
-        for round in 0..2 {
+        let edited = MODEL.replace("= a+x", "= a-x");
+        for round in 0..3 {
+            if round != 1 {
+                let model = if round == 0 { MODEL } else { &edited };
+                project.write("model.align", model);
+                let files = [("main.align", source.as_str()), ("model.align", model)];
+                let built = build_per_unit_multi("scan-import", &files, "main.align");
+                let mir = &built.unit("main").mir;
+                // The concrete addition is rechecked in the consumer. The wrapper
+                // that calls a sibling function crosses as a declaration alone.
+                assert!(
+                    mir.imported_fns
+                        .iter()
+                        .any(|f| f.name.as_str() == "model$indirect")
+                );
+                assert_scan_shape(mir, "model$prefixes$bool", round == 0);
+                assert_scan_shape(mir, "imported", false);
+            }
             let output = std::process::Command::new(env!("CARGO_BIN_EXE_alignc"))
                 .args(["run", "main.align", "--cache-stats", "-j", "1"])
                 .current_dir(&project.dir)
@@ -115,16 +139,17 @@ fn record_scan_order_layout_and_replay() {
                 .env_remove("ALIGN_BUFFER_DONATE")
                 .output()
                 .unwrap();
-            let cache = if round == 0 {
-                "2 frontend: 0 hit, 2 miss"
-            } else {
+            let cache = if round == 1 {
                 "2 frontend: 2 hit, 0 miss"
+            } else {
+                "2 frontend: 0 hit, 2 miss"
             };
             assert!(
                 String::from_utf8_lossy(&output.stderr).contains(cache),
                 "{output:?}"
             );
-            assert_output(output, &expected);
+            let sum = if round == 2 { -3 } else { 19 };
+            assert_output(output, &format!("{expected}{sum}\n{sum}\n"));
         }
     });
 }
@@ -266,3 +291,282 @@ fn main(){
   effects()
 }
 "#;
+
+fn assert_scan_shape(mir: &align_mir::Program, name: &str, weighted: bool) {
+    use align_mir::{DirectCall, Rvalue, Stmt};
+    let f = mir
+        .fns
+        .iter()
+        .find(|f| f.name.as_str() == name)
+        .unwrap_or_else(|| panic!("missing scan owner {name}"));
+    let mut calls = 0;
+    let mut fills = 0;
+    let mut products = 0;
+    for stmt in f.blocks.iter().flat_map(|b| &b.stmts) {
+        match stmt {
+            Stmt::Let(_, Rvalue::Call(DirectCall::Program(_), _)) => calls += 1,
+            Stmt::PtrStore(..) => fills += 1,
+            Stmt::Let(_, Rvalue::Bin(align_ast::BinOp::Mul, ..)) => products += 1,
+            _ => {}
+        }
+    }
+    let expected = if weighted {
+        calls == 0 && fills == 0 && products == 2
+    } else {
+        calls > 0 && fills > 0 && products == 0
+    };
+    assert!(
+        expected,
+        "{name} weighted={weighted}\n{}",
+        align_mir::print::function_to_string(f)
+    );
+}
+
+#[test]
+fn weighted_scan_shapes() {
+    let source = r#"
+fn add(a:i32,x:i32)->i32 = a+x
+fn swapped(a:i32,x:i32)->i32 { return x+a }
+fn noisy(a:i32,x:i32)->i32 { print(x);return a+x }
+fn extra(a:i32,x:i32)->i32 { y:=x;return a+x }
+fn named(xs:slice<i32>,s:i32)->i32 = xs.scan(0,add).sum()
+fn reversed(xs:slice<i32>,s:i32)->i32 = xs.scan(s,swapped).sum()
+fn lifted(xs:slice<i32>,s:i32)->i32 = xs.scan(s,fn a:i32,x:i32 {a+x}).sum()
+fn same(xs:slice<i32>,s:i32)->i32 = xs.scan(s,fn a:i32,x:i32 {x+x}).sum()
+fn subtract(xs:slice<i32>,s:i32)->i32 = xs.scan(s,fn a:i32,x:i32 {a-x}).sum()
+fn casted(xs:slice<i32>,s:i32)->i32 = xs.scan(s,fn a:i32,x:i32 {((a as i64)+(x as i64)) as i32}).sum()
+fn quotient(xs:slice<i32>,s:i32)->i32 = xs.scan(s,fn a:i32,x:i32 {a/x}).sum()
+fn helper(xs:slice<i32>,s:i32)->i32 = xs.scan(s,fn a:i32,x:i32 {add(a,x)}).sum()
+fn effect(xs:slice<i32>,s:i32)->i32 = xs.scan(s,noisy).sum()
+fn statements(xs:slice<i32>,s:i32)->i32 = xs.scan(s,extra).sum()
+fn captured(xs:slice<i32>,s:i32)->i32 = xs.scan(s,fn a:i32,x:i32 {a+x+s}).sum()
+fn before(xs:slice<i32>,s:i32)->i32 = xs.where(fn x:i32 {x>0}).scan(s,add).sum()
+fn after(xs:slice<i32>,s:i32)->i32 = xs.scan(s,add).map(fn x:i32 {x+1}).sum()
+fn owned(xs:array<i32>,s:i32)->i32 = xs.scan(s,add).sum()
+fn temporary(xs:slice<i32>,s:i32)->i32 = xs.to_array().scan(s,add).sum()
+fn fixed(xs:[i32;2],s:i32)->i32 = xs.scan(s,add).sum()
+fn anonymous(xs:slice<i32>,s:i32)->i32 = arena {xs.scan(s,add).sum()}
+fn regioned(xs:slice<i32>,s:i32)->i32 = arena out {xs.scan(s,add).sum()}
+fn wide(xs:slice<i64>,s:i64)->i64 = xs.scan(s,fn a:i64,x:i64 {a+x}).sum()
+fn real(xs:slice<f32>,s:f32)->f32 = xs.scan(s,fn a:f32,x:f32 {a+x}).sum()
+fn unsigned(xs:slice<u32>,s:u32)->u32 = xs.scan(s,fn a:u32,x:u32 {a+x}).sum()
+fn bound(xs:slice<i32>,s:i32)->i32 {ys:=xs.scan(s,add);return ys.sum()}
+fn kept(xs:slice<i32>,s:i32)->array<i32> = xs.scan(s,add)
+fn alias(xs:slice<i32>,s:i32)->i32 {ys:=xs.scan(s,add);zs:=ys[..];return ys.sum()+zs[0]}
+fn indexed(xs:slice<i32>,s:i32)->i32 = xs.scan(s,add)[0]
+fn sliced(xs:slice<i32>,s:i32)->i32 = xs[..].scan(s,add).sum()
+fn compound(xs:slice<i32>,s:i32)->i32 = xs.scan(s+1,add).sum()
+fn choose(xs:slice<i32>,s:i32)->i32 = (if s>0 {xs.scan(s,add)} else {xs.scan(s,add)}).sum()
+fn optional(xs:slice<i32>,s:i32)->i32 {p:Option<array<i32>>:=Some(xs.scan(s,add));return (p else xs.scan(s,add)).sum()}
+fn matched(xs:slice<i32>,s:i32)->i32 {p:Option<i32>:=Some(s);ys:=match p {Some(v)=>xs.scan(v,add),None=>xs.scan(s,add)};return ys.sum()}
+fn looped(xs:slice<i32>,s:i32)->i32 = (loop {break xs.scan(s,add)}).sum()
+fn fallible(xs:slice<i32>,s:i32)->Result<i32,Error> {
+  p:Result<array<i32>,Error>:=Ok(xs.scan(s,add))
+  return Ok((p.map_err(fn e:Error {e})?).sum())
+}
+"#;
+    let mut sm = SourceMap::new();
+    let checked = check(&mut sm, "main.align", source);
+    assert!(
+        !checked.diags.has_errors(),
+        "{}",
+        align_driver::format_diagnostics(&sm, &checked.diags)
+    );
+    let units = build_per_unit_multi("scan-shapes", &[("main.align", source)], "main.align");
+    for mir in [&lower_to_mir(&checked.hir), &units.unit("main").mir] {
+        for name in ["named", "reversed", "lifted"] {
+            assert_scan_shape(mir, name, true);
+        }
+        for name in [
+            "same",
+            "subtract",
+            "casted",
+            "quotient",
+            "helper",
+            "effect",
+            "statements",
+            "captured",
+            "before",
+            "after",
+            "owned",
+            "temporary",
+            "fixed",
+            "anonymous",
+            "regioned",
+            "wide",
+            "real",
+            "unsigned",
+            "bound",
+            "kept",
+            "alias",
+            "indexed",
+            "sliced",
+            "compound",
+            "choose",
+            "optional",
+            "matched",
+            "looped",
+            "fallible",
+        ] {
+            assert_scan_shape(mir, name, false);
+        }
+    }
+}
+
+#[test]
+fn weighted_scan_execution() {
+    owned_fixture::run("weighted_scan_execution", |_| {
+        assert!(backend_available(), "weighted scan owner requires LLVM");
+        let values: Vec<_> = [3, 5, i32::MIN, 0, i32::MAX, -7, 8, -23238, 619]
+            .into_iter()
+            .cycle()
+            .take(67)
+            .collect();
+        let mut expected = String::new();
+        for n in 0..=values.len() {
+            for mut state in [i32::MIN, i32::MAX, 0] {
+                let mut total = 0_i32;
+                for &x in &values[..n] {
+                    state = state.wrapping_add(x);
+                    total = total.wrapping_add(state);
+                }
+                expected.push_str(&format!("{total}\n"));
+            }
+        }
+        expected.push_str("101\n102\n15\n101\n102\n0\n8\n-1\n9\ntrue\n15\n15\n15\ntrue\n");
+        let body = r#"
+extern "C" fn align_rt_requested_live_peak()->i64
+fn add(a:i32,x:i32)->i32 = a+x
+fn probe(xs:slice<i32>,seed:i32,kind:i64)->i32 {
+  if kind==0 {return xs.scan(seed,add).sum()}
+  if kind==1 {xs.scan(seed,fn a:i32,x:i32 {x+a}).sum()} else {xs.scan(0,add).sum()}
+}
+fn verify(xs:slice<i32>,seed:i32,kind:i64) {
+  unsafe {align_rt_requested_live_reset()}
+  a:=allocated();f:=freed()
+  total:=probe(xs,seed,kind)
+  pairs:=if xs.len()==0 {0} else {1}
+  peak:=unsafe {align_rt_requested_live_peak()}
+  if allocated()-a!=pairs || freed()-f!=pairs || live()!=0 || peak!=4*xs.len() {print("bad reservation")}
+  print(total)
+}
+fn ordered(xs:slice<i32>)->i32 = ({print(101);xs}).scan({print(102);"ab".clone().len() as i32},add).sum()
+fn early(xs:slice<i32>,stop:bool)->i32 = xs.scan({if stop {return 8};2},add).sum()
+fn fallible(stop:bool)->Result<i32,Error> {if stop {return Err(Error.Invalid)};return Ok(2)}
+fn propagate(xs:slice<i32>,stop:bool)->Result<i32,Error> = Ok(xs.scan(fallible(stop)?,add).sum())
+fn exited(xs:slice<i32>,stop:bool)->i32 = loop {break xs.scan({if stop {break 9};2},add).sum()}
+fn main(){
+  input:[i32;67]:=VALUES
+  mut n:=0
+  loop {
+    if n>input.len() {break}
+    xs:=input[0..n]
+    verify(xs,-2147483648,0)
+    verify(xs,2147483647,1)
+    verify(xs,0,2)
+    n=n+1
+  }
+  ys:=input[0..2]
+  print(ordered(ys));print(ordered(input[0..0]))
+  a:=allocated();f:=freed()
+  print(early(ys,true));print(propagate(ys,true) else -1);print(exited(ys,true))
+  print(allocated()==a && freed()==f && live()==0)
+  print(early(ys,false));print(propagate(ys,false) else -1);print(exited(ys,false))
+  print(allocated()-a==3 && freed()-f==3 && live()==0)
+}
+"#.replace("VALUES", &format!("{values:?}"));
+        let source = format!("{COUNTERS}{body}");
+        assert_output(build_and_run("weighted-scan-execution", &source), &expected);
+    });
+}
+
+#[test]
+fn weighted_scan_ir() {
+    assert!(backend_available(), "weighted scan owner requires LLVM");
+    let src = "fn add(a:i32,x:i32)->i32 = a+x\n\
+               pub fn kernel(xs:slice<i32>,s:i32)->i32 = xs.scan(s,add).sum()";
+    for (optimized, ir) in [
+        (false, emit_llvm_with_exports(src, &["kernel"])),
+        (true, emit_llvm_optimized(src, &["kernel"])),
+    ] {
+        // The export may only forward to the internal definition. This kernel
+        // is the sole allocator. Do not count declarations or wrapper calls.
+        let body = ir
+            .split("\ndefine ")
+            .skip(1)
+            .filter_map(|f| f.split_once("\n}").map(|(body, _)| body))
+            .find(|f| f.contains("@align_rt_alloc("))
+            .unwrap_or_else(|| panic!("missing reservation:\n{ir}"));
+        let entry = body.split("\n\n").next().unwrap();
+        let n = entry
+            .lines()
+            .find(|l| l.contains("extractvalue { ptr, i64 }") && l.ends_with(", 1"))
+            .and_then(|l| l.split_whitespace().next())
+            .expect("input length");
+        assert!(
+            entry.contains(&format!(
+                "%alloc.count.too.large = icmp ugt i64 {n}, 2305843009213693951"
+            )),
+            "{body}"
+        );
+        assert!(
+            entry.contains(
+                "br i1 %alloc.count.too.large, label %alloc.size.fail, label %alloc.size.ok"
+            ),
+            "{body}"
+        );
+        let block = |name: &str| body.split("\n\n").find(|b| b.starts_with(name)).unwrap();
+        assert!(
+            block("alloc.size.fail:").contains("@align_rt_alloc_size_fail()\n  unreachable"),
+            "{body}"
+        );
+        let ok = block("alloc.size.ok:");
+        let (before, _) = ok
+            .split_once("@align_rt_alloc(i64 %bytes)")
+            .expect("checked allocation");
+        let size = if optimized {
+            format!("shl nuw nsw i64 {n}, 2")
+        } else {
+            format!("mul i64 {n}, 4")
+        };
+        assert!(before.contains(&format!("%bytes = {size}")), "{body}");
+        // Only parameter slots may be read on the way to the reservation.
+        // A first-element load can use the raw pointer without a GEP.
+        for prefix in [entry, before] {
+            assert!(
+                !prefix.contains("getelementptr")
+                    && prefix
+                        .lines()
+                        .filter(|l| l.contains(" = load "))
+                        .all(|l| l.contains(", ptr %_")),
+                "{body}"
+            );
+        }
+        assert_eq!(body.matches("@align_rt_alloc(").count(), 1, "{body}");
+        assert_eq!(body.matches("@align_rt_free(").count(), 1, "{body}");
+        assert!(
+            !body
+                .lines()
+                .any(|l| l.contains("call ") && l.contains("align_fn$")),
+            "{body}"
+        );
+        if optimized {
+            assert!(body.contains("@align_rt_free(ptr %buf)"), "{body}");
+            assert_eq!(body.matches("%buf").count(), 2, "{body}");
+            assert!(!body.contains("store "), "{body}");
+            #[cfg(target_arch = "aarch64")]
+            assert!(
+                body.contains("mul <") && body.contains("llvm.vector.reduce.add."),
+                "{body}"
+            );
+        } else {
+            assert_eq!(
+                body.matches("getelementptr inbounds i32").count(),
+                1,
+                "{body}"
+            );
+            assert_eq!(body.matches(" = mul i32 ").count(), 2, "{body}");
+            assert_eq!(body.matches(" = add i32 ").count(), 1, "{body}");
+        }
+    }
+}
