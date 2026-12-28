@@ -1,6 +1,6 @@
 #[cfg(target_arch = "aarch64")]
 use super::json_escape_map_neon;
-use super::{find_quote_or_escape, json_hex4, json_needs_escape};
+use super::{json_hex4, json_needs_escape};
 #[cfg(target_arch = "x86_64")]
 use super::{json_escape_mask_avx2, json_escape_mask_sse2};
 
@@ -184,20 +184,21 @@ pub(super) fn json_string_span(src: &[u8], start: usize) -> Option<(JsonStringBo
             pos + 1,
         ));
     }
-    if src[pos] != b'\\' {
-        return None;
-    }
-    let first_escape = pos;
+    let mut saved = 0;
     loop {
-        pos = pos.checked_add(2)?;
-        pos += find_quote_or_escape(src.get(pos..)?)?;
+        // A raw control fails the same escape check as a malformed backslash.
+        // Each successful escape consumes more bytes than it emits, so the
+        // total savings always fit within the prefix already scanned.
+        let (scalar, consumed) = json_escape_scalar(&src[pos..])?;
+        saved += consumed - scalar.len_utf8();
+        pos += consumed;
+        pos += first_json_special(&src[pos..])?;
         if src[pos] == b'"' {
             let raw = &src[body..pos];
-            let len = (first_escape - body) + json_unescaped_len(&src[first_escape..pos])?;
             return Some((
                 JsonStringBody {
                     raw,
-                    escaped_len: Some(len),
+                    escaped_len: Some(raw.len() - saved),
                 },
                 pos + 1,
             ));
@@ -229,6 +230,30 @@ mod tests {
                         body[at] = b'x';
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn escaped_span_ends_at_the_first_unescaped_quote() {
+        for n in [0, 1, 3, 4, 15, 16, 17, 31, 32, 63, 64, 65, 5000, 10_000] {
+            let run = "x".repeat(n);
+            for (escape, scalar) in [
+                (r#"\""#, '"'), (r"\\", '\\'), (r"\n", '\n'), (r"\u0000", '\0'),
+                (r"\u6771", '東'), (r"\uD83D\uDE42", '🙂'),
+            ] {
+                let token = format!("{run}{escape}{run}{escape}{run}");
+                let src = format!(" [\"{token}\",0]");
+                let (body, next) = json_string_span(src.as_bytes(), 2).unwrap();
+                assert_eq!(body.raw, token.as_bytes());
+                assert_eq!(body.escaped_len, Some(3 * n + 2 * scalar.len_utf8()));
+                assert_eq!(&src[next..], ",0]");
+            }
+            let prefix = format!("\"\\n{run}");
+            assert!(json_string_span(prefix.as_bytes(), 0).is_none());
+            for c in 0..=0x1fu8 {
+                let src = format!("{prefix}{}\"", char::from(c));
+                assert!(json_string_span(src.as_bytes(), 0).is_none());
             }
         }
     }
