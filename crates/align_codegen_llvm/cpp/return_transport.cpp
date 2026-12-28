@@ -25,6 +25,7 @@
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/Transforms/Utils/Cloning.h"
+#include "llvm/Transforms/Utils/Local.h"
 #include <memory>
 #include <string>
 #include <vector>
@@ -942,43 +943,103 @@ bool splitTaggedResultLoads(Module &M, std::string &Error) {
   return true;
 }
 
+// Collect the instructions that may change a slot or end its lifetime. Return
+// false if its address may escape.
+bool collectSlotWrites(Value *Pointer, SmallVectorImpl<Instruction *> &Writes) {
+  for (Use &Edge : Pointer->uses()) {
+    auto *User = cast<Instruction>(Edge.getUser());
+    if (isa<LoadInst>(User)) continue;
+    if (isa<GetElementPtrInst>(User)) {
+      if (!collectSlotWrites(User, Writes)) return false;
+    } else if (auto *Store = dyn_cast<StoreInst>(User)) {
+      if (Store->getValueOperand() == Pointer) return false;
+      Writes.push_back(Store);
+    } else if (User->isLifetimeStartOrEnd()) {
+      Writes.push_back(User);
+    } else if (auto *Call = dyn_cast<CallBase>(User); Call && Call->isArgOperand(&Edge)) {
+      unsigned Argument = Call->getArgOperandNo(&Edge);
+      if (!Call->doesNotCapture(Argument)) return false;
+      if (!Call->onlyReadsMemory(Argument)) Writes.push_back(Call);
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Whether the loaded memory still holds the value at the store. End receives a
+// lifetime end of the source that must move behind the copy.
+bool holdsLoadedValue(LoadInst &Load, StoreInst &Store, IntrinsicInst *&End) {
+  BasicBlock *Start = Load.getParent();
+  bool SameBlock = Start == Store.getParent();
+  SmallVector<Instruction *, 8> Writes;
+  Value *Source = getUnderlyingObject(Load.getPointerOperand());
+  if (isa<AllocaInst>(Source) && collectSlotWrites(Source, Writes)) {
+    // Only its own writes change a private slot. Within one block, only those
+    // between the load and the store matter. Otherwise a path that returns to
+    // the load reads the slot again.
+    SmallPtrSet<BasicBlock *, 1> Again{Start};
+    for (Instruction *Write : Writes) {
+      if (Write->getParent() != Start) {
+        if (!SameBlock && isPotentiallyReachable(Write, &Store, &Again)) return false;
+      } else if (!Write->comesBefore(&Load) &&
+                 !(SameBlock && (Write == &Store || Store.comesBefore(Write)))) {
+        auto *Marker = dyn_cast<IntrinsicInst>(Write);
+        if (!SameBlock || End || !Marker ||
+            Marker->getIntrinsicID() != Intrinsic::lifetime_end)
+          return false;
+        End = Marker;
+      }
+    }
+    return true;
+  }
+  if (!SameBlock) return false;
+  for (Instruction *Next = Load.getNextNode(); Next != &Store; Next = Next->getNextNode()) {
+    if (Next->isLifetimeStartOrEnd()) {
+      // A marker of another object leaves the source unchanged.
+      const Value *Slot = cast<CallBase>(Next)->getArgOperand(cast<CallBase>(Next)->arg_size() - 1);
+      if (Slot == Source || !isa<AllocaInst>(Slot) ||
+          !isa<AllocaInst, Argument, GlobalVariable>(Source))
+        return false;
+    } else if (Next->mayWriteToMemory() || !Next->willReturn()) {
+      return false;
+    }
+  }
+  return true;
+}
+
 // LLVM splits a load and store of an aggregate into its scalars. Long inline
-// arrays then cost a lot of compile time and code. Emit a block copy here when
-// the load has no other use.
+// arrays then cost a lot of compile time and code, and returns that share an
+// exit join every scalar. Emit a block copy here when the load has no other use.
 void copyLargeAggregates(Module &M) {
   const DataLayout &DL = M.getDataLayout();
+  auto IsLarge = [&](Type *Ty) {
+    if (!Ty->isAggregateType()) return false;
+    TypeSize Size = DL.getTypeStoreSize(Ty);
+    return !Size.isScalable() && Size.getFixedValue() > 64;
+  };
+  // A cleanup pair hides the value that its return stores.
+  for (Function &F : M) for (BasicBlock &B : F)
+    for (Instruction &I : make_early_inc_range(B)) {
+      auto *Extract = dyn_cast<ExtractValueInst>(&I);
+      if (!Extract || !IsLarge(Extract->getAggregateOperand()->getType())) continue;
+      Value *Pair = Extract->getAggregateOperand();
+      if (Value *Inserted = FindInsertedValue(Pair, Extract->getIndices())) {
+        Extract->replaceAllUsesWith(Inserted);
+        Extract->eraseFromParent();
+        RecursivelyDeleteTriviallyDeadInstructions(Pair);
+      }
+    }
   for (Function &F : M) for (BasicBlock &B : F)
     for (Instruction &I : make_early_inc_range(B)) {
       auto *Store = dyn_cast<StoreInst>(&I);
       auto *Load = Store ? dyn_cast<LoadInst>(Store->getValueOperand()) : nullptr;
-      if (!Load || !Load->getType()->isAggregateType() || !Store->isSimple() ||
-          !Load->isSimple() || !Load->hasOneUse() || Load->getParent() != &B)
+      if (!Load || !IsLarge(Load->getType()) || !Store->isSimple() ||
+          !Load->isSimple() || !Load->hasOneUse())
         continue;
       TypeSize Size = DL.getTypeStoreSize(Load->getType());
-      if (Size.isScalable() || Size.getFixedValue() <= 64) continue;
-      Value *To = Store->getPointerOperand(), *From = Load->getPointerOperand();
-      const Value *Source = getUnderlyingObject(From);
-      // A lifetime marker for another object leaves the source unchanged.
-      auto IsElsewhere = [&](const IntrinsicInst &Marker) {
-        const Value *Slot = Marker.getArgOperand(Marker.arg_size() - 1);
-        return Slot != Source && isa<AllocaInst>(Slot) &&
-               isa<AllocaInst, Argument, GlobalVariable>(Source);
-      };
       IntrinsicInst *End = nullptr;
-      bool Unchanged = true;
-      for (Instruction *Next = Load->getNextNode(); Next != Store && Unchanged;
-           Next = Next->getNextNode()) {
-        auto *Marker = dyn_cast<IntrinsicInst>(Next);
-        if (Marker && Marker->isLifetimeStartOrEnd()) {
-          if (IsElsewhere(*Marker)) continue;
-          Unchanged = !End && Marker->getIntrinsicID() == Intrinsic::lifetime_end &&
-                      Marker->getArgOperand(Marker->arg_size() - 1) == Source;
-          End = Marker;
-        } else {
-          Unchanged = !Next->mayWriteToMemory() && Next->willReturn();
-        }
-      }
-      if (!Unchanged) continue;
+      if (!holdsLoadedValue(*Load, *Store, End)) continue;
       // The source must stay alive until the copy.
       if (End) End->moveAfter(Store);
       auto Whole = [&](Value *Pointer) {
@@ -987,6 +1048,7 @@ void copyLargeAggregates(Module &M) {
                !Slot->isArrayAllocation();
       };
       IRBuilder<> Builder(Store);
+      Value *To = Store->getPointerOperand(), *From = Load->getPointerOperand();
       // Nothing can overlap part of a slot that the copy covers. Any other
       // pair may overlap, as the load and store pair allowed.
       if (Whole(To) || Whole(From))

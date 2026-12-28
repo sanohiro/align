@@ -231,7 +231,7 @@ attributes #0 = { "align.program.cleanup" }
                 && raw.contains("align 1 captures(none) %cleanup.destination"),
             "{raw}"
         );
-        assert!(raw.contains("zext i1 %return.cleanup to i8"), "{raw}");
+        assert!(raw.contains("%return.cleanup.byte = zext i1 %live to i8"), "{raw}");
         assert!(raw.contains("store i8"), "{raw}");
         assert!(
             raw.contains("call void @make(ptr sret(%Big) align 8 captures(none) %dst"),
@@ -301,8 +301,10 @@ attributes #0 = { "align.program.cleanup" }
             .and_then(|body| body.split("\n}").next())
             .ok_or_else(|| raw.clone())?;
         assert!(incomplete.contains("alloca %Big"), "{incomplete}");
-        assert!(incomplete.contains("load %Big"), "{incomplete}");
-        assert!(incomplete.contains("store %Big %return.value"), "{incomplete}");
+        assert!(
+            incomplete.contains("llvm.memcpy.p0.p0.i64(ptr align 8 %result.destination, ptr align 8 %slot, i64 224"),
+            "{incomplete}"
+        );
         assert!(module.verify().is_ok());
         Ok(())
     }
@@ -736,7 +738,7 @@ attributes #0 = { "align.program.parameters" }
         for (store, copied) in [
             ("store %Big %r, ptr %destination, align 8", true),
             ("store volatile %Big %r, ptr %local, align 8", false),
-            ("call void @effect()\n store %Big %r, ptr %local, align 8", false),
+            ("call void @effect()\n store %Big %r, ptr %local, align 8", true),
             ("%field = getelementptr { i64, %Big }, ptr %outer, i32 0, i32 1\n store %Big %r, ptr %field, align 8", true),
         ] {
             let ctx = Context::create();
@@ -888,6 +890,69 @@ entry:
   %v = load %Big, ptr %part, align 8
   store %Big %v, ptr %many, align 8
   call void @fill(ptr %many)", Some("memmove")),
+            ("escaped_source_ends", "%Big", "call void @keep(ptr %slot)
+  %v = load %Big, ptr %slot, align 8
+  call void @llvm.lifetime.end.p0(ptr %slot)
+  store %Big %v, ptr %to, align 8", None),
+            ("private_across_effects", "%Big", "call void @fill(ptr %slot)
+  %v = load %Big, ptr %slot, align 8
+  call void @look(ptr %slot)
+  store i8 1, ptr %from, align 1
+  call void @other()
+  br label %next
+next:
+  store %Big %v, ptr %to, align 8", Some("memcpy")),
+            ("escaped_across_effects", "%Big", "call void @keep(ptr %slot)
+  %v = load %Big, ptr %slot, align 8
+  call void @other()
+  store %Big %v, ptr %to, align 8", None),
+            ("stored_address", "%Big", "store ptr %slot, ptr %from, align 8
+  %v = load %Big, ptr %slot, align 8
+  call void @other()
+  store %Big %v, ptr %to, align 8", None),
+            ("private_field_changes", "%Big", "call void @fill(ptr %slot)
+  %v = load %Big, ptr %slot, align 8
+  %part = getelementptr i8, ptr %slot, i64 8
+  store i64 7, ptr %part, align 8
+  store %Big %v, ptr %to, align 8", None),
+            ("private_changes_on_one_path", "%Big", "call void @fill(ptr %slot)
+  %v = load %Big, ptr %slot, align 8
+  %c = icmp eq ptr %from, %to
+  br i1 %c, label %change, label %next
+change:
+  call void @fill(ptr %slot)
+  br label %next
+next:
+  store %Big %v, ptr %to, align 8", None),
+            ("private_changes_before_the_next_load", "%Big", "br label %again
+again:
+  %v = load %Big, ptr %slot, align 8
+  call void @other()
+  br label %next
+next:
+  store %Big %v, ptr %to, align 8
+  %c = icmp eq ptr %from, %to
+  br i1 %c, label %change, label %done
+change:
+  call void @fill(ptr %slot)
+  br label %again
+done:", Some("memcpy")),
+            ("private_changes_before_the_next_store", "%Big", "%v = load %Big, ptr %slot, align 8
+  br label %again
+again:
+  store %Big %v, ptr %to, align 8
+  call void @fill(ptr %slot)
+  %c = icmp eq ptr %from, %to
+  br i1 %c, label %again, label %done
+done:", None),
+            ("cleanup_pair", "%Big", "call void @fill(ptr %slot)
+  %w = load %Big, ptr %slot, align 8
+  %p0 = insertvalue { %Big, i1 } poison, %Big %w, 0
+  %p1 = insertvalue { %Big, i1 } %p0, i1 true, 1
+  call void @llvm.lifetime.end.p0(ptr %slot)
+  %v = extractvalue { %Big, i1 } %p1, 0
+  store i8 1, ptr %from, align 1
+  store %Big %v, ptr %to, align 8", Some("memcpy")),
             ("source_changes", "%Big", "%v = load %Big, ptr %from, align 8
   store i64 7, ptr %from, align 8
   store %Big %v, ptr %to, align 8", None),
@@ -916,7 +981,10 @@ next:
                 &ctx,
                 &format!(
                     "{BIG}
-declare void @fill(ptr)
+declare void @fill(ptr captures(none))
+declare void @keep(ptr)
+declare void @look(ptr readonly captures(none))
+declare void @other()
 declare void @llvm.lifetime.start.p0(ptr)
 declare void @llvm.lifetime.end.p0(ptr)
 define void @probe(ptr %from, ptr %to) {{
@@ -938,7 +1006,7 @@ define void @probe(ptr %from, ptr %to) {{
                 assert_eq!(text.contains(&call), expected == Some(copy), "{name}: {text}");
             }
             assert_eq!(text.contains(&format!("store {ty} %v")) || text.contains(&format!("store volatile {ty} %v")), expected.is_none(), "{name}: {text}");
-            if name == "source_ends" {
+            if matches!(name, "source_ends" | "cleanup_pair") {
                 assert!(text.find("@llvm.memcpy") < text.find("call void @llvm.lifetime.end"), "{text}");
             }
         }

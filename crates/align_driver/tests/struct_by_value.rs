@@ -330,3 +330,57 @@ fn long_records_keep_value_semantics() {
         assert_eq!(output.status.code(), Some(42), "{length}: {}", String::from_utf8_lossy(&output.stderr));
     }
 }
+
+/// A long tagged result is built before the Drops that precede its return (Plan 378). Each exit
+/// must publish its own value, also after a call with the same result type and inside a loop.
+#[test]
+fn long_tagged_results_survive_cleanup_before_return() {
+    if !backend_available() {
+        return;
+    }
+    let source = "\
+Record { name: string, values: [i64; 40] }
+fn filled(value: i64) -> [i64; 40] {
+  mut out := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+  mut i := 0
+  loop {
+    if i == 40 { break }
+    out[i] = value + i
+    i = i + 1
+  }
+  return out
+}
+fn make(depth: i64, key: i64) -> Result<Record, Error> {
+  owned := \"abc\".clone()
+  if key == 1 { return Err(Error.Invalid) }
+  if key == 2 { return Err(Error.NotFound) }
+  if depth > 0 {
+    mut kept := Record { name: owned.clone(), values: filled(0) }
+    mut i := 0
+    loop {
+      if i == depth { break }
+      kept = make(0, key + i)?
+      i = i + 1
+    }
+    return Ok(kept)
+  }
+  return Ok(Record { name: owned.clone(), values: filled(key) })
+}
+fn code(depth: i64, key: i64) -> i64 = match make(depth, key) {
+  Ok(record) => record.values.sum() + record.name.len()
+  Err(error) => match error {
+    Invalid => 1
+    NotFound => 2
+    _ => 3
+  }
+}
+fn main() -> i32 {
+  if code(0, 1) != 1 || code(0, 2) != 2 { return 1 }
+  if code(0, 10) != 1183 || code(3, 10) != 1263 { return 2 }
+  if code(2, 0) != 1 || code(1, 0) != 783 { return 3 }
+  return 42
+}
+";
+    let output = build_and_run("long-tagged-results", source);
+    assert_eq!(output.status.code(), Some(42), "{}", String::from_utf8_lossy(&output.stderr));
+}

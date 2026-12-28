@@ -12,11 +12,14 @@ After the return and parameter transport has settled
 pair with a block copy at the store. Take it only when:
 
 * the value is an aggregate of more than 64 bytes with a fixed size;
-* the store is the only use of the load, in the same block;
-* neither access is volatile or atomic;
+* the store is the only use of the load, and neither is volatile or atomic;
+* both are in the same block;
 * nothing between them writes memory or may fail to return. Lifetime markers
   of another local slot do not count as writes. One end marker of the source
   slot moves behind the copy.
+
+[Plan 378](378-large-result-exits.md) relaxes the last two for private slots
+and cleanup pairs.
 
 Emit `memcpy` when the source or the destination is a whole local slot of the
 copied type, because the other side is then the same slot or a disjoint one.
@@ -61,5 +64,4 @@ results:
 Limits of 0, 33, 65 and 129 bytes gave the two consumer objects within 260
 bytes of each other. The limit leaves short records to register promotion.
 
-Not covered: a payload placed into a tagged union is still built as one
-value. Other targets were not measured.
+Other targets were not measured.
