@@ -10339,7 +10339,13 @@ fn regex_find_bytes(
     validated: Option<&mut u8>,
 ) -> Option<regex_automata::Match> {
     if validated.as_deref() != Some(&1) {
-        std::str::from_utf8(bytes).ok()?;
+        // NEON rejects invalid input block by block. Keep early rejection
+        // on other targets (the AVX2 validator accumulates errors to EOF).
+        if !cfg!(target_arch = "aarch64") || bytes.len() < 32 {
+            std::str::from_utf8(bytes).ok()?;
+        } else if !validate_utf8(bytes) {
+            return None;
+        }
         if let Some(flag) = validated {
             *flag = 1;
         }
@@ -55360,6 +55366,22 @@ mod regex_tests {
     fn loop_search_stale_state_never_requires_a_valid_str() {
         let h = compile("a");
         let re = &unsafe { &*h }.inner;
+        for len in [31, 32, 33, 128] {
+            let mut input = vec![b'a'; len];
+            let mut valid = 0;
+            let hit = regex_find_bytes(re, &input, 1, Some(&mut valid));
+            assert_eq!(hit.map(|m| m.range()), Some(1..2));
+            assert_eq!(valid, 1);
+            for pos in [0, len - 1] {
+                input[pos] = 0xff;
+                let mut fresh = 0;
+                assert!(regex_find_bytes(re, &input, 1, Some(&mut fresh)).is_none());
+                assert_eq!(fresh, 0);
+                assert!(regex_find_bytes(re, &input, 1, None).is_none());
+                input[pos] = b'a';
+            }
+        }
+
         let mut checked = 0;
         let mut text = *b"a\xcf\x80";
         let span = |bytes: &[u8], state: &mut u8| {
