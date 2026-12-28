@@ -68,6 +68,22 @@ fn route_seg_start(r: pkg.web.types.Route, k: i64) -> i64 {
   }
 }
 
+// Static siblings often share a prefix. Compare up to two trailing bytes
+// before loading a route. Zero-pad on the left for short or empty segments.
+// These are raw bytes, even for UTF-8. A hit still needs full label equality.
+fn segment_tag(seg: str) -> i64 {
+  b := seg.bytes()
+  if b.len() == 0 {
+    0
+  } else {
+    if b.len() == 1 {
+      b[0] as i64
+    } else {
+      ((b[b.len() - 2] as i64) << 8) | (b[b.len() - 1] as i64)
+    }
+  }
+}
+
 fn route_label(r: pkg.web.types.Route, part: i64, start: i64, end: i64) -> str {
   s := if part == 0 { r.prefix } else { r.pattern }
   s[start..end]
@@ -267,7 +283,7 @@ pub fn filled(m: i64, v: i64) -> array<i64> {
 
 // ── The built route tree (hoisted at serve() startup) ─────────────────────────────────────────
 //
-// ONE owned `array<i64>` holding an offset header plus eight contiguous columns — the same design
+// ONE owned `array<i64>` holding an offset header plus twelve contiguous columns — the same design
 // move as `soa` / the JSON tape / every other offset table in Align: one allocation, no pointer
 // chasing, cache-line-friendly walks.
 //
@@ -283,7 +299,8 @@ pub fn filled(m: i64, v: i64) -> array<i64> {
 //
 // Node columns are indexed by node id; edge columns by edge id. An edge LABEL is the zero-copy
 // tuple `(e_pat, e_part, e_start, e_end)` — a route index, prefix/pattern selector, and byte range —
-// so the tree stores no strings at all.
+// so the tree stores no strings at all. Bit zero of e_part selects prefix or
+// pattern. Bits 1 through 16 hold the static segment tag.
 //
 // **Why this is a separate build step.** Through W4 the columns were rebuilt inside every dispatch:
 // measured at 1319 ns/op over a 6-route table and 708 ns/op over a 2-route one — cost scaling with
@@ -372,7 +389,7 @@ pub fn build_tree(routes: slice<pkg.web.types.Route>) -> array<i64> {
         loop {
           if j < 0 { break }
           rl := routes[t[epat + j]]
-          lab := route_label(rl, t[epart + j], t[esta + j], t[eend + j])
+          lab := route_label(rl, t[epart + j] & 1, t[esta + j], t[eend + j])
           if lab == seg {
             child = t[echi + j]
             break
@@ -380,13 +397,15 @@ pub fn build_tree(routes: slice<pkg.web.types.Route>) -> array<i64> {
           j = t[enex + j]
         }
         if child == -1 {
+          edge_tag := segment_tag(seg)
           child = nc
           nc = nc + 1
           t[echi + ec] = child
           t[epat + ec] = r
-          t[epart + ec] = route_seg_part(rr, k)
+          part := route_seg_part(rr, k)
+          t[epart + ec] = (edge_tag << 1) | part
           ss := route_seg_start(rr, k)
-          part_text := if t[epart + ec] == 0 { rr.prefix } else { rr.pattern }
+          part_text := if part == 0 { rr.prefix } else { rr.pattern }
           t[esta + ec] = ss
           t[eend + ec] = seg_end(part_text, ss)
           // Append at the TAIL of this node's chain, keeping REGISTRATION order. Order cannot
@@ -470,21 +489,20 @@ fn tree_walk(routes: slice<pkg.web.types.Route>, t: slice<i64>, path: str, node:
   esta := c_estart(cap)
   eend := c_eend(cap)
   enex := c_enext(cap)
+  tag := segment_tag(seg)
   // Only THIS node's static edges, off its own chain — not the whole edge table.
   mut child := -1
   mut j := t[c_efirst(cap) + node]
   loop {
     if j < 0 { break }
-    // NOTE: this binds the whole `Route` (four 16-byte views) just to read `.pattern`, on the
-    // hottest path in the framework. `routes[i].pattern` — the projection that would avoid the
-    // copy — is rejected: "'arr[i].pattern' needs a struct array or soa, got slice<struct>".
-    // Field projection through a `slice<struct>` index is recorded compiler backlog; it is worth
-    // real ns here (see `bench/web_router/README.md`).
-    rl := routes[t[epat + j]]
-    lab := route_label(rl, t[epart + j], t[esta + j], t[eend + j])
-    if lab == seg {
-      child = t[c_echild(cap) + j]
-      break
+    part_tag := t[epart + j]
+    if (part_tag >> 1) == tag {
+      rl := routes[t[epat + j]]
+      lab := route_label(rl, part_tag & 1, t[esta + j], t[eend + j])
+      if lab == seg {
+        child = t[c_echild(cap) + j]
+        break
+      }
     }
     j = t[enex + j]
   }
