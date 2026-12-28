@@ -2481,7 +2481,7 @@ no returned-pointer freshness attribute applies to the i32 status. No source
 extern compatibility is granted. Runtime-LTO retains the ordinary native call.
 
 [Plan191](191-unicode-nfc.md) fixes output metadata admission, canonical zero, input
-metadata/overlap, UTF-8, checked scratch allocation, normalization, checked output
+metadata/overlap, UTF-8, checked scratch layout, scratch allocation and normalization when needed, checked output
 allocation and publication in that order. Success owns independent string storage;
 errors leave canonical zero and free all transient storage. Source error mapping
 uses existing Invalid and Code(ENOMEM). Unicode16 generated Rust table bytes are

@@ -4,21 +4,31 @@ use super::{find_quote_or_escape, json_hex4, json_needs_escape};
 #[cfg(target_arch = "x86_64")]
 use super::{json_escape_mask_avx2, json_escape_mask_sse2};
 
-/// Decode the escape at the beginning of a raw JSON fragment. A complete
-/// surrogate pair consumes twelve source bytes and produces a single scalar.
-fn json_escape_scalar(raw: &[u8]) -> Option<(char, usize)> {
-    if raw.first() != Some(&b'\\') {
-        return None;
-    }
-    let scalar = match *raw.get(1)? {
+/// These short escapes keep their spelling when re-encoded. An escaped
+/// slash is legal on input but is rendered as a literal slash.
+#[inline]
+pub(super) fn canonical_short_escape(code: u8) -> Option<char> {
+    Some(match code {
         b'"' => '"',
         b'\\' => '\\',
-        b'/' => '/',
         b'b' => '\u{8}',
         b'f' => '\u{c}',
         b'n' => '\n',
         b'r' => '\r',
         b't' => '\t',
+        _ => return None,
+    })
+}
+
+/// Decode the escape at the beginning of a raw JSON fragment. A complete
+/// surrogate pair consumes twelve source bytes and produces a single scalar.
+#[inline]
+pub(super) fn json_escape_scalar(raw: &[u8]) -> Option<(char, usize)> {
+    if raw.first() != Some(&b'\\') {
+        return None;
+    }
+    let scalar = match *raw.get(1)? {
+        b'/' => '/',
         b'u' => {
             let hi = json_hex4(raw, 2)?;
             if (0xd800..=0xdbff).contains(&hi) {
@@ -34,7 +44,7 @@ fn json_escape_scalar(raw: &[u8]) -> Option<(char, usize)> {
             }
             return Some((char::from_u32(hi)?, 6));
         }
-        _ => return None,
+        code => canonical_short_escape(code)?,
     };
     Some((scalar, 2))
 }
@@ -96,7 +106,7 @@ pub(super) fn json_string_equals(raw: &[u8], mut target: &[u8]) -> bool {
 /// Find a quote, backslash or raw C0 byte. Encoding and decoding use the same
 /// byte classifier; only complete vectors are loaded.
 #[inline]
-fn first_json_special(bytes: &[u8]) -> Option<usize> {
+pub(super) fn first_json_special(bytes: &[u8]) -> Option<usize> {
     let head = bytes.len().min(4);
     if let Some(at) = bytes[..head].iter().copied().position(json_needs_escape) {
         return Some(at);

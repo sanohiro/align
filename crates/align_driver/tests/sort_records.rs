@@ -458,8 +458,8 @@ fn agrees(values:slice<Row>,expected:slice<i64>)->bool {{
   loop {{if i==values.len() {{break}};row:=values[i];if row.tag!=expected[i] || row.pad!=251 {{return false}};i=i+1}}
   return true
 }}
-fn sorted(xs:slice<Row>,kind:i64)->array<Row> {{owner:="abcdefghij".clone();text:str:=owner;return {terminal}}}
-fn region_check(xs:slice<Row>,expected:slice<i64>,kind:i64)->bool = arena {{owner:="abcdefghij".clone();text:str:=owner;values:={terminal};agrees(values[..],expected)}}
+fn sorted(xs:slice<Row>,kind:i64)->array<Row> {{owner:="0123456789abcdefghijklmnopqrstuvwxyz".clone();text:str:=owner;return {terminal}}}
+fn region_check(xs:slice<Row>,expected:slice<i64>,kind:i64)->bool = arena {{owner:="0123456789abcdefghijklmnopqrstuvwxyz".clone();text:str:=owner;values:={terminal};agrees(values[..],expected)}}
 fn heap_check(xs:slice<Row>,expected:slice<i64>,kind:i64)->bool {{values:=sorted(xs,kind);return agrees(values[..],expected)}}
 fn measure(xs:slice<Row>,expected:slice<i64>,kind:i64,region:bool,count:i64) {{
   a:=allocated();f:=freed();bytes:=live()
@@ -518,11 +518,17 @@ fn main() {{unsafe {{align_rt_requested_live_reset()}}
         let mut expected = String::new();
         let adaptive = std::env::var("ALIGN_SORT_ADAPTIVE").as_deref() != Ok("off");
         for n in [0, 1, 32, 33, 65] {
-            let mut keys: Vec<i64> = (0..n).map(|i| (i * 7) % 9).collect();
-            for ordered in [false, true] {
-                if ordered {
-                    keys.sort();
-                }
+            let mixed: Vec<i64> = (0..n).map(|i| (i * 7) % 9).collect();
+            let mut ascending = mixed.clone();
+            ascending.sort();
+            let mut cases = vec![(mixed, false), (ascending, true)];
+            if n == 33 {
+                // Cross the scratch threshold. A tie at the very last pair must keep
+                // both records in input order and take the ordinary merge path.
+                cases.push(((0..n).rev().collect(), true));
+                cases.push(((0..n).rev().map(|k| k.max(1)).collect(), false));
+            }
+            for (keys, skip_merge) in cases {
                 let mut ids: Vec<usize> = (0..keys.len()).collect();
                 ids.sort_by_key(|&i| keys[i]);
                 let elements = keys
@@ -542,7 +548,7 @@ fn main() {{unsafe {{align_rt_requested_live_reset()}}
                     for region in [false, true] {
                         let nonempty = usize::from(n > 0);
                         let scratch = if adaptive {
-                            usize::from(n > 32 && !ordered) * 2
+                            usize::from(n > 32 && !skip_merge) * 2
                         } else {
                             nonempty * 2
                         };

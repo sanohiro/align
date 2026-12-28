@@ -55,8 +55,11 @@ Ordered phases (a later failure cannot supersede an earlier one):
    Embedded NUL is ordinary text. An overlapping input is not read; output zeroing
    may overwrite it under the explicit unsafe precondition above.
 4. Count exact fully decomposed scalars with checked arithmetic and admit the
-   scratch layout. Empty succeeds immediately. Allocate scratch fallibly and
-   arm its unique cleanup owner before any further fallible step.
+   scratch layout. Empty succeeds immediately. For wholly ASCII input the
+   scalar count equals the byte length. After the same layout check, skip
+   scratch and copy unchanged bytes into the fallible final allocation in
+   step 6. Otherwise allocate scratch fallibly and arm its unique cleanup
+   owner before any further fallible step.
 5. Fill exact scratch, canonically order each nonstarter run using allocation-free
    sorting by `(combining_class, original_ordinal)`, and compose in place. Original
    ordinals keep equal classes stable; composition obeys starter/blocking rules.

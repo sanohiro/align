@@ -403,6 +403,27 @@ fn mask_byte(header: FrameHeader, offset: i64) -> u8 {
   return header.mask3
 }
 
+// Every non-final read is exactly SCRATCH_BYTES, a multiple of the four-byte
+// mask period. Each frame and each chunk therefore starts at mask0.
+fn unmask_chunk(borrow mut bytes: slice<u8>, header: FrameHeader) {
+  mut index := 0
+  if bytes.len() >= 8 {
+    lo := (header.mask0 as u64) | ((header.mask1 as u64) << 8)
+      | ((header.mask2 as u64) << 16) | ((header.mask3 as u64) << 24)
+    word := lo | (lo << 32)
+    loop {
+      if bytes.len() - index < 8 { break }
+      bytes.set_u64_le(index, bytes.u64_le(index) ^ word)
+      index = index + 8
+    }
+  }
+  loop {
+    if index >= bytes.len() { break }
+    bytes[index] = bytes[index] ^ mask_byte(header, index)
+    index = index + 1
+  }
+}
+
 fn read_data_payload(
   borrow mut connection: http_upgrade,
   borrow mut scratch: buffer,
@@ -416,12 +437,7 @@ fn read_data_payload(
     count := if left < SCRATCH_BYTES { left } else { SCRATCH_BYTES }
     connection.read_exact(scratch, count)?
     mut bytes := scratch.bytes()
-    mut index := 0
-    loop {
-      if index >= bytes.len() { break }
-      bytes[index] = bytes[index] ^ mask_byte(header, offset + index)
-      index = index + 1
-    }
+    unmask_chunk(bytes, header)
     output.append(bytes)
     offset = offset + count
   }

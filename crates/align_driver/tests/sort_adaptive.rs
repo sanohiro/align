@@ -1,5 +1,5 @@
 //! Correctness net for the **adaptive total-order stable-sort fast paths** added to
-//! `lower_array_sort` (doc-12 §4.1): (1) a whole-input ordered early exit, (2) an ordered
+//! `lower_array_sort` (doc-12 §4.1): (1) an early exit for ordered or strictly descending inputs, (2) an ordered
 //! run-boundary straight-copy, and (3) delayed merge-only ping-buffer allocation. All three are
 //! backend/MIR-only refinements — no source/API/sema change — so this file's job is to prove they
 //! change *timing/allocation*, never *results*:
@@ -34,7 +34,7 @@ fn state_key_expr(state: &str, n: usize) -> String {
     match state {
         // Already sorted ascending by key.
         "sorted" => "i".to_string(),
-        // Strictly descending by key — the worst case for a merge, and the reverse of the early exit.
+        // Strictly descending by key triggers the full reversal after decoration.
         "reverse" => format!("{n} - 1 - i"),
         // Uniform pseudo-random (a pure index hash — deterministic, no carried state, no literals).
         "random" => "(i * 2654435761 + 1013904223) % 100000".to_string(),
@@ -154,7 +154,7 @@ fn plain_sort_size_matrix() {
     }
     let sizes = [0usize, 1, 2, 31, 32, 33, 63, 64, 65, 127, 128, 129, 1024, 20000];
     for &n in &sizes {
-        // random + already-sorted (early exit) + reverse (worst case) input orderings.
+        // random + already-sorted (early exit) + strictly descending input orderings.
         for (tag, expr) in [
             ("rand", "(i * 2654435761 + 1013904223) % 100000".to_string()),
             ("sorted", "i".to_string()),

@@ -587,19 +587,26 @@ fn handshake_fragment_ping_echo_and_close_run_end_to_end() {
     assert!(!head.contains("Sec-WebSocket-Extensions:"), "{head:?}");
 
     // One fragmented text message with an interleaved ping: pong precedes the completed echo.
-    sock.write_all(&masked_frame(false, 1, b"h", [1, 2, 3, 4])).unwrap();
+    sock.write_all(&masked_frame(false, 1, b"fragment-", [1, 2, 3, 4])).unwrap();
     sock.write_all(&masked_frame(true, 9, b"p", [5, 6, 7, 8])).unwrap();
-    sock.write_all(&masked_frame(true, 0, b"i", [9, 10, 11, 12])).unwrap();
+    sock.write_all(&masked_frame(true, 0, b"continuation", [9, 10, 11, 12])).unwrap();
     assert_eq!(read_frame(&mut sock), (true, 10, b"p".to_vec()));
-    assert_eq!(read_frame(&mut sock), (true, 1, b"hi".to_vec()));
+    assert_eq!(read_frame(&mut sock), (true, 1, b"fragment-continuation".to_vec()));
     assert_eq!(read_frame(&mut sock), (true, 8, vec![3, 232]));
 
     sock.write_all(&masked_frame(true, 8, &[3, 232], [13, 14, 15, 16])).unwrap();
 
-    for (length, opcode) in [(126usize, 1u8), (65_536usize, 2u8), (131_072usize, 2u8)] {
+    for (length, opcode) in [
+        (7usize, 2u8), (8, 2), (9, 2), (126, 1),
+        (32_767, 2), (32_769, 2), (32_775, 2), (65_536, 2), (131_072, 2),
+    ] {
         let mut boundary = open_websocket(&server);
-        let payload = vec![if opcode == 1 { b'a' } else { 0xa5 }; length];
-        let frame = masked_frame(true, opcode, &payload, [2, 4, 6, 8]);
+        let payload = if opcode == 1 {
+            vec![b'a'; length]
+        } else {
+            (0..=u8::MAX).cycle().take(length).collect()
+        };
+        let frame = masked_frame(true, opcode, &payload, [0x81, 0xfe, 0, 0xac]);
         if length == 126 {
             for byte in frame {
                 boundary.write_all(&[byte]).unwrap();
