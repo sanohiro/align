@@ -671,8 +671,10 @@ fn gate11_single_use_predicates() {
     // subsequently merges them. Neither should force a shared helper inline.
     let single = "pub fn both(h: str, n: str) -> bool = h.starts_with(n) && h.ends_with(n) && h == n\n";
     let shared = format!("{single}pub fn more(h: str, n: str) -> bool = h.ends_with(n) || h.starts_with(n)\n");
+    let asymmetric = "pub fn prefix(h: str, n: str) -> bool = h.starts_with(n) || h.eq_ignore_ascii_case(n)\n";
     for (source, exports) in [
         (single, vec!["both".to_string()]),
+        (asymmetric, vec!["prefix".to_string()]),
         (shared.as_str(), vec!["both".to_string(), "more".to_string()]),
     ] {
         let mut sm = SourceMap::new();
@@ -693,11 +695,12 @@ fn gate11_single_use_predicates() {
                         && group.split_whitespace().any(|arg| arg == "alwaysinline")
                 });
                 let predicate = matches!(symbol, "align_rt_str_starts_with" | "align_rt_str_ends_with");
-                let expected = predicate && exports.len() == 1 && matches!(profile, Profile::Release | Profile::Fast);
+                let expected = predicate && call_sites(&raw, symbol) == 1
+                    && matches!(profile, Profile::Release | Profile::Fast);
                 assert_eq!(forced, expected, "{profile:?} {exports:?} {definition}");
             }
         }
-        if exports.len() == 1 {
+        if source == single {
             for enabled in [false, true] {
                 let out = emit(Profile::Release, true, enabled);
                 for symbol in ["align_rt_str_starts_with", "align_rt_str_ends_with"] {
