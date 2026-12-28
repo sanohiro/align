@@ -4047,13 +4047,44 @@ pub unsafe extern "C" fn align_rt_builder_write_f32(b: *mut Builder, x: f32) {
     push_float(&mut b.buf, x);
 }
 
-// Rust Display uses fixed-point spelling for finite f32/f64. A finite JSON writer
-// only needs to detect the decimal point; ordinary IEEE formatting still handles
-// inf/NaN and exponent/alphabetic spellings through push_float.
-fn json_push_finite<T: std::fmt::Display>(buf: &mut BuilderBuf, value: T) {
-    let start = buf.len();
+// Finite Display is fixed-point. Fractional values already have a
+// decimal point. Determine integrality from the original source bits.
+#[inline]
+fn json_push_finite<const FRACTION: u32, const BIAS: u64>(
+    buf: &mut BuilderBuf,
+    value: impl std::fmt::Display,
+    magnitude: u64,
+    negative: bool,
+) {
+    let exponent = magnitude >> FRACTION;
+    let max_exp = BIAS + u64::from(FRACTION);
+    let whole = if exponent < BIAS {
+        if magnitude == 0 && buf.limit.is_none_or(|limit| limit - buf.len >= 4) {
+            buf.extend_from_slice(if negative { b"-0.0" } else { b"0.0" });
+            return;
+        }
+        magnitude == 0
+    } else if exponent > max_exp {
+        // The unit spacing can exceed one. Let Display choose the digits.
+        true
+    } else {
+        let shift = max_exp - exponent;
+        let exact = magnitude & ((1_u64 << shift) - 1) == 0;
+        // A whole value here has only one integer spelling. Keep Display's write
+        // boundaries near the limit. A sign, 16 digits and ".0" fit in 19.
+        if exact && buf.limit.is_none_or(|limit| limit - buf.len >= 19) {
+            let unit = 1_u64 << FRACTION;
+            let significand = unit | (magnitude & (unit - 1));
+            if let Ok(integer) = i64::try_from(significand >> shift) {
+                builder_push_i64(buf, if negative { -integer } else { integer });
+                buf.extend_from_slice(b".0");
+                return;
+            }
+        }
+        exact
+    };
     let _ = std::fmt::Write::write_fmt(buf, format_args!("{value}"));
-    if !buf.encode_failed && !buf.as_slice()[start..].contains(&b'.') {
+    if whole && !buf.encode_failed {
         buf.extend_from_slice(b".0");
     }
 }
@@ -4061,13 +4092,22 @@ fn json_push_finite<T: std::fmt::Display>(buf: &mut BuilderBuf, value: T) {
 #[inline]
 fn json_push_f32(buf: &mut BuilderBuf, value: f32) {
     if buf.failed_limit() { return; }
-    if value.is_finite() { json_push_finite(buf, value); } else { buf.encode_failed = true; }
+    if value.is_finite() {
+        let magnitude = u64::from(value.abs().to_bits());
+        json_push_finite::<23, 127>(buf, value, magnitude, value.is_sign_negative());
+    } else {
+        buf.encode_failed = true;
+    }
 }
 
 #[inline]
 fn json_push_f64(buf: &mut BuilderBuf, value: f64) {
     if buf.failed_limit() { return; }
-    if value.is_finite() { json_push_finite(buf, value); } else { buf.encode_failed = true; }
+    if value.is_finite() {
+        json_push_finite::<52, 1023>(buf, value, value.abs().to_bits(), value.is_sign_negative());
+    } else {
+        buf.encode_failed = true;
+    }
 }
 
 /// Append a finite JSON binary32 value, or mark the private builder failed.
@@ -56832,6 +56872,7 @@ mod r63_tests {
             (32, "0.3", 0x3e99999a_u64, Some("0.3")),
             (32, "1.000000059604644775390625", 0x3f800000_u64, Some("1.0")),
             (32, "1.0000000596046448", 0x3f800001_u64, Some("1.0000001")),
+            (32, "-16777215", 0xcb7fffff_u64, Some("-16777215.0")),
             (32, "16777216", 0x4b800000_u64, Some("16777216.0")),
             (32, "16777217", 0x4b800000_u64, Some("16777216.0")),
             (32, "3.4028234663852886e38", 0x7f7fffff_u64, Some("340282350000000000000000000000000000000.0")),
@@ -56848,6 +56889,7 @@ mod r63_tests {
             (64, "0.3", 0x3fd3333333333333_u64, Some("0.3")),
             (64, "1.00000000000000011102230246251565404236316680908203125", 0x3ff0000000000000_u64, Some("1.0")),
             (64, "1.00000000000000011102230246251565404236316680908203126", 0x3ff0000000000001_u64, Some("1.0000000000000002")),
+            (64, "-9007199254740991", 0xc33fffffffffffff_u64, Some("-9007199254740991.0")),
             (64, "9007199254740992", 0x4340000000000000_u64, Some("9007199254740992.0")),
             (64, "9007199254740993", 0x4340000000000000_u64, Some("9007199254740992.0")),
             (64, "1.7976931348623157e308", 0x7fefffffffffffff_u64, Some("179769313486231570000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000.0")),
@@ -56894,6 +56936,40 @@ mod r63_tests {
         assert_eq!(JsonParser::new(b"1e999").skip_number(), Some(()));
         assert_eq!(json_number::f64(b"1e999"), None);
         assert!(json_number::f64(b"3.4028236e38").is_some());
+    }
+
+    #[test]
+    fn r63_numeric_whole_spelling_and_bounded_prefix() {
+        fn check<T: Copy + std::fmt::Display>(value: T, push: fn(&mut BuilderBuf, T)) {
+            // Reproduce the original sequence of Display writes, including
+            // partial output if a sign, trailing zeros or the suffix hits the cap.
+            for room in 0..=21 {
+                let mut expected = BuilderBuf::new_bounded(1 + room);
+                let mut actual = BuilderBuf::new_bounded(1 + room);
+                expected.push(b'[');
+                actual.push(b'[');
+                let _ = std::fmt::Write::write_fmt(&mut expected, format_args!("{value}"));
+                if !expected.failed_limit() && !expected.as_slice().contains(&b'.') {
+                    expected.extend_from_slice(b".0");
+                }
+                push(&mut actual, value);
+                assert_eq!(actual.failed_limit(), expected.failed_limit(), "{value} cap {room}");
+                assert_eq!(actual.as_slice(), expected.as_slice(), "{value} cap {room}");
+            }
+        }
+
+        for n in [0.0_f32, 0.5, 1.0, 1000.0, 16_777_216.0, 100_000_000.0] {
+            for value in [n.next_down(), n, n.next_up()] {
+                check(value, json_push_f32);
+                check(-value, json_push_f32);
+            }
+        }
+        for n in [0.0_f64, 0.5, 1.0, 1000.0, 9_007_199_254_740_992.0, 1.0e17] {
+            for value in [n.next_down(), n, n.next_up()] {
+                check(value, json_push_f64);
+                check(-value, json_push_f64);
+            }
+        }
     }
 
     #[test]
