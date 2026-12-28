@@ -31994,10 +31994,13 @@ fn main() -> i32 = 0
                 | Rvalue::XmlText { reader } => *reader = Operand::Arg(0),
                 _ => panic!("XML parameter operation changed shape"),
             }
-            assert!(
-                validate_resource_rvalues(&direct_arg).is_ok(),
-                "a raw argument with the operation's canonical mode must remain valid"
-            );
+            // A readable borrowed reader still needs a load. Using the raw
+            // argument would pass the address of the handle slot to XML.
+            if function != parse {
+                assert_xml_producer_rejected(&direct_arg, "XML raw borrowed reader address");
+                direct_arg.fns[function].param_modes[0] = align_ast::ParamMode::ByValue;
+            }
+            assert!(validate_resource_rvalues(&direct_arg).is_ok(), "direct value argument");
         }
     }
 
@@ -34295,7 +34298,7 @@ fn main() -> i32 = 0
     }
 
     #[test]
-    fn http_mir_gate_preserves_owner_identity_and_authority() {
+    fn http_mir_gate_preserves_owner_identity_and_authority() -> Result<(), &'static str> {
         let base = mir("import std.http\n\
                  fn client() -> http_client = http.client()\n\
                  fn request() -> http_request = http.request(\"GET\", \"http://example.com\")\n\
@@ -34314,7 +34317,7 @@ fn main() -> i32 = 0
                  fn advance(borrow mut streams: http2_streams, borrow mut out: buffer) -> Result<i64, Error> = streams.next(out)\n\
                  fn code(borrow streams: http2_streams) -> i64 = streams.status()\n\
                  fn ended(borrow streams: http2_streams) -> bool = streams.ended()\n\
-                 fn field(borrow streams: http2_streams) -> Option<str> = streams.header(\"x\")\n\
+                 fn field(borrow streams: http2_streams, borrow name: str) -> Option<str> = streams.header(name)\n\
                  fn batch(borrow client: http_client, urls: slice<str>) -> Result<array<http_response>, Error> = client.get_many(urls, 2)\n\
                  fn configure(borrow mut client: http_client) { client.timeout(1) }\n\
                  fn prepare(borrow mut request: http_request) { request.body(\"x\") }\n\
@@ -34367,6 +34370,40 @@ fn main() -> i32 = 0
             operations, 23,
             "every client-family native row needs a malformed control"
         );
+        // Borrow parameters are ABI addresses. Test direct operands and
+        // aliases with the same apparent type and read/write provenance.
+        for (name, arg) in [
+            ("multiplex", 0), ("queue", 0), ("advance", 0), ("advance", 1),
+            ("code", 0), ("ended", 0), ("field", 0), ("field", 1),
+        ] {
+            for alias in [false, true] {
+                let mut bad = base.clone();
+                let f = &mut bad.fns[xml_test_function(&base, name)];
+                let ty = f.slots[f.params[arg as usize] as usize];
+                let mut source = Operand::Arg(arg);
+                if alias {
+                    let id = u32::try_from(f.value_tys.len()).map_err(|_| "fixture value count")?;
+                    f.value_tys.push(ty);
+                    let entry = &mut f.blocks[f.entry as usize];
+                    entry.stmts.insert(0, Stmt::Let(id, Rvalue::Use(source)));
+                    if !entry.stmt_lines.is_empty() { entry.stmt_lines.insert(0, (0, 0)); }
+                    source = Operand::Value(id);
+                }
+                let target = f.blocks.iter_mut().flat_map(|b| &mut b.stmts).find_map(|stmt| {
+                    match stmt {
+                        Stmt::Let(_, Rvalue::HttpClientRequest { client, .. }) => Some(client),
+                        Stmt::Let(_, Rvalue::HttpReadStreamStatus { stream, .. }) => Some(stream),
+                        Stmt::Let(_, Rvalue::HttpReadStreamRead { stream, buffer, .. }) =>
+                            Some(if arg == 0 { stream } else { buffer }),
+                        Stmt::Let(_, Rvalue::HttpReadStreamHeader { stream, name, .. }) =>
+                            Some(if arg == 0 { stream } else { name }),
+                        _ => None,
+                    }
+                }).ok_or("HTTP/2 borrowed operand")?;
+                *target = source;
+                assert_xml_producer_rejected(&bad, &format!("HTTP/2 {name} argument {arg} alias {alias}"));
+            }
+        }
         for name in ["multiplex", "queue", "advance", "code", "ended", "field"] {
             let mut bad = base.clone();
             let index = xml_test_function(&base, name);
@@ -34410,6 +34447,7 @@ fn main() -> i32 = 0
             malformed.fns[index].param_modes[parameter] = align_ast::ParamMode::Borrow;
             assert_xml_producer_rejected(&malformed, "HTTP borrowed mutation/consumption");
         }
+        Ok(())
     }
 
     #[test]
@@ -34816,6 +34854,14 @@ fn main() -> i32 = 0
 
     #[test]
     fn xml_mir_gate_projects_only_the_selected_structural_path() {
+        fn parameter(function: &mut Function, index: usize) -> Operand {
+            let slot = function.params[index];
+            let ty = function.slots[slot as usize];
+            let value = xml_test_value(function, ty);
+            insert_before_xml_test_operation(function, vec![Stmt::Let(value, Rvalue::Load(slot))]);
+            Operand::Value(value)
+        }
+
         let base = mir(
             r#"import std.xml
 fn next_pair(borrow mut reader: xml.reader, borrow peer: xml.reader) -> Option<xml.event> = reader.next()
@@ -34831,18 +34877,20 @@ fn main() -> i32 = 0
         tuple.tuples.push(hir::TupleDef {
             elems: vec![Scalar::XmlReader, Scalar::Str],
         });
+        let primary = parameter(&mut tuple.fns[function], 0);
+        let peer = parameter(&mut tuple.fns[function], 1);
         let peer_name = xml_test_value(&mut tuple.fns[function], Ty::Str);
         let carrier = xml_test_value(&mut tuple.fns[function], Ty::Tuple(tuple_id));
         let reader = xml_test_value(&mut tuple.fns[function], Ty::XmlReader);
         insert_before_xml_test_operation(
             &mut tuple.fns[function],
             vec![
-                Stmt::Let(peer_name, Rvalue::XmlName { reader: Operand::Arg(1) }),
+                Stmt::Let(peer_name, Rvalue::XmlName { reader: peer }),
                 Stmt::Let(
                     carrier,
                     Rvalue::MakeTuple {
                         tuple_id,
-                        elems: vec![Operand::Arg(0), Operand::Value(peer_name)],
+                        elems: vec![primary, Operand::Value(peer_name)],
                     },
                 ),
                 Stmt::Let(
@@ -34870,19 +34918,21 @@ fn main() -> i32 = 0
                 field_base: 1,
             }],
         });
+        let primary = parameter(&mut enum_carrier.fns[function], 0);
+        let peer = parameter(&mut enum_carrier.fns[function], 1);
         let peer_name = xml_test_value(&mut enum_carrier.fns[function], Ty::Str);
         let carrier = xml_test_value(&mut enum_carrier.fns[function], Ty::Enum(enum_id));
         let reader = xml_test_value(&mut enum_carrier.fns[function], Ty::XmlReader);
         insert_before_xml_test_operation(
             &mut enum_carrier.fns[function],
             vec![
-                Stmt::Let(peer_name, Rvalue::XmlName { reader: Operand::Arg(1) }),
+                Stmt::Let(peer_name, Rvalue::XmlName { reader: peer }),
                 Stmt::Let(
                     carrier,
                     Rvalue::MakeEnum {
                         enum_id,
                         variant: 0,
-                        payload: vec![Operand::Arg(0), Operand::Value(peer_name)],
+                        payload: vec![primary, Operand::Value(peer_name)],
                     },
                 ),
                 Stmt::Let(
@@ -34904,15 +34954,17 @@ fn main() -> i32 = 0
 
         let mut selected = base;
         let function = xml_test_function(&selected, "parse_select");
+        let second = parameter(&mut selected.fns[function], 1);
+        let condition = parameter(&mut selected.fns[function], 2);
         let source = xml_test_value(&mut selected.fns[function], Ty::String);
         insert_before_xml_test_operation(
             &mut selected.fns[function],
             vec![Stmt::Let(
                 source,
                 Rvalue::Select {
-                    cond: Operand::Arg(2),
+                    cond: condition,
                     a: Operand::Arg(0),
-                    b: Operand::Arg(1),
+                    b: second,
                 },
             )],
         );
