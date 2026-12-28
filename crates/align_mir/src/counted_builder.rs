@@ -1,5 +1,5 @@
 //! Direct collection for a closed factory that pushes once per passing index.
-//! See Plans 287, 323, 324, 338 and 339. Recognition is read-only. No partial lowering on a near match.
+//! See Plans 287, 323, 324, 338, 339 and 344. Recognition is read-only. No partial lowering on a near match.
 
 use super::*;
 use hir::{ExprKind as E, Stmt as S};
@@ -30,6 +30,27 @@ fn immediate(f: &hir::Fn, e: &hir::Expr) -> bool {
         (E::Int(_), Ty::Int(_)) | (E::Float(_), Ty::Float(_)) | (E::Char(_), Ty::Char) => true,
         (E::Local(slot), ty) if f.params.contains(slot) => f.locals.get(*slot as usize).is_some_and(|l| l.ty == ty),
         _ => false,
+    }
+}
+
+// Only the value may wrap. The capacity, bound and step retain their
+// original proofs. Lower the expression normally inside the guarded body.
+fn fill_value(f: &hir::Fn, value: &hir::Expr, index: Slot) -> bool {
+    match &value.kind {
+        E::Unary { op: UnOp::Neg, expr } if value.ty == expr.ty => matches!(
+            (&expr.kind, expr.ty),
+            (E::Int(_), Ty::Int(align_sema::IntTy { signed: true, .. })) | (E::Float(_), Ty::Float(_))
+        ),
+        E::Binary {
+            op: BinOp::Add,
+            lhs,
+            rhs,
+            ..
+        } if value.ty == i64_ty() && lhs.ty == value.ty && rhs.ty == value.ty => {
+            (local(lhs, index, value.ty) && immediate(f, rhs))
+                || (local(rhs, index, value.ty) && immediate(f, lhs))
+        }
+        _ => immediate(f, value) || local(value, index, i64_ty()),
     }
 }
 
@@ -197,7 +218,7 @@ fn recognize(f: &hir::Fn) -> Option<Factory<'_>> {
                     .is_some_and(|l| l.is_param && matches!(l.ty, Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char))
             })
             || !immediate(f, bound)
-            || !(immediate(f, value) || local(value, *index, i64_ty()))
+            || !fill_value(f, value, *index)
         {
             return None;
         }

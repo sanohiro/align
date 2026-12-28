@@ -1435,7 +1435,7 @@ fn counted_builder_precision_and_storage() {
             "{ty}: {body}"
         );
     }
-    for pushed in ["7", "i"] {
+    for pushed in ["7", "i", "-37", "i + 1", "x + i", "i + x"] {
         let source = COUNTED
             .replace(">= n", ">= 17")
             .replace("push(x)", &format!("push({pushed})"));
@@ -1445,6 +1445,13 @@ fn counted_builder_precision_and_storage() {
             !body.contains("call void @align_rt_array_builder_push("),
             "{pushed}: {body}"
         );
+    }
+    for (ty, pushed) in [("i8", "-128"), ("i64", "-9223372036854775808"), ("f32", "-1000.0"), ("f64", "-0.0")] {
+        let source = explicit
+            .replace("<i64>", &format!("<{ty}>"))
+            .replace("push(x)", &format!("push({pushed})"));
+        let body = function_ir(&emit_llvm_with_exports(&source, &["fill"]), "fill");
+        assert!(body.contains("%ptrstore") && !body.contains("@align_rt_array_builder_"), "{source}\n{body}");
     }
     for (from, to) in [
         ("array_builder()", "array_builder(1)"),
@@ -1456,7 +1463,11 @@ fn counted_builder_precision_and_storage() {
         ("i >= n", "i >= i"),
         ("i + 1", "i + 2"),
         ("i + 1", "i + x"),
-        ("push(x)", "push(x + i)"),
+        ("push(x)", "push(-i)"),
+        ("push(x)", "push(i / x)"),
+        ("push(x)", "push(x + x)"),
+        ("push(x)", "push(i + i)"),
+        ("push(x)", "push(i + (x + 1))"),
         ("push(x)", "push({ print(i); x })"),
         ("i >= n", "i >= { print(i); n }"),
         ("i >= n", "i >= n - 2"),
@@ -1551,7 +1562,13 @@ fn counted_builder_whole_units_and_cache_in(_stage: &std::path::Path) {
         return;
     }
     let module = format!(
-        "module tables\npub {fill}\npub {reserved}\npub {indices}\npub {duplicate}\npub {pixels}\npub {copy}",
+        "module tables\npub {fill}\npub {reserved}\npub {indices}\npub {duplicate}\npub {pixels}\npub {copy}\npub {offset}\npub {zeros}",
+        offset = COUNTED.trim().replace("fn fill", "fn offset").replace("push(x)", "push(x + i)"),
+        zeros = explicit_counted()
+            .trim()
+            .replace("fill(n: i64, x: i64)", "zeros(n: i64)")
+            .replace("<i64>", "<f32>")
+            .replace("push(x)", "push(-0.0)"),
         copy = slice_copy().trim().replace("fn duplicate", "fn copy_view"),
         pixels = LITERAL_FILL.trim(),
         fill = COUNTED.trim(),
@@ -1606,10 +1623,21 @@ fn main() {
   print(data[15])
   data = tables.fill(0, 0)
   print(copied[12])
+  data = tables.offset(-1, 7)
+  print(data.len())
+  data = tables.offset(3, 9223372036854775807)
+  print(data[0])
+  print(data[1])
+  print(data[2])
+  zeros := tables.zeros(65)
+  print(zeros[64].to_bits())
 }
 "#;
     let files = [("main.align", source), ("tables.align", &module)];
-    let expected = "0\n0\n0\n1025\n-11\n-11275\n19\n-3\n-57\n0\n16\n136\n0\n16\n219\n99\n1025\n7\n7\n0\n13\n3\n15\n33\n";
+    let expected = concat!(
+        "0\n0\n0\n1025\n-11\n-11275\n19\n-3\n-57\n0\n16\n136\n0\n16\n219\n99\n1025\n7\n7\n0\n13\n3\n15\n33\n",
+        "0\n9223372036854775807\n-9223372036854775808\n-9223372036854775807\n2147483648\n",
+    );
     let whole = build_and_run_multi("counted-factory", &files, "main.align");
     assert!(whole.status.success(), "{whole:?}");
     assert_eq!(whole.stdout, expected.as_bytes());
