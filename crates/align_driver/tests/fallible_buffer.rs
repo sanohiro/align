@@ -214,7 +214,7 @@ int64_t align_buffer_calls(void) { return 100 * appends + puts_count; }
 static void *live[128];
 static int acquired, freed;
 static void verify_cleanup(void) {
-    if (acquired != 50 || freed != acquired) { fprintf(stderr, "buffer cleanup: acquired=%d freed=%d expected=50\n", acquired, freed); abort(); }
+    if (acquired != 51 || freed != acquired) { fprintf(stderr, "buffer cleanup: acquired=%d freed=%d expected=51\n", acquired, freed); abort(); }
     for (int i = 0; i < 128; ++i) if (live[i]) abort();
 }
 static int32_t track(int32_t status, void *p) {
@@ -299,6 +299,17 @@ fn control(mode: i64) -> Result<buffer, Error> {
   chosen := loop { break buffer.try_filled(2, 5, 64)? }
   return Ok(chosen)
 }
+fn powers(base: f64) -> Result<buffer, Error> {
+  mut table := buffer.try_new(4 * 8)?
+  mut step := 0
+  loop {
+    if step == 4 { break }
+    item := base.pow(step as f64)
+    table.put_f64_le(item)
+    step = step + 1
+  }
+  return Ok(table)
+}
 fn words_match(borrow output: buffer, words: slice<i64>) -> bool {
   if output.len() != words.len() * 8 || output.capacity() != output.len() { return false }
   mut index := 0
@@ -328,6 +339,11 @@ fn main() -> Result<(), Error> {
   floats: slice<f64> := patterns[..].as_bytes().view_le() else { return Err(Error.Invalid) }
   raw := serialize_float(floats, 64)?
   if !words_match(raw, patterns[..]) || unsafe { align_buffer_calls() } != 203 { return Err(Error.Invalid) }
+  curve := powers(2.0)?
+  if curve.len() != 32 || curve.capacity() != 32 { return Err(Error.Invalid) }
+  if curve.bytes().f64_le(0) != 1.0 || curve.bytes().f64_le(8) != 2.0 { return Err(Error.Invalid) }
+  if curve.bytes().f64_le(16) != 4.0 || curve.bytes().f64_le(24) != 8.0 { return Err(Error.Invalid) }
+  if unsafe { align_buffer_calls() } != 203 { return Err(Error.Invalid) }
   encoded := encode("abc".bytes(), true)?
   if encoded.len() != 42 || encoded.capacity() != 48 { return Err(Error.Invalid) }
   bytes := encoded.bytes()
@@ -468,6 +484,14 @@ fn counted_put_admission() {
     for (from, to, selected) in [
         ("48, 64", "48, 64", true),
         ("48, 64", "42, 64", true),
+        ("48, 64", "2 * 3 * 7, 64", true),
+        ("48, 64", "2 * 20, 64", false),
+        ("48, 64", "input.len() * 16, 64", false),
+        ("48, 64", "4611686018427387916 * 4, 64", false),
+        ("put_f32_le(sample)", "put_f32_le(sample.pow(sample))", true),
+        ("put_f32_le(sample)", "put_f32_le(sample.pow(out.len() as f32))", false),
+        ("put_f32_le(sample)", "put_f32_le(fma(sample, sample, out.len() as f32))", false),
+        ("put_f32_le(sample)", "put_f32_le(sample.pow({ if pick { return Ok(out) }; sample }))", false),
         ("48, 64", "41, 64", false),
         ("row == 2", "row == 9223372036854775807", false),
         ("col >= 3", "col > 3", false),

@@ -26,6 +26,18 @@ fn number(e: &hir::Expr) -> Option<i64> {
     }
 }
 
+// Recognize reservations such as item_count * stride. Never rely on
+// wrapping, saturation or reassociation to establish a capacity.
+fn positive_capacity(e: &hir::Expr, depth: u8) -> Option<i64> {
+    if depth == 0 || e.ty != i64_ty() {
+        return None;
+    }
+    if let E::Binary { op: BinOp::Mul, lhs, rhs, .. } = &e.kind {
+        return positive_capacity(lhs, depth - 1)?.checked_mul(positive_capacity(rhs, depth - 1)?);
+    }
+    number(e).filter(|n| *n > 0)
+}
+
 fn reads(e: &hir::Expr, slot: Slot, ty: Ty) -> bool {
     e.ty == ty && matches!(e.kind, E::Local(id) if id == slot)
 }
@@ -41,6 +53,7 @@ fn scalar(e: &hir::Expr, depth: u8) -> bool {
         E::Local(_) | E::Int(_) | E::Float(_) | E::Bool(_) | E::Char(_) => true,
         E::Cast(x) | E::Unary { expr: x, .. } => child(x),
         E::Binary { lhs, rhs, .. } => child(lhs) && child(rhs),
+        E::MathOp { operands, .. } => operands.iter().all(child),
         E::BytesRead { bytes, offset, .. } => {
             bytes.ty == BYTES && matches!(bytes.kind, E::Local(_)) && child(offset)
         }
@@ -237,7 +250,7 @@ fn recognize(stmts: &[S]) -> Option<(Slot, usize, i64)> {
     else {
         return None;
     };
-    let cap = number(capacity)?;
+    let cap = positive_capacity(capacity, 8)?;
     for (i, stmt) in rest.iter().enumerate() {
         let S::Let { local, init } = stmt else {
             return None;
