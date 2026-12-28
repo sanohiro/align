@@ -13954,7 +13954,7 @@ fn hex_encode_into(data: &[u8], out: &mut [core::mem::MaybeUninit<u8>]) {
 }
 
 /// Decode 16 quanta at a time. The same reverse table drives both paths.
-/// Each lane outside both ASCII halves keeps the invalid sentinel.
+/// Outside both lookup windows the biased byte exceeds the largest sextet.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn base64_decode_blocks<'a>(
@@ -13964,14 +13964,21 @@ unsafe fn base64_decode_blocks<'a>(
 ) -> Option<&'a [u8]> {
     use core::arch::aarch64::*;
 
-    // SAFETY: each load covers 64 bytes within the 256-byte table.
-    let lo = unsafe { vld1q_u8_x4(table.as_ptr()) };
-    let hi = unsafe { vld1q_u8_x4(table.as_ptr().add(64)) };
+    // Both alphabets lie in '+'..='z'. Wrapping subtraction selects
+    // indices 0..16 or 0..64 only in the matching table window. On a
+    // double miss TBX leaves x - 43 (at least 80), so the same high-bit
+    // check rejects it and the table's invalid entries (255).
+    // SAFETY: the windows 43..59 and 59..123 lie in the 256-byte table.
+    let lo = unsafe { vld1q_u8(table.as_ptr().add(43)) };
+    let hi = unsafe { vld1q_u8_x4(table.as_ptr().add(59)) };
     let lookup = |x| {
-        let low = vqtbx4q_u8(vdupq_n_u8(0xff), lo, x);
-        vqtbx4q_u8(low, hi, vsubq_u8(x, vdupq_n_u8(64)))
+        let index = vsubq_u8(x, vdupq_n_u8(43));
+        let low = vqtbx1q_u8(index, lo, index);
+        vqtbx4q_u8(low, hi, vsubq_u8(x, vdupq_n_u8(59)))
     };
     let (blocks, rest) = content.as_chunks::<64>();
+    // Each successful block overwrites every byte before publication.
+    let mut bytes = [0u8; 48];
     for block in blocks {
         // SAFETY: the deinterleaving load reads exactly this block.
         let input = unsafe { vld4q_u8(block.as_ptr()) };
@@ -13979,7 +13986,7 @@ unsafe fn base64_decode_blocks<'a>(
         let b = lookup(input.1);
         let c = lookup(input.2);
         let d = lookup(input.3);
-        if vmaxvq_u8(vorrq_u8(vorrq_u8(a, b), vorrq_u8(c, d))) == 0xff {
+        if vmaxvq_u8(vorrq_u8(vorrq_u8(a, b), vorrq_u8(c, d))) > 63 {
             return None;
         }
         let triples = uint8x16x3_t(
@@ -13987,7 +13994,6 @@ unsafe fn base64_decode_blocks<'a>(
             vorrq_u8(vshlq_n_u8(b, 4), vshrq_n_u8(c, 2)),
             vorrq_u8(vshlq_n_u8(c, 6), d),
         );
-        let mut bytes = [0u8; 48];
         // SAFETY: interleaving three 16-byte vectors fills the array exactly.
         unsafe { vst3q_u8(bytes.as_mut_ptr(), triples) };
         out.extend_from_slice(&bytes);
