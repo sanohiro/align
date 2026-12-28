@@ -38,12 +38,27 @@ def generate():
         if fields[5] and not fields[5].startswith('<'):
             mappings[value] = tuple(int(part, 16) for part in fields[5].split())
     excluded = set()
+    unstable = set(combining)
     for line in (DATA / 'DerivedNormalizationProps.txt').read_text(encoding='utf-8').splitlines():
         fields = line.split('#', 1)[0].strip().split(';')
-        if len(fields) < 2 or fields[1].strip() != 'Full_Composition_Exclusion':
+        if len(fields) < 2 or fields[1].strip() not in ('Full_Composition_Exclusion', 'NFC_QC'):
             continue
         bounds = fields[0].strip().split('..')
-        excluded.update(range(int(bounds[0], 16), int(bounds[-1], 16) + 1))
+        codes = range(int(bounds[0], 16), int(bounds[-1], 16) + 1)
+        if fields[1].strip() == 'NFC_QC':
+            require(fields[2].strip() in ('N', 'M'), 'unknown NFC quick check')
+            unstable.update(codes)
+        else:
+            excluded.update(codes)
+
+    # Unlisted NFC_QC is Yes. Nonzero combining classes still need ordering.
+    # Deduplicate 256-bit masks in scalar order. Missing high pages are clean.
+    pages = [0] * (1 + (max(unstable) >> 8))
+    for code in unstable:
+        pages[code >> 8] |= 1 << (code & 255)
+    masks = dict.fromkeys(pages)
+    ids = {mask: index for index, mask in enumerate(masks)}
+    require(len(ids) <= 256 and pages[0] == 0, 'NFC page index')
 
     def expand(value, path=()):
         require(value not in path, 'cyclic decomposition')
@@ -71,6 +86,13 @@ def generate():
     lines += [f'    ({scalar(value)}, &[{", ".join(map(scalar, parts))}]),' for value, parts in decompositions]
     lines += ['];', '#[rustfmt::skip]', 'pub(super) static COMPOSITION: &[(char, char, char)] = &[']
     lines += [f'    ({scalar(a)}, {scalar(b)}, {scalar(value)}),' for a, b, value in pairs]
+    lines += ['];', '#[rustfmt::skip]', 'pub(super) static NFC_PAGES: &[u8] = &[']
+    for i in range(0, len(pages), 24):
+        lines.append('    ' + ', '.join(str(ids[mask]) for mask in pages[i:i + 24]) + ',')
+    lines += ['];', '#[rustfmt::skip]', 'pub(super) static NFC_MASKS: &[[u64; 4]] = &[']
+    for mask in masks:
+        words = ((mask >> shift) & ((1 << 64) - 1) for shift in range(0, 256, 64))
+        lines.append('    [' + ', '.join(f'0x{word:016x}' for word in words) + '],')
     return '\n'.join(lines + ['];', ''])
 
 
