@@ -19979,7 +19979,11 @@ impl ArrayBuilder {
     }
 
     unsafe fn push_destination(&mut self) -> *mut u8 {
-        unsafe { self.reserve(1) };
+        // For a positive heap stride the checked allocation bounds both
+        // the next count and its byte end. Region capacity spans chunks.
+        if self.len >= self.cap || !self.arena.is_null() || self.elem_size == 0 {
+            unsafe { self.reserve(1) };
+        }
         if self.elem_size == 0 {
             return self.elem_align as *mut u8;
         }
