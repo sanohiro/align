@@ -15954,6 +15954,22 @@ pub unsafe extern "C" fn align_rt_str_parse_i64(data: *const u8, len: i64, out: 
     0
 }
 
+#[inline]
+fn eight_decimal_digits(bytes: [u8; 8]) -> Option<u64> {
+    let word = u64::from_le_bytes(bytes);
+    // In the first non-digit byte no carry or borrow arrives from lower
+    // bytes (all ASCII digits). One of the two high bits must be set.
+    let d = word.wrapping_sub(0x3030_3030_3030_3030);
+    if (d | word.wrapping_add(0x4646_4646_4646_4646)) & 0x8080_8080_8080_8080 != 0 {
+        return None;
+    }
+    // Each pair fits a byte (<=99) and each quartet fits two (<=9999).
+    // No product or sum crosses its lane before masking.
+    let pairs = (d * 10 + (d >> 8)) & 0x00ff_00ff_00ff_00ff;
+    let quads = (pairs * 100 + (pairs >> 16)) & 0x0000_ffff_0000_ffff;
+    Some((quads & 0xffff) * 10_000 + (quads >> 32))
+}
+
 // JSON callers have already validated the lexical grammar, including sign
 // and leading-zero restrictions. A fraction or exponent fails the digit check.
 fn parse_decimal_i64(bytes: &[u8]) -> Option<i64> {
@@ -15975,18 +15991,7 @@ fn parse_decimal_i64(bytes: &[u8]) -> Option<i64> {
     let mut value = 0_u64;
     let (groups, tail) = digits.as_chunks::<8>();
     for &bytes in groups {
-        let word = u64::from_le_bytes(bytes);
-        // In the first non-digit byte no carry or borrow arrives from lower
-        // bytes (all ASCII digits). One of the two high bits must be set.
-        let d = word.wrapping_sub(0x3030_3030_3030_3030);
-        if (d | word.wrapping_add(0x4646_4646_4646_4646)) & 0x8080_8080_8080_8080 != 0 {
-            return None;
-        }
-        // Each pair fits a byte (<=99) and each quartet fits two (<=9999).
-        // No product or sum crosses its lane before masking.
-        let pairs = (d * 10 + (d >> 8)) & 0x00ff_00ff_00ff_00ff;
-        let quads = (pairs * 100 + (pairs >> 16)) & 0x0000_ffff_0000_ffff;
-        let block = (quads & 0xffff) * 10_000 + (quads >> 32);
+        let block = eight_decimal_digits(bytes)?;
         value = value * 100_000_000 + block;
     }
     for &byte in tail {
@@ -56249,6 +56254,7 @@ mod r63_tests {
             (32, "0.3", 0x3e99999a_u64, Some("0.3")),
             (32, "1.000000059604644775390625", 0x3f800000_u64, Some("1.0")),
             (32, "1.0000000596046448", 0x3f800001_u64, Some("1.0000001")),
+            (32, "16777216", 0x4b800000_u64, Some("16777216.0")),
             (32, "16777217", 0x4b800000_u64, Some("16777216.0")),
             (32, "3.4028234663852886e38", 0x7f7fffff_u64, Some("340282350000000000000000000000000000000.0")),
             (32, "3.4028235e38", 0x7f7fffff_u64, Some("340282350000000000000000000000000000000.0")),
@@ -56264,6 +56270,7 @@ mod r63_tests {
             (64, "0.3", 0x3fd3333333333333_u64, Some("0.3")),
             (64, "1.00000000000000011102230246251565404236316680908203125", 0x3ff0000000000000_u64, Some("1.0")),
             (64, "1.00000000000000011102230246251565404236316680908203126", 0x3ff0000000000001_u64, Some("1.0000000000000002")),
+            (64, "9007199254740992", 0x4340000000000000_u64, Some("9007199254740992.0")),
             (64, "9007199254740993", 0x4340000000000000_u64, Some("9007199254740992.0")),
             (64, "1.7976931348623157e308", 0x7fefffffffffffff_u64, Some("179769313486231570000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000.0")),
             (64, "1.7976931348623158e308", 0x7fefffffffffffff_u64, Some("179769313486231570000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000.0")),
