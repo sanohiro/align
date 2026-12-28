@@ -17165,12 +17165,10 @@ pub extern "C" fn align_rt_process_abort() -> ! {
 /// Drop closes reads and blocks until native reaping completes; explicit kill selects cancellation.
 pub use process_live::NativeChild as Child;
 
-/// Marshal a `cmd` lookup-path view + a full-argv `AlignStr` slice into NUL-terminated C strings for
-/// `execvp` — shared by `process.spawn` (built in the parent before `fork`) and `process.exec` (built
-/// in the process about to be replaced). Returns the `cmd` `CString`, the owned argv `CString`s (kept
-/// alive by the caller to back the pointer vector), and the argv pointer vector (NULL-terminated).
-/// `Err(AL_INVALID)` for a null/empty/non-UTF-8/interior-NUL `cmd`, an empty argv (no `argv[0]`), a
-/// null/oversized `args` pointer, or an interior NUL in any arg. Never panics.
+/// Copy the lookup path and full argv, including argv[0], into owned C strings.
+/// Reject invalid ranges, invalid UTF-8, interior NUL, empty command or empty
+/// argv with AL_INVALID. Individual arguments may be empty.
+///
 ///
 /// # Safety
 /// `cmd`/`cmd_len` and `args`/`args_len` must describe valid byte / `AlignStr` ranges.
@@ -17179,7 +17177,7 @@ unsafe fn marshal_cmd_argv(
     cmd_len: i64,
     args: *const AlignStr,
     args_len: i64,
-) -> Result<(std::ffi::CString, Vec<std::ffi::CString>, Vec<*const u8>), i32> {
+) -> Result<(std::ffi::CString, Vec<std::ffi::CString>), i32> {
     if process_live::valid_range(cmd, cmd_len).is_none()
         || process_live::valid_range(args, args_len).is_none() {
         return Err(AL_INVALID);
@@ -17218,10 +17216,16 @@ unsafe fn marshal_cmd_argv(
         };
         argv_owned.push(c);
     }
-    // The argv pointer vector (borrowing `argv_owned`'s bytes) + a null terminator.
-    let mut argv_ptrs: Vec<*const u8> = argv_owned.iter().map(|c| c.as_ptr().cast()).collect();
-    argv_ptrs.push(core::ptr::null());
-    Ok((cmd_c, argv_owned, argv_ptrs))
+    Ok((cmd_c, argv_owned))
+}
+
+/// Keep the argument strings live and unmodified while using these pointers.
+/// Each CString takes more than one pointer, so the sentinel also fits.
+fn argv_pointers(argv: &[std::ffi::CString]) -> Vec<*const libc::c_char> {
+    let mut pointers = Vec::with_capacity(argv.len() + 1);
+    pointers.extend(argv.iter().map(|arg| arg.as_ptr()));
+    pointers.push(core::ptr::null());
+    pointers
 }
 
 /// Launch through the shared parent-marshalled backend and publish one owned child.
@@ -17249,7 +17253,7 @@ pub unsafe extern "C" fn align_rt_process_spawn(
         if !valid_input(process_live::valid_range(argument.ptr,argument.len)) { return AL_INVALID; }
     }
     unsafe { *out = core::ptr::null_mut(); }
-    let (cmd, argv, _) = match unsafe { marshal_cmd_argv(cmd,cmd_len,args,args_len) } {
+    let (cmd, argv) = match unsafe { marshal_cmd_argv(cmd,cmd_len,args,args_len) } {
         Ok(value) => value, Err(error) => return error,
     };
     unsafe { *out = core::ptr::null_mut(); }
@@ -17334,16 +17338,16 @@ pub unsafe extern "C" fn align_rt_process_exec(
     args: *const AlignStr,
     args_len: i64,
 ) -> i32 {
-    // `_argv_owned` backs the raw pointers in `argv_ptrs`; keep it live through the `execvp` call.
-    let (cmd_c, _argv_owned, argv_ptrs) = match unsafe { marshal_cmd_argv(cmd, cmd_len, args, args_len) } {
+    let (cmd_c, argv_owned) = match unsafe { marshal_cmd_argv(cmd, cmd_len, args, args_len) } {
         Ok(v) => v,
         Err(status) => return status,
     };
+    let argv_ptrs = argv_pointers(&argv_owned);
     // SAFETY: `cmd_c` / `argv_ptrs` are valid NUL-terminated C strings marshalled above; `argv_ptrs` is
     // NULL-terminated. `execvp` returns ONLY on failure (on success the image is replaced and control
     // never returns here), so reading `errno` afterwards is always valid.
     unsafe {
-        execvp(cmd_c.as_ptr().cast(), argv_ptrs.as_ptr());
+        execvp(cmd_c.as_ptr().cast(), argv_ptrs.as_ptr().cast());
     }
     io_error_to_status(&std::io::Error::last_os_error())
 }
@@ -18000,17 +18004,11 @@ unsafe fn run_command_capture(
     }
 }
 
-/// `process.command(cmd, args)` — build a `Command` Move handle. `cmd` is the `str` lookup path
-/// (resolved via `PATH` by `execvp`); `args` is the child's **full** argv (`args_len` `AlignStr`
-/// views, **including `argv[0]`**, P5), marshalled eagerly to NUL-terminated C strings (reusing
-/// [`marshal_cmd_argv`]). A malformed invocation is a programmer error — like a CR/LF header injection
-/// (`align_rt_http_header`) — so it **aborts** here (the surface `process.command(...)` returns a bare
-/// `command`, not a `Result`, so there is no graceful channel; align-llm builds argv from literals).
-/// "Malformed" is exactly what `marshal_cmd_argv` rejects: an empty argv (no `argv[0]`), a `cmd` that
-/// is empty / non-UTF-8 / interior-NUL, or an `arg` with an interior NUL. Note the asymmetry —
-/// `cmd` is UTF-8-gated (it is an `abi_str_view`) but an `arg` is NOT (it is a raw `bytes_view` +
-/// `CString::new`, so a non-UTF-8 arg is *accepted*, only an interior NUL is rejected). Returns the
-/// owned handle pointer.
+/// Build a Command Move handle with the lookup path and full argv, including
+/// argv[0]. Invalid input to [`marshal_cmd_argv`] aborts because process.command
+/// returns a bare handle. Both the path and arguments must be UTF-8 without
+/// interior NUL bytes. The command and argv must be nonempty.
+///
 ///
 /// # Safety
 /// `cmd`/`cmd_len` and `args`/`args_len` must describe valid byte / `AlignStr` ranges.
@@ -18021,7 +18019,7 @@ pub unsafe extern "C" fn align_rt_command_new(
     args: *const AlignStr,
     args_len: i64,
 ) -> *mut Command {
-    let (cmd_c, argv_owned, _argv_ptrs) = match unsafe { marshal_cmd_argv(cmd, cmd_len, args, args_len) } {
+    let (cmd_c, argv_owned) = match unsafe { marshal_cmd_argv(cmd, cmd_len, args, args_len) } {
         Ok(v) => v,
         // A bad argv cannot be reported (the surface has no `Result`) — abort, like a header injection.
         Err(_) => panic_abort("process.command: invalid command/argv (empty, interior NUL, or non-UTF-8)"),
@@ -44353,7 +44351,7 @@ mod tests {
         let (cp, cl) = view_of("/nonexistent/definitely-not-a-real-binary");
         let argv = argv_of(&["/nonexistent/definitely-not-a-real-binary"]);
         let rc = unsafe { align_rt_process_exec(cp, cl, argv.as_ptr(), argv.len() as i64) };
-        assert_ne!(rc, 0, "a failed execvp returns a mapped errno-status (never 0)");
+        assert_eq!(rc, AL_NOT_FOUND);
         // Bad-args rejections (shared with spawn's marshalling): empty cmd / empty argv / interior NUL.
         let (ep, el) = view_of("");
         assert_eq!(unsafe { align_rt_process_exec(ep, el, argv.as_ptr(), argv.len() as i64) }, AL_INVALID, "empty cmd");

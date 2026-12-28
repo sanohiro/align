@@ -214,8 +214,7 @@ impl Prepared {
             envp.push(entry.as_ptr().cast::<libc::c_char>());
         }
         envp.push(core::ptr::null());
-        let mut argv: Vec<_> = command.argv.iter().map(|entry| entry.as_ptr()).collect();
-        argv.push(core::ptr::null());
+        let argv = super::argv_pointers(&command.argv);
         let candidates = match &command.target {
             super::CommandTarget::Image(_) => Vec::new(),
             super::CommandTarget::Path(path) if command.target.direct_path() => vec![path.clone()],
@@ -1165,6 +1164,9 @@ pub(crate) mod tests {
             );
             assert_eq!(prepared.environment, format!("PATH={path}\0").as_bytes());
             assert_eq!(prepared.argv.len(), configuration.argv.len() + 1);
+            for (ptr, arg) in prepared.argv.iter().zip(&configuration.argv) {
+                assert_eq!(*ptr, arg.as_ptr());
+            }
             assert_eq!(prepared.envp.len(), 2);
             assert_eq!(prepared.argv.last().copied(), Some(core::ptr::null()));
             assert_eq!(prepared.envp.last().copied(), Some(core::ptr::null()));
@@ -1209,6 +1211,14 @@ pub(crate) mod tests {
         let before = super::super::global_alloc_count();
         std::hint::black_box(vec![17_u8; 64]);
         assert!(super::super::global_alloc_count() > before, "allocator probe is active");
+        for n in [1, 3, 14, 22] {
+            let args = vec![c"".to_owned(); n];
+            let before = super::super::global_alloc_count();
+            let list = std::hint::black_box(super::super::argv_pointers(&args));
+            assert_eq!(super::super::global_alloc_count() - before, 1);
+            assert_eq!(list.len(), n + 1);
+            assert!(list[n].is_null());
+        }
         let mut counts = [0; 2];
         for (count, n) in counts.iter_mut().zip([1, 128]) {
             let mut configuration = command("exit 0");
