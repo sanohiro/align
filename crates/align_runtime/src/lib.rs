@@ -18405,15 +18405,26 @@ const CHUNK: usize = 64 * 1024;
 const TG_FIRST_CHUNK: usize = 1024;
 const TG_MAX_FLOOR: usize = 16 * 1024;
 
-impl Arena {
-    fn alloc_class<const FIRST: usize>(&mut self, size: usize, align: usize, zeroed: bool) -> *mut u8 {
+// The caller owns the descriptors. Allocations may be in use on other threads,
+// so access only the descriptors and unused suffixes of their backing storage.
+trait ArenaChunks {
+    fn descriptors(&mut self) -> &mut [ArenaChunk];
+    fn push_chunk(&mut self, chunk: ArenaChunk);
+
+    fn alloc_class<const FIRST: usize>(
+        &mut self,
+        cursor: &mut usize,
+        size: usize,
+        align: usize,
+        zeroed: bool,
+    ) -> *mut u8 {
         // The bit-trick below requires a power-of-two alignment; normalize so a future
         // ABI passing odd alignments stays correct.
         let align = align.max(1).next_power_of_two();
         if size == 0 {
             // Zero-size fast path: return a canonical dangling pointer without touching chunk
             // storage at all -- no chunk is fetched (a size-0 request must never trigger a fresh
-            // 64 KiB zeroed `CHUNK` allocation) and the bump cursor (`self.off`) is not advanced,
+            // 64 KiB zeroed `CHUNK` allocation) and the bump cursor (`cursor`) is not advanced,
             // so it can never collide with a real allocation that follows. `align` itself (a
             // nonzero power of two after normalization above) is used as the pointer value: it is
             // trivially non-null and trivially aligned to `align` (a number is always a multiple
@@ -18434,12 +18445,12 @@ impl Arena {
             addr - base
         };
         let mut floor = FIRST;
-        if let Some(chunk) = self.chunks.last_mut() {
-            let off = aligned_off(chunk.as_ptr() as usize, self.off);
+        if let Some(chunk) = self.descriptors().last_mut() {
+            let off = aligned_off(chunk.as_ptr() as usize, *cursor);
             if off + need <= chunk.len() {
                 let zero_spare = chunk.unused_suffix_is_zeroed();
                 let ptr = unsafe { chunk.as_mut_ptr().add(off) };
-                self.off = off + need;
+                *cursor = off + need;
                 if zeroed && !zero_spare {
                     unsafe { core::ptr::write_bytes(ptr, 0, size) };
                 }
@@ -18470,17 +18481,34 @@ impl Arena {
         // A large spill should not strand the ordinary block's unused suffix.
         // Keep the active block last and its cursor intact. Moving Vec handles
         // does not move their backing allocations or expose uninitialized bytes.
-        let previous = self.chunks.len();
-        self.chunks.push(chunk);
-        let chunk = &mut self.chunks[previous];
+        self.push_chunk(chunk);
+        let chunks = self.descriptors();
+        let previous = chunks.len() - 1;
+        let chunk = &mut chunks[previous];
         let off = aligned_off(chunk.as_ptr() as usize, 0);
         let ptr = unsafe { chunk.as_mut_ptr().add(off) };
         if need >= CHUNK && previous != 0 {
-            self.chunks.swap(previous - 1, previous);
+            chunks.swap(previous - 1, previous);
         } else {
-            self.off = off + need;
+            *cursor = off + need;
         }
         ptr
+    }
+}
+
+impl ArenaChunks for Vec<ArenaChunk> {
+    fn descriptors(&mut self) -> &mut [ArenaChunk] {
+        self
+    }
+
+    fn push_chunk(&mut self, chunk: ArenaChunk) {
+        self.push(chunk);
+    }
+}
+
+impl Arena {
+    fn alloc_class<const FIRST: usize>(&mut self, size: usize, align: usize, zeroed: bool) -> *mut u8 {
+        self.chunks.alloc_class::<FIRST>(&mut self.off, size, align, zeroed)
     }
 
     /// Allocate raw arena storage. The caller must initialize every byte it can later observe.
@@ -18731,8 +18759,26 @@ impl TgGeneration {
     }
 }
 
+// Only private slots use this cursor. Task groups never register mappings or
+// document resources and usually need just one chunk.
+type TaskChunks = TgEntries<ArenaChunk, Vec<ArenaChunk>>;
+
+impl ArenaChunks for TaskChunks {
+    fn descriptors(&mut self) -> &mut [ArenaChunk] {
+        match self {
+            Self::Inline(first) => first.as_mut_slice(),
+            Self::Heap(items) => items,
+        }
+    }
+
+    fn push_chunk(&mut self, chunk: ArenaChunk) {
+        self.push(chunk, Vec::push);
+    }
+}
+
 pub struct TaskGroup {
-    arena: Arena,
+    chunks: TaskChunks,
+    off: usize,
     // Caller-owned records survive waits; workers only touch the separately allocated slots.
     result_cleanup: TgEntries<TgCleanup, Vec<TgCleanup>>,
     generation: Option<std::sync::Arc<TgGeneration>>,
@@ -18742,7 +18788,8 @@ pub struct TaskGroup {
 #[unsafe(no_mangle)]
 pub extern "C" fn align_rt_tg_begin() -> *mut TaskGroup {
     Box::into_raw(Box::new(TaskGroup {
-        arena: Arena { chunks: Vec::new(), off: 0, resources: Vec::new() },
+        chunks: TaskChunks::default(),
+        off: 0,
         generation: None,
         result_cleanup: TgEntries::default(),
     }))
@@ -18759,7 +18806,8 @@ pub unsafe extern "C" fn align_rt_tg_alloc(tg: *mut TaskGroup, size: i64, align:
     }
     let Ok(size_u) = safe_len(size) else { return core::ptr::null_mut() };
     let Ok(align_u) = safe_len(align) else { return core::ptr::null_mut() };
-    unsafe { &mut *tg }.arena.alloc_class::<TG_FIRST_CHUNK>(size_u, align_u, true)
+    let tg = unsafe { &mut *tg };
+    tg.chunks.alloc_class::<TG_FIRST_CHUNK>(&mut tg.off, size_u, align_u, true)
 }
 
 /// Publish one fully initialized task for execution before returning to the caller.
@@ -39788,12 +39836,28 @@ mod tests {
 
     #[test]
     fn tg_arena_growth_keeps_slots_live_across_spills() {
+        // Promotion by ordinary growth, including a large first request. Its
+        // block stays active and the next floor is capped at 16 KiB.
+        for (n, next) in [(1023, 4096), (1024, 4100), (65_536, 16_384)] {
+            let group = align_rt_tg_begin();
+            let p = unsafe { align_rt_tg_alloc(group, n, 1) };
+            assert!(!p.is_null());
+            unsafe { p.write(9) };
+            assert!(!unsafe { align_rt_tg_alloc(group, 2, 1) }.is_null());
+            let TgEntries::Heap(items) = (unsafe { &(*group).chunks }) else { panic!() };
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[0].as_ptr(), p.cast_const());
+            assert_eq!(items[1].len(), next);
+            assert_eq!(unsafe { p.read() }, 9);
+            unsafe { align_rt_tg_end(group) };
+        }
+
         let tg = align_rt_tg_begin();
         let alloc = |n, align| unsafe { align_rt_tg_alloc(tg, n, align) };
         assert_eq!(alloc(0, 3).addr(), 4);
         assert!(alloc(-1, 8).is_null());
         assert!(alloc(8, -1).is_null());
-        assert!(unsafe { &*tg }.arena.chunks.is_empty());
+        assert!(matches!(unsafe { &(*tg).chunks }, TgEntries::Inline(None)));
 
         let spawn = |env| {
             let slot = alloc(8, 8);
@@ -39819,18 +39883,27 @@ mod tests {
             p
         };
         let first = fill(16, 1, 1);
+        let base = match unsafe { &(*tg).chunks } {
+            TgEntries::Inline(Some(chunk)) => chunk.as_ptr(),
+            _ => panic!(),
+        };
         fill(65_536, 4096, 2);
+        let TgEntries::Heap(items) = (unsafe { &(*tg).chunks }) else { panic!() };
+        assert_eq!(items[1].as_ptr(), base);
         assert_eq!(fill(16, 1, 3), first.wrapping_add(16));
         // Each request misses but is smaller than the expected new block.
         for kib in [4, 16, 16] {
             fill(kib * 512 + 1, 1, 4);
         }
         fill(20_000, 1, 5);
+        let TgEntries::Heap(items) = (unsafe { &(*tg).chunks }) else { panic!() };
+        assert_eq!(items[1].as_ptr(), base);
         let second_result = spawn(first_result);
         assert!(unsafe { align_rt_tg_wait(tg) }.is_null());
         assert_eq!(unsafe { first_result.cast::<i64>().read() }, 42);
         assert_eq!(unsafe { second_result.cast::<i64>().read() }, 84);
-        let sizes: Vec<_> = unsafe { &*tg }.arena.chunks.iter().map(ArenaChunk::len).collect();
+        let TgEntries::Heap(items) = (unsafe { &(*tg).chunks }) else { panic!() };
+        let sizes: Vec<_> = items.iter().map(ArenaChunk::len).collect();
         assert_eq!(sizes, [69_632, 1024, 4096, 16_384, 16_384, 20_001, 16_384]);
         for (p, len, mark) in slots {
             assert!(unsafe { std::slice::from_raw_parts(p, len) }.iter().all(|&b| b == mark));
