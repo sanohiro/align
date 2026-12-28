@@ -1,4 +1,4 @@
-//! Lower counted writes to a reserved buffer with indexed stores or a whole-slice append.
+//! Lower counted writes to a reserved buffer with indexed stores, packed words or a whole-slice append.
 //! No source rewriting, unchecked access, owner substitution or ABI knowledge.
 use super::*;
 use hir::{ExprKind as E, Stmt as S};
@@ -15,8 +15,13 @@ const BYTES: Ty = Ty::Slice(Scalar::Int(BYTE));
 #[derive(Clone, Copy)]
 pub(super) struct Cursor {
     pub owner: Slot,
-    pub bytes: ValueId,
-    pub offset: Slot,
+    pub target: Target,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Target {
+    Indexed { bytes: ValueId, offset: Slot },
+    Packed { word: Slot, index: Slot, end: ValueId },
 }
 
 fn number(e: &hir::Expr) -> Option<i64> {
@@ -170,6 +175,74 @@ fn count(index: Slot, repeat: &hir::Expr, owner: Slot, depth: u8) -> Option<i64>
     width.checked_mul(trips)
 }
 
+fn validation_guard(e: &hir::Expr) -> bool {
+    let E::If { cond, then, els } = &e.kind else { return false };
+    let [S::Return(Some(result))] = &then.stmts[..] else { return false };
+    let E::ResultErr(error) = &result.kind else { return false };
+    then.value.is_none() && els.stmts.is_empty() && els.value.is_none()
+        && matches!(&error.kind, E::EnumValue { payload, .. } if payload.is_empty())
+        && scalar(cond, 32)
+}
+
+fn packed_body(steps: &[S], owner: Slot) -> bool {
+    let mut found = false;
+    for step in steps {
+        match step {
+            S::Let { init, .. } if scalar(init, 32) => {}
+            S::Expr(e) if validation_guard(e) => {}
+            S::Expr(e) if !found => {
+                let E::BufferPut { buffer, value, .. } = &e.kind else { return false };
+                if !reads(buffer, owner, Ty::Buffer) || value.ty != Ty::Int(BYTE) || !scalar(value, 32) {
+                    return false;
+                }
+                found = true;
+            }
+            _ => return false,
+        }
+    }
+    found
+}
+
+fn emit(b: &mut Builder, ty: Ty, value: Rvalue) -> Operand {
+    let id = b.fresh_value(ty);
+    b.push(Stmt::Let(id, value));
+    Operand::Value(id)
+}
+
+fn word_const(n: i128) -> Operand {
+    Operand::Const(Const::Int(n, u64_ty()))
+}
+
+// Each complete word shifts all earlier bytes out. A guard that returns
+// early drops the fresh, unobserved buffer through its original cleanup.
+pub(super) fn pack_byte(b: &mut Builder, owner: Slot, word: Slot, index: Slot, end: ValueId, byte: Operand) {
+    let i = emit(b, i64_ty(), Rvalue::Load(index));
+    let tail = emit(b, Ty::Bool, Rvalue::Bin(BinOp::Ge, i.clone(), Operand::Value(end)));
+    let scalar = b.new_block();
+    let pack = b.new_block();
+    let done = b.new_block();
+    b.terminate(Term::Branch(tail, scalar, pack));
+    b.cur = scalar;
+    let buffer = emit(b, Ty::Buffer, Rvalue::Load(owner));
+    emit(b, Ty::Unit, Rvalue::BufferPut { buffer, value: byte.clone(), scalar: Ty::Int(BYTE), be: false });
+    b.terminate(Term::Goto(done));
+    b.cur = pack;
+    let wide = emit(b, u64_ty(), Rvalue::Cast { operand: byte, from: Ty::Int(BYTE), to: u64_ty() });
+    let prior = emit(b, u64_ty(), Rvalue::Load(word));
+    let shifted = emit(b, u64_ty(), Rvalue::Bin(BinOp::Shl, prior, word_const(8)));
+    let next = emit(b, u64_ty(), Rvalue::Bin(BinOp::BitOr, shifted, wide));
+    b.push(Stmt::Store(word, next.clone()));
+    let lane = emit(b, i64_ty(), Rvalue::Bin(BinOp::BitAnd, i, index_const(7)));
+    let full = emit(b, Ty::Bool, Rvalue::Bin(BinOp::Eq, lane, index_const(7)));
+    let put = b.new_block();
+    b.terminate(Term::Branch(full, put, done));
+    b.cur = put;
+    let buffer = emit(b, Ty::Buffer, Rvalue::Load(owner));
+    emit(b, Ty::Unit, Rvalue::BufferPut { buffer, value: next, scalar: u64_ty(), be: true });
+    b.terminate(Term::Goto(done));
+    b.cur = done;
+}
+
 // A fresh fixed-capacity buffer and the complete immutable input cannot
 // overlap. Preserve the original fallible constructor and all its arguments.
 pub(super) fn lower_slice_put(b: &mut Builder, f: &hir::Fn, stmts: &[S]) -> Option<usize> {
@@ -180,13 +253,11 @@ pub(super) fn lower_slice_put(b: &mut Builder, f: &hir::Fn, stmts: &[S]) -> Opti
     ] = stmts else { return None };
     let E::Try(inner) = &init.kind else { return None };
     let E::BufferTryNew { capacity, fill: None, .. } = &inner.kind else { return None };
-    let E::Binary { op: BinOp::Mul, lhs, rhs, .. } = &capacity.kind else { return None };
+    let E::Binary { op, lhs, rhs, .. } = &capacity.kind else { return None };
     let E::Len(source) = &lhs.kind else { return None };
     let (E::Local(input), Ty::Slice(elem)) = (&source.kind, source.ty) else { return None };
     let src = f.locals.get(usize::try_from(*input).ok()?)?;
-    if !matches!(elem, Scalar::Int(IntTy { bits: 16 | 32 | 64, .. })
-        | Scalar::Float(FloatTy { bits: 32 | 64 }))
-        || src.ty != source.ty || src.is_mut
+    if src.ty != source.ty || src.is_mut
         || (src.is_param && !f.params.iter().zip(&f.param_modes).any(|(id, mode)| {
             id == input && *mode == align_ast::ParamMode::ByValue
         }))
@@ -196,7 +267,44 @@ pub(super) fn lower_slice_put(b: &mut Builder, f: &hir::Fn, stmts: &[S]) -> Opti
         return None;
     }
 
-    let (limit, [S::Expr(put)]) = counted_steps(*index, repeat)? else { return None };
+    let (limit, steps) = counted_steps(*index, repeat)?;
+    if *op == BinOp::Div && source.ty == BYTES {
+        let stride = number(rhs)?;
+        let E::Binary { op: BinOp::Div, lhs, rhs, .. } = &limit.kind else { return None };
+        let E::Len(bound) = &lhs.kind else { return None };
+        if stride <= 0 || number(rhs) != Some(stride) || !reads(bound, *input, BYTES)
+            || !packed_body(steps, *owner)
+        {
+            return None;
+        }
+        lower_stmt(b, new, None);
+        if !lowering_continues(b) {
+            return Some(3);
+        }
+        lower_stmt(b, first, None);
+        b.set_span(repeat.span);
+        // The validated slice length and positive divisor are stable.
+        // Only complete groups enter the shift register.
+        let count = lower_expr(b, limit);
+        let end = b.fresh_value(i64_ty());
+        let mask = Operand::Const(Const::Int(-8, i64_ty()));
+        b.push(Stmt::Let(end, Rvalue::Bin(BinOp::BitAnd, count, mask)));
+        let word = b.new_slot(u64_ty());
+        b.push(Stmt::Store(word, word_const(0)));
+        b.ctx.put_cursor = Some(Cursor {
+            owner: *owner,
+            target: Target::Packed { word, index: *index, end },
+        });
+        lower_stmt(b, fallback, None);
+        b.ctx.put_cursor = None;
+        return Some(3);
+    }
+
+    if *op != BinOp::Mul || !matches!(elem, Scalar::Int(IntTy { bits: 16 | 32 | 64, .. })
+        | Scalar::Float(FloatTy { bits: 32 | 64 })) {
+        return None;
+    }
+    let [S::Expr(put)] = steps else { return None };
     let E::Len(bound) = &limit.kind else { return None };
     let E::BufferPut { buffer, value, be } = &put.kind else { return None };
     let E::Index { recv, index: at } = &value.kind else { return None };
@@ -301,8 +409,7 @@ pub(super) fn lower(b: &mut Builder, stmts: &[S]) -> Option<usize> {
     b.push(Stmt::Store(offset, index_const(0)));
     b.ctx.put_cursor = Some(Cursor {
         owner,
-        bytes,
-        offset,
+        target: Target::Indexed { bytes, offset },
     });
     lower_stmt(b, &stmts[at], None);
     b.ctx.put_cursor = None;

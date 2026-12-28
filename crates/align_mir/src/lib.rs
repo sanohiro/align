@@ -13326,7 +13326,7 @@ fn lower_vec_div(
     Operand::Value(v)
 }
 
-/// The unsigned twin of [`i64_ty`], used only as the fused bounds predicate's compare type.
+/// The unsigned twin of [`i64_ty`], used by fused bounds checks and packed writes.
 fn u64_ty() -> Ty {
     Ty::Int(IntTy {
         bits: 64,
@@ -13774,11 +13774,18 @@ fn lower_buffer_put(b: &mut Builder, buffer: &hir::Expr, value: &hir::Expr, be: 
     if let Some(cursor) = b.ctx.put_cursor
         && matches!(buffer.kind, hir::ExprKind::Local(id) if id == cursor.owner)
     {
-        let at = b.fresh_value(i64_ty());
-        b.push(Stmt::Let(at, Rvalue::Load(cursor.offset)));
         let val = lower_required!(b, lower_expr(b, value), Operand::Const(Const::Unit));
-        let next = emit_bytes_set(b, Operand::Value(cursor.bytes), Operand::Value(at), val, scalar, be);
-        b.push(Stmt::Store(cursor.offset, next));
+        match cursor.target {
+            counted_buffer::Target::Indexed { bytes, offset } => {
+                let at = b.fresh_value(i64_ty());
+                b.push(Stmt::Let(at, Rvalue::Load(offset)));
+                let next = emit_bytes_set(b, Operand::Value(bytes), Operand::Value(at), val, scalar, be);
+                b.push(Stmt::Store(offset, next));
+            }
+            counted_buffer::Target::Packed { word, index, end } => {
+                counted_buffer::pack_byte(b, cursor.owner, word, index, end, val);
+            }
+        }
         return Operand::Const(Const::Unit);
     }
     let bufop = lower_required!(b, lower_expr(b, buffer), Operand::Const(Const::Unit));
