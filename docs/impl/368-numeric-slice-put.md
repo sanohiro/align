@@ -26,10 +26,13 @@ two combined, one append each for three i64s and four f64s, and no
 writes on refusal at 24 bytes or invalid alignment. Include shifted
 views, signed zero, a NaN payload and a subnormal in the byte checks.
 
-The macOS arm64 release replay alternated 32 pairs with a fixed runtime.
+The macOS arm64 release replay alternated 32 pairs with a fixed runtime
+and a common deployment target of 11.0. This supersedes the original
+comparison whose baseline objects reproduced at 27.2 and optimized
+objects at 11.0.
 For the original align-media ID loop, medians for 16, 256 and 15,360 IDs
-went from 83.8 to 41.3 ns, 766 to 78.1 ns and 44.2 to 1.61 µs respectively.
-Zero through two IDs differed by less than 0.2% in paired time. Object
+went from 82.4 to 40.5 ns, 778 to 79.2 ns and 43.7 to 2.16 µs respectively.
+Zero through two IDs differed by less than 1% in paired time. Object
 text rose from 400 to 444 bytes. Both links checked 26 cases per arm,
 including refused payload and header allocations. Requested bytes, peak
 and allocation totals matched. A native observer replaced the GPU upload.

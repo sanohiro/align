@@ -26,19 +26,21 @@ observer links passed 163 cases per arm. Requests, peak requested bytes
 and returned capacities matched. Timed calls include an element read
 and freeing the result. They exclude model inference and token drawing.
 
-At 152,064 entries a standalone full prefix went from 322 to 30.4 µs.
-Including ranking, the median paired change was −8.60% for periodic
-scores and −3.35% for random scores. Returning 101,376 unmasked entries
-gave −2.76%. With 152,064 entries the differences for complete ranking
-at limits 129 and 1,024
-were within 0.12%. Object text increased from 172 to 212 bytes for the
-standalone copy and from 1,752 to 1,776 for the complete candidate source.
+Both outputs were remeasured at macOS deployment target 11.0. This replaces
+the initial comparison whose baseline object hashes reproduced at
+27.2 and whose optimized hashes reproduced at 11.0.
 
-At 4,096 random entries the first run showed slowdowns of 5.16% at
-limit 129 and 6.43% for full ranking. Repeating the same executable
-pair in fresh processes reversed both signs. Across 64 fresh process
-pairs (eight timed pairs each), the medians of paired changes per
-process pair were +1.40% and −3.25%. Even two copies of the baseline
-ranged from −18% to +22% across 16 process pairs. No reliable ranking
-gain at this size. The isolated 4,096-element copy fell from 8.54 µs
-to 0.45 µs in the first run.
+At 152,064 entries a standalone full prefix went from 317 to 25.5 µs.
+Including ranking, the median paired change was −9.12% for periodic
+scores and −3.22% for random scores. Returning 101,376 unmasked entries
+gave −2.66%. With 152,064 entries the differences for complete ranking
+at limits 129 and 1,024 were within 0.27%. Object text increased from
+172 to 212 bytes for the standalone copy and from 1,752 to 1,776 for
+the complete candidate source.
+
+At 4,096 random entries the isolated copy fell from 8.38 to 0.46 µs.
+Repeating full ranking across 16 fresh process pairs per limit (eight
+timed pairs each) gave median changes per process pair of −3.33% at
+limit 129 and −2.27% at full length. Two copies of the baseline ranged
+from −19% to +21% across the same controls. No reliable ranking gain
+at this size.
