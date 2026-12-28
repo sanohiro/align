@@ -2250,7 +2250,7 @@ unsafe fn fs_read_view_impl(path: *const u8, path_len: i64, arena: *mut Arena, o
                     }
                 }
                 // Register on the arena for bulk `munmap` at arena end (every exit path).
-                unsafe { (*arena).maps.push((addr, len_u)) };
+                unsafe { (*arena).resources.push(ArenaResource::Mapping(addr, len_u)) };
                 unsafe { *out = AlignStr { ptr: addr as *const u8, len: len_z as i64 } };
                 // The fd can close now — the mapping keeps the file alive on its own (POSIX).
                 return 0;
@@ -8334,8 +8334,8 @@ impl DocNode {
 
 /// The arena-resident tape header the Align-side `{ tape, node }` handle's `tape` pointer addresses.
 /// Holds the input view (for the byte spans nodes reference), the node array, and the arena (for the
-/// one allocating accessor, `as_str` on an escaped string). All three live in / are pinned by the
-/// arena, so the whole structure is bulk-freed at arena end.
+/// allocating accessors). The arena owns the header and nodes. The input is independently borrowed
+/// and the Align handle cannot outlive either region.
 #[repr(C)]
 pub struct DocTape {
     input_ptr: *const u8,
@@ -8507,8 +8507,8 @@ impl<'a> DocBuilder<'a> {
 /// UTF-8-validated once (every `str` view handed out later is a zero-copy slice of it).
 ///
 /// # Safety
-/// `input`/`input_len` must describe a valid byte range; `arena` must be a live arena handle; `out`
-/// must point to 16 writable bytes.
+/// The input byte range must remain valid and immutable through all uses of the document.
+/// `arena` must be live and `out` must point to 16 writable bytes disjoint from the input.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_json_doc_parse(input: *const u8, input_len: i64, arena: *mut Arena, out: *mut DocHandle) -> i32 {
     if out.is_null() { return AL_INVALID; }
@@ -8541,21 +8541,28 @@ pub unsafe extern "C" fn align_rt_json_doc_parse(input: *const u8, input_len: i6
     if ok.is_none() {
         return AL_INVALID;
     }
-    // Copy the tape (nodes + header) into the arena so it is bulk-freed at arena end. The Align-side
-    // handle is region-tied to min(input, arena), so nothing here can outlive either.
-    let arena_ref = unsafe { &mut *arena };
     let n = db.nodes.len();
-    let nodes_ptr = if n == 0 {
-        core::ptr::null()
-    } else {
-        // `checked_mul`: on a 32-bit target `n * 16` wraps for `n > 256M` (n is bounded by `u32::MAX`
-        // above, so this only bites 32-bit) — bail rather than under-allocate and copy OOB.
-        let Some(bytes) = n.checked_mul(core::mem::size_of::<DocNode>()) else { return AL_INVALID };
-        let dst = arena_ref.alloc_uninit(bytes, core::mem::align_of::<DocNode>()) as *mut DocNode;
-        unsafe { core::ptr::copy_nonoverlapping(db.nodes.as_ptr(), dst, n) };
-        dst as *const DocNode
+    let Some(bytes) = n.checked_mul(core::mem::size_of::<DocNode>()) else { return AL_INVALID };
+    let arena_ref = unsafe { &mut *arena };
+    let header = |a: &mut Arena| {
+        a.alloc_uninit(core::mem::size_of::<DocTape>(), core::mem::align_of::<DocTape>()).cast::<DocTape>()
     };
-    let tape_ptr = arena_ref.alloc_uninit(core::mem::size_of::<DocTape>(), core::mem::align_of::<DocTape>()) as *mut DocTape;
+    if bytes >= CHUNK {
+        db.nodes.shrink_to_fit();
+    }
+    let (nodes_ptr, tape_ptr) = if bytes >= CHUNK && db.nodes.capacity() == n {
+        // Moving the Vec into the arena preserves the pointer. Only the header needs bump
+        // storage. The sealed allocation never becomes a source of mutable arena bytes.
+        let tape = header(arena_ref);
+        let ptr = db.nodes.as_ptr();
+        arena_ref.resources.push(ArenaResource::DocNodes { _nodes: db.nodes });
+        (ptr, tape)
+    } else {
+        // A successful document has at least its root node.
+        let dst = arena_ref.alloc_uninit(bytes, core::mem::align_of::<DocNode>()).cast::<DocNode>();
+        unsafe { core::ptr::copy_nonoverlapping(db.nodes.as_ptr(), dst, n) };
+        (dst.cast_const(), header(arena_ref))
+    };
     unsafe {
         tape_ptr.write(DocTape { input_ptr: input, input_len: len, nodes: nodes_ptr, nodes_len: n, arena });
         out.write(DocHandle { tape: tape_ptr, node: 0 });
@@ -18307,29 +18314,36 @@ impl ArenaChunk {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static ARENA_UNMAPS: core::cell::RefCell<Vec<(usize, usize, i32)>> = const { core::cell::RefCell::new(Vec::new()) };
+}
+
+enum ArenaResource {
+    Mapping(*mut core::ffi::c_void, usize),
+    DocNodes { _nodes: Vec<DocNode> },
+}
+
 pub struct Arena {
     // Chunk capacity is raw backing storage, not an initialized byte slice. Individual allocation
     // classes decide whether the requested range must be zeroed; spare capacity is never exposed.
     chunks: Vec<ArenaChunk>,
     /// Byte offset into the last chunk.
     off: usize,
-    /// `mmap` views registered by `fs.read_file_view` — `(addr, len)` pairs `munmap`ped in bulk when
-    /// the arena ends/resets. Distinct from `chunks` (owned bump memory `free`d by dropping the
-    /// `Vec`s): a mapping is kernel-owned and must be released with `munmap`, not `free`. Binding the
-    /// mapping's lifetime to the arena (per the `draft.md` §18.2 region rule) is what guarantees a
-    /// small returned `str` view cannot pin a huge mapping past the arena — release runs on *every*
-    /// arena exit (block end, `return`, `?`), since they all lower to `ArenaEnd` → `align_rt_arena_end`.
-    maps: Vec<(*mut core::ffi::c_void, usize)>,
+    /// Storage outside the bump allocator, tied to the same reset/end boundary.
+    resources: Vec<ArenaResource>,
 }
 
 impl Arena {
-    /// Release every registered `mmap` view (`fs.read_file_view`). Called from both
-    /// [`align_rt_arena_reset`] and [`align_rt_arena_end`] so a view is never leaked on any arena exit.
-    fn unmap_all(&mut self) {
-        for (addr, len) in self.maps.drain(..) {
-            // `len` is the mapping length passed to `mmap`; `munmap` on a valid `(addr,len)` cannot
-            // fail here (the pair came straight from a successful `mmap`), so the return is ignored.
-            unsafe { munmap(addr, len) };
+    fn release_resources(&mut self) {
+        for resource in self.resources.drain(..) {
+            // Node vectors release their own typed storage on Drop. Only file views require
+            // munmap, with the address and length of the successful mapping.
+            if let ArenaResource::Mapping(addr, len) = resource {
+                let _status = unsafe { munmap(addr, len) };
+                #[cfg(test)]
+                ARENA_UNMAPS.with(|log| log.borrow_mut().push((addr.addr(), len, _status)));
+            }
         }
     }
 }
@@ -18431,7 +18445,7 @@ impl Arena {
 /// Open a new arena. The returned handle is freed by [`align_rt_arena_end`].
 #[unsafe(no_mangle)]
 pub extern "C" fn align_rt_arena_begin() -> *mut Arena {
-    Box::into_raw(Box::new(Arena { chunks: Vec::new(), off: 0, maps: Vec::new() }))
+    Box::into_raw(Box::new(Arena { chunks: Vec::new(), off: 0, resources: Vec::new() }))
 }
 
 /// Bump-allocate `size` bytes (with `align`) from the arena.
@@ -18469,7 +18483,7 @@ pub unsafe extern "C" fn align_rt_arena_alloc(arena: *mut Arena, size: i64, alig
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_arena_reset(arena: *mut Arena) {
     let arena = unsafe { &mut *arena };
-    arena.unmap_all();
+    arena.release_resources();
     arena.chunks.clear();
     arena.off = 0;
 }
@@ -18485,7 +18499,7 @@ pub unsafe extern "C" fn align_rt_arena_end(arena: *mut Arena) {
     // Release every `fs.read_file_view` mapping before the arena's own memory is dropped. This is the
     // munmap path for *all* arena exits — the block end, an early `return`, and `?` all lower to
     // `ArenaEnd(handle)` (`align_mir::emit_exit_cleanup`), which codegen lowers to this call.
-    arena.unmap_all();
+    arena.release_resources();
     drop(arena);
 }
 
@@ -18675,7 +18689,7 @@ pub struct TaskGroup {
 #[unsafe(no_mangle)]
 pub extern "C" fn align_rt_tg_begin() -> *mut TaskGroup {
     Box::into_raw(Box::new(TaskGroup {
-        arena: Arena { chunks: Vec::new(), off: 0, maps: Vec::new() },
+        arena: Arena { chunks: Vec::new(), off: 0, resources: Vec::new() },
         generation: None,
         result_cleanup: TgEntries::default(),
     }))
@@ -37239,7 +37253,7 @@ mod tests {
 
         #[inline(never)]
         fn split_class(size: usize, overwrite: bool) -> u64 {
-            let mut arena = Arena { chunks: Vec::new(), off: 0, maps: Vec::new() };
+            let mut arena = Arena { chunks: Vec::new(), off: 0, resources: Vec::new() };
             let ptr = if overwrite { arena.alloc_uninit(size, 16) } else { arena.alloc_zeroed(size, 16) };
             if overwrite {
                 unsafe { core::ptr::write_bytes(ptr, 0xa5, size) };
@@ -45104,7 +45118,7 @@ mod tests {
         let got = unsafe { safe_slice(out.ptr, out.len) };
         assert_eq!(got, content, "the view bytes match the file");
         // The mapping was registered on the arena for munmap at end.
-        assert_eq!(unsafe { (*arena).maps.len() }, 1, "one mapping registered");
+        assert_eq!(unsafe { (*arena).resources.len() }, 1, "one mapping registered");
         // arena_end munmaps it (and frees the arena) — must not crash / double free.
         unsafe { align_rt_arena_end(arena) };
         let _ = std::fs::remove_file(&path);
@@ -45120,7 +45134,7 @@ mod tests {
         let mut out = AlignStr { ptr: std::ptr::null(), len: 0 };
         assert_eq!(unsafe { align_rt_fs_read_file_view(pp, pl, arena, &mut out) }, 0);
         assert_eq!(out.len, 0, "empty file -> empty view");
-        assert_eq!(unsafe { (*arena).maps.len() }, 0, "no mapping for a zero-length file");
+        assert_eq!(unsafe { (*arena).resources.len() }, 0, "no mapping for a zero-length file");
         unsafe { align_rt_arena_end(arena) };
         let _ = std::fs::remove_file(&path);
     }
@@ -45149,7 +45163,7 @@ mod tests {
         let mut out = AlignStr { ptr: std::ptr::null(), len: 0 };
         assert_eq!(unsafe { align_rt_fs_read_file_view(pp, pl, arena, &mut out) }, 0);
         assert!(out.len > 0, "the proc file has real content via the fallback");
-        assert_eq!(unsafe { (*arena).maps.len() }, 0, "a size-0 special file is not mmapped");
+        assert_eq!(unsafe { (*arena).resources.len() }, 0, "a size-0 special file is not mmapped");
         unsafe { align_rt_arena_end(arena) };
     }
 
@@ -45339,7 +45353,7 @@ mod tests {
         let mut out = AlignStr { ptr: std::ptr::null(), len: 0 };
         assert_eq!(unsafe { align_rt_fs_read_file_view(pp, pl, arena, &mut out) }, AL_INVALID);
         assert!(out.ptr.is_null());
-        assert_eq!(unsafe { (*arena).maps.len() }, 0, "the invalid mapping was munmapped, not registered");
+        assert_eq!(unsafe { (*arena).resources.len() }, 0, "the invalid mapping was munmapped, not registered");
         unsafe { align_rt_arena_end(arena) };
 
         // Valid multibyte content maps fine and reads back intact.
@@ -55191,12 +55205,13 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
         unsafe { align_rt_arena_end(arena) };
     }
 
+    struct ArenaOwner(*mut Arena);
+    impl Drop for ArenaOwner {
+        fn drop(&mut self) { unsafe { align_rt_arena_end(self.0) }; }
+    }
+
     #[test]
     fn json_doc_keys_order_decoding_arena_and_empty_matrix() {
-        struct ArenaOwner(*mut Arena);
-        impl Drop for ArenaOwner {
-            fn drop(&mut self) { unsafe { align_rt_arena_end(self.0) }; }
-        }
         let empty = || AlignStr { ptr: core::ptr::null(), len: -1 };
         let bytes = |view: &AlignStr| unsafe {
             core::slice::from_raw_parts(view.ptr, usize::try_from(view.len).unwrap())
@@ -55431,11 +55446,86 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
     }
 
     #[test]
-    fn json_doc_failures_publish_only_invalid_and_recover() {
-        struct ArenaOwner(*mut Arena);
-        impl Drop for ArenaOwner {
-            fn drop(&mut self) { unsafe { align_rt_arena_end(self.0) }; }
+    fn json_doc_large_storage() -> Result<(), Box<dyn std::error::Error>> {
+        let threshold = CHUNK / core::mem::size_of::<DocNode>();
+        let array = |n: usize| format!(r#"[{}"a\nb"]"#, "0,".repeat(n - 2));
+        let small = array(threshold - 1);
+        let dense = array(threshold);
+        let sparse = array(threshold + 1);
+        let bad = format!("{sparse}!");
+        let fixture = FileFixtureDir::new("large-doc");
+        let path = fixture.0.join("input.json");
+        std::fs::write(&path, &dense)?;
+        let name = path.display().to_string();
+        let (pp, pl) = view_of(&name);
+        let arena = align_rt_arena_begin();
+        let mut owner = Some(ArenaOwner(arena));
+        ARENA_UNMAPS.with(|log| log.borrow_mut().clear());
+        for reset in [true, false] {
+            let dirty = unsafe { &mut *arena }.alloc_uninit(3, 1);
+            unsafe { dirty.write(99) };
+            let mut roots = Vec::new();
+            let mut mappings = Vec::new();
+            for i in 0..16 {
+                let mut mapped = AlignStr { ptr: core::ptr::null(), len: 0 };
+                let (ptr, len, n) = match i % 4 {
+                    0 => {
+                        assert_eq!(unsafe { align_rt_fs_read_file_view(pp, pl, arena, &mut mapped) }, 0);
+                        mappings.push((mapped.ptr.addr(), usize::try_from(mapped.len)?, 0));
+                        (mapped.ptr, mapped.len, threshold)
+                    }
+                    1 => (sparse.as_ptr(), i64::try_from(sparse.len())?, threshold + 1),
+                    2 => (dense.as_ptr(), i64::try_from(dense.len())?, threshold),
+                    _ => (small.as_ptr(), i64::try_from(small.len())?, threshold - 1),
+                };
+                let state = || unsafe { ((*arena).resources.len(), (*arena).chunks.len(), (*arena).off) };
+                let before = state();
+                let mut out = DocHandle { tape: core::ptr::null(), node: 0 };
+                assert_eq!(unsafe { align_rt_json_doc_parse(ptr, len, arena, &mut out) }, 0);
+                let tape = unsafe { &*out.tape };
+                assert_eq!(tape.nodes_len, n);
+                if n >= threshold {
+                    assert_eq!(state().0, before.0 + 1);
+                    assert_eq!(state().1, before.1);
+                    let padding = state().2 - before.2 - core::mem::size_of::<DocTape>();
+                    assert!(padding < core::mem::align_of::<DocTape>());
+                    let Some(ArenaResource::DocNodes { _nodes: nodes }) = (unsafe { &*arena }).resources.last() else {
+                        return Err("missing typed owner".into());
+                    };
+                    assert_eq!((nodes.as_ptr(), nodes.len(), nodes.capacity()), (tape.nodes, n, n));
+                } else {
+                    assert_eq!(state().0, before.0);
+                }
+                roots.push((out.tape, n));
+                let saved = state();
+                assert_eq!(unsafe { align_rt_json_doc_parse(bad.as_ptr(), i64::try_from(bad.len())?, arena, &mut out) }, AL_INVALID);
+                assert!(out.tape.is_null());
+                assert_eq!(out.node, 0);
+                assert_eq!(state(), saved);
+            }
+            let zero = unsafe { &mut *arena }.alloc_zeroed(37, 8);
+            assert_eq!(unsafe { core::slice::from_raw_parts(zero, 37) }, &[0u8; 37]);
+            for (tape, n) in roots {
+                let mut last = DocHandle { tape: core::ptr::null(), node: 0 };
+                unsafe { align_rt_json_doc_at(tape, 0, i64::try_from(n - 2)?, &mut last) };
+                assert_eq!(doc_str(last.tape, last.node).as_deref(), Some("a\nb"));
+            }
+            assert_eq!(unsafe { dirty.read() }, 99);
+            if reset {
+                unsafe { align_rt_arena_reset(arena) };
+                assert!(unsafe { &*arena }.resources.is_empty());
+                assert!(unsafe { &*arena }.chunks.is_empty());
+                assert_eq!(unsafe { (*arena).off }, 0);
+            } else {
+                drop(owner.take());
+            }
+            assert_eq!(ARENA_UNMAPS.with(|log| log.take()), mappings);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn json_doc_failures_publish_only_invalid_and_recover() {
         let arena = ArenaOwner(align_rt_arena_begin());
         let mut out = DocHandle { tape: core::ptr::null(), node: 0 };
         let good = br#"{"nested": [1, {}]}"#;
@@ -55444,11 +55534,11 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
             // Reuse a previously successful output: rejection must not leave that handle live.
             assert_eq!(unsafe { align_rt_json_doc_parse(good.as_ptr(), good.len() as i64, arena.0, &mut out) }, 0);
             assert!(!out.tape.is_null());
-            let before = unsafe { ((*arena.0).chunks.len(), (*arena.0).off, (*arena.0).maps.len()) };
+            let before = unsafe { ((*arena.0).chunks.len(), (*arena.0).off, (*arena.0).resources.len()) };
             assert_eq!(unsafe { align_rt_json_doc_parse(input.as_ptr(), input.len() as i64, arena.0, &mut out) }, AL_INVALID);
             assert!(out.tape.is_null());
             assert_eq!(out.node, 0);
-            assert_eq!(unsafe { ((*arena.0).chunks.len(), (*arena.0).off, (*arena.0).maps.len()) }, before);
+            assert_eq!(unsafe { ((*arena.0).chunks.len(), (*arena.0).off, (*arena.0).resources.len()) }, before);
         }
         for length in [-1, i64::from(u32::MAX) + 1] {
             assert_eq!(unsafe { align_rt_json_doc_parse(good.as_ptr(), length, arena.0, &mut out) }, AL_INVALID);
