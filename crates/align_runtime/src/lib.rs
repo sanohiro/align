@@ -22204,15 +22204,25 @@ fn http_validate_header_line(line: &[u8]) -> Result<usize, HttpParseErr> {
     Ok(colon)
 }
 
-fn http_validate_header_prefix(prefix: &[u8]) -> Result<(), HttpParseErr> {
-    if let Some(colon) = memchr::memchr(b':', prefix) {
-        if colon == 0
-            || !http_is_token(&prefix[..colon])
-            || !prefix[colon + 1..].iter().copied().all(http_response_value_byte)
-        {
+// Only the first colon separates the name. It may be the first byte of this
+// fragment if a previous fragment already supplied a nonempty token.
+fn http_validate_header_fragment(
+    bytes: &[u8],
+    at_start: bool,
+    in_value: &mut bool,
+) -> Result<(), HttpParseErr> {
+    let value = if *in_value {
+        bytes
+    } else if let Some(colon) = memchr::memchr(b':', bytes) {
+        if (colon == 0 && at_start) || (colon != 0 && !http_is_token(&bytes[..colon])) {
             return Err(HttpParseErr::Invalid);
         }
-    } else if !prefix.is_empty() && !http_is_token(prefix) {
+        *in_value = true;
+        &bytes[colon + 1..]
+    } else {
+        return http_is_token(bytes).then_some(()).ok_or(HttpParseErr::Invalid);
+    };
+    if !value.iter().copied().all(http_response_value_byte) {
         return Err(HttpParseErr::Invalid);
     }
     Ok(())
@@ -22495,6 +22505,9 @@ struct HttpResponseDecoder {
     self_delimited: bool,
     cumulative_head_bytes: usize,
     head_line_start: usize,
+    head_in_value: bool,
+    #[cfg(test)]
+    head_prefix_bytes: usize,
     head_header_count: usize,
     head_status: Option<i64>,
     head_http_1_1: bool,
@@ -22549,6 +22562,9 @@ impl HttpResponseDecoder {
             self_delimited: false,
             cumulative_head_bytes: 0,
             head_line_start: 0,
+            head_in_value: false,
+            #[cfg(test)]
+            head_prefix_bytes: 0,
             head_header_count: 0,
             head_status: None,
             head_http_1_1: false,
@@ -23001,6 +23017,7 @@ impl HttpResponseDecoder {
     /// read. Line discovery uses memchr and input ranges are appended in bulk; scalar work is
     /// limited to the grammar of the one discovered line.
     fn finish_head_line(&mut self) -> Result<(), HttpParseErr> {
+        self.head_in_value = false;
         let end = self.acc.len();
         if end < self.head_line_start + 2 || self.acc.as_slice()[end - 2] != b'\r' {
             return Err(HttpParseErr::Invalid);
@@ -23043,24 +23060,39 @@ impl HttpResponseDecoder {
                 pos += take;
                 self.finish_head_line()?;
             } else {
+                let old_len = self.acc.len() - self.head_line_start;
                 self.append_head(rest)?;
                 pos = input.len();
-                let partial = &self.acc.as_slice()[self.head_line_start..];
-                if let Some(cr) = memchr::memchr(b'\r', partial)
-                    && cr + 1 != partial.len()
-                {
+                // Appending can relocate the accumulator. A CR from a previous
+                // read must be followed by LF, which this fragment lacks.
+                let line = &self.acc.as_slice()[self.head_line_start..];
+                if old_len != 0 && line[old_len - 1] == b'\r' {
                     return Err(HttpParseErr::Invalid);
                 }
-                let complete_line = partial.last() == Some(&b'\r');
-                let partial = partial.strip_suffix(b"\r").unwrap_or(partial);
-                if self.head_line_start == 0 && complete_line {
-                    http_validate_status_line(partial)?;
-                } else if self.head_line_start == 0 {
-                    http_validate_status_prefix(partial)?;
-                } else if complete_line && !partial.is_empty() {
-                    http_validate_header_line(partial)?;
+                let status = self.head_line_start == 0;
+                // Only CR and the fixed status prefix require earlier bytes.
+                // An interior CR fails both the token and value grammars.
+                let checked = if (status && old_len < 13) || rest.ends_with(b"\r") {
+                    line
                 } else {
-                    http_validate_header_prefix(partial)?;
+                    rest
+                };
+                #[cfg(test)]
+                {
+                    self.head_prefix_bytes += checked.len();
+                }
+                if let Some(complete) = checked.strip_suffix(b"\r") {
+                    if status {
+                        http_validate_status_line(complete)?;
+                    } else if !complete.is_empty() {
+                        http_validate_header_line(complete)?;
+                    }
+                } else if !status {
+                    http_validate_header_fragment(checked, old_len == 0, &mut self.head_in_value)?;
+                } else if old_len < 13 {
+                    http_validate_status_prefix(checked)?;
+                } else if !checked.iter().copied().all(http_response_value_byte) {
+                    return Err(HttpParseErr::Invalid);
                 }
                 if self.cumulative_head_bytes == HTTP_MAX_HEADER_BLOCK {
                     return Err(HttpParseErr::Invalid);
@@ -23339,36 +23371,8 @@ impl HttpResponseDecoder {
         while pos < input.len() && !self.complete() {
             match self.state {
                 HttpDecodeState::Head => {
-                    let rest = &input[pos..];
-                    if let Some(nl) = memchr::memchr(b'\n', rest) {
-                        let take = nl + 1;
-                        self.append_head(&rest[..take])?;
-                        pos += take;
-                        self.finish_head_line()?;
-                    } else {
-                        self.append_head(rest)?;
-                        pos = input.len();
-                        let partial = &self.acc.as_slice()[self.head_line_start..];
-                        if let Some(cr) = memchr::memchr(b'\r', partial)
-                            && cr + 1 != partial.len()
-                        {
-                            return Err(HttpParseErr::Invalid);
-                        }
-                        let complete_line = partial.last() == Some(&b'\r');
-                        let partial = partial.strip_suffix(b"\r").unwrap_or(partial);
-                        if self.head_line_start == 0 && complete_line {
-                            http_validate_status_line(partial)?;
-                        } else if self.head_line_start == 0 {
-                            http_validate_status_prefix(partial)?;
-                        } else if complete_line && !partial.is_empty() {
-                            http_validate_header_line(partial)?;
-                        } else {
-                            http_validate_header_prefix(partial)?;
-                        }
-                        if self.cumulative_head_bytes == HTTP_MAX_HEADER_BLOCK {
-                            return Err(HttpParseErr::Invalid);
-                        }
-                    }
+                    // Completing the head can leave body bytes in this same read.
+                    pos += self.feed_head(&input[pos..])?.0;
                 }
                 HttpDecodeState::Fixed { remaining } => {
                     let take = usize::try_from(remaining)
@@ -47353,6 +47357,96 @@ mod tests {
             let mut decoder = HttpResponseDecoder::new(false);
             decoder.feed(head).unwrap();
             assert_eq!(decoder.feed(bad_prefix), Err(HttpParseErr::Invalid), "chunk: {bad_prefix:?}");
+        }
+    }
+
+    fn feed_response_prefix(
+        d: &mut HttpResponseDecoder,
+        bytes: &[u8],
+    ) -> Result<(usize, bool), HttpParseErr> {
+        if d.streaming { d.feed_head(bytes) } else { d.feed(bytes) }
+    }
+
+    #[test]
+    fn http_response_prefix_rejects_on_exact_byte_across_refills() {
+        // The supplied last byte is the first invalid prefix. A leading zero
+        // status is rejected at CR, a bad decimal length only at LF.
+        for raw in [
+            b"HTTP/1.1 000 OK\r".as_slice(),
+            b"HTTP/1.1 200 reason\x7f",
+            b"HTTP/1.1 200 reason\r\r",
+            b"HTTP/1.1 200 OK\r\n:",
+            b"HTTP/1.1 200 OK\r\nX-Bad ",
+            b"HTTP/1.1 200 OK\r\nMissing\r",
+            b"HTTP/1.1 200 OK\r\nA::\t\x80\x00",
+            b"HTTP/1.1 200 OK\r\nA:ok\rx",
+            b"HTTP/1.1 200 OK\r\nA:ok\r\n:",
+            b"HTTP/1.1 200 OK\r\nA:ok\r\n\rx",
+            b"HTTP/1.1 200 OK\r\nContent-Length: nope\r\n",
+            b"HTTP/1.1 103 Early\r\nX: z\r\n\r\nHTTP/1.1 200 \r\nBad ",
+        ] {
+            for stream in [false, true] {
+                for split in 0..raw.len() {
+                    let mut d = HttpResponseDecoder::new_mode(false, None, stream);
+                    assert_eq!(feed_response_prefix(&mut d, &raw[..split]), Ok((split, false)), "{raw:?}");
+                    for (i, byte) in raw[split..].iter().enumerate() {
+                        let expected = if split + i + 1 == raw.len() {
+                            Err(HttpParseErr::Invalid)
+                        } else {
+                            Ok((1, false))
+                        };
+                        assert_eq!(feed_response_prefix(&mut d, std::slice::from_ref(byte)), expected, "{raw:?} at {split}+{i}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn http_response_prefix_scan_is_linear_across_growth_and_interim_heads() {
+        let pad = "z".repeat(35_000);
+        let interim = "HTTP/1.1 103 Early\r\nX: v\r\n\r\n";
+        let head = format!("HTTP/1.1 200 {pad}\r\n{pad}:\t{pad}::\r\nContent-Length: 1\r\n\r\n");
+        let raw = format!("{interim}{head}");
+        for stream in [false, true] {
+            for width in [1, 13, 4095, 32_768] {
+                let mut d = HttpResponseDecoder::new_mode(false, None, stream);
+                let mut read = 0;
+                for part in raw.as_bytes().chunks(width) {
+                    read += part.len();
+                    let done = stream && read == raw.len();
+                    assert_eq!(feed_response_prefix(&mut d, part), Ok((part.len(), done)));
+                }
+                assert_eq!(d.acc.as_slice(), head.as_bytes());
+                assert!(matches!(d.state, HttpDecodeState::Fixed { remaining: 1 }));
+                // Each fragment once, the line again at CR, and at most
+                // 1 + ... + 12 extra bytes per fixed status prefix.
+                assert!(d.head_prefix_bytes <= 2 * raw.len() + 2 * 78);
+                if width == 1 {
+                    assert!(d.head_prefix_bytes >= raw.len());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn http_response_prefix_preserves_exact_header_budget() {
+        for stream in [false, true] {
+            for (suffix, outcome) in [
+                (b"v".as_slice(), Err(HttpParseErr::Invalid)),
+                (b"\r\n", Ok((HTTP_MAX_HEADER_BLOCK, false))),
+                (b"\r\n\r\n", Ok((HTTP_MAX_HEADER_BLOCK, true))),
+            ] {
+                let mut raw = b"HTTP/1.1 204 OK\r\nX:".to_vec();
+                raw.resize(HTTP_MAX_HEADER_BLOCK - suffix.len(), b'x');
+                raw.extend_from_slice(suffix);
+                let mut d = HttpResponseDecoder::new_mode(false, None, stream);
+                assert_eq!(feed_response_prefix(&mut d, &raw), outcome);
+                if outcome == Ok((HTTP_MAX_HEADER_BLOCK, false)) {
+                    assert_eq!(d.next_read_limit(), 0);
+                    assert_eq!(feed_response_prefix(&mut d, b"\r"), Err(HttpParseErr::Invalid));
+                }
+            }
         }
     }
 
