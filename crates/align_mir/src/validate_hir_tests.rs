@@ -588,19 +588,20 @@ fn comparator_sort_uses_shared_storage_and_calls() -> Result<(), String> {
             let function = program.fns.iter().find(|f| f.name.as_str() == "f").ok_or("sort function")?;
             let values: Vec<_> = function.blocks.iter().flat_map(|b| &b.stmts).filter_map(|s| match s { Stmt::Let(_, value) => Some(value), _ => None }).collect();
             let calls: Vec<_> = values.iter().filter_map(|v| match v { Rvalue::Call(name, args) if direct_program_name(name) == Some(target.as_str()) => Some(args), _ => None }).collect();
-            assert_eq!(calls.len(), 2, "one insertion and one merge call site, no adaptive probes");
+            assert_eq!(calls.len(), 3, "one insertion and two merge directions, no adaptive probes");
             assert!(calls.iter().all(|args| args.len() == 3), "two compared values followed by one capture");
+            let Operand::Value(capture) = &calls[0][2] else { return Err("expected a captured value".into()) };
             for args in &calls {
                 assert_eq!(function.operand_ty(&args[0]), elem);
                 assert_eq!(function.operand_ty(&args[1]), elem);
                 assert_eq!(function.operand_ty(&args[2]), int(64));
+                assert!(matches!(&args[2], Operand::Value(id) if id == capture), "capture evaluated once before traversal");
             }
             for statement in function.blocks.iter().flat_map(|block| &block.stmts) {
                 if let Stmt::Let(value, Rvalue::MakeDynArray { .. }) = statement {
                     assert_eq!(function.value_tys[*value as usize], collected_array_type(elem));
                 }
             }
-            assert!(matches!((&calls[0][2], &calls[1][2]), (Operand::Value(a), Operand::Value(b)) if a == b), "capture evaluated once before traversal");
             assert_eq!(values.iter().filter(|v| matches!(v, Rvalue::HeapAllocBuf { elem: allocated, .. } if *allocated == elem)).count(), 2, "one result and one merge scratch spine");
             assert!(!values.iter().any(|v| matches!(v, Rvalue::StrClone(_) | Rvalue::CallWithCleanup(_))), "no key owners, cleanup calls or hidden byte clones");
         }
