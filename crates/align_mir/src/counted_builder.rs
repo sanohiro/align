@@ -1,0 +1,261 @@
+//! Direct collection for a closed factory that pushes once per passing index.
+//! See Plan287. Recognition is read-only. No partial lowering on a near match.
+
+use super::*;
+use hir::{ExprKind as E, Stmt as S};
+
+struct Factory<'a> {
+    bound: &'a hir::Expr,
+    index: Slot,
+    value: &'a hir::Expr,
+    finish: Span,
+}
+
+fn local(e: &hir::Expr, slot: Slot, ty: Ty) -> bool {
+    e.ty == ty && matches!(e.kind, E::Local(id) if id == slot)
+}
+
+fn int(e: &hir::Expr, value: i128) -> bool {
+    e.ty == i64_ty() && matches!(e.kind, E::Int(x) if x == value)
+}
+
+fn immediate(f: &hir::Fn, e: &hir::Expr) -> bool {
+    match (&e.kind, e.ty) {
+        (E::Int(_), Ty::Int(_)) | (E::Float(_), Ty::Float(_)) | (E::Char(_), Ty::Char) => true,
+        (E::Local(slot), ty) if f.params.contains(slot) => f.locals.get(*slot as usize).is_some_and(|l| l.ty == ty),
+        _ => false,
+    }
+}
+
+fn recognize(f: &hir::Fn) -> Option<Factory<'_>> {
+    // Bool builder payloads require a canonical i8 store. Keep their existing path.
+    let Ty::DynArray(
+        element @ (Scalar::Int(align_sema::IntTy {
+            bits: 8 | 16 | 32 | 64, ..
+        })
+        | Scalar::Float(align_sema::FloatTy { bits: 32 | 64 })
+        | Scalar::Char),
+    ) = f.ret
+    else {
+        return None;
+    };
+    let (prefix, finish) = match (&f.body.stmts[..], f.body.value.as_deref()) {
+        ([prefix @ .., S::Return(Some(finish))], None) => (prefix, finish),
+        (prefix, Some(finish)) => (prefix, finish),
+        _ => return None,
+    };
+    let [
+        S::Let { local: builder, init },
+        S::Let {
+            local: index,
+            init: start,
+        },
+        S::Expr(repeat),
+    ] = prefix
+    else {
+        return None;
+    };
+    let E::ArrayBuilderNew {
+        elem: align_sema::ArrayBuilderElem::Scalar(elem),
+        region: None,
+        capacity,
+    } = &init.kind
+    else {
+        return None;
+    };
+    let E::ArrayBuilderBuild(result) = &finish.kind else {
+        return None;
+    };
+    let builder_ty = Ty::ArrayBuilder(element);
+    if !matches!(
+        f.origin,
+        hir::FnOrigin::Source { .. } | hir::FnOrigin::Monomorph | hir::FnOrigin::ImportedInline
+    ) || f.return_cleanup != hir::ReturnCleanupAbi::DynamicBit
+        || f.params.len() != f.param_modes.len()
+        || f.param_modes.iter().any(|mode| *mode != align_ast::ParamMode::ByValue)
+        || f.locals.len() != f.params.len().checked_add(2)?
+        || !f.params.iter().all(|id| {
+            f.locals
+                .get(*id as usize)
+                .is_some_and(|l| l.is_param && matches!(l.ty, Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char))
+        })
+        || builder == index
+        || f.params.contains(builder)
+        || f.params.contains(index)
+        || f.locals.get(*builder as usize)?.ty != builder_ty
+        || f.locals.get(*index as usize)?.ty != i64_ty()
+        || f.drop_locals != [*builder]
+        || f.drop_individual_locals != [*builder]
+        || *elem != element
+        || init.ty != builder_ty
+        || !int(capacity, 0)
+        || !int(start, 0)
+        || !local(result, *builder, builder_ty)
+        || finish.ty != f.ret
+    {
+        return None;
+    }
+
+    let E::Loop {
+        body, diverges: false, ..
+    } = &repeat.kind
+    else {
+        return None;
+    };
+    let [
+        S::Expr(test),
+        S::Expr(push),
+        S::Assign {
+            local: updated,
+            value: step,
+            ..
+        },
+    ] = body.stmts.as_slice()
+    else {
+        return None;
+    };
+    let E::If { cond, then, els } = &test.kind else {
+        return None;
+    };
+    let E::Binary {
+        op: BinOp::Ge,
+        lhs: at,
+        rhs: bound,
+        ..
+    } = &cond.kind
+    else {
+        return None;
+    };
+    let E::ArrayBuilderPush {
+        builder: receiver,
+        value,
+        moves_value: false,
+    } = &push.kind
+    else {
+        return None;
+    };
+    let E::Binary {
+        op: BinOp::Add,
+        lhs,
+        rhs,
+        ..
+    } = &step.kind
+    else {
+        return None;
+    };
+    if body.value.is_some()
+        || !matches!(
+            then.stmts.as_slice(),
+            [S::Break {
+                value: None,
+                accepted: true
+            }]
+        )
+        || then.value.is_some()
+        || !els.stmts.is_empty()
+        || els.value.is_some()
+        || !local(at, *index, i64_ty())
+        || bound.ty != i64_ty()
+        || !immediate(f, bound)
+        || !local(receiver, *builder, builder_ty)
+        || value.ty != align_sema::scalar_to_ty(element)
+        || !(immediate(f, value) || local(value, *index, i64_ty()))
+        || updated != index
+        || !local(lhs, *index, i64_ty())
+        || !int(rhs, 1)
+    {
+        return None;
+    }
+    Some(Factory {
+        bound,
+        index: *index,
+        value,
+        finish: finish.span,
+    })
+}
+
+/// On entry only the ordinary parameter stores and cleared owner flags exist.
+/// Leave the builder slot uninitialized and its flag false throughout.
+pub(super) fn lower(b: &mut Builder, f: &hir::Fn) -> bool {
+    let Some(Factory {
+        bound,
+        index,
+        value,
+        finish,
+    }) = recognize(f)
+    else {
+        return false;
+    };
+    b.set_span(bound.span);
+    let limit = lower_expr(b, bound);
+    let positive = b.fresh_value(Ty::Bool);
+    b.push(Stmt::Let(
+        positive,
+        Rvalue::Bin(BinOp::Gt, limit.clone(), index_const(0)),
+    ));
+    let count = b.fresh_value(i64_ty());
+    b.push(Stmt::Let(
+        count,
+        Rvalue::Select {
+            cond: Operand::Value(positive),
+            a: limit,
+            b: index_const(0),
+        },
+    ));
+    // Use collect's checked, target-stride allocation and matching ownership ABI.
+    let ptr = b.fresh_value(Ty::Box(scalar_of(value.ty)));
+    b.push(Stmt::Let(
+        ptr,
+        Rvalue::HeapAllocBuf {
+            count: Operand::Value(count),
+            elem: value.ty,
+        },
+    ));
+    b.push(Stmt::Store(index, index_const(0)));
+    let header = b.new_block();
+    let body = b.new_block();
+    let end = b.new_block();
+    b.terminate(Term::Goto(header));
+
+    b.cur = header;
+    let at = b.fresh_value(i64_ty());
+    b.push(Stmt::Let(at, Rvalue::Load(index)));
+    let done = b.fresh_value(Ty::Bool);
+    b.push(Stmt::Let(
+        done,
+        Rvalue::Bin(BinOp::Ge, Operand::Value(at), Operand::Value(count)),
+    ));
+    b.terminate(Term::Branch(Operand::Value(done), end, body));
+
+    // 0 <= at < count <= i64::MAX. The only back edge increments exactly once,
+    // so the pointer is in bounds and the induction update cannot wrap.
+    b.cur = body;
+    b.set_span(value.span);
+    let element = lower_expr(b, value);
+    b.push(Stmt::PtrStore(Operand::Value(ptr), Operand::Value(at), element));
+    let next = b.fresh_value(i64_ty());
+    b.push(Stmt::Let(
+        next,
+        Rvalue::Bin(BinOp::Add, Operand::Value(at), index_const(1)),
+    ));
+    b.push(Stmt::Store(index, Operand::Value(next)));
+    b.terminate(Term::Goto(header));
+
+    b.cur = end;
+    b.set_span(finish);
+    let result = b.fresh_value(f.ret);
+    b.push(Stmt::Let(
+        result,
+        Rvalue::MakeDynArray {
+            ptr: Operand::Value(ptr),
+            len: Operand::Value(count),
+        },
+    ));
+    b.emit_exit_cleanup();
+    b.terminate_return(
+        Some(Operand::Value(result)),
+        Some(Operand::Const(Const::Bool(true))),
+        f.ret,
+    );
+    true
+}

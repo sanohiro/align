@@ -1913,6 +1913,11 @@ can neither silently reintroduce a target-bound merged body nor fail a user's
 build. The guarantee is function-scoped; module-level flags remain whatever
 linking reconciles.
 
+After the merge, the consuming compiler may stamp its own
+[Plan285](285-portable-vector-tuning.md) scheduling model on all definitions.
+This step changes no target features. Every input string must still pass
+through the pre-link shedding and verification above.
+
 ## D14 generated SQLite scalar-callback ABI
 
 D14's callback entrypoints are program-generated helpers, not runtime-native declarations. They do

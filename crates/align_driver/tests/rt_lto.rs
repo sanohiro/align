@@ -257,6 +257,21 @@ fn definition_attribute_groups(ir: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+// Look at all function attributes, including the runtime helper definitions. The
+// only string the consuming compiler supplies in this suite is a fixed cost model
+// on the arm64 macOS baseline. A producer string (even another tune) still fails.
+fn check_target_attributes(target: &BuildTarget, ir: &str) {
+    let tuned = cfg!(all(target_arch = "aarch64", target_os = "macos"))
+        && matches!(target, BuildTarget::Baseline);
+    let groups = definition_attribute_groups(ir);
+    assert!(!groups.is_empty());
+    for (id, group) in groups {
+        let strings: Vec<_> = group.split_ascii_whitespace().filter(|attr| attr.contains('"')).collect();
+        let expected: &[&str] = if tuned { &[r#""tune-cpu"="apple-m1""#] } else { &[] };
+        assert_eq!(strings, expected, "{target:?}: unexpected string in group {id}: {group}");
+    }
+}
+
 // -- Gate 1: positive IR-shape (both directions) ------------------------------------------------
 
 #[test]
@@ -470,9 +485,7 @@ fn rt_lto_guarded_bodies_meet_the_artifact_budget() {
     // P4 is checked after the production string-attribute shedder, the same stage consumed by
     // users. Keep one real merged-artifact observation beside the P3/P5 checks.
     let merged = ir("artifact_budget", GUARDED_KERNEL, &["counts"], false, true);
-    for (_, group) in definition_attribute_groups(&merged) {
-        assert!(!group.contains('"'), "merged guarded body kept a producer string attribute: {group}");
-    }
+    check_target_attributes(&BuildTarget::Baseline, &merged);
 }
 
 // -- Gate 4: attribute xor over all align_rt_* fns ----------------------------------------------
@@ -718,11 +731,7 @@ fn gate9_merged_definitions_carry_no_producer_target_attributes() {
     if !backend() {
         return;
     }
-    // The strings `rustc` was observed to bake into `str_prims.bc`, named here only so a failure
-    // reads plainly. The assertion below is the general one: no string attribute at all.
-    let observed = ["target-cpu", "target-features", "tune-cpu", "probe-stack", "frame-pointer"];
     for target in cpu_matrix() {
-        let label = format!("{target:?}");
         for optimized in [false, true] {
             // Raw = the merged pre-opt module (bodies present, attrs shed); optimized = after O2,
             // where a surviving `probe-stack` would have propagated into the Align callers it was
@@ -735,21 +744,7 @@ fn gate9_merged_definitions_carry_no_producer_target_attributes() {
                 optimized,
                 /*rt_lto*/ true,
             );
-            for (id, group) in definition_attribute_groups(&out) {
-                for attr in observed {
-                    assert!(
-                        !group.contains(attr),
-                        "--target-cpu {label} (optimized={optimized}): a definition's attribute \
-                         group {id} still carries {attr:?}: {group}"
-                    );
-                }
-                assert!(
-                    !group.contains('"'),
-                    "--target-cpu {label} (optimized={optimized}): a definition's attribute group \
-                     {id} carries a string attribute, so a merged body did not inherit the \
-                     program's target machine: {group}"
-                );
-            }
+            check_target_attributes(&target, &out);
         }
     }
 }

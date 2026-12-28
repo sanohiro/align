@@ -398,19 +398,21 @@ assumes the returned buffer covers the original count. Most safe producers are b
 source allocation, but unsafe/FFI lengths and widening output types make that an observation, not a
 proof.
 
-Codegen now rejects a negative signed count, uses `llvm.umul.with.overflow` /
-`llvm.uadd.with.overflow`, and separately rejects a negative result. The last check is required
-because allocator calls take signed `i64`: a mathematically valid unsigned result in
-`2^63..=2^64-1` would otherwise arrive as a non-positive byte count. `ArenaAlloc` and
-`HeapAllocBuf` share the checked multiply; `SoaAlloc` uses an allocation-only checked offset walk
+[Plan287](287-counted-array-builders.md) uses the constant target stride to check allocation
+products. An unsigned comparison of the count against `floor(i64::MAX / stride)` rejects
+negative inputs and every product that would exceed the signed allocator byte limit. For a
+zero stride the limit is `i64::MAX`. The success path multiplies only after the guard.
+Checked sums still use `llvm.uadd.with.overflow` and reject a negative result because
+allocator calls take signed i64. `ArenaAlloc` and `HeapAllocBuf` share the checked multiply.
+`SoaAlloc` uses an allocation-only checked offset walk
 covering every column product, column end, alignment bump, and final total. Normal post-allocation
 column reads/writes retain the existing offset helper and do not acquire duplicate guards. Every
 failure calls the noreturn `align_rt_alloc_size_fail` before allocator work.
 
 Raw and O2-folded MIR gates pin the largest fitting 16-byte count, one-over-limit, negative and
-zero counts, widening `str` elements, and SoA padding overflow. Removing the signed-result check
-reproduces `align_rt_alloc(i64 -9223372036854775808)` and fails the boundary gate; replacing the SoA
-alignment checked-add with ordinary add fails the exact intrinsic-count gate.
+zero counts, widening `str` elements, and SoA padding overflow. An unsigned byte limit of
+`u64::MAX` would admit `align_rt_alloc(i64 -9223372036854775808)` and fail the boundary gate.
+Replacing the SoA alignment checked-add with ordinary add fails the exact intrinsic-count gate.
 
 ---
 

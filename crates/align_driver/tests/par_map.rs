@@ -207,7 +207,7 @@ fn par_map_over_padded_aos_uses_abi_stride() {
         .unwrap_or_else(|| panic!("no par_map runtime call in IR:\n{ir}"));
     assert!(call.contains(", i64 16, i64 8,"), "the padded AoS input must use its ABI stride:\n{call}");
     assert!(
-        ir.contains("@llvm.umul.with.overflow.i64(i64 2, i64 16)"),
+        ir.contains("call ptr @align_rt_alloc(i64 32)"),
         "the padded AoS source buffer must multiply its count by the 16-byte ABI row size:\n{ir}"
     );
 }

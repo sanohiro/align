@@ -18,7 +18,7 @@ use llvm_sys::target_machine::LLVMTargetMachineRef;
 
 use align_mir::Program;
 
-use crate::{create_target_machine, symbol_name, BuildTarget, CodegenError, Profile};
+use crate::{target_machine_and_tuning, symbol_name, BuildTarget, CodegenError, Profile};
 
 // ---- shim FFI ------------------------------------------------------------
 
@@ -65,7 +65,9 @@ unsafe extern "C" {
         exp_guids: *const u64,
         n_exports: usize,
         tm: LLVMTargetMachineRef,
+        tune_cpu: *const c_char,
         ir_opt_level: c_int,
+        inspect_imports: c_int,
         out_obj: *const c_char,
     ) -> c_int;
 }
@@ -271,7 +273,7 @@ pub fn thin_link(
 
 /// Entry 3 wrapper: import (per `imports` = this unit's edges) + ThinLTO backend +
 /// emit the object for unit `own_idx`. Builds the driver's own `TargetMachine`
-/// (identical cpu/features/reloc/code-model to [`create_target_machine`]) and passes
+/// (same CPU, features and code model as ordinary emission) and passes
 /// its handle to the shim, so the backend's codegen matches the non-ThinLTO path.
 #[allow(clippy::too_many_arguments)]
 pub fn backend(
@@ -284,6 +286,30 @@ pub fn backend(
     target: &BuildTarget,
     profile: Profile,
     out_obj: &Path,
+) -> Result<(), CodegenError> {
+    run_backend(
+        bc_paths, ids, own_idx, preserve, imports, exports, target, profile, out_obj, BackendOutput::Object,
+    )
+}
+
+enum BackendOutput {
+    Object,
+    #[cfg(test)]
+    PostImport,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_backend(
+    bc_paths: &[std::path::PathBuf],
+    ids: &[String],
+    own_idx: usize,
+    preserve: &[String],
+    imports: &[ImportEdge],
+    exports: &[ExportEntry],
+    target: &BuildTarget,
+    profile: Profile,
+    out_obj: &Path,
+    output: BackendOutput,
 ) -> Result<(), CodegenError> {
     assert_eq!(bc_paths.len(), ids.len(), "one id per bc path");
     assert!(own_idx < ids.len(), "own_idx in range");
@@ -310,7 +336,11 @@ pub fn backend(
     let exp_guids: Vec<u64> = exports.iter().map(|e| e.guid).collect();
 
     // The driver's TargetMachine — kept alive across the FFI call.
-    let tm = create_target_machine(target, profile.codegen_opt_level())?;
+    let (tm, tuning) = target_machine_and_tuning(target, profile.codegen_opt_level())?;
+    // The shim borrows a static NUL-terminated compiler literal, or null, for this call.
+    let tune_cpu = tuning
+        .filter(|_| matches!(profile, Profile::Release | Profile::Fast))
+        .map_or(std::ptr::null(), |cpu| cpu.as_ptr());
 
     let rc = unsafe {
         align_thinlto_backend(
@@ -329,7 +359,13 @@ pub fn backend(
             exp_guids.as_ptr(),
             exp_mod_ptrs.len(),
             tm.as_mut_ptr(),
+            tune_cpu,
             ir_opt_level(profile),
+            match output {
+                BackendOutput::Object => 0,
+                #[cfg(test)]
+                BackendOutput::PostImport => 1,
+            },
             c_out.as_ptr(),
         )
     };
@@ -370,4 +406,75 @@ fn path_cstrs(v: &[std::path::PathBuf]) -> Result<Vec<CString>, CodegenError> {
 
 fn ptr_vec(v: &[CString]) -> Vec<*const c_char> {
     v.iter().map(|c| c.as_ptr()).collect()
+}
+
+#[test]
+fn portable_tuning_reaches_local_and_imported_bodies() -> Result<(), Box<dyn std::error::Error>> {
+    use inkwell::{attributes::AttributeLoc, context::Context, memory_buffer::MemoryBuffer, module::Module};
+    use std::{fs, path::PathBuf, time::{SystemTime, UNIX_EPOCH}};
+
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let dir = std::env::temp_dir().join(format!("align-thin-tuning-{}-{nonce}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let scratch = Scratch(dir);
+    let ids = ["caller".to_owned(), "callee".to_owned()];
+    let paths = [scratch.0.join("caller.bc"), scratch.0.join("callee.bc")];
+    let modules = [
+        c"declare void @sink(i64)
+         declare i64 @callee(i64)
+         define i64 @caller(i64 %x) {
+           %v = call i64 @callee(i64 %x)
+           call void @sink(i64 %v)
+           ret i64 %v
+         }",
+        c"define i64 @callee(i64 %x) {
+           %v = add i64 %x, 3
+           ret i64 %v
+         }",
+    ];
+    let tm = crate::create_target_machine(&BuildTarget::Baseline, Profile::Release.codegen_opt_level())
+        .map_err(|e| e.to_string())?;
+    for (index, source) in modules.iter().enumerate() {
+        let ctx = Context::create();
+        let buf = MemoryBuffer::create_from_memory_range_copy(source.to_bytes_with_nul(), &ids[index]);
+        let module = ctx.create_module_from_ir(buf)?;
+        module.set_triple(&tm.get_triple());
+        module.set_data_layout(&tm.get_target_data().get_data_layout());
+        // SAFETY: this context owns the verified input for the entire synchronous call.
+        module.verify()?;
+        unsafe { write_prelink_bc(module.as_mut_ptr(), &ids[index], 2, &paths[index]) }
+            .map_err(|e| e.to_string())?;
+    }
+    let preserve = ["caller".to_owned()];
+    let plan = thin_link(&paths, &ids, &preserve).map_err(|e| e.to_string())?;
+    let imports: Vec<_> = plan.imports.into_iter().filter(|edge| edge.dest == ids[0]).collect();
+    assert!(imports.iter().any(|edge| edge.is_definition && edge.src == ids[1]));
+    let observe = |profile, path: &Path| {
+        run_backend(&paths, &ids, 0, &preserve, &imports, &plan.exports, &BuildTarget::Baseline,
+            profile, path, BackendOutput::PostImport)
+    };
+    assert!(observe(Profile::Release, &scratch.0).is_err(), "a directory cannot be an output file");
+    for profile in [Profile::Release, Profile::Fast, Profile::Small] {
+        let path = scratch.0.join("imported.bc");
+        observe(profile, &path).map_err(|e| e.to_string())?;
+        let ctx = Context::create();
+        let module = Module::parse_bitcode_from_path(path, &ctx)?;
+        for symbol in ["caller", "callee", "sink"] {
+            let f = module.get_function(symbol).ok_or_else(|| format!("missing symbol: {symbol}"))?;
+            let defined = symbol != "sink";
+            assert_eq!(f.count_basic_blocks() != 0, defined, "{symbol}");
+            let tuned = cfg!(all(target_arch = "aarch64", target_os = "macos"))
+                && defined && matches!(profile, Profile::Release | Profile::Fast);
+            let attr = f.get_string_attribute(AttributeLoc::Function, "tune-cpu");
+            assert_eq!(attr.as_ref().map(|a| a.get_string_value()), tuned.then_some(c"apple-m1"),
+                "{profile:?}: {symbol}");
+        }
+    }
+    Ok(())
 }
