@@ -98,15 +98,15 @@ fn heavy_duplicates_and_all_equal() {
 
 // --- base-case ⇄ merge threshold boundaries (N = 31 / 32 / 33 and the next octave) --------------
 
-/// N straddling the insertion/merge threshold (32): 31 and 32 are one insertion run; 33 forces the
-/// first merge pass; 64/65 exercise a full and a ragged second pass. All must sort a reversed input.
+/// N straddling the insertion/merge threshold (32). A trailing tie defeats the
+/// strict descending shortcut, so 33 still exercises the first merge pass.
 #[test]
 fn threshold_boundaries() {
     if !backend_available() {
         return;
     }
     for n in [31usize, 32, 33, 63, 64, 65, 128, 129] {
-        let src = sorted_and_multiset_preserved(n, &format!("{n} - i"));
+        let src = sorted_and_multiset_preserved(n, &format!("if i == {n} - 1 {{ 2 }} else {{ {n} - i }}"));
         let out = build_and_run(&format!("sortm-thresh-{n}"), &src);
         assert_eq!(code(&out), Some(1), "N={n} failed to sort; stderr: {}", String::from_utf8_lossy(&out.stderr));
     }

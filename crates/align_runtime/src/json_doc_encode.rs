@@ -1,41 +1,6 @@
 //! Encode the existing validated tape without numeric conversion or decoded-string scratch.
 use super::*;
 
-/// Decode one escape without scanning or materializing the remainder of the string.
-fn escaped_scalar(raw: &[u8], position: &mut usize) -> Option<char> {
-    let escape = *raw.get(*position)?;
-    *position += 1;
-    Some(match escape {
-        b'"' => '"',
-        b'\\' => '\\',
-        b'/' => '/',
-        b'b' => '\u{8}',
-        b'f' => '\u{c}',
-        b'n' => '\n',
-        b'r' => '\r',
-        b't' => '\t',
-        b'u' => {
-            let high = json_hex4(raw, *position)?;
-            *position += 4;
-            let scalar = if (0xD800..=0xDBFF).contains(&high) {
-                if raw.get(*position..position.checked_add(2)?)? != b"\\u" {
-                    return None;
-                }
-                let low = json_hex4(raw, position.checked_add(2)?)?;
-                if !(0xDC00..=0xDFFF).contains(&low) {
-                    return None;
-                }
-                *position += 6;
-                0x10000 + ((high - 0xD800) << 10) + low - 0xDC00
-            } else {
-                high
-            };
-            char::from_u32(scalar)?
-        }
-        _ => return None,
-    })
-}
-
 fn write_scalar(buf: &mut BuilderBuf, scalar: char) -> Option<()> {
     match scalar {
         '"' => buf.extend_from_slice(br#"\""#),
@@ -53,6 +18,7 @@ fn write_scalar(buf: &mut BuilderBuf, scalar: char) -> Option<()> {
             let low = usize::from(value & 15);
             buf.extend_from_slice(&[b'\\', b'u', b'0', b'0', hex[high], hex[low]]);
         }
+        c if c.is_ascii() => buf.push(u8::try_from(c).ok()?),
         _ => {
             let mut bytes = [0; 4];
             buf.extend_from_slice(scalar.encode_utf8(&mut bytes).as_bytes());
@@ -61,21 +27,53 @@ fn write_scalar(buf: &mut BuilderBuf, scalar: char) -> Option<()> {
     Some(())
 }
 
-fn write_reescaped(buf: &mut BuilderBuf, raw: &[u8]) -> Option<()> {
+fn write_reescaped(buf: &mut BuilderBuf, mut raw: &[u8]) -> Option<()> {
     buf.push(b'"');
-    let mut position = 0;
-    while position < raw.len() {
+    while !raw.is_empty() {
         if buf.failed_limit() {
             return None;
         }
-        let byte = *raw.get(position)?;
-        position += 1;
-        match byte {
-            b'\\' => write_scalar(buf, escaped_scalar(raw, &mut position)?)?,
-            0..=0x1f | b'"' => return None,
-            // The parser authenticated UTF-8. Copy its literal bytes without another full scan.
-            _ => buf.push(byte),
+        // Every fragment emits at least one byte. Bound the literal scan by
+        // available output, but allow a complete escape to shrink into it.
+        let window = buf.limit.map_or(raw.len(), |limit| {
+            raw.len().min(limit.saturating_sub(buf.len()))
+        });
+        if window == 0 {
+            buf.encode_failed = true;
+            return None;
         }
+        if raw.starts_with(b"\\") {
+            let (scalar, consumed) = json_string::json_escape_scalar(raw)?;
+            if consumed == 2 && scalar != '/' && window >= 2 {
+                // Adjacent canonical escapes already have their output bytes.
+                // Visit only complete pairs within the same output allowance.
+                let mut span = 2;
+                for &[slash, code] in raw[2..window].as_chunks::<2>().0 {
+                    if slash != b'\\' || json_string::canonical_short_escape(code).is_none() {
+                        break;
+                    }
+                    span += 2;
+                }
+                buf.extend_from_slice(&raw[..span]);
+                raw = &raw[span..];
+            } else {
+                write_scalar(buf, scalar)?;
+                raw = raw.get(consumed..)?;
+            }
+            continue;
+        }
+        let len = json_string::first_json_special(&raw[..window]).unwrap_or(window);
+        if len == 0 {
+            return None; // Bare quote or raw control byte.
+        }
+        if len == raw.len() {
+            // Reserve the closing quote with the final run to avoid a second growth.
+            buf.append_parts([raw, b"\""]);
+            return (!buf.failed_limit()).then_some(());
+        }
+        let (clean, rest) = raw.split_at(len);
+        buf.extend_from_slice(clean);
+        raw = rest;
     }
     buf.push(b'"');
     (!buf.failed_limit()).then_some(())
@@ -374,6 +372,44 @@ mod tests {
             let mut buf = BuilderBuf::new_bounded(100);
             assert!(write_reescaped(&mut buf, raw).is_none());
         }
+    }
+
+    #[test]
+    fn json_doc_reescape_literal_boundaries() -> Result<(), std::num::TryFromIntError> {
+        for width in [
+            0, 1, 3, 4, 5, 15, 16, 17, 19, 20, 21, 31, 32, 33, 35, 36, 37, 63, 64, 65, 255,
+        ] {
+            let run = "a".repeat(width);
+            let input = format!(
+                r#"{{"{run}\u0061":"{run}\n\"\\\b\f\r\t\/\uD83D\uDE00\u001F日本語{run}"}}"#
+            );
+            let expected = format!(r#"{{"{run}a":"{run}\n\"\\\b\f\r\t/😀\u001f日本語{run}"}}"#);
+            let document = Document::parse(&input);
+            encode_policy(document.handle, None, 4, Some(&expected));
+            let size = i64::try_from(expected.len())?;
+            for cap in 0..=size {
+                encode_policy(
+                    document.handle,
+                    Some(cap),
+                    4,
+                    (cap == size).then_some(expected.as_str()),
+                );
+            }
+            // At exact exhaustion no further escape may be inspected. With
+            // space left, a malformed suffix must fail independently of the cap.
+            for suffix in ["\\x", "\0", "\""] {
+                let raw = format!("{run}{suffix}");
+                let limit = i64::try_from(width)? + 1;
+                let mut full = BuilderBuf::new_bounded(limit);
+                assert!(write_reescaped(&mut full, raw.as_bytes()).is_none());
+                assert!(full.failed_limit());
+                assert_eq!(full.as_slice(), format!("\"{run}").as_bytes());
+                let mut roomy = BuilderBuf::new_bounded(limit + 8);
+                assert!(write_reescaped(&mut roomy, raw.as_bytes()).is_none());
+                assert!(!roomy.failed_limit());
+            }
+        }
+        Ok(())
     }
 
     #[test]

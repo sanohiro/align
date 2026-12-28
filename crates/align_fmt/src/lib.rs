@@ -29,33 +29,25 @@ const INDENT: &str = "  "; // two spaces per level (matches the examples)
 /// Format Align source. Returns the formatted text, or `None` if the input does not parse cleanly
 /// or the result would not round-trip (the caller should then leave the source unchanged).
 pub fn format_source(file: FileId, src: &str) -> Option<String> {
+    let (tokens, ann) = tokenize_and_annotate(file, src)?;
+    let out = Formatter::new(src, &ann).run(&tokens);
+
+    // Reparse independently: losing a statement separator can break the parse
+    // even when every significant token survives. Then check each spelling.
+    let (out_tokens, out_ann) = tokenize_and_annotate(file, &out)?;
+    sig_texts(&tokens, src, &ann)
+        .eq(sig_texts(&out_tokens, &out, &out_ann))
+        .then_some(out)
+}
+
+fn tokenize_and_annotate(file: FileId, src: &str) -> Option<(Vec<Token>, Annotations)> {
     let mut diags = Diagnostics::new();
-    let parse_tokens = tokenize(file, src, &mut diags);
-    let ast = align_parser::parse_file(parse_tokens, &mut diags);
+    let tokens = tokenize(file, src, &mut diags);
+    let ast = align_parser::parse_file(tokens.as_slice(), &mut diags);
     if diags.has_errors() {
         return None;
     }
-    let ann = Annotations::collect(&ast, src);
-    // Re-lex (parse consumed the first vector) for the emit pass.
-    let tokens = tokenize(file, src, &mut Diagnostics::new());
-    let out = Formatter::new(src, &ann).run(&tokens);
-
-    // Safety net, in two layers. (1) The formatted text must carry the exact same significant
-    // tokens, in order — catches a dropped/added/garbled token. (2) It must re-parse cleanly —
-    // catches a structural corruption the token check misses (e.g. losing a statement-separating
-    // `;`, which leaves the token sequence unchanged but changes the parse). If either fails, decline
-    // to format rather than risk changing the program's meaning.
-    let mut out_diags = Diagnostics::new();
-    let out_tokens = tokenize(file, &out, &mut out_diags);
-    let out_ast = align_parser::parse_file(out_tokens.clone(), &mut out_diags);
-    if out_diags.has_errors() {
-        return None;
-    }
-    let out_ann = Annotations::collect(&out_ast, &out);
-    if sig_texts(&tokens, src, &ann) != sig_texts(&out_tokens, &out, &out_ann) {
-        return None;
-    }
-    Some(out)
+    Some((tokens, Annotations::collect(&ast, src)))
 }
 
 fn is_skipped(t: &Token, ann: &Annotations) -> bool {
@@ -78,12 +70,15 @@ fn tok_text<'s>(src: &'s str, t: &Token) -> &'s str {
 
 /// The significant tokens' source texts, in order — the meaning-bearing fingerprint of a program
 /// (whitespace, statement `;`, and comments are absent here; fixed-array `;` remains structural).
-fn sig_texts(tokens: &[Token], src: &str, ann: &Annotations) -> Vec<String> {
+fn sig_texts<'a>(
+    tokens: &'a [Token],
+    src: &'a str,
+    ann: &'a Annotations,
+) -> impl Iterator<Item = &'a str> {
     tokens
         .iter()
         .filter(|t| !is_skipped(t, ann))
-        .map(|t| ann.token_text(src, t).to_string())
-        .collect()
+        .map(|t| ann.token_text(src, t))
 }
 
 // ---------------------------------------------------------------------------
@@ -752,6 +747,23 @@ mod tests {
             "statement separator changed:\n{output}"
         );
         assert_eq!(fmt(&output), output);
+    }
+
+    #[test]
+    fn significant_texts_preserve_spelling_and_extent() {
+        let src = "Table{values:[i64;32]}\nN := 0x10; // hex\nS := \"π\\n\"\n";
+        let Some((tokens, ann)) = tokenize_and_annotate(0, src) else { panic!("invalid fixture") };
+        let texts: Vec<&str> = sig_texts(&tokens, src, &ann).collect();
+        assert_eq!(texts, [
+            "Table", "{", "values", ":", "[", "i64", ";", "32", "]", "}",
+            "N", ":=", "0x10", "S", ":=", "\"π\\n\"",
+        ]);
+        for changed in [src.replace("0x10", "16"), format!("{src}T := 1\n")] {
+            let Some((out, out_ann)) = tokenize_and_annotate(0, &changed) else {
+                panic!("invalid fixture: {changed}")
+            };
+            assert!(!sig_texts(&tokens, src, &ann).eq(sig_texts(&out, &changed, &out_ann)));
+        }
     }
 
     #[test]

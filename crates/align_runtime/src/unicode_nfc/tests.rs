@@ -123,6 +123,7 @@ fn unicode_nfc_long_and_boundary_text() -> TestResult {
     }
     let plain = "x".repeat(10000);
     check(&plain, &plain)?;
+    check(&format!("{plain}e\u{301}"), &format!("{plain}é"))?;
     let input = format!("x{}{}", "\u{0315}".repeat(9000), "\u{0300}".repeat(9000));
     let expected = format!("x{}{}", "\u{0300}".repeat(9000), "\u{0315}".repeat(9000));
     check(&input, &expected)?;
@@ -207,33 +208,44 @@ fn unicode_nfc_allocation_lifecycle() -> TestResult {
         }
     }
     let _reset = Reset;
-    for failure in [0, 1, -1] {
-        align_rt_requested_live_reset();
-        let (alloc, free) = (align_rt_alloc_count(), align_rt_free_count());
-        OWNED_ALLOC_FAIL_AFTER.store(failure, Relaxed);
-        let input = *b"e\xcc\x81";
-        let mut output = AlignStr {
-            ptr: ptr::dangling(),
-            len: 99,
-        };
-        let result = unsafe { align_rt_unicode_nfc(&mut output, input.as_ptr(), 3) };
-        OWNED_ALLOC_FAIL_AFTER.store(-1, Relaxed);
-        assert_eq!(input, *b"e\xcc\x81");
-        if failure >= 0 {
-            assert_eq!(result, AL_CODE + libc::ENOMEM);
-            assert!(output.ptr.is_null());
-            assert_eq!(output.len, 0);
-            assert_eq!(align_rt_alloc_count() - alloc, failure);
-            assert_eq!(align_rt_free_count() - free, failure);
-        } else {
-            assert_eq!(result, 0);
-            assert_eq!(align_rt_requested_live_bytes(), 2);
-            assert_eq!(align_rt_alloc_count() - alloc, 2);
-            assert_eq!(align_rt_free_count() - free, 1);
-            unsafe { align_rt_free(output.ptr.cast_mut()) };
-            assert_eq!(align_rt_free_count() - free, 2);
+    for (source, expected, allocations) in [("ASCII\0\x7f", "ASCII\0\x7f", 1), ("e\u{301}", "é", 2)]
+    {
+        // Fail at every allocation, then allow exactly the expected count.
+        for permitted in 0..=allocations {
+            let mut input = source.as_bytes().to_owned();
+            let length = i64::try_from(input.len())?;
+            let mut output = AlignStr {
+                ptr: ptr::dangling(),
+                len: 99,
+            };
+            align_rt_requested_live_reset();
+            let (alloc, free) = (align_rt_alloc_count(), align_rt_free_count());
+            OWNED_ALLOC_FAIL_AFTER.store(permitted, Relaxed);
+            let result = unsafe { align_rt_unicode_nfc(&mut output, input.as_ptr(), length) };
+            OWNED_ALLOC_FAIL_AFTER.store(-1, Relaxed);
+            assert_eq!(input, source.as_bytes());
+            if permitted < allocations {
+                assert_eq!(result, AL_CODE + libc::ENOMEM);
+                assert!(output.ptr.is_null());
+                assert_eq!(output.len, 0);
+            } else {
+                assert_eq!(result, 0);
+                assert_eq!(output.len, i64::try_from(expected.len())?);
+                assert!(!output.ptr.is_null());
+                assert_ne!(output.ptr, input.as_ptr());
+                let _owner = Allocation(output.ptr.cast_mut());
+                assert_eq!(align_rt_requested_live_bytes(), output.len);
+                assert_eq!(align_rt_free_count() - free, allocations - 1);
+                input.fill(0);
+                assert_eq!(
+                    unsafe { slice::from_raw_parts(output.ptr, expected.len()) },
+                    expected.as_bytes()
+                );
+            }
+            assert_eq!(align_rt_alloc_count() - alloc, permitted);
+            assert_eq!(align_rt_free_count() - free, permitted);
+            assert_eq!(align_rt_requested_live_bytes(), 0);
         }
-        assert_eq!(align_rt_requested_live_bytes(), 0);
     }
     for bytes in [&b""[..], &b"\xff"[..]] {
         OWNED_ALLOC_FAIL_AFTER.store(0, Relaxed);

@@ -87,6 +87,21 @@ fn normalize(input: &str) -> Result<AlignStr, i32> {
             len: 0,
         });
     }
+    // An ASCII prefix can still compose with a later combining mark. Only a
+    // wholly ASCII input has exactly one unchanged starter per byte.
+    if input.is_ascii() {
+        // Preserve the decomposed layout's representability check even though
+        // no scratch is needed. The result still owns independent storage.
+        extent(input.len(), mem::size_of::<Unit>()).ok_or(AL_INVALID)?;
+        let len = i64::try_from(input.len()).map_err(|_| AL_INVALID)?;
+        let output = Allocation::new(input.len())?;
+        // SAFETY: fresh storage is disjoint and sized to this nonempty input.
+        unsafe { ptr::copy_nonoverlapping(input.as_ptr(), output.0, input.len()) };
+        return Ok(AlignStr {
+            ptr: output.publish(),
+            len,
+        });
+    }
     let mut count = 0usize;
     for value in input.chars() {
         decompose(value, |_| {

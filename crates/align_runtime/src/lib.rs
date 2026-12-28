@@ -13255,7 +13255,37 @@ unsafe fn frame_validate_str_view(offsets: *const u8, data: *const u8, rows: i64
     Some(rows)
 }
 
-fn frame_inner_join_impl(
+// A checked power-of-two capacity C satisfies 16*C + 8*R <= i64::MAX
+// and R < C for a nonempty index. Thus C <= 2^58. All right ordinals
+// leave six high bits free, and no ordinal can have 58 one bits.
+const FRAME_ROW_MASK: i64 = (1_i64 << 58) - 1;
+const FRAME_END: i64 = -1;
+
+#[inline]
+fn frame_tag<const TAGGED: bool>(hash: u64) -> i64 {
+    if TAGGED { hash.cast_signed() & !FRAME_ROW_MASK } else { 0 }
+}
+
+// An incoming string link may have its sign bit set. Integer chains
+// retain the plain signed ordinal test in both construction and traversal.
+#[inline]
+fn frame_end<const TAGGED: bool>(link: i64) -> bool {
+    if TAGGED { link == FRAME_END } else { link < 0 }
+}
+
+#[inline]
+fn frame_candidate<const TAGGED: bool>(link: i64, tag: i64) -> Option<(usize, bool)> {
+    if frame_end::<TAGGED>(link) {
+        return None;
+    }
+    let row = if TAGGED { link & FRAME_ROW_MASK } else { link };
+    let candidate = !TAGGED || link & !FRAME_ROW_MASK == tag;
+    let ordinal = usize::try_from(row)
+        .unwrap_or_else(|_| panic_abort("invalid frame chain ordinal"));
+    Some((ordinal, candidate))
+}
+
+fn frame_inner_join_impl<const TAGGED: bool>(
     left_rows: usize,
     right_rows: usize,
     max_pairs: i64,
@@ -13270,31 +13300,33 @@ fn frame_inner_join_impl(
     let Some(capacity) = frame_index_capacity(right_rows) else {
         return FRAME_LIMIT_EXCEEDED;
     };
-    let mut heads = vec![-1_i64; capacity];
-    let mut tails = vec![-1_i64; capacity];
-    let mut next = vec![-1_i64; right_rows];
+    let mut heads = vec![FRAME_END; capacity];
+    let mut tails = vec![FRAME_END; capacity];
+    let mut next = vec![FRAME_END; right_rows];
     for right in 0..right_rows {
-        let bucket = frame_bucket(right_hash(right), capacity);
+        let hash = right_hash(right);
+        let bucket = frame_bucket(hash, capacity);
         let ordinal =
             i64::try_from(right).unwrap_or_else(|_| panic_abort("frame right ordinal overflow"));
-        if heads[bucket] < 0 {
-            heads[bucket] = ordinal;
+        let link = frame_tag::<TAGGED>(hash) | ordinal;
+        if frame_end::<TAGGED>(heads[bucket]) {
+            heads[bucket] = link;
         } else {
             let tail = usize::try_from(tails[bucket])
                 .unwrap_or_else(|_| panic_abort("negative frame bucket tail"));
-            next[tail] = ordinal;
+            next[tail] = link;
         }
         tails[bucket] = ordinal;
     }
 
     let mut count = 0_i64;
     for left in 0..left_rows {
-        let bucket = frame_bucket(left_hash(left), capacity);
-        let mut right = heads[bucket];
-        while right >= 0 {
-            let ordinal = usize::try_from(right)
-                .unwrap_or_else(|_| panic_abort("negative frame chain ordinal"));
-            if equal(left, ordinal) {
+        let hash = left_hash(left);
+        let bucket = frame_bucket(hash, capacity);
+        let tag = frame_tag::<TAGGED>(hash);
+        let mut link = heads[bucket];
+        while let Some((ordinal, candidate)) = frame_candidate::<TAGGED>(link, tag) {
+            if candidate && equal(left, ordinal) {
                 if count >= max_pairs {
                     return FRAME_LIMIT_EXCEEDED;
                 }
@@ -13303,7 +13335,7 @@ fn frame_inner_join_impl(
                 };
                 count = next_count;
             }
-            right = next[ordinal];
+            link = next[ordinal];
         }
     }
     let Some(output_bytes) = count.checked_mul(16).and_then(|bytes| safe_len(bytes).ok()) else {
@@ -13323,12 +13355,12 @@ fn frame_inner_join_impl(
         usize::try_from(count).unwrap_or_else(|_| panic_abort("negative frame result count"));
     let mut written = 0_usize;
     for left in 0..left_rows {
-        let bucket = frame_bucket(left_hash(left), capacity);
-        let mut right = heads[bucket];
-        while right >= 0 {
-            let ordinal = usize::try_from(right)
-                .unwrap_or_else(|_| panic_abort("negative frame chain ordinal"));
-            if equal(left, ordinal) {
+        let hash = left_hash(left);
+        let bucket = frame_bucket(hash, capacity);
+        let tag = frame_tag::<TAGGED>(hash);
+        let mut link = heads[bucket];
+        while let Some((ordinal, candidate)) = frame_candidate::<TAGGED>(link, tag) {
+            if candidate && equal(left, ordinal) {
                 if written >= expected_count {
                     unsafe { align_rt_free(output.cast::<u8>()) };
                     panic_abort("frame join count/fill mismatch");
@@ -13337,12 +13369,13 @@ fn frame_inner_join_impl(
                     output.add(written).write(FrameRowPair {
                         left: i64::try_from(left)
                             .unwrap_or_else(|_| panic_abort("frame left ordinal overflow")),
-                        right,
+                        right: i64::try_from(ordinal)
+                            .unwrap_or_else(|_| panic_abort("frame right ordinal overflow")),
                     })
                 };
                 written += 1;
             }
-            right = next[ordinal];
+            link = next[ordinal];
         }
     }
     if written != expected_count {
@@ -13390,7 +13423,7 @@ pub unsafe extern "C" fn align_rt_frame_inner_join_i64_v1(
     let Some(right_rows) = frame_validate_i64_view(right_data, right_rows) else {
         return AL_INVALID;
     };
-    frame_inner_join_impl(
+    frame_inner_join_impl::<false>(
         left_rows,
         right_rows,
         max_pairs,
@@ -13444,7 +13477,7 @@ pub unsafe extern "C" fn align_rt_frame_inner_join_str_v1(
     else {
         return AL_INVALID;
     };
-    frame_inner_join_impl(
+    frame_inner_join_impl::<true>(
         left_rows,
         right_rows,
         max_pairs,
@@ -17783,11 +17816,19 @@ impl Arena {
             unsafe { data.set_len(cap) };
             ArenaChunk::Uninit(data)
         };
+        // A large spill should not strand the ordinary block's unused suffix.
+        // Keep the active block last and its cursor intact. Moving Vec handles
+        // does not move their backing allocations or expose uninitialized bytes.
+        let previous = self.chunks.len();
         self.chunks.push(chunk);
-        let chunk = self.chunks.last_mut().unwrap();
+        let chunk = &mut self.chunks[previous];
         let off = aligned_off(chunk.as_ptr() as usize, 0);
         let ptr = unsafe { chunk.as_mut_ptr().add(off) };
-        self.off = off + need;
+        if need >= CHUNK && previous != 0 {
+            self.chunks.swap(previous - 1, previous);
+        } else {
+            self.off = off + need;
+        }
         ptr
     }
 
@@ -36126,6 +36167,34 @@ mod tests {
         }
         assert_eq!(unsafe { *first }, 42, "earlier allocation must remain valid");
         unsafe { align_rt_arena_end(a) };
+    }
+
+    #[test]
+    fn arena_alloc_large_spills_keep_the_small_cursor_and_reset_together() {
+        let handle = align_rt_arena_begin();
+        for zeroed in [false, true] {
+            let arena = unsafe { &mut *handle };
+            assert!(arena.chunks.is_empty());
+            let mut ranges = Vec::new();
+            for i in 0..64u8 {
+                for (size, align, init) in [(256, 8, zeroed || i % 2 == 1), (CHUNK, 64, !zeroed)] {
+                    let p = arena.alloc_class(size, align, init);
+                    assert_eq!(p.addr() % align, 0);
+                    if init {
+                        assert!(unsafe { std::slice::from_raw_parts(p, size) }.iter().all(|&v| v == 0));
+                    }
+                    let mark = if size == CHUNK { 128 + i } else { i + 1 };
+                    unsafe { core::ptr::write_bytes(p, mark, size) };
+                    ranges.push((p, size, mark));
+                }
+            }
+            assert_eq!(arena.chunks.len(), 65);
+            for (p, size, mark) in ranges {
+                assert!(unsafe { std::slice::from_raw_parts(p, size) }.iter().all(|&v| v == mark));
+            }
+            unsafe { align_rt_arena_reset(handle) };
+        }
+        unsafe { align_rt_arena_end(handle) };
     }
 
     #[test]
@@ -55101,6 +55170,36 @@ mod regex_tests {
     }
 
     #[test]
+    fn frame_tags_reject_only_distinct_hash_prefixes_in_both_passes() {
+        // One bucket, negative head and next links, two hits and a false positive.
+        // The row with all six tag bits set must survive the sentinel check.
+        let hashes = [63_u64, 0, 32, 63, 63].map(|tag| tag << 58);
+        let mut compared = Vec::new();
+        let mut out = AlignStr { ptr: core::ptr::null(), len: 0 };
+        assert_eq!(
+            frame_inner_join_impl::<true>(
+                1, hashes.len(), 2, &mut out, |_| hashes[0], |r| hashes[r],
+                |_, r| {
+                    compared.push(r);
+                    r == 0 || r == 4
+                },
+            ),
+            0
+        );
+        assert_eq!(compared, [0, 3, 4, 0, 3, 4]);
+        assert_eq!(frame_take_pairs(&mut out), [
+            FrameRowPair { left: 0, right: 0 },
+            FrameRowPair { left: 0, right: 4 },
+        ]);
+        assert_eq!(
+            frame_inner_join_impl::<true>(
+                1, hashes.len(), 0, &mut out, |_| hashes[2], |r| hashes[r], |_, r| r == 2,
+            ),
+            FRAME_LIMIT_EXCEEDED
+        );
+    }
+
+    #[test]
     fn frame_hash_chain_collision_and_capacity_boundaries_are_exact() {
         assert_eq!(frame_index_capacity(0), Some(8));
         assert_eq!(frame_index_capacity(1), Some(8));
@@ -55114,7 +55213,7 @@ mod regex_tests {
             len: 0,
         };
         assert_eq!(
-            frame_inner_join_impl(
+            frame_inner_join_impl::<true>(
                 left.len(),
                 right.len(),
                 5,

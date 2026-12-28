@@ -18840,7 +18840,7 @@ fn sort_copy_step(
 /// strict `<`).
 ///
 /// For `sort_by_key`, the key of each element is computed **exactly once** into a parallel `keys`
-/// buffer (decorate), carried alongside the elements through every move (so comparisons read a
+/// buffer (decorate), carried alongside the elements while comparisons remain (so they read a
 /// precomputed key, never re-call `f`), and freed at the end — the fix for the old per-comparison
 /// `key(arr[j])` recomputation. A `str` key is a borrowed `{ptr,len}` view (Copy), so freeing the
 /// key buffers is a shallow spine `DropValue` that never touches the pointed-to bytes. Owned
@@ -18858,8 +18858,8 @@ fn sort_copy_step(
 /// **Adaptive ordered-run fast paths (doc-12 §4.1), total-order keys only** ([`sort_key_order`] ==
 /// [`KeyOrder::Total`] — integers, characters, byte-lexicographic strings, booleans; IEEE floats
 /// keep the plain merge because `!(right < left)` is not an ordering witness under NaN). (1) After
-/// decoration, a whole-input ordered scan returns `arr` untouched — allocating no ping buffer — when
-/// it is already sorted. (2) On merge passes at least [`SORT_BOUNDARY_MIN_WIDTH`] wide (i.e. from
+/// decoration, nondecreasing input returns unchanged and strictly decreasing input reverses in
+/// place. Neither path needs merge scratch. (2) On merge passes at least [`SORT_BOUNDARY_MIN_WIDTH`] wide (i.e. from
 /// pass 2 — the narrow pass-1 check is skipped as measured-net-negative), a pass copies an adjacent
 /// run pair straight into its destination (no comparison) when its boundary is already ordered
 /// (`!(cmp_src[mid] < cmp_src[mid-1])`) or the right run is empty, which yields the identical stable
@@ -19092,43 +19092,74 @@ fn lower_array_sort(
         arr.clone()
     };
 
-    // (1) Whole-input ordered early exit — total-order keys only (doc-12 §4.1). Scan adjacent key
-    // pairs; if none is out of order the input is already sorted, so return `arr` untouched without
-    // ever allocating a ping buffer. For `sort_by_key` this runs *after* exactly-once decoration, so
-    // key effects/evaluation count do not change. Float/partial-order keys skip this entirely (a
-    // `!(right < left)` scan is not a valid ordering witness under NaN).
+    // The first pair selects nondecreasing or strictly decreasing. An equal pair anywhere
+    // disqualifies reversal, so equal keys always retain their original order.
     if emit_precheck {
-        let oi = b.new_slot(i64_ty());
-        b.push(Stmt::Store(oi, index_const(0)));
-        let ord_head = b.new_block();
-        let ord_body = b.new_block();
-        let ord_next = b.new_block();
-        let not_ordered = b.new_block();
-        b.terminate(Term::Goto(ord_head));
+        if has_keys {
+            // A singleton still needed its key evaluated, but has no pair to read.
+            let pairs = b.new_block();
+            let two = sort_cmp(b, BinOp::Ge, len.clone(), index_const(2));
+            b.terminate(Term::Branch(two, pairs, free_keys));
+            b.cur = pairs;
+        }
+        let first = sort_read(b, &cmp_src, index_const(0), kty);
+        let second = sort_read(b, &cmp_src, index_const(1), kty);
+        let decreases = sort_cmp(b, BinOp::Lt, second, first);
+        let last = sort_int(b, BinOp::Sub, len.clone(), index_const(1));
+        let cursor = b.new_slot(i64_ty());
+        b.push(Stmt::Store(cursor, index_const(1)));
+        let ascending = b.new_block();
+        let descending = b.new_block();
+        let reverse = b.new_block();
+        let unordered = b.new_block();
+        b.terminate(Term::Branch(decreases, descending, ascending));
 
-        // ord_head: while i < len-1 (else every adjacent pair held → fully ordered → free_keys).
-        b.cur = ord_head;
-        let ov = sort_load(b, oi);
-        let lm1 = sort_int(b, BinOp::Sub, len.clone(), index_const(1));
-        let ocond = sort_cmp(b, BinOp::Lt, ov, lm1);
-        b.terminate(Term::Branch(ocond, ord_body, free_keys));
+        // Choose the direction once. Comparing each pair's direction against the first
+        // inside a shared loop adds work to the already ordered case.
+        for (scan, done) in [(ascending, free_keys), (descending, reverse)] {
+            let pair = b.new_block();
+            b.cur = scan;
+            let i = sort_load(b, cursor);
+            let more = sort_cmp(b, BinOp::Lt, i.clone(), last.clone());
+            b.terminate(Term::Branch(more, pair, done));
 
-        // ord_body: if cmp_src[i+1] < cmp_src[i] the input is not sorted → fall through to the sort.
-        b.cur = ord_body;
-        let ob = sort_load(b, oi);
-        let ob1 = sort_int(b, BinOp::Add, ob.clone(), index_const(1));
-        let ka = sort_read(b, &cmp_src, ob.clone(), kty);
-        let kb = sort_read(b, &cmp_src, ob1, kty);
-        let out_of_order = sort_cmp(b, BinOp::Lt, kb, ka);
-        b.terminate(Term::Branch(out_of_order, not_ordered, ord_next));
+            b.cur = pair;
+            let left = sort_read(b, &cmp_src, i.clone(), kty);
+            let next = sort_int(b, BinOp::Add, i, index_const(1));
+            let right = sort_read(b, &cmp_src, next.clone(), kty);
+            let decreases = sort_cmp(b, BinOp::Lt, right, left);
+            b.push(Stmt::Store(cursor, next));
+            b.terminate(if scan == descending {
+                Term::Branch(decreases, scan, unordered)
+            } else {
+                Term::Branch(decreases, unordered, scan)
+            });
+        }
 
-        b.cur = ord_next;
-        let on = sort_int(b, BinOp::Add, ob, index_const(1));
-        b.push(Stmt::Store(oi, on));
-        b.terminate(Term::Goto(ord_head));
+        // All comparisons are complete. Swap only the collected elements, leaving the
+        // decoration and any owned string keys untouched for the shared cleanup.
+        b.cur = reverse;
+        b.push(Stmt::Store(cursor, index_const(0)));
+        let reverse_head = b.new_block();
+        let swap = b.new_block();
+        b.terminate(Term::Goto(reverse_head));
 
-        // not_ordered: proceed into the insertion base case (fall through in `b.cur`).
-        b.cur = not_ordered;
+        b.cur = reverse_head;
+        let lo = sort_load(b, cursor);
+        let hi = sort_int(b, BinOp::Sub, last, lo.clone());
+        let distinct = sort_cmp(b, BinOp::Lt, lo.clone(), hi.clone());
+        b.terminate(Term::Branch(distinct, swap, free_keys));
+
+        b.cur = swap;
+        let left = sort_read(b, &arr, lo.clone(), elem);
+        let right = sort_read(b, &arr, hi.clone(), elem);
+        b.push(Stmt::PtrStore(arr_ptr.clone(), lo.clone(), right));
+        b.push(Stmt::PtrStore(arr_ptr.clone(), hi, left));
+        let next = sort_int(b, BinOp::Add, lo, index_const(1));
+        b.push(Stmt::Store(cursor, next));
+        b.terminate(Term::Goto(reverse_head));
+
+        b.cur = unordered;
     }
 
     // Base case: insertion-sort each run of up to THRESHOLD elements in place (carrying `keys`).

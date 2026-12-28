@@ -5,6 +5,8 @@
 //! `if`/`else` (expression and statement), comparison/logical operators, `bool`,
 //! `mut` + reassignment, integer arithmetic, and `( )` grouping.
 
+use std::borrow::Cow;
+
 use align_ast::*;
 use align_diag::{Diagnostic, Diagnostics};
 use align_lexer::{TokKind, Token};
@@ -63,10 +65,12 @@ fn split_template(content: &str) -> Vec<RawPart> {
     parts
 }
 
-pub fn parse_file(tokens: Vec<Token>, diags: &mut Diagnostics) -> File {
+/// Parse an EOF-terminated lexer stream. Pass the vector to move its strings into
+/// the AST, or a slice when the caller still needs the tokens after parsing.
+pub fn parse_file<'t>(tokens: impl Into<Cow<'t, [Token]>>, diags: &mut Diagnostics) -> File {
     let mut file = {
         let mut p = Parser {
-            tokens,
+            tokens: tokens.into(),
             pos: 0,
             diags,
             no_struct_literal: false,
@@ -438,7 +442,7 @@ fn reserved_word(kind: &TokKind) -> Option<&'static str> {
 }
 
 struct Parser<'a> {
-    tokens: Vec<Token>,
+    tokens: Cow<'a, [Token]>,
     pos: usize,
     diags: &'a mut Diagnostics,
     /// While parsing an `if`/`match` condition, a bare `Name { … }` is the header's block, not a
@@ -477,7 +481,18 @@ impl<'a> Parser<'a> {
     }
 
     fn bump(&mut self) -> Token {
-        let t = self.tokens[self.pos].clone();
+        let t = match &mut self.tokens {
+            Cow::Borrowed(tokens) => tokens[self.pos].clone(),
+            Cow::Owned(tokens) => {
+                // The cursor only moves forward. Keep the span for prev_span()
+                // and leave EOF stable even when recovery bumps it repeatedly.
+                let token = &mut tokens[self.pos];
+                Token {
+                    kind: std::mem::replace(&mut token.kind, TokKind::Eof),
+                    ..*token
+                }
+            }
+        };
         if !matches!(t.kind, TokKind::Eof) {
             self.pos += 1;
         }
@@ -1377,7 +1392,7 @@ impl<'a> Parser<'a> {
             });
         }
         let mut sub = Parser {
-            tokens, pos: 0, diags: self.diags, no_struct_literal: false, depth: 0,
+            tokens: Cow::Owned(tokens), pos: 0, diags: self.diags, no_struct_literal: false, depth: 0,
             rejected_identifiers: self.rejected_identifiers.clone(),
         };
         let expr = sub.parse_expr(0);
@@ -2346,6 +2361,48 @@ mod tests {
         let toks = tokenize(0, src, &mut d);
         let f = parse_file(toks, &mut d);
         (f, d.has_errors())
+    }
+
+    #[test]
+    fn owned_tokens_transfer_text_to_the_ast() {
+        let mut diags = Diagnostics::new();
+        let tokens = tokenize(7, "message := \"hello\\nworld\"\n", &mut diags);
+        let (TokKind::Ident(name), TokKind::Str(value)) = (&tokens[0].kind, &tokens[2].kind) else {
+            panic!("expected a name and a string literal")
+        };
+        let storage = (name.as_ptr(), value.as_ptr());
+        let file = parse_file(tokens, &mut diags);
+        assert!(diags.is_empty(), "{:?}", diags.iter().collect::<Vec<_>>());
+        let [Item::Const(decl)] = file.items.as_slice() else { panic!("expected a constant") };
+        let ExprKind::Str(text) = &decl.value.kind else { panic!("expected a string") };
+        assert_eq!(decl.name.name, "message");
+        assert_eq!(text, "hello\nworld");
+        assert_eq!((decl.name.name.as_ptr(), text.as_ptr()), storage);
+    }
+
+    #[test]
+    fn owned_and_borrowed_tokens_preserve_ast_and_diagnostics() {
+        fn diagnostics(d: &Diagnostics) -> Vec<(align_diag::Severity, Option<Span>, &str)> {
+            d.iter().map(|x| (x.severity, x.span, x.message.as_str())).collect()
+        }
+        for (src, errors) in [
+            ("", false),
+            ("fn f(x: i64) -> i64 = x\n  + 0x10\n", false),
+            ("fn f(x: i64) = template \"π {x + 1}\"\n", false),
+            ("fn f(x: i64) = template \"π {x y}\"\nfn good() {}\n", true),
+            ("fn f(return: i64) {}\nfn g(if: i64) {}\n", true),
+            ("fn f(x:", true),
+        ] {
+            let mut owned_diags = Diagnostics::new();
+            let mut borrowed_diags = Diagnostics::new();
+            let tokens = tokenize(7, src, &mut owned_diags);
+            assert!(owned_diags.is_empty(), "{src}: {:?}", diagnostics(&owned_diags));
+            let borrowed = parse_file(tokens.as_slice(), &mut borrowed_diags);
+            let owned = parse_file(tokens, &mut owned_diags);
+            assert_eq!(owned_diags.has_errors(), errors, "{src}: {:?}", diagnostics(&owned_diags));
+            assert_eq!(diagnostics(&owned_diags), diagnostics(&borrowed_diags), "{src}");
+            assert_eq!(format!("{owned:?}"), format!("{borrowed:?}"), "{src}");
+        }
     }
 
     #[test]

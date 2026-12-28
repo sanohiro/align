@@ -206,7 +206,7 @@ extern "C" fn align_rt_alloc_count()->i64
 extern "C" fn align_rt_free_count()->i64
 fn fail()->Result<string,Error> { value:=pkg.unicode.nfc("one")?; return Err(Error.Invalid) }
 fn run()->Result<(),Error> {
-  mut result:Result<string,Error>:=pkg.unicode.nfc("two")
+  mut result:Result<string,Error>:=pkg.unicode.nfc("é")
   result=pkg.unicode.nfc("three")
   text:=result?
   if text!="three" {return Err(Error.Invalid)}
@@ -219,8 +219,9 @@ fn main()->i32 {
   before:=unsafe {align_rt_alloc_count()}
   freed:=unsafe {align_rt_free_count()}
   value:=run() else {return 1}
-  if unsafe {align_rt_alloc_count()}-before!=7 {return 2}
-  if unsafe {align_rt_free_count()}-freed!=7 {return 3}
+  // Three outputs, one non-ASCII scratch buffer and the fallback clone.
+  if unsafe {align_rt_alloc_count()}-before!=5 {return 2}
+  if unsafe {align_rt_free_count()}-freed!=5 {return 3}
   if unsafe {align_rt_requested_live_bytes()}!=0 {return 4}
   return 0
 }
