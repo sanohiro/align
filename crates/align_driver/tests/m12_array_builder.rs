@@ -1350,7 +1350,6 @@ fn counted_builder_borrowed_copy() {
     let second = BORROWED_COPY.replace("borrow xs", "borrow ys: array<i64>, borrow xs");
     for source in [
         BORROWED_COPY.replace("array_builder(xs.len())", "array_builder(xs.len() + 1)"),
-        slice.replace("array_builder()", "array_builder(1)"),
         slice.replace("xs[i]", "xs[i + 1]"),
         slice.replace("== xs.len()", "== xs.len() - 1"),
         slice.replace("== xs.len()", "> xs.len()"),
@@ -1369,6 +1368,87 @@ fn counted_builder_borrowed_copy() {
         let body = function_ir(&emit_llvm(&source), "duplicate");
         assert!(body.contains("call void @align_rt_array_builder_push("), "{source}\n{body}");
     }
+}
+
+#[test]
+fn counted_slice_append() {
+    const APPEND: &str = r#"fn extend(borrow mut out: array_builder<f32>, xs: slice<f32>) -> i64 {
+  mut i := 0
+  loop {
+    if i >= xs.len() { break }
+    out.push(xs[i])
+    i = i + 1
+  }
+  i
+}
+"#;
+    let check_append = |src: &str, name| {
+        let body = function_ir(&emit_llvm(src), name);
+        assert_eq!(body.matches("call void @align_rt_array_builder_append(").count(), 1, "{src}\n{body}");
+        assert!(!body.contains("@align_rt_array_builder_push("), "{src}\n{body}");
+    };
+    for ty in ["f32", "f64", "u8", "i16", "u32", "i64", "char"] {
+        check_append(&APPEND.replace("f32", ty), "extend");
+    }
+    check_append(&APPEND.replace(">=", "=="), "extend");
+    // A distinct initial capacity rules out factory elimination, but the
+    // loop may still use the builder's normal append.
+    check_append(&slice_copy().replace("array_builder()", "array_builder(1)"), "duplicate");
+    let two = APPEND.replace("xs: slice", "ys: slice<f32>, xs: slice");
+    for src in [
+        APPEND.replace("f32", "bool"),
+        APPEND.replace("i := 0", "i := 1"),
+        APPEND.replace("i + 1", "i + 2"),
+        APPEND.replace("xs[i]", "xs[i + 1]"),
+        APPEND.replace(">= xs.len()", ">= xs.len() - 1"),
+        APPEND.replace("out.push", "print(i); out.push"),
+        APPEND.replace("out.push", "if i == 1 { return i }; out.push"),
+        APPEND.replace("xs: slice", "borrow xs: slice"),
+        two.replace("xs[i]", "ys[i]"),
+    ] {
+        let body = function_ir(&emit_llvm(&src), "extend");
+        assert!(body.contains("call void @align_rt_array_builder_push("), "{src}\n{body}");
+        assert!(!body.contains("@align_rt_array_builder_append("), "{src}\n{body}");
+    }
+
+    let shifted = r#"fn copy(borrow mut out: array_builder<i64>, text: str) -> Result<i64, Error> {
+  owner := [11, 12, 13, 14].to_array()
+  samples := owner[1..3]
+  mut index := samples.len()
+  offset := text.parse_i64()?
+  index = 0
+  loop {
+    if index >= samples.len() { break }
+    out.push(samples[index])
+    index = index + 1
+  }
+  return Ok(index + offset)
+}
+fn main() -> Result<(), Error> {
+  mut out: array_builder<i64> := array_builder(1)
+  out.push(9)
+  failed := copy(out, "bad") else -1
+  n := copy(out, "5")?
+  print(failed)
+  print(n)
+  data := out.build()
+  print(data.len())
+  print(data[0])
+  print(data[1])
+  print(data[2])
+  return Ok(())
+}
+"#;
+    check_append(shifted, "copy");
+    #[cfg(unix)]
+    owned_fixture::run("counted_slice_append", |_| {
+        if !backend_available() || !cc_available() {
+            return;
+        }
+        let out = build_and_run("counted-slice-append", shifted);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, b"-1\n7\n3\n9\n12\n13\n");
+    });
 }
 
 const WIDEN_BYTES: &str = r#"

@@ -1,5 +1,5 @@
-//! Direct collection for a closed factory that pushes once per passing index.
-//! See Plans 287, 323, 324, 338, 339, 344, 345 and 347. Recognition is read-only. No partial lowering on a near match.
+//! Direct collection and bulk appends for loops with one push per passing index.
+//! See Plans 287, 323, 324, 338, 339, 344, 345, 347 and 363. Recognition is read-only. No partial lowering on a near match.
 
 use super::*;
 use hir::{ExprKind as E, Stmt as S};
@@ -99,6 +99,141 @@ fn widens_bytes(f: &hir::Fn, value: &hir::Expr, index: Slot, bound: &hir::Expr) 
         && param(*count, ByValue, bound.ty)
 }
 
+struct PushLoop<'a> {
+    guard: BinOp,
+    bound: &'a hir::Expr,
+    receiver: &'a hir::Expr,
+    value: &'a hir::Expr,
+}
+
+fn push_loop(repeat: &hir::Expr, index: Slot) -> Option<PushLoop<'_>> {
+    let E::Loop {
+        body, diverges: false, ..
+    } = &repeat.kind
+    else {
+        return None;
+    };
+    let [
+        S::Expr(test),
+        S::Expr(push),
+        S::Assign {
+            local: updated,
+            value: step,
+            ..
+        },
+    ] = body.stmts.as_slice()
+    else {
+        return None;
+    };
+    let E::If { cond, then, els } = &test.kind else {
+        return None;
+    };
+    let E::Binary {
+        op: guard @ (BinOp::Ge | BinOp::Eq),
+        lhs: at,
+        rhs: bound,
+        ..
+    } = &cond.kind
+    else {
+        return None;
+    };
+    let E::ArrayBuilderPush {
+        builder: receiver,
+        value,
+        moves_value: false,
+    } = &push.kind
+    else {
+        return None;
+    };
+    let E::Binary {
+        op: BinOp::Add,
+        lhs,
+        rhs,
+        ..
+    } = &step.kind
+    else {
+        return None;
+    };
+    if body.value.is_some()
+        || !matches!(
+            then.stmts.as_slice(),
+            [S::Break {
+                value: None,
+                accepted: true
+            }]
+        )
+        || then.value.is_some()
+        || !els.stmts.is_empty()
+        || els.value.is_some()
+        || !local(at, index, i64_ty())
+        || bound.ty != i64_ty()
+        || *updated != index
+        || !local(lhs, index, i64_ty())
+        || !int(rhs, 1)
+    {
+        return None;
+    }
+    Some(PushLoop { guard: *guard, bound, receiver, value })
+}
+
+// A complete immutable slice can feed the existing A73 append even when
+// the caller owns the builder. The checked loop moves no owners and the
+// builder cannot expose a view of its unfinished storage.
+pub(super) fn lower_append(b: &mut Builder, f: &hir::Fn, stmts: &[S]) -> Option<usize> {
+    let [first, S::Expr(repeat), ..] = stmts else { return None };
+    let (index, start) = match first {
+        S::Let { local, init } => (*local, init),
+        S::Assign { local, value, drop_old, drop_new } if !drop_old.get() && !drop_new.get() => (*local, value),
+        _ => return None,
+    };
+    if !int(start, 0) || repeat.ty != Ty::Unit || !matches!(repeat.kind, E::Loop { .. }) {
+        return None;
+    }
+    let PushLoop { receiver, value, bound, .. } = push_loop(repeat, index)?;
+    let (E::Local(output), E::Len(source), E::Index { recv, index: at }) =
+        (&receiver.kind, &bound.kind, &value.kind)
+    else {
+        return None;
+    };
+    let (E::Local(input), Ty::Slice(element)) = (&source.kind, source.ty) else { return None };
+    // Indexed boolean loads normalize the payload. A raw byte copy would skip that.
+    if !matches!(element,
+        Scalar::Int(IntTy { bits: 8 | 16 | 32 | 64, .. })
+        | Scalar::Float(align_sema::FloatTy { bits: 32 | 64 })
+        | Scalar::Char
+    ) || receiver.ty != Ty::ArrayBuilder(element)
+        || value.ty != align_sema::scalar_to_ty(element)
+        || !local(recv, *input, source.ty)
+        || !local(at, index, i64_ty())
+    {
+        return None;
+    }
+    let binding = |slot| f.locals.get(usize::try_from(slot).ok()?);
+    let mode = |slot| f.params.iter().zip(&f.param_modes).find_map(|(&id, &m)| (id == slot).then_some(m));
+    let i = binding(index)?;
+    let src = binding(*input)?;
+    let dst = binding(*output)?;
+    if i.ty != i64_ty() || i.is_param || !i.is_mut
+        || src.ty != source.ty || src.is_mut
+        || (src.is_param && mode(*input) != Some(align_ast::ParamMode::ByValue))
+        || dst.ty != receiver.ty || !dst.is_mut
+        || (dst.is_param && mode(*output) != Some(align_ast::ParamMode::BorrowMut))
+    {
+        return None;
+    }
+
+    lower_stmt(b, first, None);
+    b.set_span(repeat.span);
+    let builder = lower_local(b, *output, receiver.ty);
+    let data = lower_local(b, *input, source.ty);
+    let len = b.fresh_value(i64_ty());
+    b.push(Stmt::Let(len, Rvalue::SliceLen(data.clone())));
+    let unit = b.fresh_value(Ty::Unit);
+    b.push(Stmt::Let(unit, Rvalue::ArrayBuilderAppend { builder, data }));
+    b.push(Stmt::Store(index, Operand::Value(len)));
+    Some(2)
+}
+
 fn recognize(f: &hir::Fn) -> Option<Factory<'_>> {
     let Ty::DynArray(
         element @ (Scalar::Int(align_sema::IntTy {
@@ -161,72 +296,8 @@ fn recognize(f: &hir::Fn) -> Option<Factory<'_>> {
         return None;
     }
 
-    let E::Loop {
-        body, diverges: false, ..
-    } = &repeat.kind
-    else {
-        return None;
-    };
-    let [
-        S::Expr(test),
-        S::Expr(push),
-        S::Assign {
-            local: updated,
-            value: step,
-            ..
-        },
-    ] = body.stmts.as_slice()
-    else {
-        return None;
-    };
-    let E::If { cond, then, els } = &test.kind else {
-        return None;
-    };
-    let E::Binary {
-        op: guard @ (BinOp::Ge | BinOp::Eq),
-        lhs: at,
-        rhs: bound,
-        ..
-    } = &cond.kind
-    else {
-        return None;
-    };
-    let E::ArrayBuilderPush {
-        builder: receiver,
-        value,
-        moves_value: false,
-    } = &push.kind
-    else {
-        return None;
-    };
-    let E::Binary {
-        op: BinOp::Add,
-        lhs,
-        rhs,
-        ..
-    } = &step.kind
-    else {
-        return None;
-    };
-    if body.value.is_some()
-        || !matches!(
-            then.stmts.as_slice(),
-            [S::Break {
-                value: None,
-                accepted: true
-            }]
-        )
-        || then.value.is_some()
-        || !els.stmts.is_empty()
-        || els.value.is_some()
-        || !local(at, *index, i64_ty())
-        || bound.ty != i64_ty()
-        || !local(receiver, *builder, builder_ty)
-        || value.ty != align_sema::scalar_to_ty(element)
-        || updated != index
-        || !local(lhs, *index, i64_ty())
-        || !int(rhs, 1)
-    {
+    let PushLoop { receiver, value, guard, bound } = push_loop(repeat, *index)?;
+    if !local(receiver, *builder, builder_ty) || value.ty != align_sema::scalar_to_ty(element) {
         return None;
     }
     let count = if let E::Len(source) = &bound.kind {
@@ -283,7 +354,7 @@ fn recognize(f: &hir::Fn) -> Option<Factory<'_>> {
         match bound.kind {
             E::Local(id) if local(capacity, id, i64_ty()) => Count::ExplicitCapacity(capacity),
             E::Int(n) if nonnegative && int(capacity, n) => Count::ExplicitCapacity(capacity),
-            _ if int(capacity, 0) && (*guard == BinOp::Ge || nonnegative) => Count::LoopLimit(bound),
+            _ if int(capacity, 0) && (guard == BinOp::Ge || nonnegative) => Count::LoopLimit(bound),
             _ => return None,
         }
     };

@@ -7356,7 +7356,7 @@ fn rng_slot(rng: &hir::Expr) -> Slot {
 
 fn lower_function_body(b: &mut Builder, f: &hir::Fn) -> Option<Operand> {
     let mut stmts = f.body.stmts.as_slice();
-    if stmts.len() < 3 {
+    if stmts.len() < 2 {
         return lower_block(b, &f.body);
     }
     let mut refs = None;
@@ -7364,7 +7364,8 @@ fn lower_function_body(b: &mut Builder, f: &hir::Fn) -> Option<Operand> {
         if !lowering_continues(b) {
             return None;
         }
-        if let Some(consumed) = counted_buffer::lower(b, stmts)
+        if let Some(consumed) = counted_builder::lower_append(b, f, stmts)
+            .or_else(|| counted_buffer::lower(b, stmts))
             .or_else(|| text_batch::lower(b, f, stmts, &mut refs))
         {
             stmts = &stmts[consumed..];
