@@ -129,24 +129,18 @@ pub use csv::*;
 mod xml;
 pub use xml::*;
 
+mod print_line;
+
 /// Builtin `print` for signed integers, sign-extended to i64: decimal + newline.
 #[unsafe(no_mangle)]
 pub extern "C" fn align_rt_print_i64(x: i64) {
-    use std::io::Write;
-    let mut out = std::io::stdout().lock();
-    // A failed write to a closed pipe is ignored here (EPIPE handling is a std.io concern).
-    // The generated `main` returns straight to crt0, so std's atexit flush never runs;
-    // an explicit flush keeps output from being lost when stdout is block-buffered (a
-    // file/pipe redirect). Same for every other `print` variant below.
-    let _ = writeln!(out, "{x}").and_then(|()| out.flush());
+    print_line::complete(print_line::decimal(&mut [0; 22], x.unsigned_abs(), x < 0));
 }
 
 /// Builtin `print` for unsigned integers, zero-extended to u64: decimal + newline.
 #[unsafe(no_mangle)]
 pub extern "C" fn align_rt_print_u64(x: u64) {
-    use std::io::Write;
-    let mut out = std::io::stdout().lock();
-    let _ = writeln!(out, "{x}").and_then(|()| out.flush());
+    print_line::complete(print_line::decimal(&mut [0; 22], x, false));
 }
 
 /// Builtin `print` for strings: write the bytes + a newline to stdout. `str` is a
@@ -156,38 +150,21 @@ pub extern "C" fn align_rt_print_u64(x: u64) {
 /// `ptr`/`len` must describe a valid byte range for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_print_str(ptr: *const u8, len: i64) {
-    use std::io::Write;
-    let mut out = std::io::stdout().lock();
-    // An empty owned `string` (from `str.clone()` / `builder().to_string()`) carries a *null*
-    // pointer with `len == 0`; `from_raw_parts(null, 0)` is UB, so emit just the newline. `try_from`
-    // avoids a truncating `len as usize` (a heap OOB) on a 32-bit target.
-    if len > 0 && let Ok(n) = safe_len(len) {
-        let bytes = unsafe { std::slice::from_raw_parts(ptr, n) };
-        let _ = out.write_all(bytes);
-    }
-    let _ = out.write_all(b"\n").and_then(|()| out.flush());
+    // Empty owned strings may have a null pointer.
+    print_line::line(unsafe { safe_slice(ptr, len) });
 }
 
 /// Builtin `print` for booleans: write `true`/`false` + a newline.
 #[unsafe(no_mangle)]
 pub extern "C" fn align_rt_print_bool(v: i32) {
-    use std::io::Write;
-    let mut out = std::io::stdout().lock();
-    // Write the constant bytes directly (no formatting machinery).
-    let _ = out
-        .write_all(if v != 0 { &b"true\n"[..] } else { &b"false\n"[..] })
-        .and_then(|()| out.flush());
+    print_line::complete(if v != 0 { b"true\n" } else { b"false\n" });
 }
 
 /// Builtin `print` for a `char` (a Unicode scalar value): write its UTF-8 + a newline.
 #[unsafe(no_mangle)]
 pub extern "C" fn align_rt_print_char(c: u32) {
-    use std::io::Write;
     let ch = char::from_u32(c).unwrap_or('\u{FFFD}');
-    let mut tmp = [0u8; 4];
-    let mut out = std::io::stdout().lock();
-    let _ = out.write_all(ch.encode_utf8(&mut tmp).as_bytes());
-    let _ = out.write_all(b"\n").and_then(|()| out.flush());
+    print_line::line(ch.encode_utf8(&mut [0; 4]).as_bytes());
 }
 
 /// Append a float's shortest round-trip decimal (Rust's `Display`), ensuring it reads as a
@@ -260,29 +237,25 @@ fn push_float<T: std::fmt::Display>(buf: &mut impl FloatWrite, x: T) {
 /// Builtin `print` for `f64`: shortest round-trip decimal + a newline.
 #[unsafe(no_mangle)]
 pub extern "C" fn align_rt_print_f64(x: f64) {
-    use std::io::Write;
     let mut line = FixedFloatBuf {
         bytes: [0; FLOAT_TEXT_CAPACITY],
         len: 0,
     };
     push_float(&mut line, x);
     line.append(b"\n");
-    let mut out = std::io::stdout().lock();
-    let _ = out.write_all(line.bytes()).and_then(|()| out.flush());
+    print_line::complete(line.bytes());
 }
 
 /// Builtin `print` for `f32`: shortest round-trip decimal + a newline.
 #[unsafe(no_mangle)]
 pub extern "C" fn align_rt_print_f32(x: f32) {
-    use std::io::Write;
     let mut line = FixedFloatBuf {
         bytes: [0; FLOAT_TEXT_CAPACITY],
         len: 0,
     };
     push_float(&mut line, x);
     line.append(b"\n");
-    let mut out = std::io::stdout().lock();
-    let _ = out.write_all(line.bytes()).and_then(|()| out.flush());
+    print_line::complete(line.bytes());
 }
 
 /// Package-internal bit-preserving float conversion for native binary codecs.
