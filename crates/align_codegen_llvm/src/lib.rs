@@ -14611,6 +14611,13 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 let Ty::Int(integer @ IntTy { bits: 8 | 16 | 32 | 64, .. }) = *int_ty else {
                     return Err(self.err("integer arithmetic requires a supported integer type"));
                 };
+                let expected = match mode {
+                    align_sema::ArithMode::Checked => Ty::Option(Scalar::Int(integer)),
+                    align_sema::ArithMode::Saturating => *int_ty,
+                };
+                if result_ty != expected {
+                    return Err(self.err("integer arithmetic result does not match its mode"));
+                }
                 let llvm_int = int_type(self.ctx, *int_ty);
                 let signed = is_signed(*int_ty);
                 let sign = if signed { 's' } else { 'u' };
@@ -14652,9 +14659,6 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     // `checked_*`: the `with.overflow` intrinsic returns `{ iN result, i1 overflow }`;
                     // build `Option<iN>` — tag 0 (None) on overflow, else tag 1 (Some) with the result.
                     align_sema::ArithMode::Checked => {
-                        if result_ty != Ty::Option(Scalar::Int(integer)) {
-                            return Err(self.err("checked result has the wrong Option payload"));
-                        }
                         let name = format!("llvm.{sign}{opname}.with.overflow");
                         let agg = self
                             .call_overflow_intrinsic(&name, llvm_int, av, bv)?
@@ -14821,7 +14825,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 }
             }
             Rvalue::Field(slot, path) => {
-                let (field_ptr, ty) = self.resolve_field_path(*slot, path, "fldptr")?;
+                let (field_ptr, ty) = self.resolve_field_path(*slot, path, "fldptr", "Field")?;
                 let fty = abi_type(self.ctx, ty, self.struct_types, self.enum_types, self.tagged_types);
                 if ty == result_ty
                     && view_len_field_is_a_length(ty)
@@ -14878,7 +14882,9 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     }
                     self.borrowed_sum_tag(place)?
                 } else {
-                    let agg = self.operand(op)?.into_struct_value();
+                    let BasicValueEnum::StructValue(agg) = self.operand(op)? else {
+                        return Err(self.err("Option tag test requires a tagged value"));
+                    };
                     self.builder
                         .build_extract_value(agg, 0, "tag")
                         .map_err(|e| self.err(e))?
@@ -16881,14 +16887,18 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 match kind {
                     // The bool scans: an `i32` (0/1) returned as a `bool` (`i1`).
                     StrPredKind::Contains | StrPredKind::StartsWith | StrPredKind::EndsWith | StrPredKind::EqIgnoreCase => {
-                        let r = self
+                        if result_ty != Ty::Bool {
+                            return Err(self.err("boolean string predicate requires a bool result"));
+                        }
+                        let Some(BasicValueEnum::IntValue(r)) = self
                             .builder
                             .build_call(self.runtime(key), &args, "strpred")
                             .map_err(|e| self.err(e))?
                             .try_as_basic_value()
                             .basic()
-                            .expect("str predicate returns i32")
-                            .into_int_value();
+                        else {
+                            return Err(self.err("string predicate must return an integer"));
+                        };
                         let zero = self.ctx.i32_type().const_zero();
                         self.builder
                             .build_int_compare(IntPredicate::NE, r, zero, "strpredb")
@@ -21427,7 +21437,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
         slot: Slot,
         path: &[u32],
     ) -> Result<(inkwell::values::PointerValue<'c>, Ty), CodegenError> {
-        self.resolve_field_path(slot, path, "drop.field.ptr")
+        self.resolve_field_path(slot, path, "drop.field.ptr", "DropField")
     }
 
     /// Select the physical address and its declared type in the same checked walk.
@@ -21436,40 +21446,42 @@ impl<'c, 'a> FnGen<'c, 'a> {
         slot: Slot,
         path: &[u32],
         name: &str,
+        operation: &str,
     ) -> Result<(inkwell::values::PointerValue<'c>, Ty), CodegenError> {
+        let error = |detail: &str| self.err(format!("{operation} {detail}"));
         if path.is_empty() {
-            return Err(self.err("empty struct field path"));
+            return Err(error("has an empty field path"));
         }
         let mut sid = match self.f.slots.get(slot as usize).copied() {
             Some(Ty::Struct(id)) => id,
-            Some(_) => return Err(self.err("field base is not a struct slot")),
-            None => return Err(self.err("field base slot is out of bounds")),
+            Some(_) => return Err(error("destination is not a struct slot")),
+            None => return Err(error("destination slot is out of bounds")),
         };
         let mut pointer = self
             .slots
             .get(&slot)
             .copied()
-            .ok_or_else(|| self.err("field base has no storage"))?;
+            .ok_or_else(|| error("destination has no storage"))?;
         for (depth, &logical) in path.iter().enumerate() {
             let definition = self
                 .structs
                 .get(sid as usize)
-                .ok_or_else(|| self.err(format!("struct projection struct definition id {sid} is missing")))?;
+                .ok_or_else(|| self.err(format!("{operation} struct definition id {sid} is missing")))?;
             let field = definition
                 .fields
                 .get(logical as usize)
-                .ok_or_else(|| self.err("struct projection field index is out of bounds"))?;
+                .ok_or_else(|| error("field index is out of bounds"))?;
             let llvm_ty = self
                 .struct_types
                 .get(sid as usize)
                 .copied()
-                .ok_or_else(|| self.err(format!("struct projection LLVM struct id {sid} is missing")))?;
+                .ok_or_else(|| self.err(format!("{operation} LLVM struct id {sid} is missing")))?;
             let physical = self
                 .field_perm
                 .get(sid as usize)
                 .and_then(|permutation| permutation.get(logical as usize))
                 .copied()
-                .ok_or_else(|| self.err("struct projection layout entry is missing"))?;
+                .ok_or_else(|| error("layout entry is missing"))?;
             pointer = self
                 .builder
                 .build_struct_gep(llvm_ty, pointer, physical, name)
@@ -21479,10 +21491,10 @@ impl<'c, 'a> FnGen<'c, 'a> {
             }
             sid = match field.ty {
                 Ty::Struct(id) => id,
-                _ => return Err(self.err("struct projection path crosses a non-struct field")),
+                _ => return Err(error("path crosses a non-struct field")),
             };
         }
-        Err(self.err("struct projection path is incomplete"))
+        Err(error("path is incomplete"))
     }
 
     /// Drop one initialized, untaken result using the same canonical Drop plan as its caller.
@@ -41382,7 +41394,10 @@ pub fn find(text: str) -> i64 = text.find(",") else 99
 pub fn checked(a: i64, b: i64) -> i64 = a.checked_add(b) else 0
 fn main() -> i32 = 0
 "#;
-        for fault in ["needle", "haystack", "search result", "unwrap", "arithmetic input", "arithmetic result"] {
+        for fault in [
+            "needle", "haystack", "search kind", "search result", "tag input", "unwrap",
+            "arithmetic input", "arithmetic mode", "arithmetic result",
+        ] {
             let mut program = mir(source);
             let mut changed = false;
             'functions: for function in &mut program.fns {
@@ -41393,6 +41408,12 @@ fn main() -> i32 = 0
                             *needle = Operand::Const(Const::Int(0, Ty::Str)),
                         ("haystack", Rvalue::StrPredicate { haystack, .. }) =>
                             *haystack = Operand::Const(Const::Bool(false)),
+                        ("search kind", Rvalue::StrPredicate { kind, .. }) =>
+                            *kind = align_sema::hir::StrPredKind::Contains,
+                        ("tag input", Rvalue::OptionIsSome(input)) =>
+                            *input = Operand::Const(Const::Bool(true)),
+                        ("arithmetic mode", Rvalue::IntArith { mode, .. }) =>
+                            *mode = align_sema::ArithMode::Saturating,
                         ("arithmetic input", Rvalue::IntArith { a, .. }) =>
                             *a = Operand::Const(Const::Bool(true)),
                         ("unwrap", Rvalue::OptionUnwrap(_)) =>
