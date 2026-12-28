@@ -1863,8 +1863,10 @@ pub fn native_owner_mir_contract<'a>(
                 }
                 let actual = xml_operand_base_ty(function,operand).unwrap_or(Ty::Error);
                 let expected = match input { Input::Owner(ty) => *ty, Input::Integer => i64_ty,
-                    Input::Bool => Ty::Bool, Input::OutBytes => bytes, Input::Readiness | Input::Signal | Input::SignalSet | Input::MemoryKind | Input::Bytes | Input::Argv => actual, Input::Text => Ty::Str };
-                let requirement = if kind.consumes(index) { consume } else if index==0 && kind.exclusive() && matches!(input,Input::Owner(_)) { write } else { read };
+                    Input::Bool => Ty::Bool, Input::OutBytes => bytes, Input::Readiness | Input::Signal | Input::SignalSet | Input::MemoryKind | Input::Bytes | Input::Argv | Input::Window(_) => actual, Input::Text => Ty::Str };
+                let requirement = if let Input::Window(_) = input {
+                    xml_mode_requirement(program, expected, align_ast::ParamMode::ByValue)
+                } else if kind.consumes(index) { consume } else if index==0 && kind.exclusive() && matches!(input,Input::Owner(_)) { write } else { read };
                 contract.operands.push((operand,expected,requirement));
             }
             if let Some(out) = out { contract.outputs.push((*out,function.slots.get(*out as usize).copied().unwrap_or(Ty::Error))); }
@@ -9311,7 +9313,16 @@ fn validate_host_mir(program: &Program) -> Result<(), ProducerError> {
                     None => !kind.scratch() };
                 if payload.is_none() || native_ty.is_none() || !output_valid || function.value_tys.get(*value as usize).copied()!=native_ty
                     || args.len()!=kind.inputs().len() || kind.inputs().iter().zip(args).any(|(input,operand)|
-                        xml_operand_base_ty(function,operand).is_none_or(|actual| !align_sema::process_live::view_input_matches(*input,actual).unwrap_or(Some(actual)==input_type(*input,&program.structs,&program.enums)))) {
+                        xml_operand_base_ty(function,operand).is_none_or(|actual| {
+                            if let align_sema::process_live::Input::Window(action) = input {
+                                let Ty::Fn(id) = actual else { return true; };
+                                return program.fn_types.get(id as usize).is_none_or(|sig| {
+                                    !action.accepts(&sig.params, sig.ret, sig.return_cleanup)
+                                });
+                            }
+                            !align_sema::process_live::view_input_matches(*input,actual)
+                                .unwrap_or(Some(actual)==input_type(*input,&program.structs,&program.enums))
+                        })) {
                     return Err(ProducerError::Lowering("malformed live process producer".to_string()));
                 }
             }

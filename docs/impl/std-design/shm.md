@@ -4,8 +4,8 @@
 
 Import `std.shm` to exchange bytes between cooperating processes with the
 same effective user and IPC namespace. Supported targets are Linux x86-64
-and arm64 and macOS arm64. See the [working example](../../../examples/shared_memory.align)
-and [implementation contract](../280-shared-memory.md).
+and arm64 and macOS arm64. See the [working example](../../../examples/shared_memory.align),
+[implementation contract](../280-shared-memory.md) and [scoped windows](../283-shared-memory-windows.md).
 
 ```text
 shm.create(name: str, size: i64) -> Result<shm.region, Error>
@@ -14,6 +14,8 @@ r.len() -> i64
 r.generation() -> Result<i64, Error>
 r.read_into(offset: i64, out destination: slice<u8>) -> Result<i64, Error>
 r.write(offset: i64, expected: i64, data: bytes) -> Result<i64, Error>
+r.inspect(offset: i64, count: i64, action: fn(slice<u8>, i64) -> i64) -> Result<i64, Error>
+r.edit(offset: i64, count: i64, expected: i64, action: fn(borrow mut slice<u8>) -> ()) -> Result<i64, Error>
 r.unlink() -> Result<(), Error>
 ```
 
@@ -36,7 +38,7 @@ For example, a macOS host with a 4 MiB segment limit permits at most
 4,194,216 payload bytes. Current kernel and aggregate limits can be lower.
 
 Each successful attachment owns one mapping and one private heap handle.
-Bind the Move value before calling methods. Write and unlink require the
+Bind the Move value before calling methods. Write, edit and unlink require the
 owner or a `borrow mut` parameter. Other methods accept a shared borrow.
 Only len is Pure. Drop detaches. Unlink removes the name of that incarnation.
 Current attachments remain usable. A new creation under the old name has
@@ -59,6 +61,31 @@ at most one acquisition attempt. Read and write exclude each other across
 all windows of a region. An error leaves the destination and payload intact.
 A generation observation can become stale immediately.
 
+## Scoped zero-copy access
+
+Use `inspect` to compute a scalar from the mapped bytes. The action receives
+the read-only window and generation. Its i64 return value becomes the
+successful result. For example, the [child process](../../../examples/shared_memory.align)
+checks for `ping` and returns the matching generation. It calls `edit` with
+that generation to change one byte in place. Supply a named function
+taking `borrow mut` for the edit. A normal return, even an early one,
+publishes the window and returns the next generation. There is no rollback.
+
+Both methods take a byte offset and count. Counts are nonnegative. A valid
+empty window still calls the action once. No payload is staged and the
+methods themselves allocate no heap storage. The action uses ordinary
+Align operations and may have effects. End all uses of the slice, its
+derived views and joined tasks within the action. A typed `view_le` still
+requires a correctly aligned address and a whole number of elements.
+
+All cooperating peers must honor the region lock. Even a different window
+on another attachment is busy while the action runs. A nested attempt
+fails immediately. Keep actions short and use `read_into` for independent
+storage or work that must continue after release. Invalid inputs, stale
+generations and busy regions never invoke the action.
+
+## Errors
+
 | Condition | Result |
 |---|---|
 | Invalid name, size, header, range or negative expectation | `Invalid` |
@@ -72,7 +99,7 @@ specific. After a stale write read another snapshot before editing again.
 
 ## Recovery
 
-A process that dies during a transfer can leave the region permanently
+A process that dies during a transfer or action can leave the region permanently
 busy. Other processes can still open it, unlink it and start afresh. Never
 assume partial data is valid. After failed attachment or interrupted
 initialization an incomplete name may require administrator cleanup.

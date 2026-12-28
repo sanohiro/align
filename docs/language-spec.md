@@ -2144,6 +2144,9 @@ the same OS identity.
 substring views). [`std.shm`](impl/std-design/shm.md) provides named fixed-size
 regions. Create/open return one Move attachment. Read_into copies a snapshot,
 write publishes against its expected generation, and unlink removes the name.
+Inspect and edit give an action scoped read-only or mutable access under a
+whole-region lock without copying the payload. Inspect returns the computed
+i64. Edit checks then advances the generation on normal return.
 Drop detaches. Only len is Pure. `std.process`: `spawn`/`wait`/`kill`/`exec`, `exit` (runs cleanup) vs `abort`
 (immediate `_exit(1)`), `cpu_count()`, and the `command` builder — `process.command(cmd, args)` plus
 `cwd`/`env`/`env_clear`/`timeout_ns` setters, the optional per-stream

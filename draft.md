@@ -4356,7 +4356,7 @@ promise. The exact contract and closure owners are in
 
 [Named shared memory](docs/impl/std-design/shm.md) gives cooperating
 processes a fixed-size region. The language exposes one Move attachment
-and explicit copies. Drop detaches. Only explicit unlink removes its name.
+with explicit copies and scoped in-place access. Drop detaches. Only explicit unlink removes its name.
 
 ```text
 shm.create(name: str, size: i64) -> Result<shm.region, Error>
@@ -4365,13 +4365,20 @@ r.len() -> i64
 r.generation() -> Result<i64, Error>
 r.read_into(offset: i64, out destination: slice<u8>) -> Result<i64, Error>
 r.write(offset: i64, expected: i64, data: bytes) -> Result<i64, Error>
+r.inspect(offset: i64, count: i64, action: fn(slice<u8>, i64) -> i64) -> Result<i64, Error>
+r.edit(offset: i64, count: i64, expected: i64, action: fn(borrow mut slice<u8>) -> ()) -> Result<i64, Error>
 r.unlink() -> Result<(), Error>
 ```
 
 A successful read returns the generation of its complete snapshot. Write
 publishes one window only if the expected generation is current and advances
-it by one. Busy or stale operations fail without a partial transfer. Write and
-unlink require exclusive access to a bound handle. Only len is Pure.
+it by one. Busy or stale operations fail without a partial transfer.
+Inspect calls its action with the read-only window and generation, returning
+the scalar it computes. Edit checks the expected generation, passes the
+window by mutable borrow and publishes the next generation on normal return.
+The [scoped operations](docs/impl/283-shared-memory-windows.md) hold the
+region lock throughout and copy no payload. No view may outlive the action.
+Write, edit and unlink require exclusive access to a bound handle. Only len is Pure.
 
 ### std.process
 

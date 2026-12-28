@@ -89,7 +89,7 @@ has been written.
 | Download binary HTTP data with an explicit limit | `.request_stream`, stream `.read` | [Complete fetch example](../../examples/http_fetch.align) | [Streaming receive](../impl/std-design/http.md#client-streaming-receive-post-pkgdb-convergence-item-1--implemented-2026-08-30) |
 | Connect a TCP stream or resolve a hostname | `tcp.connect`, `dns.resolve` via `import std.net` | [Networking](18-std-services.md#stdnet) | [Networking](../impl/std-design/net.md) |
 | Connect two local processes | `unix.listen`, `unix.connect` via `import std.net` | [Networking](18-std-services.md#stdnet) | [Unix streams](../impl/std-design/net.md#filesystem-unix-domain-sockets) |
-| Exchange bytes between local processes | `shm.create`, `shm.open`, `.read_into`, `.write`, `.unlink` | [Parent and child example](18-std-services.md#stdshm) | [Shared memory](../impl/std-design/shm.md) |
+| Exchange bytes between local processes | `shm.create`, `shm.open`, `.read_into`, `.write`, `.inspect`, `.edit`, `.unlink` | [Parent and child example](18-std-services.md#stdshm) | [Shared memory](../impl/std-design/shm.md) |
 | Run a child program and inspect its output | `process.command`, `.run`, `.status`, `.stdout` | [Process status and output](../impl/std-design/process.md#current-status-and-output-api) | [Processes](../impl/std-design/process.md) |
 | Compress bytes or hash a file incrementally | `compress.gzip_compress`, `crypto.sha256_stream` | [Services and hashing examples](18-std-services.md) | [Compression](../impl/std-design/compress.md), [cryptography](../impl/std-design/crypto.md) |
 | Write logs through an explicit writer | `log.new`, `.line`, `.flush` | [Logging](18-std-services.md#stdlog) | [Logging](../impl/std-design/log.md) |

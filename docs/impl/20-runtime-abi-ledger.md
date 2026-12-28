@@ -8,8 +8,8 @@ ownership. Six native-observation rows and the lossy/SHA-1 rows are implemented.
 returning independently owned pointer/length results from borrowed bytes. Canonical leaf tags are unchanged. R88 adds the ordinary-path regular-reader row (plan 58). Plan 65's
 SIMD-surface consistency capability adds `BufferAppendFilled`. Unsigned integer display adds `PrintU64`, a non-retaining `u64` input with
 `void(i64)` native ABI and the same stdout/flush behavior as signed display.
-Current inventory: 525 keyed,
-543 base, 550 alloc-count, 547 par-map-probe and 554 maximum exports.
+Current inventory: 528 keyed,
+546 base, 553 alloc-count, 550 par-map-probe and 557 maximum exports.
 
 [Plan 284](284-http2-streams.md) adds seven HTTP/2 stream operations for one
 independent Move owner. All have HostState effects and no parameter attributes.
@@ -22,7 +22,10 @@ response only on success. HTTP/1.1 and HTTP/2 have distinct runtime keys.
 [Plan 280](280-shared-memory.md) adds eight keyed entries for fixed-size
 shared memory. Constructors use private native output slots and return typed
 Result values in MIR. ShmFree releases one pinned attachment and its shell.
-Only ShmUnlink removes the name.
+Only ShmUnlink removes the name. [Plan 283](283-shared-memory-windows.md)
+adds ShmInspect, ShmEdit and ShmFinish. The begin calls write a private
+16-byte (pointer, i64) grant. A successful grant is released once after the
+ordinary Align action returns. No native callback registration is involved.
 
 **R65 implemented contract:** [plan 50](50-r65-process-capability-handoff.md) and
 [plan 49](49-native-process-contract.md) own the
@@ -92,7 +95,7 @@ owned JSON, exclusive filesystem publication, retained-root regular-file access,
 lifecycle, HTTP client
 raw/SSE receive streaming, asymmetric signatures, `std.log`, `core.codec`, `pkg.frame`, `pkg.kv`,
 `pkg.csv`, `pkg.ws`, `pkg.template`, named time/path wire formats, incremental SHA-256 host observation and ordinary directory operations, there
-are 525 `RuntimeKey` variants and a one-to-one native-symbol record. Relative to Am-c1, F-B added
+are 528 `RuntimeKey` variants and a one-to-one native-symbol record. Relative to Am-c1, F-B added
 `ArrayBuilderNewIn` and `ArrayBuilderPushBytes`; the four
 AEAD symbols that were previously selected from `AeadCipher × AeadDir` become
 ordinary typed keys; they may no longer bypass the registry. Eighteen always-built
@@ -105,7 +108,7 @@ runtime records have no `RuntimeKey` and instead use the eighteen-variant
 `align_rt_f64_from_bits`, `align_rt_f32_text_len`, `align_rt_f64_text_len`,
 `align_rt_f32_text_write`, and `align_rt_f64_text_write`, plus the four compiler-private
 `core.test` child-control rows recorded below and the package-internal checked TCP timeout row
-`align_rt_tcp_conn_set_io_timeout`. The base native registry therefore has 543 records. R63 replaces Request 12's two bounded-only rows with four unified JSON builder rows
+`align_rt_tcp_conn_set_io_timeout`. The base native registry therefore has 546 records. R63 replaces Request 12's two bounded-only rows with four unified JSON builder rows
 (A127–A130), including separate finite-only f32/f64 writers.
 The explicit `alloc-count` runtime feature may expose seven
 test/benchmark-only definitions: the allocation/free and finder counters plus
@@ -117,10 +120,10 @@ test/benchmark-only definitions: the allocation/free and finder counters plus
 `i64 @align_rt_test_par_map_workers()`. `task-group-probe` and
 `crypto-asymmetric-probe` change internal Rust state only and add no unmangled native export.
 
-The compiler-visible native registry is always exactly the 543 base records.
+The compiler-visible native registry is always exactly the 546 base records.
 There is no target option, environment variable, Cargo feature, linked-runtime
 inspection, or other ambient input that changes it. The eleven optional probe
-records extend only the verification-time maximum runtime-export table to 554.
+records extend only the verification-time maximum runtime-export table to 557.
 They never gain a `RuntimeKey`, callable/declaration policy, collision
 reservation, or compatible-extern reuse. Their spellings remain ordinary
 program/extern/export identities in a normal build. Probe-feature runtime
@@ -139,14 +142,14 @@ added six keyed rows, `core.codec` then added eight, `pkg.frame` added two, `pkg
 source-reachable unkeyed row, `pkg.csv` added one keyed row, `pkg.ws` added eleven keyed rows, and
 `pkg.template` added five keyed rows. Their runtime
 definitions and registry entries activated atomically at their respective capability boundaries: the current exact counts
-are 525 keyed records, 543 base records, and 554 records in the maximum optional-probe export table.
+are 528 keyed records, 546 base records, and 557 records in the maximum optional-probe export table.
 No new probe category was introduced. The implemented `pkg.kv` row reuses an existing ABI shape. Its two
 independently useful prerequisites first hardened the shared TCP timeout substrate and existing
 TCP-derived writers without changing a symbol, key, shape, attribute, or count.
 
 ## Runtime effect classification
 
-Every one of the 543 base rows has one `RuntimeEffects` record in
+Every one of the 546 base rows has one `RuntimeEffects` record in
 `align_codegen_llvm::runtime_abi`. The record is a total match over
 `RuntimeAbiId`; there is no unclassified/default arm. Its exact fields are
 `class`, `argmem`, per-pointer `params`, `escapes`, `releases`,
@@ -611,8 +614,11 @@ declaration golden owns the emitted declaration and the class token together.
 | `ScopeReap` | `align_rt_scope_reap` | `HostState` |
 | `ScopeRelease` | `align_rt_scope_release` | `HostState` |
 | `ShmCreate` | `align_rt_shm_create` | `HostState` |
+| `ShmEdit` | `align_rt_shm_edit` | `HostState` |
+| `ShmFinish` | `align_rt_shm_finish` | `HostState` |
 | `ShmFree` | `align_rt_shm_free` | `HostState` |
 | `ShmGeneration` | `align_rt_shm_generation` | `HostState` |
+| `ShmInspect` | `align_rt_shm_inspect` | `HostState` |
 | `ShmLen` | `align_rt_shm_len` | `HostState` |
 | `ShmOpen` | `align_rt_shm_open` | `HostState` |
 | `ShmReadInto` | `align_rt_shm_read_into` | `HostState` |
@@ -1623,11 +1629,11 @@ from the bodies. A merged body also carries no producer string attribute.
 | A03 | `i32 @SYM(ptr)` | `align_rt_http2_ended`, `align_rt_io_writer_flush`, `align_rt_io_file_sync`, `align_rt_io_writer_sync`, `align_rt_http_stream_finish`, `align_rt_os_host`, `align_rt_shm_unlink` |
 | A04 | `i32 @SYM(ptr, i64)` | `align_rt_json_doc_kind`, `align_rt_fs_exists`, `align_rt_fs_create_dir`, `align_rt_fs_remove`, `align_rt_fs_remove_empty_dir`, `align_rt_child_kill`, `align_rt_tcp_conn_set_io_timeout` |
 | A05 | `i32 @SYM(ptr, i64, i32, ptr)` | `align_rt_json_decode_array`, `align_rt_json_decode_scalar` |
-| A06 | `i32 @SYM(ptr, i64, i64, i64, ptr)` | `align_rt_tcp_connect` |
+| A06 | `i32 @SYM(ptr, i64, i64, i64, ptr)` | `align_rt_tcp_connect`, `align_rt_shm_edit` |
 | HttpTlsClient | `i32 @SYM(ptr, i64, ptr, i64, ptr, i64, ptr, i64, ptr, i64, i32, ptr)` | `align_rt_http_tls_client_new` |
 | CompressStream | `i64 @SYM(ptr, ptr, i64, ptr, i64)` | `align_rt_compress_gzip_compress_to`, `align_rt_compress_gzip_decompress_to`, `align_rt_compress_zlib_compress_to`, `align_rt_compress_zlib_decompress_to`, `align_rt_compress_deflate_raw_compress_to`, `align_rt_compress_deflate_raw_decompress_to`, `align_rt_compress_zstd_compress_to`, `align_rt_compress_zstd_decompress_to` |
 | CompressDictionary | `i32 @SYM(ptr, i64, i64, ptr, i64, ptr)` | `align_rt_compress_deflate_raw_compress_dict`, `align_rt_compress_deflate_raw_decompress_dict`, `align_rt_compress_zlib_compress_dict`, `align_rt_compress_zlib_decompress_dict`, `align_rt_compress_zstd_compress_dict`, `align_rt_compress_zstd_decompress_dict`, `align_rt_shm_write` |
-| A07 | `i32 @SYM(ptr, i64, i64, ptr)` | `align_rt_json_doc_key`, `align_rt_tcp_listen`, `align_rt_udp_bind`, `align_rt_compress_gzip_compress`, `align_rt_compress_deflate_raw_compress`, `align_rt_compress_zlib_compress`, `align_rt_compress_zstd_compress`, `align_rt_http_serve`, `align_rt_http_serve_shared`, `align_rt_compress_gzip_decompress`, `align_rt_compress_deflate_raw_decompress`, `align_rt_compress_zlib_decompress`, `align_rt_compress_zstd_decompress`, `align_rt_shm_create` |
+| A07 | `i32 @SYM(ptr, i64, i64, ptr)` | `align_rt_json_doc_key`, `align_rt_tcp_listen`, `align_rt_udp_bind`, `align_rt_compress_gzip_compress`, `align_rt_compress_deflate_raw_compress`, `align_rt_compress_zlib_compress`, `align_rt_compress_zstd_compress`, `align_rt_http_serve`, `align_rt_http_serve_shared`, `align_rt_compress_gzip_decompress`, `align_rt_compress_deflate_raw_decompress`, `align_rt_compress_zlib_decompress`, `align_rt_compress_zstd_decompress`, `align_rt_shm_create`, `align_rt_shm_inspect` |
 | A08 | `i32 @SYM(ptr, i64, ptr)` | `align_rt_unix_connect`, `align_rt_unix_listen`, `align_rt_str_parse_i64`, `align_rt_json_doc_as_str`, `align_rt_json_doc_as_i64`, `align_rt_json_doc_as_f64`, `align_rt_json_doc_as_bool`, `align_rt_fs_read_file`, `align_rt_fs_is_dir`, `align_rt_fs_write_file_builder`, `align_rt_fs_read_dir`, `align_rt_fs_create_private_temp_dir`, `align_rt_dns_resolve`, `align_rt_io_reader_open`, `align_rt_bytes_as_str`, `align_rt_io_writer_create`, `align_rt_io_file_create`, `align_rt_io_file_create_exclusive`, `align_rt_io_file_open`, `align_rt_io_file_open_ro`, `align_rt_base64_decode`, `align_rt_base64url_decode`, `align_rt_hex_decode`, `align_rt_percent_decode`, `align_rt_form_decode`, `align_rt_http_parse`, `align_rt_regex_compile`, `align_rt_regex_captures_group`, `align_rt_env_get`, `align_rt_fs_watch`, `align_rt_shm_open` |
 | A09 | `i32 @SYM(ptr, i64, ptr, i64)` | `align_rt_fs_write_file`, `align_rt_process_exec`, `align_rt_crypto_ct_equal`, `align_rt_env_set` |
 | A10 | `i32 @SYM(ptr, i64, ptr, i64, i64, i64, i64, i64, ptr)` | `align_rt_crypto_argon2id` |
@@ -1702,7 +1708,7 @@ from the bodies. A merged body also carries no producer string attribute.
 | A63 | `void @SYM(ptr, double)` | `align_rt_builder_write_f64` |
 | A64 | `void @SYM(ptr, float)` | `align_rt_builder_write_f32` |
 | A65 | `void @SYM(ptr, i32)` | `align_rt_builder_write_bool`, `align_rt_builder_write_char` |
-| A66 | `void @SYM(ptr, i64)` | `align_rt_print_str`, `align_rt_builder_write_int`, `align_rt_tcp_read_timeout`, `align_rt_tcp_write_timeout`, `align_rt_command_timeout`, `align_rt_free_string_array`, `align_rt_array_builder_push`, `align_rt_rng_seed_with`, `align_rt_http_timeout`, `align_rt_http_client_timeout`, `align_rt_http_max_response_body_bytes`, `align_rt_http_client_max_response_body_bytes`, `align_rt_http_server_max_request_body_bytes`, `align_rt_free_response_array` |
+| A66 | `void @SYM(ptr, i64)` | `align_rt_print_str`, `align_rt_builder_write_int`, `align_rt_tcp_read_timeout`, `align_rt_tcp_write_timeout`, `align_rt_command_timeout`, `align_rt_free_string_array`, `align_rt_array_builder_push`, `align_rt_rng_seed_with`, `align_rt_http_timeout`, `align_rt_http_client_timeout`, `align_rt_http_max_response_body_bytes`, `align_rt_http_client_max_response_body_bytes`, `align_rt_http_server_max_request_body_bytes`, `align_rt_free_response_array`, `align_rt_shm_finish` |
 | A67 | `void @SYM(ptr, i64, i64, i32)` | `align_rt_buffer_put` |
 | A68 | `void @SYM(ptr, i64, i64, i64, ptr)` | `align_rt_gather_i64` |
 | A69 | `void @SYM(ptr, i64, i64, ptr)` | `align_rt_json_doc_at` |
@@ -1856,24 +1862,24 @@ LLVM construction and receives no runtime-feature input.
 
 Tests compare:
 
-- all 525 keys, mapped symbols, LLVM declaration types, and derived effects
+- all 528 keys, mapped symbols, LLVM declaration types, and derived effects
   against this table through the checked-in
   `crates/align_codegen_llvm/tests/golden/runtime_abi_declarations.txt`;
-- the 543 base native symbols against default-feature `align_runtime` exports,
+- the 546 base native symbols against default-feature `align_runtime` exports,
   plus every actual Rust definition's normalized native return and ordered
   parameter types against the declaration golden, failing on either direction's
   difference through `scripts/test-runtime-abi-exports.sh`;
-- the 550 `alloc-count` and 547 `par-map-probe` native symbols against
+- the 553 `alloc-count` and 550 `par-map-probe` native symbols against
   `align_runtime` built with each feature separately, including the eleven exact
   probe signatures above;
-- the 554 maximum native symbols against `align_runtime` built with
+- the 557 maximum native symbols against `align_runtime` built with
   `alloc-count,par-map-probe,task-group-probe`, while proving
   `task-group-probe` adds no unmangled export;
 - rt-LTO off/on attributes for every guarded symbol, with missing,
   declaration-only, wrong-type, internal, private, available-externally, and
   non-C-calling-convention artifact negatives;
-- all 543 identities through the one `RuntimeAbiId`-keyed row iterator and all
-  543 exact registry function types through the production compatibility
+- all 546 identities through the one `RuntimeAbiId`-keyed row iterator and all
+  546 exact registry function types through the production compatibility
   predicate, one return mutation per row, and one mutation of every parameter
   ordinal; source-valid compatible reuse for a keyed builtin and the thirteen
   source-reachable unkeyed rows; explicit `ArgsBuild` exact status/out-pointer source

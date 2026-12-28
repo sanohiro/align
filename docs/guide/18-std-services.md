@@ -214,13 +214,14 @@ alignc build examples/shared_memory.align
 ```
 
 The parent creates a four-byte region, writes `ping` at generation 0 and
-starts the same executable as a child. The child opens the name and copies
-four bytes with `read_into`. It passes the returned generation to `write` so
-it cannot overwrite a newer message. After the child exits the parent reads
-generation 2 and prints `pong`.
+starts the same executable as a child. The child opens the name and checks
+the four mapped bytes with `inspect`. It passes the observed generation
+to `edit` and changes just the vowel in place. If a peer has already
+published another message, the edit fails before calling the action.
+The parent copies the reply with `read_into` and prints `pong` at generation 2.
 
 The parent calls `unlink` even when the exchange returns an error. Drop only
-detaches. If a process dies during a copy, the region can stay busy. Open it
+detaches. If a process dies during a copy or action, the region can stay busy. Open it
 for cleanup, unlink it and create a new one. See the [name, size and recovery
 rules](../impl/std-design/shm.md) before sharing data between applications.
 

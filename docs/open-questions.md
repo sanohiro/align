@@ -4037,8 +4037,10 @@ full API shape in `draft.md` §18.2):
 ### Named shared memory — SETTLED
 
 [`std.shm`](impl/std-design/shm.md) exposes a Move attachment with explicit
-unlink and bounded, generation-checked transfers. It provides no borrowed
-shared-memory view. Drop detaches and leaves naming policy to the caller.
+unlink and bounded, generation-checked transfers. No method returns a
+borrowed shared-memory view. [Plan 283](impl/283-shared-memory-windows.md)
+admits a slice only during an action under the existing region lock.
+Drop detaches and leaves naming policy to the caller.
 
 ### `process.exit` Drop semantics — SETTLED + BUILT (M11 std.process Slice 1, 2026-07-06)
 

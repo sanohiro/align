@@ -4296,4 +4296,5 @@ backend-agnostic does not obstruct future additions (`00-overview.md`).
 
 [Plan 280](280-shared-memory.md) implements `std.shm` on Linux and macOS.
 One Move attachment supports explicit interval copies, generation-checked
-publication and unlink by pinned identity.
+publication and unlink by pinned identity. [Plan 283](283-shared-memory-windows.md)
+adds scoped zero-copy inspection and editing under the same exclusion.
