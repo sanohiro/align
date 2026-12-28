@@ -6106,6 +6106,33 @@ fn group_slot(k: i64, mask: usize) -> usize {
     group_hash(k) as usize & mask
 }
 
+// Reject widely scattered keys in the first few rows before batching
+// min/max updates. Widen before subtracting even for opposite i64 extremes.
+fn dense_key_range(keys: &[i64]) -> Option<(i64, i64)> {
+    let n = keys.len();
+    let mut kmin = *keys.first()?;
+    let mut kmax = kmin;
+    let limit = n as i128;
+    let end = n.min(4);
+    for &k in &keys[1..end] {
+        kmin = kmin.min(k);
+        kmax = kmax.max(k);
+        if kmax as i128 - kmin as i128 >= limit {
+            return None;
+        }
+    }
+    for batch in keys[end..].chunks(64) {
+        for &k in batch {
+            kmin = kmin.min(k);
+            kmax = kmax.max(k);
+        }
+        if kmax as i128 - kmin as i128 >= limit {
+            return None;
+        }
+    }
+    Some((kmin, kmax))
+}
+
 /// Generic column-oriented group-aggregate over i64 keys. `per_row(i)` is the value folded for row
 /// `i` (`vals[i]` for sum/min/max; `1` for count); `combine(acc, v)` folds it into the per-group
 /// accumulator (the first row of a group seeds the accumulator with its value). Emits the distinct
@@ -6124,12 +6151,12 @@ fn group_slot(k: i64, mask: usize) -> usize {
 ///
 /// The `max - min < n` guard keeps the dense array bounded by the input (so a sparse-but-wide key set
 /// — e.g. a few keys at the extremes of a huge range — falls back to the hash table rather than
-/// allocating a giant mostly-empty array); the pre-scan bails early the moment the span exceeds `n`.
+/// allocating a giant mostly-empty array). A single group needs no table.
 ///
 /// # Safety
 /// `out_keys`/`out_vals` must each be valid for `cap` `i64` writes (they're written for the emitted
 /// group count, which is `≤ cap`).
-unsafe fn group_agg_i64(
+unsafe fn group_agg_i64<const COUNT: bool>(
     keys: &[i64],
     out_keys: *mut i64,
     out_vals: *mut i64,
@@ -6143,56 +6170,55 @@ unsafe fn group_agg_i64(
     }
     // The output is the same regardless of strategy, so reject an invalid output up front — before
     // any pre-scan or table/accumulator allocation (a null out always returns -1, never a count).
-    if cap < 0 || out_keys.is_null() || out_vals.is_null() {
+    if cap <= 0 || out_keys.is_null() || out_vals.is_null() {
         return -1;
     }
     let Ok(cap) = safe_len(cap) else { return -1 };
 
-    // Pre-scan for the key range, bailing out of the dense path the instant the span reaches `n`
-    // (so a sparse key set pays only a partial scan before falling through to the hash table). The
-    // span is only checked when `kmin`/`kmax` actually move — a key already inside `[kmin, kmax]`
-    // costs nothing. `i128` is required here: before density is established the span can exceed
-    // `i64` (e.g. keys at both `i64::MIN` and `i64::MAX`).
-    let mut kmin = keys[0];
-    let mut kmax = keys[0];
-    let limit = n as i128; // dense requires span + 1 <= n, i.e. span < n.
-    let mut dense = true;
-    for &k in &keys[1..] {
-        if k < kmin {
-            kmin = k;
-            if (kmax as i128 - kmin as i128) >= limit {
-                dense = false;
-                break;
+    if let Some((kmin, kmax)) = dense_key_range(keys) {
+        if kmin == kmax {
+            let value = (1..n).fold(per_row(0), |acc, i| combine(acc, per_row(i)));
+            // SAFETY: both output columns have room for one group.
+            unsafe {
+                out_keys.write(kmin);
+                out_vals.write(value);
             }
-        } else if k > kmax {
-            kmax = k;
-            if (kmax as i128 - kmin as i128) >= limit {
-                dense = false;
-                break;
-            }
+            return 1;
         }
-    }
 
-    if dense {
         // span = kmax - kmin < n, so `slots` fits and the accumulator is no larger than the keys.
         // Density guarantees `kmin <= k <= kmax` with span < n, so `k - kmin` is in `[0, n)` — it
         // never overflows `i64`, so the hot loop stays in `i64` (no `i128` per element).
         let slots = (kmax - kmin) as usize + 1;
+        let slot = |key: i64| (key - kmin) as usize;
         let mut acc = vec![0i64; slots];
-        let mut occ = vec![false; slots];
-        let mut count: usize = 0;
-        for (i, &k) in keys.iter().enumerate() {
-            let idx = (k - kmin) as usize;
-            let v = per_row(i);
-            unsafe {
-                if *occ.get_unchecked(idx) {
-                    *acc.get_unchecked_mut(idx) = combine(*acc.get_unchecked(idx), v);
-                } else {
-                    *occ.get_unchecked_mut(idx) = true;
-                    *acc.get_unchecked_mut(idx) = v;
-                    count += 1;
-                    if count > cap {
-                        return -1;
+        let mut occ = Vec::new();
+        let mut count = 0;
+        if COUNT {
+            // A present count is in 1..=n. Only this operation can use
+            // zero for absence, including when an ordinary sum wraps.
+            for &k in keys {
+                acc[slot(k)] += 1;
+            }
+            count = acc.iter().filter(|&&v| v != 0).count();
+            if count > cap {
+                return -1;
+            }
+        } else {
+            occ = vec![false; slots];
+            for (i, &k) in keys.iter().enumerate() {
+                let idx = slot(k);
+                let v = per_row(i);
+                unsafe {
+                    if *occ.get_unchecked(idx) {
+                        *acc.get_unchecked_mut(idx) = combine(*acc.get_unchecked(idx), v);
+                    } else {
+                        *occ.get_unchecked_mut(idx) = true;
+                        *acc.get_unchecked_mut(idx) = v;
+                        count += 1;
+                        if count > cap {
+                            return -1;
+                        }
                     }
                 }
             }
@@ -6200,13 +6226,12 @@ unsafe fn group_agg_i64(
         let out_keys = unsafe { std::slice::from_raw_parts_mut(out_keys, count) };
         let out_vals = unsafe { std::slice::from_raw_parts_mut(out_vals, count) };
         let mut g = 0;
-        for s in 0..slots {
-            unsafe {
-                if *occ.get_unchecked(s) {
-                    out_keys[g] = kmin + s as i64; // kmin + span = kmax, so this never overflows i64.
-                    out_vals[g] = *acc.get_unchecked(s);
-                    g += 1;
-                }
+        for (s, &value) in acc.iter().enumerate() {
+            let occupied = if COUNT { value != 0 } else { occ[s] };
+            if occupied {
+                out_keys[g] = kmin + s as i64;
+                out_vals[g] = value;
+                g += 1;
             }
         }
         return i64::try_from(count).unwrap_or(-1);
@@ -6299,7 +6324,7 @@ unsafe fn group_io<'a>(keys: *const i64, vals: *const i64, len: i64) -> (&'a [i6
 pub unsafe extern "C" fn align_rt_group_sum_i64(keys: *const i64, vals: *const i64, len: i64, out_keys: *mut i64, out_vals: *mut i64, cap: i64) -> i64 {
     let (keys, vals) = unsafe { group_io(keys, vals, len) };
     unsafe {
-        group_agg_i64(keys, out_keys, out_vals, cap, |i| {
+        group_agg_i64::<false>(keys, out_keys, out_vals, cap, |i| {
             // SAFETY: `group_agg_i64` only calls `per_row` with indices in `0..keys.len()`.
             // Since `keys` and `vals` have the same length (guaranteed by `group_io`), `i` is always in-bounds for `vals`.
             *vals.get_unchecked(i)
@@ -6315,7 +6340,7 @@ pub unsafe extern "C" fn align_rt_group_sum_i64(keys: *const i64, vals: *const i
 pub unsafe extern "C" fn align_rt_group_min_i64(keys: *const i64, vals: *const i64, len: i64, out_keys: *mut i64, out_vals: *mut i64, cap: i64) -> i64 {
     let (keys, vals) = unsafe { group_io(keys, vals, len) };
     unsafe {
-        group_agg_i64(keys, out_keys, out_vals, cap, |i| {
+        group_agg_i64::<false>(keys, out_keys, out_vals, cap, |i| {
             // SAFETY: `group_agg_i64` only calls `per_row` with indices in `0..keys.len()`.
             // Since `keys` and `vals` have the same length (guaranteed by `group_io`), `i` is always in-bounds for `vals`.
             *vals.get_unchecked(i)
@@ -6331,7 +6356,7 @@ pub unsafe extern "C" fn align_rt_group_min_i64(keys: *const i64, vals: *const i
 pub unsafe extern "C" fn align_rt_group_max_i64(keys: *const i64, vals: *const i64, len: i64, out_keys: *mut i64, out_vals: *mut i64, cap: i64) -> i64 {
     let (keys, vals) = unsafe { group_io(keys, vals, len) };
     unsafe {
-        group_agg_i64(keys, out_keys, out_vals, cap, |i| {
+        group_agg_i64::<false>(keys, out_keys, out_vals, cap, |i| {
             // SAFETY: `group_agg_i64` only calls `per_row` with indices in `0..keys.len()`.
             // Since `keys` and `vals` have the same length (guaranteed by `group_io`), `i` is always in-bounds for `vals`.
             *vals.get_unchecked(i)
@@ -6351,7 +6376,7 @@ pub unsafe extern "C" fn align_rt_group_count_i64(keys: *const i64, len: i64, ou
     } else {
         unsafe { std::slice::from_raw_parts(keys, len_u) }
     };
-    unsafe { group_agg_i64(keys, out_keys, out_vals, cap, |_| 1, |a, b| a.wrapping_add(b)) }
+    unsafe { group_agg_i64::<true>(keys, out_keys, out_vals, cap, |_| 1, |a, b| a.wrapping_add(b)) }
 }
 
 /// Generic str-keyed group-aggregate over an AoS `array<Struct>` — the **dictionary-id rail**.
@@ -35343,6 +35368,75 @@ mod tests {
                 let (b, c) = (median(base), median(cand));
                 let per = |t: f64| t / rows as f64 * 1e9;
                 eprintln!("{card:>6} {rows:>8} {:>14.3} {:>14.3} {:>9.2}x", per(b), per(c), b / c);
+            }
+        }
+    }
+
+    #[test]
+    fn integer_group_scratch() {
+        use std::collections::BTreeMap;
+        let mut untouched = 37;
+        for key in [0, i64::MIN, i64::MAX] {
+            let null = std::ptr::null_mut();
+            unsafe {
+                assert_eq!(align_rt_group_count_i64(&key, 1, null, &mut untouched, 1), -1);
+                assert_eq!(align_rt_group_count_i64(&key, 1, &mut untouched, null, 1), -1);
+            }
+            assert_eq!(untouched, 37);
+        }
+        let mut cases = vec![
+            vec![], vec![i64::MAX], vec![i64::MIN; 136],
+            vec![0, 0, 2, 0, 2, 0], vec![0, 0, 0, 0],
+            vec![i64::MAX - 2, i64::MAX, i64::MAX - 2],
+            vec![i64::MIN + 1, i64::MIN],
+        ];
+        for at in [1, 3, 4, 67, 68, 131, 132] {
+            for outlier in [i64::MIN, i64::MIN + 132, i64::MIN + 133, i64::MAX] {
+                let mut keys = vec![i64::MIN; 133];
+                keys[at] = outlier;
+                cases.push(keys);
+            }
+        }
+        for keys in cases {
+            let len = keys.len() as i64;
+            let vals: Vec<_> = [i64::MAX, 1, i64::MIN, 0].into_iter().cycle().take(keys.len()).collect();
+            let mut expected = BTreeMap::new();
+            for (&k, &v) in keys.iter().zip(&vals) {
+                let row = expected.entry(k).or_insert([0i64, 0, v, v]);
+                row[0] += 1;
+                row[1] = row[1].wrapping_add(v);
+                row[2] = row[2].min(v);
+                row[3] = row[3].max(v);
+            }
+            let count = expected.len() as i64;
+            let dense = expected.first_key_value().zip(expected.last_key_value())
+                .is_some_and(|((&lo, _), (&hi, _))| hi as i128 - (lo as i128) < len as i128);
+            assert_eq!(dense_key_range(&keys).is_some(), dense);
+            for op in 0..4 {
+                for cap in [-1, 0, count - 1, count, len] {
+                    let (mut ok, mut ov) = (vec![37; keys.len() + 1], vec![42; keys.len() + 1]);
+                    let (kp, vp) = (keys.as_ptr(), vals.as_ptr());
+                    let (ko, vo) = (ok.as_mut_ptr(), ov.as_mut_ptr());
+                    let got = unsafe {
+                        match op {
+                            0 => align_rt_group_count_i64(kp, len, ko, vo, cap),
+                            1 => align_rt_group_sum_i64(kp, vp, len, ko, vo, cap),
+                            2 => align_rt_group_min_i64(kp, vp, len, ko, vo, cap),
+                            _ => align_rt_group_max_i64(kp, vp, len, ko, vo, cap),
+                        }
+                    };
+                    assert_eq!(got, if len > 0 && cap < count { -1 } else { count });
+                    let written = usize::try_from(got.max(0)).unwrap();
+                    assert!(ok[written..].iter().all(|&x| x == 37));
+                    assert!(ov[written..].iter().all(|&x| x == 42));
+                    if got > 0 {
+                        let mut rows: Vec<_> = ok.into_iter().zip(ov).take(written).collect();
+                        if !dense {
+                            rows.sort_unstable();
+                        }
+                        assert!(rows.iter().copied().eq(expected.iter().map(|(&k, values)| (k, values[op]))));
+                    }
+                }
             }
         }
     }
