@@ -14956,7 +14956,7 @@ fn hir_body_validator_native() {
         "native_http_client_request",
         body_test_expr(
             hir::ExprKind::HttpClientRequest {
-                http2: false,
+                op: hir::HttpRequestOp::Request,
                 client: Box::new(native_local(0, Ty::HttpClient)),
                 req: Box::new(native_local(1, Ty::HttpRequest)),
             },
@@ -14987,6 +14987,7 @@ fn hir_body_validator_native() {
         "native_http_read_stream_status",
         body_test_expr(
             hir::ExprKind::HttpReadStreamStatus {
+                info: hir::HttpStreamInfo::Status,
                 stream: Box::new(native_local(0, Ty::HttpReadStream)),
             },
             i64_ty,
@@ -15054,6 +15055,7 @@ fn hir_body_validator_native() {
         "native_http_sse_stream_status",
         body_test_expr(
             hir::ExprKind::HttpReadStreamStatus {
+                info: hir::HttpStreamInfo::Status,
                 stream: Box::new(native_local(0, Ty::HttpSseStream)),
             },
             i64_ty,
@@ -15865,7 +15867,7 @@ fn hir_body_validator_native() {
         let mut reject = program.clone();
         let expression = body_statement_expression_mut(&mut reject, name);
         let stream = match &mut expression.kind {
-            hir::ExprKind::HttpReadStreamStatus { stream }
+            hir::ExprKind::HttpReadStreamStatus { stream, .. }
             | hir::ExprKind::HttpReadStreamHeader { stream, .. } => stream,
             _ => panic!("{name}: stream fixture lost its discriminator"),
         };
@@ -15891,7 +15893,7 @@ fn hir_body_validator_native() {
         let mut reject = program.clone();
         let expression = body_statement_expression_mut(&mut reject, name);
         let stream = match &mut expression.kind {
-            hir::ExprKind::HttpReadStreamStatus { stream }
+            hir::ExprKind::HttpReadStreamStatus { stream, .. }
             | hir::ExprKind::HttpReadStreamHeader { stream, .. }
             | hir::ExprKind::HttpSseStreamLastEventId { stream }
             | hir::ExprKind::HttpSseStreamRetryMs { stream } => stream,
@@ -17629,6 +17631,7 @@ const fn delegation_scalar_sweep_tripwire(scalar: &Scalar) {
         | Scalar::File
         | Scalar::HttpClient
         | Scalar::HttpRequest
+        | Scalar::Http2Streams
         | Scalar::HttpResponse
         | Scalar::HttpServer
         | Scalar::HttpRequestCtx
@@ -17710,6 +17713,9 @@ fn delegation_scalar_samples() -> Vec<Scalar> {
         Scalar::UdpSocket,
         Scalar::Child,
         Scalar::File,
+        Scalar::HttpClient,
+        Scalar::HttpRequest,
+        Scalar::Http2Streams,
         Scalar::HttpResponse,
         Scalar::HttpServer,
         Scalar::HttpRequestCtx,
@@ -19592,6 +19598,7 @@ fn valid_hir_global_type_preflight_is_mir_identity() {
         Ty::RunOutput,
         Ty::RunBytes,
         Ty::HttpRequest,
+        Ty::Http2Streams,
         Ty::HttpResponse,
         Ty::HttpClient,
         Ty::HttpServer,
@@ -22762,6 +22769,55 @@ fn watch_mir_ownership() -> Result<(), String> {
             }
             assert!(crate::producer::validate_mir_producers(&bad).is_err(), "whole {name} {mutation}");
             assert!(crate::producer::validate_partition_resource_rvalues(&bad, &emitted).is_err(), "unit {name} {mutation}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn http2_streams_validate_receiver_arity_effects_and_outputs() -> Result<(), String> {
+    let original = checked_source_program(r#"import std.http
+fn multiplex(borrow client: http_client, req: http_request) -> Result<http2_streams, Error> = client.request_stream_http2(req)
+fn queue(borrow mut streams: http2_streams, req: http_request) -> Result<i64, Error> = streams.submit(req)
+fn advance(borrow mut streams: http2_streams, borrow mut out: buffer) -> Result<i64, Error> = streams.next(out)
+fn code(borrow streams: http2_streams) -> i64 = streams.status()
+fn ended(borrow streams: http2_streams) -> bool = streams.ended()
+fn field(borrow streams: http2_streams) -> Option<str> = streams.header("x")
+fn main() {}"#);
+    assert!(body_core_metadata_is_valid(&original));
+    let effects = align_sema::fn_effects(&original, &Default::default());
+    for name in ["multiplex", "queue", "advance", "code", "ended", "field"] {
+        assert_eq!(effects.get(name), Some(&FnEffect::Impure), "{name}");
+        for change in 0..4 {
+            let mut bad = original.clone();
+            let f = bad.fns.iter_mut().find(|f| f.name == name).ok_or("function")?;
+            let e = f.body.value.as_deref_mut().ok_or("expression")?;
+            let receiver = match &mut e.kind {
+                hir::ExprKind::HttpClientRequest { client, op, .. } => {
+                    if change == 3 { *op = hir::HttpRequestOp::RequestHttp2; }
+                    client
+                }
+                hir::ExprKind::HttpReadStreamStatus { stream, info } => {
+                    if change == 3 { *info = hir::HttpStreamInfo::Status; }
+                    stream
+                }
+                hir::ExprKind::HttpReadStreamHeader { stream, name } => {
+                    if change == 3 { name.ty = Ty::Raw; }
+                    stream
+                }
+                hir::ExprKind::HttpReadStreamRead { stream, buffer } => {
+                    if change == 3 { buffer.ty = Ty::Raw; }
+                    stream
+                }
+                _ => return Err("HTTP/2 operation".into()),
+            };
+            match change {
+                0 => receiver.ty = Ty::HttpResponse,
+                1 => receiver.kind = hir::ExprKind::Local(u32::MAX),
+                2 => e.ty = Ty::HttpClient,
+                _ => {}
+            }
+            assert_body_entrypoints_empty(name, &bad);
         }
     }
     Ok(())

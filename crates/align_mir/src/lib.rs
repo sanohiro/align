@@ -2903,11 +2903,10 @@ pub enum Rvalue {
         body: Operand,
         out: Slot,
     },
-    /// `cl.request(req)` / `cl.request_http2(req)` — perform the fully-built request handle `req` (an opaque pointer, **moved
-    /// in** — the runtime frees it, so the MIR nulls its source slot). Same out-slot + i32-status
-    /// contract as [`Rvalue::HttpClientGet`]. Impure.
+    /// Consume one request, nulling its source. The operation selects a response handle,
+    /// independent HTTP/2 stream owner or stream ID. Same status ABI as [`Rvalue::HttpClientGet`].
     HttpClientRequest {
-        http2: bool,
+        op: hir::HttpRequestOp,
         client: Operand,
         req: Operand,
         out: Slot,
@@ -2919,18 +2918,21 @@ pub enum Rvalue {
         req: Operand,
         out: Slot,
     },
-    /// Final response status retained by a receive stream. Pure.
+    /// Read a retained response status or the current HTTP/2 event end flag.
     HttpReadStreamStatus {
+        info: hir::HttpStreamInfo,
         stream: Operand,
     },
-    /// Final response header view retained by a receive stream. Pure and stream-bound.
+    /// Read a final response header view retained by the receive stream.
     HttpReadStreamHeader {
+        http2: bool,
         stream: Operand,
         name: Operand,
         out: Slot,
     },
-    /// De-framed body read. The runtime writes the byte count to `out` and returns an i32 status.
+    /// Advance into caller storage. Write a byte count or HTTP/2 event ID and return i32 status.
     HttpReadStreamRead {
+        http2: bool,
         stream: Operand,
         buffer: Operand,
         out: Slot,
@@ -18594,7 +18596,7 @@ fn sort_key_order(s: &align_sema::Scalar) -> KeyOrder {
         | Scalar::Child
         | Scalar::File
         | Scalar::HttpClient
-        | Scalar::HttpRequest
+        | Scalar::HttpRequest | Scalar::Http2Streams
         | Scalar::HttpResponse
         | Scalar::HttpServer
         | Scalar::HttpRequestCtx
@@ -22648,21 +22650,26 @@ fn lower_http(b: &mut Builder, e: &hir::Expr) -> Operand {
         }
         // `cl.request(req)` → `Result<response, Error>`. `req` is a Move `http request` **consumed** by
         // the call (the runtime frees it): null its source slot so the exit `Drop` doesn't double-free.
-        hir::ExprKind::HttpClientRequest { client, req, http2 } => {
-            let out = b.new_slot(Ty::HttpResponse);
+        hir::ExprKind::HttpClientRequest { client, req, op } => {
+            let payload = match op {
+                hir::HttpRequestOp::Request | hir::HttpRequestOp::RequestHttp2 => Ty::HttpResponse,
+                hir::HttpRequestOp::OpenHttp2 => Ty::Http2Streams,
+                hir::HttpRequestOp::SubmitHttp2 => i64_ty(),
+            };
+            let out = b.new_slot(payload);
             let c = lower_required!(b, lower_expr(b, client), Operand::Const(Const::Unit));
             let rq = lower_required!(b, lower_expr(b, req), Operand::Const(Const::Unit));
             null_moved_source(b, req);
             lower_http_response_result(
                 b,
                 Rvalue::HttpClientRequest {
-                    http2: *http2,
+                    op: *op,
                     client: c,
                     req: rq,
                     out,
                 },
                 out,
-                Ty::HttpResponse,
+                payload,
                 e.ty,
                 true,
             )
@@ -22685,10 +22692,10 @@ fn lower_http(b: &mut Builder, e: &hir::Expr) -> Operand {
                 true,
             )
         }
-        hir::ExprKind::HttpReadStreamStatus { stream } => {
+        hir::ExprKind::HttpReadStreamStatus { stream, info } => {
             let stream = lower_required!(b, lower_expr(b, stream), Operand::Const(Const::Unit));
             let value = b.fresh_value(e.ty);
-            b.push(Stmt::Let(value, Rvalue::HttpReadStreamStatus { stream }));
+            b.push(Stmt::Let(value, Rvalue::HttpReadStreamStatus { stream, info: *info }));
             Operand::Value(value)
         }
         hir::ExprKind::HttpReadStreamHeader { stream, name } => {
@@ -23451,12 +23458,12 @@ fn lower_regex_expr(b: &mut Builder, e: &hir::Expr) -> Operand {
     }
 }
 
-/// The shared Ok/Err lowering for the ops that write an owned handle of type `ok_ty` into `out` and
+/// The shared Ok/Err lowering for the ops that write a handle or scalar of type `ok_ty` into `out` and
 /// return an `i32` status (`code_rv` is the runtime-call Rvalue, its `out` slot already set to `out`):
 /// `http.parse` and the Slice-2 client `get`/`post`/`request` (`ok_ty = HttpResponse`), plus the Slice-4
 /// server `http.serve` (`HttpServer`) / `srv.accept()` (`HttpRequestCtx`). `0` = ok (a 4xx/5xx status is
 /// STILL ok — status is data, http.md P2); else `AL_INVALID` -> `Error.Invalid` / an errno -> `Error`.
-/// Branches `Ok(<handle>)` (the unwrapped local owns it — `Drop`s via the handle's free fn) /
+/// Branches `Ok(<payload>)` (the unwrapped local owns a returned handle) /
 /// `Err(<mapped status>)`. Out-of-line (`#[inline(never)]`) so its block/slot locals stay off the
 /// recursive `lower_expr` frame (the `expr_depth` #296 lesson).
 #[inline(never)]
@@ -23580,13 +23587,14 @@ fn lower_http_read_stream_header(
     name: &hir::Expr,
     result_ty: Ty,
 ) -> Operand {
+    let http2 = stream.ty == Ty::Http2Streams;
     let out = b.new_slot(Ty::Str);
     let stream = lower_required!(b, lower_expr(b, stream), Operand::Const(Const::Unit));
     let name = lower_required!(b, lower_expr(b, name), Operand::Const(Const::Unit));
     let flag = b.fresh_value(status_ty());
     b.push(Stmt::Let(
         flag,
-        Rvalue::HttpReadStreamHeader { stream, name, out },
+        Rvalue::HttpReadStreamHeader { stream, name, out, http2 },
     ));
 
     let present = b.fresh_value(Ty::Bool);
@@ -23631,9 +23639,18 @@ fn lower_http_read_stream_read(
     buffer: &hir::Expr,
     result_ty: Ty,
 ) -> Operand {
+    let http2 = stream.ty == Ty::Http2Streams;
     let stream = lower_required!(b, lower_expr(b, stream), Operand::Const(Const::Unit));
     let buffer = lower_required!(b, lower_expr(b, buffer), Operand::Const(Const::Unit));
 
+    if http2 {
+        let out = b.new_slot(i64_ty());
+        return lower_http_response_result(
+            b,
+            Rvalue::HttpReadStreamRead { stream, buffer, out, http2 },
+            out, i64_ty(), result_ty, true,
+        );
+    }
     let capacity = b.fresh_value(i64_ty());
     b.push(Stmt::Let(capacity, Rvalue::BufferCapacity(buffer.clone())));
     let positive = b.fresh_value(Ty::Bool);
@@ -23663,6 +23680,7 @@ fn lower_http_read_stream_read(
     b.push(Stmt::Let(
         code,
         Rvalue::HttpReadStreamRead {
+            http2,
             stream,
             buffer,
             out: count_out,
@@ -25478,6 +25496,7 @@ pub fn ty_name(ty: Ty) -> String {
         Ty::RunOutput => "run output".to_string(),
         Ty::RunBytes => "run_bytes".to_string(),
         Ty::HttpRequest => "http request".to_string(),
+        Ty::Http2Streams => "http2_streams".to_string(),
         Ty::HttpResponse => "http response".to_string(),
         Ty::HttpClient => "http client".to_string(),
         Ty::HttpServer => "http_server".to_string(),

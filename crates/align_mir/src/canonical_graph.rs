@@ -1592,6 +1592,7 @@ fn decode_scalar(cursor: &mut DecodeCursor<'_>) -> Result<Scalar, CanonicalCodec
         65 => Ok(Scalar::FsWatcher),
         55 => Ok(Scalar::FsMemoryWriter),
         68 => Ok(Scalar::ShmRegion),
+        69 => Ok(Scalar::Http2Streams),
         56 => Ok(Scalar::FsSealedFile),
         57 => Ok(Scalar::ProcessImage),
         58 => Ok(Scalar::ProcessUserNamespace),
@@ -1764,6 +1765,7 @@ fn decode_ty(cursor: &mut DecodeCursor<'_>) -> Result<Ty, CanonicalCodecError> {
         85 => Ok(Ty::FsWatcher),
         77 => Ok(Ty::FsMemoryWriter),
         88 => Ok(Ty::ShmRegion),
+        89 => Ok(Ty::Http2Streams),
         78 => Ok(Ty::FsSealedFile),
         79 => Ok(Ty::ProcessImage),
         80 => Ok(Ty::ProcessUserNamespace),
@@ -2592,6 +2594,7 @@ fn scalar(
             Scalar::FsWatcher => leaf!(65),
             Scalar::FsMemoryWriter => leaf!(55),
             Scalar::ShmRegion => leaf!(68),
+            Scalar::Http2Streams => leaf!(69),
             Scalar::FsSealedFile => leaf!(56),
             Scalar::ProcessImage => leaf!(57),
             Scalar::ProcessUserNamespace => leaf!(58),
@@ -2848,6 +2851,7 @@ fn ty(
             Ty::FsWatcher => leaf!(85),
             Ty::FsMemoryWriter => leaf!(77),
             Ty::ShmRegion => leaf!(88),
+            Ty::Http2Streams => leaf!(89),
             Ty::FsSealedFile => leaf!(78),
             Ty::ProcessImage => leaf!(79),
             Ty::ProcessUserNamespace => leaf!(80),
@@ -3093,8 +3097,8 @@ fn remap_ty_fn(value: &mut Ty, remap: &[Option<u32>]) {
 #[cfg(test)]
 mod tests {
     // Keep the unknown suffix independent of the codec and its positive leaf goldens.
-    const FIRST_UNKNOWN_TYPE: u8 = 89;
-    const FIRST_UNKNOWN_SCALAR: u8 = 69;
+    const FIRST_UNKNOWN_TYPE: u8 = 90;
+    const FIRST_UNKNOWN_SCALAR: u8 = 70;
 
     #[test]
     fn fallible_raw_canonical_identity() -> Result<(), String> {
@@ -3801,6 +3805,7 @@ mod tests {
             Ty::FsWatcher,
             Ty::FsMemoryWriter,
             Ty::ShmRegion,
+            Ty::Http2Streams,
             Ty::FsSealedFile,
             Ty::ProcessImage,
             Ty::ProcessUserNamespace,
@@ -3899,6 +3904,7 @@ mod tests {
             Scalar::FsWatcher,
             Scalar::FsMemoryWriter,
             Scalar::ShmRegion,
+            Scalar::Http2Streams,
             Scalar::FsSealedFile,
             Scalar::ProcessImage,
             Scalar::ProcessUserNamespace,
@@ -4006,6 +4012,8 @@ mod tests {
             (Ty::FsMemoryWriter, vec![3, 0, 0, 0, 0, 77]),
             (Ty::Option(Scalar::FsMemoryWriter), vec![3, 0, 0, 0, 0, 4, 55]),
             (Ty::ShmRegion, vec![3, 0, 0, 0, 0, 88]),
+            (Ty::Http2Streams, vec![3, 0, 0, 0, 0, 89]),
+            (Ty::Option(Scalar::Http2Streams), vec![3, 0, 0, 0, 0, 4, 69]),
             (Ty::FsSealedFile, vec![3, 0, 0, 0, 0, 78]),
             (Ty::Option(Scalar::ShmRegion), vec![3, 0, 0, 0, 0, 4, 68]),
             (Ty::Option(Scalar::FsSealedFile), vec![3, 0, 0, 0, 0, 4, 56]),
@@ -4478,7 +4486,7 @@ mod tests {
             Scalar::CodecF64Column => [43], Scalar::CodecBoolColumn => [44],
             Scalar::UnixConn => [66],
             Scalar::UnixListener => [67],
-            Scalar::Bitset => [64], Scalar::CodecStrColumn => [45], Scalar::CodecEncoder => [46], Scalar::CryptoDigest => [51], Scalar::FsDirectory => [52], Scalar::FsDirCursor => [53], Scalar::FsWatcher => [65], Scalar::FsMemoryWriter => [55], Scalar::FsSealedFile => [56], Scalar::ShmRegion => [68], Scalar::ProcessImage => [57], Scalar::ProcessUserNamespace => [58], Scalar::Command => [61], Scalar::ProcessChildScope => [59], Scalar::ProcessMember => [60], Scalar::ProcessSignalSubscription => [54],
+            Scalar::Bitset => [64], Scalar::CodecStrColumn => [45], Scalar::CodecEncoder => [46], Scalar::CryptoDigest => [51], Scalar::FsDirectory => [52], Scalar::FsDirCursor => [53], Scalar::FsWatcher => [65], Scalar::FsMemoryWriter => [55], Scalar::FsSealedFile => [56], Scalar::ShmRegion => [68], Scalar::Http2Streams => [69], Scalar::ProcessImage => [57], Scalar::ProcessUserNamespace => [58], Scalar::Command => [61], Scalar::ProcessChildScope => [59], Scalar::ProcessMember => [60], Scalar::ProcessSignalSubscription => [54],
             Scalar::HttpUpgrade => [47],
             Scalar::XmlReader => [48],
             Scalar::HttpClient => [49],
@@ -4540,7 +4548,7 @@ mod tests {
             Ty::Logger => [64],
             Ty::CodecBatch => [65], Ty::CodecI64Column => [66],
             Ty::CodecF64Column => [67], Ty::CodecBoolColumn => [68],
-            Ty::CodecStrColumn => [69], Ty::CodecEncoder => [70], Ty::CryptoDigest => [73], Ty::FsDirectory => [74], Ty::FsDirCursor => [75], Ty::FsWatcher => [85], Ty::FsMemoryWriter => [77], Ty::FsSealedFile => [78], Ty::ShmRegion => [88], Ty::ProcessImage => [79], Ty::ProcessUserNamespace => [80], Ty::ProcessChildScope => [81], Ty::ProcessMember => [82], Ty::ProcessSignalSubscription => [76],
+            Ty::CodecStrColumn => [69], Ty::CodecEncoder => [70], Ty::CryptoDigest => [73], Ty::FsDirectory => [74], Ty::FsDirCursor => [75], Ty::FsWatcher => [85], Ty::FsMemoryWriter => [77], Ty::FsSealedFile => [78], Ty::ShmRegion => [88], Ty::Http2Streams => [89], Ty::ProcessImage => [79], Ty::ProcessUserNamespace => [80], Ty::ProcessChildScope => [81], Ty::ProcessMember => [82], Ty::ProcessSignalSubscription => [76],
             Ty::HttpUpgrade => [71], Ty::XmlReader => [72],
             Ty::dyn_aggregate_array(AggregateArrayElem::FixedStructArray(1, 2))
                 => [59, 3, 1, 0x10, 0, 0, 2, 0, 0, 0],

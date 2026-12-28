@@ -40,7 +40,8 @@ CRL を指定する場合は信頼ルートも明示する。リクエストご�
 ソケットへの書き込みが停止しても応答の受信を続ける。受信によって送信期限は延びない。
 アップロード中でも有効な最終応答が完結した時点で成功する。先行する暗号文の送信が
 済んでいれば、相手の応答を待たずに TLS の close_notify を非ブロッキングで一度だけ試みる。
-HTTP/1.1 の接続プールと TLS セッションには触れない。ほかのリクエストメソッドと
+HTTP/2 のどちらのメソッドも HTTP/1.1 の接続プールと TLS セッションには触れない。
+ほかのリクエストメソッドと
 `req.serialize()` は引き続き HTTP/1.1 を使う。
 
 メソッドには CONNECT 以外のトークン、パスにはフラグメントを含まない可視 ASCII を指定する。
@@ -60,8 +61,52 @@ Proxy-Connection、Transfer-Encoding、Upgrade、HTTP2-Settings、TE、Trailer �
 取り消さない。完了前にプロトコルエラーを検出すると、送信待ちでも `Error.Invalid` を返す。
 通常のクライアントでの平文 HTTP、ALPN 不成立、不正フレーム、不完全な応答、既定の本文上限や
 受信総量の超過は `Error.Invalid`。オリジンを限定したクライアントはほかの接続先を拒否する。
-ダウングレード、再試行、多重化、プッシュ、ストリーミング、サーバーには対応しない。
+ダウングレード、再試行、プッシュ、サーバーには対応しない。
 [Plan279](../../279-http2-client.md) と [実行例](../../../../examples/http2_client.align) を参照。
+
+### 複数の応答を 1 接続で受け取る
+
+```text
+cl.request_stream_http2(req: http_request) -> Result<http2_streams, Error>
+s.submit(req: http_request) -> Result<i64, Error>
+s.next(out: mut buffer) -> Result<i64, Error>
+s.status() -> i64
+s.header(name: str) -> Option<str>
+s.ended() -> bool
+```
+
+`request_stream_http2` は上の検証規則に従って新しい接続を確立し、最初のリクエストを
+ストリーム 1 として登録する。返される Move 所有値はクライアントから独立している。
+最初の有効な `next` を呼ぶ前に `submit` でリクエストを追加できる。どちらもエラー時を含め
+リクエストを消費し、`req.body` に設定した本文全体を再コピーせずに引き取る。
+読み進めるまでリクエストは送信されない。同時に処理できる本数は接続先が制御する。
+
+`submit` は 3 から始まる連続した奇数の ID を返す。受付終了後や合計 32 件を超える
+追加は `Error.Invalid`。リクエスト自体を検証してから、最初の正規化済み HTTPS オリジン
+（不一致は `Error.Denied`）、実効タイムアウト（不一致は `Error.Invalid`）の順に照合する。
+クライアントの既定値は接続開始時に固定する。オフライン CRL 指定時はリクエストごとの
+検証が必要なため、追加は `Error.Denied`。検証失敗時も登録済みの内容は変わらない。
+
+`next` は可変バッファを空にし、受信順にイベント 1 件の ID を返す。容量ゼロの場合は
+読み進めずに `Error.Invalid` を返す。ID ごとに最初のイベントではバッファが空で、
+最終応答のヘッダーを参照できる。本文をバッファ容量以内の単位で受け取り、最後に
+バッファが空で `ended()` が真の完了イベントを受け取る。本文がない応答にも完了イベントが
+ある。すべて完了すると ID は 0 になり、以後も 0 を返す。ステータス、最初に一致した
+ヘッダー、完了フラグは直前の正の ID のイベントに対応する。初回の前、0 の後、
+読み取り失敗後は順に 0、None、偽。ヘッダービューは所有値に保持した不変の領域を借用し、
+`next` を直接呼び出して読み進めても有効。ヘルパーに所有値を `borrow mut` で渡すときは
+通常の排他借用規則に従う。全メソッドは非純粋で、借用引数からの `submit` と `next` には
+`borrow mut` を使う。
+
+上の上限は各ストリームに個別に適用し、接続の受信総量は各ストリームの許容量の合計で
+制限する。登録済み ID は全件完了まで、パディング、継続フレーム、未知の種類も含む
+全フレームを個別上限に数える。未登録 ID と接続全体の制御は総量だけに数える。
+ランタイムは 16 KiB の平文領域から呼び出し側への引き渡しを終えてから次を読む。
+ソケット停止時の残り時間は呼び出し側での経過を除いて次に引き継ぐ。このタイムアウトは
+個別ストリームの進行を保証しない。通信、エンジン、プロトコルの失敗で全体を終了し、
+以後の有効な読み取りは同じエラーを返す。各 ID の完了と最後の 0 を確認してから全体を
+成功とする。途中で Drop すると残りを受信せずに閉じる。
+[Plan284](../../284-http2-streams.md) と [2 件を同時に取得する例](../../../../examples/http2_streams.align) を参照。
 
 ## Signatures
 
@@ -77,7 +122,7 @@ v1 の設計シグネチャ:
 ```text
 // Client
 cl := http.client()                         // コネクションプールを所有する (Move)
-cl.max_response_body_bytes(limit: i64)      // 0 = whole-body 固定既定値 / streaming は累積 cap なし
+cl.max_response_body_bytes(limit: i64)      // 0 = 既定上限を適用。HTTP/1.1 ストリーミングのみ累積上限なし
 cl.get(url: str) -> Result<response, Error>
 cl.post(url: str, body: bytes) -> Result<response, Error>
 cl.request(req: request) -> Result<response, Error>
@@ -1355,7 +1400,7 @@ http_sse_stream -> repeated next(caller_buffer) -> Option<http_sse_event> -> com
 
 | Surface / state | 厳密な契約 |
 |---|---|
-| Construction | `cl.request_stream(req: request) -> Result<http_read_stream, Error>` が唯一の streaming request entry point である。bound `client` を要求し、Move `request` を consume/null 化し、一度だけ serialize/send し、valid non-`101` informational head を discard しながら進み、final head の complete validation 後にだけ返る。exact uppercase `CONNECT` は URL/pool/DNS/connect/write/TLS work より前に拒否する。`get_stream`/`post_stream` alias は加えず、caller は ordinary request を明示的に build する。 |
+| Construction | `cl.request_stream(req: request) -> Result<http_read_stream, Error>` が HTTP/1.1 のストリーミング受信の入口である。bound `client` を要求し、Move `request` を consume/null 化し、一度だけ serialize/send し、valid non-`101` informational head を discard しながら進み、final head の complete validation 後にだけ返る。exact uppercase `CONNECT` は URL/pool/DNS/connect/write/TLS work より前に拒否する。`get_stream`/`post_stream` alias は加えず、caller は ordinary request を明示的に build する。 |
 | Effects | `request_stream`/`read`/`next` は network I/O を行い得るため Impure。`sse()` は I/O/allocation の無い Pure ownership-only type transition、`status`/`header`/`last_event_id`/`retry_ms` は retained memory の Pure read。stream type は parallel element/result または closure/task capture にできないため、Pure parallel closure は live stream を取得・advance・implicit release できない。 |
 | Head and status | success stream は exact final status line/header bytes を保持する。`status()` は final `i64`、`header(name)` は既存の case-insensitive first-match lookup による stream-bound `Option<str>` view を返す。4xx/5xx を含む HTTP status は data のまま。`101`、malformed head、framing conflict、invalid bodyless metadata は `Error.Invalid`。constructor は final head を認識した後に body transport read を行わない。ただし head を完成させた一回の 32 KiB read が body byte も co-read している場合を除く。 |
 | Raw read | `stream.read(out: mut buffer) -> Result<i64, Error>` は stream を mutably borrow し、work 前に `out.len` を zero にし、既存 capacity 以下を書いて grow せず、decoded payload count を返す。positive result では exact fresh bytes が `out.bytes()` から見え、zero は HTTP body completion だけを意味する。zero-capacity buffer は stream state/I/O 変更前に abort。一つでも payload byte が得られた後は transport read を追加しないが、already-buffered framing は消費してよい。`Err` では `out.len` は zero のままで partial byte を公開しない。 |

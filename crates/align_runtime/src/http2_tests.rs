@@ -169,6 +169,12 @@ impl Socket {
             )
         }
     }
+    fn await_client_close(&self) {
+        // Do not race the peer's outstanding SETTINGS and WINDOW_UPDATE
+        // writes with a server-side TCP close. The socket has a read timeout.
+        let mut controls = [0; 256];
+        while self.read(&mut controls) > 0 {}
+    }
     fn exact(&self, mut buf: &mut [u8]) {
         while !buf.is_empty() {
             let n = self.read(buf);
@@ -220,16 +226,26 @@ fn endpoint(
     steps: usize,
     run: impl Fn(usize, &Socket) + Send + 'static,
 ) -> (String, thread::JoinHandle<()>) {
+    endpoint_with_chain(
+        version,
+        steps,
+        format!("{}\n{}", dated("server"), dated("mid")),
+        dated("server_key"),
+        run,
+    )
+}
+
+fn endpoint_with_chain(
+    version: c_long,
+    steps: usize,
+    chain: String,
+    key: &'static str,
+    run: impl Fn(usize, &Socket) + Send + 'static,
+) -> (String, thread::JoinHandle<()>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let url = format!("https://{}", listener.local_addr().unwrap());
     let worker = thread::spawn(move || {
-        let ctx = context(
-            version,
-            false,
-            &format!("{}\n{}", dated("server"), dated("mid")),
-            dated("server_key"),
-            0,
-        );
+        let ctx = context(version, false, &chain, key, 0);
         unsafe {
             SSL_CTX_set_alpn_select_cb(ctx.0, select, ptr::null_mut());
         }
@@ -547,5 +563,404 @@ fn bodyless_lengths_and_wire_work() {
         .err(),
         Some(AL_INVALID)
     );
+    worker.join().unwrap();
+}
+
+use crate::http2::{
+    Http2Streams, align_rt_http2_ended, align_rt_http2_free, align_rt_http2_header,
+    align_rt_http2_next, align_rt_http2_open, align_rt_http2_status, align_rt_http2_submit,
+};
+
+struct Streams(*mut Http2Streams, *mut crate::Buffer);
+
+impl Drop for Streams {
+    fn drop(&mut self) {
+        unsafe {
+            align_rt_http2_free(self.0);
+            crate::align_rt_buffer_free(self.1);
+        }
+    }
+}
+
+impl Streams {
+    fn open(c: &Client, first: HttpRequest, capacity: i64) -> Self {
+        let mut out = ptr::null_mut();
+        unsafe {
+            assert_eq!(
+                align_rt_http2_open(c.0, Box::into_raw(Box::new(first)), &mut out),
+                0
+            );
+        }
+        assert!(!out.is_null());
+        Self(out, crate::align_rt_buffer_new(capacity, 64, 0))
+    }
+
+    fn submit(&self, request: HttpRequest) -> Result<i64, i32> {
+        let mut id = -1;
+        let status =
+            unsafe { align_rt_http2_submit(self.0, Box::into_raw(Box::new(request)), &mut id) };
+        if status == 0 {
+            Ok(id)
+        } else {
+            assert_eq!(id, 0);
+            Err(status)
+        }
+    }
+
+    fn next(&mut self) -> Result<(i64, i64, bool, Vec<u8>), i32> {
+        let mut id = -1;
+        let rc = unsafe { align_rt_http2_next(self.0, self.1, &mut id) };
+        let mut bytes = crate::AlignStr {
+            ptr: ptr::null(),
+            len: -1,
+        };
+        unsafe {
+            crate::align_rt_buffer_bytes(self.1, &mut bytes);
+            let status = align_rt_http2_status(self.0);
+            let end = align_rt_http2_ended(self.0) == 1;
+            if rc != 0 {
+                assert_eq!((id, status, end, bytes.len), (0, 0, false, 0));
+                return Err(rc);
+            }
+            Ok((
+                id,
+                status,
+                end,
+                crate::bytes_view(bytes.ptr, bytes.len).to_vec(),
+            ))
+        }
+    }
+
+    fn header(&self) -> crate::AlignStr {
+        let mut value = crate::AlignStr {
+            ptr: ptr::null(),
+            len: -1,
+        };
+        unsafe {
+            assert_eq!(
+                align_rt_http2_header(self.0, b"X-Key".as_ptr(), 5, &mut value),
+                1
+            );
+        }
+        value
+    }
+}
+
+#[test]
+fn multiplex_one_connection_interleaved_windows_and_retained_headers() {
+    let _network = network();
+    let (seen, wait) = std::sync::mpsc::channel();
+    let (url, worker) = endpoint(TLS13, 1, move |_, socket| {
+        socket.preface();
+        // Withhold every response until both streams exist on this TLS connection.
+        let (kind, flags, id, _) = socket.frame();
+        assert_eq!((kind, flags & 4, id), (1, 4, 3));
+        socket.write(&settings());
+        let mut uploaded = 0;
+        loop {
+            let (kind, flags, id, bytes) = socket.frame();
+            if kind != 0 {
+                continue;
+            }
+            assert_eq!(id, 3);
+            assert!(bytes.iter().all(|&b| b == 7));
+            uploaded += bytes.len();
+            if flags & 1 != 0 {
+                break;
+            }
+            if uploaded == 65535 {
+                for stream in [0, 3] {
+                    socket.write(&frame(8, 0, stream, &65535u32.to_be_bytes()));
+                }
+            }
+        }
+        assert_eq!(uploaded, 100_000);
+        socket.write(
+            &[
+                frame(1, 4, 3, b"\x8d\x00\x05x-key\x04keep"),
+                head(b"\x88"),
+                frame(0, 0, 3, b"a\0b"),
+                frame(0, 0, 1, b"xy"),
+            ]
+            .concat(),
+        );
+        // Neither response is complete. A buffering implementation deadlocks here.
+        wait.recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap();
+        socket.write(&frame(0, 1, 3, b"!"));
+        for _ in 0..4 {
+            socket.write(&frame(0, 0, 1, &[1; 16382]));
+        }
+        let mut updated = [false; 2];
+        while updated != [true, true] {
+            let (kind, _, id, _) = socket.frame();
+            if kind == 8 && id <= 1 {
+                updated[usize::from(id)] = true;
+            }
+        }
+        socket.write(&end(&[1; 8192]));
+        socket.await_client_close();
+    });
+    let mut s = Streams::open(&configured(&url), req(&url), 257);
+    assert_eq!(unsafe { align_rt_http2_status(s.0) }, 0);
+    assert_eq!(s.submit(req("https://other.invalid/")), Err(AL_DENIED));
+    assert_eq!(
+        s.submit(HttpRequest {
+            timeout_ns: 1,
+            ..req(&url)
+        }),
+        Err(AL_INVALID)
+    );
+    let zero = crate::align_rt_buffer_new(0, 1, 0);
+    let mut id = -1;
+    unsafe {
+        assert_eq!(align_rt_http2_next(s.0, zero, &mut id), AL_INVALID);
+        crate::align_rt_buffer_free(zero);
+    }
+    assert_eq!(
+        s.submit(HttpRequest {
+            method: "POST".into(),
+            body: vec![7; 100_000],
+            body_present: true,
+            ..req(&url)
+        }),
+        Ok(3)
+    );
+    assert_eq!(s.next(), Ok((3, 404, false, vec![])));
+    let view = s.header();
+    assert_eq!(s.submit(req(&url)), Err(AL_INVALID));
+    assert_eq!(unsafe { align_rt_http2_status(s.0) }, 404);
+    assert_eq!(s.next(), Ok((1, 200, false, vec![])));
+    assert_eq!(s.next(), Ok((3, 404, false, b"a\0b".to_vec())));
+    assert_eq!(s.next(), Ok((1, 200, false, b"xy".to_vec())));
+    seen.send(()).unwrap();
+    assert_eq!(s.next(), Ok((3, 404, false, vec![b'!'])));
+    assert_eq!(s.next(), Ok((3, 404, true, vec![])));
+    let mut length = 0;
+    loop {
+        let (id, status, end, data) = s.next().unwrap();
+        assert_eq!((id, status), (1, 200));
+        if end {
+            assert!(data.is_empty());
+            break;
+        }
+        assert!(!data.is_empty() && data.len() <= 257 && data.iter().all(|&b| b == 1));
+        length += data.len();
+    }
+    assert_eq!(length, 4 * 16382 + 8192);
+    for _ in 0..2 {
+        assert_eq!(s.next(), Ok((0, 0, false, vec![])));
+    }
+    assert_eq!(unsafe { crate::bytes_view(view.ptr, view.len) }, b"keep");
+    worker.join().unwrap();
+}
+
+#[test]
+fn multiplex_rejections_and_teardown() {
+    let _network = network();
+    let (url, worker) = endpoint(TLS12, 5, |i, s| {
+        if i == 4 {
+            // Dropping a full admission set before next closes without sending requests.
+            assert!(s.read(&mut [0; 1]) <= 0);
+            return;
+        }
+        s.preface();
+        let (kind, _, id, _) = s.frame();
+        assert_eq!((kind, id), (1, 3));
+        s.write(&[settings(), head(b"\x88\x00\x05x-key\x04keep")].concat());
+        if i == 3 {
+            thread::sleep(std::time::Duration::from_millis(550));
+            return;
+        }
+        s.write(&match i {
+            0 => [frame(1, 4, 3, b"\x88"), frame(0, 1, 3, b"abc")].concat(),
+            1 => frame(3, 0, 3, &[0, 0, 0, 8]),
+            _ => frame(7, 0, 0, &[0, 0, 0, 1, 0, 0, 0, 0]),
+        });
+        s.await_client_close();
+    });
+    let c = configured(&url);
+    let raw = || Box::into_raw(Box::new(req(&url)));
+    let mut out = ptr::dangling_mut();
+    unsafe {
+        assert_eq!(align_rt_http2_open(c.0, raw(), ptr::null_mut()), AL_INVALID);
+        assert_eq!(
+            align_rt_http2_open(ptr::null(), raw(), &mut out),
+            AL_INVALID
+        );
+        assert!(out.is_null());
+        assert_eq!(
+            align_rt_http2_open(c.0, ptr::null_mut(), &mut out),
+            AL_INVALID
+        );
+        let mut id = -1;
+        assert_eq!(align_rt_http2_submit(out, raw(), &mut id), AL_INVALID);
+        assert_eq!(id, 0);
+        assert_eq!(
+            align_rt_http2_next(out, ptr::null_mut(), &mut id),
+            AL_INVALID
+        );
+        assert_eq!(align_rt_http2_status(out), 0);
+        assert_eq!(align_rt_http2_ended(out), 0);
+        align_rt_http2_free(out);
+    }
+    for expected in [AL_HTTP_BODY_LIMIT, AL_INVALID, AL_INVALID, AL_TIMEOUT] {
+        let mut first = req(&url);
+        if expected == AL_TIMEOUT {
+            first.timeout_ns = 250_000_000;
+        }
+        let mut second = req(&url);
+        second.timeout_ns = first.timeout_ns;
+        second.max_response_body_bytes = 2;
+        let mut streams = Streams::open(&c, first, 1);
+        assert_eq!(streams.submit(second), Ok(3));
+        assert_eq!(streams.next(), Ok((1, 200, false, vec![])));
+        let view = streams.header();
+        for _ in 0..2 {
+            assert_eq!(streams.next(), Err(expected));
+        }
+        assert_eq!(unsafe { crate::bytes_view(view.ptr, view.len) }, b"keep");
+    }
+    let full = Streams::open(&c, req(&url), 1);
+    for id in (3..=63).step_by(2) {
+        assert_eq!(full.submit(req(&url)), Ok(id));
+    }
+    assert_eq!(full.submit(req(&url)), Err(AL_INVALID));
+    drop(full);
+    worker.join().unwrap();
+}
+
+#[test]
+fn multiplex_early_final_upload_cancels_only_its_request_half() {
+    let _network = network();
+    let (url, worker) = endpoint(TLS13, 2, |step, socket| {
+        socket.preface();
+        let (kind, _, id, _) = socket.frame();
+        assert_eq!((kind, id), (1, 3));
+        let mut early = [settings(), frame(1, 5, 3, b"\x8d")].concat();
+        if step == 1 {
+            // A peer reset after a valid end does not revoke a complete head.
+            early.extend(frame(3, 0, 3, &[0; 4]));
+        }
+        socket.write(&early);
+        loop {
+            let (kind, flags, id, data) = socket.frame();
+            if kind == 3 {
+                assert_eq!((id, data), (3, vec![0; 4]));
+                break;
+            }
+            if step == 1 && kind == 4 && flags == 1 {
+                break;
+            }
+        }
+        socket.write(&[head(b"\x88"), end(b"ok")].concat());
+        socket.await_client_close();
+    });
+    for _ in 0..2 {
+        let mut streams = Streams::open(&configured(&url), req(&url), 2);
+        assert_eq!(
+            streams.submit(HttpRequest {
+                method: "POST".into(),
+                body: vec![1; 100_000],
+                body_present: true,
+                ..req(&url)
+            }),
+            Ok(3)
+        );
+        assert_eq!(streams.next(), Ok((3, 404, false, vec![])));
+        assert_eq!(streams.next(), Ok((3, 404, true, vec![])));
+        assert_eq!(streams.next(), Ok((1, 200, false, vec![])));
+        assert_eq!(streams.next(), Ok((1, 200, false, b"ok".to_vec())));
+        assert_eq!(streams.next(), Ok((1, 200, true, vec![])));
+        assert_eq!(streams.next(), Ok((0, 0, false, vec![])));
+    }
+    worker.join().unwrap();
+}
+
+#[test]
+fn offline_crls_require_fresh_stream_handshakes() {
+    let _network = network();
+    let (url, worker) = endpoint_with_chain(
+        TLS13,
+        1,
+        concat(&["server", "intermediate"]),
+        fixture("server_key"),
+        |_, socket| {
+            socket.preface();
+            socket.write(&[settings(), frame(1, 5, 1, b"\x88")].concat());
+        },
+    );
+    let c = client([
+        &url,
+        fixture("root"),
+        "",
+        "",
+        &concat(&["root_crl", "mid_crl"]),
+    ])
+    .unwrap();
+    let mut streams = Streams::open(&c, req(&url), 2);
+    assert_eq!(streams.submit(req(&url)), Err(AL_DENIED));
+    assert_eq!(streams.next(), Ok((1, 200, false, vec![])));
+    assert_eq!(streams.next(), Ok((1, 200, true, vec![])));
+    assert_eq!(streams.next(), Ok((0, 0, false, vec![])));
+    worker.join().unwrap();
+}
+
+#[test]
+fn multiplex_connection_window_boundary_still_requires_each_end() {
+    let _network = network();
+    let (url, worker) = endpoint(TLS13, 2, |step, socket| {
+        socket.preface();
+        let (kind, _, id, _) = socket.frame();
+        assert_eq!((kind, id), (1, 3));
+        socket.write(&[settings(), head(b"\x88"), frame(1, 4, 3, b"\x88")].concat());
+        // Exhaust all 65,535 bytes without signaling either response complete.
+        for id in [1, 3, 1] {
+            socket.write(&frame(0, 0, id, &[1; 16_384]));
+        }
+        socket.write(&frame(0, 0, 3, &[1; 16_383]));
+        if step == 0 {
+            // NO_ERROR without END_STREAM cannot complete a partial response.
+            socket.write(&frame(3, 0, 1, &[0; 4]));
+            socket.await_client_close();
+            return;
+        }
+        loop {
+            let (kind, _, id, _) = socket.frame();
+            if (kind, id) == (8, 0) {
+                break;
+            }
+        }
+        socket.write(&[end(b""), frame(0, 1, 3, &[1])].concat());
+        socket.await_client_close();
+    });
+    for complete in [false, true] {
+        let mut s = Streams::open(&configured(&url), req(&url), 8192);
+        assert_eq!(s.submit(req(&url)), Ok(3));
+        let mut counts = [0; 2];
+        let mut ended = [false; 2];
+        loop {
+            match s.next() {
+                Ok((0, ..)) => {
+                    assert!(complete);
+                    assert_eq!(counts, [32768; 2]);
+                    assert_eq!(ended, [true; 2]);
+                    break;
+                }
+                Ok((id, 200, done, data)) if matches!(id, 1 | 3) => {
+                    let index = usize::from(id == 3);
+                    assert!(!ended[index]);
+                    counts[index] += data.len();
+                    ended[index] = done;
+                }
+                Err(AL_INVALID) if !complete => {
+                    assert_eq!(ended, [false; 2]);
+                    assert_eq!(s.next(), Err(AL_INVALID));
+                    break;
+                }
+                result => panic!("unexpected boundary result: {result:?}"),
+            }
+        }
+    }
     worker.join().unwrap();
 }

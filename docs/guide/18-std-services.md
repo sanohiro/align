@@ -79,6 +79,15 @@ Use `req := http.request("GET", url)` and `resp := cl.request_http2(req)?`
 when the endpoint requires HTTP/2. The [runnable example](../../examples/http2_client.align)
 takes `--url` and prints the final status and body size. It requires verified
 HTTPS with ALPN `h2` and never falls back to HTTP/1.1.
+
+To stream responses on one connection, pass two URLs from the same HTTPS
+origin to the [multiplexing example](../../examples/http2_streams.align)
+with `--url` and `--second`. It queues both requests before reading. Each
+`streams.next(out)?` returns the stream ID and overwrites the same 8 KiB
+buffer. Process the bytes before the next call. An empty buffer marks either
+a final head or, when `streams.ended()` is true, completion of that response.
+ID zero marks completion of the entire set. The example prints each completed
+ID and status, followed by both byte counts in request order.
 See the [HTTP/2 contract](../impl/std-design/http.md#http2) for limits and errors.
 
 ### Keep the listener owned and capture a request view

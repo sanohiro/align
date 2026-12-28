@@ -1,9 +1,11 @@
-//! One synchronous HTTP/2 exchange. nghttp2 owns HPACK, framing, stream state and
-//! flow control. This adapter owns policy, byte budgets and the response handle.
+//! Synchronous HTTP/2 client. nghttp2 owns HPACK, framing, stream state and
+//! flow control. This adapter owns policy, byte budgets and response delivery.
 
 use super::*;
 use libnghttp2_sys as ng;
-use std::{borrow::Cow, cell::RefCell, ptr};
+use std::{borrow::Cow, cell::RefCell, collections::VecDeque, ops::Range, ptr};
+
+const MAX_STREAMS: usize = 32;
 
 const MAX_STRING: usize = 65_536;
 const WIRE_ALLOWANCE: usize = 8 * 1024 * 1024;
@@ -55,12 +57,12 @@ fn forbidden(name: &[u8]) -> bool {
 
 type Header<'a> = (Cow<'a, str>, Cow<'a, str>);
 
-fn request_fields(req: HttpRequestView<'_>) -> Result<Vec<Header<'_>>, i32> {
+fn request_fields(req: HttpRequestView<'_>) -> Result<(Vec<Header<'_>>, http_tls::Origin), i32> {
     let (scheme, authority, path) = http_split_url(req.url).ok_or(AL_INVALID)?;
     if scheme != HttpScheme::Https {
         return Err(AL_INVALID);
     }
-    http_tls::validate_authority(authority)?;
+    let origin = http_tls::Origin::parse(authority, scheme)?;
     if !http_is_token(req.method.as_bytes())
         || req.method == "CONNECT"
         || (req.method == "TRACE" && req.body_present)
@@ -105,11 +107,14 @@ fn request_fields(req: HttpRequestView<'_>) -> Result<Vec<Header<'_>>, i32> {
         budget.charge(b"content-length", length.as_bytes())?;
         headers.push((Cow::Borrowed("content-length"), Cow::Owned(length)));
     }
-    Ok(headers)
+    Ok((headers, origin))
 }
 
-struct Exchange<'a> {
-    upload: &'a [u8],
+struct Exchange {
+    upload: Vec<u8>,
+    sent: usize,
+    received: usize,
+    wire: usize,
     head: bool,
     limit: Option<usize>,
     fields: Fields,
@@ -120,13 +125,15 @@ struct Exchange<'a> {
     headers: HttpHeaderSpans,
     body: Option<HttpResponseAccumulator>,
     done: bool,
-    error: Option<i32>,
 }
 
-impl<'a> Exchange<'a> {
-    fn new(req: HttpRequestView<'a>, limit: Option<usize>) -> Self {
+impl Exchange {
+    fn new(req: HttpRequestView<'_>, limit: Option<usize>) -> Self {
         Self {
-            upload: req.body,
+            upload: Vec::new(),
+            sent: 0,
+            received: 0,
+            wire: limit.unwrap_or(HTTP_MAX_BODY) + WIRE_ALLOWANCE,
             head: req.method == "HEAD",
             limit,
             fields: Fields::default(),
@@ -137,7 +144,6 @@ impl<'a> Exchange<'a> {
             headers: HttpHeaderSpans::new(),
             body: None,
             done: false,
-            error: None,
         }
     }
 
@@ -213,17 +219,20 @@ impl<'a> Exchange<'a> {
         Ok(())
     }
 
-    fn data(&mut self, bytes: &[u8]) -> Result<(), i32> {
+    fn data(&mut self, bytes: &[u8], streaming: bool) -> Result<(), i32> {
         if !self.final_head || self.bodyless() {
             return Err(AL_INVALID);
         }
-        let have = self.body.as_ref().map_or(0, HttpResponseAccumulator::len);
-        let needed = have.checked_add(bytes.len()).ok_or(AL_INVALID)?;
+        let needed = self.received.checked_add(bytes.len()).ok_or(AL_INVALID)?;
         if self.declared.is_some_and(|declared| needed > declared) {
             return Err(AL_INVALID);
         }
         if needed > self.limit.unwrap_or(HTTP_MAX_BODY) {
             return Err(self.limit_error());
+        }
+        self.received = needed;
+        if streaming {
+            return Ok(());
         }
         let body = self.body.get_or_insert_with(|| {
             self.limit.map_or_else(
@@ -256,8 +265,7 @@ impl<'a> Exchange<'a> {
             return Err(AL_INVALID);
         }
         if end {
-            let size = self.body.as_ref().map_or(0, HttpResponseAccumulator::len);
-            if !self.bodyless() && self.declared.is_some_and(|n| n != size) {
+            if !self.bodyless() && self.declared.is_some_and(|n| n != self.received) {
                 return Err(AL_INVALID);
             }
             self.done = true;
@@ -265,46 +273,171 @@ impl<'a> Exchange<'a> {
         Ok(())
     }
 
-    fn finish(self) -> Result<HttpResponse, i32> {
+    fn finish(&mut self) -> Result<HttpResponse, i32> {
         if !self.done {
             return Err(AL_INVALID);
         }
         let body_len = self.body.as_ref().map_or(0, HttpResponseAccumulator::len);
         Ok(HttpResponse {
             status: self.status.ok_or(AL_INVALID)?,
-            headers: self.headers,
-            buf: self.buf,
+            headers: std::mem::replace(&mut self.headers, HttpHeaderSpans::new()),
+            buf: std::mem::take(&mut self.buf),
             body_start: 0,
             body_len,
-            bounded_body: self.body.map(HttpResponseAccumulator::into_vec),
+            bounded_body: self.body.take().map(HttpResponseAccumulator::into_vec),
         })
     }
 }
 
-// The stack-owned exchange outlives this synchronous session. No borrow is
-// held while calling nghttp2. Every callback consumes its input before return.
-unsafe fn event(
-    user: *mut c_void,
-    apply: impl FnOnce(&mut Exchange<'_>) -> Result<(), i32>,
-) -> i32 {
-    let Some(cell) = (unsafe { user.cast::<RefCell<Exchange<'_>>>().as_ref() }) else {
+enum Event {
+    Head(i32),
+    Data(i32, Range<usize>),
+    End(i32),
+}
+
+// The one-response path has no extra stream vector or event allocation.
+struct Batch {
+    first: Exchange,
+    extra: Vec<Exchange>,
+    streaming: bool,
+    pending_heads: usize,
+    events: VecDeque<Event>,
+    input: Range<usize>,
+    error: Option<i32>,
+}
+
+impl Batch {
+    fn last_id(&self) -> Result<i32, i32> {
+        // At most MAX_STREAMS-1 additional requests.
+        Ok(1 + 2 * i32::try_from(self.extra.len()).map_err(|_| AL_INVALID)?)
+    }
+
+    fn stream(&mut self, id: i32) -> Result<&mut Exchange, i32> {
+        if id == 1 {
+            return Ok(&mut self.first);
+        }
+        if id < 3 || id % 2 == 0 {
+            return Err(AL_INVALID);
+        }
+        self.extra
+            .get_mut(usize::try_from((id - 3) / 2).map_err(|_| AL_INVALID)?)
+            .ok_or(AL_INVALID)
+    }
+
+    fn complete(&self) -> bool {
+        self.first.done && self.extra.iter().all(|s| s.done)
+    }
+
+    fn frame(&mut self, id: i32, kind: u32, end: bool) -> Result<(), i32> {
+        let stream = self.stream(id)?;
+        if stream.done {
+            return Ok(());
+        }
+        let headers = stream.final_head;
+        stream.frame(kind, end)?;
+        let head = !headers && stream.final_head;
+        if self.streaming {
+            if head {
+                self.events.push_back(Event::Head(id));
+            }
+            if end {
+                self.events.push_back(Event::End(id));
+            }
+        }
+        Ok(())
+    }
+
+    fn data(&mut self, id: i32, bytes: &[u8]) -> Result<(), i32> {
+        let streaming = self.streaming;
+        let stream = self.stream(id)?;
+        if stream.done {
+            return Ok(());
+        }
+        stream.data(bytes, streaming)?;
+        if streaming {
+            // mem_recv2 points DATA into this synchronous input. Record only
+            // checked offsets. No FFI pointer or Rust slice survives this call.
+            let addr = bytes.as_ptr().addr();
+            let start = addr.checked_sub(self.input.start).ok_or(AL_INVALID)?;
+            let end = start.checked_add(bytes.len()).ok_or(AL_INVALID)?;
+            if end > self.input.len() {
+                return Err(AL_INVALID);
+            }
+            self.events.push_back(Event::Data(id, start..end));
+        }
+        Ok(())
+    }
+}
+
+// The callback pointer is installed only around synchronous send and receive.
+// No borrow of the batch is held during either call.
+unsafe fn event(user: *mut c_void, apply: impl FnOnce(&mut Batch) -> Result<(), i32>) -> i32 {
+    let Some(cell) = (unsafe { user.cast::<RefCell<Batch>>().as_ref() }) else {
         return ng::NGHTTP2_ERR_CALLBACK_FAILURE;
     };
     let Ok(mut state) = cell.try_borrow_mut() else {
         return ng::NGHTTP2_ERR_CALLBACK_FAILURE;
     };
-    if !state.done
-        && let Err(status) = apply(&mut state)
-    {
+    if let Err(status) = apply(&mut state) {
         state.error = Some(status);
         return ng::NGHTTP2_ERR_CALLBACK_FAILURE;
     }
     0
 }
 
+// nghttp2 intentionally skips begin-frame callbacks for unknown extensions
+// and ignored payloads. Account for those bytes too, without parsing any
+// payload or taking over protocol validation. A frame belongs to its ID
+// until the entire batch completes, even after that response's END_STREAM.
+#[derive(Default)]
+struct WireCursor {
+    header: [u8; 9],
+    used: usize,
+    skip: usize,
+}
+
+impl WireCursor {
+    fn admit(&mut self, bytes: &[u8], batch: &mut Batch) -> usize {
+        if batch.extra.is_empty() {
+            // The connection allowance already covers the only stream.
+            return bytes.len();
+        }
+        let mut offset = 0;
+        while offset < bytes.len() {
+            if self.skip != 0 {
+                let skip = self.skip.min(bytes.len() - offset);
+                self.skip -= skip;
+                offset += skip;
+                continue;
+            }
+            let n = (self.header.len() - self.used).min(bytes.len() - offset);
+            self.header[self.used..self.used + n].copy_from_slice(&bytes[offset..offset + n]);
+            self.used += n;
+            offset += n;
+            if self.used != self.header.len() {
+                break;
+            }
+            self.used = 0;
+            let [a, b, c, _, _, high, x, y, z] = self.header;
+            self.skip = (usize::from(a) << 16) | (usize::from(b) << 8) | usize::from(c);
+            let id = i32::from_be_bytes([high & 0x7f, x, y, z]);
+            if let Ok(stream) = batch.stream(id) {
+                // A 24-bit payload length plus nine fits all supported targets.
+                let Some(left) = stream.wire.checked_sub(self.skip + self.header.len()) else {
+                    // Stop before submitting the offending header's last byte.
+                    // Earlier completion or failure must keep its precedence.
+                    return offset - 1;
+                };
+                stream.wire = left;
+            }
+        }
+        offset
+    }
+}
+
 unsafe extern "C" fn header(
     _: *mut ng::nghttp2_session,
-    _: *const ng::nghttp2_frame,
+    frame: *const ng::nghttp2_frame,
     name: *const u8,
     n: usize,
     value: *const u8,
@@ -323,7 +456,8 @@ unsafe extern "C" fn header(
             } else {
                 std::slice::from_raw_parts(value, len)
             };
-            state.header(name, value)
+            let id = frame.as_ref().ok_or(AL_INVALID)?.hd.stream_id;
+            state.stream(id)?.header(name, value)
         })
     }
 }
@@ -350,52 +484,94 @@ unsafe extern "C" fn invalid_frame(
     ng::NGHTTP2_ERR_CALLBACK_FAILURE
 }
 
-// The application never initiates a reset or GOAWAY. The engine may queue
-// either while consuming an entire malformed input without an error callback.
-// Peer GOAWAY is a distinct receive event and can permit stream 1 to finish.
+// The only local reset is a NO_ERROR cancellation of an unfinished
+// upload after the peer's complete response. Engine-generated termination
+// before completion must be observed even behind a blocked write.
 unsafe extern "C" fn before_send(
     _: *mut ng::nghttp2_session,
     frame: *const ng::nghttp2_frame,
-    _: *mut c_void,
+    user: *mut c_void,
 ) -> i32 {
     let Some(frame) = (unsafe { frame.as_ref() }) else {
         return ng::NGHTTP2_ERR_CALLBACK_FAILURE;
     };
-    match u32::from(unsafe { frame.hd.type_ }) {
-        ng::NGHTTP2_GOAWAY | ng::NGHTTP2_RST_STREAM => ng::NGHTTP2_ERR_CALLBACK_FAILURE,
+    let hd = unsafe { frame.hd };
+    match u32::from(hd.type_) {
+        ng::NGHTTP2_GOAWAY => ng::NGHTTP2_ERR_CALLBACK_FAILURE,
+        ng::NGHTTP2_RST_STREAM => unsafe {
+            event(user, |batch| {
+                if frame.rst_stream.error_code == ng::NGHTTP2_NO_ERROR
+                    && batch.stream(hd.stream_id)?.done
+                {
+                    Ok(())
+                } else {
+                    Err(AL_INVALID)
+                }
+            })
+        },
+        ng::NGHTTP2_HEADERS => unsafe {
+            event(user, |batch| {
+                batch.pending_heads = batch.pending_heads.checked_sub(1).ok_or(AL_INVALID)?;
+                Ok(())
+            })
+        },
         _ => 0,
     }
 }
 
 unsafe extern "C" fn stream_closed(
     _: *mut ng::nghttp2_session,
-    _: i32,
+    id: i32,
     _: u32,
     user: *mut c_void,
 ) -> i32 {
-    unsafe { event(user, |_| Err(AL_INVALID)) }
+    unsafe {
+        event(user, |batch| {
+            if batch.stream(id)?.done {
+                Ok(())
+            } else {
+                Err(AL_INVALID)
+            }
+        })
+    }
 }
 
 unsafe extern "C" fn frame(
-    _: *mut ng::nghttp2_session,
+    session: *mut ng::nghttp2_session,
     frame: *const ng::nghttp2_frame,
     user: *mut c_void,
 ) -> i32 {
-    // Every frame variant starts with hd. Read the GOAWAY variant only for its tag.
     let Some(frame) = (unsafe { frame.as_ref() }) else {
         return ng::NGHTTP2_ERR_CALLBACK_FAILURE;
     };
     let hd = unsafe { frame.hd };
+    let id = hd.stream_id;
     let kind = u32::from(hd.type_);
     unsafe {
-        event(user, |state| match kind {
-            ng::NGHTTP2_HEADERS | ng::NGHTTP2_DATA if hd.stream_id == 1 => {
-                state.frame(kind, u32::from(hd.flags) & ng::NGHTTP2_FLAG_END_STREAM != 0)
+        event(user, |batch| match kind {
+            ng::NGHTTP2_HEADERS | ng::NGHTTP2_DATA => {
+                let end = u32::from(hd.flags) & ng::NGHTTP2_FLAG_END_STREAM != 0;
+                batch.frame(id, kind, end)?;
+                if end && !batch.stream(id)?.upload.is_empty() {
+                    // Never retain an interrupted upload while the caller drains
+                    // queued events, including for the last response.
+                    batch.stream(id)?.upload = Vec::new();
+                    if !batch.complete() {
+                        // Release a peer concurrency slot for remaining streams.
+                        let rc =
+                            ng::nghttp2_submit_rst_stream(session, 0, id, ng::NGHTTP2_NO_ERROR);
+                        if rc != 0 {
+                            return Err(engine_error(rc as isize));
+                        }
+                    }
+                }
+                Ok(())
             }
+            ng::NGHTTP2_RST_STREAM if batch.stream(id)?.done => Ok(()),
             ng::NGHTTP2_RST_STREAM | ng::NGHTTP2_PUSH_PROMISE => Err(AL_INVALID),
             ng::NGHTTP2_GOAWAY
                 if frame.goaway.error_code != ng::NGHTTP2_NO_ERROR
-                    || frame.goaway.last_stream_id < 1 =>
+                    || frame.goaway.last_stream_id < batch.last_id()? =>
             {
                 Err(AL_INVALID)
             }
@@ -412,7 +588,7 @@ unsafe extern "C" fn data(
     n: usize,
     user: *mut c_void,
 ) -> i32 {
-    if stream != 1 || (n != 0 && bytes.is_null()) {
+    if n != 0 && bytes.is_null() {
         return ng::NGHTTP2_ERR_CALLBACK_FAILURE;
     }
     if n == 0 {
@@ -420,14 +596,14 @@ unsafe extern "C" fn data(
     }
     unsafe {
         event(user, |state| {
-            state.data(std::slice::from_raw_parts(bytes, n))
+            state.data(stream, std::slice::from_raw_parts(bytes, n))
         })
     }
 }
 
 unsafe extern "C" fn upload(
     _: *mut ng::nghttp2_session,
-    _: i32,
+    id: i32,
     out: *mut u8,
     n: usize,
     flags: *mut u32,
@@ -439,14 +615,17 @@ unsafe extern "C" fn upload(
     }
     let mut count = 0;
     let rc = unsafe {
-        event(user, |state| {
-            count = state.upload.len().min(n).min(CHUNK);
+        event(user, |batch| {
+            let state = batch.stream(id)?;
+            let unsent = state.upload.get(state.sent..).ok_or(AL_INVALID)?;
+            count = unsent.len().min(n).min(CHUNK);
             if count != 0 {
-                ptr::copy_nonoverlapping(state.upload.as_ptr(), out, count);
+                ptr::copy_nonoverlapping(unsent.as_ptr(), out, count);
             }
-            state.upload = &state.upload[count..];
-            if state.upload.is_empty() {
+            state.sent += count;
+            if state.sent == state.upload.len() {
                 *flags |= ng::NGHTTP2_DATA_FLAG_EOF;
+                state.upload = Vec::new();
             }
             Ok(())
         })
@@ -457,12 +636,13 @@ unsafe extern "C" fn upload(
     count as isize
 }
 
-struct Session<'a, 'b> {
+struct Session {
     raw: *mut ng::nghttp2_session,
-    state: &'a RefCell<Exchange<'b>>,
+    state: RefCell<Batch>,
+    cursor: WireCursor,
 }
 
-impl Drop for Session<'_, '_> {
+impl Drop for Session {
     fn drop(&mut self) {
         unsafe { ng::nghttp2_session_del(self.raw) };
     }
@@ -476,13 +656,22 @@ fn engine_error(rc: isize) -> i32 {
     }
 }
 
-impl<'a, 'b> Session<'a, 'b> {
-    fn new(state: &'a RefCell<Exchange<'b>>) -> Result<Self, i32> {
+impl Session {
+    fn new(first: Exchange, streaming: bool) -> Result<Self, i32> {
+        let state = RefCell::new(Batch {
+            first,
+            extra: Vec::new(),
+            streaming,
+            pending_heads: 0,
+            events: VecDeque::new(),
+            input: 0..0,
+            error: None,
+        });
         let mut raw = ptr::null_mut();
         let mut callbacks = ptr::null_mut();
         let mut options = ptr::null_mut();
-        // The session copies its callbacks and options. Only the exchange and
-        // its upload slice are borrowed for the lifetime of the session.
+        // The session copies its callbacks and options. Callback state is
+        // lent only inside send and receive and cleared before returning.
         unsafe {
             if ng::nghttp2_session_callbacks_new(&mut callbacks) != 0 {
                 return Err(AL_CODE);
@@ -516,22 +705,21 @@ impl<'a, 'b> Session<'a, 'b> {
             ng::nghttp2_session_callbacks_set_on_data_chunk_recv_callback(callbacks, Some(data));
             ng::nghttp2_option_set_max_send_header_block_length(options, HTTP_MAX_HEADER_BLOCK);
             ng::nghttp2_option_set_max_continuations(options, 16);
-            let rc = ng::nghttp2_session_client_new2(
-                &mut raw,
-                callbacks,
-                ptr::from_ref(state).cast_mut().cast(),
-                options,
-            );
+            let rc = ng::nghttp2_session_client_new2(&mut raw, callbacks, ptr::null_mut(), options);
             ng::nghttp2_option_del(options);
             ng::nghttp2_session_callbacks_del(callbacks);
             if rc != 0 {
                 return Err(AL_CODE);
             }
         }
-        Ok(Self { raw, state })
+        Ok(Self {
+            raw,
+            state,
+            cursor: WireCursor::default(),
+        })
     }
 
-    fn submit(&mut self, headers: &[Header<'_>]) -> Result<(), i32> {
+    fn submit(&mut self, headers: &[Header<'_>], upload_body: bool) -> Result<i32, i32> {
         // nghttp2 copies every name and value (no NO_COPY flag).
         let sensitive = u8::try_from(ng::NGHTTP2_NV_FLAG_NO_INDEX).map_err(|_| AL_CODE)?;
         let fields: Vec<_> = headers
@@ -554,13 +742,10 @@ impl<'a, 'b> Session<'a, 'b> {
             },
             read_callback: Some(upload),
         };
-        let body = if self.state.borrow().upload.is_empty() {
-            ptr::null()
-        } else {
-            &provider
-        };
+        let body = if !upload_body { ptr::null() } else { &provider };
         unsafe {
-            if ng::nghttp2_submit_settings(self.raw, 0, &settings, 1) != 0 {
+            let expected = self.state.get_mut().last_id()?;
+            if expected == 1 && ng::nghttp2_submit_settings(self.raw, 0, &settings, 1) != 0 {
                 return Err(AL_CODE);
             }
             let id = ng::nghttp2_submit_request2(
@@ -571,11 +756,12 @@ impl<'a, 'b> Session<'a, 'b> {
                 body,
                 ptr::null_mut(),
             );
-            if id != 1 {
+            if id != expected {
                 return Err(engine_error(id as isize));
             }
+            self.state.get_mut().pending_heads += 1;
+            Ok(id)
         }
-        Ok(())
     }
 
     fn receive(
@@ -588,24 +774,42 @@ impl<'a, 'b> Session<'a, 'b> {
         // Only bytes admitted through the wire limit may contribute to completion.
         let bytes = &bytes[..bytes.len().min(*remaining)];
         *remaining -= bytes.len();
+        let accepted = self.cursor.admit(bytes, self.state.get_mut());
+        let over_limit = accepted != bytes.len();
+        if accepted == 0 {
+            return Err(AL_INVALID);
+        }
+        let bytes = &bytes[..accepted];
         // The library can report a trailing reset in this same input slice. Once the
         // application callback saw a complete response, stop processing this connection.
-        let rc = unsafe { ng::nghttp2_session_mem_recv2(self.raw, bytes.as_ptr(), bytes.len()) };
+        let base = bytes.as_ptr().addr();
+        self.state.get_mut().input = base..base.checked_add(bytes.len()).ok_or(AL_INVALID)?;
+        let rc = unsafe {
+            ng::nghttp2_session_set_user_data(
+                self.raw,
+                ptr::from_ref(&self.state).cast_mut().cast(),
+            );
+            let rc = ng::nghttp2_session_mem_recv2(self.raw, bytes.as_ptr(), bytes.len());
+            ng::nghttp2_session_set_user_data(self.raw, ptr::null_mut());
+            rc
+        };
         let state = self.state.borrow();
-        if state.done {
+        if state.complete() {
             return Ok(true);
         }
         if usize::try_from(rc) != Ok(bytes.len()) {
             return Err(state.error.unwrap_or_else(|| engine_error(rc)));
         }
-        if *remaining == 0 {
+        if over_limit || *remaining == 0 {
             return Err(AL_INVALID);
         }
         drop(state);
-        // nghttp2 counts pending control frames here, excluding DATA.
-        // Process them even behind a stalled upload so local protocol
-        // termination is observed before another wait for writability.
-        while unsafe { ng::nghttp2_session_get_outbound_queue_size(self.raw) } > 0 {
+        // nghttp2 counts queued request HEADERS as well as controls.
+        // Keep new requests behind the bounded send loop, but detect
+        // queued local protocol termination even behind a stalled upload.
+        while unsafe { ng::nghttp2_session_get_outbound_queue_size(self.raw) }
+            > self.state.get_mut().pending_heads
+        {
             let next = self.send()?;
             if next.is_empty() {
                 break;
@@ -617,7 +821,15 @@ impl<'a, 'b> Session<'a, 'b> {
 
     fn send(&mut self) -> Result<&[u8], i32> {
         let mut data = ptr::null();
-        let rc = unsafe { ng::nghttp2_session_mem_send2(self.raw, &mut data) };
+        let rc = unsafe {
+            ng::nghttp2_session_set_user_data(
+                self.raw,
+                ptr::from_ref(&self.state).cast_mut().cast(),
+            );
+            let rc = ng::nghttp2_session_mem_send2(self.raw, &mut data);
+            ng::nghttp2_session_set_user_data(self.raw, ptr::null_mut());
+            rc
+        };
         if rc == 0 {
             return Ok(&[]);
         }
@@ -644,6 +856,22 @@ struct Stalls {
 }
 
 impl Stalls {
+    // Exclude caller time from a blocked direction without giving it a
+    // fresh timeout every time the opposite direction yields another event.
+    fn pause(&mut self, now: std::time::Instant) {
+        for active in [&mut self.read, &mut self.write].into_iter().flatten() {
+            active.budget = active
+                .budget
+                .saturating_sub(now.saturating_duration_since(active.start));
+        }
+    }
+
+    fn resume(&mut self, now: std::time::Instant) {
+        for active in [&mut self.read, &mut self.write].into_iter().flatten() {
+            active.start = now;
+        }
+    }
+
     fn read_progress(&mut self) {
         self.read = None;
     }
@@ -727,125 +955,218 @@ unsafe fn queue_frame(ssl: *mut c_void, frame: &[u8]) -> Result<(), i32> {
     Ok(())
 }
 
-// SAFETY: the caller owns a live, verified SSL and the matching fd, with SIGPIPE
-// suppressed. SSL_read never blocks after setup. SSL_write consumes whole frames
-// into the memory BIO, so it cannot leave a partial socket write pending in SSL.
-unsafe fn exchange(
-    conn: &Conn,
-    session: &mut Session<'_, '_>,
-    timeout: i64,
-    limit: Option<usize>,
-) -> Result<(), i32> {
-    let Conn::Tls { ssl, fd } = *conn else {
-        return Err(AL_INVALID);
-    };
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0
-        || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
-        || unsafe { align_tls_http2_buffer_output(ssl) } != 1
-    {
+fn protect() -> Result<SigpipeBlock, i32> {
+    let guard = SigpipeBlock::new();
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    if !guard.active {
         return Err(AL_CODE);
     }
-    let mut budget = limit.unwrap_or(HTTP_MAX_BODY) + WIRE_ALLOWANCE;
-    let mut stalls = Stalls::default();
-    let mut input = [0u8; CHUNK];
-    let input_size = i32::try_from(input.len()).map_err(|_| AL_CODE)?;
-    let mut wire = [0u8; 2 * CHUNK];
-    let mut pending = 0..0;
-    loop {
-        // Busy peer traffic can prevent poll from being called at all.
-        stalls.remaining_ms(std::time::Instant::now())?;
-        let mut progress = false;
-        crypto_asymmetric::clear_errors();
-        let rc = unsafe { SSL_read(ssl, input.as_mut_ptr().cast(), input_size) };
-        if rc > 0 {
-            let len = usize::try_from(rc).map_err(|_| AL_INVALID)?;
-            if session.receive(&input[..len], &mut budget, |bytes| unsafe {
-                queue_frame(ssl, bytes)
-            })? {
-                // A queued record must never be bypassed by close_notify.
-                if pending.is_empty() {
-                    unsafe { align_tls_http2_restore_output(ssl) };
+    Ok(guard)
+}
+
+// One bounded pair of TLS windows per connection, independent of stream
+// count and body sizes. The one-shot path keeps both windows on the stack.
+struct Channel {
+    conn: Option<Conn>,
+    origin: http_tls::Origin,
+    session: Session,
+    timeout: i64,
+    budget: usize,
+    stalls: Stalls,
+    input: [u8; CHUNK],
+    wire: [u8; 2 * CHUNK],
+    pending: Range<usize>,
+}
+
+impl Drop for Channel {
+    fn drop(&mut self) {
+        // On error or abandonment, never skip queued ciphertext to write
+        // a close_notify. This path must not need a thread signal mask.
+        if let Some(conn) = self.conn.take() {
+            let (fd, ssl) = conn.into_parts();
+            unsafe {
+                if !ssl.is_null() {
+                    SSL_free(ssl);
                 }
-                return Ok(());
+                close(fd);
             }
-            stalls.read_progress();
-            progress = true;
-        } else {
-            let error = std::io::Error::last_os_error();
-            let why = unsafe { SSL_get_error(ssl, rc) };
-            crypto_asymmetric::clear_errors();
-            if why != SSL_ERROR_WANT_READ {
-                return Err(unsafe { ssl_error_status(ssl, why, &error) });
-            }
-        }
-        if !pending.is_empty() && unsafe { align_tls_http2_drain(ssl, ptr::null_mut(), 0) } < 0 {
-            return Err(AL_INVALID);
-        }
-        if pending.is_empty() {
-            let drain = |buf: &mut [u8]| {
-                let capacity = i32::try_from(buf.len()).map_err(|_| AL_CODE)?;
-                let rc = unsafe { align_tls_http2_drain(ssl, buf.as_mut_ptr(), capacity) };
-                usize::try_from(rc).map_err(|_| AL_INVALID)
-            };
-            pending = 0..drain(&mut wire)?;
-            if pending.is_empty() {
-                let frame = session.send()?;
-                if !frame.is_empty() {
-                    unsafe { queue_frame(ssl, frame) }?;
-                    pending = 0..drain(&mut wire)?;
-                    if pending.is_empty() {
-                        return Err(AL_INVALID);
-                    }
-                } else if unsafe { ng::nghttp2_session_want_read(session.raw) } == 0 {
-                    return Err(AL_INVALID);
-                }
-            }
-        }
-        if !pending.is_empty() {
-            let sent = stalls.transmit(fd, &wire[pending.clone()], timeout)?;
-            pending.start += sent;
-            progress |= sent != 0;
-        }
-        if !progress {
-            // Reads while uploading are opportunistic. Once input is needed
-            // to make progress, only a successful read retires that stall.
-            if pending.is_empty() && stalls.read.is_none() {
-                stalls.read = MonotonicTimeoutBudget::from_positive_ns(timeout);
-            }
-            wait(fd, !pending.is_empty(), &stalls)?;
         }
     }
 }
 
-fn perform(client: &HttpClient, req: HttpRequestView<'_>) -> Result<HttpResponse, i32> {
-    use std::sync::atomic::Ordering::Relaxed;
-    let (_, host, port) = http_tls::destination(Some(client), req)?;
-    let fields = request_fields(req)?;
-    let limit = http_selected_stream_body_limit(
-        client.max_response_body_bytes.load(Relaxed),
-        req.max_response_body_bytes,
-    )?;
-    let timeout = if req.timeout_ns > 0 {
-        req.timeout_ns
-    } else {
-        client.timeout_ns.load(Relaxed)
-    };
-    let state = RefCell::new(Exchange::new(req, limit));
-    let mut session = Session::new(&state)?;
-    session.submit(&fields)?;
-    let _signals = SigpipeBlock::new();
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-    if !_signals.active {
-        return Err(AL_CODE);
+impl Channel {
+    fn connect(
+        client: &HttpClient,
+        request: HttpRequest,
+        policy: &Snapshot,
+        streaming: bool,
+    ) -> Result<Self, i32> {
+        let req = request.as_view();
+        let (_, host, port) = http_tls::destination(Some(client), req)?;
+        let (fields, origin) = request_fields(req)?;
+        let limit = http_selected_stream_body_limit(policy.limit, req.max_response_body_bytes)?;
+        let timeout = policy.timeout(req.timeout_ns);
+        let mut session = Session::new(Exchange::new(req, limit), streaming)?;
+        session.submit(&fields, !request.body.is_empty())?;
+        let _guard = protect()?;
+        let conn = unsafe { http_tls_connect(host, port, timeout, client.policy.as_ref(), true) }?;
+        session.state.get_mut().first.upload = request.body;
+        let channel = Self {
+            conn: Some(conn),
+            origin,
+            session,
+            timeout,
+            budget: limit.unwrap_or(HTTP_MAX_BODY) + WIRE_ALLOWANCE,
+            stalls: Stalls::default(),
+            input: [0; CHUNK],
+            wire: [0; 2 * CHUNK],
+            pending: 0..0,
+        };
+        let Some(Conn::Tls { fd, ssl }) = channel.conn else {
+            return Err(AL_INVALID);
+        };
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0
+            || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+            || unsafe { align_tls_http2_buffer_output(ssl) } != 1
+        {
+            return Err(AL_CODE);
+        }
+        Ok(channel)
     }
-    // No pool or session slot. Always close the exclusive connection before restoring signals.
-    let conn = unsafe { http_tls_connect(host, port, timeout, client.policy.as_ref(), true) }?;
-    let result = unsafe { exchange(&conn, &mut session, timeout, limit) };
-    unsafe { conn.close() };
-    result?;
-    drop(session);
-    state.into_inner().finish()
+
+    fn advance(&mut self) -> Result<(), i32> {
+        let _guard = protect()?;
+        if self.pump()?
+            && let Some(conn) = self.conn.take()
+        {
+            unsafe { conn.close() };
+        }
+        Ok(())
+    }
+
+    // The caller holds SIGPIPE protection for this invocation. SSL_read
+    // never blocks. SSL_write consumes frames into the memory BIO.
+    fn pump(&mut self) -> Result<bool, i32> {
+        let Self {
+            conn,
+            session,
+            timeout,
+            budget,
+            stalls,
+            input,
+            wire,
+            pending,
+            ..
+        } = self;
+        let Some(Conn::Tls { ssl, fd }) = *conn else {
+            return Err(AL_INVALID);
+        };
+        let timeout = *timeout;
+        stalls.resume(std::time::Instant::now());
+        let input_size = i32::try_from(input.len()).map_err(|_| AL_CODE)?;
+        loop {
+            // Busy peer traffic can prevent poll from being called at all.
+            stalls.remaining_ms(std::time::Instant::now())?;
+            let mut progress = false;
+            crypto_asymmetric::clear_errors();
+            let rc = unsafe { SSL_read(ssl, input.as_mut_ptr().cast(), input_size) };
+            if rc > 0 {
+                let len = usize::try_from(rc).map_err(|_| AL_INVALID)?;
+                if session.receive(&input[..len], budget, |bytes| unsafe {
+                    queue_frame(ssl, bytes)
+                })? {
+                    // A queued record must never be bypassed by close_notify.
+                    if Range::is_empty(pending) {
+                        unsafe { align_tls_http2_restore_output(ssl) };
+                    }
+                    return Ok(true);
+                }
+                stalls.read_progress();
+                progress = true;
+            } else {
+                let error = std::io::Error::last_os_error();
+                let why = unsafe { SSL_get_error(ssl, rc) };
+                crypto_asymmetric::clear_errors();
+                if why != SSL_ERROR_WANT_READ {
+                    return Err(unsafe { ssl_error_status(ssl, why, &error) });
+                }
+            }
+            if !Range::is_empty(pending)
+                && unsafe { align_tls_http2_drain(ssl, ptr::null_mut(), 0) } < 0
+            {
+                return Err(AL_INVALID);
+            }
+            if Range::is_empty(pending) {
+                let drain = |buf: &mut [u8]| {
+                    let capacity = i32::try_from(buf.len()).map_err(|_| AL_CODE)?;
+                    let rc = unsafe { align_tls_http2_drain(ssl, buf.as_mut_ptr(), capacity) };
+                    usize::try_from(rc).map_err(|_| AL_INVALID)
+                };
+                *pending = 0..drain(wire)?;
+                if Range::is_empty(pending) {
+                    let frame = session.send()?;
+                    if !frame.is_empty() {
+                        unsafe { queue_frame(ssl, frame) }?;
+                        *pending = 0..drain(wire)?;
+                        if Range::is_empty(pending) {
+                            return Err(AL_INVALID);
+                        }
+                    } else if unsafe { ng::nghttp2_session_want_read(session.raw) } == 0 {
+                        return Err(AL_INVALID);
+                    }
+                }
+            }
+            if !Range::is_empty(pending) {
+                let sent = stalls.transmit(fd, &wire[pending.clone()], timeout)?;
+                pending.start += sent;
+                progress |= sent != 0;
+            }
+            if !session.state.get_mut().events.is_empty() {
+                stalls.pause(std::time::Instant::now());
+                return Ok(false);
+            }
+            if !progress {
+                // Reads while uploading are opportunistic. Once input is needed
+                // to make progress, only a successful read retires that stall.
+                if Range::is_empty(pending) && stalls.read.is_none() {
+                    stalls.read = MonotonicTimeoutBudget::from_positive_ns(timeout);
+                }
+                wait(fd, !Range::is_empty(pending), stalls)?;
+            }
+        }
+    }
+}
+
+struct Snapshot {
+    limit: i64,
+    default_timeout: i64,
+    revocation: bool,
+}
+
+impl Snapshot {
+    fn new(client: &HttpClient) -> Self {
+        use std::sync::atomic::Ordering::Relaxed;
+        Self {
+            limit: client.max_response_body_bytes.load(Relaxed),
+            default_timeout: client.timeout_ns.load(Relaxed),
+            revocation: client.policy.as_ref().is_some_and(|p| p.revocation),
+        }
+    }
+
+    fn timeout(&self, requested: i64) -> i64 {
+        if requested > 0 {
+            requested
+        } else {
+            self.default_timeout
+        }
+    }
+}
+
+fn perform(client: &HttpClient, req: HttpRequest) -> Result<HttpResponse, i32> {
+    let mut channel = Channel::connect(client, req, &Snapshot::new(client), false)?;
+    channel.advance()?;
+    channel.session.state.get_mut().first.finish()
 }
 
 /// Consume a request and return one complete HTTP/2 response.
@@ -868,7 +1189,7 @@ pub unsafe extern "C" fn align_rt_http_client_request_http2(
     let (Some(client), Some(request)) = (unsafe { client.as_ref() }, request) else {
         return AL_INVALID;
     };
-    match perform(client, request.as_view()) {
+    match perform(client, *request) {
         Err(status) => status,
         Ok(response) => {
             unsafe { out.write(Box::into_raw(Box::new(response))) };
@@ -878,6 +1199,10 @@ pub unsafe extern "C" fn align_rt_http_client_request_http2(
         }
     }
 }
+
+mod streams;
+#[cfg(test)]
+pub(crate) use streams::*;
 
 #[cfg(test)]
 mod http2_tests {
@@ -904,9 +1229,10 @@ mod http2_tests {
         }
         let start = stalls.write.expect("filled socket buffer").start;
         let req = http_get_request("https://example.com/");
-        let state = RefCell::new(Exchange::new(req, None));
-        let mut session = Session::new(&state).unwrap();
-        session.submit(&request_fields(req).unwrap()).unwrap();
+        let mut session = Session::new(Exchange::new(req, None), false).unwrap();
+        session
+            .submit(&request_fields(req).unwrap().0, false)
+            .unwrap();
         while !session.send().unwrap().is_empty() {}
         let mut budget = WIRE_ALLOWANCE;
         let mut queued = Vec::new();
@@ -961,6 +1287,159 @@ mod http2_tests {
     }
 
     #[test]
+    fn independent_stalls_survive_caller_time() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let budget = Duration::from_millis(100);
+        let mut stalls = Stalls {
+            read: None,
+            write: Some(MonotonicTimeoutBudget { start: now, budget }),
+        };
+        stalls.pause(now + Duration::from_millis(97));
+        let resume = now + Duration::from_secs(2);
+        stalls.resume(resume);
+        stalls.read_progress();
+        assert_eq!(stalls.remaining_ms(resume), Ok(3));
+        assert_eq!(
+            stalls.remaining_ms(resume + Duration::from_millis(3)),
+            Err(AL_TIMEOUT)
+        );
+    }
+
+    #[test]
+    fn multiple_large_heads_do_not_overrun_pending_control_output() {
+        let headers = vec![("x".into(), "~".repeat(60_000)); 3];
+        let req = HttpRequestView {
+            headers: &headers,
+            ..http_get_request("https://example.com/")
+        };
+        let fields = request_fields(req).unwrap().0;
+        let mut session = Session::new(Exchange::new(req, Some(1)), true).unwrap();
+        for n in 0..5 {
+            if n != 0 {
+                session.state.get_mut().extra.push(Exchange::new(req, None));
+            }
+            assert_eq!(session.submit(&fields, false), Ok(2 * n + 1));
+        }
+        let mut budget = HTTP_MAX_BODY;
+        let settings = b"\0\0\0\x04\0\0\0\0\0";
+        let mut ack = 0;
+        assert_eq!(
+            session.receive(settings, &mut budget, |f| {
+                ack += f.len();
+                Ok(())
+            }),
+            Ok(false)
+        );
+        assert!(ack < CHUNK);
+        let mut bytes = 0;
+        loop {
+            let next = session.send().unwrap();
+            if next.is_empty() {
+                break;
+            }
+            bytes += next.len();
+        }
+        assert!(bytes > 512 * 1024);
+        assert_eq!(session.state.get_mut().pending_heads, 0);
+        // A tiny remaining stream allowance rejects the entire 10-byte
+        // HEADERS frame even with ample connection and sibling credit.
+        session.state.get_mut().first.wire = 9;
+        let end = b"\0\0\x01\x01\x05\0\0\0\x01\x88";
+        assert_eq!(
+            session.receive(end, &mut budget, |_| Ok(())),
+            Err(AL_INVALID)
+        );
+    }
+
+    fn pair() -> Session {
+        let req = http_get_request("https://example.com/");
+        let mut session = Session::new(Exchange::new(req, Some(1)), true).unwrap();
+        let fields = request_fields(req).unwrap().0;
+        session.submit(&fields, false).unwrap();
+        session
+            .state
+            .get_mut()
+            .extra
+            .push(Exchange::new(req, Some(100)));
+        session.submit(&fields, false).unwrap();
+        while !session.send().unwrap().is_empty() {}
+        session
+    }
+
+    #[test]
+    fn per_stream_wire_counts_split_ignored_and_padded_frames() {
+        let unknown = b"\0\0\0\xff\0\x80\0\0\x01";
+        let other_id = b"\0\0\x02\xff\0\0\0\0\x05xy";
+        let padded = b"\0\0\x03\x01\x09\0\0\0\x03\x01\x88\0";
+        let continuation = b"\0\0\0\x09\x04\0\0\0\x03";
+        let bytes = [other_id.as_slice(), unknown, padded, continuation].concat();
+        let mut session = pair();
+        let batch = session.state.get_mut();
+        for split in 0..=bytes.len() {
+            let mut cursor = WireCursor::default();
+            batch.first.wire = unknown.len();
+            batch.extra[0].wire = padded.len() + continuation.len();
+            assert_eq!(cursor.admit(&bytes[..split], batch), split);
+            assert_eq!(cursor.admit(&bytes[split..], batch), bytes.len() - split);
+            assert_eq!((batch.first.wire, batch.extra[0].wire), (0, 0));
+            assert_eq!(cursor.admit(unknown, batch), 8);
+        }
+    }
+
+    #[test]
+    fn completed_stream_still_charges_wire_until_global_end() {
+        let settings = b"\0\0\0\x04\0\0\0\0\0";
+        let end_1 = b"\0\0\x01\x01\x05\0\0\0\x01\x88";
+        let end_3 = b"\0\0\x01\x01\x05\0\0\0\x03\x88";
+        let ignored = b"\0\0\0\xff\0\x80\0\0\x01";
+        for complete in [false, true] {
+            let mut session = pair();
+            session.state.get_mut().first.wire = end_1.len() + ignored.len() - 1;
+            let mut budget = WIRE_ALLOWANCE;
+            assert_eq!(
+                session.receive(settings, &mut budget, |_| Ok(())),
+                Ok(false)
+            );
+            assert_eq!(session.receive(end_1, &mut budget, |_| Ok(())), Ok(false));
+            let last = if complete { end_3.as_slice() } else { &[] };
+            let bytes = [last, ignored].concat();
+            assert_eq!(
+                session.receive(&bytes, &mut budget, |_| Ok(())),
+                if complete { Ok(true) } else { Err(AL_INVALID) }
+            );
+            assert_eq!(
+                budget,
+                WIRE_ALLOWANCE - settings.len() - end_1.len() - bytes.len()
+            );
+        }
+    }
+
+    #[test]
+    fn early_final_releases_unsent_body_before_polling_queued_events() {
+        let body = vec![7; 100_000];
+        let req = HttpRequestView {
+            method: "POST",
+            body: &body,
+            body_present: true,
+            ..http_get_request("https://example.com/")
+        };
+        let mut session = Session::new(Exchange::new(req, None), true).unwrap();
+        session
+            .submit(&request_fields(req).unwrap().0, true)
+            .unwrap();
+        session.state.get_mut().first.upload = body;
+        while !session.send().unwrap().is_empty() {}
+        assert_eq!(session.state.get_mut().first.sent, 65_535);
+        let bytes = b"\0\0\0\x04\0\0\0\0\0\0\0\x01\x01\x05\0\0\0\x01\x88";
+        let mut budget = WIRE_ALLOWANCE;
+        assert_eq!(session.receive(bytes, &mut budget, |_| Ok(())), Ok(true));
+        let state = session.state.get_mut();
+        assert_eq!(state.events.len(), 2);
+        assert_eq!(state.first.upload.capacity(), 0);
+    }
+
+    #[test]
     fn wire_limit_at_completion() {
         let req = http_get_request("https://example.com/");
         let settings = b"\x00\x00\x00\x04\x00\x00\x00\x00\x00";
@@ -968,9 +1447,10 @@ mod http2_tests {
         let reset = b"\x00\x00\x04\x03\x00\x00\x00\x00\x01\x00\x00\x00\x00";
         for trailing in [b"".as_slice(), reset.as_slice()] {
             for short in [false, true] {
-                let state = RefCell::new(Exchange::new(req, None));
-                let mut session = Session::new(&state).unwrap();
-                session.submit(&request_fields(req).unwrap()).unwrap();
+                let mut session = Session::new(Exchange::new(req, None), false).unwrap();
+                session
+                    .submit(&request_fields(req).unwrap().0, false)
+                    .unwrap();
                 while !session.send().unwrap().is_empty() {}
                 let mut cap = settings.len() + end.len() - usize::from(short);
                 assert_eq!(session.receive(settings, &mut cap, |_| Ok(())), Ok(false));
@@ -991,7 +1471,7 @@ mod http2_tests {
                 ("X-Test".into(), "ok".into()),
                 ("X-test".into(), "other".into()),
             ];
-            let headers = request_fields(HttpRequestView {
+            let (headers, _) = request_fields(HttpRequestView {
                 method: "OPTIONS",
                 headers: &input,
                 body_present: true,
@@ -1028,14 +1508,13 @@ mod http2_tests {
             if mode == 1 {
                 fields = vec![("k".into(), "v".repeat(MAX_STRING))];
             }
-            let headers = request_fields(HttpRequestView {
+            let (headers, _) = request_fields(HttpRequestView {
                 headers: &fields,
                 ..req
             })
             .unwrap();
-            let state = RefCell::new(Exchange::new(req, None));
-            let mut session = Session::new(&state).unwrap();
-            session.submit(&headers).unwrap();
+            let mut session = Session::new(Exchange::new(req, None), false).unwrap();
+            session.submit(&headers, false).unwrap();
             let mut chunks = 0;
             while !session.send().unwrap().is_empty() {
                 chunks += 1;

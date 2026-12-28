@@ -41,8 +41,8 @@ While a socket write is stalled, the client continues receiving responses.
 Incoming frames cannot renew the write deadline. A valid final response can
 complete during upload. The client attempts one nonblocking TLS close_notify
 when earlier ciphertext has cleared, without waiting for the peer.
-HTTP/2 leaves the HTTP/1.1 pool and TLS sessions untouched. The other request
-methods and `req.serialize()` keep their HTTP/1.1 behavior.
+Both HTTP/2 methods leave the HTTP/1.1 pool and TLS sessions untouched. The
+remaining methods and `req.serialize()` keep their HTTP/1.1 behavior.
 
 Supply a token method other than CONNECT and a visible ASCII path without a
 fragment. A missing path means `/` or `*` for OPTIONS. TRACE cannot carry a body.
@@ -63,9 +63,59 @@ cannot invalidate completion. A protocol failure before completion is
 `Error.Invalid` even if the upload is waiting to write.
 Plain HTTP on an ordinary client, missing ALPN, malformed frames, incomplete
 responses and default or wire limit violations yield `Error.Invalid`. Scoped
-clients still deny other origins. No downgrade, retries, multiplexing, push,
-streaming or server mode. See [Plan279](../279-http2-client.md) and the
+clients still deny other origins. No downgrade, retries, push or server mode. See [Plan279](../279-http2-client.md) and the
 [runnable client](../../../examples/http2_client.align).
+
+### Multiplexed responses
+
+```text
+cl.request_stream_http2(req: http_request) -> Result<http2_streams, Error>
+s.submit(req: http_request) -> Result<i64, Error>
+s.next(out: mut buffer) -> Result<i64, Error>
+s.status() -> i64
+s.header(name: str) -> Option<str>
+s.ended() -> bool
+```
+
+`request_stream_http2` opens a fresh verified connection under the rules above
+and queues the first request as stream 1. The returned Move owner is independent
+of the client. Queue further requests with `submit` before the first valid
+`next`. Both calls consume their request even on error. The body previously
+set with `req.body` transfers without a second whole-body copy. No request is
+sent until advancement. The peer controls how many streams can run at once.
+
+`submit` returns successive odd IDs starting at 3. Submitting late or exceeding
+32 total requests yields `Error.Invalid`. Request validation precedes comparison
+against the first normalized HTTPS origin (`Error.Denied` on mismatch), then
+the effective timeout (`Error.Invalid` on mismatch). The client defaults are
+fixed at open. Offline CRLs require fresh verification for each request, so
+a second submission yields `Error.Denied`. Validation failures leave the set intact.
+
+`next` clears the mutable buffer and returns the ID of one event in receive order.
+A zero-capacity buffer yields `Error.Invalid` without advancing. For each ID,
+the first event has an empty buffer and the final response head. Each body
+piece then fills at most the caller's buffer. A distinct empty event with
+`ended()` true completes that response, even for a bodyless reply. ID zero
+means all responses completed and stays zero. Status, first matching header
+and end flag describe the last positive event. Their defaults before any event,
+after zero or after a failed advance are zero, None and false. Header views
+borrow immutable bytes across direct `next` calls. Passing the owner to a
+`borrow mut` helper follows the ordinary exclusive-borrow rules. All methods
+are impure. Borrowed receivers need `borrow mut` for `submit` and `next`.
+
+The limits above apply independently to each stream. The total incoming wire
+limit is the sum of their allowances. Each queued ID is charged for every frame
+including padding, continuation and unknown types until the entire set ends.
+Unassigned IDs and connection controls count toward the total alone.
+The runtime drains each 16 KiB plaintext
+window into caller storage before reading again. A stalled socket's remaining
+timeout survives advances and excludes time in the caller. This connection
+timeout cannot guarantee progress of an individual stream. A transport, engine
+or protocol failure terminates the set. Valid advances repeat the error. Check
+both per-stream completion and the final zero before treating the set as
+successful. Drop closes unfinished work without draining remaining bodies.
+See [Plan284](../284-http2-streams.md) and the
+[two-request example](../../../examples/http2_streams.align).
 
 ## Signatures
 
@@ -82,7 +132,7 @@ v1 design signatures:
 ```text
 // Client
 cl := http.client()                         // owns a connection pool (Move)
-cl.max_response_body_bytes(limit: i64)      // 0 = whole-body fixed default / streaming no cumulative cap
+cl.max_response_body_bytes(limit: i64)      // 0 = default cap except for uncapped HTTP/1.1 streaming
 cl.get(url: str) -> Result<response, Error>
 cl.post(url: str, body: bytes) -> Result<response, Error>
 cl.request(req: request) -> Result<response, Error>
@@ -1405,7 +1455,7 @@ http_sse_stream -> repeated next(caller_buffer) -> Option<http_sse_event> -> com
 
 | Surface / state | Exact contract |
 |---|---|
-| Construction | `cl.request_stream(req: request) -> Result<http_read_stream, Error>` is the sole streaming request entry point. It requires a bound `client`, consumes and nulls the Move `request`, serializes and sends it once, advances and discards valid non-`101` informational heads, and returns only after the final head is complete and validated. It rejects exact uppercase `CONNECT` before URL, pool, DNS, connect, write, or TLS work. `get_stream` and `post_stream` aliases are not added; callers build the ordinary request explicitly. |
+| Construction | `cl.request_stream(req: request) -> Result<http_read_stream, Error>` is the HTTP/1.1 streaming request entry point. It requires a bound `client`, consumes and nulls the Move `request`, serializes and sends it once, advances and discards valid non-`101` informational heads, and returns only after the final head is complete and validated. It rejects exact uppercase `CONNECT` before URL, pool, DNS, connect, write, or TLS work. `get_stream` and `post_stream` aliases are not added; callers build the ordinary request explicitly. |
 | Effects | `request_stream`, `read`, and `next` are Impure because they can perform network I/O. `sse()` is a Pure ownership-only type transition with no I/O/allocation; `status`, `header`, `last_event_id`, and `retry_ms` are Pure reads of retained memory. No stream type is a parallel element/result or closure/task capture, so a Pure parallel closure cannot acquire, advance, or implicitly release a live stream. |
 | Head and status | A successful stream retains the exact final status line and header bytes. `status()` returns the final `i64`; `header(name)` performs the existing case-insensitive first-match lookup and returns an `Option<str>` view bound to the stream. HTTP status, including 4xx/5xx, remains data. `101`, malformed heads, framing conflicts, and invalid bodyless metadata remain `Error.Invalid`. The constructor performs no body transport read after the final head is recognizable, except that the one 32 KiB read which completes that head may already contain body bytes. |
 | Raw read | `stream.read(out: mut buffer) -> Result<i64, Error>` borrows the stream mutably, sets `out.len` to zero before work, writes at most the existing capacity without growing it, and returns the decoded payload count. A positive result makes exactly those fresh bytes visible through `out.bytes()`; zero means HTTP body completion, never merely “the buffer was full.” A zero-capacity buffer aborts before stream state or I/O changes. Once at least one payload byte is available, the call performs no further transport read, though it may consume already-buffered framing. On `Err`, `out.len` remains zero and no partial bytes are published. |

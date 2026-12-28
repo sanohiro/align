@@ -1335,7 +1335,7 @@ fn xml_inline_array_element(program: &Program, ty: Ty) -> Option<Ty> {
 }
 
 fn http_client_owner_leaf(ty: Ty) -> bool {
-    matches!(ty, Ty::HttpClient | Ty::HttpRequest | Ty::HttpResponse | Ty::DynResponseArray)
+    matches!(ty, Ty::HttpClient | Ty::HttpRequest | Ty::Http2Streams | Ty::HttpResponse | Ty::DynResponseArray)
 }
 
 fn xml_owned_leaf_paths(
@@ -1705,6 +1705,15 @@ pub fn native_owner_mir_contract<'a>(
         Some(ty) if ty == bytes => ty,
         _ => Ty::Error,
     };
+    let stream_observer = |operand, http2| {
+        if http2 {
+            return Ty::Http2Streams;
+        }
+        match xml_operand_base_ty(function, operand) {
+            Some(ty @ (Ty::HttpReadStream | Ty::HttpSseStream)) => ty,
+            _ => Ty::Error,
+        }
+    };
     let request_read = |operand| match xml_operand_base_ty(function, operand) {
         Some(ty @ (Ty::HttpRequestCtx | Ty::HttpRequestView)) => ty,
         _ => Ty::Error,
@@ -2007,19 +2016,34 @@ pub fn native_owner_mir_contract<'a>(
         }
         Rvalue::HttpClientRequest { client, req, out, .. }
         | Rvalue::HttpClientRequestStream { client, req, out } => {
+            use hir::HttpRequestOp;
+            let (receiver, access, output) = match value {
+                Rvalue::HttpClientRequestStream { .. } => (Ty::HttpClient, read, Ty::HttpReadStream),
+                Rvalue::HttpClientRequest { op: HttpRequestOp::OpenHttp2, .. } => (Ty::HttpClient, read, Ty::Http2Streams),
+                Rvalue::HttpClientRequest { op: HttpRequestOp::SubmitHttp2, .. } => (Ty::Http2Streams, write, i64_ty),
+                _ => (Ty::HttpClient, read, Ty::HttpResponse),
+            };
             contract.result = i32_ty;
-            contract.outputs = vec![(
-                *out,
-                if matches!(value, Rvalue::HttpClientRequestStream { .. }) {
-                    Ty::HttpReadStream
-                } else {
-                    Ty::HttpResponse
-                },
-            )];
-            contract.operands = vec![
-                (client, Ty::HttpClient, read),
-                (req, Ty::HttpRequest, consume),
-            ];
+            contract.outputs = vec![(*out, output)];
+            contract.operands = vec![(client, receiver, access), (req, Ty::HttpRequest, consume)];
+        }
+        Rvalue::HttpReadStreamStatus { stream, info } => {
+            let ty = stream_observer(stream, *info != hir::HttpStreamInfo::Status);
+            contract.result = if *info == hir::HttpStreamInfo::Http2Ended { Ty::Bool } else { i64_ty };
+            contract.operands = vec![(stream, ty, read)];
+        }
+        Rvalue::HttpReadStreamHeader { stream, name, out, http2 } => {
+            let ty = stream_observer(stream, *http2);
+            contract.result = i32_ty;
+            contract.outputs = vec![(*out, Ty::Str)];
+            contract.operands = vec![(stream, ty, read), (name, Ty::Str, read)];
+            contract.access = XmlAccessProvenance::Shared;
+        }
+        Rvalue::HttpReadStreamRead { stream, buffer, out, http2 } => {
+            let ty = if *http2 { Ty::Http2Streams } else { Ty::HttpReadStream };
+            contract.result = i32_ty;
+            contract.outputs = vec![(*out, i64_ty)];
+            contract.operands = vec![(stream, ty, write), (buffer, Ty::Buffer, write)];
         }
         Rvalue::HttpTlsClient { views, resume, out } => {
             let valid = views.len() == 5 && views.iter().all(|v| match v {
@@ -7839,19 +7863,6 @@ impl<'a> XmlAccessAnalyzer<'a> {
                 self.check_operand(equation, arena, Ty::ArenaHandle);
                 (*out, XmlAccessProvenance::Shared)
             }
-            Rvalue::HttpReadStreamHeader { stream, name, out } => {
-                if slot_ty != Ty::Str
-                    || xml_operand_base_ty(self.graph.function, stream)
-                        != Some(Ty::HttpReadStream)
-                    || xml_operand_base_ty(self.graph.function, name) != Some(Ty::Str)
-                {
-                    equation.invalid = true;
-                    return;
-                }
-                self.check_operand(equation, stream, Ty::HttpReadStream);
-                self.check_operand(equation, name, Ty::Str);
-                (*out, XmlAccessProvenance::Shared)
-            }
             Rvalue::HttpCtxHeader { ctx, name, out } => {
                 if slot_ty != Ty::Str
                     || xml_operand_base_ty(self.graph.function, ctx) != Some(Ty::HttpHeaders)
@@ -11809,7 +11820,7 @@ fn validate_tagged_program_inner(
                 | Scalar::Child
                 | Scalar::File
                 | Scalar::HttpClient
-                | Scalar::HttpRequest
+                | Scalar::HttpRequest | Scalar::Http2Streams
                 | Scalar::HttpResponse
                 | Scalar::HttpServer
                 | Scalar::HttpRequestCtx
@@ -11975,7 +11986,7 @@ fn validate_tagged_program_inner(
                         | Ty::Command
                         | Ty::RunOutput
                         | Ty::RunBytes
-                        | Ty::HttpRequest
+                        | Ty::HttpRequest | Ty::Http2Streams
                         | Ty::HttpResponse
                         | Ty::HttpClient
                         | Ty::HttpServer

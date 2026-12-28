@@ -1271,14 +1271,32 @@ fn rvalue_str(rv: &Rvalue) -> String {
         Rvalue::HttpClientPost { client, url, body, out } => {
             format!("http_client_post({}, {}, {}, -> _{out})", operand_str(client), operand_str(url), operand_str(body))
         }
-        Rvalue::HttpClientRequest { client, req, out, http2 } => {
-            let op = if *http2 { "http_client_request_http2" } else { "http_client_request" };
-            format!("{op}({}, {}, -> _{out})", operand_str(client), operand_str(req))
+        Rvalue::HttpClientRequest { client, req, out, op } => {
+            let name = match op {
+                hir::HttpRequestOp::Request => "http_client_request",
+                hir::HttpRequestOp::RequestHttp2 => "http_client_request_http2",
+                hir::HttpRequestOp::OpenHttp2 => "http2_open",
+                hir::HttpRequestOp::SubmitHttp2 => "http2_submit",
+            };
+            format!("{name}({}, {}, -> _{out})", operand_str(client), operand_str(req))
         }
         Rvalue::HttpClientRequestStream { client, req, out } => format!("http_client_request_stream({}, {}, -> _{out})", operand_str(client), operand_str(req)),
-        Rvalue::HttpReadStreamStatus { stream } => format!("http_read_stream_status({})", operand_str(stream)),
-        Rvalue::HttpReadStreamHeader { stream, name, out } => format!("http_read_stream_header({}, {}, -> _{out})", operand_str(stream), operand_str(name)),
-        Rvalue::HttpReadStreamRead { stream, buffer, out } => format!("http_read_stream_read({}, {}, -> _{out})", operand_str(stream), operand_str(buffer)),
+        Rvalue::HttpReadStreamStatus { stream, info } => {
+            let name = match info {
+                hir::HttpStreamInfo::Status => "http_read_stream_status",
+                hir::HttpStreamInfo::Http2Status => "http2_status",
+                hir::HttpStreamInfo::Http2Ended => "http2_ended",
+            };
+            format!("{name}({})", operand_str(stream))
+        }
+        Rvalue::HttpReadStreamHeader { stream, name, out, http2 } => {
+            let op = if *http2 { "http2_header" } else { "http_read_stream_header" };
+            format!("{op}({}, {}, -> _{out})", operand_str(stream), operand_str(name))
+        }
+        Rvalue::HttpReadStreamRead { stream, buffer, out, http2 } => {
+            let op = if *http2 { "http2_next" } else { "http_read_stream_read" };
+            format!("{op}({}, {}, -> _{out})", operand_str(stream), operand_str(buffer))
+        }
         Rvalue::HttpReadStreamSse { stream } => {
             format!("http_read_stream_sse({})", operand_str(stream))
         }

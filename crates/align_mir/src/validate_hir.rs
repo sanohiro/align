@@ -1732,7 +1732,7 @@ impl<'a> PlacementValidator<'a> {
             Scalar::Int(integer) => valid_int(integer.bits),
             Scalar::Float(float) => valid_float(float.bits),
             Scalar::Raw | Scalar::Bool | Scalar::Char | Scalar::Str | Scalar::String
-            | Scalar::HttpClient | Scalar::HttpRequest | Scalar::HttpResponse => true,
+            | Scalar::HttpClient | Scalar::HttpRequest | Scalar::Http2Streams | Scalar::HttpResponse => true,
             Scalar::DynArray(element) => valid_prim(element),
             Scalar::DynStructArray(id) => self.dynamic_struct_array_ok(id),
             Scalar::Resource(id) | Scalar::ResourceRef(id) => {
@@ -1891,7 +1891,7 @@ impl<'a> PlacementValidator<'a> {
             | Scalar::UdpSocket
             | Scalar::Child
             | Scalar::HttpClient
-            | Scalar::HttpRequest
+            | Scalar::HttpRequest | Scalar::Http2Streams
             | Scalar::HttpResponse
             | Scalar::HttpServer
             | Scalar::HttpRequestCtx
@@ -1942,7 +1942,7 @@ impl<'a> PlacementValidator<'a> {
             Scalar::Enum(id) => self.program.enums.get(id as usize).is_some(),
             Scalar::Fn(id) => self.program.fn_types.get(id as usize).is_some(),
             Scalar::HttpClient
-            | Scalar::HttpRequest
+            | Scalar::HttpRequest | Scalar::Http2Streams
             | Scalar::HttpResponse
             | Scalar::ResponseBuilder
             | Scalar::Logger
@@ -2096,7 +2096,7 @@ impl<'a> PlacementValidator<'a> {
             | Ty::Child
             | Ty::File
             | Ty::HttpClient
-            | Ty::HttpRequest
+            | Ty::HttpRequest | Ty::Http2Streams
             | Ty::HttpResponse
             | Ty::HttpServer
             | Ty::HttpRequestCtx
@@ -2603,7 +2603,7 @@ impl<'a> Validator<'a> {
             | Ty::Command
             | Ty::RunOutput
             | Ty::RunBytes
-            | Ty::HttpRequest
+            | Ty::HttpRequest | Ty::Http2Streams
             | Ty::HttpResponse
             | Ty::HttpClient
             | Ty::HttpServer
@@ -2677,7 +2677,7 @@ impl<'a> Validator<'a> {
             | Scalar::Child
             | Scalar::File
             | Scalar::HttpClient
-            | Scalar::HttpRequest
+            | Scalar::HttpRequest | Scalar::Http2Streams
             | Scalar::HttpResponse
             | Scalar::HttpServer
             | Scalar::HttpRequestCtx
@@ -3711,7 +3711,7 @@ impl<'a> BodyValidator<'a> {
             | Ty::Command
             | Ty::RunOutput
             | Ty::RunBytes
-            | Ty::HttpRequest
+            | Ty::HttpRequest | Ty::Http2Streams
             | Ty::HttpResponse
             | Ty::HttpClient
             | Ty::HttpServer
@@ -4033,7 +4033,7 @@ impl<'a> BodyValidator<'a> {
             | Scalar::UdpSocket
             | Scalar::Child
             | Scalar::HttpClient
-            | Scalar::HttpRequest
+            | Scalar::HttpRequest | Scalar::Http2Streams
             | Scalar::HttpResponse
             | Scalar::HttpServer
             | Scalar::HttpRequestCtx
@@ -10236,11 +10236,16 @@ impl<'a> BodyValidator<'a> {
                     && byte_view(body.ty))
                     .then(|| result(Ty::HttpResponse, &[client, url, body]))?
             }
-            hir::ExprKind::HttpClientRequest { client, req, .. } => {
-                (local(client, Ty::HttpClient)
-                    && client.ty == Ty::HttpClient
-                    && req.ty == Ty::HttpRequest)
-                    .then(|| result(Ty::HttpResponse, &[client, req]))?
+            hir::ExprKind::HttpClientRequest { client, req, op } => {
+                use hir::HttpRequestOp;
+                let (receiver, output) = match op {
+                    HttpRequestOp::SubmitHttp2 => (Ty::Http2Streams, i64),
+                    HttpRequestOp::OpenHttp2 => (Ty::HttpClient, Ty::Http2Streams),
+                    HttpRequestOp::Request | HttpRequestOp::RequestHttp2 => (Ty::HttpClient, Ty::HttpResponse),
+                };
+                (local(client, receiver) && client.ty == receiver && req.ty == Ty::HttpRequest
+                    && (receiver != Ty::Http2Streams || self.exclusive_handle_place(context, client, receiver)))
+                    .then(|| result(output, &[client, req]))?
             }
             hir::ExprKind::HttpClientRequestStream { client, req } => {
                 (local(client, Ty::HttpClient)
@@ -10248,20 +10253,25 @@ impl<'a> BodyValidator<'a> {
                     && req.ty == Ty::HttpRequest)
                     .then(|| result(Ty::HttpReadStream, &[client, req]))?
             }
-            hir::ExprKind::HttpReadStreamStatus { stream } => {
-                (matches!(stream.ty, Ty::HttpReadStream | Ty::HttpSseStream)
-                    && local(stream, stream.ty))
-                    .then(|| strict(i64, &[stream]))?
+            hir::ExprKind::HttpReadStreamStatus { stream, info } => {
+                use hir::HttpStreamInfo;
+                let output = match info {
+                    HttpStreamInfo::Status if matches!(stream.ty, Ty::HttpReadStream | Ty::HttpSseStream) => i64,
+                    HttpStreamInfo::Http2Status if stream.ty == Ty::Http2Streams => i64,
+                    HttpStreamInfo::Http2Ended if stream.ty == Ty::Http2Streams => Ty::Bool,
+                    _ => return None,
+                };
+                local(stream, stream.ty).then(|| strict(output, &[stream]))?
             }
             hir::ExprKind::HttpReadStreamHeader { stream, name } => {
-                (matches!(stream.ty, Ty::HttpReadStream | Ty::HttpSseStream)
+                (matches!(stream.ty, Ty::HttpReadStream | Ty::HttpSseStream | Ty::Http2Streams)
                     && local(stream, stream.ty)
                     && name.ty == Ty::Str)
                     .then(|| strict(Ty::Option(Scalar::Str), &[stream, name]))?
             }
             hir::ExprKind::HttpReadStreamRead { stream, buffer } => {
-                (self.exclusive_handle_place(context, stream, Ty::HttpReadStream)
-                    && stream.ty == Ty::HttpReadStream
+                (matches!(stream.ty, Ty::HttpReadStream | Ty::Http2Streams)
+                    && self.exclusive_handle_place(context, stream, stream.ty)
                     && mutable_local(buffer, Ty::Buffer)
                     && buffer.ty == Ty::Buffer)
                     .then(|| result(i64, &[stream, buffer]))?
@@ -10674,7 +10684,7 @@ impl<'a> BodyValidator<'a> {
             | Ty::Command
             | Ty::RunOutput
             | Ty::RunBytes
-            | Ty::HttpRequest
+            | Ty::HttpRequest | Ty::Http2Streams
             | Ty::HttpResponse
             | Ty::HttpClient
             | Ty::HttpServer

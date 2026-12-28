@@ -13,6 +13,23 @@ use align_span::Span;
 /// Identifier of a local variable (and its memory slot) within a function body.
 pub type LocalId = u32;
 
+/// One request-consuming call. The selector fixes the exact receiver and output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub enum HttpRequestOp {
+    Request,
+    RequestHttp2,
+    OpenHttp2,
+    SubmitHttp2,
+}
+
+/// Multiplexed streams also report the terminal event for the current stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub enum HttpStreamInfo {
+    Status,
+    Http2Status,
+    Http2Ended,
+}
+
 /// One explicitly arena-materialized level of a JSON document.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum JsonDocCollection {
@@ -2408,19 +2425,17 @@ pub enum ExprKind {
     /// connection, yielding `Result<response, Error>`. `cl` is a bound local (borrowed); `url` is a
     /// borrowed `str`; `body` is a borrowed byte view (`str` / owned `string` / `slice<u8>`). **Impure**.
     HttpClientPost { client: Box<Expr>, url: Box<Expr>, body: Box<Expr> },
-    /// `cl.request(req)` — perform the fully-built request `req` over a fresh connection, yielding
-    /// `Result<response, Error>`. `cl` is a bound local (borrowed); `req` is a
-    /// [`crate::Ty::HttpRequest`] **consumed** (moved into the call — the runtime frees it). **Impure**.
-    HttpClientRequest { client: Box<Expr>, req: Box<Expr>, http2: bool },
+    /// Consume a request for a whole response, new HTTP/2 connection or additional stream.
+    HttpClientRequest { client: Box<Expr>, req: Box<Expr>, op: HttpRequestOp },
     /// `cl.request_stream(req)` — consume the request, complete and validate the final response
     /// head, and return a dependent raw body stream tied to `client`. Impure network I/O.
     HttpClientRequestStream { client: Box<Expr>, req: Box<Expr> },
-    /// `stream.status()` — final response status retained by the stream. Pure.
-    HttpReadStreamStatus { stream: Box<Expr> },
-    /// `stream.header(name)` — final response header view tied to the stream. Pure.
+    /// `stream.status()` — final response status or end marker. HTTP/2 observes the current event.
+    HttpReadStreamStatus { stream: Box<Expr>, info: HttpStreamInfo },
+    /// `stream.header(name)` — final response header view tied to the stream. HTTP/2 observes the current event.
     HttpReadStreamHeader { stream: Box<Expr>, name: Box<Expr> },
     /// `stream.read(out)` — de-frame one caller-buffered body window. The stream and output buffer
-    /// are both mutably borrowed; the result is a byte count or transport/framing error. Impure.
+    /// are both mutably borrowed; the result is a byte count, HTTP/2 stream ID or error. Impure.
     HttpReadStreamRead { stream: Box<Expr>, buffer: Box<Expr> },
     /// `stream.sse()` — Pure consuming ownership transition over the identical runtime handle.
     HttpReadStreamSse {

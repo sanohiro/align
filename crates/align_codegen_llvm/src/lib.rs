@@ -7662,7 +7662,7 @@ fn tagged_child(payload: Scalar) -> Option<u32> {
         | Scalar::Child
         | Scalar::File
         | Scalar::HttpClient
-        | Scalar::HttpRequest
+        | Scalar::HttpRequest | Scalar::Http2Streams
         | Scalar::HttpResponse
         | Scalar::HttpServer
         | Scalar::HttpRequestCtx
@@ -8435,7 +8435,7 @@ fn scalar_bytes(s: Scalar) -> u64 {
         Scalar::File => unreachable!("a file handle is not a box/array payload"),
         Scalar::CliParsed => unreachable!("a cli parsed handle is not a box/array payload"),
         // Source formation rejects handle collections; malformed MIR sizing stays total.
-        Scalar::HttpClient | Scalar::HttpRequest | Scalar::HttpResponse => 8,
+        Scalar::HttpClient | Scalar::HttpRequest | Scalar::Http2Streams | Scalar::HttpResponse => 8,
         Scalar::HttpServer => unreachable!("an http_server handle is not a box/array payload"),
         Scalar::HttpRequestCtx => unreachable!("an http_request_ctx handle is not a box/array payload"),
         Scalar::ResponseBuilder => unreachable!("a response_builder handle is not a box/array payload"),
@@ -8560,6 +8560,7 @@ fn handle_free_key(ty: Ty) -> Option<RuntimeKey> {
         Ty::RunOutput => RuntimeKey::RunOutputFree,
         Ty::RunBytes => RuntimeKey::RunBytesFree,
         Ty::HttpRequest => RuntimeKey::HttpRequestFree,
+        Ty::Http2Streams => RuntimeKey::Http2Free,
         Ty::HttpResponse => RuntimeKey::HttpRespFree,
         Ty::HttpClient => RuntimeKey::HttpClientFree,
         Ty::HttpServer => RuntimeKey::HttpServerFree,
@@ -19040,16 +19041,26 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     .map_err(|e| self.err(e))?
                     .try_as_basic_value().basic().expect("http_client_post returns i32 status")
             }
-            Rvalue::HttpClientRequest { client, req, out, http2 } => {
-                let key = if *http2 { RuntimeKey::HttpClientRequestHttp2 } else { RuntimeKey::HttpClientRequest };
+            Rvalue::HttpClientRequest { client, req, out, op } => {
+                use align_sema::hir::HttpRequestOp;
+                let key = match op {
+                    HttpRequestOp::Request => RuntimeKey::HttpClientRequest,
+                    HttpRequestOp::RequestHttp2 => RuntimeKey::HttpClientRequestHttp2,
+                    HttpRequestOp::OpenHttp2 => RuntimeKey::Http2Open,
+                    HttpRequestOp::SubmitHttp2 => RuntimeKey::Http2Submit,
+                };
                 let c = self.operand(client)?.into_pointer_value();
                 let r = self.operand(req)?.into_pointer_value();
                 let out_ptr = self.slots[out];
-                self.builder.build_store(out_ptr, self.ctx.ptr_type(AddressSpace::default()).const_null()).map_err(|e| self.err(e))?;
+                if *op == HttpRequestOp::SubmitHttp2 {
+                    self.builder.build_store(out_ptr, self.ctx.i64_type().const_zero()).map_err(|e| self.err(e))?;
+                } else {
+                    self.builder.build_store(out_ptr, self.ctx.ptr_type(AddressSpace::default()).const_null()).map_err(|e| self.err(e))?;
+                }
                 self.builder
                     .build_call(self.runtime(key), &[c.into(), r.into(), out_ptr.into()], "httpreqcall")
                     .map_err(|e| self.err(e))?
-                    .try_as_basic_value().basic().expect("http_client_request returns i32 status")
+                    .try_as_basic_value().basic().ok_or_else(|| self.err("HTTP request returned no status"))?
             }
             Rvalue::HttpClientRequestStream { client, req, out } => {
                 let c = self.operand(client)?.into_pointer_value();
@@ -19063,34 +19074,49 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     .basic()
                     .ok_or_else(|| self.err("http_client_request_stream returned no status value"))?
             }
-            Rvalue::HttpReadStreamStatus { stream } => {
+            Rvalue::HttpReadStreamStatus { stream, info } => {
+                use align_sema::hir::HttpStreamInfo;
+                let key = match info {
+                    HttpStreamInfo::Status => RuntimeKey::HttpReadStreamStatus,
+                    HttpStreamInfo::Http2Status => RuntimeKey::Http2Status,
+                    HttpStreamInfo::Http2Ended => RuntimeKey::Http2Ended,
+                };
                 let stream = self.operand(stream)?.into_pointer_value();
-                self.builder
-                    .build_call(self.runtime(RuntimeKey::HttpReadStreamStatus), &[stream.into()], "httpreadstatus")
+                let result = self.builder
+                    .build_call(self.runtime(key), &[stream.into()], "httpreadstatus")
                     .map_err(|e| self.err(e))?
                     .try_as_basic_value()
                     .basic()
-                    .ok_or_else(|| self.err("http_read_stream_status returned no value"))?
+                    .ok_or_else(|| self.err("stream observation returned no value"))?;
+                if *info == HttpStreamInfo::Http2Ended {
+                    self.builder.build_int_compare(
+                        IntPredicate::NE, result.into_int_value(), self.ctx.i32_type().const_zero(), "http2ended",
+                    ).map_err(|e| self.err(e))?.into()
+                } else {
+                    result
+                }
             }
-            Rvalue::HttpReadStreamHeader { stream, name, out } => {
+            Rvalue::HttpReadStreamHeader { stream, name, out, http2 } => {
+                let key = if *http2 { RuntimeKey::Http2Header } else { RuntimeKey::HttpReadStreamHeader };
                 let stream = self.operand(stream)?.into_pointer_value();
                 let out_ptr = self.slots[out];
                 self.builder.build_store(out_ptr, slice_struct_type(self.ctx).const_zero()).map_err(|e| self.err(e))?;
                 let (np, nl) = self.split_str(name)?;
                 self.builder
-                    .build_call(self.runtime(RuntimeKey::HttpReadStreamHeader), &[stream.into(), np.into(), nl.into(), out_ptr.into()], "httpreadheader")
+                    .build_call(self.runtime(key), &[stream.into(), np.into(), nl.into(), out_ptr.into()], "httpreadheader")
                     .map_err(|e| self.err(e))?
                     .try_as_basic_value()
                     .basic()
                     .ok_or_else(|| self.err("http_read_stream_header returned no presence value"))?
             }
-            Rvalue::HttpReadStreamRead { stream, buffer, out } => {
+            Rvalue::HttpReadStreamRead { stream, buffer, out, http2 } => {
+                let key = if *http2 { RuntimeKey::Http2Next } else { RuntimeKey::HttpReadStreamRead };
                 let stream = self.operand(stream)?.into_pointer_value();
                 let buffer = self.operand(buffer)?.into_pointer_value();
                 let out_ptr = self.slots[out];
                 self.builder.build_store(out_ptr, self.ctx.i64_type().const_zero()).map_err(|e| self.err(e))?;
                 self.builder
-                    .build_call(self.runtime(RuntimeKey::HttpReadStreamRead), &[stream.into(), buffer.into(), out_ptr.into()], "httpread")
+                    .build_call(self.runtime(key), &[stream.into(), buffer.into(), out_ptr.into()], "httpread")
                     .map_err(|e| self.err(e))?
                     .try_as_basic_value()
                     .basic()
@@ -33150,7 +33176,7 @@ fn main() -> i32 = 0
 
     #[test]
     fn http_mixed_carriers_preserve_recursive_ownership_proof() {
-        for owner in ["http_client", "http_request", "http_response"] {
+        for owner in ["http_client", "http_request", "http_response", "http2_streams"] {
             for carrier in [
                 owner.to_owned(),
                 "Mixed".into(),
@@ -33229,8 +33255,8 @@ fn main() -> i32 = 0
                 }
             }
         }
-        for target in [Ty::HttpClient, Ty::HttpRequest, Ty::HttpResponse] {
-            for source in [Ty::Raw, Ty::HttpClient, Ty::HttpRequest, Ty::HttpResponse] {
+        for target in [Ty::HttpClient, Ty::HttpRequest, Ty::Http2Streams, Ty::HttpResponse] {
+            for source in [Ty::Raw, Ty::HttpClient, Ty::HttpRequest, Ty::Http2Streams, Ty::HttpResponse] {
                 if target == source {
                     continue;
                 }
@@ -33266,6 +33292,7 @@ fn main() -> i32 = 0
         for owner in [
             Ty::HttpClient,
             Ty::HttpRequest,
+            Ty::Http2Streams,
             Ty::HttpResponse,
             Ty::DynResponseArray,
         ] {
@@ -33314,7 +33341,7 @@ fn main() -> i32 = 0
         }
         // Specialized aggregate decoders must obey the same selected-leaf boundary as the
         // generic native-out fallback; nominally valid record metadata is not an HTTP producer.
-        for owner in ["http_client", "http_request", "http_response"] {
+        for owner in ["http_client", "http_request", "http_response", "http2_streams"] {
             let mut program = mir(&format!(
                 "Record {{ owner: {owner} }}\nfn fabricate(value: Record) -> Record = value\nfn main() -> i32 = 0\n"
             ));
@@ -33363,6 +33390,7 @@ fn main() -> i32 = 0
         for (name, symbol) in [
             ("http_client", "align_rt_http_client_free"),
             ("http_request", "align_rt_http_request_free"),
+            ("http2_streams", "align_rt_http2_free"),
             ("http_response", "align_rt_http_resp_free"),
         ] {
             for shape in [
@@ -34203,6 +34231,12 @@ fn main() -> i32 = 0
                  fn get(borrow client: http_client) -> Result<http_response, Error> = client.get(\"http://example.com\")\n\
                  fn post(borrow client: http_client) -> Result<http_response, Error> = client.post(\"http://example.com\", \"x\")\n\
                  fn stream(borrow client: http_client, req: http_request) -> Result<http_read_stream, Error> = client.request_stream(req)\n\
+                 fn multiplex(borrow client: http_client, req: http_request) -> Result<http2_streams, Error> = client.request_stream_http2(req)\n\
+                 fn queue(borrow mut streams: http2_streams, req: http_request) -> Result<i64, Error> = streams.submit(req)\n\
+                 fn advance(borrow mut streams: http2_streams, borrow mut out: buffer) -> Result<i64, Error> = streams.next(out)\n\
+                 fn code(borrow streams: http2_streams) -> i64 = streams.status()\n\
+                 fn ended(borrow streams: http2_streams) -> bool = streams.ended()\n\
+                 fn field(borrow streams: http2_streams) -> Option<str> = streams.header(\"x\")\n\
                  fn batch(borrow client: http_client, urls: slice<str>) -> Result<array<http_response>, Error> = client.get_many(urls, 2)\n\
                  fn configure(borrow mut client: http_client) { client.timeout(1) }\n\
                  fn prepare(borrow mut request: http_request) { request.body(\"x\") }\n\
@@ -34221,7 +34255,7 @@ fn main() -> i32 = 0
                 };
                 operations += 1;
                 let mut wrong_result = base.clone();
-                wrong_result.fns[index].value_tys[*value as usize] = Ty::Bool;
+                wrong_result.fns[index].value_tys[*value as usize] = if contract.result == Ty::Bool { Ty::Str } else { Ty::Bool };
                 assert_xml_producer_rejected(
                     &wrong_result,
                     &format!("{} native result", function.name),
@@ -34252,16 +34286,34 @@ fn main() -> i32 = 0
             }
         }
         assert_eq!(
-            operations, 17,
+            operations, 23,
             "every client-family native row needs a malformed control"
         );
+        for name in ["multiplex", "queue", "advance", "code", "ended", "field"] {
+            let mut bad = base.clone();
+            let index = xml_test_function(&base, name);
+            let mut changed = false;
+            for statement in bad.fns[index].blocks.iter_mut().flat_map(|b| &mut b.stmts) {
+                let Stmt::Let(_, op) = statement else { continue };
+                match op {
+                    Rvalue::HttpClientRequest { op, .. } => *op = align_sema::hir::HttpRequestOp::RequestHttp2,
+                    Rvalue::HttpReadStreamStatus { info, .. } => *info = align_sema::hir::HttpStreamInfo::Status,
+                    Rvalue::HttpReadStreamRead { http2, .. } | Rvalue::HttpReadStreamHeader { http2, .. } => *http2 = false,
+                    _ => continue,
+                }
+                changed = true;
+            }
+            assert!(changed);
+            assert_xml_producer_rejected(&bad, name);
+        }
         for (name, expected) in [
             ("configure", Ty::HttpClient),
             ("prepare", Ty::HttpRequest),
             ("inspect", Ty::HttpResponse),
+            ("code", Ty::Http2Streams),
         ] {
             let index = xml_test_function(&base, name);
-            for sibling in [Ty::HttpClient, Ty::HttpRequest, Ty::HttpResponse, Ty::Raw] {
+            for sibling in [Ty::HttpClient, Ty::HttpRequest, Ty::Http2Streams, Ty::HttpResponse, Ty::Raw] {
                 if sibling == expected {
                     continue;
                 }
@@ -34274,7 +34326,7 @@ fn main() -> i32 = 0
                 );
             }
         }
-        for (name, parameter) in [("configure", 0), ("prepare", 0), ("send", 1)] {
+        for (name, parameter) in [("configure", 0), ("prepare", 0), ("send", 1), ("queue", 0), ("queue", 1), ("advance", 0), ("advance", 1)] {
             let index = xml_test_function(&base, name);
             let mut malformed = base.clone();
             malformed.fns[index].param_modes[parameter] = align_ast::ParamMode::Borrow;
@@ -35223,6 +35275,7 @@ fn main() -> i32 = 0
             (
                 "http.read_stream.header",
                 Rvalue::HttpReadStreamHeader {
+                    http2: false,
                     stream: Operand::Arg(0),
                     name: Operand::Arg(1),
                     out: 2,

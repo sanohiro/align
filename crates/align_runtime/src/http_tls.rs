@@ -20,7 +20,7 @@ const MAX_ORIGIN: usize = 268;
 const MAX_KEY: usize = 64 << 10;
 
 #[derive(Eq, PartialEq)]
-struct Origin {
+pub(super) struct Origin {
     host: String,
     port: i64,
 }
@@ -37,7 +37,7 @@ pub(super) struct Policy {
 }
 
 impl Origin {
-    fn parse(authority: &str, scheme: HttpScheme) -> Result<Self, i32> {
+    pub(super) fn parse(authority: &str, scheme: HttpScheme) -> Result<Self, i32> {
         let default = if scheme == HttpScheme::Https { 443 } else { 80 };
         let (host, port) = http_split_authority(authority, default).ok_or(AL_INVALID)?;
         let bracketed = authority.starts_with('[');
@@ -97,10 +97,6 @@ impl Origin {
             port,
         })
     }
-}
-
-pub(super) fn validate_authority(authority: &str) -> Result<(), i32> {
-    Origin::parse(authority, HttpScheme::Https).map(|_| ())
 }
 
 pub(super) fn destination<'a>(
