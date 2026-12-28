@@ -1,10 +1,10 @@
 # Block copies for large records
 
 Lowering moves a record with one aggregate load and one aggregate store.
-LLVM's first pass over a function splits that pair into one load, insert,
-extract and store per scalar. Its block-copy pass runs later and no longer
-sees a pair. The cost is worst for long inline arrays: a function that only
-returns its 2,056-byte argument took 7.4 s to compile and 96 KB of code.
+LLVM splits such a pair into its scalars, and its block-copy pass runs too
+late to see it. The cost follows the number of scalars and is worst for long
+inline arrays: a function that only returns its argument, an `i64` and 2,048
+bytes, took 7.4 s to compile and 96 KB of code.
 Records that hold several fixed columns and return by value have this shape.
 
 After the return and parameter transport has settled
@@ -26,8 +26,8 @@ Otherwise emit `memmove`: a load and store pair may overlap.
 
 | Boundary | Rule and owner |
 | --- | --- |
-| Value semantics | The copy reads the source at the store. Every write, call and restart of the source slot in between refuses. Owners `large_aggregate_copies_become_block_copies_only_when_the_source_is_unchanged` and `struct_by_value::long_records_keep_value_semantics`, on both sides of the size limit. |
-| Result transport | A call still completes its own storage first and writes a destination directly only under the Plan 71 proof. Owner `target_mismatch_and_nonlocal_materialization_do_not_guess`. |
+| Value semantics | The copy reads the source at the store. Any write between, any call that may write or not return, and any restart of the source slot refuses. Owners `large_aggregate_copies_become_block_copies_only_when_the_source_is_unchanged` and `struct_by_value::long_records_keep_value_semantics`, on both sides of the size limit. |
+| Result transport | Transport keeps the [Plan 67](67-caller-result-placement-plan.md) proof and the separate result storage. This rule may then copy that storage to a destination as a block, and LLVM may forward it under its own alias proof. Owner `target_mismatch_and_nonlocal_materialization_do_not_guess`. |
 | Ownership and control | No change to MIR, moves, nulling, Drop, evaluation order, layout or ABI. |
 | Refusal | An unmatched pair keeps its load and store. |
 
@@ -38,8 +38,8 @@ runtime LTO off. The baseline is this branch before the change.
 
 | Object | Compile before | after | Text before | after |
 | --- | ---: | ---: | ---: | ---: |
-| return a 2,056-byte argument | 7.37 s | 0.47 s | 96,480 | 112 |
-| return an 8,200-byte argument | 2.67 s | 0.03 s | 37,064 | 120 |
+| return a 2,056-byte argument, 2,049 scalars | 7.37 s | 0.47 s | 96,480 | 112 |
+| return an 8,200-byte argument, 1,025 scalars | 2.67 s | 0.03 s | 37,064 | 120 |
 | four 72-word columns filled, returned, read | 0.29 s | 0.05 s | 2,560 | 696 |
 | align-media `vace` | | | 160,040 | 155,664 |
 | align-llm `safetensors` | | | 96,532 | 92,156 |

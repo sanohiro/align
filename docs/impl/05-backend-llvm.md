@@ -85,6 +85,8 @@ original SSA aggregate; a sole adjacent whole-local store becomes a full-size
 memcpy. Ordinary LLVM alias analysis and MemCpyOpt can then forward the final
 local's address into the call. Observable old-destination reads retain the
 separate temporary. Source ownership and effect inference are unchanged.
+A remaining load and store pair may still become a block copy
+([Plan 377](377-large-record-copies.md)).
 [Plan 67](67-caller-result-placement-plan.md) owns classification, lifetime,
 native ABI equivalence and the acceptance matrix.
 

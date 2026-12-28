@@ -134,6 +134,8 @@ silently choose a different LLVM function type at an indirect use.
    replacement, multiple uses or an uncertain size, retain the general result
    load and original stores. This is an optimization eligibility rule, not a
    restriction on accepted programs. Existing by-value isolation stays intact.
+   [Plan 377](377-large-record-copies.md) later turns a large remaining pair
+   into a block copy, for program and native calls alike.
 4. The original optimizer order remains `default<O*>`. The paired memcpy
    experiment succeeds without a custom pass pipeline. Verify LLVM both after
    lowering and after any runtime module merge as today. O0 keeps correct

@@ -870,6 +870,24 @@ entry:
   call void @llvm.lifetime.end.p0(ptr %slot)
   call void @llvm.lifetime.start.p0(ptr %slot)
   store %Big %v, ptr %to, align 8", None),
+            ("source_starts", "%Big", "%v = load %Big, ptr %slot, align 8
+  call void @llvm.lifetime.start.p0(ptr %slot)
+  store %Big %v, ptr %to, align 8", None),
+            ("source_ends_twice", "%Big", "call void @fill(ptr %slot)
+  %v = load %Big, ptr %slot, align 8
+  call void @llvm.lifetime.end.p0(ptr %slot)
+  call void @llvm.lifetime.end.p0(ptr %slot)
+  store %Big %v, ptr %to, align 8", None),
+            ("unknown_source", "%Big", "%p = load ptr, ptr %from, align 8
+  %v = load %Big, ptr %p, align 8
+  call void @llvm.lifetime.end.p0(ptr %slot)
+  store %Big %v, ptr %to, align 8", None),
+            ("array_slot", "%Big", "%many = alloca %Big, i32 2, align 8
+  call void @fill(ptr %many)
+  %part = getelementptr i8, ptr %many, i64 8
+  %v = load %Big, ptr %part, align 8
+  store %Big %v, ptr %many, align 8
+  call void @fill(ptr %many)", Some("memmove")),
             ("source_changes", "%Big", "%v = load %Big, ptr %from, align 8
   store i64 7, ptr %from, align 8
   store %Big %v, ptr %to, align 8", None),

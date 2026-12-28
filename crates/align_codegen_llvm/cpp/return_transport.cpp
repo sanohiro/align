@@ -942,9 +942,9 @@ bool splitTaggedResultLoads(Module &M, std::string &Error) {
   return true;
 }
 
-// LLVM splits a load and store of an aggregate into its scalars before it looks
-// for block copies. Compile time and code then grow faster than the size.
-// Emit the block copy here when the load has no other use.
+// LLVM splits a load and store of an aggregate into its scalars. Long inline
+// arrays then cost a lot of compile time and code. Emit a block copy here when
+// the load has no other use.
 void copyLargeAggregates(Module &M) {
   const DataLayout &DL = M.getDataLayout();
   for (Function &F : M) for (BasicBlock &B : F)
