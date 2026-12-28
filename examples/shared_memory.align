@@ -1,15 +1,22 @@
 import std.process
 import std.shm
 
-// Parent publishes "ping". The child replies only if that same version is current.
+// The child checks the mapped bytes without making a private copy.
+fn ping_version(bytes: slice<u8>, version: i64) -> i64 {
+  message := bytes.as_str() else { return -1 }
+  if message == "ping" { version } else { -1 }
+}
+
+fn change_vowel(borrow mut vowel: slice<u8>) {
+  vowel[0] = 111 // ASCII 'o'
+}
+
 fn reply(name: str) -> Result<(), Error> {
   region := shm.open(name)?
-  zero: u8 := 0
-  mut bytes := [zero, zero, zero, zero]
-  version := region.read_into(0, bytes)?
-  message := bytes[..].as_str() else { return Err(Error.Invalid) }
-  if message != "ping" || version != 1 { return Err(Error.Invalid) }
-  region.write(0, version, "pong")?
+  version := region.inspect(0, 4, ping_version)?
+  if version != 1 { return Err(Error.Invalid) }
+  // Publish only if the generation seen by inspect is still current.
+  region.edit(1, 1, version, change_vowel)?
   Ok(())
 }
 

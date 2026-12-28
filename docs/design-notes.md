@@ -2656,6 +2656,11 @@ A borrowed byte pointer, bit offset and logical length let a four-word expert ma
 ## Shared memory across local processes
 
 A foreign writer could invalidate a borrowed UTF-8 view or mutate a value
-under a Pure operation. [Plan 280](impl/280-shared-memory.md) keeps the
-mapping private. Explicit copies share one nonblocking generation check.
-A fixed-size System V attachment also prevents truncation during access.
+under a Pure operation. [Plan 280](impl/280-shared-memory.md) pins
+the fixed-size System V attachment against truncation and serializes all
+payload access by cooperating peers. [Scoped windows](impl/283-shared-memory-windows.md)
+extend this same exclusion through a synchronous action. Ordinary Align
+parameter modes and scalar-only results bound the loan to the call.
+An edit publishes even after an early return. Rollback would require a
+second payload or an undo log. Explicit copies remain useful when a
+snapshot must survive release or a slow operation would block peers.

@@ -245,6 +245,8 @@ pub enum ProcessLiveKind {
     ShmLen,
     ShmGeneration,
     ShmReadInto,
+    ShmInspect,
+    ShmEdit,
     ShmWrite,
     ShmUnlink,
     MemoryNew,
@@ -267,6 +269,7 @@ pub enum Input {
     Integer,
     Bool,
     OutBytes,
+    Window(WindowAction),
     Readiness,
     Signal,
     SignalSet,
@@ -275,6 +278,39 @@ pub enum Input {
     Argv,
     Text,
 }
+/// Only these ordinary Align callables may borrow a window under the region lock.
+/// The result and captures cannot carry the borrowed descriptor out of the call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowAction {
+    Inspect,
+    Edit,
+}
+
+impl WindowAction {
+    pub fn accepts(
+        self,
+        params: &[(align_ast::ParamMode, Scalar)],
+        ret: Ty,
+        cleanup: hir::ReturnCleanupAbi,
+    ) -> bool {
+        use align_ast::ParamMode::{BorrowMut, ByValue};
+        let window = Scalar::Slice(crate::PrimScalar::Int(IntTy { bits: 8, signed: false }));
+        let integer = IntTy { bits: 64, signed: true };
+        cleanup == hir::ReturnCleanupAbi::None && match self {
+            Self::Inspect => params == [(ByValue, window), (ByValue, Scalar::Int(integer))]
+                && ret == Ty::Int(integer),
+            Self::Edit => params == [(BorrowMut, window)] && ret == Ty::Unit,
+        }
+    }
+
+    pub fn accepts_hir(self, ty: Ty, types: &[hir::FnTy]) -> bool {
+        let Ty::Fn(id) = ty else { return false };
+        types.get(id as usize).is_some_and(|sig| {
+            self.accepts(&sig.params, sig.ret, sig.return_cleanup)
+        })
+    }
+}
+
 impl ProcessLiveKind {
     pub fn shm_constructor(self) -> bool {
         matches!(self, Self::ShmCreate | Self::ShmOpen)
@@ -288,7 +324,7 @@ impl ProcessLiveKind {
     pub fn module(self) -> &'static str {
         match self {
             Self::ShmCreate | Self::ShmOpen | Self::ShmLen | Self::ShmGeneration
-            | Self::ShmReadInto | Self::ShmWrite | Self::ShmUnlink => "std.shm",
+            | Self::ShmReadInto | Self::ShmInspect | Self::ShmEdit | Self::ShmWrite | Self::ShmUnlink => "std.shm",
             Self::MemoryNew
             | Self::MemoryWrite
             | Self::MemorySeal
@@ -335,6 +371,8 @@ impl ProcessLiveKind {
             Self::ShmCreate => &[Text, Integer],
             Self::ShmOpen => &[Text],
             Self::ShmLen | Self::ShmGeneration | Self::ShmUnlink => &[Owner(Ty::ShmRegion)],
+            Self::ShmInspect => &[Owner(Ty::ShmRegion), Integer, Integer, Window(WindowAction::Inspect)],
+            Self::ShmEdit => &[Owner(Ty::ShmRegion), Integer, Integer, Integer, Window(WindowAction::Edit)],
             Self::ShmReadInto => &[Owner(Ty::ShmRegion), Integer, OutBytes],
             Self::ShmWrite => &[Owner(Ty::ShmRegion), Integer, Integer, Bytes],
             Self::MemoryNew => &[MemoryKind, Integer],
@@ -399,6 +437,7 @@ impl ProcessLiveKind {
                 | Self::ScopeReap
                 | Self::ScopeRelease
                 | Self::ShmWrite
+                | Self::ShmEdit
                 | Self::ShmUnlink
 
         )
@@ -449,6 +488,8 @@ impl ProcessLiveKind {
             (Ty::ProcessSignalSubscription, "close") => Self::SignalClose,
             (Ty::ShmRegion, "len") => Self::ShmLen,
             (Ty::ShmRegion, "generation") => Self::ShmGeneration,
+            (Ty::ShmRegion, "inspect") => Self::ShmInspect,
+            (Ty::ShmRegion, "edit") => Self::ShmEdit,
             (Ty::ShmRegion, "read_into") => Self::ShmReadInto,
             (Ty::ShmRegion, "write") => Self::ShmWrite,
             (Ty::ShmRegion, "unlink") => Self::ShmUnlink,
@@ -482,6 +523,8 @@ impl ProcessLiveKind {
 }
 pub fn input_type(input: Input, structs: &[hir::StructDef], enums: &[hir::EnumDef]) -> Option<Ty> {
     Some(match input {
+        // A callable is validated structurally against the program's function table.
+        Input::Window(_) => return None,
         Input::Owner(ty) => ty,
         Input::Integer => Ty::Int(IntTy {
             bits: 64,
@@ -536,7 +579,7 @@ pub fn payload_type(
         SignalNew => Ty::ProcessSignalSubscription,
         ShmCreate | ShmOpen => Ty::ShmRegion,
         ShmUnlink => Ty::Unit,
-        ShmLen | ShmGeneration | ShmReadInto | ShmWrite => Ty::Int(IntTy { bits: 64, signed: true }),
+        ShmLen | ShmGeneration | ShmReadInto | ShmWrite | ShmInspect | ShmEdit => Ty::Int(IntTy { bits: 64, signed: true }),
         MemoryNew => Ty::FsMemoryWriter,
         MemoryWrite | InheritFile | InheritNamespace => Ty::Unit,
         MemorySeal => Ty::FsSealedFile,

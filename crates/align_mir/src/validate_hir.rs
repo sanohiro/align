@@ -9737,6 +9737,12 @@ impl<'a> BodyValidator<'a> {
                 use align_sema::process_live::{Input,input_type,result_type};
                 if kind.inputs().len()!=args.len() { return None; }
                 for (index,(input,argument)) in kind.inputs().iter().zip(args).enumerate() {
+                    if let Input::Window(action) = input {
+                        if self.expr_flow(argument)?.falls && !action.accepts_hir(argument.ty, &self.program.fn_types) {
+                            return None;
+                        }
+                        continue;
+                    }
                     let expected = input_type(*input,&self.program.structs,&self.program.enums)?;
                     if !self.expr_flow(argument)?.falls { continue; }
                     if !align_sema::process_live::view_input_matches(*input,argument.ty).unwrap_or_else(||self.body_ty_matches(argument.ty,expected)) { return None; }

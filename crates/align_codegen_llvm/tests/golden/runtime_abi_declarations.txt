@@ -445,8 +445,11 @@ key|ScopeOwnerId|scope_owner_id|HostState|declare i64 @align_rt_scope_owner_id(p
 key|ScopeReap|scope_reap|HostState|declare i32 @align_rt_scope_reap(ptr, i64, ptr) #2
 key|ScopeRelease|scope_release|HostState|declare i32 @align_rt_scope_release(ptr, ptr) #2
 key|ShmCreate|shm_create|HostState|declare i32 @align_rt_shm_create(ptr, i64, i64, ptr) #2
+key|ShmEdit|shm_edit|HostState|declare i32 @align_rt_shm_edit(ptr, i64, i64, i64, ptr) #2
+key|ShmFinish|shm_finish|HostState|declare void @align_rt_shm_finish(ptr, i64) #2
 key|ShmFree|shm_free|HostState|declare void @align_rt_shm_free(ptr) #2
 key|ShmGeneration|shm_generation|HostState|declare i32 @align_rt_shm_generation(ptr, ptr) #2
+key|ShmInspect|shm_inspect|HostState|declare i32 @align_rt_shm_inspect(ptr, i64, i64, ptr) #2
 key|ShmLen|shm_len|HostState|declare i64 @align_rt_shm_len(ptr) #2
 key|ShmOpen|shm_open|HostState|declare i32 @align_rt_shm_open(ptr, i64, ptr) #2
 key|ShmReadInto|shm_read_into|HostState|declare i32 @align_rt_shm_read_into(ptr, i64, ptr, i64, ptr) #2
