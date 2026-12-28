@@ -16011,12 +16011,17 @@ pub unsafe extern "C" fn align_rt_str_cmp(a: *const u8, alen: i64, b: *const u8,
     }
 }
 
-// Both positions cover the entire needle. For long inputs preserve
-// memmem's wider runtime dispatch on x86_64.
-#[inline]
-fn find_pair(hay: &[u8], needle: &[u8]) -> Option<usize> {
+// The first pair is a filter for longer needles. Finder checks the
+// complete needle at each candidate, including the overlapping tail.
+// Specialize the two-byte caller so the prefix is the entire comparison.
+#[inline(always)]
+fn find_short(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if hay.starts_with(needle) {
         return Some(0);
+    }
+    // An equal pair in a run can force full verification at every byte.
+    if needle.len() > 2 && needle[0] == needle[1] {
+        return memchr::memmem::find(hay, needle);
     }
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     {
@@ -16034,7 +16039,7 @@ fn find_pair(hay: &[u8], needle: &[u8]) -> Option<usize> {
             return finder.find(hay, needle);
         }
     }
-    if hay.len() < 64 {
+    if needle.len() == 2 && hay.len() < 64 {
         hay.windows(2).position(|w| w == needle)
     } else {
         memchr::memmem::find(hay, needle)
@@ -16075,13 +16080,35 @@ fn rfind_pair(hay: &[u8], needle: &[u8]) -> Option<usize> {
 
 // Avoid memmem's rolling hash below its 64-byte cutoff for tiny needles.
 // Dispatch on the normalized slice so an absent range stays empty.
-#[inline]
+#[inline(always)]
 fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     match needle {
         [byte] => memchr::memchr(*byte, hay),
-        [_, _] => find_pair(hay, needle),
+        [_, _] => find_short(hay, needle),
+        // Keep memmem's frequency-ranked pair on long inputs. NEON can
+        // use the finder directly without constructing the general searcher.
+        #[cfg(target_arch = "aarch64")]
+        [_, _, _, ..] if hay.len() >= 64 && needle.len() <= 32 => ranked_search(hay, needle),
+        // Two adjacent 16-byte loads require at least 17 bytes.
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        [_, _, _, ..] if (17..64).contains(&hay.len()) && needle.len() <= 8 => {
+            find_short(hay, needle)
+        }
         _ => memchr::memmem::find(hay, needle),
     }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+fn ranked_search(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    use memchr::arch::aarch64::neon::packedpair::Finder;
+
+    if let Some(finder) = Finder::new(needle)
+        && hay.len() >= finder.min_haystack_len()
+    {
+        return finder.find(hay, needle);
+    }
+    memchr::memmem::find(hay, needle)
 }
 
 /// `s.contains(needle)` (M5, `core.string`) — 1 if `needle`'s bytes occur in `s`, else 0. An
@@ -38895,6 +38922,32 @@ mod tests {
                 check(&hay, b"/.");
                 check(&hay, b"./");
                 hay[start..start + 2].fill(b'.');
+            }
+        }
+
+        // A matching prefix does not prove a longer match. Exercise every
+        // possible start across the packed-pair and rolling-hash cutoffs.
+        let decoys: [u8; 65] = std::array::from_fn(|i| b"ab"[i % 2]);
+        let repeated = [b'a'; 65];
+        for width in [3, 4, 5, 6, 7, 8, 9, 16, 31, 32, 33] {
+            let mut needle = [b'a'; 33];
+            needle[1] = b'b';
+            needle[width - 1] = 0;
+            let needle = &needle[..width];
+            for len in [16, 17, 18, 31, 32, 33, 47, 48, 49, 62, 63, 64, 65] {
+                check(&decoys[..len], needle);
+                if width > len {
+                    continue;
+                }
+                for at in 0..=len - width {
+                    let mut hay = decoys;
+                    hay[at..at + width].copy_from_slice(needle);
+                    check(&hay[..len], needle);
+                }
+                check(&repeated[..len], &repeated[..width]);
+                let mut miss = [b'a'; 33];
+                miss[width - 1] = b'b';
+                check(&repeated[..len], &miss[..width]);
             }
         }
 
