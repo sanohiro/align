@@ -588,6 +588,9 @@ fn build_program_module<'c>(
         // On a datalayout mismatch `link_in_rt_lto` falls back on its own (loud diagnostic, guarded
         // declares re-curated, no merge) — see its doc comment; nothing left to do here either way.
         link_in_rt_lto(ctx, &module, rt, &runtime)?;
+        if matches!(profile, Profile::Release | Profile::Fast) {
+            inline_single_use_predicates(ctx, &module, &runtime);
+        }
     }
     // The raw IR lens and object path observe the same pre-optimization profile attributes.
     apply_profile_attrs(ctx, &module, profile);
@@ -9613,6 +9616,27 @@ fn link_in_rt_lto<'c>(
     module
         .verify()
         .map_err(|e| CodegenError::Target(format!("--rt-lto: merged module failed verification: {e}")))
+}
+
+/// Keep a cold dynamic prefix or suffix from retaining its own out-of-line
+/// copy when there is only one use. Count every IR use, including address
+/// uses. Leave shared helpers to LLVM's cost model (Plan282).
+fn inline_single_use_predicates(ctx: &Context, module: &Module<'_>, runtime: &RuntimeDeclarations) {
+    for key in [RuntimeKey::StrStartsWith, RuntimeKey::StrEndsWith] {
+        let Some(function) = runtime.physical_names.get(&key).and_then(|name| module.get_function(name)) else {
+            continue;
+        };
+        // A rejected artifact has only declarations. Use the captured typed
+        // handle's name even when LLVM had to uniquify it at declaration.
+        let loc = inkwell::attributes::AttributeLoc::Function;
+        if function.get_linkage() == Linkage::Internal && function.count_basic_blocks() != 0
+            && function.get_enum_attribute(loc, enum_kind_id("noinline")).is_none()
+            && function.as_global_value().as_pointer_value().get_first_use()
+                .is_some_and(|first| first.get_next_use().is_none())
+        {
+            add_enum_attr(ctx, function, loc, "alwaysinline");
+        }
+    }
 }
 
 /// Apply function attributes selected by the build `profile` to Align-generated definitions.
@@ -30732,7 +30756,7 @@ fn main() -> i32 = 0
     /// the function, the return, and a parameter.
     #[test]
     fn runtime_abi_rt_lto_merge_sheds_producer_string_attributes_everywhere() {
-        let program = mir("fn main() -> i32 = 0\n");
+        let program = mir(r#"fn main() -> i32 = if "aa".starts_with("a") && "aa".ends_with("a") { 1 } else { 0 }"#);
         let ctx = Context::create();
         let module = ctx.create_module("align");
         let tm = create_target_machine(&BuildTarget::Baseline, OptimizationLevel::Default).unwrap();
@@ -30786,9 +30810,22 @@ fn main() -> i32 = 0
             let value = call.try_as_basic_value().basic().expect("helper returns i32");
             builder.build_return(Some(&value)).unwrap();
             baked(function);
+            // Enum attributes survive the producer string sweep. They must
+            // stay compatible with the subsequent single-use selection.
+            add_enum_attr(&ctx, function, inkwell::attributes::AttributeLoc::Function, "noinline");
         }
 
         link_in_rt_lto(&ctx, &module, rt, &runtime).expect("the merge must succeed");
+
+        inline_single_use_predicates(&ctx, &module, &runtime);
+        assert!(module.verify().is_ok(), "runtime noinline must never conflict with alwaysinline");
+        for key in [RuntimeKey::StrStartsWith, RuntimeKey::StrEndsWith] {
+            let f = module.get_function(&runtime.physical_names[&key]).unwrap_or_else(|| panic!("missing {key:?}"));
+            let loc = inkwell::attributes::AttributeLoc::Function;
+            assert!(f.as_global_value().as_pointer_value().get_first_use().is_some());
+            assert!(f.get_enum_attribute(loc, enum_kind_id("noinline")).is_some());
+            assert!(f.get_enum_attribute(loc, enum_kind_id("alwaysinline")).is_none());
+        }
 
         let mut checked_helper = false;
         for function in module.get_functions() {
