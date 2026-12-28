@@ -8493,6 +8493,7 @@ pub unsafe extern "C" fn align_rt_json_doc_get(tape: *const DocTape, node: i64, 
         let t = unsafe { &*tape };
         let want: &[u8] = unsafe { safe_slice(key, key_len) };
         let input = unsafe { doc_input(t) };
+        let stride = usize::try_from(n.b).unwrap_or(0);
         let mut mi = node as usize + 1;
         for _ in 0..n.a {
             let kn = unsafe { &*t.nodes.add(mi) };
@@ -8502,8 +8503,14 @@ pub unsafe extern "C" fn align_rt_json_doc_get(tape: *const DocTape, node: i64, 
                 result.node = i64::from(kn.next);
                 break;
             }
-            let vi = kn.next as usize;
-            mi = unsafe { &*t.nodes.add(vi) }.next as usize;
+            // A uniform stride includes this key and the complete value subtree.
+            // The final advance reaches n.next without dereferencing it.
+            mi = if stride != 0 {
+                mi + stride
+            } else {
+                let vi = kn.next as usize;
+                unsafe { &*t.nodes.add(vi) }.next as usize
+            };
         }
     }
     unsafe { out.write(result) };
@@ -8699,18 +8706,27 @@ pub unsafe extern "C" fn align_rt_json_doc_elems(tape: *const DocTape, node: i64
     };
     let arena_ref = unsafe { &mut *arena };
     let buf = arena_ref.alloc_uninit(bytes, core::mem::align_of::<DocHandle>()) as *mut DocHandle;
-    // Walk the level's children, writing one handle per element/value. For an Array the children are
-    // consecutive (`elem.next` is the next element); for an Object each member is `[key, value…]`, so
-    // the value is `key.next` and the next member's key is `value.next` (the `get`/`key` sibling-skip).
-    let mut ci = node as usize + 1;
-    for i in 0..count {
-        let vi = if n.tag == DOC_ARRAY {
-            ci // an array element IS the child
-        } else {
-            unsafe { &*t.nodes.add(ci) }.next as usize // an object member's value = key.next
-        };
-        unsafe { buf.add(i).write(DocHandle { tape, node: vi as i64 }) };
-        ci = unsafe { &*t.nodes.add(vi) }.next as usize; // next element / next member's key
+    let start = node as usize + 1;
+    let stride = usize::try_from(n.b).unwrap_or(0);
+    if stride != 0 {
+        // The parser proved count complete strides fit before n.next. Each
+        // object member starts with one key node, even for an escaped key.
+        let first = start + usize::from(n.tag == DOC_OBJECT);
+        for i in 0..count {
+            let vi = first + i * stride;
+            unsafe { buf.add(i).write(DocHandle { tape, node: vi as i64 }) };
+        }
+    } else {
+        let mut ci = start;
+        for i in 0..count {
+            let vi = if n.tag == DOC_ARRAY {
+                ci
+            } else {
+                unsafe { &*t.nodes.add(ci) }.next as usize
+            };
+            unsafe { buf.add(i).write(DocHandle { tape, node: vi as i64 }) };
+            ci = unsafe { &*t.nodes.add(vi) }.next as usize;
+        }
     }
     unsafe { out.write(AlignStr { ptr: buf as *const u8, len: count as i64 }) };
 }
@@ -13956,11 +13972,44 @@ const HEX_DECODE_TABLE: [u8; 256] = {
     table
 };
 
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn hex_decode_blocks<'a>(input: &'a [u8], out: &mut Vec<u8>) -> Option<&'a [u8]> {
+    use core::arch::aarch64::*;
+
+    // All three ranges fit in the 64 entries starting at ASCII '0'.
+    // SAFETY: the load covers offsets 48..112 of the 256-entry table.
+    let table = unsafe { vld1q_u8_x4(HEX_DECODE_TABLE.as_ptr().add(usize::from(b'0'))) };
+    let lookup = |v| vqtbx4q_u8(vdupq_n_u8(0xff), table, vsubq_u8(v, vdupq_n_u8(b'0')));
+    let (blocks, rest) = input.as_chunks::<32>();
+    for block in blocks {
+        // SAFETY: this deinterleaving load reads exactly 16 pairs.
+        let pairs = unsafe { vld2q_u8(block.as_ptr()) };
+        let hi = lookup(pairs.0);
+        let lo = lookup(pairs.1);
+        if vmaxvq_u8(vorrq_u8(hi, lo)) == 0xff {
+            return None;
+        }
+        let mut decoded = [0u8; 16];
+        // SAFETY: the 16-byte store covers exactly the initialized array.
+        unsafe { vst1q_u8(decoded.as_mut_ptr(), vorrq_u8(vshlq_n_u8(hi, 4), lo)) };
+        out.extend_from_slice(&decoded);
+    }
+    Some(rest)
+}
+
 fn hex_decode_impl(input: &[u8]) -> Option<Vec<u8>> {
     if !input.len().is_multiple_of(2) {
         return None;
     }
     let mut out = Vec::with_capacity(input.len() / 2);
+    #[cfg(target_arch = "aarch64")]
+    let input = if input.len() >= 32 {
+        // SAFETY: NEON is baseline on the supported AArch64 targets.
+        unsafe { hex_decode_blocks(input, &mut out)? }
+    } else {
+        input
+    };
     let mut groups = input.chunks_exact(8);
     for group in &mut groups {
         let a = HEX_DECODE_TABLE[usize::from(group[0])];
@@ -14162,14 +14211,63 @@ fn escaped_same_width_prefix<const SLASH: bool, const SPACE: bool>(data: &[u8]) 
     prefix
 }
 
+// An escape costs two extra bytes. Require at most one escape per two
+// 128-byte blocks on average before rescanning the suffix. Only the choice
+// of writer depends on density. Both validate exact destination lengths.
+fn sparse_expansion(input: usize, output: usize) -> bool {
+    input >= 512 && output.saturating_sub(input) <= input / 128
+}
+
+// Preserve the fast prefix on dense tails. For sparse expansion, accumulate
+// consecutive equal-width chunks and resume after each expanding chunk.
+fn escaped_sparse_into<const SLASH: bool, const SPACE: bool>(
+    data: &[u8],
+    mut out: &mut [core::mem::MaybeUninit<u8>],
+) {
+    let copy_run = |bytes: &[u8], dst: &mut [core::mem::MaybeUninit<u8>]| {
+        if SPACE {
+            form_same_width_into(bytes, dst);
+        } else {
+            dst.write_copy_of_slice(bytes);
+        }
+    };
+    let mut start = 0;
+    for (i, chunk) in data.chunks(128).enumerate() {
+        let escapes = escaped_byte_count::<SLASH, SPACE>(chunk);
+        if escapes == 0 {
+            continue;
+        }
+        let offset = i * 128;
+        if start < offset {
+            let (ordinary, rest) = out.split_at_mut(offset - start);
+            copy_run(&data[start..offset], ordinary);
+            out = rest;
+        }
+        // A chunk expands by two bytes per escape, at most 384 output bytes.
+        let (expanded, rest) = out.split_at_mut(chunk.len() + 2 * escapes);
+        if SPACE {
+            form_encode_into(chunk, expanded);
+        } else {
+            percent_encode_into_with_slash(chunk, expanded, SLASH);
+        }
+        out = rest;
+        start = offset + chunk.len();
+    }
+    copy_run(&data[start..], out);
+}
+
 fn percent_encode_expanded_into<const SLASH: bool>(data: &[u8], out: &mut [core::mem::MaybeUninit<u8>]) {
     let prefix = escaped_same_width_prefix::<SLASH, false>(data);
     let (ordinary, remaining) = out.split_at_mut(prefix);
     ordinary.write_copy_of_slice(&data[..prefix]);
+    let data = &data[prefix..];
+    if sparse_expansion(data.len(), remaining.len()) {
+        return escaped_sparse_into::<SLASH, false>(data, remaining);
+    }
     if SLASH {
-        percent_encode_into_with_slash(&data[prefix..], remaining, true);
+        percent_encode_into_with_slash(data, remaining, true);
     } else {
-        percent_encode_into(&data[prefix..], remaining);
+        percent_encode_into(data, remaining);
     }
 }
 
@@ -14742,7 +14840,11 @@ fn form_encode_expanded_into(data: &[u8], out: &mut [core::mem::MaybeUninit<u8>]
     let prefix = escaped_same_width_prefix::<false, true>(data);
     let (same_width, remaining) = out.split_at_mut(prefix);
     form_same_width_into(&data[..prefix], same_width);
-    form_encode_into(&data[prefix..], remaining);
+    let data = &data[prefix..];
+    if sparse_expansion(data.len(), remaining.len()) {
+        return escaped_sparse_into::<false, true>(data, remaining);
+    }
+    form_encode_into(data, remaining);
 }
 
 /// Write `data` form-urlencoded into `out` (exactly [`form_encoded_len`] bytes): space becomes `+`,
@@ -22853,6 +22955,17 @@ impl HttpResponseDecoder {
         Ok(())
     }
 
+    fn stream_advance_fixed(&mut self, remaining: u64, count: usize) -> Result<(), HttpParseErr> {
+        let left = remaining.checked_sub(count as u64).ok_or(HttpParseErr::Invalid)?;
+        self.stream_charge_payload(count)?;
+        self.state = if left == 0 {
+            HttpDecodeState::Complete
+        } else {
+            HttpDecodeState::Fixed { remaining: left }
+        };
+        Ok(())
+    }
+
     /// Consume already-received wire bytes into a caller-owned unpublished output window. Returns
     /// the wire byte count consumed. Payload bytes are copied de-framed; syntax/cap failure may
     /// leave bytes in the unpublished window, but the ABI keeps `buffer.len == 0` on that path.
@@ -22870,17 +22983,11 @@ impl HttpResponseDecoder {
                         .unwrap_or(usize::MAX)
                         .min(input.len() - pos)
                         .min(output.len() - *written);
-                    self.stream_charge_payload(take)?;
+                    self.stream_advance_fixed(remaining, take)?;
                     output[*written..*written + take]
                         .write_copy_of_slice(&input[pos..pos + take]);
                     *written += take;
                     pos += take;
-                    let left = remaining - take as u64;
-                    self.state = if left == 0 {
-                        HttpDecodeState::Complete
-                    } else {
-                        HttpDecodeState::Fixed { remaining: left }
-                    };
                 }
                 HttpDecodeState::CloseDelimited => {
                     if *written == output.len() {
@@ -23610,18 +23717,7 @@ impl Conn {
     /// # Safety
     /// The conn must be live.
     unsafe fn read(&mut self, buf: &mut [u8], has_deadline: bool) -> ConnRead {
-        let result = unsafe { self.read_raw(buf.as_mut_ptr(), buf.len(), has_deadline) };
-        #[cfg(test)]
-        HTTP_READ_WINDOW.with(|window| {
-            if let Some((maximum, received)) = window.get() {
-                let count = match &result {
-                    ConnRead::Data(count) => *count,
-                    _ => 0,
-                };
-                window.set(Some((maximum.max(buf.len()), received + count)));
-            }
-        });
-        result
+        unsafe { self.read_raw(buf.as_mut_ptr(), buf.len(), has_deadline) }
     }
 
     /// Observe whether one application byte or EOF is available without consuming the byte. This
@@ -23655,7 +23751,7 @@ impl Conn {
     /// # Safety
     /// The conn must be live, and `dst..dst+len` must be valid writable storage.
     unsafe fn read_raw(&mut self, dst: *mut u8, len: usize, has_deadline: bool) -> ConnRead {
-        match *self {
+        let result = match *self {
             Conn::Plain { fd } => unsafe { plain_read(fd, dst, len) },
             Conn::Tls { ssl, .. } => {
                 // SSL_read can emit alerts/handshake records through the socket BIO. Keep the guard
@@ -23666,7 +23762,18 @@ impl Conn {
                 tls_sigpipe_guard_observed(TlsSigpipeOperation::Read);
                 unsafe { tls_read(ssl, dst, len, has_deadline) }
             }
-        }
+        };
+        #[cfg(test)]
+        HTTP_READ_WINDOW.with(|window| {
+            if let Some((maximum, received)) = window.get() {
+                let count = match &result {
+                    ConnRead::Data(count) => *count,
+                    _ => 0,
+                };
+                window.set(Some((maximum.max(len), received + count)));
+            }
+        });
+        result
     }
 
     /// Whether OpenSSL has already buffered application bytes or record/plaintext work outside
@@ -25115,6 +25222,13 @@ impl HttpReadStream {
         status
     }
 
+    fn fail_decode(&mut self, error: HttpParseErr) -> i32 {
+        self.fail(match error {
+            HttpParseErr::BodyLimit => AL_HTTP_BODY_LIMIT,
+            _ => AL_INVALID,
+        })
+    }
+
     fn decoder_needs_payload(&self) -> bool {
         matches!(
             self.decoder.state,
@@ -25159,8 +25273,7 @@ impl HttpReadStream {
                     &mut written,
                 ) {
                     Ok(consumed) => consumed,
-                    Err(HttpParseErr::BodyLimit) => return Err(self.fail(AL_HTTP_BODY_LIMIT)),
-                    Err(_) => return Err(self.fail(AL_INVALID)),
+                    Err(error) => return Err(self.fail_decode(error)),
                 };
                 self.scratch_start += consumed;
                 if self.scratch_start == self.scratch_end {
@@ -25212,8 +25325,34 @@ impl HttpReadStream {
             let Some(conn) = self.conn.as_mut() else {
                 return Err(self.fail(AL_INVALID));
             };
-            match unsafe { conn.read(&mut self.scratch[..limit], self.has_deadline) } {
+            // Lookahead is drained and no payload has been written. Only an interior fixed-body
+            // receive is guaranteed to contain payload alone. Keep the final probe in scratch.
+            let direct = match self.decoder.state {
+                HttpDecodeState::Fixed { remaining }
+                    if remaining > HTTP_CLIENT_READ_CHUNK as u64
+                        && limit == HTTP_CLIENT_READ_CHUNK
+                        && output.len() >= limit
+                        && !defer_payload_completion
+                        && sse_source_remaining.is_none() => Some(remaining),
+                _ => None,
+            };
+            let dst = if direct.is_some() {
+                output[..limit].as_mut_ptr().cast::<u8>()
+            } else {
+                self.scratch[..limit].as_mut_ptr()
+            };
+            // SAFETY: the live connection writes synchronously within the selected exclusive
+            // prefix. Only a successful Data count identifies initialized bytes for publication.
+            match unsafe { conn.read_raw(dst, limit, self.has_deadline) } {
                 ConnRead::Data(count) => {
+                    if count == 0 || count > limit {
+                        return Err(self.fail(AL_INVALID));
+                    }
+                    if let Some(remaining) = direct {
+                        self.decoder.stream_advance_fixed(remaining, count)
+                            .map_err(|error| self.fail_decode(error))?;
+                        return Ok(HttpBodyStep::Payload(count));
+                    }
                     self.scratch_start = 0;
                     self.scratch_end = count;
                 }
@@ -48158,6 +48297,104 @@ event: first\nevent:\ndata: x\n\n";
     }
 
     #[test]
+    fn http_read_stream_direct_fixed_windows() {
+        const N: usize = HTTP_CLIENT_READ_CHUNK;
+        for (capacity, length) in [(N - 1, N + 1), (N, N - 1), (N, N), (N, N + 1), (2 * N, 3 * N + 17)] {
+            let body: Vec<_> = (0u8..=255).cycle().take(length).collect();
+            let (url, mut peer) = sse_read_window_peer(body.clone(), "fixed");
+            let client = HttpClientTestHandle(align_rt_http_client_new());
+            unsafe { align_rt_http_client_timeout(client.0, 1_000_000_000) };
+            let stream = guarded_read_window_stream(&client, &url);
+            let output = BufferTestHandle(align_rt_buffer_filled(capacity as i64, 0xab, 1, 0));
+            let base = unsafe { (*output.0).data.as_ptr() };
+            peer.release_body();
+            let mut pos = 0;
+            while pos < length {
+                let remaining = length - pos;
+                let direct = capacity >= N && remaining > N;
+                let expected_width = (remaining.min(capacity) + usize::from(remaining <= capacity)).min(N);
+                let trace = HttpReadWindowTrace::new();
+                // No co-read body at construction. A scratch receive must overwrite this byte.
+                let live = unsafe { &mut *stream.0 };
+                assert_eq!(live.scratch_start, live.scratch_end);
+                live.scratch[0] = !body[pos];
+                let mut count = -1;
+                assert_eq!(unsafe { align_rt_http_read_stream_read(stream.0, output.0, &mut count) }, 0);
+                let n = usize::try_from(count).unwrap();
+                assert!(n > 0 && n <= capacity && n <= remaining);
+                assert_eq!(trace.observed(), (expected_width, n));
+                let live = unsafe { &*stream.0 };
+                assert_eq!(live.scratch[0], if direct { !body[pos] } else { body[pos] });
+                let out = unsafe { &*output.0 };
+                assert_eq!((out.cap, out.len, out.data.as_ptr()), (capacity, n, base));
+                assert_eq!(out.data.as_slice(), &body[pos..pos + n]);
+                if capacity > N {
+                    // SAFETY: the filled buffer initialized this tail and still owns its allocation.
+                    let tail = unsafe { core::slice::from_raw_parts(out.data.as_ptr().add(N), capacity - N) };
+                    assert!(tail.iter().all(|&byte| byte == 0xab));
+                }
+                pos += n;
+                assert_eq!(live.decoder.streamed_body_len, pos as u64);
+                if pos < length {
+                    assert!(live.decoder.state == HttpDecodeState::Fixed { remaining: (length - pos) as u64 });
+                }
+            }
+            let mut count = -1;
+            assert_eq!(unsafe { align_rt_http_read_stream_read(stream.0, output.0, &mut count) }, 0);
+            assert_eq!((count, unsafe { align_rt_buffer_len(output.0) }), (0, 0));
+            peer.finish();
+        }
+    }
+
+    #[test]
+    fn http_read_stream_direct_fixed_failure() {
+        let length = 2 * HTTP_CLIENT_READ_CHUNK;
+        for (charged, limit, status) in [
+            (0, None, AL_INVALID),
+            (u64::MAX, None, AL_INVALID),
+            (0, Some(0), AL_HTTP_BODY_LIMIT),
+        ] {
+            // Withhold the suffix. The first byte must make progress before any EOF observation.
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n").into_bytes();
+            let (url, mut peer) = read_window_peer(head, vec![0x51]);
+            let client = HttpClientTestHandle(align_rt_http_client_new());
+            unsafe { align_rt_http_client_timeout(client.0, 1_000_000_000) };
+            let stream = guarded_read_window_stream(&client, &url);
+            let output = BufferTestHandle(align_rt_buffer_filled(length as i64, 0xab, 1, 0));
+            // Inject otherwise unreachable accounting errors after admission of the fixed head.
+            let live = unsafe { &mut *stream.0 };
+            live.decoder.streamed_body_len = charged;
+            live.decoder.explicit_body_limit = limit;
+            let trace = HttpReadWindowTrace::new();
+            peer.release_body();
+            let mut count = -1;
+            let short = charged == 0 && limit.is_none();
+            if short {
+                assert_eq!(unsafe { align_rt_http_read_stream_read(stream.0, output.0, &mut count) }, 0);
+                assert_eq!(count, 1);
+                let live = unsafe { &*stream.0 };
+                assert_eq!(live.decoder.streamed_body_len, 1);
+                assert!(live.decoder.state == HttpDecodeState::Fixed { remaining: length as u64 - 1 });
+                let out = unsafe { &*output.0 };
+                assert_eq!(out.data.as_slice(), &[0x51]);
+                // SAFETY: all bytes were initialized before the short read.
+                let tail = unsafe { core::slice::from_raw_parts(out.data.as_ptr().add(1), length - 1) };
+                assert!(tail.iter().all(|&byte| byte == 0xab));
+            }
+            for _ in 0..2 {
+                count = -1;
+                assert_eq!(unsafe { align_rt_http_read_stream_read(stream.0, output.0, &mut count) }, status);
+                assert_eq!((count, unsafe { align_rt_buffer_len(output.0) }), (0, 0));
+                assert_eq!(trace.observed(), (HTTP_CLIENT_READ_CHUNK, 1));
+                let live = unsafe { &*stream.0 };
+                assert!(live.state == HttpReadStreamState::Failed(status) && live.conn.is_none());
+                assert_eq!(live.decoder.streamed_body_len, if short { 1 } else { charged });
+            }
+            peer.finish();
+        }
+    }
+
+    #[test]
     fn http_sse_receive_window_batches_payload_and_preserves_raw_and_event_boundaries() {
         for framing in ["fixed", "chunked", "close"] {
             let mut body = b"data:".to_vec();
@@ -50545,6 +50782,47 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
         }
         unsafe { align_rt_http_client_free(client) };
         assert_eq!(server.join().unwrap(), 1, "terminal trailers permit reuse of one TLS connection");
+    }
+
+    #[test]
+    fn https_read_stream_direct_fixed() {
+        let _net_guard = GET_MANY_SERVER_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        tls_test_setup();
+        let body = vec![0x71; 3 * HTTP_CLIENT_READ_CHUNK + 17];
+        let mut response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+        response.extend_from_slice(&body);
+        let (port, server) = tls_serve(TLS_GOOD_CERT, TLS_GOOD_KEY, response, 1, false);
+        let result = std::panic::catch_unwind(|| {
+            let client = HttpClientTestHandle(align_rt_http_client_new());
+            unsafe { align_rt_http_client_timeout(client.0, 2_000_000_000) };
+            let url = format!("https://127.0.0.1:{port}/large");
+            let output = BufferTestHandle(align_rt_buffer_new(65_536, 1, 0));
+            for _ in 0..2 {
+                let stream = guarded_read_window_stream(&client, &url);
+                let mut direct_bytes = 0;
+                let mut pos = 0;
+                loop {
+                    let live = unsafe { &mut *stream.0 };
+                    let direct = live.scratch_start == live.scratch_end && body.len() - pos > HTTP_CLIENT_READ_CHUNK;
+                    if direct { live.scratch[0] = 0; }
+                    let mut count = -1;
+                    assert_eq!(unsafe { align_rt_http_read_stream_read(stream.0, output.0, &mut count) }, 0);
+                    let n = usize::try_from(count).unwrap();
+                    if n == 0 { break; }
+                    if direct {
+                        assert_eq!(unsafe { (&*stream.0).scratch[0] }, 0);
+                        direct_bytes += n;
+                    }
+                    assert_eq!(unsafe { (*output.0).data.as_slice() }, &body[pos..pos + n]);
+                    pos += n;
+                }
+                assert!(direct_bytes > 0);
+                assert_eq!(pos, body.len());
+            }
+        });
+        let accepted = server.join().unwrap();
+        if let Err(panic) = result { std::panic::resume_unwind(panic); }
+        assert_eq!(accepted, 1, "both completed streams reuse one TLS connection");
     }
 
     #[test]
@@ -53909,11 +54187,12 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
         let mut v1 = 0i64;
         unsafe { align_rt_json_doc_as_i64(oh[1].tape, oh[1].node, &mut v1) };
         assert_eq!((v0, v1), (1, 2));
-        // elems() of a scalar → empty.
-        let n = get("n");
-        let mut esl = AlignStr { ptr: core::ptr::null(), len: 7 };
-        unsafe { align_rt_json_doc_elems(n.tape, n.node, arena, &mut esl) };
-        assert_eq!(esl.len, 0);
+        for n in [get("n"), get("missing")] {
+            let mut esl = AlignStr { ptr: sl.ptr, len: 7 };
+            unsafe { align_rt_json_doc_elems(n.tape, n.node, arena, &mut esl) };
+            assert!(esl.ptr.is_null());
+            assert_eq!(esl.len, 0);
+        }
         unsafe { align_rt_arena_end(arena) };
     }
 
@@ -53966,6 +54245,7 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
             let mut values = empty();
             unsafe { align_rt_json_doc_elems(root.tape, root.node, destination, &mut values) };
             assert_eq!(values.len, keys.len);
+            assert!(belongs(values.ptr, expected.len() * core::mem::size_of::<DocHandle>()));
             let values = unsafe { core::slice::from_raw_parts(values.ptr.cast::<DocHandle>(), expected.len()) };
             for (index, value) in values.iter().enumerate() {
                 if index == 9 {
@@ -54012,6 +54292,39 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
 
     #[test]
     fn json_doc_uniform_and_mixed_widths() -> Result<(), Box<dyn std::error::Error>> {
+        // Count tape positions independently for a container at node 2.
+        // Its following sibling must never be included in the materialized level.
+        for (body, stride, expected) in [
+            (r#"[[0,1],{"x":1},[[],{}],{"y":null}]"#, 3, [3, 6, 9, 12]),
+            ("[1,[2],3,4]", 0, [3, 4, 6, 7]),
+            (r#"{"a":[0],"\u0062":[1],"b":[2],"\u0000":[3]}"#, 3, [4, 7, 10, 13]),
+            (r#"{"a":0,"\u0062":[1],"b":2,"\u0000":3}"#, 0, [4, 6, 9, 11]),
+        ] {
+            let src = format!("[false,{body},null]");
+            let (arena, root) = unsafe { doc_parse(&src) }.ok_or("nested")?;
+            let t = root.tape;
+            let parent = unsafe { doc_node(t, 2) }.ok_or("parent")?;
+            assert_eq!(parent.b, stride);
+            let destination = align_rt_arena_begin();
+            let mut view = AlignStr { ptr: core::ptr::null(), len: -1 };
+            unsafe { align_rt_json_doc_elems(t, 2, destination, &mut view) };
+            assert_eq!(view.len, i64::try_from(expected.len())?);
+            let handles = unsafe { safe_slice(view.ptr.cast::<DocHandle>(), view.len) };
+            assert_eq!(handles.len(), expected.len());
+            for (item, want) in handles.iter().zip(expected) {
+                assert_eq!((item.tape, item.node), (t, want));
+            }
+            unsafe { align_rt_arena_end(destination) };
+            if parent.tag == DOC_OBJECT {
+                // The escaped spelling precedes its clean duplicate.
+                for (key, want) in [("b", expected[1]), ("\0", expected[3]), (r"\u0062", -1)] {
+                    let mut item = root;
+                    unsafe { align_rt_json_doc_get(t, 2, key.as_ptr(), i64::try_from(key.len())?, &mut item) };
+                    assert_eq!((item.tape, item.node), (t, want));
+                }
+            }
+            unsafe { align_rt_arena_end(arena) };
+        }
         for (src, stride, expected) in [
             ("[[1],[2],[3],[4]]", 2, [1, 3, 5, 7]),
             ("[1,[],{},4]", 1, [1, 2, 3, 4]),
