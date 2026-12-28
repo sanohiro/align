@@ -972,37 +972,37 @@ bool collectSlotWrites(Value *Pointer, SmallVectorImpl<Instruction *> &Writes) {
 bool holdsLoadedValue(LoadInst &Load, StoreInst &Store, IntrinsicInst *&End) {
   BasicBlock *Start = Load.getParent();
   bool SameBlock = Start == Store.getParent();
-  SmallVector<Instruction *, 8> Writes;
   Value *Source = getUnderlyingObject(Load.getPointerOperand());
-  if (isa<AllocaInst>(Source) && collectSlotWrites(Source, Writes)) {
-    // Only its own writes change a private slot. Within one block, only those
-    // between the load and the store matter. Otherwise a path that returns to
-    // the load reads the slot again.
-    SmallPtrSet<BasicBlock *, 1> Again{Start};
-    for (Instruction *Write : Writes) {
-      if (Write->getParent() != Start) {
-        if (!SameBlock && isPotentiallyReachable(Write, &Store, &Again)) return false;
-      } else if (!Write->comesBefore(&Load) &&
-                 !(SameBlock && (Write == &Store || Store.comesBefore(Write)))) {
-        auto *Marker = dyn_cast<IntrinsicInst>(Write);
-        if (!SameBlock || End || !Marker ||
-            Marker->getIntrinsicID() != Intrinsic::lifetime_end)
-          return false;
-        End = Marker;
-      }
-    }
-    return true;
-  }
-  if (!SameBlock) return false;
-  for (Instruction *Next = Load.getNextNode(); Next != &Store; Next = Next->getNextNode()) {
+  // The common pair has no write in between and needs no look at the source.
+  Instruction *Next = SameBlock ? Load.getNextNode() : nullptr;
+  for (; Next && Next != &Store; Next = Next->getNextNode()) {
     if (Next->isLifetimeStartOrEnd()) {
       // A marker of another object leaves the source unchanged.
       const Value *Slot = cast<CallBase>(Next)->getArgOperand(cast<CallBase>(Next)->arg_size() - 1);
       if (Slot == Source || !isa<AllocaInst>(Slot) ||
           !isa<AllocaInst, Argument, GlobalVariable>(Source))
-        return false;
+        break;
     } else if (Next->mayWriteToMemory() || !Next->willReturn()) {
-      return false;
+      break;
+    }
+  }
+  if (Next == &Store) return true;
+  SmallVector<Instruction *, 8> Writes;
+  if (!isa<AllocaInst>(Source) || !collectSlotWrites(Source, Writes)) return false;
+  // Only its own writes change a private slot. Within one block, only those
+  // between the load and the store matter. Otherwise a path that returns to
+  // the load reads the slot again.
+  SmallPtrSet<BasicBlock *, 1> Again{Start};
+  for (Instruction *Write : Writes) {
+    if (Write->getParent() != Start) {
+      if (!SameBlock && isPotentiallyReachable(Write, &Store, &Again)) return false;
+    } else if (!Write->comesBefore(&Load) &&
+               !(SameBlock && (Write == &Store || Store.comesBefore(Write)))) {
+      auto *Marker = dyn_cast<IntrinsicInst>(Write);
+      if (!SameBlock || End || !Marker ||
+          Marker->getIntrinsicID() != Intrinsic::lifetime_end)
+        return false;
+      End = Marker;
     }
   }
   return true;

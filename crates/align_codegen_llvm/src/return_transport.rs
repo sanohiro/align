@@ -910,6 +910,23 @@ next:
   %v = load %Big, ptr %slot, align 8
   call void @other()
   store %Big %v, ptr %to, align 8", None),
+            ("other_address_use", "%Big", "call void @fill(ptr %slot)
+  %c = icmp eq ptr %from, %to
+  %either = select i1 %c, ptr %slot, ptr %wide
+  %v = load %Big, ptr %slot, align 8
+  store i64 7, ptr %either, align 8
+  store %Big %v, ptr %to, align 8", None),
+            ("field_escapes", "%Big", "%part = getelementptr i8, ptr %slot, i64 8
+  call void @keep(ptr %part)
+  %v = load %Big, ptr %slot, align 8
+  call void @other()
+  store %Big %v, ptr %to, align 8", None),
+            ("source_ends_before_another_block", "%Big", "call void @fill(ptr %slot)
+  %v = load %Big, ptr %slot, align 8
+  call void @llvm.lifetime.end.p0(ptr %slot)
+  br label %next
+next:
+  store %Big %v, ptr %to, align 8", None),
             ("private_field_changes", "%Big", "call void @fill(ptr %slot)
   %v = load %Big, ptr %slot, align 8
   %part = getelementptr i8, ptr %slot, i64 8

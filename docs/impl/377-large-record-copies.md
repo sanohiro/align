@@ -15,11 +15,10 @@ pair with a block copy at the store. Take it only when:
 * the store is the only use of the load, and neither is volatile or atomic;
 * both are in the same block;
 * nothing between them writes memory or may fail to return. Lifetime markers
-  of another local slot do not count as writes. One end marker of the source
-  slot moves behind the copy.
+  of another local slot do not count as writes.
 
-[Plan 378](378-large-result-exits.md) relaxes the last two for private slots
-and cleanup pairs.
+[Plan 378](378-large-result-exits.md) relaxes the last two for private slots,
+including one lifetime end, and looks through cleanup pairs.
 
 Emit `memcpy` when the source or the destination is a whole local slot of the
 copied type, because the other side is then the same slot or a disjoint one.

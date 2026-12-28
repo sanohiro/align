@@ -37,7 +37,7 @@ memory operand of an intrinsic counts like a call argument.
 
 | Boundary | Rule and owner |
 | --- | --- |
-| Value semantics | Escaped, stored, partly changed and conditionally changed slots keep the load. Loops are accepted only if the slot changes before the next load. Owner `large_aggregate_copies_become_block_copies_only_when_the_source_is_unchanged`. |
+| Value semantics | Escaped, stored, partly changed and conditionally changed slots keep the load. A loop is accepted if every write that can reach the store passes the load again. Owner `large_aggregate_copies_become_block_copies_only_when_the_source_is_unchanged`. |
 | Result transport | Classification and direct construction in the caller's storage run first and are unchanged. Incomplete construction copies from its slot. Owners `complete_fresh_cleanup_return_constructs_in_sret_and_incomplete_falls_back`, `indirect_cleanup_result_splits_value_and_canonical_byte`, `target_mismatch_and_nonlocal_materialization_do_not_guess`. |
 | Cleanup and control | The cleanup byte, Drop order and MIR are unchanged. Owner `struct_by_value::long_tagged_results_survive_cleanup_before_return`, with cumulative `move_return_cleanup` and `owned_tagged_payloads`. |
 | Definedness | The copy moves bytes that the constructor froze. It adds and removes no freeze. |
