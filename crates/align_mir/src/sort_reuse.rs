@@ -1,4 +1,4 @@
-//! Closed scalar sort specializations (doc-300).
+//! Closed scalar sort specializations (docs 300 and 332).
 
 use super::{Slot, Ty, donation_scalar_bytes, hir};
 use align_sema::BodyEvent;
@@ -86,7 +86,7 @@ pub(super) fn single_use_sources(f: &hir::Fn) -> HashSet<Slot> {
                     blocks.extend([then, els]);
                     continue;
                 }
-                E::Block(block) => {
+                E::Block(block) | E::Loop { body: block, .. } => {
                     blocks.push(block);
                     continue;
                 }
@@ -99,7 +99,7 @@ pub(super) fn single_use_sources(f: &hir::Fn) -> HashSet<Slot> {
 
     // Require straight-line sibling declarations in this order. No owner joins,
     // parameters or builder reassignments can supply the source. The lowering site
-    // additionally excludes enclosing loops and arenas.
+    // additionally checks the innermost iteration owner and excludes arenas.
     for block in blocks {
         let mut builders = HashSet::new();
         let mut frozen = HashMap::new();

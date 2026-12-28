@@ -16891,10 +16891,12 @@ fn lower_array_collect(
         }
     }
 
-    // A named slot qualifies only for a direct sort at its sole use (doc-300).
+    // A direct sort at the sole use of a fresh builder result (docs 300 and 332).
+    // A repeated use must receive fresh storage on every innermost iteration.
     let named_sort = matches!(source.kind, hir::ExprKind::Local(slot)
-        if b.ctx.sort_sources.contains(&slot))
-        && b.loops.is_empty() && stages.is_empty()
+        if b.ctx.sort_sources.contains(&slot)
+            && b.loops.last().is_none_or(|frame| frame.iter_drops.contains(&slot)))
+        && stages.is_empty()
         && matches!(kind, PreparedCollectKind::Collect)
         && temp_free.is_none();
     // Unique-buffer donation (doc-10 §8.1 / doc-13 §8.5): when the source is a uniquely owned,
@@ -26840,16 +26842,22 @@ mod tests {
     #[test]
     fn current_plan_sort_terminals_use_the_shared_donation_selector() {
         let named = "fn f() -> array<i64> { mut b: array_builder<i64> := array_builder(1); b.push(1); ids := b.build(); sorted := ids.sort(); return sorted }\n";
-        let (program, _) = lower_current_plan(named);
-        let record = one_kind_in(&program, "f", PlanKind::BufferDonation);
-        assert_eq!(
-            (record.state, record.strategy, record.reason),
-            (PlanState::Selected, PlanStrategy::ReuseSourceBuffer, PlanReason::EligibleUniqueSource),
-        );
+        let repeated = named.replace("{ mut b", "{ loop { mut b").replace("return sorted", "return sorted }");
+        for source in [named, &repeated] {
+            let (program, _) = lower_current_plan(source);
+            let record = one_kind_in(&program, "f", PlanKind::BufferDonation);
+            assert_eq!(
+                (record.state, record.strategy, record.reason),
+                (PlanState::Selected, PlanStrategy::ReuseSourceBuffer, PlanReason::EligibleUniqueSource),
+                "{source}"
+            );
+        }
+        let outer = named.replace("sorted :=", "loop { sorted :=").replace("return sorted", "return sorted }");
         let aliased = named.replace("sorted :=", "view: slice<i64> := ids; sorted :=")
             .replace("return sorted", "print(view[0]); return sorted");
         let cases = [
             aliased.as_str(),
+            outer.as_str(),
             "fn f(xs: array<i64>) -> array<i64> = xs.sort()\n",
             "fn key(value: i64) -> i64 = -value\nfn f(xs: array<i64>) -> array<i64> = xs.sort_by_key(key)\n",
             "fn cmp(a:i64,b:i64)->bool = a < b\nfn f(xs:array<i64>)->array<i64> = xs.sort_by(cmp)\n",
