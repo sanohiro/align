@@ -3898,6 +3898,9 @@ fn lower_program_unchecked_with_plans(
     let total_integer_callables = Rc::new(program.fns.iter()
         .filter_map(|f| total_integer_callable(f).map(|facts| (f.name.clone(), facts)))
         .collect());
+    let slice_sums = Rc::new(program.fns.iter()
+        .filter_map(|f| chunk_sum::direct_sum(f).map(|ty| (f.name.clone(), ty)))
+        .collect());
     let identity_keys = Rc::new(program.fns.iter()
         .filter(|f| sort_reuse::identity_key(f))
         .map(|f| f.name.clone())
@@ -4004,6 +4007,7 @@ fn lower_program_unchecked_with_plans(
             &program.tagged_types,
             &fn_types,
             &loop_parameters,
+            &slice_sums,
             &identity_keys,
             &total_integer_callables,
             &named_return_cleanup,
@@ -5643,6 +5647,8 @@ struct BuilderCtx {
     /// Sema function-type facts used to make function-value and indirect-call signatures explicit
     /// in MIR. Kept behind the existing box to preserve recursive lowering stack headroom.
     fn_types: Rc<[hir::FnTy]>,
+    /// Direct wrapping slice sums in this unit, keyed by their checked callable.
+    slice_sums: Rc<std::collections::HashMap<String, Ty>>,
     /// Checked, capture-free scalar identity closures in this unit.
     identity_keys: Rc<std::collections::HashSet<String>>,
     /// Checked bodies of total integer and Boolean callables (plans 302, 315).
@@ -5744,6 +5750,7 @@ enum ChunksConsumer {
     DirectLen,
     DirectIndex,
     Pipeline,
+    WrappingSum,
     Parallel,
     ParallelVirtual,
     StoredOrBoundary,
@@ -5785,7 +5792,7 @@ fn chunks_plan(consumer: ChunksConsumer) -> ChunksPlan {
             PlanStrategy::VirtualIndex,
             PlanReason::DirectIndex,
         )),
-        ChunksConsumer::Pipeline => ChunksPlan::VirtualRangeViews(decision(
+        ChunksConsumer::Pipeline | ChunksConsumer::WrappingSum => ChunksPlan::VirtualRangeViews(decision(
             PlanStrategy::VirtualRangeViews,
             PlanReason::PipelineConsumer,
         )),
@@ -6296,6 +6303,7 @@ fn lower_fn(
     tagged_types: &[hir::TaggedType],
     fn_types: &Rc<[hir::FnTy]>,
     loop_parameters: &std::collections::HashMap<&str, usize>,
+    slice_sums: &Rc<std::collections::HashMap<String, Ty>>,
     identity_keys: &Rc<std::collections::HashSet<String>>,
     total_integer_callables: &Rc<std::collections::HashMap<String, TotalIntegerCallable>>,
     named_return_cleanup: &Rc<std::collections::HashMap<String, hir::ReturnCleanupAbi>>,
@@ -6373,6 +6381,7 @@ fn lower_fn(
                 malformed: false,
             }),
             fn_types: Rc::clone(fn_types),
+            slice_sums: Rc::clone(slice_sums),
             identity_keys: Rc::clone(identity_keys),
             total_integer_callables: Rc::clone(total_integer_callables),
             sort_sources: sort_reuse::single_use_sources(f),
@@ -15360,9 +15369,24 @@ fn setup_source(
         let len = b.fresh_value(i64_ty());
         b.push(Stmt::Let(len, Rvalue::SliceLen(base.clone())));
         let len = Operand::Value(len);
-        let bound = lower_chunks_count(b, len.clone(), width.clone());
         // Only synthetic owners attached to the base are released. A borrowed base has none.
         let temp_free = (!b.borrow_owners(&base).is_empty()).then(|| base.clone());
+        if chunks_consumer == ChunksConsumer::WrappingSum {
+            // For every positive width the ranges partition the whole input,
+            // even with a short tail. Nonpositive widths yield no ranges.
+            let zero = Operand::Const(Const::Int(0, i64_ty()));
+            let positive = b.fresh_value(Ty::Bool);
+            b.push(Stmt::Let(positive, Rvalue::Bin(BinOp::Gt, width, zero.clone())));
+            let count = b.fresh_value(i64_ty());
+            b.push(Stmt::Let(count, Rvalue::Select {
+                cond: Operand::Value(positive), a: len, b: zero,
+            }));
+            return Some(SrcSetup {
+                slot: 0, slice_val: Some(base), bound: Operand::Value(count), scalar_slot: false,
+                struct_view: None, temp_free, zip: None, virtual_chunks: None,
+            });
+        }
+        let bound = lower_chunks_count(b, len.clone(), width.clone());
         return Some(SrcSetup {
             slot: 0, slice_val: None, bound, scalar_slot: false, struct_view: None,
             temp_free, zip: None,
@@ -16048,6 +16072,14 @@ fn lower_array_reduce(
     reducer: ReducerSpec<'_>,
 ) -> Operand {
     let elem_ty = acc_ty;
+    let (consumer, stages) = if matches!(init, ReduceInit::Identity)
+        && matches!(reducer, ReducerSpec::Sum(_))
+        && chunk_sum::covers_input(b, source, stages, acc_ty)
+    {
+        (ChunksConsumer::WrappingSum, &stages[..0])
+    } else {
+        (ChunksConsumer::Pipeline, stages)
+    };
     let Some(SrcSetup {
         slot,
         slice_val,
@@ -16057,7 +16089,7 @@ fn lower_array_reduce(
         temp_free,
         zip,
         virtual_chunks,
-    }) = setup_source(b, source, ChunksConsumer::Pipeline)
+    }) = setup_source(b, source, consumer)
     else {
         return Operand::Const(Const::Unit);
     };
@@ -16153,6 +16185,7 @@ fn lower_array_reduce(
     } else if let Some(sv) = &slice_val {
         let src_elem = match source.ty {
             Ty::Slice(s) | Ty::DynArray(s) => align_sema::scalar_to_ty(s),
+            Ty::DynSliceArray(_) if consumer == ChunksConsumer::WrappingSum => acc_ty,
             Ty::DynSliceArray(p) => Ty::Slice(align_sema::prim_to_scalar(p)),
             _ => elem_ty,
         };
@@ -25871,6 +25904,48 @@ mod tests {
     }
 
     #[test]
+    fn sequential_chunk_sum_requires_the_whole_stage() {
+        for ty in ["i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "f32", "f64"] {
+            let program = lower(&format!(
+                "fn total(part: slice<{ty}>) -> {ty} = part.sum()\n\
+                 fn run(xs: slice<{ty}>, w: i64) -> {ty} = xs.chunks(w).map(total).sum()\n"
+            ));
+            let flat = !ty.starts_with('f');
+            assert_eq!(any_rvalue_in(&program, "run", |r| matches!(r, Rvalue::SliceIndex(..))), flat, "{ty}");
+            assert_eq!(any_rvalue_in(&program, "run", |r| matches!(r, Rvalue::SubSlice { .. })), !flat, "{ty}");
+            assert_eq!(any_rvalue_in(&program, "run", |r| matches!(r, Rvalue::Call(..))), !flat, "{ty}");
+        }
+
+        for (pipeline, flat) in [
+            ("map(fn p { p.sum() }).sum()", true),
+            ("map(fn p { p.sum() + 1 }).sum()", false),
+            ("map(fn p { p.sum() + w }).sum()", false),
+            ("map(fn p { p.sum() / w }).sum()", false),
+            ("map(fn p { p.map(fn x { x + 1 }).sum() }).sum()", false),
+            ("map(fn p { print(1); p.sum() }).sum()", false),
+            ("map(fn p { p.sum() }).map(fn x { x + 1 }).sum()", false),
+            ("map(fn p { p.sum() }).max()", false),
+        ] {
+            let program = lower(&format!(
+                "fn run(xs: slice<i64>, w: i64) -> i64 = xs.chunks(w).{pipeline}\n"
+            ));
+            assert_eq!(any_rvalue_in(&program, "run", |r| matches!(r, Rvalue::SubSlice { .. })), !flat, "{pipeline}");
+        }
+
+        let mut diagnostics = Diagnostics::new();
+        let tokens = tokenize(0, "fn total(p: slice<i64>) -> i64 = p.sum()\n", &mut diagnostics);
+        let file = parse_file(tokens, &mut diagnostics);
+        let mut program = check_file(&file, &mut diagnostics);
+        assert!(!diagnostics.has_errors());
+        let f = &mut program.fns[0];
+        assert_eq!(chunk_sum::direct_sum(f), Some(i64_ty()));
+        for origin in [hir::FnOrigin::ImportedInline, hir::FnOrigin::Lifted { capture_count: 1 }] {
+            f.origin = origin;
+            assert_eq!(chunk_sum::direct_sum(f), None);
+        }
+    }
+
+    #[test]
     fn chunk_sum_proof_requires_the_complete_wrapping_loop() {
         for ty in ["i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64"] {
             let program = lower(&format!("fn total(xs:slice<{ty}>) -> {ty} = xs.sum()\n"));
@@ -26583,6 +26658,11 @@ mod tests {
                 "fn size(xs: slice<i64>) -> i64 = xs.len()\nfn f(xs: slice<i64>) -> i64 = xs.chunks(2).par_map(size).sum()\n",
                 PlanStrategy::VirtualRangeViews,
                 PlanReason::ParallelConsumer,
+            ),
+            (
+                "fn f(xs: slice<i64>) -> i64 = xs.chunks(2).map(fn p { p.sum() }).sum()\n",
+                PlanStrategy::VirtualRangeViews,
+                PlanReason::PipelineConsumer,
             ),
             (
                 "fn size(xs: slice<i64>) -> i64 = xs.len()\nfn f(xs: slice<i64>) -> i64 = xs.chunks(2).map(size).sum()\n",
@@ -28314,6 +28394,7 @@ fn main() -> i32 {
                 dbg: None,
                 plans: None,
                 fn_types: Rc::from(Vec::<hir::FnTy>::new()),
+                slice_sums: Rc::new(std::collections::HashMap::new()),
                 identity_keys: Rc::new(std::collections::HashSet::new()),
                 total_integer_callables: Rc::new(std::collections::HashMap::new()),
                 sort_sources: std::collections::HashSet::new(),
