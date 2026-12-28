@@ -8484,6 +8484,20 @@ pub unsafe extern "C" fn align_rt_json_doc_kind(tape: *const DocTape, node: i64)
     }
 }
 
+/// Advance past the whole member, possibly to the exclusive end.
+///
+/// # Safety
+/// `key` must index a member key in a live parser-built object with the given
+/// stride. Even an escaped key is exactly one node, followed by its value.
+#[inline]
+unsafe fn doc_next_member(t: &DocTape, key: usize, stride: usize) -> usize {
+    if stride != 0 {
+        key + stride
+    } else {
+        unsafe { &*t.nodes.add(key + 1) }.next as usize
+    }
+}
+
 /// `d.get(key)` — the value of object member `key`, or `Missing` (absent / not an object / already
 /// Missing). Writes a `{ tape, child }` handle into `out`. On a **duplicate** key (RFC-undefined),
 /// the **first** occurrence wins — the lazy-view semantics (stop at the first match, O(members) worst
@@ -8516,12 +8530,7 @@ pub unsafe extern "C" fn align_rt_json_doc_get(tape: *const DocTape, node: i64, 
             }
             // A uniform stride includes this key and the complete value subtree.
             // The final advance reaches n.next without dereferencing it.
-            mi = if stride != 0 {
-                mi + stride
-            } else {
-                let vi = kn.next as usize;
-                unsafe { &*t.nodes.add(vi) }.next as usize
-            };
+            mi = unsafe { doc_next_member(t, mi, stride) };
         }
     }
     unsafe { out.write(result) };
@@ -8630,8 +8639,7 @@ pub unsafe extern "C" fn align_rt_json_doc_key(tape: *const DocTape, node: i64, 
     let mi = doc_uniform_child(n, index).unwrap_or_else(|| {
         let mut mi = node as usize + 1;
         for _ in 0..index {
-            let vi = unsafe { &*t.nodes.add(mi) }.next as usize; // the member's value
-            mi = unsafe { &*t.nodes.add(vi) }.next as usize; // the next member's key
+            mi = unsafe { doc_next_member(t, mi, 0) };
         }
         mi
     });
@@ -8670,17 +8678,17 @@ pub unsafe extern "C" fn align_rt_json_doc_keys(tape: *const DocTape, node: i64,
         .unwrap_or_else(|| align_rt_alloc_size_fail());
     // End the mutable Arena borrow before decoding can allocate in that same arena.
     let buf = unsafe { (&mut *arena).alloc_uninit(bytes, core::mem::align_of::<AlignStr>()) } as *mut AlignStr;
+    let stride = usize::try_from(n.b).unwrap_or(0);
     let mut ki = usize::try_from(node).ok().and_then(|index| index.checked_add(1))
         .unwrap_or_else(|| align_rt_alloc_size_fail());
     for i in 0..count {
         let key = unsafe { &*t.nodes.add(ki) };
+        ki = unsafe { doc_next_member(t, ki, stride) };
         if unsafe { doc_write_str(t, key, arena, buf.add(i)) } != 1 {
             // A live parser-produced tape has already validated every key. Never publish
             // a successful truncated collection if that private invariant is violated.
             std::process::abort();
         }
-        let vi = usize::try_from(key.next).unwrap_or_else(|_| align_rt_alloc_size_fail());
-        ki = usize::try_from(unsafe { &*t.nodes.add(vi) }.next).unwrap_or_else(|_| align_rt_alloc_size_fail());
     }
     unsafe { out.write(AlignStr { ptr: buf.cast(), len: i64::from(n.a) }) };
 }
@@ -8719,10 +8727,11 @@ pub unsafe extern "C" fn align_rt_json_doc_elems(tape: *const DocTape, node: i64
     let buf = arena_ref.alloc_uninit(bytes, core::mem::align_of::<DocHandle>()) as *mut DocHandle;
     let start = node as usize + 1;
     let stride = usize::try_from(n.b).unwrap_or(0);
+    let key_width = usize::from(n.tag == DOC_OBJECT);
     if stride != 0 {
         // The parser proved count complete strides fit before n.next. Each
         // object member starts with one key node, even for an escaped key.
-        let first = start + usize::from(n.tag == DOC_OBJECT);
+        let first = start + key_width;
         for i in 0..count {
             let vi = first + i * stride;
             unsafe { buf.add(i).write(DocHandle { tape, node: vi as i64 }) };
@@ -8730,11 +8739,7 @@ pub unsafe extern "C" fn align_rt_json_doc_elems(tape: *const DocTape, node: i64
     } else {
         let mut ci = start;
         for i in 0..count {
-            let vi = if n.tag == DOC_ARRAY {
-                ci
-            } else {
-                unsafe { &*t.nodes.add(ci) }.next as usize
-            };
+            let vi = ci + key_width;
             unsafe { buf.add(i).write(DocHandle { tape, node: vi as i64 }) };
             ci = unsafe { &*t.nodes.add(vi) }.next as usize;
         }
@@ -54611,8 +54616,18 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
             for (item, want) in handles.iter().zip(expected) {
                 assert_eq!((item.tape, item.node), (t, want));
             }
-            unsafe { align_rt_arena_end(destination) };
             if parent.tag == DOC_OBJECT {
+                unsafe { align_rt_json_doc_keys(t, 2, destination, &mut view) };
+                assert_eq!(view.len, 4);
+                let keys = unsafe { safe_slice(view.ptr.cast::<AlignStr>(), view.len) };
+                assert_eq!(keys.len(), expected.len());
+                for (i, (key, want)) in keys.iter().zip(["a", "b", "b", "\0"]).enumerate() {
+                    let mut single = AlignStr { ptr: core::ptr::null(), len: -1 };
+                    assert_eq!(unsafe { align_rt_json_doc_key(t, 2, i64::try_from(i)?, &mut single) }, 1);
+                    for observed in [key, &single] {
+                        assert_eq!(unsafe { safe_slice(observed.ptr, observed.len) }, want.as_bytes());
+                    }
+                }
                 // The escaped spelling precedes its clean duplicate.
                 for (key, want) in [("b", expected[1]), ("\0", expected[3]), (r"\u0062", -1)] {
                     let mut item = root;
@@ -54620,6 +54635,7 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
                     assert_eq!((item.tape, item.node), (t, want));
                 }
             }
+            unsafe { align_rt_arena_end(destination) };
             unsafe { align_rt_arena_end(arena) };
         }
         for (src, stride, expected) in [
