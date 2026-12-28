@@ -1271,20 +1271,44 @@ fn duplicate(borrow xs: array<i64>) -> array<i64> {
 }
 "#;
 
+fn slice_copy() -> String {
+    BORROWED_COPY
+        .replace("borrow xs: array", "xs: slice")
+        .replace("array_builder(xs.len())", "array_builder()")
+        .replace(">=", "==")
+}
+
 #[test]
 fn counted_builder_borrowed_copy() {
     use align_ast::{BinOp, ParamMode};
     use align_mir::{Const, Operand, Operand::Value, Rvalue, Stmt, Term};
 
-    for (ty, storage) in [("i64", "i64"), ("u8", "i8")] {
-        let source = BORROWED_COPY.replace("<i64>", &format!("<{ty}>"));
+    let slice = slice_copy();
+    let default = BORROWED_COPY.replace("array_builder(xs.len())", "array_builder()");
+    let reserved = slice.replace("array_builder()", "array_builder(xs.len())");
+    let shapes = [
+        (BORROWED_COPY.to_owned(), ParamMode::Borrow),
+        (default, ParamMode::Borrow),
+        (slice.clone(), ParamMode::ByValue),
+        (reserved, ParamMode::ByValue),
+    ];
+    for (factory, mode) in shapes {
+        for (ty, storage) in [("i64", "i64"), ("u8", "i8")] {
+            let source = factory.replace("<i64>", &format!("<{ty}>"));
+            check_direct_copy(&source.replace("==", ">="), mode, storage);
+            check_direct_copy(&source.replace(">=", "=="), mode, storage);
+        }
+    }
+
+    fn check_direct_copy(source: &str, mode: ParamMode, storage: &str) {
         let mut sm = SourceMap::new();
-        let checked = check(&mut sm, "borrowed-copy", &source);
+        let checked = check(&mut sm, "borrowed-copy", source);
         assert!(!checked.diags.has_errors(), "{}", align_driver::format_diagnostics(&sm, &checked.diags));
         let mir = lower_to_mir(&checked.hir);
         let [f] = mir.fns.as_slice() else { panic!("expected only duplicate") };
-        assert_eq!(f.param_modes, [ParamMode::Borrow]);
-        assert_eq!(f.slots.iter().filter(|&&ty| ty == f.ret).count(), 1, "temporary owner");
+        assert_eq!(f.param_modes, [mode]);
+        let inputs = usize::from(mode == ParamMode::Borrow);
+        assert_eq!(f.slots.iter().filter(|&&ty| ty == f.ret).count(), inputs, "temporary owner");
         let statements = || f.blocks.iter().flat_map(|b| &b.stmts);
         let definition = |id| statements().find_map(|s| match s {
             Stmt::Let(v, rhs) if *v == id => Some(rhs),
@@ -1325,8 +1349,12 @@ fn counted_builder_borrowed_copy() {
 
     let second = BORROWED_COPY.replace("borrow xs", "borrow ys: array<i64>, borrow xs");
     for source in [
-        BORROWED_COPY.replace("array_builder(xs.len())", "array_builder()"),
-        BORROWED_COPY.replace(">=", "=="),
+        BORROWED_COPY.replace("array_builder(xs.len())", "array_builder(xs.len() + 1)"),
+        slice.replace("array_builder()", "array_builder(1)"),
+        slice.replace("xs[i]", "xs[i + 1]"),
+        slice.replace("== xs.len()", "== xs.len() - 1"),
+        slice.replace("== xs.len()", "> xs.len()"),
+        slice.replace("xs: slice", "xs: array"),
         BORROWED_COPY.replace(">= xs.len()", ">= xs.len() - 1"),
         BORROWED_COPY.replace("xs[i]", "xs[i + 1]"),
         BORROWED_COPY.replace("xs[i]", "xs[i] as u8 as i64"),
@@ -1523,7 +1551,8 @@ fn counted_builder_whole_units_and_cache_in(_stage: &std::path::Path) {
         return;
     }
     let module = format!(
-        "module tables\npub {fill}\npub {reserved}\npub {indices}\npub {duplicate}\npub {pixels}",
+        "module tables\npub {fill}\npub {reserved}\npub {indices}\npub {duplicate}\npub {pixels}\npub {copy}",
+        copy = slice_copy().trim().replace("fn duplicate", "fn copy_view"),
         pixels = LITERAL_FILL.trim(),
         fill = COUNTED.trim(),
         reserved = explicit_counted().trim().replace("fn fill", "fn reserved"),
@@ -1566,10 +1595,21 @@ fn main() {
   print(image.len())
   print(image[0])
   print(image[1024])
+  copied = tables.copy_view(data[1..1])
+  print(copied.len())
+  data = tables.indices(17)
+  copied = tables.copy_view(data[3..16])
+  data[3] = 99
+  copied[12] = 33
+  print(copied.len())
+  print(copied[0])
+  print(data[15])
+  data = tables.fill(0, 0)
+  print(copied[12])
 }
 "#;
     let files = [("main.align", source), ("tables.align", &module)];
-    let expected = "0\n0\n0\n1025\n-11\n-11275\n19\n-3\n-57\n0\n16\n136\n0\n16\n219\n99\n1025\n7\n7\n";
+    let expected = "0\n0\n0\n1025\n-11\n-11275\n19\n-3\n-57\n0\n16\n136\n0\n16\n219\n99\n1025\n7\n7\n0\n13\n3\n15\n33\n";
     let whole = build_and_run_multi("counted-factory", &files, "main.align");
     assert!(whole.status.success(), "{whole:?}");
     assert_eq!(whole.stdout, expected.as_bytes());

@@ -1,5 +1,5 @@
 //! Direct collection for a closed factory that pushes once per passing index.
-//! See Plans 287, 323, 324 and 338. Recognition is read-only. No partial lowering on a near match.
+//! See Plans 287, 323, 324, 338 and 339. Recognition is read-only. No partial lowering on a near match.
 
 use super::*;
 use hir::{ExprKind as E, Stmt as S};
@@ -163,25 +163,28 @@ fn recognize(f: &hir::Fn) -> Option<Factory<'_>> {
     {
         return None;
     }
-    let count = if let ([id], [align_ast::ParamMode::Borrow]) =
-        (f.params.as_slice(), f.param_modes.as_slice())
-    {
-        // Copy the entire borrowed array in order. The constructor and loop test
-        // must read the same descriptor that supplies each indexed element.
-        let (E::Len(source), E::Len(limit), E::Index { recv, index: offset }) =
-            (&capacity.kind, &bound.kind, &value.kind)
-        else {
+    let count = if let E::Len(source) = &bound.kind {
+        // Copy one entire view. The same descriptor supplies the nonnegative
+        // trip count and the indexed read, so both guards stop at its length.
+        let ([id], [mode]) = (f.params.as_slice(), f.param_modes.as_slice()) else {
+            return None;
+        };
+        let input = match mode {
+            align_ast::ParamMode::Borrow => f.ret,
+            align_ast::ParamMode::ByValue => Ty::Slice(element),
+            _ => return None,
+        };
+        let E::Index { recv, index: offset } = &value.kind else {
             return None;
         };
         let param = f.locals.get(*id as usize)?;
-        if *guard != BinOp::Ge
-            || !param.is_param
-            || param.ty != f.ret
-            || capacity.ty != i64_ty()
-            || !local(source, *id, f.ret)
-            || !local(limit, *id, f.ret)
-            || !local(recv, *id, f.ret)
+        if !param.is_param
+            || param.ty != input
+            || !local(source, *id, input)
+            || !local(recv, *id, input)
             || !local(offset, *index, i64_ty())
+            || capacity.ty != i64_ty()
+            || !(int(capacity, 0) || matches!(&capacity.kind, E::Len(xs) if local(xs, *id, input)))
         {
             return None;
         }
