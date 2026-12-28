@@ -1206,3 +1206,194 @@ fn uninferable_element_type_rejected() {
     let src = "fn main() -> i32 {\n  b := array_builder()\n  return 0\n}\n";
     assert!(check_errs("ab-no-infer", src));
 }
+
+const COUNTED: &str = r#"
+fn fill(n: i64, x: i64) -> array<i64> {
+  mut out_values: array_builder<i64> := array_builder()
+  mut i := 0
+  loop {
+    if i >= n { break }
+    out_values.push(x)
+    i = i + 1
+  }
+  return out_values.build()
+}
+"#;
+
+#[test]
+fn counted_builder_precision_and_storage() {
+    for (ty, storage) in [
+        ("i64", "i64"),
+        ("u8", "i8"),
+        ("i16", "i16"),
+        ("u32", "i32"),
+        ("f32", "float"),
+        ("f64", "double"),
+        ("char", "i32"),
+    ] {
+        let source = COUNTED
+            .replace("x: i64", &format!("x: {ty}"))
+            .replace("<i64>", &format!("<{ty}>"));
+        let ir = emit_llvm_with_exports(&source, &["fill"]);
+        let body = function_ir(&ir, "fill");
+        assert_eq!(body.matches("call ptr @align_rt_alloc(").count(), 1, "{ty}: {body}");
+        assert!(body.contains("call void @align_rt_alloc_size_fail("), "{ty}: {body}");
+        assert!(
+            body.lines()
+                .any(|line| line.contains(&format!("store {storage} ")) && line.contains("%ptrstore")),
+            "{ty}: {body}"
+        );
+        assert!(
+            !body.contains("call void @align_rt_array_builder_push("),
+            "{ty}: {body}"
+        );
+    }
+    for pushed in ["7", "i"] {
+        let source = COUNTED
+            .replace(">= n", ">= 17")
+            .replace("push(x)", &format!("push({pushed})"));
+        let body = function_ir(&emit_llvm(&source), "fill");
+        assert_eq!(body.matches("call ptr @align_rt_alloc(").count(), 1, "{pushed}: {body}");
+        assert!(
+            !body.contains("call void @align_rt_array_builder_push("),
+            "{pushed}: {body}"
+        );
+    }
+    for (from, to) in [
+        ("array_builder()", "array_builder(1)"),
+        ("array_builder()", "array_builder(n)"),
+        ("mut i := 0", "mut i := 1"),
+        ("i >= n", "i > n"),
+        ("i >= n", "i >= i"),
+        ("i + 1", "i + 2"),
+        ("i + 1", "i + x"),
+        ("push(x)", "push(x + i)"),
+        ("push(x)", "push({ print(i); x })"),
+        ("i >= n", "i >= { print(i); n }"),
+        ("i >= n", "i >= n - 2"),
+        ("out_values.push(x)", "if i == 3 { break }; out_values.push(x)"),
+        ("out_values.push(x)", "print(i); out_values.push(x)"),
+        ("out_values.push(x)", "out_values.push(x); out_values.push(x)"),
+        (
+            "out_values.push(x)",
+            "if i == 3 { return out_values.build() }; out_values.push(x)",
+        ),
+        (
+            "return out_values.build()",
+            "print(out_values.len()); return out_values.build()",
+        ),
+        ("return out_values.build()", "alias := out_values; return alias.build()"),
+        ("x: i64", "borrow x: i64"),
+    ] {
+        let ir = emit_llvm_with_exports(&COUNTED.replace(from, to), &["fill"]);
+        assert!(
+            function_ir(&ir, "fill").contains("call void @align_rt_array_builder_push("),
+            "{to}"
+        );
+    }
+    let booleans = COUNTED.replace("x: i64", "x: bool").replace("<i64>", "<bool>");
+    let body = function_ir(&emit_llvm_with_exports(&booleans, &["fill"]), "fill");
+    assert!(
+        body.contains("%ab.bool.byte"),
+        "canonical boolean storage must survive: {body}"
+    );
+}
+
+#[test]
+fn counted_builder_whole_units_and_cache() {
+    if !backend_available() || !cc_available() {
+        return;
+    }
+    let module = format!(
+        "module tables\npub {fill}\npub {indices}",
+        fill = COUNTED.trim(),
+        indices = COUNTED
+            .trim()
+            .replace("fill(n: i64, x: i64)", "indices(n: i64)")
+            .replace("push(x)", "push(i)")
+            .replace("return out_values", "out_values"),
+    );
+    let source = r#"import tables
+fn main() {
+  mut data := tables.fill(-4, 7)
+  print(data.len())
+  data = tables.fill(0, 3)
+  print(data.len())
+  data = tables.fill(1025, -11)
+  print(data.len())
+  print(data[1024])
+  print(data.sum())
+  values := tables.indices(17)
+  print(values[0])
+  print(values[16])
+  print(values.sum())
+}
+"#;
+    let files = [("main.align", source), ("tables.align", &module)];
+    let expected = "0\n0\n1025\n-11\n-11275\n0\n16\n136\n";
+    let whole = build_and_run_multi("counted-factory", &files, "main.align");
+    assert!(whole.status.success(), "{whole:?}");
+    assert_eq!(whole.stdout, expected.as_bytes());
+    let proj = Proj::new("counted-factory-cache", &files, "main.align");
+    for hit in [false, true] {
+        let compiled = thin_build(&proj, &proj.cache(), 1);
+        assert!(
+            compiled.outcomes.iter().all(|result| result.hit == hit),
+            "{:?}",
+            compiled.outcomes
+        );
+        let exe = proj.dir.join(format!("run-{hit}"));
+        let objs: Vec<_> = compiled.objs.iter().map(|obj| obj.as_path()).collect();
+        link_objects(
+            &align_driver::CDriver::default(),
+            &objs,
+            &exe,
+            &compiled.link_libs,
+            Profile::Release,
+        )
+        .unwrap();
+        let output = std::process::Command::new(exe).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, expected.as_bytes());
+    }
+}
+
+#[test]
+fn counted_builder_exposes_length_to_checked_callers() {
+    // The prior freeze left n unrelated to the runtime length, even in the guarded caller.
+    let checked = format!(
+        "{COUNTED}{}",
+        r#"
+pub fn last(n: i64, x: i64) -> i64 {
+  values := fill(n, x)
+  if n <= 0 { return 0 }
+  return values[n - 1]
+}
+"#
+    );
+    let unknown = format!(
+        "{COUNTED}{}",
+        r#"
+pub fn lookup(n: i64, x: i64, at: i64) -> i64 {
+  values := fill(n, x)
+  return values[at]
+}
+"#
+    );
+    assert!(!emit_llvm_optimized(&checked, &["last"]).contains("call void @align_rt_bounds_fail("));
+    assert!(emit_llvm_optimized(&unknown, &["lookup"]).contains("call void @align_rt_bounds_fail("));
+}
+
+#[test]
+fn counted_builder_retains_invalid_caller_guard() {
+    if !backend_available() || !cc_available() {
+        return;
+    }
+    let src = format!("{COUNTED}fn main() {{ values := fill(3, 42); print(values[3]) }}\n");
+    let output = build_and_run("counted-factory-guard", &src);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("index out of bounds"),
+        "{output:?}"
+    );
+}
