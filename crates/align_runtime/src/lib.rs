@@ -18506,9 +18506,62 @@ struct TgTask {
 // Allocations remain valid through completion, which is published after their final access.
 unsafe impl Send for TgTask {}
 
+// Keep one entry inline. A second outstanding item promotes the queue
+// once, preserving registration order and reusing capacity after drains.
+enum TgEntries<T, Many> {
+    Inline(Option<T>),
+    Heap(Many),
+}
+
+impl<T, Many> Default for TgEntries<T, Many> {
+    fn default() -> Self {
+        Self::Inline(None)
+    }
+}
+
+impl<T, Many: Default> TgEntries<T, Many> {
+    fn push(&mut self, item: T, append: impl Fn(&mut Many, T)) {
+        match self {
+            Self::Inline(first) => {
+                if let Some(old) = first.take() {
+                    let mut items = Many::default();
+                    append(&mut items, old);
+                    append(&mut items, item);
+                    *self = Self::Heap(items);
+                } else {
+                    *first = Some(item);
+                }
+            }
+            Self::Heap(items) => append(items, item),
+        }
+    }
+}
+
+impl<T> TgEntries<T, std::collections::VecDeque<T>> {
+    fn claim(&mut self, workers: usize) -> Option<(T, Vec<T>)> {
+        match self {
+            Self::Inline(first) => Some((first.take()?, Vec::new())),
+            Self::Heap(items) => {
+                let pending = items.len();
+                let first = items.pop_front()?;
+                let count = tg_claim_batch_size(pending, workers);
+                let rest = if count == 1 {
+                    Vec::new()
+                } else {
+                    items.drain(..count - 1).collect()
+                };
+                Some((first, rest))
+            }
+        }
+    }
+}
+
+type TgPending = (usize, TgTask);
+type TgCleanup = (extern "C" fn(*mut u8), *mut u8);
+
 #[derive(Default)]
 struct TgGenerationState {
-    pending: std::collections::VecDeque<(usize, TgTask)>,
+    pending: TgEntries<TgPending, std::collections::VecDeque<TgPending>>,
     registered: usize,
     completed: usize,
     helpers: usize,
@@ -18541,7 +18594,7 @@ impl TgGeneration {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let index = state.registered;
         state.registered = state.registered.checked_add(1).unwrap_or_else(|| panic_abort("task count exhausted"));
-        state.pending.push_back((index, task));
+        state.pending.push((index, task), std::collections::VecDeque::push_back);
         if state.helpers < workers {
             state.helpers += 1;
             true
@@ -18554,22 +18607,13 @@ impl TgGeneration {
         loop {
             let (first, rest) = {
                 let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                let pending = state.pending.len();
-                let Some(first) = state.pending.pop_front() else {
+                let Some(claim) = state.pending.claim(workers) else {
                     if helper {
                         state.helpers -= 1;
                     }
                     return;
                 };
-                // Claim the first descriptor by value. Only larger claims need
-                // storage to carry additional descriptors out of the lock.
-                let count = tg_claim_batch_size(pending, workers);
-                let rest = if count == 1 {
-                    Vec::new()
-                } else {
-                    state.pending.drain(..count - 1).collect()
-                };
-                (first, rest)
+                claim
             };
             let count = 1 + rest.len();
             let mut error = None;
@@ -18623,7 +18667,7 @@ impl TgGeneration {
 pub struct TaskGroup {
     arena: Arena,
     // Caller-owned records survive waits; workers only touch the separately allocated slots.
-    result_cleanup: Vec<(extern "C" fn(*mut u8), *mut u8)>,
+    result_cleanup: TgEntries<TgCleanup, Vec<TgCleanup>>,
     generation: Option<std::sync::Arc<TgGeneration>>,
 }
 
@@ -18633,7 +18677,7 @@ pub extern "C" fn align_rt_tg_begin() -> *mut TaskGroup {
     Box::into_raw(Box::new(TaskGroup {
         arena: Arena { chunks: Vec::new(), off: 0, maps: Vec::new() },
         generation: None,
-        result_cleanup: Vec::new(),
+        result_cleanup: TgEntries::default(),
     }))
 }
 
@@ -18672,7 +18716,7 @@ pub unsafe extern "C" fn align_rt_tg_register(
     cleanup: Option<extern "C" fn(*mut u8)>,
 ) {
     let tg = unsafe { &mut *tg };
-    if let Some(cleanup) = cleanup { tg.result_cleanup.push((cleanup, slot)); }
+    if let Some(cleanup) = cleanup { tg.result_cleanup.push((cleanup, slot), Vec::push); }
     let generation = tg.generation.get_or_insert_with(Default::default);
     let (pool, workers) = par_pool();
     if generation.register(TgTask { tramp, thunk, env, slot, err_slot }, workers) {
@@ -18706,7 +18750,14 @@ pub unsafe extern "C" fn align_rt_tg_end(tg: *mut TaskGroup) {
     if !tg.is_null() {
         unsafe { align_rt_tg_wait(tg) };
         let mut group = unsafe { Box::from_raw(tg) };
-        for (cleanup, slot) in group.result_cleanup.drain(..) { cleanup(slot); }
+        match &mut group.result_cleanup {
+            TgEntries::Inline(first) => {
+                if let Some((cleanup, slot)) = first.take() { cleanup(slot); }
+            }
+            TgEntries::Heap(items) => {
+                for (cleanup, slot) in items.drain(..) { cleanup(slot); }
+            }
+        }
         drop(group);
     }
 }
@@ -39786,7 +39837,13 @@ mod tests {
         };
         let mut task = task;
         assert!(generation.register(task(), 1));
+        assert!(matches!(&generation.state.lock().unwrap().pending, TgEntries::Inline(Some((0, _)))));
         assert!(!generation.register(task(), 1));
+        {
+            let state = generation.state.lock().unwrap();
+            assert!(matches!(&state.pending, TgEntries::Heap(items)
+                if items.iter().map(|(index, _)| *index).eq([0, 1])));
+        }
         assert!(generation.join(1).is_null());
         // The late helper sees no descriptor; no region access or extra completion is allowed.
         generation.run(true, 1);
@@ -39812,6 +39869,24 @@ mod tests {
             align_rt_tg_end(tg);
         }
         assert_eq!(output, 14);
+
+        // One cleanup stays with the group across a wait. Count invocations
+        // separately from the task result so a repeated callback also fails.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CLEANUPS: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn count(_: *mut u8) {
+            CLEANUPS.fetch_add(1, Ordering::Relaxed);
+        }
+        let group = align_rt_tg_begin();
+        unsafe {
+            align_rt_tg_register(group, double_tramp, std::ptr::null(),
+                (&raw mut input).cast(), (&raw mut output).cast(), std::ptr::null_mut(), Some(count));
+            assert!(align_rt_tg_wait(group).is_null());
+            assert!(matches!(&(*group).result_cleanup, TgEntries::Inline(Some(_))));
+            assert_eq!(CLEANUPS.load(Ordering::Relaxed), 0);
+            align_rt_tg_end(group);
+        }
+        assert_eq!(CLEANUPS.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -39856,7 +39931,7 @@ mod tests {
                     env: std::ptr::null_mut(), slot: pointer, err_slot: &raw mut error }, 0));
                 let state = unsafe { &mut *group };
                 state.generation = Some(generation);
-                state.result_cleanup.push((cleanup, pointer));
+                state.result_cleanup.push((cleanup, pointer), Vec::push);
             } else {
                 unsafe {
                     align_rt_tg_register(group, fill, std::ptr::null(), std::ptr::null_mut(),
