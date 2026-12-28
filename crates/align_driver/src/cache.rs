@@ -778,7 +778,7 @@ fn enable_or_note(
     })
 }
 
-/// The running executable's bytes, or `None` when they cannot be read.
+/// The running executable's digest, or `None` when they cannot be read.
 ///
 /// On Linux this reads `/proc/self/exe` **directly** instead of resolving it to a path first. The
 /// kernel keeps the running image reachable through that link even after the file is unlinked or
@@ -793,14 +793,28 @@ fn enable_or_note(
 /// That is a real, if narrow, soundness window, not merely a lost hit: it cannot be closed from
 /// user space without a `/proc/self/exe` equivalent. A build-time-baked compiler fingerprint (the
 /// recorded follow-up) closes it by not depending on the executable at all.
-fn exe_bytes() -> Option<Vec<u8>> {
+fn exe_digest() -> Option<Hash128> {
     #[cfg(target_os = "linux")]
-    {
-        std::fs::read("/proc/self/exe").ok()
-    }
+    let file = std::fs::File::open("/proc/self/exe").ok()?;
     #[cfg(not(target_os = "linux"))]
-    {
-        std::env::current_exe().ok().and_then(|p| std::fs::read(p).ok())
+    let file = std::fs::File::open(std::env::current_exe().ok()?).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() == 0 {
+        return None;
+    }
+    compiler_digest(file, usize::try_from(metadata.len()).ok()?)
+}
+
+fn compiler_digest(mut image: impl Read, expected: usize) -> Option<Hash128> {
+    let mut hash = Hash128Stream::for_len(expected);
+    let mut buffer = [0; CACHE_COPY_BUFFER_BYTES];
+    loop {
+        match image.read(&mut buffer) {
+            Ok(0) => return hash.finish(),
+            Ok(n) if hash.update(&buffer[..n]) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            _ => return None,
+        }
     }
 }
 
@@ -820,9 +834,9 @@ fn exe_bytes() -> Option<Vec<u8>> {
 ///
 /// Split from the I/O in [`build_id`] so both arms are exercised by the owner tests through the
 /// production code itself rather than a re-implementation of it.
-fn build_id_from(exe_bytes: Option<Vec<u8>>) -> (Hash128, bool) {
-    match exe_bytes {
-        Some(bytes) => (Hash128::of(&bytes), true),
+fn build_id_from(digest: Option<Hash128>) -> (Hash128, bool) {
+    match digest {
+        Some(id) => (id, true),
         None => {
             let stamp = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -838,11 +852,11 @@ fn build_id_from(exe_bytes: Option<Vec<u8>>) -> (Hash128, bool) {
     }
 }
 
-/// `build_id_from(exe_bytes())`, memoized once per process — the I/O half, kept thin so the decision
+/// `build_id_from(exe_digest())`, memoized once per process — the I/O half, kept thin so the decision
 /// half stays directly testable.
 fn build_id() -> (Hash128, bool) {
     static ID: OnceLock<(Hash128, bool)> = OnceLock::new();
-    *ID.get_or_init(|| build_id_from(exe_bytes()))
+    *ID.get_or_init(|| build_id_from(exe_digest()))
 }
 
 /// The compiler build id: the hash of the running executable's bytes. Only meaningful when
@@ -2186,6 +2200,31 @@ mod tests {
     );
 
     #[test]
+    fn compiler_digest_reads_exact_image_across_windows() {
+        let data = (0..2 * CACHE_COPY_BUFFER_BYTES + 17).map(|n| n as u8).collect::<Vec<_>>();
+        struct InterruptedOnce<'a>(&'a [u8], bool);
+        impl Read for InterruptedOnce<'_> {
+            fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+                if std::mem::take(&mut self.1) {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                self.0.read(bytes)
+            }
+        }
+        let input = InterruptedOnce(&data, true);
+        assert_eq!(compiler_digest(input, data.len()), Some(Hash128::of(&data)));
+        assert!(compiler_digest(data.as_slice(), data.len() + 1).is_none());
+        assert!(compiler_digest(data.as_slice(), data.len() - 1).is_none());
+        struct Fails;
+        impl Read for Fails {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+        }
+        assert!(compiler_digest(data.as_slice().chain(Fails), data.len()).is_none());
+    }
+
+    #[test]
     fn codegen_v6_manifest_golden_is_bidirectional() {
         let expected = golden_bytes(CODEGEN_V6_GOLDEN);
         let key = sample_key();
@@ -2329,11 +2368,13 @@ mod tests {
     /// Exercised through the production decision function, not a re-implementation of it.
     #[test]
     fn readable_executable_bytes_are_a_real_identity() {
-        let (id, available) = build_id_from(Some(b"pretend-compiler-bytes".to_vec()));
+        let first = b"pretend-compiler-bytes";
+        let (id, available) = build_id_from(compiler_digest(first.as_slice(), first.len()));
         assert!(available, "readable bytes must report a REAL identity");
         assert_eq!(id, Hash128::of(b"pretend-compiler-bytes"), "the id must be the bytes' hash");
         // The whole point of the component: two different compiler builds must not share an id.
-        let (other, _) = build_id_from(Some(b"a different compiler build".to_vec()));
+        let second = b"a different compiler build";
+        let (other, _) = build_id_from(compiler_digest(second.as_slice(), second.len()));
         assert_ne!(id, other);
     }
 
