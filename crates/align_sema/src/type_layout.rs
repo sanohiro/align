@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use align_hash::{HashMap, HashSet};
 
 use super::{StructDef, Ty, expand_tagged_ty, hir, is_move_handle, scalar_to_ty};
 
@@ -38,10 +38,10 @@ impl<'a> TypeLayoutCache<'a> {
             tuples,
             enums,
             tagged_types,
-            struct_cache: HashMap::new(),
-            tuple_cache: HashMap::new(),
-            enum_cache: HashMap::new(),
-            tagged_cache: HashMap::new(),
+            struct_cache: HashMap::default(),
+            tuple_cache: HashMap::default(),
+            enum_cache: HashMap::default(),
+            tagged_cache: HashMap::default(),
         }
     }
 
@@ -74,10 +74,10 @@ impl<'a> TypeLayoutCache<'a> {
 
         let mut work = vec![Work::Enter(ty)];
         let mut built = Vec::new();
-        let mut active_structs = HashSet::new();
-        let mut active_tuples = HashSet::new();
-        let mut active_enums = HashSet::new();
-        let mut active_tagged = HashSet::new();
+        let mut active_structs = HashSet::default();
+        let mut active_tuples = HashSet::default();
+        let mut active_enums = HashSet::default();
+        let mut active_tagged = HashSet::default();
 
         while let Some(item) = work.pop() {
             match item {

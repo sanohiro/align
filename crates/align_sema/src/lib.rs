@@ -7,7 +7,7 @@
 //! to a concrete width by context; if still unconstrained at the end, default to `i64`
 //! (`03-types.md` §2). Move/arena/effect checking is M3+.
 
-use std::collections::{HashMap, HashSet};
+use align_hash::{HashMap, HashSet};
 
 use align_ast::{self as ast, BinOp, UnOp};
 use align_diag::Diagnostics;
@@ -1417,7 +1417,7 @@ pub fn region_plain_type_ok(
     tagged_types: &[hir::TaggedType],
 ) -> bool {
     let mut work = vec![ty];
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     while let Some(ty) = work.pop() {
         let ty = expand_tagged_ty(ty, tagged_types);
         if !seen.insert(ty) {
@@ -1491,8 +1491,8 @@ pub fn heap_tree_record_error(
         id,
         path: String::new(),
     }];
-    let mut active = HashSet::new();
-    let mut complete = HashSet::new();
+    let mut active = HashSet::default();
+    let mut complete = HashSet::default();
     while let Some(item) = work.pop() {
         match item {
             Work::Exit(node) => {
@@ -1917,9 +1917,9 @@ pub fn borrowed_sum_payload_is_admissible(
         structs,
         enums,
         tagged_types,
-        &mut HashSet::new(),
-        &mut HashSet::new(),
-        &mut HashSet::new(),
+        &mut HashSet::default(),
+        &mut HashSet::default(),
+        &mut HashSet::default(),
     )
 }
 
@@ -2162,9 +2162,9 @@ pub fn owned_json_graph_plan_v4(
     }
 
     let mut records = Vec::new();
-    let mut discovered = HashSet::new();
-    let mut maximum_depth = HashMap::new();
-    let mut active = HashSet::new();
+    let mut discovered = HashSet::default();
+    let mut maximum_depth = HashMap::default();
+    let mut active = HashSet::default();
     let mut work = vec![Work::Record(root, 1)];
     while let Some(item) = work.pop() {
         match item {
@@ -2305,7 +2305,7 @@ pub fn owned_json_graph_plan_v4(
 }
 
 fn struct_has_transitive_owned_json_text(structs: &[hir::StructDef], root: u32) -> bool {
-    let mut records = HashSet::new();
+    let mut records = HashSet::default();
     let mut work = vec![Ty::Struct(root)];
     while let Some(ty) = work.pop() {
         match ty {
@@ -2540,7 +2540,7 @@ impl DropPlan {
     /// the source-facing cycle diagnostic earlier for ordinary programs.
     pub fn is_valid(&self) -> bool {
         let mut work = vec![self];
-        let mut visited = HashSet::new();
+        let mut visited = HashSet::default();
         while let Some(plan) = work.pop() {
             if !visited.insert(plan as *const DropPlan as usize) {
                 continue;
@@ -2610,14 +2610,14 @@ pub fn drop_plan(
         plan: DropPlanRef::new(DropPlan::Invalid),
         needs_drop: true,
     };
-    let mut tuple_cache = HashMap::<u32, Built>::new();
-    let mut tuple_active = HashSet::new();
-    let mut struct_cache = HashMap::<u32, Built>::new();
-    let mut enum_cache = HashMap::<u32, Built>::new();
-    let mut tagged_cache = HashMap::<u32, Built>::new();
-    let mut struct_active = HashSet::new();
-    let mut enum_active = HashSet::new();
-    let mut tagged_active = HashSet::new();
+    let mut tuple_cache = HashMap::<u32, Built>::default();
+    let mut tuple_active = HashSet::default();
+    let mut struct_cache = HashMap::<u32, Built>::default();
+    let mut enum_cache = HashMap::<u32, Built>::default();
+    let mut tagged_cache = HashMap::<u32, Built>::default();
+    let mut struct_active = HashSet::default();
+    let mut enum_active = HashSet::default();
+    let mut tagged_active = HashSet::default();
     let mut work = vec![Work::Enter(ty)];
     let mut built = Vec::<Built>::new();
 
@@ -2939,9 +2939,9 @@ fn ty_mentions_slice(
     tagged_types: &[hir::TaggedType],
 ) -> bool {
     let mut work = vec![ty];
-    let mut visited_structs = HashSet::new();
-    let mut visited_tuples = HashSet::new();
-    let mut visited_tagged = HashSet::new();
+    let mut visited_structs = HashSet::default();
+    let mut visited_tuples = HashSet::default();
+    let mut visited_tagged = HashSet::default();
     while let Some(ty) = work.pop() {
         match ty {
             Ty::Slice(_) | Ty::Bitset => return true,
@@ -3010,10 +3010,10 @@ fn ty_owns_dyn_array_storage(
     tagged_types: &[hir::TaggedType],
 ) -> bool {
     let mut work = vec![ty];
-    let mut visited_structs = HashSet::new();
-    let mut visited_tuples = HashSet::new();
-    let mut visited_enums = HashSet::new();
-    let mut visited_tagged = HashSet::new();
+    let mut visited_structs = HashSet::default();
+    let mut visited_tuples = HashSet::default();
+    let mut visited_enums = HashSet::default();
+    let mut visited_tagged = HashSet::default();
     while let Some(ty) = work.pop() {
         match ty {
             Ty::DynArray(_)
@@ -3080,10 +3080,10 @@ pub fn ty_mentions_resource(
     tagged_types: &[hir::TaggedType],
 ) -> bool {
     let mut work = vec![ty];
-    let mut visited_structs = HashSet::new();
-    let mut visited_tuples = HashSet::new();
-    let mut visited_enums = HashSet::new();
-    let mut visited_tagged = HashSet::new();
+    let mut visited_structs = HashSet::default();
+    let mut visited_tuples = HashSet::default();
+    let mut visited_enums = HashSet::default();
+    let mut visited_tagged = HashSet::default();
     while let Some(ty) = work.pop() {
         match ty {
             Ty::Resource(_) | Ty::ResourceRef(_) | Ty::HttpReadStream | Ty::HttpSseStream => {
@@ -3206,10 +3206,10 @@ pub fn ty_contains_leaf(
     matches_leaf: impl std::ops::Fn(Ty) -> bool,
 ) -> bool {
     let mut work = vec![root];
-    let mut visited_structs = HashSet::new();
-    let mut visited_tuples = HashSet::new();
-    let mut visited_enums = HashSet::new();
-    let mut visited_tagged = HashSet::new();
+    let mut visited_structs = HashSet::default();
+    let mut visited_tuples = HashSet::default();
+    let mut visited_enums = HashSet::default();
+    let mut visited_tagged = HashSet::default();
     while let Some(ty) = work.pop() {
         if matches_leaf(ty) {
             return true;
@@ -3365,10 +3365,10 @@ pub fn ty_may_borrow(
     tagged_types: &[hir::TaggedType],
 ) -> bool {
     let mut work = Vec::new();
-    let mut visited_structs = HashSet::new();
-    let mut visited_tuples = HashSet::new();
-    let mut visited_enums = HashSet::new();
-    let mut visited_tagged = HashSet::new();
+    let mut visited_structs = HashSet::default();
+    let mut visited_tuples = HashSet::default();
+    let mut visited_enums = HashSet::default();
+    let mut visited_tagged = HashSet::default();
     loop {
         match ty {
             Ty::Str
@@ -3482,8 +3482,8 @@ fn has_only_resource_borrow_leaves(
     }
 
     let mut work = vec![Work::Enter(root)];
-    let mut visiting = HashSet::new();
-    let mut completed = HashSet::new();
+    let mut visiting = HashSet::default();
+    let mut completed = HashSet::default();
     while let Some(item) = work.pop() {
         let ty = match item {
             Work::Exit(ty) => {
@@ -3596,10 +3596,10 @@ fn ty_contains_http_upgrade(
     tagged_types: &[hir::TaggedType],
 ) -> bool {
     let mut work = vec![root];
-    let mut seen_structs = HashSet::new();
-    let mut seen_tuples = HashSet::new();
-    let mut seen_enums = HashSet::new();
-    let mut seen_tagged = HashSet::new();
+    let mut seen_structs = HashSet::default();
+    let mut seen_tuples = HashSet::default();
+    let mut seen_enums = HashSet::default();
+    let mut seen_tagged = HashSet::default();
     while let Some(ty) = work.pop() {
         match ty {
             Ty::HttpUpgrade => return true,
@@ -3848,10 +3848,10 @@ fn ty_contains_http_receive_stream(
     }
 
     let mut work = vec![root];
-    let mut visited_structs = HashSet::new();
-    let mut visited_tuples = HashSet::new();
-    let mut visited_enums = HashSet::new();
-    let mut visited_tagged = HashSet::new();
+    let mut visited_structs = HashSet::default();
+    let mut visited_tuples = HashSet::default();
+    let mut visited_enums = HashSet::default();
+    let mut visited_tagged = HashSet::default();
     while let Some(ty) = work.pop() {
         match ty {
             Ty::HttpReadStream | Ty::HttpSseStream => return true,
@@ -4085,8 +4085,8 @@ pub fn http_stream_carrier_class(
     }
 
     let mut work = vec![Work::Enter(root)];
-    let mut active = HashSet::new();
-    let mut complete = HashSet::new();
+    let mut active = HashSet::default();
+    let mut complete = HashSet::default();
     let mut found = false;
     while let Some(item) = work.pop() {
         let ty = match item {
@@ -4258,8 +4258,8 @@ pub fn http_stream_carrier_class(
 /// one explicit worklist, so every finite validated graph is independent of the process stack.
 fn struct_contains_str(id: u32, structs: &[StructDef], enums: &[hir::EnumDef]) -> bool {
     let mut work = vec![Ty::Struct(id)];
-    let mut visited_structs = HashSet::new();
-    let mut visited_enums = HashSet::new();
+    let mut visited_structs = HashSet::default();
+    let mut visited_enums = HashSet::default();
     while let Some(ty) = work.pop() {
         match ty {
             Ty::Str | Ty::Option(Scalar::Str) | Ty::Slice(Scalar::Str) => return true,
@@ -4314,7 +4314,7 @@ fn borrow_leaf_paths_for_type(
         ty: root,
         projection: None,
     }];
-    let mut visiting = HashSet::new();
+    let mut visiting = HashSet::default();
     let mut path = Vec::new();
     let mut paths = Vec::new();
     while let Some(item) = work.pop() {
@@ -4816,8 +4816,8 @@ pub fn independent_copy_type(
         return true;
     }
     let mut pending = vec![(root, false)];
-    let mut active = HashSet::new();
-    let mut complete = HashSet::new();
+    let mut active = HashSet::default();
+    let mut complete = HashSet::default();
     while let Some((ty, exiting)) = pending.pop() {
         if exiting {
             active.remove(&ty);
@@ -4996,7 +4996,7 @@ fn task_transfer_graph(
     // Inline-cycle validation is separate: memoizing a node reached through a header can hide
     // an inline cycle when that same node is also reached by an inline sibling edge.
     let mut pending = vec![ty];
-    let mut inline_edges = HashMap::<Ty, Vec<Ty>>::new();
+    let mut inline_edges = HashMap::<Ty, Vec<Ty>>::default();
     while let Some(ty) = pending.pop() {
         if inline_edges.contains_key(&ty) { continue; }
         let mut children = Vec::new();
@@ -5043,8 +5043,8 @@ fn task_transfer_graph(
         pending.extend(children.iter().copied());
         inline_edges.insert(ty, if indirect { Vec::new() } else { children });
     }
-    let mut active = HashSet::new();
-    let mut complete = HashSet::new();
+    let mut active = HashSet::default();
+    let mut complete = HashSet::default();
     for root in inline_edges.keys().copied() {
         let mut work = vec![(root, false)];
         while let Some((ty, exiting)) = work.pop() {
@@ -5176,7 +5176,7 @@ pub fn needs_drop_flag(
 pub fn concrete_inline_body_externs(
     function: &hir::Fn,
     program: &hir::Program,
-    same_unit_functions: &std::collections::HashSet<String>,
+    same_unit_functions: &align_hash::HashSet<String>,
 ) -> Option<Vec<String>> {
     const NODE_LIMIT: usize = 24;
     if !matches!(
@@ -5229,12 +5229,12 @@ pub fn concrete_inline_body_externs(
         .externs
         .iter()
         .map(|external| external.name.as_str())
-        .collect::<std::collections::HashSet<_>>();
+        .collect::<align_hash::HashSet<_>>();
     let params = function
         .params
         .iter()
         .copied()
-        .collect::<std::collections::HashSet<_>>();
+        .collect::<align_hash::HashSet<_>>();
     let mut admitted_locals = params.clone();
     let mut referenced_externs = std::collections::BTreeSet::new();
     let mut nodes = 1usize;
@@ -6330,7 +6330,7 @@ impl StaticContractCx<'_> {
             return Err("a static Params/Row contract root must be a named struct".to_owned());
         }
         let mut definitions = Vec::new();
-        let root = self.ty(root, &mut definitions, &mut HashSet::new())?;
+        let root = self.ty(root, &mut definitions, &mut HashSet::default())?;
         definitions.sort_by(|left, right| {
             left.path
                 .as_bytes()
@@ -6392,9 +6392,9 @@ pub fn checked_hir_test_catalog_is_valid(program: &hir::Program, tests: &[Checke
     if tests.len() > 65_535 {
         return false;
     }
-    let mut roots = HashMap::with_capacity(tests.len());
-    let mut canonical_ids = HashSet::with_capacity(tests.len());
-    let mut completed_modules = HashSet::with_capacity(tests.len());
+    let mut roots = HashMap::with_capacity_and_hasher(tests.len(), Default::default());
+    let mut canonical_ids = HashSet::with_capacity_and_hasher(tests.len(), Default::default());
+    let mut completed_modules = HashSet::with_capacity_and_hasher(tests.len(), Default::default());
     let mut current_module = None;
     let mut expected_ordinal = 0u32;
     for test in tests {
@@ -6815,7 +6815,7 @@ fn decode_static_options(
         (StaticDescriptorDriver::AnySupportedDriver, _) => return None,
     };
     let mut sqlite_version_seen = false;
-    let mut postgres_parameters = HashSet::new();
+    let mut postgres_parameters = HashSet::default();
     let Some(native_elements) = elements(native) else {
         diags.error(
             "static driver options must be an explicit option-list literal (use `[]` for none)"
@@ -7241,7 +7241,7 @@ pub fn resource_hook_has_unsafe_body(body: &ast::FnBody) -> bool {
 #[derive(Default)]
 struct ModuleInfo {
     fns: HashMap<String, (String, bool)>,
-    user_imports: std::collections::HashSet<String>,
+    user_imports: align_hash::HashSet<String>,
 }
 type ModuleTable = HashMap<String, ModuleInfo>;
 
@@ -7380,8 +7380,8 @@ fn builtin_nominal_alias_by_explicit(path: &str) -> Option<BuiltinNominalAlias> 
 fn canonical_type_name(
     path: &ast::Path,
     cur_module: &str,
-    user_imports: &std::collections::HashSet<String>,
-    builtin_imports: &std::collections::HashSet<String>,
+    user_imports: &align_hash::HashSet<String>,
+    builtin_imports: &align_hash::HashSet<String>,
     table: &ModTypes,
     emit_unknown: bool,
     span: Span,
@@ -7451,7 +7451,7 @@ fn validate_declared_type_parameters(
     local_types: &HashMap<String, TypeEntry>,
     diags: &mut Diagnostics,
 ) {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = align_hash::HashSet::default();
     let mut duplicate = false;
     for parameter in parameters {
         if !seen.insert(parameter.name.name.as_str()) {
@@ -7497,7 +7497,7 @@ fn validate_declared_type_parameters(
 struct ExposureCtx<'a> {
     cur_module: &'a str,
     type_table: &'a ModTypes,
-    type_params: &'a std::collections::HashSet<&'a str>,
+    type_params: &'a align_hash::HashSet<&'a str>,
     item_kind: &'a str,
     item_name: &'a str,
     position: &'a str,
@@ -7569,7 +7569,7 @@ fn check_type_exposure(ty: &ast::Type, cx: &ExposureCtx, diags: &mut Diagnostics
 struct GenericBodyCtx<'a> {
     cur_module: &'a str,
     fn_name: &'a str,
-    type_params: &'a std::collections::HashSet<&'a str>,
+    type_params: &'a align_hash::HashSet<&'a str>,
     mod_table: &'a ModuleTable,
     const_by_module: &'a HashMap<String, HashMap<String, (String, bool)>>,
     type_table: &'a ModTypes,
@@ -7583,7 +7583,7 @@ struct GenericBodyWalker<'a, 'd> {
     cx: &'a GenericBodyCtx<'a>,
     /// Lexical scopes of in-scope local names (params/lambda params/`let`/match bindings). A name
     /// present in any frame shadows a same-module item.
-    scopes: Vec<std::collections::HashSet<String>>,
+    scopes: Vec<align_hash::HashSet<String>>,
     diags: &'d mut Diagnostics,
 }
 
@@ -7678,7 +7678,7 @@ impl<'a, 'd> GenericBodyWalker<'a, 'd> {
     }
 
     fn walk_block(&mut self, b: &ast::Block) {
-        self.scopes.push(std::collections::HashSet::new());
+        self.scopes.push(align_hash::HashSet::default());
         for st in &b.stmts {
             self.walk_stmt(st);
         }
@@ -7803,7 +7803,7 @@ impl<'a, 'd> GenericBodyWalker<'a, 'd> {
                 }
             }
             ast::ExprKind::Lambda { params, body } => {
-                self.scopes.push(std::collections::HashSet::new());
+                self.scopes.push(align_hash::HashSet::default());
                 for p in params {
                     if let Some(t) = &p.ty {
                         self.walk_type(t);
@@ -7823,7 +7823,7 @@ impl<'a, 'd> GenericBodyWalker<'a, 'd> {
             ast::ExprKind::Match { scrutinee, arms } => {
                 self.walk_expr(scrutinee);
                 for arm in arms {
-                    self.scopes.push(std::collections::HashSet::new());
+                    self.scopes.push(align_hash::HashSet::default());
                     // A pattern binds payload names as locals for the arm body. Variant NAMES are not
                     // item references (they resolve against the scrutinee's enum, not by name), and a
                     // private-enum value can only reach a `match` via a construction/call/param that
@@ -8070,7 +8070,7 @@ struct ConstEval<'a, 'd> {
     by_module: &'a HashMap<String, HashMap<String, (String, bool)>>,
     module_table: &'a ModuleTable,
     values: HashMap<String, (Ty, ConstVal)>,
-    in_progress: std::collections::HashSet<String>,
+    in_progress: align_hash::HashSet<String>,
     diags: &'d mut Diagnostics,
 }
 
@@ -8480,7 +8480,7 @@ pub fn check_file(file: &ast::File, diags: &mut Diagnostics) -> Program {
 /// typed program. Errors are pushed to `diags`. The whole-program build path: every module is a real
 /// source module, and every cross-module call's effect is derived from the callee's own body.
 pub fn check_program(modules: &[Module], diags: &mut Diagnostics) -> Program {
-    check_program_with_effects(modules, &HashMap::new(), diags)
+    check_program_with_effects(modules, &HashMap::default(), diags)
 }
 
 /// Whole-program checking with the additive L5c resolved static-descriptor inventory.
@@ -8490,10 +8490,10 @@ pub fn check_program_with_static_descriptors(
 ) -> CheckedProgram {
     check_program_with_all_interface_facts_and_static_descriptors(
         modules,
-        &HashMap::new(),
-        &HashMap::new(),
-        &HashMap::new(),
-        &HashMap::new(),
+        &HashMap::default(),
+        &HashMap::default(),
+        &HashMap::default(),
+        &HashMap::default(),
         diags,
     )
 }
@@ -8501,7 +8501,7 @@ pub fn check_program_with_static_descriptors(
 /// The imported return-provenance, cleanup, and parallel-transfer facts of non-generic public
 /// functions, keyed by canonical (mangled) name. The interface codec validates every root before
 /// constructing this map.
-pub type ExternalReturnProvenance = std::collections::HashMap<
+pub type ExternalReturnProvenance = align_hash::HashMap<
     String,
     (
         hir::ReturnBorrowSummary,
@@ -8529,20 +8529,20 @@ pub struct ExternalResourceFact {
     pub drop_abi_fingerprint: [u8; 16],
 }
 
-pub type ExternalResourceFacts = std::collections::HashMap<String, ExternalResourceFact>;
+pub type ExternalResourceFacts = align_hash::HashMap<String, ExternalResourceFact>;
 /// Producer-validated top-level unsafe-body shape for public raw-hook candidates reconstructed from
 /// interfaces. The bit is stable across valid hook-body edits and prevents per-unit checking from
 /// trusting an empty synthesized function body.
-pub type ExternalResourceHookFacts = std::collections::HashMap<String, bool>;
+pub type ExternalResourceHookFacts = align_hash::HashMap<String, bool>;
 
 /// M15 S1b compatibility entry point. L2b callers that reconstruct interface-only dependencies use
 /// [`check_program_with_interface_facts`] so imported provenance and transfer facts are preserved.
 pub fn check_program_with_effects(
     modules: &[Module],
-    external_effects: &std::collections::HashMap<String, FnEffect>,
+    external_effects: &align_hash::HashMap<String, FnEffect>,
     diags: &mut Diagnostics,
 ) -> Program {
-    check_program_with_interface_facts(modules, external_effects, &HashMap::new(), diags)
+    check_program_with_interface_facts(modules, external_effects, &HashMap::default(), diags)
 }
 
 /// Per-unit checking with semantic facts that synthesized interface source cannot express.
@@ -8554,7 +8554,7 @@ pub fn check_program_with_effects(
 /// bodies.
 pub fn check_program_with_interface_facts(
     modules: &[Module],
-    external_effects: &std::collections::HashMap<String, FnEffect>,
+    external_effects: &align_hash::HashMap<String, FnEffect>,
     external_return_provenance: &ExternalReturnProvenance,
     diags: &mut Diagnostics,
 ) -> Program {
@@ -8562,8 +8562,8 @@ pub fn check_program_with_interface_facts(
         modules,
         external_effects,
         external_return_provenance,
-        &HashMap::new(),
-        &HashMap::new(),
+        &HashMap::default(),
+        &HashMap::default(),
         diags,
     )
 }
@@ -8571,7 +8571,7 @@ pub fn check_program_with_interface_facts(
 /// Per-unit checking with all producer-owned semantic facts restored from dependency interfaces.
 pub fn check_program_with_all_interface_facts(
     modules: &[Module],
-    external_effects: &std::collections::HashMap<String, FnEffect>,
+    external_effects: &align_hash::HashMap<String, FnEffect>,
     external_return_provenance: &ExternalReturnProvenance,
     external_resources: &ExternalResourceFacts,
     external_resource_hooks: &ExternalResourceHookFacts,
@@ -8707,7 +8707,7 @@ fn synthetic_test_function(test: &ast::TestDecl, canonical_id: &str) -> ast::FnD
 fn collect_checked_tests(modules: &[Module], diags: &mut Diagnostics) -> Vec<CheckedTest> {
     let mut tests = Vec::new();
     for module in modules.iter().filter(|module| !module.interface_only) {
-        let mut names = HashSet::new();
+        let mut names = HashSet::default();
         let mut source_ordinal = 0u32;
         for item in &module.file.items {
             let ast::Item::Test(test) = item else {
@@ -9518,7 +9518,7 @@ fn validate_pkg_frame_modules(modules: &[Module], diags: &mut Diagnostics) {
 /// Per-unit-capable checking with all producer facts and the L5c descriptor inventory.
 pub fn check_program_with_all_interface_facts_and_static_descriptors(
     modules: &[Module],
-    external_effects: &std::collections::HashMap<String, FnEffect>,
+    external_effects: &align_hash::HashMap<String, FnEffect>,
     external_return_provenance: &ExternalReturnProvenance,
     external_resources: &ExternalResourceFacts,
     external_resource_hooks: &ExternalResourceHookFacts,
@@ -9534,17 +9534,17 @@ pub fn check_program_with_all_interface_facts_and_static_descriptors(
     // are byte-identical), and two modules may define the same type name. `type_table` records each
     // module's bare→(canonical, pub?) for name resolution (`canonical_type_name`); a bare name
     // resolves in its own module, a qualified `mod.T` requires `mod` imported and `T` `pub`.
-    let mut struct_ids: HashMap<String, u32> = HashMap::new();
+    let mut struct_ids: HashMap<String, u32> = HashMap::default();
     let mut struct_decls: Vec<(&str, bool, &ast::StructDecl)> = Vec::new();
-    let mut enum_ids: HashMap<String, u32> = HashMap::new();
+    let mut enum_ids: HashMap<String, u32> = HashMap::default();
     let mut enum_decls: Vec<(&str, bool, &ast::EnumDecl)> = Vec::new();
-    let mut resource_ids: HashMap<String, u32> = HashMap::new();
+    let mut resource_ids: HashMap<String, u32> = HashMap::default();
     let mut resource_decls: Vec<(&str, bool, &ast::ResourceDecl)> = Vec::new();
     // Generic templates (`Pair<T>` / `Opt<T>`) — kept separate from concrete structs / enums.
     let mut generic_struct_decls: Vec<(&str, bool, &ast::StructDecl)> = Vec::new();
     let mut generic_enum_decls: Vec<(&str, bool, &ast::EnumDecl)> = Vec::new();
     let mut generic_resource_decls: Vec<(&str, bool, &ast::ResourceDecl)> = Vec::new();
-    let mut type_table: ModTypes = HashMap::new();
+    let mut type_table: ModTypes = HashMap::default();
     for m in modules {
         // Ensure the module has an entry even if it declares no types (so a bare lookup in it is a
         // clean miss, not a panic).
@@ -9575,7 +9575,7 @@ pub fn check_program_with_all_interface_facts_and_static_descriptors(
             // "missing field" error. Validate here so concrete and generic structs share the same
             // declaration rule.
             if let ast::Item::Struct(s) = item {
-                let mut seen_fields = std::collections::HashSet::new();
+                let mut seen_fields = align_hash::HashSet::default();
                 for field in &s.fields {
                     if !seen_fields.insert(field.name.name.as_str()) {
                         diags.error(
@@ -9650,7 +9650,7 @@ pub fn check_program_with_all_interface_facts_and_static_descriptors(
         for item in &m.file.items {
             match item {
                 ast::Item::Fn(f) if matches!(f.vis, ast::Vis::Pub) => {
-                    let tps: std::collections::HashSet<&str> =
+                    let tps: align_hash::HashSet<&str> =
                         f.type_params.iter().map(|t| t.name.name.as_str()).collect();
                     let base = ExposureCtx {
                         cur_module: &m.path,
@@ -9669,7 +9669,7 @@ pub fn check_program_with_all_interface_facts_and_static_descriptors(
                     }
                 }
                 ast::Item::Struct(s) if matches!(s.vis, ast::Vis::Pub) => {
-                    let tps: std::collections::HashSet<&str> =
+                    let tps: align_hash::HashSet<&str> =
                         s.type_params.iter().map(|t| t.name.name.as_str()).collect();
                     for fld in &s.fields {
                         let position = format!("field '{}'", fld.name.name);
@@ -9685,7 +9685,7 @@ pub fn check_program_with_all_interface_facts_and_static_descriptors(
                     }
                 }
                 ast::Item::Enum(e) if matches!(e.vis, ast::Vis::Pub) => {
-                    let tps: std::collections::HashSet<&str> =
+                    let tps: align_hash::HashSet<&str> =
                         e.type_params.iter().map(|t| t.name.name.as_str()).collect();
                     for v in &e.variants {
                         let position = format!("the payload of variant '{}'", v.name.name);
@@ -9728,8 +9728,8 @@ pub fn check_program_with_all_interface_facts_and_static_descriptors(
             }
         })
         .collect();
-    let mut struct_mono: HashMap<String, u32> = HashMap::new();
-    let mut struct_instances: HashMap<u32, GenericNominalInstance> = HashMap::new();
+    let mut struct_mono: HashMap<String, u32> = HashMap::default();
+    let mut struct_instances: HashMap<u32, GenericNominalInstance> = HashMap::default();
     let mut enums: Vec<hir::EnumDef> = enum_decls
         .iter()
         .map(|(m, e, ed)| {
@@ -9741,8 +9741,8 @@ pub fn check_program_with_all_interface_facts_and_static_descriptors(
             }
         })
         .collect();
-    let mut enum_mono: HashMap<String, u32> = HashMap::new();
-    let mut enum_instances: HashMap<u32, GenericNominalInstance> = HashMap::new();
+    let mut enum_mono: HashMap<String, u32> = HashMap::default();
+    let mut enum_instances: HashMap<u32, GenericNominalInstance> = HashMap::default();
     let mut resources: Vec<hir::ResourceDef> = resource_decls
         .iter()
         .map(|(module, is_entry, declaration)| {
@@ -9767,19 +9767,19 @@ pub fn check_program_with_all_interface_facts_and_static_descriptors(
             }
         })
         .collect();
-    let mut resource_mono: HashMap<String, u32> = HashMap::new();
-    let mut resource_instances: HashMap<u32, GenericNominalInstance> = HashMap::new();
+    let mut resource_mono: HashMap<String, u32> = HashMap::default();
+    let mut resource_instances: HashMap<u32, GenericNominalInstance> = HashMap::default();
     // Resolution context for type-declaration passes (0b/0c, templates): a bare field/payload type
     // resolves in the declaring module; a qualified `field: other.Type` resolves against that
     // module's imports. `no_imports` is the fallback for a module with none / not in the map.
-    let no_imports: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let no_imports: align_hash::HashSet<String> = align_hash::HashSet::default();
     // Per-module user imports (module path → imported user-module paths), so a struct field / enum
     // payload / generic-template member can name a `pub` type from another module (`field: other.T`).
     // Resolution-only: the authoritative import validation (duplicates / unknown / builtins) is the
     // module-resolution-table pass below — a bare set built here keeps it available before pass 0b.
-    let known_user_modules: std::collections::HashSet<&str> = modules.iter().map(|m| m.path.as_str()).collect();
+    let known_user_modules: align_hash::HashSet<&str> = modules.iter().map(|m| m.path.as_str()).collect();
     // Keyed by `&str` borrowed from `modules` (which outlives this function) — no per-module clone.
-    let imports_by_module: HashMap<&str, std::collections::HashSet<String>> = modules
+    let imports_by_module: HashMap<&str, align_hash::HashSet<String>> = modules
         .iter()
         .map(|m| {
             let set = m
@@ -9792,7 +9792,7 @@ pub fn check_program_with_all_interface_facts_and_static_descriptors(
             (m.path.as_str(), set)
         })
         .collect();
-    let builtin_imports_by_module: HashMap<&str, std::collections::HashSet<String>> = modules
+    let builtin_imports_by_module: HashMap<&str, align_hash::HashSet<String>> = modules
         .iter()
         .map(|m| {
             let set = m
@@ -10094,13 +10094,13 @@ pub fn check_program_with_all_interface_facts_and_static_descriptors(
     // Build the generic templates: resolve each template's fields / payloads with its type
     // parameters in scope (so `T` becomes `Ty::Param`). A template may not (yet) reference another
     // generic def, so empty template maps suffice while building them.
-    let mut struct_templates: HashMap<String, StructTemplate> = HashMap::new();
-    let mut enum_templates: HashMap<String, EnumTemplate> = HashMap::new();
-    let mut resource_templates: HashMap<String, ResourceTemplate> = HashMap::new();
+    let mut struct_templates: HashMap<String, StructTemplate> = HashMap::default();
+    let mut enum_templates: HashMap<String, EnumTemplate> = HashMap::default();
+    let mut resource_templates: HashMap<String, ResourceTemplate> = HashMap::default();
     {
-        let est: HashMap<String, StructTemplate> = HashMap::new();
-        let eet: HashMap<String, EnumTemplate> = HashMap::new();
-        let ert: HashMap<String, ResourceTemplate> = HashMap::new();
+        let est: HashMap<String, StructTemplate> = HashMap::default();
+        let eet: HashMap<String, EnumTemplate> = HashMap::default();
+        let ert: HashMap<String, ResourceTemplate> = HashMap::default();
         macro_rules! build_cx {
             ($module:expr) => {
                 &mut TyCx {
@@ -10351,7 +10351,7 @@ pub fn check_program_with_all_interface_facts_and_static_descriptors(
     // instances of generic sum types append after the reserved slots, so a concrete enum's id stays
     // valid.
     for (i, (module, _is_entry, e)) in enum_decls.iter().enumerate() {
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = align_hash::HashSet::default();
         let mut variants = Vec::with_capacity(e.variants.len());
         let mut field_base = 1u32;
         for v in &e.variants {
@@ -10555,9 +10555,9 @@ pub fn check_program_with_all_interface_facts_and_static_descriptors(
     // call resolves in `mod` (which must be imported) and requires `fn` to be `pub`. Each module's
     // imported builtin namespaces (`core.json`/`std.fs`/…) are also collected here — the
     // capability-header check needs them per file.
-    let known_modules: std::collections::HashSet<&str> = modules.iter().map(|m| m.path.as_str()).collect();
-    let mut mod_table: ModuleTable = HashMap::new();
-    let mut mod_builtin_imports: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
+    let known_modules: align_hash::HashSet<&str> = modules.iter().map(|m| m.path.as_str()).collect();
+    let mut mod_table: ModuleTable = HashMap::default();
+    let mut mod_builtin_imports: HashMap<String, align_hash::HashSet<String>> = HashMap::default();
     // Populate each module's function set in one linear pass over all functions.
     for &(module, is_entry, f) in &all_fns {
         let info = mod_table.entry(module.to_string()).or_default();
@@ -10572,7 +10572,7 @@ pub fn check_program_with_all_interface_facts_and_static_descriptors(
         // Validate each `import`: a builtin `core.*`/`std.*` module (recorded for the capability
         // check), a known user module (recorded for `mod.fn` resolution), or an error.
         let builtins = mod_builtin_imports.entry(m.path.clone()).or_default();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = align_hash::HashSet::default();
         for imp in &m.file.imports {
             let p = path_str(imp);
             if !seen.insert(p.clone()) {
@@ -10635,7 +10635,7 @@ pub fn check_program_with_all_interface_facts_and_static_descriptors(
         let used = |needle: &str| {
             refs.prefixes.iter().any(|r| r == needle || (r.starts_with(needle) && r.as_bytes().get(needle.len()) == Some(&b'.')))
         };
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = align_hash::HashSet::default();
         for imp in &m.file.imports {
             let p = path_str(imp);
             if !seen.insert(p.clone()) {
@@ -10670,7 +10670,7 @@ pub fn check_program_with_all_interface_facts_and_static_descriptors(
     // use (`check_path` / `check_field_access`), so the declaration never reaches MIR/codegen.
     let mut const_table = ConstTable::default();
     {
-        let mut decls: HashMap<String, ConstDeclInfo> = HashMap::new();
+        let mut decls: HashMap<String, ConstDeclInfo> = HashMap::default();
         for m in modules {
             let by = const_table.by_module.entry(m.path.clone()).or_default();
             for item in &m.file.items {
@@ -10726,8 +10726,8 @@ pub fn check_program_with_all_interface_facts_and_static_descriptors(
             decls: &decls,
             by_module: &const_table.by_module,
             module_table: &mod_table,
-            values: HashMap::new(),
-            in_progress: std::collections::HashSet::new(),
+            values: HashMap::default(),
+            in_progress: align_hash::HashSet::default(),
             diags,
         };
         // Evaluate every constant (memoized; order-independent — a reference folds its target first).
@@ -10777,7 +10777,7 @@ pub fn check_program_with_all_interface_facts_and_static_descriptors(
                 if !matches!(f.vis, ast::Vis::Pub) || f.type_params.is_empty() {
                     continue; // only a generic `pub` fn ships its body in the interface summary
                 }
-                let tps: std::collections::HashSet<&str> =
+                let tps: align_hash::HashSet<&str> =
                     f.type_params.iter().map(|t| t.name.name.as_str()).collect();
                 let cx = GenericBodyCtx {
                     cur_module: &m.path,
@@ -10789,7 +10789,7 @@ pub fn check_program_with_all_interface_facts_and_static_descriptors(
                 };
                 let mut walker = GenericBodyWalker { cx: &cx, scopes: Vec::new(), diags };
                 // The parameter scope is the outermost frame (params shadow same-module items).
-                walker.scopes.push(std::collections::HashSet::new());
+                walker.scopes.push(align_hash::HashSet::default());
                 for p in &f.params {
                     walker.bind(&p.name.name);
                 }
@@ -10804,7 +10804,7 @@ pub fn check_program_with_all_interface_facts_and_static_descriptors(
     // Pass 1: collect function signatures so calls can resolve regardless of order. `sigs` is keyed
     // by the **mangled** name (module-qualified for non-entry modules), so every function across the
     // program has a distinct key even when two modules share a bare name.
-    let mut sigs: HashMap<String, FnSig> = HashMap::new();
+    let mut sigs: HashMap<String, FnSig> = HashMap::default();
     for &(module, is_entry, f) in &all_fns {
         let mangled = mangle_fn(module, is_entry, &f.name.name);
         let imports = mod_table.get(module).map(|i| &i.user_imports).unwrap_or(&no_imports);
@@ -11337,7 +11337,7 @@ pub fn check_program_with_all_interface_facts_and_static_descriptors(
     // C++ template — an uninstantiated generic is not type-checked).
     let mut fns: Vec<hir::Fn> = Vec::new();
     let mut static_descriptors = Vec::new();
-    let mut indexed_encoders = HashMap::new();
+    let mut indexed_encoders = HashMap::default();
     // Generic-function templates by **mangled** name, for monomorphization (the worklist + every
     // call target use mangled names, so the template lookup must too). The value carries the
     // template's module so a monomorph's body resolves its own bare calls in that module.
@@ -11346,14 +11346,14 @@ pub fn check_program_with_all_interface_facts_and_static_descriptors(
         .filter(|(_, _, f)| !f.type_params.is_empty())
         .map(|&(module, is_entry, f)| (mangle_fn(module, is_entry, &f.name.name), (module, f)))
         .collect();
-    let empty_imports: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let empty_imports: align_hash::HashSet<String> = align_hash::HashSet::default();
 
     // Interface-only dependency modules (M15 S1b): their signatures / types / generic templates are
     // registered above so this unit resolves `dep.name`, but their own bodies are NOT type-checked and
     // their non-generic functions are NOT emitted into `program.fns` (they live in the dependency's own
     // object). A *generic* imported function is still in `generic_decls` above, so an instantiation
     // requested by this unit is monomorphized on demand and emitted here as a consumer-internal symbol.
-    let interface_only_modules: std::collections::HashSet<&str> =
+    let interface_only_modules: align_hash::HashSet<&str> =
         modules.iter().filter(|m| m.interface_only).map(|m| m.path.as_str()).collect();
 
     // Monomorphization worklist: `(generic_fn_mangled_name, concrete_type_args)`, collected from
@@ -11632,7 +11632,7 @@ pub fn check_program_with_all_interface_facts_and_static_descriptors(
     // Monomorphization: generate one concrete instance per distinct `(template, type_args)`, then
     // scan each instance for further generic calls (transitive). `check_generic_call` already
     // rewrote every call target to the mangled name, so nothing else needs renaming.
-    let mut generated: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut generated: align_hash::HashSet<String> = align_hash::HashSet::default();
     while let Some((oname, targs)) = worklist.pop_front() {
         let mangled = mangle_mono(
             &oname,
@@ -11865,7 +11865,7 @@ pub fn check_program_with_all_interface_facts_and_static_descriptors(
                     .is_some_and(|prefix| name.starts_with(prefix))
             })
             .map(|name| name.to_string())
-            .collect::<std::collections::HashSet<_>>();
+            .collect::<align_hash::HashSet<_>>();
         let expected = external_return_provenance.get(&function.name);
         let exact_facts = expected.is_some_and(
             |(borrow, region, cleanup, transfer, certified, retention, effects, externs,
@@ -12085,17 +12085,17 @@ fn abstract_nominal_instances(
                 scalar,
                 program,
                 ids,
-                &mut HashSet::new(),
+                &mut HashSet::default(),
             ),
             Ty::Result(ok, err) => {
-                scalar_is_abstract(ok, program, ids, &mut HashSet::new())
-                    || scalar_is_abstract(err, program, ids, &mut HashSet::new())
+                scalar_is_abstract(ok, program, ids, &mut HashSet::default())
+                    || scalar_is_abstract(err, program, ids, &mut HashSet::default())
             }
             Ty::Tagged(id) => scalar_is_abstract(
                 Scalar::Tagged(id),
                 program,
                 ids,
-                &mut HashSet::new(),
+                &mut HashSet::default(),
             ),
             _ => false,
         }
@@ -12171,7 +12171,7 @@ fn compact_abstract_nominal_instances(
             .collect()
     }
 
-    let mut abstract_tagged = HashSet::new();
+    let mut abstract_tagged = HashSet::default();
     loop {
         let before = abstract_tagged.len();
         let scalar_is_abstract = |scalar: Scalar, tagged: &HashSet<u32>| match scalar {
@@ -12645,11 +12645,11 @@ fn assign_return_cleanup_abi(program: &mut Program) {
 fn run_body_analysis_passes(
     program: &mut Program,
     borrow_mut_retention: &BorrowMutRetentionMap,
-    external_effects: &std::collections::HashMap<String, FnEffect>,
+    external_effects: &align_hash::HashMap<String, FnEffect>,
     diags: &mut Diagnostics,
     replay_effects: bool,
 ) {
-    let named_return_borrow: std::collections::HashMap<String, hir::ReturnBorrowSummary> = program
+    let named_return_borrow: align_hash::HashMap<String, hir::ReturnBorrowSummary> = program
         .fns
         .iter()
         .map(|function| (function.name.clone(), function.return_borrow.clone()))
@@ -12661,7 +12661,7 @@ fn run_body_analysis_passes(
                 .map(|function| (function.name.clone(), function.return_borrow.clone())),
         )
         .collect();
-    let named_return_region: std::collections::HashMap<String, hir::ReturnRegionSummary> = program
+    let named_return_region: align_hash::HashMap<String, hir::ReturnRegionSummary> = program
         .fns
         .iter()
         .map(|function| (function.name.clone(), function.return_region.clone()))
@@ -12673,7 +12673,7 @@ fn run_body_analysis_passes(
                 .map(|function| (function.name.clone(), function.return_region.clone())),
         )
         .collect();
-    let named_param_modes: std::collections::HashMap<String, Vec<ast::ParamMode>> = program
+    let named_param_modes: align_hash::HashMap<String, Vec<ast::ParamMode>> = program
         .fns
         .iter()
         .map(|function| (function.name.clone(), function.param_modes.clone()))
@@ -12699,7 +12699,7 @@ fn run_body_analysis_passes(
             };
             (function.name.clone(), summary)
         }))
-        .collect::<std::collections::HashMap<_, _>>();
+        .collect::<align_hash::HashMap<_, _>>();
     let named_callback_contracts = program.fns.iter()
         .map(|f| (f.name.clone(), f.callback_contract.clone()))
         .chain(program.imported_fns.iter().map(|f| (f.name.clone(), if f.producer_certified { f.callback_contract.clone() } else { None })))
@@ -12763,7 +12763,7 @@ fn run_body_analysis_passes(
             named_parallel_transfer: &named_parallel_transfer,
             named_mutable_access: &named_mutable_access,
             named_callback_contracts: &named_callback_contracts,
-            task_groups: std::collections::HashMap::new(),
+            task_groups: align_hash::HashMap::default(),
             immediate_task_closures: Default::default(),
             named_param_modes: &named_param_modes,
             named_borrow_mut_retention: borrow_mut_retention,
@@ -12784,19 +12784,19 @@ fn run_body_analysis_passes(
             loop_value_breaks: Vec::new(),
             borrows: BorrowState::default(),
             next_pipeline_snapshot: 0,
-            loop_value_facts: std::collections::HashMap::new(),
-            control_value_facts: std::collections::HashMap::new(),
-            walked_value_facts: std::collections::HashMap::new(),
-            walked_self_contents: std::collections::HashMap::new(),
-            walked_storage_facts: std::collections::HashMap::new(),
-            walked_backing_facts: std::collections::HashMap::new(),
-            pending_call_completions: std::collections::HashMap::new(),
-            mutable_call_argument_snapshots: std::collections::HashSet::new(),
-            borrow_mut_place_snapshots: std::collections::HashSet::new(),
+            loop_value_facts: align_hash::HashMap::default(),
+            control_value_facts: align_hash::HashMap::default(),
+            walked_value_facts: align_hash::HashMap::default(),
+            walked_self_contents: align_hash::HashMap::default(),
+            walked_storage_facts: align_hash::HashMap::default(),
+            walked_backing_facts: align_hash::HashMap::default(),
+            pending_call_completions: align_hash::HashMap::default(),
+            mutable_call_argument_snapshots: align_hash::HashSet::default(),
+            borrow_mut_place_snapshots: align_hash::HashSet::default(),
             value_snapshot_frames: Vec::new(),
-            value_snapshot_places: std::collections::HashMap::new(),
-            completed_origin_places: std::collections::HashMap::new(),
-            reported_invalid_value_actions: std::collections::HashSet::new(),
+            value_snapshot_places: align_hash::HashMap::default(),
+            completed_origin_places: align_hash::HashMap::default(),
+            reported_invalid_value_actions: align_hash::HashSet::default(),
             loop_iter_drops: Vec::new(),
             arena_depth: 0,
             return_roots: BorrowRoots::new(),
@@ -12807,7 +12807,7 @@ fn run_body_analysis_passes(
             conditional_access: Default::default(),
             borrow_mut_retention: vec![BorrowMutRetentionDestination::default(); f.params.len()],
             view_effect_exits: None,
-            non_fallthrough: std::collections::HashSet::new(),
+            non_fallthrough: align_hash::HashSet::default(),
             borrow_fact_cache: std::cell::RefCell::new(None),
             collecting_move_children: false,
             move_children: Vec::new(),
@@ -12830,15 +12830,15 @@ fn run_body_analysis_passes(
                 enums,
                 tagged_types,
                 state: EscapeState::default(),
-                drop_region: std::collections::HashMap::new(),
-                drop_individual: std::collections::HashMap::new(),
-                drop_individual_exprs: std::collections::HashMap::new(),
-                decl_depth: std::collections::HashMap::new(),
+                drop_region: align_hash::HashMap::default(),
+                drop_individual: align_hash::HashMap::default(),
+                drop_individual_exprs: align_hash::HashMap::default(),
+                decl_depth: align_hash::HashMap::default(),
                 borrowed_projection_owners: borrowed_projection_owners(&f.body),
                 task_group_regions: Vec::new(),
                 allocation_regions: Vec::new(),
-                allocation_region_by_expr: std::collections::HashMap::new(),
-                region_capabilities: std::collections::HashMap::new(),
+                allocation_region_by_expr: align_hash::HashMap::default(),
+                region_capabilities: align_hash::HashMap::default(),
                 flow: EscapeFlowCfg::new(),
                 flow_current: 0,
                 loop_exit_blocks: Vec::new(),
@@ -12865,7 +12865,7 @@ fn run_body_analysis_passes(
                 matches!(mode, ast::ParamMode::Borrow | ast::ParamMode::BorrowMut)
                     .then_some(local)
             })
-            .collect::<std::collections::HashSet<_>>();
+            .collect::<align_hash::HashSet<_>>();
         let borrowed_projection_locals = borrowed_projection_locals(&f.body);
         let drops: Vec<LocalId> = f
             .locals
@@ -12913,7 +12913,7 @@ fn run_body_analysis_passes(
 /// stored bit to gate `Deterministic` without rediscovering source or reflection metadata.
 fn finalize_sqlite_callback_descriptor_effects(
     program: &hir::Program,
-    external_effects: &std::collections::HashMap<String, FnEffect>,
+    external_effects: &align_hash::HashMap<String, FnEffect>,
     diags: &mut Diagnostics,
 ) {
     let mut effects = fn_effects(program, external_effects);
@@ -12933,7 +12933,7 @@ fn finalize_sqlite_callback_descriptor_effects(
             };
             (function.name.clone(), summary)
         }))
-        .collect::<std::collections::HashMap<_, _>>();
+        .collect::<align_hash::HashMap<_, _>>();
     for function in &program.fns {
         for event in hir_depth::body_events(&function.body) {
             if let hir_depth::BodyEvent::ExprEnter(Expr {
@@ -12971,14 +12971,14 @@ fn finalize_sqlite_callback_descriptor_effects(
 /// post-HIR descriptor cannot make an Impure target appear Pure by changing one copied bit.
 pub fn sqlite_callback_target_effects(
     program: &hir::Program,
-) -> std::collections::HashMap<String, FnEffect> {
+) -> align_hash::HashMap<String, FnEffect> {
     let external_effects = program
         .imported_fns
         .iter()
         .map(|function| (function.name.clone(), function.effect))
-        .collect::<std::collections::HashMap<_, _>>();
+        .collect::<align_hash::HashMap<_, _>>();
     let effects = fn_effects(program, &external_effects);
-    let mut targets = std::collections::HashMap::new();
+    let mut targets = align_hash::HashMap::default();
     for function in &program.fns {
         for event in hir_depth::body_events(&function.body) {
             if let hir_depth::BodyEvent::ExprEnter(Expr {
@@ -13151,7 +13151,7 @@ fn borrowed_match_projection_path(
 /// contain a deep finite chain of nested function types.
 fn match_binding_ty_is_valid(actual: Ty, expected: Ty, program: &hir::Program) -> bool {
     let mut work = vec![(actual, expected)];
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     while let Some((actual, expected)) = work.pop() {
         if actual == expected || !seen.insert((actual, expected)) {
             continue;
@@ -13195,7 +13195,7 @@ fn match_binding_ty_is_valid(actual: Ty, expected: Ty, program: &hir::Program) -
 /// invariants have all been replayed from the canonical program tables.
 fn borrowed_match_metadata_is_valid(program: &hir::Program) -> bool {
     for function in &program.fns {
-        let mut projection_locals = std::collections::HashSet::new();
+        let mut projection_locals = align_hash::HashSet::default();
         for event in hir_depth::body_events(&function.body) {
             let hir_depth::BodyEvent::ExprEnter(Expr {
                 kind:
@@ -13214,7 +13214,7 @@ fn borrowed_match_metadata_is_valid(program: &hir::Program) -> bool {
                     return false;
                 }
                 let text = matches!(scrutinee.ty, Ty::Str | Ty::String);
-                let mut strings = std::collections::HashSet::new();
+                let mut strings = align_hash::HashSet::default();
                 let mut wildcard = false;
                 for arm in arms {
                     if !arm.bindings.is_empty()
@@ -13521,7 +13521,7 @@ fn borrowed_element_live_root_uses(function: &hir::Fn) -> Option<HashSet<usize>>
     {
         return None;
     }
-    let mut valid = HashSet::new();
+    let mut valid = HashSet::default();
     let mut frames: Vec<(usize, Frame<'_>)> = Vec::new();
     for event in hir_depth::clone_events(&function.body)? {
         match event {
@@ -13623,8 +13623,8 @@ fn borrowed_element_metadata_is_valid(program: &hir::Program) -> bool {
         let Some(live_root_uses) = borrowed_element_live_root_uses(function) else {
             return false;
         };
-        let mut admitted_arguments = HashSet::new();
-        let mut active_payload_paths = HashSet::new();
+        let mut admitted_arguments = HashSet::default();
+        let mut active_payload_paths = HashSet::default();
         let mut active_arms: Vec<(&Expr, Option<LocalId>, &[hir::BorrowedProjection])> = Vec::new();
         for event in &events {
             match event {
@@ -13877,7 +13877,7 @@ fn checked_hir_body_facts_are_valid_impl(program: &hir::Program) -> bool {
     let analysis = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         reset_body_analysis_facts(&mut replay);
 
-        let external_effects: std::collections::HashMap<String, FnEffect> = replay
+        let external_effects: align_hash::HashMap<String, FnEffect> = replay
             .imported_fns
             .iter()
             .map(|function| (function.name.clone(), function.effect))
@@ -14207,7 +14207,7 @@ type CallableTransferSet = std::collections::BTreeMap<u32, hir::ReturnBorrowSumm
 
 #[derive(Clone, PartialEq, Eq)]
 struct CallableProvenance {
-    target_ids: std::collections::HashMap<String, u32>,
+    target_ids: align_hash::HashMap<String, u32>,
     targets_by_type: Vec<CallableTargetSet>,
 }
 
@@ -14246,7 +14246,7 @@ fn join_fn_type_targets(
 /// closure's capture indices remain relative to its own environment.
 fn infer_fn_value_return_provenance(
     program: &mut Program,
-    named: &std::collections::HashMap<String, hir::ReturnBorrowSummary>,
+    named: &align_hash::HashMap<String, hir::ReturnBorrowSummary>,
 ) -> CallableProvenance {
     let mut names = program
         .fns
@@ -14260,7 +14260,7 @@ fn infer_fn_value_return_provenance(
         .into_iter()
         .enumerate()
         .filter_map(|(index, name)| u32::try_from(index).ok().map(|index| (name, index)))
-        .collect::<std::collections::HashMap<_, _>>();
+        .collect::<align_hash::HashMap<_, _>>();
     let mut targets = vec![CallableTargetSet::new(); program.fn_types.len()];
     let tables = EffectTypeTables {
         structs: &program.structs,
@@ -14614,7 +14614,7 @@ fn borrow_to_region_summary(summary: &hir::ReturnBorrowSummary) -> hir::ReturnRe
 /// roots. The existing exhaustive borrow-provenance walker remains the single expression
 /// classifier.
 fn infer_return_provenance(program: &mut Program) -> BorrowMutRetentionMap {
-    let mut named: std::collections::HashMap<String, hir::ReturnBorrowSummary> = program
+    let mut named: align_hash::HashMap<String, hir::ReturnBorrowSummary> = program
         .fns
         .iter()
         .map(|function| (function.name.clone(), hir::ReturnBorrowSummary::None))
@@ -14626,7 +14626,7 @@ fn infer_return_provenance(program: &mut Program) -> BorrowMutRetentionMap {
                 .map(|function| (function.name.clone(), function.return_borrow.clone())),
         )
         .collect();
-    let mut named_parallel: std::collections::HashMap<String, hir::ReturnBorrowSummary> = program
+    let mut named_parallel: align_hash::HashMap<String, hir::ReturnBorrowSummary> = program
         .fns
         .iter()
         .map(|function| (function.name.clone(), hir::ReturnBorrowSummary::None))
@@ -14650,7 +14650,7 @@ fn infer_return_provenance(program: &mut Program) -> BorrowMutRetentionMap {
     // on the first visit, so declaration order cannot lose a later summary refinement.
     let function_count = program.fns.len();
     let mut reverse_callers:
-        std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
+        align_hash::HashMap<String, Vec<usize>> = align_hash::HashMap::default();
     let mut dependencies_recorded = vec![false; function_count];
     let mut queued = vec![true; function_count];
     let mut worklist: std::collections::VecDeque<usize> =
@@ -14684,7 +14684,7 @@ fn infer_return_provenance(program: &mut Program) -> BorrowMutRetentionMap {
                 .iter()
                 .map(|function| (function.name.clone(), function.param_modes.clone())),
         )
-        .collect::<std::collections::HashMap<_, _>>();
+        .collect::<align_hash::HashMap<_, _>>();
     let mut named_borrow_mut_retention = program
         .fns
         .iter()
@@ -14761,7 +14761,7 @@ fn infer_return_provenance(program: &mut Program) -> BorrowMutRetentionMap {
                 })
                 .collect::<CallableTransferSet>();
 
-        let mut dependencies = std::collections::HashSet::new();
+        let mut dependencies = align_hash::HashSet::default();
         let collect_dependencies =
             (!dependencies_recorded[index]).then_some(&mut dependencies);
         let mut sink = Diagnostics::new();
@@ -14772,7 +14772,7 @@ fn infer_return_provenance(program: &mut Program) -> BorrowMutRetentionMap {
                 named_parallel_transfer: &named_parallel,
             named_mutable_access: &named_mutable_access,
             named_callback_contracts: &named_callback_contracts,
-            task_groups: std::collections::HashMap::new(),
+            task_groups: align_hash::HashMap::default(),
             immediate_task_closures: Default::default(),
             named_param_modes: &named_param_modes,
             named_borrow_mut_retention: &named_borrow_mut_retention,
@@ -14793,19 +14793,19 @@ fn infer_return_provenance(program: &mut Program) -> BorrowMutRetentionMap {
             loop_value_breaks: Vec::new(),
             borrows: BorrowState::default(),
             next_pipeline_snapshot: 0,
-            loop_value_facts: std::collections::HashMap::new(),
-            control_value_facts: std::collections::HashMap::new(),
-            walked_value_facts: std::collections::HashMap::new(),
-            walked_self_contents: std::collections::HashMap::new(),
-            walked_storage_facts: std::collections::HashMap::new(),
-            walked_backing_facts: std::collections::HashMap::new(),
-            pending_call_completions: std::collections::HashMap::new(),
-            mutable_call_argument_snapshots: std::collections::HashSet::new(),
-            borrow_mut_place_snapshots: std::collections::HashSet::new(),
+            loop_value_facts: align_hash::HashMap::default(),
+            control_value_facts: align_hash::HashMap::default(),
+            walked_value_facts: align_hash::HashMap::default(),
+            walked_self_contents: align_hash::HashMap::default(),
+            walked_storage_facts: align_hash::HashMap::default(),
+            walked_backing_facts: align_hash::HashMap::default(),
+            pending_call_completions: align_hash::HashMap::default(),
+            mutable_call_argument_snapshots: align_hash::HashSet::default(),
+            borrow_mut_place_snapshots: align_hash::HashSet::default(),
             value_snapshot_frames: Vec::new(),
-            value_snapshot_places: std::collections::HashMap::new(),
-            completed_origin_places: std::collections::HashMap::new(),
-            reported_invalid_value_actions: std::collections::HashSet::new(),
+            value_snapshot_places: align_hash::HashMap::default(),
+            completed_origin_places: align_hash::HashMap::default(),
+            reported_invalid_value_actions: align_hash::HashSet::default(),
             loop_iter_drops: Vec::new(),
             arena_depth: 0,
             return_roots: BorrowRoots::new(),
@@ -14816,7 +14816,7 @@ fn infer_return_provenance(program: &mut Program) -> BorrowMutRetentionMap {
             conditional_access: Default::default(),
             borrow_mut_retention: vec![BorrowMutRetentionDestination::default(); function.params.len()],
                 view_effect_exits: None,
-                non_fallthrough: std::collections::HashSet::new(),
+                non_fallthrough: align_hash::HashSet::default(),
             borrow_fact_cache: std::cell::RefCell::new(None),
             collecting_move_children: false,
             move_children: Vec::new(),
@@ -14967,7 +14967,7 @@ fn infer_return_provenance(program: &mut Program) -> BorrowMutRetentionMap {
 /// storage provenance to prove that a view is private.
 fn check_parallelism(
     program: &mut Program,
-    external_effects: &std::collections::HashMap<String, FnEffect>,
+    external_effects: &align_hash::HashMap<String, FnEffect>,
     diags: &mut Diagnostics,
 ) {
     check_parallelism_impl(program, external_effects, diags, true);
@@ -14975,7 +14975,7 @@ fn check_parallelism(
 
 fn replay_parallelism(
     program: &mut Program,
-    external_effects: &std::collections::HashMap<String, FnEffect>,
+    external_effects: &align_hash::HashMap<String, FnEffect>,
     diags: &mut Diagnostics,
 ) {
     // The producer allocates fresh local function-value types once before solving. A boundary
@@ -14989,7 +14989,7 @@ fn replay_parallelism(
 
 fn check_parallelism_impl(
     program: &Program,
-    external_effects: &std::collections::HashMap<String, FnEffect>,
+    external_effects: &align_hash::HashMap<String, FnEffect>,
     diags: &mut Diagnostics,
     prepare_local_types: bool,
 ) {
@@ -15125,9 +15125,9 @@ fn report_parallelism_finding(
 
 fn effect_reachable(
     root: &str,
-    calls: &std::collections::HashMap<String, Vec<String>>,
-) -> std::collections::HashSet<String> {
-    let mut reachable = std::collections::HashSet::new();
+    calls: &align_hash::HashMap<String, Vec<String>>,
+) -> align_hash::HashSet<String> {
+    let mut reachable = align_hash::HashSet::default();
     let mut worklist = vec![root.to_string()];
     while let Some(name) = worklist.pop() {
         if !reachable.insert(name.clone()) {
@@ -15170,7 +15170,7 @@ impl FnEffect {
     }
 }
 
-fn effects_by_name(program: &Program, sets: &EffectSets) -> std::collections::HashMap<String, FnEffect> {
+fn effects_by_name(program: &Program, sets: &EffectSets) -> align_hash::HashMap<String, FnEffect> {
     program
         .fns
         .iter()
@@ -15225,7 +15225,7 @@ fn prepare_local_fn_types(program: &mut Program) {
 fn infer_fn_type_effects(
     program: &Program,
     bodies: &[EffectBody<'_>],
-    external_effects: &std::collections::HashMap<String, FnEffect>,
+    external_effects: &align_hash::HashMap<String, FnEffect>,
 ) -> EffectSets {
     solve_fn_type_effects(
         program,
@@ -15274,14 +15274,14 @@ fn effect_bodies(program: &Program) -> Vec<EffectBody<'_>> {
 fn solve_fn_type_effects(
     program: &Program,
     bodies: &[EffectBody<'_>],
-    external_effects: &std::collections::HashMap<String, FnEffect>,
+    external_effects: &align_hash::HashMap<String, FnEffect>,
     open_world: EffectOpenWorld<'_>,
 ) -> EffectSets {
     // Whole-program checking can specialize private/reachable parameters from every local call
     // site. Interface effects are open-world: an exportable callback-bearing parameter must retain
     // Unknown because a dependent unit can supply a target absent from this program.
     let boundaries = EffectBoundaries::new(program, open_world);
-    let mut known: std::collections::HashMap<String, FnEffect> = program
+    let mut known: align_hash::HashMap<String, FnEffect> = program
         .fns
         .iter()
         .map(|f| (f.name.clone(), FnEffect::Pure))
@@ -15307,12 +15307,12 @@ fn solve_fn_type_effects(
 fn refine_fn_value_types(
     program: &Program,
     bodies: &[EffectBody<'_>],
-    known: &std::collections::HashMap<String, FnEffect>,
-    external_effects: &std::collections::HashMap<String, FnEffect>,
+    known: &align_hash::HashMap<String, FnEffect>,
+    external_effects: &align_hash::HashMap<String, FnEffect>,
     boundaries: &EffectBoundaries,
 ) {
-    let externs: std::collections::HashSet<&str> = program.externs.iter().map(|e| e.name.as_str()).collect();
-    let named_param_types: std::collections::HashMap<&str, Vec<Ty>> = program
+    let externs: align_hash::HashSet<&str> = program.externs.iter().map(|e| e.name.as_str()).collect();
+    let named_param_types: align_hash::HashMap<&str, Vec<Ty>> = program
         .fns
         .iter()
         .map(|function| {
@@ -15372,8 +15372,8 @@ fn refine_fn_value_types(
                 tagged_types: &program.tagged_types,
                 boundaries,
                 loop_results: Vec::new(),
-                initialized_capture_params: std::collections::HashSet::new(),
-                fallthrough_expressions: std::collections::HashSet::new(),
+                initialized_capture_params: align_hash::HashSet::default(),
+                fallthrough_expressions: align_hash::HashSet::default(),
             };
             scan.body(body);
             if body.falls_through
@@ -15410,16 +15410,16 @@ fn refine_fn_value_types(
 /// The transitive effect sets over the whole program's call graph, keyed by canonical function name.
 struct EffectSets {
     /// Functions that (transitively) perform an observable side effect.
-    impure: std::collections::HashSet<String>,
+    impure: align_hash::HashSet<String>,
     /// Functions that (transitively) call a function value of statically-unknown effect.
-    unknown: std::collections::HashSet<String>,
+    unknown: align_hash::HashSet<String>,
     /// Every `par_map` callee, plus every callable stage that will execute inside a widened
     /// length-preserving staged range kernel, to verify Pure, with the enclosing function and call
     /// site's span.
     parmaps: Vec<(String, String, Span)>,
     /// Same-program named call graph used to find every parallel boundary reachable from one
     /// exportable open-world root.
-    calls: std::collections::HashMap<String, Vec<String>>,
+    calls: align_hash::HashMap<String, Vec<String>>,
     /// Calls through a target whose named parameter/capture boundary is no longer known, with the
     /// enclosing function, whether an actual bears callbacks, and whether the erased value can be
     /// an internally constructed target. Public open-world roots reject either case until L2b can
@@ -15439,20 +15439,20 @@ struct EffectSets {
 fn compute_effect_sets(
     program: &Program,
     bodies: &[EffectBody<'_>],
-    external_effects: &std::collections::HashMap<String, FnEffect>,
+    external_effects: &align_hash::HashMap<String, FnEffect>,
     boundaries: &EffectBoundaries,
 ) -> EffectSets {
-    use std::collections::HashMap;
+    use align_hash::HashMap;
     // Per function: directly observable effect + the set of functions it calls (incl. pipeline
     // stage/reducer functions) + the `par_map` callees to verify.
-    let mut direct: HashMap<&str, bool> = HashMap::new();
-    let mut direct_unknown: HashMap<&str, bool> = HashMap::new();
-    let mut calls: HashMap<&str, Vec<String>> = HashMap::new();
+    let mut direct: HashMap<&str, bool> = HashMap::default();
+    let mut direct_unknown: HashMap<&str, bool> = HashMap::default();
+    let mut calls: HashMap<&str, Vec<String>> = HashMap::default();
     let mut parmaps: Vec<(String, String, Span)> = Vec::new();
     let mut unresolved_dispatches:
         Vec<(String, Span, bool, bool)> = Vec::new();
     let no_known_effects = None;
-    let externs: std::collections::HashSet<&str> = program.externs.iter().map(|e| e.name.as_str()).collect();
+    let externs: align_hash::HashSet<&str> = program.externs.iter().map(|e| e.name.as_str()).collect();
     for (f, body) in program.fns.iter().zip(bodies) {
         let mut scan = EffectScan {
             impure_direct: false,
@@ -15474,8 +15474,8 @@ fn compute_effect_sets(
             tagged_types: &program.tagged_types,
             boundaries,
             loop_results: Vec::new(),
-            initialized_capture_params: std::collections::HashSet::new(),
-            fallthrough_expressions: std::collections::HashSet::new(),
+            initialized_capture_params: align_hash::HashSet::default(),
+            fallthrough_expressions: align_hash::HashSet::default(),
         };
         scan.body(body);
         direct.insert(f.name.as_str(), scan.impure_direct || matches!(f.origin, hir::FnOrigin::Test),
@@ -15505,8 +15505,8 @@ fn compute_effect_sets(
     // Cross-unit call targets (M15 S1b): any callee that is not a function of THIS program is an
     // interface-only dependency's function. Seed its effect from `external_effects`; a target absent
     // from that map is fail-closed to both impure and unknown-indirect (never optimistically Pure).
-    let mut ext_impure: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut ext_unknown: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut ext_impure: align_hash::HashSet<String> = align_hash::HashSet::default();
+    let mut ext_unknown: align_hash::HashSet<String> = align_hash::HashSet::default();
     for callees in calls.values() {
         for callee in callees {
             if direct.contains_key(callee.as_str()) {
@@ -15531,7 +15531,7 @@ fn compute_effect_sets(
     }
     // Transitive propagation: build a reverse call graph (callee -> callers)
     // and propagate impurity starting from directly impure functions using a worklist.
-    let mut reverse_calls: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut reverse_calls: HashMap<&str, Vec<&str>> = HashMap::default();
     for f in &program.fns {
         if let Some(callees) = calls.get(f.name.as_str()) {
             for callee in callees {
@@ -15543,8 +15543,8 @@ fn compute_effect_sets(
     // Propagate along the reverse call graph from an initial seed set. `seeds` are this program's own
     // directly-effectful functions; `ext_seeds` are cross-unit callees whose effect the seed carries
     // (they have no body here, so they are seeds only, never propagation intermediates with edges).
-    let propagate = |seeds: &HashMap<&str, bool>, ext_seeds: &std::collections::HashSet<String>| {
-        let mut affected = std::collections::HashSet::new();
+    let propagate = |seeds: &HashMap<&str, bool>, ext_seeds: &align_hash::HashSet<String>| {
+        let mut affected = align_hash::HashSet::default();
         let mut worklist = Vec::new();
         for (name, &active) in seeds {
             if active {
@@ -15597,8 +15597,8 @@ fn compute_effect_sets(
 /// calls an impure imported fn is correctly classified impure. Pass an empty map for whole-program.
 pub fn fn_effects(
     program: &Program,
-    external_effects: &std::collections::HashMap<String, FnEffect>,
-) -> std::collections::HashMap<String, FnEffect> {
+    external_effects: &align_hash::HashMap<String, FnEffect>,
+) -> align_hash::HashMap<String, FnEffect> {
     let bodies = effect_bodies(program);
     let closed = solve_fn_type_effects(
         program,
@@ -15677,12 +15677,12 @@ struct EffectScan<'a> {
     /// source-compatible arguments with distinct callback origins; the callee's private cells join
     /// every such actual at the call boundary.
     named_param_types:
-        Option<&'a std::collections::HashMap<&'a str, Vec<Ty>>>,
+        Option<&'a align_hash::HashMap<&'a str, Vec<Ty>>>,
     /// Present only during the type-refinement walk. The ordinary effect scan consumes the settled
     /// `FnTy` bits and never propagates effects merely from taking a function's address.
-    known_effects: Option<&'a std::collections::HashMap<String, FnEffect>>,
-    external_effects: &'a std::collections::HashMap<String, FnEffect>,
-    externs: &'a std::collections::HashSet<&'a str>,
+    known_effects: Option<&'a align_hash::HashMap<String, FnEffect>>,
+    external_effects: &'a align_hash::HashMap<String, FnEffect>,
+    externs: &'a align_hash::HashSet<&'a str>,
     structs: &'a [StructDef],
     enums: &'a [hir::EnumDef],
     tuples: &'a [hir::TupleDef],
@@ -15697,11 +15697,11 @@ struct EffectScan<'a> {
     /// Direct `Fn` capture parameters are fresh Unknown cells. Their first concrete capture
     /// initializes the cell; later closure constructions join into it. This distinguishes the
     /// uninitialized sentinel from a real Unknown capture, which must remain fail-closed.
-    initialized_capture_params: std::collections::HashSet<u32>,
+    initialized_capture_params: align_hash::HashSet<u32>,
     /// Expressions whose evaluation has at least one continuation in this structural pass. Value
     /// projection queries consult this set so a dead block tail or all-diverging branch cannot be
     /// reintroduced after the source-order walk excluded it.
-    fallthrough_expressions: std::collections::HashSet<usize>,
+    fallthrough_expressions: align_hash::HashSet<usize>,
 }
 
 /// One source-value projection on the path to a concrete function-valued leaf.  Unlike the former
@@ -15786,7 +15786,7 @@ fn fn_effect_leaf_paths(
         ty: root,
         projection: None,
     }];
-    let mut visiting = HashSet::new();
+    let mut visiting = HashSet::default();
     let mut path = Vec::new();
     let mut leaves = Vec::new();
     while let Some(item) = work.pop() {
@@ -15920,9 +15920,9 @@ fn fn_effect_leaf_paths(
 /// origins in it would let one unrelated function poison every peer with the same annotation.
 struct EffectBoundaries {
     functions: Vec<EffectFunctionBoundary>,
-    by_name: std::collections::HashMap<String, usize>,
+    by_name: align_hash::HashMap<String, usize>,
     expressions:
-        std::cell::RefCell<std::collections::HashMap<usize, Vec<EffectBoundaryLeaf>>>,
+        std::cell::RefCell<align_hash::HashMap<usize, Vec<EffectBoundaryLeaf>>>,
 }
 
 impl EffectBoundaries {
@@ -15974,7 +15974,7 @@ impl EffectBoundaries {
             functions,
             by_name,
             expressions: std::cell::RefCell::new(
-                std::collections::HashMap::new(),
+                align_hash::HashMap::default(),
             ),
         }
     }
@@ -19384,48 +19384,16 @@ impl EscapeValueFact {
     }
 }
 
-/// Only compiler-issued local/expression identities use this private hash builder.
-/// Source text keys and persisted hashes retain their existing owners.
-#[derive(Clone)]
-struct EscapeFactHashBuilder(u64);
-
-impl Default for EscapeFactHashBuilder {
-    fn default() -> Self {
-        Self(std::hash::BuildHasher::hash_one(
-            &std::collections::hash_map::RandomState::new(), 0u8,
-        ))
-    }
-}
-
-struct EscapeFactHasher(u64);
-
-impl std::hash::BuildHasher for EscapeFactHashBuilder {
-    type Hasher = EscapeFactHasher;
-
-    fn build_hasher(&self) -> Self::Hasher {
-        EscapeFactHasher(self.0)
-    }
-}
-
-impl std::hash::Hasher for EscapeFactHasher {
-    fn finish(&self) -> u64 { self.0 }
-
-    fn write(&mut self, bytes: &[u8]) {
-        // Hash fixes the ordered write sequence for equal keys. This is not a flat-stream hash.
-        self.0 = align_hash::wyhash(bytes, self.0);
-    }
-}
-
 /// Saved states share immutable value payloads. Owned consumers still clone explicitly;
 /// only selected generation renaming mutates an installed payload, after detaching it.
 #[derive(PartialEq, Eq, Debug)]
 struct EscapeFactMap<K: Eq + std::hash::Hash, V> {
-    values: std::collections::HashMap<K, std::sync::Arc<V>, EscapeFactHashBuilder>,
+    values: align_hash::HashMap<K, std::sync::Arc<V>>,
 }
 
 impl<K: Eq + std::hash::Hash, V> Default for EscapeFactMap<K, V> {
     fn default() -> Self {
-        Self { values: std::collections::HashMap::with_hasher(EscapeFactHashBuilder::default()) }
+        Self { values: align_hash::HashMap::default() }
     }
 }
 
@@ -19760,10 +19728,10 @@ enum EscapeResolveKey {
 /// ownership.
 #[derive(Clone, Default, PartialEq, Eq)]
 struct EscapeState {
-    region: std::collections::HashMap<LocalId, Region>,
+    region: align_hash::HashMap<LocalId, Region>,
     /// Runtime sum variants known on every path reaching this state. This is kept alongside
     /// projected storage so sum transformers do not manufacture an inactive payload subtree.
-    active_sum: std::collections::HashMap<
+    active_sum: align_hash::HashMap<
         LocalId,
         std::collections::BTreeSet<BorrowProjection>,
     >,
@@ -19775,7 +19743,7 @@ struct EscapeState {
     storage_argument_snapshots: EscapeFactMap<(usize, usize), EscapeValueFact>,
     storage_completed_expressions: EscapeFactMap<usize, EscapeValueFact>,
     storage_callable_snapshots: EscapeFactMap<usize, EscapeValueFact>,
-    backing_storage: std::collections::HashMap<LocalId, EscapeBackingStorage>,
+    backing_storage: align_hash::HashMap<LocalId, EscapeBackingStorage>,
     /// Completion-time eager-argument facts, keyed by call-expression identity and argument
     /// ordinal. Entries are overwritten on each loop iteration and consumed by `MutableCall`.
     argument_snapshots: EscapeFactMap<(usize, usize), EscapeArgumentSnapshot>,
@@ -19785,23 +19753,23 @@ struct EscapeState {
     /// Return-relevant capture region of an indirect callee, frozen immediately after the callee
     /// expression completes and before argument zero runs. The callable value itself may be
     /// rebound by a later eager argument, but the runtime still invokes the completed value.
-    callable_capture_snapshots: std::collections::HashMap<usize, Region>,
+    callable_capture_snapshots: align_hash::HashMap<usize, Region>,
     /// Region contributed to an indirect result by the selected callable's captured values. This
     /// is distinct from `region`: a capturing closure value is frame-local because its environment
     /// buffer lives in this frame, while a view returned from that environment may point into a
     /// caller-owned `Static` parameter and remain returnable.
-    callable_capture_region: std::collections::HashMap<LocalId, CallableRegionFact>,
-    local_backed_slice: std::collections::HashSet<LocalId>,
+    callable_capture_region: align_hash::HashMap<LocalId, CallableRegionFact>,
+    local_backed_slice: align_hash::HashSet<LocalId>,
     /// True only when every reaching path holds individually owned storage.
-    individual: std::collections::HashMap<LocalId, bool>,
+    individual: align_hash::HashMap<LocalId, bool>,
     /// True when at least one reaching path may hold individually owned storage. Together with
     /// `individual`, this distinguishes definite arena ownership from a heap/arena path join.
-    individual_may: std::collections::HashMap<LocalId, bool>,
+    individual_may: align_hash::HashMap<LocalId, bool>,
 }
 
 impl EscapeState {
-    fn reserve_join<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(
-        current: &mut std::collections::HashMap<K, V, S>,
+    fn reserve_join<K: Eq + std::hash::Hash, V>(
+        current: &mut align_hash::HashMap<K, V>,
         incoming_len: usize,
     ) {
         // Their union contains at least as many keys as either input.
@@ -19843,8 +19811,8 @@ impl EscapeState {
     /// second complete state. Exhaustive destructuring keeps future fields in this inventory.
     fn join_from(&mut self, other: &Self) -> bool {
         fn hash_join<K: Eq + std::hash::Hash + Clone, V: Clone + Eq>(
-            current: &mut std::collections::HashMap<K, V>,
-            incoming: &std::collections::HashMap<K, V>,
+            current: &mut align_hash::HashMap<K, V>,
+            incoming: &align_hash::HashMap<K, V>,
             join: impl std::ops::Fn(&V, &V) -> V,
         ) -> bool {
             EscapeState::reserve_join(current, incoming.len());
@@ -20748,8 +20716,8 @@ impl<'a> EscapeFlowCfg<'a> {
 /// Regions are inferred — never written.
 struct EscapeStorageProvenance<'a> {
     named_return_borrow:
-        &'a std::collections::HashMap<String, hir::ReturnBorrowSummary>,
-    callable_target_ids: &'a std::collections::HashMap<String, u32>,
+        &'a align_hash::HashMap<String, hir::ReturnBorrowSummary>,
+    callable_target_ids: &'a align_hash::HashMap<String, u32>,
     callable_targets: &'a [CallableTargetSet],
 }
 
@@ -20757,17 +20725,17 @@ struct EscapeCheck<'a> {
     f: &'a Fn,
     diags: &'a mut Diagnostics,
     /// Settled same-program/imported return-region summaries for direct calls.
-    named_return_region: &'a std::collections::HashMap<String, hir::ReturnRegionSummary>,
+    named_return_region: &'a align_hash::HashMap<String, hir::ReturnRegionSummary>,
     /// Parameter modes for same-program/imported direct calls. Mutable builder parameters may
     /// retain view-bearing arguments, so call sites must validate the concrete caller regions.
-    named_param_modes: &'a std::collections::HashMap<String, Vec<ast::ParamMode>>,
+    named_param_modes: &'a align_hash::HashMap<String, Vec<ast::ParamMode>>,
     /// Exact same-program mutable-retention roots. Missing callees keep the conservative
     /// all-compatible-input call-site check.
     named_borrow_mut_retention: &'a BorrowMutRetentionMap,
     named_view_effect: &'a MutableViewEffectMap,
     /// Analysis-only target availability, shared with borrow and storage inference.
     callable_targets: &'a [CallableTargetSet],
-    callable_target_ids: &'a std::collections::HashMap<String, u32>,
+    callable_target_ids: &'a align_hash::HashMap<String, u32>,
     /// Settled function-value signatures. Parameter roots select call arguments; capture roots are
     /// resolved through `EscapeState::callable_capture_region`.
     fn_types: &'a [hir::FnTy],
@@ -20786,17 +20754,17 @@ struct EscapeCheck<'a> {
     /// Region used to classify each owned local's function-wide cleanup. Unlike `state`, this keeps
     /// declarations from diverging branches: their exit path still needs the right arena-vs-heap
     /// cleanup even though the branch contributes nothing to a later control-flow join.
-    drop_region: std::collections::HashMap<LocalId, Region>,
+    drop_region: align_hash::HashMap<LocalId, Region>,
     /// Whether each owned declaration installs an individually dropped value. Kept separate from
     /// escape Region because an owned call result is heap-owned even when its borrowed arguments
     /// conservatively shorten `region_of(Call)`.
-    drop_individual: std::collections::HashMap<LocalId, bool>,
+    drop_individual: align_hash::HashMap<LocalId, bool>,
     /// Static allocation provenance for every owned expression inspected by the flow pass. A
     /// control-flow expression records each branch separately; MIR combines these constants with
     /// runtime local flags at the same CFG join that combines the value.
-    drop_individual_exprs: std::collections::HashMap<Span, bool>,
+    drop_individual_exprs: align_hash::HashMap<Span, bool>,
     /// For each local, the arena depth at which it was declared.
-    decl_depth: std::collections::HashMap<LocalId, u32>,
+    decl_depth: align_hash::HashMap<LocalId, u32>,
     /// Region of each active `task_group`, innermost last. A spawned closure may execute as late as
     /// the group's `wait`, so every capture must outlive the innermost group even when `spawn`
     /// appears inside a shorter-lived nested arena.
@@ -20806,10 +20774,10 @@ struct EscapeCheck<'a> {
     allocation_regions: Vec<Region>,
     /// Actual arena allocation region at each expression, keyed by HIR-node identity before the
     /// CFG is solved. Absence means the expression allocates free-standing heap/frame storage.
-    allocation_region_by_expr: std::collections::HashMap<usize, Region>,
+    allocation_region_by_expr: align_hash::HashMap<usize, Region>,
     /// Exact semantic region represented by each explicit named-arena capability local. Local ids
     /// are function-unique, so entries remain usable by later HIR queries after lexical exit.
-    region_capabilities: std::collections::HashMap<LocalId, Region>,
+    region_capabilities: align_hash::HashMap<LocalId, Region>,
     /// Locals introduced as read-only projections of a borrowed sum payload. They are aliases for
     /// caller-owned storage, not frame-owned bindings, so an auto-borrow of one must retain the
     /// borrowed root's returnable lifetime.
@@ -20832,7 +20800,7 @@ struct EscapeCheck<'a> {
 /// this topology, so a new transparent/control expression cannot diverge between the analyses.
 fn resolve_active_sum_paths(
     expression: &Expr,
-    locals: &std::collections::HashMap<
+    locals: &align_hash::HashMap<
         LocalId,
         std::collections::BTreeSet<BorrowProjection>,
     >,
@@ -21162,8 +21130,8 @@ impl<'a> EscapeCheck<'a> {
 
     #[cfg(test)]
     fn check(&mut self) {
-        let named_return_borrow = std::collections::HashMap::new();
-        let callable_target_ids = std::collections::HashMap::new();
+        let named_return_borrow = align_hash::HashMap::default();
+        let callable_target_ids = align_hash::HashMap::default();
         let callable_targets = Vec::new();
         self.check_with_storage_provenance(&EscapeStorageProvenance {
             named_return_borrow: &named_return_borrow,
@@ -24130,7 +24098,7 @@ impl<'a> EscapeCheck<'a> {
     /// arena-backed `str` field carries that arena region). A scalar-only struct is `Static`.
     fn tracks_region(&self, ty: Ty) -> bool {
         let mut work = vec![ty];
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         while let Some(ty) = work.pop() {
             if !seen.insert(ty) {
                 continue;
@@ -28192,7 +28160,7 @@ impl<'a> EscapeCheck<'a> {
         args: &[Expr],
         destinations: &[(usize, ast::ParamMode, Vec<BorrowMutRetentionSource>)],
         frozen: &[Option<EscapeValueFact>],
-        post: &std::collections::HashMap<usize, EscapeArgumentSnapshot>,
+        post: &align_hash::HashMap<usize, EscapeArgumentSnapshot>,
     ) {
         for (index, mode, sources) in destinations {
             if *mode != ast::ParamMode::BorrowMut {
@@ -28603,13 +28571,13 @@ impl<'a> EscapeCheck<'a> {
             });
         }
 
-        let mut updates = std::collections::HashMap::<LocalId, Region>::new();
+        let mut updates = align_hash::HashMap::<LocalId, Region>::default();
         let mut backing_updates =
-            std::collections::HashMap::<LocalId, EscapeBackingStorage>::new();
-        let mut local_backed_updates = std::collections::HashMap::<LocalId, bool>::new();
-        let mut individual_updates = std::collections::HashMap::<LocalId, bool>::new();
-        let mut individual_may_updates = std::collections::HashMap::<LocalId, bool>::new();
-        let mut post_argument_updates = std::collections::HashMap::new();
+            align_hash::HashMap::<LocalId, EscapeBackingStorage>::default();
+        let mut local_backed_updates = align_hash::HashMap::<LocalId, bool>::default();
+        let mut individual_updates = align_hash::HashMap::<LocalId, bool>::default();
+        let mut individual_may_updates = align_hash::HashMap::<LocalId, bool>::default();
+        let mut post_argument_updates = align_hash::HashMap::default();
         for snapshot in snapshots {
             if let Some(backing) = &snapshot.backing {
                 if !backing.known {
@@ -30990,11 +30958,11 @@ impl<'a> EscapeCheck<'a> {
 /// carry a box use forces a compile error here rather than silently escaping the classification.
 struct UnnecessaryHeapScan {
     /// Box locals (a `Let` whose init is `HeapNew`) → the span of the allocation (`heap.new`).
-    candidates: std::collections::HashMap<LocalId, Span>,
+    candidates: align_hash::HashMap<LocalId, Span>,
     /// Per local: how many times it is the direct receiver of a `.get()`.
-    get_uses: std::collections::HashMap<LocalId, u32>,
+    get_uses: align_hash::HashMap<LocalId, u32>,
     /// Per local: how many times it appears in any *other* position (a use that needs the heap box).
-    other_uses: std::collections::HashMap<LocalId, u32>,
+    other_uses: align_hash::HashMap<LocalId, u32>,
 }
 
 impl UnnecessaryHeapScan {
@@ -31010,14 +30978,14 @@ impl UnnecessaryHeapScan {
     /// Run the scan over a function body and emit one warning per unnecessary box local.
     fn run(body: &Block, diags: &mut Diagnostics) {
         let mut scan = UnnecessaryHeapScan {
-            candidates: std::collections::HashMap::new(),
-            get_uses: std::collections::HashMap::new(),
-            other_uses: std::collections::HashMap::new(),
+            candidates: align_hash::HashMap::default(),
+            get_uses: align_hash::HashMap::default(),
+            other_uses: align_hash::HashMap::default(),
         };
         // One source-ordered worklist replaces the former recursive block/statement/expression
         // visitor. A direct `.get()` receiver is the only expression occurrence that does not need
         // the box itself, so suppress exactly that child `Local` event.
-        let mut direct_get_receivers = HashSet::new();
+        let mut direct_get_receivers = HashSet::default();
         for event in hir_depth::body_events(body) {
             match event {
                 hir_depth::BodyEvent::StmtEnter(stmt) => match stmt {
@@ -31257,17 +31225,17 @@ struct MoveCheck<'a> {
     diags: &'a mut Diagnostics,
     /// Settled same-program/imported return summaries for mapping call results back to their exact
     /// caller-side inputs. The map is recomputed to a fixpoint before the diagnostic pass.
-    named_return_borrow: &'a std::collections::HashMap<String, hir::ReturnBorrowSummary>,
+    named_return_borrow: &'a align_hash::HashMap<String, hir::ReturnBorrowSummary>,
     /// Same-program/imported roots whose contained views the callee may transfer to a worker.
-    named_parallel_transfer: &'a std::collections::HashMap<String, hir::ReturnBorrowSummary>,
+    named_parallel_transfer: &'a align_hash::HashMap<String, hir::ReturnBorrowSummary>,
     named_mutable_access: &'a MutableAccessMap,
     named_callback_contracts: &'a callback_access::ContractMap,
-    task_groups: std::collections::HashMap<usize, usize>,
-    immediate_task_closures: std::collections::HashSet<usize>,
+    task_groups: align_hash::HashMap<usize, usize>,
+    immediate_task_closures: align_hash::HashSet<usize>,
     /// Checked parameter modes for direct callees. Borrowed arguments are read from caller
     /// storage and therefore neither transfer ownership nor contribute their value facts as if
     /// they were by-value copies.
-    named_param_modes: &'a std::collections::HashMap<String, Vec<ast::ParamMode>>,
+    named_param_modes: &'a align_hash::HashMap<String, Vec<ast::ParamMode>>,
     /// Same-program exact post-call mutable-retention facts for `borrow mut` and `out`
     /// destinations. Absence means the callee body is unavailable and therefore selects the
     /// conservative all-compatible-input fallback.
@@ -31275,7 +31243,7 @@ struct MoveCheck<'a> {
     named_view_effect: &'a MutableViewEffectMap,
     /// Direct named calls observed by the exhaustive expression walk. Present only while building
     /// the reverse worklist for named-return inference.
-    summary_dependencies: Option<&'a mut std::collections::HashSet<String>>,
+    summary_dependencies: Option<&'a mut align_hash::HashSet<String>>,
     /// Tuple defs — so a Move tuple (one with an owned element) is recognised as a Move type and
     /// its consumption (pass / destructure / return) is tracked for use-after-move.
     tuples: &'a [hir::TupleDef],
@@ -31291,7 +31259,7 @@ struct MoveCheck<'a> {
     /// Target-relative summaries for each concrete function-value type.
     callable_targets: &'a [CallableTargetSet],
     /// Stable per-program target ordinals used in closure-environment projection facts.
-    callable_target_ids: &'a std::collections::HashMap<String, u32>,
+    callable_target_ids: &'a align_hash::HashMap<String, u32>,
     /// Parallel-transfer summaries keyed by the same stable target ordinals.
     callable_parallel_targets: &'a CallableTransferSet,
     /// Reachable accepted-break edges for each enclosing loop, innermost last. Value headers and
@@ -31314,36 +31282,36 @@ struct MoveCheck<'a> {
     /// invalidation use the same machinery as ordinary view locals.
     next_pipeline_snapshot: usize,
     /// Settled value facts of each walked loop expression, keyed by immutable HIR node identity.
-    loop_value_facts: std::collections::HashMap<usize, MoveValueFact>,
+    loop_value_facts: align_hash::HashMap<usize, MoveValueFact>,
     /// Settled value facts of walked branch expressions, captured before arm states join.
-    control_value_facts: std::collections::HashMap<usize, MoveValueFact>,
+    control_value_facts: align_hash::HashMap<usize, MoveValueFact>,
     /// Settled facts of walked expressions, captured immediately when that expression falls
     /// through. Parent formation reads these snapshots so a later eager sibling cannot rewrite an
     /// earlier runtime value's provenance in a product, residual aggregate, or call.
-    walked_value_facts: std::collections::HashMap<usize, BorrowFact>,
+    walked_value_facts: align_hash::HashMap<usize, BorrowFact>,
     /// Borrowed contents of completed mutable-call arguments, excluding owned lifetime
     /// introductions at their typed occurrences. Exact Contained(self) uses only this snapshot.
-    walked_self_contents: std::collections::HashMap<usize, BorrowFact>,
+    walked_self_contents: align_hash::HashMap<usize, BorrowFact>,
     /// Storage roots captured when each borrow-capable expression completes. Mutable call actions
     /// consume these alongside `walked_value_facts`; consulting the live local state after a later
     /// eager argument ran would retarget an already-evaluated slice header.
-    walked_storage_facts: std::collections::HashMap<usize, BorrowFact>,
+    walked_storage_facts: align_hash::HashMap<usize, BorrowFact>,
     /// Mutable backing identities captured at the same completion boundary. This is distinct from
     /// storage roots because it names every collection whose element facts observe a write.
-    walked_backing_facts: std::collections::HashMap<usize, MutableBackingFact>,
+    walked_backing_facts: align_hash::HashMap<usize, MutableBackingFact>,
     /// Post-action completion overrides for calls with mutable destinations. Operand snapshots
     /// remain pre-call for validation; only the enclosing call result consumes these post-call
     /// value, storage, and backing facts.
     pending_call_completions:
-        std::collections::HashMap<usize, MoveExpressionCompletion>,
+        align_hash::HashMap<usize, MoveExpressionCompletion>,
     /// Exact argument expressions of calls whose returning action may mutate at least one
     /// destination. These receive completion-time storage/backing facts even when their value type
     /// itself cannot carry a borrow (notably numeric owned arrays selected by `ParamStorage`).
-    mutable_call_argument_snapshots: std::collections::HashSet<usize>,
+    mutable_call_argument_snapshots: align_hash::HashSet<usize>,
     /// Stable local/field actuals passed as `borrow mut`. Their expression-completion snapshot also
     /// reserves the source place, so a later eager argument cannot retarget the pointer that MIR
     /// will pass when the call action begins.
-    borrow_mut_place_snapshots: std::collections::HashSet<usize>,
+    borrow_mut_place_snapshots: align_hash::HashSet<usize>,
     /// Direct borrow-capable children completed while each enclosing expression is evaluated.
     /// Eager operations validate these snapshots at their action boundary; transparent/control
     /// containers defer validation to the operation that consumes their selected result.
@@ -31351,11 +31319,11 @@ struct MoveCheck<'a> {
     /// Stable source place of each completed value snapshot, when the value is a projection of
     /// one owner. A direct field transfer ends only snapshots that overlap the selected field;
     /// a completed disjoint sibling keeps observing storage the transfer neither nulls nor frees.
-    value_snapshot_places: std::collections::HashMap<usize, (LocalId, StoragePath)>,
-    completed_origin_places: std::collections::HashMap<usize, (LocalId, StoragePath)>,
+    value_snapshot_places: align_hash::HashMap<usize, (LocalId, StoragePath)>,
+    completed_origin_places: align_hash::HashMap<usize, (LocalId, StoragePath)>,
     /// Loop refinement may revisit the same action. Emit one invalid-snapshot diagnostic per
     /// checked parent/child identity pair.
-    reported_invalid_value_actions: std::collections::HashSet<(usize, usize)>,
+    reported_invalid_value_actions: align_hash::HashSet<(usize, usize)>,
     /// Per-iteration owned locals of each enclosing `loop` (innermost last) — the locals MIR drops
     /// at that loop's back-edge and at every `break` bound to it. A `break` edge ends their borrow
     /// generation exactly as the back-edge does.
@@ -31389,11 +31357,11 @@ struct MoveCheck<'a> {
     view_effect_exits: Option<Vec<Option<ViewEffectFlow>>>,
     /// Expressions proven not to reach their result edge during this exact source-order walk.
     /// Provenance queries use this to exclude diverging alternatives and unreachable block tails.
-    non_fallthrough: std::collections::HashSet<Span>,
+    non_fallthrough: align_hash::HashSet<Span>,
     /// Per-query postorder facts. While populated, nested provenance lookups read an already
     /// completed child instead of recursing through the native stack.
     borrow_fact_cache:
-        std::cell::RefCell<Option<std::collections::HashMap<usize, BorrowFact>>>,
+        std::cell::RefCell<Option<align_hash::HashMap<usize, BorrowFact>>>,
     /// Direct child requests captured from the exhaustive expression match while an eager node is
     /// being lowered onto the explicit Move worklist.
     collecting_move_children: bool,
@@ -31414,7 +31382,7 @@ enum MovedKey {
     ElemField(LocalId, u32, Box<[u32]>),
 }
 
-type MovedSet = std::collections::HashSet<MovedKey>;
+type MovedSet = align_hash::HashSet<MovedKey>;
 
 /// How a borrow source's storage generation ended. Only the diagnostic wording depends on this —
 /// both endings kill every view rooted in that source.
@@ -31489,10 +31457,10 @@ struct BorrowMutRetentionDestination {
 }
 type BorrowMutRetentionSummary = Vec<BorrowMutRetentionDestination>;
 type BorrowMutRetentionMap =
-    std::collections::HashMap<String, BorrowMutRetentionSummary>;
-type MutableAccessMap = std::collections::HashMap<String, hir::MutableAccessSummary>;
+    align_hash::HashMap<String, BorrowMutRetentionSummary>;
+type MutableAccessMap = align_hash::HashMap<String, hir::MutableAccessSummary>;
 
-type MutableViewEffectMap = std::collections::HashMap<String, hir::MutableViewEffectSummary>;
+type MutableViewEffectMap = align_hash::HashMap<String, hir::MutableViewEffectSummary>;
 
 fn mutable_view_effect_eligible(ty: Ty, context: StorageTypeContext<'_>) -> bool {
     let paths = storage_type_paths(ty, context);
@@ -31595,7 +31563,7 @@ fn indirect_mutable_view_effect(
     argument_count: usize,
     named_view_effect: &MutableViewEffectMap,
     callable_targets: &[CallableTargetSet],
-    callable_target_ids: &std::collections::HashMap<String, u32>,
+    callable_target_ids: &align_hash::HashMap<String, u32>,
 ) -> hir::MutableViewEffectSummary {
     let Ty::Fn(id) = callee.ty else {
         return None;
@@ -31633,7 +31601,7 @@ fn indirect_mutable_retention(
     argument_count: usize,
     named_retention: &BorrowMutRetentionMap,
     callable_targets: &[CallableTargetSet],
-    callable_target_ids: &std::collections::HashMap<String, u32>,
+    callable_target_ids: &align_hash::HashMap<String, u32>,
 ) -> Option<BorrowMutRetentionSummary> {
     let Ty::Fn(id) = callee.ty else {
         return None;
@@ -32497,7 +32465,7 @@ fn has_inline_owned_leaf(
         leaf => return accepts(leaf, false),
     }
     let mut work = vec![(root, false)];
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     while let Some((ty, below_fixed)) = work.pop() {
         if !seen.insert((ty, below_fixed)) {
             continue;
@@ -32585,7 +32553,7 @@ fn storage_type_paths(root: Ty, context: StorageTypeContext<'_>) -> StorageTypeP
         ty: root,
         projection: None,
     }];
-    let mut visiting = HashSet::new();
+    let mut visiting = HashSet::default();
     let mut path = Vec::new();
     while let Some(item) = work.pop() {
         match item {
@@ -33037,7 +33005,7 @@ struct CallStorageSelection {
 
 fn call_storage_selection(
     expression: &Expr,
-    named_return_borrow: &std::collections::HashMap<String, hir::ReturnBorrowSummary>,
+    named_return_borrow: &align_hash::HashMap<String, hir::ReturnBorrowSummary>,
     callable_targets: &[CallableTargetSet],
 ) -> CallStorageSelection {
     let mut selection = CallStorageSelection::default();
@@ -33116,8 +33084,8 @@ fn extend_call_storage_selection_from_targets(
     selection: &mut CallStorageSelection,
     targets: impl IntoIterator<Item = u32>,
     args_len: usize,
-    named_return_borrow: &std::collections::HashMap<String, hir::ReturnBorrowSummary>,
-    callable_target_ids: &std::collections::HashMap<String, u32>,
+    named_return_borrow: &align_hash::HashMap<String, hir::ReturnBorrowSummary>,
+    callable_target_ids: &align_hash::HashMap<String, u32>,
 ) {
     for target in targets.into_iter().collect::<std::collections::BTreeSet<_>>() {
         let Some(name) = callable_target_ids
@@ -34539,37 +34507,37 @@ impl Eq for TaskCaptureState {}
 struct BorrowStateData {
     callbacks: callback_access::State,
     tasks: TaskCaptureState,
-    sources: std::collections::HashMap<LocalId, BorrowRoots>,
-    facts: std::collections::HashMap<LocalId, BorrowFact>,
+    sources: align_hash::HashMap<LocalId, BorrowRoots>,
+    facts: align_hash::HashMap<LocalId, BorrowFact>,
     /// Projected writable headers and read-only carrier dependencies owned by each value. Stable
     /// generation keys, not the current local name, are the identity authority.
-    headers: std::collections::HashMap<LocalId, ProjectedHeaderFact>,
+    headers: align_hash::HashMap<LocalId, ProjectedHeaderFact>,
     storage: StorageGenerationTables<MoveGenerationEntry, MoveValueFact>,
     /// Known active top-level sum alternatives. Absence is unknown; a present set is exact and is
     /// unioned only when both joined paths retain exact knowledge.
-    active_sum: std::collections::HashMap<LocalId, std::collections::BTreeSet<BorrowProjection>>,
+    active_sum: align_hash::HashMap<LocalId, std::collections::BTreeSet<BorrowProjection>>,
     /// Path-sensitive identities of the writable storage reached by collection locals. An owned
     /// array names itself; a slice copies the fact of the array/slice expression it views.
-    mutable_backing: std::collections::HashMap<LocalId, MutableBackingFact>,
-    invalid: std::collections::HashMap<LocalId, EndedRoots>,
-    pipeline_sources: std::collections::HashMap<usize, BorrowRoots>,
-    invalid_pipeline_sources: std::collections::HashMap<usize, EndedRoots>,
-    value_sources: std::collections::HashMap<usize, BorrowRoots>,
-    invalid_value_sources: std::collections::HashMap<usize, EndedRoots>,
-    value_headers: std::collections::HashMap<usize, ProjectedHeaderFact>,
-    pipeline_headers: std::collections::HashMap<usize, ProjectedHeaderFact>,
-    mutable_place_sources: std::collections::HashMap<usize, MutablePlaceSnapshot>,
-    invalid_mutable_place_sources: std::collections::HashMap<usize, BorrowEnd>,
+    mutable_backing: align_hash::HashMap<LocalId, MutableBackingFact>,
+    invalid: align_hash::HashMap<LocalId, EndedRoots>,
+    pipeline_sources: align_hash::HashMap<usize, BorrowRoots>,
+    invalid_pipeline_sources: align_hash::HashMap<usize, EndedRoots>,
+    value_sources: align_hash::HashMap<usize, BorrowRoots>,
+    invalid_value_sources: align_hash::HashMap<usize, EndedRoots>,
+    value_headers: align_hash::HashMap<usize, ProjectedHeaderFact>,
+    pipeline_headers: align_hash::HashMap<usize, ProjectedHeaderFact>,
+    mutable_place_sources: align_hash::HashMap<usize, MutablePlaceSnapshot>,
+    invalid_mutable_place_sources: align_hash::HashMap<usize, BorrowEnd>,
     /// BorrowMut parameters possibly mutated on a reaching path. Join by union; returning exits
     /// publish this independently of retained roots and of non-returning access observations.
     modified_borrow_mut_params: std::collections::BTreeSet<u32>,
     /// Parameter identities whose view headers flowed into each current local header.
-    view_flows: std::collections::HashMap<LocalId, std::collections::BTreeSet<u32>>,
+    view_flows: align_hash::HashMap<LocalId, std::collections::BTreeSet<u32>>,
     /// Path-sensitive effects; control joins union may facts and intersect must facts.
     view_effects: Vec<Option<ViewEffectFlow>>,
     /// Typed origin places for projected locals/views and authenticated borrowed match bindings.
     /// Payload segments distinguish a field inside a sum from its enclosing record field.
-    local_origin_places: std::collections::HashMap<LocalId, (LocalId, StoragePath)>,
+    local_origin_places: align_hash::HashMap<LocalId, (LocalId, StoragePath)>,
 }
 
 impl std::ops::Deref for BorrowState {
@@ -35992,7 +35960,7 @@ fn clear_moved(moved: &mut MovedSet, id: LocalId) {
 
 /// Checked borrowed bindings retain the complete source root even when their type has no header.
 fn borrowed_projection_owners(body: &hir::Block) -> HashMap<LocalId, LocalId> {
-    let mut owners = HashMap::new();
+    let mut owners = HashMap::default();
     for event in hir_depth::body_events(body) {
         if let hir_depth::BodyEvent::MatchArmEnter { scrutinee, arm } = event {
             let root = match &scrutinee.kind {
@@ -36009,8 +35977,8 @@ fn borrowed_projection_owners(body: &hir::Block) -> HashMap<LocalId, LocalId> {
     owners
 }
 
-fn borrowed_projection_locals(body: &hir::Block) -> std::collections::HashSet<LocalId> {
-    let mut locals = std::collections::HashSet::new();
+fn borrowed_projection_locals(body: &hir::Block) -> align_hash::HashSet<LocalId> {
+    let mut locals = align_hash::HashSet::default();
     for event in hir_depth::body_events(body) {
         if let hir_depth::BodyEvent::MatchArmEnter { arm, .. } = event {
             locals.extend(
@@ -36317,13 +36285,13 @@ impl<'a> MoveCheck<'a> {
         right_advances: &StorageGenerationRenames,
     ) -> BorrowState {
         MoveControlEdge {
-            moved: MovedSet::new(),
+            moved: MovedSet::default(),
             borrows: left.clone(),
             value: MoveValueFact::default(),
             advances: left_advances.clone(),
         }
         .join(MoveControlEdge {
-            moved: MovedSet::new(),
+            moved: MovedSet::default(),
             borrows: right.clone(),
             value: MoveValueFact::default(),
             advances: right_advances.clone(),
@@ -36362,8 +36330,8 @@ impl<'a> MoveCheck<'a> {
     /// adds non-borrowing storage arguments and exact `borrow mut` place reservations without
     /// putting every scalar/local expression on the snapshot path.
     fn prepare_mutable_call_snapshots(&mut self) {
-        let mut arguments = std::collections::HashSet::new();
-        let mut places = std::collections::HashSet::new();
+        let mut arguments = align_hash::HashSet::default();
+        let mut places = align_hash::HashSet::default();
         for event in hir_depth::body_events(&self.f.body) {
             let hir_depth::BodyEvent::ExprEnter(expression) = event else {
                 continue;
@@ -36731,7 +36699,7 @@ impl<'a> MoveCheck<'a> {
                 .join(&boundary);
             self.borrows.assign(local, fact);
         }
-        let mut moved: MovedSet = std::collections::HashSet::new();
+        let mut moved: MovedSet = align_hash::HashSet::default();
         // If the function returns a Move type, its body's trailing expression is consumed by
         // the return: a bare owned local there (`fn make() -> array<i32> { ys := ...; ys }`) is
         // moved out to the caller (MIR nulls its slot so it is not also freed at exit).
@@ -37177,10 +37145,10 @@ impl<'a> MoveCheck<'a> {
             tuples: &[hir::TupleDef],
             enums: &[hir::EnumDef],
             tagged_types: &[hir::TaggedType],
-            active_structs: &mut std::collections::HashSet<u32>,
-            active_tuples: &mut std::collections::HashSet<u32>,
-            active_enums: &mut std::collections::HashSet<u32>,
-            active_tagged: &mut std::collections::HashSet<u32>,
+            active_structs: &mut align_hash::HashSet<u32>,
+            active_tuples: &mut align_hash::HashSet<u32>,
+            active_enums: &mut align_hash::HashSet<u32>,
+            active_tagged: &mut align_hash::HashSet<u32>,
         ) -> bool {
             match ty {
                 Ty::Array(..)
@@ -37348,10 +37316,10 @@ impl<'a> MoveCheck<'a> {
             self.tuples,
             self.enums,
             self.tagged_types,
-            &mut std::collections::HashSet::new(),
-            &mut std::collections::HashSet::new(),
-            &mut std::collections::HashSet::new(),
-            &mut std::collections::HashSet::new(),
+            &mut align_hash::HashSet::default(),
+            &mut align_hash::HashSet::default(),
+            &mut align_hash::HashSet::default(),
+            &mut align_hash::HashSet::default(),
         )
     }
 
@@ -38500,7 +38468,7 @@ impl<'a> MoveCheck<'a> {
                     .invalidate_roots(&roots, BorrowEnd::Consumed);
             }
         }
-        let mut backing_updates = std::collections::HashMap::new();
+        let mut backing_updates = align_hash::HashMap::default();
         for (index, mode, _, _, replacement, _, _, _) in &destinations {
             if *mode == ast::ParamMode::BorrowMut
                 && let Some(replacement) = replacement
@@ -40233,7 +40201,7 @@ impl<'a> MoveCheck<'a> {
         }
 
         *self.borrow_fact_cache.borrow_mut() =
-            Some(std::collections::HashMap::new());
+            Some(align_hash::HashMap::default());
         for expression in hir_depth::expr_postorder(e) {
             let fact = self.borrow_fact_one(expression);
             self.borrow_fact_cache
@@ -45800,7 +45768,7 @@ impl<'a> MoveCheck<'a> {
         let back_edge: MovedSet = if probe_falls_through {
             probe.difference(&entry).cloned().collect()
         } else {
-            MovedSet::new()
+            MovedSet::default()
         };
         // Borrow provenance is not a single monotonic moved bit: assignments can forward roots
         // through multiple locals, so a chain may take several iterations to reach the loop head.
@@ -48077,9 +48045,9 @@ impl<'a> MoveCheck<'a> {
         if inputs.len() < 2 {
             return;
         }
-        let mut previous = MovedSet::new();
+        let mut previous = MovedSet::default();
         for input in inputs {
-            let mut selected = MovedSet::new();
+            let mut selected = MovedSet::default();
             for value in self.completed_action_values(input, false) {
                 match &value.kind {
                     ExprKind::Local(local) => { selected.insert(MovedKey::Whole(*local)); }
@@ -51900,7 +51868,7 @@ impl NumericOperandContext {
 struct LoopCtx {
     break_ty: Option<Ty>,
     numeric_context: NumericOperandContext,
-    accepted_breaks: std::collections::HashSet<Span>,
+    accepted_breaks: align_hash::HashSet<Span>,
     region_depth: u32,
 }
 
@@ -52030,12 +51998,12 @@ struct Checker<'a, 't> {
     /// For each slice local bound from an array/slice (`s: slice<T> := a`), the **root** buffer
     /// local it borrows. Used by the `out` no-alias check so `fill(a, s)` (where `s` views `a`)
     /// is caught even though `s` and `a` are different locals.
-    slice_bases: std::collections::HashMap<LocalId, LocalId>,
+    slice_bases: align_hash::HashMap<LocalId, LocalId>,
     /// Reader locals bound from `r.buffered()` (or `?`/block tails thereof). `read_line` requires a
     /// buffered receiver; since a buffered and an unbuffered reader share [`Ty::Reader`] (mirroring
     /// the buffered *writer* — one type, many constructors), this per-local provenance set is what
     /// statically enforces the "call `.buffered()` first" rule. Reset at a lambda boundary.
-    buffered_readers: std::collections::HashSet<LocalId>,
+    buffered_readers: align_hash::HashSet<LocalId>,
     /// Stack of enclosing `loop`s in the current function body (innermost last). A `break` binds to
     /// the top; its value type is unified into the frame's `break_ty` (like `match` arms). Reset to
     /// empty at a lambda boundary (a `break` cannot cross a lambda). `draft.md` §4.
@@ -52043,7 +52011,7 @@ struct Checker<'a, 't> {
     /// Loop expressions already checked as having a reachable, semantically accepted `break`.
     /// Enclosing loop classification consumes this checker-owned result instead of re-interpreting
     /// an inner loop's target and region gates.
-    loop_fallthrough: std::collections::HashSet<Span>,
+    loop_fallthrough: align_hash::HashSet<Span>,
     /// The enclosing function's name — used to generate unique names for lifted lambdas.
     cur_fn: String,
     /// The enclosing function's generic type-parameter names (`fn f<T, U>` → `["T", "U"]`); empty
@@ -52075,7 +52043,7 @@ struct Checker<'a, 't> {
     /// The builtin modules `import`ed by this file (validated module paths, e.g. `core.json`).
     /// The prefix-accessed builtin namespaces (`json`/`fs`/`io`) must be imported before use —
     /// the "capability header" rule (`open-questions.md` module system).
-    imports: &'a std::collections::HashSet<String>,
+    imports: &'a align_hash::HashSet<String>,
     /// The module this function belongs to (`main` for the entry). A bare call/function-value
     /// resolves in this module; a `mod.fn()` call resolves in `mod` (which must be imported here).
     cur_module: String,
@@ -52087,7 +52055,7 @@ struct Checker<'a, 't> {
     type_table: &'a ModTypes,
     /// The user modules `cur_module` `import`s (distinct from `imports`, which is the builtin
     /// capability set). A qualified type / call into a user module must name one of these.
-    user_imports: &'a std::collections::HashSet<String>,
+    user_imports: &'a align_hash::HashSet<String>,
     /// Every module's folded top-level constants. A bare name resolves in `cur_module`, a qualified
     /// `mod.NAME` in an imported `pub` constant; either is substituted as a literal.
     consts: &'a ConstTable,
@@ -52138,11 +52106,11 @@ impl<'a, 't> Checker<'a, 't> {
         type_params: Vec<String>,
         param_bounds: Vec<Bound>,
         mono_args: Vec<Ty>,
-        imports: &'a std::collections::HashSet<String>,
+        imports: &'a align_hash::HashSet<String>,
         cur_module: String,
         mods: &'a ModuleTable,
         type_table: &'a ModTypes,
-        user_imports: &'a std::collections::HashSet<String>,
+        user_imports: &'a align_hash::HashSet<String>,
         consts: &'a ConstTable,
     ) -> Self {
         Checker {
@@ -52192,12 +52160,12 @@ impl<'a, 't> Checker<'a, 't> {
             locals: Vec::new(),
             current_params: Vec::new(),
             current_param_modes: Vec::new(),
-            borrowed_projection_places: HashMap::new(),
+            borrowed_projection_places: HashMap::default(),
             scope: Vec::new(),
             ret_hint: Ty::Unit,
             test_id: None,
             json_scan_source_spelling: None,
-            json_scan_local_spellings: HashMap::new(),
+            json_scan_local_spellings: HashMap::default(),
             arena_depth: 0,
             float_mode: hir::FloatMode::STRICT,
             scan_terminal: false,
@@ -52206,16 +52174,16 @@ impl<'a, 't> Checker<'a, 't> {
             task_group_depth: 0,
             wait_state: Vec::new(),
             task_group_fallible: Vec::new(),
-            slice_bases: std::collections::HashMap::new(),
-            buffered_readers: std::collections::HashSet::new(),
+            slice_bases: align_hash::HashMap::default(),
+            buffered_readers: align_hash::HashSet::default(),
             loops: Vec::new(),
-            loop_fallthrough: std::collections::HashSet::new(),
+            loop_fallthrough: align_hash::HashSet::default(),
             cur_fn: String::new(),
             type_params,
             param_bounds,
             mono_args,
             instantiations: Vec::new(),
-            indexed_encoders: HashMap::new(),
+            indexed_encoders: HashMap::default(),
             lifted: Vec::new(),
             capture: None,
             finalize_node_active: false,
@@ -52338,8 +52306,8 @@ impl<'a, 't> Checker<'a, 't> {
         }
 
         let mut work = vec![Work::Enter(a, b)];
-        let mut active = HashSet::new();
-        let mut complete = HashSet::new();
+        let mut active = HashSet::default();
+        let mut complete = HashSet::default();
         while let Some(item) = work.pop() {
             let (a, b) = match item {
                 Work::Enter(a, b) => (self.resolve(a), self.resolve(b)),
@@ -52939,7 +52907,7 @@ impl<'a, 't> Checker<'a, 't> {
             span: f.span,
             drop_locals: Vec::new(),
             drop_individual_locals: Vec::new(),
-            drop_individual_exprs: std::collections::HashMap::new(),
+            drop_individual_exprs: align_hash::HashMap::default(),
         }
     }
 
@@ -53362,7 +53330,7 @@ impl<'a, 't> Checker<'a, 't> {
     fn generic_param_state_for(&self, ty: Ty, subst: &[Option<Ty>]) -> GenericParamState {
         let mut state = GenericParamState::default();
         let mut work = vec![ty];
-        let mut visited = HashSet::new();
+        let mut visited = HashSet::default();
         while let Some(ty) = work.pop() {
             if !visited.insert(ty) {
                 continue;
@@ -53406,7 +53374,7 @@ impl<'a, 't> Checker<'a, 't> {
 
     fn mark_nested_params_for(&self, ty: Ty, nested: &mut [bool]) {
         let mut work = vec![(ty, false)];
-        let mut visited = HashSet::new();
+        let mut visited = HashSet::default();
         while let Some((ty, inside)) = work.pop() {
             if !visited.insert((ty, inside)) {
                 continue;
@@ -62649,7 +62617,7 @@ impl<'a, 't> Checker<'a, 't> {
             span,
             drop_locals: Vec::new(),
             drop_individual_locals: Vec::new(),
-            drop_individual_exprs: std::collections::HashMap::new(),
+            drop_individual_exprs: align_hash::HashMap::default(),
         });
 
         // Restore the enclosing function's state.
@@ -65041,7 +65009,7 @@ impl<'a, 't> Checker<'a, 't> {
     /// source-field/variant order and cycle-safe; unsupported ownership is rejected before MIR.
     fn region_plain_error(&self, ty: Ty) -> Option<String> {
         let mut work = vec![(ty, String::new())];
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         while let Some((ty, path)) = work.pop() {
             let ty = expand_tagged_ty(ty, self.tagged_types);
             if !seen.insert(ty) {
@@ -65938,7 +65906,7 @@ impl<'a, 't> Checker<'a, 't> {
             parallel_transfer: hir::ReturnBorrowSummary::None,
             mutable_access: None, callback_contract: None,
             mutable_retention: None, mutable_view_effect: None,
-            drop_locals: vec![], drop_individual_locals: vec![], drop_individual_exprs: HashMap::new(),
+            drop_locals: vec![], drop_individual_locals: vec![], drop_individual_exprs: HashMap::default(),
         });
         Expr { kind: ExprKind::Call { func, args: call_args, type_args }, ty: ret, span }
     }
@@ -66451,8 +66419,8 @@ impl<'a, 't> Checker<'a, 't> {
 
         let mut work = vec![Work::Start(root)];
         let mut values = Vec::new();
-        let mut active_structs = HashSet::new();
-        let mut active_enums = HashSet::new();
+        let mut active_structs = HashSet::default();
+        let mut active_enums = HashSet::default();
         while let Some(item) = work.pop() {
             match item {
                 Work::Start(JsonShapeRoot::Struct(id)) => {
@@ -73308,7 +73276,7 @@ impl<'a, 't> Checker<'a, 't> {
                     // Declare each binding (typed by the matching payload scalar) so the arm
                     // body resolves even when the count is wrong. Binding names must be
                     // distinct — `Rect(w, w)` would otherwise silently shadow.
-                    let mut seen_bindings = std::collections::HashSet::new();
+                    let mut seen_bindings = align_hash::HashSet::default();
                     let locals: Vec<LocalId> = bindings
                         .iter()
                         .enumerate()
@@ -73574,7 +73542,7 @@ impl<'a, 't> Checker<'a, 't> {
 
         let mut has_wildcard = false;
         let mut covered_intervals: Vec<(i128, i128)> = Vec::new();
-        let mut covered_strings = std::collections::HashSet::new();
+        let mut covered_strings = align_hash::HashSet::default();
         let mut checked: Vec<hir::MatchArm> = Vec::with_capacity(arms.len());
         let mut result_ty: Option<Ty> = expected;
         let mut unconstrained_diverging_arms = Vec::new();
@@ -73845,7 +73813,7 @@ impl<'a, 't> Checker<'a, 't> {
         self.loops.push(LoopCtx {
             break_ty: expected,
             numeric_context: numeric,
-            accepted_breaks: std::collections::HashSet::new(),
+            accepted_breaks: align_hash::HashSet::default(),
             region_depth: self.arena_depth + self.task_group_depth,
         });
         // The body is a per-iteration statement sequence: its tail value is discarded, so no
@@ -74065,7 +74033,7 @@ impl<'a, 't> Checker<'a, 't> {
         // A literal negation chain is one semantic unit: only its outermost `-` emits the unsigned
         // or range diagnostic. Mark every direct child of such a chain for type-only finalization;
         // transitivity marks the whole inner chain, including its literal leaf.
-        let mut neg_chain_inners = HashSet::new();
+        let mut neg_chain_inners = HashSet::default();
         for &node in &nodes {
             // SAFETY: `expr_postorder_mut` finishes all shared traversal before returning and
             // finalization never changes the expression topology.
@@ -75150,8 +75118,8 @@ impl AstLoopFlow {
 
 fn ast_loop_block_flow(
     block: &ast::Block,
-    accepted_breaks: &std::collections::HashSet<Span>,
-    loop_fallthrough: &std::collections::HashSet<Span>,
+    accepted_breaks: &align_hash::HashSet<Span>,
+    loop_fallthrough: &align_hash::HashSet<Span>,
 ) -> AstLoopFlow {
     let mut flow = AstLoopFlow::FALLTHROUGH;
     for statement in &block.stmts {
@@ -75178,8 +75146,8 @@ fn ast_loop_block_flow(
 
 fn ast_loop_stmt_flow(
     statement: &ast::Stmt,
-    accepted_breaks: &std::collections::HashSet<Span>,
-    loop_fallthrough: &std::collections::HashSet<Span>,
+    accepted_breaks: &align_hash::HashSet<Span>,
+    loop_fallthrough: &align_hash::HashSet<Span>,
 ) -> AstLoopFlow {
     match statement {
         ast::Stmt::Let { init, .. } | ast::Stmt::LetTuple { init, .. } => {
@@ -75221,8 +75189,8 @@ fn ast_loop_stmt_flow(
 
 fn ast_loop_expr_sequence<'a>(
     expressions: impl IntoIterator<Item = &'a ast::Expr>,
-    accepted_breaks: &std::collections::HashSet<Span>,
-    loop_fallthrough: &std::collections::HashSet<Span>,
+    accepted_breaks: &align_hash::HashSet<Span>,
+    loop_fallthrough: &align_hash::HashSet<Span>,
 ) -> AstLoopFlow {
     let mut flow = AstLoopFlow::FALLTHROUGH;
     for expression in expressions {
@@ -75240,8 +75208,8 @@ fn ast_loop_expr_sequence<'a>(
 
 fn ast_loop_expr_flow(
     expression: &ast::Expr,
-    accepted_breaks: &std::collections::HashSet<Span>,
-    loop_fallthrough: &std::collections::HashSet<Span>,
+    accepted_breaks: &align_hash::HashSet<Span>,
+    loop_fallthrough: &align_hash::HashSet<Span>,
 ) -> AstLoopFlow {
     use ast::ExprKind as K;
     match &expression.kind {
@@ -75797,7 +75765,7 @@ pub fn ty_display(
 
     let mut work = vec![Work::Type(ty)];
     let mut output = String::new();
-    let mut active_tagged = HashSet::new();
+    let mut active_tagged = HashSet::default();
     while let Some(item) = work.pop() {
         match item {
             Work::Text(text) => output.push_str(&text),
@@ -77036,7 +77004,7 @@ fn subst_scalar(s: Scalar, args: &[Ty], tagged_types: &mut Vec<hir::TaggedType>)
 
     let mut work = vec![Work::Enter(s)];
     let mut values = Vec::new();
-    let mut visiting = HashSet::new();
+    let mut visiting = HashSet::default();
     while let Some(item) = work.pop() {
         match item {
             Work::Enter(Scalar::Param(index)) => {
@@ -77112,9 +77080,9 @@ fn validate_abstract_soa_bounds(
     diags: &mut Diagnostics,
 ) {
     let mut work = vec![ty];
-    let mut seen_types = HashSet::new();
-    let mut seen_tagged = HashSet::new();
-    let mut reported = HashSet::new();
+    let mut seen_types = HashSet::default();
+    let mut seen_tagged = HashSet::default();
+    let mut reported = HashSet::default();
     while let Some(ty) = work.pop() {
         if !seen_types.insert(ty) {
             continue;
@@ -77191,7 +77159,7 @@ fn ty_mentions_param(ty: Ty, tagged_types: &[hir::TaggedType]) -> bool {
         Ty::Tagged(id) => work.push(Scalar::Tagged(id)),
         _ => {}
     }
-    let mut visited = HashSet::new();
+    let mut visited = HashSet::default();
     while let Some(scalar) = work.pop() {
         match scalar {
             Scalar::Param(_) | Scalar::SoaParam(_) => return true,
@@ -77357,8 +77325,8 @@ fn ty_mangle_impl(
 
     let mut work = vec![Work::Type(ty)];
     let mut output = String::new();
-    let mut tagged_visiting = HashSet::new();
-    let mut fn_visiting = HashSet::new();
+    let mut tagged_visiting = HashSet::default();
+    let mut fn_visiting = HashSet::default();
     while let Some(item) = work.pop() {
         match item {
             Work::Text(text) => output.push_str(&text),
@@ -77605,7 +77573,7 @@ fn type_contains_run_bytes(ty: Ty, tagged_types: &[hir::TaggedType]) -> bool {
         Ty::Tagged(id) => vec![Scalar::Tagged(id)],
         _ => return false,
     };
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     while let Some(scalar) = work.pop() {
         match scalar {
             Scalar::RunBytes => return true,
@@ -77938,10 +77906,10 @@ struct TyCx<'a> {
     /// The module whose body is being resolved — a bare type name resolves here.
     cur_module: &'a str,
     /// The user modules `cur_module` imports — a qualified `mod.Type` must name one (or `cur_module`).
-    imports: &'a std::collections::HashSet<String>,
+    imports: &'a align_hash::HashSet<String>,
     /// Builtin capability modules imported by `cur_module`. Provider-qualified nominal aliases
     /// under `std` use this set; `core.Error` is the sole import-free explicit spelling.
-    builtin_imports: &'a std::collections::HashSet<String>,
+    builtin_imports: &'a align_hash::HashSet<String>,
     /// Every module's bare→(canonical, pub?) type names, for qualified-type resolution.
     type_table: &'a ModTypes,
     struct_ids: &'a HashMap<String, u32>,
@@ -78063,8 +78031,8 @@ fn abstract_nominal_application(ty: Ty, cx: &TyCx<'_>) -> bool {
         && contains_param(
             ty,
             cx,
-            &mut HashSet::new(),
-            &mut HashSet::new(),
+            &mut HashSet::default(),
+            &mut HashSet::default(),
         )
 }
 
@@ -79463,7 +79431,7 @@ fn is_field_ok(ty: Ty, tuples: &[hir::TupleDef], tagged_types: &[hir::TaggedType
     // field makes the enclosing struct a Move type with a recursive `Drop`; the complete inline
     // graph is checked by later passes.
     let mut work = vec![ty];
-    let mut visited_tagged = HashSet::new();
+    let mut visited_tagged = HashSet::default();
     while let Some(ty) = work.pop() {
         match ty {
         // Request 11 keeps `run_bytes` in its constructor Result and bound-local flow only. Unlike
@@ -79571,7 +79539,7 @@ fn collect_inline_struct_ids(
     output: &mut Vec<u32>,
 ) {
     let mut work = vec![ty];
-    let mut visited_tagged = HashSet::new();
+    let mut visited_tagged = HashSet::default();
     while let Some(ty) = work.pop() {
         match ty {
             Ty::Struct(id) | Ty::StructArray(id, _) => {
@@ -79618,7 +79586,7 @@ fn contains_explicitly_aligned_inline_struct(
 
 fn ty_contains_inline_enum(ty: Ty, tagged_types: &[hir::TaggedType]) -> bool {
     let mut work = vec![ty];
-    let mut visited_tagged = HashSet::new();
+    let mut visited_tagged = HashSet::default();
     while let Some(ty) = work.pop() {
         match ty {
             Ty::Enum(_) => return true,
@@ -79699,12 +79667,12 @@ fn type_graph_acyclic(
         Exit(Node),
     }
 
-    let mut active: std::collections::HashSet<Node> = initial_struct_path
+    let mut active: align_hash::HashSet<Node> = initial_struct_path
         .iter()
         .copied()
         .map(Node::Struct)
         .collect();
-    let mut complete = std::collections::HashSet::new();
+    let mut complete = align_hash::HashSet::default();
     let mut work = vec![Work::Enter(ty)];
     while let Some(item) = work.pop() {
         match item {
@@ -79868,7 +79836,7 @@ fn enum_payload_ok(
                 tuples: &[hir::TupleDef],
                 enums: &[hir::EnumDef],
                 tagged_types: &[hir::TaggedType],
-                active: &mut std::collections::HashSet<u32>,
+                active: &mut align_hash::HashSet<u32>,
             ) -> bool {
                 match scalar {
                     Scalar::Param(_) => false,
@@ -79920,7 +79888,7 @@ fn enum_payload_ok(
                 tuples,
                 enums,
                 tagged_types,
-                &mut std::collections::HashSet::new(),
+                &mut align_hash::HashSet::default(),
             )
         }
         _ => false,
@@ -80277,39 +80245,39 @@ mod tests {
             .iter()
             .find(|function| function.name == "probe")
             .expect("probe");
-        let named = std::collections::HashMap::new();
-        let named_modes = std::collections::HashMap::new();
-        let named_borrow_mut_retention = std::collections::HashMap::new();
-        let named_view_effect = std::collections::HashMap::new();
+        let named = align_hash::HashMap::default();
+        let named_modes = align_hash::HashMap::default();
+        let named_borrow_mut_retention = align_hash::HashMap::default();
+        let named_view_effect = align_hash::HashMap::default();
         let callable_targets = vec![CallableTargetSet::new(); program.fn_types.len()];
-        let callable_target_ids = std::collections::HashMap::new();
+        let callable_target_ids = align_hash::HashMap::default();
         let parallel_targets = CallableTransferSet::new();
         let mut diagnostics = Diagnostics::new();
         let mut sink = Diagnostics::new();
         let mut escape = EscapeCheck {
             f: function,
             diags: &mut diagnostics,
-            named_return_region: &std::collections::HashMap::new(),
-            named_param_modes: &std::collections::HashMap::new(),
-            named_borrow_mut_retention: &std::collections::HashMap::new(),
-            named_view_effect: &std::collections::HashMap::new(),
+            named_return_region: &align_hash::HashMap::default(),
+            named_param_modes: &align_hash::HashMap::default(),
+            named_borrow_mut_retention: &align_hash::HashMap::default(),
+            named_view_effect: &align_hash::HashMap::default(),
             callable_targets: &[],
-            callable_target_ids: &std::collections::HashMap::new(),
+            callable_target_ids: &align_hash::HashMap::default(),
             fn_types: &program.fn_types,
             tuples: &program.tuples,
             structs: &program.structs,
             enums: &program.enums,
             tagged_types: &program.tagged_types,
             state: EscapeState::default(),
-            drop_region: std::collections::HashMap::new(),
-            drop_individual: std::collections::HashMap::new(),
-            drop_individual_exprs: std::collections::HashMap::new(),
-            decl_depth: std::collections::HashMap::new(),
-            borrowed_projection_owners: std::collections::HashMap::new(),
+            drop_region: align_hash::HashMap::default(),
+            drop_individual: align_hash::HashMap::default(),
+            drop_individual_exprs: align_hash::HashMap::default(),
+            decl_depth: align_hash::HashMap::default(),
+            borrowed_projection_owners: align_hash::HashMap::default(),
             task_group_regions: Vec::new(),
             allocation_regions: Vec::new(),
-            allocation_region_by_expr: std::collections::HashMap::new(),
-            region_capabilities: std::collections::HashMap::new(),
+            allocation_region_by_expr: align_hash::HashMap::default(),
+            region_capabilities: align_hash::HashMap::default(),
             flow: EscapeFlowCfg::new(),
             flow_current: 0,
             loop_exit_blocks: Vec::new(),
@@ -80321,9 +80289,9 @@ mod tests {
             diags: &mut sink,
             named_return_borrow: &named,
             named_parallel_transfer: &named,
-            named_mutable_access: &MutableAccessMap::new(),
-            named_callback_contracts: &callback_access::ContractMap::new(),
-            task_groups: std::collections::HashMap::new(),
+            named_mutable_access: &MutableAccessMap::default(),
+            named_callback_contracts: &callback_access::ContractMap::default(),
+            task_groups: align_hash::HashMap::default(),
             immediate_task_closures: Default::default(),
             named_param_modes: &named_modes,
             named_borrow_mut_retention: &named_borrow_mut_retention,
@@ -80344,19 +80312,19 @@ mod tests {
             loop_value_breaks: Vec::new(),
             borrows: BorrowState::default(),
             next_pipeline_snapshot: 0,
-            loop_value_facts: std::collections::HashMap::new(),
-            control_value_facts: std::collections::HashMap::new(),
-            walked_value_facts: std::collections::HashMap::new(),
-            walked_self_contents: std::collections::HashMap::new(),
-            walked_storage_facts: std::collections::HashMap::new(),
-            walked_backing_facts: std::collections::HashMap::new(),
-            pending_call_completions: std::collections::HashMap::new(),
-            mutable_call_argument_snapshots: std::collections::HashSet::new(),
-            borrow_mut_place_snapshots: std::collections::HashSet::new(),
+            loop_value_facts: align_hash::HashMap::default(),
+            control_value_facts: align_hash::HashMap::default(),
+            walked_value_facts: align_hash::HashMap::default(),
+            walked_self_contents: align_hash::HashMap::default(),
+            walked_storage_facts: align_hash::HashMap::default(),
+            walked_backing_facts: align_hash::HashMap::default(),
+            pending_call_completions: align_hash::HashMap::default(),
+            mutable_call_argument_snapshots: align_hash::HashSet::default(),
+            borrow_mut_place_snapshots: align_hash::HashSet::default(),
             value_snapshot_frames: Vec::new(),
-            value_snapshot_places: std::collections::HashMap::new(),
-            completed_origin_places: std::collections::HashMap::new(),
-            reported_invalid_value_actions: std::collections::HashSet::new(),
+            value_snapshot_places: align_hash::HashMap::default(),
+            completed_origin_places: align_hash::HashMap::default(),
+            reported_invalid_value_actions: align_hash::HashSet::default(),
             loop_iter_drops: Vec::new(),
             arena_depth: 0,
             return_roots: BorrowRoots::new(),
@@ -80367,7 +80335,7 @@ mod tests {
             conditional_access: Default::default(),
             borrow_mut_retention: vec![BorrowMutRetentionDestination::default(); function.params.len()],
             view_effect_exits: None,
-            non_fallthrough: std::collections::HashSet::new(),
+            non_fallthrough: align_hash::HashSet::default(),
             borrow_fact_cache: std::cell::RefCell::new(None),
             collecting_move_children: false,
             move_children: Vec::new(),
@@ -84290,11 +84258,11 @@ fn main() -> i32 = 0
         ]
         .into_iter()
         .collect();
-        let named_modes = std::collections::HashMap::new();
-        let named_borrow_mut_retention = std::collections::HashMap::new();
-        let named_view_effect = std::collections::HashMap::new();
+        let named_modes = align_hash::HashMap::default();
+        let named_borrow_mut_retention = align_hash::HashMap::default();
+        let named_view_effect = align_hash::HashMap::default();
         let callable_targets = vec![CallableTargetSet::new(); program.fn_types.len()];
-        let callable_target_ids = std::collections::HashMap::new();
+        let callable_target_ids = align_hash::HashMap::default();
         let parallel_targets = CallableTransferSet::new();
         macro_rules! checker {
             ($function:expr, $sink:expr) => {{
@@ -84304,9 +84272,9 @@ fn main() -> i32 = 0
                     diags: $sink,
                     named_return_borrow: &named,
                     named_parallel_transfer: &named,
-            named_mutable_access: &MutableAccessMap::new(),
-            named_callback_contracts: &callback_access::ContractMap::new(),
-            task_groups: std::collections::HashMap::new(),
+            named_mutable_access: &MutableAccessMap::default(),
+            named_callback_contracts: &callback_access::ContractMap::default(),
+            task_groups: align_hash::HashMap::default(),
             immediate_task_closures: Default::default(),
                     named_param_modes: &named_modes,
                     named_borrow_mut_retention: &named_borrow_mut_retention,
@@ -84327,19 +84295,19 @@ fn main() -> i32 = 0
                     loop_value_breaks: Vec::new(),
                     borrows: BorrowState::default(),
                     next_pipeline_snapshot: 0,
-                    loop_value_facts: std::collections::HashMap::new(),
-                    control_value_facts: std::collections::HashMap::new(),
-                    walked_value_facts: std::collections::HashMap::new(),
-                    walked_self_contents: std::collections::HashMap::new(),
-                    walked_storage_facts: std::collections::HashMap::new(),
-                    walked_backing_facts: std::collections::HashMap::new(),
-                    pending_call_completions: std::collections::HashMap::new(),
-                    mutable_call_argument_snapshots: std::collections::HashSet::new(),
-                    borrow_mut_place_snapshots: std::collections::HashSet::new(),
+                    loop_value_facts: align_hash::HashMap::default(),
+                    control_value_facts: align_hash::HashMap::default(),
+                    walked_value_facts: align_hash::HashMap::default(),
+                    walked_self_contents: align_hash::HashMap::default(),
+                    walked_storage_facts: align_hash::HashMap::default(),
+                    walked_backing_facts: align_hash::HashMap::default(),
+                    pending_call_completions: align_hash::HashMap::default(),
+                    mutable_call_argument_snapshots: align_hash::HashSet::default(),
+                    borrow_mut_place_snapshots: align_hash::HashSet::default(),
                     value_snapshot_frames: Vec::new(),
-                    value_snapshot_places: std::collections::HashMap::new(),
-            completed_origin_places: std::collections::HashMap::new(),
-                    reported_invalid_value_actions: std::collections::HashSet::new(),
+                    value_snapshot_places: align_hash::HashMap::default(),
+            completed_origin_places: align_hash::HashMap::default(),
+                    reported_invalid_value_actions: align_hash::HashSet::default(),
                     loop_iter_drops: Vec::new(),
                     arena_depth: 0,
                     return_roots: BorrowRoots::new(),
@@ -84350,7 +84318,7 @@ fn main() -> i32 = 0
             conditional_access: Default::default(),
                     borrow_mut_retention: vec![BorrowMutRetentionDestination::default(); function.params.len()],
                     view_effect_exits: None,
-                    non_fallthrough: std::collections::HashSet::new(),
+                    non_fallthrough: align_hash::HashSet::default(),
                     borrow_fact_cache: std::cell::RefCell::new(None),
                     collecting_move_children: false,
                     move_children: Vec::new(),
@@ -84385,7 +84353,7 @@ fn main() -> i32 = 0
             let mut sink = Diagnostics::new();
             let mut checker = checker!(function, &mut sink);
             checker.seed_parameter_storage(0, source, ast::ParamMode::ByValue);
-            let mut moved = MovedSet::new();
+            let mut moved = MovedSet::default();
             let falls_through = checker.block(
                 &function.body,
                 &mut moved,
@@ -84533,7 +84501,7 @@ fn main() -> i32 = 0
                 .unwrap()
                 .generation
                 .clone();
-            let mut moved = MovedSet::new();
+            let mut moved = MovedSet::default();
             assert_eq!(
                 checker.expr(&call, &mut moved, false, false),
                 expected_fallthrough,
@@ -84745,7 +84713,7 @@ fn main() -> i32 = 0
         let ExprKind::Len(producer) = &scalar.kind else { unreachable!() };
         let producer_key = MoveCheck::expr_key(producer);
         checker.begin_value_snapshot_frame();
-        let mut moved = MovedSet::new();
+        let mut moved = MovedSet::default();
         assert!(checker.expr(&scalar, &mut moved, false, false));
         let frontier = checker.finish_value_snapshot_frame();
         assert!(
@@ -84992,7 +84960,7 @@ fn main() -> i32 = 0
             state
         };
         let skip = MoveControlEdge {
-            moved: MovedSet::new(),
+            moved: MovedSet::default(),
             borrows: state(vec![(current.clone(), entry(&current, 0), content(0))]),
             value: MoveValueFact {
                 non_storage: BorrowFact::default(),
@@ -85001,7 +84969,7 @@ fn main() -> i32 = 0
             advances: StorageGenerationRenames::default(),
         };
         let mut executed = MoveControlEdge {
-            moved: MovedSet::new(),
+            moved: MovedSet::default(),
             borrows: state(vec![
                 (prior.clone(), entry(&prior, 0), content(0)),
                 (current.clone(), entry(&current, 1), content(1)),
@@ -86508,71 +86476,35 @@ fn main() -> i32 = 0
     }
 
     #[test]
-    fn escape_fact_hash_matches_canonical_write_sequence() {
-        use std::hash::{BuildHasher, Hasher};
-        for seed in [0, 1, u64::MAX, 0x0102_0304_0506_0708] {
-            let builder = EscapeFactHashBuilder(seed);
-            let mut hasher = builder.build_hasher();
-            assert_eq!(hasher.finish(), seed);
-            let mut expected = seed;
-            for bytes in [&[][..], &[0, 255], &[1, 2, 3, 4, 5, 6, 7, 8, 9]] {
-                expected = align_hash::wyhash(bytes, expected);
-                hasher.write(bytes);
-                assert_eq!(hasher.finish(), expected);
-                assert_eq!(hasher.finish(), expected, "finish does not reset the state");
-            }
-            for local in [0u32, 1, 256, u32::MAX] {
-                assert_eq!(builder.hash_one(local), align_hash::wyhash(&local.to_ne_bytes(), seed));
-                assert_eq!(builder.hash_one(local), builder.clone().hash_one(local));
-            }
-            for expression in [0usize, 1, 4096, usize::MAX] {
-                let first = align_hash::wyhash(&expression.to_ne_bytes(), seed);
-                assert_eq!(builder.hash_one(expression), first);
-                for ordinal in [0usize, 1, 17, usize::MAX] {
-                    assert_eq!(builder.hash_one((expression, ordinal)),
-                        align_hash::wyhash(&ordinal.to_ne_bytes(), first));
-                }
-            }
-        }
-        let builder = EscapeFactHashBuilder::default();
-        assert_eq!(builder.hash_one((17usize, 29usize)), builder.clone().hash_one((17usize, 29usize)));
-    }
-
-    #[test]
-    fn escape_fact_hash_preserves_integer_key_maps() {
+    fn escape_fact_map_joins_and_shares_payloads() {
         fn verify<K: Clone + Eq + std::hash::Hash + std::fmt::Debug>(keys: Vec<K>) {
-            for seed in [0, u64::MAX] {
-                let make = |seed| EscapeFactMap {
-                    values: std::collections::HashMap::with_hasher(EscapeFactHashBuilder(seed)),
-                };
-                let mut map = make(seed);
-                let mut expected = std::collections::HashMap::new();
-                for (value, key) in keys.iter().enumerate() {
-                    map.insert(key.clone(), value);
-                    expected.insert(key.clone(), value);
-                }
-                let saved = map.clone();
-                let original = expected.clone();
-                let mut incoming = make(seed ^ 0x0102_0304_0506_0708);
-                for (index, key) in keys.iter().enumerate().step_by(2) {
-                    incoming.insert(key.clone(), index + 100);
-                    let value = expected.entry(key.clone()).or_insert(0);
-                    *value = (*value).max(index + 100);
-                }
-                assert_eq!(map.join_from(&incoming, |a, b| (*a).max(*b)), expected != original);
-                assert!(!map.join_from(&incoming, |a, b| (*a).max(*b)));
-                for key in &keys {
-                    assert_eq!(map.get(key), expected.get(key));
-                    assert_eq!(saved.get(key), original.get(key), "saved payload changed");
-                }
-                for key in keys.iter().step_by(3) {
-                    assert_eq!(map.remove(key).as_deref(), expected.remove(key).as_ref());
-                }
-                map.retain(|_, value| value % 2 == 0);
-                expected.retain(|_, value| *value % 2 == 0);
-                assert_eq!(map.values.len(), expected.len());
-                for key in &keys { assert_eq!(map.get(key), expected.get(key)); }
+            let mut map = EscapeFactMap::default();
+            let mut expected = align_hash::HashMap::default();
+            for (value, key) in keys.iter().enumerate() {
+                map.insert(key.clone(), value);
+                expected.insert(key.clone(), value);
             }
+            let saved = map.clone();
+            let original = expected.clone();
+            let mut incoming = EscapeFactMap::default();
+            for (index, key) in keys.iter().enumerate().step_by(2) {
+                incoming.insert(key.clone(), index + 100);
+                let value = expected.entry(key.clone()).or_insert(0);
+                *value = (*value).max(index + 100);
+            }
+            assert_eq!(map.join_from(&incoming, |a, b| (*a).max(*b)), expected != original);
+            assert!(!map.join_from(&incoming, |a, b| (*a).max(*b)));
+            for key in &keys {
+                assert_eq!(map.get(key), expected.get(key));
+                assert_eq!(saved.get(key), original.get(key), "saved payload changed");
+            }
+            for key in keys.iter().step_by(3) {
+                assert_eq!(map.remove(key).as_deref(), expected.remove(key).as_ref());
+            }
+            map.retain(|_, value| value % 2 == 0);
+            expected.retain(|_, value| *value % 2 == 0);
+            assert_eq!(map.values.len(), expected.len());
+            for key in &keys { assert_eq!(map.get(key), expected.get(key)); }
         }
         verify(vec![0u32, 1, 2, 256, 4096, u32::MAX, 0]);
         verify(vec![0usize, 1, 2, 256, 4096, usize::MAX, 0]);
@@ -86899,7 +86831,7 @@ fn main() -> i32 = 0
     fn escape_join_reserves_union_lower_bound() {
         for current_len in [0, 1, 16, 128] {
             for incoming_len in [0, 1, 16, 128, 257] {
-                let mut current: std::collections::HashMap<usize, usize> =
+                let mut current: align_hash::HashMap<usize, usize> =
                     (0..current_len).map(|key| (key, key + 1)).collect();
                 let facts = current.clone();
                 let previous_capacity = current.capacity();
@@ -87531,27 +87463,27 @@ fn main() -> i32 = 0
         let mut checker = EscapeCheck {
             f: &program.fns[0],
             diags: &mut diagnostics,
-            named_return_region: &std::collections::HashMap::new(),
-            named_param_modes: &std::collections::HashMap::new(),
-            named_borrow_mut_retention: &std::collections::HashMap::new(),
-            named_view_effect: &std::collections::HashMap::new(),
+            named_return_region: &align_hash::HashMap::default(),
+            named_param_modes: &align_hash::HashMap::default(),
+            named_borrow_mut_retention: &align_hash::HashMap::default(),
+            named_view_effect: &align_hash::HashMap::default(),
             callable_targets: &[],
-            callable_target_ids: &std::collections::HashMap::new(),
+            callable_target_ids: &align_hash::HashMap::default(),
             fn_types: &program.fn_types,
             tuples: &program.tuples,
             structs: &program.structs,
             enums: &program.enums,
             tagged_types: &program.tagged_types,
             state: EscapeState::default(),
-            drop_region: std::collections::HashMap::new(),
-            drop_individual: std::collections::HashMap::new(),
-            drop_individual_exprs: std::collections::HashMap::new(),
-            decl_depth: std::collections::HashMap::new(),
-            borrowed_projection_owners: std::collections::HashMap::new(),
+            drop_region: align_hash::HashMap::default(),
+            drop_individual: align_hash::HashMap::default(),
+            drop_individual_exprs: align_hash::HashMap::default(),
+            decl_depth: align_hash::HashMap::default(),
+            borrowed_projection_owners: align_hash::HashMap::default(),
             task_group_regions: Vec::new(),
             allocation_regions: Vec::new(),
-            allocation_region_by_expr: std::collections::HashMap::new(),
-            region_capabilities: std::collections::HashMap::new(),
+            allocation_region_by_expr: align_hash::HashMap::default(),
+            region_capabilities: align_hash::HashMap::default(),
             flow: EscapeFlowCfg::new(),
             flow_current: 0,
             loop_exit_blocks: Vec::new(),
@@ -87559,8 +87491,8 @@ fn main() -> i32 = 0
             walk_children: Vec::new(),
         };
         let provenance = EscapeStorageProvenance {
-            named_return_borrow: &std::collections::HashMap::new(),
-            callable_target_ids: &std::collections::HashMap::new(),
+            named_return_borrow: &align_hash::HashMap::default(),
+            callable_target_ids: &align_hash::HashMap::default(),
             callable_targets: &[],
         };
         let mut state = EscapeState::default();
@@ -90977,12 +90909,12 @@ fn main() -> i32 = 0
             .iter()
             .find(|function| function.name == "probe")
             .expect("probe function");
-        let named = std::collections::HashMap::new();
-        let named_modes = std::collections::HashMap::new();
-        let named_borrow_mut_retention = std::collections::HashMap::new();
-        let named_view_effect = std::collections::HashMap::new();
+        let named = align_hash::HashMap::default();
+        let named_modes = align_hash::HashMap::default();
+        let named_borrow_mut_retention = align_hash::HashMap::default();
+        let named_view_effect = align_hash::HashMap::default();
         let callable_targets = vec![CallableTargetSet::new(); program.fn_types.len()];
-        let callable_target_ids = std::collections::HashMap::new();
+        let callable_target_ids = align_hash::HashMap::default();
         let parallel_targets = CallableTransferSet::new();
         let mut sink = Diagnostics::new();
         let mut checker = MoveCheck {
@@ -90990,9 +90922,9 @@ fn main() -> i32 = 0
             diags: &mut sink,
             named_return_borrow: &named,
             named_parallel_transfer: &named,
-            named_mutable_access: &MutableAccessMap::new(),
-            named_callback_contracts: &callback_access::ContractMap::new(),
-            task_groups: std::collections::HashMap::new(),
+            named_mutable_access: &MutableAccessMap::default(),
+            named_callback_contracts: &callback_access::ContractMap::default(),
+            task_groups: align_hash::HashMap::default(),
             immediate_task_closures: Default::default(),
             named_param_modes: &named_modes,
             named_borrow_mut_retention: &named_borrow_mut_retention,
@@ -91013,19 +90945,19 @@ fn main() -> i32 = 0
             loop_value_breaks: Vec::new(),
             borrows: BorrowState::default(),
             next_pipeline_snapshot: 0,
-            loop_value_facts: std::collections::HashMap::new(),
-            control_value_facts: std::collections::HashMap::new(),
-            walked_value_facts: std::collections::HashMap::new(),
-            walked_self_contents: std::collections::HashMap::new(),
-            walked_storage_facts: std::collections::HashMap::new(),
-            walked_backing_facts: std::collections::HashMap::new(),
-            pending_call_completions: std::collections::HashMap::new(),
-            mutable_call_argument_snapshots: std::collections::HashSet::new(),
-            borrow_mut_place_snapshots: std::collections::HashSet::new(),
+            loop_value_facts: align_hash::HashMap::default(),
+            control_value_facts: align_hash::HashMap::default(),
+            walked_value_facts: align_hash::HashMap::default(),
+            walked_self_contents: align_hash::HashMap::default(),
+            walked_storage_facts: align_hash::HashMap::default(),
+            walked_backing_facts: align_hash::HashMap::default(),
+            pending_call_completions: align_hash::HashMap::default(),
+            mutable_call_argument_snapshots: align_hash::HashSet::default(),
+            borrow_mut_place_snapshots: align_hash::HashSet::default(),
             value_snapshot_frames: Vec::new(),
-            value_snapshot_places: std::collections::HashMap::new(),
-            completed_origin_places: std::collections::HashMap::new(),
-            reported_invalid_value_actions: std::collections::HashSet::new(),
+            value_snapshot_places: align_hash::HashMap::default(),
+            completed_origin_places: align_hash::HashMap::default(),
+            reported_invalid_value_actions: align_hash::HashSet::default(),
             loop_iter_drops: Vec::new(),
             arena_depth: 0,
             return_roots: BorrowRoots::new(),
@@ -91036,7 +90968,7 @@ fn main() -> i32 = 0
             conditional_access: Default::default(),
             borrow_mut_retention: vec![BorrowMutRetentionDestination::default(); function.params.len()],
             view_effect_exits: None,
-            non_fallthrough: std::collections::HashSet::new(),
+            non_fallthrough: align_hash::HashSet::default(),
             borrow_fact_cache: std::cell::RefCell::new(None),
             collecting_move_children: false,
             move_children: Vec::new(),
@@ -91277,13 +91209,13 @@ fn main() -> i32 = 0
             targets: [(7, hir::ReturnBorrowSummary::None)].into(),
             unavailable: false,
         }];
-        let names = [("set".to_owned(), 7)].into();
+        let names = [("set".to_owned(), 7)].into_iter().collect();
         let row = |may_mutate, roots| BorrowMutRetentionDestination { may_mutate, roots };
         let summary: BorrowMutRetentionSummary = vec![
             row(true, [BorrowRoot::Param(1), BorrowRoot::ParamStorage(0)].into()),
             row(false, BorrowRoots::new()),
         ];
-        let named: BorrowMutRetentionMap = [("set".to_owned(), summary.clone())].into();
+        let named: BorrowMutRetentionMap = [("set".to_owned(), summary.clone())].into_iter().collect();
         assert_eq!(
             indirect_mutable_retention(&callee, 2, &named, &targets, &names),
             Some(summary),
@@ -91292,7 +91224,7 @@ fn main() -> i32 = 0
         for (may_mutate, roots) in [(false, BorrowRoots::new()), (true, BorrowRoots::new()),
             (false, [BorrowRoot::Param(0)].into()), (true, [BorrowRoot::Param(0)].into())] {
             let summary = vec![row(may_mutate, roots), row(false, BorrowRoots::new())];
-            let named = [("set".to_owned(), summary.clone())].into();
+            let named = [("set".to_owned(), summary.clone())].into_iter().collect();
             assert_eq!(
                 indirect_mutable_retention(&callee, 2, &named, &targets, &names),
                 Some(summary),
@@ -91446,10 +91378,10 @@ fn main() -> i32 = 0
             .iter()
             .map(|function| (function.name.clone(), function.param_modes.clone()))
             .collect();
-        let named_borrow_mut_retention = std::collections::HashMap::new();
-        let named_view_effect = std::collections::HashMap::new();
+        let named_borrow_mut_retention = align_hash::HashMap::default();
+        let named_view_effect = align_hash::HashMap::default();
         let callable_targets = vec![CallableTargetSet::new(); program.fn_types.len()];
-        let callable_target_ids = std::collections::HashMap::new();
+        let callable_target_ids = align_hash::HashMap::default();
         let parallel_targets = CallableTransferSet::new();
         let mut sink = Diagnostics::new();
         let mut checker = MoveCheck {
@@ -91457,9 +91389,9 @@ fn main() -> i32 = 0
             diags: &mut sink,
             named_return_borrow: &named,
             named_parallel_transfer: &named,
-            named_mutable_access: &MutableAccessMap::new(),
-            named_callback_contracts: &callback_access::ContractMap::new(),
-            task_groups: std::collections::HashMap::new(),
+            named_mutable_access: &MutableAccessMap::default(),
+            named_callback_contracts: &callback_access::ContractMap::default(),
+            task_groups: align_hash::HashMap::default(),
             immediate_task_closures: Default::default(),
             named_param_modes: &named_modes,
             named_borrow_mut_retention: &named_borrow_mut_retention,
@@ -91480,19 +91412,19 @@ fn main() -> i32 = 0
             loop_value_breaks: Vec::new(),
             borrows: BorrowState::default(),
             next_pipeline_snapshot: 0,
-            loop_value_facts: std::collections::HashMap::new(),
-            control_value_facts: std::collections::HashMap::new(),
-            walked_value_facts: std::collections::HashMap::new(),
-            walked_self_contents: std::collections::HashMap::new(),
-            walked_storage_facts: std::collections::HashMap::new(),
-            walked_backing_facts: std::collections::HashMap::new(),
-            pending_call_completions: std::collections::HashMap::new(),
-            mutable_call_argument_snapshots: std::collections::HashSet::new(),
-            borrow_mut_place_snapshots: std::collections::HashSet::new(),
+            loop_value_facts: align_hash::HashMap::default(),
+            control_value_facts: align_hash::HashMap::default(),
+            walked_value_facts: align_hash::HashMap::default(),
+            walked_self_contents: align_hash::HashMap::default(),
+            walked_storage_facts: align_hash::HashMap::default(),
+            walked_backing_facts: align_hash::HashMap::default(),
+            pending_call_completions: align_hash::HashMap::default(),
+            mutable_call_argument_snapshots: align_hash::HashSet::default(),
+            borrow_mut_place_snapshots: align_hash::HashSet::default(),
             value_snapshot_frames: Vec::new(),
-            value_snapshot_places: std::collections::HashMap::new(),
-            completed_origin_places: std::collections::HashMap::new(),
-            reported_invalid_value_actions: std::collections::HashSet::new(),
+            value_snapshot_places: align_hash::HashMap::default(),
+            completed_origin_places: align_hash::HashMap::default(),
+            reported_invalid_value_actions: align_hash::HashSet::default(),
             loop_iter_drops: Vec::new(),
             arena_depth: 0,
             return_roots: BorrowRoots::new(),
@@ -91503,7 +91435,7 @@ fn main() -> i32 = 0
             conditional_access: Default::default(),
             borrow_mut_retention: vec![BorrowMutRetentionDestination::default(); function.params.len()],
             view_effect_exits: None,
-            non_fallthrough: std::collections::HashSet::new(),
+            non_fallthrough: align_hash::HashSet::default(),
             borrow_fact_cache: std::cell::RefCell::new(None),
             collecting_move_children: false,
             move_children: Vec::new(),
@@ -91768,7 +91700,7 @@ fn main() -> i32 {
             (Some(FnEffect::Unknown), FnEffect::Unknown),
             (None, FnEffect::Impure),
         ] {
-            let mut external_effects = HashMap::new();
+            let mut external_effects = HashMap::default();
             if let Some(effect) = provided {
                 external_effects.insert("lib$read".to_string(), effect);
             }
@@ -91776,7 +91708,7 @@ fn main() -> i32 {
             let program = check_program_with_interface_facts(
                 &modules,
                 &external_effects,
-                &HashMap::new(),
+                &HashMap::default(),
                 &mut diagnostics,
             );
             assert!(
@@ -91901,7 +91833,7 @@ fn main() -> i32 = 0
                 .map(|diagnostic| &diagnostic.message)
                 .collect::<Vec<_>>()
         );
-        let effects = fn_effects(&program, &std::collections::HashMap::new());
+        let effects = fn_effects(&program, &align_hash::HashMap::default());
         assert_eq!(
             effects.get("stopped"),
             Some(&FnEffect::Pure),
@@ -92346,7 +92278,7 @@ fn rejected() -> fn() -> i64 = loop {
             "the fixture must contain a region-rejected break"
         );
         assert_eq!(
-            fn_effects(&program, &std::collections::HashMap::new())
+            fn_effects(&program, &align_hash::HashMap::default())
                 .get("rejected"),
             Some(&FnEffect::Impure),
             "the payload's direct print effect must still be visited"
@@ -92488,7 +92420,7 @@ fn wrapper() -> i64 {
             span: args[0].span,
         };
         assert_eq!(
-            fn_effects(&program, &std::collections::HashMap::new()).get("wrapper"),
+            fn_effects(&program, &align_hash::HashMap::default()).get("wrapper"),
             Some(&FnEffect::Pure),
             "the nested diverging first hole must suppress the later impure hole and statement"
         );
@@ -92564,7 +92496,7 @@ fn wrapper() -> i64 {
             span: capture_span,
         };
         assert_eq!(
-            fn_effects(&program, &std::collections::HashMap::new()).get("wrapper"),
+            fn_effects(&program, &align_hash::HashMap::default()).get("wrapper"),
             Some(&FnEffect::Pure),
             "the first diverging capture must suppress later captures, callback action, and statements"
         );

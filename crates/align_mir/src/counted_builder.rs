@@ -249,7 +249,7 @@ pub(super) fn lower_prefix(
     b: &mut Builder,
     block: &hir::Block,
     stmts: &[S],
-    declarations: &mut Option<std::collections::HashSet<Slot>>,
+    declarations: &mut Option<align_hash::HashSet<Slot>>,
 ) -> Option<usize> {
     let [new @ S::Let { local: output, init }, first, fallback @ S::Expr(repeat), ..] = stmts else {
         return None;

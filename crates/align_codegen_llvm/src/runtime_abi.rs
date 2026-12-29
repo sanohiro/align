@@ -5,7 +5,7 @@ use inkwell::context::Context;
 use inkwell::module::Module;
 use inkwell::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FunctionType};
 use inkwell::values::{CallSiteValue, FunctionValue};
-use std::collections::HashSet;
+use align_hash::HashSet;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum NativeType {
@@ -3281,7 +3281,7 @@ fn validate_effects(abi: RuntimeAbi, effects: RuntimeEffects) -> Result<(), Stri
         ))
     };
 
-    let mut params = HashSet::with_capacity(effects.params.len());
+    let mut params = HashSet::with_capacity_and_hasher(effects.params.len(), Default::default());
     for param in effects.params {
         if !matches!(spec.params.get(param.ordinal as usize), Some(NativeType::Ptr))
             || !params.insert(param.ordinal)
@@ -3289,7 +3289,7 @@ fn validate_effects(abi: RuntimeAbi, effects: RuntimeEffects) -> Result<(), Stri
             return fail("V2");
         }
     }
-    let mut escapes = HashSet::with_capacity(effects.escapes.len());
+    let mut escapes = HashSet::with_capacity_and_hasher(effects.escapes.len(), Default::default());
     for ordinal in effects.escapes {
         if !matches!(spec.params.get(*ordinal as usize), Some(NativeType::Ptr))
             || !escapes.insert(*ordinal)
@@ -3390,8 +3390,8 @@ pub(super) fn validate_registry() -> Result<(), String> {
         return Err("runtime ABI registry invariant: base-count".to_string());
     }
 
-    let mut keys = HashSet::with_capacity(RuntimeKey::ALL.len());
-    let mut symbols = HashSet::with_capacity(550);
+    let mut keys = HashSet::with_capacity_and_hasher(RuntimeKey::ALL.len(), Default::default());
+    let mut symbols = HashSet::with_capacity_and_hasher(550, Default::default());
     for abi in keyed_runtime_abis() {
         validate_effects(abi, runtime_effects(abi.key))?;
         let key = abi
@@ -4731,7 +4731,7 @@ mod tests {
     };
     use align_mir::RuntimeKey;
     use inkwell::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FunctionType};
-    use std::collections::HashSet;
+    use align_hash::HashSet;
     use std::fmt::Write;
 
     fn golden_prefix(kind: &str, id: &str, logical: Option<&str>, class: EffectClass) -> String {

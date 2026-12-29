@@ -8,7 +8,8 @@
 //! loads, writes are stores; `if` is conditional branches; comparisons are `icmp`;
 //! calls are `call`. The generated `main` is the C entry (crt0 calls it).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use align_hash::{HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 #[cfg(test)]
@@ -726,8 +727,8 @@ fn test_root_map(roots: &[TestRoot]) -> Result<HashMap<ProgramCall, String>, Cod
             "test root count exceeds 65,535".to_owned(),
         ));
     }
-    let mut mapped = HashMap::with_capacity(roots.len());
-    let mut symbols = HashSet::with_capacity(roots.len());
+    let mut mapped = HashMap::with_capacity_and_hasher(roots.len(), Default::default());
+    let mut symbols = HashSet::with_capacity_and_hasher(roots.len(), Default::default());
     for root in roots {
         let valid_symbol = root
             .symbol
@@ -1313,8 +1314,8 @@ fn validate_support_partition(thunks: &[SupportThunkRecord]) -> Result<(), Codeg
         .collect::<HashSet<_>>();
     let mut previous = None::<&[u8]>;
     let mut has_owned = false;
-    let mut hooks = HashMap::<&ProgramCall, &ThinPeerDeclaration>::new();
-    let mut hook_symbols = HashMap::<&str, &ProgramCall>::new();
+    let mut hooks = HashMap::<&ProgramCall, &ThinPeerDeclaration>::default();
+    let mut hook_symbols = HashMap::<&str, &ProgramCall>::default();
     for record in thunks {
         let symbol = record.drop_thunk.as_bytes();
         if !valid_thin_symbol(&record.drop_thunk)
@@ -1397,7 +1398,7 @@ pub fn emit_function_prelink_bc(
         ));
     }
     let mut previous_peer = None::<&[u8]>;
-    let mut symbols = HashMap::<&str, &ProgramCall>::new();
+    let mut symbols = HashMap::<&str, &ProgramCall>::default();
     symbols.insert(&definition.symbol, &definition.logical);
     for (peer, function) in peers.iter().zip(peer_functions) {
         let logical = peer.logical.as_bytes();
@@ -1504,7 +1505,7 @@ pub fn emit_support_prelink_bc(
     let thunk_ty = ctx
         .void_type()
         .fn_type(&[ctx.ptr_type(AddressSpace::default()).into()], false);
-    let mut hooks = HashMap::<ProgramCall, FunctionValue<'_>>::new();
+    let mut hooks = HashMap::<ProgramCall, FunctionValue<'_>>::default();
 
     for record in thunks {
         let thunk = module.add_function(&record.drop_thunk, thunk_ty, None);
@@ -1709,7 +1710,7 @@ fn classify_math_visibility(
     records: Vec<MathVisibilityRecord>,
 ) -> Result<Vec<MathVisibilityRecord>, CodegenError> {
     let kind = ctx.get_kind_id("align.math.visibility");
-    let mut shapes = HashMap::<String, (bool, bool)>::new();
+    let mut shapes = HashMap::<String, (bool, bool)>::default();
     for function in module.get_functions() {
         for block in function.get_basic_blocks() {
             for instruction in block.get_instructions() {
@@ -3759,7 +3760,7 @@ fn lower_prepared_module<'c>(
     // Struct layouts → LLVM struct types, indexed by struct id. Origin-specific generic instances
     // share one source-visible nominal LLVM type: their function fields have the same closure ABI,
     // while keeping distinct HIR ids preserves precise effect analysis.
-    let mut struct_types_by_source = HashMap::new();
+    let mut struct_types_by_source = HashMap::default();
     let struct_types: Vec<StructType<'c>> = program
         .structs
         .iter()
@@ -3773,7 +3774,7 @@ fn lower_prepared_module<'c>(
     // Create every enum opaque first, then set the bodies, mirroring structs. This lets the closed
     // builtin `Error` enum be a payload of pkg.web's middleware verdict without admitting general
     // recursive enum graphs in sema.
-    let mut enum_types_by_source = HashMap::new();
+    let mut enum_types_by_source = HashMap::default();
     let enum_types: Vec<StructType<'c>> = program
         .enums
         .iter()
@@ -3785,7 +3786,7 @@ fn lower_prepared_module<'c>(
         .collect();
     // Tuple elements use the existing flat scalar/header grammar, so their complete
     // literal layouts precede every enclosing record/enum/tagged body.
-    let tuple_shapes = HashMap::new();
+    let tuple_shapes = HashMap::default();
     let tuple_payloads = TaggedTypes {
         shells: &[], by_shape: &tuple_shapes, tuples: &[], target_data: &target_data,
     };
@@ -3833,7 +3834,7 @@ fn lower_prepared_module<'c>(
     // Resolve every aggregate body child-first across the combined struct/enum/tagged DAG. LLVM
     // reports an opaque nominal as size zero, so measuring before this dependency is complete would
     // silently classify a real payload as OmittedZero.
-    let mut tagged_shapes = HashMap::new();
+    let mut tagged_shapes = HashMap::default();
     loop {
         let mut progress = false;
 
@@ -4047,7 +4048,7 @@ fn lower_prepared_module<'c>(
         })
         .collect::<Result<_, CodegenError>>()?;
     let mut extern_fn_types: HashMap<String, FunctionType<'c>> =
-        HashMap::with_capacity(program.externs.len());
+        HashMap::with_capacity_and_hasher(program.externs.len(), Default::default());
     for ext in &program.externs {
         let abi = extern_abi.get_mut(&ext.name)
             .ok_or_else(|| callable_target_error(&ext.name))?;
@@ -4152,8 +4153,8 @@ fn lower_prepared_module<'c>(
 
     // Pass 1: declare all functions so calls resolve regardless of order. A wrapped `main` body
     // uses its ordinary encoded Align identity; the external C `main` wrapper is emitted later.
-    let mut program_funcs: HashMap<ProgramCall, FunctionValue<'c>> = HashMap::new();
-    let mut generated_funcs: HashMap<GeneratedId, FunctionValue<'c>> = HashMap::new();
+    let mut program_funcs: HashMap<ProgramCall, FunctionValue<'c>> = HashMap::default();
+    let mut generated_funcs: HashMap<GeneratedId, FunctionValue<'c>> = HashMap::default();
     let mut export_cores = Vec::new();
     for f in program.fns.iter().filter(|function| scope.declares(function)) {
         let (mut symbol, partition_linkage) = scope.symbol(f, exports)?;
@@ -4344,9 +4345,9 @@ fn lower_prepared_module<'c>(
     // rows are then emitted in alphabetical RuntimeKey::ALL order into the typed runtime registry.
     let ptr = ctx.ptr_type(AddressSpace::default());
     let mut runtime_funcs: HashMap<RuntimeKey, FunctionValue<'c>> =
-        HashMap::with_capacity(RuntimeKey::ALL.len());
+        HashMap::with_capacity_and_hasher(RuntimeKey::ALL.len(), Default::default());
     let mut runtime_physical_names: HashMap<RuntimeKey, String> =
-        HashMap::with_capacity(RuntimeKey::ALL.len());
+        HashMap::with_capacity_and_hasher(RuntimeKey::ALL.len(), Default::default());
     for abi in runtime_abi::keyed_runtime_abis() {
         let key = abi
             .runtime_key()
@@ -4912,7 +4913,7 @@ fn lower_prepared_module<'c>(
     let byte_calls = align_mir::byte_storage::CallEscapeSummary::new(
         program.fns.iter().filter(|function| scope.defines(function)),
     );
-    let drop_helpers = std::cell::RefCell::new(HashMap::new());
+    let drop_helpers = std::cell::RefCell::new(HashMap::default());
     for f in program.fns.iter().filter(|function| scope.defines(function)) {
         let builder = ctx.create_builder();
         let stack_headers = stack_header_plan(f);
@@ -4974,28 +4975,28 @@ fn lower_prepared_module<'c>(
             counted_loops,
             borrowed_element_validation: &borrowed_element_validation,
             func,
-            slots: HashMap::new(),
-            borrow_mut_cleanup_ptrs: HashMap::new(),
-            values: HashMap::new(),
-            integer_options: HashMap::new(),
+            slots: HashMap::default(),
+            borrow_mut_cleanup_ptrs: HashMap::default(),
+            values: HashMap::default(),
+            integer_options: HashMap::default(),
             has_index_checks: None,
             byte_storage_plan: align_mir::byte_storage::plan(f, &byte_calls),
-            byte_storage: HashMap::new(),
+            byte_storage: HashMap::default(),
             stack_header_slots: stack_headers.slots,
             stack_header_new_values: stack_headers.new_values,
             stack_header_load_values: stack_headers.load_values,
-            stack_headers: HashMap::new(),
+            stack_headers: HashMap::default(),
             stack_template_values: stack_headers.template_values,
-            stack_template_headers: HashMap::new(),
+            stack_template_headers: HashMap::default(),
             blocks: Vec::new(),
             current_mir_block: None,
             current_mir_statement: None,
             math_visibility_ordinal: 0,
-            alias_scopes: HashMap::new(),
+            alias_scopes: HashMap::default(),
             view_header_slots: view_facts.headers,
             view_facts: view_facts.enabled,
-            view_parts: HashMap::new(),
-            view_headers: HashMap::new(),
+            view_parts: HashMap::default(),
+            view_headers: HashMap::default(),
             view_tbaa: view_facts.enabled.then(|| view_tbaa_tags(ctx)),
             view_len_range: nonnegative_i64_range(ctx),
             dibuilder: debug_ctx.as_ref().map(|dc| &dc.dib),
@@ -5819,7 +5820,7 @@ fn probe_generated_name(
 fn callable_declarations(
     program: &Program,
 ) -> Result<HashMap<ProgramCall, ProgramDeclaration>, CodegenError> {
-    let mut declarations = HashMap::new();
+    let mut declarations = HashMap::default();
     for function in &program.fns {
         register_program_declaration(
             &mut declarations,
@@ -5969,7 +5970,7 @@ fn callable_preflight(
 ) -> Result<CallablePreflight, CodegenError> {
     let mut generated = Vec::new();
     let sum_bodies = std::cell::OnceCell::new();
-    let mut chunk_sums = HashSet::new();
+    let mut chunk_sums = HashSet::default();
     for function in program.fns.iter().filter(|function| scope.defines(function)) {
         for block in &function.blocks {
             for statement in &block.stmts {
@@ -6423,7 +6424,7 @@ fn callable_preflight(
         }
     }
 
-    let mut reserved = HashMap::new();
+    let mut reserved = HashMap::default();
     for abi in runtime_abi::runtime_abis() {
         reserve_external_identity(
             &mut reserved,
@@ -6479,17 +6480,17 @@ fn callable_preflight(
         reserve_external_identity(&mut reserved, "main".to_owned(), "entry:main".to_owned())?;
     }
 
-    let mut encountered = HashSet::new();
+    let mut encountered = HashSet::default();
     generated.retain(|id| encountered.insert(id.clone()));
     validate_generated_pairs(&generated)?;
-    let mut unique = HashMap::<GeneratedId, Box<[u8]>>::new();
+    let mut unique = HashMap::<GeneratedId, Box<[u8]>>::default();
     for id in generated {
         let bytes = canonical_metadata(id.to_canonical_bytes())?;
         unique.entry(id).or_insert(bytes);
     }
     let mut ordered = unique.into_iter().collect::<Vec<_>>();
     ordered.sort_by(|left, right| left.1.cmp(&right.1));
-    let mut generated_names = HashMap::with_capacity(ordered.len());
+    let mut generated_names = HashMap::with_capacity_and_hasher(ordered.len(), Default::default());
     for (id, _) in ordered {
         let stem = generated_stem(&id)?;
         let candidate = probe_generated_name(&stem, &mut reserved, 0)?;
@@ -7865,19 +7866,19 @@ fn predeclare_tagged_types<'c>(
         )
     };
     // A tagged payload is resolved from the tables built here, so this bundle is never indexed.
-    let no_tagged_shapes = HashMap::new();
+    let no_tagged_shapes = HashMap::default();
     let no_tagged = TaggedTypes { tuples: ux, shells: &[], by_shape: &no_tagged_shapes, target_data };
 
     // (1) The logical identity of every entry, children first. Leaf LLVM identities preserve the
     // existing Str/String and origin-specific nominal equivalences; Unit has its own storage class.
     let mut identities: Vec<Option<TaggedLogicalKey>> = vec![None; defs.len()];
     let mut classes: Vec<Option<u32>> = vec![None; defs.len()];
-    let mut class_ids: HashMap<TaggedLogicalKey, u32> = HashMap::new();
+    let mut class_ids: HashMap<TaggedLogicalKey, u32> = HashMap::default();
     for root in 0..defs.len() {
         if identities[root].is_some() {
             continue;
         }
-        let mut active = HashSet::new();
+        let mut active = HashSet::default();
         let mut work = vec![(root, false)];
         while let Some((id, children_done)) = work.pop() {
             if identities.get(id).ok_or_else(malformed)?.is_some() {
@@ -7944,7 +7945,7 @@ fn predeclare_tagged_types<'c>(
         .collect::<Result<Vec<_>, _>>()?;
 
     // (2) One identified struct per logical-shape class, named for the lowest id in that class.
-    let mut representative: HashMap<TaggedLogicalKey, u32> = HashMap::new();
+    let mut representative: HashMap<TaggedLogicalKey, u32> = HashMap::default();
     let mut shells: Vec<StructType<'c>> = Vec::with_capacity(defs.len());
     for (id, identity) in identities.iter().enumerate() {
         let owner = *representative
@@ -7971,11 +7972,11 @@ fn build_tagged_types<'c>(
     let malformed = || CodegenError::Lowering("nested tagged type table is missing an entry or is recursive".to_string());
     let PredeclaredTaggedTypes { shells, identities, representative } =
         predeclare_tagged_types(ctx, defs, sx, ex, &[], target_data)?;
-    let no_tagged_shapes = HashMap::new();
+    let no_tagged_shapes = HashMap::default();
     let no_tagged = TaggedTypes { tuples: &[], shells: &shells, by_shape: &no_tagged_shapes, target_data };
     // Assign each representative its physical union body over the final child structs, and index
     // its semantic shape independently of that body's layout.
-    let mut by_shape: HashMap<TaggedShapeKey, StructType<'c>> = HashMap::new();
+    let mut by_shape: HashMap<TaggedShapeKey, StructType<'c>> = HashMap::default();
     for (id, identity) in identities.iter().enumerate() {
         if *representative
             .get(identity)
@@ -9865,16 +9866,16 @@ impl BorrowedElementValidationIndex {
                 dominators: Vec::new(),
                 successors: Vec::new(),
                 predecessors: Vec::new(),
-                value_definitions: HashMap::new(),
-                reservations: HashMap::new(),
+                value_definitions: HashMap::default(),
+                reservations: HashMap::default(),
             };
         }
         let count = function.blocks.len();
         let mut valid_cfg = (function.entry as usize) < count;
         let mut successors = vec![Vec::new(); count];
         let mut predecessors = vec![Vec::new(); count];
-        let mut value_definitions: HashMap<ValueId, Vec<MirStatementPosition>> = HashMap::new();
-        let mut reservations: HashMap<u32, Vec<BorrowedElementReservationPosition>> = HashMap::new();
+        let mut value_definitions: HashMap<ValueId, Vec<MirStatementPosition>> = HashMap::default();
+        let mut reservations: HashMap<u32, Vec<BorrowedElementReservationPosition>> = HashMap::default();
         for (expected, block) in function.blocks.iter().enumerate() {
             if block.id as usize != expected {
                 valid_cfg = false;
@@ -9942,12 +9943,12 @@ impl BorrowedElementValidationIndex {
                 if reachable.get(id).copied().unwrap_or(false) {
                     reachable_set.clone()
                 } else {
-                    HashSet::from([id as u32])
+                    HashSet::from_iter([id as u32])
                 }
             })
             .collect::<Vec<_>>();
         if valid_cfg {
-            dominators[function.entry as usize] = HashSet::from([function.entry]);
+            dominators[function.entry as usize] = HashSet::from_iter([function.entry]);
             let mut changed = true;
             while changed {
                 changed = false;
@@ -9961,7 +9962,7 @@ impl BorrowedElementValidationIndex {
                         .filter(|predecessor| reachable[*predecessor as usize]);
                     let mut next = incoming
                         .next()
-                        .map_or_else(HashSet::new, |first| dominators[first as usize].clone());
+                        .map_or_else(HashSet::default, |first| dominators[first as usize].clone());
                     for predecessor in incoming {
                         next.retain(|candidate| {
                             dominators[predecessor as usize].contains(candidate)
@@ -10020,7 +10021,7 @@ impl BorrowedElementValidationIndex {
         {
             return None;
         }
-        let mut forward = HashSet::new();
+        let mut forward = HashSet::default();
         let mut work = vec![start];
         while let Some(block) = work.pop() {
             if forward.insert(block) && block != action {
@@ -10030,7 +10031,7 @@ impl BorrowedElementValidationIndex {
         if !forward.contains(&action) {
             return None;
         }
-        let mut reverse = HashSet::new();
+        let mut reverse = HashSet::default();
         let mut work = vec![action];
         while let Some(block) = work.pop() {
             if reverse.insert(block) {
@@ -10463,9 +10464,9 @@ struct StackHeaderPlan {
 /// value. False negatives retain the boxed ABI; a false positive would return a stack pointer, so
 /// the proof stays intentionally small and auditable.
 fn stack_header_plan(f: &Function) -> StackHeaderPlan {
-    let mut new_defs = HashMap::<ValueId, Ty>::new();
-    let mut load_defs = HashMap::<ValueId, Slot>::new();
-    let mut template_values = HashSet::<ValueId>::new();
+    let mut new_defs = HashMap::<ValueId, Ty>::default();
+    let mut load_defs = HashMap::<ValueId, Slot>::default();
+    let mut template_values = HashSet::<ValueId>::default();
     for block in &f.blocks {
         for stmt in &block.stmts {
             if let Stmt::Let(v, rv) = stmt {
@@ -10488,8 +10489,8 @@ fn stack_header_plan(f: &Function) -> StackHeaderPlan {
         }
     }
 
-    let mut stores = HashMap::<Slot, Vec<ValueId>>::new();
-    let mut bad = HashSet::<Slot>::new();
+    let mut stores = HashMap::<Slot, Vec<ValueId>>::default();
+    let mut bad = HashSet::<Slot>::default();
     for block in &f.blocks {
         for stmt in &block.stmts {
             if let Stmt::Store(slot, op) = stmt
@@ -10511,7 +10512,7 @@ fn stack_header_plan(f: &Function) -> StackHeaderPlan {
     slots.retain(|slot| !bad.contains(slot));
     // One freshly-created pointer may initialize exactly one local exactly once. Re-storing or
     // aliasing it rejects every destination rather than trying to prove mutually-exclusive lives.
-    let mut owner = HashMap::<ValueId, Slot>::new();
+    let mut owner = HashMap::<ValueId, Slot>::default();
     for (&slot, values) in &stores {
         // Assignment constructs the replacement before dropping the old
         // value. One stack header per slot cannot hold both at once. A
@@ -10570,7 +10571,7 @@ fn stack_header_plan(f: &Function) -> StackHeaderPlan {
             }
         }
     }
-    let mut allowed_loads = HashSet::<ValueId>::new();
+    let mut allowed_loads = HashSet::<ValueId>::default();
 
     for block in &f.blocks {
         for stmt in &block.stmts {
@@ -22449,8 +22450,8 @@ impl<'c, 'a> FnGen<'c, 'a> {
         &mut self,
         plan: &hir::OwnedJsonGraphPlanV4,
     ) -> Result<DescTable<'c>, CodegenError> {
-        let mut subtables = HashMap::new();
-        let mut tables = HashMap::new();
+        let mut subtables = HashMap::default();
+        let mut tables = HashMap::default();
         while tables.len() < plan.records.len() {
             let mut progressed = false;
             for record in plan.records.iter().rev() {
@@ -26424,7 +26425,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
     }
 
     fn mir_operand_derives_root(&self, operand: &Operand, root: Slot) -> bool {
-        self.mir_operand_derives_root_inner(operand, root, &mut HashSet::new())
+        self.mir_operand_derives_root_inner(operand, root, &mut HashSet::default())
     }
 
     fn mir_call_invalidates_root(
@@ -27552,7 +27553,7 @@ mod tests {
             math_visibility_record(3, hir::MathFn::Log),
             math_visibility_record(4, hir::MathFn::Log2),
         ];
-        let mut shapes = HashMap::new();
+        let mut shapes = HashMap::default();
         shapes.insert(
             math_visibility_tag(&records[1].function, 2, records[1].operation, records[1].ty),
             (true, false),
@@ -27594,16 +27595,16 @@ mod tests {
 
         let mut malformed = records.clone();
         malformed[1].operation_ordinal = 3;
-        assert!(resolve_math_visibility(malformed, HashMap::new()).is_err());
+        assert!(resolve_math_visibility(malformed, HashMap::default()).is_err());
         let mut malformed = records.clone();
         malformed[0].operation = hir::MathFn::Sqrt;
-        assert!(resolve_math_visibility(malformed, HashMap::new()).is_err());
+        assert!(resolve_math_visibility(malformed, HashMap::default()).is_err());
         let mut malformed = records.clone();
         malformed[0].ty = Ty::Vec(Scalar::Float(FloatTy { bits: 16 }), 4);
-        assert!(resolve_math_visibility(malformed, HashMap::new()).is_err());
+        assert!(resolve_math_visibility(malformed, HashMap::default()).is_err());
         let mut malformed = records;
         malformed[0].source = Some((0, 1));
-        assert!(resolve_math_visibility(malformed, HashMap::new()).is_err());
+        assert!(resolve_math_visibility(malformed, HashMap::default()).is_err());
         Ok(())
     }
 
@@ -42082,7 +42083,7 @@ fn main() -> i32 = 0
         // Build the LLVM struct types exactly as `codegen` does (opaque, then body via the shared
         // `set_struct_body` — the same size-padding path production uses). Enum types are built first
         // (as literal `{ i32, payloads }` structs) so a struct field of enum type resolves.
-        let no_tagged_shapes = HashMap::new();
+        let no_tagged_shapes = HashMap::default();
         let no_tagged = TaggedTypes { tuples: &[], shells: &[], by_shape: &no_tagged_shapes, target_data: &td };
         let struct_types: Vec<StructType> = structs.iter().map(|s| ctx.opaque_struct_type(&s.name)).collect();
         let enum_types: Vec<StructType> = enums.iter().map(|e| ctx.opaque_struct_type(&e.name)).collect();
@@ -42181,7 +42182,7 @@ fn main() -> i32 = 0
                     .map(|structure| ctx.opaque_struct_type(&structure.name))
                     .collect::<Vec<_>>();
                 let mut layouts = align_sema::TypeLayoutCache::new(&structs, &[], &[], &[]);
-                let no_tagged_shapes = HashMap::new();
+                let no_tagged_shapes = HashMap::default();
                 let no_tagged = TaggedTypes { tuples: &[], shells: &[], by_shape: &no_tagged_shapes, target_data: &target_data };
                 for (structure, llvm_ty) in structs.iter().zip(&struct_types) {
                     let permutation = logical_to_physical(structure, &mut layouts);
@@ -43951,7 +43952,7 @@ fn main() -> i32 = 0
 
         let stem = "align_gen$probe";
         let maximum = format!("{stem}${}", u64::MAX);
-        let mut reserved = HashMap::from([(maximum.clone(), "extern".to_owned())]);
+        let mut reserved = HashMap::from_iter([(maximum.clone(), "extern".to_owned())]);
         let error = probe_generated_name(stem, &mut reserved, u64::MAX)
             .expect_err("an occupied maximum probe must fail without wrapping");
         assert_lowering(
@@ -44363,7 +44364,7 @@ fn main() -> i32 = 0
         let mut layouts = align_sema::TypeLayoutCache::new(&program.structs, &[], &program.enums, &[]);
         let permutation = logical_to_physical(definition, &mut layouts);
         let event = context.opaque_struct_type("watch_event");
-        let bodies = HashMap::new();
+        let bodies = HashMap::default();
         let tagged = TaggedTypes { tuples: &[], shells: &[], by_shape: &bodies, target_data: &data };
         let enums = vec![shape.body; program.enums.len()];
         set_struct_body(&context, event, definition, &permutation, &[event], &enums, tagged, &data);
@@ -44383,7 +44384,7 @@ fn main() -> i32 = 0
         let mut layouts = align_sema::TypeLayoutCache::new(&definitions, &[], &[], &[]);
         let permutation = logical_to_physical(&definitions[0], &mut layouts);
         let structure = context.opaque_struct_type("host_info");
-        let bodies = HashMap::new();
+        let bodies = HashMap::default();
         let tagged = TaggedTypes { tuples: &[], shells: &[], by_shape: &bodies, target_data: &data };
         set_struct_body(&context, structure, &definitions[0], &permutation, &[structure], &[], tagged, &data);
         assert_eq!((data.get_abi_size(&structure), data.get_abi_alignment(&structure)), (88,8));
@@ -44458,7 +44459,7 @@ fn main() -> i32 = 0
         }
         let base = mir(&source);
         assert!(validate_mir_producers(&base).is_ok());
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         for (fi, function) in base.fns.iter().enumerate() {
             for (bi, block) in function.blocks.iter().enumerate() {
                 for (si, statement) in block.stmts.iter().enumerate() {

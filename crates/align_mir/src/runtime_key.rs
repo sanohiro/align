@@ -560,7 +560,7 @@ const _: [(); 530] = [(); RuntimeKey::ALL.len()];
 #[cfg(test)]
 mod tests {
     use super::RuntimeKey;
-    use std::collections::HashSet;
+    use align_hash::HashSet;
 
     #[test]
     fn runtime_keys_are_complete_unique_and_alphabetical() {

@@ -615,7 +615,7 @@ impl MoveCheck<'_> {
     /// including slice<str>; recurse through value records to preserve only writable occurrences.
     pub(super) fn callback_argument_roots(&self, ty: Ty, fact: &BorrowFact) -> BorrowRoots {
         let mut roots = BorrowRoots::new();
-        let mut work = vec![(ty, fact.clone(), HashSet::new())];
+        let mut work = vec![(ty, fact.clone(), HashSet::default())];
         while let Some((ty, fact, mut visited)) = work.pop() {
             let ty = expand_tagged_ty(ty, self.tagged_types);
             if !visited.insert(ty) {

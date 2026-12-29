@@ -9,7 +9,8 @@ use super::{
 };
 use crate::operand_inputs::OperandInputs;
 use align_ast::ParamMode;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use align_hash::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 fn tracked(program: &Program, ty: Ty) -> bool {
     ty == Ty::ShmRegion
@@ -114,11 +115,11 @@ pub(super) fn validate(program: &Program, function: &Function) -> Result<(), Pro
             .get(id as usize)
             .is_some_and(|ty| tracked(program, *ty))
     };
-    let mut flags = HashMap::new();
-    let mut bindings = HashSet::new();
-    let mut actions = HashSet::new();
-    let mut guards = HashMap::new();
-    let mut inputs = HashMap::new();
+    let mut flags = HashMap::default();
+    let mut bindings = HashSet::default();
+    let mut actions = HashSet::default();
+    let mut guards = HashMap::default();
+    let mut inputs = HashMap::default();
     for block in &function.blocks {
         for target in crate::byte_ranges::successors(&block.term) {
             *inputs.entry(target).or_insert(0usize) += 1;

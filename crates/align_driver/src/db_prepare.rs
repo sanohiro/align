@@ -19,7 +19,7 @@ use align_interface::{
     MetaNullability, StaticArtifact, StaticOptionValue,
 };
 use align_span::SourceMap;
-use std::collections::{HashMap, HashSet};
+use align_hash::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -428,7 +428,7 @@ fn select_artifacts<'a>(
                 .filter(|artifact| driver_entry(&artifact.artifact, driver).is_some()),
         );
     } else {
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         for id in selected_ids {
             if id.is_empty() || id.as_bytes().contains(&0) {
                 return Err(fail("--query requires a non-empty NUL-free descriptor id"));
@@ -447,7 +447,7 @@ fn select_artifacts<'a>(
             .as_bytes()
             .cmp(right.descriptor_id.as_bytes())
     });
-    let mut paths = HashMap::new();
+    let mut paths = HashMap::default();
     for artifact in &selected {
         if driver_entry(&artifact.artifact, driver).is_none() {
             return Err(fail(format!(

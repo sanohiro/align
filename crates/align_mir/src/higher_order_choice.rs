@@ -3,7 +3,7 @@
 use super::*;
 use align_sema::BodyEvent;
 use hir::{ExprKind as E, Stmt as S};
-use std::collections::HashMap;
+use align_hash::HashMap;
 
 /// Index the single callback argument of small, nonrecursive loop consumers.
 /// Limit the work the usual inliner might duplicate, including loop control.

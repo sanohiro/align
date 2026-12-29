@@ -182,7 +182,7 @@ fn arena_decoder_buffer_and_payload_are_distinct() -> TestResult {
         leaf_paths: std::cell::RefCell::default(),
         function,
         program: &program,
-        local_contracts: &HashSet::new(),
+        local_contracts: &HashSet::default(),
         value_definitions: &definitions,
         auxiliary_value_definitions: &vec![None; counts.len()],
         duplicate_values: &vec![false; counts.len()],

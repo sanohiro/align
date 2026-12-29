@@ -14,7 +14,7 @@ use align_interface::{
     BINDER_ABI_VERSION, DECODER_ABI_VERSION, REWRITE_FORMAT_VERSION, STATIC_ARTIFACT_FORMAT_VERSION,
 };
 use align_sema::{StaticCheckPolicy, StaticDescriptorOption};
-use std::collections::{HashMap, HashSet};
+use align_hash::{HashMap, HashSet};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BuiltStaticArtifact {
@@ -136,7 +136,7 @@ struct SqlScan {
 fn scan_sql(sql: &[u8]) -> Result<SqlScan, String> {
     let mut index = 0usize;
     let mut occurrences = Vec::new();
-    let mut ordinals = HashMap::<String, u32>::new();
+    let mut ordinals = HashMap::<String, u32>::default();
     let mut first_keyword = None::<String>;
     let mut with_main_keyword = None::<String>;
     let mut parenthesis_depth = 0u32;
@@ -958,7 +958,7 @@ fn build_static_artifacts_inner(
                 }
                 let params_fields =
                     root_fields(&params).map_err(|reason| fail(descriptor, reason))?;
-                let mut seen_parameters = HashSet::new();
+                let mut seen_parameters = HashSet::default();
                 let parameter_names = scan
                     .occurrences
                     .iter()

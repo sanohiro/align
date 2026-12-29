@@ -71,8 +71,8 @@ fn sysv_memory_types_attributes_storage_and_native_preflight() -> Result<(), Str
     .map_err(|e| e.to_string())?;
     module.verify().map_err(|e| e.to_string())?;
     let data = tm.get_target_data();
-    let mut calls = std::collections::HashMap::new();
-    let mut scratch = std::collections::HashSet::new();
+    let mut calls = align_hash::HashMap::default();
+    let mut scratch = align_hash::HashSet::default();
     let mut total_record_calls = 0;
     for function in module.get_functions() {
         let mut record_calls = 0;

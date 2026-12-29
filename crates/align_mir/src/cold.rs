@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use align_hash::{HashMap, HashSet};
 
 use align_sema::Ty;
 
@@ -17,8 +17,8 @@ pub(crate) fn infer(program: &mut Program) {
     for function in &mut program.fns {
         function.cold = false;
     }
-    let mut calls: HashMap<ProgramCall, Vec<CallSite>> = HashMap::new();
-    let mut address_taken = HashSet::new();
+    let mut calls: HashMap<ProgramCall, Vec<CallSite>> = HashMap::default();
+    let mut address_taken = HashSet::default();
     let exceptional_regions = program
         .fns
         .iter()
@@ -153,12 +153,12 @@ fn exceptional_region(function: &Function) -> HashSet<u32> {
     // No exceptional successor can dominate a block when no edge records seed the region.
     // Avoid computing the complete dominator relation for ordinary control flow.
     if function.exceptional_edges.is_empty() {
-        return HashSet::new();
+        return HashSet::default();
     }
     let count = function.blocks.len();
     let reached = reachable(function);
     if count == 0 || reached.len() != count {
-        return HashSet::new();
+        return HashSet::default();
     }
     let mut successors = Vec::with_capacity(count);
     let mut predecessors = vec![Vec::new(); count];
@@ -275,8 +275,8 @@ fn returns_only_err(function: &Function) -> bool {
     if reached.len() != function.blocks.len() {
         return false;
     }
-    let mut values = HashMap::new();
-    let mut stores: HashMap<u32, Vec<&Operand>> = HashMap::new();
+    let mut values = HashMap::default();
+    let mut stores: HashMap<u32, Vec<&Operand>> = HashMap::default();
     for block in &function.blocks {
         if !reached[block.id as usize] {
             continue;
@@ -300,7 +300,7 @@ fn returns_only_err(function: &Function) -> bool {
             Term::Goto(_) | Term::Branch(..) | Term::StrMatch { .. } | Term::Unreachable => None,
         };
         if let Some(value) = returned
-            && !operand_is_err(value, &values, &stores, &mut HashSet::new())
+            && !operand_is_err(value, &values, &stores, &mut HashSet::default())
         {
             return false;
         }
@@ -568,7 +568,7 @@ mod tests {
                 });
             }
             let reached = reachable(&function);
-            let mut expected = HashSet::new();
+            let mut expected = HashSet::default();
             for edge in &function.exceptional_edges {
                 let Term::Branch(_, yes, no) = function.blocks[edge.block as usize].term else {
                     continue;

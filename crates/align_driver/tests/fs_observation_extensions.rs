@@ -190,7 +190,7 @@ fn main() -> Result<(), Error> {{
                 0 => {
                     let checked = align_driver::check(&mut sources, entry.to_str().unwrap(), &source);
                     assert!(!checked.diags.has_errors(), "{}", align_driver::format_diagnostics(&sources, &checked.diags));
-                    let effects = align_sema::fn_effects(&checked.hir, &std::collections::HashMap::new());
+                    let effects = align_sema::fn_effects(&checked.hir, &Default::default());
                     let flows = checked.hir.fns.iter().filter(|function| function.name.ends_with("flow")).collect::<Vec<_>>();
                     assert_eq!(flows.len(), 1, "{effects:?}");
                     assert_eq!(effects.get(&flows[0].name), Some(&align_sema::FnEffect::Impure));

@@ -933,7 +933,7 @@ pub struct Fn {
     /// lowering uses the per-branch facts to build a runtime ownership join; direct local moves
     /// still forward their path-local flag instead of consulting this conservative table.
     #[serde(skip)]
-    pub drop_individual_exprs: std::collections::HashMap<Span, bool>,
+    pub drop_individual_exprs: align_hash::HashMap<Span, bool>,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]

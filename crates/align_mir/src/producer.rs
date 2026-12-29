@@ -9,7 +9,8 @@ mod packed_backing;
 mod shm_ownership;
 
 use align_ast::{BinOp, UnOp};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use align_hash::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 use crate::{Block, BlockId, QueryMetaTypes, CanonicalTy, Const, ConstElem, DirectCall, Function,
     Operand, Program, ProgramCall, RuntimeKey, Rvalue, Slot, Stmt, Term, ValueId};
@@ -619,7 +620,7 @@ fn solve_xml_access_states(
     let mut check_inputs = Vec::new();
     let mut check_starts = Vec::with_capacity(count + 1);
     let mut whole_checks = Vec::<WholeCheck>::new();
-    let mut whole_ids = HashMap::<*const XmlAccessNode, usize>::new();
+    let mut whole_ids = HashMap::<*const XmlAccessNode, usize>::default();
     let mut equation_wholes = Vec::with_capacity(count);
     for (id, (_, equation)) in nodes.iter().enumerate() {
         input_starts.push(inputs.len());
@@ -907,8 +908,8 @@ fn xml_signature_matches_facts(
 /// and mutable numeric slices. Nominal identity and nested callable ABI stay exact.
 pub fn xml_shared_string_result(program: &Program, root: Ty) -> bool {
     let mut pending = vec![(root, false)];
-    let mut active = HashSet::new();
-    let mut complete = HashSet::new();
+    let mut active = HashSet::default();
+    let mut complete = HashSet::default();
     let mut has_string = false;
     while let Some((ty, exit)) = pending.pop() {
         if exit {
@@ -1419,7 +1420,7 @@ fn xml_access_paths(
     owners: bool,
 ) -> Option<Vec<(Ty, Vec<XmlAccessPathSegment>)>> {
     let mut leaves = Vec::new();
-    let mut owner_types = HashMap::new();
+    let mut owner_types = HashMap::default();
     let mut pending = vec![(root, Vec::new(), Vec::<Ty>::new())];
     while let Some((ty, path, mut ancestors)) = pending.pop() {
         // Zero inline length has no owned element to certify. The whole value still carries
@@ -2578,9 +2579,9 @@ impl<'a> XmlAccessAnalyzer<'a> {
             #[cfg(test)]
             expands_whole_checks: false,
             checks_packed_headers: graph.function.value_tys.contains(&Ty::Bitset) || graph.function.slots.contains(&Ty::Bitset),
-            equations: HashMap::new(),
-            whole_checks: HashMap::new(),
-            scheduled: HashSet::new(),
+            equations: HashMap::default(),
+            whole_checks: HashMap::default(),
+            scheduled: HashSet::default(),
             pending: VecDeque::new(),
         }
     }
@@ -3313,7 +3314,7 @@ impl<'a> XmlAccessAnalyzer<'a> {
         };
         if !preserves_observation(&block.stmts[..position]) { return false; }
         let mut pending = vec![(block.id, (0..count).collect::<Vec<_>>() )];
-        let mut visited = HashSet::new();
+        let mut visited = HashSet::default();
         let mut proved = false;
         while let Some((block, allowed)) = pending.pop() {
             if block == function.entry { return false; }
@@ -3703,7 +3704,7 @@ impl<'a> XmlAccessAnalyzer<'a> {
             equation.invalid = true;
             return;
         }
-        let mut copy_place_sources = HashMap::new();
+        let mut copy_place_sources = HashMap::default();
         for (index, ((argument, expected), mode)) in args.iter().zip(&facts.params).zip(&facts.modes).enumerate() {
             if *mode == align_ast::ParamMode::Out
                 && xml_owned_leaf_paths(self.graph.program, *expected).is_none_or(|leaves| !leaves.is_empty())
@@ -8114,7 +8115,7 @@ impl<'a> XmlAccessAnalyzer<'a> {
         let Some(required) = usize::try_from(length).ok().and_then(|length| length.checked_mul(fields.len())) else {
             return false;
         };
-        let mut initialized = HashSet::new();
+        let mut initialized = HashSet::default();
         let mut constant_array = false;
         if mir_block_reachable_avoiding(self.graph.function, load_block, None) != Some(true) {
             return false;
@@ -8891,7 +8892,7 @@ fn xml_copy_array_root_initialized_at(
     // set must never fall through to the more general mutable-root graph.
     let pooled = graph.function.blocks.iter().flat_map(|block| &block.stmts).any(|statement|
         matches!(statement, Stmt::StoreConstArray { slot: destination, .. } if *destination == slot));
-    let mut initialized_blocks = HashSet::new();
+    let mut initialized_blocks = HashSet::default();
     for block in &graph.function.blocks {
         for (position, statement) in block.stmts.iter().enumerate() {
             let complete = if pooled {
@@ -9167,7 +9168,7 @@ fn xml_return_cleanup_companion(
         return Some(None);
     };
     let mut value = *initial;
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     loop {
         if !seen.insert(value) || graph.duplicate_values.get(value as usize) != Some(&false) {
             return None;
@@ -9184,7 +9185,7 @@ fn xml_return_cleanup_companion(
 }
 
 fn xml_local_call_components(program: &Program) -> Result<Vec<Vec<usize>>, ProducerError> {
-    let mut indices = HashMap::new();
+    let mut indices = HashMap::default();
     for (index, function) in program.fns.iter().enumerate() {
         if indices.insert(function.name.clone(), index).is_some() {
             return Err(ProducerError::Lowering(
@@ -9276,7 +9277,7 @@ fn xml_local_call_components(program: &Program) -> Result<Vec<Vec<usize>>, Produ
             owner[*member] = component;
         }
     }
-    let mut dependencies = vec![HashSet::<usize>::new(); components.len()];
+    let mut dependencies = vec![HashSet::<usize>::default(); components.len()];
     for (source, targets) in edges.iter().enumerate() {
         for target in targets {
             if owner[source] != owner[*target] {
@@ -9285,7 +9286,7 @@ fn xml_local_call_components(program: &Program) -> Result<Vec<Vec<usize>>, Produ
         }
     }
     let mut ordered = Vec::with_capacity(components.len());
-    let mut complete = HashSet::new();
+    let mut complete = HashSet::default();
     while ordered.len() != components.len() {
         let Some(next) = (0..components.len()).find(|candidate| {
             !complete.contains(candidate)
@@ -9724,7 +9725,7 @@ fn validate_resource_rvalues_inner(
             .filter(|name| !defined.contains(*name))
             .cloned()
             .collect::<HashSet<ProgramCall>>(),
-        None => HashSet::new(),
+        None => HashSet::default(),
     };
     for component in components {
         let mut provisional = certified.clone();
@@ -9968,7 +9969,7 @@ fn validate_builder_read_reservations(
         // Identities are equality classes, not allocation counters. Canonical renaming makes
         // repeated allocations through loops a finite state space without reviving stale aliases.
         fn normalize(&mut self) {
-            let mut names = HashMap::new();
+            let mut names = HashMap::default();
             for token in self.slots.values_mut().chain(self.values.values_mut()).chain(self.args.values_mut()) {
                 if *token != 0 {
                     let next = names.len() + 1;
@@ -9989,7 +9990,7 @@ fn validate_builder_read_reservations(
     };
     let is_null = |operand: &Operand| {
         let mut operand = operand;
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         loop {
             match operand {
                 Operand::Value(value) if seen.insert(*value) => match definitions.get(value).copied() {
@@ -10020,7 +10021,7 @@ fn validate_builder_read_reservations(
         }
         initial.normalize();
         let mut pending = VecDeque::from([(function.entry, initial)]);
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         while let Some((block, mut state)) = pending.pop_front() {
             let live = usize::try_from(block).ok().and_then(|index| liveness.get(index)).ok_or_else(&fail)?;
             if project_live { state.project(live); }
@@ -10366,7 +10367,7 @@ fn validate_resource_rvalues_component(
         };
         // Copy HTTP views still carry native pointer authority. Memoize type-graph
         // membership so every producer is checked, including unused aggregate values.
-        let mut checked_view_types = HashMap::new();
+        let mut checked_view_types = HashMap::default();
         let mut has_checked_view = |ty| {
             *checked_view_types.entry(ty).or_insert_with(|| {
                 xml_owned_leaf_paths(program, ty).is_none_or(|leaves| {
@@ -11325,9 +11326,9 @@ pub fn validate_resource_program(program: &Program) -> Result<(), ProducerError>
         ProducerError::Lowering(format!("resource metadata is malformed: {detail}"))
     };
     let valid_text = |value: &str| !value.is_empty() && !value.as_bytes().contains(&0);
-    let mut names = std::collections::HashSet::new();
-    let mut source_names = std::collections::HashSet::new();
-    let mut thunks = std::collections::HashMap::new();
+    let mut names = align_hash::HashSet::default();
+    let mut source_names = align_hash::HashSet::default();
+    let mut thunks = align_hash::HashMap::default();
 
     for resource in &program.resources {
         for (field, value) in [
@@ -11774,14 +11775,14 @@ fn validate_tagged_program_inner(
         fn new(program: &'a Program) -> Self {
             Self {
                 program,
-                active_structs: HashSet::new(),
-                completed_structs: HashSet::new(),
-                active_enums: HashSet::new(),
-                completed_enums: HashSet::new(),
-                active_tuples: HashSet::new(),
-                completed_tuples: HashSet::new(),
-                active_tagged: HashSet::new(),
-                completed_tagged: HashSet::new(),
+                active_structs: HashSet::default(),
+                completed_structs: HashSet::default(),
+                active_enums: HashSet::default(),
+                completed_enums: HashSet::default(),
+                active_tuples: HashSet::default(),
+                completed_tuples: HashSet::default(),
+                active_tagged: HashSet::default(),
+                completed_tagged: HashSet::default(),
             }
         }
 
@@ -12224,7 +12225,7 @@ fn validate_tagged_program_inner(
         program: &Program,
     ) -> Result<String, ProducerError> {
         let mut key = String::new();
-        let mut active_tagged = HashSet::new();
+        let mut active_tagged = HashSet::default();
         let mut work = vec![SourceAbiKeyWork::Ty(ty)];
         while let Some(next) = work.pop() {
             match next {
@@ -12381,7 +12382,7 @@ fn validate_tagged_program_inner(
     for id in 0..program.enums.len() {
         check_ty(Ty::Enum(id as u32), &mut type_graph)?;
     }
-    let mut struct_source_shapes = HashMap::new();
+    let mut struct_source_shapes = HashMap::default();
     for def in &program.structs {
         let mut shape = format!("align={:?};c_repr={};", def.align, def.c_repr);
         for field in &def.fields {
@@ -12399,7 +12400,7 @@ fn validate_tagged_program_inner(
             )));
         }
     }
-    let mut enum_source_shapes = HashMap::new();
+    let mut enum_source_shapes = HashMap::default();
     for def in &program.enums {
         let mut shape = String::new();
         for variant in &def.variants {
@@ -13210,7 +13211,7 @@ pub fn validate_str_match_terminators(program: &Program) -> Result<(), ProducerE
                     function.name
                 )));
             }
-            let mut seen = HashSet::new();
+            let mut seen = HashSet::default();
             for (value, target) in cases {
                 if !seen.insert(value)
                     || usize::try_from(*target).ok().is_none_or(|target| target >= block_count)
@@ -13302,8 +13303,8 @@ fn validate_operand_availability(function: &Function) -> Result<(), ProducerErro
             }
         }
     }
-    let mut visited = HashSet::new();
-    let mut dominance = HashMap::new();
+    let mut visited = HashSet::default();
+    let mut dominance = HashMap::default();
     while let Some((block, index)) = pending.pop() {
         if !visited.insert((block, index)) {
             continue;
@@ -13916,7 +13917,7 @@ mod tests {
                     _ => {}
                 }
             }
-            let contracts = HashSet::new();
+            let contracts = HashSet::default();
             let graph = ValidatedProducerGraph {
                 access_cache: std::cell::RefCell::default(), leaf_paths: std::cell::RefCell::default(),
                 function: &function, program: &program, local_contracts: &contracts, value_definitions: &definitions,
@@ -13979,8 +13980,8 @@ mod tests {
             let groups = (0..1 + below(3))
                 .map(|_| (0..below(5)).map(|_| node(below(grouped))).collect::<Rc<[_]>>())
                 .collect::<Vec<_>>();
-            let mut shared = HashMap::new();
-            let mut repeated = HashMap::new();
+            let mut shared = HashMap::default();
+            let mut repeated = HashMap::default();
             for id in 0..count {
                 // An input past `count` or before the first node has no equation.
                 let inputs = if acyclic { id } else { count };
@@ -14201,7 +14202,7 @@ mod tests {
                 let graph = ValidatedProducerGraph {
                 access_cache: std::cell::RefCell::new(XmlAccessCache::default()),
             leaf_paths: std::cell::RefCell::default(),
-                    function, program: &base, local_contracts: &HashSet::new(), value_definitions: &definitions,
+                    function, program: &base, local_contracts: &HashSet::default(), value_definitions: &definitions,
                     auxiliary_value_definitions: &vec![None; counts.len()], duplicate_values: &vec![false; counts.len()],
                     slot_stores: &stores, primary_definitions: &counts, auxiliary_definitions: &vec![0; counts.len()],
                 };
@@ -15024,7 +15025,7 @@ mod tests {
         let program = crate::lower_program(&hir);
         let certified = validate_mir_producers(&program)
             .unwrap_or_else(|error| panic!("valid producer: {error}"));
-        assert_eq!(certified, HashSet::from(["identity".to_owned(), "main".to_owned()]));
+        assert_eq!(certified, HashSet::from_iter(["identity".to_owned(), "main".to_owned()]));
 
         let mut malformed = program.clone();
         let identity = malformed.fns.iter_mut().find(|function| function.name.as_str() == "identity")
@@ -15219,7 +15220,7 @@ mod tests {
             for absent in [false, true] {
                 let storage = XmlAccessNode::Slot(0, vec![]);
                 let copied = XmlAccessNode::Value(0, vec![]);
-                let mut equations = HashMap::from([
+                let mut equations = HashMap::from_iter([
                     (storage.clone(), XmlAccessEquation { seed, dependencies: vec![copied.clone()],
                         ..XmlAccessEquation::default() }),
                     (copied.clone(), XmlAccessEquation { copied_bits: true, absent,
@@ -15251,7 +15252,7 @@ mod tests {
         let materialized = XmlAccessNode::Slot(1, Vec::new());
         let loaded = XmlAccessNode::Value(0, Vec::new());
         let consumed = XmlAccessNode::Value(1, Vec::new());
-        let mut equations = HashMap::from([
+        let mut equations = HashMap::from_iter([
             (
                 source.clone(),
                 XmlAccessEquation {
@@ -15487,7 +15488,7 @@ fn main() {}
         let slot = XmlAccessNode::Slot(0, Vec::new());
         let loaded = XmlAccessNode::Value(4, Vec::new());
         let loop_join = XmlAccessNode::Value(5, Vec::new());
-        let mut equations = HashMap::from([
+        let mut equations = HashMap::from_iter([
             (
                 absent.clone(),
                 XmlAccessEquation {
