@@ -799,7 +799,7 @@ fn decimal_digits_counts_the_digits_of_the_text() {
         state ^= state << 17;
         numbers.push(state >> (state % 64));
     }
-    assert!(numbers.len() > 200_250);
+    assert_eq!(numbers.len(), 2 + 3 * 20 + 3 * 64 + 200_000);
     for n in numbers {
         assert_eq!(decimal_digits(n), n.to_string().len(), "{n}");
     }

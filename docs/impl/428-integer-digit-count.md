@@ -1,12 +1,14 @@
-# Count the digits of an integer without a branch
+# Count the digits of an integer from its length in bits
 
 A builder counts the digits of an integer before it writes them, so that they are written
 where they stay. The count came from the logarithm of the standard library, which for 64
-bits divides by 10^10 and then by 10^5 behind two branches on the size of the number
-before it counts what is left. Numbers of mixed sizes take those branches at random, and
-every integer pays for the divisions which its size reaches: an integer a template or
-`print` writes, a JSON integer field, an element of a JSON array, and a float which is a
-whole number.
+bits divides by 10^10 and then by 10^5 where the number is that large, and counts what is
+left. Compiled for AArch64 it has no branch but the one for zero: both divisions are made
+for every number, as multiplications whose results are chosen afterwards, and the count of
+what is left waits for them. Every integer a builder writes pays for that chain, about
+1.5 ns: an integer in a template, a JSON integer field, an element of a JSON array, and a
+float which is a whole number, written or printed. An integer which is printed does not;
+`print` writes its digits from the last.
 
 ## Rule
 
@@ -61,5 +63,5 @@ Microseconds for `json.encode` of 1,000 records and for a template over them:
 | Templates with two or three integers | 27.9 to 31.6 | 26.4 to 29.8 | -5 to -6 % |
 | Two floats and a string | 46.0 | 45.8 | 0 % |
 
-The standard logarithm costs an `i64` 1.5 ns whatever its size, so the gain does not come
-from the branches alone: it also divides.
+The gain is about 1.5 ns for an `i64` of any size, as the chain of the standard logarithm
+is the same for every number.
