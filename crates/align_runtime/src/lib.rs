@@ -5421,11 +5421,33 @@ impl LearnedKey<'_> {
         let Some((b'"', rest)) = p.src.get(p.pos..).and_then(|rest| rest.split_first()) else {
             return false;
         };
-        let found = rest.get(raw.len()) == Some(&b'"') && rest.starts_with(raw);
+        let found = rest.get(raw.len()) == Some(&b'"') && starts_with_name(rest, raw);
         if found {
             p.pos += raw.len() + 2;
         }
         found
+    }
+}
+
+/// Whether `text` begins with `name`. A name of up to 32 bytes, as nearly every key is, is
+/// compared in two loads which may overlap. Out of line it is still cheaper than the library
+/// comparison of a length which is not known, and it keeps the row decoder small.
+#[inline(never)]
+fn starts_with_name(text: &[u8], name: &[u8]) -> bool {
+    /// The first and the last `N` bytes of both, which cover a length of `N` to `2 * N`.
+    #[inline(always)]
+    fn ends<const N: usize>(text: &[u8], name: &[u8]) -> bool {
+        text.first_chunk::<N>() == name.first_chunk::<N>() && text.last_chunk::<N>() == name.last_chunk::<N>()
+    }
+    let Some(text) = text.get(..name.len()) else { return false };
+    match name.len() {
+        0 => true,
+        // The first, the middle and the last byte are all there are.
+        len @ 1..=3 => text[0] == name[0] && text[len / 2] == name[len / 2] && text[len - 1] == name[len - 1],
+        4..=7 => ends::<4>(text, name),
+        8..=16 => ends::<8>(text, name),
+        17..=32 => ends::<16>(text, name),
+        _ => text == name,
     }
 }
 
@@ -35657,6 +35679,37 @@ mod tests {
         }
         // Both readers accept and refuse many numbers of each kind.
         assert!(accepted.iter().all(|&count| (40_000..150_000).contains(&count)), "{accepted:?}");
+    }
+
+    /// A name of any length is found exactly where the text begins with it: a text which differs
+    /// in any one byte, or ends before the name does, is refused.
+    #[test]
+    fn json_key_name_comparison_of_every_length() {
+        let pattern: Vec<u8> = (0..64u8).map(|at| b'a' + at % 23).collect();
+        for len in 0..=40 {
+            let name = &pattern[..len];
+            for extra in [0, 1, 9] {
+                let mut text = pattern[..len + extra].to_vec();
+                assert!(starts_with_name(&text, name), "{len} {extra}");
+                for at in 0..len {
+                    text[at] ^= 0x20;
+                    assert!(!starts_with_name(&text, name), "{len} {extra} {at}");
+                    text[at] ^= 0x20;
+                }
+            }
+            for short in 0..len {
+                assert!(!starts_with_name(&pattern[..short], name), "{len} {short}");
+            }
+        }
+        // A key is taken only where the quote closes it.
+        let fields = [JsonField { name_ptr: b"id".as_ptr(), name_len: 2, tag: 0x10008, offset: 0, sub: core::ptr::null(), opt_tag: -1 }];
+        for (text, taken) in [("\"id\":1", true), ("\"idx\":1", false), ("\"i\":1", false), ("\"id", false), ("id\":1", false), ("\"iD\":1", false)] {
+            let mut p = JsonParser::new(text.as_bytes());
+            assert_eq!(LearnedKey::Declared(0).take(&mut p, &fields), taken, "{text}");
+            assert_eq!(p.pos, if taken { 4 } else { 0 }, "{text}");
+            let mut p = JsonParser::new(text.as_bytes());
+            assert_eq!(LearnedKey::Skipped(b"id").take(&mut p, &fields), taken, "{text}");
+        }
     }
 
     #[test]
