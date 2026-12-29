@@ -3938,18 +3938,6 @@ pub unsafe extern "C" fn align_rt_json_encode_union(b: *mut Builder, base: *cons
     unsafe { encode_union_at(b, base, u) };
 }
 
-/// Encode an owned `array<Struct>`'s `{ptr,len}` slot (at `slot`) into `[...]` — the element schema
-/// is `sub` (its `store_size` = element stride). Used by `json.encode` for an `array<Struct>` field.
-///
-/// # Safety
-/// `slot` must point to a `{ptr,len}` (16 bytes); `sub` must be a valid element [`JsonSubTable`].
-/// Encode a `{ptr,count}` owned scalar array at `slot` as a JSON array `[e0,e1,…]` (JSON completeness
-/// T1b). Each element is formatted by the shared per-scalar [`json_encode_value`] via a synthetic
-/// element descriptor, so an `array<i64>`/`array<f64>`/`array<bool>` element renders exactly like a
-/// scalar *field* of the same type. `elem_kind` = 0 int / 1 bool / 2 float. An empty / null array → `[]`.
-///
-/// # Safety
-/// `slot` must address a valid `{ptr,count}` (16 bytes); the buffer `count` `elem_width`-byte scalars.
 /// Append the `count` elements of `N` bytes at `values` with a comma between them, as a loop
 /// over single values does. `write` is given an element after the first, the end of the text
 /// and the count of free bytes there: it writes a comma and the element and returns the length
@@ -4110,6 +4098,14 @@ unsafe fn json_push_bools(buf: &mut BuilderBuf, values: *const u8, count: usize)
     }
 }
 
+/// Encode a `{ptr,count}` owned scalar array at `slot` as a JSON array `[e0,e1,…]` (JSON completeness
+/// T1b). An element renders exactly like a scalar *field* of the same type: an integer, a float
+/// and a truth value through the loop of its kind ([`json_push_list`]), a string and every other
+/// tag through the shared per-scalar [`json_encode_value`] via a synthetic element descriptor.
+/// `elem_kind` = 0 int / 1 bool / 2 float. An empty / null array → `[]`.
+///
+/// # Safety
+/// `slot` must address a valid `{ptr,count}` (16 bytes); the buffer `count` `elem_width`-byte scalars.
 unsafe fn json_encode_scalar_array_at(b: &mut Builder, slot: *const u8, elem_kind: i32, elem_width: usize, elem_signed: bool) {
     if b.buf.failed_limit() {
         return;
@@ -4194,6 +4190,11 @@ pub unsafe extern "C" fn align_rt_json_encode_scalar_array(b: *mut Builder, ptr:
     unsafe { json_encode_scalar_array_at(b, slot.as_ptr(), elem_kind, elem_width, elem_signed) };
 }
 
+/// Encode an owned `array<Struct>`'s `{ptr,len}` slot (at `slot`) into `[...]` — the element schema
+/// is `sub` (its `store_size` = element stride). Used by `json.encode` for an `array<Struct>` field.
+///
+/// # Safety
+/// `slot` must point to a `{ptr,len}` (16 bytes); `sub` must be a valid element [`JsonSubTable`].
 unsafe fn json_encode_struct_array_at(b: &mut Builder, slot: *const u8, sub: *const JsonSubTable) {
     if b.buf.failed_limit() {
         return;

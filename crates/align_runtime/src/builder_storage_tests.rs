@@ -713,7 +713,10 @@ fn json_scalar_array_is_a_loop_over_single_values() {
     for array in scalar_arrays() {
         let name = &array.name;
         let elements = array.bytes.len() / array.width;
-        for count in [0, 1, 2, 3, 5, elements] {
+        // No count is more than the array holds.
+        let mut counts = [0, 1, 2, 3, 5, elements].map(|count| count.min(elements)).to_vec();
+        counts.dedup();
+        for count in counts {
             // The text is that of the standard formatter, as far as every element has one.
             let texts: Option<Vec<String>> = array.bytes.chunks_exact(array.width).take(count).map(&array.text).collect();
             let mut b = builder_value(core::ptr::null_mut(), 0);
@@ -727,10 +730,12 @@ fn json_scalar_array_is_a_loop_over_single_values() {
                 one_at_a_time(&mut all, &array, count);
                 all.len() + 2
             };
-            assert!(total + FLOAT_TEXT_ROOM + 2 <= LONG, "{name} {count}");
+            // The most free bytes an element in place asks for, on any target.
+            let room = FLOAT_TEXT_ROOM.max(DECIMAL_WORDS_ROOM);
+            assert!(total + room + 2 <= LONG, "{name} {count}");
             // Without a limit: from storage of every size, where the text moves out of it at
             // every place.
-            for storage in (0..=total + FLOAT_TEXT_ROOM + 2).rev() {
+            for storage in (0..=total + room + 2).rev() {
                 let expected = unsafe { align_rt_builder_init_stack(other.0.as_mut_ptr(), core::ptr::null_mut(), 0, size(storage)) };
                 let b = unsafe { align_rt_builder_init_stack(block.0.as_mut_ptr(), core::ptr::null_mut(), 0, size(storage)) };
                 unsafe {
@@ -749,7 +754,7 @@ fn json_scalar_array_is_a_loop_over_single_values() {
             }
             // Under every limit, in storage which holds the limit and in storage which the text
             // leaves under it.
-            for limit in 0..=total + 2 {
+            for limit in 0..=total + room + 2 {
                 for storage in [LONG, 0, 24] {
                     let expected = unsafe { align_rt_json_builder_init(other.0.as_mut_ptr(), 1, size(limit), size(storage)) };
                     let b = unsafe { align_rt_json_builder_init(block.0.as_mut_ptr(), 1, size(limit), size(storage)) };
