@@ -7328,6 +7328,11 @@ fn find_escaped(backslash: u64, prev_escaped: &mut u64) -> u64 {
     (EVEN ^ invert) & follows_escape
 }
 
+/// Index entries to reserve: a usual density for long input, one entry per byte for short input.
+fn json_index_hint(len: usize) -> usize {
+    (len / 12).max(len.min(64))
+}
+
 /// A **lean** decode index for the two-stage `array<Struct>` decoder: emits only `{ } [ ] :`
 /// (structure + field separators) outside strings — **not** quotes or commas. The decoder navigates
 /// records by the braces and fields by the colons, and recovers keys / `str` values by a short scan
@@ -7337,7 +7342,7 @@ fn find_escaped(backslash: u64, prev_escaped: &mut u64) -> u64 {
 #[cfg_attr(not(test), allow(dead_code))]
 fn json_decode_index_scalar(src: &[u8], out: &mut Vec<u32>) {
     out.clear();
-    out.reserve(src.len() / 12);
+    out.reserve(json_index_hint(src.len()));
     let mut in_string = false;
     let mut esc = false;
     for (i, &b) in src.iter().enumerate() {
@@ -7355,7 +7360,7 @@ fn json_decode_index_scalar(src: &[u8], out: &mut Vec<u32>) {
 unsafe fn json_decode_index_avx2(src: &[u8], out: &mut Vec<u32>) {
     use core::arch::x86_64::*;
     out.clear();
-    out.reserve(src.len() / 12);
+    out.reserve(json_index_hint(src.len()));
     let n = src.len();
     let eqm = |v: __m256i, c: u8| -> u32 { _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, _mm256_set1_epi8(c as i8))) as u32 };
     // Structure + field separators only — no `,`, and quotes are masking-only (never emitted).
@@ -7364,8 +7369,17 @@ unsafe fn json_decode_index_avx2(src: &[u8], out: &mut Vec<u32>) {
     let mut string_carry: u64 = 0;
     let mut escape_carry: u64 = 0;
     let mut i = 0usize;
-    while i + 64 <= n {
-        let p = unsafe { src.as_ptr().add(i) };
+    let mut tail = [b' '; 64];
+    let mut blocks = src.chunks_exact(64);
+    loop {
+        let Some(block) = blocks.next() else {
+            // Pad the last bytes with spaces, which never match. Its carried state is not used.
+            if i >= n { break }
+            tail[..n - i].copy_from_slice(&src[i..]);
+            blocks = tail.chunks_exact(64);
+            continue;
+        };
+        let p = block.as_ptr();
         let lo = unsafe { _mm256_loadu_si256(p as *const __m256i) };
         let hi = unsafe { _mm256_loadu_si256(p.add(32) as *const __m256i) };
         let quote = (eqm(lo, b'"') as u64) | ((eqm(hi, b'"') as u64) << 32);
@@ -7383,18 +7397,6 @@ unsafe fn json_decode_index_avx2(src: &[u8], out: &mut Vec<u32>) {
             bits &= bits - 1;
         }
         i += 64;
-    }
-    let mut in_string = string_carry & 1 == 1;
-    let mut esc = escape_carry & 1 == 1;
-    while i < n {
-        let b = unsafe { *src.get_unchecked(i) };
-        if b == b'"' && !esc {
-            in_string = !in_string;
-        } else if !in_string && matches!(b, b'{' | b'}' | b'[' | b']' | b':') {
-            out.push(i as u32);
-        }
-        esc = b == b'\\' && !esc;
-        i += 1;
     }
 }
 
@@ -7425,7 +7427,7 @@ fn prefix_xor_portable(mut x: u64) -> u64 {
 unsafe fn json_decode_index_neon(src: &[u8], out: &mut Vec<u32>) {
     use core::arch::aarch64::*;
     out.clear();
-    out.reserve(src.len() / 12);
+    out.reserve(json_index_hint(src.len()));
     let n = src.len();
 
     // Per-lane bit weights 1,2,4,…,128 (repeated over the two 8-lane halves): AND a 0x00/0xFF compare
@@ -7456,8 +7458,17 @@ unsafe fn json_decode_index_neon(src: &[u8], out: &mut Vec<u32>) {
     let mut string_carry: u64 = 0;
     let mut escape_carry: u64 = 0;
     let mut i = 0usize;
-    while i + 64 <= n {
-        let p = unsafe { src.as_ptr().add(i) };
+    let mut tail = [b' '; 64];
+    let mut blocks = src.chunks_exact(64);
+    loop {
+        let Some(block) = blocks.next() else {
+            // Pad the last bytes with spaces, which never match. Its carried state is not used.
+            if i >= n { break }
+            tail[..n - i].copy_from_slice(&src[i..]);
+            blocks = tail.chunks_exact(64);
+            continue;
+        };
+        let p = block.as_ptr();
         let v0 = unsafe { vld1q_u8(p) };
         let v1 = unsafe { vld1q_u8(p.add(16)) };
         let v2 = unsafe { vld1q_u8(p.add(32)) };
@@ -7491,19 +7502,6 @@ unsafe fn json_decode_index_neon(src: &[u8], out: &mut Vec<u32>) {
             }
         }
         i += 64;
-    }
-    // Scalar tail, continuing the carried state — identical semantics to `json_decode_index_scalar`.
-    let mut in_string = string_carry & 1 == 1;
-    let mut esc = escape_carry & 1 == 1;
-    while i < n {
-        let b = unsafe { *src.get_unchecked(i) };
-        if b == b'"' && !esc {
-            in_string = !in_string;
-        } else if !in_string && matches!(b, b'{' | b'}' | b'[' | b']' | b':') {
-            out.push(i as u32);
-        }
-        esc = b == b'\\' && !esc;
-        i += 1;
     }
 }
 
@@ -35644,7 +35642,7 @@ mod tests {
         // Pseudo-random fuzz over a JSON-ish alphabet (so strings/escapes actually form).
         let mut state: u64 = 0x0bad_c0de_dead_beef;
         let alpha = b"{}[]:,\"\\ ab12tfnul";
-        for len in [16usize, 64, 65, 200, 1000, 4096] {
+        for len in (0..=130usize).chain([200, 1000, 4096]) {
             for _ in 0..40 {
                 let mut s = Vec::with_capacity(len);
                 for _ in 0..len {
