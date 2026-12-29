@@ -3304,7 +3304,8 @@ impl BuilderBuf {
         if required > max {
             panic_abort("builder allocation too large");
         }
-        let doubled = self.cap.saturating_mul(2).clamp(8, max);
+        // A short text is written in several pieces, and each small growth costs more than a write.
+        let doubled = self.cap.saturating_mul(2).clamp(32, max);
         let desired = if required >= doubled {
             required.saturating_add(slack).min(max)
         } else {
@@ -35099,7 +35100,7 @@ mod tests {
     #[test]
     fn json_body_growth_leaves_room_for_delimiters_within_limit() {
         for write in [write_json_str_body as fn(&mut BuilderBuf, &[u8]), write_json_str_scalar] {
-            for len in [15, 16, 31, 32, 1024] {
+            for len in [15, 16, 32, 63, 1024] {
                 let body = vec![b'a'; len];
                 let suffix = b"\"}]}";
                 let bytes = [b"\"".as_slice(), &body, suffix].concat();
@@ -36546,7 +36547,7 @@ mod tests {
             let z = &input[2..][..usize::try_from(right).unwrap()];
             assert_eq!(fresh.buf.as_slice(), [a, z].concat());
             let total = a.len() + z.len();
-            assert_eq!(fresh.buf.cap, if total == 0 { 0 } else { total.max(8) });
+            assert_eq!(fresh.buf.cap, if total == 0 { 0 } else { total.max(32) });
             for limit in 0..=initialized_builder_len(a.len() + z.len()) + 1 {
                 let mut pair = bounded_builder_value(limit);
                 let mut separate = bounded_builder_value(limit);
@@ -36593,7 +36594,7 @@ mod tests {
             let mut fresh = builder_value(core::ptr::null_mut(), 0);
             append(&mut fresh, value);
             assert_eq!(fresh.buf.as_slice(), expected.as_bytes());
-            assert_eq!(fresh.buf.cap, expected.len());
+            assert_eq!(fresh.buf.cap, expected.len().max(32));
             append(&mut fresh, value);
             assert_eq!(fresh.buf.as_slice(), expected.repeat(2).as_bytes());
 
