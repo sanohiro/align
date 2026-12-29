@@ -3139,6 +3139,37 @@ struct BuilderBuf {
     borrowed: bool,
 }
 
+/// Copy `len` bytes. Up to 64 are copied as their first and last bytes, which may overlap, for
+/// nearly every piece of a text is that short and a call costs more than the copy.
+///
+/// # Safety
+/// As [`core::ptr::copy_nonoverlapping`].
+#[inline(always)]
+unsafe fn copy_text(from: *const u8, to: *mut u8, len: usize) {
+    /// The first and the last `N` bytes, for a length of `N` to `2 * N`.
+    #[inline(always)]
+    unsafe fn ends<const N: usize>(from: *const u8, to: *mut u8, len: usize) {
+        unsafe {
+            let first = from.cast::<[u8; N]>().read();
+            let last = from.add(len - N).cast::<[u8; N]>().read();
+            to.cast::<[u8; N]>().write(first);
+            to.add(len - N).cast::<[u8; N]>().write(last);
+        }
+    }
+    unsafe {
+        match len {
+            0 => {}
+            1 => to.write(from.read()),
+            2..=3 => ends::<2>(from, to, len),
+            4..=7 => ends::<4>(from, to, len),
+            8..=16 => ends::<8>(from, to, len),
+            17..=32 => ends::<16>(from, to, len),
+            33..=64 => ends::<32>(from, to, len),
+            _ => core::ptr::copy_nonoverlapping(from, to, len),
+        }
+    }
+}
+
 impl BuilderBuf {
     fn new(capacity: i64) -> BuilderBuf {
         let mut out = BuilderBuf {
@@ -3309,7 +3340,7 @@ impl BuilderBuf {
         }
         let mut end = self.len;
         for part in parts {
-            unsafe { core::ptr::copy_nonoverlapping(part.as_ptr(), self.ptr.add(end), part.len()) };
+            unsafe { copy_text(part.as_ptr(), self.ptr.add(end), part.len()) };
             end += part.len();
         }
         self.len = end;

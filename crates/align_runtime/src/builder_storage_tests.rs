@@ -357,3 +357,31 @@ fn builder_decimal_after_a_failure_writes_nothing() {
         }
     }
 }
+
+/// Plan 421: a piece of every length around the classes of the short copy arrives whole, after
+/// every small offset, alone and as either half of a pair, and nothing is written after it.
+#[test]
+fn builder_copies_a_piece_of_every_length() {
+    let text: Vec<u8> = (0..200_u8).map(|i| b'0' + i % 75).collect();
+    for len in (0..=140).chain([199, 200]) {
+        let piece = &text[..len];
+        for before in 0..=9 {
+            for other in [0, 1, 2, 3, 5, 9, 17, 33, 65] {
+                let written = before + 2 * other + len;
+                let mut block = Box::new(Block([FILL; 64 + STORAGE + GUARD]));
+                let storage = written.min(STORAGE);
+                let b = unsafe { align_rt_builder_init_stack(block.0.as_mut_ptr(), core::ptr::null_mut(), 0, i64::try_from(storage).unwrap_or(0)) };
+                let size = |n: usize| i64::try_from(n).unwrap_or(0);
+                unsafe {
+                    align_rt_builder_write(b, text.as_ptr(), size(before));
+                    align_rt_builder_write_pair(b, text.as_ptr(), size(other), piece.as_ptr(), size(len));
+                    align_rt_builder_write_pair(b, text[7..].as_ptr(), size(other), piece.as_ptr(), 0);
+                    let expected = [&text[..before], &text[..other], piece, &text[7..7 + other]].concat();
+                    assert_eq!((*b).buf.as_slice(), expected, "{before} {other} {len}");
+                    assert!(block.0[64 + storage..].iter().all(|&byte| byte == FILL), "{before} {other} {len}: wrote after its room");
+                    align_rt_builder_free_stack(b);
+                }
+            }
+        }
+    }
+}
