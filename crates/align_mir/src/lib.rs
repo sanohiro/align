@@ -5012,7 +5012,7 @@ fn derive_drop_state_effects(
 }
 
 /// A decided guard still loads its flag. Remove that load when nothing else reads it, and let every
-/// jump pass the blocks which then only jump on. An early exit tests the flag of every owner in
+/// jump pass the guards which then only jump on. An early exit tests the flag of every owner in
 /// scope, so these blocks otherwise outnumber the useful ones in functions with many exits.
 fn skip_decided_guards(f: &mut Function, decided: &[Option<bool>]) {
     use operand_inputs::OperandInputs;
@@ -5056,15 +5056,15 @@ fn skip_decided_guards(f: &mut Function, decided: &[Option<bool>]) {
         }
     }
 
-    // Where a jump to each block ends up. Nothing may jump to the entry block, so it stays even
-    // when it is empty. So does a ring of empty blocks, which is an endless loop.
+    // Where a jump to each block ends up. Only the emptied guards are skipped: loop analysis reads
+    // the other empty blocks, which join the arms of an `if`, leave a loop or jump back to its start.
     let mut destination: Vec<BlockId> = (0..f.blocks.len() as BlockId).collect();
     for start in (0..f.blocks.len()).rev() {
         let mut target = start;
         for _ in 0..f.blocks.len() {
             let Block { stmts, term: Term::Goto(next), .. } = &f.blocks[target] else { break };
             let Some(&next) = destination.get(*next as usize) else { break };
-            if !stmts.is_empty() || next as usize == target {
+            if !stmts.is_empty() || !matches!(decided.get(target), Some(Some(_))) {
                 break;
             }
             target = next as usize;
@@ -26300,10 +26300,9 @@ mod tests {
 
         simplify_drop_state(&mut function, &std::collections::BTreeMap::new());
 
-        // Neither the dead destructor nor the empty block on the other path is left.
-        assert_eq!(function.blocks.len(), 4);
-        assert_eq!(function.exceptional_edges[0].block, 1);
-        assert!(matches!(function.blocks[1].term, Term::Branch(..)));
+        assert_eq!(function.blocks.len(), 5);
+        assert_eq!(function.exceptional_edges[0].block, 2);
+        assert!(matches!(function.blocks[2].term, Term::Branch(..)));
     }
 
     #[test]
@@ -26319,15 +26318,33 @@ mod tests {
                     matches!(statement, Stmt::Let(_, Rvalue::Load(slot)) if run.slots[*slot as usize] == Ty::Bool)
                 });
                 assert_eq!(flags.count(), 0, "{:?}", block.stmts);
-                assert!(block.id == run.entry || !block.stmts.is_empty() || !matches!(block.term, Term::Goto(_)));
             }
             run.blocks.len()
         };
         // Exit `n` drops `n + 1` owners and the last one all of them, in one block each. What is left
-        // is one block for each return, each body of an `if`, and the code before each test.
+        // is one block for each return, each body of an `if`, the code before each test, and the
+        // empty one which each `if` leaves to.
         for owners in [2, 4, 8] {
             let drops = owners * (owners + 1) / 2 + owners;
-            assert_eq!(blocks(owners), drops + (owners + 1) + owners + owners);
+            assert_eq!(blocks(owners), drops + (owners + 1) + 3 * owners);
+        }
+    }
+
+    #[test]
+    fn decided_drop_guards_keep_the_shape_of_loops() {
+        // The empty block after the last `if` is the only one which jumps back.
+        for tail in ["if n > 3 { sum = sum + 1 }", "if n > 3 { break }", "loop { break }"] {
+            let program = lower(&format!(
+                "fn run(n: i64) -> i64 {{\n  s := \"a\".clone()\n  mut i := 0\n  mut sum := 0\n  loop {{\n    \
+                 if i >= n {{ break }}\n    i = i + 1\n    {tail}\n  }}\n  return sum + s.len()\n}}\nfn main() -> i32 = 0\n"
+            ));
+            let run = &program.fns[0];
+            let start = run.blocks.iter().flat_map(|block| byte_ranges::successors(&block.term).into_iter()
+                .filter(|target| *target <= block.id)).min().unwrap_or(BlockId::MAX);
+            let back = run.blocks.iter().filter(|block| block.id >= start
+                && byte_ranges::successors(&block.term).contains(&start)).collect::<Vec<_>>();
+            assert_eq!(back.len(), 1, "{tail}");
+            assert!(matches!(back[0].term, Term::Goto(_)), "{tail}");
         }
     }
 

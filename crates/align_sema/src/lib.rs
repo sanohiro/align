@@ -20540,9 +20540,9 @@ std::thread_local! {
     // Legacy terminal probing and actual skipped/probed block counts for the differential owner.
     static ESCAPE_TERMINAL_PROBE_TEST: std::cell::Cell<(bool, usize, usize)> =
         const { std::cell::Cell::new((false, 0, 0)) };
-    // Legacy retained inputs and actual empty/completed input retirements, isolated per owner.
     // The most completion facts that one block handed to its successors.
     static ESCAPE_EXPRESSION_FACTS_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    // Legacy retained inputs and actual empty/completed input retirements, isolated per owner.
     static ESCAPE_REPLAY_RETIREMENT_TEST: std::cell::Cell<(bool, usize, usize)> =
         const { std::cell::Cell::new((false, 0, 0)) };
 }
@@ -20860,8 +20860,8 @@ struct EscapeCheck<'a> {
     flow: EscapeFlowCfg<'a>,
     /// Block currently receiving lowered escape operations.
     flow_current: EscapeFlowBlockId,
-    /// CFG exit block for each active loop, innermost last.
-    /// Exit block, loop expression and the number of open expressions around the loop body.
+    /// For each active loop, innermost last: exit block, loop expression and the number of open
+    /// expressions around the loop body.
     loop_exit_blocks: Vec<(EscapeFlowBlockId, &'a Expr, usize)>,
     /// Direct expression children collected by the exhaustive operand match. The outer walk drains
     /// them onto its explicit worklist; recursive-looking calls made while this flag is set only
@@ -31326,9 +31326,6 @@ fn hir_diverges(root: HirDivergenceNode<'_>) -> bool {
     values.pop().unwrap_or(false)
 }
 
-/// Flow analysis that flags use-after-move. A Move-typed value (M3: `box<T>`) is
-/// consumed when bound/assigned/passed/returned by value; using it afterwards is an
-/// error. Borrowing positions (`.get()`/`.clone()` receiver, operands) do not consume.
 /// The inferred facts about other functions which one walk of `MoveCheck` read.
 #[derive(Default)]
 struct SummaryReads {
@@ -31386,6 +31383,9 @@ impl<'a, V> Tracked<'a, align_hash::HashMap<String, V>> {
     }
 }
 
+/// Flow analysis that flags use-after-move. A Move-typed value (M3: `box<T>`) is
+/// consumed when bound/assigned/passed/returned by value; using it afterwards is an
+/// error. Borrowing positions (`.get()`/`.clone()` receiver, operands) do not consume.
 struct MoveCheck<'a> {
     f: &'a Fn,
     diags: &'a mut Diagnostics,

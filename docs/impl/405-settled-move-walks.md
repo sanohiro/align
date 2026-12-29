@@ -16,7 +16,7 @@ final ones when that walk read nothing that changed afterwards.
 | Reads | `MoveCheck` reaches the facts about other functions only through `Tracked`, which notes each name. A function value whose target has no known name notes a read of everything. |
 | Changes | Every change to an inferred fact has a number. A walk stores the number before it started. |
 | Reuse | All names it read changed last before the walk, or nothing at all changed since for a read of everything. Otherwise the function is walked again, as before. |
-| Constant inputs | Parameter modes, types and target ordinals do not change during inference. |
+| Constant inputs | Parameter modes, types and target ordinals do not change during inference. The table of function types does: inference refines the return provenance in it. `MoveCheck` reads only modes, parameters and results there, which stay. |
 | Order | Diagnostics of moves and escapes still alternate function by function. |
 | Check | Builds with debug assertions walk every function again and compare. |
 
