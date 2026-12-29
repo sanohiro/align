@@ -5083,6 +5083,16 @@ impl<'a> XmlAccessAnalyzer<'a> {
                     return equation;
                 }
                 let mut found_store = false;
+                // A sort of a consumed array keeps its storage, and with it the elements. A map
+                // to another element type must store every element it returns.
+                if let Some(Some(Rvalue::SlicePtr(donated))) =
+                    self.graph.value_definitions.get(ptr_value as usize)
+                    && xml_operand_base_ty(self.graph.function, donated) == Some(result_ty)
+                    && xml_plain_copy_type(self.graph.program, element_ty)
+                {
+                    found_store = true;
+                    self.add_operand(&mut equation, donated, selected_ty, path.clone());
+                }
                 for statement in self
                     .graph
                     .function
