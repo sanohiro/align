@@ -571,3 +571,204 @@ fn builder_writes_a_float_in_any_room() {
         }
     }
 }
+
+/// An array of scalars as bytes, and how one of its elements is appended alone.
+struct Scalars {
+    name: String,
+    tag: i32,
+    width: usize,
+    bytes: Vec<u8>,
+    single: Box<dyn Fn(&mut BuilderBuf, &[u8])>,
+    /// The text of an element, where it has one.
+    text: Box<dyn Fn(&[u8]) -> Option<String>>,
+}
+
+/// The arrays of plan 427: every width of integer, the truth values and the floats.
+fn scalar_arrays() -> Vec<Scalars> {
+    fn wide<const N: usize>(element: &[u8]) -> [u8; N] {
+        element.try_into().unwrap_or([0; N])
+    }
+    let mut arrays = Vec::new();
+    let numbers = [
+        0, 1, 9, 10, 99, 100, 0x7f, 0x80, 255, 256, 999, 1_000, 9_999, 10_000, 0x7fff, 0x8000, 65_535, 99_999, 12_345_678, 99_999_999,
+        100_000_000, 0x7fff_ffff, 0x8000_0000, u64::from(u32::MAX), 123_456_789_012, 9_999_999_999_999_999, 10_000_000_000_000_000,
+        (1 << 63) - 1, 1 << 63, u64::MAX - 9, u64::MAX, 0xffff_ffff_ffff_ff85, 42,
+        // Sixteen digits after a sign, the longest number which is written in place.
+        0u64.wrapping_sub(9_999_999_999_999_999), 0u64.wrapping_sub(1_000_000_000_000_000), 7,
+    ];
+    for width in [1, 2, 4, 8] {
+        for signed in [false, true] {
+            let text = move |element: &[u8]| {
+                Some(match (width, signed) {
+                    (1, false) => u8::from_le_bytes(wide(element)).to_string(),
+                    (1, true) => i8::from_le_bytes(wide(element)).to_string(),
+                    (2, false) => u16::from_le_bytes(wide(element)).to_string(),
+                    (2, true) => i16::from_le_bytes(wide(element)).to_string(),
+                    (4, false) => u32::from_le_bytes(wide(element)).to_string(),
+                    (4, true) => i32::from_le_bytes(wide(element)).to_string(),
+                    (8, false) => u64::from_le_bytes(wide(element)).to_string(),
+                    _ => i64::from_le_bytes(wide(element)).to_string(),
+                })
+            };
+            arrays.push(Scalars {
+                name: format!("{}{}", if signed { 'i' } else { 'u' }, 8 * width),
+                tag: i32::try_from(width).unwrap_or(0) | i32::from(signed) << 16,
+                width,
+                bytes: numbers.iter().flat_map(|number| number.to_le_bytes()[..width].to_vec()).collect(),
+                single: Box::new(move |buf, element| {
+                    let mut all = [0; 8];
+                    all[..width].copy_from_slice(element);
+                    let raw = u64::from_le_bytes(all);
+                    let shift = 64 - 8 * u32::try_from(width).unwrap_or(0);
+                    if signed { builder_push_i64(buf, (raw << shift).cast_signed() >> shift) } else { builder_push_u64(buf, raw) }
+                }),
+                text: Box::new(text),
+            });
+        }
+    }
+    arrays.push(Scalars {
+        name: "bool".into(),
+        tag: 1 << 8 | 1,
+        width: 1,
+        bytes: vec![1, 0, 0, 1, 1, 1, 0, 2, 0xff, 0, 0, 1, 0],
+        single: Box::new(|buf, element| buf.extend_from_slice(if element[0] != 0 { b"true" } else { b"false" })),
+        text: Box::new(|element| Some(if element[0] != 0 { "true" } else { "false" }.into())),
+    });
+    let canonical = |text: String| if text.contains(['.', 'n', 'N']) { Some(text) } else { Some(text + ".0") };
+    let doubles = [
+        0.0, -0.0, 1.0, -7.0, 0.5, -123.456, 1.0 / 3.0, 0.1 + 0.2, 100.0 / 3.0, 1e-7, -1.5e-10, 2.5e-17, 9_007_199_254_740_993.0, 123_456.0,
+        1.234_567_890_123_456_7e17, 1e22, 1.7e25, f64::MAX, 4e15, f64::MIN_POSITIVE, 2.0, 5e-324, 12.25, -1e300, 3.5,
+    ];
+    let singles = [0.1_f32, -16_777_217.0, 3.402_823_5e38, 0.0, 1e-45, 1.175_494_4e-38, 0.333_333_34, 7.5, -2.0, 1e10, 65_536.0];
+    let double = |name: &str, values: &[f64]| Scalars {
+        name: name.into(),
+        tag: 2 << 8 | 8,
+        width: 8,
+        bytes: values.iter().flat_map(|value| value.to_le_bytes()).collect(),
+        single: Box::new(|buf, element| json_push_f64(buf, f64::from_le_bytes(wide(element)))),
+        text: Box::new(move |element| Some(f64::from_le_bytes(wide(element))).filter(|value| value.is_finite()).and_then(|value| canonical(value.to_string()))),
+    };
+    let single = |name: &str, values: &[f32]| Scalars {
+        name: name.into(),
+        tag: 2 << 8 | 4,
+        width: 4,
+        bytes: values.iter().flat_map(|value| value.to_le_bytes()).collect(),
+        single: Box::new(|buf, element| json_push_f32(buf, f32::from_le_bytes(wide(element)))),
+        text: Box::new(move |element| Some(f32::from_le_bytes(wide(element))).filter(|value| value.is_finite()).and_then(|value| canonical(value.to_string()))),
+    };
+    arrays.push(double("f64", &doubles));
+    arrays.push(single("f32", &singles));
+    // A value which is no JSON number fails the text where it stands.
+    arrays.push(double("f64 with a NaN", &[1.5, 2.0, f64::NAN, 3.0]));
+    arrays.push(double("f64 with an infinity", &[f64::INFINITY, 3.0]));
+    arrays.push(double("f64 before an infinity", &[0.25, f64::NEG_INFINITY]));
+    arrays.push(single("f32 with a NaN", &[1.5, 2.0, 0.1, f32::NAN, 3.0]));
+    arrays.push(single("f32 with an infinity", &[1.5, f32::NEG_INFINITY]));
+    arrays
+}
+
+/// Plan 427: an array of numbers or of truth values is the text and the state which a loop over
+/// single values leaves, in any storage and under any limit: the same bytes, the same failure
+/// and as many elements read. Nothing is written after the storage or the limit.
+#[test]
+fn json_scalar_array_is_a_loop_over_single_values() {
+    /// Storage for the longest array here, which holds the longest texts of a float.
+    const LONG: usize = 4096;
+    #[repr(align(16))]
+    struct Long([u8; 64 + LONG + GUARD]);
+    let size = |n: usize| i64::try_from(n).unwrap_or(0);
+    // `[`, each element after its comma unless the text has failed, and `]`: the loop which
+    // an array had before it wrote its elements itself. It answers how many it read.
+    let one_at_a_time = |buf: &mut BuilderBuf, array: &Scalars, count: usize| {
+        let mut reads = 0;
+        if buf.failed_limit() {
+            return reads;
+        }
+        buf.push(b'[');
+        for (index, element) in array.bytes.chunks_exact(array.width).take(count).enumerate() {
+            if buf.failed_limit() {
+                break;
+            }
+            if index > 0 {
+                buf.push(b',');
+            }
+            if buf.failed_limit() {
+                break;
+            }
+            reads += 1;
+            (array.single)(buf, element);
+        }
+        if !buf.failed_limit() {
+            buf.push(b']');
+        }
+        reads
+    };
+    let encode = |b: *mut Builder, array: &Scalars, count: usize| {
+        JSON_ENCODER_VALUE_READS.with(|reads| reads.set(0));
+        unsafe { align_rt_json_encode_scalar_array(b, array.bytes.as_ptr(), size(count), array.tag) };
+        JSON_ENCODER_VALUE_READS.with(core::cell::Cell::get)
+    };
+    let mut block = Box::new(Long([FILL; 64 + LONG + GUARD]));
+    let mut other = Box::new(Long([FILL; 64 + LONG + GUARD]));
+    for array in scalar_arrays() {
+        let name = &array.name;
+        let elements = array.bytes.len() / array.width;
+        for count in [0, 1, 2, 3, 5, elements] {
+            // The text is that of the standard formatter, as far as every element has one.
+            let texts: Option<Vec<String>> = array.bytes.chunks_exact(array.width).take(count).map(&array.text).collect();
+            let mut b = builder_value(core::ptr::null_mut(), 0);
+            assert_eq!(encode(&mut b, &array, count), texts.as_ref().map_or_else(|| one_at_a_time(&mut BuilderBuf::new(0), &array, count), Vec::len), "{name} {count}");
+            assert_eq!(b.buf.failed_limit(), texts.is_none(), "{name} {count}");
+            if let Some(texts) = &texts {
+                assert_eq!(String::from_utf8_lossy(b.buf.as_slice()), format!("[{}]", texts.join(",")), "{name} {count}");
+            }
+            let total = {
+                let mut all = BuilderBuf::new(0);
+                one_at_a_time(&mut all, &array, count);
+                all.len() + 2
+            };
+            assert!(total + FLOAT_TEXT_ROOM + 2 <= LONG, "{name} {count}");
+            // Without a limit: from storage of every size, where the text moves out of it at
+            // every place.
+            for storage in (0..=total + FLOAT_TEXT_ROOM + 2).rev() {
+                let expected = unsafe { align_rt_builder_init_stack(other.0.as_mut_ptr(), core::ptr::null_mut(), 0, size(storage)) };
+                let b = unsafe { align_rt_builder_init_stack(block.0.as_mut_ptr(), core::ptr::null_mut(), 0, size(storage)) };
+                unsafe {
+                    align_rt_builder_write_char(expected, u32::from(b'<'));
+                    align_rt_builder_write_char(b, u32::from(b'<'));
+                    let reads = one_at_a_time(&mut (*expected).buf, &array, count);
+                    assert_eq!(encode(b, &array, count), reads, "{name} {count} in {storage}");
+                    assert_eq!((*b).buf.as_slice(), (*expected).buf.as_slice(), "{name} {count} in {storage}");
+                    assert_eq!((*b).buf.failed_limit(), (*expected).buf.failed_limit(), "{name} {count} in {storage}");
+                    assert!(block.0[64 + storage..].iter().all(|&byte| byte == FILL), "{name} {count} in {storage}: wrote after its room");
+                    align_rt_builder_free_stack(b);
+                    align_rt_builder_free_stack(expected);
+                }
+                block.0[..64 + storage].fill(FILL);
+                other.0[..64 + storage].fill(FILL);
+            }
+            // Under every limit, in storage which holds the limit and in storage which the text
+            // leaves under it.
+            for limit in 0..=total + 2 {
+                for storage in [LONG, 0, 24] {
+                    let expected = unsafe { align_rt_json_builder_init(other.0.as_mut_ptr(), 1, size(limit), size(storage)) };
+                    let b = unsafe { align_rt_json_builder_init(block.0.as_mut_ptr(), 1, size(limit), size(storage)) };
+                    unsafe {
+                        align_rt_builder_write_char(expected, u32::from(b'<'));
+                        align_rt_builder_write_char(b, u32::from(b'<'));
+                        let reads = one_at_a_time(&mut (*expected).buf, &array, count);
+                        assert_eq!(encode(b, &array, count), reads, "{name} {count} under {limit} in {storage}");
+                        assert_eq!((*b).buf.as_slice(), (*expected).buf.as_slice(), "{name} {count} under {limit} in {storage}");
+                        assert_eq!((*b).buf.failed_limit(), (*expected).buf.failed_limit(), "{name} {count} under {limit} in {storage}");
+                        let kept = storage.min(limit);
+                        assert!(block.0[64 + kept..].iter().all(|&byte| byte == FILL), "{name} {count} under {limit} in {storage}: wrote after its limit");
+                        align_rt_builder_free_stack(b);
+                        align_rt_builder_free_stack(expected);
+                        block.0[..64 + kept].fill(FILL);
+                        other.0[..64 + kept].fill(FILL);
+                    }
+                }
+            }
+        }
+    }
+}

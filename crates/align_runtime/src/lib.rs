@@ -3932,6 +3932,165 @@ pub unsafe extern "C" fn align_rt_json_encode_union(b: *mut Builder, base: *cons
 ///
 /// # Safety
 /// `slot` must address a valid `{ptr,count}` (16 bytes); the buffer `count` `elem_width`-byte scalars.
+/// Append the `count` elements of `N` bytes at `values` with a comma between them, as a loop
+/// over single values does. `write` is given an element after the first, the end of the text
+/// and the count of free bytes there: it writes a comma and the element and returns the length
+/// of both, or writes nothing and returns zero for an element which `single` has to append
+/// after its comma, as it appends the first.
+///
+/// # Safety
+/// `values` must be valid for reading `count` elements, and `write` must store only into the
+/// free bytes it is given.
+#[inline(always)]
+unsafe fn json_push_list<const N: usize, T: Copy>(
+    buf: &mut BuilderBuf,
+    values: *const u8,
+    count: usize,
+    read: impl Fn([u8; N]) -> T,
+    write: impl Fn(T, *mut u8, usize) -> usize,
+    single: impl Fn(&mut BuilderBuf, T),
+) {
+    // SAFETY: the caller provides `count` elements.
+    let value = |index: usize| read(unsafe { values.add(index * N).cast::<[u8; N]>().read() });
+    let mut index = 0;
+    while index < count && !buf.failed_limit() {
+        // The end of the text stays out of the builder while elements are written in place: a
+        // byte stored into the text may be a byte of the builder for all the compiler knows,
+        // which would load the builder again for every element.
+        let (start, cap, mut len) = (buf.ptr, buf.cap, buf.len);
+        while index != 0 && index < count {
+            // `cap - len` bytes are free at the end of the text. A builder without text has no
+            // address to offset from, and no free byte.
+            let written = write(value(index), start.wrapping_add(len), cap - len);
+            if written == 0 {
+                break;
+            }
+            #[cfg(test)]
+            JSON_ENCODER_VALUE_READS.with(|reads| reads.set(reads.get() + 1));
+            len += written;
+            index += 1;
+        }
+        buf.len = len;
+        if index == count {
+            break;
+        }
+        if index != 0 {
+            buf.push(b',');
+            if buf.failed_limit() {
+                break;
+            }
+        }
+        #[cfg(test)]
+        JSON_ENCODER_VALUE_READS.with(|reads| reads.set(reads.get() + 1));
+        single(buf, value(index));
+        index += 1;
+    }
+}
+
+/// The elements of an `array<f32>` or `array<f64>`.
+///
+/// # Safety
+/// `values` must be valid for reading `count` elements of `N` bytes.
+unsafe fn json_push_floats<const N: usize, T: Copy>(
+    buf: &mut BuilderBuf,
+    values: *const u8,
+    count: usize,
+    read: impl Fn([u8; N]) -> T,
+    finite: impl Fn(T) -> bool,
+    single: impl Fn(&mut BuilderBuf, T),
+) where
+    FloatText: From<T>,
+{
+    // SAFETY: the caller provides the elements. A comma, a text and its room are stored where
+    // as many bytes are free.
+    unsafe {
+        json_push_list(
+            buf,
+            values,
+            count,
+            read,
+            #[inline(always)]
+            |value: T, out, free| {
+                let text = FloatText::from(value);
+                let len = text.len();
+                if !finite(value) || free < 1 + len + FLOAT_TEXT_ROOM {
+                    return 0;
+                }
+                out.write(b',');
+                text.write_in_room(out.add(1));
+                1 + len
+            },
+            single,
+        );
+    }
+}
+
+/// The elements of an array of integers of `N` bytes.
+///
+/// # Safety
+/// `values` must be valid for reading `count` elements of `N` bytes, which are at most eight.
+unsafe fn json_push_integers<const N: usize, const SIGNED: bool>(buf: &mut BuilderBuf, values: *const u8, count: usize) {
+    // SAFETY: the caller provides the elements. A comma and a number are stored where there is
+    // room for them, a sign and two words, as `push_decimal` has it.
+    unsafe {
+        json_push_list(
+            buf,
+            values,
+            count,
+            #[inline(always)]
+            |bytes: [u8; N]| {
+                let mut wide = [0; 8];
+                wide[..N].copy_from_slice(&bytes);
+                let raw = u64::from_le_bytes(wide);
+                if SIGNED {
+                    // The sign of the `N` bytes becomes that of all eight.
+                    let value = (raw.cast_signed() << (64 - 8 * N)) >> (64 - 8 * N);
+                    (value < 0, value.unsigned_abs())
+                } else {
+                    (false, raw)
+                }
+            },
+            #[inline(always)]
+            |(negative, magnitude), out, free| {
+                if magnitude >= DECIMAL_WORDS_END || free <= DECIMAL_WORDS_ROOM {
+                    return 0;
+                }
+                let digits = decimal_digits(magnitude);
+                out.cast::<[u8; 2]>().write(*b",-");
+                write_decimal_words(out.add(1 + usize::from(negative)), digits, magnitude);
+                1 + usize::from(negative) + digits
+            },
+            |buf, (negative, magnitude)| buf.push_decimal(negative, magnitude),
+        );
+    }
+}
+
+/// The elements of an `array<bool>`.
+///
+/// # Safety
+/// `values` must be valid for reading `count` bytes.
+unsafe fn json_push_bools(buf: &mut BuilderBuf, values: *const u8, count: usize) {
+    // SAFETY: the caller provides the elements. A word is stored where eight bytes are free.
+    unsafe {
+        json_push_list(
+            buf,
+            values,
+            count,
+            #[inline(always)]
+            |[byte]: [u8; 1]| byte != 0,
+            #[inline(always)]
+            |value, out, free| {
+                if free < 8 {
+                    return 0;
+                }
+                out.cast::<[u8; 8]>().write(if value { *b",true\0\0\0" } else { *b",false\0\0" });
+                6 - usize::from(value)
+            },
+            |buf, value| buf.extend_from_slice(if value { &b"true"[..] } else { &b"false"[..] }),
+        );
+    }
+}
+
 unsafe fn json_encode_scalar_array_at(b: &mut Builder, slot: *const u8, elem_kind: i32, elem_width: usize, elem_signed: bool) {
     if b.buf.failed_limit() {
         return;
@@ -3957,15 +4116,34 @@ unsafe fn json_encode_scalar_array_at(b: &mut Builder, slot: *const u8, elem_kin
         return;
     }
     if !ptr.is_null() {
-        for i in 0..len as usize {
-            if b.buf.failed_limit() {
-                break;
+        let count = usize::try_from(len).unwrap_or(0);
+        // The numbers and the truth values are written in a loop of their own.
+        unsafe {
+            match (elem_kind, elem_width, elem_signed) {
+                (2, 8, _) => json_push_floats(&mut b.buf, ptr, count, f64::from_le_bytes, f64::is_finite, json_push_f64),
+                (2, 4, _) => json_push_floats(&mut b.buf, ptr, count, f32::from_le_bytes, f32::is_finite, json_push_f32),
+                (1, 1, _) => json_push_bools(&mut b.buf, ptr, count),
+                (0, 8, true) => json_push_integers::<8, true>(&mut b.buf, ptr, count),
+                (0, 8, false) => json_push_integers::<8, false>(&mut b.buf, ptr, count),
+                (0, 4, true) => json_push_integers::<4, true>(&mut b.buf, ptr, count),
+                (0, 4, false) => json_push_integers::<4, false>(&mut b.buf, ptr, count),
+                (0, 2, true) => json_push_integers::<2, true>(&mut b.buf, ptr, count),
+                (0, 2, false) => json_push_integers::<2, false>(&mut b.buf, ptr, count),
+                (0, 1, true) => json_push_integers::<1, true>(&mut b.buf, ptr, count),
+                (0, 1, false) => json_push_integers::<1, false>(&mut b.buf, ptr, count),
+                _ => {
+                    for i in 0..count {
+                        if b.buf.failed_limit() {
+                            break;
+                        }
+                        if i > 0 {
+                            b.buf.push(b',');
+                        }
+                        let eptr = ptr.add(i * elem_width);
+                        json_encode_value(b, eptr, &ed, elem_kind);
+                    }
+                }
             }
-            if i > 0 {
-                b.buf.push(b',');
-            }
-            let eptr = unsafe { ptr.add(i * elem_width) };
-            unsafe { json_encode_value(b, eptr, &ed, elem_kind) };
         }
     }
     if b.buf.failed_limit() {
