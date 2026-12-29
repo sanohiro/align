@@ -804,3 +804,174 @@ fn decimal_digits_counts_the_digits_of_the_text() {
         assert_eq!(decimal_digits(n), n.to_string().len(), "{n}");
     }
 }
+
+/// Texts with bytes to escape: every set of lanes of a half block, in either half, alone, after
+/// a block without one and cut at every length below sixteen; every byte value at the places
+/// where the blocks and the short ends meet; control bytes with and without a letter, to the
+/// longest text a block has; two blocks after blocks without one, each without a byte to
+/// escape, with one which has a letter or with one which has none, before ends of every kind;
+/// and longer texts of every density.
+fn escape_texts() -> Vec<Vec<u8>> {
+    let dirty = [b'"', b'\\', b'\n', b'\t', b'\r', 0x08, 0x0c];
+    let clean = [b'a', b' ', b'!', b'#', b'[', b']', 0x7f, 0x80, 0xff, b'z'];
+    let mut texts = Vec::new();
+    for bits in 0..256_usize {
+        let half = |salt: usize| -> Vec<u8> {
+            (0..8).map(|lane| if bits >> lane & 1 != 0 { dirty[(lane + salt + bits) % dirty.len()] } else { clean[(lane + salt) % clean.len()] }).collect()
+        };
+        texts.push([half(0), half(3)].concat());
+        texts.push([half(1), vec![b'x'; 8]].concat());
+        texts.push([vec![b'x'; 8], half(2)].concat());
+        texts.push([vec![b'c'; 16], half(4), half(5), vec![b'd'; 16], half(6)].concat());
+        for len in 1..16 {
+            texts.push([half(len), half(bits % 7)].concat()[..len].to_vec());
+        }
+    }
+    for byte in 0..=255_u8 {
+        for (len, at) in [(1, 0), (3, 1), (5, 4), (9, 0), (15, 14), (16, 7), (16, 15), (17, 16), (31, 16), (33, 32), (40, 20)] {
+            let mut text = vec![b'x'; len];
+            text[at] = byte;
+            texts.push(text);
+        }
+    }
+    texts.extend([vec![0x01; 16], vec![0x1f; 40], vec![0x00; 7], vec![b'"'; 40], vec![b'\\'; 15], b"\x01\"\n\\x\x1f".to_vec(), Vec::new()]);
+    // After a block with a byte to escape and one without: `pairs` times two blocks without
+    // one, then two of which each is clean, has a quote or has a byte without a letter.
+    let block = |kind: usize, at: usize| {
+        let mut block = *b"0123456789abcdef";
+        block[at] = [block[at], b'"', 0x1b][kind];
+        block
+    };
+    for (first, second) in (0..3).flat_map(|first| (0..3).map(move |second| (first, second))) {
+        for pairs in 0..2 {
+            for end in [&b""[..], b"tail", b"a tail\n", b"sixteen bytes ok", b"more than a block\tof text"] {
+                let mut text = [block(1, 3), block(0, 0)].concat();
+                text.extend(core::iter::repeat_n(block(0, 0), 2 * pairs).flatten());
+                text.extend([block(first, 15), block(second, 0)].concat());
+                text.extend(end);
+                texts.push(text);
+            }
+        }
+    }
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        usize::try_from(state >> 40).unwrap_or(0)
+    };
+    for text in 0..240 {
+        // One byte in `rare` is one to escape, and one such byte in nine has no letter.
+        let rare = 1 + text % 12;
+        texts.push((0..17 + next() % 80).map(|_| if next() % rare != 0 { clean[next() % clean.len()] } else if next() % 9 == 0 { 0x1b } else { dirty[next() % dirty.len()] }).collect());
+    }
+    texts
+}
+
+/// Plan 429: a JSON string is the text of the standard, with its quotes and as a body without
+/// them: in storage of every size, where it stays exactly while it fits, and under every limit,
+/// where it is written exactly when it fits and what is kept of one which does not is its
+/// beginning. Nothing is written after the storage or the limit. A block is written a byte at a
+/// time exactly where it holds a control byte which has no letter or has fewer than 32 bytes of
+/// room besides the bytes after it.
+#[test]
+fn json_string_is_escaped_where_it_stays() {
+    const LONG: usize = 1024;
+    #[repr(align(16))]
+    struct Long([u8; 64 + LONG + GUARD]);
+    let size = |n: usize| i64::try_from(n).unwrap_or(0);
+    let mut block = Box::new(Long([FILL; 64 + LONG + GUARD]));
+    let texts = escape_texts();
+    assert_eq!(texts.len(), 256 * (4 + 15) + 256 * 11 + 7 + 9 * 2 * 5 + 240);
+    for text in &texts {
+        let name = String::from_utf8_lossy(text).escape_debug().to_string();
+        let mut body = Vec::new();
+        for &byte in text {
+            match byte {
+                b'"' => body.extend(b"\\\""),
+                b'\\' => body.extend(b"\\\\"),
+                0x08 => body.extend(b"\\b"),
+                b'\t' => body.extend(b"\\t"),
+                b'\n' => body.extend(b"\\n"),
+                0x0c => body.extend(b"\\f"),
+                b'\r' => body.extend(b"\\r"),
+                0..0x20 => body.extend(format!("\\u{byte:04x}").bytes()),
+                _ => body.push(byte),
+            }
+        }
+        // The blocks written a byte at a time where the text stays in `storage` bytes, after
+        // `before` bytes and with `after` bytes kept for what follows it.
+        #[cfg(target_arch = "aarch64")]
+        let byte_blocks = |storage: usize, before: usize, after: usize| {
+            let width = |byte: &u8| match byte {
+                b'"' | b'\\' | 0x08 | b'\t' | b'\n' | 0x0c | b'\r' => 2,
+                0..0x20 => 6,
+                _ => 1,
+            };
+            let (mut written, mut blocks) = (before, 0);
+            for (index, block) in text.chunks(16).enumerate() {
+                let escaped: usize = block.iter().map(width).sum();
+                let room = storage - after - written;
+                let rest = text.len() - index * 16 - block.len();
+                if block.iter().any(|byte| width(byte) == 6) || escaped != block.len() && room < rest + 32 {
+                    blocks += 1;
+                }
+                written += escaped;
+            }
+            blocks
+        };
+        // The bytes before the first block with a byte to escape, which a caller may leave out.
+        let clean = text.iter().position(|&byte| json_needs_escape(byte)).map_or(0, |at| at / 16 * 16);
+        // A byte before the text and one after it, as in a document: the string, and its body
+        // from the beginning and after its clean blocks.
+        type Write<'a> = Box<dyn Fn(*mut Builder) + 'a>;
+        let string: Write = Box::new(|b| unsafe { align_rt_builder_write_json_str(b, text.as_ptr(), size(text.len())) });
+        let whole: Write = Box::new(|b| write_json_str_body(unsafe { &mut (*b).buf }, text, 0));
+        let rest: Write = Box::new(|b| write_json_str_body(unsafe { &mut (*b).buf }, text, clean));
+        for (form, quote, write) in [("string", &b"\""[..], string), ("body", &b""[..], whole), ("body after its clean blocks", &b""[..], rest)] {
+            let full = [b"<", quote, &body, quote, b">"].concat();
+            assert!(full.len() + 40 <= LONG, "{name}");
+            let write = |b: *mut Builder| unsafe {
+                align_rt_builder_write_char(b, u32::from(b'<'));
+                write(b);
+                align_rt_builder_write_char(b, u32::from(b'>'));
+            };
+            // More than the block writers ask for besides the text.
+            for storage in 0..=full.len() + 40 {
+                let b = unsafe { align_rt_builder_init_stack(block.0.as_mut_ptr(), core::ptr::null_mut(), 0, size(storage)) };
+                #[cfg(target_arch = "aarch64")]
+                JSON_ESCAPE_BYTE_BLOCKS.with(|blocks| blocks.set(0));
+                write(b);
+                let buf = unsafe { &(*b).buf };
+                assert_eq!(buf.as_slice(), full, "{form} {name} in {storage}");
+                assert!(!buf.failed_limit(), "{form} {name} in {storage}");
+                assert_eq!(buf.borrowed, full.len() <= storage, "{form} {name} in {storage}");
+                assert!(block.0[64 + storage..].iter().all(|&byte| byte == FILL), "{form} {name} in {storage}: wrote after its storage");
+                #[cfg(target_arch = "aarch64")]
+                if storage >= full.len() {
+                    assert_eq!(JSON_ESCAPE_BYTE_BLOCKS.with(core::cell::Cell::get), byte_blocks(storage, 1 + quote.len(), quote.len()), "{form} {name} in {storage}");
+                }
+                unsafe { align_rt_builder_free_stack(b) };
+                block.0[..64 + storage].fill(FILL);
+            }
+            for limit in 0..=full.len() + 2 {
+                for storage in [LONG, 0, 24] {
+                    let b = unsafe { align_rt_json_builder_init(block.0.as_mut_ptr(), 1, size(limit), size(storage)) };
+                    write(b);
+                    let buf = unsafe { &(*b).buf };
+                    assert_eq!(buf.failed_limit(), full.len() > limit, "{form} {name} under {limit} in {storage}");
+                    assert!(buf.cap <= limit, "{form} {name} under {limit} in {storage}");
+                    if full.len() <= limit {
+                        assert_eq!(buf.as_slice(), full, "{form} {name} under {limit} in {storage}");
+                    } else {
+                        assert!(full.starts_with(buf.as_slice()), "{form} {name} under {limit} in {storage}: kept {:?}", String::from_utf8_lossy(buf.as_slice()));
+                    }
+                    let kept = storage.min(limit);
+                    assert!(block.0[64 + kept..].iter().all(|&byte| byte == FILL), "{form} {name} under {limit} in {storage}: wrote after its limit");
+                    unsafe { align_rt_builder_free_stack(b) };
+                    block.0[..64 + kept].fill(FILL);
+                }
+            }
+        }
+    }
+}

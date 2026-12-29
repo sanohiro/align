@@ -3312,6 +3312,7 @@ impl BuilderBuf {
     // A large clean run can exceed even twice the current capacity.
     // Leave room for the closing quote and delimiters on that growth.
     // Only actual output participates in the sticky limit check.
+    #[cfg(any(test, not(target_arch = "aarch64")))]
     #[inline]
     fn append_json_tail(&mut self, bytes: &[u8]) {
         self.append_with_slack([bytes], 4);
@@ -4478,25 +4479,60 @@ pub unsafe extern "C" fn align_rt_builder_write_json_str(b: *mut Builder, ptr: *
     write_json_string(&mut b.buf, unsafe { safe_slice(ptr, len) });
 }
 
-/// Write a JSON string with its quotes. A text without a byte to escape, as nearly every one is,
-/// is one append; another continues from its first block with such a byte.
+/// Write a JSON string with its quotes. On AArch64, where NEON is in every target, the text is
+/// copied as it is looked at, and a short one is escaped where it stays
+/// ([`json_body_in_place`]); only the rest of a longer text with a byte to escape is written
+/// apart. On the other targets a text without such a byte, as nearly every one is, is one
+/// append, and another continues from its first block with one.
 #[inline]
 fn write_json_string(buf: &mut BuilderBuf, bytes: &[u8]) {
-    // The AVX2 writer reads twice as much at a time and finds the bytes itself.
-    #[cfg(target_arch = "x86_64")]
-    let clean = if bytes.len() >= JSON_ESCAPE_SIMD_MIN && is_x86_feature_detected!("avx2") { 0 } else { json_clean_blocks(bytes) };
-    #[cfg(not(target_arch = "x86_64"))]
-    let clean = json_clean_blocks(bytes);
-    if clean == bytes.len() {
-        buf.append_framed(*b"\"", bytes, *b"\"", 3);
-        return;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let Some(total) = bytes.len().checked_add(2) else {
+            panic_abort("builder allocation too large");
+        };
+        // A growth leaves room for three delimiters after the closing quote.
+        if !buf.reserve_with_slack(total, 3) {
+            return;
+        }
+        // SAFETY: `total` bytes are free after `len`: a quote, the text as it is and a quote.
+        // The body has the free bytes but those two for its room, and its end leaves the last.
+        // The length of the text is counted from that of the builder and not from where the
+        // body ends, so that the next write does not wait for this one to be looked at.
+        unsafe {
+            let start = buf.ptr.add(buf.len);
+            start.write(b'"');
+            match json_body_in_place(bytes, start.add(1), buf.cap - buf.len - 2) {
+                Ok(body) => {
+                    start.add(1 + body).write(b'"');
+                    buf.len += body + 2;
+                }
+                Err(clean) => {
+                    buf.len += 1 + clean;
+                    json_escape_rest(buf, bytes, clean, *b"\"");
+                }
+            }
+        }
     }
-    buf.push(b'"');
-    write_json_str_body(buf, bytes, clean);
-    buf.push(b'"');
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        // The AVX2 writer reads twice as much at a time and finds the bytes itself.
+        #[cfg(target_arch = "x86_64")]
+        let clean = if bytes.len() >= JSON_ESCAPE_SIMD_MIN && is_x86_feature_detected!("avx2") { 0 } else { json_clean_blocks(bytes) };
+        #[cfg(not(target_arch = "x86_64"))]
+        let clean = json_clean_blocks(bytes);
+        if clean == bytes.len() {
+            buf.append_framed(*b"\"", bytes, *b"\"", 3);
+            return;
+        }
+        buf.push(b'"');
+        write_json_str_body(buf, bytes, clean);
+        buf.push(b'"');
+    }
 }
 
 /// How many bytes from the beginning hold none to escape: all of them, or whole blocks.
+#[cfg(any(test, not(target_arch = "aarch64")))]
 #[inline]
 fn json_clean_blocks(bytes: &[u8]) -> usize {
     #[inline(always)]
@@ -4545,6 +4581,7 @@ fn json_needs_escape(c: u8) -> bool {
 
 /// Scalar JSON-string body writer, and the differential oracle for the SIMD paths. Copies each clean
 /// run in bulk instead of pushing byte by byte, escaping the rare bytes.
+#[cfg(any(test, not(target_arch = "aarch64")))]
 fn write_json_str_scalar(buf: &mut BuilderBuf, bytes: &[u8]) {
     let mut start = 0;
     for (i, &c) in bytes.iter().enumerate() {
@@ -4574,18 +4611,12 @@ fn write_json_str_scalar(buf: &mut BuilderBuf, bytes: &[u8]) {
 #[cfg(target_arch = "x86_64")]
 const JSON_ESCAPE_SIMD_MIN: usize = 32;
 
-// aarch64: the NEON escape body is a 16-byte block, and a forced NEON-vs-scalar sweep on native
-// Apple Silicon (median-of-9, 2026-07-18) placed the no-regression crossover at the first full
-// 16-byte block: `< 16` favors scalar (8 B 0.95x, 12 B 0.74x — no vector work runs), while `>= 16`
-// wins from the first block up (16 B 1.70x, 32 B 3.03x, 1 KiB 9.77x). NEON is baseline on armv8-a,
-// so no runtime feature detection is needed.
-#[cfg(target_arch = "aarch64")]
-const JSON_ESCAPE_SIMD_MIN: usize = 16;
-
 /// Dispatch the JSON-string body writer. On x86-64: AVX2 when present and above the measured
-/// crossover, else the baseline SSE2 path. On aarch64: the baseline NEON path above its measured
-/// crossover. Scalar below the crossover and on other targets. The first `clean` bytes hold none to
-/// escape and are not read again by a vector path.
+/// crossover, else the baseline SSE2 path, and scalar below the crossover. On aarch64: the NEON
+/// writer, which is in every such target and takes a text of any length; there the string itself
+/// is written with its quotes ([`write_json_string`]), and this serves the tests. Scalar on other
+/// targets. The first `clean` bytes hold none to escape and are not read again by a vector path.
+#[cfg(any(test, not(target_arch = "aarch64")))]
 #[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(unused_variables))]
 #[inline]
 fn write_json_str_body(buf: &mut BuilderBuf, bytes: &[u8], clean: usize) {
@@ -4602,13 +4633,10 @@ fn write_json_str_body(buf: &mut BuilderBuf, bytes: &[u8], clean: usize) {
             return unsafe { write_json_str_sse2(buf, bytes, clean) };
         }
     }
+    // NEON is mandatory in the armv8-a base ISA; no feature detection required.
     #[cfg(target_arch = "aarch64")]
-    {
-        if bytes.len() >= JSON_ESCAPE_SIMD_MIN {
-            // NEON is mandatory in the armv8-a base ISA; no feature detection required.
-            return unsafe { write_json_str_neon(buf, bytes, clean) };
-        }
-    }
+    return unsafe { write_json_str_neon(buf, bytes, clean) };
+    #[cfg(not(target_arch = "aarch64"))]
     write_json_str_scalar(buf, bytes);
 }
 
@@ -4621,9 +4649,11 @@ fn write_json_str_body(buf: &mut BuilderBuf, bytes: &[u8], clean: usize) {
 // identity `subs_epu8(c, 0x1F) == 0  ⟺  c <= 0x1F`.
 //
 // SAFETY / tail strategy: the block writers only load a full vector while `i + BLOCK <= len`, so no
-// read ever crosses the end of `bytes`. The `< BLOCK` remainder is finished by the scalar oracle,
-// which reads one in-bounds byte at a time. There is no zero-padded staging block and therefore no
-// over-read — the escape scan, unlike UTF-8 validation, needs no lookahead past the final byte.
+// read ever crosses the end of `bytes`. On x86-64 the `< BLOCK` remainder is finished by the scalar
+// oracle, which reads one in-bounds byte at a time; the NEON writer reads it as the last sixteen
+// bytes of the text, which begin in what it has read, and a text of fewer as its first and its
+// last eight or four bytes, which overlap. No read is past the final byte — the escape scan, unlike
+// UTF-8 validation, needs no lookahead.
 
 /// AVX2: classify 32 bytes → escape bitmask (`u32`).
 #[cfg(target_arch = "x86_64")]
@@ -4721,7 +4751,7 @@ unsafe fn write_json_str_sse2(buf: &mut BuilderBuf, bytes: &[u8], clean: usize) 
 ///
 /// # Safety
 /// `start <= i <= bytes.len()`.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(target_arch = "x86_64")]
 #[inline]
 fn write_json_str_tail(buf: &mut BuilderBuf, bytes: &[u8], mut start: usize, i: usize) {
     let mut j = i;
@@ -4745,59 +4775,431 @@ fn write_json_str_tail(buf: &mut BuilderBuf, bytes: &[u8], mut start: usize, i: 
 }
 
 /// NEON: classify 16 bytes → a 64-bit lane map (nibble `k` nonzero iff byte `k` needs escaping),
-/// using the `shrn`-by-4 narrowing trick in place of x86 `movemask`. Active in production above the
-/// measured 16-byte crossover (see [`JSON_ESCAPE_SIMD_MIN`]); NEON is baseline on armv8-a.
+/// using the `shrn`-by-4 narrowing trick in place of x86 `movemask`. NEON is baseline on armv8-a.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 #[inline]
 unsafe fn json_escape_map_neon(block: *const u8) -> u64 {
+    json_lane_map(json_escape_lanes(unsafe { core::arch::aarch64::vld1q_u8(block) })[0])
+}
+
+/// The lanes of a block whose bytes need escaping and, among them, those of the control bytes:
+/// each lane all ones or zero.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+fn json_escape_lanes(v: core::arch::aarch64::uint8x16_t) -> [core::arch::aarch64::uint8x16_t; 2] {
     use core::arch::aarch64::*;
-    let v = unsafe { vld1q_u8(block) };
     let quote = vceqq_u8(v, vdupq_n_u8(b'"'));
     let bslash = vceqq_u8(v, vdupq_n_u8(b'\\'));
     // vcltq is a signed/unsigned compare; for c < 0x20 use the saturating-subtract identity.
     let ctrl = vceqq_u8(vqsubq_u8(v, vdupq_n_u8(0x1f)), vdupq_n_u8(0));
-    let hit = vorrq_u8(vorrq_u8(quote, bslash), ctrl);
-    // Narrow each 8-bit lane to a nibble, then read the 16 nibbles as one u64 (simdjson's trick).
-    let narrowed = vshrn_n_u16(vreinterpretq_u16_u8(hit), 4);
-    vget_lane_u64(vreinterpret_u64_u8(narrowed), 0)
+    [vorrq_u8(vorrq_u8(quote, bslash), ctrl), ctrl]
 }
 
-/// NEON body writer — 16-byte blocks with a bulk clean-run copy, then a scalar tail. Mirrors the
-/// x86 body writers; see [`json_escape_map_neon`].
+/// Narrow each 8-bit lane to a nibble, then read the 16 nibbles as one u64 (simdjson's trick).
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn write_json_str_neon(buf: &mut BuilderBuf, bytes: &[u8], clean: usize) {
-    let n = bytes.len();
-    let ptr = bytes.as_ptr();
-    let mut start = 0usize;
-    let mut i = clean;
-    while i + 16 <= n {
-        if buf.failed_limit() {
-            return;
-        }
-        let mut map = unsafe { json_escape_map_neon(ptr.add(i)) };
-        while map != 0 {
-            if buf.failed_limit() {
-                return;
-            }
-            // Each escaping lane is a 0xF nibble; trailing_zeros/4 is its index in the block.
-            let lane = map.trailing_zeros() as usize >> 2;
-            let p = i + lane;
-            if start < p {
-                buf.extend_from_slice(&bytes[start..p]);
-            }
-            write_json_escape(buf, bytes[p]);
-            start = p + 1;
-            map &= !(0xfu64 << (lane << 2)); // clear this lane's whole nibble
-        }
-        i += 16;
+#[inline]
+fn json_lane_map(lanes: core::arch::aarch64::uint8x16_t) -> u64 {
+    use core::arch::aarch64::*;
+    vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(lanes), 4)), 0)
+}
+
+/// The letter of the short escape of a byte, which follows the backslash: the byte itself for a
+/// quote and a backslash, zero for a control byte which is written with its number.
+#[cfg(target_arch = "aarch64")]
+const fn json_escape_letter(byte: u8) -> u8 {
+    match byte {
+        b'"' | b'\\' => byte,
+        0x08 => b'b',
+        b'\t' => b't',
+        b'\n' => b'n',
+        0x0c => b'f',
+        b'\r' => b'r',
+        _ => 0,
     }
-    write_json_str_tail(buf, bytes, start, i);
+}
+
+/// For eight bytes and the bits of those to escape: the lane each byte of their text comes from,
+/// a lane of the eight or that of a backslash after them, and how many bytes the text has.
+#[cfg(target_arch = "aarch64")]
+static JSON_SPREAD: ([[u8; 16]; 256], [u8; 256]) = {
+    const LANES: [u8; 9] = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+    // A lane which no table has reads as zero; those after the text are never kept.
+    let (mut from, mut widths) = ([[0x80; 16]; 256], [0; 256]);
+    let mut bits = 0;
+    while bits < 256 {
+        let (mut lane, mut width) = (0, 0);
+        while lane < 8 {
+            if bits >> lane & 1 != 0 {
+                from[bits][width] = LANES[8];
+                width += 1;
+            }
+            from[bits][width] = LANES[lane];
+            width += 1;
+            lane += 1;
+        }
+        widths[bits] = LANES[width - 8] + 8;
+        bits += 1;
+    }
+    (from, widths)
+};
+
+/// The letters of the control bytes below sixteen ([`json_escape_letter`]), for a lookup by lane.
+#[cfg(target_arch = "aarch64")]
+const JSON_LETTERS: [u8; 16] = {
+    let mut letters = [0; 16];
+    let mut byte = 0;
+    while byte < 16 {
+        letters[byte] = json_escape_letter(byte.to_le_bytes()[0]);
+        byte += 1;
+    }
+    letters
+};
+
+/// Write the text of a block at `out`: every lane of `escaped` after a backslash, a control byte
+/// as the letter of its escape. The block is written as two halves, each spread by the table of
+/// [`JSON_SPREAD`]: two lookups and two stores, however many bytes are escaped and wherever they
+/// are. Returns the length of the text, or `None` with nothing written where a control byte of
+/// the block has no letter.
+///
+/// # Safety
+/// 32 bytes must be writable from `out`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn json_spread_block(block: core::arch::aarch64::uint8x16_t, [escaped, control]: [core::arch::aarch64::uint8x16_t; 2], out: *mut u8) -> Option<usize> {
+    use core::arch::aarch64::*;
+    const BITS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+    // SAFETY: the stores are of sixteen bytes, the second at most sixteen after the first.
+    unsafe {
+        let letters = vqtbl1q_u8(vld1q_u8(JSON_LETTERS.as_ptr()), block);
+        if vmaxvq_u8(vandq_u8(control, vceqzq_u8(letters))) != 0 {
+            return None;
+        }
+        let text = vbslq_u8(control, letters, block);
+        let bits = vandq_u8(escaped, vld1q_u8(BITS.as_ptr()));
+        let mut length = 0;
+        for (text, bits) in [(vget_low_u8(text), vget_low_u8(bits)), (vget_high_u8(text), vget_high_u8(bits))] {
+            let bits = usize::from(vaddv_u8(bits));
+            vst1q_u8(out.add(length), vqtbl1q_u8(vcombine_u8(text, vdup_n_u8(b'\\')), vld1q_u8(JSON_SPREAD.0[bits].as_ptr())));
+            length += usize::from(JSON_SPREAD.1[bits]);
+        }
+        Some(length)
+    }
+}
+
+/// Write `bytes` at `out` as the body of a JSON string where that takes no loop over its escapes:
+/// the length of the body, or how many bytes from the beginning are written and hold none to
+/// escape where the rest has to be written apart ([`json_escape_rest`]).
+///
+/// The text is copied as it is looked at, two blocks of sixteen bytes at a time, its end as its
+/// last sixteen bytes, which begin in what is copied. A text of fewer is its first and its last
+/// eight or four bytes, which overlap; one with a byte to escape is then written again with its
+/// escapes ([`json_spread_block`]) unless it has a control byte without a letter or `room` is
+/// fewer than 32 bytes, which the two stores of a block may fill.
+///
+/// # Safety
+/// `room` bytes must be writable from `out`, and no fewer than `bytes.len()`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn json_body_in_place(bytes: &[u8], out: *mut u8, room: usize) -> Result<usize, usize> {
+    use core::arch::aarch64::*;
+    let (from, len) = (bytes.as_ptr(), bytes.len());
+    // SAFETY: every load is of bytes of the text and every store of as many bytes at their
+    // place in the body, but those of a short text with its escapes, which has 32 bytes of room.
+    unsafe {
+        let dirty = |block: uint8x16_t| json_lane_map(json_escape_lanes(block)[0]) != 0;
+        if len >= 16 {
+            let mut at = 0;
+            while len - at >= 32 {
+                let (first, second) = (vld1q_u8(from.add(at)), vld1q_u8(from.add(at + 16)));
+                vst1q_u8(out.add(at), first);
+                vst1q_u8(out.add(at + 16), second);
+                if json_lane_map(vorrq_u8(json_escape_lanes(first)[0], json_escape_lanes(second)[0])) != 0 {
+                    return Err(if dirty(first) { at } else { at + 16 });
+                }
+                at += 32;
+            }
+            if len - at >= 16 {
+                let block = vld1q_u8(from.add(at));
+                vst1q_u8(out.add(at), block);
+                if dirty(block) {
+                    return Err(at);
+                }
+                at += 16;
+            }
+            if at != len {
+                let last = vld1q_u8(from.add(len - 16));
+                if dirty(last) {
+                    return Err(at);
+                }
+                vst1q_u8(out.add(len - 16), last);
+            }
+            return Ok(len);
+        }
+        // The bytes of a short text in their lanes, once it is known to hold one to escape.
+        let short = if len >= 8 {
+            let first = from.cast::<[u8; 8]>().read();
+            let last = from.add(len - 8).cast::<[u8; 8]>().read();
+            out.cast::<[u8; 8]>().write(first);
+            out.add(len - 8).cast::<[u8; 8]>().write(last);
+            let (first, last) = (u64::from_le_bytes(first), u64::from_le_bytes(last));
+            if !dirty(vcombine_u8(vcreate_u8(first), vcreate_u8(last))) {
+                return Ok(len);
+            }
+            u128::from(first) | u128::from(last) << (8 * (len - 8))
+        } else if len >= 4 {
+            let first = from.cast::<[u8; 4]>().read();
+            let last = from.add(len - 4).cast::<[u8; 4]>().read();
+            out.cast::<[u8; 4]>().write(first);
+            out.add(len - 4).cast::<[u8; 4]>().write(last);
+            let (first, last) = (u32::from_le_bytes(first), u32::from_le_bytes(last));
+            let both = u64::from(first) | u64::from(last) << 32;
+            if !dirty(vcombine_u8(vcreate_u8(both), vcreate_u8(both))) {
+                return Ok(len);
+            }
+            u128::from(first) | u128::from(last) << (8 * (len - 4))
+        } else if len != 0 {
+            // One to three bytes are the first, the middle one and the last.
+            let [first, middle, last] = [0, len / 2, len - 1].map(|byte| {
+                let value = *from.add(byte);
+                out.add(byte).write(value);
+                value
+            });
+            if !(json_needs_escape(first) | json_needs_escape(middle) | json_needs_escape(last)) {
+                return Ok(len);
+            }
+            u128::from(first) | u128::from(middle) << (8 * (len / 2)) | u128::from(last) << (8 * (len - 1))
+        } else {
+            return Ok(0);
+        };
+        if room < 32 {
+            return Err(0);
+        }
+        // Spaces after the text need no escape, and its text ends before theirs.
+        let short = short | u128::from_le_bytes([b' '; 16]) << (8 * len);
+        let block = vld1q_u8(short.to_le_bytes().as_ptr());
+        json_spread_block(block, json_escape_lanes(block), out).map(|length| length - (16 - len)).ok_or(0)
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+thread_local! {
+    /// How many blocks [`json_escape_from`] has written a byte at a time.
+    static JSON_ESCAPE_BYTE_BLOCKS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// Write `bytes` from `at` on as the body of a JSON string at `out`, and return the end of what is
+/// written. Sixteen bytes are copied before they are looked at, and after a block without a
+/// byte to escape two such blocks at a time while neither holds one, so a block of them costs a
+/// load, a store and half a comparison. The end of a text is its last sixteen bytes, which begin
+/// in what is written; a text of fewer is one block of its first and its last eight or four
+/// bytes, which may overlap, with spaces after them. A block with bytes to escape is written
+/// again with its escapes ([`json_spread_block`]).
+///
+/// The bytes which are left always fit before `end`. An escape is longer than its byte. A block
+/// with a control byte which has no letter, or with fewer than 32 bytes of room besides the bytes
+/// after it, is written a byte at a time and to the byte; for an escape which would leave the
+/// rest no room `grow` is given the end of what is written and the bytes needed after it, and
+/// returns that end and the end of the room where they are now. `None` leaves the text
+/// unfinished and is returned.
+///
+/// # Safety
+/// `at <= bytes.len()`, the `at` bytes before are written before `out` as they are, and
+/// `bytes.len() - at` bytes are writable from `out` and end at or before `end`. `grow` returns an
+/// end of text with as many writable bytes after it as it was asked for, which end at or before
+/// the end of the room it returns, after the text which was before the end it was given.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn json_escape_from(
+    bytes: &[u8],
+    mut at: usize,
+    mut out: *mut u8,
+    mut end: *mut u8,
+    mut grow: impl FnMut(*mut u8, usize) -> Option<(*mut u8, *mut u8)>,
+) -> Option<*mut u8> {
+    use core::arch::aarch64::*;
+    const LANES: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let (from, len) = (bytes.as_ptr(), bytes.len());
+    'blocks: loop {
+        // SAFETY: the bytes which are left are readable from `from + at` and writable from
+        // `out`, and what is written beyond them is within the room each branch has asked for.
+        unsafe {
+            let left = len - at;
+            // The bytes of this block and how many of them are of the text. Those of a block
+            // which may hold none to escape are copied.
+            let (block, count) = if left >= 16 {
+                let block = vld1q_u8(from.add(at));
+                vst1q_u8(out, block);
+                (block, 16)
+            } else if left == 0 {
+                return Some(out);
+            } else if len >= 16 {
+                // The last sixteen bytes of the text: those before the bytes which are left are
+                // written, and are written again as they are where none of the block is escaped.
+                let last = vld1q_u8(from.add(len - 16));
+                if json_lane_map(json_escape_lanes(last)[0]) == 0 {
+                    vst1q_u8(out.sub(16 - left), last);
+                    return Some(out.add(left));
+                }
+                // Otherwise the bytes which are left move to the first lanes, before spaces.
+                let lanes = vld1q_u8(LANES.as_ptr());
+                let moved = vqtbl1q_u8(last, vaddq_u8(lanes, vdupq_n_u8((16 - left).to_le_bytes()[0])));
+                let block = vbslq_u8(vcltq_u8(lanes, vdupq_n_u8(left.to_le_bytes()[0])), moved, vdupq_n_u8(b' '));
+                if json_lane_map(json_escape_lanes(block)[0]) == 0 {
+                    // The byte to escape is among those before, which are written with it.
+                    copy_text(from.add(at), out, left);
+                    return Some(out.add(left));
+                }
+                (block, left)
+            } else {
+                let short = if left >= 8 {
+                    let first = from.add(at).cast::<[u8; 8]>().read();
+                    let last = from.add(len - 8).cast::<[u8; 8]>().read();
+                    out.cast::<[u8; 8]>().write(first);
+                    out.add(left - 8).cast::<[u8; 8]>().write(last);
+                    u128::from(u64::from_le_bytes(first)) | u128::from(u64::from_le_bytes(last)) << (8 * (left - 8))
+                } else if left >= 4 {
+                    let first = from.add(at).cast::<[u8; 4]>().read();
+                    let last = from.add(len - 4).cast::<[u8; 4]>().read();
+                    out.cast::<[u8; 4]>().write(first);
+                    out.add(left - 4).cast::<[u8; 4]>().write(last);
+                    u128::from(u32::from_le_bytes(first)) | u128::from(u32::from_le_bytes(last)) << (8 * (left - 4))
+                } else {
+                    // One to three bytes are the first, the middle one and the last.
+                    let [first, middle, last] = [0, left / 2, left - 1].map(|byte| {
+                        let value = *from.add(at + byte);
+                        out.add(byte).write(value);
+                        u128::from(value) << (8 * byte)
+                    });
+                    first | middle | last
+                };
+                // Spaces after the text need no escape.
+                let short = short | u128::from_le_bytes([b' '; 16]) << (8 * left);
+                (vld1q_u8(short.to_le_bytes().as_ptr()), left)
+            };
+            // Write a block with a byte to escape, and go on after it.
+            macro_rules! escape {
+                ($block:expr, $lanes:expr, $count:expr) => {{
+                    let (block, lanes, count, left): (uint8x16_t, [uint8x16_t; 2], usize, usize) = ($block, $lanes, $count, len - at);
+                    let spread = if end.addr() - out.addr() >= left - count + 32 { json_spread_block(block, lanes, out) } else { None };
+                    if let Some(length) = spread {
+                        // A block of fewer bytes ends before its spaces.
+                        out = out.add(length - (16 - count));
+                    } else {
+                        #[cfg(test)]
+                        JSON_ESCAPE_BYTE_BLOCKS.with(|blocks| blocks.set(blocks.get() + 1));
+                        for byte in 0..count {
+                            let value = *from.add(at + byte);
+                            if !json_needs_escape(value) {
+                                out.write(value);
+                                out = out.add(1);
+                                continue;
+                            }
+                            let letter = json_escape_letter(value);
+                            let width = if letter == 0 { 6 } else { 2 };
+                            let needed = left - byte - 1 + width;
+                            if end.addr() - out.addr() < needed {
+                                (out, end) = grow(out, needed)?;
+                            }
+                            if letter == 0 {
+                                out.cast::<[u8; 6]>().write([b'\\', b'u', b'0', b'0', HEX[usize::from(value >> 4)], HEX[usize::from(value & 15)]]);
+                            } else {
+                                out.cast::<[u8; 2]>().write([b'\\', letter]);
+                            }
+                            out = out.add(width);
+                        }
+                    }
+                    at += count;
+                }};
+            }
+            let lanes = json_escape_lanes(block);
+            if json_lane_map(lanes[0]) == 0 {
+                if count != 16 {
+                    return Some(out.add(left));
+                }
+                at += 16;
+                out = out.add(16);
+                // After a block without a byte to escape, two at a time while neither holds
+                // one. Of two which do, the first is written where it holds none, and the
+                // other is the block which is escaped.
+                loop {
+                    if len - at < 32 {
+                        continue 'blocks;
+                    }
+                    let (first, second) = (vld1q_u8(from.add(at)), vld1q_u8(from.add(at + 16)));
+                    vst1q_u8(out, first);
+                    vst1q_u8(out.add(16), second);
+                    let (first_lanes, second_lanes) = (json_escape_lanes(first), json_escape_lanes(second));
+                    if json_lane_map(vorrq_u8(first_lanes[0], second_lanes[0])) != 0 {
+                        if json_lane_map(first_lanes[0]) == 0 {
+                            at += 16;
+                            out = out.add(16);
+                            escape!(second, second_lanes, 16);
+                        } else {
+                            escape!(first, first_lanes, 16);
+                        }
+                        continue 'blocks;
+                    }
+                    at += 32;
+                    out = out.add(32);
+                }
+            }
+            escape!(block, lanes, count);
+        }
+    }
+}
+
+/// Write `bytes` from `clean` on as the rest of the body of a JSON string, and `after` behind it
+/// ([`json_escape_from`]). The text of the builder ends with the bytes before, and the rest as
+/// it is and `after` are reserved; the builder grows where the escapes need more. A limit which
+/// the text passes keeps what was written before it.
+///
+/// # Safety
+/// `clean <= bytes.len()`, the text of the builder ends with the first `clean` bytes, and
+/// `bytes.len() - clean + B` bytes are free after it.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline(never)]
+unsafe fn json_escape_rest<const B: usize>(buf: &mut BuilderBuf, bytes: &[u8], clean: usize, after: [u8; B]) {
+    // A growth leaves room for the closing quote and three delimiters after the text.
+    let slack = 4_usize.saturating_sub(B);
+    // SAFETY: the room ends `B` bytes before the capacity, so `after` fits when the text is
+    // written; a growth keeps what is written, which moves with it.
+    unsafe {
+        let written = json_escape_from(bytes, clean, buf.ptr.add(buf.len), buf.ptr.add(buf.cap - B), |out, needed| {
+            buf.len = out.addr() - buf.ptr.addr();
+            buf.reserve_with_slack(needed + B, slack).then(|| (buf.ptr.add(buf.len), buf.ptr.add(buf.cap - B)))
+        });
+        if let Some(out) = written {
+            out.cast::<[u8; B]>().write(after);
+            buf.len = out.addr() - buf.ptr.addr() + B;
+        }
+    }
+}
+
+/// NEON writer of the body of a JSON string, for the tests: the string itself is written by
+/// [`write_json_string`]. The first `clean` bytes hold none to escape.
+#[cfg(all(test, target_arch = "aarch64"))]
+#[target_feature(enable = "neon")]
+unsafe fn write_json_str_neon(buf: &mut BuilderBuf, bytes: &[u8], clean: usize) {
+    if bytes.is_empty() || !buf.reserve_with_slack(bytes.len(), 4) {
+        return;
+    }
+    // SAFETY: the text is reserved as it is, and its first `clean` bytes need no escape.
+    unsafe {
+        copy_text(bytes.as_ptr(), buf.ptr.add(buf.len), clean);
+        buf.len += clean;
+        json_escape_rest(buf, bytes, clean, []);
+    }
 }
 
 /// Append the JSON escape for one byte that needs escaping (`"`, `\`, or a C0 control), per
 /// RFC 8259 — the short forms where defined, else `\u00XX`. Caller guarantees `c` needs escaping.
+#[cfg(any(test, not(target_arch = "aarch64")))]
 #[inline]
 fn write_json_escape(buf: &mut BuilderBuf, c: u8) {
     match c {
