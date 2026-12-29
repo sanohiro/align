@@ -19,6 +19,8 @@ pair with a block copy at the store. Take it only when:
 
 [Plan 378](378-large-result-exits.md) relaxes the last two for private slots,
 including one lifetime end, and looks through cleanup pairs.
+[Plan 403](403-aggregate-copy-memory-proof.md) replaces both rules by LLVM's own
+memory analysis.
 
 Emit `memcpy` when the source or the destination is a whole local slot of the
 copied type, because the other side is then the same slot or a disjoint one.

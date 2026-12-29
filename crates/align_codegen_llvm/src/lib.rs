@@ -41465,7 +41465,11 @@ fn main() -> i32 = 0
             .unwrap_or_else(|error| panic!("optional payloads must lower: {error}"));
         for (name, padded) in [("dense", false), ("tail", true), ("flag", true), ("nested", true), ("long", true)] {
             let body = function_body(&llvm, name);
-            assert_eq!(body.contains("union.frozen.freeze.1 = freeze"), padded, "{name}:\n{body}");
+            // A long value goes from memory to the result and needs no defined padding.
+            let copied = name == "long";
+            assert_eq!(body.contains("union.frozen.freeze.1 = freeze"), padded && !copied, "{name}:\n{body}");
+            assert_eq!(body.contains("@llvm.memmove.p0.p0.i64(ptr align 8 %union.payload, ptr align 8 %0"), copied, "{name}:\n{body}");
+            assert_eq!(body.contains("%union.write = alloca"), !copied, "{name}:\n{body}");
             assert_eq!(body.contains("union.payload.frozen = freeze"), !padded, "{name}:\n{body}");
         }
     }

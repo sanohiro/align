@@ -21,6 +21,8 @@ can change it. Accept the copy across anything else, also across blocks.
 
 ## Rule
 
+[Plan 403](403-aggregate-copy-memory-proof.md) replaces this rule.
+
 An address stays private if it is only loaded, stored to, offset, marked for
 lifetime, or passed to a call as an argument that is not captured. Every
 store, lifetime marker and call that may write through it is a write. A
