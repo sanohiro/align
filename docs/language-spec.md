@@ -2599,8 +2599,8 @@ nullable/composite/bool/f64 key, outer join, parallelism, or spill. Exact contra
 `Argon2Policy { m_cost, t_cost, parallelism }`; `encode_hs256(claims_json, key)`;
 `verify_hs256(token, key, now_ns)`; `password_hash(password, policy)`;
 `password_verify(password, phc, maximum)`; and `session_token()`. Keys are at least 32 bytes.
-JWT claims are bounded strict RFC 8259 unique-key JSON objects. A package lexical precheck rejects
-raw C0 string bytes and leading-zero integers before the shipped parser. Verification authenticates the original compact
+JWT claims are bounded strict RFC 8259 unique-key JSON objects. `json.doc`
+rejects raw C0 string bytes and leading zeros. Verification authenticates the original compact
 input before JSON parsing, pins HS256, and checks optional integer-form `exp`/`nbf` seconds against
 the required nonnegative caller-supplied Unix nanoseconds. Password hashes use a fresh 16-byte salt,
 a fixed 32-byte Argon2id v19 tag, canonical PHC text, and caller-explicit work parameters/verify

@@ -56102,7 +56102,7 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
 
     #[test]
     fn json_doc_malformed_is_err() {
-        for bad in [r#"{"a": }"#, "[1,", "tru", r#""unterminated"#, "{,}", r#"{"a" 1}"#, "1 2", r#"{"a": "\x"}"#] {
+        for bad in [r#"{"a": }"#, "[1,", "tru", r#""unterminated"#, "{,}", r#"{"a" 1}"#, "1 2", r#"{"a": "\x"}"#, "01", "[-01]", r#"{"a":00}"#, "\"\0\"", "{\"\x1f\":1}", "[\"a\nb\"]"] {
             let arena = align_rt_arena_begin();
             let mut h = DocHandle { tape: core::ptr::null(), node: 0 };
             let code = unsafe { align_rt_json_doc_parse(bad.as_ptr(), bad.len() as i64, arena, &mut h) };

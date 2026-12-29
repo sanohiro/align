@@ -5294,8 +5294,8 @@ Verification accepts at most
 payload JSON only after the authenticated payload is one unique-key object and optional integer-form
 i64 `exp`/`nbf` NumericDate seconds admit the required nonnegative caller-supplied Unix `now_ns`.
 Signature, valid-header policy, or time denial is `Error.Denied`; malformed/non-strict input,
-including authenticated header JSON, is `Error.Invalid`. An allocation-free package precheck rejects
-raw C0 string bytes and leading-zero integers before the shipped lenient `json.doc` parser.
+including authenticated header JSON, is `Error.Invalid`. `json.doc` rejects raw C0 string bytes and
+leading zeros.
 There is no clock read, issuer/audience policy, algorithm selector, key lookup, or unauthenticated
 JSON parse.
 
