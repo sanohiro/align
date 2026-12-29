@@ -194,6 +194,8 @@ fn json_string_root_grammar_and_cleanup() -> Result<(), Box<dyn std::error::Erro
     Ok(())
 }
 
+/// Every kind of array keeps its bytes across the limit of its stage and the growth of the vector
+/// after it, as a root and in a field, and publishes nothing when text follows it.
 #[test]
 fn json_decode_array_inline_and_spill_bytes() -> Result<(), Box<dyn std::error::Error>> {
     for (tag, token, element) in [
@@ -204,24 +206,45 @@ fn json_decode_array_inline_and_spill_bytes() -> Result<(), Box<dyn std::error::
         (0x10002, "-257", (-257_i16).to_le_bytes().to_vec()),
         (4, "65537", 65537_u32.to_le_bytes().to_vec()),
         (8, "18446744073709551615", u64::MAX.to_le_bytes().to_vec()),
+        // A view is compared by the text it borrows.
+        (0x310, "\"view\"", vec![0; size_of::<AlignStr>()]),
     ] {
-        let boundary = 32 / element.len();
-        for n in [boundary, boundary + 1] {
+        let boundary = if tag == 0x310 { JSON_STR_STAGE_VIEWS } else { JSON_SCALAR_STAGE_BYTES / element.len() };
+        for n in [boundary - 1, boundary, boundary + 1, 2 * boundary, 2 * boundary + 1, 5 * boundary + 3] {
             let array = format!("[ {} ]", vec![token; n].join(", "));
-            let mut output = AlignStr { ptr: core::ptr::null(), len: 0 };
-            for (text, expected) in [(format!("{array} x"), 1), (array, 0)] {
-                let status = unsafe {
-                    align_rt_json_decode_array(text.as_ptr(), i64::try_from(text.len())?, tag, &mut output)
-                };
-                assert_eq!(status, expected);
-                if status != 0 {
-                    assert!(output.ptr.is_null() && output.len == 0);
+            for field in [false, true] {
+                let mut output = AlignStr { ptr: core::ptr::null(), len: 0 };
+                for (suffix, expected) in [(" x", 1), ("", 0)] {
+                    let text = if field { format!("{{\"a\":{array}{suffix}}}") } else { format!("{array}{suffix}") };
+                    let (ptr, len) = (text.as_ptr(), i64::try_from(text.len())?);
+                    let status = unsafe {
+                        if field {
+                            let element = (tag >> 8 & 0xf) << 20 | (tag & 0xff) << 24 | (tag & 0x1_0000);
+                            let desc = JsonField { name_ptr: b"a".as_ptr(), name_len: 1, tag: 0x710 | element, offset: 0, sub: core::ptr::null(), opt_tag: -1 };
+                            let (out, null, arena) = ((&raw mut output).cast(), core::ptr::null(), core::ptr::null_mut());
+                            align_rt_json_decode(ptr, len, &desc, 1, out, 16, null, 0, 0, arena)
+                        } else if tag == 0x310 {
+                            align_rt_json_decode_str_array(ptr, len, &mut output, core::ptr::null_mut())
+                        } else {
+                            align_rt_json_decode_array(ptr, len, tag, &mut output)
+                        }
+                    };
+                    assert_eq!(status, expected, "{text}");
+                    if status != 0 {
+                        assert!(output.ptr.is_null() && output.len == 0, "{text}");
+                        continue;
+                    }
+                    assert_eq!(output.len, i64::try_from(n)?, "{text}");
+                    if tag == 0x310 {
+                        let views = unsafe { safe_slice(output.ptr.cast::<AlignStr>(), output.len) };
+                        assert!(views.iter().all(|view| unsafe { safe_slice(view.ptr, view.len) } == b"view"), "{text}");
+                    } else {
+                        let got = unsafe { safe_slice(output.ptr, i64::try_from(n * element.len())?) };
+                        assert_eq!(got, element.repeat(n), "{text}");
+                    }
+                    unsafe { align_rt_free(output.ptr.cast_mut()) };
                 }
             }
-            assert_eq!(output.len, i64::try_from(n)?);
-            let bytes = element.repeat(n);
-            assert_eq!(unsafe { safe_slice(output.ptr, i64::try_from(bytes.len())?) }, bytes);
-            unsafe { align_rt_free(output.ptr.cast_mut()) };
         }
     }
     Ok(())

@@ -268,7 +268,7 @@ mod tests {
             "9999999999999999999", "10000000000000000000", "0.9999999999999999999", "0.09999999999999999999", "-0", "-0.0", "0e5",
         ];
         for round in 0..400_000 + hard.len() {
-            let mut digits = |most: usize, random: &mut dyn FnMut(usize) -> usize| -> String {
+            let digits = |most: usize, random: &mut dyn FnMut(usize) -> usize| -> String {
                 let zeros = if random(4) == 0 { random(most) } else { 0 };
                 let rest = random(most + 1);
                 (0..zeros).map(|_| '0').chain((0..rest).map(|_| char::from(b"0123456789"[random(10)]))).collect()

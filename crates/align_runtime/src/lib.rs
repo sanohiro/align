@@ -4809,22 +4809,31 @@ unsafe fn decode_scalar_array_value(p: &mut JsonParser, elem_kind: i32, elem_wid
 /// [`json_scalar_tag_valid`]: it fixes the range of an element and its width. With `whole`, only
 /// whitespace may follow the array, and nothing is published otherwise.
 fn decode_scalar_elements(p: &mut JsonParser<'_>, tag: i32, whole: bool) -> Option<AlignStr> {
+    const STAGE: usize = JSON_SCALAR_STAGE_BYTES;
+    debug_assert!(json_scalar_tag_valid(tag) && tag != 0x810, "{tag:#x}");
     let signed = (tag & 0x1_0000) != 0;
     // One loop for each width, so that an element is stored without a call.
     match tag {
-        0x101 => scalar_array::<1, 64>(p, whole, |p| Some([u8::from(p.boolean()?)])),
-        0x204 => scalar_array::<4, 16>(p, whole, |p| Some(p.number_f32()?.to_le_bytes())),
-        0x208 => scalar_array::<8, 8>(p, whole, |p| Some(p.number()?.to_le_bytes())),
-        1 | 0x10001 => scalar_array::<1, 64>(p, whole, |p| p.integer_field(1, signed)?.to_le_bytes().first_chunk().copied()),
-        2 | 0x10002 => scalar_array::<2, 32>(p, whole, |p| p.integer_field(2, signed)?.to_le_bytes().first_chunk().copied()),
-        4 | 0x10004 => scalar_array::<4, 16>(p, whole, |p| p.integer_field(4, signed)?.to_le_bytes().first_chunk().copied()),
-        _ => scalar_array::<8, 8>(p, whole, |p| Some(p.integer_field(8, signed)?.to_le_bytes())),
+        0x101 => scalar_array::<1, STAGE>(p, whole, |p| Some([u8::from(p.boolean()?)])),
+        0x204 => scalar_array::<4, { STAGE / 4 }>(p, whole, |p| Some(p.number_f32()?.to_le_bytes())),
+        0x208 => scalar_array::<8, { STAGE / 8 }>(p, whole, |p| Some(p.number()?.to_le_bytes())),
+        1 | 0x10001 => scalar_array::<1, STAGE>(p, whole, |p| p.integer_field(1, signed)?.to_le_bytes().first_chunk().copied()),
+        2 | 0x10002 => scalar_array::<2, { STAGE / 2 }>(p, whole, |p| p.integer_field(2, signed)?.to_le_bytes().first_chunk().copied()),
+        4 | 0x10004 => scalar_array::<4, { STAGE / 4 }>(p, whole, |p| p.integer_field(4, signed)?.to_le_bytes().first_chunk().copied()),
+        _ => scalar_array::<8, { STAGE / 8 }>(p, whole, |p| Some(p.integer_field(8, signed)?.to_le_bytes())),
     }
 }
 
+/// How many bytes of the elements of an array of scalars stay on the stack until it is complete.
+const JSON_SCALAR_STAGE_BYTES: usize = 64;
+
+/// How many views of an array of borrowed strings stay on the stack until it is complete.
+const JSON_STR_STAGE_VIEWS: usize = 8;
+
 /// Read the array of scalars at the cursor, of which `read` gives one element, and publish it in
-/// one exact allocation. Until it is complete its elements are staged, `N` of them, which are 64
-/// bytes, on the stack: a short array has no other allocation than the one it is published in.
+/// one exact allocation. Until it is complete its elements are staged, `N` of them on the stack,
+/// which are [`JSON_SCALAR_STAGE_BYTES`]: a short array has no other allocation than the one it is
+/// published in.
 #[inline]
 fn scalar_array<const W: usize, const N: usize>(
     p: &mut JsonParser<'_>,
@@ -4863,7 +4872,7 @@ fn parse_array_elements(p: &mut JsonParser<'_>, mut element: impl FnMut(&mut Jso
 }
 
 /// The views of an array of strings until the array is complete.
-type StrStage = StagedArray<AlignStr, 8>;
+type StrStage = StagedArray<AlignStr, JSON_STR_STAGE_VIEWS>;
 
 fn parse_borrowed_string_array(p: &mut JsonParser<'_>) -> Option<StrStage> {
     let mut headers = StrStage::new(AlignStr { ptr: core::ptr::null(), len: 0 });
@@ -5133,7 +5142,8 @@ fn field_width(d: &JsonField, kind: i32) -> Option<i64> {
 }
 
 /// Write one field's parsed value from `p` into `dst` (which addresses `width` writable bytes) per
-/// its `kind`/`width`/sign — the per-kind dispatch of [`json_decode_row`]. `dst` is the payload slot (the field
+/// its `kind`/`width`/sign — the per-kind dispatch of [`json_decode_row`] and
+/// [`decode_union_value`]. `dst` is the payload slot (the field
 /// itself for a required field, or the `Option`'s payload slot for an optional one). Returns `None`
 /// on a type mismatch / malformed value / null nested sub-table.
 ///
@@ -57460,7 +57470,7 @@ mod batch_byte_transform_tests {
     }
 }
 
-#[cfg(all(test, feature = "alloc-count"))]
+#[cfg(test)]
 mod json_array_root_tests;
 
 #[cfg(test)]

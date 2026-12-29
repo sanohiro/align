@@ -21,7 +21,10 @@ went through the generic field writer with a descriptor made up for it.
 
 `json_string_array_root_grammar_and_cleanup` decodes each kind of array at its limit and one
 element above it, as a root and in a field, and counts the allocations of the staging: none
-at the limit, one above. It fails with a limit of 56 bytes or seven views.
+at the limit, one above. It fails with a limit of 56 bytes or seven views. It needs the
+`alloc-count` feature; without it `json_decode_array_inline_and_spill_bytes` compares the
+bytes of every kind of array around the limit and beyond the first growth of the vector, as
+a root and in a field, and expects nothing published when text follows the array.
 
 A temporary test compared 600,000 results with the runtime before: twelve element types,
 25,000 arrays each of 0 to 140 elements with values at the limits of every width, other

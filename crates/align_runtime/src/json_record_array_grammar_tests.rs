@@ -422,7 +422,7 @@ fn json_keys_in_any_order_after_any_row() {
     let spellings = [("\"a\"", Some(0)), ("\"b\"", Some(1)), ("\"c\"", Some(2)), ("\"x\"", None)];
     let escaped = [("\"\\u0061\"", Some(0)), ("\"a\\u0062\"", None), ("\"\"", None)];
     let mut rows: Vec<(String, Option<[i64; 3]>)> = Vec::new();
-    let mut add = |keys: &[(&str, Option<usize>)], rows: &mut Vec<(String, Option<[i64; 3]>)>| {
+    let add = |keys: &[(&str, Option<usize>)], rows: &mut Vec<(String, Option<[i64; 3]>)>| {
         let mut values = [None; 3];
         let mut valid = true;
         let mut text = String::from("{");
@@ -545,7 +545,7 @@ fn json_nested_record_array_of_many_rows() {
 
 /// A skipped value may be 128 levels deep wherever an object is read: in a record, a record in a
 /// field, an element of an array in a field, the object of a union and a scanned row. Only
-/// directly in a row of a root array is there no limit.
+/// directly in a row of a root array, decoded as rows or as columns, is there no limit.
 #[test]
 fn json_skipped_value_depth_at_every_entry() {
     let id = fields();
@@ -573,7 +573,7 @@ fn json_skipped_value_depth_at_every_entry() {
     let in_union = field(b"u", 0x610, (&raw const union).cast());
     let (null, none) = (core::ptr::null(), core::ptr::null_mut());
     // Whether the record with `value` under an unknown key is accepted at each entry.
-    let accepted = |value: &str| -> [bool; 7] {
+    let accepted = |value: &str| -> [bool; 8] {
         let row = format!("{{\"skip\":{value},\"id\":1}}");
         let decode = |text: String, descs: &[JsonField; 1]| {
             let mut out = AlignStr { ptr: core::ptr::null(), len: 0 };
@@ -594,6 +594,7 @@ fn json_skipped_value_depth_at_every_entry() {
             align_rt_json_scan_next(row.as_ptr(), len, &mut cursor, id.as_ptr(), 1, out.as_mut_ptr(), 8, null, 0, 0)
         };
         let rows = observe(format!("[{row}]").as_bytes(), false).0;
+        let columns = observe(format!("[{row}]").as_bytes(), true).0;
         [
             decode(row.clone(), &id),
             decode(format!("{{\"n\":{row}}}"), &nested),
@@ -602,12 +603,13 @@ fn json_skipped_value_depth_at_every_entry() {
             as_union == 0,
             scanned == 0,
             rows == 0,
+            columns == 0,
         ]
     };
     for (open, close, empty, full) in [("[", "]", "[]", "[1]"), ("{\"k\":", "}", "{}", "{\"k\":1}")] {
         let deep = |levels: usize, leaf: &str| format!("{}{leaf}{}", open.repeat(levels), close.repeat(levels));
         for (levels, leaf, limited) in [(127, full, true), (128, "1", true), (128, empty, true), (128, full, false), (129, "1", false), (129, empty, false)] {
-            let want = [limited, limited, limited, limited, limited, limited, true];
+            let want = [limited, limited, limited, limited, limited, limited, true, true];
             assert_eq!(accepted(&deep(levels, leaf)), want, "{levels} of {open} around {leaf}");
         }
     }
