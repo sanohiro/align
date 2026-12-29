@@ -3324,6 +3324,20 @@ impl BuilderBuf {
     fn push_decimal(&mut self, negative: bool, magnitude: u64) {
         let digits = decimal_digits(magnitude);
         let total = digits + usize::from(negative);
+        // With room for a sign and two words, up to sixteen digits are written as whole words
+        // which the next write overlaps: no step depends on how many digits there are.
+        if magnitude < DECIMAL_WORDS_END && self.cap - self.len >= DECIMAL_WORDS_ROOM && !self.encode_failed {
+            // SAFETY: `DECIMAL_WORDS_ROOM` bytes are free after `len`. The sign takes the first,
+            // and a number without one begins there instead. Every store of a word begins at
+            // most nine bytes after `len` and ends within the room.
+            unsafe {
+                let start = self.ptr.add(self.len);
+                start.write(b'-');
+                write_decimal_words(start.add(usize::from(negative)), digits, magnitude);
+            }
+            self.len += total;
+            return;
+        }
         if !self.reserve(total) {
             return;
         }
@@ -3536,6 +3550,48 @@ fn builder_push_u64(buf: &mut BuilderBuf, v: u64) {
 #[inline(always)]
 fn decimal_digits(n: u64) -> usize {
     n.checked_ilog10().map_or(1, |log| usize::try_from(log).unwrap_or(0) + 1)
+}
+
+/// Numbers below this have at most sixteen digits, which are two words.
+const DECIMAL_WORDS_END: u64 = 10_000_000_000_000_000;
+
+/// The free bytes [`write_decimal_words`] needs after a sign: sixteen digits.
+const DECIMAL_WORDS_ROOM: usize = 17;
+
+/// Write the `digits` decimal digits of `n`, which is below [`DECIMAL_WORDS_END`], as whole
+/// words of four or eight bytes. A word is shifted so that its first digit is the first of
+/// the number; the bytes it writes after the last digit are not part of the text.
+///
+/// # Safety
+/// `out` must be valid for writing sixteen bytes, and `digits` must be the count of the decimal
+/// digits of `n`.
+#[inline(always)]
+unsafe fn write_decimal_words(out: *mut u8, digits: usize, n: u64) {
+    // SAFETY: each store is of four or eight bytes and begins at most eight bytes after `out`.
+    unsafe {
+        if n < 100 {
+            out.cast::<u16>().write_unaligned(u16::from_le_bytes(decimal_pair(n)) >> (8 * (2 - digits)));
+        } else if n < 10_000 {
+            out.cast::<u32>().write_unaligned(u32::from_le_bytes(four_digits(n)) >> (8 * (4 - digits)));
+        } else if n < 100_000_000 {
+            out.cast::<u64>().write_unaligned(u64::from_le_bytes(eight_digits(n)) >> (8 * (8 - digits)));
+        } else {
+            let high = u64::from_le_bytes(eight_digits(n / 100_000_000)) >> (8 * (16 - digits));
+            out.cast::<u64>().write_unaligned(high);
+            out.add(digits - 8).cast::<[u8; 8]>().write(eight_digits(n % 100_000_000));
+        }
+    }
+}
+
+/// The four decimal digits of a number below 10,000, as [`eight_digits`] finds eight.
+#[inline(always)]
+fn four_digits(n: u64) -> [u8; 4] {
+    let n = u32::try_from(n % 10_000).unwrap_or(0);
+    let hundreds = (n * 5_243) >> 19;
+    let pairs = hundreds | ((n - hundreds * 100) << 16);
+    let tens = ((pairs * 103) >> 10) & 0x000f_000f;
+    let digits = tens | ((pairs - tens * 10) << 8);
+    (digits | 0x3030_3030).to_le_bytes()
 }
 
 /// Write the lowest `digits` decimal digits of `n`, with zeros in front of a shorter number.

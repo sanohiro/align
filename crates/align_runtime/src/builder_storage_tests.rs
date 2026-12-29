@@ -259,3 +259,52 @@ fn builder_storage_owned_text_is_exact() {
         }
     }
 }
+
+/// Plan 418: an integer is spelled as the standard formatter spells it whether it is written as
+/// whole words, which needs room for a sign and sixteen digits, or digit by digit, and neither
+/// way writes after the room it was given.
+#[test]
+fn builder_decimal_words_match_format_in_any_room() {
+    let mut dense: Vec<i128> = (-100_000..=100_000).collect();
+    let mut edges: Vec<i128> = vec![i128::from(i64::MIN), i128::from(i64::MAX), i128::from(u64::MAX), 1 << 63];
+    for width in 1..=19 {
+        let power = 10_i128.pow(width);
+        for value in [power - 1, power, power + 1] {
+            edges.extend([value, -value]);
+        }
+    }
+    let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+    for _ in 0..4096 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        // Every count of digits is as likely as another.
+        let value = i128::from(seed >> 8) % 10_i128.pow(1 + u32::try_from(seed % 20).unwrap_or(0));
+        edges.extend([value, -value]);
+    }
+    edges.retain(|&value| value >= i128::from(i64::MIN) && value <= i128::from(u64::MAX));
+    dense.retain(|value| !edges.contains(value));
+    let cases = dense.iter().map(|&value| (value, &[17, 40][..])).chain(edges.iter().map(|&value| (value, &[0, 1, 2, 5, 15, 16, 17, 18, 21, 40][..])));
+    for (value, rooms) in cases {
+        let expected = format!("ab:{value},");
+        for &room in rooms {
+            let mut block = Block([FILL; 64 + STORAGE + GUARD]);
+            let storage = 3 + room;
+            let b = unsafe { align_rt_builder_init_stack(block.0.as_mut_ptr(), core::ptr::null_mut(), 0, i64::try_from(storage).unwrap_or(0)) };
+            unsafe {
+                align_rt_builder_write(b, b"ab:".as_ptr(), 3);
+                match (i64::try_from(value), u64::try_from(value)) {
+                    (Ok(signed), _) => align_rt_builder_write_int(b, signed),
+                    (_, Ok(unsigned)) => align_rt_builder_write_uint(b, unsigned),
+                    _ => unreachable!("{value}"),
+                }
+                // The number stays in the storage exactly when it fits there.
+                assert_eq!((*b).buf.borrowed, expected.len() - 1 <= storage, "{value} in {room}");
+                assert!(block.0[64 + storage..].iter().all(|&byte| byte == FILL), "{value} in {room}: wrote after its room");
+                align_rt_builder_write(b, b",".as_ptr(), 1);
+                assert_eq!((*b).buf.as_slice(), expected.as_bytes(), "{value} in {room}");
+                align_rt_builder_free_stack(b);
+            }
+        }
+    }
+}
