@@ -85,6 +85,11 @@ impl Diagnostics {
         self.items.truncate(len);
     }
 
+    /// Move every diagnostic of `other` behind these.
+    pub fn append(&mut self, mut other: Diagnostics) {
+        self.items.append(&mut other.items);
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &Diagnostic> {
         self.items.iter()
     }

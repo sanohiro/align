@@ -34554,6 +34554,11 @@ impl std::ops::DerefMut for BorrowState {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static LOOP_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// One reachable control edge. State, completed value, and finite producer-advance frontier stay
 /// together so differential Current-to-Prior renaming cannot update the directory while leaving
 /// the value header pointed at a colliding Current generation.
@@ -45734,114 +45739,83 @@ impl<'a> MoveCheck<'a> {
         self.begin_loop_scope(loop_key);
         // Depth AFTER the push: the loop being walked is the one whose edges free these.
         let depth = self.loop_iter_drops.len() as u32;
-        // Probe pass: discover which locals a fall-through iteration moves, with diagnostics
-        // suppressed by swapping in a throwaway sink (restored after).
-        let mut probe = entry.clone();
-        let mut sink = Diagnostics::new();
-        let reported_invalid_value_actions =
-            self.reported_invalid_value_actions.clone();
-        let task_conflicts = self.borrows.tasks.conflicts.borrow().clone();
-        std::mem::swap(self.diags, &mut sink);
-        self.loop_breaks.push(Vec::new());
-        self.borrows = entry_borrows.clone();
-        self.begin_storage_advance_frame();
-        self.begin_value_snapshot_frame();
-        let probe_falls_through = self.block(body, &mut probe, false, false);
-        if probe_falls_through {
-            self.end_active_staging_releases(true, BorrowEnd::Dropped);
-        }
-        let probe_snapshots = self.finish_value_snapshot_frame();
-        for snapshot in probe_snapshots {
-            self.clear_value_snapshot(snapshot);
-        }
-        let probe_advances = self.finish_storage_advance_frame();
-        self.loop_breaks.pop();
-        let mut probe_borrows = self.borrows.clone();
-        Self::invalidate_iteration_drops(&mut probe_borrows, &drops, depth);
-        // The back-edge is reached only on a fall-through path (one that neither `break`s nor
-        // `return`s). Conditional `break`/`return` moves are already excluded from `probe` by the
-        // `if`/`match` diverging-branch join; but if the body *always* diverges (an unconditional
-        // top-level `break`/`return`), it never falls through — there is no back-edge, so a value
-        // moved out by that lone `break` must not be seeded as moved for a (nonexistent) second
-        // iteration. `probe`'s end state includes it (statements are walked linearly), so zero the
-        // back-edge in that case.
-        let back_edge: MovedSet = if probe_falls_through {
-            probe.difference(&entry).cloned().collect()
-        } else {
-            MovedSet::default()
-        };
         // Borrow provenance is not a single monotonic moved bit: assignments can forward roots
         // through multiple locals, so a chain may take several iterations to reach the loop head.
-        // Compute the finite may-state fixpoint with diagnostics still suppressed. Keeping the old
-        // head in the join represents every possible iteration count, including the first.
-        let fixed_borrows = if probe_falls_through {
-            let mut head = Self::join_storage_states(
-                &entry_borrows,
-                &StorageGenerationRenames::default(),
-                &probe_borrows,
-                &probe_advances,
-            );
-            loop {
-                self.borrows = head.clone();
-                let mut probe_state = &entry | &back_edge;
-                self.loop_breaks.push(Vec::new());
-                self.begin_storage_advance_frame();
-                self.begin_value_snapshot_frame();
-                let iteration_falls_through =
-                    self.block(body, &mut probe_state, false, false);
-                if iteration_falls_through {
-                    self.end_active_staging_releases(true, BorrowEnd::Dropped);
+        // Walk the body until the state at the loop head no longer changes. Keeping the old head in
+        // the join represents every possible iteration count, including the first. The last walk
+        // started from that final state, so its diagnostics and breaks are the ones to keep; each
+        // earlier walk reports into a sink of its own. Diagnostic dedup identities start over with
+        // every walk, because a discarded walk must not suppress the only visible report.
+        let reported_invalid_value_actions = self.reported_invalid_value_actions.clone();
+        let task_conflicts = self.borrows.tasks.conflicts.borrow().clone();
+        let mut head = entry_borrows.clone();
+        // The locals moved at the loop head: at entry, and on the back-edge of the first walk.
+        let mut head_moved: Option<MovedSet> = None;
+        let (breaks, body_snapshots) = loop {
+            self.reported_invalid_value_actions.clone_from(&reported_invalid_value_actions);
+            self.borrows = head.clone();
+            self.borrows.tasks.conflicts.borrow_mut().clone_from(&task_conflicts);
+            let mut body_state = head_moved.as_ref().unwrap_or(&entry).clone();
+            let mut sink = Diagnostics::new();
+            std::mem::swap(self.diags, &mut sink);
+            self.loop_breaks.push(Vec::new());
+            self.begin_storage_advance_frame();
+            self.begin_value_snapshot_frame();
+            #[cfg(test)]
+            LOOP_WALKS.with(|walks| walks.set(walks.get() + 1));
+            let body_falls_through = self.block(body, &mut body_state, false, false);
+            if body_falls_through {
+                self.end_active_staging_releases(true, BorrowEnd::Dropped);
+            }
+            let snapshots = self.finish_value_snapshot_frame();
+            let advances = self.finish_storage_advance_frame();
+            let breaks = self
+                .loop_breaks
+                .pop()
+                .expect("loop control-break frame balanced");
+            std::mem::swap(self.diags, &mut sink);
+
+            // The back-edge is reached only on a fall-through path. Conditional `break`/`return`
+            // moves are already excluded from the state by the `if`/`match` diverging-branch join;
+            // but if the body *always* diverges there is no back-edge, so a value moved out by that
+            // lone `break` must not be seeded as moved for a (nonexistent) second iteration.
+            let mut settled = head_moved.is_none() && !body_falls_through;
+            if !settled {
+                let mut end = std::mem::take(&mut self.borrows);
+                for snapshot in &snapshots {
+                    end.finish_value_source(*snapshot);
                 }
-                let iteration_snapshots = self.finish_value_snapshot_frame();
-                for snapshot in iteration_snapshots {
-                    self.clear_value_snapshot(snapshot);
-                }
-                let iteration_advances = self.finish_storage_advance_frame();
-                self.loop_breaks.pop();
-                let mut end = self.borrows.clone();
                 Self::invalidate_iteration_drops(&mut end, &drops, depth);
                 let iteration = Self::join_storage_states(
                     &entry_borrows,
                     &StorageGenerationRenames::default(),
                     &end,
-                    &iteration_advances,
+                    &advances,
                 );
-                let next = Self::join_storage_states(
-                    &head,
-                    &StorageGenerationRenames::default(),
-                    &iteration,
-                    &iteration_advances,
-                );
-                if next == head {
-                    break head;
+                let first = head_moved.is_none();
+                let moved_at_head =
+                    head_moved.get_or_insert_with(|| &entry | &body_state);
+                if first && (moved_at_head.len() != entry.len() || iteration != head) {
+                    head = iteration;
+                } else {
+                    let next = Self::join_storage_states(
+                        &head,
+                        &StorageGenerationRenames::default(),
+                        &iteration,
+                        &advances,
+                    );
+                    settled = next == head;
+                    head = next;
                 }
-                head = next;
             }
-        } else {
-            entry_borrows.clone()
+            if settled {
+                self.diags.append(sink);
+                break (breaks, snapshots);
+            }
+            for snapshot in snapshots {
+                self.clear_value_snapshot(snapshot);
+            }
         };
-        // Probe diagnostics were intentionally discarded, so their dedup identities must be too;
-        // otherwise the real pass would suppress the only user-visible invalid-snapshot error.
-        self.reported_invalid_value_actions =
-            reported_invalid_value_actions;
-        *self.borrows.tasks.conflicts.borrow_mut() = task_conflicts;
-        std::mem::swap(self.diags, &mut sink); // restore real diagnostics; discard probes'
-        // Real pass from the back-edge fixpoint, collecting `break` snapshots.
-        let mut body_state = &entry | &back_edge;
-        self.borrows = fixed_borrows;
-        self.loop_breaks.push(Vec::new());
-        self.begin_storage_advance_frame();
-        self.begin_value_snapshot_frame();
-        let body_falls_through = self.block(body, &mut body_state, false, false);
-        if body_falls_through {
-            self.end_active_staging_releases(true, BorrowEnd::Dropped);
-        }
-        let body_snapshots = self.finish_value_snapshot_frame();
-        let body_advances = self.finish_storage_advance_frame();
-        let breaks = self
-            .loop_breaks
-            .pop()
-            .expect("loop control-break frame balanced");
         let falls_through = !breaks.is_empty();
         // Code after the loop runs only after a `break`; a local moved on *any* break path is
         // possibly-moved (union). A break-less loop diverges — the code after is unreachable, so
@@ -45874,7 +45848,6 @@ impl<'a> MoveCheck<'a> {
         }
         self.loop_iter_drops.pop().expect("loop iteration-drop frame balanced");
         self.finish_loop_scope(loop_key);
-        let _ = body_advances;
         falls_through
     }
 
@@ -86473,6 +86446,32 @@ fn main() -> i32 = 0
         assert!(EscapeState::merge_input(&mut absent, &mut EscapeState::default(), true));
         assert!(absent.is_some());
         assert!(!EscapeState::merge_input(&mut absent, &mut EscapeState::default(), true));
+    }
+
+    #[test]
+    fn nested_loops_are_walked_once_per_change_of_the_loop_head() {
+        let nested = |depth: usize, inner: &str| {
+            let mut body = inner.to_owned();
+            for level in 0..depth {
+                body = format!("loop {{\n if n > {level} {{ break }}\n {body}\n}}");
+            }
+            format!("fn take(s: string) -> i64 = s.len()\nfn f(n: i64) -> i64 {{\n s := \"a\".clone()\n {body}\n return n\n}}\n")
+        };
+        for (inner, walks_per_loop, errors) in [
+            // No fact changes at any loop head.
+            ("print(n)", 1, 0),
+            // The move is on every back-edge, so each loop settles in the second walk. Each of the
+            // eight outer walks sees the error, and only the last one reports it.
+            ("print(take(s))", 2, 1),
+        ] {
+            LOOP_WALKS.with(|walks| walks.set(0));
+            let (_, diags) = check(&nested(4, inner));
+            assert_eq!(diags.error_count(), errors, "{:?}", diags.iter().collect::<Vec<_>>());
+            // The summary pass walks every loop as well.
+            let expected = 2 * (1..=4).map(|depth| usize::pow(walks_per_loop, depth)).sum::<usize>();
+            assert!(LOOP_WALKS.with(|walks| walks.get()) <= expected,
+                "{} walks, expected {expected}", LOOP_WALKS.with(|walks| walks.get()));
+        }
     }
 
     #[test]
