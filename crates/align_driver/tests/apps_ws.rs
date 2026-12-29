@@ -597,8 +597,8 @@ fn handshake_fragment_ping_echo_and_close_run_end_to_end() {
     sock.write_all(&masked_frame(true, 8, &[3, 232], [13, 14, 15, 16])).unwrap();
 
     for (length, opcode) in [
-        (7usize, 2u8), (8, 2), (9, 2), (126, 1),
-        (32_767, 2), (32_769, 2), (32_775, 2), (65_536, 2), (131_072, 2),
+        (0usize, 2u8), (7, 2), (8, 2), (9, 2), (125, 2), (126, 1),
+        (16_384, 2), (16_385, 2), (32_767, 2), (32_769, 2), (32_775, 2), (65_535, 2), (65_536, 2), (131_072, 2),
     ] {
         let mut boundary = open_websocket(&server);
         let payload = if opcode == 1 {
@@ -727,7 +727,7 @@ fn protocol_ping_and_peer_close_reply_transport_failures_win() {
     use std::os::fd::AsRawFd;
 
     // Every automatic reply -- the 1002 protocol Close, the Pong, and the peer-Close echo --
-    // reaches the wire through `write_frame_head`. Synchronize there and give the abortive reset
+    // reaches the wire through the joined write of `write_frame`. Synchronize there and give the abortive reset
     // time to become observable before the header write, exactly as the outbound-close owner does:
     // the peer's RST is then a processed socket error rather than a packet that may still be in
     // flight. Without that ordering the reply can reach the wire first and succeed, so the count
@@ -735,10 +735,10 @@ fn protocol_ping_and_peer_close_reply_transport_failures_win() {
     let timed_ws = ws_root().replace("import std.http\n", "import std.http\nimport std.time\n");
     assert_ne!(timed_ws, ws_root(), "std.http import seam must remain recognizable");
     let reset_ws = timed_ws.replace(
-        "  return connection.write(header[0..count])",
-        "  mut sync := buffer(1)\n  match connection.read_exact(sync, 1) {\n    Ok(_) => {}\n    Err(_) => { return Err(Error.Denied) }\n  }\n  time.sleep(500000000)\n  match connection.write(header[0..count]) {\n    Ok(_) => { return Err(Error.Timeout) }\n    Err(error) => { return Err(error) }\n  }",
+        "    return connection.write(frame.bytes())",
+        "  mut sync := buffer(1)\n  match connection.read_exact(sync, 1) {\n    Ok(_) => {}\n    Err(_) => { return Err(Error.Denied) }\n  }\n  time.sleep(500000000)\n  match connection.write(frame.bytes()) {\n    Ok(_) => { return Err(Error.Timeout) }\n    Err(error) => { return Err(error) }\n  }",
     );
-    assert_ne!(reset_ws, timed_ws, "frame-head write seam must remain recognizable");
+    assert_ne!(reset_ws, timed_ws, "joined write seam must remain recognizable");
 
     let mut server = start_server_with_ws(APP, &reset_ws, "apps-ws-reply-failures");
     for (label, frame) in [
@@ -785,6 +785,50 @@ fn protocol_ping_and_peer_close_reply_transport_failures_win() {
         !stderr.contains("Timeout"),
         "a successful header write must take the distinct sentinel path:\n{stderr}",
     );
+}
+
+#[test]
+fn a_failed_payload_write_after_the_header_wins() {
+    if !backend_available() {
+        return;
+    }
+    use std::os::fd::AsRawFd;
+
+    // A long payload follows its header in a second write. Reset the connection between them.
+    let timed_ws = ws_root().replace("import std.http\n", "import std.http\nimport std.time\n");
+    assert_ne!(timed_ws, ws_root(), "std.http import seam must remain recognizable");
+    let partial_ws = timed_ws.replace(
+        "  connection.write(frame.bytes())?\n  return connection.write(payload)",
+        "  connection.write(frame.bytes())?\n  mut sync := buffer(1)\n  match connection.read_exact(sync, 1) {\n    Ok(_) => {}\n    Err(_) => { return Err(Error.NotFound) }\n  }\n  time.sleep(200000000)\n  match connection.write(payload) {\n    Ok(_) => { return Err(Error.Denied) }\n    Err(error) => { return Err(error) }\n  }",
+    );
+    assert_ne!(partial_ws, timed_ws, "payload write seam must remain recognizable");
+    let mut server = start_server_with_ws(APP, &partial_ws, "apps-ws-partial-write");
+    let mut partial = open_websocket(&server);
+    partial.write_all(&masked_frame(true, 2, &[7; 20_000], [1, 2, 3, 4])).unwrap();
+    let mut head = [0u8; 4];
+    partial.read_exact(&mut head).unwrap();
+    assert_eq!(head, [0x82, 126, 0x4e, 0x20], "the header was written first");
+    let linger = libc::linger { l_onoff: 1, l_linger: 0 };
+    assert_eq!(
+        unsafe {
+            libc::setsockopt(
+                partial.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_LINGER,
+                (&raw const linger).cast(),
+                std::mem::size_of::<libc::linger>() as libc::socklen_t,
+            )
+        },
+        0,
+    );
+    partial.write_all(&[0]).unwrap();
+    // The server consumes the synchronization byte before the reset can discard it.
+    std::thread::sleep(Duration::from_millis(100));
+    drop(partial);
+    std::thread::sleep(Duration::from_millis(500));
+    let stderr = server.stop_and_stderr();
+    assert!(stderr.contains("Code("), "the payload write must surface its error:\n{stderr}");
+    assert!(!stderr.contains("Denied") && !stderr.contains("NotFound"), "sentinel path:\n{stderr}");
 }
 
 fn finish_server_close(sock: &mut TcpStream, expected_code: u16) {
