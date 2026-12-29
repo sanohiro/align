@@ -4108,7 +4108,8 @@ unsafe fn json_push_bools(buf: &mut BuilderBuf, values: *const u8, count: usize)
 /// The elements of an `array<str>` or `array<string>`, each a pointer and a length. A string is
 /// written in place where the free bytes hold its comma, its quotes and its text with every
 /// escape of it; on the targets which write a string in two passes, where they hold the text
-/// as it is and it has no byte to escape.
+/// as it is, it is no longer than [`JSON_IN_PLACE_MAX`] and [`json_clean_prefix`] finds no
+/// byte to escape in all of it.
 ///
 /// # Safety
 /// `values` must be valid for reading `count` such pairs, each of a text valid for reading.
@@ -4140,7 +4141,7 @@ unsafe fn json_push_strings(buf: &mut BuilderBuf, values: *const u8, count: usiz
                     Err(clean) => json_escape_in_room(text, clean, body, out.add(free - 1)),
                 };
                 #[cfg(not(target_arch = "aarch64"))]
-                let length = (json_clean_prefix(text) == text.len()).then(|| {
+                let length = json_copied_in_place(text).then(|| {
                     copy_text(text.as_ptr(), body, text.len());
                     text.len()
                 });
@@ -4170,8 +4171,8 @@ unsafe fn json_escape_in_room(bytes: &[u8], clean: usize, body: *mut u8, end: *m
 }
 
 /// Encode a `{ptr,count}` owned scalar array at `slot` as a JSON array `[e0,e1,…]` (JSON completeness
-/// T1b). An element renders exactly like a scalar *field* of the same type: an integer, a float
-/// and a truth value through the loop of its kind ([`json_push_list`]), a string and every other
+/// T1b). An element renders exactly like a scalar *field* of the same type: an integer, a float,
+/// a truth value and a string through the loop of its kind ([`json_push_list`]), every other
 /// tag through the shared per-scalar [`json_encode_value`] via a synthetic element descriptor.
 /// `elem_kind` = 0 int / 1 bool / 2 float. An empty / null array → `[]`.
 ///
@@ -4596,6 +4597,19 @@ fn write_json_string(buf: &mut BuilderBuf, bytes: &[u8]) {
         write_json_str_body(buf, bytes, clean);
         buf.push(b'"');
     }
+}
+
+/// The longest text which the targets with a writer of two passes look at before they copy it
+/// in place: one with a byte to escape is looked at again by its writer, which is not worth a
+/// longer text.
+#[cfg(not(target_arch = "aarch64"))]
+const JSON_IN_PLACE_MAX: usize = 64;
+
+/// The text is copied in place as it is, where its room is free.
+#[cfg(not(target_arch = "aarch64"))]
+#[inline(always)]
+fn json_copied_in_place(text: &[u8]) -> bool {
+    text.len() <= JSON_IN_PLACE_MAX && json_clean_prefix(text) == text.len()
 }
 
 /// How many bytes from the beginning are known to hold none to escape: all of them, whole

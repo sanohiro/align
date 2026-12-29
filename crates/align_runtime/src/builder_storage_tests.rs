@@ -686,7 +686,7 @@ fn scalar_arrays() -> Vec<Scalars> {
         ("\n", r#""\n""#),
         ("{\"name\":\"value\",\"list\":[1,2,3],\"text\":\"a\\nb\"}", r#""{\"name\":\"value\",\"list\":[1,2,3],\"text\":\"a\\nb\"}""#),
         ("\u{0}\u{1f}\u{7f}", "\"\\u0000\\u001f\u{7f}\""),
-        ("fifteen bytes \"\n", r#""fifteen bytes \"\n""#),
+        ("sixteen bytes \"\n", r#""sixteen bytes \"\n""#),
         ("alpha", r#""alpha""#),
         ("", r#""""#),
         ("a \"quoted\" word", r#""a \"quoted\" word""#),
@@ -702,23 +702,23 @@ fn scalar_arrays() -> Vec<Scalars> {
         ("\u{65e5}\u{672c}\u{8a9e}", "\"\u{65e5}\u{672c}\u{8a9e}\""),
         ("last", r#""last""#),
     ];
-    // AArch64 writes every string in place; the other targets one in which the look before the
-    // copy finds no byte to escape.
+    // AArch64 writes every string in place; the other targets a short one in which the look
+    // before the copy finds no byte to escape.
     #[cfg(target_arch = "aarch64")]
     let clean = |_: &[u8]| true;
     #[cfg(not(target_arch = "aarch64"))]
-    let clean = |text: &[u8]| json_clean_prefix(text) == text.len();
+    let clean = json_copied_in_place;
     for (name, kind) in [("str", 3), ("string", 8)] {
         let keep: Vec<Vec<u8>> = TEXTS.iter().map(|(text, _)| text.as_bytes().to_vec()).collect();
         let pair = |element: &[u8]| {
             let [ptr, len]: [[u8; 8]; 2] = [wide(&element[..8]), wide(&element[8..])];
-            unsafe { safe_slice(usize::from_le_bytes(ptr) as *const u8, i64::from_le_bytes(len)) }
+            unsafe { safe_slice(core::ptr::with_exposed_provenance(usize::from_le_bytes(ptr)), i64::from_le_bytes(len)) }
         };
         arrays.push(Scalars {
             name: name.into(),
             tag: kind << 8 | 16,
             width: 16,
-            bytes: keep.iter().flat_map(|text| [(text.as_ptr().addr() as u64).to_le_bytes(), (text.len() as u64).to_le_bytes()].concat()).collect(),
+            bytes: keep.iter().flat_map(|text| [text.as_ptr().expose_provenance().to_le_bytes(), text.len().to_le_bytes()].concat()).collect(),
             single: Box::new(move |buf, element| write_json_string(buf, pair(element))),
             text: Box::new(move |element| TEXTS.iter().find(|(text, _)| text.as_bytes() == pair(element)).map(|(_, json)| (*json).to_string())),
             _keep: keep,
