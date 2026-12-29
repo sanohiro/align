@@ -14,7 +14,8 @@ attribute has a tag of its own:
 * `next` checks the innermost open name when it reads an end tag;
 * an attribute getter checks the selected entry before it changes the output;
 * the entry's tag includes its index, and for an attribute the position of the
-  start event, so an entry of another element or place does not pass.
+  start event. An attribute of another element or place does not pass. An open
+  name is bound to its depth only; `next` compares its bytes with the end tag.
 
 A tag mixes whole words. Each step is a bijection, so a change of any one word
 always changes the tag, as with the byte-wise hash before.
