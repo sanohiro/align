@@ -1,11 +1,15 @@
 //! The shortest decimal text which reads back as the same `f32` or `f64`.
 //!
-//! The digits come from Schubfach (Raffaello Giulietti, "The Schubfach way to render doubles").
+//! The digits are found as Zmij finds them (Victor Zverovich, <https://github.com/vitaut/zmij>):
+//! one product with a power of ten gives the digits of the shorter candidate, and its fraction
+//! tells whether that candidate rounds to the float and which digit follows it otherwise.
 //! Finding them and writing them are separate, so that the caller can reserve the exact length.
 //!
 //! The digits found are held in one of two ways. On AArch64 they are sixteen characters in a
 //! vector register, stored whole, which needs free bytes after the text. Elsewhere they are
 //! one number, and every byte written belongs to the text.
+
+use core::hint::select_unpredictable as pick;
 
 #[cfg(target_arch = "aarch64")]
 use block::Body;
@@ -45,9 +49,6 @@ impl<B: Written> From<f64> for Text<B> {
 pub(crate) trait Written: Copy {
     /// The free bytes which [`Written::write`] needs after the text.
     const ROOM: usize;
-
-    /// Whether the decimal comes with its last digit apart.
-    const APART: bool;
 
     /// A text which is not digits: `inf`, `NaN` or `0.0`.
     fn word(word: &'static [u8]) -> Self;
@@ -94,11 +95,7 @@ impl<B: Written> Text<B> {
             B::whole(significand >> -scale)
         } else {
             let close = fraction == 0 && field > 1;
-            B::new::<FRACTION>(if B::APART {
-                shortest::<true>(significand, scale, close)
-            } else {
-                shortest::<false>(significand, scale, close)
-            })
+            B::new::<FRACTION>(shortest::<FRACTION>(significand, scale, close))
         };
         Self { negative, body }
     }
@@ -157,6 +154,8 @@ impl<B: Written> Text<B> {
 /// belongs to the text.
 #[cfg(any(test, not(target_arch = "aarch64")))]
 mod plain {
+    use core::hint::select_unpredictable as pick;
+
     use super::{Decimal, Written, size};
     use crate::{decimal_digits, write_decimal};
 
@@ -179,7 +178,6 @@ mod plain {
 
     impl Written for Body {
         const ROOM: usize = 0;
-        const APART: bool = false;
 
         #[inline(always)]
         fn word(word: &'static [u8]) -> Self {
@@ -193,7 +191,10 @@ mod plain {
 
         #[inline(always)]
         fn new<const FRACTION: u32>(decimal: Decimal) -> Self {
-            let (mut digits, mut exponent) = (decimal.digits, decimal.exponent());
+            // The last digit joins the others unless there is none.
+            let (last, kept) = (decimal.last(), decimal.last() != 0);
+            let mut digits = pick(kept, decimal.digits * 10 + last, decimal.digits);
+            let mut exponent = decimal.exponent() - i32::from(kept);
             if exponent < 0 && digits.is_multiple_of(10) {
                 // 0.25 arrives as 16 digits. The value is not an integer, since those have a
                 // nonnegative exponent here, so all zeros at the end lie after the point.
@@ -286,7 +287,6 @@ mod block {
 
     impl Written for Body {
         const ROOM: usize = 16;
-        const APART: bool = true;
 
         #[inline(always)]
         fn word(word: &'static [u8]) -> Self {
@@ -327,7 +327,7 @@ mod block {
                 (halves(all * 10u64.pow(pad)), 0, exponent - 1 - pad.cast_signed())
             };
             let (block, zeros) = sixteen(high, low);
-            let end = if last != 0 { exponent - 1 } else { exponent + zeros.cast_signed() };
+            let end = pick(last != 0, exponent - 1, exponent + zeros.cast_signed());
             Self::Block { block, last: last.to_le_bytes()[0], first: exponent + 15, end }
         }
 
@@ -452,35 +452,25 @@ fn size(n: u32) -> usize {
 }
 
 /// The position of `10^0` in the table.
-const ZERO_POWER: usize = 292;
+const ZERO_POWER: usize = 293;
 const POWERS: usize = 617;
 
-/// `10^k` for `k` from -292 to 324 as 128 significant bits, rounded up.
+/// `10^k` for `k` from -293 to 323 as 128 significant bits, rounded down.
 static POWERS_OF_TEN: [(u64, u64); POWERS] = powers_of_ten();
 
 const fn powers_of_ten() -> [(u64, u64); POWERS] {
-    // Little-endian limbs. 10^324 has 1,077 bits, and 2^1279 / 10^292 still has 309.
+    // Little-endian limbs. 10^323 has 1,073 bits, and 2^1279 / 10^293 still has 306.
     const LIMBS: usize = 20;
-    const fn leading(limbs: &[u64; LIMBS], mut inexact: bool) -> (u64, u64) {
+    const fn leading(limbs: &[u64; LIMBS]) -> (u64, u64) {
         let mut top = LIMBS - 1;
         while limbs[top] == 0 {
             top -= 1;
         }
-        let mut part = [0u64; 3];
-        let mut at = 0;
-        while at <= top {
-            if at < 3 {
-                part[at] = limbs[top - at];
-            } else if limbs[top - at] != 0 {
-                inexact = true;
-            }
-            at += 1;
-        }
-        let shift = part[0].leading_zeros();
-        let wide = (part[0] as u128) << 64 | part[1] as u128;
-        let bits = if shift == 0 { wide } else { wide << shift | (part[2] >> (64 - shift)) as u128 };
-        inexact |= part[2] << shift != 0;
-        let bits = bits + inexact as u128;
+        let second = if top >= 1 { limbs[top - 1] } else { 0 };
+        let third = if top >= 2 { limbs[top - 2] } else { 0 };
+        let shift = limbs[top].leading_zeros();
+        let wide = (limbs[top] as u128) << 64 | second as u128;
+        let bits = if shift == 0 { wide } else { wide << shift | (third >> (64 - shift)) as u128 };
         ((bits >> 64) as u64, bits as u64)
     }
     let mut table = [(0, 0); POWERS];
@@ -488,7 +478,7 @@ const fn powers_of_ten() -> [(u64, u64); POWERS] {
     limbs[0] = 1;
     let mut k = ZERO_POWER;
     while k < POWERS {
-        table[k] = leading(&limbs, false);
+        table[k] = leading(&limbs);
         let mut carry = 0u128;
         let mut i = 0;
         while i < LIMBS {
@@ -513,9 +503,100 @@ const fn powers_of_ten() -> [(u64, u64); POWERS] {
             limbs[i] = (rest / 10) as u64;
             rest %= 10;
         }
-        table[k] = leading(&limbs, true);
+        table[k] = leading(&limbs);
+    }
+    // Each begins with its highest bit, and none is within 2^33 of the next power of two. So
+    // half of one, and one more, stays below 2^63, and for an `f32`, where only the higher 32
+    // bits are halved, below 2^31: [`shortest`] counts on both.
+    let mut k = 0;
+    while k < POWERS {
+        assert!(table[k].0 >> 63 == 1 && table[k].0 < u64::MAX - (1 << 33));
+        k += 1;
     }
     table
+}
+
+/// One below the lowest power of two a float is a multiple of, `2^-1074`: the first of the
+/// 2,048 places of [`SHIFTS`].
+const LOWEST_SCALE: i32 = -1075;
+
+/// `floor(log10(2^scale))`, or `floor(log10(3/4 * 2^scale))` for a float whose next one below
+/// is half as far away as the next one above.
+const fn power_of_ten(scale: i32, close: bool) -> i32 {
+    (scale * 315_653 - if close { 131_072 } else { 0 }) >> 20
+}
+
+/// The bits by which the product with ten to `-power` has to move so that it is scaled by
+/// `2^scale`: `scale + floor(log2(10^-power)) + 1`.
+const fn binary_shift(scale: i32, power: i32) -> i32 {
+    scale + ((-power * 217_707) >> 16) + 1
+}
+
+/// For each power of two from [`LOWEST_SCALE`] on, how far right its significand moves before
+/// the product, which is 1 to 4 bits.
+static SHIFTS: [u8; 2048] = {
+    let mut table = [0; 2048];
+    let (mut at, mut scale) = (0, LOWEST_SCALE);
+    while at < table.len() {
+        let shift = 1 - binary_shift(scale, power_of_ten(scale, false) + 1);
+        assert!(1 <= shift && shift <= 4);
+        table[at] = shift.to_le_bytes()[0];
+        at += 1;
+        scale += 1;
+    }
+    table
+};
+
+/// The digit after the others is the fraction times ten, rounded:
+/// `(fraction * 10 + 2^63 + 6) >> 64`. It is read as `(fraction + OFFSETS[i]) >> 60` for the
+/// highest four bits `i` of the fraction: fractions with the same `i` have at most one digit
+/// boundary `t` among them, below which the digit is `b`, and `((b + 1) << 60) - t` carries
+/// into the highest four bits from `t` on.
+///
+/// The source proves that no fraction lies where the six matters, and that one lies in the
+/// middle of two digits only at a quarter and at three quarters. It writes the even digit
+/// there. The standard formatter writes the upper one, so the entry of the quarter is one more
+/// than the source's, and this table is the formula at every fraction.
+static OFFSETS: [u64; 16] = [
+    0x0333_3333_3333_3333,
+    0,
+    0xf999_9999_9999_999a,
+    0xf000_0000_0000_0000,
+    0xf000_0000_0000_0000,
+    0xe666_6666_6666_6667,
+    0xe000_0000_0000_0000,
+    0xdccc_cccc_cccc_cccd,
+    0xd333_3333_3333_3333,
+    0xd000_0000_0000_0000,
+    0xc999_9999_9999_999a,
+    0xc000_0000_0000_0000,
+    0xc000_0000_0000_0000,
+    0xb666_6666_6666_6667,
+    0xb000_0000_0000_0000,
+    0xaccc_cccc_cccc_cccd,
+];
+
+/// The same for an `f32`, of whose fraction only the highest 32 bits are known. The boundary of
+/// the third entry is one of those bits earlier, which makes up for the bits that are missing:
+/// ten `f32` have another digit without it, and every `f32` is compared with the standard
+/// formatter with it.
+static SHORT_OFFSETS: [u64; 16] = {
+    let mut table = OFFSETS;
+    table[2] += 1 << 32;
+    table
+};
+
+/// Ten to `-power - 1`, which scales a value of `power + 1` digits before the point to none.
+/// [`ZERO_POWER`] is where `power` is -1.
+#[inline(always)]
+fn scaling(power: i32) -> (u64, u64) {
+    POWERS_OF_TEN[size((292 - power).cast_unsigned())]
+}
+
+/// The highest 64 bits of the product.
+#[inline(always)]
+fn high_product(a: u64, b: u64) -> u64 {
+    ((u128::from(a) * u128::from(b)) >> 64) as u64
 }
 
 /// The shortest decimal which rounds to a float, and of those the closest one:
@@ -530,8 +611,8 @@ pub(crate) struct Decimal {
 
 impl Decimal {
     #[inline(always)]
-    fn new(digits: u64, exponent: i32, last: u8) -> Self {
-        Self { digits, place: exponent.cast_unsigned() << 8 | u32::from(last) }
+    fn new(digits: u64, exponent: i32, last: u64) -> Self {
+        Self { digits, place: exponent.cast_unsigned() << 8 | u32::from(last.to_le_bytes()[0]) }
     }
 
     #[inline(always)]
@@ -539,64 +620,75 @@ impl Decimal {
         self.place.cast_signed() >> 8
     }
 
-    /// Zero unless the last digit was asked for apart.
-    #[cfg(target_arch = "aarch64")]
+    /// The digit after the others, or zero when the decimal ends with the others.
     #[inline(always)]
     fn last(self) -> u64 {
         u64::from(self.place.to_le_bytes()[0])
     }
 }
 
-/// The shortest decimal which rounds to `significand * 2^scale`. `close` tells that the next
-/// float below is only half as far away as the next one above. With `APART`, a decimal which
-/// is no shorter than the value at hand has its last digit apart from the others.
-#[inline(never)]
-fn shortest<const APART: bool>(significand: u64, scale: i32, close: bool) -> Decimal {
+/// The shortest decimal which rounds to `significand * 2^scale`, a float of `FRACTION` bits
+/// below its highest. `close` tells that the next float below is only half as far away as the
+/// next one above.
+///
+/// The value is scaled by a power of ten so that its whole part is the decimal which is one
+/// digit short of telling every float apart: 15 or 16 digits of an `f64`, 6 to 8 of an `f32`,
+/// fewer of a subnormal value. Half the distance to the next float, scaled likewise, is less
+/// than a half. So at most one of the whole numbers around the value rounds to the float, and
+/// it is the shortest decimal; where neither does, the closest decimal with one digit more is.
+#[inline(always)]
+fn shortest<const FRACTION: u32>(significand: u64, scale: i32, close: bool) -> Decimal {
+    if close {
+        return shortest_of_a_power_of_two::<FRACTION>(scale);
+    }
+    let power = power_of_ten(scale, false);
+    let shift = u32::from(SHIFTS[size((scale - LOWEST_SCALE).cast_unsigned())]);
+    let (high, low) = scaling(power);
     // A boundary belongs to the value when its significand is even.
-    let odd = significand & 1;
-    let four = 4 * significand;
-    // floor(log10(2^scale)), or floor(log10(3/4 * 2^scale)) for the closer boundary.
-    let k = (scale * 1_262_611 - if close { 524_031 } else { 0 }) >> 22;
-    // scale + floor(log2(10^-k)) + 1, which is 1 to 4.
-    let shift = scale + ((-k * 1_741_647) >> 19) + 1;
-    let (high, low) = if k <= 0 {
-        POWERS_OF_TEN[ZERO_POWER + size(k.unsigned_abs())]
+    let even = 1 - (significand & 1);
+    // The whole part, the fraction in units of 2^-64, and half the distance to the next float
+    // in the same units.
+    let (whole, fraction, half, offsets) = if FRACTION == 23 {
+        // The higher half of the power is enough for 24 bits, and 32 bits of the fraction for
+        // the comparisons, as every `f32` shows.
+        let product = high_product(high, (significand << 33) >> shift);
+        (product >> 32, product << 32, ((high >> 32 >> shift) + even) << 32, &SHORT_OFFSETS)
     } else {
-        POWERS_OF_TEN[ZERO_POWER - size(k.unsigned_abs())]
+        let scaled = (significand << 10) >> shift;
+        // The highest 128 bits of a product of 192. The sum does not overflow.
+        let product = u128::from(scaled) * u128::from(high) + u128::from(high_product(scaled, low));
+        let (top, bottom) = ((product >> 64) as u64, product as u64);
+        (top >> 9, top << 55 | bottom >> 9, (high >> shift) + even, &OFFSETS)
     };
-    // The product with the power of ten. A lost fraction is kept in the lowest bit.
-    let scaled = |quarter: u64| {
-        let quarter = u128::from(quarter << shift);
-        let product = quarter * u128::from(high) + ((quarter * u128::from(low)) >> 64);
-        (product >> 64) as u64 | u64::from(product as u64 > 1)
-    };
-    let value = scaled(four);
-    let lower = scaled(four - 2 + u64::from(close)) + odd;
-    let upper = scaled(four + 2) - odd;
-    let whole = value / 4;
-    let tens = whole / 10;
-    if whole >= 10 {
-        let below = lower <= 40 * tens;
-        let above = 40 * tens + 40 <= upper;
-        if below != above {
-            return Decimal::new(tens + u64::from(above), k + 1, 0);
-        }
-    }
-    let below = lower <= 4 * whole;
-    let above = 4 * whole + 4 <= upper;
-    if !APART {
-        if below != above {
-            return Decimal::new(whole + u64::from(above), k, 0);
-        }
-        // Both or neither are inside: take the closer one, and the upper one from the middle
-        // on, as the standard formatter does.
-        return Decimal::new(whole + u64::from(value >= 4 * whole + 2), k, 0);
-    }
-    let up = if below != above { above } else { value >= 4 * whole + 2 };
-    // The last digit of the one taken. Going up from nine carries into the others.
-    let last = whole - 10 * tens + u64::from(up);
-    let carry = u64::from(last == 10);
-    Decimal::new(tens + carry, k + 1, (last - 10 * carry).to_le_bytes()[0])
+    // The whole number above rounds to the float when the fraction and the half reach one.
+    // The one below does when the fraction is less than the half. As the half is below 2^63,
+    // neither does exactly when the sum, without what it carries, is twice the half or more.
+    let (sum, above) = fraction.overflowing_add(half);
+    let digit = fraction.wrapping_add(offsets[usize::from((fraction >> 60).to_le_bytes()[0])]) >> 60;
+    Decimal::new(whole + u64::from(above), power + 1, pick(sum >= half << 1, digit, 0))
+}
+
+/// The shortest decimal which rounds to `2^FRACTION * 2^scale`, whose next float below is half
+/// as far away as the next one above. The product with a power of two is a shift.
+#[inline(never)]
+fn shortest_of_a_power_of_two<const FRACTION: u32>(scale: i32) -> Decimal {
+    let power = power_of_ten(scale, true);
+    // -2 to 1.
+    let shift = binary_shift(scale, power + 1);
+    // The higher half of the power is enough: the bits below it change no text, as every power
+    // of two of both widths shows.
+    let (high, _) = scaling(power);
+    let fraction = high << (shift + FRACTION.cast_signed()).cast_unsigned();
+    // Half the distance to the float above, and a quarter of it to the float below.
+    let half = high >> (1 - shift).cast_unsigned();
+    let above = half > !fraction;
+    let below = half >> 1 > fraction;
+    let whole = (half >> (63 - FRACTION)) + u64::from(above);
+    // The closest digit, the upper one from the middle on, and no lower than the first one
+    // above the boundary below.
+    let digit = ((u128::from(fraction) * 10 + (1 << 63)) >> 64) as u64;
+    let least = high_product(fraction.wrapping_sub(half >> 1), 10) + 1;
+    Decimal::new(whole, power + 1, if above | below { 0 } else { digit.max(least) })
 }
 
 #[cfg(test)]
@@ -668,6 +760,73 @@ mod tests {
             // Subnormal values, which have fewer digits.
             check(f64::from_bits(bits >> 12 >> (bits % 52)));
             check(f32::from_bits(u32::try_from(bits >> 41 >> (bits % 23)).unwrap_or(0)));
+        }
+        // An odd number over a power of two is a decimal which ends in 25 or 75. Where it has
+        // two digits more than the shorter candidate, the digit after that candidate lies in
+        // the middle of two, and the standard formatter writes the upper one.
+        for power in 2..=24u32 {
+            let five = 5u128.pow(power);
+            for digits in [16u32, 17] {
+                let least = u64::try_from(10u128.pow(digits) / five).unwrap_or(u64::MAX);
+                let most = u64::try_from(10u128.pow(digits + 1) / five).unwrap_or(u64::MAX).min(1 << 53);
+                if most < least + 2 {
+                    continue;
+                }
+                for _ in 0..200 {
+                    let odd = (least + random() % (most - least)) | 1;
+                    check(odd as f64 / (1u64 << power) as f64);
+                }
+            }
+        }
+        // The same of an `f32`, and three of the ten whose digit needs the boundary which
+        // [`SHORT_OFFSETS`] moves.
+        for bits in [0x3b90_0000u32, 0x4000_4000, 0x7027_0c00, 0x71d0_cf00, 0x7382_8160] {
+            check(f32::from_bits(bits));
+            check(-f32::from_bits(bits));
+        }
+    }
+
+    /// The table holds each power rounded down. The sum is that of the table of the source,
+    /// which exact integer arithmetic gives too.
+    #[test]
+    fn float_text_powers_of_ten_are_rounded_down() {
+        assert_eq!(usize::try_from(292 + 1).ok(), Some(ZERO_POWER));
+        assert_eq!(scaling(-1), (1 << 63, 0), "10^0");
+        assert_eq!(scaling(0), (0xcccc_cccc_cccc_cccc, 0xcccc_cccc_cccc_cccc), "10^-1");
+        assert_eq!(scaling(292), (0xcc5f_c196_fefd_7d0c, 0x1e53_ed49_a962_72c8), "10^-293");
+        assert_eq!(scaling(-28), (0xcecb_8f27_f420_0f3a, 0), "10^27");
+        assert_eq!(scaling(-29), (0x813f_3978_f894_0984, 0x4000_0000_0000_0000), "10^28");
+        assert_eq!(scaling(-324), (0xfcf6_2c1d_ee38_2c42, 0x4672_9e03_dd9e_d7b5), "10^323");
+        let sum = POWERS_OF_TEN.iter().fold(0u64, |sum, &(high, low)| {
+            ((sum ^ high).wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(low)).rotate_left(7)
+        });
+        assert_eq!(sum, 0xd4e7_87d0_cc64_30ce);
+    }
+
+    /// The offsets are their formula at every fraction: the fraction times ten, rounded, the
+    /// upper digit from the middle on.
+    #[test]
+    fn float_text_offsets_round_to_the_closest_digit() {
+        let digit = |fraction: u64| (fraction.wrapping_add(OFFSETS[usize::from((fraction >> 60).to_le_bytes()[0])])) >> 60;
+        let rounded = |fraction: u64| u64::try_from((u128::from(fraction) * 10 + (1 << 63) + 6) >> 64).unwrap_or(u64::MAX);
+        let mut state = 0x853c_49e6_748f_ea9bu64;
+        let mut fractions = vec![0, 1, u64::MAX];
+        for nibble in 0..16u64 {
+            fractions.extend([nibble << 60, (nibble << 60) + 1, (nibble << 60 | (1 << 60) - 1)]);
+        }
+        for boundary in 0..10u128 {
+            // The first fraction of each digit, and those around it.
+            let first = u64::try_from((((2 * boundary + 1) << 64) + 19) / 20).unwrap_or(u64::MAX);
+            fractions.extend([first - 2, first - 1, first, first + 1]);
+        }
+        for _ in 0..100_000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            fractions.push(state);
+        }
+        for fraction in fractions {
+            assert_eq!(digit(fraction), rounded(fraction), "{fraction:#x}");
         }
     }
 
