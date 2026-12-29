@@ -13,9 +13,10 @@ next call tries again. The digest, cipher and KDF objects are constant and may
 be shared.
 
 HMAC keeps a context instead, because naming the inner digest also costs a
-lookup. It holds an empty key and is only copied. Each copy gets its own key, and
-OpenSSL wipes that copy when it is freed. It has a key so that only an
-initialized context is copied. Copies were also compared on OpenSSL 3.0.22.
+lookup. It holds 32 zero bytes as its key and is only copied. Each copy gets its
+own key, and OpenSSL wipes that copy when it is freed. It has a key so that only
+an initialized context is copied, and one of this length because a strict FIPS
+provider rejects short keys. Copies were also compared on OpenSSL 3.0.22.
 
 Private and public keys use isolated providers by contract and are unchanged.
 

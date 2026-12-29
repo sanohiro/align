@@ -106,8 +106,8 @@ all-or-nothing shape. Plus the `constant_time_equal` self-host (branchless, no e
 `crypto.random` over the OS CSPRNG. Argon2 params struct.
 
 Each default-provider algorithm is fetched by name on its first use and then kept until the process
-ends. A fetched object is constant and shared by all threads; contexts, keys and data never outlive
-a call. The isolated providers of private and public keys are not part of this.
+ends. A fetched object is constant and shared by all threads. HMAC also keeps one context with a public
+key, which is only copied. Keys and data of a caller never outlive a one-shot call. The isolated providers of private and public keys are not part of this.
 
 ## Slice breakdown
 

@@ -21030,8 +21030,8 @@ impl OsslParam {
     }
 }
 
-/// A context for HMAC-SHA-256 with an empty key. It is only copied, and each copy gets its own key,
-/// so it never holds a secret.
+/// A context for HMAC-SHA-256 with a public key. It is only copied, and each copy gets its own key,
+/// so it never holds a secret. A strict FIPS provider rejects keys shorter than 14 bytes.
 fn hmac_sha256_engine() -> *mut c_void {
     static ENGINE: Engine = Engine::new();
     ENGINE.get(
@@ -21043,7 +21043,7 @@ fn hmac_sha256_engine() -> *mut c_void {
             let ctx = EVP_MAC_CTX_new(mac);
             EVP_MAC_free(mac);
             let params = [OsslParam::utf8(c"digest", c"SHA256"), OsslParam::end()];
-            if !ctx.is_null() && EVP_MAC_init(ctx, b"".as_ptr(), 0, params.as_ptr()) != 1 {
+            if !ctx.is_null() && EVP_MAC_init(ctx, [0_u8; 32].as_ptr(), 32, params.as_ptr()) != 1 {
                 EVP_MAC_CTX_free(ctx);
                 return core::ptr::null_mut();
             }
