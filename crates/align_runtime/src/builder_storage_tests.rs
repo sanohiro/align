@@ -772,3 +772,30 @@ fn json_scalar_array_is_a_loop_over_single_values() {
         }
     }
 }
+
+/// Plan 428: the count of the digits of an integer is the length of its decimal text: for zero,
+/// at every power of ten and of two, beside each, and for numbers of every length in bits.
+#[test]
+fn decimal_digits_counts_the_digits_of_the_text() {
+    let mut numbers = vec![0, u64::MAX];
+    let mut power = 1_u64;
+    loop {
+        numbers.extend([power - 1, power, power + 1]);
+        let Some(next) = power.checked_mul(10) else { break };
+        power = next;
+    }
+    for bit in 0..64 {
+        numbers.extend([(1_u64 << bit) - 1, 1 << bit, (1 << bit) + 1]);
+    }
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    for _ in 0..200_000 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        numbers.push(state >> (state % 64));
+    }
+    assert!(numbers.len() > 200_250);
+    for n in numbers {
+        assert_eq!(decimal_digits(n), n.to_string().len(), "{n}");
+    }
+}

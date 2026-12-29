@@ -3613,10 +3613,28 @@ fn builder_push_u64(buf: &mut BuilderBuf, v: u64) {
     buf.push_decimal(false, v);
 }
 
-/// The number of decimal digits of `n`.
+/// The number of decimal digits of `n`, found without a branch: the length in bits gives the
+/// count or one less, and the power of ten of that many digits decides.
 #[inline(always)]
 fn decimal_digits(n: u64) -> usize {
-    n.checked_ilog10().map_or(1, |log| usize::try_from(log).unwrap_or(0) + 1)
+    /// `10^digits`, the least number of one digit more. Zero stands for `10^0`, which gives
+    /// the number zero its digit.
+    const LEAST: [u64; 20] = {
+        let mut least = [0; 20];
+        let (mut digits, mut power) = (1, 10u64);
+        while digits < 20 {
+            least[digits] = power;
+            power = power.wrapping_mul(10);
+            digits += 1;
+        }
+        least
+    };
+    // With its lowest bit set a number is never zero, which some targets count the leading
+    // zeros of with a case of its own; the length of every other number stays what it is.
+    let bits = u64::BITS - (n | 1).leading_zeros();
+    // 1233 / 4096 is the logarithm of two, close enough for 64 bits.
+    let digits = usize::from(((bits * 1233) >> 12).to_le_bytes()[0]);
+    digits + usize::from(n >= LEAST[digits])
 }
 
 /// Numbers below this have at most sixteen digits, which are two words.
@@ -4055,7 +4073,8 @@ unsafe fn json_push_integers<const N: usize, const SIGNED: bool>(buf: &mut Build
                 if magnitude >= DECIMAL_WORDS_END || free <= DECIMAL_WORDS_ROOM {
                     return 0;
                 }
-                let digits = decimal_digits(magnitude);
+                // A byte has three digits at most, which two comparisons count.
+                let digits = if N == 1 { 1 + usize::from(magnitude >= 10) + usize::from(magnitude >= 100) } else { decimal_digits(magnitude) };
                 out.cast::<[u8; 2]>().write(*b",-");
                 write_decimal_words(out.add(1 + usize::from(negative)), digits, magnitude);
                 1 + usize::from(negative) + digits
