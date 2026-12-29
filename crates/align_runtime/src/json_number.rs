@@ -256,7 +256,8 @@ mod tests {
             "e-325", "e400", "e-400", "e0000000000000000000005", "e-00", "e99999999", "e100000000", "e-100000001", "e99999999999999999999",
             "e-99999999999999999999", "e1.5", "e5e5",
         ];
-        let after = ["", "", ",", " ", "]", "}", "x", "-", "\"", "\n1"];
+        // Also bytes above ASCII, which the eight bytes examined after the point may hold.
+        let after = ["", "", ",", " ", "]", "}", "x", "-", "\"", "\n1", "é", "０１２", "\u{b0}\u{b9}\u{b3}\u{b2}"];
         let mut accepted = 0;
         let mut long = 0;
         // Values between two neighbours of either width, and the ends of the finite range.
@@ -296,7 +297,9 @@ mod tests {
                 assert_eq!(wide.map(|read| read.0), span.parse::<f64>().ok().map(f64::to_bits), "{round} {text}");
                 assert_eq!(narrow.map(|read| read.0), span.parse::<f32>().ok().map(f32::to_bits), "{round} {text}");
                 accepted += 1;
-                long += usize::from(span.bytes().filter(u8::is_ascii_digit).count() > 19);
+                // The digits of the significand decide; those of the exponent do not count.
+                let significand = span.split(['e', 'E']).next().unwrap_or(span);
+                long += usize::from(significand.bytes().filter(u8::is_ascii_digit).count() > 19);
             }
         }
         // Both the numbers read in one pass and those read again are well represented.

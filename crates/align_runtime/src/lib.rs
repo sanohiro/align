@@ -5142,8 +5142,8 @@ fn field_width(d: &JsonField, kind: i32) -> Option<i64> {
 }
 
 /// Write one field's parsed value from `p` into `dst` (which addresses `width` writable bytes) per
-/// its `kind`/`width`/sign — the per-kind dispatch of [`json_decode_row`] and
-/// [`decode_union_value`]. `dst` is the payload slot (the field
+/// its `kind`/`width`/sign — the per-kind dispatch of [`json_decode_row`],
+/// [`decode_union_value`] and [`align_rt_json_decode_scalar`]. `dst` is the payload slot (the field
 /// itself for a required field, or the `Option`'s payload slot for an optional one). Returns `None`
 /// on a type mismatch / malformed value / null nested sub-table.
 ///
@@ -35735,7 +35735,8 @@ mod tests {
 
         // Not a valid JSON number: a lone `-`, a leading `.`, a dangling fraction (`1.`) or
         // exponent (`1e`, `1e+`) — each consumes nothing and fails, in BOTH `skip_number` and
-        // `number` (so the two agree on the accepted language, the point of sharing `number_span`).
+        // `number` (the two agree on the accepted language, which
+        // `json_number_one_pass_matches_span_then_round` holds over many more texts).
         for bad in ["-", ".5", "x", "1.", "1e", "1e+"] {
             let mut p = JsonParser { src: bad.as_bytes(), pos: 0, arena: core::ptr::null_mut() };
             assert_eq!(p.skip_number(), None, "{bad:?} is not a JSON number");
