@@ -20484,6 +20484,8 @@ std::thread_local! {
     static ESCAPE_TERMINAL_PROBE_TEST: std::cell::Cell<(bool, usize, usize)> =
         const { std::cell::Cell::new((false, 0, 0)) };
     // Legacy retained inputs and actual empty/completed input retirements, isolated per owner.
+    // The most completion facts that one block handed to its successors.
+    static ESCAPE_EXPRESSION_FACTS_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ESCAPE_REPLAY_RETIREMENT_TEST: std::cell::Cell<(bool, usize, usize)> =
         const { std::cell::Cell::new((false, 0, 0)) };
 }
@@ -20497,6 +20499,10 @@ struct EscapeFlowCfg<'a> {
     /// Syntax order for the one-shot diagnostic replay. Block ids reflect graph construction
     /// (a loop exit can be allocated before its body), so they are not a source-order traversal.
     replay_order: Vec<(EscapeFlowBlockId, usize)>,
+    /// Started expressions whose statement is still open, in syntax order.
+    open_expressions: Vec<usize>,
+    /// The expressions of every closed statement. `ExpressionsEnd` names a range of it.
+    ended_expressions: Vec<usize>,
 }
 
 struct EscapeFlowBlock<'a> {
@@ -20532,6 +20538,10 @@ enum EscapeFlowOp<'a> {
     Stmt(&'a Stmt, u32),
     /// Clear a prior loop iteration's fact before this exact expression starts evaluating.
     ExpressionStart(usize),
+    /// Drop the facts of expressions whose statement is complete. An enclosing expression reads
+    /// the values of nested blocks, never their statements, and a break value has moved to its
+    /// loop. Without this every later block would clone and join the facts of the whole function.
+    ExpressionsEnd(std::ops::Range<usize>),
     /// Publish the expression's four completion facts after every eager child and call action.
     ExpressionComplete(&'a Expr, u32),
     /// Snapshot one accepted, reachable break before joining its enclosing loop's exit.
@@ -20617,7 +20627,12 @@ enum EscapeWalkItem<'a> {
     ExprExit(&'a Expr, u32),
     Block(&'a Block, u32),
     Stmt(&'a Stmt, u32),
-    StmtExit(&'a Stmt, u32),
+    StmtExit {
+        statement: &'a Stmt,
+        depth: u32,
+        /// The number of open expressions before this statement.
+        outer: usize,
+    },
     Op(EscapeFlowOp<'a>),
     ArenaDone {
         block: &'a Block,
@@ -20689,6 +20704,8 @@ impl<'a> EscapeFlowCfg<'a> {
                 successors: Vec::new(),
             }],
             replay_order: Vec::new(),
+            open_expressions: Vec::new(),
+            ended_expressions: Vec::new(),
         }
     }
 
@@ -20787,7 +20804,8 @@ struct EscapeCheck<'a> {
     /// Block currently receiving lowered escape operations.
     flow_current: EscapeFlowBlockId,
     /// CFG exit block for each active loop, innermost last.
-    loop_exit_blocks: Vec<(EscapeFlowBlockId, &'a Expr)>,
+    /// Exit block, loop expression and the number of open expressions around the loop body.
+    loop_exit_blocks: Vec<(EscapeFlowBlockId, &'a Expr, usize)>,
     /// Direct expression children collected by the exhaustive operand match. The outer walk drains
     /// them onto its explicit worklist; recursive-looking calls made while this flag is set only
     /// append here and return immediately.
@@ -21266,6 +21284,16 @@ impl<'a> EscapeCheck<'a> {
         self.flow.replay_order.push((self.flow_current, index));
     }
 
+    /// Close the statement which opened every expression after the first `outer` ones.
+    fn end_expressions(&mut self, outer: usize) {
+        let start = self.flow.ended_expressions.len();
+        self.flow.ended_expressions.extend(self.flow.open_expressions.drain(outer..));
+        let end = self.flow.ended_expressions.len();
+        if start != end {
+            self.push_flow_op(EscapeFlowOp::ExpressionsEnd(start..end));
+        }
+    }
+
     /// Run the finite may-state worklist, then replay each reachable block once with its fixed input
     /// to emit diagnostics. The probe pass also derives idempotent cleanup metadata, but sends its
     /// diagnostics to a sink so loop iterations cannot duplicate user-facing errors.
@@ -21312,6 +21340,10 @@ impl<'a> EscapeCheck<'a> {
             for op in ops {
                 self.apply_flow_op(op, &mut state, storage_provenance);
             }
+            #[cfg(test)]
+            ESCAPE_EXPRESSION_FACTS_TEST.with(|most| {
+                most.set(most.get().max(state.completed_expressions.values.len()));
+            });
             for (index, &successor) in successors.iter().enumerate() {
                 let changed = EscapeState::merge_input(
                     &mut inputs[successor], &mut state, index + 1 == successors.len(),
@@ -23423,6 +23455,12 @@ impl<'a> EscapeCheck<'a> {
                     .retain(|(call, _), _| *call != expression);
                 self.state.callable_capture_snapshots.remove(&expression);
                 self.state.storage_callable_snapshots.remove(&expression);
+            }
+            EscapeFlowOp::ExpressionsEnd(range) => {
+                for key in &self.flow.ended_expressions[range] {
+                    self.state.completed_expressions.remove(key);
+                    self.state.storage_completed_expressions.remove(key);
+                }
             }
             EscapeFlowOp::ExpressionComplete(expression, depth) => {
                 let key = Self::expr_key(expression);
@@ -26977,7 +27015,9 @@ impl<'a> EscapeCheck<'a> {
                         self.allocation_region_by_expr
                             .insert(Self::expr_key(expression), region);
                     }
-                    self.push_flow_op(EscapeFlowOp::ExpressionStart(Self::expr_key(expression)));
+                    let key = Self::expr_key(expression);
+                    self.flow.open_expressions.push(key);
+                    self.push_flow_op(EscapeFlowOp::ExpressionStart(key));
                     match &expression.kind {
                         ExprKind::Arena(block) => {
                             let inner = depth + 1;
@@ -27015,7 +27055,7 @@ impl<'a> EscapeCheck<'a> {
                             let exit = self.flow.new_block();
                             self.flow.add_edge(before, head);
                             self.flow_current = head;
-                            self.loop_exit_blocks.push((exit, expression));
+                            self.loop_exit_blocks.push((exit, expression, self.flow.open_expressions.len()));
                             work.push(EscapeWalkItem::ExprExit(expression, depth));
                             work.push(EscapeWalkItem::LoopDone { body, head, exit });
                             work.push(EscapeWalkItem::Block(body, depth));
@@ -27312,7 +27352,11 @@ impl<'a> EscapeCheck<'a> {
                     );
                 }
                 EscapeWalkItem::Stmt(statement, depth) => {
-                    work.push(EscapeWalkItem::StmtExit(statement, depth));
+                    work.push(EscapeWalkItem::StmtExit {
+                        statement,
+                        depth,
+                        outer: self.flow.open_expressions.len(),
+                    });
                     match statement {
                         Stmt::Let { init, .. }
                         | Stmt::LetTuple { init, .. } => {
@@ -27342,12 +27386,12 @@ impl<'a> EscapeCheck<'a> {
                         }
                     }
                 }
-                EscapeWalkItem::StmtExit(statement, depth) => {
+                EscapeWalkItem::StmtExit { statement, depth, outer } => {
                     self.push_flow_op(EscapeFlowOp::Stmt(statement, depth));
                     if let Stmt::Break { accepted, value } = statement {
                         let break_block = self.flow_current;
                         if *accepted
-                            && let Some((exit, expression)) =
+                            && let Some((exit, expression, body)) =
                                 self.loop_exit_blocks.last().copied()
                         {
                             if let Some(value) = value {
@@ -27356,6 +27400,13 @@ impl<'a> EscapeCheck<'a> {
                                     value,
                                 });
                             }
+                            // This path leaves every open statement of the loop body.
+                            self.end_expressions(outer);
+                            let start = self.flow.ended_expressions.len();
+                            self.flow.ended_expressions
+                                .extend_from_slice(&self.flow.open_expressions[body..]);
+                            let end = self.flow.ended_expressions.len();
+                            self.push_flow_op(EscapeFlowOp::ExpressionsEnd(start..end));
                             self.flow.add_edge(break_block, exit);
                         }
                         // Retain unreachable syntax for diagnostics without letting it mutate the
@@ -27364,6 +27415,7 @@ impl<'a> EscapeCheck<'a> {
                     } else if matches!(statement, Stmt::Return(_)) {
                         self.flow_current = self.flow.new_block();
                     }
+                    self.end_expressions(outer);
                 }
                 EscapeWalkItem::Op(op) => self.push_flow_op(op),
                 EscapeWalkItem::ArenaDone {
@@ -87273,6 +87325,21 @@ fn main() -> i32 = 0
         assert!(inputs.iter().all(Option::is_none));
         drop(retained);
         assert_eq!(counts(), [0; 5], "the separate saved owner releases the shared payload last");
+    }
+
+    #[test]
+    fn escape_facts_of_a_finished_statement_leave_the_state() {
+        let facts = |statements: usize| {
+            ESCAPE_EXPRESSION_FACTS_TEST.with(|most| most.set(0));
+            let body = "  n = if n > 3 { n - 1 } else { n + 2 }\n  loop { if n > 9 { break }\n    n = n + 1 }\n"
+                .repeat(statements);
+            let (_, diags) = check(&format!("fn run(start: i64) -> i64 {{\n  mut n := start\n{body}  return n\n}}\nfn main() {{ print(run(1)) }}\n"));
+            assert_eq!(diags.error_count(), 0, "{:?}", diags.iter().collect::<Vec<_>>());
+            ESCAPE_EXPRESSION_FACTS_TEST.with(|most| most.get())
+        };
+        let one = facts(1);
+        assert!(one > 0);
+        assert_eq!(facts(20), one);
     }
 
     #[test]
