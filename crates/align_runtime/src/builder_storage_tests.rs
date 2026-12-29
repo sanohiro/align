@@ -505,3 +505,58 @@ fn json_integer_fields_are_read_at_their_width() {
         }
     }
 }
+
+/// Plan 425: a float is written with room after it where the builder has that room, and as
+/// exactly its text where it has not. Nothing is written after the storage or the limit.
+#[test]
+fn builder_writes_a_float_in_any_room() {
+    let size = |n: usize| i64::try_from(n).unwrap_or(0);
+    let canonical = |mut text: String| {
+        if !text.contains(['.', 'n', 'N']) {
+            text.push_str(".0");
+        }
+        text.into_bytes()
+    };
+    let doubles = [
+        0.0, -0.0, 1.0, -7.0, 0.5, -123.456, 1.0 / 3.0, 0.1 + 0.2, 100.0 / 3.0, 1e-7, -1.5e-10, 2.5e-17, 9_007_199_254_740_993.0,
+        1.234_567_890_123_456_7e17, 1e22, 1.7e25, f64::MAX, f64::MIN_POSITIVE, 5e-324, f64::INFINITY, f64::NEG_INFINITY, f64::NAN,
+    ];
+    let singles = [0.1_f32, -16_777_217.0, 3.402_823_5e38, 1e-45, 1.175_494_4e-38, 0.333_333_34, 7.5];
+    type Write = Box<dyn Fn(*mut Builder)>;
+    let cases = doubles
+        .iter()
+        .map(|&value| (canonical(value.to_string()), Box::new(move |b| unsafe { align_rt_builder_write_f64(b, value) }) as Write))
+        .chain(singles.iter().map(|&value| (canonical(value.to_string()), Box::new(move |b| unsafe { align_rt_builder_write_f32(b, value) }) as Write)));
+    for (expected, write) in cases {
+        let name = String::from_utf8_lossy(&expected).into_owned();
+        // After a first byte, so that the text does not begin the storage.
+        let whole = [b"<".as_slice(), &expected].concat();
+        for storage in (0..=(whole.len() + FLOAT_TEXT_ROOM + 2).min(WIDE)).rev() {
+            let mut block = Box::new(Wide([FILL; 64 + WIDE + GUARD]));
+            let b = unsafe { align_rt_builder_init_stack(block.0.as_mut_ptr(), core::ptr::null_mut(), 0, size(storage)) };
+            unsafe { align_rt_builder_write_char(b, u32::from(b'<')) };
+            write(b);
+            assert_eq!(unsafe { (*b).buf.as_slice() }, whole, "{name} in {storage}");
+            assert_eq!(unsafe { (*b).buf.borrowed }, storage >= whole.len(), "{name} in {storage}");
+            assert!(block.0[64 + storage..].iter().all(|&byte| byte == FILL), "{name} in {storage}: wrote after its room");
+            unsafe { align_rt_builder_free_stack(b) };
+        }
+        // Under a limit the text fits or nothing of it is kept, and the failure stays.
+        for limit in [whole.len() + FLOAT_TEXT_ROOM, whole.len() + 1, whole.len(), whole.len() - 1, 1] {
+            if limit > WIDE {
+                continue;
+            }
+            let mut block = Box::new(Wide([FILL; 64 + WIDE + GUARD]));
+            let b = unsafe { align_rt_json_builder_init(block.0.as_mut_ptr(), 1, size(limit), size(WIDE)) };
+            unsafe { align_rt_builder_write_char(b, u32::from(b'<')) };
+            write(b);
+            let fits = limit >= whole.len();
+            assert_eq!(unsafe { (*b).buf.failed_limit() }, !fits, "{name} under {limit}");
+            assert_eq!(unsafe { (*b).buf.as_slice() }, if fits { &whole[..] } else { &whole[..1] }, "{name} under {limit}");
+            assert!(block.0[64 + limit..].iter().all(|&byte| byte == FILL), "{name} under {limit}: wrote after its limit");
+            write(b);
+            assert_eq!(unsafe { (*b).buf.failed_limit() }, !fits || limit < whole.len() + expected.len(), "{name} under {limit}: twice");
+            unsafe { align_rt_builder_free_stack(b) };
+        }
+    }
+}

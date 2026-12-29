@@ -85,7 +85,7 @@ mod sample_permutation_tests;
 #[cfg(test)]
 mod regex_match_storage_tests;
 use buffer_storage::BufferStorage;
-use float_text::FloatText;
+use float_text::{FLOAT_TEXT_ROOM, FloatText};
 mod json_doc_encode;
 pub use json_doc_encode::align_rt_json_encode_doc;
 mod json_number;
@@ -182,9 +182,9 @@ const FLOAT_TEXT_CAPACITY: usize = 384;
 fn print_float(text: &FloatText) {
     let len = text.len();
     let mut line = [0; FLOAT_TEXT_CAPACITY];
-    assert!(len < line.len(), "float text exceeds its fixed buffer");
-    // SAFETY: the text fits, with one more byte for the newline.
-    unsafe { text.write(line.as_mut_ptr()) };
+    assert!(len + FLOAT_TEXT_ROOM < line.len(), "float text exceeds its fixed buffer");
+    // SAFETY: the text fits with its room, which also holds the newline.
+    unsafe { text.write_in_room(line.as_mut_ptr()) };
     line[len] = b'\n';
     print_line::complete(&line[..=len]);
 }
@@ -239,12 +239,14 @@ pub extern "C" fn align_rt_f64_text_len(value: f64) -> i64 {
 
 unsafe fn write_fixed_float(text: &FloatText, output: *mut u8, capacity: i64) -> i64 {
     let len = text.len();
-    if usize::try_from(capacity).is_ok_and(|capacity| len <= capacity) && !output.is_null() {
-        unsafe { text.write(output) };
-        len as i64
-    } else {
-        -1
+    let Ok(capacity) = usize::try_from(capacity) else { return -1 };
+    if len > capacity || output.is_null() {
+        return -1;
     }
+    // SAFETY: the caller provides the bytes of the text. Only those are written, whatever the
+    // capacity: what follows them belongs to the caller.
+    unsafe { text.write(output) };
+    len as i64
 }
 
 /// Write the canonical allocation-free `f32` text rendering into caller-owned storage.
@@ -3409,11 +3411,22 @@ impl BuilderBuf {
     fn push_float(&mut self, value: impl Into<FloatText>) {
         let text = value.into();
         let len = text.len();
-        if self.reserve(len) {
-            // SAFETY: `len` bytes are reserved after the current end.
-            unsafe { text.write(self.ptr.add(self.len)) };
-            self.len += len;
+        // With room after the text, its digits are written as one block which is not cut to
+        // their count. A bounded builder may have room for the text alone.
+        if self.encode_failed || self.cap - self.len < len + FLOAT_TEXT_ROOM {
+            if !self.reserve_with_slack(len, FLOAT_TEXT_ROOM) {
+                return;
+            }
+            if self.cap - self.len < len + FLOAT_TEXT_ROOM {
+                // SAFETY: `len` bytes are reserved after the current end.
+                unsafe { text.write(self.ptr.add(self.len)) };
+                self.len += len;
+                return;
+            }
         }
+        // SAFETY: the text and its room are free after the current end.
+        unsafe { text.write_in_room(self.ptr.add(self.len)) };
+        self.len += len;
     }
 
     /// The text as an allocation which the caller owns, or null for none: the buffer itself, or
@@ -30829,6 +30842,11 @@ mod tests {
             assert_eq!(&actual[1..1 + expected.len()], expected.as_bytes());
             assert_eq!(actual[0], 0xa5);
             assert!(actual[1 + expected.len()..].iter().all(|&byte| byte == 0xa5));
+            // A larger capacity is a bound and no room: the bytes after the text stay.
+            actual.fill(0xa5);
+            assert_eq!(write(value, actual[1..].as_mut_ptr(), length + 64), length, "{expected}");
+            assert_eq!(&actual[1..1 + expected.len()], expected.as_bytes());
+            assert!(actual[1 + expected.len()..].iter().all(|&byte| byte == 0xa5), "{expected}: wrote after the text");
 
             for capacity in [-1, 0, length - 1] {
                 actual.fill(0xa5);
