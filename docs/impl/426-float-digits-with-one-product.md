@@ -1,7 +1,7 @@
 # Find the digits of a float with one product
 
 After [plan 425](425-float-digits-in-one-block.md) a float with digits after the point took
-14 to 19 ns to write on AArch64, and more than half of that found the digits. The search
+13 to 22 ns to write on AArch64, and about half of that found the digits. The search
 was Schubfach: it scaled the value and both boundaries of its rounding interval, three
 products of 64 by 128 bits, divided by ten, and chose between the shorter and the longer
 decimal with a branch. A value with random digits takes that branch at random, 26 % of the
@@ -74,47 +74,55 @@ so that no branch can be learned. Nanoseconds for a value.
 
 | Values | `f64` before | after | `f32` before | after |
 | --- | ---: | ---: | ---: | ---: |
-| n / 7 | 16.8 | 9.4 | 16.2 | 8.4 |
-| Two decimals | 14.4 | 9.6 | 12.1 | 8.5 |
-| n + 0.5 | 16.9 | 9.2 | 11.8 | 8.0 |
-| Integers | 4.2 | 4.3 | 3.5 | 3.5 |
-| Random digits, below one | 19.0 | 8.7 | 17.9 | 7.8 |
-| Random digits and signs | 18.4 | 8.7 | 17.0 | 7.8 |
-| Integers and fractions mixed | 19.2 | 11.0 | 18.4 | 10.4 |
-| About 10^-10 | 19.0 | 8.7 | 11.2 | 7.8 |
-| About 10^26 | 15.1 | 8.7 | 11.4 | 7.8 |
+| n / 7 | 18.6 | 12.0 | 18.2 | 11.0 |
+| Two decimals | 16.3 | 12.1 | 14.1 | 10.8 |
+| n + 0.5 | 18.7 | 11.8 | 13.8 | 10.4 |
+| Integers | 7.2 | 7.2 | 6.1 | 6.1 |
+| Random digits, below one | 20.7 | 11.3 | 19.4 | 10.0 |
+| Random digits and signs | 20.3 | 11.3 | 18.7 | 10.2 |
+| Integers and fractions mixed | 21.2 | 13.1 | 20.2 | 12.7 |
+| About 10^-10 | 20.7 | 11.3 | 13.4 | 10.1 |
+| About 10^26 | 22.0 | 16.5 | 19.2 | 15.3 |
 
 The writer of the other targets, forced on the same machine:
 
 | Values | `f64` before | after | `f32` before | after |
 | --- | ---: | ---: | ---: | ---: |
-| n / 7 | 16.0 | 14.6 | 18.1 | 13.6 |
-| Two decimals | 23.6 | 22.6 | 18.9 | 17.1 |
-| n + 0.5 | 25.3 | 24.7 | 18.8 | 17.1 |
-| Integers | 4.3 | 4.3 | 3.6 | 3.7 |
-| Random digits, below one | 16.1 | 10.2 | 18.6 | 9.7 |
-| Random digits and signs | 18.4 | 10.5 | 16.8 | 9.0 |
-| Integers and fractions mixed | 18.9 | 14.2 | 19.3 | 12.9 |
-| About 10^-10 | 24.5 | 24.5 | 22.3 | 20.1 |
-| About 10^26 | 13.0 | 8.5 | 10.8 | 8.2 |
+| n / 7 | 26.0 | 26.0 | 25.7 | 23.0 |
+| Two decimals | 28.0 | 27.4 | 23.8 | 21.9 |
+| n + 0.5 | 31.5 | 31.1 | 24.8 | 22.4 |
+| Integers | 7.9 | 7.9 | 6.8 | 6.8 |
+| Random digits, below one | 26.9 | 23.4 | 24.1 | 22.7 |
+| Random digits and signs | 27.9 | 26.4 | 24.0 | 21.2 |
+| Integers and fractions mixed | 27.4 | 24.7 | 24.5 | 22.8 |
+| About 10^-10 | 38.0 | 38.7 | 33.4 | 32.4 |
+| About 10^26 | 26.4 | 25.7 | 22.1 | 21.4 |
 
-Its short decimals are still held back by the divisions which remove their zeros, which is
-the block for x86-64 that the loop handoff carries. Compiled for x86-64 and run under
-emulation, where times are no measurement, the same binary was faster for every kind of
-value, from 26 to 19 ns for n / 7 and from 31 to 16 ns for random digits.
+That writer gains little: what it does with the digits, the divisions which remove their
+zeros and split them at the point, costs more than finding them, and is the block for
+x86-64 that the loop handoff carries. Compiled for x86-64 and run under emulation, where
+times are no measurement, it gave the same texts.
+
+Both tables, and the variants below, were first measured into a buffer which the compiler
+could see was never read. It left the stores out of both versions, and for an integer the
+digits as well, so a value seemed to take 4 to 19 ns before and 4 to 11 after, and the other
+writer seemed to gain up to 9 ns. The numbers here are from the same harness with the buffer
+read afterwards; the times of `json.encode` above never depended on it.
 
 Variants which were measured and are not in the plan, in nanoseconds for a value:
 
 | Variant | Result |
 | --- | --- |
-| A branch on whether there is a last digit, as before | 1.7 faster where every value takes it the same way, 2.4 to 4 slower where the digits are random. A select costs the same for every input. |
-| The search out of line, its result in two registers | 0.8 slower, and 2 to 4 % in `json.encode`. Integers gain nothing from it. |
-| The shift computed from the decimal exponent | 0.4 slower. |
-| Two comparisons in place of the one with twice the half | 0.2 slower. |
-| The source's second table, the power by the exponent of an `f32`, 2,048 bytes | 0.3 faster for an `f32` and nothing for an `f64`. Not taken for that. |
+| A branch on whether there is a last digit, as before | Within 0.3 where no value repeats, and 0.4 to 0.8 slower for a thousand values which do. A select costs the same for every input. |
+| The search out of line, its result in two registers | 0.1 to 0.3 slower, and 2 to 4 % in `json.encode`. Integers gain nothing from it. |
+| The shift computed from the decimal exponent | 0.2 to 0.5 slower. |
+| Two comparisons in place of the one with twice the half | Within 0.3, slower more often than not. |
+| The source's second table, the power by the exponent of an `f32`, 2,048 bytes | 0.3 to 0.6 faster for an `f32` and nothing for an `f64`. Not in this plan; it is a trial of its own, to be decided on `json.encode` of `f32`. |
 
 Mutation of the search, its tables and both writers' use of the result: 39 changes, 36
-found by the owners. The three which were not change nothing: the two constants of the
-logarithms give the same exponents with their last digit one lower over all 2,048 binary
-exponents, and the lower half of the power changes no text of a power of two, where it has
-since been left out.
+found by the owners. The three which were not change no text. With their last digit one
+lower, the two constants of the logarithms give the same shift over all 2,048 binary
+exponents and the same decimal exponent for every value which is no power of two; for 2^-798
+and 2^853 the exponent is one higher and the digits are cut one place earlier, which is the
+same number and the same text. The lower half of the power changes no text of a power of
+two, where it has since been left out.

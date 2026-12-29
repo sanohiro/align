@@ -790,7 +790,7 @@ mod tests {
     /// which exact integer arithmetic gives too.
     #[test]
     fn float_text_powers_of_ten_are_rounded_down() {
-        assert_eq!(usize::try_from(292 + 1).ok(), Some(ZERO_POWER));
+        assert_eq!(scaling(-1), POWERS_OF_TEN[ZERO_POWER], "the place of 10^0");
         assert_eq!(scaling(-1), (1 << 63, 0), "10^0");
         assert_eq!(scaling(0), (0xcccc_cccc_cccc_cccc, 0xcccc_cccc_cccc_cccc), "10^-1");
         assert_eq!(scaling(292), (0xcc5f_c196_fefd_7d0c, 0x1e53_ed49_a962_72c8), "10^-293");
