@@ -1178,6 +1178,15 @@ define void @probe(ptr %from, ptr %to) {{
             ("read", format!("{KEEP}
   %part = load i64, ptr %second, align 8
   store i64 %part, ptr %to, align 8"), "getelementptr i8, ptr %from, i64 8", false),
+            ("read_into_an_overlapping_place", format!("{KEEP}
+  %w = load %Big, ptr %slot, align 8
+  %place = getelementptr i8, ptr %from, i64 8
+  store %Big %w, ptr %place, align 8"), "call void @llvm.memmove.p0.p0.i64(ptr align 8 %place, ptr align 8 %from", false),
+            ("read_without_a_way_there", format!("{KEEP}
+  ret void
+nowhere:
+  %part = load i64, ptr %second, align 8
+  store i64 %part, ptr %to, align 8"), "getelementptr i8, ptr %slot, i64 8", true),
             ("read_in_another_block", format!("{KEEP}
   br label %next
 next:

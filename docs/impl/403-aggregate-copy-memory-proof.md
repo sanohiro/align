@@ -22,7 +22,7 @@ aggregates of more than 64 bytes.
 | Region | Memory from a call with a fresh result keeps its value only up to the next call in the same block. LLVM assumes that a call cannot reach fresh memory which it was not given, but the end of an arena or task group releases it. | Another block; any call but an intrinsic in between |
 | Union | The store of a frozen tagged value stores the original value, and only the tag when nothing else is set yet. Inactive bytes in memory are never read, and in byte lanes an undefined byte stays alone. | Integer lanes ([Plan 376](376-small-tagged-values.md)), other shapes |
 | Build in place | A slot which is written in one block and then copied as a whole is replaced by the destination. | A read of the slot, any call, or any access to the destination in between; a destination not known at the first write |
-| Read the original | A slot which holds a whole copy and is only read is replaced by the source while `MemorySSA` finds no write to the source before the read. | A write to the slot, a capture, the end of the source's lifetime or region |
+| Read the original | A slot which holds a whole copy and is only read is replaced by the source while `MemorySSA` finds no write to the source before the read. A block copy out of the slot becomes a `memmove`: the slot overlapped nothing, the source may overlap the destination. | A write to the slot, a capture, the end of the source's lifetime or region |
 
 The last two steps are needed for speed, not only for size: the first version
 without them built, moved and read an inlined `Option<Rec>` through three copies

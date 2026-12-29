@@ -1285,7 +1285,9 @@ class AggregateCopies {
     MemoryLocation Source = MemoryLocation::getForSource(&Copy);
     return all_of(Uses.Accesses, [&](Instruction *I) {
       if (I == &Copy) return true;
-      if (isa<StoreInst>(I) || !Dominators.dominates(&Copy, I)) return false;
+      if (isa<StoreInst>(I) || !Dominators.isReachableFromEntry(I->getParent()) ||
+          !Dominators.dominates(&Copy, I))
+        return false;
       if (auto *Other = dyn_cast<MemTransferInst>(I))
         if (getUnderlyingObject(Other->getRawDest()) == &Slot) return false;
       if (regionMayEnd(Copy.getRawSource(), Copy, *I)) return false;
@@ -1321,7 +1323,16 @@ class AggregateCopies {
       Read.insert(Root);
       Found.push_back(std::move(R));
     }
-    for (Replacement &R : Found) replaceSlot(*R.Slot, R.Uses, *R.Copy, R.Copy->getRawSource());
+    for (Replacement &R : Found) {
+      // The slot overlapped nothing. The original may overlap what is written from it.
+      for (Instruction *I : R.Uses.Accesses)
+        if (auto *Out = dyn_cast<MemCpyInst>(I); Out && Out != R.Copy)
+          Out->setCalledFunction(Intrinsic::getOrInsertDeclaration(
+              F.getParent(), Intrinsic::memmove,
+              {Out->getRawDest()->getType(), Out->getRawSource()->getType(),
+               Out->getLength()->getType()}));
+      replaceSlot(*R.Slot, R.Uses, *R.Copy, R.Copy->getRawSource());
+    }
     if (!Found.empty()) Analyses.invalidate(F, PreservedAnalyses::none());
     return !Found.empty();
   }
