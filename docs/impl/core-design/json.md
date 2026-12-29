@@ -155,7 +155,7 @@ typed entrypoints; `null` means clean-view-only mode. The descriptor layouts (`J
 | `align_rt_json_decode_soa` | existing `arena: *mut Arena` | unchanged ABI; escaped columns materialize in the arena |
 | `align_rt_json_scan_next` | none | escaped declared strings reject; no hidden allocation |
 
-The arena allocation is exact-size, bump-only, and never individually freed. A semantic failure may
+The arena allocation is exact-size, bump-only, and never individually freed. A failure may
 leave unreachable bytes until arena exit, but publishes no partial result and preserves the first
 parser error. No hidden arena, process-global decoder state, descriptor field, persisted format, or
 second JSON representation is introduced.
@@ -209,10 +209,10 @@ This replaces earlier mixed-view exclusions and JSON transport versions below.
 `Result<array<R>, Error>` for the same closed V4 graph used by record decoding and
 embedded arrays. Every reachable owner is individually allocated, including inside
 arenas; fully owned results allow input to expire after the call, while mixed
-results retain the text lifetimes above. Empty arrays allocate nothing. Full JSON
-array syntax precedes decoded allocation; schema failure frees completed rows and
-the partial row before `Error.Code(1)`. Element views remain bounded by the array
-owner and any borrowed text. Plan188 owns root admission and cleanup; Plan193
+results retain the text lifetimes above. Empty arrays allocate nothing. Rows are
+allocated as they are read; malformed text and schema failure alike free completed
+rows and the partial row before `Error.Code(1)`. Element views remain bounded by the
+array owner and any borrowed text. Plan188 owns root admission and cleanup; Plan193
 supersedes its mixed-view exclusion and graph version. SoA/scanner stay unchanged.
 
 **Owned string-array decoding (V005).** The inferred target of `json.decode(input)`
@@ -878,8 +878,9 @@ validation), `json.token` (doc + scan cover it; no consumer), `json.field_table<
 - P1 — **the decode target grammar is a whitelist**, enforced in sema: adding a target type
   means sweeping the same machinery (`write_value`, `FieldDst`, error tags) —
   partial support that panics on exotic shapes is the bug class #295 closed; don't reopen it.
-- P2 — `json_decode_row` (array rows) and `parse_object` (every other object) must stay **observably identical**
-  (duplicate keys, escapes, number edges). Any parser change needs both paths re-fuzzed
+- P2 — `json_decode_row` (array rows) and `parse_object` (every other object) must stay
+  **observably identical** (duplicate keys, escapes, number edges). The one exception is the depth of
+  a skipped unknown value: at most 128 in `parse_object`, without a limit directly in a row. Any parser change needs both paths re-fuzzed
   (`fuzz_differential`-style oracle or the m5 corpus).
 - P3 — encode's escaping table lives in the builder path — new escapable field types must
   extend it, not inline ad-hoc escaping.

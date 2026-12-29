@@ -17759,8 +17759,8 @@ fn transpose_to_soa(
 
 /// `json.decode(input)` into a `soa<Struct>` (runway step 2) — decode the JSON array of objects
 /// **directly** into arena-allocated column-major buffers via [`Rvalue::JsonDecodeSoa`]: the runtime
-/// counts the rows (so the column offsets can be computed), allocates the columns from the enclosing
-/// arena, and fills them in one value-parse pass — no AoS intermediate, no transpose. Mirrors
+/// reads the values into columns and allocates the final ones from the enclosing arena — no AoS
+/// intermediate, no transpose. Mirrors
 /// [`lower_json_decode_struct_array`]'s Ok/Err branch. The soa columns are all primitive scalars
 /// (sema-enforced), so the result is self-contained — bound to the arena, not the input.
 fn lower_json_decode_soa(

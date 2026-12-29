@@ -357,3 +357,53 @@ fn indexed_json_record_array_grammar_and_schema_cleanup() {
         assert_eq!(align_rt_requested_live_bytes(), 0);
     }
 }
+
+/// A record of more than 64 fields marks its keys in storage which the rows share.
+#[test]
+fn json_rows_of_many_fields_check_each_row_alone() {
+    let names: Vec<String> = (0..70).map(|i| format!("f{i}")).collect();
+    let descs: Vec<JsonField> = names
+        .iter()
+        .zip(0..)
+        .map(|(name, i)| JsonField {
+            name_ptr: name.as_ptr(),
+            name_len: i64::try_from(name.len()).unwrap_or(0),
+            offset: 8 * i,
+            ..fields()[0]
+        })
+        .collect();
+    let row = |keys: &mut dyn Iterator<Item = usize>| {
+        let members: Vec<String> = keys.map(|key| format!("\"f{key}\":{key}")).collect();
+        format!("{{{}}}", members.join(","))
+    };
+    let whole = row(&mut (0..70));
+    let reversed = row(&mut (0..70).rev());
+    let short = row(&mut (0..69));
+    let repeated = row(&mut (0..70).chain([69]));
+    for (second, status) in [(&whole, 0), (&reversed, 0), (&short, 1), (&repeated, 1)] {
+        let text = format!("[{whole},{second},{whole}]");
+        let mut out = AlignStr { ptr: core::ptr::null(), len: 0 };
+        let len = i64::try_from(text.len()).expect("bounded fixture");
+        let got = unsafe {
+            align_rt_json_decode_struct_array(
+                text.as_ptr(),
+                len,
+                descs.as_ptr(),
+                70,
+                560,
+                &mut out,
+                core::ptr::null(),
+                0,
+                0,
+                core::ptr::null_mut(),
+            )
+        };
+        assert_eq!(got, status);
+        if status == 0 {
+            assert_eq!(out.len, 3);
+            let values = unsafe { core::slice::from_raw_parts(out.ptr.cast::<i64>(), 210) };
+            assert!(values.iter().zip((0..70).cycle()).all(|(value, want)| *value == want));
+            unsafe { align_rt_free(out.ptr.cast_mut()) };
+        }
+    }
+}

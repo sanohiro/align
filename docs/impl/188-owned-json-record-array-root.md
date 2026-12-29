@@ -6,6 +6,9 @@ and graph/interface versions. It admits Str at existing text positions, retains
 input/explicit-arena lifetimes separately from individually owned allocations,
 and replaces all selected graphs with V4/interface19. Fully owned results and
 all other admission, error, cleanup and numeric rules remain unchanged.
+[Plan412](412-json-rows-in-one-pass.md) supersedes the order of grammar before
+allocation, the staging and the speculation: rows are allocated as they are read,
+and malformed text releases them like a schema failure.
 
 ## Evidence and capability boundary
 

@@ -66213,9 +66213,7 @@ impl<'a, 't> Checker<'a, 't> {
                 };
             }
             // `soa<Struct>` target (the cache-optimal decode, #228): parse the JSON array of objects
-            // **directly** into a column-major `soa<Struct>` — a structural count pass discovers N,
-            // then values are written straight into their columns (no AoS intermediate, no
-            // transpose). The column buffer is arena-allocated, so this needs an `arena {}`. Fields
+            // **directly** into a column-major `soa<Struct>` (no AoS intermediate, no transpose). The column buffer is arena-allocated, so this needs an `arena {}`. Fields
             // are primitive scalars or `str`: a `str` column holds zero-copy views into the JSON
             // input, so a str-bearing soa is region-tied to BOTH the arena and the input (see
             // `region_of` / `struct_has_str`); a primitive-only soa is self-contained (arena-only).

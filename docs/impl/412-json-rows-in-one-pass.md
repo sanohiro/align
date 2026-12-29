@@ -13,17 +13,18 @@ the samples, building the index 9 % and comparing keys through it another 8 %.
 | --- | --- |
 | Rows | After the UTF-8 check, one cursor reads the rows. Each token is checked once, where it is converted or skipped. The index and the walk which counted rows are gone, and with them the limit of 4 GiB on the text. |
 | Keys | A row is compared with the exact spelling, quotes included, of the keys of the row before, one ordinal at a time. Only a key which differs is read as a string, matched by its decoded name and remembered. A declared field may appear once, whatever was remembered. |
-| Unknown values | Skipped with an explicit list of the open containers, so there is no limit of depth. |
+| Unknown values | Directly in a row they are skipped with an explicit list of the open containers, so there is no limit of depth, as before. In a declared nested record the limit of 128 stays. |
 | Accepted text | Exactly the text accepted before, with the same values. |
 | Failure | Nothing is published. A syntax error in a later row is now found after the rows before it were converted, so what they own is released, as it always was for a wrong type. The arena keeps the escaped strings of those rows until it ends, as before for a wrong type. |
-| `array<Record>` | The rows are written into the storage which the array will own. It grows by the share of the text already read, from two to eight times, and the unused part is given back. |
+| `array<Record>` | The rows are written into the storage which the array will own. It grows by the share of the text already read, from two to eight times and only twice above 64 MiB, and the unused part is given back. |
 | `soa<Record>` | The columns are staged on the heap by the same rule, because their final places depend on the number of rows, and then copied to one exact allocation in the arena. |
 | Not changed | A single object, an object in a field, `json.scan` and `json.doc`. |
 
-[Plan 187](187-indexed-json-array-grammar.md) promised internally that the complete grammar is
-checked before anything is allocated. That order was never visible in a program: the result
-of a malformed document is the same error, and it is still not published. The matrix of
-plan 187 for accepted and refused text stays the owner.
+[Plan 187](187-indexed-json-array-grammar.md) checked the complete grammar before anything was
+allocated, and the specification of owned record arrays repeated that order. A program could
+not see it: the result of a malformed document is the same error, and nothing is published.
+The specification now says that rows are allocated as they are read and released on either
+kind of failure. The matrix of plan 187 for accepted and refused text stays the owner.
 
 ## Source
 

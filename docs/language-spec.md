@@ -1286,10 +1286,10 @@ This replaces earlier mixed-view exclusions and JSON transport versions below.
 `Result<array<R>, Error>` for the same closed V4 graph used by record decoding and
 embedded arrays. Every reachable owner is individually allocated, including inside
 arenas; fully owned results allow input to expire after the call, while mixed
-results retain the text lifetimes above. Empty arrays allocate nothing. Full JSON
-array syntax precedes decoded allocation; schema failure frees completed rows and
-the partial row before `Error.Code(1)`. Element views remain bounded by the array
-owner and any borrowed text. Plan188 owns root admission and cleanup; Plan193
+results retain the text lifetimes above. Empty arrays allocate nothing. Rows are
+allocated as they are read; malformed text and schema failure alike free completed
+rows and the partial row before `Error.Code(1)`. Element views remain bounded by the
+array owner and any borrowed text. Plan188 owns root admission and cleanup; Plan193
 supersedes its mixed-view exclusion and graph version. SoA/scanner stay unchanged.
 
 **Owned string-array decoding (V005).** The inferred target of `json.decode(input)`

@@ -1615,8 +1615,7 @@ pub enum ExprKind {
     JsonDecodeStructArray { struct_id: u32, input: Box<Expr> },
     /// `json.decode(input)` targeting a `soa<Struct>` (the cache-optimal decode) — parse a JSON
     /// array of objects **directly** into a column-major `soa<Struct>`, arena-allocated (the runtime
-    /// `align_rt_json_decode_soa`: a structural count pass discovers N, then values are written
-    /// straight into their columns — no AoS intermediate, no transpose; see #228).
+    /// `align_rt_json_decode_soa`: no AoS intermediate, no transpose; see #228).
     /// Fields must be primitive scalars (the `soa<T>` rule, so no `str` columns / input region tie),
     /// and it needs an enclosing `arena {}`. The expression `ty` is `Result<soa<Struct>, Error>`.
     JsonDecodeSoa { struct_id: u32, input: Box<Expr> },

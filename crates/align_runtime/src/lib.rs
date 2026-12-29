@@ -4679,6 +4679,14 @@ impl SeenSet {
         }
     }
 
+    /// Forget every mark, for the next object with the same descriptors.
+    fn clear(&mut self) {
+        match self {
+            SeenSet::Mask(m) => *m = 0,
+            SeenSet::Big(v) => v.fill(false),
+        }
+    }
+
     /// Mark field `i` as seen; returns false if it was already seen (a duplicate). `i` is a valid
     /// descriptor index (`< n`), so for `Mask` it is `< 64` and the shift never overflows.
     fn mark(&mut self, i: usize) -> bool {
@@ -5472,7 +5480,7 @@ impl FieldDst for AosDst {
 }
 
 /// SoA direct fill: field `fi`'s column starts at `base + cols[fi].0` (the `align_up` column offset
-/// for the known row count) with element stride `cols[fi].1`; row `row` lands at `+ row*stride`.
+/// for the capacity of the stage) with element stride `cols[fi].1`; row `row` lands at `+ row*stride`.
 struct SoaDst<'a> {
     base: *mut u8,
     row: usize,
@@ -5507,8 +5515,8 @@ struct DecodeCtx<'a, D: FieldDst> {
     phf_seed: u64,
 }
 
-// Ordinal prediction borrows key spellings from the immutable input.
-// Only full semantic lookup in fallback can establish a skipped key.
+/// A key of the row before. Its spelling is borrowed from the input, and only a lookup by the
+/// decoded name can establish that a key is to be skipped.
 enum LearnedKey<'a> {
     Declared(usize),
     Skipped(&'a [u8]),
@@ -5533,26 +5541,31 @@ impl LearnedKey<'_> {
     }
 }
 
+/// Storage which the rows of one array share.
+struct RowScratch<'a> {
+    /// The keys of the row before, by position.
+    keys: Vec<LearnedKey<'a>>,
+    /// The open containers of an unknown value, empty between values.
+    parents: Vec<u8>,
+    seen: SeenSet,
+}
+
 /// Read a complete JSON text which is an array of objects. `decode` reads the object at the cursor
-/// into the row of the given number. Returns the number of rows.
+/// into the row of the given number, which has `fields` fields. Returns the number of rows.
 fn json_decode_rows<'a>(
     p: &mut JsonParser<'a>,
-    mut decode: impl FnMut(
-        &mut JsonParser<'a>,
-        usize,
-        &mut Vec<LearnedKey<'a>>,
-        &mut Vec<u8>,
-    ) -> Option<()>,
+    fields: usize,
+    mut decode: impl FnMut(&mut JsonParser<'a>, usize, &mut RowScratch<'a>) -> Option<()>,
 ) -> Option<usize> {
-    let mut keys = Vec::new();
-    let mut parents = Vec::new();
+    let mut scratch =
+        RowScratch { keys: Vec::new(), parents: Vec::new(), seen: SeenSet::new(fields) };
     let mut rows = 0;
     p.ws();
     p.expect(b'[')?;
     p.ws();
     if p.peek() != Some(b']') {
         loop {
-            decode(p, rows, &mut keys, &mut parents)?;
+            decode(p, rows, &mut scratch)?;
             rows += 1;
             p.ws();
             if p.peek() != Some(b',') {
@@ -5568,7 +5581,7 @@ fn json_decode_rows<'a>(
 }
 
 /// Decode the object at the cursor and leave the cursor after it. The rows of an array nearly
-/// always spell their keys alike and in one order, so `keys` keeps those of the row before.
+/// always spell their keys alike and in one order, so `scratch` keeps those of the row before.
 ///
 /// # Safety
 /// `dst` must resolve to writable bytes for every field. After a failure the caller releases
@@ -5576,12 +5589,12 @@ fn json_decode_rows<'a>(
 unsafe fn json_decode_row<'a, D: FieldDst>(
     p: &mut JsonParser<'a>,
     ctx: &DecodeCtx<D>,
-    keys: &mut Vec<LearnedKey<'a>>,
-    parents: &mut Vec<u8>,
+    scratch: &mut RowScratch<'a>,
 ) -> Option<()> {
     p.expect(b'{')?;
     p.ws();
-    let mut seen = SeenSet::new(ctx.descs.len());
+    let RowScratch { keys, parents, seen } = scratch;
+    seen.clear();
     if p.peek() == Some(b'}') {
         p.pos += 1;
         return seen.all_required_seen(ctx.descs).then_some(());
@@ -5635,7 +5648,7 @@ unsafe fn json_decode_row<'a, D: FieldDst>(
 
 /// Parse the JSON array of objects in `input` into a freshly heap-allocated owned `array<Struct>`
 /// (AoS), writing the materialized `{ptr, len}` (len = element count) to `out` (MMv2 slice 8d,
-/// the draft.md §19 headline). Each object is decoded by [`parse_object`] per the `fields`
+/// the draft.md §19 headline). Each object is decoded by [`json_decode_row`] per the `fields`
 /// descriptors; clean str fields are zero-copy {ptr,len} views into input, while escaped selected
 /// fields are materialized in the caller arena. The result is owned (the buffer is freed by the
 /// generated Drop) and region-tied to its borrowed input/arena sources. Returns 0 on success, 1 on a parse error (leaving
@@ -5666,10 +5679,10 @@ pub unsafe extern "C" fn align_rt_json_decode_struct_array(
     let esz = usize::try_from(elem_size).unwrap_or(0);
     let mut stage = RowStage { data: core::ptr::null_mut(), rows: 0, capacity: 0, esz, descs };
     let mut p = JsonParser { src, pos: 0, arena };
-    let rows = json_decode_rows(&mut p, |p, _, keys, parents| {
+    let rows = json_decode_rows(&mut p, descs.len(), |p, _, scratch| {
         let dst = AosDst { eptr: stage.next_row(p), esz: elem_size };
         let ctx = DecodeCtx { descs, dst: &dst, phf, phf_seed: phf_seed as u64 };
-        unsafe { json_decode_row(p, &ctx, keys, parents) }
+        unsafe { json_decode_row(p, &ctx, scratch) }
     });
     if rows.is_none() {
         return 1;
@@ -5678,9 +5691,12 @@ pub unsafe extern "C" fn align_rt_json_decode_struct_array(
     0
 }
 
-/// The capacity which replaces a full one of `rows` rows, judged by the text they took.
-fn json_row_capacity(p: &JsonParser<'_>, rows: usize) -> usize {
-    let share = (p.src.len() / p.pos.max(1)).saturating_add(1).min(8);
+/// The capacity which replaces a full one of `rows` rows of `width` bytes, judged by the text they
+/// took. A large one only doubles: the rows after a run of short ones may be long and few.
+fn json_row_capacity(p: &JsonParser<'_>, rows: usize, width: usize) -> usize {
+    const LARGE: usize = 1 << 26;
+    let most = if rows.saturating_mul(width) < LARGE { 8 } else { 2 };
+    let share = (p.src.len() / p.pos.max(1)).saturating_add(1).min(most);
     rows.saturating_mul(share).max(1)
 }
 
@@ -5700,7 +5716,7 @@ impl RowStage<'_> {
     #[inline]
     fn next_row(&mut self, p: &JsonParser<'_>) -> *mut u8 {
         if self.rows == self.capacity {
-            self.resize(json_row_capacity(p, self.rows));
+            self.resize(json_row_capacity(p, self.rows, self.esz));
         }
         // SAFETY: the storage has room for `capacity` rows.
         let row = unsafe { self.data.add(self.rows * self.esz) };
@@ -5884,15 +5900,16 @@ pub unsafe extern "C" fn align_rt_json_decode_soa(
     let descs: &[JsonField] = unsafe { safe_slice(fields, n_fields) };
     let phf = unsafe { phf_slice(phf, phf_len) };
     let widths: Vec<usize> = descs.iter().map(|d| (d.tag & 0xff) as usize).collect();
+    let width = widths.iter().sum();
     let mut stage = SoaStage::default();
     let mut p = JsonParser { src, pos: 0, arena };
-    let rows = json_decode_rows(&mut p, |p, row, keys, parents| {
+    let rows = json_decode_rows(&mut p, descs.len(), |p, row, scratch| {
         if row == stage.capacity {
-            stage.grow(&widths, row, json_row_capacity(p, row))?;
+            stage.grow(&widths, row, json_row_capacity(p, row, width))?;
         }
         let dst = SoaDst { base: stage.bytes.as_mut_ptr(), row, cols: &stage.cols };
         let ctx = DecodeCtx { descs, dst: &dst, phf, phf_seed: phf_seed as u64 };
-        unsafe { json_decode_row(p, &ctx, keys, parents) }
+        unsafe { json_decode_row(p, &ctx, scratch) }
     });
     let Some(rows) = rows else { return 1 };
     // An empty array allocates nothing — the soa view is `{null, 0}`.
@@ -37177,13 +37194,13 @@ mod tests {
         ];
         let arena = align_rt_arena_begin();
         let mut out = AlignStr { ptr: core::ptr::null_mut(), len: 0 };
-        // Missing a declared field (`pay`) → strict decode rejects in the fill pass.
+        // Missing a declared field (`pay`) → strict decode rejects the row.
         let missing = br#"[{"active":true}]"#;
         assert_eq!(
             unsafe { align_rt_json_decode_soa(missing.as_ptr(), missing.len() as i64, descs.as_ptr(), 2, arena, &mut out, core::ptr::null(), 0, 0) },
             1
         );
-        // Unterminated array → structural validation rejects in the count pass.
+        // Unterminated array → rejected at the end of the text.
         let unterminated = br#"[{"active":true,"pay":1}"#;
         assert_eq!(
             unsafe { align_rt_json_decode_soa(unterminated.as_ptr(), unterminated.len() as i64, descs.as_ptr(), 2, arena, &mut out, core::ptr::null(), 0, 0) },

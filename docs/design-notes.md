@@ -1163,7 +1163,7 @@ and a `json.scan` streaming source (larger than memory). Each serves a different
 - **No serde-style value tree.** A recursive `JsonValue` heap tree is per-node allocation and
   pointer-chasing — the exact cost model Align exists to avoid ("nothing hidden", data-oriented) —
   and would drag recursive enums and a map type into the language. The simdjson-style on-demand
-  view gets the same capability from the machinery Align already has: the SIMD structural index,
+  view gets the same capability from the machinery Align already has: the SIMD string scan,
   arenas, and region-tied borrowed views. Objects-as-data (dynamic keys) are covered by ordered
   member iteration on the view, so **no map type enters the language** for JSON's sake.
 - **Unions discriminate by shape, restricted until deterministic.** A JSON `oneOf` maps to a sum
@@ -2288,7 +2288,7 @@ Plan188 admits the existing inferred `json.decode` operation for `array<R>`;
 each row individually owns its reachable strings/arrays. Plan193 preserves borrowed
 text lifetimes for mixed rows; fully owned rows remain independent of input and arena.
 The explicit Record/Array IR kind authenticates the result and output storage.
-Full array grammar precedes decoded allocation, partial failures clean every owner,
+Rows are allocated as they are read, failures clean every owner,
 and indexed views retain the array and borrowed-text lifetimes. SoA/scanner admission
 remains unchanged.
 

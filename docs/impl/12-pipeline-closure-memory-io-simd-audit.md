@@ -1268,7 +1268,7 @@ ordinary scalar call.
 
 | Workload | Current mechanism | Disposition |
 |---|---|---|
-| known-schema struct-array/SoA JSON structural indexing | simdjson-style 64-byte stage 1; AVX2+pclmul on x86, NEON on arm64, scalar oracle | **SHIPPED / GOOD** for its live consumers |
+| known-schema struct-array/SoA JSON structural indexing | none since [Plan 412](412-json-rows-in-one-pass.md): every token is checked anyway, and one pass took half the time | **REMOVED** |
 | UTF-8 validation | Lemire lookup method, x86 AVX2 and AArch64 NEON with scalar differential tests | **SHIPPED** in [Plan 342](342-neon-utf8-blocks.md) |
 | JSON quote/backslash scan | short scalar prefix, then `memchr2` runtime dispatch | **SHIPPED / GOOD** |
 | substring contains/find/rfind | `memchr::memmem` with mature runtime dispatch | **SHIPPED / GOOD** |
@@ -1276,8 +1276,8 @@ ordinary scalar call.
 | ordinary numeric pipeline loops | width-agnostic MIR + LLVM loop vectorizer | **SHIPPED / GOOD** for legal independent shapes |
 | zlib/zstd/OpenSSL-backed compression/crypto kernels | external optimized engines | Keep borrowing audited engines; self-hosted glue such as constant-time equality is a separate audit surface |
 
-For the known-schema indexed decoders above, remaining scalar token/value work should not be
-hand-vectorized without a profile. The structural index and UTF-8 passes already remove the bulk byte-scan cost; stage-2 gathers, number
+For the known-schema decoders above, remaining scalar token/value work should not be
+hand-vectorized without a profile. The string scan and UTF-8 passes already remove the bulk byte-scan cost; number
 conversion, schema lookup, and output writes can dominate. Likewise, short HTTP headers and CLI flags
 usually lose to SIMD setup. Preserve the scalar prefix/crossover discipline.
 
