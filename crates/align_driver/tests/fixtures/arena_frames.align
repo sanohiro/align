@@ -91,6 +91,47 @@ fn many() -> i64 {
     sum = sum + b.get() }
   return sum
 }
+fn kept(n: i64) -> i64 {
+  arena out {
+    mine := (template "level {n} of the recursion").clone_in(out)
+    if n == 0 { return mine.len() }
+    below := kept(n - 1)
+    if mine != template "level {n} of the recursion" { return -1000000 }
+    return below + mine.len()
+  }
+}
+fn nested_kept(n: i64) -> i64 {
+  mut bad := 0
+  mut i := 0
+  loop {
+    if i >= n { break }
+    arena a {
+      outer := (template "outer {i}").clone_in(a)
+      arena b {
+        inner := (template "inner block {i}").clone_in(b)
+        if inner != template "inner block {i}" { bad = bad + 1 }
+      }
+      if outer != template "outer {i}" { bad = bad + 1 }
+    }
+    i = i + 1
+  }
+  return bad
+}
+fn grown(n: i64) -> i64 {
+  mut bad := 0
+  arena out {
+    first := (template "the first of {n}").clone_in(out)
+    mut i := 0
+    loop {
+      if i >= n { break }
+      copy := (template "copy number {i}").clone_in(out)
+      if copy != template "copy number {i}" { bad = bad + 1 }
+      i = i + 1
+    }
+    if first != template "the first of {n}" { bad = bad + 1 }
+  }
+  return bad
+}
 fn main() -> i32 {
   print(early(2))
   print(early(5))
@@ -108,5 +149,9 @@ fn main() -> i32 {
   print(named(10))
   print(named(4000))
   print(many())
+  print(kept(300))
+  print(nested_kept(50))
+  print(grown(3))
+  print(grown(5000))
   return 0
 }

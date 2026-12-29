@@ -28,7 +28,10 @@ less is reserved, the closing piece is one byte late, or an empty object lacks i
 
 The paths of x86-64 were run on that architecture: the functions of this plan and of
 [plan 421](421-short-text-copies.md), taken from the source as they are, against the same
-reference for 235,201 texts, with every clean prefix a caller may pass, under SSE2 and AVX2.
+reference for 235,201 texts, with every clean prefix a caller may pass, under SSE2 and AVX2. The
+oracle test itself now drives each vector writer of the host from the count of clean
+blocks as well as from the beginning, since a host with AVX2 never passes that count to
+the SSE2 writer through the dispatch.
 
 ## Decision
 

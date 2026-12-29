@@ -20,7 +20,8 @@ cost 17 ns, and a block with one template 39 ns of which the allocator had a thi
 
 `docs/language-spec.md` settles that the capability of an arena is scoped to its block: it
 cannot be returned, stored in an aggregate, passed to FFI, captured by or sent to a
-parallel worker, or constructed by a program. Every path out of the block, including
+parallel worker, or constructed by a program. A sequential closure may capture it, and
+the environment of that closure is local to the block as well. Every path out of the block, including
 `return` and `?`, lowers to `ArenaEnd` of that value (`emit_exit_cleanup`), and a `break`
 out of a loop from inside an arena is rejected. A task group inside the block is joined
 before the end. The handle is one SSA value, so the begin and each end name the same slot
@@ -36,20 +37,30 @@ without a table in the compiler: the end reads the header.
 | Storage which is null, unaligned, short, negative | Falls back to an arena of its own | `arena_in_a_frame_without_room_for_a_header_gets_storage_of_its_own` |
 | Reset, and the same slot begun again | `align_rt_arena_reset`, recorded size | `arena_in_a_frame_returns_to_its_first_block_on_reset_and_reuse` |
 | An arena of its own: one allocation, first block, freed at its end | `align_rt_arena_begin` | `arena_of_its_own_keeps_one_allocation_and_its_first_block`, `arena_blocks_grow_from_the_header_to_the_cap` |
-| `return`, `?` with and without an error, the end of the block | Unchanged MIR | `arenas_in_the_frame_end_on_every_path_and_grow_out_of_it`, `named_and_anonymous_arenas_keep_the_same_return_and_question_cleanup` |
-| A recursion of 3,000 calls, a block in a loop, a block inside a block, ten blocks | One slot per call | the same driver test |
-| A first block which fills exactly, by one request more, by 100,000 | Shared cursor of plan 395 | the same driver test, and the runtime test above for every size |
+| `return`, `?` with and without an error, the end of the block | Unchanged MIR | `arenas_in_the_frame_end_on_every_path_and_grow_out_of_it`, which counts the 26 ends in the IR of its fixture, and `named_and_anonymous_arenas_keep_the_same_return_and_question_cleanup` |
+| A recursion of 3,000 calls, a block in a loop, a block inside a block, ten blocks | One slot per call | the same driver test: `kept` and `nested_kept` read a text which the runtime wrote into the block after the call below and after the inner block; the slots of one function are distinct in `arenas_begin_in_the_frame_up_to_their_bound` |
+| A first block which fills exactly, by one request more, by 100,000 | Shared cursor of plan 395 | the runtime test above for every size; `grown` of the driver test reads the first text after 5,000 more |
 | A named arena passed to a function | The callee allocates through the handle | the same driver test, `fb_region` |
 | Generic instances, lifted closures, units compiled alone | The slot belongs to the function which holds the block; no ABI between functions changes | the 121 driver targets |
 | Resources of an arena (file views, document nodes) | Released before the header is dropped, in both kinds | existing owners of `release_resources` |
 | Declaration | No `noalias`, no `captures`, no memory claim; registry, golden and ledger | `runtime_abi_registry_is_complete_and_unique`, the declaration golden |
-| Allocation parity | No call of the allocator for a block which stays in its first block | the runtime test above under `alloc-count` |
+| Allocation parity | No call of the allocator and no block of its own for an arena which stays in its first block; every block of its own is freed at the end | the runtime tests above: the count of live blocks in every build, the calls of the allocator under `alloc-count` |
 
 `align_rt_arena_alloc` keeps `noalias` on its result. A pointer into the first block now
-lies in an `alloca` of the caller, and the attribute stays true in the sense LLVM uses it:
-no access of generated code goes through the slot, which is passed once to the begin and
-is otherwise untouched. A function with a block can no longer be the source of a tail
-call marked by LLVM after the begin, since the slot escapes; Align promises none.
+lies in an `alloca` of the caller, so the result is not disjoint from every object the
+caller can name. The attribute is kept because three things hold together, and it must go
+if one of them stops holding:
+
+- generated code names the slot where it is made and where the arena begins, and neither
+  reads nor writes it (`arenas_begin_in_the_frame_up_to_their_bound` counts the uses);
+- the bodies of the arena functions are not visible to LLVM, since only pure scalar and
+  argument-reading functions are admitted to the merged runtime, so no access of the
+  runtime through the slot is ever beside an access through an allocation;
+- LLVM does not move an access through an allocation past `align_rt_arena_end`, as it
+  could not while the first block was freed there.
+
+A function with a block can no longer be the source of a tail call marked by LLVM after
+the begin, since the slot escapes; Align promises none.
 
 ## Limits
 

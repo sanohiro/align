@@ -83,6 +83,7 @@ The center of Align's memory model (`draft.md` §6.4). bump allocator + bulk res
 
 ```text
 Arena* align_rt_arena_begin(void)
+Arena* align_rt_arena_begin_frame(void* storage, i64 bytes)  // header and first block in the caller's frame
 void*  align_rt_arena_alloc(Arena*, i64 size, i64 align)
 void   align_rt_arena_reset(Arena*)        // bulk-release all allocations. no individual free
 void   align_rt_arena_end(Arena*)          // return the arena itself
@@ -96,6 +97,7 @@ codegen correspondence (`05 §4`):
 
 ```text
 arena { .. }  →  a = arena_begin(); ...body (alloc is arena_alloc(a,..))...; arena_reset(a)/end(a)
+                 the first eight arenas of a function: a = arena_begin_frame(slot, 256) (Plan 424)
 ```
 
 Because typecheck has verified that a view inside the arena does not escape (`03 §7`), the runtime tracks no lifetimes at all.

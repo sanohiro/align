@@ -1700,7 +1700,7 @@ from the bodies. A merged body also carries no producer string attribute.
 | A41 | `i64 @SYM(ptr, ptr, i64, ptr, ptr, i64)` | `align_rt_group_sum_i64`, `align_rt_group_min_i64`, `align_rt_group_max_i64`, `align_rt_group_sum_str_cols`, `align_rt_group_min_str_cols`, `align_rt_group_max_str_cols`, `align_rt_group_count_str_cols` |
 | A42 | `ptr @SYM()` | `align_rt_arena_begin`, `align_rt_tg_begin` |
 | A43 | `ptr @SYM(i64)` | `align_rt_alloc` |
-| A44 | `ptr @SYM(ptr, i64)` | `align_rt_str_finder_new`, `align_rt_builder_new`, `align_rt_array_builder_at` |
+| A44 | `ptr @SYM(ptr, i64)` | `align_rt_str_finder_new`, `align_rt_builder_new`, `align_rt_array_builder_at`, `align_rt_arena_begin_frame` |
 | A45 | `ptr @SYM(ptr, i64, i64)` | `align_rt_arena_alloc`, `align_rt_tg_alloc` |
 | A46 | `ptr @SYM(ptr, ptr, i64, i64, i64, i64, ptr)` | `align_rt_par_map` |
 | A47 | `ptr @SYM()` | `align_rt_io_reader_stdin`, `align_rt_http_client_new`, `align_rt_crypto_digest_new` |
@@ -2620,10 +2620,14 @@ which the runtime writes and every later arena call reads.
 The compiler passes an entry slot of 256 bytes for each of the first eight arenas of a
 function, in the order of their values, and calls `align_rt_arena_begin` for any further
 one. Generated code passes the slot to this function and to nothing else, and neither
-reads nor writes it. Allocations from the first block therefore lie in the frame, and
-`align_rt_arena_alloc` keeps `noalias` on its result: no generated access goes through the
-slot. The handle of an arena cannot leave its block, be returned, enter an aggregate, cross
-FFI or reach another thread, so the frame outlives the arena.
+reads nor writes it. Allocations from the first block therefore lie in the frame.
+`align_rt_arena_alloc` keeps `noalias` on its result although that storage is an `alloca`
+of the caller: no generated access goes through the slot, the arena functions are outside
+the merged runtime and so opaque to LLVM, and no access through an allocation moves past
+`align_rt_arena_end`. A change to any of the three removes the attribute. The handle of an
+arena cannot be returned, stored in a value which outlives its block, cross FFI or reach
+another thread, and a closure which captures it is local to the block, so the frame
+outlives the arena.
 
 ## HTTP peer EOF observation (Plan243)
 

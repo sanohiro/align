@@ -17948,6 +17948,21 @@ enum ArenaChunk {
     Uninit(Vec<core::mem::MaybeUninit<u8>>),
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The blocks which this thread allocated for arenas and has not freed. A test of one
+    /// thread reads it around what it does, in every build of the tests.
+    static ARENA_CHUNKS_LIVE: core::cell::Cell<isize> = const { core::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+impl Drop for ArenaChunk {
+    fn drop(&mut self) {
+        // A block may outlive the thread-local of the thread which ends.
+        let _ = ARENA_CHUNKS_LIVE.try_with(|live| live.set(live.get() - 1));
+    }
+}
+
 impl ArenaChunk {
     #[cfg(test)]
     fn len(&self) -> usize {
@@ -17985,7 +18000,8 @@ enum ArenaResource {
 
 pub struct Arena {
     bump: Bump,
-    /// Every block but the first, which follows this header in the same C allocation.
+    /// Every block but the first, which follows this header: in the same C allocation, or in
+    /// the frame which holds both.
     chunks: Vec<ArenaChunk>,
     /// Storage outside the bump allocator, tied to the same reset/end boundary.
     resources: Vec<ArenaResource>,
@@ -18134,6 +18150,8 @@ impl Bump {
             unsafe { data.set_len(len) };
             ArenaChunk::Uninit(data)
         };
+        #[cfg(test)]
+        ARENA_CHUNKS_LIVE.with(|live| live.set(live.get() + 1));
         let block = chunk.as_mut_ptr();
         // Moving the Vec handle does not move its allocation.
         own(chunk);
@@ -18211,7 +18229,8 @@ pub unsafe extern "C" fn align_rt_arena_begin_frame(storage: *mut u8, bytes: i64
 /// Bump-allocate `size` bytes (with `align`) from the arena.
 ///
 /// # Safety
-/// `arena` must be null or a valid pointer returned by [`align_rt_arena_begin`] and not yet ended.
+/// `arena` must be null or a valid pointer returned by [`align_rt_arena_begin`] or
+/// [`align_rt_arena_begin_frame`] and not yet ended.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_arena_alloc(arena: *mut Arena, size: i64, align: i64) -> *mut u8 {
     // Null-safe like every other runtime entry point: a null arena handle must not be dereferenced.
@@ -18238,8 +18257,9 @@ pub unsafe extern "C" fn align_rt_arena_alloc(arena: *mut Arena, size: i64, alig
 /// Bulk-release every allocation, keeping the arena for reuse.
 ///
 /// # Safety
-/// `arena` must be a non-null, valid pointer returned by [`align_rt_arena_begin`] and not yet
-/// ended; no allocation from it may still be in use afterward (they are all released).
+/// `arena` must be a non-null, valid pointer returned by [`align_rt_arena_begin`] or
+/// [`align_rt_arena_begin_frame`] and not yet ended; no allocation from it may still be in use
+/// afterward (they are all released).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_arena_reset(arena: *mut Arena) {
     let bump = unsafe { Arena::first_bump(arena, (*arena).first) };
@@ -18252,8 +18272,10 @@ pub unsafe extern "C" fn align_rt_arena_reset(arena: *mut Arena) {
 /// Release every allocation and the arena itself.
 ///
 /// # Safety
-/// `arena` must be a non-null pointer returned by [`align_rt_arena_begin`] and not yet ended; this
-/// call consumes it (frees the `Arena` object), so `arena` must not be used again afterward.
+/// `arena` must be a non-null pointer returned by [`align_rt_arena_begin`] or
+/// [`align_rt_arena_begin_frame`] and not yet ended. This call consumes it: it drops the header,
+/// and frees it unless it lies in the frame of its function, so `arena` must not be used again
+/// afterward.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_arena_end(arena: *mut Arena) {
     // Release every `fs.read_file_view` mapping before the arena's own memory is dropped. This is the
@@ -34797,33 +34819,46 @@ mod tests {
                 s.len()
             );
             // Every SIMD body writer the host provides, driven directly (not only via dispatch) so a
-            // path is covered even when the host would not select it at this length.
-            #[cfg(target_arch = "x86_64")]
-            {
-                assert_eq!(
-                    json_body_encode(|b, x| unsafe { write_json_str_sse2(b, x, 0) }, s),
-                    want,
-                    "sse2 mismatch (len {})",
-                    s.len()
-                );
-                if is_x86_feature_detected!("avx2") {
+            // path is covered even when the host would not select it at this length. Each is driven
+            // from the beginning, and from the first block which is not clean where the text has
+            // clean blocks before one: the dispatch passes that count to the writer it selects,
+            // and a host with AVX2 never selects the SSE2 one.
+            let clean = json_clean_blocks(s);
+            let starts = if clean != 0 && clean < s.len() { vec![0, clean] } else { vec![0] };
+            for &start in &starts {
+                #[cfg(target_arch = "x86_64")]
+                {
                     assert_eq!(
-                        json_body_encode(|b, x| unsafe { write_json_str_avx2(b, x, 0) }, s),
+                        json_body_encode(|b, x| unsafe { write_json_str_sse2(b, x, start) }, s),
                         want,
-                        "avx2 mismatch (len {})",
+                        "sse2 mismatch (len {}, from {start})",
+                        s.len()
+                    );
+                    if is_x86_feature_detected!("avx2") {
+                        assert_eq!(
+                            json_body_encode(|b, x| unsafe { write_json_str_avx2(b, x, start) }, s),
+                            want,
+                            "avx2 mismatch (len {}, from {start})",
+                            s.len()
+                        );
+                    }
+                }
+                #[cfg(target_arch = "aarch64")]
+                {
+                    assert_eq!(
+                        json_body_encode(|b, x| unsafe { write_json_str_neon(b, x, start) }, s),
+                        want,
+                        "neon mismatch (len {}, from {start})",
                         s.len()
                     );
                 }
             }
-            #[cfg(target_arch = "aarch64")]
-            {
-                assert_eq!(
-                    json_body_encode(|b, x| unsafe { write_json_str_neon(b, x, 0) }, s),
-                    want,
-                    "neon mismatch (len {})",
-                    s.len()
-                );
-            }
+            assert_eq!(
+                json_body_encode(|b, x| write_json_str_body(b, x, clean.min(s.len() & !15)), s),
+                want,
+                "body mismatch (len {})",
+                s.len()
+            );
         }
     }
 

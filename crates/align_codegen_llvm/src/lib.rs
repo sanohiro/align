@@ -10478,8 +10478,9 @@ const BUILDER_STORAGE_BYTES: u32 = 256;
 const MAX_BUILDERS_WITH_STORAGE: usize = 8;
 
 /// The bytes which the frame of a function holds for one of its arenas: the header, and the
-/// rest as the first block. An arena is lexical and its handle cannot leave its block, be
-/// returned, enter an aggregate or reach another thread, so the frame outlives it.
+/// rest as the first block. An arena is lexical: its handle cannot be returned, stored in a
+/// value which outlives the block, cross FFI or reach another thread, and a closure which
+/// captures it is local to the block as well, so the frame outlives the arena.
 const ARENA_FRAME_BYTES: u32 = 256;
 
 /// How many arenas of a function are in its frame. Each has a slot of its own, so without a
@@ -42973,6 +42974,14 @@ fn main() -> i32 = 0
             slots.sort_unstable();
             slots.dedup();
             assert_eq!(slots.len(), in_frame, "{name}:\n{body}");
+            // Generated code names a slot where it is made and where its arena begins, and
+            // nowhere else: `noalias` on the allocations of the arena, which lie in the slot,
+            // holds only while no access of the function goes through the slot itself.
+            for slot in &slots {
+                let slot = slot.split(',').next().unwrap_or_default();
+                let uses = body.lines().filter(|line| line.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '%')).any(|word| word == slot));
+                assert_eq!(uses.count(), 2, "{name} {slot}:\n{body}");
+            }
             assert_eq!(body.matches("call ptr @align_rt_arena_begin()").count(), of_their_own, "{name}:\n{body}");
             assert_eq!(body.matches("call void @align_rt_arena_end(").count(), in_frame + of_their_own, "{name}:\n{body}");
             // The slots are in the entry block, so a loop does not grow the frame.

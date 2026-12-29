@@ -38,6 +38,11 @@ fn allocator_calls() -> (u64, u64) {
     (0, 0)
 }
 
+/// The blocks of their own which the arenas of this thread hold, in every build.
+fn live_blocks() -> isize {
+    ARENA_CHUNKS_LIVE.with(core::cell::Cell::get)
+}
+
 fn size(n: usize) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
 }
@@ -50,6 +55,7 @@ fn arena_in_a_frame_keeps_to_its_storage_and_frees_the_rest() {
             let requests = 3 * ROOM / 8;
             let mut slots = Vec::with_capacity(requests);
             let before = allocator_calls();
+            let blocks = live_blocks();
             let arena = unsafe { align_rt_arena_begin_frame(frame.storage(), size(bytes)) };
             assert_eq!(arena.cast::<u8>(), frame.storage(), "{bytes}");
             assert!(unsafe { (*arena).framed });
@@ -64,11 +70,14 @@ fn arena_in_a_frame_keeps_to_its_storage_and_frees_the_rest() {
                 if frame.holds(bytes, ptr, len) {
                     assert!(!left_the_frame, "{bytes}: back in the frame after a block of its own");
                     assert_eq!(allocator_calls(), before, "{bytes}: the first block needs no allocation");
+                    assert_eq!((live_blocks(), unsafe { (*arena).chunks.len() }), (blocks, 0), "{bytes}: a block of its own");
                     used = ptr.addr() + len - (frame.storage().addr() + HEADER);
                 } else {
                     let frame_start = frame.0.as_ptr().addr();
                     assert!(ptr.addr() + len <= frame_start || ptr.addr() >= frame_start + frame.0.len(), "{bytes}: in the guard");
                     left_the_frame = true;
+                    assert_eq!(live_blocks() - blocks, isize::try_from(unsafe { (*arena).chunks.len() }).unwrap_or(0));
+                    assert!(live_blocks() > blocks, "{bytes}");
                 }
                 let mark = request.to_le_bytes()[0];
                 unsafe { core::ptr::write_bytes(ptr, mark, len) };
@@ -84,6 +93,7 @@ fn arena_in_a_frame_keeps_to_its_storage_and_frees_the_rest() {
             unsafe { align_rt_arena_end(arena) };
             let after = allocator_calls();
             assert_eq!(after.0 - before.0, after.1 - before.1, "{bytes}: every block is freed, and the frame is not");
+            assert_eq!(live_blocks(), blocks, "{bytes}: a block outlives its arena");
             assert!(frame.guards_are_whole(bytes), "{bytes}");
         }
     }
@@ -104,15 +114,19 @@ fn arena_in_a_frame_without_room_for_a_header_gets_storage_of_its_own() {
         (unsafe { storage.add(4) }, 256),
     ] {
         let before = allocator_calls();
+        let blocks = live_blocks();
         let arena = unsafe { align_rt_arena_begin_frame(storage, bytes) };
         assert!(!unsafe { (*arena).framed }, "{bytes}");
         let start = frame.0.as_ptr().addr();
         assert!(arena.addr() + ARENA_BYTES <= start || arena.addr() >= start + frame.0.len(), "{bytes}");
         let ptr = unsafe { align_rt_arena_alloc(arena, 16, 8) };
         assert!(unsafe { &*arena }.holds(ptr, 16));
+        let large = unsafe { align_rt_arena_alloc(arena, size(4 * ROOM), 8) };
+        assert!(!large.is_null() && live_blocks() == blocks + 1, "{bytes}");
         unsafe { align_rt_arena_end(arena) };
         let after = allocator_calls();
         assert_eq!(after.0 - before.0, after.1 - before.1, "{bytes}");
+        assert_eq!(live_blocks(), blocks, "{bytes}: a block outlives its arena");
         assert!(frame.guards_are_whole(0), "{bytes}: the storage was written");
     }
 }
@@ -121,6 +135,7 @@ fn arena_in_a_frame_without_room_for_a_header_gets_storage_of_its_own() {
 fn arena_in_a_frame_returns_to_its_first_block_on_reset_and_reuse() {
     for bytes in [256, 512] {
         let mut frame = Frame::new();
+        let blocks = live_blocks();
         for round in 0..3 {
             // A function begins the same slot again each time it reaches the block.
             let arena = unsafe { align_rt_arena_begin_frame(frame.storage(), size(bytes)) };
@@ -130,13 +145,15 @@ fn arena_in_a_frame_returns_to_its_first_block_on_reset_and_reuse() {
                 assert_eq!(first.addr(), (frame.storage().addr() + HEADER).next_multiple_of(16));
                 let large = unsafe { align_rt_arena_alloc(arena, size(4 * ROOM), 8) };
                 assert!(!frame.holds(bytes, large, 4 * ROOM));
-                assert_eq!(unsafe { &*arena }.chunks.len(), 1);
+                assert_eq!((unsafe { &*arena }.chunks.len(), live_blocks()), (1, blocks + 1));
                 unsafe { align_rt_arena_reset(arena) };
+                assert_eq!(live_blocks(), blocks, "{bytes}: a reset keeps a block of its own");
                 let header = unsafe { &*arena };
                 assert_eq!((header.bump.off, header.bump.len, header.chunks.len()), (0, bytes - HEADER, 0));
                 assert!(header.framed);
             }
             unsafe { align_rt_arena_end(arena) };
+            assert_eq!(live_blocks(), blocks);
             assert!(frame.guards_are_whole(bytes));
         }
     }
