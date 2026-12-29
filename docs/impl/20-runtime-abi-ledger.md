@@ -2600,7 +2600,8 @@ which no object can have, returning null with the bytes untouched. Storage is ne
 reallocated or freed, and no finished text points into it: an arena finish copies as
 before, and an owned finish of a text still in its storage allocates exactly its length.
 The compiler passes 256 for a template and for `json.encode`, whose headers share one
-slot of a function, and zero for the header of a local `builder`.
+slot of a function, and for the first eight local `builder`s of a function which name no
+capacity (Plan 419), each in a slot of its own. For any other local `builder` it passes zero.
 
 ## HTTP peer EOF observation (Plan243)
 

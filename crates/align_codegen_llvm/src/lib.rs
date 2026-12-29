@@ -4987,6 +4987,7 @@ fn lower_prepared_module<'c>(
             byte_storage_plan: align_mir::byte_storage::plan(f, &byte_calls),
             byte_storage: HashMap::default(),
             stack_header_slots: stack_headers.slots,
+            stack_header_storage: stack_headers.storage,
             stack_header_new_values: stack_headers.new_values,
             stack_header_load_values: stack_headers.load_values,
             stack_headers: HashMap::default(),
@@ -10112,13 +10113,14 @@ struct FnGen<'c, 'a> {
     /// function/local. Each selected local gets one reusable 64-byte entry alloca; new/load value
     /// maps choose the stack init and consuming runtime entry points.
     stack_header_slots: HashSet<Slot>,
+    stack_header_storage: HashSet<Slot>,
     stack_header_new_values: HashMap<ValueId, Slot>,
     stack_header_load_values: HashMap<ValueId, Slot>,
     stack_headers: HashMap<Slot, inkwell::values::PointerValue<'c>>,
     /// Template builders are compiler-internal and unconditionally consumed before their result
     /// value is published, and nothing but their own writes runs in between. No two of a function
     /// are therefore live at once: they share one entry buffer, which holds the header and the
-    /// first [`TEMPLATE_STORAGE_BYTES`] of the text.
+    /// first [`BUILDER_STORAGE_BYTES`] of the text.
     stack_template_values: HashSet<ValueId>,
     template_header: Option<inkwell::values::PointerValue<'c>>,
     /// Set from the initialization of a template to its finish. Beginning another meanwhile
@@ -10463,13 +10465,20 @@ fn nonnegative_i64_range(ctx: &Context) -> inkwell::values::MetadataValue<'_> {
 /// The bytes which the runtime needs for the header of a builder that does not escape.
 const BUILDER_HEADER_BYTES: u32 = 64;
 
-/// The bytes after the header of a template which hold its text until it outgrows them. A text
-/// that fits is never allocated before it is finished.
-const TEMPLATE_STORAGE_BYTES: u32 = 256;
+/// The bytes after the header of a template, or of a local builder which names no capacity,
+/// which hold its text until it outgrows them. A text that fits is never allocated before it is
+/// finished.
+const BUILDER_STORAGE_BYTES: u32 = 256;
+
+/// How many local builders of a function have such storage: each has a slot of its own in the
+/// frame, so without a bound their count would decide how deep a recursion reaches.
+const MAX_BUILDERS_WITH_STORAGE: usize = 8;
 
 #[derive(Default)]
 struct StackHeaderPlan {
     slots: HashSet<Slot>,
+    /// Those of `slots` whose text begins in the slot, after the header.
+    storage: HashSet<Slot>,
     new_values: HashMap<ValueId, Slot>,
     load_values: HashMap<ValueId, Slot>,
     template_values: HashSet<ValueId>,
@@ -10720,6 +10729,20 @@ fn stack_header_plan(f: &Function) -> StackHeaderPlan {
             plan.load_values.insert(value, slot);
         }
     }
+    // A capacity which the source names is a buffer that a text of about its size becomes without
+    // a copy, so only a builder without one begins in the slot.
+    let mut storage: Vec<Slot> = f
+        .blocks
+        .iter()
+        .flat_map(|block| &block.stmts)
+        .filter_map(|stmt| match stmt {
+            Stmt::Let(value, Rvalue::BuilderNew { capacity: Operand::Const(Const::Int(0, _)) }) => plan.new_values.get(value).copied(),
+            _ => None,
+        })
+        .collect();
+    storage.sort_unstable();
+    storage.truncate(MAX_BUILDERS_WITH_STORAGE);
+    plan.storage = storage.into_iter().collect();
     plan
 }
 
@@ -10740,6 +10763,11 @@ impl<'c, 'a> FnGen<'c, 'a> {
 
     fn runtime(&self, key: RuntimeKey) -> FunctionValue<'c> {
         self.runtime_funcs[&key]
+    }
+
+    /// The bytes which the frame holds after the header of the local builder in `slot`.
+    fn header_storage(&self, slot: Slot) -> u32 {
+        if self.stack_header_storage.contains(&slot) { BUILDER_STORAGE_BYTES } else { 0 }
     }
 
     fn apply_native_call_attributes(&self, key: RuntimeKey, call: CallSiteValue<'c>) {
@@ -13726,13 +13754,14 @@ impl<'c, 'a> FnGen<'c, 'a> {
         }
         // Runtime-owned payloads keep their existing representation. Only a proven-nonescaping
         // header uses caller storage: one conservative 64-byte/16-aligned buffer per local, reused
-        // across reassignments after the previous header has been consumed or dropped.
+        // across reassignments after the previous header has been consumed or dropped. The first
+        // bytes of a text without a capacity follow its header in the same buffer.
         let mut header_slots: Vec<Slot> = self.stack_header_slots.iter().copied().collect();
         header_slots.sort_unstable(); // deterministic IR/object bytes
         for slot in header_slots {
             let ptr = self
                 .builder
-                .build_alloca(self.ctx.i8_type().array_type(BUILDER_HEADER_BYTES), &format!("header_{slot}"))
+                .build_alloca(self.ctx.i8_type().array_type(BUILDER_HEADER_BYTES + self.header_storage(slot)), &format!("header_{slot}"))
                 .map_err(|e| self.err(e))?;
             let inst = ptr
                 .as_instruction()
@@ -13743,7 +13772,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
         if !self.stack_template_values.is_empty() {
             let ptr = self
                 .builder
-                .build_alloca(self.ctx.i8_type().array_type(BUILDER_HEADER_BYTES + TEMPLATE_STORAGE_BYTES), "template_header")
+                .build_alloca(self.ctx.i8_type().array_type(BUILDER_HEADER_BYTES + BUILDER_STORAGE_BYTES), "template_header")
                 .map_err(|e| self.err(e))?;
             let inst = ptr
                 .as_instruction()
@@ -16899,7 +16928,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                         self.builder
                             .build_call(
                                 self.runtime(RuntimeKey::BuilderInitStack),
-                                &[header.into(), null.into(), cap.into(), self.ctx.i64_type().const_zero().into()],
+                                &[header.into(), null.into(), cap.into(), self.ctx.i64_type().const_int(self.header_storage(slot).into(), false).into()],
                                 "builder.stack",
                             )
                             .map_err(|e| self.err(e))?
@@ -25088,7 +25117,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
         // A template/json.encode builder asks for no capacity: its text begins in the bytes after
         // its header. The user-facing `builder(capacity)` is the capacity surface.
         let zero = self.ctx.i64_type().const_zero();
-        let storage = self.ctx.i64_type().const_int(u64::from(TEMPLATE_STORAGE_BYTES), false);
+        let storage = self.ctx.i64_type().const_int(u64::from(BUILDER_STORAGE_BYTES), false);
         let header = self.template_header.filter(|_| self.stack_template_values.contains(&result_id))
             .ok_or_else(|| self.err("a template without its entry buffer"))?;
         if std::mem::replace(&mut self.template_live, true) {
@@ -43319,7 +43348,8 @@ fn main() -> i32 = 0
     }
 
     /// The count of storage bytes which an initialization passes is the count its slot has: 256
-    /// after the header of a template or of `json.encode`, none after that of a local builder.
+    /// after the header of a template, of `json.encode` and of a local builder without a
+    /// capacity, none after that of one which names it.
     #[test]
     fn builder_storage_counts_match_their_slots() {
         let out = ir(
@@ -43355,6 +43385,26 @@ fn main() -> i32 = 0
             "one slot of a header and 256 bytes:\n{out}"
         );
         assert_eq!(out.matches(" = alloca [64 x i8], align 16").count(), 1, "one slot of a header alone:\n{out}");
+
+        // The ninth builder of a function has a header alone, and so has an array builder.
+        let mut source = String::from("fn many(n: i64) -> i64 {\n  mut a: array_builder<i64> := array_builder()\n  a.push(n)\n");
+        for i in 0..9 {
+            source.push_str(&format!("  b{i} := builder()\n  b{i}.write_int(n)\n"));
+        }
+        source.push_str("  return a.build().len()");
+        for i in 0..9 {
+            source.push_str(&format!(" + b{i}.to_string().len()"));
+        }
+        source.push_str("\n}\nfn main() -> i32 = 0\n");
+        let out = ir(&source);
+        let count = |text: &str| out.matches(text).count();
+        assert_eq!((count(" = alloca [320 x i8], align 16"), count(" = alloca [64 x i8], align 16")), (8, 2), "{out}");
+        assert_eq!((count(", ptr null, i64 0, i64 256)"), count(", ptr null, i64 0, i64 0)")), (8, 1), "{out}");
+        for line in out.lines().filter(|line| line.contains("call ptr @align_rt_builder_init_stack(ptr %header_")) {
+            let slot = line.split("(ptr %").nth(1).and_then(|rest| rest.split(',').next()).unwrap_or_default();
+            let size = if line.ends_with(", i64 256)") { 320 } else { 64 };
+            assert_eq!(count(&format!("%{slot} = alloca [{size} x i8], align 16")), 1, "{line}\n{out}");
+        }
     }
 
     #[test]

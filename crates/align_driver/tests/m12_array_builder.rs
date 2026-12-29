@@ -394,6 +394,132 @@ fn unfinished_move_record_builder_drops_initialized_prefix() {
     assert_eq!(code(&out), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
 }
 
+/// Plan 419: a local `builder` begins in the frame. Its text is the text of a boxed one, which a
+/// call makes it, for every length around the end of that storage, whichever way it is finished,
+/// observed or abandoned, and in the frames of a recursion.
+#[cfg(unix)]
+#[test]
+fn builder_storage_in_the_frame_matches_a_boxed_builder() {
+    const STORAGE: &str = r#"
+import std.io
+extern "C" fn align_rt_requested_live_reset()
+extern "C" fn align_rt_requested_live_bytes() -> i64
+fn put(borrow mut b: builder, k: i64) {
+  b.write_int(k % 10)
+}
+fn boxed(n: i64) -> string {
+  mut b := builder()
+  mut k := 0
+  loop {
+    if k >= n { break }
+    put(b, k)
+    k = k + 1
+  }
+  return b.to_string()
+}
+fn local(n: i64) -> string {
+  b := builder()
+  mut k := 0
+  loop {
+    if k >= n { break }
+    b.write_int(k % 10)
+    k = k + 1
+  }
+  return b.to_string()
+}
+fn observed(n: i64) -> i64 {
+  b := builder()
+  mut k := 0
+  mut wrong := 0
+  loop {
+    if k >= n { break }
+    b.write_int(k % 10)
+    view := b.bytes()
+    if view.len() != k + 1 || b.len() != k + 1 { wrong = wrong + 1 }
+    if view[0] != 48 || view[k] as i64 != 48 + k % 10 { wrong = wrong + 1 }
+    k = k + 1
+  }
+  return wrong
+}
+fn abandoned(n: i64, fail: bool) -> Result<string, Error> {
+  b := builder()
+  c := builder()
+  b.write("x")
+  mut k := 0
+  loop {
+    if k >= n { break }
+    c.write_int(k % 10)
+    k = k + 1
+  }
+  if fail { return Err(Error.Invalid) }
+  b.write(c.to_string())
+  return Ok(b.to_string())
+}
+fn nested(depth: i64) -> string {
+  b := builder()
+  b.write("<")
+  if depth > 0 { b.write(nested(depth - 1)) }
+  b.write_int(depth)
+  b.write(">")
+  return b.to_string()
+}
+fn exercise() -> Result<i64, Error> {
+  lengths := [0, 1, 17, 239, 240, 255, 256, 257, 511, 512, 513, 5000]
+  mut wrong := 0
+  mut i := 0
+  loop {
+    if i >= lengths.len() { break }
+    n := lengths[i]
+    expected := boxed(n)
+    if expected.len() != n || local(n) != expected { wrong = wrong + 1 }
+    wrong = wrong + observed(n)
+    if abandoned(n, false)?.len() != n + 1 { wrong = wrong + 1 }
+    match abandoned(n, true) {
+      Ok(_) => { wrong = wrong + 1 }
+      Err(_) => {}
+    }
+    i = i + 1
+  }
+  print(nested(3))
+  print(nested(200).len())
+  short := builder()
+  short.write("short ")
+  io.stdout.write(short)?
+  long := builder()
+  mut k := 0
+  loop {
+    if k >= 100 { break }
+    long.write("long")
+    k = k + 1
+  }
+  long.write("\n")
+  io.stdout.write(long)?
+  return Ok(wrong)
+}
+fn main() -> i32 {
+  unsafe { align_rt_requested_live_reset() }
+  wrong := exercise() else { return 2 }
+  print(wrong)
+  if unsafe { align_rt_requested_live_bytes() } != 0 { return 3 }
+  return 0
+}
+"#;
+    owned_fixture::run("builder_storage_in_the_frame_matches_a_boxed_builder", |_| {
+        if !backend_available() || !cc_available() {
+            return;
+        }
+        let ir = emit_llvm(STORAGE);
+        // Those of `exercise` are boxed because the function also names a writer.
+        assert_eq!(ir.matches(", ptr null, i64 0, i64 256)").count(), 5, "{ir}");
+        assert_eq!(ir.matches("call ptr @align_rt_builder_new(").count(), 3, "{ir}");
+        assert_eq!(ir.matches("call i32 @align_rt_io_writer_write_builder(").count(), 2, "{ir}");
+        let out = build_and_run("builder-storage-frame", STORAGE);
+        // 2 brackets and the digits of the depth, for 0 to 200.
+        let expected = format!("<<<<0>1>2>3>\n{}\nshort {}\n0\n", 201 * 2 + 10 + 90 * 2 + 101 * 3, "long".repeat(100));
+        assert_eq!((code(&out), String::from_utf8_lossy(&out.stdout).as_ref()), (Some(0), expected.as_str()), "{out:?}");
+    });
+}
+
 #[cfg(unix)]
 #[test]
 fn stack_headers_across_fallible_loops() {

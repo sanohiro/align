@@ -45,9 +45,9 @@ The allocation events and the requested bytes are counted only with the `alloc-c
 `scripts/cargo.sh test -p align_runtime --lib --features alloc-count -- builder_storage`.
 Without it the same tests compare the text, where it lies and the bytes around it.
 
-Not changed: a `builder` of a local keeps its 64-byte header and allocated text, and a
-builder which crosses a call stays boxed. Both would need storage which lives as long as
-the value, and one slot for each.
+Not changed: a `builder` of a local keeps its 64-byte header and allocated text, for which
+[plan 419](419-local-builder-storage.md) adds a slot of its own, and a builder which crosses
+a call stays boxed.
 
 The frame of a function with a template is 256 bytes larger where it has one template, and
 smaller where it has more than five. That holds also where the template is only reached on
