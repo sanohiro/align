@@ -3678,12 +3678,18 @@ fn build_module<'c>(
     rt_lto_skip_guarded: bool,
     scope: ModuleScope<'_>,
 ) -> Result<RuntimeDeclarations, CodegenError> {
+    runtime_abi::validate_registry().map_err(CodegenError::Lowering)?;
     validate_module_program(program, scope)?;
     let defined = scope_defined(program, scope);
     let prepared = align_mir::byte_prepare::prepare(program, &defined);
+    // A program which preparation rewrote is generated MIR and has to pass on its own.
+    if matches!(prepared, std::borrow::Cow::Owned(_)) {
+        validate_module_program(&prepared, scope)?;
+    }
     lower_prepared_module(ctx, module, &prepared, tm, debug, exports, rt_lto_skip_guarded, scope)
 }
 
+/// Lower a program which [`build_module`] has validated in exactly this form.
 #[allow(clippy::too_many_arguments)]
 fn lower_prepared_module<'c>(
     ctx: &'c Context,
@@ -3695,8 +3701,6 @@ fn lower_prepared_module<'c>(
     rt_lto_skip_guarded: bool,
     scope: ModuleScope<'_>,
 ) -> Result<RuntimeDeclarations, CodegenError> {
-    runtime_abi::validate_registry().map_err(CodegenError::Lowering)?;
-    validate_module_program(program, scope)?;
     let callable_declarations = callable_declarations(program)?;
     // Target layout (for struct field offsets in `json.decode`); also pin the module's data
     // layout so offsets match the emitted object.

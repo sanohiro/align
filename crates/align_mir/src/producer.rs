@@ -9738,8 +9738,8 @@ fn validate_resource_rvalues_inner(
         None => HashSet::default(),
     };
     for component in components {
-        let mut provisional = certified.clone();
-        provisional.extend(
+        // A component may rely on its own members. If one of them fails, so does the program.
+        certified.extend(
             component
                 .iter()
                 .map(|member| program.fns[*member].name.clone()),
@@ -9758,9 +9758,8 @@ fn validate_resource_rvalues_inner(
             None => component.as_slice(),
         };
         if !members.is_empty() {
-            validate_resource_rvalues_component(program, members, &provisional)?;
+            validate_resource_rvalues_component(program, members, &certified)?;
         }
-        certified = provisional;
     }
     Ok(())
 }
