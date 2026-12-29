@@ -11,7 +11,7 @@ The numbered experiments are evidence, not a backlog of approved changes.
 > Read the repository instructions, establish the current baseline, and
 > start with the first still-relevant candidate. Work through the entire
 > loop in this session. After every accepted change or rejected trial,
-> immediately return to the reference sources and choose again. Continue
+> immediately choose again, and follow the rule on reading the sources. Continue
 > until I stop you or no recommendation remains supported by evidence.
 > Review and commit locally on one branch. Leave publication to an explicit
 > request. Report progress in Japanese and write repository text in English.
@@ -52,8 +52,10 @@ df -h .
 
 ## Execute this loop directly in the active session
 
-1. **Return to the sources.** Reopen
-   [optimization-references.md](optimization-references.md) on every pass.
+1. **Return to the sources.** Choosing by measurement alone is fine until
+   one of the [source-reading triggers](#when-reading-the-sources-is-required)
+   applies. Then reopen
+   [optimization-references.md](optimization-references.md) before choosing.
    Inspect the actual upstream implementation, its guards and tests. Record
    a version or commit and source link. Check the corresponding Align code
    and recent decisions with `rg` and `git log -S`. A popular project or
@@ -105,6 +107,38 @@ pushing, updating a PR or merging a batch. Then follow the current review,
 database scope, `scripts/pre-pr.sh` and `scripts/open-pr.sh` procedures in
 `CLAUDE.md`. No release or Homebrew change is implied. Keep automatic macOS
 jobs limited to final distribution builds. Use the local Mac for arm64 work.
+
+### When reading the sources is required
+
+Owner rule, in force for the whole loop. Before choosing the next candidate,
+return to [optimization-references.md](optimization-references.md) and read the
+actual source of the relevant projects when any of these holds:
+
+- two accepted improvements in a row gained less than 3 % on their target
+  measurement;
+- two trials in a row were rejected;
+- the profile no longer shows a clear cause with a share of 10 % or more;
+- the conclusion "no recommendation remains" is about to be drawn.
+
+Write into the plan document a link pinned to a version or commit, how Align
+differs, and whether a trial is worthwhile. Do not merely imitate the source.
+Measurement still decides what is kept. Check the four conditions at the end of
+every iteration, after a context rollover as well.
+
+### Compile the consumers
+
+Run `check-per-unit` over all consumer sources with the old and the new compiler
+and compare exit codes and diagnostics. This found programs which 0.14 to `main`
+rejected with "cannot certify" and which no owner test covered.
+
+### Waiting for an owner decision
+
+The MIR boundary replays the move and escape analysis of HIR which the checker
+has just analysed (`checked_hir_body_facts_are_valid`). It is about 45 % of the
+analysis time of large units. The [validation ledger](19-hir-validation-ledger.md)
+requires the replay, so skipping it is a change of the safety strategy. Proposal:
+a certificate type which only the checker can build lets release builds skip the
+replay of unmodified HIR, while debug and test builds always replay.
 
 ## Repeatable comparison
 
