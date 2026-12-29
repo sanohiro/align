@@ -12,7 +12,7 @@ went through the generic field writer with a descriptor made up for it.
 | Boundary | Rule |
 | --- | --- |
 | Staging | A field stages as a root does: 64 bytes of scalars or eight string views on the stack, then a vector. The root had 32 bytes. |
-| Elements | A field reads its elements with the typed readers of the root, `parse_scalar_elements`. |
+| Elements | A field reads its elements with the typed readers of the root (`decode_scalar_elements` since [plan 415](415-json-numbers-in-one-pass.md)). |
 | Publication | Unchanged: one exact allocation after the closing bracket, none for an empty array. |
 | Element tags | The element of a field must be one of the tags a root array accepts, or a borrowed string. A descriptor outside that set, which the compiler never emits, is now refused even for an empty array; before, it was judged element by element. |
 | Not changed | Accepted text, values and errors. Arrays of owned strings, which had four on the stack. A second pass to count the elements, which plan 298 found slower for long arrays. |

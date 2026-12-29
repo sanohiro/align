@@ -1,5 +1,9 @@
 # Decimal significand trials
 
+**Current reader:** [Plan 415](415-json-numbers-in-one-pass.md) reads the grammar and the
+significand of a decoded JSON float in one pass. The reader below remains for a span whose
+grammar is already checked, and for the numbers the one pass reads again.
+
 [fast_float](https://github.com/fastfloat/fast_float/blob/v8.0.2/include/fast_float/ascii_number.h#L119-L157)
 checks and accumulates eight decimal digits together. Try sharing
 the [existing integer block](298-json-runtime.md) with JSON floating

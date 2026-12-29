@@ -700,26 +700,26 @@ impl<T: Copy, const N: usize> StagedArray<T, N> {
         }
     }
 
+    #[inline]
     fn push(&mut self, value: T) {
-        self.extend_from_slice(core::slice::from_ref(&value));
+        match self {
+            Self::Inline { slots, used } if *used < N => {
+                slots[*used] = value;
+                *used += 1;
+            }
+            Self::Inline { .. } => self.spill(value),
+            Self::Heap(values) => values.push(value),
+        }
     }
 
-    #[inline]
-    fn extend_from_slice(&mut self, more: &[T]) {
-        match self {
-            Self::Inline { slots, used } if more.len() <= N - *used => {
-                let end = *used + more.len();
-                slots[*used..end].copy_from_slice(more);
-                *used = end;
-            }
-            Self::Inline { slots, used } => {
-                let mut values = Vec::with_capacity(N * 2);
-                values.extend_from_slice(&slots[..*used]);
-                values.extend_from_slice(more);
-                *self = Self::Heap(values);
-            }
-            Self::Heap(values) => values.extend_from_slice(more),
-        }
+    /// Leave the stack for a vector of twice its size.
+    #[cold]
+    #[inline(never)]
+    fn spill(&mut self, value: T) {
+        let mut values = Vec::with_capacity(N * 2);
+        values.extend_from_slice(self.as_slice());
+        values.push(value);
+        *self = Self::Heap(values);
     }
 }
 
@@ -4802,35 +4802,45 @@ unsafe fn decode_scalar_array_value(p: &mut JsonParser, elem_kind: i32, elem_wid
     if !json_scalar_tag_valid(tag) || tag == 0x810 {
         return None;
     }
-    let mut bytes = ScalarStage::new(0);
-    let count = parse_scalar_elements(p, tag, &mut bytes)?;
-    Some(publish_scalar_array(bytes.as_slice(), count))
+    decode_scalar_elements(p, tag, false)
 }
 
-/// The elements of an array of scalars until the array is complete. A short one stays on the
-/// stack, so its only allocation is the one it is published in.
-type ScalarStage = StagedArray<u8, 64>;
-
-/// Read the array at the cursor. `tag` is an integer, bool or float tag of
-/// [`json_scalar_tag_valid`]: it fixes the range of an element and its width. Returns how many
-/// elements there were.
-fn parse_scalar_elements(p: &mut JsonParser<'_>, tag: i32, bytes: &mut ScalarStage) -> Option<i64> {
-    let width = (tag & 0xff) as usize;
+/// Read the array at the cursor and publish it. `tag` is an integer, bool or float tag of
+/// [`json_scalar_tag_valid`]: it fixes the range of an element and its width. With `whole`, only
+/// whitespace may follow the array, and nothing is published otherwise.
+fn decode_scalar_elements(p: &mut JsonParser<'_>, tag: i32, whole: bool) -> Option<AlignStr> {
     let signed = (tag & 0x1_0000) != 0;
-    let mut count = 0;
+    // One loop for each width, so that an element is stored without a call.
+    match tag {
+        0x101 => scalar_array::<1, 64>(p, whole, |p| Some([u8::from(p.boolean()?)])),
+        0x204 => scalar_array::<4, 16>(p, whole, |p| Some(p.number_f32()?.to_le_bytes())),
+        0x208 => scalar_array::<8, 8>(p, whole, |p| Some(p.number()?.to_le_bytes())),
+        1 | 0x10001 => scalar_array::<1, 64>(p, whole, |p| p.integer_field(1, signed)?.to_le_bytes().first_chunk().copied()),
+        2 | 0x10002 => scalar_array::<2, 32>(p, whole, |p| p.integer_field(2, signed)?.to_le_bytes().first_chunk().copied()),
+        4 | 0x10004 => scalar_array::<4, 16>(p, whole, |p| p.integer_field(4, signed)?.to_le_bytes().first_chunk().copied()),
+        _ => scalar_array::<8, 8>(p, whole, |p| Some(p.integer_field(8, signed)?.to_le_bytes())),
+    }
+}
+
+/// Read the array of scalars at the cursor, of which `read` gives one element, and publish it in
+/// one exact allocation. Until it is complete its elements are staged, `N` of them, which are 64
+/// bytes, on the stack: a short array has no other allocation than the one it is published in.
+#[inline]
+fn scalar_array<const W: usize, const N: usize>(
+    p: &mut JsonParser<'_>,
+    whole: bool,
+    mut read: impl FnMut(&mut JsonParser<'_>) -> Option<[u8; W]>,
+) -> Option<AlignStr> {
+    let mut elements = StagedArray::<[u8; W], N>::new([0; W]);
     parse_array_elements(p, |p| {
-        match tag {
-            0x101 => bytes.push(u8::from(p.boolean()?)),
-            0x204 => bytes.extend_from_slice(&p.number_f32()?.to_le_bytes()),
-            0x208 => bytes.extend_from_slice(&p.number()?.to_le_bytes()),
-            8 => bytes.extend_from_slice(&p.integer_field(8, false)?.to_le_bytes()),
-            0x10008 => bytes.extend_from_slice(&p.integer_field(8, true)?.to_le_bytes()),
-            _ => bytes.extend_from_slice(&p.integer_field(width, signed)?.to_le_bytes()[..width]),
-        }
-        count += 1;
+        elements.push(read(p)?);
         Some(())
     })?;
-    Some(count)
+    if whole && !p.at_end() {
+        return None;
+    }
+    let elements = elements.as_slice();
+    Some(publish_scalar_array(elements, i64::try_from(elements.len()).ok()?))
 }
 
 fn parse_array_elements(p: &mut JsonParser<'_>, mut element: impl FnMut(&mut JsonParser<'_>) -> Option<()>) -> Option<()> {
@@ -5928,12 +5938,10 @@ pub unsafe extern "C" fn align_rt_json_decode_array(
         }
         return unsafe { items.publish(out) }.map_or(1, |()| 0);
     }
-    let mut bytes = ScalarStage::new(0);
-    let mut p = JsonParser::new(src);
-    let Some(count) = parse_scalar_elements(&mut p, elem_tag, &mut bytes).filter(|_| p.at_end()) else {
+    let Some(array) = decode_scalar_elements(&mut JsonParser::new(src), elem_tag, true) else {
         return 1;
     };
-    unsafe { out.write(publish_scalar_array(bytes.as_slice(), count)) };
+    unsafe { out.write(array) };
     0
 }
 
@@ -7475,8 +7483,9 @@ impl<'a> JsonParser<'a> {
     /// returning its byte span, or `None` (restoring the cursor) when the cursor is not at a valid
     /// number. Enforces the JSON grammar's mandatory digits — at least one in the integer part, and
     /// at least one after a `.` or in an exponent — so malformed forms (`-`, `.5`, `1.`, `1e`,
-    /// `1e+`) are rejected rather than half-consumed. Shared by [`number`] (which parses the span)
-    /// and [`skip_number`] (which discards it), so the two accept exactly the same language.
+    /// `1e+`) are rejected rather than half-consumed. Used by [`skip_number`], which discards the
+    /// span. [`number`] checks the same grammar while it reads the digits
+    /// (`json_number_one_pass_matches_span_then_round` holds the two together).
     fn number_span(&mut self) -> Option<&'a [u8]> {
         let start = self.pos;
         if self.peek() == Some(b'-') {
@@ -7522,13 +7531,15 @@ impl<'a> JsonParser<'a> {
     }
     /// Read a JSON number as `f64`.
     fn number(&mut self) -> Option<f64> {
-        let span = self.number_span()?;
-        json_number::f64(span)
+        let (value, end) = json_number::read::<f64>(self.src, self.pos)?;
+        self.pos = end;
+        value.is_finite().then_some(value)
     }
     /// Parse directly at binary32 precision; rounding via binary64 is not equivalent.
     fn number_f32(&mut self) -> Option<f32> {
-        let span = self.number_span()?;
-        json_number::f32(span)
+        let (value, end) = json_number::read::<f32>(self.src, self.pos)?;
+        self.pos = end;
+        value.is_finite().then_some(value)
     }
     /// Skip a JSON number **lexically** — advance over the token without parsing it to `f64`.
     /// Used by [`Self::skip_nested`] for unknown numeric fields, whose value is discarded; lexical skip
@@ -35575,6 +35586,67 @@ mod tests {
         let (mut ok2, mut ov2) = (vec![0i64; 3], vec![0i64; 3]);
         let nn = unsafe { align_rt_group_min_i64(nk.as_ptr(), nv.as_ptr(), 3, ok2.as_mut_ptr(), ov2.as_mut_ptr(), 3) };
         assert_eq!((nn, ov2[0]), (1, -5));
+    }
+
+    /// An integer of any length gives what the checked parser of the standard library gives for
+    /// its digits, with the rules of JSON on top: a digit is required and a zero leads nothing.
+    /// The cursor ends after every digit either way.
+    #[test]
+    fn json_integer_of_any_length_matches_checked_parse() {
+        let mut seed = 0x1357_9bdf_0246_8ace_u64;
+        let mut random = move |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % u64::try_from(below).unwrap_or(1)).unwrap_or(0)
+        };
+        let limits = [
+            "9223372036854775807", "9223372036854775808", "9223372036854775809", "18446744073709551615", "18446744073709551616",
+            "99999999", "100000000", "9999999999999999", "10000000000000000", "99999999999999999999", "0", "00", "000000000", "00000000",
+            "012345678", "1234567a", "12345678a", "1234567812345678a", "123456781234567812345678", "1234567812345678123456781234567812345678",
+            "000000000000000000000001",
+        ];
+        let after = ["", ",", "]", " ", "e5", ".5", ",12345678", "x1234567", "}        "];
+        let mut accepted = [0; 2];
+        for round in 0..200_000 + limits.len() {
+            let digits: String = match limits.get(round) {
+                Some(&digits) => digits.chars().take_while(char::is_ascii_digit).collect(),
+                None => {
+                    // Mostly within the twenty digits of a `u64`, sometimes far beyond them.
+                    let length = if random(8) == 0 { random(41) } else { random(23) };
+                    let zero = random(8) == 0;
+                    (0..length).map(|at| if at == 0 && zero { '0' } else { char::from(b"0123456789"[random(10)]) }).collect()
+                }
+            };
+            let rest = limits.get(round).map_or("", |limit| &limit[digits.len()..]);
+            let sign = ["", "", "-"][random(3)];
+            let text = format!("{sign}{digits}{rest}{}", after[random(after.len())]);
+            let valid = digits.len() == 1 || (digits.len() > 1 && !digits.starts_with('0'));
+            let end = sign.len() + digits.len();
+
+            let mut p = JsonParser::new(text.as_bytes());
+            let signed = p.integer();
+            assert_eq!(signed, format!("{sign}{digits}").parse::<i64>().ok().filter(|_| valid), "{text}");
+            assert_eq!(p.pos, end, "{text}");
+
+            let mut p = JsonParser::new(text.as_bytes());
+            let unsigned = p.integer_unsigned();
+            assert_eq!(unsigned, digits.parse::<u64>().ok().filter(|_| valid && sign.is_empty()), "{text}");
+            assert_eq!(p.pos, end, "{text}");
+
+            for (width, is_signed) in [(1, true), (1, false), (2, true), (2, false), (4, true), (4, false), (8, true), (8, false)] {
+                let mut p = JsonParser::new(text.as_bytes());
+                let want = match (is_signed, width) {
+                    (false, 8) => unsigned,
+                    _ => signed.filter(|&value| int_in_range(value, width, is_signed)).map(i64::cast_unsigned),
+                };
+                assert_eq!(p.integer_field(width, is_signed), want, "{width} {is_signed} {text}");
+            }
+            accepted[0] += usize::from(signed.is_some());
+            accepted[1] += usize::from(unsigned.is_some());
+        }
+        // Both readers accept and refuse many numbers of each kind.
+        assert!(accepted.iter().all(|&count| (40_000..150_000).contains(&count)), "{accepted:?}");
     }
 
     #[test]
