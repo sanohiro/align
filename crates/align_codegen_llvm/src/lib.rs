@@ -4994,6 +4994,7 @@ fn lower_prepared_module<'c>(
             stack_template_values: stack_headers.template_values,
             template_header: None,
             template_live: false,
+            arena_frames: HashMap::default(),
             blocks: Vec::new(),
             current_mir_block: None,
             current_mir_statement: None,
@@ -10126,6 +10127,8 @@ struct FnGen<'c, 'a> {
     /// Set from the initialization of a template to its finish. Beginning another meanwhile
     /// would initialize the buffer over a live builder, so it is a compile error.
     template_live: bool,
+    /// The arenas of this function whose header and first block are in its frame.
+    arena_frames: HashMap<ValueId, inkwell::values::PointerValue<'c>>,
     blocks: Vec<BasicBlock<'c>>,
     /// MIR block currently being emitted. Bounds-guarded borrowed element descriptors validate
     /// their successful guard against this action block before codegen forms any pointer.
@@ -10473,6 +10476,29 @@ const BUILDER_STORAGE_BYTES: u32 = 256;
 /// How many local builders of a function have such storage: each has a slot of its own in the
 /// frame, so without a bound their count would decide how deep a recursion reaches.
 const MAX_BUILDERS_WITH_STORAGE: usize = 8;
+
+/// The bytes which the frame of a function holds for one of its arenas: the header, and the
+/// rest as the first block. An arena is lexical and its handle cannot leave its block, be
+/// returned, enter an aggregate or reach another thread, so the frame outlives it.
+const ARENA_FRAME_BYTES: u32 = 256;
+
+/// How many arenas of a function are in its frame. Each has a slot of its own, so without a
+/// bound their count would decide how deep a recursion reaches.
+const MAX_ARENAS_IN_FRAME: usize = 8;
+
+/// The arenas of `f` which get a slot in its frame, in the order of their values.
+fn arenas_in_frame(f: &Function) -> Vec<ValueId> {
+    let mut arenas: Vec<ValueId> = f
+        .blocks
+        .iter()
+        .flat_map(|block| &block.stmts)
+        .filter_map(|stmt| if let Stmt::Let(value, Rvalue::ArenaBegin) = stmt { Some(*value) } else { None })
+        .collect();
+    arenas.sort_unstable();
+    arenas.dedup();
+    arenas.truncate(MAX_ARENAS_IN_FRAME);
+    arenas
+}
 
 #[derive(Default)]
 struct StackHeaderPlan {
@@ -13726,6 +13752,17 @@ impl<'c, 'a> FnGen<'c, 'a> {
             inst.set_alignment(16).map_err(|e| self.err(e))?;
             self.template_header = Some(ptr);
         }
+        for value in arenas_in_frame(self.f) {
+            let ptr = self
+                .builder
+                .build_alloca(self.ctx.i8_type().array_type(ARENA_FRAME_BYTES), &format!("arena_{value}"))
+                .map_err(|e| self.err(e))?;
+            let inst = ptr
+                .as_instruction()
+                .ok_or_else(|| self.err("arena alloca did not yield an instruction"))?;
+            inst.set_alignment(16).map_err(|e| self.err(e))?;
+            self.arena_frames.insert(value, ptr);
+        }
 
         // One `{ptr,len}` materialization per borrowed header parameter, still in the entry block
         // (plan 69 PR 1). Emitted after the allocas so it dominates every use it replaces.
@@ -15115,10 +15152,13 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     .ok_or_else(|| self.err("enum payload did not produce a value"))?
             }
             Rvalue::ArenaBegin => {
-                let cs = self
-                    .builder
-                    .build_call(self.runtime(RuntimeKey::ArenaBegin), &[], "arena")
-                    .map_err(|e| self.err(e))?;
+                let cs = if let Some(storage) = self.arena_frames.get(&result_id).copied() {
+                    let bytes = self.ctx.i64_type().const_int(u64::from(ARENA_FRAME_BYTES), false);
+                    self.builder.build_call(self.runtime(RuntimeKey::ArenaBeginFrame), &[storage.into(), bytes.into()], "arena")
+                } else {
+                    self.builder.build_call(self.runtime(RuntimeKey::ArenaBegin), &[], "arena")
+                }
+                .map_err(|e| self.err(e))?;
                 cs.try_as_basic_value().basic().expect("arena_begin returns a pointer")
             }
             Rvalue::TgBegin => {
@@ -42907,6 +42947,40 @@ fn main() -> i32 = 0
             "local array_builder must not box its header:\n{out}"
         );
         assert!(out.contains("alloca [64 x i8], align 16"), "want aligned caller header storage:\n{out}");
+    }
+
+    #[test]
+    fn arenas_begin_in_the_frame_up_to_their_bound() {
+        // Plan 424. One arena inside another, one in a loop, and more than the frame holds.
+        let block = |i: usize| format!("  arena {{ b := heap.new({i})\n    sum = sum + b.get() }}\n");
+        let blocks: String = (0..MAX_ARENAS_IN_FRAME + 2).map(block).collect();
+        let source = format!(
+            "fn many() -> i64 {{\n  mut sum := 0\n{blocks}  return sum\n}}\n\
+             fn nested(n: i64) -> i64 {{\n  mut sum := 0\n  mut i := 0\n  loop {{\n    if i >= n {{ break }}\n    arena {{\n      a := heap.new(i)\n      arena {{ b := heap.new(a.get())\n        sum = sum + b.get() }}\n    }}\n    i = i + 1\n  }}\n  return sum\n}}\n\
+             fn main() -> i32 = (many() + nested(3)) as i32\n"
+        );
+        let out = ir(&source);
+        let slot = format!("= alloca [{ARENA_FRAME_BYTES} x i8], align 16");
+        let framed = format!(", i64 {ARENA_FRAME_BYTES})");
+        for (name, in_frame, of_their_own) in [("many", MAX_ARENAS_IN_FRAME, 2), ("nested", 2, 0)] {
+            let body = function_body(&out, name);
+            let begins: Vec<&str> = body.lines().filter(|line| line.contains("call ptr @align_rt_arena_begin_frame(ptr %arena_")).collect();
+            assert_eq!(body.matches(&slot).count(), in_frame, "{name}:\n{body}");
+            assert_eq!(begins.len(), in_frame, "{name}:\n{body}");
+            assert!(begins.iter().all(|line| line.ends_with(&framed)), "{name}:\n{body}");
+            // Each begins in a slot of its own.
+            let mut slots: Vec<&str> = begins.iter().filter_map(|line| line.split("(ptr ").nth(1)).collect();
+            slots.sort_unstable();
+            slots.dedup();
+            assert_eq!(slots.len(), in_frame, "{name}:\n{body}");
+            assert_eq!(body.matches("call ptr @align_rt_arena_begin()").count(), of_their_own, "{name}:\n{body}");
+            assert_eq!(body.matches("call void @align_rt_arena_end(").count(), in_frame + of_their_own, "{name}:\n{body}");
+            // The slots are in the entry block, so a loop does not grow the frame.
+            let entry = body.split("\n\n").next().unwrap_or_default();
+            assert_eq!(entry.matches(&slot).count(), in_frame, "{name}:\n{body}");
+        }
+        // The storage is written by the runtime, so its declaration claims nothing about it.
+        assert!(out.contains("declare ptr @align_rt_arena_begin_frame(ptr, i64) #"), "{out}");
     }
 
     #[test]

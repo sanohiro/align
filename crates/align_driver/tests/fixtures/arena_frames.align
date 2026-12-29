@@ -1,0 +1,112 @@
+fn ready(ok: bool) -> Result<i64, Error> {
+  if ok { return Ok(5) }
+  return Err(Error.Invalid)
+}
+fn early(n: i64) -> i64 {
+  arena {
+    b := heap.new(n)
+    if n > 3 { return b.get() * 2 }
+  }
+  return n
+}
+fn fallible(ok: bool) -> Result<i64, Error> {
+  arena {
+    b := heap.new(7)
+    value := ready(ok)?
+    return Ok(value + b.get())
+  }
+}
+fn deep(n: i64) -> i64 {
+  arena {
+    b := heap.new(n)
+    if n == 0 { return 0 }
+    below := deep(n - 1)
+    return below + b.get()
+  }
+}
+fn fill(n: i64) -> i64 {
+  mut sum := 0
+  arena {
+    mut i := 0
+    loop {
+      if i >= n { break }
+      b := heap.new(i)
+      sum = sum + b.get()
+      i = i + 1
+    }
+  }
+  return sum
+}
+fn looped(n: i64) -> i64 {
+  mut sum := 0
+  mut i := 0
+  loop {
+    if i >= n { break }
+    arena {
+      a := heap.new(i)
+      arena {
+        b := heap.new(a.get() + 1)
+        sum = sum + b.get()
+      }
+      sum = sum + a.get()
+    }
+    i = i + 1
+  }
+  return sum
+}
+fn copied(out: region, text: str) -> i64 = text.clone_in(out).len()
+fn named(n: i64) -> i64 {
+  mut sum := 0
+  arena out {
+    mut i := 0
+    loop {
+      if i >= n { break }
+      sum = sum + copied(out, "seventeen bytes..")
+      i = i + 1
+    }
+  }
+  return sum
+}
+fn many() -> i64 {
+  mut sum := 0
+  arena { b := heap.new(1)
+    sum = sum + b.get() }
+  arena { b := heap.new(2)
+    sum = sum + b.get() }
+  arena { b := heap.new(3)
+    sum = sum + b.get() }
+  arena { b := heap.new(4)
+    sum = sum + b.get() }
+  arena { b := heap.new(5)
+    sum = sum + b.get() }
+  arena { b := heap.new(6)
+    sum = sum + b.get() }
+  arena { b := heap.new(7)
+    sum = sum + b.get() }
+  arena { b := heap.new(8)
+    sum = sum + b.get() }
+  arena { b := heap.new(9)
+    sum = sum + b.get() }
+  arena { b := heap.new(10)
+    sum = sum + b.get() }
+  return sum
+}
+fn main() -> i32 {
+  print(early(2))
+  print(early(5))
+  match fallible(true) { Ok(v) => { print(v) }, Err(_) => { print(-1) } }
+  match fallible(false) { Ok(v) => { print(v) }, Err(_) => { print(-1) } }
+  print(deep(3000))
+  print(fill(1))
+  print(fill(20))
+  print(fill(21))
+  print(fill(22))
+  print(fill(100000))
+  print(looped(5))
+  print(looped(20))
+  print(named(9))
+  print(named(10))
+  print(named(4000))
+  print(many())
+  return 0
+}

@@ -8,8 +8,8 @@ ownership. Six native-observation rows and the lossy/SHA-1 rows are implemented.
 returning independently owned pointer/length results from borrowed bytes. Canonical leaf tags are unchanged. R88 adds the ordinary-path regular-reader row (plan 58). Plan 65's
 SIMD-surface consistency capability adds `BufferAppendFilled`. Unsigned integer display adds `PrintU64`, a non-retaining `u64` input with
 `void(i64)` native ABI and the same stdout/flush behavior as signed display.
-Current inventory: 530 keyed,
-550 base, 557 alloc-count, 554 par-map-probe and 561 maximum exports.
+Current inventory: 531 keyed,
+551 base, 558 alloc-count, 555 par-map-probe and 562 maximum exports.
 
 [Plan 301](301-loop-regex-validation.md) adds A140 for repeated searches.
 The trailing exclusive validation byte belongs to one generated search
@@ -102,7 +102,7 @@ owned JSON, exclusive filesystem publication, retained-root regular-file access,
 lifecycle, HTTP client
 raw/SSE receive streaming, asymmetric signatures, `std.log`, `core.codec`, `pkg.frame`, `pkg.kv`,
 `pkg.csv`, `pkg.ws`, `pkg.template`, named time/path wire formats, incremental SHA-256 host observation and ordinary directory operations, there
-are 530 `RuntimeKey` variants and a one-to-one native-symbol record. Relative to Am-c1, F-B added
+are 531 `RuntimeKey` variants and a one-to-one native-symbol record. Relative to Am-c1, F-B added
 `ArrayBuilderNewIn` and `ArrayBuilderPushBytes`; the four
 AEAD symbols that were previously selected from `AeadCipher × AeadDir` become
 ordinary typed keys; they may no longer bypass the registry. Twenty always-built
@@ -116,7 +116,7 @@ runtime records have no `RuntimeKey` and instead use the twenty-variant
 `align_rt_f32_text_write`, `align_rt_f64_text_write`, `align_rt_f32_text_read`, and
 `align_rt_f64_text_read`, plus the four compiler-private
 `core.test` child-control rows recorded below and the package-internal checked TCP timeout row
-`align_rt_tcp_conn_set_io_timeout`. The base native registry therefore has 550 records. R63 replaces Request 12's two bounded-only rows with four unified JSON builder rows
+`align_rt_tcp_conn_set_io_timeout`. The base native registry therefore has 551 records. R63 replaces Request 12's two bounded-only rows with four unified JSON builder rows
 (A127–A130), including separate finite-only f32/f64 writers.
 The explicit `alloc-count` runtime feature may expose seven
 test/benchmark-only definitions: the allocation/free and finder counters plus
@@ -128,10 +128,10 @@ test/benchmark-only definitions: the allocation/free and finder counters plus
 `i64 @align_rt_test_par_map_workers()`. `task-group-probe` and
 `crypto-asymmetric-probe` change internal Rust state only and add no unmangled native export.
 
-The compiler-visible native registry is always exactly the 550 base records.
+The compiler-visible native registry is always exactly the 551 base records.
 There is no target option, environment variable, Cargo feature, linked-runtime
 inspection, or other ambient input that changes it. The eleven optional probe
-records extend only the verification-time maximum runtime-export table to 561.
+records extend only the verification-time maximum runtime-export table to 562.
 They never gain a `RuntimeKey`, callable/declaration policy, collision
 reservation, or compatible-extern reuse. Their spellings remain ordinary
 program/extern/export identities in a normal build. Probe-feature runtime
@@ -150,14 +150,14 @@ added six keyed rows, `core.codec` then added eight, `pkg.frame` added two, `pkg
 source-reachable unkeyed row, `pkg.csv` added one keyed row, `pkg.ws` added eleven keyed rows, and
 `pkg.template` added five keyed rows. Their runtime
 definitions and registry entries activated atomically at their respective capability boundaries: the current exact counts
-are 530 keyed records, 550 base records, and 561 records in the maximum optional-probe export table.
+are 531 keyed records, 551 base records, and 562 records in the maximum optional-probe export table.
 No new probe category was introduced. The implemented `pkg.kv` row reuses an existing ABI shape. Its two
 independently useful prerequisites first hardened the shared TCP timeout substrate and existing
 TCP-derived writers without changing a symbol, key, shape, attribute, or count.
 
 ## Runtime effect classification
 
-Every one of the 550 base rows has one `RuntimeEffects` record in
+Every one of the 551 base rows has one `RuntimeEffects` record in
 `align_codegen_llvm::runtime_abi`. The record is a total match over
 `RuntimeAbiId`; there is no unclassified/default arm. Its exact fields are
 `class`, `argmem`, per-pointer `params`, `escapes`, `releases`,
@@ -173,6 +173,7 @@ declaration golden owns the emitted declaration and the class token together.
 | `AllocSizeFail` | `align_rt_alloc_size_fail` | `FailNoReturn` |
 | `ArenaAlloc` | `align_rt_arena_alloc` | `IndirectStorage` |
 | `ArenaBegin` | `align_rt_arena_begin` | `AllocNew` |
+| `ArenaBeginFrame` | `align_rt_arena_begin_frame` | `IndirectStorage` |
 | `ArenaEnd` | `align_rt_arena_end` | `HostState` |
 | `ArrayBuilderAppend` | `align_rt_array_builder_append` | `IndirectStorage` |
 | `ArrayBuilderAt` | `align_rt_array_builder_at` | `IndirectStorage` |
@@ -1877,24 +1878,24 @@ LLVM construction and receives no runtime-feature input.
 
 Tests compare:
 
-- all 530 keys, mapped symbols, LLVM declaration types, and derived effects
+- all 531 keys, mapped symbols, LLVM declaration types, and derived effects
   against this table through the checked-in
   `crates/align_codegen_llvm/tests/golden/runtime_abi_declarations.txt`;
-- the 550 base native symbols against default-feature `align_runtime` exports,
+- the 551 base native symbols against default-feature `align_runtime` exports,
   plus every actual Rust definition's normalized native return and ordered
   parameter types against the declaration golden, failing on either direction's
   difference through `scripts/test-runtime-abi-exports.sh`;
-- the 557 `alloc-count` and 554 `par-map-probe` native symbols against
+- the 558 `alloc-count` and 555 `par-map-probe` native symbols against
   `align_runtime` built with each feature separately, including the eleven exact
   probe signatures above;
-- the 561 maximum native symbols against `align_runtime` built with
+- the 562 maximum native symbols against `align_runtime` built with
   `alloc-count,par-map-probe,task-group-probe`, while proving
   `task-group-probe` adds no unmangled export;
 - rt-LTO off/on attributes for every guarded symbol, with missing,
   declaration-only, wrong-type, internal, private, available-externally, and
   non-C-calling-convention artifact negatives;
-- all 550 identities through the one `RuntimeAbiId`-keyed row iterator and all
-  550 exact registry function types through the production compatibility
+- all 551 identities through the one `RuntimeAbiId`-keyed row iterator and all
+  551 exact registry function types through the production compatibility
   predicate, one return mutation per row, and one mutation of every parameter
   ordinal; source-valid compatible reuse for a keyed builtin and the fifteen
   source-reachable unkeyed rows; explicit `ArgsBuild` exact status/out-pointer source
@@ -2602,6 +2603,27 @@ before, and an owned finish of a text still in its storage allocates exactly its
 The compiler passes 256 for a template and for `json.encode`, whose headers share one
 slot of a function, and for the first eight local `builder`s of a function which name no
 capacity (Plan 419), each in a slot of its own. For any other local `builder` it passes zero.
+
+## An arena in the frame of its function (Plan 424)
+
+`align_rt_arena_begin_frame(ptr storage, i64 bytes) -> ptr` (A44) opens an arena whose
+header is written at `storage` and whose first block is the rest of the `bytes` bytes. It
+returns `storage`. The bytes must be writable, aligned to 8 and in place until
+`align_rt_arena_end`, which releases every other block and resource of the arena and
+neither frees nor writes the storage afterwards. Null storage, storage which is not
+aligned, and a count which is negative or holds no header give an arena of its own, as
+`align_rt_arena_begin` does, and the storage is not written. Its effects are
+IndirectStorage, argmem Unstated, no parameter refinements, escapes [0], releases None,
+returns_fresh false and diverges false: the declaration claims nothing about the storage,
+which the runtime writes and every later arena call reads.
+
+The compiler passes an entry slot of 256 bytes for each of the first eight arenas of a
+function, in the order of their values, and calls `align_rt_arena_begin` for any further
+one. Generated code passes the slot to this function and to nothing else, and neither
+reads nor writes it. Allocations from the first block therefore lie in the frame, and
+`align_rt_arena_alloc` keeps `noalias` on its result: no generated access goes through the
+slot. The handle of an arena cannot leave its block, be returned, enter an aggregate, cross
+FFI or reach another thread, so the frame outlives the arena.
 
 ## HTTP peer EOF observation (Plan243)
 

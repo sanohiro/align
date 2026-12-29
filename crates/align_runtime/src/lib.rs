@@ -23,6 +23,8 @@ mod buffer_self_append_tests;
 #[cfg(test)]
 mod builder_length_tests;
 #[cfg(test)]
+mod arena_frame_tests;
+#[cfg(test)]
 mod builder_storage_tests;
 #[cfg(test)]
 mod builder_byte_view_tests;
@@ -17987,6 +17989,11 @@ pub struct Arena {
     chunks: Vec<ArenaChunk>,
     /// Storage outside the bump allocator, tied to the same reset/end boundary.
     resources: Vec<ArenaResource>,
+    /// The bytes of the first block, which follows this header.
+    first: u32,
+    /// The header and its first block lie in the frame of the function which opened the arena.
+    /// The end of the arena leaves them alone.
+    framed: bool,
 }
 
 impl Arena {
@@ -18013,15 +18020,27 @@ struct ArenaStorage {
     first: [core::mem::MaybeUninit<u8>; ARENA_FIRST],
 }
 
-impl ArenaStorage {
-    /// The unused first block, which is never initialized.
+impl Arena {
+    /// The unused first block of `first` bytes, which is never initialized.
     ///
     /// # Safety
-    /// `storage` must point to a live allocation of this type. The block pointer comes from the
-    /// allocation, not from a reference to the header, so later header borrows do not affect it.
-    unsafe fn first_block(storage: *mut Self) -> Bump {
-        let block = unsafe { &raw mut (*storage).first }.cast::<u8>();
-        Bump { block, len: ARENA_FIRST, off: 0, zeroed: false }
+    /// `header` must point to an allocation which holds this header and then that many bytes.
+    /// The block pointer comes from the allocation, not from a reference to the header, so later
+    /// header borrows do not affect it.
+    unsafe fn first_bump(header: *mut Self, first: u32) -> Bump {
+        let block = unsafe { header.add(1) }.cast::<u8>();
+        Bump { block, len: usize::try_from(first).unwrap_or(0), off: 0, zeroed: false }
+    }
+
+    /// Write the header of an arena whose first block has `first` bytes.
+    ///
+    /// # Safety
+    /// As [`Arena::first_bump`], and `header` must be valid for writing.
+    unsafe fn open(header: *mut Self, first: u32, framed: bool) -> *mut Self {
+        unsafe {
+            header.write(Self { bump: Self::first_bump(header, first), chunks: Vec::new(), resources: Vec::new(), first, framed });
+        }
+        header
     }
 }
 const _: () = assert!(core::mem::size_of::<ArenaStorage>() == ARENA_BYTES);
@@ -18135,7 +18154,7 @@ impl Arena {
     }
 
     fn holds(&self, ptr: *const u8, len: usize) -> bool {
-        let first = (self.first_block(), ARENA_FIRST);
+        let first = (self.first_block(), usize::try_from(self.first).unwrap_or(0));
         self.chunks.iter().map(|chunk| (chunk.as_ptr().addr(), chunk.len())).chain([first]).any(|(start, size)| {
             ptr.addr() >= start && ptr.addr().checked_add(len).is_some_and(|end| end <= start + size)
         })
@@ -18164,13 +18183,29 @@ impl Arena {
 /// Open a new arena. The returned handle is freed by [`align_rt_arena_end`].
 #[unsafe(no_mangle)]
 pub extern "C" fn align_rt_arena_begin() -> *mut Arena {
-    let storage = Box::into_raw(Box::<ArenaStorage>::new_uninit()).cast::<ArenaStorage>();
+    let storage = Box::into_raw(Box::<ArenaStorage>::new_uninit()).cast::<Arena>();
     // SAFETY: the fresh allocation holds the header and the first block.
-    unsafe {
-        let header = &raw mut (*storage).header;
-        header.write(Arena { bump: ArenaStorage::first_block(storage), chunks: Vec::new(), resources: Vec::new() });
-        header
-    }
+    unsafe { Arena::open(storage, u32::try_from(ARENA_FIRST).unwrap_or(0), false) }
+}
+
+/// Open a new arena in `bytes` bytes of the frame of the caller: the header, and the rest as the
+/// first block. [`align_rt_arena_end`] ends it and leaves the storage alone. Storage which cannot
+/// hold a header gives an arena of its own, as [`align_rt_arena_begin`] does.
+///
+/// # Safety
+/// `storage` must be null or valid for writing `bytes` bytes, and must stay in place until the
+/// arena has ended.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn align_rt_arena_begin_frame(storage: *mut u8, bytes: i64) -> *mut Arena {
+    let first = usize::try_from(bytes)
+        .ok()
+        .and_then(|bytes| bytes.checked_sub(core::mem::size_of::<Arena>()))
+        .and_then(|first| u32::try_from(first).ok());
+    let (Some(first), true) = (first, !storage.is_null() && storage.addr().is_multiple_of(core::mem::align_of::<Arena>())) else {
+        return align_rt_arena_begin();
+    };
+    // SAFETY: the caller provides `bytes` bytes, which hold the header and `first` bytes more.
+    unsafe { Arena::open(storage.cast(), first, true) }
 }
 
 /// Bump-allocate `size` bytes (with `align`) from the arena.
@@ -18207,7 +18242,7 @@ pub unsafe extern "C" fn align_rt_arena_alloc(arena: *mut Arena, size: i64, alig
 /// ended; no allocation from it may still be in use afterward (they are all released).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_arena_reset(arena: *mut Arena) {
-    let bump = unsafe { ArenaStorage::first_block(arena.cast()) };
+    let bump = unsafe { Arena::first_bump(arena, (*arena).first) };
     let arena = unsafe { &mut *arena };
     arena.release_resources();
     arena.chunks.clear();
@@ -18226,8 +18261,11 @@ pub unsafe extern "C" fn align_rt_arena_end(arena: *mut Arena) {
     // `ArenaEnd(handle)` (`align_mir::emit_exit_cleanup`), which codegen lowers to this call.
     unsafe {
         (*arena).release_resources();
+        let framed = (*arena).framed;
         core::ptr::drop_in_place(arena);
-        drop(Box::from_raw(arena.cast::<core::mem::MaybeUninit<ArenaStorage>>()));
+        if !framed {
+            drop(Box::from_raw(arena.cast::<core::mem::MaybeUninit<ArenaStorage>>()));
+        }
     }
 }
 

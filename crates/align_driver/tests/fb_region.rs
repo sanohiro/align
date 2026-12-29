@@ -52,19 +52,44 @@ fn named_and_anonymous_arenas_keep_the_same_return_and_question_cleanup() {
     let anonymous = emit_llvm(
         "fn ready() -> Result<i64, Error> = Ok(5)\nfn early() -> i64 { arena { return 7 } }\nfn fallible() -> Result<i64, Error> { arena { value := ready()?\n  return Ok(value) } }\nfn main() -> i32 = early() as i32\n",
     );
+    // An arena begins in the frame of its function or, beyond the bound of a frame, on its own.
     for symbol in ["align_rt_arena_begin", "align_rt_arena_end"] {
         let needle = format!("call {}", if symbol.ends_with("begin") { "ptr" } else { "void" });
-        let named_calls = named
-            .lines()
-            .filter(|line| line.contains(&needle) && line.contains(&format!("@{symbol}(")))
-            .count();
-        let anonymous_calls = anonymous
-            .lines()
-            .filter(|line| line.contains(&needle) && line.contains(&format!("@{symbol}(")))
-            .count();
+        let calls = |ir: &str| {
+            ir.lines()
+                .filter(|line| {
+                    line.contains(&needle)
+                        && (line.contains(&format!("@{symbol}(")) || line.contains(&format!("@{symbol}_frame(")))
+                })
+                .count()
+        };
+        let named_calls = calls(&named);
+        let anonymous_calls = calls(&anonymous);
         assert_eq!(named_calls, anonymous_calls, "named arena changed {symbol} cleanup shape");
         assert!(named_calls >= 2, "return and ? paths did not both lower {symbol}");
     }
+}
+
+/// Plan 424: an arena in the frame of its function ends on every path out of its block, and each
+/// call of a recursion has its own. A first block which fills up continues in blocks of its own.
+#[test]
+fn arenas_in_the_frame_end_on_every_path_and_grow_out_of_it() {
+    if !backend_available() || !cc_available() {
+        return;
+    }
+    let src = fixture("crates/align_driver/tests/fixtures/arena_frames.align");
+    let ir = emit_llvm(src);
+    assert_eq!(ir.matches("call ptr @align_rt_arena_begin_frame(ptr %arena_").count(), 15, "{ir}");
+    assert_eq!(ir.matches("call ptr @align_rt_arena_begin()").count(), 2, "the two of `many` beyond its frame:\n{ir}");
+    let out = build_and_run("fb-region-arena-frames", src);
+    // 21 boxes fill the 168 bytes of a first block, and 9 copies of 17 bytes are its last whole ones.
+    let expected = "2\n10\n12\n-1\n4501500\n0\n190\n210\n231\n4999950000\n25\n400\n153\n170\n68000\n55\n";
+    assert_eq!(
+        (code(&out), String::from_utf8_lossy(&out.stdout).as_ref()),
+        (Some(0), expected),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]
