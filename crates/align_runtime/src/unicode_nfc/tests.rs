@@ -162,6 +162,16 @@ fn unicode_nfc_parts_match_whole_text_normalization() -> TestResult {
             }
         }
     }
+    // Text below U+0300 is skipped in blocks. Move the first changing part across their ends.
+    for filler in ["x", "é", "xé"] {
+        for length in 0..=40 {
+            for part in ["e\u{301}", "é\u{323}", "\u{301}", "か\u{3099}", "が", ""] {
+                let prefix: String = filler.chars().cycle().take(length).collect();
+                let input = format!("{prefix}{part}{prefix}{part}x");
+                check(&input, &reference(&input))?;
+            }
+        }
+    }
     for _ in 0..60_000 {
         let input: String = (0..4 + next(20)).map(|_| ALPHABET[next(ALPHABET.len())]).collect();
         check(&input, &reference(&input))?;

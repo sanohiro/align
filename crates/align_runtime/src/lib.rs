@@ -23564,7 +23564,7 @@ impl HttpResponseDecoder {
         limit.min(HTTP_CLIENT_READ_CHUNK)
     }
 
-    /// SSE feeds one byte at a time, but payload-only framing may receive the remaining
+    /// SSE stops at every line end, but payload-only framing may receive the remaining
     /// source allowance into the already-owned scratch. Chunk framing keeps its existing
     /// receive policy so ahead-of-payload framing/error observation is unchanged.
     fn stream_sse_read_limit(&self, source_remaining: usize) -> usize {
@@ -25852,7 +25852,7 @@ impl HttpReadStream {
             .is_some_and(|limit| self.decoder.streamed_body_len >= limit as u64)
     }
 
-    /// Advance the shared framing/transport owner once. SSE asks for one payload byte at a time so
+    /// Advance the shared framing/transport owner once. SSE asks for one payload byte at a line end so
     /// a blank-line publication cannot consume the following event; a zero output drives only HTTP
     /// framing at the exact SSE-work boundary, with one-byte wire reads preventing over-guard body
     /// co-reads.
@@ -26019,6 +26019,40 @@ impl HttpReadStream {
         }
     }
 
+    /// Append already received payload up to the next line end, chunk end or `allowance` to the
+    /// pending block. Such bytes publish nothing, so taking them together changes neither an event
+    /// boundary nor the result of a later failure. Zero leaves the next byte to the general step:
+    /// a line end, a possible byte order mark, chunk framing or an empty scratch.
+    fn take_sse_run(&mut self, allowance: usize) -> Result<usize, i32> {
+        if !self.decoder_needs_payload() {
+            return Ok(0);
+        }
+        let sse = self.sse.as_mut().ok_or(AL_INVALID)?;
+        if !sse.bom_decided || sse.skip_lf {
+            return Ok(0);
+        }
+        let received = &self.scratch[self.scratch_start..self.scratch_end];
+        let received = &received[..received.len().min(allowance)];
+        let run = memchr::memchr2(b'\r', b'\n', received).unwrap_or(received.len());
+        let Some(output) = sse.block.storage[sse.block.len..].get_mut(..run).filter(|_| run > 0) else {
+            return Ok(0);
+        };
+        let mut written = 0;
+        let consumed = match self.decoder.feed_stream(&received[..run], output, &mut written) {
+            Ok(consumed) => consumed,
+            Err(error) => return Err(self.fail_decode(error)),
+        };
+        // The decoder initialized the first `written` bytes of the spare block.
+        sse.block.len += written;
+        sse.line_has_content |= written > 0;
+        self.scratch_start += consumed;
+        if self.scratch_start == self.scratch_end {
+            self.scratch_start = 0;
+            self.scratch_end = 0;
+        }
+        Ok(written)
+    }
+
     fn next_sse(
         &mut self,
         output: &mut [core::mem::MaybeUninit<u8>],
@@ -26059,6 +26093,17 @@ impl HttpReadStream {
                 }
             }
 
+            match self.take_sse_run(allowance - processed) {
+                Ok(0) => {}
+                Ok(taken) => {
+                    processed += taken;
+                    continue;
+                }
+                Err(status) => {
+                    self.sse.as_mut().ok_or(AL_INVALID)?.discard_pending();
+                    return Err(status);
+                }
+            }
             let mut byte = [core::mem::MaybeUninit::<u8>::uninit(); 1];
             match self.read_body_step(&mut byte, usize::MAX, true, Some(allowance - processed)) {
                 Ok(HttpBodyStep::Payload(1)) => {
@@ -49750,6 +49795,63 @@ event: first\nevent:\ndata: x\n\n";
                 assert_eq!(event.present, 0);
                 assert_eq!(unsafe { align_rt_buffer_len(buffer) }, 0);
             }
+            unsafe { align_rt_buffer_free(buffer) };
+            unsafe { align_rt_http_read_stream_free(stream) };
+            unsafe { align_rt_http_client_free(client) };
+            let _ = server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn http_sse_received_runs_match_the_bytewise_decoder() {
+        const PIECES: [&[u8]; 16] = [
+            b"data:", b"data: ", b"event: e", b"id: 7", b"retry: 12", b":", b"x", b"\xe6\x97", b"\xa5",
+            b"\xff", b"\n", b"\n", b"\r", b"\r\n", b"\n\n", b"\xef\xbb\xbf",
+        ];
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            usize::try_from(state >> 32).unwrap() % bound
+        };
+        for case in 0..240 {
+            let mut body: Vec<u8> = (0..1 + next(40)).flat_map(|_| PIECES[next(PIECES.len())]).copied().collect();
+            if case % 3 == 0 {
+                body.splice(0..0, *b"\xef\xbb\xbf");
+            }
+            // A body limit rejects a whole chunk. Events of the preceding chunks may be published.
+            let limit = if case % 2 == 0 { body.len() } else { 1 + next(body.len()) };
+            let (events, _, _) = decode_sse_direct(&body[..limit], 512, true);
+            let mut expected = std::collections::VecDeque::from(events.unwrap());
+            let response = if case % 4 == 0 {
+                http_sse_response(&body, false)
+            } else {
+                let mut parts = Vec::new();
+                let mut rest = &body[..];
+                while !rest.is_empty() {
+                    let (part, after) = rest.split_at(1 + next(rest.len().min(9)));
+                    parts.push(part);
+                    rest = after;
+                }
+                http_sse_chunked_parts(&parts)
+            };
+            let (port, server) = http_serve_once(response);
+            let client = align_rt_http_client_new();
+            unsafe { align_rt_http_client_max_response_body_bytes(client, i64::try_from(limit).unwrap()) };
+            let stream = open_http_sse_stream(client, &format!("http://127.0.0.1:{port}/events"));
+            let buffer = align_rt_buffer_new(512, 1, 0);
+            let status = loop {
+                let (status, event, name, data, id) = http_sse_next_owned(stream, buffer);
+                if status != 0 || event.present == 0 {
+                    break status;
+                }
+                let retry_ms = (event.retry_present == 1).then_some(event.retry_ms);
+                let event = DirectSseEvent { event: name, data, id, retry_ms };
+                assert_eq!(expected.pop_front(), Some(event), "case {case}: {body:?}");
+            };
+            assert!(limit < body.len() || expected.is_empty(), "case {case}: {body:?}");
+            assert_eq!(status, if limit < body.len() { AL_HTTP_BODY_LIMIT } else { 0 }, "case {case}: {body:?}");
             unsafe { align_rt_buffer_free(buffer) };
             unsafe { align_rt_http_read_stream_free(stream) };
             unsafe { align_rt_http_client_free(client) };

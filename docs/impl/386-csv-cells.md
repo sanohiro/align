@@ -13,14 +13,15 @@ byte by byte, and both passes converted every number.
   than 8 digits is widened with zeros, because the length differs from cell to
   cell. The same change made `str.parse_i64` slower for lengths that repeat, so
   that function keeps its loop.
-* The tables for the header use 16-bit entries, and only the entries of present
-  columns are initialized. Every call cleared 56 KiB before.
+* The two header tables use 16-bit entries (6 KiB), and the cells and hashes of
+  the header are initialized for present columns only. Every call cleared
+  56 KiB for these before.
 
 | Boundary | Owner |
 | --- | --- |
 | Integer and float grammar, ranges, bits of the result | `numeric_cells_match_the_scalar_grammar_and_ranges`: the former scalar functions and the standard parser, all texts up to 6 characters of the grammar, and all limits |
 | End of a cell | `quote_search_matches_scalar_offsets`, `unquoted_search_matches_first_special_byte` |
-| Header identity, limits, one allocation, conversions per cell | existing `csv` unit owners |
+| Header identity, limits, one allocation, validated cells | existing `csv` unit owners |
 | Source behavior | `pkg_csv` driver suite |
 
 ## Decision

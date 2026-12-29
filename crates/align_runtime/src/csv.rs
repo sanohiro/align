@@ -589,8 +589,8 @@ pub unsafe extern "C" fn align_rt_csv_decode_soa_v1(
     let src = if input_len == 0 { &[][..] } else { unsafe { slice::from_raw_parts(input, input_len) } };
     if !validate_utf8(src) { return STATUS_BAD_ABI; }
 
-    // Only the entries of present columns are initialized. The tables hold a number plus one, which
-    // fits because it is at most `HEADER_CAP`; zero is a free entry.
+    // Cells and hashes are initialized for present columns only. The two tables hold a number plus one,
+    // which fits because it is at most `HEADER_CAP`; zero is a free entry.
     let mut physical = [const { mem::MaybeUninit::<Cell>::uninit() }; HEADER_CAP];
     let mut hashes = [const { mem::MaybeUninit::<u64>::uninit() }; HEADER_CAP];
     let mut header_table = [0u16; HEADER_TABLE_CAP];
@@ -908,7 +908,7 @@ mod tests {
                 assert_eq!(next_unquoted_boundary(&input), input.iter().position(special), "{input:?}");
             }
         }
-        let offsets = [0, 1, 15, 16, 17, 255, 256, 271, 272, 273, 511, 512, 65535];
+        let offsets = [0, 1, 7, 8, 9, 31, 32, 33, 255, 256, 287, 288, 289, 511, 512, 65535];
         let mut input = vec![b'x'; 65536];
         assert_eq!(next_unquoted_boundary(&input), None);
         for &left in &offsets {
@@ -925,7 +925,7 @@ mod tests {
                 input[left] = b'x';
             }
         }
-        for length in [15, 16, 17, 255, 256, 271, 272, 273, 65536] {
+        for length in [7, 8, 9, 31, 32, 33, 255, 256, 287, 288, 289, 65536] {
             assert_eq!(next_unquoted_boundary(&input[..length]), None);
         }
     }
