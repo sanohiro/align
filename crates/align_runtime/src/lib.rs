@@ -3223,7 +3223,7 @@ impl BuilderBuf {
 
     #[inline]
     fn reserve_with_slack(&mut self, additional: usize, slack: usize) -> bool {
-        // Bounded capacity starts at zero and growth clamps it to the limit.
+        // Bounded capacity never exceeds the limit: storage and growth are both clamped to it.
         if self.encode_failed {
             return false;
         }
@@ -8555,10 +8555,16 @@ pub unsafe extern "C" fn align_rt_builder_into_string_stack(b: *mut Builder) -> 
 pub unsafe extern "C" fn align_rt_json_builder_finish(b: *mut Builder, out: *mut AlignStr) -> i32 {
     let start = b.addr();
     let dest = out.addr();
-    let Some(end) = start.checked_add(64) else { return AL_INVALID; };
+    let Some(end) = start.checked_add(BUILDER_HEADER_BYTES) else { return AL_INVALID; };
     let Some(dest_end) = dest.checked_add(16) else { return AL_INVALID; };
     if b.is_null() || out.is_null() || !start.is_multiple_of(16) || !dest.is_multiple_of(8)
         || (start < dest_end && dest < end) {
+        return AL_INVALID;
+    }
+    // Nor may the output lie in the storage after the header while the text is still there:
+    // clearing the output would overwrite it.
+    let buf = unsafe { &(*b).buf };
+    if buf.borrowed && buf.ptr.addr() < dest_end && dest < buf.ptr.addr().saturating_add(buf.cap) {
         return AL_INVALID;
     }
     let b = unsafe { b.read() };
@@ -8571,8 +8577,9 @@ pub unsafe extern "C" fn align_rt_json_builder_finish(b: *mut Builder, out: *mut
     0
 }
 
-/// Convert a builder header by value into an owned Align string by transferring its C-allocator
-/// buffer. Capacity slack is harmless because Align owned values use size-less C `free`.
+/// Convert a builder header by value into an owned Align string: its C-allocator buffer is
+/// transferred, and a text still in the storage of its header is copied into an allocation of
+/// exactly its length. Capacity slack is harmless because Align owned values use size-less C `free`.
 unsafe fn builder_into_string_value(b: Builder) -> AlignStr {
     let len = b.buf.len() as i64;
     if len == 0 {

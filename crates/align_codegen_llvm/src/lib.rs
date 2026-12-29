@@ -4992,6 +4992,7 @@ fn lower_prepared_module<'c>(
             stack_headers: HashMap::default(),
             stack_template_values: stack_headers.template_values,
             template_header: None,
+            template_live: false,
             blocks: Vec::new(),
             current_mir_block: None,
             current_mir_statement: None,
@@ -10120,6 +10121,9 @@ struct FnGen<'c, 'a> {
     /// first [`TEMPLATE_STORAGE_BYTES`] of the text.
     stack_template_values: HashSet<ValueId>,
     template_header: Option<inkwell::values::PointerValue<'c>>,
+    /// Set from the initialization of a template to its finish. Beginning another meanwhile
+    /// would initialize the buffer over a live builder, so it is a compile error.
+    template_live: bool,
     blocks: Vec<BasicBlock<'c>>,
     /// MIR block currently being emitted. Bounds-guarded borrowed element descriptors validate
     /// their successful guard against this action block before codegen forms any pointer.
@@ -25087,6 +25091,9 @@ impl<'c, 'a> FnGen<'c, 'a> {
         let storage = self.ctx.i64_type().const_int(u64::from(TEMPLATE_STORAGE_BYTES), false);
         let header = self.template_header.filter(|_| self.stack_template_values.contains(&result_id))
             .ok_or_else(|| self.err("a template without its entry buffer"))?;
+        if std::mem::replace(&mut self.template_live, true) {
+            return Err(self.err("a template begun while another holds the entry buffer"));
+        }
         let limit = json
             .and_then(|(max_bytes, _, _)| max_bytes).map(|max_bytes| self.operand(max_bytes))
             .transpose()?;
@@ -25493,6 +25500,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 .try_as_basic_value()
                 .basic()
                 .ok_or_else(|| self.err("JSON builder finish returned no status value"))?;
+            self.template_live = false;
             return Ok(status);
         }
         let finish = if arena.is_some() {
@@ -25500,13 +25508,15 @@ impl<'c, 'a> FnGen<'c, 'a> {
         } else {
             RuntimeKey::BuilderIntoStringStack
         };
-        Ok(self
+        let text = self
             .builder
             .build_call(self.runtime(finish), &[bptr.into()], "s")
             .map_err(|e| self.err(e))?
             .try_as_basic_value()
             .basic()
-            .expect("builder finish returns a string descriptor"))
+            .expect("builder finish returns a string descriptor");
+        self.template_live = false;
+        Ok(text)
     }
 
     fn array_builder_field_ptr(
@@ -43306,6 +43316,45 @@ fn main() -> i32 = 0
             "arena template must consume its in-place header into arena storage:\n{out}"
         );
         assert!(!out.contains("call ptr @align_rt_builder_new("), "internal template headers never need a Box:\n{out}");
+    }
+
+    /// The count of storage bytes which an initialization passes is the count its slot has: 256
+    /// after the header of a template or of `json.encode`, none after that of a local builder.
+    #[test]
+    fn builder_storage_counts_match_their_slots() {
+        let out = ir(
+            "import core.json\n\
+             P { x: i64 }\n\
+             fn local() -> i64 {\n\
+               b := builder(8)\n\
+               b.write(\"x\")\n\
+               s := b.to_string()\n\
+               return s.len()\n\
+             }\n\
+             fn main() -> Result<(), Error> {\n\
+               n := local()\n\
+               t := template \"n={n}\"\n\
+               p := P { x: n }\n\
+               j := json.encode(p)?\n\
+               k := json.encode_bounded(p, 64)?\n\
+               print(t.len() + j.len() + k.len())\n\
+               return Ok(())\n\
+             }\n",
+        );
+        let calls = |prefix: &str| out.lines().filter(|line| line.contains(prefix)).map(str::trim).map(str::to_owned).collect::<Vec<_>>();
+        let local = calls("@align_rt_builder_init_stack(ptr %header_");
+        assert!(local.len() == 1 && local[0].ends_with(", ptr null, i64 8, i64 0)"), "a local builder has no storage:\n{local:?}\n{out}");
+        let template = calls("@align_rt_builder_init_stack(ptr %template_header, ");
+        assert!(template.len() == 1 && template[0].ends_with(", i64 0, i64 256)"), "{template:?}\n{out}");
+        let json = calls("@align_rt_json_builder_init(ptr %template_header, ");
+        assert!(json.len() == 2 && json.iter().all(|call| call.ends_with(", i64 256)")), "{json:?}\n{out}");
+        assert_eq!(out.matches("call ptr @align_rt_json_builder_init(").count() + out.matches("call ptr @align_rt_builder_init_stack(").count(), 4, "{out}");
+        assert_eq!(
+            (out.matches("%template_header = alloca [320 x i8], align 16").count(), out.matches(" = alloca [320 x i8]").count()),
+            (1, 1),
+            "one slot of a header and 256 bytes:\n{out}"
+        );
+        assert_eq!(out.matches(" = alloca [64 x i8], align 16").count(), 1, "one slot of a header alone:\n{out}");
     }
 
     #[test]

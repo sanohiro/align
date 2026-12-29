@@ -356,14 +356,14 @@ Ordinary builders/templates retain their existing symbols and semantics.
 The runtime constant `AL_INVALID` is exactly 2 on the assessed baseline; it maps
 to the existing builtin `Error.Invalid`. Decoder conversion status remains 1.
 
-A valid init destination is unique compiler-reserved 64-byte storage aligned to
-16, without a live Builder. Finish and writers require that storage to contain
+A valid init destination is unique compiler-reserved storage aligned to 16, of 64
+bytes and those which its fourth argument counts, without a live Builder. Finish and writers require that storage to contain
 the initialized live Builder. Output is distinct writable 16-byte String scratch
 aligned to 8, with no live String owner. It is a separate compiler stack allocation,
 disjoint from both the grow buffer and source storage, not merely a different
 address within either. Allocation provenance and absence of a
 live destination owner are caller ABI preconditions; native code does not read
-uninitialized storage to guess them. Init validates header null/extent/alignment,
+uninitialized storage to guess them. Init validates the storage count, header null/extent/alignment,
 then mode in {0,1}, then max_bytes=0
 when mode=0. Invalid admission returns null without writes. Mode=1 accepts any
 i64 as a cap; negative initializes sticky Invalid. Valid generated stack slots

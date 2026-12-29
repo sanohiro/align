@@ -28,23 +28,30 @@ took 41 % of the samples, in a record of three integers encoded as JSON more tha
 | Construction, unbounded | `in_storage` where no capacity above the storage is asked for | `builder_storage_admission`, `builder_storage_holds_text_until_outgrown` |
 | Construction, bounded | Capacity is the smaller of storage and limit; a failed builder takes none | the same, with limits of 0, 1, below, at and above the storage |
 | Refused JSON admission | Null output, misalignment, an unknown mode, a limit in mode 0, a negative count, a count no object can have: null, with the bytes untouched | `builder_storage_admission` |
-| Every writer, across the end of the storage | All of them reserve through `reserve_with_slack` and `grow`; none holds the pointer across a reservation | `builder_storage_is_left_by_every_writer`: eight writers, each begun with from no room to one byte more than it needs |
+| Every writer, across the end of the storage | All of them reserve through `reserve_with_slack` and `grow`; none holds the pointer across a reservation | `builder_storage_is_left_by_every_writer`: thirteen writers, each begun with from no room to one byte more than it needs |
 | Growth out of the storage | Allocate, copy the initialized bytes, clear the flag | text and allocation events in `builder_storage_holds_text_until_outgrown` |
 | Sticky failure of a limit | Fails without growing; the storage stays as written | the same, pieces of 1, 7, 40, 96 bytes and one write |
 | Arena finish | `builder_finish_value` copies, then drops without a free | the same: the view lies outside the slot, no allocation event for a text which fits |
 | Owned finish | `into_raw_parts` copies exactly the text | the same, and `builder_storage_owned_text_is_exact` for the requested bytes |
 | Failed JSON finish, unfinished Drop | `Drop` frees only an allocation | the same: one free for an allocated text, none for a borrowed one |
 | Bytes after the storage, and after the limit within it | Capacity is never above either | a guard after the slot and the unused storage are compared in every case |
-| Shared slot, `if`, `match`, `?`, loops | A template is initialized and finished in one run of generated code; the limit of `json.encode` branches between them and joins before the finish | `internal_template_builders_always_use_stack_headers`, and the 121 driver targets, which build templates and encode JSON in every such position |
+| Shared slot, `if`, `match`, `?`, loops | A template is initialized and finished in one run of generated code; the limit of `json.encode` branches between them and joins before the finish | `gen_template` refuses to begin a template while another holds the slot, so a lowering which nests them fails to compile the first program that does; `internal_template_builders_always_use_stack_headers`; the 121 driver targets, which build templates and encode JSON in every such position |
+| The count passed is the count the slot has | 256 for the slot of the templates, zero for the header of a local builder | `builder_storage_counts_match_their_slots` |
+| Output of a JSON finish inside the slot | Refused before anything is written, also where it lies in a text still in the storage | `builder_storage_refuses_an_output_inside_it` |
 | Per-unit and whole-program compilation, cache | Both signatures change with the compiler; the cache key holds its build identity, and `alignc` refuses a runtime which it was not built with | `runtime_abi_registry_matches_checked_in_declaration_golden`, the ABI ledger |
 | Allocation accounting | The copy of an owned text is counted as the growth of a builder is, by `align_rt_realloc` | `builder_storage_owned_text_is_exact` |
+
+The allocation events and the requested bytes are counted only with the `alloc-count` feature:
+`scripts/cargo.sh test -p align_runtime --lib --features alloc-count -- builder_storage`.
+Without it the same tests compare the text, where it lies and the bytes around it.
 
 Not changed: a `builder` of a local keeps its 64-byte header and allocated text, and a
 builder which crosses a call stays boxed. Both would need storage which lives as long as
 the value, and one slot for each.
 
 The frame of a function with a template is 256 bytes larger where it has one template, and
-smaller where it has more than five.
+smaller where it has more than five. That holds also where the template is only reached on
+an error, so a recursive function which has one reaches less deep on the same stack.
 
 ## Decision
 

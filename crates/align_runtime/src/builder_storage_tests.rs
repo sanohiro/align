@@ -44,7 +44,7 @@ fn run(kind: Kind, len: usize, piece: usize, storage: usize) {
     let range = block.0.as_ptr_range();
     let arena = if kind == Kind::Arena { align_rt_arena_begin() } else { core::ptr::null_mut() };
     if !arena.is_null() {
-        // The arena has its chunk before anything is counted.
+        // The arena has its chunk before the text needs it.
         unsafe { align_rt_arena_alloc(arena, 1, 1) };
     }
     let out = block.0.as_mut_ptr();
@@ -234,26 +234,55 @@ fn builder_storage_admission() {
     assert_eq!((text.ptr, text.len), (core::ptr::null(), 0));
 }
 
-/// An owned text which never left the storage is an allocation of exactly its bytes, and is the
-/// only one that is live.
+/// Clearing an output which lies in the header or in the text would destroy what it is to
+/// describe: such a finish is refused, changes nothing and may be tried again.
+#[test]
+fn builder_storage_refuses_an_output_inside_it() {
+    for len in [0, 5, STORAGE] {
+        let mut block = Block([FILL; 64 + STORAGE + GUARD]);
+        let out = block.0.as_mut_ptr();
+        let expected = pattern(len);
+        let b = unsafe { align_rt_json_builder_init(out, 0, 0, i64::try_from(STORAGE).unwrap_or(0)) };
+        unsafe { align_rt_builder_write(b, expected.as_ptr(), i64::try_from(len).unwrap_or(0)) };
+        let before = block.0;
+        for at in [0, 48, 56, 64, 72, 64 + STORAGE - 16, 64 + STORAGE - 8] {
+            assert_eq!(unsafe { align_rt_json_builder_finish(b, out.add(at).cast()) }, AL_INVALID, "{len} at {at}");
+            assert!(block.0 == before, "{len} at {at}");
+        }
+        let mut text = AlignStr { ptr: out, len: -1 };
+        assert_eq!(unsafe { align_rt_json_builder_finish(b, &mut text) }, 0);
+        assert_eq!(text.len, i64::try_from(len).unwrap_or(-1));
+        assert_eq!(unsafe { safe_slice(text.ptr, text.len) }, expected);
+        unsafe { align_rt_free(text.ptr.cast_mut()) };
+    }
+}
+
+/// An owned text which never left the storage is an allocation of exactly its bytes. One which
+/// did is the buffer it moved to. Either is the only allocation that is live.
 #[cfg(feature = "alloc-count")]
 #[test]
 fn builder_storage_owned_text_is_exact() {
     let Some(_isolated) = crate::allocation_test::enter() else { return };
     align_rt_requested_live_reset();
-    for len in [1, 5, STORAGE - 1, STORAGE] {
+    for len in [1, 5, STORAGE - 1, STORAGE, STORAGE + 1, 3 * STORAGE, 9 * STORAGE + 5] {
         for json in [false, true] {
             let mut block = Block([FILL; 64 + STORAGE + GUARD]);
             let (out, storage) = (block.0.as_mut_ptr(), i64::try_from(STORAGE).unwrap_or(0));
             let text = pattern(len);
             let mut owned = AlignStr { ptr: core::ptr::null(), len: 0 };
+            let expected;
             unsafe {
                 let b = if json { align_rt_json_builder_init(out, 0, 0, storage) } else { align_rt_builder_init_stack(out, core::ptr::null_mut(), 0, storage) };
-                align_rt_builder_write(b, text.as_ptr(), i64::try_from(len).unwrap_or(0));
-                assert_eq!(align_rt_requested_live_bytes(), 0, "{len} {json}");
+                // Pieces, so that a longer text grows more than once.
+                for piece in text.chunks(STORAGE) {
+                    align_rt_builder_write(b, piece.as_ptr(), i64::try_from(piece.len()).unwrap_or(0));
+                }
+                let live = if len <= STORAGE { 0 } else { (*b).buf.cap };
+                assert_eq!(align_rt_requested_live_bytes(), i64::try_from(live).unwrap_or(-1), "{len} {json}");
+                expected = if len <= STORAGE { len } else { live };
                 if json { assert_eq!(align_rt_json_builder_finish(b, &mut owned), 0) } else { owned = align_rt_builder_into_string_stack(b) }
             }
-            assert_eq!(align_rt_requested_live_bytes(), i64::try_from(len).unwrap_or(-1), "{len} {json}");
+            assert_eq!(align_rt_requested_live_bytes(), i64::try_from(expected).unwrap_or(-1), "{len} {json}");
             unsafe { align_rt_free(owned.ptr.cast_mut()) };
             assert_eq!(align_rt_requested_live_bytes(), 0, "{len} {json}");
         }
