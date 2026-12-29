@@ -26348,9 +26348,7 @@ pub unsafe extern "C" fn align_rt_http_read_stream_header(
     };
     let bytes = stream.decoder.acc.as_slice();
     for header in head.headers.as_slice() {
-        if bytes[header.name_start..header.name_start + header.name_len]
-            .eq_ignore_ascii_case(name)
-        {
+        if ascii_case_equal(&bytes[header.name_start..header.name_start + header.name_len], name) {
             unsafe {
                 *out = AlignStr {
                     ptr: bytes.as_ptr().add(header.value_start),

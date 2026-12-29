@@ -65,25 +65,42 @@ unsafe fn equal_bytes(
 #[inline]
 pub(crate) fn ascii_case_equal(a: &[u8], b: &[u8]) -> bool {
     #[inline(always)]
-    fn same<const N: usize>(a: Option<&[u8; N]>, b: Option<&[u8; N]>) -> Option<bool> {
-        let lower = |byte: u8| byte | u8::from(byte.wrapping_sub(b'A') < 26) << 5;
-        let (a, b) = (a?, b?);
-        Some((0..N).fold(0, |different, i| different | (lower(a[i]) ^ lower(b[i]))) == 0)
+    fn same<const N: usize>(a: &[u8; N], b: &[u8; N]) -> bool {
+        #[inline(always)]
+        fn lower(byte: u8) -> u8 {
+            byte | u8::from(byte.wrapping_sub(b'A') < 26) << 5
+        }
+        let mut different = 0;
+        for i in 0..N {
+            different |= lower(a[i]) ^ lower(b[i]);
+        }
+        different == 0
+    }
+    #[inline(always)]
+    fn same_ends<const N: usize>(a: &[u8], b: &[u8]) -> Option<bool> {
+        let (first, last) = (same::<N>(a.first_chunk()?, b.first_chunk()?), same::<N>(a.last_chunk()?, b.last_chunk()?));
+        Some(first & last)
     }
     if a.len() != b.len() {
         return false;
     }
-    let (blocks, others) = (a.as_chunks::<16>().0, b.as_chunks::<16>().0);
-    if !blocks.is_empty() {
-        return blocks.iter().zip(others).all(|(a, b)| same(Some(a), Some(b)) == Some(true))
-            && same::<16>(a.last_chunk(), b.last_chunk()) == Some(true);
+    let (mut x, mut y) = (a, b);
+    while let (Some((block, after)), Some((other, others))) = (x.split_first_chunk::<16>(), y.split_first_chunk()) {
+        if !same(block, other) {
+            return false;
+        }
+        (x, y) = (after, others);
     }
-    let ends = same::<8>(a.first_chunk(), b.first_chunk()).zip(same::<8>(a.last_chunk(), b.last_chunk()))
-        .or_else(|| same::<4>(a.first_chunk(), b.first_chunk()).zip(same::<4>(a.last_chunk(), b.last_chunk())));
-    match ends {
-        Some((first, last)) => first & last,
-        None => a.eq_ignore_ascii_case(b),
+    if let (Some(a), Some(b)) = (a.last_chunk::<16>(), b.last_chunk()) {
+        return same(a, b);
     }
+    if let Some(equal) = same_ends::<8>(a, b) {
+        return equal;
+    }
+    if let Some(equal) = same_ends::<4>(a, b) {
+        return equal;
+    }
+    a.eq_ignore_ascii_case(b)
 }
 
 /// Byte-equality of two `str` views (M5). Returns 1 if equal, else 0.

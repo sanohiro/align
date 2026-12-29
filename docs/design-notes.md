@@ -2094,7 +2094,8 @@ path.
 
 Opacity is also the native safety boundary. The resource owns a separately allocated shell and an
 optional disjoint allocator-compatible UTF-8 payload; exact-compatible calls hold exclusive shell
-access and reject detectable state, UTF-8, and input-alias defects before mutation. Canonical empty
+access and reject detectable state, input UTF-8, and input-alias defects before mutation, and the
+finisher validates the payload before publication. Canonical empty
 state has no retained capacity, so zero-copy finish has one unambiguous null/zero result. The
 existing recursive resource carrier is preserved, including source-formed fixed arrays of Move
 records and generic interface reconstruction, instead of creating a template-specific restriction.

@@ -660,7 +660,8 @@ CSS/JavaScript, comment, tag-name, or attribute-name semantics.
 The resource owns one live, separately allocated runtime shell and one optional allocator-compatible
 payload. The empty product is canonical null/zero; a nonempty payload is disjoint from its shell and
 contains valid UTF-8. Exact-compatible native calls require exclusive shell access, validate
-detectable state, UTF-8, and input aliasing before mutation, and retain neither input. Unfinished
+detectable state, input UTF-8, and input aliasing before mutation, and retain neither input;
+`to_string` validates the payload UTF-8 before publication. Unfinished
 recursive Drop frees both allocations once, including through source-formed fixed arrays of Move
 records; `to_string` nulls the source and transfers the payload without allocation or copy. There is
 no recoverable error channel. Length overflow and detectable malformed state abort before side
