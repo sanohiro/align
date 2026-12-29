@@ -1,5 +1,7 @@
 # JSON record index for short input
 
+The index was removed by [plan 412](412-json-rows-in-one-pass.md).
+
 `json.decode` into an array of records finds `{ } [ ] :` outside strings in blocks
 of 64 bytes. The rest of the input went through a loop over single bytes, so a
 reply shorter than 64 bytes never used the vector code. The index also reserved

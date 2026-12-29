@@ -60,7 +60,7 @@ impl FloatText {
             } else {
                 shortest(significand, scale, fraction == 0 && field > 1)
             };
-        if exponent < 0 && digits % 10 == 0 {
+        if exponent < 0 && digits.is_multiple_of(10) {
             // 0.25 arrives as 16 digits. The value is not an integer, since those have a
             // nonnegative exponent here, so all zeros at the end lie after the point.
             digits = remove_zeros::<100_000_000, 8>(digits, &mut exponent);
@@ -133,7 +133,7 @@ impl FloatText {
 /// Divide by `POWER = 10^ZEROS` if nothing is lost.
 #[inline(always)]
 fn remove_zeros<const POWER: u64, const ZEROS: i32>(digits: u64, exponent: &mut i32) -> u64 {
-    if digits % POWER == 0 {
+    if digits.is_multiple_of(POWER) {
         *exponent += ZEROS;
         digits / POWER
     } else {

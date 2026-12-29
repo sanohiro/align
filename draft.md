@@ -1956,9 +1956,7 @@ The field contract is **strict and exactly-once**: every declared field must app
 the object — a missing declared field and a duplicate of a declared field are both `decode` errors
 (`Result` `Err`, not a silent last-wins). Undeclared keys are the only thing skipped. This is the one
 error model again: a malformed or unexpected shape surfaces as a value, never a silent partial decode.
-Both decode paths enforce this — the strict fallback and the Mison speculative fast path alike (a
-duplicate landing at a colon the learned pattern treats as unqueried is re-checked against the declared
-set and rejected; see `open-questions.md`).
+The rows of an array are held to it one by one, whatever the keys of the rows before.
 
 Grouped aggregation reads as a column pipeline too:
 

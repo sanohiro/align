@@ -1,5 +1,8 @@
 # Indexed JSON record-array grammar closure
 
+The grammar contract and its matrix are in force. [Plan 412](412-json-rows-in-one-pass.md) replaced the separate
+walk, the index and the order of validation before staging.
+
 ## Evidence and boundary
 
 While qualifying llm Request133, a provider-only source witness at e53a4de9

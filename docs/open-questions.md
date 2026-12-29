@@ -2313,8 +2313,8 @@ Reading: the columnar/data-oriented wins (SoA scan, group_by, projected decode, 
 **large on arm64** — the SoA column scan is 7.9× here. The not-wins are the same as x86 (serde beats
 full JSON decode; a hand-tuned Rust `String` with `with_capacity` beats the builder; rayon wins
 `par_map` at scale). SIMD parity audit (2026-06-30): every **live** hand-written SIMD routine has an
-x86 (AVX2/`pclmulqdq`) **and** an arm64 (NEON/PMULL) path plus a scalar fallback — `json_decode_index`,
-the carry-less in-string fold, and (newly) `json_structural_index` now have NEON; `memchr`/`memmem`
+x86 (AVX2/`pclmulqdq`) **and** an arm64 (NEON/PMULL) path plus a scalar fallback (the JSON indexes
+named here at the time have since been removed); `memchr`/`memmem`
 dispatch per-arch via the crate; auto-vectorized loops and the `vec`/`mask` surface go through LLVM
 for the target arch. No x86-only SIMD remains on a live path.
 
@@ -2878,6 +2878,11 @@ idea from scratch; do not vendor their code; keep compression/codec choices plug
         recursive-descent parser has no structural-scan stage to accelerate). So: **record now,
         build with the first crate-uncovered SIMD kernel, not standalone.** Full advice in
         `work/runtime-cpu-dispatch-advice-for-claude-2026-06-28.md` (gitignored scratch).
+
+        **Superseded 2026-12-29: record arrays are decoded in one pass without an index
+        (`docs/impl/412-json-rows-in-one-pass.md`).** The complete grammar check since plan 187 reads
+        all of the text, which removed the reason for the index. The strict field contract below is
+        unchanged; the rest of this record is history.
 
         **JSON two-stage SIMD decode — Mison speculation IMPLEMENTED 2026-06-29 (wins the projection
         rail; full-decode at parity; remaining bottleneck = the walk).** The speculative decoder

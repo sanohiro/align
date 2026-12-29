@@ -975,11 +975,10 @@ layout, so a field-wise pipeline reads contiguous values from the selected colum
 view supports scalar/`str` field stores and whole-row replacement. Stored `str` descriptors retain
 their input lifetime; a shorter-lived view cannot be stored into longer-lived columns.
 Build one with `.to_soa()` (transpose an `array<Struct>`) or decode JSON into one
-(`s: soa<User> := json.decode(d)?` counts the rows, allocates the columns, and fills them directly
-without an AoS intermediate or transpose), both arena-allocated. `json.decode`'s field contract is strict and
+(`s: soa<User> := json.decode(d)?` fills the columns directly, without an AoS intermediate or
+transpose), both arena-allocated. `json.decode`'s field contract is strict and
 exactly-once (a missing or duplicated declared field is an `Err`; undeclared keys are skipped),
-enforced on both the strict fallback and the Mison speculative fast path (a duplicate at an unqueried
-position is re-checked against the declared set and rejected). A struct field may itself be a
+whatever the order of the keys in the rows before. A struct field may itself be a
 `Struct` — `decode` recurses into the nested object and `encode` renders it back (a nested record
 round-trips; the strict contract recurses; clean nested `str` fields stay zero-copy views into the input; selected escaped strings materialize in the enclosing arena).
 Every JSON string token, including ignored keys and values, follows the RFC 8259 escape grammar:

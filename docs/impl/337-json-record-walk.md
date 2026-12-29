@@ -1,5 +1,8 @@
 # Indexed JSON member traversal
 
+The walk over the whole text was replaced by [plan 412](412-json-rows-in-one-pass.md). The traversal of unknown
+values and the string scanner remain.
+
 The [complete grammar walk](187-indexed-json-array-grammar.md) must
 finish before indexing. A flat four-field row currently takes eighteen
 state dispatches. Try keeping the current closing delimiter in a local

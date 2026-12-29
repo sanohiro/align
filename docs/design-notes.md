@@ -1153,8 +1153,7 @@ Decode is **strict and exactly-once**: every declared field must appear once; a 
 declared field is an `Err`, never a serde-style silent last-wins (undeclared keys are the only thing
 skipped). The reason is the one error model: decoding into a fixed struct, a duplicate key is a data
 error, and surfacing it as a value beats a silent partial decode — "nothing hidden". This is the
-contract of both the fallback and speculative paths. The speculative duplicate-key gap was closed
-on 2026-07-02; `open-questions.md` retains the fix and regression record. (Settled 2026-06-29.)
+contract of every decode target. (Settled 2026-06-29.)
 
 **Completeness has three tiers, not one type (settled 2026-07-18).** "Complete JSON" is typed
 decode/encode over the full type matrix (schema known), a lazy `json.doc` view (schema unknown),

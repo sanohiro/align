@@ -7598,8 +7598,7 @@ fn union_shape<'c>(
         // small one. Integer lanes avoid that, but one undefined byte would
         // spoil its whole lane, so they need payloads that define every byte.
         // Vectors of bytes keep each byte apart for the rest. Plans 288, 376.
-        let lane = u32::try_from(maximum_align.min(8))
-            .map_err(|_| CodegenError::Lowering("tagged payload alignment exceeds LLVM limits".into()))?;
+        let lane = maximum_align.min(8);
         let defined = physical.iter().all(|mapping| freezes_before_store(target_data, mapping));
         let carrier = if defined && bytes.is_multiple_of(lane) {
             let word = match lane {

@@ -175,7 +175,7 @@ and exact error precedence for this fixture and its malformed mutations.
 | Clean view versus one arena materialization, outside-arena rejection, embedded NUL | `JsonParser`, arena writer, `align_rt_json_decode` | `align_runtime::tests::json_escape_record_lifecycle`, `m5::json_escape_typed_decode_materialization_and_region`, `m5::json_scalar_array_str_element_materializes_and_is_region_bound` |
 | Escaped semantic keys, duplicate detection, ignored-key/value validation | semantic key matcher, `parse_object`, structural prevalidation | `align_runtime::tests::json_escape_aos_path_equivalence`, `align_runtime::tests::json_escape_nonmaterializing_paths`, `align_runtime::tests::json_escape_string_grammar_matrix` |
 | Slow record and nested-record success/failure, return and Drop | `parse_object`, `write_value`, decoded-owner cleanup from Request 15 | `m5::json_decode_encode_nested_struct_roundtrip`, `m5::json_option_move_struct_later_failure_cleans`, `align_runtime::tests::json_array_field_error_path_frees_buffer` |
-| AoS slow/speculative/fallback equivalence and row cleanup | `json_speculate`, `json_fallback`, `align_rt_json_decode_struct_array` | `align_runtime::tests::json_escape_aos_path_equivalence`, `m5::json_decode_struct_array_malformed_errors`, `align_runtime::tests::json_array_field_error_path_frees_buffer` |
+| AoS rows with equal and different keys, and row cleanup | `json_decode_row`, `align_rt_json_decode_struct_array` | `align_runtime::tests::json_escape_aos_path_equivalence`, `m5::json_decode_struct_array_malformed_errors`, `align_runtime::tests::json_array_field_error_path_frees_buffer` |
 | SoA direct fill and arena cleanup | `align_rt_json_decode_soa`, `SoaDst` | `align_runtime::tests::json_escape_soa_path_equivalence` |
 | Union and scanner materialization boundaries | `decode_union_value`, `align_rt_json_scan_next` | `align_runtime::tests::json_escape_nonmaterializing_paths`, `m5::json_union_decode_by_shape_class`, `m5::json_scan_malformed_row_errors` |
 | HIR/MIR arena operand, region meet, descriptor/cache identity, and ABI | sema storage/region analysis, MIR Rvalues, LLVM runtime registry | `m5::json_escape_typed_decode_materialization_and_region`, `cache_codegen::gate2b_json_decode_field_rename_invalidates`, `align_codegen_llvm::runtime_abi_extern_type_matrix_is_exact_for_every_row_and_ordinal` |
@@ -385,8 +385,7 @@ element struct must be non-owned (Slice-C rule; `array<string>` / `array<Move-st
 an `array<scalar>` union payload has no descriptor arm yet (J3). `json.encode` of a top-level union
 needs a local binding or stable record-field path. **Union as a struct field (J1b-2b / J3a, SHIPPED):** a struct field may be a union
 (`Message { content: Content }`) — a descriptor **kind 6** whose `sub` is the `JsonUnion` (reused for
-both decode and encode); `field_width`/`write_value` (all decode paths — slow + Mison speculative +
-fallback) and `json_encode_value` grow a kind-6 arm, so a union field composes with nested structs,
+both decode and encode); `field_width`/`write_value` (all decode paths) and `json_encode_value` grow a kind-6 arm, so a union field composes with nested structs,
 `Option` fields (trailing-comma layout), and `array<Struct>` fields. **J3a** extends this to a **Move**
 union field — the full multimodal `content: str | array<Part>` (`Content { Text(str), Parts(array<Part>) }`)
 composes into `Message`, decoding/encoding both shapes and round-tripping byte-identically. A Move-enum
@@ -482,9 +481,7 @@ manually threaded schema string exists.
 **Nested-struct fields (REST-gateway runway, Slice A).** A struct field may itself be a `Struct`;
 `decode` recurses into the nested object and `encode` renders it back, so a nested record round-trips.
 Runtime: the field descriptor carries kind 4 with a `JsonSubTable` pointer (the nested struct's own
-descriptors + PHF + store size), and `parse_object` / `write_field_indexed` recurse — so BOTH the slow
-path and the Mison speculative path handle nesting (a nested field is one record-level colon whose
-value the record-splitter leaves at a deeper bracket depth). Nested `str` fields stay zero-copy views
+descriptors + PHF + store size), and `parse_object` / `json_decode_row` recurse. Nested `str` fields stay zero-copy views
 into the input, so the whole value is region-tied to it recursively (`struct_has_str` recurses).
 The later Option, array-field, and union slices described above compose with this recursive path.
 
@@ -497,7 +494,7 @@ The later Option, array-field, and union slices described above compose with thi
   inclusive UTF-8 byte cap before growth. Both APIs share the V4 graph/writer.
 - `decode` into `array<T>`/`array<Struct>` produces an owned Move array (deep-dropped).
 - `decode` into `soa<T>` allocates columns in the enclosing arena (`align_rt_json_decode_soa`,
-  one count pass + one value-parse pass sharing the Mison speculation via `FieldDst`).
+  the row decoder of the AoS array writing through `FieldDst`).
 - Decoded `str` fields/columns are **views into the input `str`** — the input must outlive the
   decoded value; the region checker enforces it.
 
@@ -510,9 +507,8 @@ Pure (parsing is computation; no I/O — pair it with `std.fs`/`std.io` for the 
 Everything malformed is `Err(Error)` — never a panic, never a silently-wrong value: syntax
 errors, missing fields, type mismatches, **out-of-range integers** (sign-carrying field tag,
 #295; `u64` fields accept the full `u64` range through one write dispatcher, #311). A declared
-field must appear exactly once: a duplicate declared key is an `Err` on both the strict and
-speculative paths, including at a position the learned pattern considered unqueried. Undeclared
-keys are skipped.
+field must appear exactly once: a duplicate declared key is an `Err`, including where the row
+before had an undeclared key. Undeclared keys are skipped.
 
 Under R63 both encoders return `Err(Error.Invalid)` for a selected nonfinite
 float; bounded encode also returns it for a negative or exceeded inclusive cap.
@@ -849,8 +845,8 @@ the few boundaries that remain:
 Request 15 closes the already-admitted decoded-owner transitions without widening the JSON schema,
 changing source syntax, adding a runtime ABI, or changing error precedence. A live
 `Option<Move-struct>` payload is released after any later recoverable object failure and its tag and
-payload are nulled. Indexed AoS speculation is transactional with respect to owned fields: a failed
-speculation cleans every partially written destination before fallback writes it. Top-level AoS staging
+payload are nulled. Each field of a row is written once
+([one pass](../412-json-rows-in-one-pass.md)). Top-level AoS staging
 cleans every completed row and the current partial row on element, delimiter, EOF, or trailing-input
 failure. A completed single-record decode cleans its owned fields when the final trailing-input check
 rejects. Cleanup is exact-once and idempotent; successful construction, generated `Drop`, move-out,
@@ -862,8 +858,8 @@ The implementation closure matrix is:
 | --- | --- | --- |
 | Optional-owner formation and admitted success | `align_sema` JSON schema and existing recursive `DropPlan` | `m5::json_option_move_struct_payload_remains_admitted` |
 | Optional payload after later sibling/type/duplicate/malformed/trailing failure | `align_rt_json_decode`, `parse_object`, and `drop_decoded_owned` | `json_decoded_optional_owner_failure_matrix` |
-| Indexed speculation partial write → fallback success/failure | `json_speculate`, `json_fallback`, `write_field_indexed`, and the AoS destination | `json_decoded_owner_speculation_transition_matrix` |
-| Top-level AoS completed/current rows on malformed element, delimiter, EOF, or trailing input | `align_rt_json_decode_struct_array` staging ledger and recursive cleanup | `json_decoded_owner_aos_slow_failure_matrix` |
+| Rows whose keys differ from the row before, success/failure | `json_decode_row` and the AoS destination | `json_decoded_owner_key_drift_matrix` |
+| Top-level AoS completed/current rows on malformed element, delimiter, EOF, or trailing input | `align_rt_json_decode_struct_array` staging ledger and recursive cleanup | `json_decoded_owner_aos_failure_matrix` |
 | Nested record, Move union, field-array, and scalar-array compatibility | `parse_object`, `drop_decoded_union`, and existing descriptor-kind cleanup | `json_nested_move_struct_array_failure_no_double_free`, `json_array_of_move_struct_sibling_failure_deep_frees_every_element`, `json_union_array_arm_trailing_garbage_frees_buffer`, and `json_scalar_array_field_sibling_failure_frees_buffer` |
 | Success move, replacement, return, branch/loop exit, and generated `Drop` | existing MIR/codegen ownership paths; no new runtime ABI | `m5::json_option_move_struct_payload_remains_admitted`, `m5::json_option_move_struct_later_failure_cleans`, and existing Move/Drop control-flow owners |
 | Whole/per-unit/interface/cache and concurrent calls | existing structural fingerprints, unchanged descriptors, and per-call runtime state | existing JSON cache/interface owners plus `json_decoded_owner_same_process_pair_matrix` |
@@ -880,9 +876,9 @@ validation), `json.token` (doc + scan cover it; no consumer), `json.field_table<
 ## Pitfalls
 
 - P1 — **the decode target grammar is a whitelist**, enforced in sema: adding a target type
-  means sweeping the same speculation/fallback machinery (count pass, `FieldDst`, error tags) —
+  means sweeping the same machinery (`write_value`, `FieldDst`, error tags) —
   partial support that panics on exotic shapes is the bug class #295 closed; don't reopen it.
-- P2 — the speculative (Mison PHF) path and the slow path must stay **observably identical**
+- P2 — `json_decode_row` (array rows) and `parse_object` (every other object) must stay **observably identical**
   (duplicate keys, escapes, number edges). Any parser change needs both paths re-fuzzed
   (`fuzz_differential`-style oracle or the m5 corpus).
 - P3 — encode's escaping table lives in the builder path — new escapable field types must
@@ -901,9 +897,9 @@ validation), `json.token` (doc + scan cover it; no consumer), `json.field_table<
 
 `m5.rs` (decode matrix: struct/arrays/str-fields/order/unknown-keys/malformed/range #295 #311;
 encode escaping; duplicate-key #306; **nested** decode+encode round-trip
-`json_decode_encode_nested_struct_roundtrip` + Mison-path `json_decode_nested_struct_array_mison`),
+`json_decode_encode_nested_struct_roundtrip` + array `json_decode_nested_struct_array_shuffled_keys`),
 `soa.rs:317` (json→soa filtered aggregate), `cache_codegen.rs` gates 2/2b (structural codegen-input
-cache invalidation, flat + nested), runtime `json_decode_nested_struct_single` / `..._array_mison`
-(descriptor-level slow + Mison recursion), examples `json.align`, `json_decode.align`,
+cache invalidation, flat + nested), runtime `json_decode_nested_struct_single` / `..._array_after_learned_keys`
+(descriptor-level recursion), examples `json.align`, `json_decode.align`,
 `json_nested.align`, `soa_json_str.align`; benches `bench/json_decode`, `bench/json_soa` (+ their
 READMEs for the measured model).

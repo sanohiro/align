@@ -96,7 +96,7 @@ pub use str_find_any::align_rt_str_find_any;
 mod str_split;
 pub use str_split::align_rt_str_split;
 mod json_string;
-use json_string::{JsonStringBody, json_string_equals, json_string_span, json_unescape_to, json_unescaped_len};
+use json_string::{JsonStringBody, json_string_equals, json_string_span, json_unescape_to};
 mod group_multi_cols;
 pub use group_multi_cols::{GroupColumnSpec, align_rt_group_multi_cols};
 mod compress_stream;
@@ -3503,11 +3503,11 @@ unsafe fn write_decimal(out: *mut u8, digits: usize, mut n: u64) {
 /// step for all parts of the word at once. The multiplications divide by 100 and by 10.
 #[inline(always)]
 fn eight_digits(n: u64) -> [u8; 8] {
-    let halves = n / 10_000 | (n % 10_000) << 32;
-    let hundreds = (halves * 10_486 >> 20) & 0x7f_0000_007f;
-    let pairs = hundreds | (halves - hundreds * 100) << 16;
-    let tens = (pairs * 103 >> 10) & 0x000f_000f_000f_000f;
-    let digits = tens | (pairs - tens * 10) << 8;
+    let halves = (n / 10_000) | ((n % 10_000) << 32);
+    let hundreds = ((halves * 10_486) >> 20) & 0x7f_0000_007f;
+    let pairs = hundreds | ((halves - hundreds * 100) << 16);
+    let tens = ((pairs * 103) >> 10) & 0x000f_000f_000f_000f;
+    let digits = tens | ((pairs - tens * 10) << 8);
     (digits | 0x3030_3030_3030_3030).to_le_bytes()
 }
 
@@ -4769,8 +4769,7 @@ unsafe fn find_field(descs: &[JsonField], key: &[u8], phf: Option<&[i32]>, phf_s
 }
 
 /// Decode a nested-struct field's sub-object at `p` into the `store_size`-byte slot at `dst`, per the
-/// sub-schema `sub`. Shared by [`parse_object`] (slow path) and [`write_field_indexed`] (Mison path)
-/// so both stay observably identical — the strict all-fields-present contract recurses too. Returns
+/// sub-schema `sub`. Shared by [`parse_object`] and [`json_decode_row`] so both stay observably identical — the strict all-fields-present contract recurses too. Returns
 /// `None` on any nested parse error or a null sub-table. The recursion depth is bounded by the
 /// **acyclic struct schema** (`struct_acyclic` rejects a self-referential struct), not the input, so
 /// it cannot run away. `dst`'s bytes are already zeroed as part of the parent struct's zeroing, so a
@@ -5135,9 +5134,9 @@ unsafe fn drop_decoded_owned(base: *mut u8, descs: &[JsonField], only_seen: Opti
 }
 
 /// Deep-clean every zero-initialized or partially initialized row in a staged top-level AoS buffer.
-/// The staging `Vec` owns only the row bytes; any nested heap buffers belong to decoded fields and
-/// must be released before the Vec is dropped. Rows that never reached a successful object parse are
-/// safe because their slots were zeroed before parsing began, and `drop_decoded_owned` is idempotent.
+/// The nested heap buffers belong to decoded fields and must be released before the row bytes. Rows
+/// that never reached a successful object parse are safe because their slots were zeroed before
+/// parsing began, and `drop_decoded_owned` is idempotent.
 ///
 /// # Safety
 /// Every complete `esz`-byte row in `buf` is described by `descs`; the buffer is writable.
@@ -5179,8 +5178,8 @@ fn field_width(d: &JsonField, kind: i32) -> Option<i64> {
 }
 
 /// Write one field's parsed value from `p` into `dst` (which addresses `width` writable bytes) per
-/// its `kind`/`width`/sign — the per-kind dispatch shared by [`parse_object`] (slow path) and, via a
-/// fresh sub-parser, the `Option`-field arm of the Mison path. `dst` is the payload slot (the field
+/// its `kind`/`width`/sign — the per-kind dispatch shared by [`parse_object`] and
+/// [`json_decode_row`]. `dst` is the payload slot (the field
 /// itself for a required field, or the `Option`'s payload slot for an optional one). Returns `None`
 /// on a type mismatch / malformed value / null nested sub-table.
 ///
@@ -5430,19 +5429,9 @@ unsafe fn field_name<'a>(d: &JsonField) -> &'a [u8] {
     }
 }
 
-/// Skip JSON whitespace from `i` (a value may not start immediately after `:` in pretty JSON).
-#[inline]
-fn skip_ws_at(src: &[u8], mut i: usize) -> usize {
-    while i < src.len() && matches!(src[i], b' ' | b'\t' | b'\n' | b'\r') {
-        i += 1;
-    }
-    i
-}
-
 /// Where a decoded field value is written. Abstracts the AoS (`eptr + d.offset`) and the SoA
-/// direct-fill (`base + col_off + row*width`) destinations so the index-driven decode
-/// ([`write_field_indexed`], [`json_speculate`], [`json_fallback`]) is single-sourced. Generic, so
-/// each impl monomorphizes — the AoS hot path keeps the exact code it had before.
+/// direct-fill (`base + col_off + row*width`) destinations so [`json_decode_row`] is single-sourced.
+/// Generic, so each impl monomorphizes.
 trait FieldDst {
     /// Resolve the writable destination for field index `fi` (descriptor `d`, byte `width`), or
     /// `None` if the field does not fit the layout. The returned pointer addresses `width` bytes.
@@ -5509,55 +5498,13 @@ impl FieldDst for SoaDst<'_> {
     }
 }
 
-/// The decode-time constants shared by [`json_speculate`]/[`json_fallback`]: the field descriptors,
-/// the write destination, and the (optional) perfect-hash table used by `find_field`. Grouping these
-/// keeps both functions under the argument-count lint without losing any parameter.
+/// The constants of one [`json_decode_row`]: the field descriptors, the write destination, and the
+/// (optional) perfect-hash table used by `find_field`.
 struct DecodeCtx<'a, D: FieldDst> {
     descs: &'a [JsonField],
     dst: &'a D,
     phf: Option<&'a [i32]>,
     phf_seed: u64,
-    arena: *mut Arena,
-}
-
-/// Decode the value after the record-level colon at byte offset `colon`.
-/// The descriptor index `fi` selects the SoA column. Field writes match
-/// [`parse_object`] for both destinations.
-///
-/// # Safety
-/// `dst` must resolve to `width` writable bytes for the field.
-#[inline]
-unsafe fn write_field_indexed<D: FieldDst>(
-    src: &[u8],
-    colon: usize,
-    fi: usize,
-    d: &JsonField,
-    dst: &D,
-    arena: Option<*mut Arena>,
-) -> Option<()> {
-    let kind = (d.tag >> 8) & 0xff;
-    let width = field_width(d, kind)?;
-    let p = unsafe { dst.field_ptr(fi, d, width)? };
-    // `None` is the speculation mode: it must not publish an arena allocation before fallback has
-    // confirmed the complete record. `Some(null)` remains a real decode with no caller arena and
-    // therefore rejects selected escaped strings in `write_value`.
-    let write_arena = arena.unwrap_or(core::ptr::null_mut());
-    let mut vp = JsonParser { src, pos: skip_ws_at(src, colon + 1), arena: write_arena };
-    // Optional field (`opt_tag >= 0`): JSON `null` → `None` (the element buffer is zeroed, so the tag
-    // is already 0); any other value writes the payload at `p` (the `Option`'s payload slot) and sets
-    // the `Some` tag byte. A required field writes the value directly. The per-kind write (incl. the
-    // kind-4 nested recursion) is the single-sourced [`write_value`], shared with the slow path.
-    if d.opt_tag < 0 || vp.skip_null().is_none() {
-        unsafe { write_value(&mut vp, kind, width, d, p)? };
-        if d.opt_tag >= 0 {
-            let tag = unsafe { dst.byte_ptr(d.opt_tag, 1)? };
-            unsafe { *tag = 1 };
-        }
-    }
-    // A typed value must consume its entire token, not an integer prefix of a
-    // valid JSON fraction/exponent. The enclosing grammar is already validated.
-    vp.ws();
-    matches!(vp.peek(), Some(b',' | b'}')).then_some(())
 }
 
 // Ordinal prediction borrows key spellings from the immutable input.
@@ -5567,102 +5514,123 @@ enum LearnedKey<'a> {
     Skipped(&'a [u8]),
 }
 
-/// Verify each predicted ordinal before writing its value. A projected
-/// position can become a declared key (including a duplicate). Identical
-/// raw spellings are still undeclared. On drift, check the whole key
-/// semantically and let fallback handle declared hits or malformed keys.
-///
-/// A failed prediction can have written earlier fields. The AoS caller
-/// drops partial owners before fallback reuses the row.
-///
-/// # Safety
-/// `dst` must resolve to writable bytes for every written field.
-unsafe fn json_speculate<D: FieldDst>(
-    src: &[u8],
-    mut boundary: usize,
-    rec_cols: &[u32],
-    pat_field: &[LearnedKey<'_>],
-    ctx: &DecodeCtx<D>,
-) -> bool {
-    if rec_cols.len() != pat_field.len() {
-        return false;
-    }
-    for (&offset, predicted) in rec_cols.iter().zip(pat_field) {
-        let Ok(colon) = usize::try_from(offset) else { return false };
-        // A changed key length must not rescan earlier fields. The first
-        // boundary is the record opener, then the previous direct colon.
-        let start = boundary + 1;
-        boundary = colon;
-        let fi = match *predicted {
-            LearnedKey::Declared(fi) => fi,
-            LearnedKey::Skipped(raw) => {
-                if raw_key_matches(src, start, colon, raw) {
-                    continue;
-                }
-                let Some(key) = key_before_colon(src, colon) else { return false };
-                if unsafe { find_field_token(ctx.descs, key, ctx.phf, ctx.phf_seed) }.is_some() {
-                    return false;
-                }
-                continue;
-            }
+impl LearnedKey<'_> {
+    /// Step over the key if it is spelled like the one at the same place of the row before.
+    #[inline]
+    fn take(&self, p: &mut JsonParser, descs: &[JsonField]) -> bool {
+        let raw = match *self {
+            LearnedKey::Declared(field) => unsafe { field_name(&descs[field]) },
+            LearnedKey::Skipped(raw) => raw,
         };
-        let d = &ctx.descs[fi];
-        if !key_matches_before_colon(src, start, colon, unsafe { field_name(d) }) {
-            return false; // structure drifted from the pattern — fall back
-        }
-        // Do not publish an arena materialization from speculation: a later key/value mismatch
-        // would make fallback decode the same selected escaped string a second time. Returning
-        // false for that row keeps the single materialization in the fallback path.
-        if unsafe { write_field_indexed(src, colon, fi, d, ctx.dst, None) }.is_none() {
+        let Some((b'"', rest)) = p.src.get(p.pos..).and_then(|rest| rest.split_first()) else {
             return false;
+        };
+        let found = rest.get(raw.len()) == Some(&b'"') && rest.starts_with(raw);
+        if found {
+            p.pos += raw.len() + 2;
         }
+        found
     }
-    true
 }
 
-/// Mison fallback / learn path: scan the record's colons with `find_field` (enforcing unknown-skip,
-/// duplicate-reject, all-declared-present), writing each declared field, and **(re)learn** the
-/// pattern of declared fields and raw skipped keys for subsequent speculation.
-/// Returns `None` on a duplicate or a missing declared field (the strict decode semantics).
+/// Read a complete JSON text which is an array of objects. `decode` reads the object at the cursor
+/// into the row of the given number. Returns the number of rows.
+fn json_decode_rows<'a>(
+    p: &mut JsonParser<'a>,
+    mut decode: impl FnMut(
+        &mut JsonParser<'a>,
+        usize,
+        &mut Vec<LearnedKey<'a>>,
+        &mut Vec<u8>,
+    ) -> Option<()>,
+) -> Option<usize> {
+    let mut keys = Vec::new();
+    let mut parents = Vec::new();
+    let mut rows = 0;
+    p.ws();
+    p.expect(b'[')?;
+    p.ws();
+    if p.peek() != Some(b']') {
+        loop {
+            decode(p, rows, &mut keys, &mut parents)?;
+            rows += 1;
+            p.ws();
+            if p.peek() != Some(b',') {
+                break;
+            }
+            p.pos += 1;
+            p.ws();
+        }
+    }
+    p.expect(b']')?;
+    p.ws();
+    (p.pos == p.src.len()).then_some(rows)
+}
+
+/// Decode the object at the cursor and leave the cursor after it. The rows of an array nearly
+/// always spell their keys alike and in one order, so `keys` keeps those of the row before.
 ///
 /// # Safety
-/// `dst` must resolve to writable bytes for every written field.
-unsafe fn json_fallback<'a, D: FieldDst>(
-    src: &'a [u8],
-    rec_cols: &[u32],
+/// `dst` must resolve to writable bytes for every field. After a failure the caller releases
+/// what has been written.
+unsafe fn json_decode_row<'a, D: FieldDst>(
+    p: &mut JsonParser<'a>,
     ctx: &DecodeCtx<D>,
-    seen: &mut SeenSet,
-    pat_field: &mut Vec<LearnedKey<'a>>,
+    keys: &mut Vec<LearnedKey<'a>>,
+    parents: &mut Vec<u8>,
 ) -> Option<()> {
-    *seen = SeenSet::new(ctx.descs.len());
-    pat_field.clear();
-    pat_field.reserve(rec_cols.len());
-    for &offset in rec_cols {
-        let colon = usize::try_from(offset).ok()?;
-        let Some(key) = key_before_colon(src, colon) else {
-            return None; // a `:` not preceded by a `"..."` key — malformed object
-        };
-        if let Some(fi) = unsafe { find_field_token(ctx.descs, key, ctx.phf, ctx.phf_seed) } {
-            if !seen.mark(fi) {
+    p.expect(b'{')?;
+    p.ws();
+    let mut seen = SeenSet::new(ctx.descs.len());
+    if p.peek() == Some(b'}') {
+        p.pos += 1;
+        return seen.all_required_seen(ctx.descs).then_some(());
+    }
+    let mut at = 0;
+    loop {
+        if !keys.get(at).is_some_and(|key| key.take(p, ctx.descs)) {
+            let raw = p.string_body()?;
+            let key = match unsafe { find_field_token(ctx.descs, raw, ctx.phf, ctx.phf_seed) } {
+                Some(field) => LearnedKey::Declared(field),
+                None => LearnedKey::Skipped(raw),
+            };
+            if let Some(slot) = keys.get_mut(at) {
+                *slot = key;
+            } else {
+                keys.push(key);
+            }
+        }
+        p.ws();
+        p.expect(b':')?;
+        p.ws();
+        if let LearnedKey::Declared(field) = keys[at] {
+            if !seen.mark(field) {
                 return None; // duplicate field
             }
-            pat_field.push(LearnedKey::Declared(fi));
-            unsafe { write_field_indexed(src, colon, fi, &ctx.descs[fi], ctx.dst, Some(ctx.arena))? };
+            let d = &ctx.descs[field];
+            let kind = (d.tag >> 8) & 0xff;
+            let width = field_width(d, kind)?;
+            let out = unsafe { ctx.dst.field_ptr(field, d, width)? };
+            // An optional field keeps its zeroed `None` for `null`.
+            if d.opt_tag < 0 || p.skip_null().is_none() {
+                unsafe { write_value(p, kind, width, d, out)? };
+                if d.opt_tag >= 0 {
+                    unsafe { *ctx.dst.byte_ptr(d.opt_tag, 1)? = 1 };
+                }
+            }
         } else {
-            pat_field.push(LearnedKey::Skipped(key));
+            p.skip_nested(parents)?;
+        }
+        at += 1;
+        p.ws();
+        if p.peek() == Some(b',') {
+            p.pos += 1;
+            p.ws();
+        } else {
+            p.expect(b'}')?;
+            return seen.all_required_seen(ctx.descs).then_some(());
         }
     }
-    if seen.all_required_seen(ctx.descs) {
-        Some(())
-    } else {
-        None // a declared field is missing
-    }
-}
-
-// Keep the existing budget on early schema errors. Long values or skipped
-// fields must not inflate the staging hint beyond the validated row count.
-fn json_staging_hint(len: usize, rows: usize, stride: usize) -> usize {
-    rows.min(len / 24).saturating_mul(stride).min(1 << 30)
 }
 
 /// Parse the JSON array of objects in `input` into a freshly heap-allocated owned `array<Struct>`
@@ -5693,120 +5661,89 @@ pub unsafe extern "C" fn align_rt_json_decode_struct_array(
     if !validate_utf8(src) {
         return 1;
     }
-    // The lean SIMD index omits commas and value tokens. Authenticate complete
-    // syntax and direct-object membership before any decoded owner is staged.
-    let Some(rows) = json_record_array_count(src) else { return 1 };
-    let Ok(expected_rows) = i64::try_from(rows) else {
-        return 1;
-    };
     let descs: &[JsonField] = unsafe { safe_slice(fields, n_fields) };
     let phf = unsafe { phf_slice(phf, phf_len) };
-    let phf_seed = phf_seed as u64;
-    let esz = elem_size.max(0) as usize;
-    let mut buf: Vec<u8> = Vec::new();
-    let mut count: i64 = 0;
-
-    // Stage 1: index the whole input once (SIMD); stage 2 is a Mison-style speculative walk.
-    // Borrowed strings point into src, so growing a short reservation is safe.
-    let mut idx: Vec<u32> = Vec::new();
-    json_decode_index(src, &mut idx);
-    buf.reserve_exact(json_staging_hint(src.len(), rows, esz));
-
-    // Bracket depth tracks structure (1 = the array, 2 = a record, 3+ = a nested value). A record's
-    // direct colon offsets use the consumed index prefix as scratch. There
-    // cannot be more direct colons than index entries consumed. Neither
-    // destination needs the old positions after reaching the record end.
-    let mut learned = false;
-    let mut pat_field = Vec::new();
-    let mut record_start = 0;
-    let mut ncols = 0;
-    let mut seen = SeenSet::new(descs.len());
-    let mut eoff = 0usize;
-    let mut depth: i32 = 0;
-    let mut started = false;
-    let mut array_close = 0usize;
-    let ok = (|| -> Option<()> {
-        for k in 0..idx.len() {
-            let pos = idx[k] as usize;
-            match src[pos] {
-                b'[' => {
-                    depth += 1;
-                    if depth == 1 {
-                        started = true;
-                    }
-                }
-                b'{' => {
-                    depth += 1;
-                    if depth == 2 {
-                        eoff = buf.len();
-                        buf.resize(eoff + esz, 0);
-                        record_start = pos;
-                        ncols = 0;
-                    }
-                }
-                b':' if depth == 2 => {
-                    idx[ncols] = idx[k];
-                    ncols += 1;
-                }
-                b'}' => {
-                    if depth == 2 {
-                        let eptr = unsafe { buf.as_mut_ptr().add(eoff) };
-                        let dst = AosDst { eptr, esz: esz as i64 };
-                        let ctx = DecodeCtx { descs, dst: &dst, phf, phf_seed, arena };
-                        let rec_cols = &idx[..ncols];
-                        let spec = learned
-                            && unsafe { json_speculate(src, record_start, rec_cols, &pat_field, &ctx) };
-                        if !spec {
-                            // Speculation can have written one or more owning fields before a key or
-                            // value disproves the learned layout. Fallback reuses the same row slot;
-                            // release those partial owners before it writes again.
-                            unsafe { drop_decoded_owned(eptr, descs, None) };
-                            unsafe { json_fallback(src, rec_cols, &ctx, &mut seen, &mut pat_field)? };
-                            learned = true;
-                        }
-                        count += 1;
-                    }
-                    depth -= 1;
-                }
-                b']' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        // The top-level array has closed; any further structural token is trailing
-                        // garbage (e.g. a second `[...]`), so reject it directly.
-                        if k != idx.len() - 1 {
-                            return None;
-                        }
-                        array_close = pos;
-                    }
-                }
-                _ => {}
-            }
-        }
-        if !started || depth != 0 || count != expected_rows {
-            return None;
-        }
-        // No non-whitespace may follow the array's closing `]` (catches non-structural junk like `]x`).
-        if src[array_close + 1..].iter().any(|&b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r')) {
-            return None;
-        }
-        Some(())
-    })();
-    if ok.is_none() {
-        // The Vec is only staging storage. Any array/union buffers nested in completed or partial
-        // rows must be deep-freed before dropping that Vec on the decode Err path.
-        unsafe { drop_decoded_staged_rows(&mut buf, esz, descs) };
+    let esz = usize::try_from(elem_size).unwrap_or(0);
+    let mut stage = RowStage { data: core::ptr::null_mut(), rows: 0, capacity: 0, esz, descs };
+    let mut p = JsonParser { src, pos: 0, arena };
+    let rows = json_decode_rows(&mut p, |p, _, keys, parents| {
+        let dst = AosDst { eptr: stage.next_row(p), esz: elem_size };
+        let ctx = DecodeCtx { descs, dst: &dst, phf, phf_seed: phf_seed as u64 };
+        unsafe { json_decode_row(p, &ctx, keys, parents) }
+    });
+    if rows.is_none() {
         return 1;
     }
-
-    // Materialize into a fresh heap buffer (owned; freed by the generated `Drop`). An empty array
-    // allocates nothing — `align_rt_alloc(0)` returns null and `free(null)` is a no-op.
-    let total = buf.len() as i64;
-    let dst = align_rt_alloc(total);
-    if total > 0 {
-        unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), dst, buf.len()) };
-    }
-    unsafe { *out = AlignStr { ptr: dst, len: count } };
+    unsafe { *out = stage.publish() };
     0
+}
+
+/// The capacity which replaces a full one of `rows` rows, judged by the text they took.
+fn json_row_capacity(p: &JsonParser<'_>, rows: usize) -> usize {
+    let share = (p.src.len() / p.pos.max(1)).saturating_add(1).min(8);
+    rows.saturating_mul(share).max(1)
+}
+
+/// The rows of an owned array which is still being read, in the storage the array will have.
+/// Dropping it releases that storage and everything the rows own.
+struct RowStage<'d> {
+    data: *mut u8,
+    /// Complete rows and the one being written.
+    rows: usize,
+    capacity: usize,
+    esz: usize,
+    descs: &'d [JsonField],
+}
+
+impl RowStage<'_> {
+    /// Append a zeroed row.
+    #[inline]
+    fn next_row(&mut self, p: &JsonParser<'_>) -> *mut u8 {
+        if self.rows == self.capacity {
+            self.resize(json_row_capacity(p, self.rows));
+        }
+        // SAFETY: the storage has room for `capacity` rows.
+        let row = unsafe { self.data.add(self.rows * self.esz) };
+        unsafe { row.write_bytes(0, self.esz) };
+        self.rows += 1;
+        row
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resize(&mut self, capacity: usize) {
+        let bytes = capacity.checked_mul(self.esz).and_then(|bytes| i64::try_from(bytes).ok());
+        let Some(bytes) = bytes else { align_rt_alloc_size_fail() };
+        self.data = if self.data.is_null() {
+            align_rt_alloc(bytes)
+        } else {
+            unsafe { align_rt_realloc(self.data, bytes) }
+        };
+        self.capacity = capacity;
+    }
+
+    /// Hand the storage over without the unused part. An empty array has none.
+    fn publish(mut self) -> AlignStr {
+        if self.rows != self.capacity {
+            self.resize(self.rows);
+        }
+        let array = AlignStr { ptr: self.data, len: self.rows.cast_signed() as i64 };
+        core::mem::forget(self);
+        array
+    }
+}
+
+impl Drop for RowStage<'_> {
+    fn drop(&mut self) {
+        if !self.data.is_null() {
+            // SAFETY: every row was zeroed before it was written.
+            unsafe {
+                let rows = core::slice::from_raw_parts_mut(self.data, self.rows * self.esz);
+                drop_decoded_staged_rows(rows, self.esz, self.descs);
+                align_rt_free(self.data);
+            }
+        }
+    }
 }
 
 /// Decode ONE JSON object at `*cursor` in `input` into the `out_row` struct slot, advancing `*cursor`
@@ -5912,11 +5849,10 @@ fn soa_column_start(off: usize, width: usize, first: bool) -> Option<usize> {
 }
 
 /// `json.decode(input)` straight into a column-major `soa<Struct>` (the direct-fill rail) — no AoS
-/// intermediate, no transpose. The shared grammar pass counts exact direct object members, so
-/// column offsets can be computed before allocation. One SIMD structural-index walk then
-/// decodes each record's values directly into its columns via the shared
-/// [`json_speculate`]/[`json_fallback`] writers with a [`SoaDst`]. The column buffer is bump-allocated
-/// from `arena` (so the result is region-tied and bulk-freed, like the transpose path it replaces).
+/// intermediate, no transpose. The place of a column depends on the number of rows, which is known
+/// at the end of the text, so [`json_decode_row`] fills a private [`SoaStage`] whose columns are then
+/// copied. The final buffer is bump-allocated from `arena` (so the result is region-tied and
+/// bulk-freed, like the transpose path it replaces).
 /// Writes the soa `{ptr, len}` view (len = row count) to `out`. Returns 0 on success, 1 on a parse
 /// error (leaving `out` as the caller-zeroed `{null,0}`). An empty array allocates nothing.
 ///
@@ -5945,80 +5881,66 @@ pub unsafe extern "C" fn align_rt_json_decode_soa(
     if !validate_utf8(src) {
         return 1;
     }
-    let Some(n_rows) = json_record_array_count(src) else { return 1 };
     let descs: &[JsonField] = unsafe { safe_slice(fields, n_fields) };
     let phf = unsafe { phf_slice(phf, phf_len) };
-    let phf_seed = phf_seed as u64;
-
-    let mut idx: Vec<u32> = Vec::new();
-    json_decode_index(src, &mut idx);
-
-    // An empty array allocates nothing — the soa view is `{null, 0}`.
-    if n_rows == 0 {
-        unsafe { *out = AlignStr { ptr: core::ptr::null_mut(), len: 0 } };
-        return 0;
-    }
-
-    // Lay out the columns for `n_rows` rows and bump-allocate the buffer from the arena.
     let widths: Vec<usize> = descs.iter().map(|d| (d.tag & 0xff) as usize).collect();
-    let Some((cols, total, max_align)) = soa_layout(&widths, n_rows) else {
-        return 1; // byte size overflowed usize — reject rather than under-allocate
-    };
-    if i64::try_from(total).is_err() {
-        return 1; // size doesn't fit the i64 arena ABI
+    let mut stage = SoaStage::default();
+    let mut p = JsonParser { src, pos: 0, arena };
+    let rows = json_decode_rows(&mut p, |p, row, keys, parents| {
+        if row == stage.capacity {
+            stage.grow(&widths, row, json_row_capacity(p, row))?;
+        }
+        let dst = SoaDst { base: stage.bytes.as_mut_ptr(), row, cols: &stage.cols };
+        let ctx = DecodeCtx { descs, dst: &dst, phf, phf_seed: phf_seed as u64 };
+        unsafe { json_decode_row(p, &ctx, keys, parents) }
+    });
+    let Some(rows) = rows else { return 1 };
+    // An empty array allocates nothing — the soa view is `{null, 0}`.
+    let mut base = core::ptr::null_mut();
+    if rows != 0 {
+        // A size which overflows is rejected rather than under-allocated.
+        let Some((cols, total, max_align)) = soa_layout(&widths, rows) else { return 1 };
+        if i64::try_from(total).is_err() {
+            return 1; // size doesn't fit the i64 arena ABI
+        }
+        base = unsafe { (&mut *arena).alloc_uninit(total, max_align.max(1)) };
+        unsafe { stage.copy_columns(&cols, rows, base) };
     }
-    let base = unsafe { (&mut *arena).alloc_uninit(total, max_align.max(1)) };
+    unsafe { *out = AlignStr { ptr: base, len: rows as i64 } };
+    0
+}
 
-    // As in AoS, collect direct colons into the consumed index prefix.
-    let mut learned = false;
-    let mut pat_field = Vec::new();
-    let mut record_start = 0;
-    let mut ncols = 0;
-    let mut seen = SeenSet::new(descs.len());
-    let mut row: usize = 0;
-    let mut depth: i32 = 0;
-    let fill_ok = (|| -> Option<()> {
-        for k in 0..idx.len() {
-            let pos = idx[k] as usize;
-            match src[pos] {
-                b'[' => depth += 1,
-                b'{' => {
-                    depth += 1;
-                    if depth == 2 {
-                        record_start = pos;
-                        ncols = 0;
-                    }
-                }
-                b':' if depth == 2 => {
-                    idx[ncols] = idx[k];
-                    ncols += 1;
-                }
-                b'}' => {
-                    if depth == 2 {
-                        let dst = SoaDst { base, row, cols: &cols };
-                        let ctx = DecodeCtx { descs, dst: &dst, phf, phf_seed, arena };
-                        let rec_cols = &idx[..ncols];
-                        let spec = learned
-                            && unsafe { json_speculate(src, record_start, rec_cols, &pat_field, &ctx) };
-                        if !spec {
-                            unsafe { json_fallback(src, rec_cols, &ctx, &mut seen, &mut pat_field)? };
-                            learned = true;
-                        }
-                        row += 1;
-                    }
-                    depth -= 1;
-                }
-                b']' => depth -= 1,
-                _ => {}
+/// The columns of the rows read so far. Their final places depend on the number of rows.
+#[derive(Default)]
+struct SoaStage {
+    bytes: Vec<u8>,
+    cols: Vec<(usize, usize)>,
+    capacity: usize,
+}
+
+impl SoaStage {
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, widths: &[usize], rows: usize, capacity: usize) -> Option<()> {
+        let (cols, total, _) = soa_layout(widths, capacity)?;
+        let mut bytes = Vec::with_capacity(total);
+        // SAFETY: both layouts hold `rows` rows of the same columns.
+        unsafe { self.copy_columns(&cols, rows, bytes.as_mut_ptr()) };
+        *self = Self { bytes, cols, capacity };
+        Some(())
+    }
+
+    /// Copy the first `rows` rows of every column to the layout `cols` at `base`.
+    ///
+    /// # Safety
+    /// The rows are initialized here, and `base` has room for them in the layout `cols`.
+    unsafe fn copy_columns(&self, cols: &[(usize, usize)], rows: usize, base: *mut u8) {
+        for (&(from, width), &(to, _)) in self.cols.iter().zip(cols) {
+            unsafe {
+                base.add(to).copy_from_nonoverlapping(self.bytes.as_ptr().add(from), rows * width);
             }
         }
-        Some(())
-    })();
-    if fill_ok.is_none() || row != n_rows {
-        return 1;
     }
-    unsafe { *out = AlignStr { ptr: base, len: row as i64 } };
-    0
 }
 
 // Scalar roots and primitive-array roots share exactly this closed native target domain.
@@ -7160,255 +7082,6 @@ pub unsafe extern "C" fn align_rt_gather_i64(base: *const u8, n: i64, stride: i6
     }
 }
 
-// ===================== JSON SIMD index (simdjson-style stage 1) =====================
-//
-// Stage 1 of the two-stage JSON decoder: scan the input and emit the byte positions of the
-// structural punctuation that lies OUTSIDE string literals. String interiors are masked (a `:`
-// inside `"a:b"` is not structure) via a carry-less-multiply prefix-XOR of the quote bitmap, and
-// `\"` / `\\` escapes are handled (an escaped quote is not a delimiter). Stage 2 (the decoder) walks
-// this index instead of stepping byte-by-byte.
-//
-// The live indexer is the **lean** `json_decode_index` below — it emits only `{ } [ ] :` (no quotes,
-// no commas), ~⅓ the tokens for object-heavy input, and keys / string values are recovered by a short
-// raw-byte scan-back. The fast paths are AVX2 (x86_64, carry-less-multiply prefix-XOR) and NEON
-// (aarch64, baseline shift-XOR), each runtime-safe with a scalar reference / fallback that is also the
-// oracle the SIMD is differentially tested against. (The earlier quote+comma `json_structural_index`
-// was removed once the lean index superseded it — it never had a live consumer.)
-//
-// `prefix_xor` (AVX2) / `prefix_xor_portable` (NEON) and `find_escaped` are the shared bit-twiddling
-// helpers used by both SIMD index paths.
-
-/// prefix-XOR of a 64-bit mask: bit i = XOR of bits 0..=i. Via carry-less multiply by all-ones — the
-/// classic simdjson trick for turning a quote bitmap into an "inside string" mask.
-#[cfg(target_arch = "x86_64")]
-#[inline]
-#[target_feature(enable = "pclmulqdq,sse2")]
-unsafe fn prefix_xor(bitmask: u64) -> u64 {
-    use core::arch::x86_64::*;
-    let m = _mm_set_epi64x(0, bitmask as i64);
-    let ones = _mm_set1_epi8(-1);
-    _mm_cvtsi128_si64(_mm_clmulepi64_si128(m, ones, 0)) as u64
-}
-
-/// The escaped-character mask for a 64-bit `backslash` bitmap (simdjson's odd/even backslash-run
-/// analysis). A character is "escaped" iff it is preceded by an odd-length run of backslashes.
-/// `prev_escaped` carries a pending escape across the 64-byte block boundary (0 or 1).
-/// Pure bitwise — shared by the AVX2 and NEON indexers (no architecture intrinsics).
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-#[inline]
-fn find_escaped(backslash: u64, prev_escaped: &mut u64) -> u64 {
-    let pe = *prev_escaped;
-    // A backslash already consumed as the *escaped* char of a prior run can't start a new one.
-    let backslash = backslash & !pe;
-    let follows_escape = (backslash << 1) | pe;
-    const EVEN: u64 = 0x5555_5555_5555_5555;
-    let odd_starts = backslash & !EVEN & !follows_escape;
-    let (seq_even, carry) = odd_starts.overflowing_add(backslash);
-    *prev_escaped = carry as u64;
-    let invert = seq_even << 1;
-    (EVEN ^ invert) & follows_escape
-}
-
-/// Index entries to reserve: a usual density for long input, one entry per byte for short input.
-fn json_index_hint(len: usize) -> usize {
-    (len / 12).max(len.min(64))
-}
-
-/// A **lean** decode index for the two-stage `array<Struct>` decoder: emits only `{ } [ ] :`
-/// (structure + field separators) outside strings — **not** quotes or commas. The decoder navigates
-/// records by the braces and fields by the colons, and recovers keys / `str` values by a short scan
-/// of the raw bytes around the colon (so the quotes need not be in the index). Emitting only colons
-/// (~⅓ the tokens of a quote+comma index) is the win — the index size dominates the decode
-/// (`docs/open-questions.md` "JSON two-stage SIMD decode" autopsy), so the smaller index is faster.
-#[cfg_attr(not(test), allow(dead_code))]
-fn json_decode_index_scalar(src: &[u8], out: &mut Vec<u32>) {
-    out.clear();
-    out.reserve(json_index_hint(src.len()));
-    let mut in_string = false;
-    let mut esc = false;
-    for (i, &b) in src.iter().enumerate() {
-        if b == b'"' && !esc {
-            in_string = !in_string;
-        } else if !in_string && matches!(b, b'{' | b'}' | b'[' | b']' | b':') {
-            out.push(i as u32);
-        }
-        esc = b == b'\\' && !esc;
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,pclmulqdq")]
-unsafe fn json_decode_index_avx2(src: &[u8], out: &mut Vec<u32>) {
-    use core::arch::x86_64::*;
-    out.clear();
-    out.reserve(json_index_hint(src.len()));
-    let n = src.len();
-    let eqm = |v: __m256i, c: u8| -> u32 { _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, _mm256_set1_epi8(c as i8))) as u32 };
-    // Structure + field separators only — no `,`, and quotes are masking-only (never emitted).
-    let op_bits = |v: __m256i| -> u32 { eqm(v, b'{') | eqm(v, b'}') | eqm(v, b'[') | eqm(v, b']') | eqm(v, b':') };
-
-    let mut string_carry: u64 = 0;
-    let mut escape_carry: u64 = 0;
-    let mut i = 0usize;
-    let mut tail = [b' '; 64];
-    let mut blocks = src.chunks_exact(64);
-    loop {
-        let Some(block) = blocks.next() else {
-            // Pad the last bytes with spaces, which never match. Its carried state is not used.
-            if i >= n { break }
-            tail[..n - i].copy_from_slice(&src[i..]);
-            blocks = tail.chunks_exact(64);
-            continue;
-        };
-        let p = block.as_ptr();
-        let lo = unsafe { _mm256_loadu_si256(p as *const __m256i) };
-        let hi = unsafe { _mm256_loadu_si256(p.add(32) as *const __m256i) };
-        let quote = (eqm(lo, b'"') as u64) | ((eqm(hi, b'"') as u64) << 32);
-        let backslash = (eqm(lo, b'\\') as u64) | ((eqm(hi, b'\\') as u64) << 32);
-        let op = (op_bits(lo) as u64) | ((op_bits(hi) as u64) << 32);
-
-        let escaped = find_escaped(backslash, &mut escape_carry);
-        let real_quote = quote & !escaped;
-        let in_string = unsafe { prefix_xor(real_quote) } ^ string_carry;
-        string_carry = (in_string as i64 >> 63) as u64;
-
-        let mut bits = op & !in_string;
-        while bits != 0 {
-            out.push(i as u32 + bits.trailing_zeros());
-            bits &= bits - 1;
-        }
-        i += 64;
-    }
-}
-
-/// Inclusive prefix-XOR of a 64-bit mask (bit i = parity of bits 0..=i), via the Kogge-Stone
-/// shift-XOR ladder — six dependent `u64` ops, pure baseline (no PMULL). The AVX2 path uses
-/// `pclmulqdq` for the same result; the NEON path uses this because PMULL (`vmull_p64`) is the
-/// optional `aes` crypto feature, not ARMv8-A baseline, and the prefix-XOR is not the hot cost
-/// (the per-byte movemask dominates) — so a branch-free baseline ladder is the cleaner choice.
-#[cfg(target_arch = "aarch64")]
-#[inline]
-fn prefix_xor_portable(mut x: u64) -> u64 {
-    x ^= x << 1;
-    x ^= x << 2;
-    x ^= x << 4;
-    x ^= x << 8;
-    x ^= x << 16;
-    x ^= x << 32;
-    x
-}
-
-/// NEON decode index — the aarch64 counterpart to [`json_decode_index_avx2`], emitting the same
-/// lean `{ } [ ] :` positions. NEON is ARMv8-A baseline, so this needs no runtime feature detection.
-/// It processes 64 bytes per block as four 16-byte vectors, builds a 16-bit movemask per vector
-/// (bit-weight AND + across-lane `vaddv`), combines them into the same 64-bit masks the AVX2 path
-/// uses, then shares [`find_escaped`] and uses [`prefix_xor_portable`] in place of `pclmulqdq`.
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-unsafe fn json_decode_index_neon(src: &[u8], out: &mut Vec<u32>) {
-    use core::arch::aarch64::*;
-    out.clear();
-    out.reserve(json_index_hint(src.len()));
-    let n = src.len();
-
-    // Per-lane bit weights 1,2,4,…,128 (repeated over the two 8-lane halves): AND a 0x00/0xFF compare
-    // mask with these, then `vaddv` each half → one byte whose bit i is set iff lane i matched. A
-    // local `static` guarantees a single `.rodata` instance (a `const` could be re-materialized on
-    // the stack per call; `static` + `as_ptr()` cannot).
-    static WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
-    let bit_weights: uint8x16_t = unsafe { vld1q_u8(WEIGHTS.as_ptr()) };
-    // Closures inherit the fn's `neon` feature, so the pure (memory-free) intrinsics are callable
-    // without `unsafe` (only the pointer loads below are `unsafe`).
-    let movemask16 = |cmp: uint8x16_t| -> u32 {
-        let masked = vandq_u8(cmp, bit_weights);
-        (vaddv_u8(vget_low_u8(masked)) as u32) | ((vaddv_u8(vget_high_u8(masked)) as u32) << 8)
-    };
-    let eqm = |v: uint8x16_t, c: u8| -> u32 { movemask16(vceqq_u8(v, vdupq_n_u8(c))) };
-    // Structure + field separators only — no `,`, and quotes are masking-only (never emitted). OR the
-    // five 0x00/0xFF compare masks lane-wise *before* the movemask → one `vaddv` pair per vector
-    // instead of five (the across-lane add is the cost); identical result, since a lane is set iff it
-    // matched any of the five.
-    let op_bits = |v: uint8x16_t| -> u32 {
-        let m = vorrq_u8(
-            vorrq_u8(vorrq_u8(vceqq_u8(v, vdupq_n_u8(b'{')), vceqq_u8(v, vdupq_n_u8(b'}'))), vorrq_u8(vceqq_u8(v, vdupq_n_u8(b'[')), vceqq_u8(v, vdupq_n_u8(b']')))),
-            vceqq_u8(v, vdupq_n_u8(b':')),
-        );
-        movemask16(m)
-    };
-
-    let mut string_carry: u64 = 0;
-    let mut escape_carry: u64 = 0;
-    let mut i = 0usize;
-    let mut tail = [b' '; 64];
-    let mut blocks = src.chunks_exact(64);
-    loop {
-        let Some(block) = blocks.next() else {
-            // Pad the last bytes with spaces, which never match. Its carried state is not used.
-            if i >= n { break }
-            tail[..n - i].copy_from_slice(&src[i..]);
-            blocks = tail.chunks_exact(64);
-            continue;
-        };
-        let p = block.as_ptr();
-        let v0 = unsafe { vld1q_u8(p) };
-        let v1 = unsafe { vld1q_u8(p.add(16)) };
-        let v2 = unsafe { vld1q_u8(p.add(32)) };
-        let v3 = unsafe { vld1q_u8(p.add(48)) };
-        // Combine four 16-bit movemasks into one 64-bit mask, mirroring the AVX2 lo/hi packing.
-        let quote = (eqm(v0, b'"') as u64) | ((eqm(v1, b'"') as u64) << 16) | ((eqm(v2, b'"') as u64) << 32) | ((eqm(v3, b'"') as u64) << 48);
-        let backslash = (eqm(v0, b'\\') as u64) | ((eqm(v1, b'\\') as u64) << 16) | ((eqm(v2, b'\\') as u64) << 32) | ((eqm(v3, b'\\') as u64) << 48);
-        let op = (op_bits(v0) as u64) | ((op_bits(v1) as u64) << 16) | ((op_bits(v2) as u64) << 32) | ((op_bits(v3) as u64) << 48);
-
-        let escaped = find_escaped(backslash, &mut escape_carry);
-        let real_quote = quote & !escaped;
-        let in_string = prefix_xor_portable(real_quote) ^ string_carry;
-        string_carry = (in_string as i64 >> 63) as u64;
-
-        let mut bits = op & !in_string;
-        if bits != 0 {
-            // Dense NEON blocks can amortize the Vec capacity check across
-            // eight real positions. Never publish padding for a partial batch.
-            let base = i as u32; // full block below the checked 4 GiB limit
-            while bits.count_ones() >= 8 {
-                let batch: [u32; 8] = core::array::from_fn(|_| {
-                    let pos = base + bits.trailing_zeros();
-                    bits &= bits - 1;
-                    pos
-                });
-                out.extend_from_slice(&batch);
-            }
-            while bits != 0 {
-                out.push(base + bits.trailing_zeros());
-                bits &= bits - 1;
-            }
-        }
-        i += 64;
-    }
-}
-
-/// Fill `out` with the lean decode-index positions (`{ } [ ] :`). Runtime-dispatched: AVX2 +
-/// `pclmulqdq` on x86_64 when present, the always-baseline NEON path on aarch64, else the scalar
-/// reference.
-fn json_decode_index(src: &[u8], out: &mut Vec<u32>) {
-    if src.len() > u32::MAX as usize {
-        panic_abort("JSON input exceeds the 4 GiB decode-index limit");
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("pclmulqdq") {
-            unsafe { json_decode_index_avx2(src, out) };
-            return;
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // NEON is ARMv8-A baseline — unconditionally available on every aarch64 target.
-        unsafe { json_decode_index_neon(src, out) };
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    json_decode_index_scalar(src, out);
-}
-
 // ── UTF-8 validation (draft §7/§12: a `str`/`string` is always valid UTF-8) ──────────────────────
 // Every I/O surface that hands out a `str` — `fs.read_file`, `fs.read_file_view` (mmap + fallback),
 // and `json.decode` — runs its bytes through here before publishing either a clean input view or
@@ -7728,118 +7401,6 @@ fn validate_json_string_grammar(src: &[u8]) -> bool {
     true
 }
 
-/// Validate one complete object array before indexed decoding and count its
-/// direct rows. Lexical skipping converts no numbers and materializes no text.
-fn json_record_array_count(src: &[u8]) -> Option<usize> {
-    let mut p = JsonParser { src, pos: 0, arena: core::ptr::null_mut() };
-    p.ws();
-    p.expect(b'[')?;
-    p.ws();
-    let mut rows = 0usize;
-    if p.peek() != Some(b']') {
-        let mut parents = Vec::new();
-        loop {
-            p.expect(b'{')?;
-            rows = rows.checked_add(1)?;
-            p.ws();
-            if p.peek() == Some(b'}') {
-                p.pos += 1;
-            } else {
-                p.skip_record_members(&mut parents)?;
-            }
-            p.ws();
-            if p.peek() != Some(b',') {
-                break;
-            }
-            p.pos += 1;
-            p.ws();
-        }
-    }
-    p.expect(b']')?;
-    p.ws();
-    (p.pos == src.len()).then_some(rows)
-}
-
-/// The key `"..."` immediately before the colon at byte position `cpos`, scanned from the raw bytes
-/// (the lean index holds no quotes). Skips whitespace, then the closing quote, back to the opening
-/// quote. Returns the validated raw body, including an escaped key, so the caller can compare its
-/// decoded semantic bytes without allocating scratch storage.
-#[inline]
-fn key_before_colon(src: &[u8], cpos: usize) -> Option<&[u8]> {
-    let mut e = cpos;
-    while e > 0 && matches!(src[e - 1], b' ' | b'\t' | b'\n' | b'\r') {
-        e -= 1;
-    }
-    if e == 0 || src[e - 1] != b'"' {
-        return None;
-    }
-    let close = e - 1;
-    let mut s = close;
-    while s > 0 {
-        s -= 1;
-        if src[s] != b'"' {
-            continue;
-        }
-        let mut slashes = 0;
-        let mut q = s;
-        while q > 0 && src[q - 1] == b'\\' {
-            slashes += 1;
-            q -= 1;
-        }
-        if slashes % 2 == 0 {
-            break;
-        }
-    }
-    if s == 0 {
-        return None;
-    }
-    // If the opening quote we stopped at is itself escaped (`\"`), the scan-back found a wrong,
-    // shorter key that could silently match a declared field — reject it (so the record errors).
-    // This O(1) check covers the dangerous case. A backslash inside a key is otherwise handled by
-    // the validated semantic matcher; clean keys retain the original hot-path behavior.
-    if s >= 2 && src[s - 2] == b'\\' {
-        return None;
-    }
-    let raw = &src[s + 1..close];
-    json_unescaped_len(raw)?;
-    Some(raw)
-}
-
-// Compare only a complete quoted spelling. A quote escaped inside a
-// longer key cannot stand in for the opening delimiter.
-#[inline]
-fn raw_key_matches(src: &[u8], start: usize, cpos: usize, name: &[u8]) -> bool {
-    // Skip whitespace between the key string and the colon (`"k" :` is legal).
-    let mut e = cpos;
-    while e > 0 && matches!(src[e - 1], b' ' | b'\t' | b'\n' | b'\r') {
-        e -= 1;
-    }
-    let nl = name.len();
-    let Some(open) = e.checked_sub(nl + 2) else { return false };
-    open >= start
-        && src[open] == b'"'
-        && (open == 0 || src[open - 1] != b'\\')
-        && src[e - 1] == b'"'
-        && src[open + 1..e - 1] == *name
-}
-
-/// Speculation-path key verify: is the key right before the colon at `cpos` semantically equal to
-/// `name`? Clean keys use the bounded direct compare; escaped keys are decoded on the comparison path
-/// without materializing them. Any drift returns `false` and lets the caller use the fallback.
-#[inline]
-fn key_matches_before_colon(src: &[u8], start: usize, cpos: usize, name: &[u8]) -> bool {
-    if raw_key_matches(src, start, cpos, name) {
-        return true;
-    }
-    // Only a key that could contain an escape needs the slower semantic matcher. The direct clean-key
-    // match above is the normal Mison path; malformed or structurally mismatched keys fall through
-    // so an escaped key that decodes to `name` still succeeds and every other drift falls back.
-    let Some(raw) = key_before_colon(src, cpos) else {
-        return false;
-    };
-    raw.contains(&b'\\') && json_string_equals(raw, name)
-}
-
 /// Resolve a raw JSON key body to a descriptor. Clean keys use the existing PHF fast path; escaped
 /// keys are compared semantically without changing descriptor layout.
 unsafe fn find_field_token(descs: &[JsonField], raw: &[u8], phf: Option<&[i32]>, phf_seed: u64) -> Option<usize> {
@@ -7999,7 +7560,7 @@ impl<'a> JsonParser<'a> {
     /// signed field reuses the `i64` [`integer`] path + [`int_in_range`] (preserving the negative /
     /// overflow / `i64::MIN`-edge handling), then reinterprets the `i64` as its `u64` bit pattern
     /// (`i64 as u64` — the low `w` bytes are identical two's-complement). Single-sourced so the three
-    /// integer write sites (`parse_object` / `write_field_indexed` / `decode_array`) stay consistent.
+    /// integer write sites (`parse_object` / `json_decode_row` / `decode_array`) stay consistent.
     #[inline]
     fn integer_field(&mut self, w: usize, signed: bool) -> Option<u64> {
         if !signed && w == 8 {
@@ -8103,10 +7664,30 @@ impl<'a> JsonParser<'a> {
             None
         }
     }
-    /// After the opening brace of a nonempty row. A nested value always
-    /// returns to its parent's delimiter check, so only the closer is saved.
-    fn skip_record_members(&mut self, parents: &mut Vec<u8>) -> Option<()> {
-        let mut close = b'}';
+    /// Validate and skip one value at any depth without native recursion. `parents` is scratch
+    /// space, empty before and after a success.
+    fn skip_nested(&mut self, parents: &mut Vec<u8>) -> Option<()> {
+        let close = match self.peek()? {
+            b'"' => return self.skip_string(),
+            b'-' | b'0'..=b'9' => return self.skip_number(),
+            b't' | b'f' => return self.boolean().map(|_| ()),
+            b'n' => return self.skip_null(),
+            b'[' => b']',
+            b'{' => b'}',
+            _ => return None,
+        };
+        self.pos += 1;
+        self.ws();
+        if self.peek() == Some(close) {
+            self.pos += 1;
+            return Some(());
+        }
+        self.skip_members(close, parents)
+    }
+
+    /// After the opening bracket of a nonempty container which ends with `close`. A nested value
+    /// always returns to its parent's delimiter check, so only the closer is saved.
+    fn skip_members(&mut self, mut close: u8, parents: &mut Vec<u8>) -> Option<()> {
         loop {
             if close == b'}' {
                 self.skip_string()?;
@@ -35419,91 +35000,6 @@ mod tests {
     }
 
     #[test]
-    fn json_decode_index_simd_matches_scalar_oracle() {
-        // The SIMD decode index (AVX2 on x86_64, NEON on aarch64) must emit byte-for-byte the same
-        // lean `{ } [ ] :` positions as the scalar reference, including the string/escape masking and
-        // the 64-byte block carry (the same oracle discipline).
-        let check = |src: &[u8]| {
-            let mut want = Vec::new();
-            json_decode_index_scalar(src, &mut want);
-            let mut got = Vec::new();
-            json_decode_index(src, &mut got); // dispatch == oracle (it *is* the scalar path with no SIMD)
-            assert_eq!(got, want, "dispatch mismatch on {:?}", String::from_utf8_lossy(src));
-            #[cfg(target_arch = "x86_64")]
-            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("pclmulqdq") {
-                let mut g2 = Vec::new();
-                unsafe { json_decode_index_avx2(src, &mut g2) };
-                assert_eq!(g2, want, "avx2 mismatch on {:?}", String::from_utf8_lossy(src));
-            }
-            #[cfg(target_arch = "aarch64")]
-            {
-                let mut g2 = Vec::new();
-                unsafe { json_decode_index_neon(src, &mut g2) }; // NEON is baseline — always exercised
-                assert_eq!(g2, want, "neon mismatch on {:?}", String::from_utf8_lossy(src));
-            }
-        };
-
-        let cases: &[&[u8]] = &[
-            b"",
-            b"{}",
-            b"[]",
-            b"{\"a\":1}",
-            b"[{\"active\":true,\"pay\":12},{\"active\":false,\"pay\":3}]",
-            b"{\"s\":\"a,b:c{}[]\"}",          // structural chars INSIDE a string — must be ignored
-            b"{\"s\":\"he said \\\"hi\\\"\"}", // escaped quotes \" inside the value
-            b"{\"s\":\"back\\\\slash\"}",      // escaped backslash \\
-            b"{\"a\":{\"b\":{\"c\":[1,2,3]}}}",
-            b"{\"k\":\"\"}",
-            b"\"\\\\\"",
-        ];
-        for c in cases {
-            check(c);
-        }
-
-        // Exercise every batch and tail count at a nonzero block offset.
-        for count in 0..=64 {
-            let mut src = [b' '; 129];
-            src[..64].fill(b'{');
-            src[64..64 + count].fill(b':');
-            src[128] = b']';
-            check(&src);
-        }
-
-        // Block-boundary stress across the first two 64-byte seams (escape + string carries).
-        for pad in 55..75usize {
-            let mut s = Vec::new();
-            s.push(b'{');
-            s.push(b'"');
-            s.extend(std::iter::repeat_n(b'x', pad));
-            s.extend_from_slice(b"\\\"end");
-            s.extend_from_slice(b"\":1}");
-            check(&s);
-            for run in 1..6usize {
-                let mut t = Vec::new();
-                t.extend_from_slice(b"{\"k\":\"");
-                t.extend(std::iter::repeat_n(b'y', pad));
-                t.extend(std::iter::repeat_n(b'\\', run));
-                t.extend_from_slice(b"\"}");
-                check(&t);
-            }
-        }
-
-        // Pseudo-random fuzz over a JSON-ish alphabet (so strings/escapes actually form).
-        let mut state: u64 = 0x0bad_c0de_dead_beef;
-        let alpha = b"{}[]:,\"\\ ab12tfnul";
-        for len in (0..=130usize).chain([200, 1000, 4096]) {
-            for _ in 0..40 {
-                let mut s = Vec::with_capacity(len);
-                for _ in 0..len {
-                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                    s.push(alpha[((state >> 33) as usize) % alpha.len()]);
-                }
-                check(&s);
-            }
-        }
-    }
-
-    #[test]
     fn dict_encode_str_assigns_dense_ids_and_builds_the_dictionary() {
         #[repr(C)]
         #[derive(Clone, Copy)]
@@ -37244,7 +36740,7 @@ mod tests {
 
     #[test]
     fn json_decode_soa_u64_full_range() {
-        // The indexed write site (`write_field_indexed`, reached via the SoA fill pass) must also
+        // The row write site (`json_decode_row`, here with SoA columns) must also
         // accept the full u64 range and reject overflow / negatives — the third of the three integer
         // write sites (Gate 1: same parse routing everywhere).
         let n = b"n";
@@ -37825,10 +37321,9 @@ mod tests {
     }
 
     #[test]
-    fn json_decode_nested_struct_array_mison() {
-        // Mison speculative path (`json_speculate`/`write_field_indexed`) recursion: an array of
-        // structs each carrying a nested-struct field. The second+ records take the speculative path
-        // (matching the pattern learned from the first), so this exercises nested decode there too.
+    fn json_decode_nested_struct_array_after_learned_keys() {
+        // An array of structs each carrying a nested-struct field. The second and later records are
+        // matched against the keys of the record before, so this exercises nested decode there too.
         let (_inner_names, inner_descs) = nested_inner_descs();
         let inner_sub = JsonSubTable {
             descs: inner_descs.as_ptr(),
@@ -38040,7 +37535,7 @@ mod tests {
         assert_eq!(read_i64_at(rows, 40), 2);
         assert_eq!(unsafe { read_str_at(rows, 48) }, b"c");
         assert_eq!(read_i64_at(rows, 64), 3);
-        assert_eq!(unsafe { (&*arena).bump.off }, 2, "speculation fallback must materialize each escaped value once");
+        assert_eq!(unsafe { (&*arena).bump.off }, 2, "each escaped value is materialized once");
         unsafe {
             align_rt_free(out.ptr as *mut u8);
             align_rt_arena_end(arena);
@@ -38884,11 +38379,10 @@ mod tests {
 
     #[cfg(feature = "alloc-count")]
     #[test]
-    fn json_decoded_owner_speculation_transition_matrix() {
+    fn json_decoded_owner_key_drift_matrix() {
         let Some(_isolated) = crate::allocation_test::enter() else { return; };
-        // The first record learns [arr, req]. The second record writes a fresh `arr` during
-        // speculation, then its key mismatch forces fallback; fallback writes `arr` again and then
-        // fails because `req` is absent. Both the speculative owner and fallback owner must be freed.
+        // The first row teaches the keys [arr, req]. The second row writes `arr`, meets another key
+        // and ends without `req`. The owners of both rows must be freed.
         let (x, arr, req) = (b"x", b"arr", b"req");
         let inner_descs = [JsonField {
             name_ptr: x.as_ptr(),
@@ -38941,15 +38435,14 @@ mod tests {
                 core::ptr::null_mut(),
             )
         };
-        assert_ne!(rc, 0, "fallback must reject the missing required field");
+        assert_ne!(rc, 0, "the second row lacks a required field");
         assert!(out.ptr.is_null(), "failed staging must not publish an array");
         let (a1, f1) = (align_rt_alloc_count(), align_rt_free_count());
-        assert!(a1 > a0, "the first row and speculative/fallback paths allocated owners");
-        assert_eq!(a1 - a0, f1 - f0, "speculation and fallback cleanup are exact-once");
+        assert!(a1 > a0, "both rows allocated owners");
+        assert_eq!(a1 - a0, f1 - f0, "cleanup is exact-once");
 
-        // A second transition proves the same speculative owner cleanup when fallback succeeds. The
-        // first row teaches [arr, unknown]; the second row writes `arr`, sees a declared optional
-        // field in the unqueried position, cleans that owner, and fallback writes both fields.
+        // The first row teaches [arr, unknown]. The second row has a declared optional field where
+        // the unknown key was, and `arr` is written once.
         let opt = b"opt";
         let success_descs = [
             JsonField {
@@ -38986,8 +38479,8 @@ mod tests {
                 core::ptr::null_mut(),
             )
         };
-        assert_eq!(rc, 0, "fallback may recover structural drift when all required fields remain present");
-        assert_eq!(success_out.len, 2, "both rows survive the successful fallback");
+        assert_eq!(rc, 0, "keys may differ between rows when all required fields are present");
+        assert_eq!(success_out.len, 2, "both rows survive");
         assert!(!success_out.ptr.is_null(), "successful staging publishes the outer AoS");
         let staged_len = usize::try_from(success_out.len).expect("successful AoS length is non-negative") * 32;
         unsafe {
@@ -38996,16 +38489,16 @@ mod tests {
             align_rt_free(success_out.ptr as *mut u8);
         }
         let (a1, f1) = (align_rt_alloc_count(), align_rt_free_count());
-        assert_eq!(a1 - a0, 4, "two arrays, one speculative replacement, and one outer AoS were allocated");
-        assert_eq!(a1 - a0, f1 - f0, "successful fallback leaves no speculative owner behind");
+        assert_eq!(a1 - a0, 3, "two arrays and one outer AoS were allocated");
+        assert_eq!(a1 - a0, f1 - f0, "no owner is left behind");
     }
 
     #[cfg(feature = "alloc-count")]
     #[test]
-    fn json_decoded_owner_aos_slow_failure_matrix() {
+    fn json_decoded_owner_aos_failure_matrix() {
         let Some(_isolated) = crate::allocation_test::enter() else { return; };
-        // Complete grammar errors reject before staging. Valid JSON with a schema failure still
-        // exercises completed/current-row cleanup; staging bytes do not own nested arrays.
+        // Schema and grammar errors both arrive after rows were staged. Their nested arrays and the
+        // storage of the rows must be freed.
         let (x, arr) = (b"x", b"arr");
         let inner_descs = [JsonField {
             name_ptr: x.as_ptr(),
@@ -39033,10 +38526,12 @@ mod tests {
         }];
         let cases: &[(&[u8], usize)] = &[
             (br#"[] trailing"#, 0),
-            (br#"[{"arr":[{"x":1}]},{"arr":5}]"#, 1),
-            (br#"[{"arr":[{"x":1}]},{"arr":[{"x":2}]},{"arr":5}]"#, 2),
-            (br#"[{"arr":[{"x":1}]} ,"#, 0),
-            (br#"[{"arr":[{"x":1}]}] trailing"#, 0),
+            (br#"[{"arr":5}]"#, 1),
+            (br#"[{"arr":[{"x":1}]},{"arr":5}]"#, 2),
+            (br#"[{"arr":[{"x":1}]},{"arr":[{"x":2}]},{"arr":5}]"#, 3),
+            (br#"[{"arr":[{"x":1}]} ,"#, 2),
+            (br#"[{"arr":[{"x":1}]},{"arr":[{"x":2}]"#, 3),
+            (br#"[{"arr":[{"x":1}]}] trailing"#, 2),
         ];
         for &(src, expected_allocations) in cases {
             let (a0, f0) = (align_rt_alloc_count(), align_rt_free_count());
@@ -39058,8 +38553,8 @@ mod tests {
             assert_ne!(rc, 0, "malformed AoS input must reject");
             assert!(out.ptr.is_null(), "failed staging must not publish an array");
             let (a1, f1) = (align_rt_alloc_count(), align_rt_free_count());
-            assert_eq!(a1 - a0, expected_allocations as i64, "allocation count covers zero/one/many completed rows");
-            assert_eq!(a1 - a0, f1 - f0, "all staged rows are cleaned before Vec drop");
+            assert_eq!(a1 - a0, expected_allocations as i64, "the rows and one nested array per completed row");
+            assert_eq!(a1 - a0, f1 - f0, "all staged rows are cleaned");
         }
     }
 
@@ -39121,15 +38616,11 @@ mod tests {
     }
 
     #[test]
-    fn json_struct_array_speculative_duplicate_key_is_strict() {
-        // The strict `json.decode` contract (docs/open-questions.md "JSON two-stage SIMD decode" /
-        // "Duplicate-key semantics"): every declared field appears exactly once; a duplicate is a
-        // decode `Err`, never a silent last-wins. The fallback path already enforced this; the gap was
-        // the Mison *speculative* fast path, where a duplicate of a declared field landing at a colon
-        // position the learned pattern treats as *unqueried* (a projected-away slot) was skipped and
-        // never re-detected. All records here are decoded via `align_rt_json_decode_struct_array`,
-        // whose second-and-later records take the speculative path when their colon count matches the
-        // pattern learned from the first record.
+    fn json_struct_array_duplicate_key_after_learned_keys_is_strict() {
+        // The strict `json.decode` contract (docs/open-questions.md "Duplicate-key semantics"): every
+        // declared field appears exactly once; a duplicate is a decode `Err`, never a silent
+        // last-wins. The second and later rows are matched against the keys of the row before, so
+        // a duplicate must also be found where that row had an undeclared key.
         fn decode(src: &[u8], descs: &[JsonField], esz: i64) -> (i32, i64, Vec<u8>) {
             let mut out = AlignStr { ptr: core::ptr::null_mut(), len: 0 };
             let rc = unsafe {
@@ -39166,18 +38657,15 @@ mod tests {
         let a = b"a";
         let one = [JsonField { name_ptr: a.as_ptr(), name_len: 1, tag: 8, offset: 0, sub: core::ptr::null(), opt_tag: -1 }]; // a: u64
 
-        // REPRODUCTION: record 1 (`{"a":1,"x":9}`) learns the pattern `[a, <unqueried x>]` (colon
-        // count 2). Record 2 (`{"a":1,"a":2}`) also has 2 colons, so speculation runs; its second
-        // colon is a duplicate `a` in the slot the pattern learned as unqueried. Before the fix this
-        // was silently accepted (rc 0, last-wins `a=2`); it must be a decode error.
+        // Row 1 (`{"a":1,"x":9}`) teaches [a, undeclared x]. The second key of row 2
+        // (`{"a":1,"a":2}`) is a duplicate `a` in the place of `x`.
         assert_eq!(
             decode(br#"[{"a":1,"x":9},{"a":1,"a":2}]"#, &one, 8).0,
             1,
-            "duplicate of a declared field at an unqueried pattern position must error on the fast path"
+            "duplicate of a declared field where an undeclared key was learned must error"
         );
 
-        // A duplicate at a *queried* pattern position stays rejected too (the key verify at that
-        // ordinal fails → fallback → duplicate error). Two declared fields so both colons are queried.
+        // A duplicate in the place of another declared field is rejected too.
         let ab = [
             JsonField { name_ptr: b"a".as_ptr(), name_len: 1, tag: 8, offset: 0, sub: core::ptr::null(), opt_tag: -1 },
             JsonField { name_ptr: b"b".as_ptr(), name_len: 1, tag: 8, offset: 8, sub: core::ptr::null(), opt_tag: -1 },
@@ -39185,13 +38673,11 @@ mod tests {
         assert_eq!(
             decode(br#"[{"a":1,"b":2},{"a":1,"a":2}]"#, &ab, 16).0,
             1,
-            "duplicate at a queried position must error"
+            "duplicate where a declared field was learned must error"
         );
 
         // REGRESSION (no duplicates, projection rail): declaring only `a` while each record carries a
-        // *different* undeclared key still decodes — the speculative path continues on an undeclared
-        // key (find_field → None), so structural variation among undeclared keys does not force a
-        // fallback (fast-path usage is preserved). Values must be exactly [1, 2, 3].
+        // *different* undeclared key still decodes. Values must be exactly [1, 2, 3].
         let (rc, n, buf) = decode(br#"[{"a":1,"x":9},{"a":2,"y":8},{"a":3,"z":7}]"#, &one, 8);
         assert_eq!((rc, n), (0, 3), "no-duplicate projection input decodes to three rows");
         assert_eq!([read_i64(&buf, 0), read_i64(&buf, 8), read_i64(&buf, 16)], [1, 2, 3]);
@@ -39355,8 +38841,7 @@ mod tests {
         }
     }
 
-    /// Differential oracle for the generic `str` search ops, in the same discipline as the JSON
-    /// structural-index SIMD tests (`json_decode_index_simd_matches_scalar_oracle`).
+    /// Differential oracle for the generic `str` search ops.
     ///
     /// Cover byte scans, short two-byte windows and general memmem paths against an
     /// independent naive scalar oracle across the edges that break SIMD substring search: a needle

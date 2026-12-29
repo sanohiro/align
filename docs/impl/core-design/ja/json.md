@@ -147,7 +147,7 @@ short/Unicode escape、surrogate pair、escaped ignored key/value、clean value�
 | clean view と一度の arena materialization、arena 外の拒否、embedded NUL | `JsonParser`、arena writer、`align_rt_json_decode` | `align_runtime::tests::json_escape_record_lifecycle`、`m5::json_escape_typed_decode_materialization_and_region`、`m5::json_scalar_array_str_element_materializes_and_is_region_bound` |
 | escaped semantic key、duplicate detection、ignored key/value validation | semantic key matcher、`parse_object`、structural prevalidation | `align_runtime::tests::json_escape_aos_path_equivalence`、`align_runtime::tests::json_escape_nonmaterializing_paths`、`align_runtime::tests::json_escape_string_grammar_matrix` |
 | slow record と nested record の成功/失敗、return、Drop | `parse_object`、`write_value`、Request 15 の decoded-owner cleanup | `m5::json_decode_encode_nested_struct_roundtrip`、`m5::json_option_move_struct_later_failure_cleans`、`align_runtime::tests::json_array_field_error_path_frees_buffer` |
-| AoS の slow/speculative/fallback 同値性と row cleanup | `json_speculate`、`json_fallback`、`align_rt_json_decode_struct_array` | `align_runtime::tests::json_escape_aos_path_equivalence`、`m5::json_decode_struct_array_malformed_errors`、`align_runtime::tests::json_array_field_error_path_frees_buffer` |
+| キーが前の行と同じ/異なる AoS の row と row cleanup | `json_decode_row`、`align_rt_json_decode_struct_array` | `align_runtime::tests::json_escape_aos_path_equivalence`、`m5::json_decode_struct_array_malformed_errors`、`align_runtime::tests::json_array_field_error_path_frees_buffer` |
 | SoA の direct fill と arena cleanup | `align_rt_json_decode_soa`、`SoaDst` | `align_runtime::tests::json_escape_soa_path_equivalence` |
 | union と scanner の materialization 境界 | `decode_union_value`、`align_rt_json_scan_next` | `align_runtime::tests::json_escape_nonmaterializing_paths`、`m5::json_union_decode_by_shape_class`、`m5::json_scan_malformed_row_errors` |
 | HIR/MIR arena operand、region meet、descriptor/cache identity、ABI | sema storage/region analysis、MIR Rvalue、LLVM runtime registry | `m5::json_escape_typed_decode_materialization_and_region`、`cache_codegen::gate2b_json_decode_field_rename_invalidates`、`align_codegen_llvm::runtime_abi_extern_type_matrix_is_exact_for_every_row_and_ordinal` |
@@ -341,8 +341,7 @@ SHIPPED — OpenAI マルチモーダル `content: str | array<Part>` union）:*
 `array<Move-struct>` は延期）。`array<scalar>` union payload はまだ descriptor アームがない（J3）。
 トップレベル union の `json.encode` はローカル束縛または安定したレコードフィールド参照が必要。**構造体フィールドとしての union（J1b-2b / J3a,
 SHIPPED）:** 構造体フィールドは union であってよい（`Message { content: Content }`）— descriptor
-**kind 6**（`sub` は `JsonUnion`、decode/encode で共有）。`field_width`/`write_value`（全 decode パス
-= slow + Mison speculative + fallback）と `json_encode_value` に kind-6 アームが加わり、union
+**kind 6**（`sub` は `JsonUnion`、decode/encode で共有）。`field_width`/`write_value`（全 decode パス）と `json_encode_value` に kind-6 アームが加わり、union
 フィールドは nested struct・`Option` フィールド（trailing-comma layout）・`array<Struct>` フィールドと
 合成される。**J3a** はこれを **Move** union フィールドへ拡張する — 完全なマルチモーダル
 `content: str | array<Part>`（`Content { Text(str), Parts(array<Part>) }`）が `Message` に合成され、
@@ -430,9 +429,7 @@ JSON の MIR ノードは target id だけを持ち、手動で受け渡すス�
 `Struct` であってよい。`decode` はネストされたオブジェクトへ再帰し、`encode` はそれを再構築するため、
 ネストされたレコードもラウンドトリップできる。ランタイム側ではフィールドディスクリプタが kind 4 と
 `JsonSubTable` ポインタ（ネスト構造体自身のディスクリプタ + PHF + store size）を持ち、`parse_object` /
-`write_field_indexed` が再帰する — したがってスローパスと Mison 投機パスの **両方** がネストを扱う
-（ネストフィールドはレコードレベルのコロン 1 個で、その値をレコード分割器はより深いブラケット深度に
-残す）。ネストされた `str` フィールドは入力へのゼロコピービューのままなので、値全体が再帰的に入力へ
+`json_decode_row` が再帰する。ネストされた `str` フィールドは入力へのゼロコピービューのままなので、値全体が再帰的に入力へ
 region-tie される（`struct_has_str` が再帰する）。上で説明した後続の Option、array-field、union の
 各スライスは、この再帰パスと合成済みである。
 
@@ -443,7 +440,7 @@ region-tie される（`struct_has_str` が再帰する）。上で説明した�
   失敗時は部分 string を公開せず内部バッファを解放する。bounded 版では伸長前に
   inclusive な UTF-8 バイト上限も検査する。両 API は V4 graph/writer を共有する。
 - `array<T>` / `array<Struct>` への `decode` は、所有権を持つ Move 配列を生成する（破棄時は deep-drop される）。
-- `soa<T>` への `decode` は、外側の arena に列（カラム）を割り当てる（`align_rt_json_decode_soa` により、1 回のカウント用パスと 1 回の値パース用パスが `FieldDst` を介して Mison の投機的実行（speculation）パスを共有する）。
+- `soa<T>` への `decode` は、外側の arena に列（カラム）を割り当てる（`align_rt_json_decode_soa`。AoS 配列と同じ行デコーダが `FieldDst` を介して書き込む）。
 - デコードされた `str` フィールドや列は、**入力された `str` へのビュー（参照）** である。そのため、入力データはデコード結果よりも長生きしなければならず、これは region チェッカによって強制される。
 
 ## Effects
@@ -452,7 +449,7 @@ Pure（パース処理は純粋な計算であり、I/O は発生しない。バ
 
 ## Errors & aborts
 
-不正なデータはすべて `Err(Error)` として扱われ、パニックが発生したり、静かに誤った値が返されたりすることは決してない。これには構文エラー、フィールドの欠落、型の不一致、**範囲外の整数** が含まれる（符号を考慮するフィールドタグ、#295。`u64` フィールドは単一のディスパッチャを経由して `u64` の全範囲を受け入れる、#311）。宣言済みフィールドは正確に1回だけ現れなければならず、重複した宣言済みキーは strict path と speculative path の両方で `Err` になる。学習済みパターンが未照会位置とみなした場所に重複が現れた場合も同じであり、未宣言キーだけが読み飛ばされる。
+不正なデータはすべて `Err(Error)` として扱われ、パニックが発生したり、静かに誤った値が返されたりすることは決してない。これには構文エラー、フィールドの欠落、型の不一致、**範囲外の整数** が含まれる（符号を考慮するフィールドタグ、#295。`u64` フィールドは単一のディスパッチャを経由して `u64` の全範囲を受け入れる、#311）。宣言済みフィールドは正確に1回だけ現れなければならず、重複した宣言済みキーは `Err` になる。前の行で未宣言キーがあった位置に重複が現れた場合も同じであり、未宣言キーだけが読み飛ばされる。
 
 R63 では選択された非有限 float を両 encode が `Err(Error.Invalid)` として返す。
 bounded 版の負の上限と超過も同じエラーとなる。成功時は同一の canonical bytes を所有する。
@@ -719,9 +716,8 @@ draft §14 + §18.1）。以下は出荷済みスライスと、現在も残る�
 
 Request 15 は、既に受理されている decoded owner の遷移を、JSON schema の拡張、構文変更、runtime
 ABI の追加、エラー優先順位の変更なしに閉じる。live な `Option<Move-struct>` payload は、後続の
-recoverable な object failure 後に解放し、tag と payload を null にする。indexed AoS の speculation
-は owned field に対して transactional とし、失敗した speculation は fallback が同じ領域へ書く前に
-部分書き込みをすべて cleanup する。top-level AoS の staging は、element、delimiter、EOF、trailing-input
+recoverable な object failure 後に解放し、tag と payload を null にする。行の各フィールドは
+一度だけ書き込む（[1 回の走査](../../412-json-rows-in-one-pass.md)）。top-level AoS の staging は、element、delimiter、EOF、trailing-input
 failure のいずれでも、完了済み row と現在の partial row をすべて cleanup する。single-record の decode
 完了後に trailing-input 検査が拒否した場合も owned field を cleanup する。cleanup は exact-once かつ
 idempotent とし、成功時の construction、生成された `Drop`、move-out、replacement、既存の SoA/scanner
@@ -733,8 +729,8 @@ non-owning 契約は変更しない。
 | --- | --- | --- |
 | optional-owner の formation と受理済み success | `align_sema` の JSON schema と既存 recursive `DropPlan` | `m5::json_option_move_struct_payload_remains_admitted` |
 | 後続 sibling/type/duplicate/malformed/trailing failure 後の optional payload | `align_rt_json_decode`、`parse_object`、`drop_decoded_owned` | `json_decoded_optional_owner_failure_matrix` |
-| indexed speculation の partial write → fallback success/failure | `json_speculate`、`json_fallback`、`write_field_indexed`、AoS destination | `json_decoded_owner_speculation_transition_matrix` |
-| malformed element、delimiter、EOF、trailing input 時の top-level AoS row | `align_rt_json_decode_struct_array` staging ledger と recursive cleanup | `json_decoded_owner_aos_slow_failure_matrix` |
+| 前の行とキーが異なる行の success/failure | `json_decode_row`、AoS destination | `json_decoded_owner_key_drift_matrix` |
+| malformed element、delimiter、EOF、trailing input 時の top-level AoS row | `align_rt_json_decode_struct_array` staging ledger と recursive cleanup | `json_decoded_owner_aos_failure_matrix` |
 | nested record、Move union、field-array、scalar-array の互換性 | `parse_object`、`drop_decoded_union`、既存 descriptor-kind cleanup | `json_nested_move_struct_array_failure_no_double_free`、`json_array_of_move_struct_sibling_failure_deep_frees_every_element`、`json_union_array_arm_trailing_garbage_frees_buffer`、`json_scalar_array_field_sibling_failure_frees_buffer` |
 | success move、replacement、return、branch/loop exit、生成 `Drop` | 既存の MIR/codegen ownership path。runtime ABI は追加しない | `m5::json_option_move_struct_payload_remains_admitted`、`m5::json_option_move_struct_later_failure_cleans`、既存の Move/Drop control-flow owner |
 | whole/per-unit/interface/cache と concurrent call | 既存の structural fingerprint、変更しない descriptor、call-local runtime state | 既存の JSON cache/interface owner と `json_decoded_owner_same_process_pair_matrix` |
@@ -746,12 +742,12 @@ ownership を追加しない。
 
 ## Pitfalls
 
-- P1 — **デコードのターゲット文法はホワイトリスト制** であり、意味解析（sema）で強制される。ターゲットとなる型を追加するということは、既存の投機的パスやフォールバック機構（カウントパス、`FieldDst`、エラータグ）をすべて対応させることを意味する。特殊なデータ構造に対してパニックを引き起こすような不完全なサポートは、#295 で解決したバグクラスそのものである。その問題を再び引き起こしてはならない。
-- P2 — 投機的（Mison PHF）パスとスローパスは、**外部から観測可能な挙動が完全に同一（observably identical）** に保たれなければならない（重複キーの扱い、エスケープ文字、数値の境界値など）。パーサーに変更を加えた場合は、必ず両方のパスに対して再度ファジング（`fuzz_differential` 方式のオラクルテストまたは m5 コーパス）を実行する必要がある。
+- P1 — **デコードのターゲット文法はホワイトリスト制** であり、意味解析（sema）で強制される。ターゲットとなる型を追加するということは、既存の機構（`write_value`、`FieldDst`、エラータグ）をすべて対応させることを意味する。特殊なデータ構造に対してパニックを引き起こすような不完全なサポートは、#295 で解決したバグクラスそのものである。その問題を再び引き起こしてはならない。
+- P2 — `json_decode_row`（配列の行）と `parse_object`（それ以外のオブジェクト）は、**外部から観測可能な挙動が完全に同一（observably identical）** に保たれなければならない（重複キーの扱い、エスケープ文字、数値の境界値など）。パーサーに変更を加えた場合は、必ず両方のパスに対して再度ファジング（`fuzz_differential` 方式のオラクルテストまたは m5 コーパス）を実行する必要がある。
 - P3 — `encode` のエスケープ用テーブルは string builder のパスに組み込まれている。新しくエスケープが必要なフィールド型を追加する場合は、その場限りのエスケープ処理をインラインで書くのではなく、このテーブルの機能を拡張すること。
 - P4 — soa デコードのパフォーマンス目標（100万行の処理において `serde` と同等レベル、`bench/json_soa`）は、パフォーマンス低下（リグレッション）を検知するための罠（tripwire）である。パーサーの変更をマージする前に、必ずこのベンチマークを再実行すること。
 - P5 — **デコードターゲットのフィールドスキーマは codegen のキャッシュキーに反映されなければならない。** デコードターゲット構造体のフィールド名/型は周囲の文列ではなく codegen のディスクリプタテーブルに効く。そのため per-unit キーは、struct/enum テーブル、`layout(C)`、alignment を含む構造化 MIR Program 全体を指紋化する。`cache_codegen.rs` の gate 2/2b が flat、nested、型テーブルだけの変更を固定する。JSON の MIR ノードはコピーしたスキーマ文字列ではなく target id を持つ。新しいスキーマ面も全 backend 入力を構造化 Program に置き、人向け MIR printer にキャッシュ専用文字列を追加してはならない。
 
 ## Test anchors
 
-`m5.rs`（デコードのマトリクステスト: 構造体/配列/str フィールド/順序/未知のキー/不正なデータ/数値の範囲 #295 #311、エンコード時のエスケープ、重複キー #306、**ネスト** の decode+encode ラウンドトリップ `json_decode_encode_nested_struct_roundtrip` と Mison パス `json_decode_nested_struct_array_mison`）、`soa.rs:317`（json から soa へのフィルタ済み集約）、`cache_codegen.rs` gate 2/2b（構造化 codegen 入力によるキャッシュ無効化、flat + nested）、ランタイム `json_decode_nested_struct_single` / `..._array_mison`（ディスクリプタレベルのスロー + Mison 再帰）。例として `json.align`、`json_decode.align`、`json_nested.align`、`soa_json_str.align`。ベンチマークとして `bench/json_decode`、`bench/json_soa`（計測モデルの詳細はそれぞれの README を参照）。
+`m5.rs`（デコードのマトリクステスト: 構造体/配列/str フィールド/順序/未知のキー/不正なデータ/数値の範囲 #295 #311、エンコード時のエスケープ、重複キー #306、**ネスト** の decode+encode ラウンドトリップ `json_decode_encode_nested_struct_roundtrip` と 配列 `json_decode_nested_struct_array_shuffled_keys`）、`soa.rs:317`（json から soa へのフィルタ済み集約）、`cache_codegen.rs` gate 2/2b（構造化 codegen 入力によるキャッシュ無効化、flat + nested）、ランタイム `json_decode_nested_struct_single` / `..._array_after_learned_keys`（ディスクリプタレベルの再帰）。例として `json.align`、`json_decode.align`、`json_nested.align`、`soa_json_str.align`。ベンチマークとして `bench/json_decode`、`bench/json_soa`（計測モデルの詳細はそれぞれの README を参照）。

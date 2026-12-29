@@ -74,10 +74,6 @@ fn json_unescape_chunks(
     Some(decoded + raw.len())
 }
 
-pub(super) fn json_unescaped_len(raw: &[u8]) -> Option<usize> {
-    json_unescape_chunks(raw, |_| Some(()))
-}
-
 pub(super) fn json_unescape_to(raw: &[u8], dst: &mut [u8]) -> Option<usize> {
     let mut offset: usize = 0;
     let len = json_unescape_chunks(raw, |bytes| {
@@ -304,7 +300,6 @@ mod tests {
             let raw = format!("{prefix}{escape}{prefix}{escape}");
             let expected = format!("{prefix}{decoded}{prefix}{decoded}");
             let mut out = vec![0; expected.len()];
-            assert_eq!(json_unescaped_len(raw.as_bytes()), Some(out.len()));
             assert_eq!(
                 json_unescape_to(raw.as_bytes(), &mut out),
                 Some(expected.len())

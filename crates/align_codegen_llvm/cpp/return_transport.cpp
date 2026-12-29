@@ -1950,7 +1950,8 @@ extern "C" int align_normalize_return_transport(
   if (verifyModule(*Candidate, &Stream)) {
     *ErrorOut = LLVMCreateMessage(Error.c_str()); return 1;
   }
-  // The verified clone proves every refusal path before publication. Replay
+  // The verified clone proves every refusal path before publication, apart from
+  // the copies of large aggregates, which only the final module receives. Replay
   // the deterministic rewrite on the stable Module object so finalized debug
   // metadata and the caller's module handle keep their native owner identity.
   // No original IR has changed if the preflight clone refuses.

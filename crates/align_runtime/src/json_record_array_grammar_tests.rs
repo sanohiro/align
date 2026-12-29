@@ -1,4 +1,4 @@
-//! Plan187: full indexed-array grammar, exact selected values and publication.
+//! Plans 187 and 412: full record array grammar, exact selected values and publication.
 use super::*;
 
 struct ArenaOwner(*mut Arena);
@@ -66,34 +66,6 @@ fn observe(source: &[u8], soa: bool) -> (i32, Vec<i64>, bool) {
         unsafe { align_rt_free(out.ptr.cast_mut()) };
     }
     (status, values, untouched)
-}
-
-#[test]
-fn indexed_json_staging_hint() {
-    assert_eq!(json_staging_hint(500, 0, 16), 0);
-    assert_eq!(json_staging_hint(500, 5, 0), 0);
-    assert_eq!(json_staging_hint(53_057_608, 1_000_000, 32), 32_000_000);
-    assert_eq!(json_staging_hint(240, 15, 8), 80);
-    assert_eq!(json_staging_hint(48, 2, 1 << 30), 1 << 30);
-    assert_eq!(json_staging_hint(48, 2, usize::MAX), 1 << 30);
-}
-
-#[test]
-fn indexed_json_raw_key() {
-    for (prefix, key, matches) in [
-        (br#"{"ab" "#.as_slice(), b"ab".as_slice(), true),
-        (br#"{"a\"b""#, br#"a\"b"#, true),
-        (br#"{"a\"b""#, b"b", false),
-        (br#"{"\u0069d""#, b"id", false),
-        (br#"{"""#, b"", true),
-        (br#"{"""#, b"longer", false),
-    ] {
-        assert_eq!(raw_key_matches(prefix, 0, prefix.len(), key), matches);
-        // Even an exact spelling cannot compare across a structural boundary.
-        if matches {
-            assert!(!raw_key_matches(prefix, 2, prefix.len(), key));
-        }
-    }
 }
 
 #[test]
@@ -216,7 +188,6 @@ fn indexed_json_record_array_grammar_matrix() {
         assert_eq!(values, [7, 8]);
         for bad in ["2],true}", "2,},true]", "2},true,]"] {
             let malformed = mixed.replacen("2},true]", bad, 1);
-            assert_eq!(json_record_array_count(malformed.as_bytes()), None);
             let (status, _, untouched) = observe(malformed.as_bytes(), soa);
             assert_eq!(status, 1);
             assert!(untouched);
@@ -280,22 +251,55 @@ fn indexed_json_record_array_optional_value_boundary() {
     }
 }
 
+/// A row is read alike whatever the spelling and the order of the keys in the row before it.
+#[test]
+fn json_rows_do_not_depend_on_the_row_before() {
+    let rows = [
+        r#"{"id":1}"#,
+        r#"{"id":2,"x":0}"#,
+        r#"{"x":0,"id":3}"#,
+        r#"{ "x" : [{"id":9}] , "id" : 4 }"#,
+        r#"{"\u0069d":5}"#,
+        r#"{"i\u0064":6,"x":0}"#,
+        r#"{"i":0,"id":7}"#,
+        r#"{"id2":0,"id":8}"#,
+        r#"{"x\u0000":0,"id":9}"#,
+        r#"{"x":0,"y":"\"","id":10}"#,
+        r#"{"y":0,"x":0,"id":11,"z":{}}"#,
+        r#"{"id":12,"\u0078":null}"#,
+        r#"{"id":13,"id":13}"#,
+        r#"{"id":14,"\u0069d":14}"#,
+        r#"{"x":0}"#,
+        r#"{}"#,
+        r#"{"id"}"#,
+        r#"{"id:15}"#,
+        r#"{"id":16,}"#,
+        r#"{id:17}"#,
+    ];
+    for soa in [false, true] {
+        let alone = rows.map(|row| observe(format!("[{row}]").as_bytes(), soa));
+        assert_eq!(alone.iter().filter(|one| one.0 == 0).count(), 12);
+        for (first, one) in rows.iter().zip(&alone) {
+            for (second, two) in rows.iter().zip(&alone) {
+                let pair = observe(format!("[{first},{second},{first}]").as_bytes(), soa);
+                let status = one.0 | two.0;
+                let values = if status == 0 {
+                    [&one.1[..], &two.1, &one.1].concat()
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(pair, (status, values, status != 0), "{first} {second}");
+            }
+        }
+    }
+}
+
 #[cfg(feature = "alloc-count")]
 #[test]
 fn indexed_json_record_array_grammar_and_schema_cleanup() {
     let Some(_isolated) = crate::allocation_test::enter() else {
         return;
     };
-    // The grammar scratch vector only grows for nonempty nested values.
-    // Count Rust allocations too, including any temporary Vec storage.
-    let before = global_alloc_count();
-    let rows = json_record_array_count(br#"[{"k":"a\tb","n":-1.2e3,"t":true},{"x":[],"y":{}},{}]"#);
-    let after = global_alloc_count();
-    assert_eq!(rows, Some(3));
-    assert_eq!(after, before);
-    assert_eq!(json_record_array_count(br#"[{"x":[0]}]"#), Some(1));
-    assert!(global_alloc_count() > after);
-
     align_rt_requested_live_reset();
     let descs = [
         JsonField {
@@ -311,12 +315,18 @@ fn indexed_json_record_array_grammar_and_schema_cleanup() {
             ..fields()[0]
         },
     ];
-    let cases: &[(&[u8], bool)] = &[
-        (br#"[{"text":"a","id":1},]"#, false),
-        (br#"[{"text":"a","id":1},{"text":"b","id":bogus}]"#, false),
-        (br#"[{"text":"a","id":1},{"text":"b","id":"bad"}]"#, true),
-        (br#"[{"text":"a","id":1},{"text":"b","id":1.5}]"#, true),
-        (br#"[{"text":"a","id":1},{"text":"b","missing":2}]"#, true),
+    // The allocations made before the refusal, all of which must be released: the storage of the
+    // rows and one text for each row begun with one.
+    let cases: &[(&[u8], i64)] = &[
+        (br#"[,{"text":"a","id":1}]"#, 1),
+        (br#"[{"text":"a","id":1},]"#, 2),
+        (br#"[{"text":"a","id":1}"#, 2),
+        (br#"[{"text":"a","id":1}] x"#, 2),
+        (br#"[{"text":"a","id":1},{"text":"b","id":bogus}]"#, 3),
+        (br#"[{"text":"a","id":1},{"text":"b","id":2,"z":[{"q":}]}]"#, 3),
+        (br#"[{"text":"a","id":1},{"text":"b","id":"bad"}]"#, 3),
+        (br#"[{"text":"a","id":1},{"text":"b","id":1.5}]"#, 3),
+        (br#"[{"text":"a","id":1},{"text":"b","missing":2}]"#, 3),
     ];
     for &(source, allocated) in cases {
         let before = (align_rt_alloc_count(), align_rt_free_count());
@@ -342,7 +352,7 @@ fn indexed_json_record_array_grammar_and_schema_cleanup() {
         assert!(out.ptr.is_null());
         assert_eq!(out.len, 0);
         let allocations = align_rt_alloc_count() - before.0;
-        assert_eq!(allocations > 0, allocated);
+        assert_eq!(allocations, allocated, "{}", String::from_utf8_lossy(source));
         assert_eq!(allocations, align_rt_free_count() - before.1);
         assert_eq!(align_rt_requested_live_bytes(), 0);
     }
