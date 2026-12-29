@@ -18,7 +18,7 @@ the samples, building the index 9 % and comparing keys through it another 8 %.
 | Failure | Nothing is published. A syntax error in a later row is now found after the rows before it were converted, so what they own is released, as it always was for a wrong type. The arena keeps the escaped strings of those rows until it ends, as before for a wrong type. |
 | `array<Record>` | The rows are written into the storage which the array will own. It grows by the share of the text already read, from two to eight times and only twice above 64 MiB, and the unused part is given back. |
 | `soa<Record>` | The columns are staged on the heap by the same rule, because their final places depend on the number of rows, and then copied to one exact allocation in the arena. |
-| Not changed | A single object, an object in a field, `json.scan` and `json.doc`. |
+| Not changed | `json.scan` and `json.doc`. A single object and an object in a field followed in [plan 413](413-one-record-decoder.md). |
 
 [Plan 187](187-indexed-json-array-grammar.md) checked the complete grammar before anything was
 allocated, and the specification of owned record arrays repeated that order. A program could

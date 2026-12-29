@@ -145,7 +145,7 @@ short/Unicode escape、surrogate pair、escaped ignored key/value、clean value�
 | --- | --- | --- |
 | 文字列文法、UTF-8、short escape、Unicode/surrogate、決定的な error order | shared runtime string-token decoder と `json.doc` parser | `align_runtime::tests::json_escape_string_grammar_matrix`、`align_runtime::tests::json_doc_top_level_scalar_and_escapes` |
 | clean view と一度の arena materialization、arena 外の拒否、embedded NUL | `JsonParser`、arena writer、`align_rt_json_decode` | `align_runtime::tests::json_escape_record_lifecycle`、`m5::json_escape_typed_decode_materialization_and_region`、`m5::json_scalar_array_str_element_materializes_and_is_region_bound` |
-| escaped semantic key、duplicate detection、ignored key/value validation | semantic key matcher、`parse_object`、structural prevalidation | `align_runtime::tests::json_escape_aos_path_equivalence`、`align_runtime::tests::json_escape_nonmaterializing_paths`、`align_runtime::tests::json_escape_string_grammar_matrix` |
+| escaped semantic key、duplicate detection、ignored key/value validation | semantic key matcher、`json_decode_row` | `align_runtime::tests::json_escape_aos_path_equivalence`、`align_runtime::tests::json_escape_nonmaterializing_paths`、`align_runtime::tests::json_escape_string_grammar_matrix` |
 | slow record と nested record の成功/失敗、return、Drop | `parse_object`、`write_value`、Request 15 の decoded-owner cleanup | `m5::json_decode_encode_nested_struct_roundtrip`、`m5::json_option_move_struct_later_failure_cleans`、`align_runtime::tests::json_array_field_error_path_frees_buffer` |
 | キーが前の行と同じ/異なる AoS の row と row cleanup | `json_decode_row`、`align_rt_json_decode_struct_array` | `align_runtime::tests::json_escape_aos_path_equivalence`、`m5::json_decode_struct_array_malformed_errors`、`align_runtime::tests::json_array_field_error_path_frees_buffer` |
 | SoA の direct fill と arena cleanup | `align_rt_json_decode_soa`、`SoaDst` | `align_runtime::tests::json_escape_soa_path_equivalence` |
@@ -743,7 +743,7 @@ ownership を追加しない。
 ## Pitfalls
 
 - P1 — **デコードのターゲット文法はホワイトリスト制** であり、意味解析（sema）で強制される。ターゲットとなる型を追加するということは、既存の機構（`write_value`、`FieldDst`、エラータグ）をすべて対応させることを意味する。特殊なデータ構造に対してパニックを引き起こすような不完全なサポートは、#295 で解決したバグクラスそのものである。その問題を再び引き起こしてはならない。
-- P2 — `json_decode_row`（配列の行）と `parse_object`（それ以外のオブジェクト）は、**外部から観測可能な挙動が完全に同一（observably identical）** に保たれなければならない（重複キーの扱い、エスケープ文字、数値の境界値など）。唯一の例外は、読み飛ばす未宣言の値の入れ子で、`parse_object` では最大 128 段、行の直下では無制限である。パーサーに変更を加えた場合は、必ず両方のパスに対して再度ファジング（`fuzz_differential` 方式のオラクルテストまたは m5 コーパス）を実行する必要がある。
+- P2 — 配列の行もそれ以外のオブジェクトも、1 つの行デコーダ（`json_decode_row`）が読む（[plan 413](../../413-one-record-decoder.md)）。次のキーの推測が結果を変えてはならない。読み飛ばす未宣言の値の入れ子は最大 128 段で、ルート配列の行の直下だけは無制限である。パーサーに変更を加えた場合は、必ず再度ファジング（`fuzz_differential` 方式のオラクルテストまたは m5 コーパス）を実行する必要がある。
 - P3 — `encode` のエスケープ用テーブルは string builder のパスに組み込まれている。新しくエスケープが必要なフィールド型を追加する場合は、その場限りのエスケープ処理をインラインで書くのではなく、このテーブルの機能を拡張すること。
 - P4 — soa デコードのパフォーマンス目標（100万行の処理において `serde` と同等レベル、`bench/json_soa`）は、パフォーマンス低下（リグレッション）を検知するための罠（tripwire）である。パーサーの変更をマージする前に、必ずこのベンチマークを再実行すること。
 - P5 — **デコードターゲットのフィールドスキーマは codegen のキャッシュキーに反映されなければならない。** デコードターゲット構造体のフィールド名/型は周囲の文列ではなく codegen のディスクリプタテーブルに効く。そのため per-unit キーは、struct/enum テーブル、`layout(C)`、alignment を含む構造化 MIR Program 全体を指紋化する。`cache_codegen.rs` の gate 2/2b が flat、nested、型テーブルだけの変更を固定する。JSON の MIR ノードはコピーしたスキーマ文字列ではなく target id を持つ。新しいスキーマ面も全 backend 入力を構造化 Program に置き、人向け MIR printer にキャッシュ専用文字列を追加してはならない。

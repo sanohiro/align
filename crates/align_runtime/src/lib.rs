@@ -4522,36 +4522,28 @@ pub unsafe extern "C" fn align_rt_json_decode(
     phf_seed: i64,
     arena: *mut Arena,
 ) -> i32 {
+    if out.is_null() {
+        return 1;
+    }
     let src: &[u8] = unsafe { safe_slice(input, input_len) };
     // Clean `str` fields borrow `src`; escaped selected fields are materialized in `arena`.
-    // Validate the complete input before publishing either representation (draft §7/§12).
-    if !validate_utf8(src) || !validate_json_string_grammar(src) {
+    // Every string token is checked where it is read or skipped.
+    if !validate_utf8(src) {
         return 1;
     }
     let descs: &[JsonField] = unsafe { safe_slice(fields, n_fields) };
     let phf = unsafe { phf_slice(phf, phf_len) };
 
     let mut p = JsonParser { src, pos: 0, arena };
-    let ok = (|| -> Option<()> {
-        unsafe { parse_object(&mut p, descs, out, out_size, phf, phf_seed as u64)? };
-        p.ws();
-        // Trailing garbage after the object is an error.
-        if p.pos != src.len() {
-            return None;
-        }
-        Some(())
-    })();
-    if ok.is_none() {
-        // `parse_object` cleans parse-time failures itself. This second idempotent pass also covers
-        // the failure after a complete object but before returning the value: trailing non-whitespace
-        // is checked outside `parse_object`, after all owned fields are live.
-        unsafe { drop_decoded_owned(out, descs, None) };
+    if unsafe { parse_object(&mut p, descs, out, out_size, phf, phf_seed as u64) }.is_none() {
+        return 1;
     }
-    if ok.is_some() {
-        0
-    } else {
-        1
+    if !p.at_end() {
+        // The object is complete, so all owned fields are live.
+        unsafe { drop_decoded_owned(out, descs) };
+        return 1;
     }
+    0
 }
 
 /// Decode one JSON value into a shape-directed union (`enum`) at `base` (JSON completeness J1b): the
@@ -4591,7 +4583,7 @@ unsafe fn decode_union_value(p: &mut JsonParser, u: &JsonUnion, base: *mut u8) -
         // Clean the selected descriptor, never the still-unpublished tag, then clear the entire
         // union so an enclosing cleanup cannot interpret those bytes as another arm's owner.
         unsafe {
-            drop_decoded_owned(base, core::slice::from_ref(d), None);
+            drop_decoded_owned(base, core::slice::from_ref(d));
             core::ptr::write_bytes(base, 0, store);
         }
         return None;
@@ -4621,7 +4613,7 @@ pub unsafe extern "C" fn align_rt_json_decode_union(
         return 1;
     }
     let src: &[u8] = unsafe { safe_slice(input, input_len) };
-    if !validate_utf8(src) || !validate_json_string_grammar(src) {
+    if !validate_utf8(src) {
         return 1;
     }
     let u = unsafe { &*union_desc };
@@ -4630,8 +4622,7 @@ pub unsafe extern "C" fn align_rt_json_decode_union(
     if unsafe { decode_union_value(&mut p, u, out) }.is_none() {
         return 1;
     }
-    p.ws();
-    if p.pos != src.len() {
+    if !p.at_end() {
         // A complete payload may own buffers directly or through nested records. The Align side
         // has no bound value to drop on the error path.
         unsafe { drop_decoded_union(out, u) };
@@ -4657,7 +4648,7 @@ unsafe fn drop_decoded_union(base: *mut u8, u: &JsonUnion) {
         if enum_tags[i] != tag {
             continue;
         }
-        unsafe { drop_decoded_owned(base, core::slice::from_ref(d), None) };
+        unsafe { drop_decoded_owned(base, core::slice::from_ref(d)) };
         return;
     }
 }
@@ -4706,15 +4697,6 @@ impl SeenSet {
                 v[i] = true;
                 true
             }
-        }
-    }
-
-    /// Whether field `i` has been marked (for the decode error-cleanup path — free only the owned
-    /// fields actually written into the partial struct).
-    fn is_set(&self, i: usize) -> bool {
-        match self {
-            SeenSet::Mask(m) => i < 64 && (m & (1u64 << i)) != 0,
-            SeenSet::Big(v) => v.get(i).copied().unwrap_or(false),
         }
     }
 
@@ -4916,65 +4898,18 @@ unsafe fn decode_struct_array_value(p: &mut JsonParser, sub: *const JsonSubTable
         return None;
     }
     let sub = unsafe { &*sub };
-    let esz = sub.store_size.max(0) as usize;
     let descs = unsafe { safe_slice(sub.descs, sub.n_fields) };
     let phf = unsafe { phf_slice(sub.phf, sub.phf_len) };
     let phf_seed = sub.phf_seed as u64;
     p.ws();
-    p.expect(b'[')?;
-    p.ws();
-    let mut buf: Vec<u8> = Vec::new();
-    let mut count: i64 = 0;
-    if p.peek() == Some(b']') {
-        p.pos += 1;
-    } else {
-        // Deep-free the `count` elements already materialized in `buf` before bailing on a mid-array
-        // error — an `array<Move-struct>` element (J3b) owns per-element buffers that dropping the `buf`
-        // Vec would leak (the current failing element `eptr` is cleaned by `parse_object`'s own error
-        // path, so it is excluded — 0..count). A no-op for a non-owned element (`sub_owns_buffers`).
-        let cleanup_partial = |buf: &mut [u8], count: i64| {
-            if unsafe { sub_owns_buffers(descs) } {
-                for k in 0..count.max(0) as usize {
-                    unsafe { drop_decoded_owned(buf.as_mut_ptr().add(k * esz), descs, None) };
-                }
-            }
-        };
-        loop {
-            let eoff = buf.len();
-            buf.resize(eoff + esz, 0); // zero the element so missing/None fields read as 0
-            // `buf` is a distinct heap Vec; the element pointer is valid for `esz` bytes and does not
-            // alias the input `src` the `str` views point into.
-            let eptr = unsafe { buf.as_mut_ptr().add(eoff) };
-            if unsafe { parse_object(p, descs, eptr, esz as i64, phf, phf_seed) }.is_none() {
-                cleanup_partial(&mut buf, count);
-                return None;
-            }
-            count += 1;
-            p.ws();
-            match p.peek() {
-                Some(b',') => {
-                    p.pos += 1;
-                    p.ws();
-                    continue;
-                }
-                Some(b']') => {
-                    p.pos += 1;
-                    break;
-                }
-                _ => {
-                    cleanup_partial(&mut buf, count);
-                    return None;
-                }
-            }
-        }
-    }
-    // Materialize into a fresh owned heap buffer (freed by the parent struct's Drop). Empty → null.
-    let total = buf.len() as i64;
-    let dst = align_rt_alloc(total);
-    if total > 0 {
-        unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), dst, buf.len()) };
-    }
-    Some(AlignStr { ptr: dst, len: count })
+    // How much of the text belongs to this array is not known, so the storage only doubles.
+    let mut stage = RowStage::new(sub.store_size, 2, descs);
+    json_decode_rows(p, descs.len(), MAX_SKIPPED_DEPTH, |p, _, scratch| {
+        let dst = AosDst { eptr: stage.next_row(p), esz: sub.store_size };
+        let ctx = DecodeCtx { descs, dst: &dst, phf, phf_seed };
+        unsafe { json_decode_row(p, &ctx, scratch) }
+    })?;
+    Some(stage.publish())
 }
 
 /// Whether a decoded struct described by `descs` transitively owns any heap buffer that
@@ -5007,20 +4942,16 @@ unsafe fn sub_owns_buffers(descs: &[JsonField]) -> bool {
 /// field's owned payload (kind 6), and, recursively, those inside non-optional nested-struct fields
 /// (kind 4). The runtime dual of codegen's `drop_struct_fields`, used ONLY on the decode error path to
 /// release buffers already written into a partial struct before returning the decode `Err` (otherwise a
-/// sibling field failing after an `array` field decoded would leak that buffer). `only_seen` gates
-/// the top level to the fields actually written; a nested struct reached through a *seen* kind-4
-/// field is fully decoded (the strict contract), so its owned fields are freed unconditionally.
+/// sibling field failing after an `array` field decoded would leak that buffer). The struct was zeroed
+/// before it was decoded, so a field which was never written owns nothing.
 /// An optional field is cleaned only when its tag is `Some`; its payload and tag are then zeroed so a
 /// later outer cleanup is idempotent. `align_rt_free(null)` is a no-op (an empty array / unwritten
 /// field).
 ///
 /// # Safety
 /// `base`/`descs` must describe the struct actually being decoded; each kind-4/5/6 `sub` must be valid.
-unsafe fn drop_decoded_owned(base: *mut u8, descs: &[JsonField], only_seen: Option<&SeenSet>) {
-    for (i, d) in descs.iter().enumerate() {
-        if only_seen.is_some_and(|s| !s.is_set(i)) {
-            continue; // a field never written into the partial struct — nothing to free
-        }
+unsafe fn drop_decoded_owned(base: *mut u8, descs: &[JsonField]) {
+    for d in descs {
         let opt_tag = if d.opt_tag >= 0 {
             let Ok(tag) = usize::try_from(d.opt_tag) else {
                 continue;
@@ -5062,18 +4993,17 @@ unsafe fn drop_decoded_owned(base: *mut u8, descs: &[JsonField], only_seen: Opti
                         let count = i64::from_le_bytes(lb).max(0) as usize;
                         let esz = sub.store_size.max(0) as usize;
                         for k in 0..count {
-                            unsafe { drop_decoded_owned(ptr.add(k * esz), sub_descs, None) };
+                            unsafe { drop_decoded_owned(ptr.add(k * esz), sub_descs) };
                         }
                     }
                 }
                 unsafe { align_rt_free(ptr) };
                 unsafe { core::ptr::write_bytes(base.add(off), 0, 16) };
             }
-            // A seen nested struct is complete → free all its owned fields (no seen gate).
             4 if !d.sub.is_null() => {
                 let sub = unsafe { &*d.sub };
                 let sub_descs = unsafe { safe_slice(sub.descs, sub.n_fields) };
-                unsafe { drop_decoded_owned(base.add(off), sub_descs, None) };
+                unsafe { drop_decoded_owned(base.add(off), sub_descs) };
             }
             // A shape-directed union field (JSON completeness J3): `sub` points at a [`JsonUnion`]. A
             // **Move** union (an owned `array<Struct>` variant, J2) decoded into this struct must be
@@ -5153,7 +5083,7 @@ unsafe fn drop_decoded_staged_rows(buf: &mut [u8], esz: usize, descs: &[JsonFiel
         return;
     }
     for row in buf.chunks_exact_mut(esz) {
-        unsafe { drop_decoded_owned(row.as_mut_ptr(), descs, None) };
+        unsafe { drop_decoded_owned(row.as_mut_ptr(), descs) };
     }
 }
 
@@ -5325,11 +5255,9 @@ unsafe fn write_value(p: &mut JsonParser, kind: i32, width: i64, d: &JsonField, 
 
 /// Parse one JSON object from `p` into the (caller-zeroed) struct at `out` (`out_size` bytes) per
 /// the field `descs`, leaving `p` positioned just past the closing `}`. Returns `None` on a parse
-/// error, a missing or duplicate declared field, or an out-of-range descriptor. Shared by the
-/// single-struct decode and the `array<Struct>` AoS decode (MMv2 slice 8d). Recurses for a
-/// nested-struct field (kind 4) via [`decode_nested`]; an `Option` field (`opt_tag >= 0`) is
-/// optional — a missing key or JSON `null` leaves the zeroed `None` slot, a present value writes the
-/// payload and sets the `Some` tag.
+/// error, a missing or duplicate declared field, or an out-of-range descriptor, after releasing
+/// what was written: the decode `Err` path does not drop the out struct, and an enclosing optional
+/// field is not marked as present yet.
 ///
 /// # Safety
 /// `out` must point to `out_size` writable, already-zeroed bytes; each descriptor's `name_ptr`
@@ -5343,86 +5271,13 @@ unsafe fn parse_object(
     phf: Option<&[i32]>,
     phf_seed: u64,
 ) -> Option<()> {
-    // `parse_object` runs once per array element (slice 8d), so avoid a per-object heap allocation:
-    // a struct of <= 64 fields tracks "seen" in a `u64` bitmask, falling back to a `Vec` only for
-    // a wider struct (which essentially never occurs).
-    let mut seen = SeenSet::new(descs.len());
-    let ok = (|| -> Option<()> {
     p.ws();
-    p.expect(b'{')?;
-    p.ws();
-    if p.peek() == Some(b'}') {
-        p.pos += 1;
-    } else {
-        loop {
-            p.ws();
-            let key = p.string_body()?;
-            p.ws();
-            p.expect(b':')?;
-            p.ws();
-            // Find the matching field descriptor (unknown keys are skipped). O(1) via the
-            // compile-time perfect-hash table when present, else a linear scan.
-            let idx = unsafe { find_field_token(descs, key, phf, phf_seed) };
-            match idx {
-                Some(i) => {
-                    if !seen.mark(i) {
-                        return None; // duplicate field
-                    }
-                    let d = &descs[i];
-                    // tag = (signed << 16) | (kind << 8) | byte-width. kind: 0 = int, 1 = bool,
-                    // 2 = float, 3 = str, 4 = nested struct; bit 16 = int sign flag.
-                    let kind = (d.tag >> 8) & 0xff;
-                    let width = field_width(d, kind)?;
-                    // Defense in depth: never write outside the out struct, even if a
-                    // descriptor offset/width were wrong (checked_add avoids i64 overflow).
-                    if d.offset < 0 || d.offset.checked_add(width).is_none_or(|end| end > out_size) {
-                        return None;
-                    }
-                    let off = d.offset as usize;
-                    // `p` is already at the value (past `:` + ws). An optional field maps JSON `null`
-                    // to `None` (the zeroed slot's tag is already 0), otherwise writes the payload and
-                    // sets the `Some` tag byte at `opt_tag`. A required field writes the value directly.
-                    if d.opt_tag >= 0 {
-                        if p.skip_null().is_none() {
-                            unsafe { write_value(p, kind, width, d, out.add(off))? };
-                            if d.opt_tag >= out_size {
-                                return None;
-                            }
-                            unsafe { *out.add(d.opt_tag as usize) = 1 };
-                        }
-                    } else {
-                        unsafe { write_value(p, kind, width, d, out.add(off))? };
-                    }
-                }
-                None => p.skip_value()?,
-            }
-            p.ws();
-            match p.peek() {
-                Some(b',') => {
-                    p.pos += 1;
-                    continue;
-                }
-                Some(b'}') => {
-                    p.pos += 1;
-                    break;
-                }
-                _ => return None,
-            }
-        }
-    }
-    // All declared fields must be present.
-    if seen.all_required_seen(descs) {
-        Some(())
-    } else {
-        None
-    }
-    })();
-    // On failure, free any owned buffers (`array<Struct>` fields, and those inside seen nested
-    // structs) already written into the partial struct — the decode `Err` path does not drop the out
-    // struct, so this prevents a leak when a sibling field fails after an array field decoded
-    // (memory-safety; the runtime dual of codegen's `drop_struct_fields`). Only *seen* fields wrote.
+    let dst = AosDst { eptr: out, esz: out_size };
+    let ctx = DecodeCtx { descs, dst: &dst, phf, phf_seed };
+    let mut scratch = RowScratch::new(descs.len(), MAX_SKIPPED_DEPTH, false);
+    let ok = unsafe { json_decode_row(p, &ctx, &mut scratch) };
     if ok.is_none() {
-        unsafe { drop_decoded_owned(out, descs, Some(&seen)) };
+        unsafe { drop_decoded_owned(out, descs) };
     }
     ok
 }
@@ -5515,19 +5370,26 @@ struct DecodeCtx<'a, D: FieldDst> {
     phf_seed: u64,
 }
 
-/// A key of the row before. Its spelling is borrowed from the input, and only a lookup by the
-/// decoded name can establish that a key is to be skipped.
+/// How deep an unknown value may be nested, except directly in a row of a complete array text.
+const MAX_SKIPPED_DEPTH: usize = 128;
+
+/// A guess of the next key. The spelling of a key to skip is borrowed from the input, and only a
+/// lookup by the decoded name can establish that it is to be skipped.
+#[derive(Clone, Copy)]
 enum LearnedKey<'a> {
     Declared(usize),
     Skipped(&'a [u8]),
 }
 
 impl LearnedKey<'_> {
-    /// Step over the key if it is spelled like the one at the same place of the row before.
+    /// Step over the key if it is spelled exactly as guessed.
     #[inline]
     fn take(&self, p: &mut JsonParser, descs: &[JsonField]) -> bool {
         let raw = match *self {
-            LearnedKey::Declared(field) => unsafe { field_name(&descs[field]) },
+            LearnedKey::Declared(field) => {
+                let Some(d) = descs.get(field) else { return false };
+                unsafe { field_name(d) }
+            }
             LearnedKey::Skipped(raw) => raw,
         };
         let Some((b'"', rest)) = p.src.get(p.pos..).and_then(|rest| rest.split_first()) else {
@@ -5541,26 +5403,37 @@ impl LearnedKey<'_> {
     }
 }
 
-/// Storage which the rows of one array share.
+/// What the rows of one array share.
 struct RowScratch<'a> {
-    /// The keys of the row before, by position.
+    /// The keys of the row before, by position. Empty until a row has another key than the
+    /// declared fields in their order, which is the guess without it.
     keys: Vec<LearnedKey<'a>>,
+    /// Whether there are rows to keep the keys for.
+    learn: bool,
     /// The open containers of an unknown value, empty between values.
     parents: Vec<u8>,
+    /// How deep an unknown value may be nested.
+    depth: usize,
     seen: SeenSet,
 }
 
-/// Read a complete JSON text which is an array of objects. `decode` reads the object at the cursor
-/// into the row of the given number, which has `fields` fields. Returns the number of rows.
+impl RowScratch<'_> {
+    fn new(fields: usize, depth: usize, learn: bool) -> Self {
+        let seen = SeenSet::new(fields);
+        Self { keys: Vec::new(), learn, parents: Vec::new(), depth, seen }
+    }
+}
+
+/// Read the array of objects at the cursor. `decode` reads the object at the cursor into the row of
+/// the given number, which has `fields` fields. Returns the number of rows.
 fn json_decode_rows<'a>(
     p: &mut JsonParser<'a>,
     fields: usize,
+    depth: usize,
     mut decode: impl FnMut(&mut JsonParser<'a>, usize, &mut RowScratch<'a>) -> Option<()>,
 ) -> Option<usize> {
-    let mut scratch =
-        RowScratch { keys: Vec::new(), parents: Vec::new(), seen: SeenSet::new(fields) };
+    let mut scratch = RowScratch::new(fields, depth, true);
     let mut rows = 0;
-    p.ws();
     p.expect(b'[')?;
     p.ws();
     if p.peek() != Some(b']') {
@@ -5576,12 +5449,12 @@ fn json_decode_rows<'a>(
         }
     }
     p.expect(b']')?;
-    p.ws();
-    (p.pos == p.src.len()).then_some(rows)
+    Some(rows)
 }
 
 /// Decode the object at the cursor and leave the cursor after it. The rows of an array nearly
 /// always spell their keys alike and in one order, so `scratch` keeps those of the row before.
+/// Without such a row, the keys are expected in the order of the declared fields.
 ///
 /// # Safety
 /// `dst` must resolve to writable bytes for every field. After a failure the caller releases
@@ -5593,33 +5466,48 @@ unsafe fn json_decode_row<'a, D: FieldDst>(
 ) -> Option<()> {
     p.expect(b'{')?;
     p.ws();
-    let RowScratch { keys, parents, seen } = scratch;
+    let RowScratch { keys, learn, parents, depth, seen } = scratch;
     seen.clear();
     if p.peek() == Some(b'}') {
         p.pos += 1;
         return seen.all_required_seen(ctx.descs).then_some(());
     }
     let mut at = 0;
+    // The declared field after the last one found.
+    let mut next = 0;
     loop {
-        if !keys.get(at).is_some_and(|key| key.take(p, ctx.descs)) {
-            let raw = p.string_body()?;
-            let key = match unsafe { find_field_token(ctx.descs, raw, ctx.phf, ctx.phf_seed) } {
-                Some(field) => LearnedKey::Declared(field),
-                None => LearnedKey::Skipped(raw),
-            };
-            if let Some(slot) = keys.get_mut(at) {
-                *slot = key;
-            } else {
-                keys.push(key);
+        let key = match keys.get(at) {
+            Some(key) if key.take(p, ctx.descs) => *key,
+            _ => {
+                let mut key = LearnedKey::Declared(next);
+                let expected = at >= keys.len() && key.take(p, ctx.descs);
+                if !expected {
+                    let raw = p.string_body()?;
+                    key = match unsafe {
+                        find_field_token(ctx.descs, raw, ctx.phf, ctx.phf_seed)
+                    } {
+                        Some(field) => LearnedKey::Declared(field),
+                        None => LearnedKey::Skipped(raw),
+                    };
+                }
+                if let Some(slot) = keys.get_mut(at) {
+                    *slot = key;
+                } else if *learn && !(expected && keys.is_empty()) {
+                    // Without any kept key, the keys so far were the declared fields in order.
+                    keys.extend((keys.len()..at).map(LearnedKey::Declared));
+                    keys.push(key);
+                }
+                key
             }
-        }
+        };
         p.ws();
         p.expect(b':')?;
         p.ws();
-        if let LearnedKey::Declared(field) = keys[at] {
+        if let LearnedKey::Declared(field) = key {
             if !seen.mark(field) {
                 return None; // duplicate field
             }
+            next = field + 1;
             let d = &ctx.descs[field];
             let kind = (d.tag >> 8) & 0xff;
             let width = field_width(d, kind)?;
@@ -5632,7 +5520,7 @@ unsafe fn json_decode_row<'a, D: FieldDst>(
                 }
             }
         } else {
-            p.skip_nested(parents)?;
+            p.skip_nested(parents, *depth)?;
         }
         at += 1;
         p.ws();
@@ -5676,26 +5564,27 @@ pub unsafe extern "C" fn align_rt_json_decode_struct_array(
     }
     let descs: &[JsonField] = unsafe { safe_slice(fields, n_fields) };
     let phf = unsafe { phf_slice(phf, phf_len) };
-    let esz = usize::try_from(elem_size).unwrap_or(0);
-    let mut stage = RowStage { data: core::ptr::null_mut(), rows: 0, capacity: 0, esz, descs };
+    let mut stage = RowStage::new(elem_size, 8, descs);
     let mut p = JsonParser { src, pos: 0, arena };
-    let rows = json_decode_rows(&mut p, descs.len(), |p, _, scratch| {
+    p.ws();
+    let rows = json_decode_rows(&mut p, descs.len(), usize::MAX, |p, _, scratch| {
         let dst = AosDst { eptr: stage.next_row(p), esz: elem_size };
         let ctx = DecodeCtx { descs, dst: &dst, phf, phf_seed: phf_seed as u64 };
         unsafe { json_decode_row(p, &ctx, scratch) }
     });
-    if rows.is_none() {
+    if rows.is_none() || !p.at_end() {
         return 1;
     }
     unsafe { *out = stage.publish() };
     0
 }
 
-/// The capacity which replaces a full one of `rows` rows of `width` bytes, judged by the text they
-/// took. A large one only doubles: the rows after a run of short ones may be long and few.
-fn json_row_capacity(p: &JsonParser<'_>, rows: usize, width: usize) -> usize {
+/// The capacity which replaces a full one of `rows` rows of `width` bytes, at `most` that many
+/// times, judged by the text they took. A large one only doubles: the rows after a run of short
+/// ones may be long and few.
+fn json_row_capacity(p: &JsonParser<'_>, rows: usize, width: usize, most: usize) -> usize {
     const LARGE: usize = 1 << 26;
-    let most = if rows.saturating_mul(width) < LARGE { 8 } else { 2 };
+    let most = if rows.saturating_mul(width) < LARGE { most } else { 2 };
     let share = (p.src.len() / p.pos.max(1)).saturating_add(1).min(most);
     rows.saturating_mul(share).max(1)
 }
@@ -5708,15 +5597,22 @@ struct RowStage<'d> {
     rows: usize,
     capacity: usize,
     esz: usize,
+    /// How many times the storage may grow at once.
+    most: usize,
     descs: &'d [JsonField],
 }
 
-impl RowStage<'_> {
+impl<'d> RowStage<'d> {
+    fn new(esz: i64, most: usize, descs: &'d [JsonField]) -> Self {
+        let esz = usize::try_from(esz).unwrap_or(0);
+        Self { data: core::ptr::null_mut(), rows: 0, capacity: 0, esz, most, descs }
+    }
+
     /// Append a zeroed row.
     #[inline]
     fn next_row(&mut self, p: &JsonParser<'_>) -> *mut u8 {
         if self.rows == self.capacity {
-            self.resize(json_row_capacity(p, self.rows, self.esz));
+            self.resize(json_row_capacity(p, self.rows, self.esz, self.most));
         }
         // SAFETY: the storage has room for `capacity` rows.
         let row = unsafe { self.data.add(self.rows * self.esz) };
@@ -5903,15 +5799,16 @@ pub unsafe extern "C" fn align_rt_json_decode_soa(
     let width = widths.iter().sum();
     let mut stage = SoaStage::default();
     let mut p = JsonParser { src, pos: 0, arena };
-    let rows = json_decode_rows(&mut p, descs.len(), |p, row, scratch| {
+    p.ws();
+    let rows = json_decode_rows(&mut p, descs.len(), usize::MAX, |p, row, scratch| {
         if row == stage.capacity {
-            stage.grow(&widths, row, json_row_capacity(p, row, width))?;
+            stage.grow(&widths, row, json_row_capacity(p, row, width, 8))?;
         }
         let dst = SoaDst { base: stage.bytes.as_mut_ptr(), row, cols: &stage.cols };
         let ctx = DecodeCtx { descs, dst: &dst, phf, phf_seed: phf_seed as u64 };
         unsafe { json_decode_row(p, &ctx, scratch) }
     });
-    let Some(rows) = rows else { return 1 };
+    let Some(rows) = rows.filter(|_| p.at_end()) else { return 1 };
     // An empty array allocates nothing — the soa view is `{null, 0}`.
     let mut base = core::ptr::null_mut();
     if rows != 0 {
@@ -7407,17 +7304,6 @@ fn validate_utf8(bytes: &[u8]) -> bool {
     validate_utf8_scalar(bytes)
 }
 
-/// Validate every JSON string token in src, including tokens ignored by a projected typed decode.
-fn validate_json_string_grammar(src: &[u8]) -> bool {
-    let mut pos = 0;
-    while let Some(rel) = memchr::memchr(b'"', &src[pos..]) {
-        let start = pos + rel;
-        let Some(end) = json_string::json_string_end(src, start) else { return false };
-        pos = end;
-    }
-    true
-}
-
 /// Resolve a raw JSON key body to a descriptor. Clean keys use the existing PHF fast path; escaped
 /// keys are compared semantically without changing descriptor layout.
 unsafe fn find_field_token(descs: &[JsonField], raw: &[u8], phf: Option<&[i32]>, phf_seed: u64) -> Option<usize> {
@@ -7447,6 +7333,11 @@ impl<'a> JsonParser<'a> {
         while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
             self.pos += 1;
         }
+    }
+    /// Whether only whitespace is left.
+    fn at_end(&mut self) -> bool {
+        self.ws();
+        self.pos == self.src.len()
     }
     fn expect(&mut self, c: u8) -> Option<()> {
         if self.peek() == Some(c) {
@@ -7650,7 +7541,7 @@ impl<'a> JsonParser<'a> {
         json_number::f32(span)
     }
     /// Skip a JSON number **lexically** — advance over the token without parsing it to `f64`.
-    /// Used by [`skip_value`] for unknown numeric fields, whose value is discarded; lexical skip
+    /// Used by [`Self::skip_nested`] for unknown numeric fields, whose value is discarded; lexical skip
     /// is ~3x faster than a full parse (verified by `work/skip_number_probe.rs`).
     fn skip_number(&mut self) -> Option<()> {
         self.number_span().map(|_| ())
@@ -7681,9 +7572,9 @@ impl<'a> JsonParser<'a> {
             None
         }
     }
-    /// Validate and skip one value at any depth without native recursion. `parents` is scratch
-    /// space, empty before and after a success.
-    fn skip_nested(&mut self, parents: &mut Vec<u8>) -> Option<()> {
+    /// Validate and skip one value without native recursion. It may lie in up to `depth`
+    /// containers of the skipped text. `parents` is scratch space, empty before and after a success.
+    fn skip_nested(&mut self, parents: &mut Vec<u8>, depth: usize) -> Option<()> {
         let close = match self.peek()? {
             b'"' => return self.skip_string(),
             b'-' | b'0'..=b'9' => return self.skip_number(),
@@ -7699,12 +7590,12 @@ impl<'a> JsonParser<'a> {
             self.pos += 1;
             return Some(());
         }
-        self.skip_members(close, parents)
+        self.skip_members(close, parents, depth)
     }
 
     /// After the opening bracket of a nonempty container which ends with `close`. A nested value
     /// always returns to its parent's delimiter check, so only the closer is saved.
-    fn skip_members(&mut self, mut close: u8, parents: &mut Vec<u8>) -> Option<()> {
+    fn skip_members(&mut self, mut close: u8, parents: &mut Vec<u8>, depth: usize) -> Option<()> {
         loop {
             if close == b'}' {
                 self.skip_string()?;
@@ -7724,6 +7615,9 @@ impl<'a> JsonParser<'a> {
                     // An empty container is legal only here, never after a comma.
                     if self.peek() != Some(child) {
                         parents.push(close);
+                        if parents.len() >= depth {
+                            return None;
+                        }
                         close = child;
                         continue;
                     }
@@ -7743,79 +7637,6 @@ impl<'a> JsonParser<'a> {
                     return Some(());
                 };
                 close = parent;
-            }
-        }
-    }
-
-    /// Skip a value of an unknown key — number / string / bool / null / nested object / nested
-    /// array — so a narrow struct decodes from JSON carrying fields it does not declare (the
-    /// "declare only what you need" projection rail). Recursion is depth-bounded so adversarially
-    /// nested input is rejected rather than overflowing the stack.
-    fn skip_value(&mut self) -> Option<()> {
-        self.skip_value_depth(0)
-    }
-    fn skip_value_depth(&mut self, depth: u32) -> Option<()> {
-        // Bound nesting so a pathological `[[[[…` cannot exhaust the native stack.
-        const MAX_DEPTH: u32 = 128;
-        if depth > MAX_DEPTH {
-            return None;
-        }
-        match self.peek() {
-            Some(b't' | b'f') => self.boolean().map(|_| ()),
-            Some(b'n') => self.skip_null(),
-            Some(b'-' | b'0'..=b'9') => self.skip_number(),
-            Some(b'"') => self.skip_string(),
-            Some(b'{') => self.skip_object(depth),
-            Some(b'[') => self.skip_array(depth),
-            _ => None,
-        }
-    }
-    /// Skip a `{ "key": value, ... }` object, discarding every member (keys via [`skip_string`],
-    /// values recursively). Mirrors the whitespace handling of the real object parser.
-    fn skip_object(&mut self, depth: u32) -> Option<()> {
-        self.expect(b'{')?;
-        self.ws();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Some(());
-        }
-        loop {
-            self.ws();
-            self.skip_string()?; // member key
-            self.ws();
-            self.expect(b':')?;
-            self.ws();
-            self.skip_value_depth(depth + 1)?; // member value
-            self.ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Some(());
-                }
-                _ => return None,
-            }
-        }
-    }
-    /// Skip a `[ value, ... ]` array, discarding every element recursively.
-    fn skip_array(&mut self, depth: u32) -> Option<()> {
-        self.expect(b'[')?;
-        self.ws();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Some(());
-        }
-        loop {
-            self.ws();
-            self.skip_value_depth(depth + 1)?; // element
-            self.ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b']') => {
-                    self.pos += 1;
-                    return Some(());
-                }
-                _ => return None,
             }
         }
     }
@@ -7948,7 +7769,7 @@ impl<'a> DocBuilder<'a> {
         Some(())
     }
 
-    /// Parse one JSON value at the cursor, emitting its subtree. Depth-bounded like [`skip_value`].
+    /// Parse one JSON value at the cursor, emitting its subtree. Depth-bounded like a skipped value.
     fn value(&mut self, depth: u32) -> Option<()> {
         const MAX_DEPTH: u32 = 128;
         if depth > MAX_DEPTH {
@@ -33979,7 +33800,7 @@ mod tests {
                 p.pos += 1;
             } else {
                 loop {
-                    p.skip_value()?;
+                    p.skip_nested(&mut Vec::new(), MAX_SKIPPED_DEPTH)?;
                     count = count.checked_add(1)?;
                     p.ws();
                     match p.peek() {
@@ -35819,7 +35640,7 @@ mod tests {
             r#"{"s":"has } and ] and \" inside"}"#, // structural bytes inside a string must not end it
         ] {
             let mut p = JsonParser { src: s.as_bytes(), pos: 0, arena: core::ptr::null_mut() };
-            assert_eq!(p.skip_value(), Some(()), "skip_value should accept {s:?}");
+            assert_eq!(p.skip_nested(&mut Vec::new(), MAX_SKIPPED_DEPTH), Some(()), "must accept {s:?}");
             assert_eq!(p.pos, s.len(), "whole value consumed for {s:?}");
         }
 
@@ -35827,24 +35648,34 @@ mod tests {
         // object value the cursor sits on the comma, ready for the next key.
         let s = r#"{"a":1},rest"#;
         let mut p = JsonParser { src: s.as_bytes(), pos: 0, arena: core::ptr::null_mut() };
-        assert_eq!(p.skip_value(), Some(()));
+        assert_eq!(p.skip_nested(&mut Vec::new(), MAX_SKIPPED_DEPTH), Some(()));
         assert_eq!(&s.as_bytes()[p.pos..], b",rest", "stops at the object's close");
 
         // Malformed / truncated values fail (no panic, no run-off): unterminated string, object,
         // and array; a bare `}`/`]`; an unterminated escape.
         for bad in [r#""no end"#, "{", "[", "}", "]", r#""x\"#, r#"{"k":}"#, "[,]"] {
             let mut p = JsonParser { src: bad.as_bytes(), pos: 0, arena: core::ptr::null_mut() };
-            assert_eq!(p.skip_value(), None, "{bad:?} must not skip cleanly");
+            assert_eq!(p.skip_nested(&mut Vec::new(), MAX_SKIPPED_DEPTH), None, "{bad:?} must not skip cleanly");
         }
 
-        // Depth guard: 200 nested arrays exceed MAX_DEPTH (128) → rejected, not a stack overflow.
+        // Depth guard: 200 nested arrays exceed the limit of 128 and are rejected.
         let deep = "[".repeat(200) + &"]".repeat(200);
         let mut p = JsonParser { src: deep.as_bytes(), pos: 0, arena: core::ptr::null_mut() };
-        assert_eq!(p.skip_value(), None, "over-deep nesting is rejected");
+        assert_eq!(p.skip_nested(&mut Vec::new(), MAX_SKIPPED_DEPTH), None, "over-deep nesting is rejected");
         // Just within the limit skips fine.
         let ok_depth = "[".repeat(100) + &"]".repeat(100);
         let mut p = JsonParser { src: ok_depth.as_bytes(), pos: 0, arena: core::ptr::null_mut() };
-        assert_eq!(p.skip_value(), Some(()), "depth 100 is within the limit");
+        assert_eq!(p.skip_nested(&mut Vec::new(), MAX_SKIPPED_DEPTH), Some(()), "depth 100 is within the limit");
+        // The value itself has depth 0, and no value may have a depth above 128.
+        for (open, close) in [("[", "]"), ("{\"k\":", "}")] {
+            for (containers, leaf, accepted) in [(129, "", true), (128, "1", true), (129, "1", false), (130, "", false)] {
+                let text = format!("{}{leaf}{}", open.repeat(containers), close.repeat(containers));
+                let text = if leaf.is_empty() { text.replacen("{\"k\":}", "{}", 1) } else { text };
+                let mut p = JsonParser { src: text.as_bytes(), pos: 0, arena: core::ptr::null_mut() };
+                let skipped = p.skip_nested(&mut Vec::new(), MAX_SKIPPED_DEPTH);
+                assert_eq!(skipped.is_some(), accepted, "{containers} {open} {leaf}");
+            }
+        }
     }
 
     #[test]
@@ -37459,7 +37290,7 @@ mod tests {
                         src.len() as i64,
                         &desc,
                         1,
-                        core::ptr::null_mut(),
+                        [0u8; 16].as_mut_ptr(),
                         16,
                         core::ptr::null(),
                         0,
@@ -37471,6 +37302,10 @@ mod tests {
                 "malformed escape must be rejected",
             );
         }
+        // Without a destination nothing is decoded.
+        let plain = br#"{"name":"ok"}"#;
+        let (out, null, arena) = (core::ptr::null_mut(), core::ptr::null(), core::ptr::null_mut());
+        assert_eq!(unsafe { align_rt_json_decode(plain.as_ptr(), 13, &desc, 1, out, 16, null, 0, 0, arena) }, 1);
         let mut raw_c0 = b"{\"name\":\"ok\",\"ignored\":\"".to_vec();
         raw_c0.push(1);
         raw_c0.extend_from_slice(b"\"}");
@@ -37481,7 +37316,7 @@ mod tests {
                     raw_c0.len() as i64,
                     &desc,
                     1,
-                    core::ptr::null_mut(),
+                    [0u8; 16].as_mut_ptr(),
                     16,
                     core::ptr::null(),
                     0,
@@ -37901,7 +37736,8 @@ mod tests {
             ("missing-sibling-after-array", br#"{"id":"a","note":"b","argv":["c","d"]}"#, 5),
             ("trailing-input", br#"{"id":"a","note":"b","argv":["c","d"],"count":1} x"#, 5),
             ("missing-first-field", br#"{"note":"b","argv":["c"],"count":1}"#, 3),
-            ("invalid-unknown-value", br#"{"id":"a","unknown":"\ud800","argv":[],"count":1}"#, 0),
+            // Found after `id` was allocated: every token is checked where it is read.
+            ("invalid-unknown-value", br#"{"id":"a","unknown":"\ud800","argv":[],"count":1}"#, 1),
         ];
         for (label, source, expected_allocations) in cases {
             let (alloc_before, free_before) = (align_rt_alloc_count(), align_rt_free_count());
@@ -37994,10 +37830,10 @@ mod tests {
             assert_eq!(status, 0, "{label}: valid value must publish");
             let allocated = align_rt_alloc_count() - alloc_before;
             assert_eq!(allocated, expected_allocations, "{label}: allocation shape");
-            unsafe { drop_decoded_owned(output.as_mut_ptr(), &descriptors, None) };
+            unsafe { drop_decoded_owned(output.as_mut_ptr(), &descriptors) };
             let freed_once = align_rt_free_count() - free_before;
             assert_eq!(freed_once, allocated, "{label}: complete Drop frees every owner");
-            unsafe { drop_decoded_owned(output.as_mut_ptr(), &descriptors, None) };
+            unsafe { drop_decoded_owned(output.as_mut_ptr(), &descriptors) };
             assert_eq!(
                 align_rt_free_count() - free_before,
                 freed_once,

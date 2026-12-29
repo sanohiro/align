@@ -161,12 +161,10 @@ fn selected_union_cleanup_matrix() {
                             unsafe {
                                 match placement {
                                     0 => drop_decoded_union(out.as_mut_ptr(), &union),
-                                    1 => drop_decoded_owned(out.as_mut_ptr(), &outer_fields, None),
+                                    1 => drop_decoded_owned(out.as_mut_ptr(), &outer_fields),
                                     _ => drop_decoded_owned(
                                         (&mut array as *mut AlignStr).cast(),
-                                        core::slice::from_ref(&array_field),
-                                        None,
-                                    ),
+                                        core::slice::from_ref(&array_field)),
                                 }
                             };
                         }

@@ -407,3 +407,138 @@ fn json_rows_of_many_fields_check_each_row_alone() {
         }
     }
 }
+
+/// Three declared fields under keys in every order, with unknown, repeated, missing and escaped
+/// ones: a row gives the values its text has, whatever the rows around it and wherever it stands.
+#[test]
+fn json_keys_in_any_order_after_any_row() {
+    let names = [&b"a"[..], b"b", b"c"];
+    let descs: Vec<JsonField> = names
+        .iter()
+        .zip(0..)
+        .map(|(name, i)| JsonField { name_ptr: name.as_ptr(), offset: 8 * i, name_len: 1, ..fields()[0] })
+        .collect();
+    // The spellings of a key, and the declared field each one names.
+    let spellings = [("\"a\"", Some(0)), ("\"b\"", Some(1)), ("\"c\"", Some(2)), ("\"x\"", None)];
+    let escaped = [("\"\\u0061\"", Some(0)), ("\"a\\u0062\"", None), ("\"\"", None)];
+    let mut rows: Vec<(String, Option<[i64; 3]>)> = Vec::new();
+    let mut add = |keys: &[(&str, Option<usize>)], rows: &mut Vec<(String, Option<[i64; 3]>)>| {
+        let mut values = [None; 3];
+        let mut valid = true;
+        let mut text = String::from("{");
+        for (&(key, field), value) in keys.iter().zip(10 * i64::try_from(rows.len()).unwrap_or(0)..) {
+            text += &format!("{}{key}:{value}", if text.len() > 1 { " , " } else { "" });
+            if let Some(field) = field {
+                valid &= values[field].replace(value).is_none();
+            }
+        }
+        text.push('}');
+        let values = values.map(|value| value.unwrap_or(-1));
+        rows.push((text, (valid && !values.contains(&-1)).then_some(values)));
+    };
+    for first in spellings {
+        for second in spellings {
+            for third in spellings {
+                add(&[first, second, third], &mut rows);
+                for fourth in [spellings[3], escaped[0], escaped[1]] {
+                    add(&[first, second, third, fourth], &mut rows);
+                    add(&[fourth, first, second, third], &mut rows);
+                }
+            }
+        }
+    }
+    add(&[escaped[0], spellings[1], spellings[2]], &mut rows);
+    add(&[spellings[1], escaped[2], spellings[2], escaped[0]], &mut rows);
+    add(&[], &mut rows);
+    // The orders of a, b and c: alone, with an unknown key at either end, and with an unknown key
+    // in the place of `a`, which the escaped spelling supplies at either end. Then the two above.
+    assert_eq!(rows.iter().filter(|row| row.1.is_some()).count(), 6 + 6 * 4 + 6 * 2 + 2);
+
+    let decode = |text: &str, soa: bool, single: bool| -> Option<Vec<i64>> {
+        let arena = ArenaOwner(align_rt_arena_begin());
+        let mut out = AlignStr { ptr: core::ptr::null(), len: 0 };
+        let mut one = [0i64; 3];
+        let (ptr, len) = (text.as_ptr(), i64::try_from(text.len()).expect("bounded fixture"));
+        let null = core::ptr::null();
+        let status = unsafe {
+            if single {
+                let out = one.as_mut_ptr().cast();
+                align_rt_json_decode(ptr, len, descs.as_ptr(), 3, out, 24, null, 0, 0, arena.0)
+            } else if soa {
+                align_rt_json_decode_soa(ptr, len, descs.as_ptr(), 3, arena.0, &mut out, null, 0, 0)
+            } else {
+                let none = core::ptr::null_mut();
+                align_rt_json_decode_struct_array(ptr, len, descs.as_ptr(), 3, 24, &mut out, null, 0, 0, none)
+            }
+        };
+        if status != 0 {
+            return None;
+        }
+        if single {
+            return Some(one.to_vec());
+        }
+        let rows = usize::try_from(out.len).expect("row count");
+        let cells = unsafe { safe_slice(out.ptr.cast::<i64>(), out.len * 3) };
+        // Columns hold the first field of every row, then the second.
+        let values = (0..rows * 3)
+            .map(|at| if soa { cells[(at % 3) * rows + at / 3] } else { cells[at] })
+            .collect();
+        if !soa {
+            unsafe { align_rt_free(out.ptr.cast_mut()) };
+        }
+        Some(values)
+    };
+    for (text, values) in &rows {
+        assert_eq!(decode(text, false, true), values.map(|values| values.to_vec()), "{text}");
+    }
+    // Every row after every valid row, and between two of them.
+    let valid: Vec<&(String, Option<[i64; 3]>)> = rows.iter().filter(|row| row.1.is_some()).collect();
+    for soa in [false, true] {
+        for (before, lead) in valid.iter().step_by(3).map(|row| (&row.0, row.1.unwrap_or_default())) {
+            for (text, values) in &rows {
+                let want = values.map(|values| [lead, values, lead, values].concat());
+                let array = format!("[{before},{text},{before} , {text}]");
+                assert_eq!(decode(&array, soa, false), want, "{array}");
+            }
+        }
+    }
+}
+
+/// An array in a field grows with its rows, and the rows keep their order.
+#[test]
+fn json_nested_record_array_of_many_rows() {
+    let inner = fields();
+    let sub = JsonSubTable {
+        descs: inner.as_ptr(),
+        n_fields: 1,
+        store_size: 8,
+        phf: core::ptr::null(),
+        phf_len: 0,
+        phf_seed: 0,
+    };
+    let outer = [JsonField { name_ptr: b"rows".as_ptr(), name_len: 4, tag: 0x510, sub: &sub, ..fields()[0] }];
+    for count in [0i64, 1, 2, 3, 5, 100] {
+        let rows: Vec<String> = (0..count).map(|id| format!("{{\"id\":{id},\"x\":[{id}]}}")).collect();
+        let text = format!("{{\"rows\":[{}]}}", rows.join(","));
+        let mut out = AlignStr { ptr: core::ptr::null(), len: 0 };
+        let status = unsafe {
+            align_rt_json_decode(
+                text.as_ptr(),
+                i64::try_from(text.len()).expect("bounded fixture"),
+                outer.as_ptr(),
+                1,
+                (&raw mut out).cast(),
+                16,
+                core::ptr::null(),
+                0,
+                0,
+                core::ptr::null_mut(),
+            )
+        };
+        assert_eq!((status, out.len), (0, count));
+        assert_eq!(out.ptr.is_null(), count == 0);
+        let values = unsafe { safe_slice(out.ptr.cast::<i64>(), out.len) };
+        assert!(values.iter().copied().eq(0..count));
+        unsafe { align_rt_free(out.ptr.cast_mut()) };
+    }
+}

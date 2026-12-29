@@ -1233,7 +1233,8 @@ diagnostic follows this order:
 5. for bounded encode only, limit expression checking and exact `i64` after the
    complete source plan.
 
-At runtime, full input UTF-8/string-token validation precedes object parsing.
+At runtime, full input UTF-8 validation precedes object parsing; a string token
+is validated where it is read or skipped ([Plan413](413-one-record-decoder.md)).
 Object members are consumed in input order: syntax, declared-key duplicate,
 value shape, integer range, nested record/option/array failure; missing required
 fields are checked in declaration order at object close; trailing non-whitespace

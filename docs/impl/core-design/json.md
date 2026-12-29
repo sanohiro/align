@@ -173,7 +173,7 @@ and exact error precedence for this fixture and its malformed mutations.
 | --- | --- | --- |
 | String grammar, UTF-8, short escapes, Unicode/surrogates, and deterministic error order | shared runtime string-token decoder and `json.doc` parser | `align_runtime::tests::json_escape_string_grammar_matrix`, `align_runtime::tests::json_doc_top_level_scalar_and_escapes` |
 | Clean view versus one arena materialization, outside-arena rejection, embedded NUL | `JsonParser`, arena writer, `align_rt_json_decode` | `align_runtime::tests::json_escape_record_lifecycle`, `m5::json_escape_typed_decode_materialization_and_region`, `m5::json_scalar_array_str_element_materializes_and_is_region_bound` |
-| Escaped semantic keys, duplicate detection, ignored-key/value validation | semantic key matcher, `parse_object`, structural prevalidation | `align_runtime::tests::json_escape_aos_path_equivalence`, `align_runtime::tests::json_escape_nonmaterializing_paths`, `align_runtime::tests::json_escape_string_grammar_matrix` |
+| Escaped semantic keys, duplicate detection, ignored-key/value validation | semantic key matcher, `json_decode_row` | `align_runtime::tests::json_escape_aos_path_equivalence`, `align_runtime::tests::json_escape_nonmaterializing_paths`, `align_runtime::tests::json_escape_string_grammar_matrix` |
 | Slow record and nested-record success/failure, return and Drop | `parse_object`, `write_value`, decoded-owner cleanup from Request 15 | `m5::json_decode_encode_nested_struct_roundtrip`, `m5::json_option_move_struct_later_failure_cleans`, `align_runtime::tests::json_array_field_error_path_frees_buffer` |
 | AoS rows with equal and different keys, and row cleanup | `json_decode_row`, `align_rt_json_decode_struct_array` | `align_runtime::tests::json_escape_aos_path_equivalence`, `m5::json_decode_struct_array_malformed_errors`, `align_runtime::tests::json_array_field_error_path_frees_buffer` |
 | SoA direct fill and arena cleanup | `align_rt_json_decode_soa`, `SoaDst` | `align_runtime::tests::json_escape_soa_path_equivalence` |
@@ -878,10 +878,10 @@ validation), `json.token` (doc + scan cover it; no consumer), `json.field_table<
 - P1 — **the decode target grammar is a whitelist**, enforced in sema: adding a target type
   means sweeping the same machinery (`write_value`, `FieldDst`, error tags) —
   partial support that panics on exotic shapes is the bug class #295 closed; don't reopen it.
-- P2 — `json_decode_row` (array rows) and `parse_object` (every other object) must stay
-  **observably identical** (duplicate keys, escapes, number edges). The one exception is the depth of
-  a skipped unknown value: at most 128 in `parse_object`, without a limit directly in a row. Any parser change needs both paths re-fuzzed
-  (`fuzz_differential`-style oracle or the m5 corpus).
+- P2 — one row decoder (`json_decode_row`) reads the rows of arrays and every other object
+  ([plan 413](../413-one-record-decoder.md)). Its guesses of the next key must never change a
+  result. A skipped unknown value may be 128 levels deep, without a limit directly in a row of a
+  root array. Re-fuzz any parser change (`fuzz_differential`-style oracle or the m5 corpus).
 - P3 — encode's escaping table lives in the builder path — new escapable field types must
   extend it, not inline ad-hoc escaping.
 - P4 — the soa decode's performance contract (≈serde parity at 1M rows, `bench/json_soa`) is a
