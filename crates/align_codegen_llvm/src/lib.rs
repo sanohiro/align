@@ -4991,7 +4991,7 @@ fn lower_prepared_module<'c>(
             stack_header_load_values: stack_headers.load_values,
             stack_headers: HashMap::default(),
             stack_template_values: stack_headers.template_values,
-            stack_template_headers: HashMap::default(),
+            template_header: None,
             blocks: Vec::new(),
             current_mir_block: None,
             current_mir_statement: None,
@@ -10115,9 +10115,11 @@ struct FnGen<'c, 'a> {
     stack_header_load_values: HashMap<ValueId, Slot>,
     stack_headers: HashMap<Slot, inkwell::values::PointerValue<'c>>,
     /// Template builders are compiler-internal and unconditionally consumed before their result
-    /// value is published, so each dynamic template expression gets its own reusable entry buffer.
+    /// value is published, and nothing but their own writes runs in between. No two of a function
+    /// are therefore live at once: they share one entry buffer, which holds the header and the
+    /// first [`TEMPLATE_STORAGE_BYTES`] of the text.
     stack_template_values: HashSet<ValueId>,
-    stack_template_headers: HashMap<ValueId, inkwell::values::PointerValue<'c>>,
+    template_header: Option<inkwell::values::PointerValue<'c>>,
     blocks: Vec<BasicBlock<'c>>,
     /// MIR block currently being emitted. Bounds-guarded borrowed element descriptors validate
     /// their successful guard against this action block before codegen forms any pointer.
@@ -10453,6 +10455,13 @@ fn nonnegative_i64_range(ctx: &Context) -> inkwell::values::MetadataValue<'_> {
         i64_ty.const_int(1u64 << 63, false).into(),
     ])
 }
+
+/// The bytes which the runtime needs for the header of a builder that does not escape.
+const BUILDER_HEADER_BYTES: u32 = 64;
+
+/// The bytes after the header of a template which hold its text until it outgrows them. A text
+/// that fits is never allocated before it is finished.
+const TEMPLATE_STORAGE_BYTES: u32 = 256;
 
 #[derive(Default)]
 struct StackHeaderPlan {
@@ -13719,7 +13728,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
         for slot in header_slots {
             let ptr = self
                 .builder
-                .build_alloca(self.ctx.i8_type().array_type(64), &format!("header_{slot}"))
+                .build_alloca(self.ctx.i8_type().array_type(BUILDER_HEADER_BYTES), &format!("header_{slot}"))
                 .map_err(|e| self.err(e))?;
             let inst = ptr
                 .as_instruction()
@@ -13727,18 +13736,16 @@ impl<'c, 'a> FnGen<'c, 'a> {
             inst.set_alignment(16).map_err(|e| self.err(e))?;
             self.stack_headers.insert(slot, ptr);
         }
-        let mut template_values: Vec<ValueId> = self.stack_template_values.iter().copied().collect();
-        template_values.sort_unstable();
-        for value in template_values {
+        if !self.stack_template_values.is_empty() {
             let ptr = self
                 .builder
-                .build_alloca(self.ctx.i8_type().array_type(64), &format!("template_header_{value}"))
+                .build_alloca(self.ctx.i8_type().array_type(BUILDER_HEADER_BYTES + TEMPLATE_STORAGE_BYTES), "template_header")
                 .map_err(|e| self.err(e))?;
             let inst = ptr
                 .as_instruction()
                 .ok_or_else(|| self.err("template header alloca did not yield an instruction"))?;
             inst.set_alignment(16).map_err(|e| self.err(e))?;
-            self.stack_template_headers.insert(value, ptr);
+            self.template_header = Some(ptr);
         }
 
         // One `{ptr,len}` materialization per borrowed header parameter, still in the entry block
@@ -16888,7 +16895,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                         self.builder
                             .build_call(
                                 self.runtime(RuntimeKey::BuilderInitStack),
-                                &[header.into(), null.into(), cap.into()],
+                                &[header.into(), null.into(), cap.into(), self.ctx.i64_type().const_zero().into()],
                                 "builder.stack",
                             )
                             .map_err(|e| self.err(e))?
@@ -25074,10 +25081,12 @@ impl<'c, 'a> FnGen<'c, 'a> {
             Some(op) => self.operand(op)?,
             None => self.ctx.ptr_type(AddressSpace::default()).const_null().into(),
         };
-        // A template/json.encode builder uses the default capacity (0) — static-part presizing is a
-        // separate future opt; the user-facing `builder(capacity)` is the capacity surface.
+        // A template/json.encode builder asks for no capacity: its text begins in the bytes after
+        // its header. The user-facing `builder(capacity)` is the capacity surface.
         let zero = self.ctx.i64_type().const_zero();
-        let header = self.stack_template_headers[&result_id];
+        let storage = self.ctx.i64_type().const_int(u64::from(TEMPLATE_STORAGE_BYTES), false);
+        let header = self.template_header.filter(|_| self.stack_template_values.contains(&result_id))
+            .ok_or_else(|| self.err("a template without its entry buffer"))?;
         let limit = json
             .and_then(|(max_bytes, _, _)| max_bytes).map(|max_bytes| self.operand(max_bytes))
             .transpose()?;
@@ -25097,12 +25106,12 @@ impl<'c, 'a> FnGen<'c, 'a> {
         let (init, init_args) = if let Some((cap, _, _)) = json {
             (
                 RuntimeKey::JsonBuilderInit,
-                vec![header.into(), self.ctx.i32_type().const_int(u64::from(cap.is_some()), false).into(), limit.unwrap_or(zero.into()).into()],
+                vec![header.into(), self.ctx.i32_type().const_int(u64::from(cap.is_some()), false).into(), limit.unwrap_or(zero.into()).into(), storage.into()],
             )
         } else {
             (
                 RuntimeKey::BuilderInitStack,
-                vec![header.into(), arena_ptr.into(), zero.into()],
+                vec![header.into(), arena_ptr.into(), zero.into(), storage.into()],
             )
         };
         let bptr = self
@@ -43278,15 +43287,16 @@ fn main() -> i32 = 0
              }\n",
         );
         assert_eq!(
-            out.matches("alloca [64 x i8], align 16").count(),
-            2,
-            "each dynamic template expression needs one reusable entry buffer:\n{out}"
+            (out.matches("alloca [320 x i8], align 16").count(), out.matches("alloca [64 x i8], align 16").count()),
+            (1, 0),
+            "the templates of a function share one entry buffer for a header and its storage:\n{out}"
         );
         assert_eq!(
-            out.matches("call ptr @align_rt_builder_init_stack(").count(),
+            out.matches("call ptr @align_rt_builder_init_stack(ptr %template_header, ").count(),
             2,
             "both internal template builders must initialize in place:\n{out}"
         );
+        assert_eq!(out.matches(", i64 0, i64 256)").count(), 2, "both begin in the storage after the header:\n{out}");
         assert!(
             out.contains("call { ptr, i64 } @align_rt_builder_into_string_stack("),
             "arena-free template must consume its in-place header into the synthetic owner:\n{out}"

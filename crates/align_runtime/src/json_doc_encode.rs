@@ -277,6 +277,7 @@ mod tests {
                 header.0.as_mut_ptr(),
                 i32::from(limit.is_some()),
                 limit.unwrap_or(0),
+                0,
             )
         };
         unsafe { align_rt_json_encode_doc(b, handle.tape, handle.node, flags) };

@@ -1663,7 +1663,7 @@ from the bodies. A merged body also carries no producer string attribute.
 | A109 | `i32 @SYM(i32, ptr, ptr, i64, ptr, i64, ptr)` | `align_rt_crypto_verify` |
 | A18 | `i32 @SYM(ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, i64)` | `align_rt_json_scan_next` |
 | A19 | `i32 @SYM(ptr, ptr)` | `align_rt_tcp_conn_local_addr`, `align_rt_tcp_listener_local_addr`, `align_rt_udp_local_addr`, `align_rt_tcp_accept`, `align_rt_unix_accept`, `align_rt_command_run`, `align_rt_io_writer_write_builder`, `align_rt_http_accept`, `align_rt_http_respond`, `align_rt_http_stream_reject`, `align_rt_fs_watcher_next`, `align_rt_shm_generation` |
-| A127 | `ptr @SYM(ptr, i32, i64)` | `align_rt_json_builder_init` |
+| A127 | `ptr @SYM(ptr, i32, i64, i64)` | `align_rt_json_builder_init` |
 | A128 | `i32 @SYM(ptr, ptr)` | `align_rt_json_builder_finish` |
 | A129 | `void @SYM(ptr, float)` | `align_rt_json_builder_write_f32` |
 | A130 | `void @SYM(ptr, double)` | `align_rt_json_builder_write_f64` |
@@ -1708,7 +1708,7 @@ from the bodies. A merged body also carries no producer string attribute.
 | A50 | `ptr @SYM(ptr)` | `align_rt_tg_wait`, `align_rt_tcp_conn_reader`, `align_rt_tcp_conn_writer`, `align_rt_io_reader_buffered` |
 | A51 | `ptr @SYM(ptr, i64)` | `align_rt_builder_init_bounded_stack`, `align_rt_cli_command_new` |
 | A52 | `ptr @SYM(ptr, i64, ptr, i64)` | `align_rt_command_new`, `align_rt_http_request_new` |
-| A53 | `ptr @SYM(ptr, ptr, i64)` | `align_rt_builder_init_stack` |
+| A53 | `ptr @SYM(ptr, ptr, i64, i64)` | `align_rt_builder_init_stack` |
 | A54 | `void @SYM()` | `align_rt_div_fail`, `align_rt_alloc_size_fail`, `align_rt_process_abort` |
 | A55 | `void @SYM(double)` | `align_rt_print_f64` |
 | A56 | `void @SYM(float)` | `align_rt_print_f32` |
@@ -2587,6 +2587,20 @@ releases None, returns_fresh false and diverges false. The implementation reads
 the builder and writes only the disjoint output descriptor; it captures neither
 pointer. Both pointers must meet the native live/aligned/writable obligations.
 Heap, arena-associated and compiler stack headers use the same representation.
+
+## Template text in the entry slot (Plan 417)
+
+`align_rt_builder_init_stack(ptr out, ptr arena, i64 capacity, i64 storage)` (A53) and
+`align_rt_json_builder_init(ptr out, i32 mode, i64 max_bytes, i64 storage)` (A127) take the
+count of writable bytes which follow the 64-byte header in the same slot and live as long
+as it. The text begins there where the count holds the capacity asked for, and for a
+bounded builder no further than its limit. Zero, and for `align_rt_builder_init_stack` a
+negative count, means none; `align_rt_json_builder_init` refuses a negative count and one
+which no object can have, returning null with the bytes untouched. Storage is never
+reallocated or freed, and no finished text points into it: an arena finish copies as
+before, and an owned finish of a text still in its storage allocates exactly its length.
+The compiler passes 256 for a template and for `json.encode`, whose headers share one
+slot of a function, and zero for the header of a local `builder`.
 
 ## HTTP peer EOF observation (Plan243)
 

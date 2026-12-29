@@ -23,6 +23,8 @@ mod buffer_self_append_tests;
 #[cfg(test)]
 mod builder_length_tests;
 #[cfg(test)]
+mod builder_storage_tests;
+#[cfg(test)]
 mod builder_byte_view_tests;
 #[cfg(test)]
 mod array_builder_read_tests;
@@ -3132,6 +3134,9 @@ struct BuilderBuf {
     /// Sticky JSON failure: a nonfinite float or exceeded limit prevents later growth;
     /// JSON finalization rejects the complete partial value.
     encode_failed: bool,
+    /// `ptr` addresses storage of the caller rather than an allocation: it is left behind when
+    /// the text outgrows it, copied when the text is to be owned, and never freed.
+    borrowed: bool,
 }
 
 impl BuilderBuf {
@@ -3142,6 +3147,7 @@ impl BuilderBuf {
             cap: 0,
             limit: None,
             encode_failed: false,
+            borrowed: false,
         };
         // Preserve the old best-effort capacity hint: an impossible/failed eager reservation is
         // ignored, while an actual later write still follows the runtime's fail-fast OOM policy.
@@ -3165,6 +3171,7 @@ impl BuilderBuf {
                 cap: 0,
                 limit: Some(limit),
                 encode_failed: false,
+                borrowed: false,
             },
             Err(()) => BuilderBuf {
                 ptr: core::ptr::null_mut(),
@@ -3172,8 +3179,22 @@ impl BuilderBuf {
                 cap: 0,
                 limit: Some(0),
                 encode_failed: true,
+                borrowed: false,
             },
         }
+    }
+
+    /// Begin in `storage` bytes of the caller at `ptr` where nothing is allocated yet. A bounded
+    /// buffer takes no more of them than its limit, so that its capacity keeps answering for the
+    /// limit. The bytes must stay writable for as long as the buffer is.
+    fn in_storage(mut self, ptr: *mut u8, storage: usize) -> BuilderBuf {
+        let cap = self.limit.map_or(storage, |limit| storage.min(limit));
+        if cap != 0 && self.ptr.is_null() && !self.encode_failed {
+            self.ptr = ptr;
+            self.cap = cap;
+            self.borrowed = true;
+        }
+        self
     }
 
     fn len(&self) -> usize {
@@ -3233,7 +3254,15 @@ impl BuilderBuf {
             doubled
         };
         let new_cap = self.limit.map_or(desired, |limit| desired.min(limit));
-        self.ptr = unsafe { align_rt_realloc(self.ptr, new_cap as i64) };
+        if self.borrowed {
+            // The first allocation: what the storage of the caller holds moves into it.
+            let heap = unsafe { align_rt_realloc(core::ptr::null_mut(), new_cap as i64) };
+            unsafe { core::ptr::copy_nonoverlapping(self.ptr, heap, self.len) };
+            self.ptr = heap;
+            self.borrowed = false;
+        } else {
+            self.ptr = unsafe { align_rt_realloc(self.ptr, new_cap as i64) };
+        }
         self.cap = new_cap;
         true
     }
@@ -3321,21 +3350,34 @@ impl BuilderBuf {
         }
     }
 
+    /// The text as an allocation which the caller owns, or null for none: the buffer itself, or
+    /// a copy of exactly the bytes which are still in the storage of the caller.
     fn into_raw_parts(self) -> (*mut u8, usize) {
         let this = core::mem::ManuallyDrop::new(self);
-        (this.ptr, this.len)
+        if !this.borrowed {
+            return (this.ptr, this.len);
+        }
+        if this.len == 0 {
+            return (core::ptr::null_mut(), 0);
+        }
+        let heap = unsafe { align_rt_realloc(core::ptr::null_mut(), this.len as i64) };
+        unsafe { core::ptr::copy_nonoverlapping(this.ptr, heap, this.len) };
+        (heap, this.len)
     }
 }
 
 impl Drop for BuilderBuf {
     fn drop(&mut self) {
-        unsafe { align_rt_free(self.ptr) };
+        if !self.borrowed {
+            unsafe { align_rt_free(self.ptr) };
+        }
     }
 }
 
 /// An append-oriented string builder (`06-runtime-std.md` §7), backing `template`
-/// desugaring. The grow buffer is heap-backed; finishing either copies bytes into an arena or
-/// transfers its allocator-compatible storage to a separately owned `string`.
+/// desugaring. The grow buffer is heap-backed once it has outgrown any storage its header came
+/// with; finishing either copies bytes into an arena or hands an allocation of them to a
+/// separately owned `string`.
 pub struct Builder {
     buf: BuilderBuf,
     /// Where an arena finish places the bytes; null selects an individually owned finish.
@@ -3345,7 +3387,7 @@ pub struct Builder {
 // Internal compiler/runtime ABI for nonescaping headers. Codegen reserves a 64-byte, 16-aligned
 // entry alloca; fail compilation here if a future Rust layout change outgrows that conservative
 // envelope instead of silently writing past the caller's stack storage.
-const _: () = assert!(core::mem::size_of::<Builder>() <= 64 && core::mem::align_of::<Builder>() <= 16);
+const _: () = assert!(core::mem::size_of::<Builder>() <= BUILDER_HEADER_BYTES && core::mem::align_of::<Builder>() <= 16);
 
 fn initialized_builder_len(count: usize) -> i64 {
     i64::try_from(count).unwrap_or_else(|_| align_rt_alloc_size_fail())
@@ -3393,37 +3435,59 @@ pub extern "C" fn align_rt_builder_new(arena: *mut Arena, capacity: i64) -> *mut
     Box::into_raw(Box::new(builder_value(arena, capacity)))
 }
 
-/// Initialize a compiler-provided nonescaping header buffer and return its typed pointer. Payload
-/// storage remains the same `Vec`; only the header's `Box` is removed.
+/// The bytes of a header which the compiler reserves for a builder that does not escape.
+const BUILDER_HEADER_BYTES: usize = 64;
+
+/// Initialize a compiler-provided nonescaping header buffer and return its typed pointer. The
+/// text begins in the `storage` bytes which follow the header where they hold `capacity`, and is
+/// allocated as before once it outgrows them; without them every byte is allocated.
 ///
 /// # Safety
-/// `out` must point to at least 64 writable bytes aligned to 16, and must be uninitialized or have
-/// had its previous `Builder` value consumed/dropped.
+/// `out` must point to at least `64 + storage` writable bytes aligned to 16 which outlive the
+/// builder, and must be uninitialized or have had its previous `Builder` value consumed/dropped.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn align_rt_builder_init_stack(out: *mut u8, arena: *mut Arena, capacity: i64) -> *mut Builder {
+pub unsafe extern "C" fn align_rt_builder_init_stack(out: *mut u8, arena: *mut Arena, capacity: i64, storage: i64) -> *mut Builder {
     if out.is_null() {
         return core::ptr::null_mut();
     }
     debug_assert_eq!(out.addr() % core::mem::align_of::<Builder>(), 0, "stack Builder storage is misaligned");
     let b = out.cast::<Builder>();
-    unsafe { b.write(builder_value(arena, capacity)) };
+    let storage = usize::try_from(storage).unwrap_or(0);
+    let value = if usize::try_from(capacity).is_ok_and(|capacity| capacity > storage) {
+        builder_value(arena, capacity)
+    } else {
+        let mut value = builder_value(arena, 0);
+        value.buf = value.buf.in_storage(unsafe { out.add(BUILDER_HEADER_BYTES) }, storage);
+        value
+    };
+    unsafe { b.write(value) };
     b
 }
 
 /// Initialize private JSON output storage. Mode 0/limit 0 is unbounded; mode 1
 /// supplies an inclusive byte cap. Negative caps initialize sticky failure.
-/// Invalid storage or mode admission leaves storage untouched and returns null.
+/// The text begins in the `storage` bytes which follow the header, as for
+/// [`align_rt_builder_init_stack`]. Invalid storage or mode admission leaves
+/// storage untouched and returns null.
 ///
 /// # Safety
-/// `out` reserves 64 writable bytes aligned to 16, containing no live Builder.
-/// Numeric admission checks do not establish allocation provenance.
+/// `out` reserves `64 + storage` writable bytes aligned to 16 which outlive the
+/// builder, containing no live Builder. Numeric admission checks do not establish
+/// allocation provenance.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn align_rt_json_builder_init(out: *mut u8, mode: i32, max_bytes: i64) -> *mut Builder {
-    if out.is_null() || !out.addr().is_multiple_of(16) || out.addr().checked_add(64).is_none()
+pub unsafe extern "C" fn align_rt_json_builder_init(out: *mut u8, mode: i32, max_bytes: i64, storage: i64) -> *mut Builder {
+    // No object is larger than `isize::MAX`, nor ends after the address space.
+    let Some(storage) = usize::try_from(storage).ok().filter(|&storage| {
+        BUILDER_HEADER_BYTES.checked_add(storage).is_some_and(|bytes| safe_len(i64::try_from(bytes).unwrap_or(-1)).is_ok() && out.addr().checked_add(bytes).is_some())
+    }) else {
+        return core::ptr::null_mut();
+    };
+    if out.is_null() || !out.addr().is_multiple_of(16)
         || !matches!(mode, 0 | 1) || (mode == 0 && max_bytes != 0) {
         return core::ptr::null_mut();
     }
-    let value = if mode == 0 { builder_value(core::ptr::null_mut(), 0) } else { bounded_builder_value(max_bytes) };
+    let mut value = if mode == 0 { builder_value(core::ptr::null_mut(), 0) } else { bounded_builder_value(max_bytes) };
+    value.buf = value.buf.in_storage(unsafe { out.add(BUILDER_HEADER_BYTES) }, storage);
     let b = out.cast::<Builder>();
     unsafe { b.write(value) };
     b
@@ -35994,7 +36058,7 @@ mod tests {
 
         // Arena-backed finish copies into the arena and consumes only the in-place header value.
         let arena = align_rt_arena_begin();
-        let b = unsafe { align_rt_builder_init_stack(storage.0.as_mut_ptr(), arena, 8) };
+        let b = unsafe { align_rt_builder_init_stack(storage.0.as_mut_ptr(), arena, 8, 0) };
         assert_eq!(b.cast::<u8>(), storage.0.as_mut_ptr());
         unsafe { align_rt_builder_write(b, b"arena".as_ptr(), 5) };
         let grow_ptr = unsafe { (*b).buf.as_ptr() };
@@ -36005,7 +36069,7 @@ mod tests {
 
         // The same storage can be initialized again after consumption. Owned finish transfers a
         // fresh allocation to the result, which remains valid after the header value is gone.
-        let b = unsafe { align_rt_builder_init_stack(storage.0.as_mut_ptr(), core::ptr::null_mut(), 0) };
+        let b = unsafe { align_rt_builder_init_stack(storage.0.as_mut_ptr(), core::ptr::null_mut(), 0, 0) };
         unsafe { align_rt_builder_write(b, b"owned".as_ptr(), 5) };
         let grow_ptr = unsafe { (*b).buf.as_ptr() };
         let owned = unsafe { align_rt_builder_into_string_stack(b) };
@@ -36014,7 +36078,7 @@ mod tests {
         unsafe { align_rt_free(owned.ptr as *mut u8) };
 
         // An unfinished value drops its Vec payload without trying to free the caller's bytes.
-        let b = unsafe { align_rt_builder_init_stack(storage.0.as_mut_ptr(), core::ptr::null_mut(), 0) };
+        let b = unsafe { align_rt_builder_init_stack(storage.0.as_mut_ptr(), core::ptr::null_mut(), 0, 0) };
         unsafe { align_rt_builder_write(b, b"drop me".as_ptr(), 7) };
         unsafe { align_rt_builder_free_stack(b) };
     }
@@ -36024,7 +36088,7 @@ mod tests {
         for max_bytes in 0_u8..=8 {
             let mut storage = StackHeader([0; 64]);
             let b = unsafe {
-                align_rt_json_builder_init(storage.0.as_mut_ptr(), 1, i64::from(max_bytes))
+                align_rt_json_builder_init(storage.0.as_mut_ptr(), 1, i64::from(max_bytes), 0)
             };
             unsafe { align_rt_builder_write(b, b"{}".as_ptr(), 2) };
             let observed_cap = unsafe { (*b).buf.cap };
@@ -36045,7 +36109,7 @@ mod tests {
         }
 
         let mut storage = StackHeader([0; 64]);
-        let b = unsafe { align_rt_json_builder_init(storage.0.as_mut_ptr(), 1, -1) };
+        let b = unsafe { align_rt_json_builder_init(storage.0.as_mut_ptr(), 1, -1, 0) };
         unsafe { align_rt_builder_write(b, b"{}".as_ptr(), 2) };
         assert_eq!(unsafe { (*b).buf.cap }, 0);
         let mut out = AlignStr { ptr: core::ptr::null(), len: -1 };
@@ -36057,7 +36121,7 @@ mod tests {
     #[test]
     fn bounded_stack_builder_null_abi_inputs_fail_defensively() {
         assert!(unsafe {
-            align_rt_json_builder_init(core::ptr::null_mut(), 1, 8).is_null()
+            align_rt_json_builder_init(core::ptr::null_mut(), 1, 8, 0).is_null()
         });
 
         let mut out = AlignStr {
@@ -36074,7 +36138,7 @@ mod tests {
         assert_eq!(out.len, -1);
 
         let mut storage = StackHeader([0; 64]);
-        let b = unsafe { align_rt_json_builder_init(storage.0.as_mut_ptr(), 1, 8) };
+        let b = unsafe { align_rt_json_builder_init(storage.0.as_mut_ptr(), 1, 8, 0) };
         unsafe { align_rt_builder_write(b, b"{}".as_ptr(), 2) };
         assert_eq!(
             unsafe { align_rt_json_builder_finish(b, core::ptr::null_mut()) },
@@ -36089,7 +36153,7 @@ mod tests {
         fn encode(max_bytes: i64, write: impl FnOnce(*mut Builder)) -> (i32, Vec<u8>, usize) {
             let mut storage = StackHeader([0; 64]);
             let b = unsafe {
-                align_rt_json_builder_init(storage.0.as_mut_ptr(), 1, max_bytes)
+                align_rt_json_builder_init(storage.0.as_mut_ptr(), 1, max_bytes, 0)
             };
             write(b);
             let peak = unsafe { (*b).buf.cap };
@@ -36197,7 +36261,7 @@ mod tests {
                     let max = if index % 2 == 0 { 2 } else { 1 };
                     let mut storage = StackHeader([0; 64]);
                     let b = unsafe {
-                        align_rt_json_builder_init(storage.0.as_mut_ptr(), 1, max)
+                        align_rt_json_builder_init(storage.0.as_mut_ptr(), 1, max, 0)
                     };
                     unsafe { align_rt_builder_write(b, b"{}".as_ptr(), 2) };
                     let mut out = AlignStr {
@@ -57289,16 +57353,16 @@ mod r63_tests {
         struct Header([u8; 64]);
         let mut header = Header([0xa5; 64]);
         for (mode, cap) in [(2, 0), (-1, 0), (0, 1)] {
-            assert!(unsafe { align_rt_json_builder_init(header.0.as_mut_ptr(), mode, cap) }.is_null());
+            assert!(unsafe { align_rt_json_builder_init(header.0.as_mut_ptr(), mode, cap, 0) }.is_null());
             assert_eq!(header.0, [0xa5; 64]);
         }
-        assert!(unsafe { align_rt_json_builder_init(header.0.as_mut_ptr().wrapping_add(1), 0, 0) }.is_null());
+        assert!(unsafe { align_rt_json_builder_init(header.0.as_mut_ptr().wrapping_add(1), 0, 0, 0) }.is_null());
         assert_eq!(header.0, [0xa5; 64]);
         // Rejection examines addresses only, before dereferencing a header or output.
         let overflowing = core::ptr::without_provenance_mut::<u8>(usize::MAX & !15);
-        assert!(unsafe { align_rt_json_builder_init(overflowing, 0, 0) }.is_null());
+        assert!(unsafe { align_rt_json_builder_init(overflowing, 0, 0, 0) }.is_null());
         for mode in [0, 1] {
-            let b = unsafe { align_rt_json_builder_init(header.0.as_mut_ptr(), mode, if mode == 0 { 0 } else { 64 }) };
+            let b = unsafe { align_rt_json_builder_init(header.0.as_mut_ptr(), mode, if mode == 0 { 0 } else { 64 }, 0) };
             unsafe { align_rt_builder_write(b, b"{}".as_ptr(), 2) };
             let grow = unsafe { (*b).buf.ptr };
             // Builder padding and the inactive Option payload need not be initialized.
@@ -57347,7 +57411,7 @@ mod r63_tests {
         #[repr(align(16))] struct Header([u8; 64]);
         let mut header = Header([0; 64]);
         align_rt_requested_live_reset();
-        let b = unsafe { align_rt_json_builder_init(header.0.as_mut_ptr(), 0, 0) };
+        let b = unsafe { align_rt_json_builder_init(header.0.as_mut_ptr(), 0, 0, 0) };
         unsafe { align_rt_builder_write(b, b"{}".as_ptr(), 2) };
         let mut out = AlignStr { ptr: core::ptr::null(), len: 0 };
         assert_eq!(unsafe { align_rt_json_builder_finish(b, &mut out) }, 0);

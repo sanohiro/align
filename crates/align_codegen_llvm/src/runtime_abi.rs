@@ -4197,7 +4197,7 @@ fn shape_spec(shape: RuntimeAbiShape) -> RuntimeAbiShapeSpec {
         },
         RuntimeAbiShape::A53 => RuntimeAbiShapeSpec {
             ret: NativeReturn::Ptr,
-            params: &[NativeType::Ptr, NativeType::Ptr, NativeType::I64],
+            params: &[NativeType::Ptr, NativeType::Ptr, NativeType::I64, NativeType::I64],
         },
         RuntimeAbiShape::A54 => RuntimeAbiShapeSpec {
             ret: NativeReturn::Void,
@@ -4658,7 +4658,7 @@ fn shape_spec(shape: RuntimeAbiShape) -> RuntimeAbiShapeSpec {
             params: &[NativeType::Ptr, NativeType::I64, NativeType::I32],
         },
         RuntimeAbiShape::A127 => RuntimeAbiShapeSpec {
-            ret: NativeReturn::Ptr, params: &[NativeType::Ptr, NativeType::I32, NativeType::I64],
+            ret: NativeReturn::Ptr, params: &[NativeType::Ptr, NativeType::I32, NativeType::I64, NativeType::I64],
         },
         RuntimeAbiShape::A131 => RuntimeAbiShapeSpec {
             ret: NativeReturn::Void, params: &[NativeType::Ptr, NativeType::U8],

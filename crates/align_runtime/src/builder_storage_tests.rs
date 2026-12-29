@@ -1,0 +1,261 @@
+//! Plan 417: a builder whose text begins in the bytes after its header.
+use super::*;
+
+const STORAGE: usize = 96;
+const GUARD: usize = 32;
+const FILL: u8 = 0xa5;
+
+/// A header, its storage and bytes after them which nothing may write.
+#[repr(align(16))]
+struct Block([u8; 64 + STORAGE + GUARD]);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    /// A template in an arena: the finished text is a view of arena bytes.
+    Arena,
+    /// A template without one: the finished text is owned.
+    Owned,
+    /// `json.encode` without a limit.
+    Json,
+    /// `json.encode` which may emit this many bytes.
+    Bounded(usize),
+    /// A builder which is dropped before it is finished.
+    Dropped,
+}
+
+/// The native storage events of this thread, which no other test moves.
+fn events() -> u64 {
+    #[cfg(feature = "alloc-count")]
+    return RAW_STORAGE_EVENTS.with(core::cell::Cell::get);
+    #[cfg(not(feature = "alloc-count"))]
+    0
+}
+
+fn pattern(len: usize) -> Vec<u8> {
+    (0..len).map(|at| b'a' + u8::try_from(at % 23).unwrap_or(0)).collect()
+}
+
+/// Write `len` bytes in pieces of `piece` and finish as `kind` does. The text, the allocations
+/// and the bytes around the storage are what the rule table of the plan says.
+fn run(kind: Kind, len: usize, piece: usize, storage: usize) {
+    let case = format!("{kind:?} len {len} piece {piece} storage {storage}");
+    let expected = pattern(len);
+    let mut block = Block([FILL; 64 + STORAGE + GUARD]);
+    let range = block.0.as_ptr_range();
+    let arena = if kind == Kind::Arena { align_rt_arena_begin() } else { core::ptr::null_mut() };
+    if !arena.is_null() {
+        // The arena has its chunk before anything is counted.
+        unsafe { align_rt_arena_alloc(arena, 1, 1) };
+    }
+    let out = block.0.as_mut_ptr();
+    let reserved = i64::try_from(storage).unwrap_or(0);
+    let b = unsafe {
+        match kind {
+            Kind::Arena | Kind::Owned | Kind::Dropped => align_rt_builder_init_stack(out, arena, 0, reserved),
+            Kind::Json => align_rt_json_builder_init(out, 0, 0, reserved),
+            Kind::Bounded(limit) => align_rt_json_builder_init(out, 1, i64::try_from(limit).unwrap_or(0), reserved),
+        }
+    };
+    assert_eq!(b.cast::<u8>(), out, "{case}");
+    let limit = if let Kind::Bounded(limit) = kind { limit } else { usize::MAX };
+    let before = events();
+    for part in expected.chunks(piece.max(1)) {
+        unsafe { align_rt_builder_write(b, part.as_ptr(), i64::try_from(part.len()).unwrap_or(0)) };
+    }
+    let buf = unsafe { &(*b).buf };
+    // The bytes of the storage which the builder may use.
+    let room = storage.min(limit);
+    // A bounded text keeps every piece which fits and none after the first which does not.
+    let written = if len <= limit { len } else { expected.chunks(piece.max(1)).scan(0, |end, part| { *end += part.len(); Some(*end) }).take_while(|&end| end <= limit).last().unwrap_or(0) };
+    assert_eq!((buf.len, buf.encode_failed), (written, len > limit), "{case}");
+    assert!(buf.cap <= limit, "{case}: capacity {} above the limit", buf.cap);
+    assert_eq!(buf.as_slice(), &expected[..written], "{case}");
+    // The text stays in the storage exactly while it fits there, and costs nothing until then.
+    assert_eq!(buf.borrowed, room != 0 && written <= room, "{case}");
+    if buf.borrowed {
+        assert_eq!(buf.ptr, unsafe { out.add(64) }, "{case}");
+        assert_eq!(events(), before, "{case}: a text which fits its storage allocated");
+    } else {
+        assert!(buf.ptr.is_null() || !range.contains(&buf.ptr.cast_const()), "{case}");
+    }
+    // Nothing is written after the storage which was offered, nor after the limit within it.
+    let untouched = 64 + room;
+    assert!(block.0[untouched..].iter().all(|&byte| byte == FILL), "{case}: wrote after its storage");
+    let borrowed = buf.borrowed;
+    let before = events();
+    let mut text = AlignStr { ptr: core::ptr::null(), len: -1 };
+    let status = unsafe {
+        match kind {
+            Kind::Arena => { text = align_rt_builder_finish_stack(b); 0 }
+            Kind::Owned => { text = align_rt_builder_into_string_stack(b); 0 }
+            Kind::Json | Kind::Bounded(_) => align_rt_json_builder_finish(b, &mut text),
+            Kind::Dropped => { align_rt_builder_free_stack(b); 0 }
+        }
+    };
+    let finish_events = events() - before;
+    match kind {
+        Kind::Dropped => {
+            // Storage is not freed; an allocation is, once.
+            if cfg!(feature = "alloc-count") {
+                assert_eq!(finish_events, u64::from(!borrowed), "{case}");
+            }
+        }
+        _ if len > limit => {
+            assert_eq!((status, text.ptr, text.len), (AL_INVALID, core::ptr::null(), 0), "{case}");
+            if cfg!(feature = "alloc-count") {
+                assert_eq!(finish_events, u64::from(!borrowed), "{case}");
+            }
+        }
+        _ => {
+            assert_eq!((status, text.len), (0, i64::try_from(len).unwrap_or(-1)), "{case}");
+            if len == 0 {
+                assert_eq!(text.ptr.is_null(), kind != Kind::Arena, "{case}");
+            } else {
+                // The text never lives in the storage, which ends with the frame.
+                assert!(!range.contains(&text.ptr), "{case}: the text points into the storage");
+                assert_eq!(unsafe { safe_slice(text.ptr, text.len) }, expected, "{case}");
+            }
+            if cfg!(feature = "alloc-count") {
+                // An owned text is one allocation: the buffer, or a copy of exactly the text.
+                let copies = u64::from(borrowed && len != 0 && kind != Kind::Arena);
+                let frees = u64::from(!borrowed && (kind == Kind::Arena || len == 0));
+                assert_eq!(finish_events, copies + frees, "{case}");
+            }
+            if kind != Kind::Arena {
+                unsafe { align_rt_free(text.ptr.cast_mut()) };
+            }
+        }
+    }
+    if !arena.is_null() {
+        unsafe { align_rt_arena_end(arena) };
+    }
+    assert!(block.0[untouched..].iter().all(|&byte| byte == FILL), "{case}: wrote after its storage");
+}
+
+#[test]
+fn builder_storage_holds_text_until_outgrown() {
+    let limits = [0, 1, STORAGE - 8, STORAGE, STORAGE + 8, 3 * STORAGE];
+    let kinds = [Kind::Arena, Kind::Owned, Kind::Json, Kind::Dropped].into_iter().chain(limits.map(Kind::Bounded));
+    for kind in kinds {
+        for storage in [0, 1, 40, STORAGE] {
+            for len in [0, 1, 39, 40, 41, STORAGE - 1, STORAGE, STORAGE + 1, 2 * STORAGE, 2 * STORAGE + 1, 5 * STORAGE + 7] {
+                for piece in [1, 7, 40, STORAGE, len] {
+                    run(kind, len, piece, storage);
+                }
+            }
+        }
+    }
+}
+
+/// Every writer of a builder keeps its bytes when the text leaves the storage in the middle of
+/// what it writes.
+#[test]
+fn builder_storage_is_left_by_every_writer() {
+    let descs = [JsonField { name_ptr: b"key".as_ptr(), name_len: 3, tag: 0x10008, offset: 0, sub: core::ptr::null(), opt_tag: -1 }];
+    let value = -1_234_567_890_123_i64;
+    const ESCAPED: &[u8] = "a\"\n界 tail of some length".as_bytes();
+    // Long enough for the block writers of either target, with an escape in a later block.
+    const LONG: &[u8] = b"0123456789abcdef0123456789abcdef0123456789\tabcdef0123456789abcdef";
+    type Write = unsafe fn(*mut Builder, *const u8, *const JsonField);
+    let writers: [(Write, &str); 13] = [
+        (|b, _, _| unsafe { align_rt_builder_write_json_str(b, b"key".as_ptr(), 3) }, "\"key\""),
+        (|b, _, _| unsafe { align_rt_builder_write_json_str(b, LONG.as_ptr(), LONG.len() as i64) }, "\"0123456789abcdef0123456789abcdef0123456789\\tabcdef0123456789abcdef\""),
+        (|b, _, _| unsafe { align_rt_builder_write_f32(b, 0.1) }, "0.1"),
+        (|b, _, _| unsafe { align_rt_json_builder_write_f64(b, 1.0e21) }, ""),
+        (|b, _, _| unsafe { align_rt_builder_write_str_int_str(b, b"<".as_ptr(), 1, -42, b">".as_ptr(), 1) }, "<-42>"),
+        (|b, _, _| unsafe { align_rt_builder_write_int(b, -1_234_567_890_123) }, "-1234567890123"),
+        (|b, _, _| unsafe { align_rt_builder_write_uint(b, u64::MAX) }, "18446744073709551615"),
+        (|b, _, _| unsafe { align_rt_builder_write_bool(b, 0) }, "false"),
+        (|b, _, _| unsafe { align_rt_builder_write_char(b, u32::from('界')) }, "界"),
+        (|b, _, _| unsafe { align_rt_builder_write_f64(b, -1.25e-7) }, "-0.000000125"),
+        (|b, _, _| unsafe { align_rt_builder_write_json_str(b, ESCAPED.as_ptr(), ESCAPED.len() as i64) }, "\"a\\\"\\n界 tail of some length\""),
+        (|b, _, _| unsafe { align_rt_builder_write_pair(b, b"left".as_ptr(), 4, b"right".as_ptr(), 5) }, "leftright"),
+        (|b, base, descs| unsafe { align_rt_json_encode_object(b, base, descs, 1) }, "{\"key\":-1234567890123}"),
+    ];
+    for (write, spelled) in writers {
+        // What the writer writes into a builder without storage; a spelling given here pins it.
+        let mut plain = Block([FILL; 64 + STORAGE + GUARD]);
+        let b = unsafe { align_rt_builder_init_stack(plain.0.as_mut_ptr(), core::ptr::null_mut(), 0, 0) };
+        unsafe { write(b, (&raw const value).cast(), descs.as_ptr()) };
+        let text = String::from_utf8(unsafe { (*b).buf.as_slice() }.to_vec()).expect("UTF-8");
+        unsafe { align_rt_builder_free_stack(b) };
+        assert!(!text.is_empty() && (spelled.is_empty() || text == spelled), "{text} is not {spelled}");
+        let text = text.as_str();
+        // The writer begins with from no room to all the room it needs and one byte more.
+        for room in 0..=text.len() + 1 {
+            let prefix = pattern(STORAGE - room.min(STORAGE));
+            let mut block = Block([FILL; 64 + STORAGE + GUARD]);
+            let b = unsafe { align_rt_builder_init_stack(block.0.as_mut_ptr(), core::ptr::null_mut(), 0, i64::try_from(STORAGE).unwrap_or(0)) };
+            unsafe { align_rt_builder_write(b, prefix.as_ptr(), i64::try_from(prefix.len()).unwrap_or(0)) };
+            unsafe { write(b, (&raw const value).cast(), descs.as_ptr()) };
+            assert_eq!(unsafe { (*b).buf.borrowed }, room >= text.len(), "{text} with room for {room}");
+            let owned = unsafe { align_rt_builder_into_string_stack(b) };
+            assert_eq!(unsafe { safe_slice(owned.ptr, owned.len) }, [prefix.as_slice(), text.as_bytes()].concat(), "{text} with room for {room}");
+            assert!(block.0[64 + STORAGE..].iter().all(|&byte| byte == FILL), "{text} with room for {room}");
+            unsafe { align_rt_free(owned.ptr.cast_mut()) };
+        }
+    }
+}
+
+/// What is not storage is not used: no bytes, a negative count, and a count which the address
+/// space cannot hold.
+#[test]
+fn builder_storage_admission() {
+    let mut block = Block([FILL; 64 + STORAGE + GUARD]);
+    let out = block.0.as_mut_ptr();
+    for storage in [0, -1, i64::MIN] {
+        let b = unsafe { align_rt_builder_init_stack(out, core::ptr::null_mut(), 0, storage) };
+        assert!(unsafe { !(*b).buf.borrowed && (*b).buf.ptr.is_null() && (*b).buf.cap == 0 }, "{storage}");
+        unsafe { align_rt_builder_free_stack(b) };
+    }
+    // A capacity which the storage cannot hold is allocated as before.
+    for (capacity, borrowed) in [(0, true), (1, true), (96, true), (97, false), (4096, false)] {
+        let b = unsafe { align_rt_builder_init_stack(out, core::ptr::null_mut(), capacity, 96) };
+        let buf = unsafe { &(*b).buf };
+        assert_eq!((buf.borrowed, buf.cap), (borrowed, if borrowed { 96 } else { usize::try_from(capacity).unwrap_or(0) }), "{capacity}");
+        unsafe { align_rt_builder_free_stack(b) };
+    }
+    block.0.fill(FILL);
+    for storage in [-1, i64::MIN, i64::MAX] {
+        for mode in [0, 1] {
+            assert!(unsafe { align_rt_json_builder_init(out, mode, 0, storage) }.is_null(), "{mode} {storage}");
+        }
+    }
+    // A refused JSON builder leaves the bytes as they were.
+    for (pointer, mode, max_bytes) in [(core::ptr::null_mut(), 0, 0), (unsafe { out.add(8) }, 0, 0), (out, 2, 0), (out, 0, 1)] {
+        assert!(unsafe { align_rt_json_builder_init(pointer, mode, max_bytes, 96) }.is_null());
+    }
+    assert!(block.0.iter().all(|&byte| byte == FILL));
+    // A negative limit fails at once and takes no storage.
+    let b = unsafe { align_rt_json_builder_init(out, 1, -1, 96) };
+    assert!(unsafe { (*b).buf.encode_failed && !(*b).buf.borrowed && (*b).buf.cap == 0 });
+    let mut text = AlignStr { ptr: out, len: 7 };
+    assert_eq!(unsafe { align_rt_json_builder_finish(b, &mut text) }, AL_INVALID);
+    assert_eq!((text.ptr, text.len), (core::ptr::null(), 0));
+}
+
+/// An owned text which never left the storage is an allocation of exactly its bytes, and is the
+/// only one that is live.
+#[cfg(feature = "alloc-count")]
+#[test]
+fn builder_storage_owned_text_is_exact() {
+    let Some(_isolated) = crate::allocation_test::enter() else { return };
+    align_rt_requested_live_reset();
+    for len in [1, 5, STORAGE - 1, STORAGE] {
+        for json in [false, true] {
+            let mut block = Block([FILL; 64 + STORAGE + GUARD]);
+            let (out, storage) = (block.0.as_mut_ptr(), i64::try_from(STORAGE).unwrap_or(0));
+            let text = pattern(len);
+            let mut owned = AlignStr { ptr: core::ptr::null(), len: 0 };
+            unsafe {
+                let b = if json { align_rt_json_builder_init(out, 0, 0, storage) } else { align_rt_builder_init_stack(out, core::ptr::null_mut(), 0, storage) };
+                align_rt_builder_write(b, text.as_ptr(), i64::try_from(len).unwrap_or(0));
+                assert_eq!(align_rt_requested_live_bytes(), 0, "{len} {json}");
+                if json { assert_eq!(align_rt_json_builder_finish(b, &mut owned), 0) } else { owned = align_rt_builder_into_string_stack(b) }
+            }
+            assert_eq!(align_rt_requested_live_bytes(), i64::try_from(len).unwrap_or(-1), "{len} {json}");
+            unsafe { align_rt_free(owned.ptr.cast_mut()) };
+            assert_eq!(align_rt_requested_live_bytes(), 0, "{len} {json}");
+        }
+    }
+}

@@ -39,7 +39,7 @@ key|BuilderFinish|builder_finish|IndirectStorage|declare { ptr, i64 } @align_rt_
 key|BuilderFinishStack|builder_finish_stack|IndirectStorage|declare { ptr, i64 } @align_rt_builder_finish_stack(ptr) #2
 key|BuilderFree|builder_free|IndirectStorage|declare void @align_rt_builder_free(ptr) #2
 key|BuilderFreeStack|builder_free_stack|IndirectStorage|declare void @align_rt_builder_free_stack(ptr) #2
-key|BuilderInitStack|builder_init_stack|IndirectStorage|declare ptr @align_rt_builder_init_stack(ptr, ptr captures(none), i64) #2
+key|BuilderInitStack|builder_init_stack|IndirectStorage|declare ptr @align_rt_builder_init_stack(ptr, ptr captures(none), i64, i64) #2
 key|BuilderIntoString|builder_into_string|IndirectStorage|declare { ptr, i64 } @align_rt_builder_into_string(ptr) #2
 key|BuilderIntoStringStack|builder_into_string_stack|IndirectStorage|declare { ptr, i64 } @align_rt_builder_into_string_stack(ptr) #2
 key|BuilderLen|builder_len|IndirectStorage|declare i64 @align_rt_builder_len(ptr) #2
@@ -341,7 +341,7 @@ key|IoWriterSync|io_writer_sync|HostState|declare i32 @align_rt_io_writer_sync(p
 key|IoWriterWrite|io_writer_write|HostState|declare i32 @align_rt_io_writer_write(ptr, ptr, i64) #2
 key|IoWriterWriteBuilder|io_writer_write_builder|HostState|declare i32 @align_rt_io_writer_write_builder(ptr, ptr) #2
 key|JsonBuilderFinish|json_builder_finish|IndirectStorage|declare i32 @align_rt_json_builder_finish(ptr, ptr) #2
-key|JsonBuilderInit|json_builder_init|IndirectStorage|declare ptr @align_rt_json_builder_init(ptr, i32, i64) #2
+key|JsonBuilderInit|json_builder_init|IndirectStorage|declare ptr @align_rt_json_builder_init(ptr, i32, i64, i64) #2
 key|JsonBuilderWriteF32|json_builder_write_f32|IndirectStorage|declare void @align_rt_json_builder_write_f32(ptr, float) #2
 key|JsonBuilderWriteF64|json_builder_write_f64|IndirectStorage|declare void @align_rt_json_builder_write_f64(ptr, double) #2
 key|JsonDecode|json_decode|IndirectStorage|declare i32 @align_rt_json_decode(ptr, i64, ptr, i64, ptr, i64, ptr, i64, i64, ptr) #2

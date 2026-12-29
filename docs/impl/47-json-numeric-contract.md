@@ -346,6 +346,10 @@ return, purity or memory attributes.
 | `JsonBuilderWriteF32` | `void align_rt_json_builder_write_f32(ptr header, f32 value)` | A129 | On active builder, nonfinite marks sticky Invalid; finite uses source-width spelling. Already failed is a no-op. |
 | `JsonBuilderWriteF64` | `void align_rt_json_builder_write_f64(ptr header, f64 value)` | A130 | Same at binary64. |
 
+[Plan 417](417-template-text-on-the-stack.md) adds a fourth argument to
+`align_rt_json_builder_init`, the bytes of storage after the header, in which the text
+begins; a builder with storage allocates nothing until it outgrows it.
+
 The old `BuilderInitBoundedStack`/`align_rt_builder_init_bounded_stack` and
 `BuilderFinishBoundedStack`/`align_rt_builder_finish_bounded_stack` disappear.
 Ordinary builders/templates retain their existing symbols and semantics.
