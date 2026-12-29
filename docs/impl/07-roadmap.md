@@ -4221,7 +4221,7 @@ cloud (after asym sig): pkg.s3 + SigV4  (one impl covers S3 / GCS-interop / R2 /
   101 path allocates one checked exact head and its handle shell before fd transfer and instruments
   their overlap with builder storage. Linux uses `MSG_NOSIGNAL`; macOS/iOS checks `SO_NOSIGPIPE`
   before request-context publication and closes once with a mapped accept error on failure.
-  Sends are unmasked and do not copy payload; server close has an explicit cumulative deadline and
+  Sends are unmasked, copy a payload up to 16384 bytes behind its header for one write, and borrow a longer one; server close has an explicit cumulative deadline and
   completes the closing handshake without resetting its budget. Eleven active runtime keys reuse
   existing shapes and their empty curated LLVM function-attribute sets, so A124 remains unused.
   WebSocket client, HTTP/2, extensions/compression, raw frames, standalone serving, async,

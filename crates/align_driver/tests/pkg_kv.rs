@@ -2187,6 +2187,11 @@ fn main() -> i32 {
     condition: pkg.kv.SetCondition.Always,
     expires_in_ns: None,
   })) { return 8 }
+  limited := pkg.kv.set(owner, "12345678", "abcdefgh", pkg.kv.SetOptions {
+    condition: pkg.kv.SetCondition.IfPresent,
+    expires_in_ns: Some(1500000001),
+  }) else { return 12 }
+  if limited { return 13 }
   removed := pkg.kv.delete(owner, "12345678") else { return 9 }
   if removed { return 10 }
   if !invalid_bool(pkg.kv.delete(owner, "123456789")) { return 11 }
@@ -2205,6 +2210,10 @@ fn main() -> i32 {
             exchange(
                 b"*3\r\n$3\r\nSET\r\n$8\r\n12345678\r\n$8\r\nabcdefgh\r\n",
                 &[b"+OK\r\n"],
+            ),
+            exchange(
+                b"*6\r\n$3\r\nSET\r\n$8\r\n12345678\r\n$8\r\nabcdefgh\r\n$2\r\nXX\r\n$2\r\nPX\r\n$4\r\n1501\r\n",
+                &[b"$-1\r\n"],
             ),
             exchange(b"*2\r\n$3\r\nDEL\r\n$8\r\n12345678\r\n", &[b":0\r\n"]),
         ],

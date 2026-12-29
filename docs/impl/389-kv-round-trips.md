@@ -4,7 +4,8 @@
 The connection used Nagle's algorithm, because `std.net` left it on. The
 second part of a request then waited for the acknowledgement of the first, and
 the server, which had no complete request to answer, delayed that
-acknowledgement. On Linux this is 40 ms for every command. A reply value was
+acknowledgement. On Linux this delayed a short command by about 40 ms, and a long `set`
+occasionally. A reply value was
 read byte by byte, with one checked view and one append for each byte.
 
 * A `tcp_conn` now has `TCP_NODELAY`, set beside keepalive for `connect` and
