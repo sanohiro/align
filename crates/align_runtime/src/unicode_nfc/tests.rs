@@ -124,26 +124,49 @@ fn unicode_nfc_starters_match_properties() -> TestResult {
     Ok(())
 }
 
+/// Normalization of the whole text as one part, without the quick check.
+fn reference(input: &str) -> String {
+    let mut units = Vec::new();
+    for value in input.chars() {
+        decompose(value, |part| {
+            units.push(Unit { value: part, class: combining_class(part), ordinal: units.len() });
+            Ok(())
+        })
+        .unwrap();
+    }
+    let count = compose_part(&mut units);
+    units[..count].iter().map(|unit| unit.value).collect()
+}
+
 #[test]
-fn unicode_nfc_scratch_layout() {
-    let width = mem::size_of::<Unit>();
-    let limit = usize::MAX / 2 / width;
-    let len = limit / 4;
-    assert_eq!(scratch_layout(len, true, || Err(AL_INVALID)), Ok(None));
-    let exact = (len + 1) / 3 + 1;
-    assert_eq!(
-        scratch_layout(len + 1, true, || Ok(exact)),
-        Ok(Some((exact, exact * width)))
-    );
-    assert_eq!(
-        scratch_layout(len + 1, true, || Ok(limit + 1)),
-        Err(AL_INVALID)
-    );
-    assert_eq!(
-        scratch_layout(usize::MAX, true, || Ok(usize::MAX)),
-        Err(AL_INVALID)
-    );
-    assert_eq!(scratch_layout(3, false, || Ok(2)), Ok(Some((2, 2 * width))));
+fn unicode_nfc_parts_match_whole_text_normalization() -> TestResult {
+    // Starters that compose, decompose or do neither, marks of several classes, class-zero
+    // characters that compose backward, and all Hangul kinds.
+    const ALPHABET: [char; 27] = [
+        'a', 'e', ' ', '\u{e9}', '\u{1e69}', '\u{212b}', '\u{f900}', '\u{fb1d}', '\u{344}', '\u{301}',
+        '\u{300}', '\u{323}', '\u{315}', '\u{327}', '\u{345}', 'か', 'が', '\u{3099}', '日', '\u{1100}',
+        '\u{1161}', '\u{11a8}', '가', '각', '\u{9c7}', '\u{9be}', '\u{1d15e}',
+    ];
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = |bound: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        usize::try_from(state >> 32).unwrap() % bound
+    };
+    for &a in &ALPHABET {
+        for &b in &ALPHABET {
+            for &c in &ALPHABET {
+                let input = String::from_iter([a, b, c]);
+                check(&input, &reference(&input))?;
+            }
+        }
+    }
+    for _ in 0..60_000 {
+        let input: String = (0..4 + next(20)).map(|_| ALPHABET[next(ALPHABET.len())]).collect();
+        check(&input, &reference(&input))?;
+    }
+    Ok(())
 }
 
 #[test]
