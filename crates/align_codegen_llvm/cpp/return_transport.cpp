@@ -5,6 +5,7 @@
 #include "llvm-c/TargetMachine.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/StringMap.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineModuleInfo.h"
 #include "llvm/CodeGen/Analysis.h"
@@ -31,6 +32,7 @@
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/Local.h"
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -106,6 +108,72 @@ StructType *cleanupPair(FunctionType *FT, AttributeList Attrs) {
   return Pair;
 }
 
+// Describes a signature by its structure alone. Modules live in separate contexts, where one
+// type name can stand for different layouts, so names are left out.
+class SignatureKey {
+  SmallString<256> Text;
+  raw_svector_ostream Out{Text};
+  bool Complete = true;
+
+  void type(Type *Ty) {
+    if (auto *Struct = dyn_cast<StructType>(Ty); Struct && !Struct->isOpaque()) {
+      Out << (Struct->isPacked() ? "<{" : "{");
+      for (Type *Field : Struct->elements()) type(Field);
+      Out << '}';
+    } else if (auto *Array = dyn_cast<ArrayType>(Ty)) {
+      Out << '[' << Array->getNumElements() << 'x';
+      type(Array->getElementType());
+      Out << ']';
+    } else if (Ty->isIntegerTy() || Ty->isFloatingPointTy() || Ty->isPointerTy() ||
+               isa<FixedVectorType>(Ty) || Ty->isVoidTy()) {
+      Out << *Ty << ',';
+    } else {
+      Complete = false;
+    }
+  }
+public:
+  SignatureKey(StringRef Target, char Question) { Out << Target << Question; }
+  void add(Type *Ty, AttributeSet Attrs) {
+    type(Ty);
+    for (Attribute Attr : Attrs) {
+      if (Attr.isTypeAttribute() && Attr.getValueAsType()) {
+        Out << '#' << unsigned(Attr.getKindAsEnum()) << ' ';
+        type(Attr.getValueAsType());
+      } else {
+        Out << '#' << Attr.getAsString();
+      }
+    }
+    Out << ';';
+  }
+  void add(unsigned Convention, bool VarArg, AttributeSet Function) {
+    Out << Convention << (VarArg ? "v" : "f");
+    for (Attribute Attr : Function) Out << '#' << Attr.getAsString(true);
+    Out << ';';
+  }
+  // Empty when a type has no structural description.
+  StringRef text() const { return Complete ? Text.str() : StringRef(); }
+};
+
+// Answers of the target, shared by the modules which one process compiles, also in parallel.
+class SharedAnswers {
+  std::mutex Lock;
+  StringMap<SmallVector<unsigned, 4>> Known;
+public:
+  static SharedAnswers &get() { static SharedAnswers Answers; return Answers; }
+  std::optional<SmallVector<unsigned, 4>> find(const SignatureKey &Key) {
+    if (Key.text().empty()) return std::nullopt;
+    std::lock_guard<std::mutex> Guard(Lock);
+    auto It = Known.find(Key.text());
+    if (It == Known.end()) return std::nullopt;
+    return It->second;
+  }
+  void insert(const SignatureKey &Key, ArrayRef<unsigned> Answer) {
+    if (Key.text().empty()) return;
+    std::lock_guard<std::mutex> Guard(Lock);
+    Known[Key.text()].assign(Answer.begin(), Answer.end());
+  }
+};
+
 // Match SelectionDAG's decision, including the actual function type and return
 // attributes. Scratch functions/MachineFunctions never mutate the input module
 // or outlive classification. No hand-maintained size/register threshold exists.
@@ -116,14 +184,44 @@ class Classifier {
   using Key = std::pair<FunctionType *, std::pair<unsigned, AttributeList>>;
   DenseMap<Key, std::optional<ResultLayout>> Results;
   DenseMap<Key, SmallVector<ParamPlan, 4>> ParameterResults;
+  std::string Target;
+
+  bool returnsDirectly(FunctionType *FT, CallingConv::ID CC, AttributeList Attrs,
+                       bool &Direct, std::string &Error) {
+    Type *Ty = FT->getReturnType();
+    SignatureKey Question(Target, 'R');
+    Question.add(CC, FT->isVarArg(), Attrs.getFnAttrs());
+    Question.add(Ty, Attrs.getRetAttrs());
+    if (auto Known = SharedAnswers::get().find(Question)) {
+      Direct = Known->empty();
+      return true;
+    }
+    Function *Probe = Function::Create(FT, GlobalValue::ExternalLinkage,
+                                      "probe", Scratch);
+    Probe->setCallingConv(CC);
+    Probe->setAttributes(Attrs);
+    auto &MF = Machines.getOrCreateMachineFunction(*Probe);
+    const auto *TL = MF.getSubtarget().getTargetLowering();
+    if (!TL) { Error = "missing target return classifier"; return false; }
+    SmallVector<ISD::OutputArg, 8> Outs;
+    GetReturnInfo(CC, Ty, Attrs, Outs, *TL, Scratch.getDataLayout());
+    Direct = TL->CanLowerReturn(CC, MF, FT->isVarArg(), Outs,
+                                Scratch.getContext(), Ty);
+    SharedAnswers::get().insert(Question, Direct ? ArrayRef<unsigned>() : ArrayRef<unsigned>(0u));
+    return true;
+  }
 public:
   Classifier(TargetMachine &TM, Module &Input)
       : TM(TM), Scratch("return.classification", Input.getContext()),
         Machines(&TM) {
     Scratch.setDataLayout(Input.getDataLayout());
     Scratch.setTargetTriple(Input.getTargetTriple());
+    raw_string_ostream(Target)
+        << TM.getTargetTriple().str() << '|' << TM.getTargetCPU() << '|'
+        << TM.getTargetFeatureString() << '|' << Scratch.getDataLayoutStr() << '|'
+        << TM.Options.MCOptions.ABIName << '|' << unsigned(TM.Options.FloatABIType) << '|'
+        << unsigned(TM.getRelocationModel()) << unsigned(TM.getCodeModel()) << '|';
   }
-  TargetMachine &target() { return TM; }
   bool classify(FunctionType *FT, CallingConv::ID CC, AttributeList Attrs,
                 Function &Context, std::optional<ResultLayout> &Result,
                 std::string &Error) {
@@ -144,17 +242,9 @@ public:
       Result = It->second;
       return true;
     }
-    Function *Probe = Function::Create(FT, GlobalValue::ExternalLinkage,
-                                      "probe", Scratch);
-    Probe->setCallingConv(CC);
-    Probe->setAttributes(Attrs);
-    auto &MF = Machines.getOrCreateMachineFunction(*Probe);
-    const auto *TL = MF.getSubtarget().getTargetLowering();
-    if (!TL) { Error = "missing target return classifier"; return false; }
-    SmallVector<ISD::OutputArg, 8> Outs;
-    GetReturnInfo(CC, Ty, Attrs, Outs, *TL, Scratch.getDataLayout());
-    if (TL->CanLowerReturn(CC, MF, FT->isVarArg(), Outs,
-                           Scratch.getContext(), Ty)) {
+    bool Direct = false;
+    if (!returnsDirectly(FT, CC, Attrs, Direct, Error)) return false;
+    if (Direct) {
       Results[K] = std::nullopt;
       return true;
     }
@@ -299,6 +389,20 @@ public:
       Plans.append(It->second.begin(), It->second.end());
       return true;
     }
+    auto InMemory = [&](unsigned I) {
+      auto Layout = storageLayout(FT->getParamType(I), Scratch.getDataLayout(), Error);
+      if (Layout && Layout->Size != 0) Plans.push_back(ParamPlan{I, *Layout});
+      return Layout.has_value();
+    };
+    SignatureKey Question(Target, 'P');
+    Question.add(CC, FT->isVarArg(), Attrs.getFnAttrs());
+    for (unsigned I = 0; I < FT->getNumParams(); ++I)
+      Question.add(FT->getParamType(I), Attrs.getParamAttrs(I));
+    if (auto Known = SharedAnswers::get().find(Question)) {
+      if (!all_of(*Known, InMemory)) return false;
+      ParameterResults[K].append(Plans.begin(), Plans.end());
+      return true;
+    }
     // An aggregate which adds to the call frame goes to memory. The frame of the first Count
     // parameters is needed only on both sides of an aggregate.
     auto *Void = Type::getVoidTy(Scratch.getContext());
@@ -315,17 +419,17 @@ public:
     // Parameters never shrink the frame, so an empty frame settles all of them.
     uint64_t All = 0;
     if (!Frame(FT->getNumParams(), All)) return false;
+    SmallVector<unsigned, 4> Memory;
     for (unsigned I = 0; All != 0 && I < FT->getNumParams(); ++I) {
       Type *Ty = FT->getParamType(I);
       if (!Ty->isAggregateType()) continue;
       uint64_t Before = 0, After = 0;
       if (!Frame(I, Before) || !Frame(I + 1, After)) return false;
       if (After <= Before) continue;
-      auto Layout = storageLayout(Ty, Scratch.getDataLayout(), Error);
-      if (!Layout) return false;
-      if (Layout->Size != 0)
-        Plans.push_back(ParamPlan{I, *Layout});
+      Memory.push_back(I);
+      if (!InMemory(I)) return false;
     }
+    SharedAnswers::get().insert(Question, Memory);
     ParameterResults[K].append(Plans.begin(), Plans.end());
     return true;
   }
@@ -1789,7 +1893,6 @@ bool normalize(Module &M, Classifier &Classify, ArrayRef<LLVMValueRef> Owned,
   }
   if (!normalizeParameters(M, Classify, ParameterOwners, Error)) return false;
   if (!splitTaggedResultLoads(M, Error)) return false;
-  copyLargeAggregates(M, Classify.target());
   // Source-owned markers are invocation-local and never enter bitcode/cache.
   for (Function &F : M) for (BasicBlock &B : F) for (Instruction &I : B)
     if (auto *Call = dyn_cast<CallBase>(&I)) {
@@ -1856,6 +1959,8 @@ extern "C" int align_normalize_return_transport(
                  ArrayRef<LLVMValueRef>(Owned, Count), Error)) {
     *ErrorOut = LLVMCreateMessage(Error.c_str()); return 1;
   }
+  // Refuses nothing, so the clone does without it.
+  copyLargeAggregates(M, TM);
   Error.clear();
   if (verifyModule(M, &Stream)) {
     *ErrorOut = LLVMCreateMessage(Error.c_str()); return 1;

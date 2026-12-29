@@ -389,6 +389,29 @@ attributes #0 = { "align.program.cleanup" }
         Ok(())
     }
 
+    /// The target's answers are shared between modules, but each module names its own types.
+    #[test]
+    fn equal_type_names_in_two_modules_keep_their_own_transport() -> Result<(), String> {
+        let tm = target()?;
+        for (fields, indirect) in [("i64", false), ("[27 x i64]", true), ("i64", false), ("[27 x i64]", true)] {
+            let ctx = Context::create();
+            let source = format!(
+                "%T = type {{ {fields} }}\n\
+                 define %T @same(%T %value) #0 {{\nentry:\n  ret %T %value\n}}\n\
+                 attributes #0 = {{ \"align.program.parameters\" }}\n"
+            );
+            let module = parse(&ctx, &source)?;
+            module.set_data_layout(&tm.get_target_data().get_data_layout());
+            module.set_triple(&tm.get_triple());
+            let owned = module.get_functions().collect::<Vec<_>>();
+            normalize(&module, &tm, &owned).map_err(|error| error.to_string())?;
+            let raw = module.print_to_string().to_string();
+            assert_eq!(raw.contains("byval(%T)"), indirect, "{raw}");
+            assert_eq!(raw.contains("sret(%T)"), indirect, "{raw}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn target_stack_aggregate_parameter_becomes_byval() -> Result<(), String> {
         let ctx = Context::create();
