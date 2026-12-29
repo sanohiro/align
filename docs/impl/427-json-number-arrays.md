@@ -12,7 +12,7 @@ takes 12; a thousand integers below 1,000 took 7.0 ns; a thousand truth values 4
 | Boundary | Rule |
 | --- | --- |
 | Text and failure | Unchanged. The bytes, the sticky failure and the count of elements read are those of a loop over single values, in any storage and under any limit. |
-| Arrays | Integers of 1, 2, 4 or 8 bytes, `bool`, `f32` and `f64`. Strings and every other tag keep the loop over single values. |
+| Arrays | Integers of 1, 2, 4 or 8 bytes, `bool`, `f32` and `f64`. Every other tag keeps the loop over single values; the strings kept it until [plan 430](430-json-string-arrays-in-one-loop.md). |
 | The kind | Chosen once for an array, not for each element. |
 | An element in place | After the first one, where the free bytes of the builder hold it: a comma and the text, stored at the end of the text with what the text is stored with. A float needs a comma, its length and the room which its text is stored with, 16 bytes on AArch64 for its block and none on the other targets ([plan 425](425-float-digits-in-one-block.md)); an integer below 10^16 needs a comma, a sign and two words, 18 bytes; a truth value needs the 8 bytes of one word, which holds its comma. |
 | Any other element | The first one, one whose bytes are not free, an integer of 17 digits or more, and a float which is no JSON number: appended as before, after its comma. This is where the builder grows and where a limit fails. |

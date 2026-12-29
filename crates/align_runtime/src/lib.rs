@@ -3793,7 +3793,11 @@ unsafe fn json_encode_object(b: &mut Builder, base: *const u8, descs: &[JsonFiel
 }
 
 #[cfg(test)]
-thread_local! { static JSON_ENCODER_VALUE_READS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) }; }
+thread_local! {
+    static JSON_ENCODER_VALUE_READS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    /// How many elements of a list were appended as single values and not written in place.
+    static JSON_LIST_SINGLES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
 
 /// Encode a single JSON value at `fp` per its descriptor `kind` (the payload-kind dispatch shared by
 /// object-field encode [`json_encode_object`] and shape-directed union encode
@@ -3942,8 +3946,8 @@ pub unsafe extern "C" fn align_rt_json_encode_union(b: *mut Builder, base: *cons
 /// Append the `count` elements of `N` bytes at `values` with a comma between them, as a loop
 /// over single values does. `write` is given an element after the first, the end of the text
 /// and the count of free bytes there: it writes a comma and the element and returns the length
-/// of both, or writes nothing and returns zero for an element which `single` has to append
-/// after its comma, as it appends the first.
+/// of both, or returns zero for an element which `single` has to append after its comma, as it
+/// appends the first. What it stored into the free bytes before it returned zero is not text.
 ///
 /// # Safety
 /// `values` must be valid for reading `count` elements, and `write` must store only into the
@@ -3989,6 +3993,8 @@ unsafe fn json_push_list<const N: usize, T: Copy>(
         }
         #[cfg(test)]
         JSON_ENCODER_VALUE_READS.with(|reads| reads.set(reads.get() + 1));
+        #[cfg(test)]
+        JSON_LIST_SINGLES.with(|singles| singles.set(singles.get() + 1));
         single(buf, value(index));
         index += 1;
     }
@@ -4099,6 +4105,70 @@ unsafe fn json_push_bools(buf: &mut BuilderBuf, values: *const u8, count: usize)
     }
 }
 
+/// The elements of an `array<str>` or `array<string>`, each a pointer and a length. A string is
+/// written in place where the free bytes hold its comma, its quotes and its text with every
+/// escape of it; on the targets which write a string in two passes, where they hold the text
+/// as it is and it has no byte to escape.
+///
+/// # Safety
+/// `values` must be valid for reading `count` such pairs, each of a text valid for reading.
+unsafe fn json_push_strings(buf: &mut BuilderBuf, values: *const u8, count: usize) {
+    // SAFETY: the caller provides `count` pairs and the text of each. A string in place has
+    // its length and three bytes free from `out`: its body has what is free but those three
+    // for its room, and ends a byte before the end of them.
+    unsafe {
+        json_push_list(
+            buf,
+            values,
+            count,
+            #[inline(always)]
+            |pair: [u8; 16]| {
+                let ptr = pair.first_chunk().map_or(0, |bytes| usize::from_le_bytes(*bytes));
+                let len = pair.last_chunk().map_or(0, |bytes| i64::from_le_bytes(*bytes));
+                safe_slice(ptr as *const u8, len)
+            },
+            #[inline(always)]
+            |text: &[u8], out, free| {
+                if free < text.len() + 3 {
+                    return 0;
+                }
+                out.cast::<[u8; 2]>().write(*b",\"");
+                let body = out.add(2);
+                #[cfg(target_arch = "aarch64")]
+                let length = match json_body_in_place(text, body, free - 3) {
+                    Ok(length) => Some(length),
+                    Err(clean) => json_escape_in_room(text, clean, body, out.add(free - 1)),
+                };
+                #[cfg(not(target_arch = "aarch64"))]
+                let length = (json_clean_prefix(text) == text.len()).then(|| {
+                    copy_text(text.as_ptr(), body, text.len());
+                    text.len()
+                });
+                length.map_or(0, |length| {
+                    body.add(length).write(b'"');
+                    length + 3
+                })
+            },
+            write_json_string,
+        );
+    }
+}
+
+/// Write `bytes` from `clean` on as the rest of the body of a JSON string which begins at `body`
+/// ([`json_escape_from`]), and return the length of the body, or `None` where it does not end
+/// at or before `end`.
+///
+/// # Safety
+/// `clean <= bytes.len()`, the first `clean` bytes are written at `body`, and `bytes.len()` bytes
+/// are writable from `body` and end at or before `end`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline(never)]
+unsafe fn json_escape_in_room(bytes: &[u8], clean: usize, body: *mut u8, end: *mut u8) -> Option<usize> {
+    // SAFETY: the caller provides the room, and nothing is written after it without more.
+    unsafe { json_escape_from(bytes, clean, body.add(clean), end, |_, _| None).map(|out| out.addr() - body.addr()) }
+}
+
 /// Encode a `{ptr,count}` owned scalar array at `slot` as a JSON array `[e0,e1,…]` (JSON completeness
 /// T1b). An element renders exactly like a scalar *field* of the same type: an integer, a float
 /// and a truth value through the loop of its kind ([`json_push_list`]), a string and every other
@@ -4133,12 +4203,13 @@ unsafe fn json_encode_scalar_array_at(b: &mut Builder, slot: *const u8, elem_kin
     }
     if !ptr.is_null() {
         let count = usize::try_from(len).unwrap_or(0);
-        // The numbers and the truth values are written in a loop of their own.
+        // The numbers, the truth values and the strings are written in a loop of their own.
         unsafe {
             match (elem_kind, elem_width, elem_signed) {
                 (2, 8, _) => json_push_floats(&mut b.buf, ptr, count, f64::from_le_bytes, f64::is_finite, json_push_f64),
                 (2, 4, _) => json_push_floats(&mut b.buf, ptr, count, f32::from_le_bytes, f32::is_finite, json_push_f32),
                 (1, 1, _) => json_push_bools(&mut b.buf, ptr, count),
+                (3 | 8, 16, _) => json_push_strings(&mut b.buf, ptr, count),
                 (0, 8, true) => json_push_integers::<8, true>(&mut b.buf, ptr, count),
                 (0, 8, false) => json_push_integers::<8, false>(&mut b.buf, ptr, count),
                 (0, 4, true) => json_push_integers::<4, true>(&mut b.buf, ptr, count),
@@ -4516,11 +4587,7 @@ fn write_json_string(buf: &mut BuilderBuf, bytes: &[u8]) {
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
-        // The AVX2 writer reads twice as much at a time and finds the bytes itself.
-        #[cfg(target_arch = "x86_64")]
-        let clean = if bytes.len() >= JSON_ESCAPE_SIMD_MIN && is_x86_feature_detected!("avx2") { 0 } else { json_clean_blocks(bytes) };
-        #[cfg(not(target_arch = "x86_64"))]
-        let clean = json_clean_blocks(bytes);
+        let clean = json_clean_prefix(bytes);
         if clean == bytes.len() {
             buf.append_framed(*b"\"", bytes, *b"\"", 3);
             return;
@@ -4529,6 +4596,19 @@ fn write_json_string(buf: &mut BuilderBuf, bytes: &[u8]) {
         write_json_str_body(buf, bytes, clean);
         buf.push(b'"');
     }
+}
+
+/// How many bytes from the beginning are known to hold none to escape: all of them, whole
+/// blocks, or none where the writer of the text finds them faster itself.
+#[cfg(not(target_arch = "aarch64"))]
+#[inline(always)]
+fn json_clean_prefix(bytes: &[u8]) -> usize {
+    // The AVX2 writer reads twice as much at a time and finds the bytes itself.
+    #[cfg(target_arch = "x86_64")]
+    if bytes.len() >= JSON_ESCAPE_SIMD_MIN && is_x86_feature_detected!("avx2") {
+        return 0;
+    }
+    json_clean_blocks(bytes)
 }
 
 /// How many bytes from the beginning hold none to escape: all of them, or whole blocks.

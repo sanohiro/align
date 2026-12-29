@@ -581,9 +581,15 @@ struct Scalars {
     single: Box<dyn Fn(&mut BuilderBuf, &[u8])>,
     /// The text of an element, where it has one.
     text: Box<dyn Fn(&[u8]) -> Option<String>>,
+    /// What the elements point to, which lives as long as they do.
+    _keep: Vec<Vec<u8>>,
+    /// For the strings: whether an element after the first is of those which are written in
+    /// place where they fit.
+    in_place: Option<Box<dyn Fn(&[u8]) -> bool>>,
 }
 
-/// The arrays of plan 427: every width of integer, the truth values and the floats.
+/// The arrays of plans 427 and 430: every width of integer, the truth values, the floats and
+/// the strings.
 fn scalar_arrays() -> Vec<Scalars> {
     fn wide<const N: usize>(element: &[u8]) -> [u8; N] {
         element.try_into().unwrap_or([0; N])
@@ -623,6 +629,8 @@ fn scalar_arrays() -> Vec<Scalars> {
                     if signed { builder_push_i64(buf, (raw << shift).cast_signed() >> shift) } else { builder_push_u64(buf, raw) }
                 }),
                 text: Box::new(text),
+                _keep: Vec::new(),
+                in_place: None,
             });
         }
     }
@@ -633,6 +641,8 @@ fn scalar_arrays() -> Vec<Scalars> {
         bytes: vec![1, 0, 0, 1, 1, 1, 0, 2, 0xff, 0, 0, 1, 0],
         single: Box::new(|buf, element| buf.extend_from_slice(if element[0] != 0 { b"true" } else { b"false" })),
         text: Box::new(|element| Some(if element[0] != 0 { "true" } else { "false" }.into())),
+        _keep: Vec::new(),
+        in_place: None,
     });
     let canonical = |text: String| if text.contains(['.', 'n', 'N']) { Some(text) } else { Some(text + ".0") };
     let doubles = [
@@ -647,6 +657,8 @@ fn scalar_arrays() -> Vec<Scalars> {
         bytes: values.iter().flat_map(|value| value.to_le_bytes()).collect(),
         single: Box::new(|buf, element| json_push_f64(buf, f64::from_le_bytes(wide(element)))),
         text: Box::new(move |element| Some(f64::from_le_bytes(wide(element))).filter(|value| value.is_finite()).and_then(|value| canonical(value.to_string()))),
+        _keep: Vec::new(),
+        in_place: None,
     };
     let single = |name: &str, values: &[f32]| Scalars {
         name: name.into(),
@@ -655,6 +667,8 @@ fn scalar_arrays() -> Vec<Scalars> {
         bytes: values.iter().flat_map(|value| value.to_le_bytes()).collect(),
         single: Box::new(|buf, element| json_push_f32(buf, f32::from_le_bytes(wide(element)))),
         text: Box::new(move |element| Some(f32::from_le_bytes(wide(element))).filter(|value| value.is_finite()).and_then(|value| canonical(value.to_string()))),
+        _keep: Vec::new(),
+        in_place: None,
     };
     arrays.push(double("f64", &doubles));
     arrays.push(single("f32", &singles));
@@ -664,12 +678,60 @@ fn scalar_arrays() -> Vec<Scalars> {
     arrays.push(double("f64 before an infinity", &[0.25, f64::NEG_INFINITY]));
     arrays.push(single("f32 with a NaN", &[1.5, 2.0, 0.1, f32::NAN, 3.0]));
     arrays.push(single("f32 with an infinity", &[1.5, f32::NEG_INFINITY]));
+    // Strings, each a pointer and a length, with their JSON text: none, short ones, whole
+    // blocks, and bytes to escape at the beginning, in a later block and at the end.
+    const TEXTS: [(&str, &str); 20] = [
+        ("\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"", r#""\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"""#),
+        ("tab\tand\u{1b}escape in one block", r#""tab\tand\u001bescape in one block""#),
+        ("\n", r#""\n""#),
+        ("{\"name\":\"value\",\"list\":[1,2,3],\"text\":\"a\\nb\"}", r#""{\"name\":\"value\",\"list\":[1,2,3],\"text\":\"a\\nb\"}""#),
+        ("\u{0}\u{1f}\u{7f}", "\"\\u0000\\u001f\u{7f}\""),
+        ("fifteen bytes \"\n", r#""fifteen bytes \"\n""#),
+        ("alpha", r#""alpha""#),
+        ("", r#""""#),
+        ("a \"quoted\" word", r#""a \"quoted\" word""#),
+        ("x", r#""x""#),
+        ("a line\nand another", r#""a line\nand another""#),
+        ("exactly sixteen!", r#""exactly sixteen!""#),
+        ("back\\slash", r#""back\\slash""#),
+        ("a longer string of text, which is more than two blocks long", r#""a longer string of text, which is more than two blocks long""#),
+        ("\u{1}", r#""\u0001""#),
+        ("seventeen bytes!!", r#""seventeen bytes!!""#),
+        ("a quote at the end of a text of more than a block \"", r#""a quote at the end of a text of more than a block \"""#),
+        ("\ta tab first", r#""\ta tab first""#),
+        ("\u{65e5}\u{672c}\u{8a9e}", "\"\u{65e5}\u{672c}\u{8a9e}\""),
+        ("last", r#""last""#),
+    ];
+    // AArch64 writes every string in place; the other targets one in which the look before the
+    // copy finds no byte to escape.
+    #[cfg(target_arch = "aarch64")]
+    let clean = |_: &[u8]| true;
+    #[cfg(not(target_arch = "aarch64"))]
+    let clean = |text: &[u8]| json_clean_prefix(text) == text.len();
+    for (name, kind) in [("str", 3), ("string", 8)] {
+        let keep: Vec<Vec<u8>> = TEXTS.iter().map(|(text, _)| text.as_bytes().to_vec()).collect();
+        let pair = |element: &[u8]| {
+            let [ptr, len]: [[u8; 8]; 2] = [wide(&element[..8]), wide(&element[8..])];
+            unsafe { safe_slice(usize::from_le_bytes(ptr) as *const u8, i64::from_le_bytes(len)) }
+        };
+        arrays.push(Scalars {
+            name: name.into(),
+            tag: kind << 8 | 16,
+            width: 16,
+            bytes: keep.iter().flat_map(|text| [(text.as_ptr().addr() as u64).to_le_bytes(), (text.len() as u64).to_le_bytes()].concat()).collect(),
+            single: Box::new(move |buf, element| write_json_string(buf, pair(element))),
+            text: Box::new(move |element| TEXTS.iter().find(|(text, _)| text.as_bytes() == pair(element)).map(|(_, json)| (*json).to_string())),
+            _keep: keep,
+            in_place: Some(Box::new(move |element| clean(pair(element)))),
+        });
+    }
     arrays
 }
 
-/// Plan 427: an array of numbers or of truth values is the text and the state which a loop over
-/// single values leaves, in any storage and under any limit: the same bytes, the same failure
-/// and as many elements read. Nothing is written after the storage or the limit.
+/// Plans 427 and 430: an array of numbers, of truth values or of strings is the text and the
+/// state which a loop over single values leaves, in any storage and under any limit: the same
+/// bytes, the same failure and as many elements read. Nothing is written after the storage or
+/// the limit.
 #[test]
 fn json_scalar_array_is_a_loop_over_single_values() {
     /// Storage for the longest array here, which holds the longest texts of a float.
@@ -704,6 +766,7 @@ fn json_scalar_array_is_a_loop_over_single_values() {
         reads
     };
     let encode = |b: *mut Builder, array: &Scalars, count: usize| {
+        JSON_LIST_SINGLES.with(|singles| singles.set(0));
         JSON_ENCODER_VALUE_READS.with(|reads| reads.set(0));
         unsafe { align_rt_json_encode_scalar_array(b, array.bytes.as_ptr(), size(count), array.tag) };
         JSON_ENCODER_VALUE_READS.with(core::cell::Cell::get)
@@ -730,8 +793,35 @@ fn json_scalar_array_is_a_loop_over_single_values() {
                 one_at_a_time(&mut all, &array, count);
                 all.len() + 2
             };
-            // The most free bytes an element in place asks for, on any target.
-            let room = FLOAT_TEXT_ROOM.max(DECIMAL_WORDS_ROOM);
+            // The elements which are appended as single values under `limit`, in storage which
+            // holds it: the first, and after its comma one of a kind which is not written in
+            // place, or one which does not fit, where the text fails.
+            let singles_under = |limit: usize, in_place: &dyn Fn(&[u8]) -> bool, texts: &[String]| {
+                // The text begins with `<[`.
+                let Some(mut free) = limit.checked_sub(2) else { return 0 };
+                let mut singles = 0;
+                for (index, (element, text)) in array.bytes.chunks_exact(array.width).zip(texts).enumerate() {
+                    if index != 0 {
+                        if in_place(element) && free > text.len() {
+                            free -= text.len() + 1;
+                            continue;
+                        }
+                        if free == 0 {
+                            break;
+                        }
+                        free -= 1;
+                    }
+                    singles += 1;
+                    if text.len() > free {
+                        break;
+                    }
+                    free -= text.len();
+                }
+                singles
+            };
+            // The most free bytes an element in place asks for besides its text, on any target:
+            // a string those of its comma, its quotes and the two stores of a block of it.
+            let room = FLOAT_TEXT_ROOM.max(DECIMAL_WORDS_ROOM).max(3 + 32);
             assert!(total + room + 2 <= LONG, "{name} {count}");
             // Without a limit: from storage of every size, where the text moves out of it at
             // every place.
@@ -763,6 +853,9 @@ fn json_scalar_array_is_a_loop_over_single_values() {
                         align_rt_builder_write_char(b, u32::from(b'<'));
                         let reads = one_at_a_time(&mut (*expected).buf, &array, count);
                         assert_eq!(encode(b, &array, count), reads, "{name} {count} under {limit} in {storage}");
+                        if let (LONG, Some(in_place), Some(texts)) = (storage, &array.in_place, &texts) {
+                            assert_eq!(JSON_LIST_SINGLES.with(core::cell::Cell::get), singles_under(limit, in_place, texts), "{name} {count} under {limit}: elements in place");
+                        }
                         assert_eq!((*b).buf.as_slice(), (*expected).buf.as_slice(), "{name} {count} under {limit} in {storage}");
                         assert_eq!((*b).buf.failed_limit(), (*expected).buf.failed_limit(), "{name} {count} under {limit} in {storage}");
                         let kept = storage.min(limit);
