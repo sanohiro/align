@@ -6,7 +6,6 @@ use core::ffi::{c_int, c_uint, c_void};
 unsafe extern "C" {
     fn EVP_MD_CTX_new() -> *mut c_void;
     fn EVP_MD_CTX_free(context: *mut c_void);
-    fn EVP_sha256() -> *const c_void;
     fn EVP_DigestInit_ex(context: *mut c_void, kind: *const c_void, engine: *mut c_void) -> c_int;
     fn EVP_DigestUpdate(context: *mut c_void, data: *const c_void, len: usize) -> c_int;
     fn EVP_DigestFinal_ex(context: *mut c_void, output: *mut u8, len: *mut c_uint) -> c_int;
@@ -71,8 +70,9 @@ fn create_digest() -> Result<Box<Digest>, &'static str> {
     if FAIL_PROVIDER.with(core::cell::Cell::get) {
         return Err("crypto.digest: initialization failed");
     }
-    // SAFETY: context is live and exclusively owned; EVP_sha256 is the fixed algorithm descriptor.
-    if unsafe { EVP_DigestInit_ex(context, EVP_sha256(), core::ptr::null_mut()) } != 1 {
+    // SAFETY: context is live and exclusively owned; the shared algorithm is null or live.
+    let kind = crate::sha256_engine();
+    if kind.is_null() || unsafe { EVP_DigestInit_ex(context, kind, core::ptr::null_mut()) } != 1 {
         drop(digest);
         return Err("crypto.digest: initialization failed");
     }

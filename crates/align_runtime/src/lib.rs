@@ -20764,38 +20764,82 @@ pub unsafe extern "C" fn align_rt_crypto_random(b: *mut Buffer) {
 // ---------------------------------------------------------------------------------------------
 // std.crypto — sha1 / sha256 / sha512 via OpenSSL libcrypto (EVP). The keystone-library
 // strategy (crypto.md): reuse the existing engine rather than self-host a hash. All three
-// digests share one wrapper over the EVP one-shot digest `EVP_Q_digest` (OpenSSL >= 3.0), which
-// fetches the algorithm by name and hashes the whole input in a single call — no `EVP_MD_CTX`
-// lifecycle to leak. The driver always links `-lcrypto` (crypto.md: a universal system lib in the
+// digests share one wrapper over the EVP one-shot digest `EVP_Digest`, which hashes the whole
+// input in a single call — no `EVP_MD_CTX` lifecycle to leak. Each algorithm is fetched by name
+// once per process (OpenSSL >= 3.0). The driver always links `-lcrypto` (crypto.md: a universal system lib in the
 // `-lz`/`-lzstd` always-link class). A digest failure here has no valid-input case (hashing any
 // byte string succeeds) — an `rc != 1` is an engine/programming error and **aborts** (the
 // total-or-abort class, like `rand.sample`'s bounds check), never a silent wrong digest.
 // ---------------------------------------------------------------------------------------------
 
 /// Longest EVP digest (`EVP_MAX_MD_SIZE` in `openssl/evp.h` — SHA-512's 64 bytes). The output
-/// buffer is sized to this so `EVP_Q_digest` can never overrun it, whatever algorithm is named.
+/// buffer is sized to this so `EVP_Digest` can never overrun it, whatever algorithm is named.
 const EVP_MAX_MD_SIZE: usize = 64;
 
 #[link(name = "crypto")]
 unsafe extern "C" {
-    /// `EVP_Q_digest(libctx, name, propq, data, datalen, md, mdlen)` — one-shot message digest
-    /// (OpenSSL >= 3.0). Fetches the digest named `name` (e.g. `"SHA256"`), hashes `datalen` bytes
-    /// at `data`, writes the digest to `md` and its length to `*mdlen`. Returns `1` on success, `0`
-    /// on failure. `libctx`/`propq` are null for the default library context / no property query.
-    fn EVP_Q_digest(
-        libctx: *mut c_void,
-        name: *const c_char,
-        propq: *const c_char,
+    /// `EVP_MD_fetch(libctx, algorithm, properties)` — fetch a digest implementation by name
+    /// (`"SHA256"`). Null `libctx`/`properties` are the default context and no property query.
+    fn EVP_MD_fetch(libctx: *mut c_void, algorithm: *const c_char, properties: *const c_char) -> *mut c_void;
+    /// Free an `EVP_MD*` from [`EVP_MD_fetch`]. A null argument is a no-op.
+    fn EVP_MD_free(md: *mut c_void);
+    /// `EVP_Digest(data, count, md, size, type, impl)` — one-shot message digest. Writes the digest
+    /// to `md` and its length to `*size`. Returns `1` on success, `0` on failure.
+    fn EVP_Digest(
         data: *const c_void,
-        datalen: usize,
+        count: usize,
         md: *mut u8,
-        mdlen: *mut usize,
+        size: *mut c_uint,
+        kind: *const c_void,
+        engine: *mut c_void,
     ) -> c_int;
 }
 
-/// Shared one-shot EVP digest, param-swapped by `name` (`c"SHA1"` / `c"SHA256"` / `c"SHA512"`) and its expected
+/// An OpenSSL object which the process makes once and then only reads. Looking an algorithm up by
+/// name costs more than hashing a short input. The object lives until the process ends; OpenSSL
+/// counts the references its contexts take.
+struct Engine(core::sync::atomic::AtomicPtr<c_void>);
+
+impl Engine {
+    const fn new() -> Self {
+        Self(core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()))
+    }
+
+    /// The object, or null when `make` fails. A failure is not kept.
+    fn get(&self, make: impl FnOnce() -> *mut c_void, free: unsafe extern "C" fn(*mut c_void)) -> *mut c_void {
+        let ready = self.0.load(core::sync::atomic::Ordering::Acquire);
+        if !ready.is_null() {
+            return ready;
+        }
+        let made = make();
+        if made.is_null() {
+            return made;
+        }
+        use core::sync::atomic::Ordering::{AcqRel, Acquire};
+        match self.0.compare_exchange(core::ptr::null_mut(), made, AcqRel, Acquire) {
+            Ok(_) => made,
+            Err(first) => {
+                // Another thread published its object first.
+                unsafe { free(made) };
+                first
+            }
+        }
+    }
+}
+
+/// The SHA-256 implementation shared by the one-shot and incremental digests.
+fn sha256_engine() -> *mut c_void {
+    static ENGINE: Engine = Engine::new();
+    digest_engine(&ENGINE, c"SHA256")
+}
+
+fn digest_engine(engine: &Engine, name: &core::ffi::CStr) -> *mut c_void {
+    engine.get(|| unsafe { EVP_MD_fetch(core::ptr::null_mut(), name.as_ptr(), core::ptr::null()) }, EVP_MD_free)
+}
+
+/// Shared one-shot EVP digest, param-swapped by its fetched `kind` and its expected
 /// output length `expect_len` (20 / 32 / 64). Views the `{data_ptr, data_len}` byte argument (null /
-/// empty tolerated — the empty input is a valid, well-known hash), runs `EVP_Q_digest` into a stack
+/// empty tolerated — the empty input is a valid, well-known hash), runs `EVP_Digest` into a stack
 /// buffer, then copies the digest into a freshly heap-allocated owned `array<u8>` `{ptr, len}` (the
 /// caller's bound local `Drop`-frees it via `align_rt_free`, like `rand.sample`'s array).
 ///
@@ -20805,32 +20849,35 @@ unsafe extern "C" {
 ///
 /// # Safety
 /// `data_ptr`/`data_len` must be a valid `{ptr,len}` byte view (or null with a non-positive length);
-/// `name` must be a NUL-terminated OpenSSL digest name and `expect_len <= EVP_MAX_MD_SIZE`.
-unsafe fn crypto_digest(name: &core::ffi::CStr, expect_len: usize, data_ptr: *const u8, data_len: i64) -> AlignStr {
+/// `kind` must be null or a live fetched `EVP_MD` and `expect_len <= EVP_MAX_MD_SIZE`.
+unsafe fn crypto_digest(kind: *mut c_void, expect_len: usize, data_ptr: *const u8, data_len: i64) -> AlignStr {
     // `bytes_view` clamps null / out-of-range (32-bit) / negative to an empty slice — never
     // `from_raw_parts(null, 0)`, and its length is already a `usize` (no `as usize` truncation).
     let data = unsafe { bytes_view(data_ptr, data_len) };
     let mut md = [0u8; EVP_MAX_MD_SIZE];
-    let mut mdlen: usize = 0;
-    // An empty slice's `as_ptr()` is a non-null aligned dangling pointer; `datalen == 0` means
+    let mut mdlen: c_uint = 0;
+    // An empty slice's `as_ptr()` is a non-null aligned dangling pointer; `count == 0` means
     // OpenSSL never reads it, so the empty-input hash is well-defined.
-    let rc = unsafe {
-        EVP_Q_digest(
-            core::ptr::null_mut(),
-            name.as_ptr(),
-            core::ptr::null(),
-            data.as_ptr() as *const c_void,
-            data.len(),
-            md.as_mut_ptr(),
-            &mut mdlen,
-        )
+    let rc = if kind.is_null() {
+        0
+    } else {
+        unsafe {
+            EVP_Digest(
+                data.as_ptr() as *const c_void,
+                data.len(),
+                md.as_mut_ptr(),
+                &mut mdlen,
+                kind,
+                core::ptr::null_mut(),
+            )
+        }
     };
     if rc != 1 {
         panic_abort("crypto: EVP digest failed");
     }
     // Defensive: the digest length must be exactly what the caller's `array<u8>` type promises, so a
     // wrong-length digest can never underfill / over-read the allocation below.
-    if mdlen != expect_len {
+    if usize::try_from(mdlen) != Ok(expect_len) {
         panic_abort("crypto: EVP digest returned an unexpected length");
     }
     // Copy the digest into a fresh owned heap array (`expect_len > 0` -> non-null, or aborts on OOM).
@@ -20844,7 +20891,8 @@ unsafe fn crypto_digest(name: &core::ffi::CStr, expect_len: usize, data_ptr: *co
 /// data_ptr/data_len must describe a valid byte view, as for the other EVP digest operations.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_crypto_sha1(data_ptr: *const u8, data_len: i64) -> AlignStr {
-    unsafe { crypto_digest(c"SHA1",20,data_ptr,data_len) }
+    static ENGINE: Engine = Engine::new();
+    unsafe { crypto_digest(digest_engine(&ENGINE, c"SHA1"), 20, data_ptr, data_len) }
 }
 
 /// `crypto.sha256(data)` — the 32-byte SHA-256 digest of the byte view `data`, as an owned
@@ -20854,7 +20902,7 @@ pub unsafe extern "C" fn align_rt_crypto_sha1(data_ptr: *const u8, data_len: i64
 /// `data_ptr`/`data_len` must be a valid `{ptr,len}` byte view (or null with a non-positive length).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_crypto_sha256(data_ptr: *const u8, data_len: i64) -> AlignStr {
-    unsafe { crypto_digest(c"SHA256", 32, data_ptr, data_len) }
+    unsafe { crypto_digest(sha256_engine(), 32, data_ptr, data_len) }
 }
 
 /// `crypto.sha512(data)` — the 64-byte SHA-512 digest of the byte view `data`, as an owned
@@ -20864,38 +20912,36 @@ pub unsafe extern "C" fn align_rt_crypto_sha256(data_ptr: *const u8, data_len: i
 /// `data_ptr`/`data_len` must be a valid `{ptr,len}` byte view (or null with a non-positive length).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_crypto_sha512(data_ptr: *const u8, data_len: i64) -> AlignStr {
-    unsafe { crypto_digest(c"SHA512", 64, data_ptr, data_len) }
+    static ENGINE: Engine = Engine::new();
+    unsafe { crypto_digest(digest_engine(&ENGINE, c"SHA512"), 64, data_ptr, data_len) }
 }
 
 // ---------------------------------------------------------------------------------------------
 // std.crypto (M11 Slice 3) — hmac_sha256 + hkdf_sha256 via OpenSSL libcrypto. The same
 // keystone-library strategy (crypto.md P5): borrow the constant-time-audited engine, own the
-// output. HMAC uses the EVP one-shot convenience `EVP_Q_mac` (OpenSSL >= 3.0 — no `EVP_MAC_CTX`
-// lifecycle to leak). HKDF uses the `EVP_KDF` provider path (`EVP_KDF_fetch("HKDF")` + an
-// `OSSL_PARAM` array; OpenSSL >= 3.0), which the crypto.md engine decision (>= 3.2 floor) covers.
+// output. HMAC copies one `EVP_MAC_CTX` made per process (OpenSSL >= 3.0). HKDF uses the `EVP_KDF`
+// provider path (`EVP_KDF_fetch("HKDF")` + an `OSSL_PARAM` array; OpenSSL >= 3.0), which the
+// crypto.md engine decision (>= 3.2 floor) covers.
 // ---------------------------------------------------------------------------------------------
 
 #[link(name = "crypto")]
 unsafe extern "C" {
-    /// `EVP_Q_mac(libctx, name, propq, subalg, params, key, keylen, data, datalen, out, outsize,
-    /// outlen)` — one-shot MAC (OpenSSL >= 3.0). `name` selects the MAC (`"HMAC"`); `subalg` selects
-    /// its sub-algorithm (the digest, `"SHA256"`). Writes the tag to `out` (capacity `outsize`) and
-    /// its length to `*outlen`. Returns the `out` pointer on success, `NULL` on failure. `libctx`/
-    /// `propq`/`params` are null for the default context / no property query / no extra params.
-    fn EVP_Q_mac(
-        libctx: *mut c_void,
-        name: *const c_char,
-        propq: *const c_char,
-        subalg: *const c_char,
-        params: *const OsslParam,
-        key: *const c_void,
-        keylen: usize,
-        data: *const u8,
-        datalen: usize,
-        out: *mut u8,
-        outsize: usize,
-        outlen: *mut usize,
-    ) -> *mut u8;
+    /// `EVP_MAC_fetch(libctx, algorithm, properties)` — fetch a MAC implementation by name
+    /// (`"HMAC"`). `NULL` on failure.
+    fn EVP_MAC_fetch(libctx: *mut c_void, algorithm: *const c_char, properties: *const c_char) -> *mut c_void;
+    /// Free an `EVP_MAC*`; a context keeps its own reference. A null argument is a no-op.
+    fn EVP_MAC_free(mac: *mut c_void);
+    /// `EVP_MAC_CTX_new(mac)` — a context without a key. `NULL` on failure.
+    fn EVP_MAC_CTX_new(mac: *mut c_void) -> *mut c_void;
+    /// Copy a context. `NULL` on failure.
+    fn EVP_MAC_CTX_dup(ctx: *const c_void) -> *mut c_void;
+    /// Free an `EVP_MAC_CTX*` and wipe the key it holds. A null argument is a no-op.
+    fn EVP_MAC_CTX_free(ctx: *mut c_void);
+    /// Set the parameters and the key. A null `key` keeps the present one, so it is never null here.
+    fn EVP_MAC_init(ctx: *mut c_void, key: *const u8, keylen: usize, params: *const OsslParam) -> c_int;
+    fn EVP_MAC_update(ctx: *mut c_void, data: *const u8, datalen: usize) -> c_int;
+    /// Write the tag to `out` (capacity `outsize`) and its length to `*outl`.
+    fn EVP_MAC_final(ctx: *mut c_void, out: *mut u8, outl: *mut usize, outsize: usize) -> c_int;
 
     /// `EVP_KDF_fetch(libctx, algorithm, properties)` — fetch a KDF implementation by name
     /// (`"HKDF"`). Returns a fetched `EVP_KDF*` (freed with [`EVP_KDF_free`]) or `NULL` on failure.
@@ -20985,10 +21031,33 @@ impl OsslParam {
     }
 }
 
+/// A context for HMAC-SHA-256 with an empty key. It is only copied, and each copy gets its own key,
+/// so it never holds a secret.
+fn hmac_sha256_engine() -> *mut c_void {
+    static ENGINE: Engine = Engine::new();
+    ENGINE.get(
+        || unsafe {
+            let mac = EVP_MAC_fetch(core::ptr::null_mut(), c"HMAC".as_ptr(), core::ptr::null());
+            if mac.is_null() {
+                return mac;
+            }
+            let ctx = EVP_MAC_CTX_new(mac);
+            EVP_MAC_free(mac);
+            let params = [OsslParam::utf8(c"digest", c"SHA256"), OsslParam::end()];
+            if !ctx.is_null() && EVP_MAC_init(ctx, b"".as_ptr(), 0, params.as_ptr()) != 1 {
+                EVP_MAC_CTX_free(ctx);
+                return core::ptr::null_mut();
+            }
+            ctx
+        },
+        EVP_MAC_CTX_free,
+    )
+}
+
 /// `crypto.hmac_sha256(key, data)` — the 32-byte HMAC-SHA-256 tag of the byte view `data` under
 /// `key`, as an owned `array<u8>` `{ptr,len}` (the `crypto.sha256` return shape; the bound local
-/// `Drop`-frees it). Empty `key` and empty `data` are both valid HMAC inputs. Wraps the EVP one-shot
-/// `EVP_Q_mac`. HMAC has no invalid-input case, so a NULL return (engine/programming error) or a tag
+/// `Drop`-frees it). Empty `key` and empty `data` are both valid HMAC inputs. Wraps `EVP_MAC`.
+/// HMAC has no invalid-input case, so a failure (engine/programming error) or a tag
 /// length != 32 **aborts** (the total-or-abort class, like `crypto.sha256`), never a silent wrong tag.
 ///
 /// # Safety
@@ -21007,23 +21076,18 @@ pub unsafe extern "C" fn align_rt_crypto_hmac_sha256(
     let data = unsafe { bytes_view(data_ptr, data_len) };
     let mut tag = [0u8; 32];
     let mut taglen: usize = 0;
-    let r = unsafe {
-        EVP_Q_mac(
-            core::ptr::null_mut(),
-            c"HMAC".as_ptr(),
-            core::ptr::null(),
-            c"SHA256".as_ptr(),
-            core::ptr::null(),
-            key.as_ptr() as *const c_void,
-            key.len(),
-            data.as_ptr(),
-            data.len(),
-            tag.as_mut_ptr(),
-            tag.len(),
-            &mut taglen,
-        )
+    // The slices are never null, also when empty, so `EVP_MAC_init` always takes the key.
+    let done = unsafe {
+        let template = hmac_sha256_engine();
+        let ctx = if template.is_null() { template } else { EVP_MAC_CTX_dup(template) };
+        let done = !ctx.is_null()
+            && EVP_MAC_init(ctx, key.as_ptr(), key.len(), core::ptr::null()) == 1
+            && EVP_MAC_update(ctx, data.as_ptr(), data.len()) == 1
+            && EVP_MAC_final(ctx, tag.as_mut_ptr(), &mut taglen, tag.len()) == 1;
+        EVP_MAC_CTX_free(ctx);
+        done
     };
-    if r.is_null() {
+    if !done {
         panic_abort("crypto: HMAC-SHA256 failed");
     }
     // Defensive: HMAC-SHA-256 is always 32 bytes; a mismatch would underfill the `array<u8>` the
@@ -21036,6 +21100,10 @@ pub unsafe extern "C" fn align_rt_crypto_hmac_sha256(
     AlignStr { ptr: out as *const u8, len: 32 }
 }
 
+fn kdf_engine(engine: &Engine, name: &core::ffi::CStr) -> *mut c_void {
+    engine.get(|| unsafe { EVP_KDF_fetch(core::ptr::null_mut(), name.as_ptr(), core::ptr::null()) }, EVP_KDF_free)
+}
+
 /// RFC 5869 `L` limit for HKDF-SHA-256: `255 * HashLen` = `255 * 32` = 8160 bytes. A requested output
 /// length above this is a caller error (`Error.Invalid`), rejected before any engine call.
 const HKDF_SHA256_MAX_LEN: i64 = 255 * 32;
@@ -21043,7 +21111,7 @@ const HKDF_SHA256_MAX_LEN: i64 = 255 * 32;
 /// Derive `len` bytes with HKDF-SHA-256 over `salt` / `ikm` / `info` (default extract-and-expand
 /// mode). Public param validation first (`len` in `1..=8160`), then the `EVP_KDF` provider path:
 /// `fetch("HKDF")` → `CTX_new` → `derive` with an `OSSL_PARAM` array (digest `"SHA256"`, `key` = ikm,
-/// `salt`, `info`). Frees the KDF + ctx on **every** path. Error split (crypto.md error policy):
+/// `salt`, `info`). Frees the ctx on **every** path. Error split (crypto.md error policy):
 /// - a genuine **engine** failure (`fetch` / `CTX_new` null, or the output allocation) → [`AL_CODE`];
 /// - a **param** rejection at `derive` (bad/rejected caller inputs) → [`AL_INVALID`].
 ///
@@ -21069,14 +21137,14 @@ fn hkdf_sha256_derive(salt: &[u8], ikm: &[u8], info: &[u8], len: i64) -> Result<
         OsslParam::end(),
     ];
 
-    let kdf = unsafe { EVP_KDF_fetch(core::ptr::null_mut(), c"HKDF".as_ptr(), core::ptr::null()) };
+    static ENGINE: Engine = Engine::new();
+    let kdf = kdf_engine(&ENGINE, c"HKDF");
     if kdf.is_null() {
         // The HKDF provider is unavailable — a genuine engine failure, not a caller error.
         return Err(AL_CODE);
     }
     let ctx = unsafe { EVP_KDF_CTX_new(kdf) };
     if ctx.is_null() {
-        unsafe { EVP_KDF_free(kdf) };
         return Err(AL_CODE);
     }
     // Own the exact-length output buffer via a fallible reserve (never `vec![0; len]`, which aborts
@@ -21084,14 +21152,12 @@ fn hkdf_sha256_derive(salt: &[u8], ikm: &[u8], info: &[u8], len: i64) -> Result<
     let mut buf: Vec<u8> = Vec::new();
     if buf.try_reserve_exact(out_len).is_err() {
         unsafe { EVP_KDF_CTX_free(ctx) };
-        unsafe { EVP_KDF_free(kdf) };
         return Err(AL_CODE);
     }
     buf.resize(out_len, 0);
     let rc = unsafe { EVP_KDF_derive(ctx, buf.as_mut_ptr(), out_len, params.as_ptr()) };
     // Free on every path (success and failure) — no leak.
     unsafe { EVP_KDF_CTX_free(ctx) };
-    unsafe { EVP_KDF_free(kdf) };
     if rc != 1 {
         // The engine rejected the (public-length-validated) params — a caller-input error.
         return Err(AL_INVALID);
@@ -21205,6 +21271,18 @@ unsafe extern "C" {
     fn OPENSSL_cleanse(ptr: *mut c_void, len: usize);
 }
 
+/// The process-wide slot of an AEAD cipher and its OpenSSL name.
+type AeadCipher = (&'static Engine, &'static core::ffi::CStr);
+
+static AES_256_GCM_ENGINE: Engine = Engine::new();
+static CHACHA20_POLY1305_ENGINE: Engine = Engine::new();
+const AES_256_GCM: AeadCipher = (&AES_256_GCM_ENGINE, c"AES-256-GCM");
+const CHACHA20_POLY1305: AeadCipher = (&CHACHA20_POLY1305_ENGINE, c"ChaCha20-Poly1305");
+
+fn cipher_engine(engine: &Engine, name: &core::ffi::CStr) -> *mut c_void {
+    engine.get(|| unsafe { EVP_CIPHER_fetch(core::ptr::null_mut(), name.as_ptr(), core::ptr::null()) }, EVP_CIPHER_free)
+}
+
 /// The engine steps of a seal, run with a live `ctx`/`cipher` — init, feed AAD, encrypt the whole
 /// plaintext into `out[..pt.len()]`, finalize, and append the 16-byte tag at `out[pt.len()..]`.
 /// Returns `true` only if every step succeeded and the stream AEAD produced exactly plaintext-length
@@ -21263,11 +21341,11 @@ unsafe fn aead_seal_run(
 }
 
 /// Seal (authenticated-encrypt) `pt` under `key`/`nonce` with associated data `aad`, param-swapped by
-/// the fetched `cipher_name`. Public validation first (P1): `key` == 32, `nonce` == 12, and `pt`/`aad`
+/// its cipher. Public validation first (P1): `key` == 32, `nonce` == 12, and `pt`/`aad`
 /// within the 1 GiB cap → else `Error.Invalid` (`AL_INVALID`) before any engine call. Then fetch the
-/// cipher, encrypt, and return the owned `ciphertext || tag` buffer. Frees the ctx + cipher on EVERY
+/// cipher, encrypt, and return the owned `ciphertext || tag` buffer. Frees the ctx on EVERY
 /// path. A seal failure *after* param validation is an engine error → `Error.Code` (`AL_CODE`).
-fn aead_seal(cipher_name: &core::ffi::CStr, key: &[u8], nonce: &[u8], pt: &[u8], aad: &[u8]) -> Result<Vec<u8>, i32> {
+fn aead_seal((engine, name): AeadCipher, key: &[u8], nonce: &[u8], pt: &[u8], aad: &[u8]) -> Result<Vec<u8>, i32> {
     if key.len() != AEAD_KEY_LEN || nonce.len() != AEAD_NONCE_LEN {
         return Err(AL_INVALID);
     }
@@ -21280,13 +21358,12 @@ fn aead_seal(cipher_name: &core::ffi::CStr, key: &[u8], nonce: &[u8], pt: &[u8],
     let pt_c = c_int::try_from(pt.len()).map_err(|_| AL_INVALID)?;
     let aad_c = c_int::try_from(aad.len()).map_err(|_| AL_INVALID)?;
 
-    let cipher = unsafe { EVP_CIPHER_fetch(core::ptr::null_mut(), cipher_name.as_ptr(), core::ptr::null()) };
+    let cipher = cipher_engine(engine, name);
     if cipher.is_null() {
         return Err(AL_CODE);
     }
     let ctx = unsafe { EVP_CIPHER_CTX_new() };
     if ctx.is_null() {
-        unsafe { EVP_CIPHER_free(cipher) };
         return Err(AL_CODE);
     }
     // Own the exact-length output (ciphertext || tag) via a fallible reserve (never `vec![0; n]`,
@@ -21294,14 +21371,12 @@ fn aead_seal(cipher_name: &core::ffi::CStr, key: &[u8], nonce: &[u8], pt: &[u8],
     let mut out: Vec<u8> = Vec::new();
     if out.try_reserve_exact(out_cap).is_err() {
         unsafe { EVP_CIPHER_CTX_free(ctx) };
-        unsafe { EVP_CIPHER_free(cipher) };
         return Err(AL_CODE);
     }
     out.resize(out_cap, 0);
 
     let ok = unsafe { aead_seal_run(ctx, cipher, key, nonce, pt, aad, &mut out, pt_c, aad_c) };
     unsafe { EVP_CIPHER_CTX_free(ctx) };
-    unsafe { EVP_CIPHER_free(cipher) };
     if ok { Ok(out) } else { Err(AL_CODE) }
 }
 
@@ -21362,12 +21437,12 @@ unsafe fn aead_open_run(
 }
 
 /// Open (verify + authenticated-decrypt) the combined `ciphertext || tag` input `ct` under
-/// `key`/`nonce` with associated data `aad`, param-swapped by `cipher_name`. **All-or-nothing** (P2):
+/// `key`/`nonce` with associated data `aad`, param-swapped by its cipher. **All-or-nothing** (P2):
 /// on ANY failure — bad key/nonce length, a too-short/oversized input, an engine error, or (the
 /// common case) a tag mismatch — the staged plaintext is `OPENSSL_cleanse`d and freed, and the single
 /// opaque `Error.Invalid` (`AL_INVALID`) is returned; the failure modes are indistinguishable, and no
-/// unverified plaintext ever reaches the caller. Frees the ctx + cipher on EVERY path.
-fn aead_open(cipher_name: &core::ffi::CStr, key: &[u8], nonce: &[u8], ct: &[u8], aad: &[u8]) -> Result<Vec<u8>, i32> {
+/// unverified plaintext ever reaches the caller. Frees the ctx on EVERY path.
+fn aead_open((engine, name): AeadCipher, key: &[u8], nonce: &[u8], ct: &[u8], aad: &[u8]) -> Result<Vec<u8>, i32> {
     // Public validation (P1); every failure below is the single opaque `AL_INVALID` (P2).
     if key.len() != AEAD_KEY_LEN || nonce.len() != AEAD_NONCE_LEN {
         return Err(AL_INVALID);
@@ -21385,13 +21460,12 @@ fn aead_open(cipher_name: &core::ffi::CStr, key: &[u8], nonce: &[u8], ct: &[u8],
     // `body` = the ciphertext, `tag` = the trailing 16 bytes.
     let (body, tag) = ct.split_at(body_len);
 
-    let cipher = unsafe { EVP_CIPHER_fetch(core::ptr::null_mut(), cipher_name.as_ptr(), core::ptr::null()) };
+    let cipher = cipher_engine(engine, name);
     if cipher.is_null() {
         return Err(AL_INVALID);
     }
     let ctx = unsafe { EVP_CIPHER_CTX_new() };
     if ctx.is_null() {
-        unsafe { EVP_CIPHER_free(cipher) };
         return Err(AL_INVALID);
     }
     // Stage the WHOLE plaintext into an internal owned buffer (P2 — never streamed to the caller),
@@ -21399,14 +21473,12 @@ fn aead_open(cipher_name: &core::ffi::CStr, key: &[u8], nonce: &[u8], ct: &[u8],
     let mut plain: Vec<u8> = Vec::new();
     if plain.try_reserve_exact(body_len).is_err() {
         unsafe { EVP_CIPHER_CTX_free(ctx) };
-        unsafe { EVP_CIPHER_free(cipher) };
         return Err(AL_INVALID);
     }
     plain.resize(body_len, 0);
 
     let verified = unsafe { aead_open_run(ctx, cipher, key, nonce, body, aad, tag, &mut plain, body_c, aad_c) };
     unsafe { EVP_CIPHER_CTX_free(ctx) };
-    unsafe { EVP_CIPHER_free(cipher) };
 
     if verified {
         Ok(plain)
@@ -21443,7 +21515,7 @@ pub unsafe extern "C" fn align_rt_crypto_aes_gcm_seal(
     let nonce = unsafe { bytes_view(nonce_ptr, nonce_len) };
     let pt = unsafe { bytes_view(pt_ptr, pt_len) };
     let aad = unsafe { bytes_view(aad_ptr, aad_len) };
-    unsafe { publish_buffer(aead_seal(c"AES-256-GCM", key, nonce, pt, aad), out) }
+    unsafe { publish_buffer(aead_seal(AES_256_GCM, key, nonce, pt, aad), out) }
 }
 
 /// `crypto.aes_gcm_open(key, nonce, ciphertext, aad)` — AES-256-GCM open (verify + decrypt) of a
@@ -21470,7 +21542,7 @@ pub unsafe extern "C" fn align_rt_crypto_aes_gcm_open(
     let nonce = unsafe { bytes_view(nonce_ptr, nonce_len) };
     let ct = unsafe { bytes_view(ct_ptr, ct_len) };
     let aad = unsafe { bytes_view(aad_ptr, aad_len) };
-    unsafe { publish_buffer(aead_open(c"AES-256-GCM", key, nonce, ct, aad), out) }
+    unsafe { publish_buffer(aead_open(AES_256_GCM, key, nonce, ct, aad), out) }
 }
 
 /// `crypto.chacha20_poly1305_seal(key, nonce, plaintext, aad)` — ChaCha20-Poly1305 seal → an owned
@@ -21497,7 +21569,7 @@ pub unsafe extern "C" fn align_rt_crypto_chacha20_poly1305_seal(
     let nonce = unsafe { bytes_view(nonce_ptr, nonce_len) };
     let pt = unsafe { bytes_view(pt_ptr, pt_len) };
     let aad = unsafe { bytes_view(aad_ptr, aad_len) };
-    unsafe { publish_buffer(aead_seal(c"ChaCha20-Poly1305", key, nonce, pt, aad), out) }
+    unsafe { publish_buffer(aead_seal(CHACHA20_POLY1305, key, nonce, pt, aad), out) }
 }
 
 /// `crypto.chacha20_poly1305_open(key, nonce, ciphertext, aad)` — ChaCha20-Poly1305 open of a combined
@@ -21524,7 +21596,7 @@ pub unsafe extern "C" fn align_rt_crypto_chacha20_poly1305_open(
     let nonce = unsafe { bytes_view(nonce_ptr, nonce_len) };
     let ct = unsafe { bytes_view(ct_ptr, ct_len) };
     let aad = unsafe { bytes_view(aad_ptr, aad_len) };
-    unsafe { publish_buffer(aead_open(c"ChaCha20-Poly1305", key, nonce, ct, aad), out) }
+    unsafe { publish_buffer(aead_open(CHACHA20_POLY1305, key, nonce, ct, aad), out) }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -21555,7 +21627,7 @@ const ARGON2_MIN_OUT_LEN: i64 = 4;
 /// `parallelism` in `1..=2^24-1`; `t_cost` in `1..=2^32-1`; `m_cost` in `8*parallelism ..= 4 GiB-KiB`
 /// (the Argon2 minimum-memory rule + an OOM ceiling); `len` in `4 ..= 1 GiB`. Then the `EVP_KDF`
 /// provider path: `fetch("ARGON2ID")` → `CTX_new` → `derive` with an `OSSL_PARAM` array (octet
-/// `pass`/`salt`; `uint32` `iter`/`memcost`/`lanes`/`threads=1`). Frees the KDF + ctx on **every**
+/// `pass`/`salt`; `uint32` `iter`/`memcost`/`lanes`/`threads=1`). Frees the ctx on **every**
 /// path. Error split (crypto.md): a genuine **engine** failure (`fetch`/`CTX_new` null, or the output
 /// allocation) → [`AL_CODE`]; a **param** rejection at `derive` (e.g. a salt shorter than the RFC
 /// 8-byte Argon2 minimum, which is validated engine-side, not here) → [`AL_INVALID`], a single opaque
@@ -21600,14 +21672,14 @@ fn argon2id_derive(password: &[u8], salt: &[u8], m_cost: i64, t_cost: i64, paral
         OsslParam::end(),
     ];
 
-    let kdf = unsafe { EVP_KDF_fetch(core::ptr::null_mut(), c"ARGON2ID".as_ptr(), core::ptr::null()) };
+    static ENGINE: Engine = Engine::new();
+    let kdf = kdf_engine(&ENGINE, c"ARGON2ID");
     if kdf.is_null() {
         // The ARGON2ID provider is unavailable (OpenSSL < 3.2) — a genuine engine failure.
         return Err(AL_CODE);
     }
     let ctx = unsafe { EVP_KDF_CTX_new(kdf) };
     if ctx.is_null() {
-        unsafe { EVP_KDF_free(kdf) };
         return Err(AL_CODE);
     }
     // Own the exact-length output via a fallible reserve (never `vec![0; len]`, which aborts on OOM);
@@ -21615,14 +21687,12 @@ fn argon2id_derive(password: &[u8], salt: &[u8], m_cost: i64, t_cost: i64, paral
     let mut buf: Vec<u8> = Vec::new();
     if buf.try_reserve_exact(out_len).is_err() {
         unsafe { EVP_KDF_CTX_free(ctx) };
-        unsafe { EVP_KDF_free(kdf) };
         return Err(AL_CODE);
     }
     buf.resize(out_len, 0);
     let rc = unsafe { EVP_KDF_derive(ctx, buf.as_mut_ptr(), out_len, params.as_ptr()) };
     // Free on every path (success and failure) — no leak.
     unsafe { EVP_KDF_CTX_free(ctx) };
-    unsafe { EVP_KDF_free(kdf) };
     if rc != 1 {
         // The engine rejected the (public-validated) inputs — e.g. a salt shorter than the RFC
         // 8-byte Argon2 minimum. A caller-input error, mapped to a single opaque Error.Invalid.
@@ -30670,9 +30740,9 @@ mod tests {
             let wide = f64::from_bits(state);
             if wide.is_finite() {
                 check(&format!("{wide:e}"));
-                check(&format!("{:.*}", (state % 20) as usize, wide % 1e6));
+                check(&format!("{:.*}", usize::from(state.to_le_bytes()[0] % 20), wide % 1e6));
             }
-            let narrow = f32::from_bits((state >> 32) as u32);
+            let narrow = f32::from_bits(u32::try_from(state >> 32).unwrap());
             if narrow.is_finite() {
                 assert_eq!(f32_of(&format!("{narrow}")), Some(narrow.to_bits()));
             }
@@ -46745,6 +46815,80 @@ mod tests {
         let v2 = unsafe { std::slice::from_raw_parts(t2.ptr, 32) }.to_vec();
         unsafe { align_rt_free(t2.ptr as *mut u8) };
         assert_eq!(hex_encode_bytes(&v2), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+    }
+
+    #[test]
+    fn an_engine_is_made_once_and_a_failure_is_not_kept() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static FREED: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn free(object: *mut c_void) {
+            FREED.fetch_add(1, Ordering::Relaxed);
+            drop(unsafe { Box::from_raw(object.cast::<usize>()) });
+        }
+        const THREADS: usize = 8;
+        let engine = Engine::new();
+        assert!(engine.get(std::ptr::null_mut, free).is_null());
+        // Every thread makes an object before any of them can publish one.
+        let made = std::sync::Barrier::new(THREADS);
+        let seen: Vec<usize> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..THREADS)
+                .map(|index| {
+                    let (engine, made) = (&engine, &made);
+                    scope.spawn(move || {
+                        engine
+                            .get(
+                                || {
+                                    made.wait();
+                                    Box::into_raw(Box::new(index)).cast()
+                                },
+                                free,
+                            )
+                            .addr()
+                    })
+                })
+                .collect();
+            threads.into_iter().map(|thread| thread.join().unwrap()).collect()
+        });
+        assert!(seen.iter().all(|object| *object == seen[0]));
+        assert_eq!(FREED.load(Ordering::Relaxed), THREADS - 1);
+        let kept = engine.get(|| unreachable!("the object exists"), free);
+        assert_eq!(kept.addr(), seen[0]);
+        unsafe { free(kept) };
+    }
+
+    #[test]
+    fn hmac_sha256_threads_share_no_key() {
+        // The copied context keeps no key or data of another copy, for keys around the block size.
+        let tag = |key: &[u8], data: &[u8]| {
+            let tag = unsafe { align_rt_crypto_hmac_sha256(key.as_ptr(), key.len() as i64, data.as_ptr(), data.len() as i64) };
+            let bytes = unsafe { std::slice::from_raw_parts(tag.ptr, 32) }.to_vec();
+            unsafe { align_rt_free(tag.ptr.cast_mut()) };
+            bytes
+        };
+        // RFC 2104, built from the one-shot digest.
+        let sha = |data: &[u8]| {
+            let digest = unsafe { align_rt_crypto_sha256(data.as_ptr(), data.len() as i64) };
+            let bytes = unsafe { std::slice::from_raw_parts(digest.ptr, 32) }.to_vec();
+            unsafe { align_rt_free(digest.ptr.cast_mut()) };
+            bytes
+        };
+        let expected = |key: &[u8], data: &[u8]| {
+            let mut block = if key.len() > 64 { sha(key) } else { key.to_vec() };
+            block.resize(64, 0);
+            let pad = |byte: u8| block.iter().map(|b| b ^ byte).collect::<Vec<u8>>();
+            sha(&[pad(0x5c), sha(&[pad(0x36), data.to_vec()].concat())].concat())
+        };
+        std::thread::scope(|scope| {
+            for thread in 0..8_u8 {
+                scope.spawn(move || {
+                    for length in [0, 1, 31, 32, 63, 64, 65, 128, 200] {
+                        let key = vec![thread; length];
+                        let data = vec![!thread; length * 3];
+                        assert_eq!(tag(&key, &data), expected(&key, &data), "key of {length} bytes");
+                    }
+                });
+            }
+        });
     }
 
     #[test]

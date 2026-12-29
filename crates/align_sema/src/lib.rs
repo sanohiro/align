@@ -68967,7 +68967,7 @@ impl<'a, 't> Checker<'a, 't> {
     }
 
     /// `std.crypto` (M11 Slice 3) — `hmac_sha256(key, data)`, the 32-byte HMAC-SHA-256 tag via
-    /// OpenSSL libcrypto's `EVP_Q_mac`. Both arguments are byte views (`str` / owned `string`
+    /// OpenSSL libcrypto's `EVP_MAC`. Both arguments are byte views (`str` / owned `string`
     /// auto-borrowed / `slice<u8>`, the shared [`Self::check_byte_view`]); yields a fresh **owned**
     /// `array<u8>` of length 32 (the `crypto.sha256` return machinery — a `{ptr,len}` heap array,
     /// carried as [`Ty::DynArray`] of `u8`). **Impure** (a C-engine call). Empty key/data are valid.

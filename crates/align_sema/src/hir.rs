@@ -2610,7 +2610,7 @@ pub enum ExprKind {
     /// (the ideal fixed-`array<u8; N>` form is not expressible with the current runtime-return ABI,
     /// which hands back a `{ptr,len}` heap array; the length is fixed by `algo` and re-checked in the
     /// runtime — crypto.md "Fixed-size digests as `array<u8>`"). `algo` selects SHA-1, SHA-256 or SHA-512.
-    /// Wraps OpenSSL libcrypto's one-shot `EVP_Q_digest`. **Impure** (a C-engine call — never `Pure`,
+    /// Wraps OpenSSL libcrypto's one-shot `EVP_Digest`. **Impure** (a C-engine call — never `Pure`,
     /// so excluded from `par_map`, matching `std.compress`; the determinism of hashing does not make
     /// it pure). `data` is borrowed, never consumed.
     CryptoHash { algo: HashAlgo, data: Box<Expr> },
@@ -2618,7 +2618,7 @@ pub enum ExprKind {
     /// the byte view `key`, as a freshly heap-allocated owned `array<u8>` of length 32 (the same
     /// owned-`array<u8>` shape as [`ExprKind::CryptoHash`]; the `ty` is [`crate::Ty::DynArray`] of
     /// `u8`). Empty `key` and empty `data` are both valid HMAC inputs. Wraps OpenSSL libcrypto's
-    /// one-shot `EVP_Q_mac`. **Impure** (a C-engine call — never `Pure`, so excluded from `par_map`).
+    /// `EVP_MAC`. **Impure** (a C-engine call — never `Pure`, so excluded from `par_map`).
     /// Both `key` and `data` are borrowed, never consumed.
     CryptoHmac { key: Box<Expr>, data: Box<Expr> },
     /// `crypto.hkdf_sha256(salt, ikm, info, len)` — derive `len` bytes with HKDF-SHA-256 over the byte
