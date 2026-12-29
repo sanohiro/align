@@ -43590,16 +43590,21 @@ mod tests {
 
     #[test]
     fn tcp_connect_refused_is_err() {
-        // Bind then immediately drop a listener: its port is (almost certainly) now closed, so a
-        // connect is refused — a non-zero status, never an abort, `out` left null.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().unwrap().port() as i64;
-        drop(listener);
-        let (hp, hl) = view_of("127.0.0.1");
-        let mut conn: *mut TcpConn = std::ptr::null_mut();
-        let rc = unsafe { align_rt_tcp_connect(hp, hl, port, 0, &mut conn) };
-        assert_ne!(rc, 0, "connecting to a closed port is an Err");
-        assert!(conn.is_null(), "a failed connect leaves out null");
+        // The port of a listener which is gone refuses a connection: a non-zero status, never an
+        // abort, `out` left null. Another test may listen on it by then, so try another port.
+        for _ in 0..16 {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let port = i64::from(listener.local_addr().unwrap().port());
+            drop(listener);
+            let (hp, hl) = view_of("127.0.0.1");
+            let mut conn: *mut TcpConn = std::ptr::null_mut();
+            if unsafe { align_rt_tcp_connect(hp, hl, port, 0, &mut conn) } != 0 {
+                assert!(conn.is_null(), "a failed connect leaves out null");
+                return;
+            }
+            unsafe { align_rt_tcp_conn_free(conn) };
+        }
+        panic!("connecting to a closed port is an Err");
     }
 
     #[test]
@@ -53310,12 +53315,17 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
     fn http_stream_finish_poisoned_returns_err() {
         use std::os::unix::io::IntoRawFd;
         // A stream whose `poisoned` flag is set returns Err from finish and does not write `0\r\n\r\n`.
-        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        use std::io::Read;
+        let (a, mut b) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        b.set_read_timeout(Some(std::time::Duration::from_secs(5))).expect("timeout");
         let fd = a.into_raw_fd();
         let s = Box::into_raw(Box::new(HttpStream { fd, framed: true, poisoned: true, pending_head: None, write_timeout_ns: 0, nonblocking: false, }));
         assert_eq!(unsafe { align_rt_http_stream_finish(s) }, AL_INVALID, "poisoned finish returns Err");
-        // `fd` was closed by finish's Drop; a second close must fail (already closed → no leak).
-        assert_eq!(unsafe { close(fd) }, -1, "the stream's fd was closed by finish");
+        // The peer sees the end of the stream, which only the close of `fd` brings, and no byte
+        // before it. Closing the number again would close whatever another test has opened as it.
+        let mut got = Vec::new();
+        b.read_to_end(&mut got).expect("the stream's fd was closed by finish");
+        assert!(got.is_empty(), "a poisoned finish writes nothing");
     }
 
     /// `send("")` (an empty chunk) is a no-op that frames NOTHING — it returns Ok without touching the
@@ -53517,6 +53527,7 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
         use std::os::unix::io::IntoRawFd;
         // Pre-commit: reject writes the normal 400 response (CL + body), never the stored head.
         let (a, mut b) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        b.set_read_timeout(Some(std::time::Duration::from_secs(5))).expect("timeout");
         let fd = a.into_raw_fd();
         let s = Box::into_raw(Box::new(HttpStream {
             fd,
@@ -53529,22 +53540,22 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
             body: Some(b"bad".to_vec()),
         }));
         assert_eq!(unsafe { align_rt_http_stream_reject(s, rb) }, 0);
-        assert_eq!(unsafe { close(fd) }, -1, "reject consumed the stream (fd closed)");
+        // The peer reads to the end of the stream, which only the close of `fd` brings.
         let mut got = Vec::new();
-        b.read_to_end(&mut got).expect("read");
+        b.read_to_end(&mut got).expect("reject consumed the stream (fd closed)");
         let text = String::from_utf8(got).unwrap();
         assert!(text.starts_with("HTTP/1.1 400 Bad Request\r\n"), "normal response head: {text}");
         assert!(text.contains("Content-Length: 3\r\n") && text.ends_with("\r\n\r\nbad"), "CL + body: {text}");
         assert!(!text.contains("STREAMHEAD"), "the stored stream head was discarded");
         // Post-commit (head taken by a send): reject is Err, closes, writes nothing more.
         let (a2, mut b2) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        b2.set_read_timeout(Some(std::time::Duration::from_secs(5))).expect("timeout");
         let fd2 = a2.into_raw_fd();
         let s2 = Box::into_raw(Box::new(HttpStream { fd: fd2, framed: false, poisoned: false, pending_head: None, write_timeout_ns: 0, nonblocking: false, }));
         let rb2 = Box::into_raw(Box::new(ResponseBuilder { status: 400, headers: ResponseHeaders::default(), body: None }));
         assert_eq!(unsafe { align_rt_http_stream_reject(s2, rb2) }, AL_INVALID);
-        assert_eq!(unsafe { close(fd2) }, -1, "reject consumed the stream even on Err");
         let mut got2 = Vec::new();
-        b2.read_to_end(&mut got2).expect("read");
+        b2.read_to_end(&mut got2).expect("reject consumed the stream even on Err");
         assert!(got2.is_empty(), "post-commit reject writes nothing");
     }
 

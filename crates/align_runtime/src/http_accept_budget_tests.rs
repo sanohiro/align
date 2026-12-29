@@ -164,11 +164,18 @@ fn assert_peer_closed(peer: &std::os::unix::net::UnixStream) {
     use std::io::Read;
     peer.set_nonblocking(true).unwrap();
     let mut probe = [0_u8; 1];
-    assert_eq!(
-        (&mut &*peer).read(&mut probe).unwrap(),
-        0,
-        "selected socket owner closed"
-    );
+    // A child which another test starts holds a copy of the closed descriptor until it has begun
+    // its own program, and the end of the stream is not seen before that.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let read = loop {
+        match (&mut &*peer).read(&mut probe) {
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            read => break read,
+        }
+    };
+    assert_eq!(read.unwrap(), 0, "selected socket owner closed");
 }
 fn run(server: &mut HttpServer, ops: &mut AcceptScript) -> (i32, *mut HttpRequestCtx) {
     let mut out = core::ptr::NonNull::<HttpRequestCtx>::dangling().as_ptr();
