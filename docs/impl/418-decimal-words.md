@@ -22,12 +22,14 @@ it a record of three integers of one and two digits took 74 ns instead of 71 ns.
 
 `builder_decimal_words_match_format_in_any_room` writes 200,001 consecutive integers, both
 neighbours of every power of ten of either sign, the ends of `i64` and `u64` and 8,192
-numbers of every length into builders with room for 17 and 40 bytes, and the boundary and
+random numbers of one to twenty digits into builders with room for 17 and 40 bytes, and the boundary and
 random ones also into 0, 1, 2, 5, 15, 16, 18 and 21, and compares them with the standard
 formatter and the bytes after the room with what they were. It fails with room for 16, with
 seventeen digits written as words, with another constant of the division by 100, with the
 second word one byte late, with either class boundary moved by one, and without the sign.
 The owners of plan 217 use a builder without room and keep covering the other path.
+`builder_decimal_after_a_failure_writes_nothing` covers a bounded builder with room left
+whose text before the number did not fit.
 
 ## Decision
 

@@ -2,8 +2,8 @@
 
 A local `builder` which does not escape has its header in the frame
 ([plan 358](358-fused-builder-headers.md), [plan 375](375-builder-header-operand-audit.md)),
-and its text began as an allocation of 64 bytes which grew by doubling. A text of 200 bytes
-was three allocations and two copies before the finish. [Plan 417](417-template-text-on-the-stack.md)
+and its text began as an allocation of 32 bytes which grew by doubling. A text of 200 bytes
+written in small pieces was four allocations and three copies before the finish. [Plan 417](417-template-text-on-the-stack.md)
 gave the runtime a text which begins in storage after the header; only templates used it.
 
 Of 680 functions with a `builder()` in Align and its five consumers 604 have one, 42 have two
@@ -15,14 +15,14 @@ and the largest number is nine.
 | --- | --- |
 | Which builder | One whose header is in the frame and which names no capacity. MIR passes the constant zero for it. |
 | How many | The first eight of a function, in the order of their slots. Each has 256 bytes of its own, so that is at most 2 KiB more of a frame. |
-| A named capacity, also one which the compiler derives from a loop | As before: a buffer of that size, which the string takes over without a copy. |
+| A named capacity, also one which the compiler derives from a run of writes that ends in the finish | As before: a buffer of that size, which the string takes over without a copy. |
 | `array_builder`, a builder which crosses a call | As before. |
 
 ## Closure matrix
 
 | Cell | Implementation | Owner |
 | --- | --- | --- |
-| Which slots | `stack_header_plan` decides it after the slots are final, from the definition which the slot stores; a slot with a second store is boxed already | `builder_storage_counts_match_their_slots`: with and without a capacity, nine builders, an array builder beside them |
+| Which slots | `stack_header_plan` decides it after the slots are final, from the definition which the slot stores; a slot with a second store is boxed already | `builder_storage_counts_match_their_slots`: with and without a capacity, nine builders, of which the last slot goes without, an array builder beside them |
 | The slot has the bytes which are passed | One function, `header_storage`, gives both numbers | the same, line by line |
 | Text leaves the storage; finish; drop; failure | Runtime of plan 417 | the `builder_storage_*` tests of the runtime; `builder_storage_in_the_frame_matches_a_boxed_builder` for twelve lengths around the ends of 256 and 512 |
 | `bytes()` and `len()` of a text in the storage | They read the pointer and the length of the buffer. A view does not outlive its builder or a write to it: `alignc` rejects each of the four ways to try | the same, reading after every write; `builder_bytes_each_write_ends_only_its_own_views`, `builder_bytes_move_finish_replacement_and_escape` |

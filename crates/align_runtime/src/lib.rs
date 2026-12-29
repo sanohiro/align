@@ -3559,7 +3559,7 @@ const DECIMAL_WORDS_END: u64 = 10_000_000_000_000_000;
 const DECIMAL_WORDS_ROOM: usize = 17;
 
 /// Write the `digits` decimal digits of `n`, which is below [`DECIMAL_WORDS_END`], as whole
-/// words of four or eight bytes. A word is shifted so that its first digit is the first of
+/// words of two, four or eight bytes. A word is shifted so that its first digit is the first of
 /// the number; the bytes it writes after the last digit are not part of the text.
 ///
 /// # Safety
@@ -3567,7 +3567,7 @@ const DECIMAL_WORDS_ROOM: usize = 17;
 /// digits of `n`.
 #[inline(always)]
 unsafe fn write_decimal_words(out: *mut u8, digits: usize, n: u64) {
-    // SAFETY: each store is of four or eight bytes and begins at most eight bytes after `out`.
+    // SAFETY: each store is of up to eight bytes and begins at most eight bytes after `out`.
     unsafe {
         if n < 100 {
             out.cast::<u16>().write_unaligned(u16::from_le_bytes(decimal_pair(n)) >> (8 * (2 - digits)));

@@ -43040,8 +43040,34 @@ fn main() -> i32 = 0
         // The header as the text of the operation on itself: one place is not every place.
         f.blocks[0].stmts[6] = Stmt::Let(2, Rvalue::BuilderWriteStr(Operand::Value(1), Operand::Value(1)));
         assert_eq!(slots(&f), [1]);
-        f.blocks[0].stmts[6] = Stmt::Let(2, Rvalue::BuilderLen(Operand::Value(1)));
-        assert_eq!(slots(&f), [0, 1]);
+        // Each operation whose entry only uses the header is the one consumer of the load.
+        f.blocks[0].stmts[6] = Stmt::Let(4, Rvalue::TimeNow);
+        let (elem, scalar, none) = (i64_ty, i64_ty, || Operand::Const(Const::Unit));
+        let header = || Operand::Value(1);
+        for operation in [
+            Rvalue::BuilderWriteStr(header(), none()),
+            Rvalue::BuilderWriteInt(header(), none()),
+            Rvalue::BuilderWriteBool(header(), none()),
+            Rvalue::BuilderWriteChar(header(), none()),
+            Rvalue::BuilderWriteFloat(header(), none()),
+            Rvalue::BuilderWritePair(header(), none(), none()),
+            Rvalue::BuilderWriteStrIntStr(header(), none(), none(), none()),
+            Rvalue::BuilderToString(header()),
+            Rvalue::BuilderLen(header()),
+            Rvalue::BuilderBytes(header()),
+            Rvalue::WriterWriteBuilder(none(), header()),
+            Rvalue::FsWriteFileBuilder { path: none(), builder: header() },
+            Rvalue::LogLineBuilder(none(), none(), header()),
+            Rvalue::ArrayBuilderPush { builder: header(), value: none(), scalar },
+            Rvalue::ArrayBuilderPushStr { builder: header(), value: none() },
+            Rvalue::ArrayBuilderAppend { builder: header(), data: none() },
+            Rvalue::ArrayBuilderBuild { builder: header() },
+            Rvalue::ArrayBuilderLen(header()),
+            Rvalue::ArrayBuilderRead { builder: header(), index: none(), elem },
+        ] {
+            f.blocks[0].stmts[5] = Stmt::Let(2, operation);
+            assert_eq!(slots(&f), [0, 1], "{:?}", f.blocks[0].stmts[5]);
+        }
         // A load which nothing consumes is an unknown use.
         f.blocks[0].stmts.truncate(5);
         f.blocks[0].stmt_lines.truncate(5);
@@ -43386,6 +43412,9 @@ fn main() -> i32 = 0
             let size = if line.ends_with(", i64 256)") { 320 } else { 64 };
             assert_eq!(count(&format!("%{slot} = alloca [{size} x i8], align 16")), 1, "{line}\n{out}");
         }
+        // The builder without storage is the last which the function declares.
+        let last = out.lines().filter(|line| line.contains("call ptr @align_rt_builder_init_stack(ptr %header_")).last();
+        assert!(last.is_some_and(|line| line.ends_with(", i64 0)")), "{last:?}\n{out}");
     }
 
     #[test]

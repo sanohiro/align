@@ -307,8 +307,8 @@ fn builder_decimal_words_match_format_in_any_room() {
         seed ^= seed << 13;
         seed ^= seed >> 7;
         seed ^= seed << 17;
-        // Every count of digits is as likely as another.
-        let value = i128::from(seed >> 8) % 10_i128.pow(1 + u32::try_from(seed % 20).unwrap_or(0));
+        // One to twenty digits, each count about as often as another.
+        let value = i128::from(seed.rotate_left(29)) % 10_i128.pow(1 + u32::try_from(seed % 20).unwrap_or(0));
         edges.extend([value, -value]);
     }
     edges.retain(|&value| value >= i128::from(i64::MIN) && value <= i128::from(u64::MAX));
@@ -334,6 +334,26 @@ fn builder_decimal_words_match_format_in_any_room() {
                 assert_eq!((*b).buf.as_slice(), expected.as_bytes(), "{value} in {room}");
                 align_rt_builder_free_stack(b);
             }
+        }
+    }
+}
+
+/// Plan 418: a number after a piece which passed the limit is not written, though there is room
+/// for it both in the storage and under the limit.
+#[test]
+fn builder_decimal_after_a_failure_writes_nothing() {
+    let text = [b'x'; 40];
+    for value in [0, 7, -12_345, 123_456_789_012] {
+        let mut block = Block([FILL; 64 + STORAGE + GUARD]);
+        let b = unsafe { align_rt_json_builder_init(block.0.as_mut_ptr(), 1, 40, i64::try_from(STORAGE).unwrap_or(0)) };
+        unsafe {
+            align_rt_builder_write(b, text.as_ptr(), 10);
+            align_rt_builder_write_str_int_str(b, text.as_ptr(), 35, value, text.as_ptr(), 1);
+            assert!((*b).buf.encode_failed && (*b).buf.cap - (*b).buf.len == 30, "{value}");
+            align_rt_builder_write_int(b, value);
+            assert_eq!((*b).buf.as_slice(), &text[..10], "{value}");
+            assert!(block.0[64 + 10..].iter().all(|&byte| byte == FILL), "{value}: wrote after the failure");
+            align_rt_builder_free_stack(b);
         }
     }
 }
