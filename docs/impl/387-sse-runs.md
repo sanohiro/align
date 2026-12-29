@@ -15,17 +15,23 @@ take the general step.
 | --- | --- |
 | No byte after an event is consumed | a run stops before a line end |
 | Work limit for one call | a run is not longer than the remaining allowance |
-| Chunk framing limits and errors | a run starts only inside payload; the decoder stops or fails at the same byte |
+| Chunk framing limits and errors | a run starts only inside payload; the decoder stops or fails at the same byte. Framing after a run stays in the window, so the check at the work limit reads on until framing which arrived in part is complete |
 | A failure publishes nothing | a run never contains the end of an event, so an error anywhere in it has the former result |
 
 | Boundary | Owner |
 | --- | --- |
 | Same events, end and status for arbitrary text, chunk division and body limits | `http_sse_received_runs_match_the_bytewise_decoder` |
+| Body which ends exactly at the work limit, with its chunk framing divided at every byte | `http_sse_exact_work_limit_completes_divided_chunk_framing` |
 | Receive window, work limit, pooling, timeout, rollback | existing `http_sse_*` owners |
 | Source behavior | `http_sse_stream`, `http_read_stream` driver suites |
 
 The generated cases ran against the former loop as well: status, limit and
 published events were equal for all 240.
+
+The last chunk framing was also a former defect: when a body ended exactly at the
+work limit and two or more bytes of its final framing arrived later, `next`
+returned `Error.Invalid` for a complete body. It returns `None` now, as the
+contract in `std-design/http.md` states.
 
 ## Decision
 

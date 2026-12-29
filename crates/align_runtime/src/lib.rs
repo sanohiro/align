@@ -25899,7 +25899,9 @@ impl HttpReadStream {
                         HttpBodyStep::Payload(written)
                     });
                 }
-                if written == output.len() {
+                // An empty output waits for the next payload byte. Framing which arrived in part
+                // is completed by further reads.
+                if written == output.len() && (written != 0 || self.decoder_needs_payload()) {
                     return Ok(if written == 0 {
                         HttpBodyStep::NeedPayload
                     } else {
@@ -49799,6 +49801,45 @@ event: first\nevent:\ndata: x\n\n";
             unsafe { align_rt_http_read_stream_free(stream) };
             unsafe { align_rt_http_client_free(client) };
             let _ = server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn http_sse_exact_work_limit_completes_divided_chunk_framing() {
+        use std::io::{Read, Write};
+        let allowance = HTTP_MAX_SSE_METADATA + 8;
+        // The body ends at the limit, or another payload byte follows it.
+        for (framing, limit, expected) in [
+            (b"\r\n0\r\n\r\n".as_slice(), 0, 0),
+            (b"\r\n5\r\nxxxxx\r\n0\r\n\r\n".as_slice(), 0, AL_INVALID),
+            (b"\r\n5\r\nxxxxx\r\n0\r\n\r\n".as_slice(), i64::try_from(allowance).unwrap(), AL_HTTP_BODY_LIMIT),
+        ] {
+            for split in 0..=6 {
+                let mut wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+                wire.extend_from_slice(format!("{allowance:x}\r\n:").as_bytes());
+                wire.resize(wire.len() + allowance - 1, b'x');
+                wire.extend_from_slice(&framing[..split]);
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let server = std::thread::spawn(move || {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    let _ = socket.read(&mut [0; 1024]).unwrap();
+                    socket.write_all(&wire).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    // The client may have closed the connection already.
+                    let _ = socket.write_all(&framing[split..]);
+                });
+                let client = HttpClientTestHandle(align_rt_http_client_new());
+                unsafe { align_rt_http_client_max_response_body_bytes(client.0, limit) };
+                let stream = HttpReadStreamTestHandle(open_http_sse_stream(client.0, &format!("http://127.0.0.1:{port}/events")));
+                let buffer = BufferTestHandle(align_rt_buffer_new(8, 1, 0));
+                for attempt in 0..2 {
+                    let (status, event, _, _, _) = http_sse_next_owned(stream.0, buffer.0);
+                    assert_eq!(status, expected, "limit {limit} split {split} attempt {attempt}");
+                    assert_eq!(event.present, 0);
+                }
+                server.join().unwrap();
+            }
         }
     }
 
