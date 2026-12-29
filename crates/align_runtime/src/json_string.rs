@@ -545,7 +545,7 @@ mod tests {
     #[test]
     fn json_specials_follow_one_another() {
         // A text of every length up to more than four blocks, with many, few and none of the
-        // bytes: from every place of it, after escapes of every length and of more.
+        // bytes: from each of its first 42 places, after escapes of every length and of more.
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
         let mut random = move || {
             state ^= state << 13;
@@ -591,7 +591,7 @@ mod tests {
             "\\u65e5\\u672c\\u8a9e", "\\x", "\\u12", "\\u12g4", "\\ud83d", "\\ud83d\\n", "\\ude42", "\\uD83D\\u0041", "\u{1f}", "\n", "\\",
             "\u{65e5}\u{672c}", "",
         ];
-        let runs = ["", "a", "ab", "seven b", "fifteen bytes..", "sixteen bytes...", "seventeen bytes..", "thirty-three bytes of clean text.."];
+        let runs = ["", "a", "ab", "seven b", "fifteen bytes..", "sixteen bytes...", "seventeen bytes..", "thirty-three bytes of clean text."];
         let mut texts = 0;
         for (first, second, third) in PIECES.iter().flat_map(|a| PIECES.iter().flat_map(move |b| PIECES.iter().map(move |c| (a, b, c)))) {
             for (turn, run) in runs.iter().enumerate() {

@@ -1,5 +1,9 @@
 # Indexed JSON member traversal
 
+**Current scanner:** the eight-byte scalar prefix below is of the first look at a string.
+After an escape [plan 431](431-json-string-unescape.md) has the block of that escape and
+needs none.
+
 The walk over the whole text was replaced by [plan 412](412-json-rows-in-one-pass.md). The traversal of unknown
 values and the string scanner remain.
 

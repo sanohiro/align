@@ -15,8 +15,8 @@ which an encoder has written with `\u` in place of its characters.
 | --- | --- |
 | Text and failure | Unchanged. The bytes a string spells, their count, the end of the string, and which strings are none. A raw control byte, a backslash without an escape, a digit which is none and half of a surrogate pair still fail before anything is published. |
 | Allocation | Unchanged. The first pass counts and the second writes storage of exactly that size. A clean string is still borrowed, and its first look is the one it was. |
-| A block | `JsonSpecials` holds the bytes to stop at of one block of sixteen as a mask. An escape shifts its own bytes out of it, and the next one is the lowest bit left. The block is loaded once. |
-| The next block | Blocks follow one another from the first escape, whatever they hold: the address of one does not wait for the escapes of the one before. An escape which ends in the next block has its bytes shifted out of that one. |
+| A block | `JsonSpecials` holds the bytes to stop at of one block of sixteen as a mask. An escape shifts its own bytes out of it, and the next one is the lowest bit left. The block is not looked at again for them. |
+| The next block | Blocks follow one another, from the first escape in the scan and from the beginning in the copy, whatever they hold: the address of one does not wait for the escapes of the one before. An escape which ends in the next block has its bytes shifted out of that one. |
 | A run without any | After one block without any, the others are passed in a loop which keeps nothing but their count. On x86-64 this is the search of a clean string, which has blocks of 32 bytes with AVX2. |
 | The end | Less than a block is read a byte at a time. The first pass looks at the byte after an escape before it takes a block, for a text often ends with one. |
 | An escape | One grammar, `json_escape_scalar`, for the scan, the copy, the comparison of a key and the encoder of a document. A table gives the byte of a short escape. The four digits of `\u` are checked and joined as one word, with no branch on a digit. A surrogate pair is read apart. |
@@ -28,7 +28,7 @@ which an encoder has written with `\u` in place of its characters.
 
 `json_escapes_are_one_grammar` reads every byte after a backslash, every `\uXXXX` in
 either case and cut short, every byte in the place of each digit, every first half of a pair
-with the ends of the second, every second half, and five ways to break a pair in the middle;
+with the ends of the second, every second half, and four ways to break a pair in the middle;
 and compares the bytes of every character with those of the library.
 
 `json_specials_follow_one_another` finds the bytes to stop at in 375 texts of up to 130
@@ -40,7 +40,7 @@ search from each place.
 of eight lengths around a block between them and four texts after the string: 389,344
 strings, of which 79,132 are one. The span, the end, the count, the bytes and the failure
 are those of a reader of single bytes written for the test. The storage has exactly the size
-of the text, the bytes after it are found as they were, and storage of any other size is
+of the text, the bytes after it are found as they were, and storage of six other sizes is
 refused with nothing written after it.
 
 52 mutations of the scan, the copy, the escapes, the digits and the comparison were each run
@@ -86,8 +86,31 @@ pass alone: 28 bytes with three escapes -38 %, twelve lines -52 %, code -60 %. A
 chat messages, a role and six lines of code each, goes from 112 to 48 us (-57 %). Documents
 without an escape, by keys of 1 to 33 bytes and by records, are within 2 %.
 
-The 4 kilobytes with a newline last are the search of a clean text, which did not change: it
-was between -1 and +10 % over the versions tried, by where its loop came to lie.
+The 4 kilobytes with a newline last are two searches of a clean text. The one of the scan did
+not change, and `json.doc`, which has it alone, was between -1 and +10 % over the versions
+tried, by where its loop came to lie. The one of the copy is the new loop, which the text
+with a newline first passes twice, at -2 %.
+
+x86-64 was not timed: no such machine is at hand.
+
+## Sources read
+
+- [sonic-rs](https://github.com/cloudwego/sonic-rs/blob/cec949bef7d4d81cd785fe727f41723fdeb20e53/src/util/string.rs#L115-L203)
+  `parse_string_inplace`: 32 bytes at a time up to the first backslash. After an escape it
+  asks whether another follows directly, and then loads a block from the byte after it and
+  moves the run up to the next one byte by byte.
+- [simdjson](https://github.com/simdjson/simdjson/blob/v4.6.11/src/generic/stage2/stringparsing.h#L151-L194)
+  `parse_string`: stores a block before it looks for the backslash in it, writes the byte of
+  the escape over it, and begins a new block after the escape.
+- [yyjson](https://github.com/ibireme/yyjson/blob/0.12.0/src/yyjson.c#L4724) `read_str_opt`:
+  a byte at a time with a branch for each of sixteen, and decodes in place.
+
+All three begin again after each escape, which is what Align did and what the second trial
+below does with blocks: each block waits for the escape before it. The store of a whole run
+before its length is used is taken from simdjson. All three write in the pass which finds the
+end, into the input or into a buffer as long as it; Align borrows its input and allocates
+the exact size, so it needs the count first. One pass into the free space of an arena is
+worth a trial of its own.
 
 ## Not kept
 

@@ -1,5 +1,9 @@
 # Scan escaped JSON strings once
 
+**Current reader:** [Plan 431](431-json-string-unescape.md) looks at a block once for all the
+escapes in it and reads the four digits of `\u` as one word, which replaces the scalar
+conversion kept below. The rules of the raw span, the length and the consumers stand.
+
 The [yyjson reader](https://github.com/ibireme/yyjson/blob/0.12.0/src/yyjson.c#L4434-L4652)
 switches between ordinary runs and escape decoding. Align also needs
 the original spelling. Keep the existing borrowed token and count
