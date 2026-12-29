@@ -1449,10 +1449,21 @@ unsafe fn tcp_connect_validated_fd_with<O: TcpConnectOps>(
     unsafe { tcp_connect_fd_with(ops, c_host.as_ptr().cast(), c_service.as_ptr(), timeout_ns) }
 }
 
+/// Enable keepalive on a stream and disable Nagle's algorithm. A writer of a `tcp_conn` is
+/// unbuffered, so with Nagle a request written in two parts would wait for the delayed
+/// acknowledgement of the peer, 40 ms on Linux. Best effort: the connection works without them.
+fn set_tcp_stream_options(fd: i32) {
+    let on = 1i32;
+    for (level, option) in [(SOL_SOCKET, SO_KEEPALIVE), (IPPROTO_TCP, TCP_NODELAY)] {
+        // SAFETY: `on` outlives the call and its size is passed with it.
+        unsafe { setsockopt(fd, level, option, (&raw const on).cast(), core::mem::size_of::<i32>() as u32) };
+    }
+}
+
 /// `tcp.connect(host, port)` — resolve `host` via `getaddrinfo` (AF_UNSPEC — both IPv4 and IPv6,
 /// SOCK_STREAM) with the numeric `port` as the service, then `socket`+`connect` to each resolved
-/// address in order until one succeeds. On success, sets `SO_KEEPALIVE` (best-effort — a failure to
-/// set it does not fail the connection) and writes the owned `tcp_conn` handle to `out`. Returns `0`
+/// address in order until one succeeds. On success, sets `SO_KEEPALIVE` and `TCP_NODELAY` (best-effort — a
+/// failure to set them does not fail the connection) and writes the owned `tcp_conn` handle to `out`. Returns `0`
 /// on success, else a status the shared table maps: `AL_INVALID` for a bad `port` (outside
 /// `1..=65535`), a non-UTF-8 / interior-NUL host, or `EAI_NONAME`/`EAI_NODATA`; `AL_CODE + |eai|`
 /// for another resolver failure; or the last `connect`/`socket` errno (via [`io_error_to_status`])
@@ -1481,20 +1492,10 @@ pub unsafe extern "C" fn align_rt_tcp_connect(host: *const u8, host_len: i64, po
         Err(status) => return status,
     };
 
-    // Connected (either path). Enable TCP keepalive (best-effort — ignore the result: an unset
-    // keepalive does not make the connection unusable). A positive-timeout candidate reached here
-    // only after checked restoration to blocking mode.
-    let on = 1i32;
-    unsafe {
-        setsockopt(
-            fd,
-            SOL_SOCKET,
-            SO_KEEPALIVE,
-            &on as *const i32 as *const core::ffi::c_void,
-            core::mem::size_of::<i32>() as u32,
-        );
-        *out = Box::into_raw(Box::new(TcpConn { fd }));
-    }
+    // Connected (either path). A positive-timeout candidate reached here only after checked
+    // restoration to blocking mode.
+    set_tcp_stream_options(fd);
+    unsafe { *out = Box::into_raw(Box::new(TcpConn { fd })) };
     0
 }
 
@@ -1903,11 +1904,7 @@ pub unsafe extern "C" fn align_rt_tcp_accept(l: *mut TcpListener, out: *mut *mut
         // No peer address wanted — pass null addr/addrlen. `accept` returns the connected fd.
         let fd = unsafe { cloexec_accept(lfd) };
         if fd >= 0 {
-            // Enable TCP keepalive on the accepted conn (best-effort — parity with `connect`).
-            let on: i32 = 1;
-            unsafe {
-                setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on as *const i32 as *const core::ffi::c_void, core::mem::size_of::<i32>() as u32);
-            }
+            set_tcp_stream_options(fd); // parity with `connect`
             unsafe { *out = Box::into_raw(Box::new(TcpConn { fd })) };
             return 0;
         }
@@ -43782,6 +43779,32 @@ mod tests {
         unsafe { align_rt_tcp_conn_free(conn) };
         unsafe { align_rt_buffer_free(b) };
         server.join().expect("oversized-head server");
+    }
+
+    #[test]
+    fn tcp_streams_send_partial_segments_without_delay() {
+        let (hp, hl) = view_of("127.0.0.1");
+        let mut listener: *mut TcpListener = std::ptr::null_mut();
+        assert_eq!(unsafe { align_rt_tcp_listen(hp, hl, 0, &mut listener) }, 0);
+        let port = test_bound_port(|out| unsafe { align_rt_tcp_listener_local_addr(listener, out) });
+        for timeout_ns in [0, 1_000_000_000] {
+            let (mut connected, mut accepted) = (std::ptr::null_mut(), std::ptr::null_mut());
+            assert_eq!(unsafe { align_rt_tcp_connect(hp, hl, port, timeout_ns, &mut connected) }, 0);
+            assert_eq!(unsafe { align_rt_tcp_accept(listener, &mut accepted) }, 0);
+            for conn in [connected, accepted] {
+                for (level, option) in [(IPPROTO_TCP, TCP_NODELAY), (SOL_SOCKET, SO_KEEPALIVE)] {
+                    let mut value = 0i32;
+                    let mut length = libc::socklen_t::try_from(size_of::<i32>()).unwrap();
+                    let status = unsafe {
+                        libc::getsockopt((*conn).fd, level, option, (&raw mut value).cast(), &raw mut length)
+                    };
+                    assert_eq!(status, 0);
+                    assert_ne!(value, 0, "option {option} at level {level}");
+                }
+                unsafe { align_rt_tcp_conn_free(conn) };
+            }
+        }
+        unsafe { align_rt_tcp_listener_free(listener) };
     }
 
     #[test]

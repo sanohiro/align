@@ -54,6 +54,10 @@ dns.resolve(host: str) -> Result<array<string>, Error>    // owned IP strings
   (`owns_fd: false` — the conn still owns and closes it). So the reader/writer's region is bound
   to the conn `c`; using them past c's Drop is rejected (`region_of(TcpReader) = region_of(c)`).
   This is the #297-trap-aware arm.
+- A `tcp_conn` from `connect` or `accept` has keepalive and `TCP_NODELAY` set, best effort. Its
+  writer is unbuffered: with Nagle's algorithm a request written in parts would wait for the delayed
+  acknowledgement of the peer. A program which writes many small parts should join them, since each
+  write is a system call and usually a segment.
 - `dns.resolve` returns an owned `array<string>`.
 - Port zero in `tcp.listen` and `udp.bind` asks the kernel to assign a port. Call `local_addr()` on the bound handle to obtain its actual address and port. Connect and send destinations require a port in 1–65535.
 - `net.endpoint` and `net.datagram` are ordinary Move structs. The host owns its numeric IPv4 or IPv6 spelling, including a decimal `%scope` suffix for a nonzero IPv6 scope ID. A peer survives socket closure and receive-buffer reuse.

@@ -2139,6 +2139,16 @@ fn exact_request_bounds_preserve_streaming_key_and_value_writes() {
     // admission and streaming code and makes the two sides of each boundary cheap to execute.
     let scaled_root = source.replacen(VALUE_BOUNDARY, "MAX_VALUE_BYTES: i64 := 8", 1);
     assert_ne!(scaled_root, source);
+    const JOINED_BOUNDARY: &str = "JOINED_BYTES: i64 := 16384";
+    assert_eq!(source.matches(JOINED_BOUNDARY).count(), 1);
+    // A request which is written in parts has the same bytes as a joined one.
+    let parted_root = scaled_root.replacen(JOINED_BOUNDARY, "JOINED_BYTES: i64 := 7", 1);
+    for (name, root) in [("joined", scaled_root), ("parted", parted_root)] {
+        assert_exact_request_bounds(name, &root);
+    }
+}
+
+fn assert_exact_request_bounds(name: &str, root: &str) {
     let (listener, port) = bind_loopback();
     let main = r#"module main
 import pkg.kv
@@ -2186,7 +2196,7 @@ fn main() -> i32 {
     .replace("__PORT__", &port.to_string());
     let files = [
         ("pkg/kv/internal/resource.align", resource_source()),
-        ("pkg/kv.align", scaled_root.as_str()),
+        ("pkg/kv.align", root),
         ("main.align", main.as_str()),
     ];
     let sessions = vec![Session {
@@ -2200,7 +2210,7 @@ fn main() -> i32 {
         ],
         expect_client_eof: true,
     }];
-    run_built_files("pkg-kv-request-bounds", &files, listener, sessions);
+    run_built_files(&format!("pkg-kv-request-bounds-{name}"), &files, listener, sessions);
 }
 
 #[test]
