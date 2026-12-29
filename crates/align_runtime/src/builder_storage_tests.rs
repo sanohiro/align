@@ -463,3 +463,45 @@ fn json_object_opens_with_the_first_field_it_writes() {
         assert_eq!(b.buf.as_slice(), expected.as_bytes(), "{count} {present:?}");
     }
 }
+
+/// Plan 423: an integer field is read with exactly its width, beside bytes which are not zero.
+#[test]
+fn json_integer_fields_are_read_at_their_width() {
+    for (width, values) in [
+        (1_usize, [0_u64, 1, 0x7f, 0x80, 0xff]),
+        (2, [0, 0x0102, 0x7fff, 0x8000, 0xffff]),
+        (4, [0, 0x0102_0304, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff]),
+        (8, [0, 0x0102_0304_0506_0708, 0x7fff_ffff_ffff_ffff, 0x8000_0000_0000_0000, u64::MAX]),
+    ] {
+        for value in values {
+            for signed in [false, true] {
+                // The field lies between bytes with every bit set, and with none.
+                for around in [0xff_u8, 0] {
+                    let mut row = [around; 24];
+                    row[8..8 + width].copy_from_slice(&value.to_le_bytes()[..width]);
+                    let shift = 64 - 8 * u32::try_from(width).unwrap_or(0);
+                    let expected = if signed {
+                        ((value << shift).cast_signed() >> shift).to_string()
+                    } else {
+                        value.to_string()
+                    };
+                    let field = JsonField {
+                        name_ptr: b"n".as_ptr(),
+                        name_len: 1,
+                        tag: i32::try_from(width).unwrap_or(0) | i32::from(signed) << 16,
+                        offset: 8,
+                        sub: core::ptr::null(),
+                        opt_tag: -1,
+                    };
+                    let mut b = builder_value(core::ptr::null_mut(), 0);
+                    unsafe { align_rt_json_encode_object(&mut b, row.as_ptr(), &field, 1) };
+                    assert_eq!(b.buf.as_slice(), format!("{{\"n\":{expected}}}").as_bytes(), "{width} {signed} {around}");
+                    // The same as an element of an array of that width.
+                    let mut b = builder_value(core::ptr::null_mut(), 0);
+                    unsafe { align_rt_json_encode_scalar_array(&mut b, row[8..].as_ptr(), 1, field.tag) };
+                    assert_eq!(b.buf.as_slice(), format!("[{expected}]").as_bytes(), "{width} {signed} {around}");
+                }
+            }
+        }
+    }
+}

@@ -3702,9 +3702,20 @@ fn decimal_pair(n: u64) -> [u8; 2] {
 /// `ptr` must be valid for `w` bytes (`w <= 8`).
 #[inline]
 unsafe fn read_le_uint(ptr: *const u8, w: usize) -> u64 {
-    let mut b = [0u8; 8];
-    unsafe { core::ptr::copy_nonoverlapping(ptr, b.as_mut_ptr(), w.min(8)) };
-    u64::from_le_bytes(b)
+    // A load of each width: a copy of a length known only here is a call of the library.
+    unsafe {
+        match w {
+            8 => u64::from_le_bytes(ptr.cast::<[u8; 8]>().read()),
+            4 => u64::from(u32::from_le_bytes(ptr.cast::<[u8; 4]>().read())),
+            2 => u64::from(u16::from_le_bytes(ptr.cast::<[u8; 2]>().read())),
+            1 => u64::from(ptr.read()),
+            _ => {
+                let mut b = [0u8; 8];
+                core::ptr::copy_nonoverlapping(ptr, b.as_mut_ptr(), w.min(8));
+                u64::from_le_bytes(b)
+            }
+        }
+    }
 }
 
 /// Encode a decoded struct at `base` back to a JSON object `{...}` into the builder `b`, per its
@@ -3756,6 +3767,7 @@ thread_local! { static JSON_ENCODER_VALUE_READS: core::cell::Cell<usize> = const
 ///
 /// # Safety
 /// `fp` must point at a value of the kind `d` describes; kind 4/5 require a valid `d.sub`.
+#[inline(always)]
 unsafe fn json_encode_value(b: &mut Builder, fp: *const u8, d: &JsonField, kind: i32) {
     if b.buf.failed_limit() {
         return;
