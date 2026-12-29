@@ -1800,11 +1800,8 @@ there is deliberately no recommended default hidden in library code. The session
 fixed at 256 random bits because allowing a caller to select a weaker token length adds no useful
 authentication policy.
 
-The shared `json.doc` parser currently has two documented RFC 8259 leniencies: unescaped C0 bytes
-inside strings and leading-zero numbers. Auth cannot sign or return those spellings as valid JSON.
-One allocation-free package lexical pass rejects exactly those forms before the shared parser owns
-the remaining grammar; changing only auth does not fork JSON semantics or silently tighten every
-existing JSON consumer.
+The shared `json.doc` parser rejects unescaped C0 bytes inside strings and leading-zero numbers, so
+auth has no scan of its own and does not fork JSON semantics.
 
 Claims remain bounded JSON text and a verified token returns those exact bytes. The package does
 not infer issuer, audience, roles, cookies, storage, rotation, or revocation. Likewise, canonical
