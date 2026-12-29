@@ -939,76 +939,104 @@ pub fn new_rows_state(
 pub fn rows_header_valid(rows: raw) -> bool {
   unsafe {
     if rows.is_null() { return false }
-    version: u32 := raw.load(rows, 0)
-    driver: u8 := raw.load(rows, 4)
-    terminal: u8 := raw.load(rows, 5)
-    reserved: u16 := raw.load(rows, 6)
-    native: raw := raw.load(rows, 8)
-    statement: raw := raw.load(rows, 16)
+    // Neighbouring small fields are compared in one load; they are little-endian on every
+    // supported target. 0 version, 4 driver, 5 terminal, 6 reserved.
+    head: u64 := raw.load(rows, 0)
+    driver := (head >> 32) & 255
+    terminal := (head >> 40) & 255
+    // 72 query ID ownership, 73 statement ownership, 74 reserved, 76 prior timeout.
+    owners: u32 := raw.load(rows, 72)
+    prior_timeout: i32 := raw.load(rows, 76)
+    // 80 timeout restoration, 81 to 87 reserved.
+    restore_timeout: u64 := raw.load(rows, 80)
+    // 96 delivery, 97 pending protocol, 98 reserved.
+    stream: u32 := raw.load(rows, 96)
+    query_id: raw := raw.load(rows, 56)
+    query_id_len: i64 := raw.load(rows, 64)
+    if head & 0xffff0000ffffffff != 4 || (driver != 1 && driver != 2) || terminal > 2
+      || owners & 0xfffffefe != 0 || restore_timeout > 1 || stream & 0xfffffefc != 0
+      || query_id.is_null() || query_id_len <= 0 {
+      return false
+    }
+    batch_plan: raw := raw.load(rows, 88)
+    if !batch_plan_valid(batch_plan) { return false }
+    native: u64 := raw.load(rows, 8)
+    statement: u64 := raw.load(rows, 16)
     context: raw := raw.load(rows, 24)
     connection_state: raw := raw.load(rows, 32)
     row_validator: raw := raw.load(rows, 40)
     stream_decoder: raw := raw.load(rows, 48)
-    query_id: raw := raw.load(rows, 56)
-    query_id_len: i64 := raw.load(rows, 64)
-    owns_query_id: u8 := raw.load(rows, 72)
-    owns_statement: u8 := raw.load(rows, 73)
-    tail_reserved: u16 := raw.load(rows, 74)
-    prior_timeout: i32 := raw.load(rows, 76)
-    restore_timeout: u8 := raw.load(rows, 80)
-    timeout_reserved: u8 := raw.load(rows, 81)
-    timeout_reserved16: u16 := raw.load(rows, 82)
-    timeout_reserved32: u32 := raw.load(rows, 84)
-    batch_plan: raw := raw.load(rows, 88)
-    delivery: u8 := raw.load(rows, 96)
-    protocol_pending: u8 := raw.load(rows, 97)
-    delivery_reserved: u16 := raw.load(rows, 98)
     portal_max_rows: i32 := raw.load(rows, 100)
     deadline_ns: i64 := raw.load(rows, 104)
     timeout_duration_ns: i64 := raw.load(rows, 112)
-    if version != 4 || (driver != 1 && driver != 2) || terminal > 2 || reserved != 0
-      || owns_query_id > 1 || owns_statement > 1 || tail_reserved != 0 || restore_timeout > 1
-      || timeout_reserved != 0 || timeout_reserved16 != 0 || timeout_reserved32 != 0
-      || delivery > 3 || protocol_pending > 1 || delivery_reserved != 0
-      || query_id.is_null() || query_id_len <= 0 || !batch_plan_valid(batch_plan) {
-      return false
-    }
     if terminal != 0 {
-      return native.is_null() && statement.is_null() && context.is_null()
+      return (native | statement) == 0 && context.is_null()
         && connection_state.is_null() && row_validator.is_null() && stream_decoder.is_null()
-        && owns_statement == 0 && restore_timeout == 0 && delivery == 0
-        && protocol_pending == 0 && portal_max_rows == 0 && deadline_ns == -1
+        && owners <= 1 && restore_timeout == 0 && stream == 0
+        && portal_max_rows == 0 && deadline_ns == -1
         && timeout_duration_ns == -1 && prior_timeout == 0
     }
-    if native.is_null() && driver == 1 { return false }
     if context.is_null() || connection_state.is_null() || row_validator.is_null()
       || stream_decoder.is_null() {
       return false
     }
-    context_native_bits: u64 := raw.load(context, 8)
-    native_bits: u64 := raw.load(rows, 8)
-    if context_native_bits != native_bits { return false }
+    context_native: u64 := raw.load(context, 8)
+    if context_native != native { return false }
+    // The query ID is owned exactly when there is no prepared statement to borrow it from.
+    unprepared: u32 := if statement == 0 { 1 } else { 0 }
+    no_deadline := deadline_ns == -1 && timeout_duration_ns == -1
     if driver == 1 {
-      if prior_timeout < 0 { return false }
-      prepared_shape := if owns_statement == 0 {
-        !statement.is_null() && owns_query_id == 0
-      } else { statement.is_null() && owns_query_id == 1 }
-      return delivery == 3 && protocol_pending == 0 && portal_max_rows == 0
-        && deadline_ns == -1 && timeout_duration_ns == -1 && prepared_shape
+      // Statement ownership (256) goes with an unprepared query on SQLite.
+      return native != 0 && prior_timeout >= 0 && stream == 3 && portal_max_rows == 0
+        && no_deadline && owners == unprepared * 257
     }
-    if owns_statement != 0 || restore_timeout != 0 || prior_timeout != 0 { return false }
-    prepared_shape := if statement.is_null() { owns_query_id == 1 } else { owns_query_id == 0 }
-    if !prepared_shape { return false }
-    if delivery == 0 {
-      return !native.is_null() && protocol_pending == 0 && portal_max_rows == 0
-        && deadline_ns == -1 && timeout_duration_ns == -1
+    if restore_timeout != 0 || prior_timeout != 0 || owners != unprepared { return false }
+    if stream == 0 { return native != 0 && portal_max_rows == 0 && no_deadline }
+    // A pending single row (1) or portal batch (2) stream.
+    if stream != 257 && stream != 258 { return false }
+    if stream == 257 && portal_max_rows != 0 { return false }
+    if stream == 258 && portal_max_rows <= 0 { return false }
+    return no_deadline || (deadline_ns >= 0 && timeout_duration_ns > 0)
+  }
+}
+
+// The fields of one checked header, for an operation which needs several of them before anything
+// can change the header. An invalid header has driver 0, as in rows_driver, and nothing else.
+pub RowsHeader {
+  driver: u8,
+  terminal: u8,
+  delivery: u8,
+  native: raw,
+  context: raw,
+  connection_state: raw,
+  query_id: raw,
+  query_id_length: i64,
+}
+
+pub fn rows_header(rows: raw) -> RowsHeader {
+  unsafe {
+    if !rows_header_valid(rows) {
+      return RowsHeader {
+        driver: 0,
+        terminal: 2,
+        delivery: 255,
+        native: raw.null(),
+        context: raw.null(),
+        connection_state: raw.null(),
+        query_id: raw.null(),
+        query_id_length: -1,
+      }
     }
-    if delivery != 1 && delivery != 2 { return false }
-    if protocol_pending == 0 { return false }
-    if delivery == 1 && portal_max_rows != 0 { return false }
-    if delivery == 2 && portal_max_rows <= 0 { return false }
-    return (deadline_ns == -1 && timeout_duration_ns == -1)
-      || (deadline_ns >= 0 && timeout_duration_ns > 0)
+    return RowsHeader {
+      driver: raw.load(rows, 4),
+      terminal: raw.load(rows, 5),
+      delivery: raw.load(rows, 96),
+      native: raw.load(rows, 8),
+      context: raw.load(rows, 24),
+      connection_state: raw.load(rows, 32),
+      query_id: raw.load(rows, 56),
+      query_id_length: raw.load(rows, 64),
+    }
   }
 }
 

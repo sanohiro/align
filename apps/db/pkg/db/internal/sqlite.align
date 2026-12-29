@@ -356,8 +356,6 @@ pub fn state_for(target: pkg.db.exec) -> raw {
 pub fn sqlite_connection(state: raw) -> raw {
   unsafe {
     if state.is_null() { return raw.null() }
-    driver := pkg.db.internal.resource.conn_driver_tag(state)
-    if driver != DRIVER_SQLITE { return raw.null() }
     if !pkg.db.internal.resource.conn_live_for_driver(state, DRIVER_SQLITE) {
       return raw.null()
     }
@@ -832,10 +830,11 @@ pub fn next_prevalidated<R>(
   unsafe {
     reference := resource.borrow(rows)
     wrapper := resource.raw(reference)
-    if pkg.db.internal.resource.rows_driver(wrapper) != DRIVER_SQLITE {
+    header := pkg.db.internal.resource.rows_header(wrapper)
+    if header.driver != DRIVER_SQLITE {
       return Err(invalid_descriptor_error())
     }
-    terminal := pkg.db.internal.resource.rows_terminal(wrapper)
+    terminal := header.terminal
     if terminal == 1 { return Ok(None) }
     if terminal != 0 {
       return Err(invalid_query_error(
@@ -844,16 +843,15 @@ pub fn next_prevalidated<R>(
         "database rows cannot advance after a failed execution",
       ))
     }
-    id_pointer := pkg.db.internal.resource.rows_query_id_pointer(wrapper)
-    id_length := pkg.db.internal.resource.rows_query_id_length(wrapper)
-    query_id: str := resource.view_from_raw(reference, id_pointer, id_length) else {
+    query_id: str := resource.view_from_raw(
+      reference, header.query_id, header.query_id_length,
+    ) else {
       ignored := pkg.db.internal.resource.close_rows(wrapper, 2)
       return Err(invalid_descriptor_error())
     }
-    native := pkg.db.internal.resource.rows_native(wrapper)
-    context := pkg.db.internal.resource.rows_context(wrapper)
-    state := pkg.db.internal.resource.rows_connection_state(wrapper)
-    database := sqlite_connection(state)
+    native := header.native
+    context := header.context
+    database := sqlite_connection(header.connection_state)
     if native.is_null() || context.is_null() || database.is_null() {
       ignored := pkg.db.internal.resource.close_rows(wrapper, 2)
       return Err(descriptor_error(
