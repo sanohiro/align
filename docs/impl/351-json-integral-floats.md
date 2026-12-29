@@ -1,5 +1,9 @@
 # Integer-valued JSON floats
 
+**Current writer:** [Plan 411](411-shortest-float-digits.md) finds the digits without
+Display for every value. The integer test below remains its first step. A bounded
+builder now receives a complete number or nothing of it.
+
 Use [Ryū's small-integer test](https://github.com/ulfjack/ryu/blob/v2.0/ryu/d2s.c#L544-L574)
 at each original IEEE width. Keep [Plan 47](47-json-numeric-contract.md)
 spelling and [Plan 217](217-builder-decimal-pairs.md) digit generation.

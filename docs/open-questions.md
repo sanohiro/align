@@ -6783,7 +6783,8 @@ SoA §05-backend §2):
   (also feeds "fast startup"). Distinct from reflection (which stays "none").
 - SIMD numeric parse/format (fast atoi/itoa): CLIs convert numbers <-> text constantly.
   Lives in core.str / core.math. Reference pointer (builder/fmt, recorded 2026-07-04, external
-  design-note review adoption): Dragonbox float formatting.
+  design-note review adoption): Dragonbox float formatting. Integers and floats are
+  done in the runtime (plans 217, 410 and 411, the latter with Schubfach).
 - Compile-time template compilation (Askama/Sailfish class): parse the template at build time,
   emit direct buffer-write code. core.template's compiler-generated static field tables already
   take this shape; recorded as confirming prior art (reference pointer, 2026-07-04, external

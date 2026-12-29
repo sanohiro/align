@@ -81,9 +81,11 @@ mod sample_permutation_tests;
 #[cfg(test)]
 mod regex_match_storage_tests;
 use buffer_storage::BufferStorage;
+use float_text::FloatText;
 mod json_doc_encode;
 pub use json_doc_encode::align_rt_json_encode_doc;
 mod json_number;
+mod float_text;
 mod unicode_data;
 mod unicode_nfc;
 pub use unicode_nfc::align_rt_unicode_nfc;
@@ -167,95 +169,32 @@ pub extern "C" fn align_rt_print_char(c: u32) {
     print_line::line(ch.encode_utf8(&mut [0; 4]).as_bytes());
 }
 
-/// Append a float's shortest round-trip decimal (Rust's `Display`), ensuring it reads as a
-/// float: if the rendering has no `.`/exponent and isn't `inf`/`NaN`, a `.0` is appended.
-/// Generic over `Display` so the value is written straight into `buf` (no temporary `String`).
-trait FloatWrite: std::io::Write {
-    fn bytes(&self) -> &[u8];
-    fn append(&mut self, bytes: &[u8]);
-}
-
-impl FloatWrite for Vec<u8> {
-    fn bytes(&self) -> &[u8] {
-        self
-    }
-
-    fn append(&mut self, bytes: &[u8]) {
-        self.extend_from_slice(bytes);
-    }
-}
-
-// Shortest f64 Display has at most 17 significant digits and a first-digit
+// Shortest f64 text has at most 17 significant digits and a first-digit
 // decimal exponent in -324..=308. Expanded fractional text needs at most
 // 1 sign + 2 ("0.") + 323 zeros + 17 digits = 343 bytes; integer text plus
 // the canonical ".0" needs at most 312. f32 and special values are shorter.
 const FLOAT_TEXT_CAPACITY: usize = 384;
 
-struct FixedFloatBuf {
-    bytes: [u8; FLOAT_TEXT_CAPACITY],
-    len: usize,
-}
-
-impl std::io::Write for FixedFloatBuf {
-    fn write(&mut self, input: &[u8]) -> std::io::Result<usize> {
-        let remaining = self.bytes.len().saturating_sub(self.len);
-        if input.len() > remaining {
-            return Err(std::io::Error::other(
-                "float rendering exceeded fixed buffer",
-            ));
-        }
-        self.bytes[self.len..self.len + input.len()].copy_from_slice(input);
-        self.len += input.len();
-        Ok(input.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl FloatWrite for FixedFloatBuf {
-    fn bytes(&self) -> &[u8] {
-        &self.bytes[..self.len]
-    }
-
-    fn append(&mut self, bytes: &[u8]) {
-        std::io::Write::write_all(self, bytes).expect("fixed float rendering buffer is sufficient");
-    }
-}
-
-fn push_float<T: std::fmt::Display>(buf: &mut impl FloatWrite, x: T) {
-    let start = buf.bytes().len();
-    let _ = write!(buf, "{x}");
-    let looks_float =
-        buf.bytes()[start..].iter().any(|&b| matches!(b, b'.' | b'e' | b'E') || b.is_ascii_alphabetic());
-    if !looks_float {
-        buf.append(b".0");
-    }
+fn print_float(text: &FloatText) {
+    let len = text.len();
+    let mut line = [0; FLOAT_TEXT_CAPACITY];
+    assert!(len < line.len(), "float text exceeds its fixed buffer");
+    // SAFETY: the text fits, with one more byte for the newline.
+    unsafe { text.write(line.as_mut_ptr()) };
+    line[len] = b'\n';
+    print_line::complete(&line[..=len]);
 }
 
 /// Builtin `print` for `f64`: shortest round-trip decimal + a newline.
 #[unsafe(no_mangle)]
 pub extern "C" fn align_rt_print_f64(x: f64) {
-    let mut line = FixedFloatBuf {
-        bytes: [0; FLOAT_TEXT_CAPACITY],
-        len: 0,
-    };
-    push_float(&mut line, x);
-    line.append(b"\n");
-    print_line::complete(line.bytes());
+    print_float(&x.into());
 }
 
 /// Builtin `print` for `f32`: shortest round-trip decimal + a newline.
 #[unsafe(no_mangle)]
 pub extern "C" fn align_rt_print_f32(x: f32) {
-    let mut line = FixedFloatBuf {
-        bytes: [0; FLOAT_TEXT_CAPACITY],
-        len: 0,
-    };
-    push_float(&mut line, x);
-    line.append(b"\n");
-    print_line::complete(line.bytes());
+    print_float(&x.into());
 }
 
 /// Package-internal bit-preserving float conversion for native binary codecs.
@@ -286,40 +225,22 @@ pub extern "C" fn align_rt_f64_from_bits(bits: u64) -> f64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn align_rt_f32_text_len(value: f32) -> i64 {
-    let mut output = FixedFloatBuf {
-        bytes: [0; FLOAT_TEXT_CAPACITY],
-        len: 0,
-    };
-    push_float(&mut output, value);
-    output.len as i64
+    FloatText::from(value).len() as i64
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn align_rt_f64_text_len(value: f64) -> i64 {
-    let mut output = FixedFloatBuf {
-        bytes: [0; FLOAT_TEXT_CAPACITY],
-        len: 0,
-    };
-    push_float(&mut output, value);
-    output.len as i64
+    FloatText::from(value).len() as i64
 }
 
-unsafe fn write_fixed_float<T: std::fmt::Display>(value: T, output: *mut u8, capacity: i64) -> i64 {
-    let Ok(capacity) = usize::try_from(capacity) else {
-        return -1;
-    };
-    let mut rendered = FixedFloatBuf {
-        bytes: [0; FLOAT_TEXT_CAPACITY],
-        len: 0,
-    };
-    push_float(&mut rendered, value);
-    if rendered.len > capacity || (rendered.len > 0 && output.is_null()) {
-        return -1;
+unsafe fn write_fixed_float(text: &FloatText, output: *mut u8, capacity: i64) -> i64 {
+    let len = text.len();
+    if usize::try_from(capacity).is_ok_and(|capacity| len <= capacity) && !output.is_null() {
+        unsafe { text.write(output) };
+        len as i64
+    } else {
+        -1
     }
-    if rendered.len > 0 {
-        unsafe { std::ptr::copy_nonoverlapping(rendered.bytes.as_ptr(), output, rendered.len) };
-    }
-    rendered.len as i64
 }
 
 /// Write the canonical allocation-free `f32` text rendering into caller-owned storage.
@@ -335,7 +256,7 @@ pub unsafe extern "C" fn align_rt_f32_text_write(
     output: *mut u8,
     capacity: i64,
 ) -> i64 {
-    unsafe { write_fixed_float(value, output, capacity) }
+    unsafe { write_fixed_float(&value.into(), output, capacity) }
 }
 
 /// Write the canonical allocation-free `f64` text rendering into caller-owned storage.
@@ -351,7 +272,7 @@ pub unsafe extern "C" fn align_rt_f64_text_write(
     output: *mut u8,
     capacity: i64,
 ) -> i64 {
-    unsafe { write_fixed_float(value, output, capacity) }
+    unsafe { write_fixed_float(&value.into(), output, capacity) }
 }
 
 /// Read one decimal text to the nearest value: an optional sign, digits with at most one point and
@@ -3378,27 +3299,26 @@ impl BuilderBuf {
             return;
         }
         // SAFETY: `total` bytes are reserved after `len`, one for the sign and one for each digit.
-        // Every pair taken off leaves a number with two digits fewer, so no write goes before
-        // the sign and all of them are written.
         unsafe {
             let start = self.ptr.add(self.len);
             if negative {
                 start.write(b'-');
             }
-            let mut end = start.add(total);
-            let mut n = magnitude;
-            while n >= 100 {
-                end = end.sub(2);
-                end.cast::<[u8; 2]>().write(decimal_pair(n % 100));
-                n /= 100;
-            }
-            if n >= 10 {
-                end.sub(2).cast::<[u8; 2]>().write(decimal_pair(n));
-            } else {
-                end.sub(1).write(decimal_pair(n)[1]);
-            }
+            write_decimal(start.add(usize::from(negative)), digits, magnitude);
         }
         self.len += total;
+    }
+
+    /// Append the text of a float, or nothing of it where it exceeds the limit.
+    #[inline(never)]
+    fn push_float(&mut self, value: impl Into<FloatText>) {
+        let text = value.into();
+        let len = text.len();
+        if self.reserve(len) {
+            // SAFETY: `len` bytes are reserved after the current end.
+            unsafe { text.write(self.ptr.add(self.len)) };
+            self.len += len;
+        }
     }
 
     fn into_raw_parts(self) -> (*mut u8, usize) {
@@ -3410,36 +3330,6 @@ impl BuilderBuf {
 impl Drop for BuilderBuf {
     fn drop(&mut self) {
         unsafe { align_rt_free(self.ptr) };
-    }
-}
-
-impl std::io::Write for BuilderBuf {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-// JSON formatting cannot produce an I/O error. Writing through fmt::Write avoids
-// the std::io adapter while retaining the same Display digits and sticky cap.
-impl std::fmt::Write for BuilderBuf {
-    fn write_str(&mut self, text: &str) -> std::fmt::Result {
-        self.extend_from_slice(text.as_bytes());
-        Ok(())
-    }
-}
-
-impl FloatWrite for BuilderBuf {
-    fn bytes(&self) -> &[u8] {
-        self.as_slice()
-    }
-
-    fn append(&mut self, bytes: &[u8]) {
-        self.extend_from_slice(bytes);
     }
 }
 
@@ -3582,6 +3472,43 @@ fn builder_push_u64(buf: &mut BuilderBuf, v: u64) {
 #[inline(always)]
 fn decimal_digits(n: u64) -> usize {
     n.checked_ilog10().map_or(1, |log| usize::try_from(log).unwrap_or(0) + 1)
+}
+
+/// Write the lowest `digits` decimal digits of `n`, with zeros in front of a shorter number.
+///
+/// # Safety
+/// `out` must be valid for writing `digits` bytes, all of which are written.
+#[inline(always)]
+unsafe fn write_decimal(out: *mut u8, digits: usize, mut n: u64) {
+    let mut left = digits;
+    // SAFETY: the writes end where the ones before them began, and stop at `out`.
+    unsafe {
+        while left >= 8 {
+            left -= 8;
+            out.add(left).cast::<[u8; 8]>().write(eight_digits(n % 100_000_000));
+            n /= 100_000_000;
+        }
+        while left >= 2 {
+            left -= 2;
+            out.add(left).cast::<[u8; 2]>().write(decimal_pair(n % 100));
+            n /= 100;
+        }
+        if left != 0 {
+            out.write(decimal_pair(n % 10)[1]);
+        }
+    }
+}
+
+/// The eight decimal digits of a number below 100,000,000: halves, then pairs, then digits, each
+/// step for all parts of the word at once. The multiplications divide by 100 and by 10.
+#[inline(always)]
+fn eight_digits(n: u64) -> [u8; 8] {
+    let halves = n / 10_000 | (n % 10_000) << 32;
+    let hundreds = (halves * 10_486 >> 20) & 0x7f_0000_007f;
+    let pairs = hundreds | (halves - hundreds * 100) << 16;
+    let tens = (pairs * 103 >> 10) & 0x000f_000f_000f_000f;
+    let digits = tens | (pairs - tens * 10) << 8;
+    (digits | 0x3030_3030_3030_3030).to_le_bytes()
 }
 
 /// The two decimal digits of a number below 100.
@@ -4097,7 +4024,7 @@ pub unsafe extern "C" fn align_rt_builder_write_f64(b: *mut Builder, x: f64) {
     if b.buf.failed_limit() {
         return;
     }
-    push_float(&mut b.buf, x);
+    b.buf.push_float(x);
 }
 
 /// Append an `f32`'s shortest round-trip decimal.
@@ -4110,57 +4037,14 @@ pub unsafe extern "C" fn align_rt_builder_write_f32(b: *mut Builder, x: f32) {
     if b.buf.failed_limit() {
         return;
     }
-    push_float(&mut b.buf, x);
-}
-
-// Finite Display is fixed-point. Fractional values already have a
-// decimal point. Determine integrality from the original source bits.
-#[inline]
-fn json_push_finite<const FRACTION: u32, const BIAS: u64>(
-    buf: &mut BuilderBuf,
-    value: impl std::fmt::Display,
-    magnitude: u64,
-    negative: bool,
-) {
-    let exponent = magnitude >> FRACTION;
-    let max_exp = BIAS + u64::from(FRACTION);
-    let whole = if exponent < BIAS {
-        if magnitude == 0 && buf.limit.is_none_or(|limit| limit - buf.len >= 4) {
-            buf.extend_from_slice(if negative { b"-0.0" } else { b"0.0" });
-            return;
-        }
-        magnitude == 0
-    } else if exponent > max_exp {
-        // The unit spacing can exceed one. Let Display choose the digits.
-        true
-    } else {
-        let shift = max_exp - exponent;
-        let exact = magnitude & ((1_u64 << shift) - 1) == 0;
-        // A whole value here has only one integer spelling. Keep Display's write
-        // boundaries near the limit. A sign, 16 digits and ".0" fit in 19.
-        if exact && buf.limit.is_none_or(|limit| limit - buf.len >= 19) {
-            let unit = 1_u64 << FRACTION;
-            let significand = unit | (magnitude & (unit - 1));
-            if let Ok(integer) = i64::try_from(significand >> shift) {
-                builder_push_i64(buf, if negative { -integer } else { integer });
-                buf.extend_from_slice(b".0");
-                return;
-            }
-        }
-        exact
-    };
-    let _ = std::fmt::Write::write_fmt(buf, format_args!("{value}"));
-    if whole && !buf.encode_failed {
-        buf.extend_from_slice(b".0");
-    }
+    b.buf.push_float(x);
 }
 
 #[inline]
 fn json_push_f32(buf: &mut BuilderBuf, value: f32) {
     if buf.failed_limit() { return; }
     if value.is_finite() {
-        let magnitude = u64::from(value.abs().to_bits());
-        json_push_finite::<23, 127>(buf, value, magnitude, value.is_sign_negative());
+        buf.push_float(value);
     } else {
         buf.encode_failed = true;
     }
@@ -4170,7 +4054,7 @@ fn json_push_f32(buf: &mut BuilderBuf, value: f32) {
 fn json_push_f64(buf: &mut BuilderBuf, value: f64) {
     if buf.failed_limit() { return; }
     if value.is_finite() {
-        json_push_finite::<52, 1023>(buf, value, value.abs().to_bits(), value.is_sign_negative());
+        buf.push_float(value);
     } else {
         buf.encode_failed = true;
     }
@@ -57881,17 +57765,17 @@ mod r63_tests {
     #[test]
     fn r63_numeric_whole_spelling_and_bounded_prefix() {
         fn check<T: Copy + std::fmt::Display>(value: T, push: fn(&mut BuilderBuf, T)) {
-            // Reproduce the original sequence of Display writes, including
-            // partial output if a sign, trailing zeros or the suffix hits the cap.
+            // A number which exceeds the limit leaves nothing behind.
+            let mut text = value.to_string();
+            if !text.contains('.') {
+                text.push_str(".0");
+            }
             for room in 0..=21 {
                 let mut expected = BuilderBuf::new_bounded(1 + room);
                 let mut actual = BuilderBuf::new_bounded(1 + room);
                 expected.push(b'[');
                 actual.push(b'[');
-                let _ = std::fmt::Write::write_fmt(&mut expected, format_args!("{value}"));
-                if !expected.failed_limit() && !expected.as_slice().contains(&b'.') {
-                    expected.extend_from_slice(b".0");
-                }
+                expected.extend_from_slice(text.as_bytes());
                 push(&mut actual, value);
                 assert_eq!(actual.failed_limit(), expected.failed_limit(), "{value} cap {room}");
                 assert_eq!(actual.as_slice(), expected.as_slice(), "{value} cap {room}");
