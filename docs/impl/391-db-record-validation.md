@@ -10,7 +10,9 @@ needs 75 ns per row; `next` needed 276 ns.
 
 - `rows_header_valid` and `context_base_valid` compare neighbouring small
   fields, with the reserved bytes between them, in one load. They accept the
-  same records as before. Every supported target is little-endian.
+  same records as before, and follow the pointers to the batch plan and to the
+  context only after every former check which came before them. Every supported
+  target is little-endian.
 - `next`, and `next_batch` and the row lookup on PostgreSQL, read the fields
   they need with one check, `rows_header`. They check again after each step
   which can change the record.
@@ -22,11 +24,13 @@ needs 75 ns per row; `next` needed 276 ns.
 | Boundary | Owner |
 | --- | --- |
 | Records accepted: every single-bit change of nine valid shapes | `single_bit_changes` in `postgres_binary_protocol_and_plan_boundaries_are_exact` |
+| Order: a SQLite record without a statement and with an unreadable context | the same owner |
 | Malformed, closed and poisoned records; both drivers; live PostgreSQL | existing `pkg_db_*` suites through `scripts/db-verify-local.sh` |
 
 The sums in the first owner were taken from the former functions. The two
 versions also agreed on 20 million random records of each kind with up to three
-changed fields; 37 % and 49 % of them were valid.
+changed fields; 37 % and 49 % of them were valid. Such comparisons do not show the order
+of the checks: review found a rows record whose context was read too early.
 
 ## Decision
 

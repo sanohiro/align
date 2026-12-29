@@ -980,6 +980,8 @@ pub fn rows_header_valid(rows: raw) -> bool {
       || stream_decoder.is_null() {
       return false
     }
+    // Everything which can reject the record without its context comes before this load.
+    if native == 0 && driver == 1 { return false }
     context_native: u64 := raw.load(context, 8)
     if context_native != native { return false }
     // The query ID is owned exactly when there is no prepared statement to borrow it from.
@@ -987,7 +989,7 @@ pub fn rows_header_valid(rows: raw) -> bool {
     no_deadline := deadline_ns == -1 && timeout_duration_ns == -1
     if driver == 1 {
       // Statement ownership (256) goes with an unprepared query on SQLite.
-      return native != 0 && prior_timeout >= 0 && stream == 3 && portal_max_rows == 0
+      return prior_timeout >= 0 && stream == 3 && portal_max_rows == 0
         && no_deadline && owners == unprepared * 257
     }
     if restore_timeout != 0 || prior_timeout != 0 || owners != unprepared { return false }

@@ -1453,7 +1453,8 @@ bytea                   Params: slice<u8>/array<u8>; Row: slice<u8>
 NULL                    Option<T>
 ```
 
-A float in the text format is read to the nearest value of the destination type.
+A float in the text format is read to the nearest value of the destination type. A finite text beyond
+its range, which a server sends only when `extra_float_digits` is zero or less, is a Decode error.
 
 `date`/`time`/`timestamp`, `numeric`, UUID, JSON/JSONB, arrays, ranges, domains, and user-defined
 types are not silently coerced into this set. Their exact logical/native representations are owned

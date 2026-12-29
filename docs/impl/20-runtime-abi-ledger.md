@@ -1823,10 +1823,10 @@ Declaration and call lookup consume both records. `key` is `RuntimeAbiId`, eithe
 `Unkeyed(UnkeyedRuntimeKey)`. The twenty base unkeyed records use the same
 typed-row machinery; only `ReportError` and `ArgsBuild` have a dedicated Align main-wrapper
 declaration policy and yield typed wrapper handles when that wrapper requires
-them. The other sixteen yield no unconditional compiler handle. An exact
+them. The other eighteen yield no unconditional compiler handle. An exact
 compatible source extern may declare or reuse every non-test-control unkeyed row except
 `ArgsBuild` through the ordinary extern path. The four compiler-private
-`core.test` rows reject source reuse by policy. The remaining thirteen unkeyed rows
+`core.test` rows reject source reuse by policy. The remaining fifteen unkeyed rows
 are source-reachable. `ArgsBuild` is explicitly wrapper-only: source externs cannot reuse
 its identity, including the exact source-expressible status/output-pointer shape. Its A92 row
 returns 0 after admitting every native argument as UTF-8 and publishing one owned header array,
@@ -1884,7 +1884,7 @@ Tests compare:
   plus every actual Rust definition's normalized native return and ordered
   parameter types against the declaration golden, failing on either direction's
   difference through `scripts/test-runtime-abi-exports.sh`;
-- the 555 `alloc-count` and 552 `par-map-probe` native symbols against
+- the 557 `alloc-count` and 554 `par-map-probe` native symbols against
   `align_runtime` built with each feature separately, including the eleven exact
   probe signatures above;
 - the 561 maximum native symbols against `align_runtime` built with
@@ -1896,7 +1896,7 @@ Tests compare:
 - all 550 identities through the one `RuntimeAbiId`-keyed row iterator and all
   550 exact registry function types through the production compatibility
   predicate, one return mutation per row, and one mutation of every parameter
-  ordinal; source-valid compatible reuse for a keyed builtin and the thirteen
+  ordinal; source-valid compatible reuse for a keyed builtin and the fifteen
   source-reachable unkeyed rows; explicit `ArgsBuild` exact status/out-pointer source
   rejection plus the former `str` and `layout(C) { u64, i64 }` return negatives; and
   compatible reuse representatives for the source-expressible emitted

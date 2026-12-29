@@ -379,6 +379,12 @@ pub fn single_bit_changes() -> array<i64> {
       }
       if !pkg.db.internal.resource.rows_header_valid(rows) { sums.push(-1) }
       sums.push(accepted_bits(rows, 120, 0))
+      if shape < 2 {
+        // SQLite rows without a statement are rejected before their context is read.
+        raw.store(rows, 8, 0)
+        raw.store(rows, 24, 16)
+        if pkg.db.internal.resource.rows_header_valid(rows) { sums.push(-2) }
+      }
       shape = shape + 1
     }
     raw.free(rows)
@@ -3285,21 +3291,21 @@ fn postgres_required_streamed_delivery_uses_real_libpq17() {
 ///
 /// Regenerate ONLY with a reviewed reason, from the panic message this emits.
 const LAYER1_FINGERPRINT_GOLDEN: &str = "\
-pkg-db-a1-postgres-batch-decode-failure ad681f6f26a45546
-pkg-db-a1-postgres-binary-boundaries 1fcd20e58afb2187
-pkg-db-a1-postgres-binary-format-products 1b7291fe54ef3fd2
-pkg-db-a1-postgres-binary-malformed 74bdbcfa2b0b4c11
-pkg-db-a1-postgres-buffered-batches f419285fc1223efb
-pkg-db-a1-postgres-delivery-validation 41667d4830b615c1
-pkg-db-a1-postgres-prepared-streamed-modes d2287cd17e9c39eb
-pkg-db-a1-postgres-streamed-failures 352c9a306af2181a
-pkg-db-a1-postgres-streamed-modes 50523ec891028461
-pkg-db-a1-postgres-streamed-one ab46c8de213c7e75
-pkg-db-a1-postgres-streamed-timeout-drop a9cf1bc9026c7498
-pkg-db-a1-postgres-streamed-unsafe-statuses e160378d01eb9682
-pkg-db-a1-postgres-value-matrix e6e63f33b6c3f6d9
-pkg-db-a1-sqlite-batches a00b9daef49bd0b5
-pkg-db-a1-zero-column-plan 7cddba8d8f0f8f6f
+pkg-db-a1-postgres-batch-decode-failure 2556c3aa6212f248
+pkg-db-a1-postgres-binary-boundaries 5773d98863b19895
+pkg-db-a1-postgres-binary-format-products aaae24187f700e44
+pkg-db-a1-postgres-binary-malformed 7cbec0f57a5da879
+pkg-db-a1-postgres-buffered-batches deeb16aed3128c65
+pkg-db-a1-postgres-delivery-validation 9595e3d6aff71e1f
+pkg-db-a1-postgres-prepared-streamed-modes e51f5fb6ea660529
+pkg-db-a1-postgres-streamed-failures 55dffbaa49a4a1ee
+pkg-db-a1-postgres-streamed-modes fd473753b176231f
+pkg-db-a1-postgres-streamed-one 35ba01a1374e34b3
+pkg-db-a1-postgres-streamed-timeout-drop 1df8408af8853ce4
+pkg-db-a1-postgres-streamed-unsafe-statuses 53cbcfe7fd7d7946
+pkg-db-a1-postgres-value-matrix fece0abe3c134871
+pkg-db-a1-sqlite-batches b0e2c7899fdc44f9
+pkg-db-a1-zero-column-plan 5de3427d8441ee6b
 ";
 
 #[test]

@@ -923,7 +923,9 @@ text formatで開始してもbinary pathをsurfaceから閉ざさない。
 初期releaseのexact common mappingは
 `int2/int4/int8 -> i16/i32/i64`、`float4/float8 -> f32/f64`、`bool -> bool`、
 `text/varchar/name -> Params str|string / Row str`、`bytea -> Params slice<u8>|array<u8> /
-Row slice<u8>`、`NULL -> Option<T>` である。text formatのfloatは、変換先の型で最も近い値として読む。date/time/timestamp、numeric、UUID、
+Row slice<u8>`、`NULL -> Option<T>` である。text formatのfloatは、変換先の型で最も近い値として読む。
+範囲を超える有限値のtextはDecode errorにする。serverがこれを送るのは `extra_float_digits` が
+0以下の場合だけである。date/time/timestamp、numeric、UUID、
 JSON/JSONB、array/range/domain/user-defined typeはこのsetへ黙ってcoerceしない。D12〜D14の
 consumer decisionでexact logical/native representationを確定し、使用前に明示mappingを追加する。
 

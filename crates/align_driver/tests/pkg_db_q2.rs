@@ -1459,6 +1459,17 @@ pub fn query() -> pkg.db.query<Params, Row> = pkg.db.postgres.query(
   [pkg.db.postgres.QueryOption.ParameterType("value", "float8")],
 )
 "#;
+    const ROUNDED: &str = r#"module app.float_rounded
+import pkg.db
+import pkg.db.postgres
+
+pub Params { digits: str }
+pub Row { setting: str, value: f64 }
+pub fn query() -> pkg.db.query<Params, Row> = pkg.db.postgres.query(
+  "SELECT set_config('extra_float_digits', CAST(:digits AS text), false) AS setting, 1.7976931348623157e308::float8 AS value",
+  [], [],
+)
+"#;
     // The server states the exact bits of every value it sends as text.
     const RESULTS: &str = r#"module app.float_results
 import pkg.db
@@ -1467,7 +1478,7 @@ import pkg.db.postgres
 pub Params { count: i64 }
 pub Row { wide: f64, wide_bits: i64, narrow: f32, narrow_bits: i32 }
 pub fn query() -> pkg.db.query<Params, Row> = pkg.db.postgres.query(
-  "SELECT wide AS wide, ('x' || encode(float8send(wide), 'hex'))::bit(64)::int8 AS wide_bits, wide::float4 AS narrow, ('x' || encode(float4send(wide::float4), 'hex'))::bit(32)::int4 AS narrow_bits FROM (SELECT CASE WHEN n < 100 THEN (n * 0.1)::float8 ELSE sqrt(n::float8) * power(10::float8, n % 60 - 30) * (1 - 2 * (n % 2)) END AS wide FROM generate_series(0, CAST(:count AS int8)) AS n) AS source",
+  "SELECT wide AS wide, ('x' || encode(float8send(wide), 'hex'))::bit(64)::int8 AS wide_bits, wide::float4 AS narrow, ('x' || encode(float4send(wide::float4), 'hex'))::bit(32)::int4 AS narrow_bits FROM (SELECT CASE WHEN n < 100 THEN (n * 0.1)::float8 WHEN n = 100 THEN 'NaN'::float8 WHEN n = 101 THEN 'Infinity'::float8 WHEN n = 102 THEN '-Infinity'::float8 ELSE sqrt(n::float8) * power(10::float8, n % 60 - 30) * (1 - 2 * (n % 2)) END AS wide FROM generate_series(0, CAST(:count AS int8)) AS n) AS source",
   [], [],
 )
 "#;
@@ -1475,6 +1486,7 @@ pub fn query() -> pkg.db.query<Params, Row> = pkg.db.postgres.query(
 import pkg.db
 import pkg.db.postgres
 import app.float_results
+import app.float_rounded
 import app.float_text_query
 
 extern "C" {
@@ -1494,12 +1506,30 @@ fn results_exact(borrow connection: pkg.db.conn) -> bool {
     available := pkg.db.next(rows) else { return false }
     row := available else { break }
     unsafe {
-      if align_rt_f64_to_bits(row.wide) as i64 != row.wide_bits { return false }
-      if align_rt_f32_to_bits(row.narrow) as i32 != row.narrow_bits { return false }
+      if count == 100 {
+        // The sign of a NaN is not part of the text.
+        if row.wide == row.wide || row.narrow == row.narrow { return false }
+      } else {
+        if align_rt_f64_to_bits(row.wide) as i64 != row.wide_bits { return false }
+        if align_rt_f32_to_bits(row.narrow) as i32 != row.narrow_bits { return false }
+      }
     }
     count = count + 1
   }
   return count == 5000
+}
+
+// With fewer digits the server rounds the largest float8 up, beyond the finite range.
+fn rounded_up_is_an_error(borrow connection: pkg.db.conn) -> bool {
+  mut rows := pkg.db.postgres.rows_native(
+    pkg.db.exec_conn(connection), app.float_rounded.query(),
+    app.float_rounded.Params { digits: "0" }, [],
+    [pkg.db.postgres.ExecuteOption.ResultFormat(pkg.db.postgres.Format.Text)],
+  ) else { return false }
+  return match pkg.db.next(rows) {
+    Err(error) => match error { Decode(_) => true, _ => false }
+    Ok(_) => false
+  }
 }
 
 fn row_matches(borrow mut rows: pkg.db.rows<app.float_text_query.Row>, expected: str) -> bool {
@@ -1556,6 +1586,7 @@ fn run(url: str) -> i32 {
     index = index + 1
   }
   if !results_exact(connection) { return 30 }
+  if !rounded_up_is_an_error(connection) { return 31 }
   return 42
 }
 
@@ -1566,7 +1597,8 @@ fn main(args: array<str>) -> Result<(), Error> {
 "#;
     let files = package_files(main)
         .module("app/float_text_query.align", QUERY)
-        .module("app/float_results.align", RESULTS);
+        .module("app/float_results.align", RESULTS)
+        .module("app/float_rounded.align", ROUNDED);
     // Keep every fixture below one exclusively acquired, immediately guarded directory.
     let stage = align_driver::ArtifactStage::temp("pkg-db-q2-float-text")
         .expect("acquire float Text fixture");
