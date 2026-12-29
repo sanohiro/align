@@ -5011,6 +5011,87 @@ fn derive_drop_state_effects(
     fns.iter().map(|function| function.name.clone()).zip(effects).collect()
 }
 
+/// A decided guard still loads its flag. Remove that load when nothing else reads it, and let every
+/// jump pass the blocks which then only jump on. An early exit tests the flag of every owner in
+/// scope, so these blocks otherwise outnumber the useful ones in functions with many exits.
+fn skip_decided_guards(f: &mut Function, decided: &[Option<bool>]) {
+    use operand_inputs::OperandInputs;
+
+    let mut used = vec![false; f.value_tys.len()];
+    let mut note = |operand: &Operand| {
+        if let Operand::Value(value) = operand
+            && let Some(used) = used.get_mut(*value as usize)
+        {
+            *used = true;
+        }
+        true
+    };
+    for block in &f.blocks {
+        for statement in &block.stmts {
+            statement.operands_satisfy(&mut note);
+        }
+        match &block.term {
+            Term::Return(value) => {
+                value.operands_satisfy(&mut note);
+            }
+            Term::ReturnWithCleanup(returned) => {
+                returned.0.operands_satisfy(&mut note);
+                returned.1.operands_satisfy(&mut note);
+            }
+            Term::Branch(condition, ..) => {
+                condition.operands_satisfy(&mut note);
+            }
+            Term::StrMatch { scrutinee, .. } => {
+                scrutinee.operands_satisfy(&mut note);
+            }
+            Term::Goto(_) | Term::Unreachable => {}
+        }
+    }
+    for (block, _) in f.blocks.iter_mut().zip(decided).filter(|(_, decided)| decided.is_some()) {
+        if let Some(Stmt::Let(value, Rvalue::Load(_))) = block.stmts.last()
+            && used.get(*value as usize) == Some(&false)
+        {
+            block.stmts.pop();
+            block.stmt_lines.truncate(block.stmts.len());
+        }
+    }
+
+    // Where a jump to each block ends up. Nothing may jump to the entry block, so it stays even
+    // when it is empty. So does a ring of empty blocks, which is an endless loop.
+    let mut destination: Vec<BlockId> = (0..f.blocks.len() as BlockId).collect();
+    for start in (0..f.blocks.len()).rev() {
+        let mut target = start;
+        for _ in 0..f.blocks.len() {
+            let Block { stmts, term: Term::Goto(next), .. } = &f.blocks[target] else { break };
+            let Some(&next) = destination.get(*next as usize) else { break };
+            if !stmts.is_empty() || next as usize == target {
+                break;
+            }
+            target = next as usize;
+        }
+        destination[start] = target as BlockId;
+    }
+    let redirect = |target: &mut BlockId| {
+        if let Some(&destination) = destination.get(*target as usize) {
+            *target = destination;
+        }
+    };
+    for block in &mut f.blocks {
+        match &mut block.term {
+            Term::Goto(target) => redirect(target),
+            Term::Branch(_, then_bb, else_bb) => {
+                redirect(then_bb);
+                redirect(else_bb);
+            }
+            Term::StrMatch { cases, otherwise, .. } => {
+                cases.iter_mut().for_each(|(_, target)| redirect(target));
+                redirect(otherwise);
+            }
+            Term::Return(_) | Term::ReturnWithCleanup(_) | Term::Unreachable => {}
+        }
+    }
+}
+
 /// Remove conditional-drop edges whose path-local flag has one compile-time value on every
 /// incoming path. Lowering deliberately materialises ownership as boolean slots so joins remain
 /// correct; this small forward pass recovers the straight-line cases after that conservative CFG
@@ -5270,7 +5351,7 @@ fn simplify_drop_state(
         return;
     }
 
-    for (block, known) in f.blocks.iter_mut().zip(known_terms) {
+    for (block, known) in f.blocks.iter_mut().zip(&known_terms) {
         let Term::Branch(_, then_bb, else_bb) = block.term else {
             continue;
         };
@@ -5280,6 +5361,7 @@ fn simplify_drop_state(
             None => continue,
         };
     }
+    skip_decided_guards(f, &known_terms);
     f.exceptional_edges.retain(|edge| {
         f.blocks
             .get(edge.block as usize)
@@ -26218,9 +26300,35 @@ mod tests {
 
         simplify_drop_state(&mut function, &std::collections::BTreeMap::new());
 
-        assert_eq!(function.blocks.len(), 5);
-        assert_eq!(function.exceptional_edges[0].block, 2);
-        assert!(matches!(function.blocks[2].term, Term::Branch(..)));
+        // Neither the dead destructor nor the empty block on the other path is left.
+        assert_eq!(function.blocks.len(), 4);
+        assert_eq!(function.exceptional_edges[0].block, 1);
+        assert!(matches!(function.blocks[1].term, Term::Branch(..)));
+    }
+
+    #[test]
+    fn decided_drop_guards_leave_no_blocks_behind() {
+        let blocks = |owners: usize| {
+            let owned = (0..owners)
+                .map(|index| format!("  s{index} := \"a\".clone()\n  if n == {index} {{ return n }}\n"))
+                .collect::<String>();
+            let program = lower(&format!("fn run(n: i64) -> i64 {{\n{owned}  return 0\n}}\nfn main() -> i32 = 0\n"));
+            let run = &program.fns[0];
+            for block in &run.blocks {
+                let flags = block.stmts.iter().filter(|statement| {
+                    matches!(statement, Stmt::Let(_, Rvalue::Load(slot)) if run.slots[*slot as usize] == Ty::Bool)
+                });
+                assert_eq!(flags.count(), 0, "{:?}", block.stmts);
+                assert!(block.id == run.entry || !block.stmts.is_empty() || !matches!(block.term, Term::Goto(_)));
+            }
+            run.blocks.len()
+        };
+        // Exit `n` drops `n + 1` owners and the last one all of them, in one block each. What is left
+        // is one block for each return, each body of an `if`, and the code before each test.
+        for owners in [2, 4, 8] {
+            let drops = owners * (owners + 1) / 2 + owners;
+            assert_eq!(blocks(owners), drops + (owners + 1) + owners + owners);
+        }
     }
 
     #[test]
