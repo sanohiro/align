@@ -18447,7 +18447,7 @@ impl Arena {
 }
 
 const CHUNK: usize = 64 * 1024;
-const TG_FIRST_CHUNK: usize = 1024;
+const FIRST_CHUNK: usize = 1024;
 const TG_MAX_FLOOR: usize = 16 * 1024;
 
 // The caller owns the descriptors. Allocations may be in use on other threads,
@@ -18456,7 +18456,7 @@ trait ArenaChunks {
     fn descriptors(&mut self) -> &mut [ArenaChunk];
     fn push_chunk(&mut self, chunk: ArenaChunk);
 
-    fn alloc_class<const FIRST: usize>(
+    fn alloc_class<const MAX_FLOOR: usize>(
         &mut self,
         cursor: &mut usize,
         size: usize,
@@ -18469,7 +18469,7 @@ trait ArenaChunks {
         if size == 0 {
             // Zero-size fast path: return a canonical dangling pointer without touching chunk
             // storage at all -- no chunk is fetched (a size-0 request must never trigger a fresh
-            // 64 KiB zeroed `CHUNK` allocation) and the bump cursor (`cursor`) is not advanced,
+            // zeroed allocation) and the bump cursor (`cursor`) is not advanced,
             // so it can never collide with a real allocation that follows. `align` itself (a
             // nonzero power of two after normalization above) is used as the pointer value: it is
             // trivially non-null and trivially aligned to `align` (a number is always a multiple
@@ -18489,7 +18489,7 @@ trait ArenaChunks {
             let addr = (base + off + align - 1) & !(align - 1);
             addr - base
         };
-        let mut floor = FIRST;
+        let mut floor = FIRST_CHUNK;
         if let Some(chunk) = self.descriptors().last_mut() {
             let off = aligned_off(chunk.as_ptr() as usize, *cursor);
             if off + need <= chunk.len() {
@@ -18501,11 +18501,9 @@ trait ArenaChunks {
                 }
                 return ptr;
             }
-            // Task groups often need only a few slots. Grow from the active block
-            // on a miss, ignoring intervening spills. Ordinary arenas stay at CHUNK.
-            if FIRST < CHUNK {
-                floor = chunk.len().saturating_mul(4).min(TG_MAX_FLOOR);
-            }
+            // Most arenas and task groups need only a few slots. Grow from the
+            // active block on a miss, ignoring intervening spills.
+            floor = chunk.len().saturating_mul(4).min(MAX_FLOOR);
         }
         // A fresh chunk: size it so an aligned `need` always fits (+align worst case).
         let Some(cap) = need.checked_add(align) else {
@@ -18552,19 +18550,19 @@ impl ArenaChunks for Vec<ArenaChunk> {
 }
 
 impl Arena {
-    fn alloc_class<const FIRST: usize>(&mut self, size: usize, align: usize, zeroed: bool) -> *mut u8 {
-        self.chunks.alloc_class::<FIRST>(&mut self.off, size, align, zeroed)
+    fn alloc_class(&mut self, size: usize, align: usize, zeroed: bool) -> *mut u8 {
+        self.chunks.alloc_class::<CHUNK>(&mut self.off, size, align, zeroed)
     }
 
     /// Allocate raw arena storage. The caller must initialize every byte it can later observe.
     fn alloc_uninit(&mut self, size: usize, align: usize) -> *mut u8 {
-        self.alloc_class::<CHUNK>(size, align, false)
+        self.alloc_class(size, align, false)
     }
 
     /// Conservative allocation class: initialize exactly the requested range, never the chunk's
     /// untouched spare capacity.
     fn alloc_zeroed(&mut self, size: usize, align: usize) -> *mut u8 {
-        self.alloc_class::<CHUNK>(size, align, true)
+        self.alloc_class(size, align, true)
     }
 }
 
@@ -18852,7 +18850,7 @@ pub unsafe extern "C" fn align_rt_tg_alloc(tg: *mut TaskGroup, size: i64, align:
     let Ok(size_u) = safe_len(size) else { return core::ptr::null_mut() };
     let Ok(align_u) = safe_len(align) else { return core::ptr::null_mut() };
     let tg = unsafe { &mut *tg };
-    tg.chunks.alloc_class::<TG_FIRST_CHUNK>(&mut tg.off, size_u, align_u, true)
+    tg.chunks.alloc_class::<TG_MAX_FLOOR>(&mut tg.off, size_u, align_u, true)
 }
 
 /// Publish one fully initialized task for execution before returning to the caller.
@@ -37437,7 +37435,7 @@ mod tests {
             let mut ranges = Vec::new();
             for i in 0..64u8 {
                 for (size, align, init) in [(256, 8, zeroed || i % 2 == 1), (CHUNK, 64, !zeroed)] {
-                    let p = arena.alloc_class::<CHUNK>(size, align, init);
+                    let p = arena.alloc_class(size, align, init);
                     assert_eq!(p.addr() % align, 0);
                     if init {
                         assert!(unsafe { std::slice::from_raw_parts(p, size) }.iter().all(|&v| v == 0));
@@ -37447,7 +37445,10 @@ mod tests {
                     ranges.push((p, size, mark));
                 }
             }
-            assert_eq!(arena.chunks.len(), 65);
+            // The small blocks grow from 1 KiB up to `CHUNK` and only the last one is active.
+            let small: Vec<usize> = arena.chunks.iter().map(|chunk| chunk.len()).filter(|&len| len <= CHUNK).collect();
+            assert_eq!(small, [1024, 4096, 16 * 1024]);
+            assert_eq!(arena.chunks.len(), 64 + small.len());
             for (p, size, mark) in ranges {
                 assert!(unsafe { std::slice::from_raw_parts(p, size) }.iter().all(|&v| v == mark));
             }
@@ -37487,7 +37488,7 @@ mod tests {
 
     #[test]
     fn arena_alloc_zero_size_never_grows_chunk_count() {
-        // Codex audit item 6: a size-0 arena allocation must not fetch a fresh 64 KiB `CHUNK`
+        // Codex audit item 6: a size-0 arena allocation must not fetch a fresh
         // buffer -- it takes a fast path that returns a canonical dangling pointer and leaves
         // `chunks`/`off` untouched. Pin this with an allocation-counter test: many size-0 allocs,
         // at several alignments, must never change the chunk count.
