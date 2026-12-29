@@ -36,7 +36,7 @@ impl Diagnostic {
 }
 
 /// Diagnostics accumulated over a single compilation.
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub struct Diagnostics {
     items: Vec<Diagnostic>,
 }

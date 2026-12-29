@@ -11831,10 +11831,10 @@ pub fn check_program_with_all_interface_facts_and_static_descriptors(
             function.mutable_access = None;
         }
     }
-    let borrow_mut_retention = infer_return_provenance(&mut program);
+    let provenance = infer_return_provenance(&mut program);
     run_body_analysis_passes(
         &mut program,
-        &borrow_mut_retention,
+        provenance,
         external_effects,
         diags,
         false,
@@ -12644,11 +12644,13 @@ fn assign_return_cleanup_abi(program: &mut Program) {
 
 fn run_body_analysis_passes(
     program: &mut Program,
-    borrow_mut_retention: &BorrowMutRetentionMap,
+    provenance: InferredProvenance,
     external_effects: &align_hash::HashMap<String, FnEffect>,
     diags: &mut Diagnostics,
     replay_effects: bool,
 ) {
+    let InferredProvenance { borrow_mut_retention, settled } = provenance;
+    let borrow_mut_retention = &borrow_mut_retention;
     let named_return_borrow: align_hash::HashMap<String, hir::ReturnBorrowSummary> = program
         .fns
         .iter()
@@ -12755,65 +12757,82 @@ fn run_body_analysis_passes(
     let enums: &[hir::EnumDef] = enums;
     let tagged_types: &[hir::TaggedType] = tagged_types;
     let fn_types: &[hir::FnTy] = fn_types;
-    for f in fns.iter_mut() {
-        MoveCheck {
-            f,
-            diags,
-            named_return_borrow: &named_return_borrow,
-            named_parallel_transfer: &named_parallel_transfer,
-            named_mutable_access: &named_mutable_access,
-            named_callback_contracts: &named_callback_contracts,
-            task_groups: align_hash::HashMap::default(),
-            immediate_task_closures: Default::default(),
-            named_param_modes: &named_param_modes,
-            named_borrow_mut_retention: borrow_mut_retention,
-            named_view_effect: &named_view_effect,
-            summary_dependencies: None,
-            tuples,
-            structs,
-            enums,
-            tagged_types,
-            fn_types,
-            callable_targets: &callable.targets_by_type,
-            callable_target_ids: &callable.target_ids,
-            callable_parallel_targets: &callable_parallel_targets,
-            loop_breaks: Vec::new(),
+    for (f, settled) in fns.iter_mut().zip(settled) {
+        let walk = |f: &Fn, diags: &mut Diagnostics| {
+            MoveCheck {
+                f,
+                diags,
+                named_return_borrow: Tracked::untracked(&named_return_borrow),
+                named_parallel_transfer: Tracked::untracked(&named_parallel_transfer),
+                named_mutable_access: Tracked::untracked(&named_mutable_access),
+                named_callback_contracts: Tracked::untracked(&named_callback_contracts),
+                task_groups: align_hash::HashMap::default(),
+                immediate_task_closures: Default::default(),
+                named_param_modes: &named_param_modes,
+                named_borrow_mut_retention: Tracked::untracked(borrow_mut_retention),
+                named_view_effect: Tracked::untracked(&named_view_effect),
+                summary_dependencies: None,
+                tuples,
+                structs,
+                enums,
+                tagged_types,
+                fn_types,
+                callable_targets: Tracked::untracked(&callable.targets_by_type),
+                callable_target_ids: &callable.target_ids,
+                callable_parallel_targets: Tracked::untracked(&callable_parallel_targets),
+                loop_breaks: Vec::new(),
             #[cfg(test)]
-            loop_borrow_breaks: Vec::new(),
+                loop_borrow_breaks: Vec::new(),
             #[cfg(test)]
-            loop_value_breaks: Vec::new(),
-            borrows: BorrowState::default(),
-            next_pipeline_snapshot: 0,
-            loop_value_facts: align_hash::HashMap::default(),
-            control_value_facts: align_hash::HashMap::default(),
-            walked_value_facts: align_hash::HashMap::default(),
-            walked_self_contents: align_hash::HashMap::default(),
-            walked_storage_facts: align_hash::HashMap::default(),
-            walked_backing_facts: align_hash::HashMap::default(),
-            pending_call_completions: align_hash::HashMap::default(),
-            mutable_call_argument_snapshots: align_hash::HashSet::default(),
-            borrow_mut_place_snapshots: align_hash::HashSet::default(),
-            value_snapshot_frames: Vec::new(),
-            value_snapshot_places: align_hash::HashMap::default(),
-            completed_origin_places: align_hash::HashMap::default(),
-            reported_invalid_value_actions: align_hash::HashSet::default(),
-            loop_iter_drops: Vec::new(),
-            arena_depth: 0,
-            return_roots: BorrowRoots::new(),
-            parallel_transfer_roots: BorrowRoots::new(),
-            mutable_access_roots: BorrowRoots::new(),
-            callback_returns: callback_access::Value::default(),
-            callback_requirements: Default::default(),
-            conditional_access: Default::default(),
-            borrow_mut_retention: vec![BorrowMutRetentionDestination::default(); f.params.len()],
-            view_effect_exits: None,
-            non_fallthrough: align_hash::HashSet::default(),
-            borrow_fact_cache: std::cell::RefCell::new(None),
-            collecting_move_children: false,
-            move_children: Vec::new(),
-            borrowed_projection_owners: borrowed_projection_owners(&f.body),
+                loop_value_breaks: Vec::new(),
+                borrows: BorrowState::default(),
+                next_pipeline_snapshot: 0,
+                loop_value_facts: align_hash::HashMap::default(),
+                control_value_facts: align_hash::HashMap::default(),
+                walked_value_facts: align_hash::HashMap::default(),
+                walked_self_contents: align_hash::HashMap::default(),
+                walked_storage_facts: align_hash::HashMap::default(),
+                walked_backing_facts: align_hash::HashMap::default(),
+                pending_call_completions: align_hash::HashMap::default(),
+                mutable_call_argument_snapshots: align_hash::HashSet::default(),
+                borrow_mut_place_snapshots: align_hash::HashSet::default(),
+                value_snapshot_frames: Vec::new(),
+                value_snapshot_places: align_hash::HashMap::default(),
+                completed_origin_places: align_hash::HashMap::default(),
+                reported_invalid_value_actions: align_hash::HashSet::default(),
+                loop_iter_drops: Vec::new(),
+                arena_depth: 0,
+                return_roots: BorrowRoots::new(),
+                parallel_transfer_roots: BorrowRoots::new(),
+                mutable_access_roots: BorrowRoots::new(),
+                callback_returns: callback_access::Value::default(),
+                callback_requirements: Default::default(),
+                conditional_access: Default::default(),
+                borrow_mut_retention: vec![BorrowMutRetentionDestination::default(); f.params.len()],
+                view_effect_exits: None,
+                non_fallthrough: align_hash::HashSet::default(),
+                borrow_fact_cache: std::cell::RefCell::new(None),
+                collecting_move_children: false,
+                move_children: Vec::new(),
+                borrowed_projection_owners: borrowed_projection_owners(&f.body),
+            }
+            .check();
+        };
+        match settled {
+            Some(settled) => {
+                // The tracked reads prove this. Every debug build and test checks it as well.
+                #[cfg(debug_assertions)]
+                {
+                    let mut again = Diagnostics::new();
+                    walk(f, &mut again);
+                    assert_eq!(format!("{settled:?}"), format!("{again:?}"), "{}", f.name);
+                }
+                diags.append(settled);
+            }
+            None => {
+                walk(f, diags);
+            }
         }
-        .check();
         let (region, drop_individual, drop_individual_exprs) = {
             let mut ec = EscapeCheck {
                 f,
@@ -13886,10 +13905,10 @@ fn checked_hir_body_facts_are_valid_impl(program: &hir::Program) -> bool {
         for function in &replay.fns {
             task_wait::validate(&function.body, &replay.tagged_types, &mut diags);
         }
-        let borrow_mut_retention = infer_return_provenance(&mut replay);
+        let provenance = infer_return_provenance(&mut replay);
         run_body_analysis_passes(
             &mut replay,
-            &borrow_mut_retention,
+            provenance,
             &external_effects,
             &mut diags,
             true,
@@ -14608,12 +14627,27 @@ fn borrow_to_region_summary(summary: &hir::ReturnBorrowSummary) -> hir::ReturnRe
     }
 }
 
+struct InferredProvenance {
+    borrow_mut_retention: BorrowMutRetentionMap,
+    /// The move diagnostics of each function whose last walk already read only settled facts.
+    settled: Vec<Option<Diagnostics>>,
+}
+
+/// The last walk of one function during inference.
+#[derive(Default)]
+struct InferenceWalk {
+    /// The number of changes to inferred facts before the walk.
+    changes: usize,
+    reads: SummaryReads,
+    diags: Diagnostics,
+}
+
 /// Infer named-function parameter roots before the ordinary move/escape diagnostic pass.
 /// Calls form a finite may-lattice over sorted root sets, so recursive functions converge
 /// monotonically. The callable-provenance pass then refines target-relative parameter and capture
 /// roots. The existing exhaustive borrow-provenance walker remains the single expression
 /// classifier.
-fn infer_return_provenance(program: &mut Program) -> BorrowMutRetentionMap {
+fn infer_return_provenance(program: &mut Program) -> InferredProvenance {
     let mut named: align_hash::HashMap<String, hir::ReturnBorrowSummary> = program
         .fns
         .iter()
@@ -14745,6 +14779,10 @@ fn infer_return_provenance(program: &mut Program) -> BorrowMutRetentionMap {
         }))
         .collect::<MutableViewEffectMap>();
     let mut callable = infer_fn_value_return_provenance(program, &named);
+    let mut walks: Vec<InferenceWalk> =
+        std::iter::repeat_with(InferenceWalk::default).take(function_count).collect();
+    let mut changes = 0;
+    let mut last_change = align_hash::HashMap::<String, usize>::default();
     loop {
         let mut indirect_parallel_changed = false;
         while let Some(index) = worklist.pop_front() {
@@ -14765,27 +14803,28 @@ fn infer_return_provenance(program: &mut Program) -> BorrowMutRetentionMap {
         let collect_dependencies =
             (!dependencies_recorded[index]).then_some(&mut dependencies);
         let mut sink = Diagnostics::new();
+        let reads = SummaryReads::default();
         let result = MoveCheck {
             f: function,
             diags: &mut sink,
-            named_return_borrow: &named,
-                named_parallel_transfer: &named_parallel,
-            named_mutable_access: &named_mutable_access,
-            named_callback_contracts: &named_callback_contracts,
+            named_return_borrow: Tracked::new(&named, &reads),
+                named_parallel_transfer: Tracked::new(&named_parallel, &reads),
+            named_mutable_access: Tracked::new(&named_mutable_access, &reads),
+            named_callback_contracts: Tracked::new(&named_callback_contracts, &reads),
             task_groups: align_hash::HashMap::default(),
             immediate_task_closures: Default::default(),
             named_param_modes: &named_param_modes,
-            named_borrow_mut_retention: &named_borrow_mut_retention,
-                named_view_effect: &named_view_effect,
+            named_borrow_mut_retention: Tracked::new(&named_borrow_mut_retention, &reads),
+                named_view_effect: Tracked::new(&named_view_effect, &reads),
                 summary_dependencies: collect_dependencies,
             tuples: &program.tuples,
             structs: &program.structs,
             enums: &program.enums,
             tagged_types: &program.tagged_types,
             fn_types: &program.fn_types,
-            callable_targets: &callable.targets_by_type,
+            callable_targets: Tracked::new(&callable.targets_by_type, &reads),
                 callable_target_ids: &callable.target_ids,
-                callable_parallel_targets: &parallel_targets,
+                callable_parallel_targets: Tracked::new(&parallel_targets, &reads),
             loop_breaks: Vec::new(),
             #[cfg(test)]
             loop_borrow_breaks: Vec::new(),
@@ -14823,6 +14862,7 @@ fn infer_return_provenance(program: &mut Program) -> BorrowMutRetentionMap {
             borrowed_projection_owners: borrowed_projection_owners(&function.body),
         }
         .check();
+        walks[index] = InferenceWalk { changes, reads, diags: sink };
         if !dependencies_recorded[index] {
             let mut dependencies = dependencies.into_iter().collect::<Vec<_>>();
             dependencies.sort();
@@ -14878,6 +14918,8 @@ fn infer_return_provenance(program: &mut Program) -> BorrowMutRetentionMap {
             if !return_changed && !retention_changed && !parallel_changed && !view_changed && !access_changed && !callback_changed {
                 continue;
             }
+            changes += 1;
+            last_change.insert(function.name.clone(), changes);
             named.insert(function.name.clone(), summary);
             indirect_parallel_changed |= parallel_changed || access_changed || callback_changed;
             named_callback_contracts.insert(function.name.clone(), callback_contract);
@@ -14913,7 +14955,10 @@ fn infer_return_provenance(program: &mut Program) -> BorrowMutRetentionMap {
         if next_callable == callable && !indirect_parallel_changed {
             break;
         }
-        callable = next_callable;
+        if next_callable != callable {
+            changes += 1;
+            callable = next_callable;
+        }
         for (index, function) in program.fns.iter().enumerate() {
             let has_indirect_call = hir_depth::body_events(&function.body).into_iter().any(|event| {
                 matches!(
@@ -14954,7 +14999,19 @@ fn infer_return_provenance(program: &mut Program) -> BorrowMutRetentionMap {
             .cloned()
             .unwrap_or(hir::ReturnBorrowSummary::None);
     }
-    named_borrow_mut_retention
+    let settled = walks
+        .into_iter()
+        .map(|walk| {
+            let current = if walk.reads.any.get() {
+                walk.changes == changes
+            } else {
+                walk.reads.names.borrow().iter()
+                    .all(|name| last_change.get(name).is_none_or(|&change| change <= walk.changes))
+            };
+            current.then_some(walk.diags)
+        })
+        .collect();
+    InferredProvenance { borrow_mut_retention: named_borrow_mut_retention, settled }
 }
 
 /// Effect/purity inference + the rule that a `par_map` function must be **Pure** (`draft.md` §11,
@@ -31272,16 +31329,73 @@ fn hir_diverges(root: HirDivergenceNode<'_>) -> bool {
 /// Flow analysis that flags use-after-move. A Move-typed value (M3: `box<T>`) is
 /// consumed when bound/assigned/passed/returned by value; using it afterwards is an
 /// error. Borrowing positions (`.get()`/`.clone()` receiver, operands) do not consume.
+/// The inferred facts about other functions which one walk of `MoveCheck` read.
+#[derive(Default)]
+struct SummaryReads {
+    names: std::cell::RefCell<align_hash::HashSet<String>>,
+    /// A read which is not about one known function.
+    any: std::cell::Cell<bool>,
+}
+
+/// Inferred facts which `MoveCheck` can only read through a record of the read.
+struct Tracked<'a, T: ?Sized> {
+    facts: &'a T,
+    reads: Option<&'a SummaryReads>,
+}
+
+impl<T: ?Sized> Clone for Tracked<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: ?Sized> Copy for Tracked<'_, T> {}
+
+impl<'a, T: ?Sized> Tracked<'a, T> {
+    fn new(facts: &'a T, reads: &'a SummaryReads) -> Self {
+        Self { facts, reads: Some(reads) }
+    }
+
+    /// For a walk whose diagnostics are used at once.
+    fn untracked(facts: &'a T) -> Self {
+        Self { facts, reads: None }
+    }
+
+    /// All facts, for a function value whose target is not known by name.
+    fn all(self) -> &'a T {
+        if let Some(reads) = self.reads {
+            reads.any.set(true);
+        }
+        self.facts
+    }
+}
+
+impl<'a, V> Tracked<'a, align_hash::HashMap<String, V>> {
+    fn get(self, name: &str) -> Option<&'a V> {
+        self.about(name).get(name)
+    }
+
+    /// The facts for a reader which looks up this name only.
+    fn about(self, name: &str) -> &'a align_hash::HashMap<String, V> {
+        if let Some(reads) = self.reads
+            && !reads.names.borrow().contains(name)
+        {
+            reads.names.borrow_mut().insert(name.to_owned());
+        }
+        self.facts
+    }
+}
+
 struct MoveCheck<'a> {
     f: &'a Fn,
     diags: &'a mut Diagnostics,
     /// Settled same-program/imported return summaries for mapping call results back to their exact
     /// caller-side inputs. The map is recomputed to a fixpoint before the diagnostic pass.
-    named_return_borrow: &'a align_hash::HashMap<String, hir::ReturnBorrowSummary>,
+    named_return_borrow: Tracked<'a, align_hash::HashMap<String, hir::ReturnBorrowSummary>>,
     /// Same-program/imported roots whose contained views the callee may transfer to a worker.
-    named_parallel_transfer: &'a align_hash::HashMap<String, hir::ReturnBorrowSummary>,
-    named_mutable_access: &'a MutableAccessMap,
-    named_callback_contracts: &'a callback_access::ContractMap,
+    named_parallel_transfer: Tracked<'a, align_hash::HashMap<String, hir::ReturnBorrowSummary>>,
+    named_mutable_access: Tracked<'a, MutableAccessMap>,
+    named_callback_contracts: Tracked<'a, callback_access::ContractMap>,
     task_groups: align_hash::HashMap<usize, usize>,
     immediate_task_closures: align_hash::HashSet<usize>,
     /// Checked parameter modes for direct callees. Borrowed arguments are read from caller
@@ -31291,8 +31405,8 @@ struct MoveCheck<'a> {
     /// Same-program exact post-call mutable-retention facts for `borrow mut` and `out`
     /// destinations. Absence means the callee body is unavailable and therefore selects the
     /// conservative all-compatible-input fallback.
-    named_borrow_mut_retention: &'a BorrowMutRetentionMap,
-    named_view_effect: &'a MutableViewEffectMap,
+    named_borrow_mut_retention: Tracked<'a, BorrowMutRetentionMap>,
+    named_view_effect: Tracked<'a, MutableViewEffectMap>,
     /// Direct named calls observed by the exhaustive expression walk. Present only while building
     /// the reverse worklist for named-return inference.
     summary_dependencies: Option<&'a mut align_hash::HashSet<String>>,
@@ -31309,11 +31423,11 @@ struct MoveCheck<'a> {
     /// Interned function signatures supply indirect-call parameter modes.
     fn_types: &'a [hir::FnTy],
     /// Target-relative summaries for each concrete function-value type.
-    callable_targets: &'a [CallableTargetSet],
+    callable_targets: Tracked<'a, [CallableTargetSet]>,
     /// Stable per-program target ordinals used in closure-environment projection facts.
     callable_target_ids: &'a align_hash::HashMap<String, u32>,
     /// Parallel-transfer summaries keyed by the same stable target ordinals.
-    callable_parallel_targets: &'a CallableTransferSet,
+    callable_parallel_targets: Tracked<'a, CallableTransferSet>,
     /// Reachable accepted-break edges for each enclosing loop, innermost last. Value headers and
     /// their storage advances stay paired with moved/borrow state until the post-loop join.
     loop_breaks: Vec<Vec<MoveControlEdge>>,
@@ -37875,7 +37989,7 @@ impl<'a> MoveCheck<'a> {
                 let value = self.callable_return_fact_from_facts(callee, &arguments);
                 let mut selected = std::collections::BTreeSet::new();
                 let targets = match callee.ty {
-                    Ty::Fn(id) => self.callable_targets.get(id as usize),
+                    Ty::Fn(id) => self.callable_targets.all().get(id as usize),
                     _ => None,
                 };
                 let well_formed = targets.is_some_and(|targets| {
@@ -39847,7 +39961,7 @@ impl<'a> MoveCheck<'a> {
         // storage (including numeric reinterpretations and carriers of slice descriptors).
         if self.type_has_validation_bytes(source.ty)
             || ty_contains_leaf(source.ty, self.structs, self.tuples, self.enums, self.tagged_types,
-                |ty| matches!(ty, Ty::Fn(id) if self.callable_targets.get(id as usize)
+                |ty| matches!(ty, Ty::Fn(id) if self.callable_targets.all().get(id as usize)
                     .is_none_or(|targets| targets.is_empty())
                     || self.completed_headers(source).leaves.values().any(|leaf|
                         leaf.descriptor.is_some_and(|descriptor| self.type_has_validation_bytes(descriptor.ty)))))
@@ -40941,7 +41055,11 @@ impl<'a> MoveCheck<'a> {
     fn completed_call_storage_selection(
         &self, expression: &Expr, args_len: usize, callable_headers: Option<&ProjectedHeaderFact>,
     ) -> CallStorageSelection {
-        let mut selection = call_storage_selection(expression, self.named_return_borrow, self.callable_targets);
+        let (summaries, targets) = match &expression.kind {
+            ExprKind::Call { func, .. } => (self.named_return_borrow.about(func), &[][..]),
+            _ => (self.named_return_borrow.all(), self.callable_targets.all()),
+        };
+        let mut selection = call_storage_selection(expression, summaries, targets);
         if let Some(callable) = callable_headers {
             extend_call_storage_selection_from_targets(
                 &mut selection,
@@ -40950,7 +41068,7 @@ impl<'a> MoveCheck<'a> {
                     _ => None,
                 }),
                 args_len,
-                self.named_return_borrow,
+                self.named_return_borrow.all(),
                 self.callable_target_ids,
             );
         }
@@ -42335,7 +42453,7 @@ impl<'a> MoveCheck<'a> {
         let Ty::Fn(id) = ty else {
             return BorrowFact::from_direct(unresolved().flatten()).without_readonly_origin();
         };
-        let Some(targets) = self.callable_targets.get(id as usize) else {
+        let Some(targets) = self.callable_targets.all().get(id as usize) else {
             return BorrowFact::from_direct(unresolved().flatten()).without_readonly_origin();
         };
         if targets.is_empty() {
@@ -42500,7 +42618,7 @@ impl<'a> MoveCheck<'a> {
         let environment_headers = self.completed_headers(callee);
         let unresolved = || self.opaque_callback_access(callee, arguments, mutation);
         let Ty::Fn(id) = callee.ty else { return unresolved(); };
-        let Some(targets) = self.callable_targets.get(id as usize).filter(|targets| !targets.is_empty()) else {
+        let Some(targets) = self.callable_targets.all().get(id as usize).filter(|targets| !targets.is_empty()) else {
             return unresolved();
         };
         let mut roots = BorrowRoots::new();
@@ -42762,7 +42880,7 @@ impl<'a> MoveCheck<'a> {
         let Ty::Fn(id) = ty else {
             return unresolved();
         };
-        let Some(targets) = self.callable_targets.get(id as usize) else {
+        let Some(targets) = self.callable_targets.all().get(id as usize) else {
             return unresolved();
         };
         if targets.is_empty() {
@@ -42771,7 +42889,7 @@ impl<'a> MoveCheck<'a> {
         let environment = self.completed_value_fact(callee);
         let mut fact = BorrowFact::default();
         for target in targets.keys().copied() {
-            let Some(summary) = self.callable_parallel_targets.get(&target) else {
+            let Some(summary) = self.callable_parallel_targets.all().get(&target) else {
                 fact = fact.join(&unresolved());
                 continue;
             };
@@ -47912,15 +48030,15 @@ impl<'a> MoveCheck<'a> {
                     let view_summary = indirect_mutable_view_effect(
                         callee,
                         args.len(),
-                        self.named_view_effect,
-                        self.callable_targets,
+                        self.named_view_effect.all(),
+                        self.callable_targets.all(),
                         self.callable_target_ids,
                     );
                     let summary = indirect_mutable_retention(
                         callee,
                         args.len(),
-                        self.named_borrow_mut_retention,
-                        self.callable_targets,
+                        self.named_borrow_mut_retention.all(),
+                        self.callable_targets.all(),
                         self.callable_target_ids,
                     );
                     self.apply_mutable_call_effects(expression, args, &modes, summary.as_ref(),
@@ -80273,6 +80391,8 @@ mod tests {
         let named = align_hash::HashMap::default();
         let named_modes = align_hash::HashMap::default();
         let named_borrow_mut_retention = align_hash::HashMap::default();
+        let no_access = MutableAccessMap::default();
+        let no_contracts = callback_access::ContractMap::default();
         let named_view_effect = align_hash::HashMap::default();
         let callable_targets = vec![CallableTargetSet::new(); program.fn_types.len()];
         let callable_target_ids = align_hash::HashMap::default();
@@ -80312,24 +80432,24 @@ mod tests {
         let mut moving = MoveCheck {
             f: function,
             diags: &mut sink,
-            named_return_borrow: &named,
-            named_parallel_transfer: &named,
-            named_mutable_access: &MutableAccessMap::default(),
-            named_callback_contracts: &callback_access::ContractMap::default(),
+            named_return_borrow: Tracked::untracked(&named),
+            named_parallel_transfer: Tracked::untracked(&named),
+            named_mutable_access: Tracked::untracked(&no_access),
+            named_callback_contracts: Tracked::untracked(&no_contracts),
             task_groups: align_hash::HashMap::default(),
             immediate_task_closures: Default::default(),
             named_param_modes: &named_modes,
-            named_borrow_mut_retention: &named_borrow_mut_retention,
-            named_view_effect: &named_view_effect,
+            named_borrow_mut_retention: Tracked::untracked(&named_borrow_mut_retention),
+            named_view_effect: Tracked::untracked(&named_view_effect),
             summary_dependencies: None,
             tuples: &program.tuples,
             structs: &program.structs,
             enums: &program.enums,
             tagged_types: &program.tagged_types,
             fn_types: &program.fn_types,
-            callable_targets: &callable_targets,
+            callable_targets: Tracked::untracked(&callable_targets),
             callable_target_ids: &callable_target_ids,
-            callable_parallel_targets: &parallel_targets,
+            callable_parallel_targets: Tracked::untracked(&parallel_targets),
             loop_breaks: Vec::new(),
             #[cfg(test)]
             loop_borrow_breaks: Vec::new(),
@@ -84285,6 +84405,8 @@ fn main() -> i32 = 0
         .collect();
         let named_modes = align_hash::HashMap::default();
         let named_borrow_mut_retention = align_hash::HashMap::default();
+        let no_access = MutableAccessMap::default();
+        let no_contracts = callback_access::ContractMap::default();
         let named_view_effect = align_hash::HashMap::default();
         let callable_targets = vec![CallableTargetSet::new(); program.fn_types.len()];
         let callable_target_ids = align_hash::HashMap::default();
@@ -84295,24 +84417,24 @@ fn main() -> i32 = 0
                 MoveCheck {
                     f: function,
                     diags: $sink,
-                    named_return_borrow: &named,
-                    named_parallel_transfer: &named,
-            named_mutable_access: &MutableAccessMap::default(),
-            named_callback_contracts: &callback_access::ContractMap::default(),
+                    named_return_borrow: Tracked::untracked(&named),
+                    named_parallel_transfer: Tracked::untracked(&named),
+            named_mutable_access: Tracked::untracked(&no_access),
+            named_callback_contracts: Tracked::untracked(&no_contracts),
             task_groups: align_hash::HashMap::default(),
             immediate_task_closures: Default::default(),
                     named_param_modes: &named_modes,
-                    named_borrow_mut_retention: &named_borrow_mut_retention,
-                    named_view_effect: &named_view_effect,
+                    named_borrow_mut_retention: Tracked::untracked(&named_borrow_mut_retention),
+                    named_view_effect: Tracked::untracked(&named_view_effect),
                     summary_dependencies: None,
                     tuples: &program.tuples,
                     structs: &program.structs,
                     enums: &program.enums,
                     tagged_types: &program.tagged_types,
                     fn_types: &program.fn_types,
-                    callable_targets: &callable_targets,
+                    callable_targets: Tracked::untracked(&callable_targets),
                     callable_target_ids: &callable_target_ids,
-                    callable_parallel_targets: &parallel_targets,
+                    callable_parallel_targets: Tracked::untracked(&parallel_targets),
                     loop_breaks: Vec::new(),
                     #[cfg(test)]
                     loop_borrow_breaks: Vec::new(),
@@ -86498,6 +86620,19 @@ fn main() -> i32 = 0
         assert!(EscapeState::merge_input(&mut absent, &mut EscapeState::default(), true));
         assert!(absent.is_some());
         assert!(!EscapeState::merge_input(&mut absent, &mut EscapeState::default(), true));
+    }
+
+    #[test]
+    fn move_diagnostics_come_from_walks_with_settled_summaries() {
+        // The caller is walked first, while nothing is known about the later declarations.
+        for (source, errors) in [
+            ("fn main() {\n  mut s := \"a\".clone()\n  v := view(s)\n  s = \"b\".clone()\n  print(v)\n}\nfn view(borrow s: string) -> str = inner(s)\nfn inner(borrow s: string) -> str = s[0..1]\n", 1),
+            ("fn main() {\n  mut s := \"a\".clone()\n  v := size(s)\n  s = \"b\".clone()\n  print(v)\n}\nfn size(borrow s: string) -> i64 = inner(s)\nfn inner(borrow s: string) -> i64 = s.len()\n", 0),
+            ("fn main() {\n  s := \"a\".clone()\n  print(even(s, 4))\n  t := s\n  print(s)\n  print(t)\n}\nfn even(borrow s: string, n: i64) -> str = if n == 0 { s[0..1] } else { odd(s, n - 1) }\nfn odd(borrow s: string, n: i64) -> str = if n == 0 { \"\" } else { even(s, n - 1) }\n", 1),
+        ] {
+            let (_, diags) = check(source);
+            assert_eq!(diags.error_count(), errors, "{:?}", diags.iter().collect::<Vec<_>>());
+        }
     }
 
     #[test]
@@ -90978,6 +91113,8 @@ fn main() -> i32 = 0
         let named = align_hash::HashMap::default();
         let named_modes = align_hash::HashMap::default();
         let named_borrow_mut_retention = align_hash::HashMap::default();
+        let no_access = MutableAccessMap::default();
+        let no_contracts = callback_access::ContractMap::default();
         let named_view_effect = align_hash::HashMap::default();
         let callable_targets = vec![CallableTargetSet::new(); program.fn_types.len()];
         let callable_target_ids = align_hash::HashMap::default();
@@ -90986,24 +91123,24 @@ fn main() -> i32 = 0
         let mut checker = MoveCheck {
             f: function,
             diags: &mut sink,
-            named_return_borrow: &named,
-            named_parallel_transfer: &named,
-            named_mutable_access: &MutableAccessMap::default(),
-            named_callback_contracts: &callback_access::ContractMap::default(),
+            named_return_borrow: Tracked::untracked(&named),
+            named_parallel_transfer: Tracked::untracked(&named),
+            named_mutable_access: Tracked::untracked(&no_access),
+            named_callback_contracts: Tracked::untracked(&no_contracts),
             task_groups: align_hash::HashMap::default(),
             immediate_task_closures: Default::default(),
             named_param_modes: &named_modes,
-            named_borrow_mut_retention: &named_borrow_mut_retention,
-            named_view_effect: &named_view_effect,
+            named_borrow_mut_retention: Tracked::untracked(&named_borrow_mut_retention),
+            named_view_effect: Tracked::untracked(&named_view_effect),
             summary_dependencies: None,
             tuples: &program.tuples,
             structs: &program.structs,
             enums: &program.enums,
             tagged_types: &program.tagged_types,
             fn_types: &program.fn_types,
-            callable_targets: &callable_targets,
+            callable_targets: Tracked::untracked(&callable_targets),
             callable_target_ids: &callable_target_ids,
-            callable_parallel_targets: &parallel_targets,
+            callable_parallel_targets: Tracked::untracked(&parallel_targets),
             loop_breaks: Vec::new(),
             #[cfg(test)]
             loop_borrow_breaks: Vec::new(),
@@ -91445,6 +91582,8 @@ fn main() -> i32 = 0
             .map(|function| (function.name.clone(), function.param_modes.clone()))
             .collect();
         let named_borrow_mut_retention = align_hash::HashMap::default();
+        let no_access = MutableAccessMap::default();
+        let no_contracts = callback_access::ContractMap::default();
         let named_view_effect = align_hash::HashMap::default();
         let callable_targets = vec![CallableTargetSet::new(); program.fn_types.len()];
         let callable_target_ids = align_hash::HashMap::default();
@@ -91453,24 +91592,24 @@ fn main() -> i32 = 0
         let mut checker = MoveCheck {
             f: function,
             diags: &mut sink,
-            named_return_borrow: &named,
-            named_parallel_transfer: &named,
-            named_mutable_access: &MutableAccessMap::default(),
-            named_callback_contracts: &callback_access::ContractMap::default(),
+            named_return_borrow: Tracked::untracked(&named),
+            named_parallel_transfer: Tracked::untracked(&named),
+            named_mutable_access: Tracked::untracked(&no_access),
+            named_callback_contracts: Tracked::untracked(&no_contracts),
             task_groups: align_hash::HashMap::default(),
             immediate_task_closures: Default::default(),
             named_param_modes: &named_modes,
-            named_borrow_mut_retention: &named_borrow_mut_retention,
-            named_view_effect: &named_view_effect,
+            named_borrow_mut_retention: Tracked::untracked(&named_borrow_mut_retention),
+            named_view_effect: Tracked::untracked(&named_view_effect),
             summary_dependencies: None,
             tuples: &program.tuples,
             structs: &program.structs,
             enums: &program.enums,
             tagged_types: &program.tagged_types,
             fn_types: &program.fn_types,
-            callable_targets: &callable_targets,
+            callable_targets: Tracked::untracked(&callable_targets),
             callable_target_ids: &callable_target_ids,
-            callable_parallel_targets: &parallel_targets,
+            callable_parallel_targets: Tracked::untracked(&parallel_targets),
             loop_breaks: Vec::new(),
             #[cfg(test)]
             loop_borrow_breaks: Vec::new(),

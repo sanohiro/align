@@ -2588,27 +2588,29 @@ mod tests {
                         vec![crate::CallableTargetSet::new(); move_program.fn_types.len()];
                     let callable_target_ids = align_hash::HashMap::default();
                     let callable_parallel_targets = crate::CallableTransferSet::new();
+                    let no_access = crate::MutableAccessMap::default();
+                    let no_contracts = crate::callback_access::ContractMap::default();
                     crate::MoveCheck {
                         f: &move_program.fns[0],
                         diags: &mut diagnostics,
-                        named_return_borrow: &named_return_borrow,
-                        named_parallel_transfer: &named_return_borrow,
-                        named_mutable_access: &crate::MutableAccessMap::default(),
-                        named_callback_contracts: &crate::callback_access::ContractMap::default(),
+                        named_return_borrow: crate::Tracked::untracked(&named_return_borrow),
+                        named_parallel_transfer: crate::Tracked::untracked(&named_return_borrow),
+                        named_mutable_access: crate::Tracked::untracked(&no_access),
+                        named_callback_contracts: crate::Tracked::untracked(&no_contracts),
                         task_groups: align_hash::HashMap::default(),
                         immediate_task_closures: Default::default(),
                         named_param_modes: &named_param_modes,
-                        named_borrow_mut_retention: &named_borrow_mut_retention,
-                        named_view_effect: &named_view_effect,
+                        named_borrow_mut_retention: crate::Tracked::untracked(&named_borrow_mut_retention),
+                        named_view_effect: crate::Tracked::untracked(&named_view_effect),
                         summary_dependencies: None,
                         tuples: &move_program.tuples,
                         structs: &move_program.structs,
                         enums: &move_program.enums,
                         tagged_types: &move_program.tagged_types,
                         fn_types: &move_program.fn_types,
-                        callable_targets: &callable_targets,
+                        callable_targets: crate::Tracked::untracked(&callable_targets),
                         callable_target_ids: &callable_target_ids,
-                        callable_parallel_targets: &callable_parallel_targets,
+                        callable_parallel_targets: crate::Tracked::untracked(&callable_parallel_targets),
                         loop_breaks: Vec::new(),
                         borrows: crate::BorrowState::default(),
                         next_pipeline_snapshot: 0,
