@@ -243,7 +243,10 @@ shell aborts before following an invalid stored input range, then a valid Drop f
 exactly once. The runtime does not claim to authenticate an arbitrary dangling address.
 
 Here structural shell-field validation means magic, a valid event discriminator, representable and
-in-bounds offsets/counts, and consistent pending state. A structurally valid event that is not
+in-bounds offsets/counts, and consistent pending state. It covers the fixed fields in constant
+time. An attribute entry or an open element name is validated only by the call which reads it: an
+attribute getter treats a damaged selected entry as a preflight failure, and `next` checks the
+innermost open name at an end tag. A structurally valid event that is not
 admitted by the selected getter is the later current-state check after output zeroing.
 
 ## Compiler, interface, and runtime shape

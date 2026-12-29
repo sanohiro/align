@@ -75,6 +75,16 @@ struct AttributeSpan {
     value: Span,
     hash: u64,
     quote: u8,
+    /// Set by `next` when the attribute becomes readable. See [`attribute_tag`].
+    tag: u64,
+}
+
+/// One open element. `next` authenticates it when the element ends.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct OpenName {
+    name: Span,
+    tag: u64,
 }
 
 #[repr(C)]
@@ -87,7 +97,7 @@ pub struct XmlReader {
     current_name: Span,
     current_text: Span,
     pending_name: Span,
-    open_names: [Span; MAX_DEPTH],
+    open_names: [OpenName; MAX_DEPTH],
     attrs: [AttributeSpan; MAX_ATTRIBUTES],
     attr_count: usize,
     current: u8,
@@ -127,54 +137,69 @@ fn ranges_overlap(a_start: usize, a_end: usize, b_start: usize, b_end: usize) ->
     a_start < b_end && b_start < a_end
 }
 
-fn tag_byte(tag: u64, byte: u8) -> u64 {
-    (tag ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+// Each step is a bijection of the tag for a fixed word, and of the word for a fixed tag. A change of
+// one word therefore always changes the result.
+fn tag_words<const N: usize>(words: [u64; N]) -> u64 {
+    words.into_iter().fold(0xcbf2_9ce4_8422_2325, |tag, word| {
+        (tag ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_right(29)
+    })
 }
 
-fn tag_usize(mut tag: u64, value: usize) -> u64 {
-    for byte in value.to_le_bytes() {
-        tag = tag_byte(tag, byte);
-    }
-    tag
+fn word(value: usize) -> u64 {
+    u64::try_from(value).unwrap_or(u64::MAX)
 }
 
-fn tag_span(tag: u64, span: Span) -> u64 {
-    tag_usize(tag_usize(tag, span.start), span.end)
-}
-
-// Authenticate every live private field without touching historic input bytes. The tag is an
-// invariant checksum, not a security boundary: callers cannot construct `xml.reader`, while raw
-// corruption of any one in-range field must still fail before a view or cursor action is exposed.
+// The tags authenticate private fields without touching historic input bytes. They are invariant
+// checksums, not a security boundary: callers cannot construct `xml.reader`, while raw corruption of
+// any one in-range field must still fail before a view or cursor action uses it.
+//
+// The shell tag covers the fixed fields. Each open element and each attribute has its own tag, which
+// is checked by the call that reads the entry, so that no call depends on the depth of the document
+// or on the number of attributes.
 fn shell_state_tag(shell: &XmlReader) -> u64 {
-    let mut tag = 0xcbf2_9ce4_8422_2325;
-    tag = tag_usize(tag, shell.input.addr());
-    for value in [shell.len, shell.cursor, shell.depth, shell.attr_count] {
-        tag = tag_usize(tag, value);
-    }
-    for value in [
+    let flags = u64::from_le_bytes([
         shell.current,
         shell.text_kind,
         shell.pending_end,
         shell.seen_root,
         shell.root_done,
-    ] {
-        tag = tag_byte(tag, value);
-    }
-    tag = tag_span(tag, shell.current_name);
-    tag = tag_span(tag, shell.current_text);
-    tag = tag_span(tag, shell.pending_name);
-    for span in &shell.open_names[..shell.depth] {
-        tag = tag_span(tag, *span);
-    }
-    for attr in &shell.attrs[..shell.attr_count] {
-        tag = tag_span(tag, attr.name);
-        tag = tag_span(tag, attr.value);
-        for byte in attr.hash.to_le_bytes() {
-            tag = tag_byte(tag, byte);
-        }
-        tag = tag_byte(tag, attr.quote);
-    }
-    tag
+        0,
+        0,
+        0,
+    ]);
+    tag_words([
+        word(shell.input.addr()),
+        word(shell.len),
+        word(shell.cursor),
+        word(shell.depth),
+        word(shell.attr_count),
+        flags,
+        word(shell.current_name.start),
+        word(shell.current_name.end),
+        word(shell.current_text.start),
+        word(shell.current_text.end),
+        word(shell.pending_name.start),
+        word(shell.pending_name.end),
+    ])
+}
+
+fn open_name_tag(index: usize, name: Span) -> u64 {
+    tag_words([word(index), word(name.start), word(name.end)])
+}
+
+// The cursor of the start event binds the entry to its element: entries of earlier elements stay in
+// the array.
+fn attribute_tag(cursor: usize, index: usize, attr: &AttributeSpan) -> u64 {
+    tag_words([
+        word(cursor),
+        word(index),
+        word(attr.name.start),
+        word(attr.name.end),
+        word(attr.value.start),
+        word(attr.value.end),
+        attr.hash,
+        u64::from(attr.quote),
+    ])
 }
 
 fn seal_shell(shell: &mut XmlReader) {
@@ -281,18 +306,12 @@ fn name_hash(bytes: &[u8]) -> u64 {
     hash
 }
 
-fn attributes_unique(bytes: &[u8], attrs: &[AttributeSpan]) -> bool {
-    for (index, attr) in attrs.iter().enumerate() {
-        for previous in &attrs[..index] {
-            if previous.hash == attr.hash
-                && bytes.get(previous.name.start..previous.name.end)
-                    == bytes.get(attr.name.start..attr.name.end)
-            {
-                return false;
-            }
-        }
-    }
-    true
+fn attribute_unique(bytes: &[u8], previous: &[AttributeSpan], attr: &AttributeSpan) -> bool {
+    !previous.iter().any(|previous| {
+        previous.hash == attr.hash
+            && bytes.get(previous.name.start..previous.name.end)
+                == bytes.get(attr.name.start..attr.name.end)
+    })
 }
 
 fn parse_reference(bytes: &[u8], start: usize) -> Option<(char, usize)> {
@@ -529,16 +548,18 @@ fn parse_start_tag(
         skip_space(bytes, &mut pos);
         let quote = *bytes.get(pos)?;
         let value = parse_quoted(bytes, &mut pos)?;
-        attrs[attr_count] = AttributeSpan {
+        let attr = AttributeSpan {
             name: attr_name,
             value,
             hash: name_hash(bytes.get(attr_name.start..attr_name.end)?),
             quote,
+            tag: 0,
         };
-        attr_count += 1;
-        if !attributes_unique(bytes, &attrs[..attr_count]) {
+        if !attribute_unique(bytes, &attrs[..attr_count], &attr) {
             return None;
         }
+        attrs[attr_count] = attr;
+        attr_count += 1;
     }
 }
 
@@ -983,22 +1004,6 @@ unsafe fn shell_fields_valid(reader: *const XmlReader) -> Option<(*mut u8, usize
         return None;
     }
 
-    let open_names = unsafe { ptr::addr_of!((*reader).open_names) }.cast::<Span>();
-    for index in 0..depth {
-        if !unsafe { open_names.add(index).read() }.nonempty_in(len) {
-            return None;
-        }
-    }
-    let attrs = unsafe { ptr::addr_of!((*reader).attrs) }.cast::<AttributeSpan>();
-    for index in 0..attr_count {
-        let attr = unsafe { attrs.add(index).read() };
-        if !attr.name.nonempty_in(len)
-            || !attr.value.valid_in(len)
-            || !matches!(attr.quote, b'\'' | b'"')
-        {
-            return None;
-        }
-    }
     Some((input, len))
 }
 
@@ -1015,26 +1020,37 @@ fn span_boundaries_valid(bytes: &[u8], span: Span) -> bool {
 
 fn shell_content_fields_valid(shell: &XmlReader, bytes: &[u8]) -> bool {
     utf8_boundary(bytes, shell.cursor)
-        && shell.open_names[..shell.depth]
-            .iter()
-            .all(|span| span.nonempty_in(bytes.len()) && span_boundaries_valid(bytes, *span))
         && (!matches!(shell.current, CURRENT_START | CURRENT_END)
             || (shell.current_name.nonempty_in(bytes.len())
                 && span_boundaries_valid(bytes, shell.current_name)))
         && (shell.current != CURRENT_TEXT || span_boundaries_valid(bytes, shell.current_text))
-        && (shell.current != CURRENT_START
-            || shell.attrs[..shell.attr_count].iter().all(|attr| {
-                attr.name.nonempty_in(bytes.len())
-                    && span_boundaries_valid(bytes, attr.name)
-                    && span_boundaries_valid(bytes, attr.value)
-                    && attr.value.start > 0
-                    && attr.value.end < bytes.len()
-                    && bytes.get(attr.value.start - 1) == Some(&attr.quote)
-                    && bytes.get(attr.value.end) == Some(&attr.quote)
-            }))
         && (shell.pending_end == 0
             || (shell.pending_name.nonempty_in(bytes.len())
                 && span_boundaries_valid(bytes, shell.pending_name)))
+}
+
+/// Authenticate the innermost open element, whose name an end tag must repeat.
+fn open_name_valid(shell: &XmlReader, bytes: &[u8]) -> Option<Span> {
+    let index = shell.depth.checked_sub(1)?;
+    let open = shell.open_names.get(index)?;
+    (open.name.nonempty_in(bytes.len())
+        && span_boundaries_valid(bytes, open.name)
+        && open.tag == open_name_tag(index, open.name))
+    .then_some(open.name)
+}
+
+fn attribute_valid(shell: &XmlReader, bytes: &[u8], index: usize) -> bool {
+    shell.attrs[..shell.attr_count].get(index).is_some_and(|attr| {
+        attr.name.nonempty_in(bytes.len())
+            && span_boundaries_valid(bytes, attr.name)
+            && span_boundaries_valid(bytes, attr.value)
+            && matches!(attr.quote, b'\'' | b'"')
+            && attr.value.start > 0
+            && attr.value.end < bytes.len()
+            && bytes.get(attr.value.start - 1) == Some(&attr.quote)
+            && bytes.get(attr.value.end) == Some(&attr.quote)
+            && attr.tag == attribute_tag(shell.cursor, index, attr)
+    })
 }
 
 unsafe fn checked_shell(reader: *const XmlReader, out: *mut AlignStr) -> Option<*const XmlReader> {
@@ -1125,7 +1141,7 @@ pub unsafe extern "C" fn align_rt_xml_parse(
         current_name: Span::default(),
         current_text: Span::default(),
         pending_name: Span::default(),
-        open_names: [Span::default(); MAX_DEPTH],
+        open_names: [OpenName::default(); MAX_DEPTH],
         attrs: [AttributeSpan::default(); MAX_ATTRIBUTES],
         attr_count: 0,
         current: CURRENT_NONE,
@@ -1212,13 +1228,10 @@ pub unsafe extern "C" fn align_rt_xml_next(reader: *mut XmlReader) -> i32 {
             let Some(tag) = parse_end_tag(bytes, pos) else {
                 return -1;
             };
-            if shell.depth == 0 {
+            let Some(open) = open_name_valid(shell, bytes) else {
                 return -1;
-            }
-            if bytes
-                .get(shell.open_names[shell.depth - 1].start..shell.open_names[shell.depth - 1].end)
-                != bytes.get(tag.name.start..tag.name.end)
-            {
+            };
+            if bytes.get(open.start..open.end) != bytes.get(tag.name.start..tag.name.end) {
                 return -1;
             }
             shell.depth -= 1;
@@ -1244,6 +1257,9 @@ pub unsafe extern "C" fn align_rt_xml_next(reader: *mut XmlReader) -> i32 {
             shell.current_name = tag.name;
             shell.current_text = Span::default();
             shell.attr_count = tag.attr_count;
+            for (index, attr) in shell.attrs[..tag.attr_count].iter_mut().enumerate() {
+                attr.tag = attribute_tag(tag.end, index, attr);
+            }
             shell.text_kind = TEXT_NONE;
             shell.seen_root = 1;
             if tag.empty {
@@ -1253,7 +1269,10 @@ pub unsafe extern "C" fn align_rt_xml_next(reader: *mut XmlReader) -> i32 {
                 if shell.depth == MAX_DEPTH {
                     return -1;
                 }
-                shell.open_names[shell.depth] = tag.name;
+                shell.open_names[shell.depth] = OpenName {
+                    name: tag.name,
+                    tag: open_name_tag(shell.depth, tag.name),
+                };
                 shell.depth += 1;
                 shell.pending_end = 0;
                 shell.pending_name = Span::default();
@@ -1353,22 +1372,21 @@ unsafe fn attribute_shell(
         return Err(AL_INVALID);
     };
     let shell = unsafe { &*shell };
+    let index = usize::try_from(index)
+        .ok()
+        .filter(|index| shell.current == CURRENT_START && *index < shell.attr_count);
+    // A damaged entry is a preflight failure like a damaged shell: the output stays untouched.
+    let bytes = unsafe { core::slice::from_raw_parts(shell.input, shell.len) };
+    if index.is_some_and(|index| !attribute_valid(shell, bytes, index)) {
+        return Err(AL_INVALID);
+    }
     unsafe {
         out.write(AlignStr {
             ptr: ptr::null(),
             len: 0,
         })
     };
-    if shell.current != CURRENT_START {
-        return Err(AL_INVALID);
-    }
-    let Ok(index) = usize::try_from(index) else {
-        return Err(AL_INVALID);
-    };
-    if index >= shell.attr_count {
-        return Err(AL_INVALID);
-    }
-    Ok((reader, index))
+    index.map(|index| (reader, index)).ok_or(AL_INVALID)
 }
 
 #[unsafe(no_mangle)]
@@ -1899,13 +1917,80 @@ mod tests {
             rejects_start_mutation!(current, CURRENT_END);
             rejects_start_mutation!(text_kind, TEXT_ORDINARY);
             rejects_start_mutation!(cursor, (*reader).cursor - 1);
-            let hash = (*reader).attrs[0].hash;
-            (*reader).attrs[0].hash ^= 1;
-            assert!(
-                checked_shell_mut(reader).is_none(),
-                "an authenticated in-range attribute mutation was accepted"
-            );
-            (*reader).attrs[0].hash = hash;
+            align_rt_xml_free(reader);
+        }
+    }
+
+    #[test]
+    fn damaged_entries_are_rejected_by_the_call_that_reads_them() {
+        unsafe {
+            let reader = parse(b"<ab xy='vw' zz='\"' q='1'><cd>t</cd></ab>").unwrap();
+            assert_eq!(align_rt_xml_next(reader), 1);
+            let original = (*reader).attrs[0];
+            let other = (*reader).attrs[1];
+            type Damage = fn(&mut AttributeSpan);
+            let damages: [Damage; 7] = [
+                |attr| attr.name.start += 1,
+                |attr| attr.name.end -= 1,
+                |attr| attr.value.start += 1,
+                |attr| attr.value.end -= 1,
+                |attr| attr.hash ^= 1,
+                |attr| attr.quote ^= b'\'' ^ b'"',
+                |attr| attr.tag ^= 1,
+            ];
+            let reject = |reader: *mut XmlReader, label: &str| {
+                type Getter = unsafe extern "C" fn(*const XmlReader, *mut AlignStr, i64) -> i32;
+                for getter in [align_rt_xml_attribute_name as Getter, align_rt_xml_attribute_value] {
+                    let mut out = AlignStr { ptr: 2usize as *const u8, len: 9 };
+                    assert_eq!(getter(reader, &mut out, 0), AL_INVALID, "{label}");
+                    assert_eq!((out.ptr.addr(), out.len), (2, 9), "{label}");
+                }
+                // The other entries stay readable.
+                assert_eq!(owned_value(reader, 1), "\"", "{label}");
+            };
+            for (index, damage) in damages.into_iter().enumerate() {
+                damage(&mut (*reader).attrs[0]);
+                reject(reader, &format!("damage {index}"));
+                (*reader).attrs[0] = original;
+            }
+            (*reader).attrs[0] = other;
+            reject(reader, "another entry of the same element");
+            (*reader).attrs[0] = original;
+            assert_eq!(owned_value(reader, 0), "vw");
+
+            assert_eq!(align_rt_xml_next(reader), 1);
+            assert_eq!(align_rt_xml_next(reader), 3);
+            assert_eq!(align_rt_xml_next(reader), 2);
+            let open = (*reader).open_names[0];
+            for damaged in [
+                OpenName { name: Span { start: open.name.start + 1, ..open.name }, ..open },
+                OpenName { name: Span { end: open.name.end - 1, ..open.name }, ..open },
+                OpenName { tag: open.tag ^ 1, ..open },
+                (*reader).open_names[1],
+            ] {
+                (*reader).open_names[0] = damaged;
+                assert_eq!(align_rt_xml_next(reader), -1);
+                (*reader).open_names[0] = open;
+            }
+            assert_eq!(align_rt_xml_next(reader), 2);
+            assert_eq!(align_rt_xml_next(reader), 0);
+            align_rt_xml_free(reader);
+        }
+    }
+
+    #[test]
+    fn an_entry_of_an_earlier_element_is_not_readable() {
+        unsafe {
+            let reader = parse(b"<a><b x='1'/><c y='2'/></a>").unwrap();
+            assert_eq!(align_rt_xml_next(reader), 1);
+            assert_eq!(align_rt_xml_next(reader), 1);
+            let stale = (*reader).attrs[0];
+            assert_eq!(align_rt_xml_next(reader), 2);
+            assert_eq!(align_rt_xml_next(reader), 1);
+            (*reader).attrs[0] = stale;
+            let mut out = AlignStr { ptr: 2usize as *const u8, len: 9 };
+            assert_eq!(align_rt_xml_attribute_name(reader, &mut out, 0), AL_INVALID);
+            assert_eq!((out.ptr.addr(), out.len), (2, 9));
             align_rt_xml_free(reader);
         }
     }
@@ -1969,16 +2054,13 @@ mod tests {
                 ..AttributeSpan::default()
             },
         ];
-        assert!(attributes_unique(bytes, &distinct));
-        let duplicate = [
-            distinct[0],
-            AttributeSpan {
-                name: Span { start: 4, end: 5 },
-                hash: 7,
-                ..AttributeSpan::default()
-            },
-        ];
-        assert!(!attributes_unique(bytes, &duplicate));
+        assert!(attribute_unique(bytes, &distinct[..1], &distinct[1]));
+        let duplicate = AttributeSpan {
+            name: Span { start: 4, end: 5 },
+            hash: 7,
+            ..AttributeSpan::default()
+        };
+        assert!(!attribute_unique(bytes, &distinct, &duplicate));
     }
 
     #[test]

@@ -220,6 +220,9 @@ allocation だけ publish。`next` は genuine live shell の exclusive access �
 を検査。`free` は null を受け入れ、nonnull は exclusively held genuine shell でなければならない。
 detectable malformed genuine shell は invalid stored input range を追う前 abort、valid Drop は input/shell を
 exactly once free。runtime は arbitrary dangling address の authentication を主張しない。
+shell-field validation は固定 field を constant time で検査する。attribute entry と open element name は、
+それを読む call だけが検査する。attribute getter は選択した entry の破損を preflight failure として扱い、
+`next` は end tag で最内の open name を検査する。
 
 structural shell-field validation は magic、valid event discriminator、representable/in-bounds
 offset/count、consistent pending state を意味する。structurally valid だが selected getter が admit しない
