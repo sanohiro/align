@@ -18,7 +18,7 @@ same set. A function without recorded edges still returns before any of this.
 | Boundary | Invariant and owner |
 | --- | --- |
 | Region | A block is in the region exactly when it is a reachable root or becomes unreachable without one. `exceptional_region_contains_exactly_the_dominated_blocks` checks 20,000 generated graphs with loops, irreducible flow, unreachable blocks, string matches, roots at the entry and several roots. |
-| Malformed graph | An entry or successor out of range gives an empty region, as before: `reachable` reports it first. |
+| Malformed graph | An entry or a reachable successor out of range gives an empty region, as before: `reachable` reports it first. An unreachable block's successors are now ignored. Blocks are identified by index, which equals their id in all lowered MIR. |
 | Inference | Recursion, hot callers, exports and address-taken functions: the existing `cold_inference_*` tests. |
 
 ## Decision
@@ -32,5 +32,6 @@ order, user time. Objects and diagnostics are identical.
 | align-llm `prompt_score` | 5.8 s | 5.8 s | 4 |
 
 The gain is smaller than the sampled share, and only very large functions show
-it. The replacement is worth keeping because its cost no longer grows with the
-square of the block count.
+it. Memory no longer grows with the square of the block count. The worst case
+for time still does, but the walk ends at once when it reaches the entry, as
+it does for a shared error exit.

@@ -208,6 +208,10 @@ fn exceptional_region(function: &Function) -> HashSet<u32> {
                 if common == usize::MAX {
                     common = other;
                 }
+                // Nothing is above the entry. A shared exit has many predecessors that end here.
+                if common == 0 {
+                    break;
+                }
                 while common != other {
                     if common > other {
                         common = dominator[common];
