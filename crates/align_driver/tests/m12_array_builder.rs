@@ -509,9 +509,8 @@ fn main() -> i32 {
             return;
         }
         let ir = emit_llvm(STORAGE);
-        // Those of `exercise` are boxed because the function also names a writer.
-        assert_eq!(ir.matches(", ptr null, i64 0, i64 256)").count(), 5, "{ir}");
-        assert_eq!(ir.matches("call ptr @align_rt_builder_new(").count(), 3, "{ir}");
+        assert_eq!(ir.matches(", ptr null, i64 0, i64 256)").count(), 7, "every builder but the boxed one:\n{ir}");
+        assert_eq!(ir.matches("call ptr @align_rt_builder_new(").count(), 1, "{ir}");
         assert_eq!(ir.matches("call i32 @align_rt_io_writer_write_builder(").count(), 2, "{ir}");
         let out = build_and_run("builder-storage-frame", STORAGE);
         // 2 brackets and the digits of the depth, for 0 to 200.

@@ -10600,9 +10600,9 @@ fn stack_header_plan(f: &Function) -> StackHeaderPlan {
 
     for block in &f.blocks {
         for stmt in &block.stmts {
-            match stmt {
-                Stmt::Store(slot, Operand::Value(value)) if owner.get(value) == Some(slot) => {}
-                Stmt::Store(_, op) => reject_header_operand(op, &load_defs, &owner, &mut bad),
+            // The one operand of this statement at which a header may stand.
+            let place = match stmt {
+                Stmt::Store(slot, header @ Operand::Value(value)) if owner.get(value) == Some(slot) => Some(header),
                 Stmt::Let(v, rv) => {
                     // Any builder-typed transform other than a direct new/load can carry a pointer
                     // across a call/branch/return boundary. Reject every candidate of that type.
@@ -10614,98 +10614,44 @@ fn stack_header_plan(f: &Function) -> StackHeaderPlan {
                             bad.insert(slot);
                         }
                     }
-                    match rv {
-                        Rvalue::BuilderWriteStr(b, _)
-                        | Rvalue::BuilderWriteInt(b, _)
-                        | Rvalue::BuilderWriteBool(b, _)
-                        | Rvalue::BuilderWriteChar(b, _)
-                        | Rvalue::BuilderWriteFloat(b, _)
-                        | Rvalue::BuilderToString(b) | Rvalue::BuilderLen(b) | Rvalue::BuilderBytes(b) => {
-                            allow_loaded(b, &load_defs, &owner, &mut allowed_loads, &mut bad)
-                        }
-                        Rvalue::BuilderWritePair(b, ..) | Rvalue::BuilderWriteStrIntStr(b, _, _, _) => {
-                            allow_loaded(b, &load_defs, &owner, &mut allowed_loads, &mut bad)
-                        }
-                        Rvalue::WriterWriteBuilder(_, b) | Rvalue::FsWriteFileBuilder { builder: b, .. } => {
-                            allow_loaded(b, &load_defs, &owner, &mut allowed_loads, &mut bad);
-                        }
-                        Rvalue::ArrayBuilderPush { builder, .. }
+                    // The operations whose runtime entry uses the header and does not retain it.
+                    let builder = match rv {
+                        Rvalue::BuilderWriteStr(builder, _)
+                        | Rvalue::BuilderWriteInt(builder, _)
+                        | Rvalue::BuilderWriteBool(builder, _)
+                        | Rvalue::BuilderWriteChar(builder, _)
+                        | Rvalue::BuilderWriteFloat(builder, _)
+                        | Rvalue::BuilderWritePair(builder, ..)
+                        | Rvalue::BuilderWriteStrIntStr(builder, ..)
+                        | Rvalue::BuilderToString(builder)
+                        | Rvalue::BuilderLen(builder)
+                        | Rvalue::BuilderBytes(builder)
+                        | Rvalue::WriterWriteBuilder(_, builder)
+                        | Rvalue::FsWriteFileBuilder { builder, .. }
+                        | Rvalue::LogLineBuilder(_, _, builder)
+                        | Rvalue::ArrayBuilderPush { builder, .. }
                         | Rvalue::ArrayBuilderPushStr { builder, .. }
                         | Rvalue::ArrayBuilderAppend { builder, .. }
-                        | Rvalue::ArrayBuilderBuild { builder } | Rvalue::ArrayBuilderLen(builder)
-                        | Rvalue::ArrayBuilderRead { builder, .. } => {
-                            allow_loaded(builder, &load_defs, &owner, &mut allowed_loads, &mut bad);
-                        }
-                        Rvalue::CallWithCleanup(call) => {
-                            for op in &call.args {
-                                reject_header_operand(op, &load_defs, &owner, &mut bad);
-                            }
-                        }
-                        // A hoisted `str_finder` plan (doc-13 §6.6) never holds a builder header; its
-                        // needle/plan/haystack operands are `str` views / an opaque plan pointer.
-                        // Audit them anyway (a header can never be one, so this only ever passes) so
-                        // these do not hit the fail-closed wildcard and needlessly reject unrelated
-                        // stack-header candidates in the same function.
-                        Rvalue::StrFinderNew { needle } => {
-                            reject_header_operand(needle, &load_defs, &owner, &mut bad);
-                        }
-                        Rvalue::StrFinderFind { plan, haystack } => {
-                            reject_header_operand(plan, &load_defs, &owner, &mut bad);
-                            reject_header_operand(haystack, &load_defs, &owner, &mut bad);
-                        }
-                        Rvalue::CallIndirectWithCleanup(call) => {
-                            reject_header_operand(&call.callee, &load_defs, &owner, &mut bad);
-                            for op in &call.args {
-                                reject_header_operand(op, &load_defs, &owner, &mut bad);
-                            }
-                        }
-                        Rvalue::RawCall { callee, args, .. } => {
-                            reject_header_operand(callee, &load_defs, &owner, &mut bad);
-                            for op in args {
-                                reject_header_operand(op, &load_defs, &owner, &mut bad);
-                            }
-                        }
-                        Rvalue::StaticDescriptorView { ptr, .. } => {
-                            reject_header_operand(ptr, &load_defs, &owner, &mut bad);
-                        }
-                        Rvalue::Closure { captures, .. } | Rvalue::SpawnTask { captures, .. } => {
-                            for op in captures {
-                                reject_header_operand(op, &load_defs, &owner, &mut bad);
-                            }
-                        }
-                        Rvalue::BuilderNew { .. } | Rvalue::ArrayBuilderNew { .. } => {}
-                        // Reject only a header among the operands. This is intentionally
-                        // fail-closed. A new or unaudited rvalue might retain a builder operand
-                        // inside an aggregate even when its result is not itself builder-typed.
-                        // Rejecting every candidate in the function is a harmless optimization
-                        // false negative; silently accepting it could make a stack header escape.
-                        // Extend `audited_operands` only after listing all of the operands.
-                        _ => match align_mir::loop_facts::audited_operands(rv) {
-                            Some(uses) => {
-                                for op in uses {
-                                    reject_header_operand(op, &load_defs, &owner, &mut bad);
-                                }
-                            }
-                            None => bad.extend(slots.iter().copied()),
-                        },
+                        | Rvalue::ArrayBuilderBuild { builder }
+                        | Rvalue::ArrayBuilderLen(builder)
+                        | Rvalue::ArrayBuilderRead { builder, .. } => Some(builder),
+                        _ => None,
+                    };
+                    if let Some(builder) = builder {
+                        allow_loaded(builder, &load_defs, &owner, &mut allowed_loads, &mut bad);
                     }
+                    builder
                 }
-                _ => {}
-            }
+                _ => None,
+            };
+            // Any other use may retain it, also inside an aggregate whose type is not a builder's.
+            stmt.visit_operands(|op| {
+                if !place.is_some_and(|place| std::ptr::eq(place, op)) {
+                    reject_header_operand(op, &load_defs, &owner, &mut bad);
+                }
+            });
         }
-        match &block.term {
-            Term::Return(Some(op)) => {
-                reject_header_operand(op, &load_defs, &owner, &mut bad);
-            }
-            Term::ReturnWithCleanup(returned) => {
-                reject_header_operand(&returned.0, &load_defs, &owner, &mut bad);
-                reject_header_operand(&returned.1, &load_defs, &owner, &mut bad);
-            }
-            Term::StrMatch { scrutinee, .. } => {
-                reject_header_operand(scrutinee, &load_defs, &owner, &mut bad);
-            }
-            _ => {}
-        }
+        block.term.visit_operands(|op| reject_header_operand(op, &load_defs, &owner, &mut bad));
     }
 
     // A load not consumed by one of the audited non-retaining operations above is an unknown use.
@@ -42965,10 +42911,12 @@ fn main() -> i32 = 0
 
     #[test]
     fn stack_header_audit_rejects_only_the_wrapped_builder() {
+        use align_mir::TemplatePiece;
         // Build deliberately invalid future-shaped MIR: sema currently forbids Builder inside an
-        // Option. A header among audited operands rejects its own slot. An unaudited rvalue rejects
-        // every slot, whether or not it names one. This pins the safety property independently of
-        // today's surface type limits.
+        // Option. A header among the operands of anything but a builder operation rejects its own
+        // slot and no other. This pins the safety property independently of today's surface type
+        // limits. The traversal of the operands is emitted by the MIR declarations, so these cases
+        // stand for the ways an operand can lie in a statement, not for every variant.
         let i64_ty = Ty::Int(IntTy { bits: 64, signed: true });
         let mut f = Function {
             name: program_call("future_wrapper"),
@@ -42981,7 +42929,7 @@ fn main() -> i32 = 0
             return_cleanup: hir::ReturnCleanupAbi::None,
             slots: vec![Ty::Builder; 2],
             slot_align: vec![None; 2],
-            value_tys: vec![Ty::Builder, Ty::Builder, Ty::Unit, Ty::Builder, i64_ty],
+            value_tys: vec![Ty::Builder, Ty::Builder, Ty::Unit, Ty::Builder, i64_ty, i64_ty],
             blocks: vec![Block {
                 id: 0,
                 stmts: vec![
@@ -42990,9 +42938,12 @@ fn main() -> i32 = 0
                     Stmt::Let(3, Rvalue::BuilderNew { capacity: Operand::Const(Const::Int(0, i64_ty)) }),
                     Stmt::Store(1, Operand::Value(3)),
                     Stmt::Let(1, Rvalue::Load(0)),
-                    Stmt::Let(2, Rvalue::OptionSome(Operand::Value(1))),
+                    // The load is consumed, so only the operands of the last statement and of the
+                    // terminator can reject slot 0.
+                    Stmt::Let(2, Rvalue::BuilderWriteStr(Operand::Value(1), Operand::Const(Const::Unit))),
+                    Stmt::Let(4, Rvalue::TimeNow),
                 ],
-                stmt_lines: vec![(0, 0); 6],
+                stmt_lines: vec![(0, 0); 7],
                 term: Term::Return(None),
             }],
             entry: 0,
@@ -43006,8 +42957,8 @@ fn main() -> i32 = 0
             slots.sort_unstable();
             slots
         };
-        // The loaded header is also caught by the final unconsumed-load check. The constructor's
-        // own value and a borrowed place are caught only by the operand list.
+        // An operation without operands has no edge to either.
+        assert_eq!(slots(&f), [0, 1]);
         let place = Operand::BorrowedPlace(Box::new(align_mir::BorrowedPlace {
             slot: 0,
             path: vec![],
@@ -43052,19 +43003,49 @@ fn main() -> i32 = 0
                     (1, Rvalue::JsonDocAsStr { doc: op(0), out }),
                     (1, Rvalue::JsonDocAsScalar { scalar, doc: op(0), out }),
                     (2, Rvalue::JsonDocCollect { kind: hir::JsonDocCollection::Values, doc: op(0), arena: op(1), out }),
+                    // In a list of pieces, in an option, in both, and beside the builder on which
+                    // an operation acts.
+                    (3, Rvalue::JsonEncode { pieces: vec![TemplatePiece::PopComma, TemplatePiece::StrHole(op(0))], max_bytes: Some(op(1)), options: Some(op(2)), out }),
+                    (2, Rvalue::Template(vec![TemplatePiece::OptionField { opt: op(0), name: String::new() }], Some(op(1)))),
+                    (1, Rvalue::BuilderWriteStr(Operand::Value(5), op(0))),
+                    (2, Rvalue::BuilderWritePair(Operand::Value(5), op(0), op(1))),
+                    (1, Rvalue::WriterWriteBuilder(op(0), Operand::Value(5))),
+                    (2, Rvalue::LogLineBuilder(op(0), op(1), Operand::Value(5))),
+                    (1, Rvalue::ArrayBuilderPush { builder: Operand::Value(5), value: op(0), scalar }),
                 ] {
                     if at < operands {
-                        f.blocks[0].stmts[5] = Stmt::Let(2, wrap);
-                        assert_eq!(slots(&f), [1], "{:?}", f.blocks[0].stmts[5]);
+                        f.blocks[0].stmts[6] = Stmt::Let(2, wrap);
+                        assert_eq!(slots(&f), [1], "{:?}", f.blocks[0].stmts[6]);
+                    }
+                }
+                for (operands, stmt) in [
+                    (1, Stmt::Store(1, op(0))),
+                    (1, Stmt::StoreField(1, vec![0], op(0))),
+                    (3, Stmt::RawStore { ptr: op(0), offset: op(1), value: op(2) }),
+                    (1, Stmt::DropValue(op(0))),
+                ] {
+                    if at < operands {
+                        // A second store into the slot of the other builder rejects that one too.
+                        let left: &[Slot] = if matches!(stmt, Stmt::Store(..)) { &[] } else { &[1] };
+                        f.blocks[0].stmts[6] = stmt;
+                        assert_eq!(slots(&f), left, "{:?}", f.blocks[0].stmts[6]);
                     }
                 }
             }
+            f.blocks[0].stmts[6] = Stmt::Let(4, Rvalue::TimeNow);
+            f.blocks[0].term = Term::Return(Some(header));
+            assert_eq!(slots(&f), [1], "returned");
+            f.blocks[0].term = Term::Return(None);
         }
-        f.blocks[0].stmts[5] = Stmt::Let(4, Rvalue::TimeNow);
-        assert!(slots(&f).is_empty(), "an unaudited rvalue must retain the boxed ABI");
-        f.blocks[0].stmts.truncate(4);
-        f.blocks[0].stmt_lines.truncate(4);
+        // The header as the text of the operation on itself: one place is not every place.
+        f.blocks[0].stmts[6] = Stmt::Let(2, Rvalue::BuilderWriteStr(Operand::Value(1), Operand::Value(1)));
+        assert_eq!(slots(&f), [1]);
+        f.blocks[0].stmts[6] = Stmt::Let(2, Rvalue::BuilderLen(Operand::Value(1)));
         assert_eq!(slots(&f), [0, 1]);
+        // A load which nothing consumes is an unknown use.
+        f.blocks[0].stmts.truncate(5);
+        f.blocks[0].stmt_lines.truncate(5);
+        assert_eq!(slots(&f), [1]);
     }
 
     #[test]
