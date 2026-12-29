@@ -5165,14 +5165,14 @@ unsafe fn json_escape_from(
 #[target_feature(enable = "neon")]
 #[inline(never)]
 unsafe fn json_escape_rest<const B: usize>(buf: &mut BuilderBuf, bytes: &[u8], clean: usize, after: [u8; B]) {
-    // A growth leaves room for the closing quote and three delimiters after the text.
-    let slack = 4_usize.saturating_sub(B);
     // SAFETY: the room ends `B` bytes before the capacity, so `after` fits when the text is
-    // written; a growth keeps what is written, which moves with it.
+    // written; a growth keeps what is written, which moves with it. An escape asks for at most
+    // five bytes more than the capacity, so its growth doubles the capacity: no room is added
+    // for what follows the text.
     unsafe {
         let written = json_escape_from(bytes, clean, buf.ptr.add(buf.len), buf.ptr.add(buf.cap - B), |out, needed| {
             buf.len = out.addr() - buf.ptr.addr();
-            buf.reserve_with_slack(needed + B, slack).then(|| (buf.ptr.add(buf.len), buf.ptr.add(buf.cap - B)))
+            buf.reserve(needed + B).then(|| (buf.ptr.add(buf.len), buf.ptr.add(buf.cap - B)))
         });
         if let Some(out) = written {
             out.cast::<[u8; B]>().write(after);
@@ -35415,6 +35415,27 @@ mod tests {
                 write(&mut fits, &body);
                 assert_eq!(fits.cap, len + 1);
                 assert_eq!(fits.as_slice(), &bytes[..len + 1]);
+            }
+        }
+        // The string itself, as a program writes it: a growth leaves room for three delimiters
+        // after its closing quote, as far as the limit has it.
+        for len in [0, 15, 16, 32, 63, 1024] {
+            let body = vec![b'a'; len];
+            let suffix = b"}]}";
+            let bytes = [b"\"".as_slice(), &body, b"\"", suffix].concat();
+            let exact = i64::try_from(bytes.len()).unwrap();
+            for limit in [exact, exact + 32, exact - 1] {
+                let mut buf = BuilderBuf::new_bounded(limit);
+                write_json_string(&mut buf, &body);
+                let cap = buf.cap;
+                for byte in suffix {
+                    buf.push(*byte);
+                }
+                assert_eq!(buf.cap, cap, "{len} under {limit}");
+                let limit_bytes = usize::try_from(limit).unwrap();
+                assert!(cap <= limit_bytes);
+                assert_eq!(buf.failed_limit(), limit < exact);
+                assert_eq!(buf.as_slice(), &bytes[..limit_bytes.min(bytes.len())]);
             }
         }
     }

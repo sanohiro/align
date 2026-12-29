@@ -20,8 +20,8 @@ which is what a tool call carries.
 | A short text | One of fewer than sixteen bytes with a byte to escape is a block with spaces after it, written in the same code which copied it: no call and no loop. |
 | The rest of a longer text | From the first block with a byte to escape on, apart from the code which copies. After a block with such a byte the next is looked at alone; after one without, two at a time, and of two with one the block which holds it goes to its escapes as it is, without being loaded again. |
 | A byte at a time | A block with a control byte which has no letter, and a block with fewer than 32 bytes of room besides the bytes after it, which the two stores may fill. Each byte is written to the byte, an escape after room is made for it. |
-| The length | Counted from the length the builder had and the length of the body, never from the place where the body ended. The next write begins at that length: counted from a place which a comparison chose, it waited for the comparison. |
-| Bounded builders | A text is written exactly when it fits its limit. Of one which does not, the beginning is kept, as far as it was written when an escape found no room; before, it was every piece which fit. The text of a failed builder is not given to the program. |
+| The length | Of a text which is written where it is copied, one without a byte to escape or a short one: counted from the length the builder had and the length of the body, not from the place where the body ended. The next write begins at that length: counted from a place which a comparison chose, it waited for the comparison. The rest of a longer text ends where its escapes put it. |
+| Bounded builders | A text is written exactly when it fits its limit. What is kept of one which does not is a beginning of it: on AArch64 as far as it was written when an escape found no room, and nothing of a text which does not fit as it is; on the other targets every piece which fit, as before. The text of a failed builder is not given to the program. |
 
 ## Owner
 
@@ -43,8 +43,9 @@ them.
 `write_json_str_all_paths_match_byte_by_byte_oracle` compares the string and its body, from
 the beginning and from the first block which is not clean, with the reference for every
 byte to escape at every place of every length up to 36, and
-`json_body_growth_leaves_room_for_delimiters_within_limit` keeps, for a body, the room which
-a growth leaves for the closing quote and the delimiters.
+`json_body_growth_leaves_room_for_delimiters_within_limit` keeps the room which a growth
+leaves after a string for three delimiters, and after a body for its closing quote and
+them, as far as a limit has it.
 
 65 mutations of the new code were each run against the tests of the runtime which write a
 string or a builder: 64 are found. They cover the reservation and the place of the quotes,
@@ -52,13 +53,16 @@ the letters and the two tables, each half of a block, the two blocks which are l
 together and which of them holds a byte to escape, the end as the last sixteen bytes and
 the move of its bytes to the first lanes, every piece of a short text, the 32 bytes of room
 on either side, the room after a block, the growth and the count of the blocks written a
-byte at a time. The one which is not found asks a growth for a byte more of room after the
-text than a string needs: the text is the same, and only the capacity which a growth leaves
-differs.
+byte at a time. The one which was not found changed the room which a growth for an escape
+added after the text. No growth could use it: an escape asks for at most five bytes more
+than the capacity, and such a growth doubles the capacity. That room is removed; three
+changes of the room which a growth leaves after a string, and of what a growth for an
+escape asks for, are found.
 
-The x86-64 writers are the same text as before behind their conditions. They were compiled
-for that target apart from the crate, and compared with the reference there for 235,201
-texts.
+The x86-64 writers are the same text as before behind their conditions. The crate is not
+built for that target on this machine, which lacks its C libraries for it: the writers were
+compiled for it apart from the crate and compared with the reference there for 235,201
+texts. The build of the crate and its tests on x86-64 are those of CI.
 
 ## Sources read
 
@@ -80,14 +84,14 @@ a string of `json.encode` of an array of them, a comma included.
 
 | A string of the array | Before | After | Change |
 | --- | ---: | ---: | ---: |
-| `key12`: 4 or 5 bytes, none to escape | 5.3 | 5.4 | +2 % |
-| `value123`: 6 to 8 bytes, none to escape | 5.5 | 5.5 | +0 % |
-| 26 bytes, none to escape | 6.9 | 5.9 | -16 % |
-| 40 bytes, none to escape | 9.2 | 7.4 | -19 % |
-| 67 bytes, none to escape | 11.6 | 7.7 | -34 % |
+| `key12`: 4 or 5 bytes, none to escape | 5.28 | 5.41 | +2 % |
+| `value123`: 6 to 8 bytes, none to escape | 5.52 | 5.54 | +0 % |
+| 26 bytes, none to escape | 6.95 | 5.86 | -16 % |
+| 40 bytes, none to escape | 9.16 | 7.42 | -19 % |
+| 67 bytes, none to escape | 11.6 | 7.66 | -34 % |
 | 950 bytes, none to escape | 64.1 | 44.9 | -30 % |
-| `ok12\n`: 5 bytes which end in a newline | 11.7 | 7.6 | -35 % |
-| 15 bytes, nine of them newlines, returns and tabs | 41.3 | 7.7 | -81 % |
+| `ok12\n`: 5 bytes which end in a newline | 11.7 | 7.59 | -35 % |
+| 15 bytes, nine of them newlines, returns and tabs | 41.3 | 7.71 | -81 % |
 | 20 bytes, a newline in the middle | 14.6 | 11.2 | -23 % |
 | 28 bytes, two quotes and a newline | 31.0 | 11.8 | -62 % |
 | 30 bytes, two quotes | 26.2 | 11.6 | -56 % |
@@ -100,9 +104,9 @@ a string of `json.encode` of an array of them, a comma included.
 | 22 such objects, 970 bytes | 1029 | 162 | -84 % |
 
 A text of fewer than sixteen bytes without a byte to escape is as it was, within the noise
-of this machine: it was one append and is one now. Documents with few strings are as they
-were: an array of 1,000 rows with two strings each 23.1 to 21.8 us, four chat messages 169
-to 153 ns, and the other eight documents of the corpus within 1 %.
+of this machine: it was one append and is one now. Documents with few strings gain little:
+an array of 1,000 rows with two strings each 23.1 to 21.8 us (-6 %), four chat messages 169
+to 153 ns (-9 %), and the other eight documents of the corpus are within 1 %.
 
 Versions which were not kept:
 
