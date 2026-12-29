@@ -130,7 +130,7 @@ runtime ABI では、materialize を行う3つの typed entrypoint の最後の�
 | `align_rt_json_decode_soa` | 既存の `arena: *mut Arena` | ABI は変更せず、escaped column を arena に materialize |
 | `align_rt_json_scan_next` | なし | escaped declared string を拒否し、hidden allocation もしない |
 
-arena allocation は exact-size の bump-only で、個別 free は行わない。semantic failure では arena 終了まで
+arena allocation は exact-size の bump-only で、個別 free は行わない。失敗時は arena 終了まで
 到達不能な bytes が残ることがあるが、partial result は publish せず、最初の parser error を保持する。hidden
 arena、process-global decoder state、descriptor field、persisted format、JSON の第二表現は導入しない。
 
@@ -146,7 +146,7 @@ short/Unicode escape、surrogate pair、escaped ignored key/value、clean value�
 | 文字列文法、UTF-8、short escape、Unicode/surrogate、決定的な error order | shared runtime string-token decoder と `json.doc` parser | `align_runtime::tests::json_escape_string_grammar_matrix`、`align_runtime::tests::json_doc_top_level_scalar_and_escapes` |
 | clean view と一度の arena materialization、arena 外の拒否、embedded NUL | `JsonParser`、arena writer、`align_rt_json_decode` | `align_runtime::tests::json_escape_record_lifecycle`、`m5::json_escape_typed_decode_materialization_and_region`、`m5::json_scalar_array_str_element_materializes_and_is_region_bound` |
 | escaped semantic key、duplicate detection、ignored key/value validation | semantic key matcher、`json_decode_row` | `align_runtime::tests::json_escape_aos_path_equivalence`、`align_runtime::tests::json_escape_nonmaterializing_paths`、`align_runtime::tests::json_escape_string_grammar_matrix` |
-| slow record と nested record の成功/失敗、return、Drop | `parse_object`、`write_value`、Request 15 の decoded-owner cleanup | `m5::json_decode_encode_nested_struct_roundtrip`、`m5::json_option_move_struct_later_failure_cleans`、`align_runtime::tests::json_array_field_error_path_frees_buffer` |
+| record と nested record の成功/失敗、return、Drop | `json_decode_row`、`write_value`、Request 15 の decoded-owner cleanup | `m5::json_decode_encode_nested_struct_roundtrip`、`m5::json_option_move_struct_later_failure_cleans`、`align_runtime::tests::json_array_field_error_path_frees_buffer` |
 | キーが前の行と同じ/異なる AoS の row と row cleanup | `json_decode_row`、`align_rt_json_decode_struct_array` | `align_runtime::tests::json_escape_aos_path_equivalence`、`m5::json_decode_struct_array_malformed_errors`、`align_runtime::tests::json_array_field_error_path_frees_buffer` |
 | SoA の direct fill と arena cleanup | `align_rt_json_decode_soa`、`SoaDst` | `align_runtime::tests::json_escape_soa_path_equivalence` |
 | union と scanner の materialization 境界 | `decode_union_value`、`align_rt_json_scan_next` | `align_runtime::tests::json_escape_nonmaterializing_paths`、`m5::json_union_decode_by_shape_class`、`m5::json_scan_malformed_row_errors` |
@@ -361,7 +361,7 @@ J3b スライスが所有要素の deep free を提供するため、`Message` �
 **`array<Struct>` フィールド（REST-gateway runway, Slice C）。** 構造体フィールドは所有の `array<Struct>`
 であってよい — `messages: array<Message>` / `choices: array<Choice>` shape。フル OpenAI リクエスト/
 レスポンスがラウンドトリップする。decode: descriptor kind 5（`sub` = 要素スキーマ）が
-`decode_struct_array_value` を駆動し、JSON サブ配列を所有 AoS にパース（要素ごとに `parse_object`、
+`decode_struct_array_value` を駆動し、JSON サブ配列を所有 AoS にパース（要素ごとに `json_decode_row`、
 nested/`Option` 要素フィールドも再帰）して `{ptr,len}` をフィールドに書く。バッファは構造体の `Drop` で解放。
 encode: `StructArrayField` ピースが runtime の descriptor 駆動エンコーダ（`json_encode_struct_array` →
 `json_encode_object`、**decode descriptor を再利用** — 対称的で nested/Option/str/scalar を扱う）を呼ぶ。

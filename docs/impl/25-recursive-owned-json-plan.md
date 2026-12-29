@@ -1157,9 +1157,11 @@ Kinds `8` (owned string) and `9` (owned string array) remain the leaf allocation
 kinds; nested records use kind 4, arrays of records kind 5, scalar arrays kind 7,
 and options use the existing record-relative `opt_tag`. The implementation
 extends the recursive table generator and failure cleanup, not the A103 ABI.
-The strict fallback and indexed/Mison path consume the identical V2 tables and
-must agree on key duplicates, escapes, range/shape errors, live-prefix cleanup,
-and unknown-field validation at every nested record.
+One row decoder reads every record from the V2 tables since
+[Plan413](413-one-record-decoder.md). Before it, a strict fallback and an
+indexed/Mison path consumed the identical tables and had to agree on key
+duplicates, escapes, range/shape errors, live-prefix cleanup, and unknown-field
+validation at every nested record.
 
 A80 `align_rt_json_encode_object` becomes the single V2 object writer for both
 flat and recursive owned roots. Its existing kind dispatch admits kinds 8 and 9
@@ -1253,7 +1255,7 @@ phase through sema, interface decode, checked-HIR replay, and all lowerers.
 | input/arena independence, move-in/out, raw Result, parameter/return/replacement/source nulling | ordinary recursive Move/Drop carrier with V2 allocation mode | `recursive_owned_json_transfer_matrix` and inside-arena/input-drop runtime owner |
 | `if`, `match`, `else`, `?`, `map_err`, branch/loop joins, early exits | sema flow and MIR cleanup CFG | `recursive_owned_json_control_flow_cleanup_matrix` |
 | later-field recoverable failure at every nested live prefix | runtime transition ledger and deep decoded-owner cleanup | `recursive_owned_json_failure_prefix_matrix` |
-| strict fallback versus indexed/Mison parity | one V2 table and shared nested value writers/cleanup | differential nested corpus covering field orders, duplicates, escapes, unknowns, malformed values, and allocation counts |
+| key order independence (one row decoder since Plan413; it replaced strict fallback versus indexed/Mison parity) | one V2 table and shared nested value writers/cleanup | `json_keys_in_any_order_after_any_row`, `json_rows_do_not_depend_on_the_row_before`; the differential nested corpus covered field orders, duplicates, escapes, unknowns, malformed values, and allocation counts |
 | array growth, completed/current element, option-wrapped array, reallocation, abandonment | runtime array staging plus canonical element Drop | `recursive_owned_json_array_transition_matrix` |
 | overflow and allocator failure | checked counts/sizes/capacities and existing terminal policy | separate descriptor/decode/encode growth and allocator child-process owners |
 | canonical bytes, unknown fields, escapes/NUL/UTF-8, integer width/sign, None omission, round trip | A80 recursive writer and Request 7/9/12 scalar/string writers | exact vectors in §4 plus flat Request 9 compatibility and bounded parity |
@@ -1263,7 +1265,7 @@ phase through sema, interface decode, checked-HIR replay, and all lowerers.
 | runtime ABI and table domain | no new key/signature; kinds 8/9 admitted by A80 only from validated V2; A103/A80 tables agree | runtime registry counts unchanged, descriptor/table parity, decode/encode same-graph structural assertion |
 | existing borrowed/AoS/SoA/union/scanner/fixed-array/document routes | unchanged operation predicates | parameterized compatibility suite proving no V2 table/call on each route |
 | same-process and process concurrency | per-call state and immutable tables | 153-pair matrix expanded over recursive shapes plus two-process cache/runtime owner |
-| stack and malformed-input safety | iterative compiler graph machinery, max type depth 128, existing input depth 128 | type-depth 128/129, unknown-value depth 128/129, deeply surrounding expression out-of-line dispatch, malformed descriptor no-panic sweep |
+| stack and malformed-input safety | iterative compiler graph machinery, max type depth 128, existing input depth 128 | type-depth 128/129, unknown-value depth 128/129 (`json_skipped_value_depth_at_every_entry`), deeply surrounding expression out-of-line dispatch, malformed descriptor no-panic sweep |
 
 Implementation closure is owned by the checked-in tests named below. Rows that
 cross several control-flow or constructor cells use one parameterized owner as

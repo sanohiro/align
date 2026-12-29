@@ -4653,7 +4653,7 @@ unsafe fn drop_decoded_union(base: *mut u8, u: &JsonUnion) {
     }
 }
 
-/// Tracks which declared fields `parse_object` has seen, to reject duplicates and require all of
+/// Tracks which declared fields [`json_decode_row`] has seen, to reject duplicates and require all of
 /// them — without a per-object heap allocation in the common case. A struct of <= 64 fields uses a
 /// `u64` bitmask; a wider one falls back to a `Vec<bool>` (MMv2 slice 8d perf).
 enum SeenSet {
@@ -5123,8 +5123,7 @@ fn field_width(d: &JsonField, kind: i32) -> Option<i64> {
 }
 
 /// Write one field's parsed value from `p` into `dst` (which addresses `width` writable bytes) per
-/// its `kind`/`width`/sign — the per-kind dispatch shared by [`parse_object`] and
-/// [`json_decode_row`]. `dst` is the payload slot (the field
+/// its `kind`/`width`/sign — the per-kind dispatch of [`json_decode_row`]. `dst` is the payload slot (the field
 /// itself for a required field, or the `Option`'s payload slot for an optional one). Returns `None`
 /// on a type mismatch / malformed value / null nested sub-table.
 ///
@@ -5666,8 +5665,8 @@ impl Drop for RowStage<'_> {
 }
 
 /// Decode ONE JSON object at `*cursor` in `input` into the `out_row` struct slot, advancing `*cursor`
-/// past it — the streaming step of a `json.scan(view)` fused terminal (J5). Reuses the same
-/// [`parse_object`] descriptor decode as the array path (the row IS one element); the row's `str`
+/// past it — the streaming step of a `json.scan(view)` fused terminal (J5). Reuses the
+/// [`parse_object`] descriptor decode of a single record (the row IS one record); the row's `str`
 /// fields are zero-copy views into `input`. Handles **both** a top-level JSON array and NDJSON by
 /// treating a leading `[`, inter-value `,`, and whitespace (incl. newlines) as skippable separators
 /// and `]` / end-of-input as terminators. Returns `0` (a row was decoded), `1` (the stream is
@@ -7459,7 +7458,7 @@ impl<'a> JsonParser<'a> {
     /// signed field reuses the `i64` [`integer`] path + [`int_in_range`] (preserving the negative /
     /// overflow / `i64::MIN`-edge handling), then reinterprets the `i64` as its `u64` bit pattern
     /// (`i64 as u64` — the low `w` bytes are identical two's-complement). Single-sourced so the three
-    /// integer write sites (`parse_object` / `json_decode_row` / `decode_array`) stay consistent.
+    /// integer write sites (a field, an element of an array in a field or at the root) stay consistent.
     #[inline]
     fn integer_field(&mut self, w: usize, signed: bool) -> Option<u64> {
         if !signed && w == 8 {
@@ -37121,7 +37120,7 @@ mod tests {
 
     #[test]
     fn json_decode_nested_struct_single() {
-        // Slow-path (`parse_object`) recursion: a single struct with a nested-struct field.
+        // A single struct with a nested-struct field.
         let (_inner_names, inner_descs) = nested_inner_descs();
         let inner_sub = JsonSubTable {
             descs: inner_descs.as_ptr(),
@@ -38067,9 +38066,9 @@ mod tests {
     fn json_array_of_move_struct_mid_array_failure_frees_prior_elements() {
         let Some(_isolated) = crate::allocation_test::enter() else { return; };
         // Memory-safety (J3b): a malformed element PART-WAY through an `array<Move-struct>` must free the
-        // owned buffers of the elements already decoded — `decode_struct_array_value`'s `cleanup_partial`
-        // deep-frees `buf[0..count]` before bailing (the current failing element is cleaned by
-        // `parse_object`), so no per-element buffer leaks. Same shape as above; the 3rd message's `parts`
+        // owned buffers of the elements already decoded — the rows of `decode_struct_array_value` are
+        // released with their storage when it fails, the failing row among them, so no per-element
+        // buffer leaks. Same shape as above; the 3rd message's `parts`
         // is malformed (a non-array), so messages 0 and 1 (each owning a `parts` AoS) must be freed.
         let pv = b"v";
         let part_descs = [JsonField { name_ptr: pv.as_ptr(), name_len: 1, tag: 8, offset: 0, sub: core::ptr::null(), opt_tag: -1 }];

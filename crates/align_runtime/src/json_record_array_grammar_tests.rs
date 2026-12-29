@@ -542,3 +542,73 @@ fn json_nested_record_array_of_many_rows() {
         unsafe { align_rt_free(out.ptr.cast_mut()) };
     }
 }
+
+/// A skipped value may be 128 levels deep wherever an object is read: in a record, a record in a
+/// field, an element of an array in a field, the object of a union and a scanned row. Only
+/// directly in a row of a root array is there no limit.
+#[test]
+fn json_skipped_value_depth_at_every_entry() {
+    let id = fields();
+    let sub = JsonSubTable {
+        descs: id.as_ptr(),
+        n_fields: 1,
+        store_size: 8,
+        phf: core::ptr::null(),
+        phf_len: 0,
+        phf_seed: 0,
+    };
+    // A union whose only arm is that record: the tag at 0 and the payload at 8.
+    let arms = [JsonField { name_ptr: b"".as_ptr(), name_len: 0, tag: 0x400, offset: 8, sub: &sub, ..fields()[0] }];
+    let (class_to_arm, enum_tags) = ([-1i32, -1, -1, 0, -1], [0i32]);
+    let union = JsonUnion {
+        arms: arms.as_ptr(),
+        class_to_arm: class_to_arm.as_ptr(),
+        enum_tags: enum_tags.as_ptr(),
+        n_arms: 1,
+        store_size: 16,
+    };
+    let field = |name: &'static [u8; 1], tag, sub| [JsonField { name_ptr: name.as_ptr(), name_len: 1, tag, sub, ..fields()[0] }];
+    let nested = field(b"n", 0x400, &sub);
+    let array = field(b"v", 0x510, &sub);
+    let in_union = field(b"u", 0x610, (&raw const union).cast());
+    let (null, none) = (core::ptr::null(), core::ptr::null_mut());
+    // Whether the record with `value` under an unknown key is accepted at each entry.
+    let accepted = |value: &str| -> [bool; 7] {
+        let row = format!("{{\"skip\":{value},\"id\":1}}");
+        let decode = |text: String, descs: &[JsonField; 1]| {
+            let mut out = AlignStr { ptr: core::ptr::null(), len: 0 };
+            let len = i64::try_from(text.len()).expect("bounded fixture");
+            let status = unsafe {
+                align_rt_json_decode(text.as_ptr(), len, descs.as_ptr(), 1, (&raw mut out).cast(), 16, null, 0, 0, none)
+            };
+            if status == 0 && descs[0].tag == 0x510 {
+                unsafe { align_rt_free(out.ptr.cast_mut()) };
+            }
+            status == 0
+        };
+        let len = i64::try_from(row.len()).expect("bounded fixture");
+        let mut out = [0u8; 16];
+        let as_union = unsafe { align_rt_json_decode_union(row.as_ptr(), len, &union, out.as_mut_ptr(), none) };
+        let mut cursor = 0;
+        let scanned = unsafe {
+            align_rt_json_scan_next(row.as_ptr(), len, &mut cursor, id.as_ptr(), 1, out.as_mut_ptr(), 8, null, 0, 0)
+        };
+        let rows = observe(format!("[{row}]").as_bytes(), false).0;
+        [
+            decode(row.clone(), &id),
+            decode(format!("{{\"n\":{row}}}"), &nested),
+            decode(format!("{{\"v\":[{row}]}}"), &array),
+            decode(format!("{{\"u\":{row}}}"), &in_union),
+            as_union == 0,
+            scanned == 0,
+            rows == 0,
+        ]
+    };
+    for (open, close, empty, full) in [("[", "]", "[]", "[1]"), ("{\"k\":", "}", "{}", "{\"k\":1}")] {
+        let deep = |levels: usize, leaf: &str| format!("{}{leaf}{}", open.repeat(levels), close.repeat(levels));
+        for (levels, leaf, limited) in [(127, full, true), (128, "1", true), (128, empty, true), (128, full, false), (129, "1", false), (129, empty, false)] {
+            let want = [limited, limited, limited, limited, limited, limited, true];
+            assert_eq!(accepted(&deep(levels, leaf)), want, "{levels} of {open} around {leaf}");
+        }
+    }
+}

@@ -283,9 +283,9 @@ offset walk to the last column + its `len*size`, aligned to the widest field), t
 scatters each AoS element's fields into their columns (`StoreColumn`), yielding the `{ptr,len}` view.
 The allocation uses a checked mirror of the offset walk: negative counts, product/addition wrap,
 and byte totals above the signed `i64` allocator ABI abort before allocation.
-`s: soa<T> := json.decode(d)?` takes a separate direct-fill rail: the runtime first counts rows,
-arena-allocates the final column layout, then parses values directly into their columns. There is no
-AoS intermediate and no transpose. Primitive and zero-copy `str` columns are supported; owned and
+`s: soa<T> := json.decode(d)?` takes a separate direct-fill rail: the runtime reads the rows once
+into staging columns which grow with them, then copies each column into the exact final layout in
+the arena ([plan 412](412-json-rows-in-one-pass.md)). There is no AoS intermediate and no transpose. Primitive and zero-copy `str` columns are supported; owned and
 nested columns remain deferred. `.to_soa()` itself still uses the transpose loop described above.
 
 JSON field dispatch is O(1): codegen bakes a **compile-time perfect-hash table** from the (known)

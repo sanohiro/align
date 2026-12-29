@@ -26,7 +26,9 @@ with unknown, repeated, missing and escaped ones, computes the expected values f
 themselves, and decodes every row alone, after a valid row and between two, as a record, an
 array and columns. It fails when the duplicate check is skipped for the third key.
 `json_nested_record_array_of_many_rows` grows an array in a field to 100 rows. The limit of
-128 has owners on both sides for arrays and objects.
+128 has `json_skipped_value_depth_at_every_entry`: both sides of it for arrays and objects,
+through a record, a record in a field, an element of an array in a field, the object of a
+union and a scanned row, and no limit in a row of a root array.
 
 A temporary test compared this decoder with the one before plan 412 on 1,202,400 results:
 300,000 documents with up to three random edits, decoded as an array of a record with ten

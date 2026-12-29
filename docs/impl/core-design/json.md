@@ -174,7 +174,7 @@ and exact error precedence for this fixture and its malformed mutations.
 | String grammar, UTF-8, short escapes, Unicode/surrogates, and deterministic error order | shared runtime string-token decoder and `json.doc` parser | `align_runtime::tests::json_escape_string_grammar_matrix`, `align_runtime::tests::json_doc_top_level_scalar_and_escapes` |
 | Clean view versus one arena materialization, outside-arena rejection, embedded NUL | `JsonParser`, arena writer, `align_rt_json_decode` | `align_runtime::tests::json_escape_record_lifecycle`, `m5::json_escape_typed_decode_materialization_and_region`, `m5::json_scalar_array_str_element_materializes_and_is_region_bound` |
 | Escaped semantic keys, duplicate detection, ignored-key/value validation | semantic key matcher, `json_decode_row` | `align_runtime::tests::json_escape_aos_path_equivalence`, `align_runtime::tests::json_escape_nonmaterializing_paths`, `align_runtime::tests::json_escape_string_grammar_matrix` |
-| Slow record and nested-record success/failure, return and Drop | `parse_object`, `write_value`, decoded-owner cleanup from Request 15 | `m5::json_decode_encode_nested_struct_roundtrip`, `m5::json_option_move_struct_later_failure_cleans`, `align_runtime::tests::json_array_field_error_path_frees_buffer` |
+| Record and nested-record success/failure, return and Drop | `json_decode_row`, `write_value`, decoded-owner cleanup from Request 15 | `m5::json_decode_encode_nested_struct_roundtrip`, `m5::json_option_move_struct_later_failure_cleans`, `align_runtime::tests::json_array_field_error_path_frees_buffer` |
 | AoS rows with equal and different keys, and row cleanup | `json_decode_row`, `align_rt_json_decode_struct_array` | `align_runtime::tests::json_escape_aos_path_equivalence`, `m5::json_decode_struct_array_malformed_errors`, `align_runtime::tests::json_array_field_error_path_frees_buffer` |
 | SoA direct fill and arena cleanup | `align_rt_json_decode_soa`, `SoaDst` | `align_runtime::tests::json_escape_soa_path_equivalence` |
 | Union and scanner materialization boundaries | `decode_union_value`, `align_rt_json_scan_next` | `align_runtime::tests::json_escape_nonmaterializing_paths`, `m5::json_union_decode_by_shape_class`, `m5::json_scan_malformed_row_errors` |
@@ -405,7 +405,7 @@ following J3b slice supplies owned-element deep free, so
 **`array<Struct>` fields (REST-gateway runway, Slice C).** A struct field may be an owned
 `array<Struct>` — the `messages: array<Message>` / `choices: array<Choice>` shape; the full OpenAI
 request/response now round-trips. Decode: a descriptor kind 5 (`sub` = element schema) drives
-`decode_struct_array_value`, which parses the JSON sub-array into an owned AoS (`parse_object` per
+`decode_struct_array_value`, which parses the JSON sub-array into an owned AoS (`json_decode_row` per
 element, so nested/`Option` element fields recurse) and writes `{ptr,len}` to the field; the field
 buffer is freed by the struct's `Drop`. Encode: a `StructArrayField` piece calls the runtime
 descriptor-driven encoder (`json_encode_struct_array` → `json_encode_object`, **reusing the decode

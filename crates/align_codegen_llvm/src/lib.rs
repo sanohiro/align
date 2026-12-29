@@ -22917,8 +22917,8 @@ impl<'c, 'a> FnGen<'c, 'a> {
     }
 
     /// `json.decode` directly into a `soa<Struct>` (the direct-fill rail): zero the out `{ptr,len}`
-    /// soa-view slot, then call the runtime that counts rows, arena-allocates the columns, and fills
-    /// them — same field table as the AoS path, but it passes the arena handle (the column buffer is
+    /// soa-view slot, then call the runtime that reads the rows once and copies their columns into the
+    /// arena — same field table as the AoS path, but it passes the arena handle (the column buffer is
     /// region-tied) instead of an element stride. The returned soa view is arena-tied (no `Drop`).
     /// Returns the i32 status.
     fn gen_json_decode_soa(&mut self, struct_id: u32, input: &Operand, out: Slot, arena: &Operand) -> Result<BasicValueEnum<'c>, CodegenError> {
