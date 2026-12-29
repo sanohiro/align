@@ -3369,6 +3369,38 @@ impl BuilderBuf {
         self.extend_from_slice(core::slice::from_ref(&byte));
     }
 
+    /// Append a decimal integer. The digits are counted first and written where they stay.
+    #[inline]
+    fn push_decimal(&mut self, negative: bool, magnitude: u64) {
+        let digits = decimal_digits(magnitude);
+        let total = digits + usize::from(negative);
+        if !self.reserve(total) {
+            return;
+        }
+        // SAFETY: `total` bytes are reserved after `len`, one for the sign and one for each digit.
+        // Every pair taken off leaves a number with two digits fewer, so no write goes before
+        // the sign and all of them are written.
+        unsafe {
+            let start = self.ptr.add(self.len);
+            if negative {
+                start.write(b'-');
+            }
+            let mut end = start.add(total);
+            let mut n = magnitude;
+            while n >= 100 {
+                end = end.sub(2);
+                end.cast::<[u8; 2]>().write(decimal_pair(n % 100));
+                n /= 100;
+            }
+            if n >= 10 {
+                end.sub(2).cast::<[u8; 2]>().write(decimal_pair(n));
+            } else {
+                end.sub(1).write(decimal_pair(n)[1]);
+            }
+        }
+        self.len += total;
+    }
+
     fn into_raw_parts(self) -> (*mut u8, usize) {
         let this = core::mem::ManuallyDrop::new(self);
         (this.ptr, this.len)
@@ -3543,36 +3575,28 @@ pub unsafe extern "C" fn align_rt_builder_pop_comma(b: *mut Builder) {
 /// Append an unsigned integer's decimal digits (the encode dual of the `u64`-range decode; a `u64`
 /// field can exceed `i64::MAX`, which [`builder_push_i64`] can't represent).
 fn builder_push_u64(buf: &mut BuilderBuf, v: u64) {
-    if v <= i64::MAX as u64 {
-        builder_push_i64(buf, v as i64);
-        return;
-    }
-    let mut tmp = [0u8; 20]; // widest u64 = 20 digits
-    let i = decimal_magnitude(&mut tmp, v);
-    buf.extend_from_slice(&tmp[i..]);
+    buf.push_decimal(false, v);
 }
 
-/// Return the first initialized decimal byte. At most ten pairs fit in 20 bytes;
-/// each table offset is twice a remainder in 0..100 and therefore fits usize.
-fn decimal_magnitude(tmp: &mut [u8; 20], mut n: u64) -> usize {
-    const PAIRS: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
-    let mut i = tmp.len();
-    while n >= 100 {
-        let pair = usize::from((n % 100) as u8) * 2;
-        n /= 100;
-        i -= 2;
-        tmp[i..i + 2].copy_from_slice(&PAIRS[pair..pair + 2]);
-    }
-    let tail = n as u8; // n < 100 after the loop
-    if tail >= 10 {
-        let pair = usize::from(tail) * 2;
-        i -= 2;
-        tmp[i..i + 2].copy_from_slice(&PAIRS[pair..pair + 2]);
-    } else {
-        i -= 1;
-        tmp[i] = b'0' + tail;
-    }
-    i
+/// The number of decimal digits of `n`.
+#[inline(always)]
+fn decimal_digits(n: u64) -> usize {
+    n.checked_ilog10().map_or(1, |log| usize::try_from(log).unwrap_or(0) + 1)
+}
+
+/// The two decimal digits of a number below 100.
+#[inline(always)]
+fn decimal_pair(n: u64) -> [u8; 2] {
+    const PAIRS: [[u8; 2]; 100] = {
+        let mut pairs = [[0; 2]; 100];
+        let mut n = 0;
+        while n < 100 {
+            pairs[n] = [b'0' + (n / 10) as u8, b'0' + (n % 10) as u8];
+            n += 1;
+        }
+        pairs
+    };
+    PAIRS[usize::from((n % 100) as u8)]
 }
 
 /// Read a little-endian integer of `w` (1/2/4/8) bytes at `ptr` as a zero-extended `u64`.
@@ -3961,46 +3985,7 @@ pub unsafe extern "C" fn align_rt_json_encode_object(b: *mut Builder, base: *con
 }
 
 fn builder_push_i64(buf: &mut BuilderBuf, v: i64) {
-    with_decimal_i64(v, |digits| buf.extend_from_slice(digits));
-}
-
-#[inline]
-fn with_decimal_i64(v: i64, write: impl FnOnce(&[u8])) {
-    if (-999..=999).contains(&v) {
-        // Write the common sign and up to three digits from the front.
-        let mut n = v;
-        let mut tmp = [0u8; 4];
-        let mut len = 0;
-        if n < 0 {
-            tmp[0] = b'-';
-            len = 1;
-            n = -n;
-        }
-        let n = n as u16;
-        if n >= 100 {
-            tmp[len] = b'0' + (n / 100) as u8;
-            tmp[len + 1] = b'0' + ((n / 10) % 10) as u8;
-            tmp[len + 2] = b'0' + (n % 10) as u8;
-            len += 3;
-        } else if n >= 10 {
-            tmp[len] = b'0' + (n / 10) as u8;
-            tmp[len + 1] = b'0' + (n % 10) as u8;
-            len += 2;
-        } else {
-            tmp[len] = b'0' + n as u8;
-            len += 1;
-        }
-        return write(&tmp[..len]);
-    }
-    // A signed magnitude has at most 19 digits, leaving room for the sign even
-    // for i64::MIN. unsigned_abs never negates that value in the signed domain.
-    let mut tmp = [0u8; 20];
-    let mut i = decimal_magnitude(&mut tmp, v.unsigned_abs());
-    if v < 0 {
-        i -= 1;
-        tmp[i] = b'-';
-    }
-    write(&tmp[i..]);
+    buf.push_decimal(v < 0, v.unsigned_abs());
 }
 
 /// Append a decimal integer. Hand-rolled itoa straight into the buffer — no generic `write!`
@@ -4059,7 +4044,19 @@ pub unsafe extern "C" fn align_rt_builder_write_str_int_str(b: *mut Builder, p1:
     }
     let prefix = unsafe { safe_slice(p1, l1) };
     let suffix = unsafe { safe_slice(p2, l2) };
-    with_decimal_i64(v, |digits| b.buf.append_writes([prefix, digits, suffix]));
+    let magnitude = v.unsigned_abs();
+    // One growth covers all three pieces. A bounded writer commits each piece which fits.
+    if b.buf.limit.is_none() {
+        let number = decimal_digits(magnitude) + usize::from(v < 0);
+        let Some(total) = prefix.len().checked_add(suffix.len()).and_then(|n| n.checked_add(number))
+        else {
+            panic_abort("builder allocation too large");
+        };
+        b.buf.reserve(total);
+    }
+    b.buf.extend_from_slice(prefix);
+    b.buf.push_decimal(v < 0, magnitude);
+    b.buf.extend_from_slice(suffix);
 }
 
 /// Append `true`/`false`.
