@@ -3,7 +3,7 @@
 //! The gateway shape: a long-running server loop that resets per request —
 //! `loop { arena { …transients… } }`. Each iteration opens an arena, carves a handful of KB-class
 //! allocations (a ~2 KiB rendered-template buffer + several small parse-table-ish allocs, ~2.5 KiB
-//! total, so one 64 KiB chunk per arena), then ends the arena. We measure per-iteration wall time
+//! total), then ends the arena. We measure per-iteration wall time
 //! across five variants of that identical allocation shape:
 //!
 //!   (a) align arena, pre-pool     — build with `--no-default-features` (pool compiled out)
@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use align_runtime::{align_rt_arena_alloc, align_rt_arena_begin, align_rt_arena_end};
 
-/// Per-iteration allocation shape (KB-class, one 64 KiB chunk per arena).
+/// Per-iteration allocation shape (KB-class).
 const BIG: usize = 2048; // a rendered-template output buffer
 const SMALL: usize = 48; // a parse-table-ish small alloc
 const SMALL_COUNT: usize = 8; // several of them

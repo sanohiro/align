@@ -2225,7 +2225,7 @@ green. **Next: M13** (codegen quality & link hygiene, the pre-LLVM-upgrade wave)
     checkpoint-style thinking (grep-verified), so nothing rewrites.
   - **The missing piece is pure runtime (~30–50 LOC, no MIR/codegen change — begin/end
     symbols unchanged):** today every `arena_begin`/`end` pair mallocs AND memsets fresh
-    fixed-size 64 KiB chunks (no doubling — so bumpalo's keep-largest-chunk does NOT
+    fixed-size 64 KiB chunks (since changed by [plan 395](395-small-arena-first-block.md); no doubling — so bumpalo's keep-largest-chunk does NOT
     transfer; the memset, ∝ CHUNK not request size and above glibc tcache, is the real
     per-iteration cost). Settled mechanism: a **`thread_local!` one-slot pool of the whole
     `Box<Arena>`** — `arena_end` runs `unmap_all` (mandatory, unchanged — `maps` are never
