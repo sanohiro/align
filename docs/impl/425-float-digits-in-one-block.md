@@ -37,13 +37,24 @@ must stay as they were after the text and after its room. On AArch64 it does so 
 block and for the writer of the other targets.
 `float_text_block_holds_sixteen_digits` compares the block with the decimal text of 20,576
 pairs of halves, with the count of zeros, and with the block from every place on.
-`builder_writes_a_float_in_any_room` writes 29 values into a builder with every count of
-free bytes from none to more than the room, and under limits which fit with the room, by one
-byte, exactly, and not.
+`builder_writes_a_float_in_any_room` writes 29 values, the longest texts among them, into a
+builder with every count of free bytes from none to more than the room, and under limits
+which fit with the room, by one byte, exactly, and not. Under each limit it writes the value
+a second time, which ends at the limit, short of it by less than the room, or fails, and
+compares the text and the bytes after the limit again.
 `package_float_helpers_preserve_bits_and_measure_canonical_text` gives a capacity larger than
 the text and finds the bytes after the text untouched.
 The ignored `float_text_exhaustive` compared every `f32` bit pattern and 800 million random
 `f64` bit patterns with the standard formatter, for both ways of holding the digits.
+Every text these owners see is also held to the longest one, 343 bytes, which the bytes of
+a text written without room and of a printed line are sized by at compile time.
+
+No workflow runs these owners on AArch64. The ARM64 leg of the pull-request workflow runs
+the process and admission filters of the runtime's library tests only, and the nightly suite
+is x86-64, where the block is not compiled. That is so for every NEON kernel of the runtime,
+so it is one decision for the owner, recorded in the
+[loop handoff](optimization-loop-handoff.md#waiting-for-an-owner-decision), and not closed
+here: the owners run where the block is written, on Apple silicon.
 
 ## Decision
 

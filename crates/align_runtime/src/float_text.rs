@@ -16,7 +16,7 @@ use plain::Body;
 pub(crate) const FLOAT_TEXT_ROOM: usize = Body::ROOM;
 
 /// No text is longer: a sign, `0.`, 323 zeros and 17 digits.
-const LONGEST: usize = 343;
+pub(crate) const FLOAT_TEXT_LONGEST: usize = 343;
 
 /// The canonical text of a float: positional, always with a point, and `inf`, `-inf` or `NaN`.
 pub(crate) type FloatText = Text<Body>;
@@ -135,9 +135,13 @@ impl<B: Written> Text<B> {
             // SAFETY: without room, this is the same promise.
             return unsafe { self.write_in_room(out) };
         }
+        const { assert!(B::ROOM <= 64) };
         let len = self.len();
-        let mut room = core::mem::MaybeUninit::<[u8; LONGEST + 64]>::uninit();
-        if len > LONGEST || B::ROOM > 64 {
+        let mut room = core::mem::MaybeUninit::<[u8; FLOAT_TEXT_LONGEST + 64]>::uninit();
+        debug_assert!(len <= FLOAT_TEXT_LONGEST, "a float text is longer than the longest");
+        if len > FLOAT_TEXT_LONGEST {
+            // No value reaches this: the owner tests hold every text to the longest. A text
+            // which did would not fit the bytes above, and no byte is written outside them.
             return;
         }
         // SAFETY: the text and its room fit, the text is all written, and the caller provides
@@ -607,6 +611,7 @@ mod tests {
         let text: Text<B> = value.into();
         let mut actual = [0xa5; 420];
         assert_eq!(text.len(), expected.len(), "{expected}");
+        assert!(text.len() <= FLOAT_TEXT_LONGEST, "{expected}");
         unsafe { text.write(actual.as_mut_ptr()) };
         assert_eq!(&actual[..expected.len()], expected.as_bytes(), "{expected}");
         assert!(actual[expected.len()..].iter().all(|&byte| byte == 0xa5), "{expected}");

@@ -140,6 +140,23 @@ requires the replay, so skipping it is a change of the safety strategy. Proposal
 a certificate type which only the checker can build lets release builds skip the
 replay of unmodified HIR, while debug and test builds always replay.
 
+No workflow runs the library tests of `align_runtime` on AArch64, apart from the
+process and admission filters of `scripts/test-process-native.sh` and
+`scripts/test-client-admission.sh`. The nightly suite is x86-64. The runtime has
+NEON kernels in `lib.rs`, `json_string.rs`, `json_number.rs`, `str_find_any.rs`,
+`str_split.rs` and, since plan 425, `float_text.rs`, and a change which breaks one
+stays green everywhere but on an Apple silicon machine. Proposal: the ARM64 leg,
+which has built the test binary already, runs
+`scripts/cargo.sh test -p align_runtime --lib --locked` whole; it takes seven
+seconds here. It was not added inside the loop, because a new workflow step can
+only be proved on the runner.
+
+The float text of plan 425 holds its digits as a block on AArch64 only, against the
+rule that hand-written vector code ships for both architectures. The block for
+x86-64 needs SSE2 steps (Zmij has them) and a measurement on that target, which
+emulation on this machine cannot give: two copies of the same code differed there
+by -9 to +25 %.
+
 ## Repeatable comparison
 
 Use `scripts/cargo.sh`, the pinned Rust toolchain and LLVM 22. Save a

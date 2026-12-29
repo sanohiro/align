@@ -85,7 +85,7 @@ mod sample_permutation_tests;
 #[cfg(test)]
 mod regex_match_storage_tests;
 use buffer_storage::BufferStorage;
-use float_text::{FLOAT_TEXT_ROOM, FloatText};
+use float_text::{FLOAT_TEXT_LONGEST, FLOAT_TEXT_ROOM, FloatText};
 mod json_doc_encode;
 pub use json_doc_encode::align_rt_json_encode_doc;
 mod json_number;
@@ -178,6 +178,8 @@ pub extern "C" fn align_rt_print_char(c: u32) {
 // 1 sign + 2 ("0.") + 323 zeros + 17 digits = 343 bytes; integer text plus
 // the canonical ".0" needs at most 312. f32 and special values are shorter.
 const FLOAT_TEXT_CAPACITY: usize = 384;
+// The longest text, the room after it and the newline of a printed line fit.
+const _: () = assert!(FLOAT_TEXT_LONGEST + FLOAT_TEXT_ROOM < FLOAT_TEXT_CAPACITY);
 
 fn print_float(text: &FloatText) {
     let len = text.len();

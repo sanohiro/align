@@ -522,6 +522,10 @@ fn builder_writes_a_float_in_any_room() {
         1.234_567_890_123_456_7e17, 1e22, 1.7e25, f64::MAX, f64::MIN_POSITIVE, 5e-324, f64::INFINITY, f64::NEG_INFINITY, f64::NAN,
     ];
     let singles = [0.1_f32, -16_777_217.0, 3.402_823_5e38, 1e-45, 1.175_494_4e-38, 0.333_333_34, 7.5];
+    /// Storage for the longest text after a first byte, its room and two bytes more.
+    const LONG: usize = 1 + FLOAT_TEXT_LONGEST + FLOAT_TEXT_ROOM + 2;
+    #[repr(align(16))]
+    struct Long([u8; 64 + LONG + GUARD]);
     type Write = Box<dyn Fn(*mut Builder)>;
     let cases = doubles
         .iter()
@@ -531,8 +535,9 @@ fn builder_writes_a_float_in_any_room() {
         let name = String::from_utf8_lossy(&expected).into_owned();
         // After a first byte, so that the text does not begin the storage.
         let whole = [b"<".as_slice(), &expected].concat();
-        for storage in (0..=(whole.len() + FLOAT_TEXT_ROOM + 2).min(WIDE)).rev() {
-            let mut block = Box::new(Wide([FILL; 64 + WIDE + GUARD]));
+        assert!(whole.len() + FLOAT_TEXT_ROOM + 2 <= LONG, "{name}");
+        for storage in (0..=whole.len() + FLOAT_TEXT_ROOM + 2).rev() {
+            let mut block = Box::new(Long([FILL; 64 + LONG + GUARD]));
             let b = unsafe { align_rt_builder_init_stack(block.0.as_mut_ptr(), core::ptr::null_mut(), 0, size(storage)) };
             unsafe { align_rt_builder_write_char(b, u32::from(b'<')) };
             write(b);
@@ -543,19 +548,25 @@ fn builder_writes_a_float_in_any_room() {
         }
         // Under a limit the text fits or nothing of it is kept, and the failure stays.
         for limit in [whole.len() + FLOAT_TEXT_ROOM, whole.len() + 1, whole.len(), whole.len() - 1, 1] {
-            if limit > WIDE {
-                continue;
-            }
-            let mut block = Box::new(Wide([FILL; 64 + WIDE + GUARD]));
-            let b = unsafe { align_rt_json_builder_init(block.0.as_mut_ptr(), 1, size(limit), size(WIDE)) };
+            let mut block = Box::new(Long([FILL; 64 + LONG + GUARD]));
+            let b = unsafe { align_rt_json_builder_init(block.0.as_mut_ptr(), 1, size(limit), size(LONG)) };
             unsafe { align_rt_builder_write_char(b, u32::from(b'<')) };
             write(b);
             let fits = limit >= whole.len();
             assert_eq!(unsafe { (*b).buf.failed_limit() }, !fits, "{name} under {limit}");
             assert_eq!(unsafe { (*b).buf.as_slice() }, if fits { &whole[..] } else { &whole[..1] }, "{name} under {limit}");
             assert!(block.0[64 + limit..].iter().all(|&byte| byte == FILL), "{name} under {limit}: wrote after its limit");
+            // A second one ends at the limit, short of it by less than the room, or fails.
             write(b);
-            assert_eq!(unsafe { (*b).buf.failed_limit() }, !fits || limit < whole.len() + expected.len(), "{name} under {limit}: twice");
+            let twice = [&whole[..], &expected].concat();
+            let both = limit >= twice.len();
+            assert_eq!(unsafe { (*b).buf.failed_limit() }, !both, "{name} under {limit}: twice");
+            assert_eq!(
+                unsafe { (*b).buf.as_slice() },
+                if both { &twice[..] } else if fits { &whole[..] } else { &whole[..1] },
+                "{name} under {limit}: twice"
+            );
+            assert!(block.0[64 + limit..].iter().all(|&byte| byte == FILL), "{name} under {limit}: twice wrote after its limit");
             unsafe { align_rt_builder_free_stack(b) };
         }
     }
