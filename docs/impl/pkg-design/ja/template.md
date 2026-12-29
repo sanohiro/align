@@ -118,7 +118,8 @@ runtime operation は次の順である。
    8-aligned shell と、operation または Drop 全体の exclusive access を供給する。null/misaligned shell は
    reference formation 前 abort。caller precondition により access 可能となった後、raw scalar fields
    から version/live state/reserved bytes/length/payload nullness/range/shell-payload disjointness を
-   payload slice formation 前に validate し、その後 initialized payload prefix を UTF-8 validate。
+   validate。append は payload を読まない。payload に入るのは complete UTF-8 input だけなので、cost は
+   input の長さで決まり、書き込み済みの text には依存しない。
 2. write/raw は input slice formation 前に signed length、target-address representability、nullness を
    validate。zero は null 可、positive は不可。input address range が 32-byte shell または complete
    payload allocation と overlap すれば先に abort し、その後 slice を形成して complete input を UTF-8
@@ -129,7 +130,7 @@ runtime operation は次の順である。
 4. payload storage を reserve。allocation failure は recoverable partial result なしで hard abort。
 5. order 通り append し new length を最後に commit。
 
-`to_string` は initialized payload prefix の UTF-8 を含む complete state validation 後、wrapper を
+`to_string` は state validation と、initialized payload prefix の一回の UTF-8 validation 後、wrapper を
 atomically spent にし、payload owner を外し、shell を free、owned string を publish。Drop は同じ
 exact-compatible provenance/exclusive access を要求し、nonnull state を cleanup 前に検証して payload
 ownership を一回だけ外し、move/finish 後 null-safe。public fallible op がないため error sum/

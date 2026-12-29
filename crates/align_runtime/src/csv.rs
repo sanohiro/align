@@ -1,4 +1,4 @@
-use super::{align_rt_alloc_size_fail, safe_len, soa_column_start, AlignStr, Arena};
+use super::{align_rt_alloc_size_fail, safe_len, soa_column_start, validate_utf8, AlignStr, Arena};
 use align_hash::{wyhash, WyHashStream};
 use core::{mem, ptr, slice, str};
 
@@ -538,7 +538,7 @@ pub unsafe extern "C" fn align_rt_csv_decode_soa_v1(
     if input_len > 0 && input.is_null() { return STATUS_BAD_ABI; }
     if input.addr().checked_add(input_len).is_none() { return STATUS_BAD_ABI; }
     let src = if input_len == 0 { &[][..] } else { unsafe { slice::from_raw_parts(input, input_len) } };
-    if str::from_utf8(src).is_err() { return STATUS_BAD_ABI; }
+    if !validate_utf8(src) { return STATUS_BAD_ABI; }
 
     let mut physical = [Cell::default(); HEADER_CAP];
     let mut hashes = [0u64; HEADER_CAP];

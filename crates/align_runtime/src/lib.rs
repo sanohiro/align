@@ -14485,7 +14485,7 @@ pub unsafe extern "C" fn align_rt_hex_decode(ptr: *const u8, len: i64, out: *mut
 }
 
 /// An RFC 3986 §2.3 *unreserved* byte — the set percent-encoding leaves untouched.
-fn is_unreserved(b: u8) -> bool {
+const fn is_unreserved(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
 }
 
@@ -14511,13 +14511,7 @@ fn escaped_byte_count<const SLASH: bool, const SPACE: bool>(data: &[u8]) -> usiz
     for chunk in data.chunks(128) {
         let mut count = 0u8;
         for &byte in chunk {
-            // Spell the same unreserved set as independent lane comparisons for
-            // vector reduction; writers retain their scalar short-circuit test.
-            let unescaped = ((byte | 0x20).wrapping_sub(b'a') <= 25)
-                | (byte.wrapping_sub(b'0') <= 9)
-                | (byte == b'-') | (byte == b'.') | (byte == b'_') | (byte == b'~')
-                | (SLASH && byte == b'/') | (SPACE && byte == b' ');
-            count += u8::from(!unescaped);
+            count += u8::from(!percent_plain::<SLASH, SPACE>(byte));
         }
         total += usize::from(count);
     }
@@ -14526,8 +14520,39 @@ fn escaped_byte_count<const SLASH: bool, const SPACE: bool>(data: &[u8]) -> usiz
 
 /// Write `data` percent-encoded into `out` (exactly [`percent_encoded_len`] bytes). Upper-case hex
 /// digits, which RFC 3986 §2.1 states producers SHOULD use.
-fn percent_encode_into(data: &[u8], out: &mut [core::mem::MaybeUninit<u8>]) {
-    percent_encode_into_with_slash(data, out, false);
+fn percent_encode_into<const SLASH: bool, const SPACE: bool>(
+    data: &[u8],
+    out: &mut [core::mem::MaybeUninit<u8>],
+) {
+    escape_into(data, out, const { &percent_escapes(SLASH, SPACE) }, percent_plain::<SLASH, false>);
+}
+
+/// Spell the unreserved set as independent lane comparisons for vector reduction.
+#[inline(always)]
+fn percent_plain<const SLASH: bool, const SPACE: bool>(byte: u8) -> bool {
+    ((byte | 0x20).wrapping_sub(b'a') <= 25)
+        | (byte.wrapping_sub(b'0') <= 9)
+        | (byte == b'-') | (byte == b'.') | (byte == b'_') | (byte == b'~')
+        | (SLASH && byte == b'/') | (SPACE && byte == b' ')
+}
+
+/// `preserve_slash` copies `/`. `form` turns a space into `+`.
+const fn percent_escapes(preserve_slash: bool, form: bool) -> EscapeTable<4> {
+    const HEX: [u8; 16] = *b"0123456789ABCDEF";
+    let mut table = [[0; 4]; 256];
+    let mut index = 0;
+    while index < 256 {
+        let byte = index as u8;
+        table[index] = if is_unreserved(byte) || (preserve_slash && byte == b'/') {
+            [byte, 0, 0, 1]
+        } else if form && byte == b' ' {
+            [b'+', 0, 0, 1]
+        } else {
+            [b'%', HEX[index >> 4], HEX[index & 15], 3]
+        };
+        index += 1;
+    }
+    table
 }
 
 /// Admit only complete same-width chunks; the first expanding chunk stays with the scalar writer.
@@ -14575,11 +14600,7 @@ fn escaped_sparse_into<const SLASH: bool, const SPACE: bool>(
         }
         // A chunk expands by two bytes per escape, at most 384 output bytes.
         let (expanded, rest) = out.split_at_mut(chunk.len() + 2 * escapes);
-        if SPACE {
-            form_encode_into(chunk, expanded);
-        } else {
-            percent_encode_into_with_slash(chunk, expanded, SLASH);
-        }
+        percent_encode_into::<SLASH, SPACE>(chunk, expanded);
         out = rest;
         start = offset + chunk.len();
     }
@@ -14594,28 +14615,7 @@ fn percent_encode_expanded_into<const SLASH: bool>(data: &[u8], out: &mut [core:
     if sparse_expansion(data.len(), remaining.len()) {
         return escaped_sparse_into::<SLASH, false>(data, remaining);
     }
-    if SLASH {
-        percent_encode_into_with_slash(data, remaining, true);
-    } else {
-        percent_encode_into(data, remaining);
-    }
-}
-
-fn percent_encode_into_with_slash(data: &[u8], out: &mut [core::mem::MaybeUninit<u8>], preserve_slash: bool) {
-    const HEX: [u8; 16] = *b"0123456789ABCDEF";
-    let mut o = 0;
-    for &b in data {
-        if is_unreserved(b) || (preserve_slash && b == b'/') {
-            out[o].write(b);
-            o += 1;
-        } else {
-            out[o].write(b'%');
-            out[o + 1].write(HEX[(b >> 4) as usize]);
-            out[o + 2].write(HEX[(b & 0x0f) as usize]);
-            o += 3;
-        }
-    }
-    assert_eq!(o, out.len(), "percent destination length mismatch");
+    percent_encode_into::<SLASH, false>(data, remaining);
 }
 
 /// Decode one admitted two-byte escape using the shared case-insensitive hex table.
@@ -14684,20 +14684,79 @@ fn percent_decode_runs<const BULK_RUNS: bool>(input: &[u8]) -> Option<Vec<u8>> {
     Some(v)
 }
 
-/// The HTML entity a byte must become, or `None` when it may be copied through. Escaping all five of
+/// The replacement of each byte and, in the last place, its length. Every entry fills `W` bytes, so
+/// the writer stores a whole entry and advances by the length without a branch.
+type EscapeTable<const W: usize> = [[u8; W]; 256];
+
+/// Copy whole blocks which `plain` accepts and look up every byte of the others. `out` must have
+/// exactly the escaped length.
+#[inline(always)]
+fn escape_into<const W: usize>(
+    data: &[u8],
+    out: &mut [core::mem::MaybeUninit<u8>],
+    table: &EscapeTable<W>,
+    plain: impl Fn(u8) -> bool,
+) {
+    // Lanes are combined without a short circuit, so that the reduction can vectorize.
+    let is_plain = |block: &[u8]| block.iter().fold(0, |any, &byte| any | u8::from(!plain(byte))) == 0;
+    let mut rest = data;
+    let mut o = 0;
+    while let Some((block, after)) = rest.split_first_chunk::<8>() {
+        // Each input byte still to come owns at least one output byte. They cover the unused
+        // part of the last entry.
+        if after.len() < W {
+            break;
+        }
+        rest = after;
+        if is_plain(block) {
+            out[o..][..8].write_copy_of_slice(block);
+            o += 8;
+            while let Some((run, after)) = rest.split_first_chunk::<32>() {
+                if !is_plain(run) {
+                    break;
+                }
+                out[o..][..32].write_copy_of_slice(run);
+                o += 32;
+                rest = after;
+            }
+        } else {
+            for &byte in block {
+                let entry = &table[usize::from(byte)];
+                out[o..][..W].write_copy_of_slice(entry);
+                o += usize::from(entry[W - 1]);
+            }
+        }
+    }
+    for &byte in rest {
+        let entry = &table[usize::from(byte)];
+        for &escaped in &entry[..usize::from(entry[W - 1])] {
+            out[o].write(escaped);
+            o += 1;
+        }
+    }
+    assert_eq!(o, out.len(), "escaped destination length mismatch");
+}
+
+/// The entity of each HTML byte, or the byte itself. Escaping all five of
 /// `& < > " '` makes one output safe in BOTH an element-text and a quoted-attribute context, so a
 /// caller never has to pick a variant (the mistake that produces XSS). `'` uses the numeric `&#39;`
 /// because the named `&apos;` is not in HTML 4.
-fn html_entity(b: u8) -> Option<&'static [u8]> {
-    match b {
-        b'&' => Some(b"&amp;"),
-        b'<' => Some(b"&lt;"),
-        b'>' => Some(b"&gt;"),
-        b'"' => Some(b"&quot;"),
-        b'\'' => Some(b"&#39;"),
-        _ => None,
+const HTML_ESCAPES: EscapeTable<8> = {
+    let mut table = [[0; 8]; 256];
+    let mut index = 0;
+    while index < 256 {
+        table[index] = match index as u8 {
+            b'&' => *b"&amp;\0\0\x05",
+            b'<' => *b"&lt;\0\0\0\x04",
+            b'>' => *b"&gt;\0\0\0\x04",
+            b'"' => *b"&quot;\0\x06",
+            b'\'' => *b"&#39;\0\0\x05",
+            byte => [byte, 0, 0, 0, 0, 0, 0, 1],
+        };
+        index += 1;
     }
-}
+    table
+};
 
 /// Escaped length of `data`; `None` on overflow (the caller aborts before allocating).
 fn html_escaped_len(data: &[u8]) -> Option<usize> {
@@ -14707,12 +14766,10 @@ fn html_escaped_len(data: &[u8]) -> Option<usize> {
         // vectorize; checked arithmetic still owns the complete output extent.
         let mut additional = 0u8;
         for &byte in chunk {
-            additional += match byte {
-                b'<' | b'>' => 3,
-                b'&' | b'\'' => 4,
-                b'"' => 5,
-                _ => 0,
-            };
+            // Independent lane comparisons. A `match` becomes a table load for each byte.
+            additional += u8::from((byte == b'<') | (byte == b'>')) * 3
+                + u8::from((byte == b'&') | (byte == b'\'')) * 4
+                + u8::from(byte == b'"') * 5;
         }
         length = length.checked_add(usize::from(additional))?;
     }
@@ -14721,68 +14778,9 @@ fn html_escaped_len(data: &[u8]) -> Option<usize> {
 
 /// Write `data` HTML-escaped into `out` (exactly [`html_escaped_len`] bytes).
 fn html_escape_into(data: &[u8], out: &mut [core::mem::MaybeUninit<u8>]) {
-    if data.len() < 80 {
-        html_escape_runs::<false>(data, out);
-    } else {
-        html_escape_runs::<true>(data, out);
-    }
-}
-
-fn html_entity_in_window(window: &[u8]) -> Option<usize> {
-    let prefix = window.len().min(16);
-    for (index, &byte) in window[..prefix].iter().enumerate() {
-        if html_entity(byte).is_some() { return Some(index); }
-    }
-    let tail = &window[prefix..];
-    let markup = memchr::memchr3(b'&', b'<', b'>', tail).unwrap_or(tail.len());
-    let first = memchr::memchr2(b'"', b'\'', &tail[..markup]).unwrap_or(markup);
-    (first < tail.len()).then_some(prefix + first)
-}
-
-/// Both discriminator searches are bounded together, including when only quotes occur.
-/// The search callback lets the owner count actual window extents without a timing gate.
-fn html_literal_run(data: &[u8], mut find: impl FnMut(&[u8]) -> Option<usize>) -> usize {
-    let mut offset = 0;
-    for window in data.chunks(256) {
-        if let Some(index) = find(window) {
-            return offset + index;
-        }
-        offset += window.len();
-    }
-    offset
-}
-
-fn html_escape_runs<const BULK_RUNS: bool>(data: &[u8], out: &mut [core::mem::MaybeUninit<u8>]) {
-    let mut i = 0;
-    let mut o = 0;
-    let mut ordinary = 0;
-    while i < data.len() {
-        let b = data[i];
-        i += 1;
-        match html_entity(b) {
-            Some(ent) => {
-                for &e in ent {
-                    out[o].write(e);
-                    o += 1;
-                }
-                ordinary = 0;
-            }
-            None => {
-                out[o].write(b);
-                o += 1;
-                if BULK_RUNS { ordinary += 1; }
-                if BULK_RUNS && ordinary == 16 && data.len() - i >= 64 {
-                    let tail = &data[i..];
-                    let copied = html_literal_run(tail, html_entity_in_window);
-                    out[o..][..copied].write_copy_of_slice(&tail[..copied]);
-                    i += copied;
-                    o += copied;
-                    ordinary = 0;
-                }
-            }
-        }
-    }
-    assert_eq!(o, out.len(), "html destination length mismatch");
+    escape_into(data, out, &HTML_ESCAPES, |byte| {
+        (byte != b'&') & (byte != b'<') & (byte != b'>') & (byte != b'"') & (byte != b'\'')
+    });
 }
 
 /// `encoding.html_escape(data)` — replace `& < > " '` with their HTML entities so the result is safe
@@ -14811,7 +14809,7 @@ pub unsafe extern "C" fn align_rt_html_escape(ptr: *const u8, len: i64) -> Align
         }
         unsafe { core::slice::from_raw_parts(ptr, len) }
     };
-    if core::str::from_utf8(data).is_err() {
+    if !validate_utf8(data) {
         panic_abort("html escape input is not valid text");
     }
     let Some(out_len) = html_escaped_len(data) else {
@@ -14883,7 +14881,8 @@ struct TemplateHtmlState {
     cap: usize,
 }
 
-/// Validate scalar shell state before any payload access.
+/// Validate scalar shell state before any payload access. The payload itself is not read: each
+/// append admits only complete UTF-8, and only the finisher publishes the text.
 ///
 /// # Safety
 /// `builder` must be a live, uniquely borrowed pointer returned by
@@ -14945,10 +14944,6 @@ unsafe fn template_html_state(builder: *mut TemplateHtmlBuilder) -> TemplateHtml
         if template_html_ranges_overlap(payload_range, shell_range) {
             template_html_abort("template html builder payload aliases shell");
         }
-        let payload = unsafe { core::slice::from_raw_parts(ptr, len) };
-        if core::str::from_utf8(payload).is_err() {
-            template_html_abort("template html builder payload is not utf-8");
-        }
     }
     TemplateHtmlState { ptr, len, cap }
 }
@@ -14992,7 +14987,7 @@ unsafe fn template_html_input<'a>(
         }
     }
     let input = unsafe { core::slice::from_raw_parts(ptr, len) };
-    if core::str::from_utf8(input).is_err() {
+    if !validate_utf8(input) {
         template_html_abort("template html input is not utf-8");
     }
     input
@@ -15113,6 +15108,9 @@ pub unsafe extern "C" fn align_rt_template_html_into_string_v1(
     builder_ptr: *mut TemplateHtmlBuilder,
 ) -> AlignStr {
     let state = unsafe { template_html_state(builder_ptr) };
+    if state.len != 0 && !validate_utf8(unsafe { core::slice::from_raw_parts(state.ptr, state.len) }) {
+        template_html_abort("template html builder payload is not utf-8");
+    }
     let builder = unsafe { &mut *builder_ptr };
     let ptr = state.ptr;
     let len = i64::try_from(state.len)
@@ -15174,29 +15172,7 @@ fn form_encode_expanded_into(data: &[u8], out: &mut [core::mem::MaybeUninit<u8>]
     if sparse_expansion(data.len(), remaining.len()) {
         return escaped_sparse_into::<false, true>(data, remaining);
     }
-    form_encode_into(data, remaining);
-}
-
-/// Write `data` form-urlencoded into `out` (exactly [`form_encoded_len`] bytes): space becomes `+`,
-/// every other non-unreserved byte becomes `%XX`.
-fn form_encode_into(data: &[u8], out: &mut [core::mem::MaybeUninit<u8>]) {
-    const HEX: [u8; 16] = *b"0123456789ABCDEF";
-    let mut o = 0;
-    for &b in data {
-        if b == b' ' {
-            out[o].write(b'+');
-            o += 1;
-        } else if is_unreserved(b) {
-            out[o].write(b);
-            o += 1;
-        } else {
-            out[o].write(b'%');
-            out[o + 1].write(HEX[(b >> 4) as usize]);
-            out[o + 2].write(HEX[(b & 0x0f) as usize]);
-            o += 3;
-        }
-    }
-    assert_eq!(o, out.len(), "form destination length mismatch");
+    percent_encode_into::<false, true>(data, remaining);
 }
 
 /// Decode `application/x-www-form-urlencoded`: `+` is a space, `%XX` is a byte, everything else
@@ -18182,7 +18158,7 @@ pub unsafe extern "C" fn align_rt_command_run(c: *mut Command, out: *mut *mut Ru
     };
     let stdout = stdout.into_vec();
     let stderr = stderr.into_vec();
-    if std::str::from_utf8(&stdout).is_err() || std::str::from_utf8(&stderr).is_err() {
+    if !validate_utf8(&stdout) || !validate_utf8(&stderr) {
         return AL_INVALID;
     }
     shell.status = code;
@@ -24016,7 +23992,7 @@ pub unsafe extern "C" fn align_rt_http_resp_header(
     let want = unsafe { bytes_view(name_ptr, name_len) };
     for h in r.headers.as_slice() {
         let name = &r.buf[h.name_start..h.name_start + h.name_len];
-        if name.eq_ignore_ascii_case(want) {
+        if ascii_case_equal(name, want) {
             let vptr = unsafe { r.buf.as_ptr().add(h.value_start) };
             unsafe { *out = AlignStr { ptr: vptr, len: h.value_len as i64 } };
             return 1;
@@ -28463,7 +28439,7 @@ pub unsafe extern "C" fn align_rt_http_ctx_header(
     let want = unsafe { bytes_view(name_ptr, name_len) };
     for h in &c.headers {
         let name = &c.buf[h.name_start..h.name_start + h.name_len];
-        if name.eq_ignore_ascii_case(want) {
+        if ascii_case_equal(name, want) {
             let vptr = unsafe { c.buf.as_ptr().add(h.value_start) };
             unsafe { *out = AlignStr { ptr: vptr, len: h.value_len as i64 } };
             return 1;
@@ -28552,7 +28528,7 @@ pub unsafe extern "C" fn align_rt_http_headers_count(
     let count = c
         .headers
         .iter()
-        .filter(|h| c.buf[h.name_start..h.name_start + h.name_len].eq_ignore_ascii_case(want))
+        .filter(|h| ascii_case_equal(&c.buf[h.name_start..h.name_start + h.name_len], want))
         .count();
     i64::try_from(count).unwrap_or_else(|_| panic_abort("http_headers.count: count exceeds i64"))
 }
@@ -28574,7 +28550,7 @@ pub unsafe extern "C" fn align_rt_http_headers_tokens_valid(
     };
     i32::from(c.headers.iter().all(|h| {
         let name = &c.buf[h.name_start..h.name_start + h.name_len];
-        if !name.eq_ignore_ascii_case(want) {
+        if !ascii_case_equal(name, want) {
             return true;
         }
         http_token_list_valid(&c.buf[h.value_start..h.value_start + h.value_len])
@@ -28646,7 +28622,7 @@ fn http_headers_contains_token_inner(
 ) -> i32 {
     for h in &c.headers {
         let name = &c.buf[h.name_start..h.name_start + h.name_len];
-        if !name.eq_ignore_ascii_case(want) {
+        if !ascii_case_equal(name, want) {
             continue;
         }
         let value = &c.buf[h.value_start..h.value_start + h.value_len];
@@ -39553,6 +39529,26 @@ mod tests {
             #[cfg(target_pointer_width = "32")]
             assert_eq!(unsafe { predicate(null, i64::MAX, ptr, i64::MAX) }, 1);
         }
+    }
+
+    #[test]
+    fn ascii_case_equal_checks_every_byte_at_block_boundaries() {
+        for length in [1, 2, 3, 4, 5, 7, 8, 9, 12, 15, 16, 17, 31, 32, 33, 47, 48] {
+            for position in 0..length {
+                for left in 0..=u8::MAX {
+                    let mut a = vec![b'k'; length];
+                    let mut b = vec![b'K'; length];
+                    a[position] = left;
+                    for right in [left, left ^ 0x20, left.to_ascii_uppercase(), left.wrapping_add(1), left ^ 0x80] {
+                        b[position] = right;
+                        assert_eq!(ascii_case_equal(&a, &b), a.eq_ignore_ascii_case(&b),
+                            "length {length}, position {position}: {left} {right}");
+                    }
+                }
+            }
+            assert!(!ascii_case_equal(&vec![b'k'; length], &vec![b'k'; length + 1]));
+        }
+        assert!(ascii_case_equal(b"", b""));
     }
 
     #[test]
@@ -57176,6 +57172,14 @@ mod regex_tests {
                     let input = [0xff_u8];
                     unsafe { align_rt_template_html_write_v1(builder, input.as_ptr(), 1) }
                 }
+                "invalid-payload" => {
+                    let builder = align_rt_template_html_new_v1();
+                    unsafe {
+                        align_rt_template_html_raw_v1(builder, b"text".as_ptr(), 4);
+                        (*builder).ptr.write(0xff);
+                        align_rt_template_html_into_string_v1(builder);
+                    }
+                }
                 "shell-alias" => {
                     let builder = align_rt_template_html_new_v1();
                     unsafe { align_rt_template_html_raw_v1(builder, builder.cast(), 1) }
@@ -57200,6 +57204,7 @@ mod regex_tests {
             "payload-shell-alias",
             "negative-length",
             "invalid-utf8",
+            "invalid-payload",
             "shell-alias",
             "payload-alias",
         ] {

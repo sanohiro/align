@@ -128,8 +128,9 @@ module/wrapper identity and exact types. At runtime each operation follows this 
    by `align_rt_template_html_new_v1`, with exclusive access for the complete operation or Drop.
    A null or misaligned shell aborts before reference formation. Once the caller safety precondition
    permits access, validate version, live state, reserved bytes, lengths, payload nullness/range,
-   and shell/payload disjointness from raw scalar fields before forming a payload slice; then
-   validate the initialized payload prefix as UTF-8.
+   and shell/payload disjointness from raw scalar fields. An append does not read the payload:
+   only complete UTF-8 inputs enter it, so its cost depends on the input and not on the text
+   already written.
 2. For `write`/`raw`, validate signed length, target-address representability, and nullness before
    forming an input slice. A zero length may use null; a positive length may not. Reject any input
    address range overlapping either the 32-byte shell or its complete payload allocation, then form
@@ -142,8 +143,8 @@ module/wrapper identity and exact types. At runtime each operation follows this 
    partial result.
 5. Append bytes in order and commit the new length last.
 
-`to_string` repeats the complete state validation, including UTF-8 of the initialized payload
-prefix, then atomically marks the wrapper spent, removes the payload owner, frees the shell, and
+`to_string` repeats the state validation and validates the initialized payload prefix as UTF-8 once,
+then atomically marks the wrapper spent, removes the payload owner, frees the shell, and
 publishes the owned string. Drop requires the same exact-compatible provenance and exclusive access,
 validates a nonnull state before cleanup, removes payload ownership once, and is null-safe after a
 move or finish. There is no fallible public operation and therefore no error-precedence sum or

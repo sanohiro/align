@@ -60,6 +60,32 @@ unsafe fn equal_bytes(
     i32::from(compare(x, y))
 }
 
+/// Equality with ASCII letters folded, a vector or a word at a time. The first and the last block
+/// overlap when the length is between two block sizes.
+#[inline]
+pub(crate) fn ascii_case_equal(a: &[u8], b: &[u8]) -> bool {
+    #[inline(always)]
+    fn same<const N: usize>(a: Option<&[u8; N]>, b: Option<&[u8; N]>) -> Option<bool> {
+        let lower = |byte: u8| byte | u8::from(byte.wrapping_sub(b'A') < 26) << 5;
+        let (a, b) = (a?, b?);
+        Some((0..N).fold(0, |different, i| different | (lower(a[i]) ^ lower(b[i]))) == 0)
+    }
+    if a.len() != b.len() {
+        return false;
+    }
+    let (blocks, others) = (a.as_chunks::<16>().0, b.as_chunks::<16>().0);
+    if !blocks.is_empty() {
+        return blocks.iter().zip(others).all(|(a, b)| same(Some(a), Some(b)) == Some(true))
+            && same::<16>(a.last_chunk(), b.last_chunk()) == Some(true);
+    }
+    let ends = same::<8>(a.first_chunk(), b.first_chunk()).zip(same::<8>(a.last_chunk(), b.last_chunk()))
+        .or_else(|| same::<4>(a.first_chunk(), b.first_chunk()).zip(same::<4>(a.last_chunk(), b.last_chunk())));
+    match ends {
+        Some((first, last)) => first & last,
+        None => a.eq_ignore_ascii_case(b),
+    }
+}
+
 /// Byte-equality of two `str` views (M5). Returns 1 if equal, else 0.
 ///
 /// # Safety
@@ -72,14 +98,14 @@ pub unsafe extern "C" fn align_rt_str_eq(a: *const u8, alen: i64, b: *const u8, 
 
 /// `s.eq_ignore_ascii_case(other)` (M5, `core.string`) — 1 if the two byte runs are equal with ASCII
 /// letters compared case-insensitively (non-ASCII bytes compare exactly), else 0. Not Unicode
-/// case-folding (that stays package-level). Backed by `[u8]::eq_ignore_ascii_case`.
+/// case-folding (that stays package-level). Backed by [`ascii_case_equal`].
 ///
 /// # Safety
 /// Each nonnull pointer with a positive length representable as `isize` must
 /// address that many initialized bytes readable for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_str_eq_ignore_case(aptr: *const u8, alen: i64, bptr: *const u8, blen: i64) -> i32 {
-    unsafe { equal_bytes(aptr, alen, bptr, blen, |x, y| x.eq_ignore_ascii_case(y)) }
+    unsafe { equal_bytes(aptr, alen, bptr, blen, ascii_case_equal) }
 }
 
 /// `s.starts_with(prefix)` (M5, `core.string`) — 1 if `s` begins with `prefix`'s bytes, else 0.

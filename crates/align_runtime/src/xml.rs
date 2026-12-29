@@ -1,4 +1,4 @@
-use super::{AL_INVALID, AlignStr, align_rt_alloc, align_rt_free};
+use super::{AL_INVALID, AlignStr, align_rt_alloc, align_rt_free, validate_utf8};
 use core::{mem, ptr};
 
 const XML_MAGIC: u64 = 0x414c_584d_4c52_4452;
@@ -639,7 +639,7 @@ fn initial_content_start(bytes: &[u8]) -> Option<usize> {
 }
 
 fn validate_document(bytes: &[u8]) -> bool {
-    if bytes.is_empty() || core::str::from_utf8(bytes).is_err() {
+    if bytes.is_empty() || !validate_utf8(bytes) {
         return false;
     }
     let Some(mut pos) = initial_content_start(bytes) else {
