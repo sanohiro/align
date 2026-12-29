@@ -4759,7 +4759,7 @@ unsafe fn find_field(descs: &[JsonField], key: &[u8], phf: Option<&[i32]>, phf_s
 }
 
 /// Decode a nested-struct field's sub-object at `p` into the `store_size`-byte slot at `dst`, per the
-/// sub-schema `sub`. Shared by [`parse_object`] and [`json_decode_row`] so both stay observably identical — the strict all-fields-present contract recurses too. Returns
+/// sub-schema `sub`. The strict all-fields-present contract recurses too. Returns
 /// `None` on any nested parse error or a null sub-table. The recursion depth is bounded by the
 /// **acyclic struct schema** (`struct_acyclic` rejects a self-referential struct), not the input, so
 /// it cannot run away. `dst`'s bytes are already zeroed as part of the parent struct's zeroing, so a
@@ -4779,61 +4779,58 @@ unsafe fn decode_nested(p: &mut JsonParser, sub: *const JsonSubTable, dst: *mut 
     unsafe { parse_object(p, descs, dst, sub.store_size, phf, sub.phf_seed as u64) }
 }
 
-/// Decode a JSON array-of-objects **value** at `p` (an `array<Struct>` field, REST-gateway runway
-/// Slice C) into a freshly heap-allocated owned AoS, returning its `{ptr, len}` (len = element
-/// count). Each element decodes via [`parse_object`] per the element `sub`-schema — so nested-struct
-/// / `Option` element fields recurse — into an `esz`-byte slot. Clean `str` fields borrow the input;
-/// selected escaped strings materialize once in the parser arena, so a string-bearing array is
-/// tied to the input and, when escapes are present, to that arena as well.
-/// The buffer is owned (freed by the struct's `Drop` — `drop_struct_fields`'s array arm). An empty
-/// array allocates nothing (`{null, 0}`). Returns `None` on any malformed element / structure.
-///
-/// Decode a JSON array of **scalars** (`array<i64>` / `array<f64>` / `array<bool>` — JSON completeness
-/// T1b — or `array<str>`) into a freshly heap-allocated owned buffer, returning its `{ptr, count}`.
-/// Each element is parsed by the shared per-scalar [`write_value`] into an `elem_width`-byte slot — so
-/// the same range / sign / float-width checks a scalar *field* gets apply per element. `elem_kind` is
-/// the scalar kind (0 = int, 1 = bool, 2 = float, 3 = str), `elem_signed` the int sign. A clean `str`
-/// element borrows the input; an escaped selected element is materialized exactly once in the parser
-/// arena and returns `None` when no arena was supplied. The owned spine is freed by the struct's Drop,
-/// while scalar/str elements themselves own nothing. An empty array allocates nothing (`{null, 0}`).
-/// Returns `None` on any malformed element or when a selected escaped string has no arena.
+/// Decode a JSON array of scalars or of borrowed strings (an `array<i64>`, `array<f64>`,
+/// `array<bool>` or `array<str>` field) into an owned buffer, returning its `{ptr, count}`.
+/// `elem_kind` is the scalar kind (0 = int, 1 = bool, 2 = float, 3 = str), `elem_signed` the int
+/// sign: together with the width they must make one of the element tags a root array accepts, or
+/// a borrowed string. The elements are read as those of a root array are, with the range, sign and
+/// float width checks of a scalar field. A clean `str` element borrows the input; an escaped one is
+/// materialized exactly once in the parser arena, and is refused without an arena. The buffer is
+/// freed by the Drop of the struct, while the elements own nothing. An empty array allocates
+/// nothing (`{null, 0}`). Returns `None` on any malformed element.
 /// # Safety
-/// `p` must be positioned at (optional whitespace then) the array's `[`; `elem_width ∈ {1,2,4,8,16}`
-/// (16 = a `str` view element). Clean entries borrow `p`'s input and escaped entries borrow its
-/// arena, so the result must not outlive those sources.
+/// `p` must be positioned at (optional whitespace then) the array's `[`. Clean entries borrow `p`'s
+/// input and escaped entries borrow its arena, so the result must not outlive those sources.
 unsafe fn decode_scalar_array_value(p: &mut JsonParser, elem_kind: i32, elem_width: usize, elem_signed: bool) -> Option<AlignStr> {
     if elem_kind == 3 && elem_width == size_of::<AlignStr>() {
         let headers = parse_borrowed_string_array(p)?;
-        return Some(publish_scalar_array(&headers, i64::try_from(headers.len()).ok()?));
+        let headers = headers.as_slice();
+        return Some(publish_scalar_array(headers, i64::try_from(headers.len()).ok()?));
     }
-    let (bytes, count) = unsafe { parse_scalar_array(p, elem_kind, elem_width, elem_signed) }?;
-    Some(publish_scalar_array(&bytes, count))
+    // The tag a root array of the same elements has.
+    let tag = (elem_kind << 8) | i32::try_from(elem_width).ok()? | (i32::from(elem_signed) << 16);
+    if !json_scalar_tag_valid(tag) || tag == 0x810 {
+        return None;
+    }
+    let mut bytes = ScalarStage::new(0);
+    let count = parse_scalar_elements(p, tag, &mut bytes)?;
+    Some(publish_scalar_array(bytes.as_slice(), count))
 }
 
-/// Validate and stage scalar elements. The enclosing field or root chooses when to publish.
-unsafe fn parse_scalar_array(p: &mut JsonParser, elem_kind: i32, elem_width: usize, elem_signed: bool) -> Option<(Vec<u8>, i64)> {
-    // Synthetic per-element descriptor so `write_value`'s scalar arms see the right width/sign. A
-    // scalar element has no name / sub-table / Option tag.
-    let ed = JsonField {
-        name_ptr: core::ptr::null(),
-        name_len: 0,
-        tag: (elem_kind << 8) | (elem_width as i32) | ((elem_signed as i32) << 16),
-        offset: 0,
-        sub: core::ptr::null(),
-        opt_tag: -1,
-    };
-    let mut buf: Vec<u8> = Vec::new();
-    let mut count: i64 = 0;
+/// The elements of an array of scalars until the array is complete. A short one stays on the
+/// stack, so its only allocation is the one it is published in.
+type ScalarStage = StagedArray<u8, 64>;
+
+/// Read the array at the cursor. `tag` is an integer, bool or float tag of
+/// [`json_scalar_tag_valid`]: it fixes the range of an element and its width. Returns how many
+/// elements there were.
+fn parse_scalar_elements(p: &mut JsonParser<'_>, tag: i32, bytes: &mut ScalarStage) -> Option<i64> {
+    let width = (tag & 0xff) as usize;
+    let signed = (tag & 0x1_0000) != 0;
+    let mut count = 0;
     parse_array_elements(p, |p| {
-        let eoff = buf.len();
-        let end = eoff.checked_add(elem_width).filter(|&n| isize::try_from(n).is_ok())?;
-        buf.resize(end, 0);
-        let eptr = unsafe { buf.as_mut_ptr().add(eoff) };
-        unsafe { write_value(p, elem_kind, elem_width as i64, &ed, eptr)? };
+        match tag {
+            0x101 => bytes.push(u8::from(p.boolean()?)),
+            0x204 => bytes.extend_from_slice(&p.number_f32()?.to_le_bytes()),
+            0x208 => bytes.extend_from_slice(&p.number()?.to_le_bytes()),
+            8 => bytes.extend_from_slice(&p.integer_field(8, false)?.to_le_bytes()),
+            0x10008 => bytes.extend_from_slice(&p.integer_field(8, true)?.to_le_bytes()),
+            _ => bytes.extend_from_slice(&p.integer_field(width, signed)?.to_le_bytes()[..width]),
+        }
         count += 1;
         Some(())
     })?;
-    Some((buf, count))
+    Some(count)
 }
 
 fn parse_array_elements(p: &mut JsonParser<'_>, mut element: impl FnMut(&mut JsonParser<'_>) -> Option<()>) -> Option<()> {
@@ -4855,11 +4852,16 @@ fn parse_array_elements(p: &mut JsonParser<'_>, mut element: impl FnMut(&mut Jso
     }
 }
 
-fn parse_borrowed_string_array(p: &mut JsonParser<'_>) -> Option<Vec<AlignStr>> {
-    let mut headers = Vec::new();
+/// The views of an array of strings until the array is complete.
+type StrStage = StagedArray<AlignStr, 8>;
+
+fn parse_borrowed_string_array(p: &mut JsonParser<'_>) -> Option<StrStage> {
+    let mut headers = StrStage::new(AlignStr { ptr: core::ptr::null(), len: 0 });
+    let mut count = 0;
     parse_array_elements(p, |p| {
-        if headers.len() == isize::MAX.unsigned_abs() / size_of::<AlignStr>() { return None; }
+        if count == isize::MAX.unsigned_abs() / size_of::<AlignStr>() { return None; }
         headers.push(p.string_value()?);
+        count += 1;
         Some(())
     })?;
     Some(headers)
@@ -4890,6 +4892,11 @@ fn decode_owned_string_array_value(p: &mut JsonParser<'_>) -> Option<AlignStr> {
     parse_owned_string_array(p)?.into_array().ok()
 }
 
+/// Decode the array of objects at `p` (an `array<Struct>` field) into owned rows, returning their
+/// `{ptr, len}`. Each element is read by [`json_decode_row`] per the element schema `sub`, so nested
+/// records and options recurse. Clean `str` fields borrow the input and escaped ones the parser
+/// arena. The rows are freed by the Drop of the struct. An empty array allocates nothing
+/// (`{null, 0}`). Returns `None` on any malformed element, after releasing the rows read so far.
 /// # Safety
 /// `sub` must be a valid [`JsonSubTable`] (element schema; `store_size` = element stride); `p` must
 /// be positioned at (optional whitespace then) the array's `[`.
@@ -5880,10 +5887,11 @@ pub unsafe extern "C" fn align_rt_json_decode_str_array(
     if !validate_utf8(src) { return 1; }
     let mut parser = JsonParser { src, pos: 0, arena };
     let Some(headers) = parse_borrowed_string_array(&mut parser) else { return 1; };
+    let headers = headers.as_slice();
     parser.ws();
     if parser.pos != src.len() { return 1; }
     let Ok(count) = i64::try_from(headers.len()) else { return 1; };
-    unsafe { out.write(publish_scalar_array(&headers, count)) };
+    unsafe { out.write(publish_scalar_array(headers, count)) };
     0
 }
 
@@ -5921,28 +5929,11 @@ pub unsafe extern "C" fn align_rt_json_decode_array(
         }
         return unsafe { items.publish(out) }.map_or(1, |()| 0);
     }
-    let width = (elem_tag & 0xff) as usize;
-    let signed = (elem_tag & 0x1_0000) != 0;
-    let mut bytes = StagedArray::<u8, 32>::new(0);
-    let mut count = 0;
+    let mut bytes = ScalarStage::new(0);
     let mut p = JsonParser::new(src);
-    // The validated tag fixes both the range check and the append width.
-    let parsed = parse_array_elements(&mut p, |p| {
-        match elem_tag {
-            0x101 => bytes.push(u8::from(p.boolean()?)),
-            0x204 => bytes.extend_from_slice(&p.number_f32()?.to_le_bytes()),
-            0x208 => bytes.extend_from_slice(&p.number()?.to_le_bytes()),
-            8 => bytes.extend_from_slice(&p.integer_field(8, false)?.to_le_bytes()),
-            0x10008 => bytes.extend_from_slice(&p.integer_field(8, true)?.to_le_bytes()),
-            _ => bytes.extend_from_slice(&p.integer_field(width, signed)?.to_le_bytes()[..width]),
-        }
-        count += 1;
-        Some(())
-    });
-    p.ws();
-    if parsed.is_none() || p.pos != src.len() {
+    let Some(count) = parse_scalar_elements(&mut p, elem_tag, &mut bytes).filter(|_| p.at_end()) else {
         return 1;
-    }
+    };
     unsafe { out.write(publish_scalar_array(bytes.as_slice(), count)) };
     0
 }

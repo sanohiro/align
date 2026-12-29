@@ -387,8 +387,9 @@ bare `array<Move-struct>` のルートも受理する。独立した pipeline �
 フィールド自身の `{ptr,len}` スロットは幅 16（下位バイト）、要素スカラーの kind（0=int / 1=bool / 2=float /
 **3=str**、bits 20-23）・width（bits **24-28** — 5 ビット。`str` 要素の `{ptr,len}` は幅 16 で元の 4 ビットに
 収まらないため）・sign（bit 16）をタグ上位ビットに詰めるので、1 つのタグが両方を運ぶ。decode:
-`decode_scalar_array_value` が共有の per-scalar `write_value` で JSON 配列を所有バッファにパースするので、scalar
-*フィールド*と同じ範囲/符号/float 幅チェックが要素ごとに適用される。**clean な `str` 要素（kind 3, 幅 16）は入力への
+`decode_scalar_array_value` がルート配列と同じ読み取り関数で JSON 配列を所有バッファにパースするので、scalar
+*フィールド*と同じ範囲/符号/float 幅チェックが要素ごとに適用される。短い配列はスタック上で組み立てる
+（[plan 414](../../414-short-arrays-on-the-stack.md)）。**clean な `str` 要素（kind 3, 幅 16）は入力への
 zero-copy な `{ptr,len}` ビューとして書き込まれる**（top-level `str` フィールドと同じルール）。選択された escaped 要素は
 enclosing arena に exact-size materialize されるので、所有スパインの各エントリは入力または arena を借用する。decode
 結果は input/arena region に束縛され、`.clone()` はその寿命を越えてコピーする。arena がなければ escaped 要素は

@@ -433,8 +433,9 @@ token ids) **or `array<str>`** (argv lists, `stop`/`tags`, tool-name lists). A J
 1=bool / 2=float / **3=str**, bits 20-23), width (bits **24-28** — 5 bits, because a `str` element's
 `{ptr,len}` is width 16, which does not fit the original 4) and sign (bit 16) pack into the tag's upper
 bits, so one tag carries both. Decode: `decode_scalar_array_value` parses the JSON array into an owned
-buffer via the shared per-scalar `write_value`, so the same range / sign / float-width checks a scalar
-*field* gets apply per element. **A clean `str` element (kind 3, width 16) is written as a zero-copy
+buffer with the readers of a root array, so the same range / sign / float-width checks a scalar
+*field* gets apply per element. A short array is staged on the stack
+([plan 414](../414-short-arrays-on-the-stack.md)). **A clean `str` element (kind 3, width 16) is written as a zero-copy
 `{ptr,len}` VIEW into the input** (the top-level `str`-field rule); selected escaped elements
 materialize exactly once in the enclosing arena. The owned spine therefore borrows the input or
 arena, and the whole decoded struct is input/arena-region-bound. `.clone()` copies past those
