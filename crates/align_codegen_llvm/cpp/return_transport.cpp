@@ -169,6 +169,19 @@ public:
     Results[K] = Result;
     return true;
   }
+  // The attributes which callFrameSize passes on to the target.
+  AttributeSet transportAttributes(AttributeSet Param) {
+    AttrBuilder Kept(Scratch.getContext());
+    for (auto Kind : {Attribute::SExt, Attribute::ZExt, Attribute::NoExt,
+                      Attribute::InReg, Attribute::StructRet, Attribute::Nest,
+                      Attribute::ByVal, Attribute::ByRef, Attribute::InAlloca,
+                      Attribute::Preallocated, Attribute::Returned,
+                      Attribute::SwiftSelf, Attribute::SwiftAsync,
+                      Attribute::SwiftError, Attribute::Alignment})
+      if (Param.hasAttribute(Kind)) Kept.addAttribute(Param.getAttribute(Kind));
+    return AttributeSet::get(Scratch.getContext(), Kept);
+  }
+
   bool callFrameSize(FunctionType *FT, CallingConv::ID CC,
                      AttributeList Attrs, uint64_t &Bytes,
                      std::string &Error) {
@@ -268,28 +281,45 @@ public:
       if (Context.hasFnAttribute(Name))
         Attrs = Attrs.addFnAttribute(Scratch.getContext(),
                                      Context.getFnAttribute(Name));
+    if (none_of(FT->params(), [](Type *Ty) { return Ty->isAggregateType(); }))
+      return true;
+    // Call sites differ in facts about pointers and results which no convention reads.
+    SmallVector<AttributeSet, 8> Transport;
+    for (unsigned I = 0; I < FT->getNumParams(); ++I)
+      Transport.push_back(transportAttributes(Attrs.getParamAttrs(I)));
+    Attrs = AttributeList::get(Scratch.getContext(), Attrs.getFnAttrs(),
+                               AttributeSet(), Transport);
     Key K{FT, {CC, Attrs}};
     if (auto It = ParameterResults.find(K); It != ParameterResults.end()) {
       Plans.append(It->second.begin(), It->second.end());
       return true;
     }
-    SmallVector<Type *, 8> Prefix;
-    uint64_t Before = 0;
+    // An aggregate which adds to the call frame goes to memory. The frame of the first Count
+    // parameters is needed only on both sides of an aggregate.
     auto *Void = Type::getVoidTy(Scratch.getContext());
-    for (unsigned I = 0; I < FT->getNumParams(); ++I) {
-      Type *Ty = FT->getParamType(I);
-      Prefix.push_back(Ty);
-      auto *PrefixFT = FunctionType::get(Void, Prefix, false);
-      uint64_t After = 0;
-      if (!callFrameSize(PrefixFT, CC, Attrs, After, Error))
-        return false;
-      if (Ty->isAggregateType() && After > Before) {
-        auto Layout = storageLayout(Ty, Scratch.getDataLayout(), Error);
-        if (!Layout) return false;
-        if (Layout->Size != 0)
-          Plans.push_back(ParamPlan{I, *Layout});
+    std::pair<unsigned, uint64_t> Last{0, 0};
+    auto Frame = [&](unsigned Count, uint64_t &Bytes) {
+      if (Last.first != Count) {
+        auto *Prefix = FunctionType::get(Void, FT->params().take_front(Count), false);
+        if (!callFrameSize(Prefix, CC, Attrs, Bytes, Error)) return false;
+        Last = {Count, Bytes};
       }
-      Before = After;
+      Bytes = Last.second;
+      return true;
+    };
+    // Parameters never shrink the frame, so an empty frame settles all of them.
+    uint64_t All = 0;
+    if (!Frame(FT->getNumParams(), All)) return false;
+    for (unsigned I = 0; All != 0 && I < FT->getNumParams(); ++I) {
+      Type *Ty = FT->getParamType(I);
+      if (!Ty->isAggregateType()) continue;
+      uint64_t Before = 0, After = 0;
+      if (!Frame(I, Before) || !Frame(I + 1, After)) return false;
+      if (After <= Before) continue;
+      auto Layout = storageLayout(Ty, Scratch.getDataLayout(), Error);
+      if (!Layout) return false;
+      if (Layout->Size != 0)
+        Plans.push_back(ParamPlan{I, *Layout});
     }
     ParameterResults[K].append(Plans.begin(), Plans.end());
     return true;
@@ -672,7 +702,7 @@ LoadInst *underlyingAggregateLoad(Value *ValueArg, CallInst &Call,
   return Load->comesBefore(&Call) ? Load : nullptr;
 }
 
-bool normalizeParameters(Module &M, TargetMachine &TM,
+bool normalizeParameters(Module &M, Classifier &Classify,
                          ArrayRef<Function *> Selected,
                          std::string &Error) {
   SmallPtrSet<Function *, 32> Owners(Selected.begin(), Selected.end());
@@ -680,7 +710,6 @@ bool normalizeParameters(Module &M, TargetMachine &TM,
   std::vector<ParameterCallPlan> Calls;
   DenseMap<Function *, size_t> Index;
   {
-    Classifier Classify(TM, M);
     for (Function *F : Selected) {
       SmallVector<ParamPlan, 4> Plans;
       if (!Classify.classifyParams(F->getFunctionType(), F->getCallingConv(),
@@ -1060,12 +1089,8 @@ void copyLargeAggregates(Module &M) {
     }
 }
 
-bool normalize(Module &M, TargetMachine &TM, ArrayRef<LLVMValueRef> Owned,
+bool normalize(Module &M, Classifier &Classify, ArrayRef<LLVMValueRef> Owned,
                std::string &Error) {
-  if (M.getDataLayout() != TM.createDataLayout() ||
-      M.getTargetTriple() != TM.getTargetTriple()) {
-    Error = "module and target return context disagree"; return false;
-  }
   SmallPtrSet<Function *, 32> Selected;
   for (auto Ref : Owned) {
     auto *F = Ref ? dyn_cast<Function>(unwrap(Ref)) : nullptr;
@@ -1080,10 +1105,9 @@ bool normalize(Module &M, TargetMachine &TM, ArrayRef<LLVMValueRef> Owned,
   std::vector<CleanupCallPlan> CleanupCalls;
   DenseMap<Function *, size_t> Index;
   DenseMap<Function *, size_t> CleanupIndex;
-  // All classification and refusal happens before mutation. Destruction of
-  // MachineModuleInfo precedes moving/erasing the original IR functions.
+  // All classification and refusal happens before mutation. The classifier's
+  // machine functions belong to its own scratch module.
   {
-    Classifier Classify(TM, M);
     for (Function &F : M) {
       if (!Selected.contains(&F)) continue;
       StructType *Pair = cleanupPair(F.getFunctionType(), F.getAttributes());
@@ -1423,7 +1447,7 @@ bool normalize(Module &M, TargetMachine &TM, ArrayRef<LLVMValueRef> Owned,
     P.Old->replaceAllUsesWith(P.Replacement);
     P.Old->eraseFromParent();
   }
-  if (!normalizeParameters(M, TM, ParameterOwners, Error)) return false;
+  if (!normalizeParameters(M, Classify, ParameterOwners, Error)) return false;
   if (!splitTaggedResultLoads(M, Error)) return false;
   copyLargeAggregates(M);
   // Source-owned markers are invocation-local and never enter bitcode/cache.
@@ -1468,8 +1492,15 @@ extern "C" int align_normalize_return_transport(
     }
     CandidateOwned.push_back(wrap(Cloned));
   }
-  if (!normalize(*Candidate, *reinterpret_cast<TargetMachine *>(TMRef),
-                  CandidateOwned, Error)) {
+  TargetMachine &TM = *reinterpret_cast<TargetMachine *>(TMRef);
+  if (M.getDataLayout() != TM.createDataLayout() ||
+      M.getTargetTriple() != TM.getTargetTriple()) {
+    *ErrorOut = LLVMCreateMessage("module and target return context disagree"); return 1;
+  }
+  // Function types and attributes belong to the context, so the answers for the clone hold for
+  // the original as well.
+  Classifier Classify(TM, M);
+  if (!normalize(*Candidate, Classify, CandidateOwned, Error)) {
     *ErrorOut = LLVMCreateMessage(Error.c_str()); return 1;
   }
   Error.clear();
@@ -1481,7 +1512,7 @@ extern "C" int align_normalize_return_transport(
   // metadata and the caller's module handle keep their native owner identity.
   // No original IR has changed if the preflight clone refuses.
   Error.clear();
-  if (!normalize(M, *reinterpret_cast<TargetMachine *>(TMRef),
+  if (!normalize(M, Classify,
                  ArrayRef<LLVMValueRef>(Owned, Count), Error)) {
     *ErrorOut = LLVMCreateMessage(Error.c_str()); return 1;
   }
