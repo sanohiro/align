@@ -5570,8 +5570,9 @@ text, and bound failure best-effort send 1002, 1007, and 1009 respectively, then
 failure while fulfilling that reply wins. The fixed 512 MiB payload cap, 32 KiB scratch, simultaneous
 old/new builder growth, Text staging/result allocations, and a 128-byte shell budget have an exact
 64-bit producer-requested live-heap ceiling of 1073774720 bytes, excluding allocator metadata and
-owned by a resource probe. Server data frames are unmasked, FIN-complete, and borrow
-payload without copying. Server-initiated close validates the pinned sendable IANA code set and a
+owned by a resource probe. Server data frames are unmasked and
+FIN-complete. A payload up to 16384 bytes is copied behind its header for one write; a longer one is
+borrowed without copying. Server-initiated close validates the pinned sendable IANA code set and a
 123-byte reason, installs an explicit positive cumulative deadline, waits for peer Close while
 answering Ping without resetting that budget, then performs the server TCP close. Client mode,
 HTTP/2, extensions/compression, raw frames,

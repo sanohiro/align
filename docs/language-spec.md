@@ -2817,8 +2817,8 @@ Text/Close UTF-8, and returns owned complete messages. Protocol/text/either-limi
 1002/1007/1009 when transport permits. Peer Close is echoed except that client-only code 1010 gets
 an empty acknowledgment while its original value is returned. The exact 64-bit producer-requested
 live-heap ceiling for scratch, shells, simultaneous growth, and Text staging/result is 1073774720
-bytes, excluding allocator metadata. Server sends borrow
-payload without copying. A server Close uses one explicit cumulative deadline to complete the peer
+bytes, excluding allocator metadata. Server sends copy a
+payload up to 16384 bytes behind its header for one write and borrow a longer one without copying. A server Close uses one explicit cumulative deadline to complete the peer
 handshake without Ping/data resetting its budget before closing TCP. Eleven active runtime keys reuse
 existing ABI shapes and their empty curated LLVM function-attribute sets, leaving A124 unused; no
 declaration-side `nounwind` or shared shape fingerprint change is added.

@@ -708,7 +708,8 @@ protocol/text/limit failure. A peer Close is echoed before server shutdown excep
 1010 receives an empty acknowledgment. The 512 MiB message cap has an exact 1073774720-byte 64-bit
 producer-requested live-heap ceiling including scratch, shell budget, simultaneous growth, and Text
 staging/result, excluding allocator metadata. Server sends are
-unmasked and payload-copy-free; an initiated Close takes an explicit timeout and waits for peer
+unmasked, copy a payload only up to 16384 bytes to write it together with its header, and borrow a
+longer one; an initiated Close takes an explicit timeout and waits for peer
 Close while continuing required Ping replies. The generic transport exposes exact bounded-buffer
 reads, write-all, one cumulative monotonic deadline that never resets per I/O/frame, shutdown, and
 close-only Drop. Spent read/write/deadline return Invalid without mutation, clock access, or I/O;

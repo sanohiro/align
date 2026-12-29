@@ -1985,7 +1985,9 @@ private accept-proof helper rather than a new public crypto algorithm. Receive h
 frames inside one call until it can return a complete owned Text/Binary message or Close, avoiding a
 hidden sidecar or connection registry. A client-only 1010 Close receives an empty acknowledgment;
 all other accepted peer Close payloads are echoed. The allocation contract counts scratch, shell
-budget, simultaneous growth, and Text staging/result rather than only retained payload. Sends borrow payload without copying; server Close takes an
+budget, simultaneous growth, and Text staging/result rather than only retained payload. Sends copy a payload up to 16384 bytes to
+write it together with its header, because the second system call and TCP segment cost more than the
+copy, and borrow a longer one; server Close takes an
 explicit cumulative deadline and waits for peer Close without resetting its budget rather than
 pretending an immediate TCP close completed the protocol. The exact contract and closure matrix are
 in `impl/pkg-design/ws.md`.
