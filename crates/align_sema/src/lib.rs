@@ -14988,15 +14988,16 @@ fn replay_parallelism(
 }
 
 fn check_parallelism_impl(
-    program: &mut Program,
+    program: &Program,
     external_effects: &std::collections::HashMap<String, FnEffect>,
     diags: &mut Diagnostics,
     prepare_local_types: bool,
 ) {
+    let bodies = effect_bodies(program);
     let closed = if prepare_local_types {
-        infer_fn_type_effects(program, external_effects)
+        infer_fn_type_effects(program, &bodies, external_effects)
     } else {
-        solve_fn_type_effects(program, external_effects, EffectOpenWorld::Closed)
+        solve_fn_type_effects(program, &bodies, external_effects, EffectOpenWorld::Closed)
     };
     let mut reported = Vec::new();
     // Every ordinary same-program call site is closed-world and retains precise callback origins.
@@ -15052,6 +15053,7 @@ fn check_parallelism_impl(
     for root in exports {
         let open = solve_fn_type_effects(
             program,
+            &bodies,
             external_effects,
             EffectOpenWorld::Export(&root),
         );
@@ -15092,6 +15094,7 @@ fn check_parallelism_impl(
     // all-exports solve in [`fn_effects`].
     solve_fn_type_effects(
         program,
+        &bodies,
         external_effects,
         EffectOpenWorld::Closed,
     );
@@ -15220,11 +15223,13 @@ fn prepare_local_fn_types(program: &mut Program) {
 /// fail-closed external targets seed the non-Pure cases. Starting at the bottom also solves a cycle
 /// of otherwise-Pure function values as Pure instead of permanently pinning it Unknown.
 fn infer_fn_type_effects(
-    program: &mut Program,
+    program: &Program,
+    bodies: &[EffectBody<'_>],
     external_effects: &std::collections::HashMap<String, FnEffect>,
 ) -> EffectSets {
     solve_fn_type_effects(
         program,
+        bodies,
         external_effects,
         EffectOpenWorld::Closed,
     )
@@ -15247,8 +15252,28 @@ impl EffectOpenWorld<'_> {
     }
 }
 
+/// The reachable events of one function body, and whether control can reach its end. The effect
+/// fixed points replay every body many times, but only effect cells change between the replays.
+struct EffectBody<'a> {
+    events: Vec<hir_depth::BodyEvent<'a>>,
+    falls_through: bool,
+}
+
+/// One entry for each program function, in order.
+fn effect_bodies(program: &Program) -> Vec<EffectBody<'_>> {
+    program
+        .fns
+        .iter()
+        .map(|function| EffectBody {
+            events: hir_depth::reachable_body_events(&function.body),
+            falls_through: !hir_block_diverges(&function.body),
+        })
+        .collect()
+}
+
 fn solve_fn_type_effects(
     program: &Program,
+    bodies: &[EffectBody<'_>],
     external_effects: &std::collections::HashMap<String, FnEffect>,
     open_world: EffectOpenWorld<'_>,
 ) -> EffectSets {
@@ -15264,22 +15289,24 @@ fn solve_fn_type_effects(
     for _ in 0..=program.fns.len() {
         refine_fn_value_types(
             program,
+            bodies,
             &known,
             external_effects,
             &boundaries,
         );
-        let sets = compute_effect_sets(program, external_effects, &boundaries);
+        let sets = compute_effect_sets(program, bodies, external_effects, &boundaries);
         let next = effects_by_name(program, &sets);
         if next == known {
             return sets;
         }
         known = next;
     }
-    compute_effect_sets(program, external_effects, &boundaries)
+    compute_effect_sets(program, bodies, external_effects, &boundaries)
 }
 
 fn refine_fn_value_types(
     program: &Program,
+    bodies: &[EffectBody<'_>],
     known: &std::collections::HashMap<String, FnEffect>,
     external_effects: &std::collections::HashMap<String, FnEffect>,
     boundaries: &EffectBoundaries,
@@ -15324,7 +15351,7 @@ fn refine_fn_value_types(
             .map(|function| function.effect.get())
             .collect();
         let before_boundaries = boundaries.snapshot();
-        for f in &program.fns {
+        for (f, body) in program.fns.iter().zip(bodies) {
             let mut scan = EffectScan {
                 impure_direct: false,
                 unknown_indirect: false,
@@ -15348,8 +15375,8 @@ fn refine_fn_value_types(
                 initialized_capture_params: std::collections::HashSet::new(),
                 fallthrough_expressions: std::collections::HashSet::new(),
             };
-            let body_falls_through = scan.block(&f.body);
-            if body_falls_through
+            scan.body(body);
+            if body.falls_through
                 && let Some(value) = f.body.value.as_deref()
             {
                 scan.join_return_effects(value);
@@ -15411,6 +15438,7 @@ struct EffectSets {
 /// so it can never be optimistically Pure at a parallel boundary.
 fn compute_effect_sets(
     program: &Program,
+    bodies: &[EffectBody<'_>],
     external_effects: &std::collections::HashMap<String, FnEffect>,
     boundaries: &EffectBoundaries,
 ) -> EffectSets {
@@ -15425,7 +15453,7 @@ fn compute_effect_sets(
         Vec<(String, Span, bool, bool)> = Vec::new();
     let no_known_effects = None;
     let externs: std::collections::HashSet<&str> = program.externs.iter().map(|e| e.name.as_str()).collect();
-    for f in &program.fns {
+    for (f, body) in program.fns.iter().zip(bodies) {
         let mut scan = EffectScan {
             impure_direct: false,
             unknown_indirect: false,
@@ -15449,7 +15477,7 @@ fn compute_effect_sets(
             initialized_capture_params: std::collections::HashSet::new(),
             fallthrough_expressions: std::collections::HashSet::new(),
         };
-        scan.block(&f.body);
+        scan.body(body);
         direct.insert(f.name.as_str(), scan.impure_direct || matches!(f.origin, hir::FnOrigin::Test),
         );
         direct_unknown.insert(f.name.as_str(), scan.unknown_indirect);
@@ -15571,8 +15599,10 @@ pub fn fn_effects(
     program: &Program,
     external_effects: &std::collections::HashMap<String, FnEffect>,
 ) -> std::collections::HashMap<String, FnEffect> {
+    let bodies = effect_bodies(program);
     let closed = solve_fn_type_effects(
         program,
+        &bodies,
         external_effects,
         EffectOpenWorld::Closed,
     );
@@ -15603,6 +15633,7 @@ pub fn fn_effects(
     for name in exports {
         let open = solve_fn_type_effects(
             program,
+            &bodies,
             external_effects,
             EffectOpenWorld::Export(&name),
         );
@@ -15614,6 +15645,7 @@ pub fn fn_effects(
     // state expected by later consumers after extracting each public root's summary.
     solve_fn_type_effects(
         program,
+        &bodies,
         external_effects,
         EffectOpenWorld::Closed,
     );
@@ -16405,12 +16437,11 @@ impl EffectScan<'_> {
         origin
     }
 
-    /// Scan one block in source order and report whether control can reach its end. A terminating
-    /// initializer/payload retains effects produced before its terminator but prevents the
+    /// Scan one body in source order. A terminating initializer/payload retains effects produced before its terminator but prevents the
     /// statement's own boundary transfer and every later statement/tail.
-    fn block(&mut self, b: &Block) -> bool {
-        for event in hir_depth::reachable_body_events(b) {
-            match event {
+    fn body(&mut self, body: &EffectBody<'_>) {
+        for event in &body.events {
+            match *event {
                 hir_depth::BodyEvent::StmtEnter(_) => {}
                 hir_depth::BodyEvent::StmtExit(statement) => {
                     self.finish_stmt_effect(statement);
@@ -16452,7 +16483,6 @@ impl EffectScan<'_> {
                 }
             }
         }
-        !hir_block_diverges(b)
     }
 
     fn finish_stmt_effect(&mut self, statement: &Stmt) {
