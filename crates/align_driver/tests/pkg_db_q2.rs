@@ -1459,12 +1459,48 @@ pub fn query() -> pkg.db.query<Params, Row> = pkg.db.postgres.query(
   [pkg.db.postgres.QueryOption.ParameterType("value", "float8")],
 )
 "#;
+    // The server states the exact bits of every value it sends as text.
+    const RESULTS: &str = r#"module app.float_results
+import pkg.db
+import pkg.db.postgres
+
+pub Params { count: i64 }
+pub Row { wide: f64, wide_bits: i64, narrow: f32, narrow_bits: i32 }
+pub fn query() -> pkg.db.query<Params, Row> = pkg.db.postgres.query(
+  "SELECT wide AS wide, ('x' || encode(float8send(wide), 'hex'))::bit(64)::int8 AS wide_bits, wide::float4 AS narrow, ('x' || encode(float4send(wide::float4), 'hex'))::bit(32)::int4 AS narrow_bits FROM (SELECT CASE WHEN n < 100 THEN (n * 0.1)::float8 ELSE sqrt(n::float8) * power(10::float8, n % 60 - 30) * (1 - 2 * (n % 2)) END AS wide FROM generate_series(0, CAST(:count AS int8)) AS n) AS source",
+  [], [],
+)
+"#;
     let main = r#"module main
 import pkg.db
 import pkg.db.postgres
+import app.float_results
 import app.float_text_query
 
-extern "C" fn align_rt_f64_from_bits(bits: u64) -> f64
+extern "C" {
+  fn align_rt_f64_from_bits(bits: u64) -> f64
+  fn align_rt_f32_to_bits(value: f32) -> u32
+  fn align_rt_f64_to_bits(value: f64) -> u64
+}
+
+fn results_exact(borrow connection: pkg.db.conn) -> bool {
+  mut rows := pkg.db.postgres.rows_native(
+    pkg.db.exec_conn(connection), app.float_results.query(),
+    app.float_results.Params { count: 4999 }, [],
+    [pkg.db.postgres.ExecuteOption.ResultFormat(pkg.db.postgres.Format.Text)],
+  ) else { return false }
+  mut count := 0
+  loop {
+    available := pkg.db.next(rows) else { return false }
+    row := available else { break }
+    unsafe {
+      if align_rt_f64_to_bits(row.wide) as i64 != row.wide_bits { return false }
+      if align_rt_f32_to_bits(row.narrow) as i32 != row.narrow_bits { return false }
+    }
+    count = count + 1
+  }
+  return count == 5000
+}
 
 fn row_matches(borrow mut rows: pkg.db.rows<app.float_text_query.Row>, expected: str) -> bool {
   available := pkg.db.next(rows) else { return false }
@@ -1519,6 +1555,7 @@ fn run(url: str) -> i32 {
     if !prepared(statement, value, expected[index]) { return 20 + (index as i32) }
     index = index + 1
   }
+  if !results_exact(connection) { return 30 }
   return 42
 }
 
@@ -1527,7 +1564,9 @@ fn main(args: array<str>) -> Result<(), Error> {
   return Ok(())
 }
 "#;
-    let files = package_files(main).module("app/float_text_query.align", QUERY);
+    let files = package_files(main)
+        .module("app/float_text_query.align", QUERY)
+        .module("app/float_results.align", RESULTS);
     // Keep every fixture below one exclusively acquired, immediately guarded directory.
     let stage = align_driver::ArtifactStage::temp("pkg-db-q2-float-text")
         .expect("acquire float Text fixture");

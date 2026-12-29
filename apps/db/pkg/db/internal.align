@@ -65,6 +65,8 @@ extern "C" {
   fn align_rt_f64_text_len(value: f64) -> i64
   fn align_rt_f32_text_write(value: f32, output: raw, capacity: i64) -> i64
   fn align_rt_f64_text_write(value: f64, output: raw, capacity: i64) -> i64
+  fn align_rt_f32_text_read(text: raw, length: i64, output: raw) -> i32
+  fn align_rt_f64_text_read(text: raw, length: i64, output: raw) -> i32
 }
 
 CONTEXT_VERSION: u32 := 4
@@ -1530,85 +1532,26 @@ fn parse_postgres_bool(pointer: raw, length: i32) -> Option<bool> {
   }
 }
 
-fn parse_postgres_f64(pointer: raw, length: i32) -> Option<f64> {
+// Store the value of a PostgreSQL float text, which has the digits that identify it, in a cache
+// entry. The width decides the rounding: a float4 text read as f64 first would be rounded twice.
+fn store_postgres_float(pointer: raw, length: i32, kind: u8, entry: raw) -> bool {
   unsafe {
-    if pointer.is_null() || length <= 0 || length > 128 { return None }
-    if bytes_equal(pointer, length, "NaN") { return Some(0.0 / 0.0) }
-    if bytes_equal(pointer, length, "Infinity") { return Some(1.0 / 0.0) }
-    if bytes_equal(pointer, length, "-Infinity") { return Some(-1.0 / 0.0) }
-    mut index: i32 := 0
-    mut negative := false
-    first: u8 := raw.load(pointer, 0)
-    if first == 45 {
-      negative = true
-      index = 1
-      if index >= length { return None }
-    } else {
-      if first == 43 {
-        index = 1
-        if index >= length { return None }
+    if pointer.is_null() || length <= 0 || length > 128 { return false }
+    special: Option<f64> := if bytes_equal(pointer, length, "NaN") { Some(0.0 / 0.0) } else {
+      if bytes_equal(pointer, length, "Infinity") { Some(1.0 / 0.0) } else {
+        if bytes_equal(pointer, length, "-Infinity") { Some(-1.0 / 0.0) } else { None }
       }
     }
-    mut value: f64 := 0.0
-    mut scale: f64 := 1.0
-    mut fractional := false
-    mut digits: i32 := 0
-    loop {
-      if index >= length { break }
-      byte: u8 := raw.load(pointer, index as i64)
-      if byte == 46 && !fractional {
-        fractional = true
-        index = index + 1
-      } else {
-        if byte == 101 || byte == 69 { break }
-        if byte < 48 || byte > 57 { return None }
-        digit := (byte - 48) as f64
-        if fractional {
-          scale = scale / 10.0
-          value = value + digit * scale
-        } else {
-          value = value * 10.0 + digit
-        }
-        digits = digits + 1
-        index = index + 1
+    match special {
+      Some(value) => {
+        if kind == VALUE_F32 { raw.store(entry, 0, value as f32) } else { raw.store(entry, 0, value) }
+        return true
       }
+      None => {}
     }
-    if digits == 0 { return None }
-    mut exponent: i32 := 0
-    mut exponent_negative := false
-    if index < length {
-      marker: u8 := raw.load(pointer, index as i64)
-      if marker != 101 && marker != 69 { return None }
-      index = index + 1
-      if index >= length { return None }
-      sign: u8 := raw.load(pointer, index as i64)
-      if sign == 45 {
-        exponent_negative = true
-        index = index + 1
-      } else {
-        if sign == 43 { index = index + 1 }
-      }
-      if index >= length { return None }
-      mut exponent_digits: i32 := 0
-      loop {
-        if index >= length { break }
-        byte: u8 := raw.load(pointer, index as i64)
-        if byte < 48 || byte > 57 { return None }
-        if exponent > 400 { return None }
-        exponent = exponent * 10 + ((byte - 48) as i32)
-        exponent_digits = exponent_digits + 1
-        index = index + 1
-      }
-      if exponent_digits == 0 { return None }
-    }
-    mut applied: i32 := 0
-    loop {
-      if applied >= exponent { break }
-      value = if exponent_negative { value / 10.0 } else { value * 10.0 }
-      applied = applied + 1
-    }
-    if negative { value = -value }
-    return Some(value)
+    return if kind == VALUE_F32 {
+      align_rt_f32_text_read(pointer, length as i64, entry) == 0
+    } else { align_rt_f64_text_read(pointer, length as i64, entry) == 0 }
   }
 }
 
@@ -2012,15 +1955,11 @@ fn validate_ready_field(
         raw.store(entry, 0, align_rt_f64_from_bits(read_binary_u64(pointer, length)))
         return 0
       }
-      parsed: Option<f64> := parse_postgres_f64(pointer, length)
-      match parsed {
-        None => { record_failure(context, FAILURE_ROW); return 1 }
-        Some(floating) => {
-          if kind == VALUE_F32 { raw.store(entry, 0, floating as f32) }
-          if kind == VALUE_F64 { raw.store(entry, 0, floating) }
-          return 0
-        }
+      if !store_postgres_float(pointer, length, kind, entry) {
+        record_failure(context, FAILURE_ROW)
+        return 1
       }
+      return 0
     }
     if kind == VALUE_TEXT {
       if !postgres_text_oid(oid) || align_rt_utf8_valid(pointer, length as i64) == 0 {

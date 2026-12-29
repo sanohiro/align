@@ -546,6 +546,8 @@ unkeyed|TestFdCloexecV1|IndirectStorage|declare i32 @align_rt_test_fd_cloexec_v1
 unkeyed|TestAckV1|IndirectStorage|declare i32 @align_rt_test_ack_v1(i32, i32) #2
 unkeyed|TestReportV1|IndirectStorage|declare i32 @align_rt_test_report_v1(i32, i8 zeroext, i8 zeroext, i32, i32) #2
 unkeyed|TcpConnSetIoTimeout|HostState|declare i32 @align_rt_tcp_conn_set_io_timeout(ptr, i64) #2
+unkeyed|F32TextRead|IndirectStorage|declare i32 @align_rt_f32_text_read(ptr captures(none), i64, ptr) #2
+unkeyed|F64TextRead|IndirectStorage|declare i32 @align_rt_f64_text_read(ptr captures(none), i64, ptr) #2
 rt-lto-guarded|align_rt_str_ends_with,align_rt_str_eq,align_rt_str_eq_ignore_case,align_rt_str_starts_with
 attributes #0 = { nofree nounwind memory(inaccessiblemem: readwrite) }
 attributes #1 = { cold noreturn nounwind memory(inaccessiblemem: readwrite) }

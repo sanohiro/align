@@ -354,6 +354,77 @@ pub unsafe extern "C" fn align_rt_f64_text_write(
     unsafe { write_fixed_float(value, output, capacity) }
 }
 
+/// Read one decimal text to the nearest value: an optional sign, digits with at most one point and
+/// at least one digit, and an optional exponent. Anything else, or a value beyond the finite range,
+/// returns `AL_INVALID` and leaves `output` alone.
+unsafe fn read_decimal<F: minimal_lexical::Float + core::ops::Neg<Output = F>>(
+    text: *const u8,
+    len: i64,
+    output: *mut F,
+    finite: impl Fn(F) -> bool,
+) -> i32 {
+    fn digits(text: &[u8]) -> usize {
+        text.iter().take_while(|byte| byte.is_ascii_digit()).count()
+    }
+    let Ok(len) = safe_len(len) else { return AL_INVALID };
+    if text.is_null() || output.is_null() {
+        return AL_INVALID;
+    }
+    let text = unsafe { core::slice::from_raw_parts(text, len) };
+    let (negative, magnitude) = match text {
+        [b'-', rest @ ..] => (true, rest),
+        [b'+', rest @ ..] => (false, rest),
+        _ => (false, text),
+    };
+    let mut end = digits(magnitude);
+    let mut count = end;
+    if magnitude.get(end) == Some(&b'.') {
+        let fraction = digits(&magnitude[end + 1..]);
+        count += fraction;
+        end += 1 + fraction;
+    }
+    if count == 0 {
+        return AL_INVALID;
+    }
+    if matches!(magnitude.get(end), Some(b'e' | b'E')) {
+        end += 1 + usize::from(matches!(magnitude.get(end + 1), Some(b'+' | b'-')));
+        let exponent = digits(&magnitude[end..]);
+        if exponent == 0 {
+            return AL_INVALID;
+        }
+        end += exponent;
+    }
+    if end != magnitude.len() {
+        return AL_INVALID;
+    }
+    let value = json_number::rounded::<F>(magnitude);
+    if !finite(value) {
+        return AL_INVALID;
+    }
+    unsafe { output.write_unaligned(if negative { -value } else { value }) };
+    0
+}
+
+/// Read a decimal text to the nearest `f32`, without a first rounding to `f64`.
+///
+/// # Safety
+///
+/// `text` must be null or valid for reads of `len` bytes, and `output` null or valid for one write.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn align_rt_f32_text_read(text: *const u8, len: i64, output: *mut f32) -> i32 {
+    unsafe { read_decimal(text, len, output, f32::is_finite) }
+}
+
+/// Read a decimal text to the nearest `f64`.
+///
+/// # Safety
+///
+/// `text` must be null or valid for reads of `len` bytes, and `output` null or valid for one write.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn align_rt_f64_text_read(text: *const u8, len: i64, output: *mut f64) -> i32 {
+    unsafe { read_decimal(text, len, output, f64::is_finite) }
+}
+
 /// A `str` view passed/returned across the ABI: `{ ptr, len }` (`06-runtime-std.md` §2).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -30272,6 +30343,8 @@ const _: extern "C" fn(f32) -> i64 = align_rt_f32_text_len;
 const _: extern "C" fn(f64) -> i64 = align_rt_f64_text_len;
 const _: unsafe extern "C" fn(f32, *mut u8, i64) -> i64 = align_rt_f32_text_write;
 const _: unsafe extern "C" fn(f64, *mut u8, i64) -> i64 = align_rt_f64_text_write;
+const _: unsafe extern "C" fn(*const u8, i64, *mut f32) -> i32 = align_rt_f32_text_read;
+const _: unsafe extern "C" fn(*const u8, i64, *mut f64) -> i32 = align_rt_f64_text_read;
 const _: unsafe extern "C" fn(*const u8, i64, *mut i64) -> i32 = align_rt_str_parse_i64;
 const _: unsafe extern "C" fn(i32, *mut u32) -> i32 = align_rt_test_launch_recv_v1;
 const _: extern "C" fn(i32) -> i32 = align_rt_test_fd_cloexec_v1;
@@ -30557,6 +30630,58 @@ mod tests {
             runtime_only.is_empty(),
             "runtime exports with no codegen ABI registry row in runtime_abi.rs: {runtime_only:?}",
         );
+    }
+
+    #[test]
+    fn float_text_read_matches_the_nearest_value() {
+        fn f64_of(text: &str) -> Option<u64> {
+            let mut value = 7.0_f64;
+            let status = unsafe { align_rt_f64_text_read(text.as_ptr(), text.len() as i64, &mut value) };
+            assert!(status == 0 || (status == AL_INVALID && value == 7.0), "{text}");
+            (status == 0).then_some(value.to_bits())
+        }
+        fn f32_of(text: &str) -> Option<u32> {
+            let mut value = 7.0_f32;
+            let status = unsafe { align_rt_f32_text_read(text.as_ptr(), text.len() as i64, &mut value) };
+            assert!(status == 0 || (status == AL_INVALID && value == 7.0), "{text}");
+            (status == 0).then_some(value.to_bits())
+        }
+        let check = |text: &str| {
+            let wide = text.parse::<f64>().ok().filter(|value| value.is_finite()).map(f64::to_bits);
+            let narrow = text.parse::<f32>().ok().filter(|value| value.is_finite()).map(f32::to_bits);
+            assert_eq!(f64_of(text), wide, "{text}");
+            assert_eq!(f32_of(text), narrow, "{text}");
+        };
+        // The third is above a tie between two f32 values, but rounds to the tie as an f64.
+        for text in [
+            "0.3", "-0", "1.00000005960464477540", "1.7976931348623157e+308", "5e-324", "1e-400", "1e309",
+            "3.4028235e+38", "3.4028236e+38", "007.50", "1.", ".5", "+2", "1E5", "1e05",
+        ] {
+            check(text);
+        }
+        for text in ["", "-", "+", ".", "1.2.3", "1e", "1e+", "e5", " 1", "1 ", "0x1", "--1", "+-1", "1,5", "NaN", "inf"] {
+            assert_eq!((f64_of(text), f32_of(text)), (None, None), "{text}");
+        }
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        for _ in 0..20_000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let wide = f64::from_bits(state);
+            if wide.is_finite() {
+                check(&format!("{wide:e}"));
+                check(&format!("{:.*}", (state % 20) as usize, wide % 1e6));
+            }
+            let narrow = f32::from_bits((state >> 32) as u32);
+            if narrow.is_finite() {
+                assert_eq!(f32_of(&format!("{narrow}")), Some(narrow.to_bits()));
+            }
+        }
+        for (text, len) in [(core::ptr::null(), 1), (b"1".as_ptr(), -1)] {
+            let mut value = 7.0;
+            assert_eq!(unsafe { align_rt_f64_text_read(text, len, &mut value) }, AL_INVALID);
+            assert_eq!(value, 7.0);
+        }
     }
 
     #[cfg(feature = "alloc-count")]

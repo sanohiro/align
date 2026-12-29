@@ -9,7 +9,7 @@ returning independently owned pointer/length results from borrowed bytes. Canoni
 SIMD-surface consistency capability adds `BufferAppendFilled`. Unsigned integer display adds `PrintU64`, a non-retaining `u64` input with
 `void(i64)` native ABI and the same stdout/flush behavior as signed display.
 Current inventory: 530 keyed,
-548 base, 555 alloc-count, 552 par-map-probe and 559 maximum exports.
+550 base, 557 alloc-count, 554 par-map-probe and 561 maximum exports.
 
 [Plan 301](301-loop-regex-validation.md) adds A140 for repeated searches.
 The trailing exclusive validation byte belongs to one generated search
@@ -105,17 +105,18 @@ raw/SSE receive streaming, asymmetric signatures, `std.log`, `core.codec`, `pkg.
 are 530 `RuntimeKey` variants and a one-to-one native-symbol record. Relative to Am-c1, F-B added
 `ArrayBuilderNewIn` and `ArrayBuilderPushBytes`; the four
 AEAD symbols that were previously selected from `AeadCipher × AeadDir` become
-ordinary typed keys; they may no longer bypass the registry. Eighteen always-built
-runtime records have no `RuntimeKey` and instead use the eighteen-variant
+ordinary typed keys; they may no longer bypass the registry. Twenty always-built
+runtime records have no `RuntimeKey` and instead use the twenty-variant
 `UnkeyedRuntimeKey`: the two main-wrapper callees
 `align_rt_report_error` and `align_rt_args_build`, plus the runtime-internal
 `align_rt_arena_reset`, `align_rt_realloc`, and
-`align_rt_http_serialize`, and eight package-internal PostgreSQL codec helpers:
+`align_rt_http_serialize`, and ten package-internal PostgreSQL codec helpers:
 `align_rt_f32_to_bits`, `align_rt_f32_from_bits`, `align_rt_f64_to_bits`,
 `align_rt_f64_from_bits`, `align_rt_f32_text_len`, `align_rt_f64_text_len`,
-`align_rt_f32_text_write`, and `align_rt_f64_text_write`, plus the four compiler-private
+`align_rt_f32_text_write`, `align_rt_f64_text_write`, `align_rt_f32_text_read`, and
+`align_rt_f64_text_read`, plus the four compiler-private
 `core.test` child-control rows recorded below and the package-internal checked TCP timeout row
-`align_rt_tcp_conn_set_io_timeout`. The base native registry therefore has 548 records. R63 replaces Request 12's two bounded-only rows with four unified JSON builder rows
+`align_rt_tcp_conn_set_io_timeout`. The base native registry therefore has 550 records. R63 replaces Request 12's two bounded-only rows with four unified JSON builder rows
 (A127–A130), including separate finite-only f32/f64 writers.
 The explicit `alloc-count` runtime feature may expose seven
 test/benchmark-only definitions: the allocation/free and finder counters plus
@@ -127,10 +128,10 @@ test/benchmark-only definitions: the allocation/free and finder counters plus
 `i64 @align_rt_test_par_map_workers()`. `task-group-probe` and
 `crypto-asymmetric-probe` change internal Rust state only and add no unmangled native export.
 
-The compiler-visible native registry is always exactly the 548 base records.
+The compiler-visible native registry is always exactly the 550 base records.
 There is no target option, environment variable, Cargo feature, linked-runtime
 inspection, or other ambient input that changes it. The eleven optional probe
-records extend only the verification-time maximum runtime-export table to 559.
+records extend only the verification-time maximum runtime-export table to 561.
 They never gain a `RuntimeKey`, callable/declaration policy, collision
 reservation, or compatible-extern reuse. Their spellings remain ordinary
 program/extern/export identities in a normal build. Probe-feature runtime
@@ -149,14 +150,14 @@ added six keyed rows, `core.codec` then added eight, `pkg.frame` added two, `pkg
 source-reachable unkeyed row, `pkg.csv` added one keyed row, `pkg.ws` added eleven keyed rows, and
 `pkg.template` added five keyed rows. Their runtime
 definitions and registry entries activated atomically at their respective capability boundaries: the current exact counts
-are 530 keyed records, 548 base records, and 559 records in the maximum optional-probe export table.
+are 530 keyed records, 550 base records, and 561 records in the maximum optional-probe export table.
 No new probe category was introduced. The implemented `pkg.kv` row reuses an existing ABI shape. Its two
 independently useful prerequisites first hardened the shared TCP timeout substrate and existing
 TCP-derived writers without changing a symbol, key, shape, attribute, or count.
 
 ## Runtime effect classification
 
-Every one of the 548 base rows has one `RuntimeEffects` record in
+Every one of the 550 base rows has one `RuntimeEffects` record in
 `align_codegen_llvm::runtime_abi`. The record is a total match over
 `RuntimeAbiId`; there is no unclassified/default arm. Its exact fields are
 `class`, `argmem`, per-pointer `params`, `escapes`, `releases`,
@@ -715,6 +716,8 @@ declaration golden owns the emitted declaration and the class token together.
 | `Unkeyed::TestAckV1` | `align_rt_test_ack_v1` | `IndirectStorage` |
 | `Unkeyed::TestReportV1` | `align_rt_test_report_v1` | `IndirectStorage` |
 | `Unkeyed::TcpConnSetIoTimeout` | `align_rt_tcp_conn_set_io_timeout` | `HostState` |
+| `Unkeyed::F32TextRead` | `align_rt_f32_text_read` | `IndirectStorage` |
+| `Unkeyed::F64TextRead` | `align_rt_f64_text_read` | `IndirectStorage` |
 
 The class-to-attribute derivation is closed:
 
@@ -988,7 +991,7 @@ registry row, runtime ABI fingerprint input, base/maximum export entry, and sour
 reuse activated atomically. It increased the unkeyed/base/maximum counts by one and the keyed count
 by zero: the exact then-current keyed/base/maximum counts were 330/348/356. It reused an existing
 shape, so A123 remained the next unused active shape until the later `pkg.csv` implementation below.
-The current unkeyed count is eighteen, thirteen of which
+The current unkeyed count is twenty, fifteen of which
 are source-reachable. Both prerequisite hardenings and the new row are active with the `pkg.kv`
 consumer.
 Exact public consumption, poisoning, and owner matrix: `pkg-design/kv.md`.
@@ -1794,6 +1797,8 @@ Unkeyed native records:
 | PostgreSQL codec | `i64 @align_rt_f64_text_len(double)` | always linked; package-internal compatible extern; effects record above |
 | PostgreSQL codec | `i64 @align_rt_f32_text_write(float, ptr, i64)` | always linked; package-internal compatible extern; effects record above |
 | PostgreSQL codec | `i64 @align_rt_f64_text_write(double, ptr, i64)` | always linked; package-internal compatible extern; effects record above |
+| PostgreSQL codec | `i32 @align_rt_f32_text_read(ptr, i64, ptr)` | always linked; package-internal compatible extern; nearest value of a decimal text, `AL_INVALID` without a store for other text; effects record above |
+| PostgreSQL codec | `i32 @align_rt_f64_text_read(ptr, i64, ptr)` | always linked; package-internal compatible extern; nearest value of a decimal text, `AL_INVALID` without a store for other text; effects record above |
 | pkg.kv TCP configuration | `i32 @align_rt_tcp_conn_set_io_timeout(ptr, i64)` | always linked; package-internal compatible extern; effects record above |
 | allocation probe | `i64 @align_rt_alloc_count()` | only with the explicit `align_runtime/alloc-count` feature; no curated declaration attributes |
 | allocation probe | `i64 @align_rt_free_count()` | only with the explicit `align_runtime/alloc-count` feature; no curated declaration attributes |
@@ -1815,7 +1820,7 @@ and attribute authorities with one typed `RuntimeAbi` row per identity.
 separate total `RuntimeEffects` match owns class, argument memory, per-pointer
 modes and escape, release, fresh-return, divergence, and rt-LTO admission facts.
 Declaration and call lookup consume both records. `key` is `RuntimeAbiId`, either `Keyed(RuntimeKey)` or
-`Unkeyed(UnkeyedRuntimeKey)`. The eighteen base unkeyed records use the same
+`Unkeyed(UnkeyedRuntimeKey)`. The twenty base unkeyed records use the same
 typed-row machinery; only `ReportError` and `ArgsBuild` have a dedicated Align main-wrapper
 declaration policy and yield typed wrapper handles when that wrapper requires
 them. The other sixteen yield no unconditional compiler handle. An exact
@@ -1875,21 +1880,21 @@ Tests compare:
 - all 530 keys, mapped symbols, LLVM declaration types, and derived effects
   against this table through the checked-in
   `crates/align_codegen_llvm/tests/golden/runtime_abi_declarations.txt`;
-- the 548 base native symbols against default-feature `align_runtime` exports,
+- the 550 base native symbols against default-feature `align_runtime` exports,
   plus every actual Rust definition's normalized native return and ordered
   parameter types against the declaration golden, failing on either direction's
   difference through `scripts/test-runtime-abi-exports.sh`;
 - the 555 `alloc-count` and 552 `par-map-probe` native symbols against
   `align_runtime` built with each feature separately, including the eleven exact
   probe signatures above;
-- the 559 maximum native symbols against `align_runtime` built with
+- the 561 maximum native symbols against `align_runtime` built with
   `alloc-count,par-map-probe,task-group-probe`, while proving
   `task-group-probe` adds no unmangled export;
 - rt-LTO off/on attributes for every guarded symbol, with missing,
   declaration-only, wrong-type, internal, private, available-externally, and
   non-C-calling-convention artifact negatives;
-- all 548 identities through the one `RuntimeAbiId`-keyed row iterator and all
-  548 exact registry function types through the production compatibility
+- all 550 identities through the one `RuntimeAbiId`-keyed row iterator and all
+  550 exact registry function types through the production compatibility
   predicate, one return mutation per row, and one mutation of every parameter
   ordinal; source-valid compatible reuse for a keyed builtin and the thirteen
   source-reachable unkeyed rows; explicit `ArgsBuild` exact status/out-pointer source
