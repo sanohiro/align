@@ -49,7 +49,7 @@ fn write_reescaped(buf: &mut BuilderBuf, mut raw: &[u8]) -> Option<()> {
                 // Visit only complete pairs within the same output allowance.
                 let mut span = 2;
                 for &[slash, code] in raw[2..window].as_chunks::<2>().0 {
-                    if slash != b'\\' || json_string::canonical_short_escape(code).is_none() {
+                    if slash != b'\\' || !json_string::json_keeps_escape(code) {
                         break;
                     }
                     span += 2;

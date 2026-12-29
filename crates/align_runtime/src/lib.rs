@@ -8708,13 +8708,27 @@ pub struct DocHandle {
 }
 
 /// Read 4 hex digits of a `\uXXXX` escape starting at `raw[i]`, or `None` if short / non-hex.
+/// The four are one word and no branch is taken on any of them: which of them are letters is
+/// not known before they are read.
+#[inline]
 fn json_hex4(raw: &[u8], i: usize) -> Option<u32> {
-    let bytes = raw.get(i..i + 4)?;
-    let mut v = 0u32;
-    for &b in bytes {
-        v = v * 16 + (b as char).to_digit(16)?;
+    const EACH: u32 = 0x0101_0101;
+    const TOP: u32 = 0x80 * EACH;
+    let word = u32::from_le_bytes(*raw.get(i..)?.first_chunk()?);
+    if word & TOP != 0 {
+        return None;
     }
-    Some(v)
+    // A byte under 0x80 with `0x80 - low` added has its top bit set from `low` on, and with
+    // `0x7f - high` added only above `high`; neither sum reaches the byte beside it.
+    let between = |bytes: u32, low: u32, high: u32| (bytes + (0x80 - low) * EACH) & !(bytes + (0x7f - high) * EACH);
+    let digits = between(word, 0x30, 0x39);
+    let letters = between(word | (0x20 * EACH), 0x61, 0x66);
+    if (digits | letters) & TOP != TOP {
+        return None;
+    }
+    // A letter has the bit of 0x40 and is nine more than its low four bits.
+    let [a, b, c, d] = ((word & (0x0f * EACH)) + 9 * (word >> 6 & EACH)).to_le_bytes();
+    Some(u32::from(a) << 12 | u32::from(b) << 8 | u32::from(c) << 4 | u32::from(d))
 }
 
 /// Validate and emit one node per value, including object keys. No decoded
