@@ -3350,6 +3350,25 @@ impl BuilderBuf {
         self.extend_from_slice(core::slice::from_ref(&byte));
     }
 
+    /// Append `text` between two pieces whose lengths the compiler knows, in one reservation.
+    #[inline]
+    fn append_framed<const A: usize, const B: usize>(&mut self, before: [u8; A], text: &[u8], after: [u8; B], slack: usize) {
+        let Some(total) = text.len().checked_add(A + B) else {
+            panic_abort("builder allocation too large");
+        };
+        if !self.reserve_with_slack(total, slack) {
+            return;
+        }
+        // SAFETY: `total` bytes are free after `len`, and `text` lies outside the builder.
+        unsafe {
+            let start = self.ptr.add(self.len);
+            start.cast::<[u8; A]>().write(before);
+            copy_text(text.as_ptr(), start.add(A), text.len());
+            start.add(A + text.len()).cast::<[u8; B]>().write(after);
+        }
+        self.len += total;
+    }
+
     /// Append a decimal integer. The digits are counted first and written where they stay.
     #[inline]
     fn push_decimal(&mut self, negative: bool, magnitude: u64) {
@@ -3697,11 +3716,8 @@ unsafe fn read_le_uint(ptr: *const u8, w: usize) -> u64 {
 /// # Safety
 /// `base`/`descs` must describe the struct actually encoded; each nested `sub` must be valid.
 unsafe fn json_encode_object(b: &mut Builder, base: *const u8, descs: &[JsonField]) {
-    b.buf.push(b'{');
-    if b.buf.failed_limit() {
-        return;
-    }
-    let mut wrote = false;
+    // What comes before the name of the next field: the brace of the object, then a comma.
+    let mut open = *b"{\"";
     for d in descs {
         if b.buf.failed_limit() {
             break;
@@ -3714,13 +3730,8 @@ unsafe fn json_encode_object(b: &mut Builder, base: *const u8, descs: &[JsonFiel
                 continue;
             }
         }
-        if wrote {
-            b.buf.push(b',');
-        }
-        wrote = true;
-        b.buf.push(b'"');
-        b.buf.extend_from_slice(unsafe { field_name(d) });
-        b.buf.extend_from_slice(b"\":");
+        b.buf.append_framed(open, unsafe { field_name(d) }, *b"\":", 0);
+        open = *b",\"";
         if d.offset < 0 {
             b.buf.extend_from_slice(b"null"); // defensive: a mis-built descriptor
             continue;
@@ -3728,8 +3739,8 @@ unsafe fn json_encode_object(b: &mut Builder, base: *const u8, descs: &[JsonFiel
         let fp = unsafe { base.add(d.offset as usize) };
         unsafe { json_encode_value(b, fp, d, kind) };
     }
-    if b.buf.failed_limit() {
-        return;
+    if open[0] == b'{' {
+        b.buf.push(b'{');
     }
     b.buf.push(b'}');
 }
@@ -3775,11 +3786,7 @@ unsafe fn json_encode_value(b: &mut Builder, fp: *const u8, d: &JsonField, kind:
             }
             let sptr = usize::from_le_bytes(pb) as *const u8;
             let slen = i64::from_le_bytes(lb);
-            b.buf.push(b'"');
-            if slen > 0 && !sptr.is_null() {
-                write_json_str_body(&mut b.buf, unsafe { safe_slice(sptr, slen) });
-            }
-            b.buf.push(b'"');
+            write_json_string(&mut b.buf, unsafe { safe_slice(sptr, slen) });
         }
         4 => {
             if d.sub.is_null() {
@@ -4241,12 +4248,65 @@ pub unsafe extern "C" fn align_rt_builder_write_json_str(b: *mut Builder, ptr: *
     if b.buf.failed_limit() {
         return;
     }
-    b.buf.push(b'"');
-    if len > 0 {
-        let bytes = unsafe { safe_slice(ptr, len) };
-        write_json_str_body(&mut b.buf, bytes);
+    write_json_string(&mut b.buf, unsafe { safe_slice(ptr, len) });
+}
+
+/// Write a JSON string with its quotes. A text without a byte to escape, as nearly every one is,
+/// is one append; another continues from its first block with such a byte.
+#[inline]
+fn write_json_string(buf: &mut BuilderBuf, bytes: &[u8]) {
+    // The AVX2 writer reads twice as much at a time and finds the bytes itself.
+    #[cfg(target_arch = "x86_64")]
+    let clean = if bytes.len() >= JSON_ESCAPE_SIMD_MIN && is_x86_feature_detected!("avx2") { 0 } else { json_clean_blocks(bytes) };
+    #[cfg(not(target_arch = "x86_64"))]
+    let clean = json_clean_blocks(bytes);
+    if clean == bytes.len() {
+        buf.append_framed(*b"\"", bytes, *b"\"", 3);
+        return;
     }
-    b.buf.push(b'"');
+    buf.push(b'"');
+    write_json_str_body(buf, bytes, clean);
+    buf.push(b'"');
+}
+
+/// How many bytes from the beginning hold none to escape: all of them, or whole blocks.
+#[inline]
+fn json_clean_blocks(bytes: &[u8]) -> usize {
+    #[inline(always)]
+    fn clean(block: &[u8; 16]) -> bool {
+        #[cfg(target_arch = "aarch64")]
+        return unsafe { json_escape_map_neon(block.as_ptr()) } == 0;
+        #[cfg(target_arch = "x86_64")]
+        return unsafe { json_escape_mask_sse2(block.as_ptr()) } == 0;
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        return !block.iter().copied().any(json_needs_escape);
+    }
+    /// The first and the last `N` bytes, for a length of `N` to `2 * N`, as one block.
+    #[inline(always)]
+    fn ends<const N: usize>(bytes: &[u8], word: impl Fn([u8; N]) -> u64) -> [u8; 16] {
+        let first = bytes.first_chunk::<N>().map_or(0, |chunk| word(*chunk));
+        let last = bytes.last_chunk::<N>().map_or(0, |chunk| word(*chunk));
+        (u128::from(first) | u128::from(last) << 64).to_le_bytes()
+    }
+    let short = match bytes.len() {
+        0 => return 0,
+        1..=3 => {
+            let any = bytes.iter().copied().any(json_needs_escape);
+            return if any { 0 } else { bytes.len() };
+        }
+        4..=7 => ends::<4>(bytes, |word| u64::from(u32::from_le_bytes(word)) * 0x1_0000_0001),
+        8..=15 => ends::<8>(bytes, u64::from_le_bytes),
+        _ => {
+            let (blocks, _) = bytes.as_chunks::<16>();
+            for (i, block) in blocks.iter().enumerate() {
+                if !clean(block) {
+                    return i * 16;
+                }
+            }
+            return if bytes.last_chunk::<16>().is_some_and(clean) { bytes.len() } else { blocks.len() * 16 };
+        }
+    };
+    if clean(&short) { bytes.len() } else { 0 }
 }
 
 /// The byte needs a JSON escape: `"` (0x22), `\` (0x5C), or any C0 control (`< 0x20`). Every other
@@ -4297,9 +4357,11 @@ const JSON_ESCAPE_SIMD_MIN: usize = 16;
 
 /// Dispatch the JSON-string body writer. On x86-64: AVX2 when present and above the measured
 /// crossover, else the baseline SSE2 path. On aarch64: the baseline NEON path above its measured
-/// crossover. Scalar below the crossover and on other targets.
+/// crossover. Scalar below the crossover and on other targets. The first `clean` bytes hold none to
+/// escape and are not read again by a vector path.
+#[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(unused_variables))]
 #[inline]
-fn write_json_str_body(buf: &mut BuilderBuf, bytes: &[u8]) {
+fn write_json_str_body(buf: &mut BuilderBuf, bytes: &[u8], clean: usize) {
     if buf.failed_limit() {
         return;
     }
@@ -4307,17 +4369,17 @@ fn write_json_str_body(buf: &mut BuilderBuf, bytes: &[u8]) {
     {
         if bytes.len() >= JSON_ESCAPE_SIMD_MIN {
             if is_x86_feature_detected!("avx2") {
-                return unsafe { write_json_str_avx2(buf, bytes) };
+                return unsafe { write_json_str_avx2(buf, bytes, clean) };
             }
             // SSE2 is unconditionally present on x86-64; no feature detection required.
-            return unsafe { write_json_str_sse2(buf, bytes) };
+            return unsafe { write_json_str_sse2(buf, bytes, clean) };
         }
     }
     #[cfg(target_arch = "aarch64")]
     {
         if bytes.len() >= JSON_ESCAPE_SIMD_MIN {
             // NEON is mandatory in the armv8-a base ISA; no feature detection required.
-            return unsafe { write_json_str_neon(buf, bytes) };
+            return unsafe { write_json_str_neon(buf, bytes, clean) };
         }
     }
     write_json_str_scalar(buf, bytes);
@@ -4368,13 +4430,13 @@ unsafe fn json_escape_mask_sse2(block: *const u8) -> u16 {
 /// AVX2 body writer: 32-byte blocks with a bulk clean-run copy, then a scalar tail.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn write_json_str_avx2(buf: &mut BuilderBuf, bytes: &[u8]) {
+unsafe fn write_json_str_avx2(buf: &mut BuilderBuf, bytes: &[u8], clean: usize) {
     let n = bytes.len();
     let ptr = bytes.as_ptr();
     // `start` is the first byte of the current clean run not yet flushed. It advances only at an
     // escape, so a run of all-clean blocks is copied once in bulk — the long-string win.
     let mut start = 0usize;
-    let mut i = 0usize;
+    let mut i = clean;
     while i + 32 <= n {
         if buf.failed_limit() {
             return;
@@ -4400,11 +4462,11 @@ unsafe fn write_json_str_avx2(buf: &mut BuilderBuf, bytes: &[u8]) {
 /// SSE2 body writer: 16-byte blocks with a bulk clean-run copy, then a scalar tail.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse2")]
-unsafe fn write_json_str_sse2(buf: &mut BuilderBuf, bytes: &[u8]) {
+unsafe fn write_json_str_sse2(buf: &mut BuilderBuf, bytes: &[u8], clean: usize) {
     let n = bytes.len();
     let ptr = bytes.as_ptr();
     let mut start = 0usize;
-    let mut i = 0usize;
+    let mut i = clean;
     while i + 16 <= n {
         if buf.failed_limit() {
             return;
@@ -4478,11 +4540,11 @@ unsafe fn json_escape_map_neon(block: *const u8) -> u64 {
 /// x86 body writers; see [`json_escape_map_neon`].
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn write_json_str_neon(buf: &mut BuilderBuf, bytes: &[u8]) {
+unsafe fn write_json_str_neon(buf: &mut BuilderBuf, bytes: &[u8], clean: usize) {
     let n = bytes.len();
     let ptr = bytes.as_ptr();
     let mut start = 0usize;
-    let mut i = 0usize;
+    let mut i = clean;
     while i + 16 <= n {
         if buf.failed_limit() {
             return;
@@ -34603,6 +34665,18 @@ mod tests {
                 cases.push(v);
             }
         }
+        // Every length around the short blocks, with every byte to escape and those next to one in
+        // value at every position.
+        let near = [0x20, b'!', b'#', b'[', b']', 0x7f, 0x80, 0x9f, 0xa0, 0xa2, 0xdc, 0xff];
+        for n in 1..=36usize {
+            for pos in 0..n {
+                for byte in (0..0x20).chain([b'"', b'\\']).chain(near) {
+                    let mut v = vec![b'x'; n];
+                    v[pos] = byte;
+                    cases.push(v);
+                }
+            }
+        }
         // Single-hit-at-every-position sweep for a length that spans several full blocks: the hit
         // must be found at every offset, including exactly on and across the 16/32-byte boundaries.
         for pos in 0..96usize {
@@ -34615,7 +34689,7 @@ mod tests {
 
     #[test]
     fn json_body_growth_leaves_room_for_delimiters_within_limit() {
-        for write in [write_json_str_body as fn(&mut BuilderBuf, &[u8]), write_json_str_scalar] {
+        for write in [(|buf, bytes| write_json_str_body(buf, bytes, 0)) as fn(&mut BuilderBuf, &[u8]), write_json_str_scalar] {
             for len in [15, 16, 32, 63, 1024] {
                 let body = vec![b'a'; len];
                 let suffix = b"\"}]}";
@@ -34677,14 +34751,14 @@ mod tests {
             #[cfg(target_arch = "x86_64")]
             {
                 assert_eq!(
-                    json_body_encode(|b, x| unsafe { write_json_str_sse2(b, x) }, s),
+                    json_body_encode(|b, x| unsafe { write_json_str_sse2(b, x, 0) }, s),
                     want,
                     "sse2 mismatch (len {})",
                     s.len()
                 );
                 if is_x86_feature_detected!("avx2") {
                     assert_eq!(
-                        json_body_encode(|b, x| unsafe { write_json_str_avx2(b, x) }, s),
+                        json_body_encode(|b, x| unsafe { write_json_str_avx2(b, x, 0) }, s),
                         want,
                         "avx2 mismatch (len {})",
                         s.len()
@@ -34694,7 +34768,7 @@ mod tests {
             #[cfg(target_arch = "aarch64")]
             {
                 assert_eq!(
-                    json_body_encode(|b, x| unsafe { write_json_str_neon(b, x) }, s),
+                    json_body_encode(|b, x| unsafe { write_json_str_neon(b, x, 0) }, s),
                     want,
                     "neon mismatch (len {})",
                     s.len()
@@ -34735,7 +34809,7 @@ mod tests {
             buf.push(b'"');
             if !s.is_empty() {
                 if simd {
-                    write_json_str_body(buf, s);
+                    write_json_str_body(buf, s, 0);
                 } else {
                     write_json_str_scalar(buf, s);
                 }
@@ -34782,7 +34856,7 @@ mod tests {
                     buf.push(b'"');
                     if !data.is_empty() {
                         if simd {
-                            unsafe { write_json_str_avx2(buf, data) };
+                            unsafe { write_json_str_avx2(buf, data, 0) };
                         } else {
                             write_json_str_scalar(buf, data);
                         }
@@ -34830,7 +34904,7 @@ mod tests {
                     buf.push(b'"');
                     if !data.is_empty() {
                         if simd {
-                            unsafe { write_json_str_neon(buf, data) };
+                            unsafe { write_json_str_neon(buf, data, 0) };
                         } else {
                             write_json_str_scalar(buf, data);
                         }

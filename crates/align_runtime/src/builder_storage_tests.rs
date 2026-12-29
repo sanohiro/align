@@ -3,11 +3,17 @@ use super::*;
 
 const STORAGE: usize = 96;
 const GUARD: usize = 32;
+/// Storage for the texts which hold a name twice.
+const WIDE: usize = 320;
 const FILL: u8 = 0xa5;
 
 /// A header, its storage and bytes after them which nothing may write.
 #[repr(align(16))]
 struct Block([u8; 64 + STORAGE + GUARD]);
+
+/// The same with [`WIDE`] storage.
+#[repr(align(16))]
+struct Wide([u8; 64 + WIDE + GUARD]);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
@@ -383,5 +389,77 @@ fn builder_copies_a_piece_of_every_length() {
                 }
             }
         }
+    }
+}
+
+/// Plan 422: a string without a byte to escape and the name of a field are written with what is
+/// around them in one step, which begins and ends inside the room they need.
+#[test]
+fn builder_frames_text_of_every_length() {
+    let text: Vec<u8> = (0..150_u8).map(|i| b'A' + i % 26).collect();
+    let size = |n: usize| i64::try_from(n).unwrap_or(0);
+    let value = [7_i64, -8];
+    for len in 0..=140 {
+        let text = &text[..len];
+        let string = [b"\"", text, b"\""].concat();
+        let name = std::str::from_utf8(text).unwrap_or_default();
+        let object = format!("{{\"{name}\":7,\"{name}\":-8}}").into_bytes();
+        let field = |offset| JsonField { name_ptr: text.as_ptr(), name_len: size(len), tag: 8 | 1 << 16, offset, sub: core::ptr::null(), opt_tag: -1 };
+        let fields = [field(0), field(8)];
+        for (expected, write) in [
+            (&string, Box::new(|b| unsafe { align_rt_builder_write_json_str(b, text.as_ptr(), size(len)) }) as Box<dyn Fn(*mut Builder)>),
+            (&object, Box::new(|b| unsafe { align_rt_json_encode_object(b, value.as_ptr().cast(), fields.as_ptr(), 2) })),
+        ] {
+            for less in 0..=3 {
+                let storage = expected.len().saturating_sub(less);
+                let mut block = Box::new(Wide([FILL; 64 + WIDE + GUARD]));
+                let b = unsafe { align_rt_builder_init_stack(block.0.as_mut_ptr(), core::ptr::null_mut(), 0, size(storage)) };
+                write(b);
+                assert_eq!(unsafe { (*b).buf.as_slice() }, expected, "{len} less {less}");
+                assert_eq!(unsafe { (*b).buf.borrowed }, storage == expected.len(), "{len} less {less}");
+                assert!(block.0[64 + storage..].iter().all(|&byte| byte == FILL), "{len} less {less}: wrote after its room");
+                unsafe { align_rt_builder_free_stack(b) };
+            }
+            // Under a limit the last byte short of the text is a failure, and what is there stays.
+            for limit in [expected.len(), expected.len() - 1] {
+                let mut block = Box::new(Wide([FILL; 64 + WIDE + GUARD]));
+                let b = unsafe { align_rt_json_builder_init(block.0.as_mut_ptr(), 1, size(limit), size(WIDE)) };
+                write(b);
+                let written = unsafe { (*b).buf.as_slice().to_vec() };
+                assert_eq!(unsafe { (*b).buf.failed_limit() }, limit < expected.len(), "{len} under {limit}");
+                assert!(expected.starts_with(&written) && (limit < expected.len()) == (written.len() < expected.len()), "{len} under {limit}");
+                assert!(block.0[64 + limit..].iter().all(|&byte| byte == FILL), "{len} under {limit}: wrote after its limit");
+                unsafe { align_rt_builder_free_stack(b) };
+            }
+        }
+    }
+}
+
+/// Plan 422: the brace of an object comes with its first written field, or alone.
+#[test]
+fn json_object_opens_with_the_first_field_it_writes() {
+    let field = |name: &'static [u8], opt_tag, offset| JsonField {
+        name_ptr: name.as_ptr(),
+        name_len: i64::try_from(name.len()).unwrap_or(0),
+        tag: 8 | 1 << 16,
+        offset,
+        sub: core::ptr::null(),
+        opt_tag,
+    };
+    let fields = [field(b"a", 0, 8), field(b"b", 16, 24), field(b"c", -1, 32)];
+    for (count, present, expected) in [
+        (0, [1, 1], "{}"),
+        (1, [0, 1], "{}"),
+        (1, [1, 0], "{\"a\":5}"),
+        (2, [0, 0], "{}"),
+        (2, [0, 1], "{\"b\":-6}"),
+        (3, [0, 0], "{\"c\":7}"),
+        (3, [1, 0], "{\"a\":5,\"c\":7}"),
+        (3, [1, 1], "{\"a\":5,\"b\":-6,\"c\":7}"),
+    ] {
+        let row = [present[0], 5_i64, present[1], -6, 7];
+        let mut b = builder_value(core::ptr::null_mut(), 0);
+        unsafe { align_rt_json_encode_object(&mut b, row.as_ptr().cast(), fields.as_ptr(), count) };
+        assert_eq!(b.buf.as_slice(), expected.as_bytes(), "{count} {present:?}");
     }
 }
