@@ -1,4 +1,4 @@
-use super::{align_rt_alloc_size_fail, safe_len, soa_column_start, validate_utf8, AlignStr, Arena};
+use super::{align_rt_alloc_size_fail, eight_decimal_digits, json_number, safe_len, soa_column_start, validate_utf8, AlignStr, Arena};
 use align_hash::{wyhash, WyHashStream};
 use core::{mem, ptr, slice, str};
 
@@ -175,27 +175,45 @@ struct Parser<'a> {
     eol: i32,
 }
 
-// Scan the first 16 bytes directly, then use the existing CPU-portable search for longer runs.
-fn next_quote(input: &[u8]) -> Option<usize> {
-    const PREFIX: usize = 16;
-    let head = input.len().min(PREFIX);
-    for (index, &byte) in input[..head].iter().enumerate() {
-        if byte == b'"' { return Some(index); }
+/// The first byte equal to one of `needles`, and how many bytes were searched. The search covers the
+/// first 32 bytes a word at a time, or every byte of a shorter input.
+#[inline(always)]
+fn find_near<const N: usize>(input: &[u8], needles: [u8; N]) -> (Option<usize>, usize) {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    let mut searched = 0;
+    while searched < 32 && let Some(block) = input[searched..].first_chunk::<8>() {
+        let word = u64::from_le_bytes(*block);
+        // A borrow can only mark bytes above an equal one, so the lowest mark is always exact.
+        let marks = needles.iter().fold(0, |marks, &needle| {
+            let different = word ^ (ONES * u64::from(needle));
+            marks | (different.wrapping_sub(ONES) & !different)
+        }) & (ONES << 7);
+        if marks != 0 {
+            let index = usize::try_from(marks.trailing_zeros() / 8).unwrap_or(0);
+            return (Some(searched + index), searched);
+        }
+        searched += block.len();
     }
-    if input.len() <= PREFIX { return None; }
-    memchr::memchr(b'"', &input[PREFIX..]).map(|index| PREFIX + index)
+    if searched == 32 {
+        return (None, searched);
+    }
+    let found = input[searched..].iter().position(|byte| needles.contains(byte));
+    (found.map(|index| searched + index), input.len())
+}
+
+fn next_quote(input: &[u8]) -> Option<usize> {
+    let (found, searched) = find_near(input, [b'"']);
+    found.or_else(|| memchr::memchr(b'"', &input[searched..]).map(|index| searched + index))
 }
 
 // Inline short-field discovery; share the bulk loop across parser instantiations.
 #[inline(always)]
 fn next_unquoted_boundary(input: &[u8]) -> Option<usize> {
-    const PREFIX: usize = 16;
-    let head = input.len().min(PREFIX);
-    for (index, &byte) in input[..head].iter().enumerate() {
-        if matches!(byte, b',' | b'\r' | b'\n' | b'"') { return Some(index); }
+    let (found, searched) = find_near(input, [b',', b'\r', b'\n', b'"']);
+    if found.is_some() || searched == input.len() {
+        return found;
     }
-    if input.len() <= PREFIX { return None; }
-    unquoted_boundary_tail(&input[PREFIX..]).map(|index| PREFIX + index)
+    unquoted_boundary_tail(&input[searched..]).map(|index| searched + index)
 }
 
 #[inline(never)]
@@ -329,6 +347,11 @@ fn header_slot(hash: u64) -> usize {
     usize::try_from(hash & mask).unwrap_or_else(|_| align_rt_alloc_size_fail())
 }
 
+/// The descriptor of a physical column, if the target has one.
+fn selected_field(selected: &[u16; HEADER_CAP], ordinal: usize) -> Option<usize> {
+    usize::from(*selected.get(ordinal)?).checked_sub(1)
+}
+
 fn source_identifier(bytes: &[u8]) -> bool {
     let Some((&first, rest)) = bytes.split_first() else { return false };
     if !(first == b'_' || first.is_ascii_alphabetic())
@@ -368,51 +391,77 @@ fn decoded_ascii(cell: Cell, src: &[u8]) -> Option<&[u8]> {
     (!cell.escaped).then(|| &src[cell.start..cell.end])
 }
 
-fn decimal_shape(bytes: &[u8], float: bool) -> bool {
-    if bytes.is_empty() { return false; }
-    let mut p = usize::from(bytes[0] == b'-');
-    let int_start = p;
-    while p < bytes.len() && bytes[p].is_ascii_digit() { p += 1; }
-    if p == int_start { return false; }
-    if float && p < bytes.len() && bytes[p] == b'.' {
-        p += 1;
-        let frac = p;
-        while p < bytes.len() && bytes[p].is_ascii_digit() { p += 1; }
-        if p == frac { return false; }
+/// `-?[0-9]+(.[0-9]+)?([eE][+-]?[0-9]+)?`. Every such text has a value: conversion rounds overflow to
+/// infinity.
+fn float_shape(bytes: &[u8]) -> bool {
+    // Consume a nonempty run of digits.
+    fn digits(bytes: &[u8]) -> Option<&[u8]> {
+        let end = bytes.iter().position(|byte| !byte.is_ascii_digit()).unwrap_or(bytes.len());
+        (end > 0).then(|| &bytes[end..])
     }
-    if float && p < bytes.len() && matches!(bytes[p], b'e' | b'E') {
-        p += 1;
-        if p < bytes.len() && matches!(bytes[p], b'+' | b'-') { p += 1; }
-        let exp = p;
-        while p < bytes.len() && bytes[p].is_ascii_digit() { p += 1; }
-        if p == exp { return false; }
-    }
-    p == bytes.len()
+    let shape = || {
+        let mut rest = digits(bytes.strip_prefix(b"-").unwrap_or(bytes))?;
+        if let Some(fraction) = rest.strip_prefix(b".") {
+            rest = digits(fraction)?;
+        }
+        if let [b'e' | b'E', exponent @ ..] = rest {
+            rest = digits(match exponent { [b'+' | b'-', digits @ ..] => digits, _ => exponent })?;
+        }
+        Some(rest.is_empty())
+    };
+    shape() == Some(true)
 }
 
+/// The value of a nonempty run of ASCII digits, or `None` for another byte or a value above `u64`.
+/// Lengths vary from cell to cell, so a short group is widened instead of read by digit.
+fn parse_digits(mut digits: &[u8]) -> Option<u64> {
+    const SCALES: [u64; 8] = [1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000];
+    if digits.is_empty() { return None; }
+    if digits.len() > 19 {
+        let first = digits.iter().position(|&byte| byte != b'0').unwrap_or(digits.len());
+        digits = &digits[first..];
+    }
+    // Every 19-digit magnitude fits u64. Only a twentieth digit can overflow.
+    let (digits, last) = match digits.split_at_checked(19) {
+        Some((digits, &[last])) if last.is_ascii_digit() => (digits, Some(last)),
+        Some((_, [_, ..])) => return None,
+        _ => (digits, None),
+    };
+    let mut value = 0u64;
+    let (groups, tail) = digits.as_chunks::<8>();
+    for &group in groups {
+        value = value * 100_000_000 + eight_decimal_digits(group)?;
+    }
+    if !tail.is_empty() {
+        let word = match (tail.first_chunk::<4>(), tail.last_chunk::<4>()) {
+            // Both halves hold the same bytes where they overlap.
+            (Some(first), Some(last)) => {
+                u64::from(u32::from_le_bytes(*first)) | u64::from(u32::from_le_bytes(*last)) << (8 * (tail.len() - 4))
+            }
+            _ => tail.iter().rev().fold(0, |word, &byte| word << 8 | u64::from(byte)),
+        };
+        let missing = 8 * (8 - tail.len());
+        let group = word << missing | 0x3030_3030_3030_3030 >> (64 - missing);
+        value = value * SCALES[tail.len()] + eight_decimal_digits(group.to_le_bytes())?;
+    }
+    match last {
+        Some(last) => value.checked_mul(10)?.checked_add(u64::from(last - b'0')),
+        None => Some(value),
+    }
+}
+
+/// The bits of an integer in the low `width` bytes.
 fn parse_integer(bytes: &[u8], signed: bool, width: usize) -> Option<u64> {
-    if !decimal_shape(bytes, false) { return None; }
-    let negative = bytes[0] == b'-';
-    if negative && !signed { return None; }
-    let start = usize::from(bytes[0] == b'-');
-    let mut magnitude = 0u128;
-    for &b in &bytes[start..] {
-        magnitude = magnitude.checked_mul(10)?.checked_add(u128::from(b - b'0'))?;
-    }
-    let bits = width * 8;
-    if signed {
-        let max = (1u128 << (bits - 1)) - 1;
-        if negative {
-            if magnitude > max + 1 { return None; }
-            let value = (0u128.wrapping_sub(magnitude)) & ((1u128 << bits) - 1);
-            u64::try_from(value).ok()
-        } else {
-            (magnitude <= max).then(|| u64::try_from(magnitude).ok()).flatten()
-        }
-    } else {
-        let max = (1u128 << bits) - 1;
-        (magnitude <= max).then(|| u64::try_from(magnitude).ok()).flatten()
-    }
+    let digits = bytes.strip_prefix(b"-").filter(|_| signed);
+    let magnitude = parse_digits(digits.unwrap_or(bytes))?;
+    let mask = u64::MAX >> (64 - width * 8);
+    let limit = match (signed, digits) {
+        (false, _) => mask,
+        (true, None) => mask >> 1,
+        (true, Some(_)) => (mask >> 1) + 1,
+    };
+    let value = if digits.is_some() { magnitude.wrapping_neg() } else { magnitude };
+    (magnitude <= limit).then_some(value & mask)
 }
 
 fn validate_cell(cell: Cell, src: &[u8], field: &CsvField) -> bool {
@@ -425,7 +474,7 @@ fn validate_cell(cell: Cell, src: &[u8], field: &CsvField) -> bool {
     match kind {
         KIND_INT => parse_integer(bytes, signed, width).is_some(),
         KIND_BOOL => matches!(bytes, b"true" | b"false"),
-        KIND_FLOAT => decimal_shape(bytes, true) && str::from_utf8(bytes).ok().and_then(|s| match width { 4 => s.parse::<f32>().ok().map(|_| ()), 8 => s.parse::<f64>().ok().map(|_| ()), _ => None }).is_some(),
+        KIND_FLOAT => float_shape(bytes),
         KIND_STR => true,
         KIND_CHAR => str::from_utf8(bytes).ok().and_then(|s| { let mut chars = s.chars(); let one = chars.next()?; chars.next().is_none().then_some(one) }).is_some(),
         _ => false,
@@ -447,10 +496,10 @@ unsafe fn write_cell(cell: Cell, src: &[u8], field: &CsvField, dst: *mut u8, tex
         }
         KIND_BOOL => unsafe { *dst = u8::from(decoded_ascii(cell, src)? == b"true") },
         KIND_FLOAT => {
-            let s = str::from_utf8(decoded_ascii(cell, src)?).ok()?;
+            let bytes = decoded_ascii(cell, src)?;
             match width {
-                4 => unsafe { ptr::write_unaligned(dst.cast::<f32>(), s.parse().ok()?) },
-                8 => unsafe { ptr::write_unaligned(dst.cast::<f64>(), s.parse().ok()?) },
+                4 => unsafe { ptr::write_unaligned(dst.cast::<f32>(), json_number::rounded(bytes)) },
+                8 => unsafe { ptr::write_unaligned(dst.cast::<f64>(), json_number::rounded(bytes)) },
                 _ => return None,
             }
         }
@@ -540,33 +589,37 @@ pub unsafe extern "C" fn align_rt_csv_decode_soa_v1(
     let src = if input_len == 0 { &[][..] } else { unsafe { slice::from_raw_parts(input, input_len) } };
     if !validate_utf8(src) { return STATUS_BAD_ABI; }
 
-    let mut physical = [Cell::default(); HEADER_CAP];
-    let mut hashes = [0u64; HEADER_CAP];
-    let mut header_table = [0usize; HEADER_TABLE_CAP];
-    let mut selected = [usize::MAX; HEADER_CAP];
+    // Only the entries of present columns are initialized. The tables hold a number plus one, which
+    // fits because it is at most `HEADER_CAP`; zero is a free entry.
+    let mut physical = [const { mem::MaybeUninit::<Cell>::uninit() }; HEADER_CAP];
+    let mut hashes = [const { mem::MaybeUninit::<u64>::uninit() }; HEADER_CAP];
+    let mut header_table = [0u16; HEADER_TABLE_CAP];
+    let mut selected = [0u16; HEADER_CAP];
     let mut parser = Parser::new(src, line_ending);
     let mut header_count = 0usize;
     if header == HEADER_PRESENT {
         header_count = match parser.record(Some((HEADER_CAP, STATUS_LIMIT)), |ordinal, cell| {
-            physical[ordinal] = cell;
+            physical[ordinal].write(cell);
             Ok(())
         }) {
             Ok(Some(n)) => n,
             Ok(None) => return STATUS_INVALID,
             Err(e) => return e,
         };
+        // SAFETY: a successful record visits the ordinals below its column count in order.
+        let physical = unsafe { physical[..header_count].assume_init_ref() };
         for i in 0..header_count {
             if physical[i].decoded_len(src) == Some(0) { return STATUS_INVALID; }
-            hashes[i] = match physical[i].hash(src) { Some(h) => h, None => return STATUS_INVALID };
-            let mut slot = header_slot(hashes[i]);
+            let hash = match physical[i].hash(src) { Some(h) => h, None => return STATUS_INVALID };
+            hashes[i].write(hash);
+            let mut slot = header_slot(hash);
             loop {
-                let stored = header_table[slot];
-                if stored == 0 {
-                    header_table[slot] = i + 1;
+                let Some(prior) = usize::from(header_table[slot]).checked_sub(1) else {
+                    header_table[slot] = u16::try_from(i + 1).unwrap_or_else(|_| align_rt_alloc_size_fail());
                     break;
-                }
-                let prior = stored - 1;
-                if hashes[i] == hashes[prior] {
+                };
+                // SAFETY: the table holds only ordinals whose hash was written before.
+                if hash == unsafe { hashes[prior].assume_init() } {
                     #[cfg(test)]
                     probe_update(|probe| probe.header_comparisons += 1);
                     if physical[i].equals_cell(src, physical[prior]) {
@@ -581,12 +634,11 @@ pub unsafe extern "C" fn align_rt_csv_decode_soa_v1(
             let name = match descriptor_name(field) { Ok(v) => v, Err(e) => return e };
             let mut slot = header_slot(field.name_hash);
             let found = loop {
-                let stored = header_table[slot];
-                if stored == 0 {
+                let Some(candidate) = usize::from(header_table[slot]).checked_sub(1) else {
                     break None;
-                }
-                let candidate = stored - 1;
-                if hashes[candidate] == field.name_hash {
+                };
+                // SAFETY: the table holds only ordinals whose hash was written before.
+                if unsafe { hashes[candidate].assume_init() } == field.name_hash {
                     #[cfg(test)]
                     probe_update(|probe| probe.header_comparisons += 1);
                     if physical[candidate].equals(src, name) {
@@ -598,7 +650,7 @@ pub unsafe extern "C" fn align_rt_csv_decode_soa_v1(
             let Some(found) = found else {
                 return STATUS_INVALID;
             };
-            selected[found] = field_index;
+            selected[found] = u16::try_from(field_index + 1).unwrap_or_else(|_| align_rt_alloc_size_fail());
         }
     }
 
@@ -613,7 +665,7 @@ pub unsafe extern "C" fn align_rt_csv_decode_soa_v1(
                 if field_shape(field.tag).is_some_and(|(kind, _, _)| kind == KIND_STR) && cell.escaped {
                     normalized = normalized.checked_add(cell.decoded_len(src).ok_or(STATUS_INVALID)?).ok_or(STATUS_LIMIT)?;
                 }
-            } else if let Some(&field_index) = selected.get(ordinal).filter(|index| **index != usize::MAX) {
+            } else if let Some(field_index) = selected_field(&selected, ordinal) {
                 let field = &fields[field_index];
                 if !validate_cell(cell, src, field) { return Err(STATUS_INVALID); }
                 if field_shape(field.tag).is_some_and(|(kind, _, _)| kind == KIND_STR) && cell.escaped {
@@ -652,7 +704,7 @@ pub unsafe extern "C" fn align_rt_csv_decode_soa_v1(
         let mut absent_off = 0usize;
         let result = fill.record(None, |ordinal, cell| {
             let field_index = if header == HEADER_ABSENT { ordinal } else {
-                match selected.get(ordinal).copied().filter(|index| *index != usize::MAX) { Some(i) => i, None => return Ok(()) }
+                match selected_field(&selected, ordinal) { Some(i) => i, None => return Ok(()) }
             };
             let field = &fields[field_index];
             let width = field_width(field.tag).ok_or(STATUS_BAD_ABI)?;
@@ -719,6 +771,104 @@ mod tests {
     fn reset_probe() { PROBE.with(|probe| probe.set(Probe::default())) }
     fn probe() -> Probe { PROBE.with(std::cell::Cell::get) }
 
+    fn reference_shape(bytes: &[u8], float: bool) -> bool {
+        if bytes.is_empty() { return false; }
+        let mut p = usize::from(bytes[0] == b'-');
+        let int_start = p;
+        while p < bytes.len() && bytes[p].is_ascii_digit() { p += 1; }
+        if p == int_start { return false; }
+        if float && p < bytes.len() && bytes[p] == b'.' {
+            p += 1;
+            let frac = p;
+            while p < bytes.len() && bytes[p].is_ascii_digit() { p += 1; }
+            if p == frac { return false; }
+        }
+        if float && p < bytes.len() && matches!(bytes[p], b'e' | b'E') {
+            p += 1;
+            if p < bytes.len() && matches!(bytes[p], b'+' | b'-') { p += 1; }
+            let exp = p;
+            while p < bytes.len() && bytes[p].is_ascii_digit() { p += 1; }
+            if p == exp { return false; }
+        }
+        p == bytes.len()
+    }
+
+    fn reference_integer(bytes: &[u8], signed: bool, width: usize) -> Option<u64> {
+        if !reference_shape(bytes, false) { return None; }
+        let negative = bytes[0] == b'-';
+        if negative && !signed { return None; }
+        let start = usize::from(bytes[0] == b'-');
+        let mut magnitude = 0u128;
+        for &b in &bytes[start..] {
+            magnitude = magnitude.checked_mul(10)?.checked_add(u128::from(b - b'0'))?;
+        }
+        let bits = width * 8;
+        if signed {
+            let max = (1u128 << (bits - 1)) - 1;
+            if negative {
+                if magnitude > max + 1 { return None; }
+                let value = (0u128.wrapping_sub(magnitude)) & ((1u128 << bits) - 1);
+                u64::try_from(value).ok()
+            } else {
+                (magnitude <= max).then(|| u64::try_from(magnitude).ok()).flatten()
+            }
+        } else {
+            let max = (1u128 << bits) - 1;
+            (magnitude <= max).then(|| u64::try_from(magnitude).ok()).flatten()
+        }
+    }
+
+    #[test]
+    fn numeric_cells_match_the_scalar_grammar_and_ranges() {
+        fn check(text: &[u8]) {
+            for width in [1, 2, 4, 8] {
+                for signed in [false, true] {
+                    assert_eq!(parse_integer(text, signed, width), reference_integer(text, signed, width),
+                        "{:?} {signed} {width}", text.escape_ascii().to_string());
+                }
+            }
+            assert_eq!(float_shape(text), reference_shape(text, true), "{:?}", text.escape_ascii().to_string());
+            if float_shape(text) {
+                let text = str::from_utf8(text).unwrap();
+                assert_eq!(json_number::rounded::<f64>(text.as_bytes()).to_bits(), text.parse::<f64>().unwrap().to_bits(), "{text}");
+                assert_eq!(json_number::rounded::<f32>(text.as_bytes()).to_bits(), text.parse::<f32>().unwrap().to_bits(), "{text}");
+            }
+        }
+        const ALPHABET: [u8; 8] = *b"-+.eE07:";
+        for length in 0..=6 {
+            for mut code in 0..8usize.pow(length) {
+                let mut text = vec![0; usize::try_from(length).unwrap()];
+                for byte in &mut text {
+                    *byte = ALPHABET[code % 8];
+                    code /= 8;
+                }
+                check(&text);
+            }
+        }
+        for power in 0..=64 {
+            for offset in -2i128..=2 {
+                let value = (1i128 << power) + offset;
+                for zeros in ["", "0", "0000000", "0000000000000000000000"] {
+                    check(format!("{zeros}{value}").as_bytes());
+                    check(format!("-{zeros}{value}").as_bytes());
+                }
+            }
+        }
+        // One other byte at each place of each length, with neighbours of the digits and high bytes.
+        for length in 1..=22 {
+            for position in 0..length {
+                for byte in [b'/', b':', b' ', 0, 0x80, 0xb0, 0xff] {
+                    let mut text = vec![b'1'; length];
+                    text[position] = byte;
+                    check(&text);
+                }
+            }
+        }
+        for text in ["1e400", "-1e400", "007.50", "-0.0", "1e-400", "00000000000000000000001.5e3", "340282350000000000000000000000000000001"] {
+            check(text.as_bytes());
+        }
+    }
+
     #[test]
     fn quote_search_matches_scalar_offsets() {
         // Bytes other than a quote are all field data here, including separators and NUL.
@@ -733,7 +883,7 @@ mod tests {
                 assert_eq!(next_quote(&input), input.iter().position(|&byte| byte == b'"'), "{input:?}");
             }
         }
-        for length in [15, 16, 17, 31, 32, 33, 63, 64, 65, 255, 65536] {
+        for length in [7, 8, 9, 15, 16, 17, 31, 32, 33, 39, 40, 63, 64, 65, 255, 65536] {
             let mut input = vec![b'x'; length];
             assert_eq!(next_quote(&input), None);
             for offset in [0, 1, length / 2, length - 1] {

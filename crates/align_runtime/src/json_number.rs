@@ -114,26 +114,22 @@ impl DecimalDigits for [u8] {
     }
 }
 
+/// The nearest value of a decimal text whose grammar the caller has checked. Leading zeros are
+/// allowed. A magnitude above the finite range gives an infinity.
+#[inline]
+pub(super) fn rounded<F: Float + core::ops::Neg<Output = F>>(text: &[u8]) -> F {
+    match text.strip_prefix(b"-") {
+        Some(positive) => -magnitude::<F>(positive),
+        None => magnitude(text),
+    }
+}
+
 pub(super) fn f32(text: &[u8]) -> Option<f32> {
-    let positive = text.strip_prefix(b"-").unwrap_or(text);
-    let value = magnitude::<f32>(positive);
-    let value = if text.starts_with(b"-") {
-        -value
-    } else {
-        value
-    };
-    value.is_finite().then_some(value)
+    Some(rounded(text)).filter(|value: &f32| value.is_finite())
 }
 
 pub(super) fn f64(text: &[u8]) -> Option<f64> {
-    let positive = text.strip_prefix(b"-").unwrap_or(text);
-    let value = magnitude::<f64>(positive);
-    let value = if text.starts_with(b"-") {
-        -value
-    } else {
-        value
-    };
-    value.is_finite().then_some(value)
+    Some(rounded(text)).filter(|value: &f64| value.is_finite())
 }
 
 #[cfg(test)]
