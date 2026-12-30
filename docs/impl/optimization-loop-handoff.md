@@ -218,7 +218,7 @@ iteration, after a context rollover as well.
 
 **State: the third condition holds for the compiler.** After plan 452 its profile has no single cause
 of 10 % outside the replay, which [waits for the owner](#waiting-for-an-owner-decision). For plan 453
-Glaze and yyjson were read; it gained 5 to 27 % on its target. Nothing was rejected since. Read the
+Glaze and yyjson were read; it gained 5 to 27 % on its target. One trial was rejected since. Read the
 sources before the next candidate in the compiler. One in the runtime may be chosen from a profile.
 
 ## Next candidates
@@ -229,7 +229,6 @@ them.
 
 | Candidate | Where | Evidence |
 | --- | --- | --- |
-| The width of a field checked once for an array. It is checked for every value today | `field_width` in the readers of rows and of numbers. Set `json-records` | A few checks for each value of a row of about 31 ns |
 | Columns of `pkg.csv` without zeroing | `align_rt_csv_decode_soa_v1` takes them from `alloc_zeroed` and writes every value. Set `csv` | About 2 % of a table of integers |
 | A float of a record in one step with its name | `json_encode_object`, plan 453. Set `json-encode-records` | One look for room, about 2 ns for each float. The fast writer of floats asks for its own room |
 | All short fields of a record after one look for room, as Glaze does | The same. The sum needs a walk over the descriptors for each list, or a field of the ABI | One look for each field, under 1 ns |
@@ -275,6 +274,7 @@ decision. These would be tempting again.
 | `freeze` for each scalar of a payload (after 448) | Machine code 0 to +0.6 %. The backend removes what the IR seems to do |
 | No inlining of functions with a large result behind a pointer (after 449), to keep their copies out of the callers | align-pipeline: machine code +6 %, work of the compiler +2 %. align-llm -0.3 % and -1.8 %. The many loads and stores of the IR come from SROA and mostly vanish in the backend |
 | The number of digits from a table instead of a multiplication (after 445) | Mixed lengths up to +25 % |
+| The width and the place of a field checked once for an array of records (after 453). The checks were left out altogether, for the most which could be gained | Set `json-records`: 2 to 5 % less in most cases, 12 % for records of many fields, columns 6 % more. What a check once for each array leaves of that is less |
 | Fewer than eight digits of `str.parse_i64` as one word (386) | Slower for lengths which repeat. `pkg.csv` has it, because the lengths of its cells differ |
 | Merge, builder read and task lock variants ([352](352-stable-merge-trials.md), [353](353-builder-read-address.md), [370](370-task-completion-lock.md)) | Noise, or slower in the caller |
 
