@@ -254,7 +254,7 @@ tooling only. Count *inserted* replacements separately from literal valid U+FFFD
 [Unicode substitution definition](https://www.unicode.org/versions/Unicode16.0.0/core-spec/chapter-3/)
 owns the algorithm; the frozen CPython consumer pins interoperability.
 
-SHA-1 reuses `crypto_digest(c"SHA1", 20, ...)` and EVP_Q_digest, including the
+SHA-1 reuses `crypto_digest` with its algorithm and 20 bytes, including the
 exact provider-failure abort and returned-length assertion. No handwritten SHA
 engine, provider fallback or new dependency. Keep capability-driven libcrypto
 linking. RFC 3174 empty/abc/long vectors, binary/NUL input and 55/56/63/64/65-byte

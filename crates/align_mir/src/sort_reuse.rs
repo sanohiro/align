@@ -3,7 +3,7 @@
 use super::{Slot, Ty, donation_scalar_bytes, hir};
 use align_sema::BodyEvent;
 use hir::{ExprKind as E, Stmt as S};
-use std::collections::{HashMap, HashSet};
+use align_hash::{HashMap, HashSet};
 
 /// A parameter read has no effects and preserves the entire payload, including float bits.
 /// Never infer identity from a function name, a signature or an unavailable body.
@@ -47,7 +47,7 @@ fn direct_sort_source(expr: &hir::Expr) -> Option<Slot> {
 /// A builder may also be used as the receiver of nonescaping push/append/len operations.
 /// Only consider functions that actually have a scalar builder and a named array.
 pub(super) fn single_use_sources(f: &hir::Fn) -> HashSet<Slot> {
-    let mut sources = HashSet::new();
+    let mut sources = HashSet::default();
     if !f.locals.iter().any(|l| matches!(l.ty, Ty::ArrayBuilder(_)))
         || !f
             .locals
@@ -112,8 +112,8 @@ pub(super) fn single_use_sources(f: &hir::Fn) -> HashSet<Slot> {
     // parameters or builder reassignments can supply the source. The lowering site
     // additionally checks the innermost iteration owner and excludes arenas.
     for block in blocks {
-        let mut builders = HashMap::new();
-        let mut frozen = HashMap::new();
+        let mut builders = HashMap::default();
+        let mut frozen = HashMap::default();
         for stmt in &block.stmts {
             let S::Let { local, init } = stmt else {
                 continue;

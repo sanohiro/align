@@ -346,20 +346,24 @@ return, purity or memory attributes.
 | `JsonBuilderWriteF32` | `void align_rt_json_builder_write_f32(ptr header, f32 value)` | A129 | On active builder, nonfinite marks sticky Invalid; finite uses source-width spelling. Already failed is a no-op. |
 | `JsonBuilderWriteF64` | `void align_rt_json_builder_write_f64(ptr header, f64 value)` | A130 | Same at binary64. |
 
+[Plan 417](417-template-text-on-the-stack.md) adds a fourth argument to
+`align_rt_json_builder_init`, the bytes of storage after the header, in which the text
+begins; a builder with storage allocates nothing until it outgrows it.
+
 The old `BuilderInitBoundedStack`/`align_rt_builder_init_bounded_stack` and
 `BuilderFinishBoundedStack`/`align_rt_builder_finish_bounded_stack` disappear.
 Ordinary builders/templates retain their existing symbols and semantics.
 The runtime constant `AL_INVALID` is exactly 2 on the assessed baseline; it maps
 to the existing builtin `Error.Invalid`. Decoder conversion status remains 1.
 
-A valid init destination is unique compiler-reserved 64-byte storage aligned to
-16, without a live Builder. Finish and writers require that storage to contain
+A valid init destination is unique compiler-reserved storage aligned to 16, of 64
+bytes and those which its fourth argument counts, without a live Builder. Finish and writers require that storage to contain
 the initialized live Builder. Output is distinct writable 16-byte String scratch
 aligned to 8, with no live String owner. It is a separate compiler stack allocation,
 disjoint from both the grow buffer and source storage, not merely a different
 address within either. Allocation provenance and absence of a
 live destination owner are caller ABI preconditions; native code does not read
-uninitialized storage to guess them. Init validates header null/extent/alignment,
+uninitialized storage to guess them. Init validates the storage count, header null/extent/alignment,
 then mode in {0,1}, then max_bytes=0
 when mode=0. Invalid admission returns null without writes. Mode=1 accepts any
 i64 as a cap; negative initializes sticky Invalid. Valid generated stack slots
@@ -608,7 +612,8 @@ The author-side host-rounding owner found that Rust `FromStr`'s native
 multiply/divide fast path changes `0.3` bits under directed rounding. The shared
 conversion therefore uses pinned `minimal-lexical = 0.2.1`, without default or
 allocator features: validated borrowed digits feed its integer Eisel-Lemire path
-and bounded stack-bigint fallback directly. The adapter never invokes its native
+and bounded stack-bigint fallback directly. **Current rounding:** [plan 435](435-short-decimal-rounding.md)
+has a shorter step for the usual powers of ten, from the same table. The adapter never invokes its native
 floating fast path, changes floating environment state, or allocates token text.
 Long-significand/exponent and four rounding-mode owners supplement the independent
 bits/bytes vectors. This selects the implementation of the existing N1 contract;

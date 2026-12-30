@@ -5,6 +5,7 @@
 #include "llvm-c/TargetMachine.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/StringMap.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineModuleInfo.h"
 #include "llvm/CodeGen/Analysis.h"
@@ -13,18 +14,25 @@
 #include "llvm/CodeGen/TargetLowering.h"
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
 #include "llvm/Analysis/OptimizationRemarkEmitter.h"
+#include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/CFG.h"
+#include "llvm/Analysis/CaptureTracking.h"
+#include "llvm/Analysis/MemorySSA.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Verifier.h"
+#include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/Transforms/Utils/Cloning.h"
+#include "llvm/Transforms/Utils/Local.h"
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -100,6 +108,72 @@ StructType *cleanupPair(FunctionType *FT, AttributeList Attrs) {
   return Pair;
 }
 
+// Describes a signature by its structure alone. Modules live in separate contexts, where one
+// type name can stand for different layouts, so names are left out.
+class SignatureKey {
+  SmallString<256> Text;
+  raw_svector_ostream Out{Text};
+  bool Complete = true;
+
+  void type(Type *Ty) {
+    if (auto *Struct = dyn_cast<StructType>(Ty); Struct && !Struct->isOpaque()) {
+      Out << (Struct->isPacked() ? "<{" : "{");
+      for (Type *Field : Struct->elements()) type(Field);
+      Out << '}';
+    } else if (auto *Array = dyn_cast<ArrayType>(Ty)) {
+      Out << '[' << Array->getNumElements() << 'x';
+      type(Array->getElementType());
+      Out << ']';
+    } else if (Ty->isIntegerTy() || Ty->isFloatingPointTy() || Ty->isPointerTy() ||
+               isa<FixedVectorType>(Ty) || Ty->isVoidTy()) {
+      Out << *Ty << ',';
+    } else {
+      Complete = false;
+    }
+  }
+public:
+  SignatureKey(StringRef Target, char Question) { Out << Target << Question; }
+  void add(Type *Ty, AttributeSet Attrs) {
+    type(Ty);
+    for (Attribute Attr : Attrs) {
+      if (Attr.isTypeAttribute() && Attr.getValueAsType()) {
+        Out << '#' << unsigned(Attr.getKindAsEnum()) << ' ';
+        type(Attr.getValueAsType());
+      } else {
+        Out << '#' << Attr.getAsString();
+      }
+    }
+    Out << ';';
+  }
+  void add(unsigned Convention, bool VarArg, AttributeSet Function) {
+    Out << Convention << (VarArg ? "v" : "f");
+    for (Attribute Attr : Function) Out << '#' << Attr.getAsString(true);
+    Out << ';';
+  }
+  // Empty when a type has no structural description.
+  StringRef text() const { return Complete ? Text.str() : StringRef(); }
+};
+
+// Answers of the target, shared by the modules which one process compiles, also in parallel.
+class SharedAnswers {
+  std::mutex Lock;
+  StringMap<SmallVector<unsigned, 4>> Known;
+public:
+  static SharedAnswers &get() { static SharedAnswers Answers; return Answers; }
+  std::optional<SmallVector<unsigned, 4>> find(const SignatureKey &Key) {
+    if (Key.text().empty()) return std::nullopt;
+    std::lock_guard<std::mutex> Guard(Lock);
+    auto It = Known.find(Key.text());
+    if (It == Known.end()) return std::nullopt;
+    return It->second;
+  }
+  void insert(const SignatureKey &Key, ArrayRef<unsigned> Answer) {
+    if (Key.text().empty()) return;
+    std::lock_guard<std::mutex> Guard(Lock);
+    Known[Key.text()].assign(Answer.begin(), Answer.end());
+  }
+};
+
 // Match SelectionDAG's decision, including the actual function type and return
 // attributes. Scratch functions/MachineFunctions never mutate the input module
 // or outlive classification. No hand-maintained size/register threshold exists.
@@ -110,12 +184,43 @@ class Classifier {
   using Key = std::pair<FunctionType *, std::pair<unsigned, AttributeList>>;
   DenseMap<Key, std::optional<ResultLayout>> Results;
   DenseMap<Key, SmallVector<ParamPlan, 4>> ParameterResults;
+  std::string Target;
+
+  bool returnsDirectly(FunctionType *FT, CallingConv::ID CC, AttributeList Attrs,
+                       bool &Direct, std::string &Error) {
+    Type *Ty = FT->getReturnType();
+    SignatureKey Question(Target, 'R');
+    Question.add(CC, FT->isVarArg(), Attrs.getFnAttrs());
+    Question.add(Ty, Attrs.getRetAttrs());
+    if (auto Known = SharedAnswers::get().find(Question)) {
+      Direct = Known->empty();
+      return true;
+    }
+    Function *Probe = Function::Create(FT, GlobalValue::ExternalLinkage,
+                                      "probe", Scratch);
+    Probe->setCallingConv(CC);
+    Probe->setAttributes(Attrs);
+    auto &MF = Machines.getOrCreateMachineFunction(*Probe);
+    const auto *TL = MF.getSubtarget().getTargetLowering();
+    if (!TL) { Error = "missing target return classifier"; return false; }
+    SmallVector<ISD::OutputArg, 8> Outs;
+    GetReturnInfo(CC, Ty, Attrs, Outs, *TL, Scratch.getDataLayout());
+    Direct = TL->CanLowerReturn(CC, MF, FT->isVarArg(), Outs,
+                                Scratch.getContext(), Ty);
+    SharedAnswers::get().insert(Question, Direct ? ArrayRef<unsigned>() : ArrayRef<unsigned>(0u));
+    return true;
+  }
 public:
   Classifier(TargetMachine &TM, Module &Input)
       : TM(TM), Scratch("return.classification", Input.getContext()),
         Machines(&TM) {
     Scratch.setDataLayout(Input.getDataLayout());
     Scratch.setTargetTriple(Input.getTargetTriple());
+    raw_string_ostream(Target)
+        << TM.getTargetTriple().str() << '|' << TM.getTargetCPU() << '|'
+        << TM.getTargetFeatureString() << '|' << Scratch.getDataLayoutStr() << '|'
+        << TM.Options.MCOptions.ABIName << '|' << unsigned(TM.Options.FloatABIType) << '|'
+        << unsigned(TM.getRelocationModel()) << unsigned(TM.getCodeModel()) << '|';
   }
   bool classify(FunctionType *FT, CallingConv::ID CC, AttributeList Attrs,
                 Function &Context, std::optional<ResultLayout> &Result,
@@ -137,17 +242,9 @@ public:
       Result = It->second;
       return true;
     }
-    Function *Probe = Function::Create(FT, GlobalValue::ExternalLinkage,
-                                      "probe", Scratch);
-    Probe->setCallingConv(CC);
-    Probe->setAttributes(Attrs);
-    auto &MF = Machines.getOrCreateMachineFunction(*Probe);
-    const auto *TL = MF.getSubtarget().getTargetLowering();
-    if (!TL) { Error = "missing target return classifier"; return false; }
-    SmallVector<ISD::OutputArg, 8> Outs;
-    GetReturnInfo(CC, Ty, Attrs, Outs, *TL, Scratch.getDataLayout());
-    if (TL->CanLowerReturn(CC, MF, FT->isVarArg(), Outs,
-                           Scratch.getContext(), Ty)) {
+    bool Direct = false;
+    if (!returnsDirectly(FT, CC, Attrs, Direct, Error)) return false;
+    if (Direct) {
       Results[K] = std::nullopt;
       return true;
     }
@@ -167,6 +264,19 @@ public:
     Results[K] = Result;
     return true;
   }
+  // The attributes which callFrameSize passes on to the target.
+  AttributeSet transportAttributes(AttributeSet Param) {
+    AttrBuilder Kept(Scratch.getContext());
+    for (auto Kind : {Attribute::SExt, Attribute::ZExt, Attribute::NoExt,
+                      Attribute::InReg, Attribute::StructRet, Attribute::Nest,
+                      Attribute::ByVal, Attribute::ByRef, Attribute::InAlloca,
+                      Attribute::Preallocated, Attribute::Returned,
+                      Attribute::SwiftSelf, Attribute::SwiftAsync,
+                      Attribute::SwiftError, Attribute::Alignment})
+      if (Param.hasAttribute(Kind)) Kept.addAttribute(Param.getAttribute(Kind));
+    return AttributeSet::get(Scratch.getContext(), Kept);
+  }
+
   bool callFrameSize(FunctionType *FT, CallingConv::ID CC,
                      AttributeList Attrs, uint64_t &Bytes,
                      std::string &Error) {
@@ -266,29 +376,60 @@ public:
       if (Context.hasFnAttribute(Name))
         Attrs = Attrs.addFnAttribute(Scratch.getContext(),
                                      Context.getFnAttribute(Name));
+    if (none_of(FT->params(), [](Type *Ty) { return Ty->isAggregateType(); }))
+      return true;
+    // Call sites differ in facts about pointers and results which no convention reads.
+    SmallVector<AttributeSet, 8> Transport;
+    for (unsigned I = 0; I < FT->getNumParams(); ++I)
+      Transport.push_back(transportAttributes(Attrs.getParamAttrs(I)));
+    Attrs = AttributeList::get(Scratch.getContext(), Attrs.getFnAttrs(),
+                               AttributeSet(), Transport);
     Key K{FT, {CC, Attrs}};
     if (auto It = ParameterResults.find(K); It != ParameterResults.end()) {
       Plans.append(It->second.begin(), It->second.end());
       return true;
     }
-    SmallVector<Type *, 8> Prefix;
-    uint64_t Before = 0;
-    auto *Void = Type::getVoidTy(Scratch.getContext());
-    for (unsigned I = 0; I < FT->getNumParams(); ++I) {
-      Type *Ty = FT->getParamType(I);
-      Prefix.push_back(Ty);
-      auto *PrefixFT = FunctionType::get(Void, Prefix, false);
-      uint64_t After = 0;
-      if (!callFrameSize(PrefixFT, CC, Attrs, After, Error))
-        return false;
-      if (Ty->isAggregateType() && After > Before) {
-        auto Layout = storageLayout(Ty, Scratch.getDataLayout(), Error);
-        if (!Layout) return false;
-        if (Layout->Size != 0)
-          Plans.push_back(ParamPlan{I, *Layout});
-      }
-      Before = After;
+    auto InMemory = [&](unsigned I) {
+      auto Layout = storageLayout(FT->getParamType(I), Scratch.getDataLayout(), Error);
+      if (Layout && Layout->Size != 0) Plans.push_back(ParamPlan{I, *Layout});
+      return Layout.has_value();
+    };
+    SignatureKey Question(Target, 'P');
+    Question.add(CC, FT->isVarArg(), Attrs.getFnAttrs());
+    for (unsigned I = 0; I < FT->getNumParams(); ++I)
+      Question.add(FT->getParamType(I), Attrs.getParamAttrs(I));
+    if (auto Known = SharedAnswers::get().find(Question)) {
+      if (!all_of(*Known, InMemory)) return false;
+      ParameterResults[K].append(Plans.begin(), Plans.end());
+      return true;
     }
+    // An aggregate which adds to the call frame goes to memory. The frame of the first Count
+    // parameters is needed only on both sides of an aggregate.
+    auto *Void = Type::getVoidTy(Scratch.getContext());
+    std::pair<unsigned, uint64_t> Last{0, 0};
+    auto Frame = [&](unsigned Count, uint64_t &Bytes) {
+      if (Last.first != Count) {
+        auto *Prefix = FunctionType::get(Void, FT->params().take_front(Count), false);
+        if (!callFrameSize(Prefix, CC, Attrs, Bytes, Error)) return false;
+        Last = {Count, Bytes};
+      }
+      Bytes = Last.second;
+      return true;
+    };
+    // Parameters never shrink the frame, so an empty frame settles all of them.
+    uint64_t All = 0;
+    if (!Frame(FT->getNumParams(), All)) return false;
+    SmallVector<unsigned, 4> Memory;
+    for (unsigned I = 0; All != 0 && I < FT->getNumParams(); ++I) {
+      Type *Ty = FT->getParamType(I);
+      if (!Ty->isAggregateType()) continue;
+      uint64_t Before = 0, After = 0;
+      if (!Frame(I, Before) || !Frame(I + 1, After)) return false;
+      if (After <= Before) continue;
+      Memory.push_back(I);
+      if (!InMemory(I)) return false;
+    }
+    SharedAnswers::get().insert(Question, Memory);
     ParameterResults[K].append(Plans.begin(), Plans.end());
     return true;
   }
@@ -670,7 +811,7 @@ LoadInst *underlyingAggregateLoad(Value *ValueArg, CallInst &Call,
   return Load->comesBefore(&Call) ? Load : nullptr;
 }
 
-bool normalizeParameters(Module &M, TargetMachine &TM,
+bool normalizeParameters(Module &M, Classifier &Classify,
                          ArrayRef<Function *> Selected,
                          std::string &Error) {
   SmallPtrSet<Function *, 32> Owners(Selected.begin(), Selected.end());
@@ -678,7 +819,6 @@ bool normalizeParameters(Module &M, TargetMachine &TM,
   std::vector<ParameterCallPlan> Calls;
   DenseMap<Function *, size_t> Index;
   {
-    Classifier Classify(TM, M);
     for (Function *F : Selected) {
       SmallVector<ParamPlan, 4> Plans;
       if (!Classify.classifyParams(F->getFunctionType(), F->getCallingConv(),
@@ -941,12 +1081,463 @@ bool splitTaggedResultLoads(Module &M, std::string &Error) {
   return true;
 }
 
-bool normalize(Module &M, TargetMachine &TM, ArrayRef<LLVMValueRef> Owned,
-               std::string &Error) {
-  if (M.getDataLayout() != TM.createDataLayout() ||
-      M.getTargetTriple() != TM.getTargetTriple()) {
-    Error = "module and target return context disagree"; return false;
+// LLVM splits a load and store of an aggregate into its scalars. Long inline
+// arrays then cost a lot of compile time and code, and returns that share an
+// exit join every scalar. Replace a large load by copies of its memory.
+class AggregateCopies {
+  const DataLayout &DL;
+  FunctionAnalysisManager &Analyses;
+
+  struct Plan {
+    LoadInst *Load;
+    SmallVector<StoreInst *, 2> Stores;
+    SmallVector<ExtractValueInst *, 2> Fields;
+    // Behind each of these stores the lifetime of the loaded slot ends.
+    SmallVector<StoreInst *, 2> Ends;
+    IntrinsicInst *End = nullptr;
+    // The owner is cleared between the load and the only store.
+    StoreInst *Clear = nullptr;
+  };
+
+  // Every use of the slot of a call result, but the load and one lifetime end,
+  // comes before the load in its block. A path to another use then passes the
+  // load again, so the slot keeps its value for every store. Uses are followed
+  // through field addresses only: any other pointer made from the slot could
+  // write to it later.
+  static IntrinsicInst *singleResultEnd(LoadInst &Load) {
+    auto *Slot = dyn_cast<AllocaInst>(Load.getPointerOperand());
+    if (!Slot) return nullptr;
+    IntrinsicInst *End = nullptr;
+    SmallVector<Value *, 4> Pointers{Slot};
+    while (!Pointers.empty())
+      for (User *User : Pointers.pop_back_val()->users()) {
+        auto *Use = cast<Instruction>(User);
+        if (Use == &Load) continue;
+        if (Use->getParent() != Load.getParent()) return nullptr;
+        if (Use->comesBefore(&Load)) {
+          if (isa<GetElementPtrInst>(Use)) Pointers.push_back(Use);
+          else if (Use->getType()->isPtrOrPtrVectorTy()) return nullptr;
+          continue;
+        }
+        auto *Marker = dyn_cast<IntrinsicInst>(Use);
+        if (End || !Marker || Marker->getIntrinsicID() != Intrinsic::lifetime_end)
+          return nullptr;
+        End = Marker;
+      }
+    return End && !PointerMayBeCaptured(Slot, /*ReturnCaptures=*/true) ? End : nullptr;
   }
+
+  // LLVM assumes that a call cannot reach fresh memory which was not passed to
+  // it. The end of an arena or a task group releases such memory all the same.
+  static bool regionMayEnd(Value *Pointer, Instruction &From, Instruction &To) {
+    if (!isNoAliasCall(getUnderlyingObject(Pointer))) return false;
+    if (From.getParent() != To.getParent() || !From.comesBefore(&To)) return true;
+    return any_of(make_range(From.getIterator(), To.getIterator()), [](Instruction &I) {
+      return isa<CallBase>(I) && !isa<IntrinsicInst>(I);
+    });
+  }
+
+  // Whether the loaded memory still holds the value at the store. Clear
+  // receives a store of zero over that memory which must move behind the copy.
+  static bool holdsLoadedValue(LoadInst &Load, StoreInst &Store, MemorySSA &Memory,
+                               BatchAAResults &Alias, StoreInst *&Clear) {
+    if (regionMayEnd(Load.getPointerOperand(), Load, Store)) return false;
+    MemoryLocation Source = MemoryLocation::get(&Load);
+    MemoryAccess *Write = Memory.getWalker()->getClobberingMemoryAccess(
+        Memory.getMemoryAccess(&Store)->getDefiningAccess(), Source, Alias);
+    if (Memory.dominates(Write, Memory.getMemoryAccess(&Load))) return true;
+    auto *Definition = dyn_cast<MemoryDef>(Write);
+    Clear = Definition ? dyn_cast_or_null<StoreInst>(Definition->getMemoryInst()) : nullptr;
+    if (!Clear || !Clear->isSimple() || Clear->getParent() != Load.getParent() ||
+        Clear->getParent() != Store.getParent() || Clear->comesBefore(&Load) ||
+        !isa<ConstantAggregateZero>(Clear->getValueOperand()) ||
+        Clear->getValueOperand()->getType() != Load.getType() ||
+        Clear->getPointerOperand() != Load.getPointerOperand())
+      return false;
+    // No write to the owner between the load and the clear, and no use of it
+    // between the clear and the store.
+    MemoryAccess *Before = Memory.getWalker()->getClobberingMemoryAccess(
+        Definition->getDefiningAccess(), Source, Alias);
+    if (!Memory.dominates(Before, Memory.getMemoryAccess(&Load))) return false;
+    for (Instruction *Next = Clear->getNextNode(); Next != &Store; Next = Next->getNextNode())
+      if (!Next->willReturn() || isModOrRefSet(Alias.getModRefInfo(Next, Source)))
+        return false;
+    return !isModOrRefSet(Alias.getModRefInfo(&Store, Source));
+  }
+
+  static void findEnds(Plan &P) {
+    SmallPtrSet<BasicBlock *, 1> Again{P.Load->getParent()};
+    for (StoreInst *Store : P.Stores) {
+      bool Last = none_of(P.Stores, [&](StoreInst *Other) {
+        if (Store->getParent() == Other->getParent() && Store->comesBefore(Other))
+          return true;
+        return any_of(successors(Store->getParent()), [&](BasicBlock *Next) {
+          return !Again.contains(Next) &&
+                 isPotentiallyReachable(&Next->front(), Other, &Again);
+        });
+      });
+      if (Last) P.Ends.push_back(Store);
+    }
+  }
+
+  bool plan(LoadInst &Load, Plan &P) {
+    P.Load = &Load;
+    for (User *User : Load.users()) {
+      if (auto *Store = dyn_cast<StoreInst>(User); Store && Store->isSimple())
+        P.Stores.push_back(Store);
+      else if (auto *Field = dyn_cast<ExtractValueInst>(User);
+               Field && !isLarge(Field->getType()))
+        P.Fields.push_back(Field);
+      else
+        return false;
+    }
+    if (P.Stores.empty()) return false;
+    if ((P.End = singleResultEnd(Load))) {
+      findEnds(P);
+      return true;
+    }
+    Function &F = *Load.getFunction();
+    MemorySSA &Memory = Analyses.getResult<MemorySSAAnalysis>(F).getMSSA();
+    BatchAAResults Alias(Analyses.getResult<AAManager>(F));
+    return all_of(P.Stores, [&](StoreInst *Store) {
+      StoreInst *Clear = nullptr;
+      if (!holdsLoadedValue(Load, *Store, Memory, Alias, Clear)) return false;
+      if (Clear && P.Stores.size() != 1) return false;
+      P.Clear = Clear;
+      return true;
+    });
+  }
+
+  void apply(Plan &P) {
+    LoadInst &Load = *P.Load;
+    Value *From = Load.getPointerOperand();
+    TypeSize Size = DL.getTypeStoreSize(Load.getType());
+    for (ExtractValueInst *Field : P.Fields) {
+      IRBuilder<> Builder(&Load);
+      SmallVector<Value *, 4> Path{Builder.getInt32(0)};
+      for (unsigned Index : Field->indices()) Path.push_back(Builder.getInt32(Index));
+      uint64_t Offset = DL.getIndexedOffsetInType(Load.getType(), Path);
+      auto *Value = Builder.CreateAlignedLoad(
+          Field->getType(), Builder.CreateInBoundsGEP(Load.getType(), From, Path),
+          commonAlignment(Load.getAlign(), Offset));
+      Value->takeName(Field);
+      Field->replaceAllUsesWith(Value);
+      Field->eraseFromParent();
+    }
+    auto Whole = [&](Value *Pointer) {
+      auto *Slot = dyn_cast<AllocaInst>(Pointer);
+      return Slot && Slot->getAllocatedType() == Load.getType() &&
+             !Slot->isArrayAllocation();
+    };
+    for (StoreInst *Store : P.Stores) {
+      Value *To = Store->getPointerOperand();
+      if (P.Clear) P.Clear->moveAfter(Store);
+      if (is_contained(P.Ends, Store)) P.End->clone()->insertAfter(Store->getIterator());
+      IRBuilder<> Builder(Store);
+      // Nothing can overlap part of a slot that the copy covers. Any other
+      // pair may overlap, as the load and store pair allowed.
+      if (Whole(To) || Whole(From))
+        Builder.CreateMemCpy(To, Store->getAlign(), From, Load.getAlign(), Size);
+      else
+        Builder.CreateMemMove(To, Store->getAlign(), From, Load.getAlign(), Size);
+      Store->eraseFromParent();
+    }
+    if (P.End) P.End->eraseFromParent();
+    Load.eraseFromParent();
+  }
+
+  bool isLarge(Type *Ty) const {
+    if (!Ty->isAggregateType()) return false;
+    TypeSize Size = DL.getTypeStoreSize(Ty);
+    return !Size.isScalable() && Size.getFixedValue() > 64;
+  }
+
+  // A cleanup pair hides the value that its return stores.
+  void unpackPairs(Function &F) {
+    for (BasicBlock &B : F) for (Instruction &I : make_early_inc_range(B)) {
+      auto *Extract = dyn_cast<ExtractValueInst>(&I);
+      if (!Extract || !isLarge(Extract->getAggregateOperand()->getType())) continue;
+      Value *Pair = Extract->getAggregateOperand();
+      if (Value *Inserted = FindInsertedValue(Pair, Extract->getIndices())) {
+        Extract->replaceAllUsesWith(Inserted);
+        Extract->eraseFromParent();
+        RecursivelyDeleteTriviallyDeadInstructions(Pair);
+      }
+    }
+  }
+
+  // The uses of a slot but its address computations and lifetime markers.
+  struct SlotUses {
+    SmallVector<Instruction *, 4> Accesses;
+    SmallVector<Instruction *, 2> Markers;
+    SmallVector<Instruction *, 4> Addresses;
+  };
+
+  static bool collectUses(AllocaInst &Slot, SlotUses &Uses) {
+    SmallVector<Value *, 4> Pointers{&Slot};
+    while (!Pointers.empty()) {
+      Value *Pointer = Pointers.pop_back_val();
+      for (Use &U : Pointer->uses()) {
+        auto *I = cast<Instruction>(U.getUser());
+        if (isa<GetElementPtrInst>(I)) {
+          Uses.Addresses.push_back(I);
+          Pointers.push_back(I);
+        } else if (auto *Marker = dyn_cast<IntrinsicInst>(I); Marker && Marker->isLifetimeStartOrEnd()) {
+          Uses.Markers.push_back(I);
+        } else if (auto *Load = dyn_cast<LoadInst>(I); Load && Load->isSimple()) {
+          Uses.Accesses.push_back(I);
+        } else if (auto *Store = dyn_cast<StoreInst>(I);
+                   Store && Store->isSimple() && U.getOperandNo() == 1) {
+          Uses.Accesses.push_back(I);
+        } else if (auto *Copy = dyn_cast<MemTransferInst>(I);
+                   Copy && !Copy->isVolatile() && U.getOperandNo() < 2) {
+          Uses.Accesses.push_back(I);
+        } else {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  // The slot when the copy reads (Operand 1) or writes (Operand 0) all of it.
+  AllocaInst *wholeSlot(MemTransferInst &Copy, unsigned Operand) const {
+    auto *Slot = dyn_cast<AllocaInst>(Copy.getArgOperand(Operand));
+    auto *Size = dyn_cast<ConstantInt>(Copy.getLength());
+    if (!Slot || !Size || Copy.isVolatile() || !Slot->isStaticAlloca()) return nullptr;
+    auto Allocated = Slot->getAllocationSize(DL);
+    if (!Allocated || Allocated->isScalable() || Allocated->getFixedValue() != Size->getZExtValue())
+      return nullptr;
+    Align Other = (Operand ? Copy.getDestAlign() : Copy.getSourceAlign()).valueOrOne();
+    return Other >= Slot->getAlign() ? Slot : nullptr;
+  }
+
+  static void replaceSlot(AllocaInst &Slot, SlotUses &Uses, MemTransferInst &Copy, Value *With) {
+    for (Instruction *Marker : Uses.Markers) Marker->eraseFromParent();
+    Copy.eraseFromParent();
+    Slot.replaceAllUsesWith(With);
+    Slot.eraseFromParent();
+  }
+
+  // Make addresses inside a slot or argument available before the instruction.
+  static bool hoistAddress(Value *Address, Instruction &Before) {
+    SmallVector<GetElementPtrInst *, 4> Chain;
+    while (auto *Next = dyn_cast<GetElementPtrInst>(Address)) {
+      if (!Next->hasAllConstantIndices()) return false;
+      if (Next->getParent() == Before.getParent() && Before.comesBefore(Next))
+        Chain.push_back(Next);
+      Address = Next->getPointerOperand();
+    }
+    auto *Slot = dyn_cast<AllocaInst>(Address);
+    if (!isa<Argument>(Address) && !(Slot && Slot->isStaticAlloca())) return false;
+    for (GetElementPtrInst *Next : reverse(Chain)) Next->moveBefore(Before.getIterator());
+    return true;
+  }
+
+  // A value which is put together in a slot and then copied as a whole can be
+  // put together in the destination. Bytes that were never written keep the
+  // contents of the destination: they are the unobservable inactive storage.
+  bool buildInPlace(MemTransferInst &Copy, AAResults &Alias) {
+    AllocaInst *Slot = wholeSlot(Copy, 1);
+    if (!Slot || Copy.getRawDest() == Slot) return false;
+    SlotUses Uses;
+    if (!collectUses(*Slot, Uses)) return false;
+    Instruction *First = &Copy;
+    auto InBlock = [&](Instruction *I) {
+      if (I->getParent() != Copy.getParent() || Copy.comesBefore(I)) return false;
+      if (I->comesBefore(First)) First = I;
+      return true;
+    };
+    if (!all_of(Uses.Addresses, InBlock)) return false;
+    for (Instruction *I : Uses.Accesses) {
+      if (!InBlock(I)) return false;
+      if (I == &Copy) continue;
+      if (isa<LoadInst>(I)) return false;
+      if (auto *Other = dyn_cast<MemTransferInst>(I))
+        if (getUnderlyingObject(Other->getRawSource()) == Slot) return false;
+    }
+    MemoryLocation Target = MemoryLocation::getForDest(&Copy);
+    for (Instruction &I : make_range(First->getIterator(), Copy.getIterator())) {
+      if (isa<CallBase>(I) && !isa<IntrinsicInst>(I)) return false;
+      if (!isGuaranteedToTransferExecutionToSuccessor(&I) ||
+          isModOrRefSet(Alias.getModRefInfo(&I, Target)))
+        return false;
+    }
+    if (!hoistAddress(Copy.getRawDest(), *First)) return false;
+    replaceSlot(*Slot, Uses, Copy, Copy.getRawDest());
+    return true;
+  }
+
+  // The memory state in front of an instruction. The access of a load skips the
+  // writes which do not concern that load, so it does not answer this.
+  static MemoryAccess *stateBefore(Instruction &I, MemorySSA &Memory, DominatorTree &Dominators) {
+    BasicBlock *B = I.getParent();
+    if (auto *Accesses = Memory.getBlockDefs(B))
+      for (const MemoryAccess &Access : reverse(*Accesses)) {
+        auto *Write = dyn_cast<MemoryDef>(&Access);
+        if (!Write || Write->getMemoryInst()->comesBefore(&I))
+          return const_cast<MemoryAccess *>(&Access);
+      }
+    for (auto *Node = Dominators.getNode(B)->getIDom(); Node; Node = Node->getIDom())
+      if (auto *Accesses = Memory.getBlockDefs(Node->getBlock()))
+        return const_cast<MemoryAccess *>(&Accesses->back());
+    return Memory.getLiveOnEntryDef();
+  }
+
+  // A slot which only holds a copy for reading is not needed while the original
+  // keeps its value.
+  bool readsOriginal(MemTransferInst &Copy, AllocaInst &Slot, SlotUses &Uses, MemorySSA &Memory,
+                     DominatorTree &Dominators, BatchAAResults &Alias) {
+    if (!collectUses(Slot, Uses)) return false;
+    MemoryLocation Source = MemoryLocation::getForSource(&Copy);
+    return all_of(Uses.Accesses, [&](Instruction *I) {
+      if (I == &Copy) return true;
+      if (isa<StoreInst>(I) || !Dominators.isReachableFromEntry(I->getParent()) ||
+          !Dominators.dominates(&Copy, I))
+        return false;
+      if (auto *Other = dyn_cast<MemTransferInst>(I))
+        if (getUnderlyingObject(Other->getRawDest()) == &Slot) return false;
+      if (regionMayEnd(Copy.getRawSource(), Copy, *I)) return false;
+      MemoryAccess *Write = Memory.getWalker()->getClobberingMemoryAccess(
+          stateBefore(*I, Memory, Dominators), Source, Alias);
+      return Memory.dominates(Write, Memory.getMemoryAccess(&Copy));
+    });
+  }
+
+  bool readOriginals(Function &F) {
+    struct Replacement { MemTransferInst *Copy; AllocaInst *Slot; SlotUses Uses; };
+    std::vector<Replacement> Found;
+    SmallPtrSet<Value *, 8> Replaced, Read;
+    MemorySSA *Memory = nullptr;
+    std::optional<BatchAAResults> Alias;
+    for (BasicBlock &B : F) for (Instruction &I : B) {
+      auto *Copy = dyn_cast<MemTransferInst>(&I);
+      AllocaInst *Slot = Copy ? wholeSlot(*Copy, 0) : nullptr;
+      if (!Slot) continue;
+      // Each decision is about the memory as it is, so a chain takes turns.
+      Value *Root = getUnderlyingObject(Copy->getRawSource());
+      if (Root == Slot || Replaced.contains(Root) || Read.contains(Slot) || Replaced.contains(Slot))
+        continue;
+      if (!Memory) {
+        Memory = &Analyses.getResult<MemorySSAAnalysis>(F).getMSSA();
+        Alias.emplace(Analyses.getResult<AAManager>(F));
+      }
+      Replacement R{Copy, Slot, {}};
+      if (!readsOriginal(*Copy, *Slot, R.Uses, *Memory,
+                         Analyses.getResult<DominatorTreeAnalysis>(F), *Alias))
+        continue;
+      Replaced.insert(Slot);
+      Read.insert(Root);
+      Found.push_back(std::move(R));
+    }
+    for (Replacement &R : Found) {
+      // The slot overlapped nothing. The original may overlap what is written from it.
+      for (Instruction *I : R.Uses.Accesses)
+        if (auto *Out = dyn_cast<MemCpyInst>(I); Out && Out != R.Copy)
+          Out->setCalledFunction(Intrinsic::getOrInsertDeclaration(
+              F.getParent(), Intrinsic::memmove,
+              {Out->getRawDest()->getType(), Out->getRawSource()->getType(),
+               Out->getLength()->getType()}));
+      replaceSlot(*R.Slot, R.Uses, *R.Copy, R.Copy->getRawSource());
+    }
+    if (!Found.empty()) Analyses.invalidate(F, PreservedAnalyses::none());
+    return !Found.empty();
+  }
+
+  void removeSlots(Function &F) {
+    std::vector<MemTransferInst *> Copies;
+    for (BasicBlock &B : F) for (Instruction &I : B)
+      if (auto *Copy = dyn_cast<MemTransferInst>(&I)) Copies.push_back(Copy);
+    bool Changed = false;
+    for (MemTransferInst *Copy : Copies)
+      Changed |= buildInPlace(*Copy, Analyses.getResult<AAManager>(F));
+    if (Changed) Analyses.invalidate(F, PreservedAnalyses::none());
+    for (unsigned Round = 0; Round < 4 && readOriginals(F); ++Round) {}
+  }
+
+  static bool isByteStorage(Type *Ty) {
+    if (auto *Struct = dyn_cast<StructType>(Ty))
+      return all_of(Struct->elements(), isByteStorage);
+    if (auto *Array = dyn_cast<ArrayType>(Ty))
+      return Array->getNumElements() == 0 || isByteStorage(Array->getElementType());
+    return Ty->getScalarType()->isIntegerTy(8);
+  }
+
+  // Tagged construction freezes the tag and the storage of the complete value,
+  // so that a value in registers has no undefined lane. Memory needs no such
+  // guarantee: inactive bytes and padding are never read, and in byte storage
+  // an undefined byte cannot reach its neighbours. Store the unfrozen value.
+  void storeUnfrozen(Function &F) {
+    for (BasicBlock &B : F) for (Instruction &I : make_early_inc_range(B)) {
+      auto *Store = dyn_cast<StoreInst>(&I);
+      auto *Value = Store ? dyn_cast<InsertValueInst>(Store->getValueOperand()) : nullptr;
+      if (!Value || !Store->isSimple() || !Value->hasOneUse() || !isLarge(Value->getType()))
+        continue;
+      auto *Ty = dyn_cast<StructType>(Value->getType());
+      if (!Ty || Ty->getNumElements() != 2 || !Ty->getElementType(0)->isIntegerTy() ||
+          !isByteStorage(Ty->getElementType(1)))
+        continue;
+      auto *Tag = dyn_cast_or_null<FreezeInst>(FindInsertedValue(Value, {0}));
+      auto *Storage = dyn_cast_or_null<FreezeInst>(FindInsertedValue(Value, {1}));
+      if (!Tag || !Storage) continue;
+      if (isa<PoisonValue>(Storage->getOperand(0))) {
+        IRBuilder<> Builder(Store);
+        Builder.CreateAlignedStore(Tag, Store->getPointerOperand(), Store->getAlign());
+        Store->eraseFromParent();
+      } else {
+        auto Field = [](FreezeInst *Frozen, unsigned Index) -> llvm::Value * {
+          auto *Extract = dyn_cast<ExtractValueInst>(Frozen->getOperand(0));
+          return Extract && Extract->getIndices() == ArrayRef(Index)
+                     ? Extract->getAggregateOperand() : nullptr;
+        };
+        llvm::Value *Whole = Field(Tag, 0);
+        if (!Whole || Whole != Field(Storage, 1) || Whole->getType() != Ty) continue;
+        Store->setOperand(0, Whole);
+      }
+      RecursivelyDeleteTriviallyDeadInstructions(Value);
+    }
+  }
+
+public:
+  AggregateCopies(const DataLayout &DL, FunctionAnalysisManager &Analyses)
+      : DL(DL), Analyses(Analyses) {}
+
+  void run(Function &F) {
+    unpackPairs(F);
+    storeUnfrozen(F);
+    // Every decision is about the original accesses. A copy reads and writes
+    // what its load and store did, so the decisions stay independent.
+    std::vector<Plan> Plans;
+    SmallPtrSet<StoreInst *, 8> Cleared;
+    for (BasicBlock &B : F) for (Instruction &I : B) {
+      auto *Load = dyn_cast<LoadInst>(&I);
+      if (!Load || !Load->isSimple() || !isLarge(Load->getType())) continue;
+      Plan P;
+      if (plan(*Load, P) && (!P.Clear || Cleared.insert(P.Clear).second))
+        Plans.push_back(std::move(P));
+    }
+    for (Plan &P : Plans) apply(P);
+    if (!Plans.empty()) Analyses.invalidate(F, PreservedAnalyses::none());
+    removeSlots(F);
+  }
+};
+
+void copyLargeAggregates(Module &M, TargetMachine &TM) {
+  PassBuilder Builder(&TM);
+  FunctionAnalysisManager Functions;
+  Builder.registerFunctionAnalyses(Functions);
+  ModuleAnalysisManager Modules;
+  Functions.registerPass([&] { return ModuleAnalysisManagerFunctionProxy(Modules); });
+  AggregateCopies Copies(M.getDataLayout(), Functions);
+  for (Function &F : M) {
+    if (F.isDeclaration()) continue;
+    Copies.run(F);
+    Functions.clear(F, F.getName());
+  }
+}
+
+bool normalize(Module &M, Classifier &Classify, ArrayRef<LLVMValueRef> Owned,
+               std::string &Error) {
   SmallPtrSet<Function *, 32> Selected;
   for (auto Ref : Owned) {
     auto *F = Ref ? dyn_cast<Function>(unwrap(Ref)) : nullptr;
@@ -961,10 +1552,9 @@ bool normalize(Module &M, TargetMachine &TM, ArrayRef<LLVMValueRef> Owned,
   std::vector<CleanupCallPlan> CleanupCalls;
   DenseMap<Function *, size_t> Index;
   DenseMap<Function *, size_t> CleanupIndex;
-  // All classification and refusal happens before mutation. Destruction of
-  // MachineModuleInfo precedes moving/erasing the original IR functions.
+  // All classification and refusal happens before mutation. The classifier's
+  // machine functions belong to its own scratch module.
   {
-    Classifier Classify(TM, M);
     for (Function &F : M) {
       if (!Selected.contains(&F)) continue;
       StructType *Pair = cleanupPair(F.getFunctionType(), F.getAttributes());
@@ -1304,7 +1894,7 @@ bool normalize(Module &M, TargetMachine &TM, ArrayRef<LLVMValueRef> Owned,
     P.Old->replaceAllUsesWith(P.Replacement);
     P.Old->eraseFromParent();
   }
-  if (!normalizeParameters(M, TM, ParameterOwners, Error)) return false;
+  if (!normalizeParameters(M, Classify, ParameterOwners, Error)) return false;
   if (!splitTaggedResultLoads(M, Error)) return false;
   // Source-owned markers are invocation-local and never enter bitcode/cache.
   for (Function &F : M) for (BasicBlock &B : F) for (Instruction &I : B)
@@ -1348,23 +1938,33 @@ extern "C" int align_normalize_return_transport(
     }
     CandidateOwned.push_back(wrap(Cloned));
   }
-  if (!normalize(*Candidate, *reinterpret_cast<TargetMachine *>(TMRef),
-                  CandidateOwned, Error)) {
+  TargetMachine &TM = *reinterpret_cast<TargetMachine *>(TMRef);
+  if (M.getDataLayout() != TM.createDataLayout() ||
+      M.getTargetTriple() != TM.getTargetTriple()) {
+    *ErrorOut = LLVMCreateMessage("module and target return context disagree"); return 1;
+  }
+  // Function types and attributes belong to the context, so the answers for the clone hold for
+  // the original as well.
+  Classifier Classify(TM, M);
+  if (!normalize(*Candidate, Classify, CandidateOwned, Error)) {
     *ErrorOut = LLVMCreateMessage(Error.c_str()); return 1;
   }
   Error.clear();
   if (verifyModule(*Candidate, &Stream)) {
     *ErrorOut = LLVMCreateMessage(Error.c_str()); return 1;
   }
-  // The verified clone proves every refusal path before publication. Replay
+  // The verified clone proves every refusal path before publication, apart from
+  // the copies of large aggregates, which only the final module receives. Replay
   // the deterministic rewrite on the stable Module object so finalized debug
   // metadata and the caller's module handle keep their native owner identity.
   // No original IR has changed if the preflight clone refuses.
   Error.clear();
-  if (!normalize(M, *reinterpret_cast<TargetMachine *>(TMRef),
+  if (!normalize(M, Classify,
                  ArrayRef<LLVMValueRef>(Owned, Count), Error)) {
     *ErrorOut = LLVMCreateMessage(Error.c_str()); return 1;
   }
+  // Refuses nothing, so the clone does without it.
+  copyLargeAggregates(M, TM);
   Error.clear();
   if (verifyModule(M, &Stream)) {
     *ErrorOut = LLVMCreateMessage(Error.c_str()); return 1;

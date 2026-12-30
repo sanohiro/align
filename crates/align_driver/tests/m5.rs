@@ -390,12 +390,12 @@ fn json_decode_encode_nested_struct_roundtrip() {
 }
 
 #[test]
-fn json_decode_nested_struct_array_mison() {
+fn json_decode_nested_struct_array_shuffled_keys() {
     if !backend_available() {
         return;
     }
-    // The Mison speculative array path (`json_speculate`/`write_field_indexed`) recurses into each
-    // element's nested-struct field. Field order is shuffled across records to force key re-verify;
+    // The array path recurses into each element's nested-struct field. The field order differs
+    // between records, so a key is not the one learned from the record before;
     // nested `str` views stay zero-copy into the input.
     let json = r#"[{"id":1,"inner":{"x":5,"name":"a"},"count":9},{"count":8,"inner":{"name":"bb","x":6},"id":2}]"#;
     let src = format!(
@@ -466,8 +466,8 @@ fn json_decode_option_struct_field_in_array() {
     if !backend_available() {
         return;
     }
-    // `Option<Struct>` fields decode through the Mison array path: present nested object → Some,
-    // missing → None. Varying optionality across records forces both speculate + fallback.
+    // `Option<Struct>` fields decode through the array path: present nested object → Some,
+    // missing → None. The records differ in which are present.
     let json = r#"[{"id":1,"inner":{"x":7}},{"id":2},{"id":3,"inner":{"x":9}}]"#;
     let src = format!(
         "import core.json\n\
@@ -3233,9 +3233,8 @@ fn json_union_field_in_struct_array_roundtrips() {
         return;
     }
     // The `messages: array<Message>` shape (the OpenAI chat request) where each element's `content` is
-    // a union — exercises the union field (kind 6) through the array-of-structs decode path (incl. the
-    // Mison speculative path) AND the descriptor-driven array encoder. The first element's content is
-    // an OBJECT-payload variant (a nested object inside a union inside an array element — the hardest
+    // a union — exercises the union field (kind 6) through the array-of-structs decode path AND the
+    // descriptor-driven array encoder. The first element's content is an OBJECT-payload variant (a nested object inside a union inside an array element — the hardest
     // composition); the second is a scalar. Round-trips byte-identically.
     let src = "import core.json\n\
         Img { url: str, w: i64 }\n\

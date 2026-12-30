@@ -7,7 +7,7 @@
 //! before encoding, so a producer cannot accidentally publish a non-canonical artifact.
 
 use crate::Hash128;
-use std::collections::{HashMap, HashSet};
+use align_hash::{HashMap, HashSet};
 
 pub const STATIC_ARTIFACT_FORMAT_VERSION: u32 = 1;
 pub const BINDER_ABI_VERSION: u32 = 2;
@@ -596,7 +596,7 @@ impl CanonicalContract {
 
         // Reachability is checked with a borrowed, iterative traversal. Keeping references here
         // avoids cloning a complete graph and makes the definition lookup deterministic.
-        let mut reachable = HashSet::new();
+        let mut reachable = HashSet::default();
         let mut pending = vec![&self.root];
         while let Some(ty) = pending.pop() {
             match ty {
@@ -1039,7 +1039,7 @@ fn project_contract(
     contract: &CanonicalContract,
     root: &CanonicalType,
 ) -> Result<CanonicalContract, StaticArtifactError> {
-    let mut keys = HashSet::new();
+    let mut keys = HashSet::default();
     let mut pending = vec![root];
     while let Some(ty) = pending.pop() {
         match ty {
@@ -1116,7 +1116,7 @@ fn validate_options(
     let mut sqlite_native = false;
     let mut postgres_native = false;
     let mut sqlite_version = None;
-    let mut postgres_parameter_types: HashMap<&str, &str> = HashMap::new();
+    let mut postgres_parameter_types: HashMap<&str, &str> = HashMap::default();
     for option in options {
         let key = option_key(option)?;
         if previous.as_ref().is_some_and(|old: &Vec<u8>| old >= &key) {
@@ -1203,7 +1203,7 @@ fn occurrence_protocols(
     source_len: usize,
 ) -> Result<(Vec<String>, HashMap<String, u32>), StaticArtifactError> {
     let mut names = Vec::new();
-    let mut ordinals = HashMap::new();
+    let mut ordinals = HashMap::default();
     let mut previous_end = None;
     for occurrence in occurrences {
         if occurrence.source_name.is_empty() || occurrence.source_name.as_bytes().contains(&0) {
@@ -1440,8 +1440,8 @@ fn validate_bindings(
     if bindings.len() != fields.len() {
         return Err(invalid("binding count does not match Params fields"));
     }
-    let mut seen_names = HashSet::new();
-    let mut seen_protocols = HashSet::new();
+    let mut seen_names = HashSet::default();
+    let mut seen_protocols = HashSet::default();
     for (index, binding) in bindings.iter().enumerate() {
         if binding.params_field_ordinal
             != u32::try_from(index).map_err(|_| invalid("too many Params fields"))?

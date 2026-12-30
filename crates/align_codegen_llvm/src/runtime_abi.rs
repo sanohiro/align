@@ -5,7 +5,7 @@ use inkwell::context::Context;
 use inkwell::module::Module;
 use inkwell::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FunctionType};
 use inkwell::values::{CallSiteValue, FunctionValue};
-use std::collections::HashSet;
+use align_hash::HashSet;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum NativeType {
@@ -316,9 +316,11 @@ pub(super) enum UnkeyedRuntimeKey {
     TestAckV1 = 15,
     TestReportV1 = 16,
     TcpConnSetIoTimeout = 17,
+    F32TextRead = 18,
+    F64TextRead = 19,
 }
 
-pub(super) const UNKEYED_RUNTIME_KEYS: [UnkeyedRuntimeKey; 18] = [
+pub(super) const UNKEYED_RUNTIME_KEYS: [UnkeyedRuntimeKey; 20] = [
     UnkeyedRuntimeKey::ReportError,
     UnkeyedRuntimeKey::ArgsBuild,
     UnkeyedRuntimeKey::ArenaReset,
@@ -337,6 +339,8 @@ pub(super) const UNKEYED_RUNTIME_KEYS: [UnkeyedRuntimeKey; 18] = [
     UnkeyedRuntimeKey::TestAckV1,
     UnkeyedRuntimeKey::TestReportV1,
     UnkeyedRuntimeKey::TcpConnSetIoTimeout,
+    UnkeyedRuntimeKey::F32TextRead,
+    UnkeyedRuntimeKey::F64TextRead,
 ];
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -352,6 +356,7 @@ fn runtime_effects(id: RuntimeAbiId) -> RuntimeEffects {
         RuntimeAbiId::Keyed(RuntimeKey::AllocSizeFail) => RuntimeEffects { class: EffectClass::FailNoReturn, argmem: ArgMem::None, params: &[], escapes: &[], releases: Release::None, returns_fresh: false, diverges: true },
         RuntimeAbiId::Keyed(RuntimeKey::ArenaAlloc) => RuntimeEffects { class: EffectClass::IndirectStorage, argmem: ArgMem::Unstated, params: &[], escapes: &[0], releases: Release::None, returns_fresh: true, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::ArenaBegin) => RuntimeEffects { class: EffectClass::AllocNew, argmem: ArgMem::None, params: &[], escapes: &[], releases: Release::None, returns_fresh: true, diverges: false },
+        RuntimeAbiId::Keyed(RuntimeKey::ArenaBeginFrame) => RuntimeEffects { class: EffectClass::IndirectStorage, argmem: ArgMem::Unstated, params: &[], escapes: &[0], releases: Release::None, returns_fresh: false, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::ArenaEnd) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0], releases: Release::Region, returns_fresh: false, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::ArrayBuilderAppend) => RuntimeEffects { class: EffectClass::IndirectStorage, argmem: ArgMem::Unstated, params: &[], escapes: &[0, 1], releases: Release::None, returns_fresh: false, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::ArrayBuilderBuild) => RuntimeEffects { class: EffectClass::IndirectStorage, argmem: ArgMem::Unstated, params: &[], escapes: &[0], releases: Release::None, returns_fresh: false, diverges: false },
@@ -889,6 +894,8 @@ fn runtime_effects(id: RuntimeAbiId) -> RuntimeEffects {
         RuntimeAbiId::Unkeyed(UnkeyedRuntimeKey::TestAckV1) => RuntimeEffects { class: EffectClass::IndirectStorage, argmem: ArgMem::Unstated, params: &[], escapes: &[], releases: Release::None, returns_fresh: false, diverges: false },
         RuntimeAbiId::Unkeyed(UnkeyedRuntimeKey::TestReportV1) => RuntimeEffects { class: EffectClass::IndirectStorage, argmem: ArgMem::Unstated, params: &[], escapes: &[], releases: Release::None, returns_fresh: false, diverges: false },
         RuntimeAbiId::Unkeyed(UnkeyedRuntimeKey::TcpConnSetIoTimeout) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0], releases: Release::None, returns_fresh: false, diverges: false },
+        RuntimeAbiId::Unkeyed(UnkeyedRuntimeKey::F32TextRead) => RuntimeEffects { class: EffectClass::IndirectStorage, argmem: ArgMem::Unstated, params: &[], escapes: &[2], releases: Release::None, returns_fresh: false, diverges: false },
+        RuntimeAbiId::Unkeyed(UnkeyedRuntimeKey::F64TextRead) => RuntimeEffects { class: EffectClass::IndirectStorage, argmem: ArgMem::Unstated, params: &[], escapes: &[2], releases: Release::None, returns_fresh: false, diverges: false },
     }
 }
 
@@ -1160,6 +1167,11 @@ pub(super) fn runtime_abi(key: RuntimeKey) -> RuntimeAbi {
             key,
             symbol: "align_rt_arena_begin",
             shape: RuntimeAbiShape::A42,
+        },
+        RuntimeKey::ArenaBeginFrame => RuntimeAbi {
+            key,
+            symbol: "align_rt_arena_begin_frame",
+            shape: RuntimeAbiShape::A44,
         },
         RuntimeKey::ArenaEnd => RuntimeAbi {
             key,
@@ -3275,7 +3287,7 @@ fn validate_effects(abi: RuntimeAbi, effects: RuntimeEffects) -> Result<(), Stri
         ))
     };
 
-    let mut params = HashSet::with_capacity(effects.params.len());
+    let mut params = HashSet::with_capacity_and_hasher(effects.params.len(), Default::default());
     for param in effects.params {
         if !matches!(spec.params.get(param.ordinal as usize), Some(NativeType::Ptr))
             || !params.insert(param.ordinal)
@@ -3283,7 +3295,7 @@ fn validate_effects(abi: RuntimeAbi, effects: RuntimeEffects) -> Result<(), Stri
             return fail("V2");
         }
     }
-    let mut escapes = HashSet::with_capacity(effects.escapes.len());
+    let mut escapes = HashSet::with_capacity_and_hasher(effects.escapes.len(), Default::default());
     for ordinal in effects.escapes {
         if !matches!(spec.params.get(*ordinal as usize), Some(NativeType::Ptr))
             || !escapes.insert(*ordinal)
@@ -3377,15 +3389,15 @@ fn validate_effects(abi: RuntimeAbi, effects: RuntimeEffects) -> Result<(), Stri
 }
 
 pub(super) fn validate_registry() -> Result<(), String> {
-    if RuntimeKey::ALL.len() != 530 || keyed_runtime_abis().len() != 530 {
+    if RuntimeKey::ALL.len() != 531 || keyed_runtime_abis().len() != 531 {
         return Err("runtime ABI registry invariant: key-count".to_string());
     }
-    if runtime_abis().count() != 548 {
+    if runtime_abis().count() != 551 {
         return Err("runtime ABI registry invariant: base-count".to_string());
     }
 
-    let mut keys = HashSet::with_capacity(RuntimeKey::ALL.len());
-    let mut symbols = HashSet::with_capacity(548);
+    let mut keys = HashSet::with_capacity_and_hasher(RuntimeKey::ALL.len(), Default::default());
+    let mut symbols = HashSet::with_capacity_and_hasher(551, Default::default());
     for abi in keyed_runtime_abis() {
         validate_effects(abi, runtime_effects(abi.key))?;
         let key = abi
@@ -3537,6 +3549,16 @@ pub(super) fn unkeyed_runtime_abi(key: UnkeyedRuntimeKey) -> RuntimeAbi {
             key: id,
             symbol: "align_rt_tcp_conn_set_io_timeout",
             shape: RuntimeAbiShape::A04,
+        },
+        UnkeyedRuntimeKey::F32TextRead => RuntimeAbi {
+            key: id,
+            symbol: "align_rt_f32_text_read",
+            shape: RuntimeAbiShape::A08,
+        },
+        UnkeyedRuntimeKey::F64TextRead => RuntimeAbi {
+            key: id,
+            symbol: "align_rt_f64_text_read",
+            shape: RuntimeAbiShape::A08,
         },
     }
 }
@@ -4181,7 +4203,7 @@ fn shape_spec(shape: RuntimeAbiShape) -> RuntimeAbiShapeSpec {
         },
         RuntimeAbiShape::A53 => RuntimeAbiShapeSpec {
             ret: NativeReturn::Ptr,
-            params: &[NativeType::Ptr, NativeType::Ptr, NativeType::I64],
+            params: &[NativeType::Ptr, NativeType::Ptr, NativeType::I64, NativeType::I64],
         },
         RuntimeAbiShape::A54 => RuntimeAbiShapeSpec {
             ret: NativeReturn::Void,
@@ -4642,7 +4664,7 @@ fn shape_spec(shape: RuntimeAbiShape) -> RuntimeAbiShapeSpec {
             params: &[NativeType::Ptr, NativeType::I64, NativeType::I32],
         },
         RuntimeAbiShape::A127 => RuntimeAbiShapeSpec {
-            ret: NativeReturn::Ptr, params: &[NativeType::Ptr, NativeType::I32, NativeType::I64],
+            ret: NativeReturn::Ptr, params: &[NativeType::Ptr, NativeType::I32, NativeType::I64, NativeType::I64],
         },
         RuntimeAbiShape::A131 => RuntimeAbiShapeSpec {
             ret: NativeReturn::Void, params: &[NativeType::Ptr, NativeType::U8],
@@ -4715,7 +4737,7 @@ mod tests {
     };
     use align_mir::RuntimeKey;
     use inkwell::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FunctionType};
-    use std::collections::HashSet;
+    use align_hash::HashSet;
     use std::fmt::Write;
 
     fn golden_prefix(kind: &str, id: &str, logical: Option<&str>, class: EffectClass) -> String {
@@ -4743,21 +4765,21 @@ mod tests {
         assert_ord::<RuntimeAbiId>();
         assert_eq!(
             UNKEYED_RUNTIME_KEYS.map(|key| key as u8),
-            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
         );
         validate_registry().unwrap_or_else(|error| panic!("valid runtime registry: {error}"));
         let rows: Vec<_> = runtime_abis().collect();
-        assert_eq!(rows.len(), 548);
+        assert_eq!(rows.len(), 551);
         assert_eq!(
             rows.iter().map(|row| row.key).collect::<HashSet<_>>().len(),
-            548
+            551
         );
         assert_eq!(
             rows.iter()
                 .map(|row| row.symbol)
                 .collect::<HashSet<_>>()
                 .len(),
-            548
+            551
         );
         for (key, row) in RuntimeKey::ALL.into_iter().zip(keyed_runtime_abis()) {
             assert_eq!(row.key, RuntimeAbiId::Keyed(key));
@@ -4807,7 +4829,7 @@ mod tests {
     #[test]
     fn runtime_effects_registry_is_total_and_structurally_valid() {
         validate_registry().unwrap();
-        assert_eq!(runtime_abis().map(|abi| runtime_effects(abi.key)).count(), 548);
+        assert_eq!(runtime_abis().map(|abi| runtime_effects(abi.key)).count(), 551);
 
         let expect_rule = |abi, effects, rule: &str| {
             let error = validate_effects(abi, effects).unwrap_err();
@@ -4934,7 +4956,7 @@ mod tests {
     fn runtime_abi_extern_type_matrix_is_exact_for_every_row_and_ordinal() {
         let ctx = inkwell::context::Context::create();
         let rows: Vec<_> = runtime_abis().collect();
-        assert_eq!(rows.len(), 548);
+        assert_eq!(rows.len(), 551);
 
         for row in rows {
             let symbol = row.symbol;

@@ -2,6 +2,7 @@ key|Alloc|alloc|AllocNew|declare noalias ptr @align_rt_alloc(i64) #0
 key|AllocSizeFail|alloc_size_fail|FailNoReturn|declare void @align_rt_alloc_size_fail() #1
 key|ArenaAlloc|arena_alloc|IndirectStorage|declare noalias ptr @align_rt_arena_alloc(ptr, i64, i64) #2
 key|ArenaBegin|arena_begin|AllocNew|declare noalias ptr @align_rt_arena_begin() #0
+key|ArenaBeginFrame|arena_begin_frame|IndirectStorage|declare ptr @align_rt_arena_begin_frame(ptr, i64) #2
 key|ArenaEnd|arena_end|HostState|declare void @align_rt_arena_end(ptr) #2
 key|ArrayBuilderAppend|array_builder_append|IndirectStorage|declare void @align_rt_array_builder_append(ptr, ptr, i64) #2
 key|ArrayBuilderAt|array_builder_at|IndirectStorage|declare ptr @align_rt_array_builder_at(ptr, i64) #2
@@ -39,7 +40,7 @@ key|BuilderFinish|builder_finish|IndirectStorage|declare { ptr, i64 } @align_rt_
 key|BuilderFinishStack|builder_finish_stack|IndirectStorage|declare { ptr, i64 } @align_rt_builder_finish_stack(ptr) #2
 key|BuilderFree|builder_free|IndirectStorage|declare void @align_rt_builder_free(ptr) #2
 key|BuilderFreeStack|builder_free_stack|IndirectStorage|declare void @align_rt_builder_free_stack(ptr) #2
-key|BuilderInitStack|builder_init_stack|IndirectStorage|declare ptr @align_rt_builder_init_stack(ptr, ptr captures(none), i64) #2
+key|BuilderInitStack|builder_init_stack|IndirectStorage|declare ptr @align_rt_builder_init_stack(ptr, ptr captures(none), i64, i64) #2
 key|BuilderIntoString|builder_into_string|IndirectStorage|declare { ptr, i64 } @align_rt_builder_into_string(ptr) #2
 key|BuilderIntoStringStack|builder_into_string_stack|IndirectStorage|declare { ptr, i64 } @align_rt_builder_into_string_stack(ptr) #2
 key|BuilderLen|builder_len|IndirectStorage|declare i64 @align_rt_builder_len(ptr) #2
@@ -341,7 +342,7 @@ key|IoWriterSync|io_writer_sync|HostState|declare i32 @align_rt_io_writer_sync(p
 key|IoWriterWrite|io_writer_write|HostState|declare i32 @align_rt_io_writer_write(ptr, ptr, i64) #2
 key|IoWriterWriteBuilder|io_writer_write_builder|HostState|declare i32 @align_rt_io_writer_write_builder(ptr, ptr) #2
 key|JsonBuilderFinish|json_builder_finish|IndirectStorage|declare i32 @align_rt_json_builder_finish(ptr, ptr) #2
-key|JsonBuilderInit|json_builder_init|IndirectStorage|declare ptr @align_rt_json_builder_init(ptr, i32, i64) #2
+key|JsonBuilderInit|json_builder_init|IndirectStorage|declare ptr @align_rt_json_builder_init(ptr, i32, i64, i64) #2
 key|JsonBuilderWriteF32|json_builder_write_f32|IndirectStorage|declare void @align_rt_json_builder_write_f32(ptr, float) #2
 key|JsonBuilderWriteF64|json_builder_write_f64|IndirectStorage|declare void @align_rt_json_builder_write_f64(ptr, double) #2
 key|JsonDecode|json_decode|IndirectStorage|declare i32 @align_rt_json_decode(ptr, i64, ptr, i64, ptr, i64, ptr, i64, i64, ptr) #2
@@ -546,6 +547,8 @@ unkeyed|TestFdCloexecV1|IndirectStorage|declare i32 @align_rt_test_fd_cloexec_v1
 unkeyed|TestAckV1|IndirectStorage|declare i32 @align_rt_test_ack_v1(i32, i32) #2
 unkeyed|TestReportV1|IndirectStorage|declare i32 @align_rt_test_report_v1(i32, i8 zeroext, i8 zeroext, i32, i32) #2
 unkeyed|TcpConnSetIoTimeout|HostState|declare i32 @align_rt_tcp_conn_set_io_timeout(ptr, i64) #2
+unkeyed|F32TextRead|IndirectStorage|declare i32 @align_rt_f32_text_read(ptr captures(none), i64, ptr) #2
+unkeyed|F64TextRead|IndirectStorage|declare i32 @align_rt_f64_text_read(ptr captures(none), i64, ptr) #2
 rt-lto-guarded|align_rt_str_ends_with,align_rt_str_eq,align_rt_str_eq_ignore_case,align_rt_str_starts_with
 attributes #0 = { nofree nounwind memory(inaccessiblemem: readwrite) }
 attributes #1 = { cold noreturn nounwind memory(inaccessiblemem: readwrite) }

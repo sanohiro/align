@@ -52,19 +52,50 @@ fn named_and_anonymous_arenas_keep_the_same_return_and_question_cleanup() {
     let anonymous = emit_llvm(
         "fn ready() -> Result<i64, Error> = Ok(5)\nfn early() -> i64 { arena { return 7 } }\nfn fallible() -> Result<i64, Error> { arena { value := ready()?\n  return Ok(value) } }\nfn main() -> i32 = early() as i32\n",
     );
+    // An arena begins in the frame of its function or, beyond the bound of a frame, on its own.
     for symbol in ["align_rt_arena_begin", "align_rt_arena_end"] {
         let needle = format!("call {}", if symbol.ends_with("begin") { "ptr" } else { "void" });
-        let named_calls = named
-            .lines()
-            .filter(|line| line.contains(&needle) && line.contains(&format!("@{symbol}(")))
-            .count();
-        let anonymous_calls = anonymous
-            .lines()
-            .filter(|line| line.contains(&needle) && line.contains(&format!("@{symbol}(")))
-            .count();
+        let calls = |ir: &str| {
+            ir.lines()
+                .filter(|line| {
+                    line.contains(&needle)
+                        && (line.contains(&format!("@{symbol}(")) || line.contains(&format!("@{symbol}_frame(")))
+                })
+                .count()
+        };
+        let named_calls = calls(&named);
+        let anonymous_calls = calls(&anonymous);
         assert_eq!(named_calls, anonymous_calls, "named arena changed {symbol} cleanup shape");
         assert!(named_calls >= 2, "return and ? paths did not both lower {symbol}");
     }
+}
+
+/// Plan 424: an arena in the frame of its function ends on every path out of its block, and each
+/// call of a recursion has its own. A first block which fills up continues in blocks of its own.
+/// The boxes of the first functions are values which LLVM forwards, so their output shows the
+/// paths and not the memory: the texts of `kept`, `nested_kept` and `grown` are written by the
+/// runtime and read back after a call, an inner block or 5,000 more allocations.
+#[test]
+fn arenas_in_the_frame_end_on_every_path_and_grow_out_of_it() {
+    if !backend_available() || !cc_available() {
+        return;
+    }
+    let src = fixture("crates/align_driver/tests/fixtures/arena_frames.align");
+    let ir = emit_llvm(src);
+    assert_eq!(ir.matches("call ptr @align_rt_arena_begin_frame(ptr %arena_").count(), 19, "{ir}");
+    assert_eq!(ir.matches("call ptr @align_rt_arena_begin()").count(), 2, "the two of `many` beyond its frame:\n{ir}");
+    // One end for each way out of each block: two each in `early`, `fallible`, `deep`, `looped`
+    // and `nested_kept`, three in `kept`, ten in `many` and one in each of the other three.
+    assert_eq!(ir.matches("call void @align_rt_arena_end(").count(), 26, "{ir}");
+    let out = build_and_run("fb-region-arena-frames", src);
+    // The texts of the 301 calls of `kept` have 7,716 bytes, and no text was found changed.
+    let expected = "2\n10\n12\n-1\n4501500\n0\n190\n210\n231\n4999950000\n25\n400\n153\n170\n68000\n55\n7716\n0\n0\n0\n";
+    assert_eq!(
+        (code(&out), String::from_utf8_lossy(&out.stdout).as_ref()),
+        (Some(0), expected),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]

@@ -118,7 +118,8 @@ runtime operation は次の順である。
    8-aligned shell と、operation または Drop 全体の exclusive access を供給する。null/misaligned shell は
    reference formation 前 abort。caller precondition により access 可能となった後、raw scalar fields
    から version/live state/reserved bytes/length/payload nullness/range/shell-payload disjointness を
-   payload slice formation 前に validate し、その後 initialized payload prefix を UTF-8 validate。
+   validate。append は payload を読まない。payload に入るのは complete UTF-8 input だけなので、cost は
+   input の長さで決まり、書き込み済みの text には依存しない。
 2. write/raw は input slice formation 前に signed length、target-address representability、nullness を
    validate。zero は null 可、positive は不可。input address range が 32-byte shell または complete
    payload allocation と overlap すれば先に abort し、その後 slice を形成して complete input を UTF-8
@@ -129,7 +130,7 @@ runtime operation は次の順である。
 4. payload storage を reserve。allocation failure は recoverable partial result なしで hard abort。
 5. order 通り append し new length を最後に commit。
 
-`to_string` は initialized payload prefix の UTF-8 を含む complete state validation 後、wrapper を
+`to_string` は state validation と、initialized payload prefix の一回の UTF-8 validation 後、wrapper を
 atomically spent にし、payload owner を外し、shell を free、owned string を publish。Drop は同じ
 exact-compatible provenance/exclusive access を要求し、nonnull state を cleanup 前に検証して payload
 ownership を一回だけ外し、move/finish 後 null-safe。public fallible op がないため error sum/
@@ -192,7 +193,7 @@ interface/dependency/object/link fingerprint を復元。design acceptance だ�
 | raw append | exact bytes、唯一の reachable unescaped op、underlying builder 非公開。 | inventory + golden |
 | finish/return | empty/nonempty pointer transfer no-copy、source null、shell once、payload string Drop once、全 return/control path。 | allocation/pointer lifecycle |
 | early exit/replacement | fallthrough/return/`?`/`map_err`/`else`/branch/match/loop/replacement/malformed downstream/enclosing Drop。 | parameterized cleanup |
-| malformed pipeline/native | wrong type/resource/effect/borrow/consume/key/signature/state/version/reserved/shell-payload provenance/pointer/length/capacity/alignment/UTF-8/alias は detectable な範囲で unsafe slice/reference formation 前、常に mutation/allocation/free/transfer/publication 前 fail。forged/dangling exact-caller violation は明示的に unsafe。 | HIR/MIR sweep + abort subprocess |
+| malformed pipeline/native | wrong type/resource/effect/borrow/consume/key/signature/state/version/reserved/shell-payload provenance/pointer/length/capacity/alignment/input UTF-8/alias は detectable な範囲で unsafe slice/reference formation 前、常に mutation/allocation/free/transfer/publication 前 fail。payload UTF-8 は `to_string` が transfer/publication 前に fail。forged/dangling exact-caller violation は明示的に unsafe。 | HIR/MIR sweep + abort subprocess |
 | allocation parity | shell、empty zero payload、escaped temporaryなし、no-growth/growth/overflow-before-mutation/OOM/zero-copy/free count。 | failpoint/resource owner |
 | generic/interface/ABI/cache | generic template の exact resource/operation record serialize/reconstruct、concrete monomorphization、semantic-byte round trip、exact Rust/LLVM declaration と5 export、whole/per-unit、edit/revert、両 loweringが一致。activation は347/365/372/369/376、A124 unused。 | generic interface reconstruction + ABI/cache owners |
 | docs/examples | English、JA、roadmap/handoff/open-question、syntax-checked declaration/call example 一致。 | docs/package syntax owner |

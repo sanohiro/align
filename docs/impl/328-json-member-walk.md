@@ -11,7 +11,7 @@ needed. Only the way we locate an existing node changes.
 
 | Path | Invariant and owner |
 | --- | --- |
-| Parser | Keep the validated 16-byte tape. In `DocBuilder::object`, a member starts with one scalar key at k, then its nonempty value subtree at k + 1. Both fit before the parent's exclusive u32 end. For the last member, the value's next is that end. Never read it as a key. Check `json_doc_malformed_is_err` and `json_doc_uniform_and_mixed_widths`. |
+| Parser | Keep the validated 16-byte tape. In `doc_nodes`, a member starts with one scalar key at k, then its nonempty value subtree at k + 1. Both fit before the parent's exclusive u32 end. For the last member, the value's next is that end. Never read it as a key. Check `json_doc_malformed_is_err` and `json_doc_uniform_and_mixed_widths`. |
 | Lookup | Skip the dependent key link on mixed-width misses and indexed walks. Preserve single-node escaped keys, embedded NUL, duplicate first match and bounds. Check `json_doc_duplicate_key_first_wins`, `json_doc_string_metadata` and the mixed owner. |
 | Bulk | Reuse the exact object stride when present. For mixed shapes, use the same adjacent value position. Array elements remain at the child position. Keep allocation checks, borrowed strings, escaped decoding into the correct arena, exact writes in order, empty and Missing views. Check the mixed owner, `json_doc_keys_order_decoding_arena_and_empty_matrix`, `json_doc_elems_materializes_a_level` and driver `json_doc_keys`. |
 | Cost | Compare release runtimes on pre-parsed data including nested, empty, duplicate, escaped and clean members. Measure the variable-rank index loop in align-media's safetensors reader separately from voice's vocabulary keys and values and check array controls in the mixed owner. |

@@ -1,5 +1,7 @@
 # Indexed JSON record costs
 
+Replaced by [plan 412](412-json-rows-in-one-pass.md), which keeps the exact spelling of learned keys.
+
 [Mison §5](https://www.vldb.org/pvldb/vol10/p1118-li.pdf#page=7)
 predicts key ordinals and verifies them against the record. Align also
 rejects duplicate declared keys in projected records. Try learning the

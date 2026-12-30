@@ -823,7 +823,7 @@ pub struct PostgresDescriber {
     connection: *mut c_void,
     url: String,
     schema_id: String,
-    type_names: std::collections::HashMap<u32, String>,
+    type_names: align_hash::HashMap<u32, String>,
 }
 
 type PostgresOrigin = (Option<String>, Option<String>, Option<String>);
@@ -1035,7 +1035,7 @@ impl PostgresDescriber {
             connection: std::ptr::null_mut(),
             url,
             schema_id,
-            type_names: std::collections::HashMap::new(),
+            type_names: align_hash::HashMap::default(),
         }
     }
 
@@ -1702,7 +1702,7 @@ pub(crate) mod postgres_status_test_support {
             connection: token(),
             url: String::new(),
             schema_id: String::new(),
-            type_names: std::collections::HashMap::new(),
+            type_names: align_hash::HashMap::default(),
         }
     }
 

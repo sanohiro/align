@@ -3873,7 +3873,7 @@ fn main() -> i32 {
             interface_only: false,
         },
     ];
-    align_sema::check_program_with_effects(&modules, &std::collections::HashMap::new(), &mut diags);
+    align_sema::check_program_with_effects(&modules, &Default::default(), &mut diags);
     assert!(
         diags.has_errors(),
         "an interface-only import without explicit provenance facts must retain the all-compatible-input fallback"

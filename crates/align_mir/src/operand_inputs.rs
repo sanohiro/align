@@ -6,6 +6,27 @@ pub(crate) trait OperandInputs {
     fn operands_satisfy(&self, check: &mut impl FnMut(&Operand) -> bool) -> bool;
 }
 
+impl Stmt {
+    /// Visit every operand of the statement and those nested in one. The traversal comes from the
+    /// declarations of the MIR types, so a new variant or field cannot be missing from it.
+    pub fn visit_operands(&self, mut visit: impl FnMut(&Operand)) {
+        self.operands_satisfy(&mut |operand| {
+            visit(operand);
+            true
+        });
+    }
+}
+
+impl Term {
+    /// Visit every operand of the terminator, as [`Stmt::visit_operands`] does.
+    pub fn visit_operands(&self, mut visit: impl FnMut(&Operand)) {
+        self.operands_satisfy(&mut |operand| {
+            visit(operand);
+            true
+        });
+    }
+}
+
 impl OperandInputs for Operand {
     fn operands_satisfy(&self, check: &mut impl FnMut(&Operand) -> bool) -> bool {
         check(self)

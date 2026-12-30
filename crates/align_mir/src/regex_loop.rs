@@ -2,11 +2,11 @@
 //! A borrowed str may refer to a changing file mapping, even if its header is
 //! immutable. Only independent string storage can carry a UTF-8 proof here.
 use super::{BlockId, Builder, Function, Operand, Rvalue, Scalar, Slot, Stmt, Ty, hir, lower_expr};
-use std::collections::HashSet;
+use align_hash::HashSet;
 
 pub(super) fn owners(f: &hir::Fn) -> HashSet<Slot> {
     if !f.locals.iter().any(|local| local.ty == Ty::Regex) {
-        return HashSet::new();
+        return HashSet::default();
     }
     let parameters = f
         .params

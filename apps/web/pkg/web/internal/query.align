@@ -11,7 +11,6 @@ module pkg.web.internal.query
 
 // Byte constants (Align has no byte literals; these are the ASCII codes we scan for).
 AMP := 38    // '&'
-QMARK := 63  // '?'
 EQ := 61     // '='
 PLUS := 43   // '+'
 PCT := 37    // '%'
@@ -24,16 +23,7 @@ PCT := 37    // '%'
 // Both halves are zero-copy views into the target.
 
 // The index of the first '?' in `target`, or its length when there is none.
-fn qmark_at(target: str) -> i64 {
-  tb := target.bytes()
-  n := target.len()
-  mut i := 0
-  loop {
-    if i >= n { break n }
-    if tb[i] as i64 == QMARK { break i }
-    i = i + 1
-  }
-}
+fn qmark_at(target: str) -> i64 = target.find("?") else target.len()
 
 // The path half of a request-target: everything before the first '?' (the whole target when there
 // is no query). `/v1/models?limit=5` -> `/v1/models`.
@@ -108,6 +98,25 @@ pub fn key_matches(key: str, name: str) -> bool {
   }
 }
 
+// The end of the key which starts at `start`: the first '=' of its pair, or the end of the pair.
+fn key_end(query: str, start: i64) -> i64 {
+  qb := query.bytes()
+  mut i := start
+  loop {
+    if i >= qb.len() { break i }
+    c := qb[i] as i64
+    if c == EQ || c == AMP { break i }
+    i = i + 1
+  }
+}
+
+// The end of the pair whose key ends at `eq`: the next '&', or the end of the string. Keys are
+// short, but a value can be long text.
+fn pair_end(query: str, eq: i64) -> i64 = match query[eq..query.len()].find("&") {
+  Some(i) => eq + i
+  None => query.len()
+}
+
 // The RAW (still form-encoded) value of parameter `name` in `query` (an `a=1&b=2` string, with no
 // leading '?'), or "" when the parameter is absent. The result is a `str` view into `query` — decode
 // it with `encoding.form_decode` when it may carry escapes.
@@ -115,27 +124,14 @@ pub fn key_matches(key: str, name: str) -> bool {
 // A parameter with no '=' (`?flag`) yields "" — present with an empty value, which is also what
 // `?flag=` gives; callers that must distinguish presence use `has`.
 pub fn raw(query: str, name: str) -> str {
-  qb := query.bytes()
   n := query.len()
   mut start := 0
   loop {
     if start > n {
       break ""
     }
-    // The end of this `key=value` pair: the next '&', or the end of the string.
-    mut end := start
-    loop {
-      if end >= n { break }
-      if qb[end] as i64 == AMP { break }
-      end = end + 1
-    }
-    // Split the pair at its first '='.
-    mut eq := start
-    loop {
-      if eq >= end { break }
-      if qb[eq] as i64 == EQ { break }
-      eq = eq + 1
-    }
+    eq := key_end(query, start)
+    end := pair_end(query, eq)
     k := query[start..eq]
     if key_matches(k, name) {
       if eq >= end {
@@ -150,28 +146,16 @@ pub fn raw(query: str, name: str) -> str {
 // Whether `query` contains parameter `name` at all (with or without a value) — the distinction
 // `raw` collapses, since a valueless `?flag` and an empty `?flag=` both decode to "".
 pub fn has(query: str, name: str) -> bool {
-  qb := query.bytes()
   n := query.len()
   mut start := 0
   loop {
     if start > n {
       break false
     }
-    mut end := start
-    loop {
-      if end >= n { break }
-      if qb[end] as i64 == AMP { break }
-      end = end + 1
-    }
-    mut eq := start
-    loop {
-      if eq >= end { break }
-      if qb[eq] as i64 == EQ { break }
-      eq = eq + 1
-    }
+    eq := key_end(query, start)
     if key_matches(query[start..eq], name) {
       break true
     }
-    start = end + 1
+    start = pair_end(query, eq) + 1
   }
 }

@@ -15,7 +15,7 @@ use align_sema::{
 };
 use align_span::{FileId, SourceMap, Span};
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use align_hash::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
@@ -571,7 +571,7 @@ fn resolve_static_descriptors_inner(
     load_checked_metadata: bool,
     defining_paths: Option<&HashMap<align_span::FileId, PathBuf>>,
 ) -> Result<ResolvedStaticInputs, StaticDescriptorInputError> {
-    let mut descriptor_ids = HashSet::with_capacity(descriptors.len());
+    let mut descriptor_ids = HashSet::with_capacity_and_hasher(descriptors.len(), Default::default());
     for descriptor in descriptors {
         if let Err(error) = validate_descriptor_id(&descriptor.descriptor_id) {
             return Err(descriptor_input_error(
@@ -604,7 +604,7 @@ fn resolve_static_descriptors_inner(
         None
     };
     let mut resolved = Vec::with_capacity(descriptors.len());
-    let mut file_snapshots = HashMap::new();
+    let mut file_snapshots = HashMap::default();
     for descriptor in descriptors {
         let defining_source = source_map
             .files()
@@ -787,7 +787,7 @@ fn resolve_static_descriptors_inner(
     };
 
     let mut file_publications = Vec::<(String, String)>::new();
-    let mut publication_index = HashSet::<String>::new();
+    let mut publication_index = HashSet::<String>::default();
     for (descriptor, input) in descriptors.iter().zip(&resolved) {
         let SqlSourceIdentity::File { logical_path } = &input.input.source else {
             continue;
@@ -806,7 +806,7 @@ fn resolve_static_descriptors_inner(
         file_publications.push((logical_path.clone(), text.to_string()));
     }
 
-    let mut registered = HashMap::<String, FileId>::new();
+    let mut registered = HashMap::<String, FileId>::default();
     for (logical_path, text) in file_publications {
         let file_id = source_map.add_file(logical_path.clone(), text);
         registered.insert(logical_path, file_id);
@@ -3281,7 +3281,7 @@ mod tests {
         .expect("second file snapshot");
 
         let mut resolved = Vec::new();
-        let mut snapshots = HashMap::new();
+        let mut snapshots = HashMap::default();
         record_file_snapshot(&resolved, &mut snapshots, &first).expect("first snapshot owner");
         resolved.push(first);
         assert_eq!(
@@ -3343,7 +3343,7 @@ mod tests {
             },
             StaticDescriptorDriver::SQLiteOnly,
         )];
-        let defining_paths = HashMap::from([(file, defining)]);
+        let defining_paths = HashMap::from_iter([(file, defining)]);
         let resolved = resolve_static_descriptors_at(
             &root,
             &mut source_map,

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use align_hash::{HashMap, HashSet};
 
 use crate::{Hash128, IStructDef, IType};
 
@@ -144,7 +144,7 @@ fn records_reaching_string(structs: &[IStructDef]) -> HashSet<usize> {
         .map(|(index, definition)| (definition.name.as_str(), index))
         .collect::<HashMap<_, _>>();
     let mut reverse_edges = vec![Vec::new(); structs.len()];
-    let mut reaching = HashSet::new();
+    let mut reaching = HashSet::default();
 
     for (owner, definition) in structs.iter().enumerate() {
         for (_, ty) in &definition.fields {
@@ -255,7 +255,7 @@ fn build_graph_with_reachability(
         let mut has_string = false;
         for (_, ty) in &root_definition.fields {
             if let Ok(node) = parse_node(ty, &names) {
-                has_string |= node_has_string(&node, structs, &mut HashSet::new());
+                has_string |= node_has_string(&node, structs, &mut HashSet::default());
             }
         }
         if !has_string {
@@ -268,9 +268,9 @@ fn build_graph_with_reachability(
         Exit(usize),
     }
     let mut records = Vec::new();
-    let mut discovered = HashSet::new();
-    let mut maximum_depth = HashMap::new();
-    let mut active = HashSet::new();
+    let mut discovered = HashSet::default();
+    let mut maximum_depth = HashMap::default();
+    let mut active = HashSet::default();
     let mut work = vec![Work::Enter(root, 1)];
     while let Some(item) = work.pop() {
         match item {
@@ -782,7 +782,7 @@ fn validate_descriptor(
         if usize::try_from(field_count).ok() != Some(definition.fields.len()) {
             return Err("owned JSON field count");
         }
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         for (index, (expected_name, expected_ty)) in definition.fields.iter().enumerate() {
             let name_len = usize::try_from(
                 cursor
@@ -1003,7 +1003,7 @@ pub(crate) fn validate_entries(
         .iter()
         .map(|entry| entry.type_name.as_str())
         .collect::<HashSet<_>>();
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     let mut previous = None;
     for entry in entries {
         if !valid_name(entry.type_name.as_bytes()) {

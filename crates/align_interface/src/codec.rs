@@ -1015,7 +1015,7 @@ fn read_fn_body(r: &mut Reader<'_>) -> Result<IFnBody, DecodeError> {
                 (pair[0].link.as_deref(), pair[0].name.as_str())
                     >= (pair[1].link.as_deref(), pair[1].name.as_str())
             }) || {
-                let mut symbols = std::collections::HashSet::new();
+                let mut symbols = align_hash::HashSet::default();
                 externs
                     .iter()
                     .any(|external| !symbols.insert(external.name.as_str()))

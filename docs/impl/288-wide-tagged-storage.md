@@ -1,5 +1,7 @@
 # Large tagged storage in generated code
 
+[Plan 376](376-small-tagged-values.md) later removed the 64-byte minimum and uses integer lanes for short payloads without padding.
+
 Plan71 uses an alignment anchor and an array of S byte lanes for union
 storage. Plan252 separately freezes the tag and the complete storage,
 including inactive bytes. In a real 5,184-byte Result this exposes more

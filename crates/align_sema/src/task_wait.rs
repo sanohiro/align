@@ -4,7 +4,8 @@
 //! group, Spawn generation, proof epoch, and every fallible Wait in source order.  It runs on the
 //! already checked HIR before publication; no proof is serialized and no runtime ABI changes.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use align_hash::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use align_ast::BinOp;
@@ -332,7 +333,7 @@ pub fn validate(body: &Block, tagged_types: &[TaggedType], diags: &mut Diagnosti
         max_replay_steps,
         tokens: Tokens::default(),
         loop_breaks: Vec::new(),
-        reported_gets: HashSet::new(),
+        reported_gets: HashSet::default(),
         replay_failed: false,
         replay_failure_span: None,
     };
@@ -365,7 +366,7 @@ fn contains_task_wait_construct(body: &Block) -> bool {
 }
 
 fn collect_node_ids(body: &Block) -> Option<(HashMap<usize, NodeId>, usize)> {
-    let mut ids = HashMap::new();
+    let mut ids = HashMap::default();
     let mut next: NodeId = 1;
     let mut record_count = 0usize;
     for event in crate::hir_depth::body_events(body) {
@@ -1727,7 +1728,7 @@ mod tests {
             max_replay_steps: usize::MAX,
             tokens: Tokens::default(),
             loop_breaks: Vec::new(),
-            reported_gets: HashSet::new(),
+            reported_gets: HashSet::default(),
             replay_failed: false,
             replay_failure_span: None,
         }
@@ -2018,7 +2019,7 @@ mod tests {
             value: None,
         };
         let mut diagnostics = Diagnostics::new();
-        let mut analyzer = test_analyzer(&[], &mut diagnostics, HashMap::new());
+        let mut analyzer = test_analyzer(&[], &mut diagnostics, HashMap::default());
         let flow = analyzer.replay(&body, State::default(), true);
         assert!(flow.state.is_none());
         assert!(analyzer.replay_failed);

@@ -423,10 +423,10 @@ This replaces earlier mixed-view exclusions and JSON transport versions below.
 `Result<array<R>, Error>` for the same closed V4 graph used by record decoding and
 embedded arrays. Every reachable owner is individually allocated, including inside
 arenas; fully owned results allow input to expire after the call, while mixed
-results retain the text lifetimes above. Empty arrays allocate nothing. Full JSON
-array syntax precedes decoded allocation; schema failure frees completed rows and
-the partial row before `Error.Code(1)`. Element views remain bounded by the array
-owner and any borrowed text. Plan188 owns root admission and cleanup; Plan193
+results retain the text lifetimes above. Empty arrays allocate nothing. Rows are
+allocated as they are read; malformed text and schema failure alike free completed
+rows and the partial row before `Error.Code(1)`. Element views remain bounded by the
+array owner and any borrowed text. Plan188 owns root admission and cleanup; Plan193
 supersedes its mixed-view exclusion and graph version. SoA/scanner stay unchanged.
 
 **Owned string-array decoding (V005).** The inferred target of `json.decode(input)`
@@ -660,7 +660,8 @@ CSS/JavaScript, comment, tag-name, or attribute-name semantics.
 The resource owns one live, separately allocated runtime shell and one optional allocator-compatible
 payload. The empty product is canonical null/zero; a nonempty payload is disjoint from its shell and
 contains valid UTF-8. Exact-compatible native calls require exclusive shell access, validate
-detectable state, UTF-8, and input aliasing before mutation, and retain neither input. Unfinished
+detectable state, input UTF-8, and input aliasing before mutation, and retain neither input;
+`to_string` validates the payload UTF-8 before publication. Unfinished
 recursive Drop frees both allocations once, including through source-formed fixed arrays of Move
 records; `to_string` nulls the source and transfers the payload without allocation or copy. There is
 no recoverable error channel. Length overflow and detectable malformed state abort before side
@@ -707,7 +708,8 @@ protocol/text/limit failure. A peer Close is echoed before server shutdown excep
 1010 receives an empty acknowledgment. The 512 MiB message cap has an exact 1073774720-byte 64-bit
 producer-requested live-heap ceiling including scratch, shell budget, simultaneous growth, and Text
 staging/result, excluding allocator metadata. Server sends are
-unmasked and payload-copy-free; an initiated Close takes an explicit timeout and waits for peer
+unmasked, copy a payload only up to 16384 bytes to write it together with its header, and borrow a
+longer one; an initiated Close takes an explicit timeout and waits for peer
 Close while continuing required Ping replies. The generic transport exposes exact bounded-buffer
 reads, write-all, one cumulative monotonic deadline that never resets per I/O/frame, shutdown, and
 close-only Drop. Spent read/write/deadline return Invalid without mutation, clock access, or I/O;
@@ -2311,8 +2313,8 @@ Reading: the columnar/data-oriented wins (SoA scan, group_by, projected decode, 
 **large on arm64** — the SoA column scan is 7.9× here. The not-wins are the same as x86 (serde beats
 full JSON decode; a hand-tuned Rust `String` with `with_capacity` beats the builder; rayon wins
 `par_map` at scale). SIMD parity audit (2026-06-30): every **live** hand-written SIMD routine has an
-x86 (AVX2/`pclmulqdq`) **and** an arm64 (NEON/PMULL) path plus a scalar fallback — `json_decode_index`,
-the carry-less in-string fold, and (newly) `json_structural_index` now have NEON; `memchr`/`memmem`
+x86 (AVX2/`pclmulqdq`) **and** an arm64 (NEON/PMULL) path plus a scalar fallback (the JSON indexes
+named here at the time have since been removed); `memchr`/`memmem`
 dispatch per-arch via the crate; auto-vectorized loops and the `vec`/`mask` surface go through LLVM
 for the target arch. No x86-only SIMD remains on a live path.
 
@@ -2876,6 +2878,11 @@ idea from scratch; do not vendor their code; keep compression/codec choices plug
         recursive-descent parser has no structural-scan stage to accelerate). So: **record now,
         build with the first crate-uncovered SIMD kernel, not standalone.** Full advice in
         `work/runtime-cpu-dispatch-advice-for-claude-2026-06-28.md` (gitignored scratch).
+
+        **Superseded 2026-12-29: record arrays are decoded in one pass without an index
+        (`docs/impl/412-json-rows-in-one-pass.md`).** The complete grammar check since plan 187 reads
+        all of the text, which removed the reason for the index. The strict field contract below is
+        unchanged; the rest of this record is history.
 
         **JSON two-stage SIMD decode — Mison speculation IMPLEMENTED 2026-06-29 (wins the projection
         rail; full-decode at parity; remaining bottleneck = the walk).** The speculative decoder
@@ -3688,10 +3695,11 @@ the same convention as the external audit: **CONFIRMED** = read against the code
   other width / any signed field to the `i64` path + `int_in_range` (unchanged negative / overflow /
   `i64::MIN`-edge handling). All three integer write sites (`parse_object` / `write_field_indexed` /
   `decode_array`) call `integer_field`, so the routing is consistent everywhere. Tests:
-  `int_in_range_covers_widths_and_signs`, `integer_unsigned_parses_full_u64_range`,
   `json_decode_range_checks_integer_fields`, `json_decode_array_range_checks_integers`,
   `json_decode_soa_u64_full_range` (runtime); `json_decode_rejects_out_of_range_integers`
-  (driver, `crates/align_driver/tests/m5.rs`).
+  (driver, `crates/align_driver/tests/m5.rs`). `json_number::integer` has since replaced the two
+  parsers and the check after them (`docs/impl/434-json-integers-by-words.md`), held to the same
+  ranges by `json_integer_of_any_length_matches_checked_parse`.
 - **Status: fixed.** **Parser depth guard doesn't cover iteratively-parsed chains — sema
   stack-overflows (ICE).** `align_parser/src/lib.rs` capped `MAX_EXPR_DEPTH=256`, but that budget is
   spent only by *recursive* parsing; the left-associative binary-operator loop and the postfix-chain
@@ -6781,7 +6789,9 @@ SoA §05-backend §2):
   (also feeds "fast startup"). Distinct from reflection (which stays "none").
 - SIMD numeric parse/format (fast atoi/itoa): CLIs convert numbers <-> text constantly.
   Lives in core.str / core.math. Reference pointer (builder/fmt, recorded 2026-07-04, external
-  design-note review adoption): Dragonbox float formatting.
+  design-note review adoption): Dragonbox float formatting. Integers and floats are
+  done in the runtime (plans 217, 410, 411, 425 and 426; a float's digits are found as Zmij finds
+  them).
 - Compile-time template compilation (Askama/Sailfish class): parse the template at build time,
   emit direct buffer-write code. core.template's compiler-generated static field tables already
   take this shape; recorded as confirming prior art (reference pointer, 2026-07-04, external

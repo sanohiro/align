@@ -1829,7 +1829,8 @@ and http last (needs net + TLS).
     (`sodium_memcmp` contract). Pure → allowed in `par_map` (pinned). `crypto.random` = the
     generalized `fill_os_random` drain loop (getrandom short-read/EINTR; macOS 256-byte chunks)
     shared with `rand.seed`; abort on failure (key material); Impure (pinned).
-  - Slice 2 (#385) sha256/sha512: shared one-shot `EVP_Q_digest` wrapper; owned `array<u8>`
+  - Slice 2 (#385) sha256/sha512: shared one-shot `EVP_Q_digest` wrapper (one lookup per algorithm
+    since [plan 393](393-openssl-algorithm-lookup.md), for HMAC too); owned `array<u8>`
     digest via the RandSample `{ptr,len}` return path (fixed-size `array<u8; N>` not expressible
     in the runtime-return ABI — documented dynamic fallback); engine failure aborts (no
     invalid-input case, never a silent wrong digest); NIST vectors pinned. The gemini review's
@@ -2225,7 +2226,7 @@ green. **Next: M13** (codegen quality & link hygiene, the pre-LLVM-upgrade wave)
     checkpoint-style thinking (grep-verified), so nothing rewrites.
   - **The missing piece is pure runtime (~30–50 LOC, no MIR/codegen change — begin/end
     symbols unchanged):** today every `arena_begin`/`end` pair mallocs AND memsets fresh
-    fixed-size 64 KiB chunks (no doubling — so bumpalo's keep-largest-chunk does NOT
+    fixed-size 64 KiB chunks (since changed by [plan 395](395-small-arena-first-block.md); no doubling — so bumpalo's keep-largest-chunk does NOT
     transfer; the memset, ∝ CHUNK not request size and above glibc tcache, is the real
     per-iteration cost). Settled mechanism: a **`thread_local!` one-slot pool of the whole
     `Box<Arena>`** — `arena_end` runs `unmap_all` (mandatory, unchanged — `maps` are never
@@ -4221,7 +4222,7 @@ cloud (after asym sig): pkg.s3 + SigV4  (one impl covers S3 / GCS-interop / R2 /
   101 path allocates one checked exact head and its handle shell before fd transfer and instruments
   their overlap with builder storage. Linux uses `MSG_NOSIGNAL`; macOS/iOS checks `SO_NOSIGPIPE`
   before request-context publication and closes once with a mapped accept error on failure.
-  Sends are unmasked and do not copy payload; server close has an explicit cumulative deadline and
+  Sends are unmasked, copy a payload up to 16384 bytes behind its header for one write, and borrow a longer one; server close has an explicit cumulative deadline and
   completes the closing handshake without resetting its budget. Eleven active runtime keys reuse
   existing shapes and their empty curated LLVM function-attribute sets, so A124 remains unused.
   WebSocket client, HTTP/2, extensions/compression, raw frames, standalone serving, async,

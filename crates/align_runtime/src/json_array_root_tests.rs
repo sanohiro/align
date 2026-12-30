@@ -194,63 +194,157 @@ fn json_string_root_grammar_and_cleanup() -> Result<(), Box<dyn std::error::Erro
     Ok(())
 }
 
+/// An array of each element loop, of borrowed and of owned strings keeps every element in its
+/// place across the limit of its stage and the growth of the vector after it, as a root and in a
+/// field, and publishes nothing when text follows it. No two neighbours are alike, so an element
+/// which is dropped, repeated or moved is seen.
 #[test]
 fn json_decode_array_inline_and_spill_bytes() -> Result<(), Box<dyn std::error::Error>> {
-    for (tag, token, element) in [
-        (0x101, "true", vec![1]),
-        (0x204, "-1.5", (-1.5_f32).to_le_bytes().to_vec()),
-        (0x208, "1.25", 1.25_f64.to_le_bytes().to_vec()),
-        (1, "255", vec![255]),
-        (0x10002, "-257", (-257_i16).to_le_bytes().to_vec()),
-        (4, "65537", 65537_u32.to_le_bytes().to_vec()),
-        (8, "18446744073709551615", u64::MAX.to_le_bytes().to_vec()),
-    ] {
-        let boundary = 32 / element.len();
-        for n in [boundary, boundary + 1] {
-            let array = format!("[ {} ]", vec![token; n].join(", "));
-            let mut output = AlignStr { ptr: core::ptr::null(), len: 0 };
-            for (text, expected) in [(format!("{array} x"), 1), (array, 0)] {
-                let status = unsafe {
-                    align_rt_json_decode_array(text.as_ptr(), i64::try_from(text.len())?, tag, &mut output)
-                };
-                assert_eq!(status, expected);
-                if status != 0 {
-                    assert!(output.ptr.is_null() && output.len == 0);
+    // The text of the element at an index, and its bytes where it is not a string.
+    type Element = fn(usize) -> (String, Vec<u8>);
+    let kinds: [(i32, usize, Element); 9] = [
+        (0x101, 1, |i| (if i % 3 == 0 { "true" } else { "false" }.into(), vec![u8::from(i % 3 == 0)])),
+        (0x204, 4, |i| { let value = i as f32 * 0.5 - 3.0; (format!("{value:?}"), value.to_le_bytes().to_vec()) }),
+        (0x208, 8, |i| { let value = i as f64 * 1.25 + 0.125; (format!("{value:?}"), value.to_le_bytes().to_vec()) }),
+        (1, 1, |i| ((i % 251).to_string(), vec![(i % 251) as u8])),
+        (0x10002, 2, |i| { let value = i as i16 * 37 - 300; (value.to_string(), value.to_le_bytes().to_vec()) }),
+        (4, 4, |i| { let value = 65_537 + u32::try_from(i).unwrap_or(0); (value.to_string(), value.to_le_bytes().to_vec()) }),
+        (8, 8, |i| { let value = u64::MAX - i as u64; (value.to_string(), value.to_le_bytes().to_vec()) }),
+        (0x310, 16, |i| (format!("\"v{i}\""), Vec::new())),
+        (0x810, 16, |i| (format!("\"o{i}\""), Vec::new())),
+    ];
+    for (tag, width, element) in kinds {
+        let boundary = match tag { 0x310 => JSON_STR_STAGE_VIEWS, 0x810 => 4, _ => JSON_SCALAR_STAGE_BYTES / width };
+        for n in [boundary - 1, boundary, boundary + 1, 2 * boundary, 2 * boundary + 1, 5 * boundary + 3] {
+            let elements: Vec<_> = (0..n).map(element).collect();
+            let array = format!("[ {} ]", elements.iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>().join(", "));
+            for field in [false, true] {
+                let mut output = AlignStr { ptr: core::ptr::null(), len: 0 };
+                for (suffix, expected) in [(" x", 1), ("", 0)] {
+                    let text = if field { format!("{{\"a\":{array}{suffix}}}") } else { format!("{array}{suffix}") };
+                    let (ptr, len) = (text.as_ptr(), i64::try_from(text.len())?);
+                    let status = unsafe {
+                        if field {
+                            let element = (tag >> 8 & 0xf) << 20 | (tag & 0xff) << 24 | (tag & 0x1_0000);
+                            let tag = if tag == 0x810 { 0x910 } else { 0x710 | element };
+                            let desc = JsonField { name_ptr: b"a".as_ptr(), name_len: 1, tag, offset: 0, sub: core::ptr::null(), opt_tag: -1 };
+                            let (out, null, arena) = ((&raw mut output).cast(), core::ptr::null(), core::ptr::null_mut());
+                            align_rt_json_decode(ptr, len, &desc, 1, out, 16, null, 0, 0, arena)
+                        } else if tag == 0x310 {
+                            align_rt_json_decode_str_array(ptr, len, &mut output, core::ptr::null_mut())
+                        } else {
+                            align_rt_json_decode_array(ptr, len, tag, &mut output)
+                        }
+                    };
+                    assert_eq!(status, expected, "{text}");
+                    if status != 0 {
+                        assert!(output.ptr.is_null() && output.len == 0, "{text}");
+                        continue;
+                    }
+                    assert_eq!(output.len, i64::try_from(n)?, "{text}");
+                    if matches!(tag, 0x310 | 0x810) {
+                        // A string is compared by its text, which a view borrows and an owner holds.
+                        let strings = unsafe { safe_slice(output.ptr.cast::<AlignStr>(), output.len) };
+                        for (string, (quoted, _)) in strings.iter().zip(&elements) {
+                            assert_eq!(unsafe { safe_slice(string.ptr, string.len) }, quoted[1..quoted.len() - 1].as_bytes(), "{text}");
+                            if tag == 0x810 {
+                                unsafe { align_rt_free(string.ptr.cast_mut()) };
+                            }
+                        }
+                    } else {
+                        let got = unsafe { safe_slice(output.ptr, i64::try_from(n * width)?) };
+                        assert_eq!(got, elements.iter().flat_map(|(_, bytes)| bytes.clone()).collect::<Vec<_>>(), "{text}");
+                    }
+                    unsafe { align_rt_free(output.ptr.cast_mut()) };
                 }
             }
-            assert_eq!(output.len, i64::try_from(n)?);
-            let bytes = element.repeat(n);
-            assert_eq!(unsafe { safe_slice(output.ptr, i64::try_from(bytes.len())?) }, bytes);
-            unsafe { align_rt_free(output.ptr.cast_mut()) };
         }
     }
     Ok(())
 }
 
+/// An array which fits its staging leaves the stack only when it is published: four owned
+/// strings, sixty-four bytes of scalars and eight borrowed strings, as a root and in a field.
 #[cfg(feature = "alloc-count")]
 fn json_array_inline_staging() -> Result<(), Box<dyn std::error::Error>> {
-    for (tag, input, count) in [
-        (0x810, br#"["a","b","c","d"]"#.as_slice(), 4),
-        (0x810, br#"["a","b","c","d","e"]"#, 5),
-        (0x10008, b"[1,2,3,4]", 4),
-        (0x10008, b"[1,2,3,4,5]", 5),
-    ] {
+    let strings = |n: i64| format!("[{}]", (1..=n).map(|i| format!("\"{i}\"")).collect::<Vec<_>>().join(","));
+    let numbers = |n: i64| format!("[{}]", (1..=n).map(|i| i.to_string()).collect::<Vec<_>>().join(","));
+    // The element tag, the text, its elements, and whether it is decoded as a field.
+    let mut cases = Vec::new();
+    for (tag, fits) in [(0x810, 4), (0x10008, 8), (0x10004, 16), (0x101, 64), (0x310, 8)] {
+        for count in [fits, fits + 1] {
+            let text = match tag {
+                0x810 | 0x310 => strings(count),
+                0x101 => format!("[{}]", vec!["true"; usize::try_from(count)?].join(",")),
+                _ => numbers(count),
+            };
+            cases.extend([(tag, text.clone(), count, false), (tag, format!("{{\"a\":{text}}}"), count, true)]);
+        }
+    }
+    for (tag, input, count, field) in cases {
+        let fits = count % 2 == 0;
         let mut out = AlignStr { ptr: core::ptr::null(), len: 0 };
+        let (ptr, len) = (input.as_ptr(), i64::try_from(input.len())?);
         let before = global_alloc_count();
         let status = unsafe {
-            align_rt_json_decode_array(input.as_ptr(), i64::try_from(input.len())?, tag, &mut out)
-        };
-        assert_eq!(global_alloc_count() - before, u64::from(count > 4));
-        assert_eq!((status, out.len), (0, count));
-        if tag == 0x810 {
-            for text in unsafe { safe_slice(out.ptr.cast::<AlignStr>(), count) } {
-                unsafe { align_rt_free(text.ptr.cast_mut()) };
+            if field {
+                let element = (tag >> 8 & 0xf) << 20 | (tag & 0xff) << 24 | (tag & 0x1_0000);
+                let tag = if tag == 0x810 { 0x910 } else { 0x710 | element };
+                let desc = JsonField { name_ptr: b"a".as_ptr(), name_len: 1, tag, offset: 0, sub: core::ptr::null(), opt_tag: -1 };
+                let (out, null, arena) = ((&raw mut out).cast(), core::ptr::null(), core::ptr::null_mut());
+                align_rt_json_decode(ptr, len, &desc, 1, out, 16, null, 0, 0, arena)
+            } else if tag == 0x310 {
+                align_rt_json_decode_str_array(ptr, len, &mut out, core::ptr::null_mut())
+            } else {
+                align_rt_json_decode_array(ptr, len, tag, &mut out)
             }
-        } else {
-            assert_eq!(unsafe { safe_slice(out.ptr.cast::<i64>(), count) }, &(1..=count).collect::<Vec<_>>());
+        };
+        assert_eq!(global_alloc_count() - before, u64::from(!fits), "{tag:#x} {input}");
+        assert_eq!((status, out.len), (0, count), "{tag:#x} {input}");
+        match tag {
+            0x810 => {
+                for text in unsafe { safe_slice(out.ptr.cast::<AlignStr>(), count) } {
+                    unsafe { align_rt_free(text.ptr.cast_mut()) };
+                }
+            }
+            0x310 => {
+                let texts = unsafe { safe_slice(out.ptr.cast::<AlignStr>(), count) };
+                let texts = texts.iter().map(|text| unsafe { safe_slice(text.ptr, text.len) });
+                assert!(texts.eq((1..=count).map(|i| i.to_string().into_bytes())), "{input}");
+            }
+            0x10008 => {
+                assert_eq!(unsafe { safe_slice(out.ptr.cast::<i64>(), count) }, &(1..=count).collect::<Vec<_>>());
+            }
+            0x10004 => {
+                let values = unsafe { safe_slice(out.ptr.cast::<i32>(), count) };
+                assert!(values.iter().map(|&value| i64::from(value)).eq(1..=count), "{input}");
+            }
+            _ => assert!(unsafe { safe_slice(out.ptr, count) }.iter().all(|&value| value == 1), "{input}"),
         }
         unsafe { align_rt_free(out.ptr.cast_mut()) };
     }
+    Ok(())
+}
+
+/// The keys of the rows leave the stack with the seventeenth, and then once for up to 32.
+#[cfg(feature = "alloc-count")]
+fn json_row_keys_inline_staging() -> Result<(), Box<dyn std::error::Error>> {
+    let desc = JsonField { name_ptr: b"k0".as_ptr(), name_len: 2, tag: 0x10008, offset: 0, sub: core::ptr::null(), opt_tag: -1 };
+    let mut counts = Vec::new();
+    for keys in [1, 16, 17, 32] {
+        let row = format!("{{{}}}", (0..keys).map(|key| format!("\"k{key}\":{key}")).collect::<Vec<_>>().join(","));
+        let text = format!("[{row},{row}]");
+        let mut out = AlignStr { ptr: core::ptr::null(), len: 0 };
+        let len = i64::try_from(text.len())?;
+        let (null, arena) = (core::ptr::null(), core::ptr::null_mut());
+        let before = global_alloc_count();
+        let status = unsafe { align_rt_json_decode_struct_array(text.as_ptr(), len, &desc, 1, 8, &mut out, null, 0, 0, arena) };
+        counts.push(global_alloc_count() - before);
+        assert_eq!((status, out.len), (0, 2), "{text}");
+        unsafe { align_rt_free(out.ptr.cast_mut()) };
+    }
+    let few = counts[0];
+    assert_eq!(counts, [few, few, few + 1, few + 1]);
     Ok(())
 }
 
@@ -262,6 +356,7 @@ fn json_string_array_root_grammar_and_cleanup() -> Result<(), Box<dyn std::error
     };
     // The requested-live map uses Rust allocations. Check staging before activating it.
     json_array_inline_staging()?;
+    json_row_keys_inline_staging()?;
     align_rt_requested_live_reset();
     let success: &[(&[u8], &[&[u8]])] = &[
         (b"[]", &[]),

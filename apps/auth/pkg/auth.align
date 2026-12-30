@@ -14,110 +14,46 @@ HEADER_JSON := "{\"alg\":\"HS256\",\"typ\":\"JWT\"}"
 
 fn decimal_digit(byte: u8) -> bool = byte >= 48 as u8 && byte <= 57 as u8
 
-fn base64url_value(byte: u8) -> Option<i64> {
-  if byte >= 65 as u8 && byte <= 90 as u8 { return Some((byte - 65 as u8) as i64) }
-  if byte >= 97 as u8 && byte <= 122 as u8 {
-    return Some((byte - 97 as u8) as i64 + 26)
-  }
-  if byte >= 48 as u8 && byte <= 57 as u8 {
-    return Some((byte - 48 as u8) as i64 + 52)
-  }
-  if byte == 45 as u8 { return Some(62) }
-  if byte == 95 as u8 { return Some(63) }
-  return None
+fn not_base64url(byte: u8) -> bool {
+  letter := byte | 32 as u8
+  return !((letter >= 97 as u8 && letter <= 122 as u8) || decimal_digit(byte) ||
+    byte == 45 as u8 || byte == 95 as u8)
 }
 
 // Validate the canonical unpadded spelling without decoding header or payload bytes before HMAC.
 fn canonical_base64url(text: str) -> bool {
-  if text.len() == 0 { return false }
-  remainder := text.len() % 4
-  if remainder == 1 { return false }
   bytes := text.bytes()
-  mut index := 0
-  mut last_value := 0
-  loop {
-    if index >= bytes.len() { break }
-    value := base64url_value(bytes[index]) else { return false }
-    last_value = value
-    index = index + 1
-  }
-  if remainder == 2 { return last_value % 16 == 0 }
-  if remainder == 3 { return last_value % 4 == 0 }
+  remainder := bytes.len() % 4
+  if bytes.len() == 0 || remainder == 1 || bytes.any(not_base64url) { return false }
+  // The unused low bits of the last digit are zero in these digits only.
+  last := text[text.len() - 1..text.len()]
+  if remainder == 2 { return "AQgw".contains(last) }
+  if remainder == 3 { return "AEIMQUYcgkosw048".contains(last) }
   return true
 }
 
-fn json_value_boundary(bytes: slice<u8>, index: i64) -> bool {
-  if index == 0 { return true }
-  previous := bytes[index - 1]
-  return previous == 32 as u8 || previous == 9 as u8 || previous == 10 as u8 ||
-    previous == 13 as u8 || previous == 91 as u8 || previous == 123 as u8 ||
-    previous == 44 as u8 || previous == 58 as u8
-}
-
-// Reject the two known lexical leniencies of the shipped JSON parser. All other grammar remains
-// owned by `json.doc`.
-fn strict_json_lexical(text: str) -> bool {
-  bytes := text.bytes()
+fn all_unique_names(values: slice<json.doc>) -> bool {
   mut index := 0
-  mut in_string := false
-  mut escaped := false
   loop {
-    if index >= bytes.len() { break }
-    byte := bytes[index]
-    if in_string {
-      if escaped {
-        escaped = false
-      } else if byte == 92 as u8 {
-        escaped = true
-      } else if byte == 34 as u8 {
-        in_string = false
-      } else if byte <= 31 as u8 {
-        return false
-      }
-    } else if byte == 34 as u8 {
-      in_string = true
-    } else if json_value_boundary(bytes, index) {
-      if byte == 48 as u8 && index + 1 < bytes.len() && decimal_digit(bytes[index + 1]) {
-        return false
-      }
-      if byte == 45 as u8 && index + 2 < bytes.len() && bytes[index + 1] == 48 as u8 &&
-        decimal_digit(bytes[index + 2]) {
-        return false
-      }
-    }
+    if index >= values.len() { break true }
+    if !unique_json_names(values[index]) { break false }
     index = index + 1
   }
-  return true
 }
 
 fn unique_json_names(value: json.doc) -> bool {
   return match value.kind() {
-    Object => {
-      mut index := 0
-      loop {
-        if index >= value.len() { break }
-        key := value.key(index) else { return false }
-        mut earlier := 0
-        loop {
-          if earlier >= index { break }
-          previous := value.key(earlier) else { return false }
-          if key == previous { return false }
-          earlier = earlier + 1
-        }
-        if !unique_json_names(value.at(index)) { return false }
+    Object => arena {
+      names := value.keys().sort()
+      mut index := 1
+      unique := loop {
+        if index >= names.len() { break true }
+        if names[index - 1] == names[index] { break false }
         index = index + 1
       }
-      true
+      unique && all_unique_names(value.elems())
     }
-    Array => {
-      mut index := 0
-      loop {
-        if index >= value.len() { break }
-        if !unique_json_names(value.at(index)) { return false }
-        index = index + 1
-      }
-      true
-    }
+    Array => arena { all_unique_names(value.elems()) }
     _ => true,
   }
 }
@@ -186,7 +122,6 @@ fn parse_positive_decimal(text: str, maximum: i64) -> Option<i64> {
 
 pub fn encode_hs256(claims_json: str, key: slice<u8>) -> Result<string, Error> {
   if key.len() < 32 || claims_json.len() > 8192 { return Err(Error.Invalid) }
-  if !strict_json_lexical(claims_json) { return Err(Error.Invalid) }
   valid := arena {
     document := json.doc(claims_json) else { return Err(Error.Invalid) }
     claims_are_valid(document)
@@ -240,7 +175,6 @@ pub fn verify_hs256(token: str, key: slice<u8>, now_ns: i64) -> Result<string, E
 
   header_buffer := encoding.base64url_decode(header_segment) else { return Err(Error.Invalid) }
   header_text := header_buffer.bytes().as_str() else { return Err(Error.Invalid) }
-  if !strict_json_lexical(header_text) { return Err(Error.Invalid) }
   header_policy := arena {
     document := json.doc(header_text) else { return Err(Error.Invalid) }
     if !json_object(document) || !unique_json_names(document) {
@@ -260,7 +194,6 @@ pub fn verify_hs256(token: str, key: slice<u8>, now_ns: i64) -> Result<string, E
   }
   if payload_buffer.len() > 8192 { return Err(Error.Invalid) }
   payload_text := payload_buffer.bytes().as_str() else { return Err(Error.Invalid) }
-  if !strict_json_lexical(payload_text) { return Err(Error.Invalid) }
   time_valid := arena {
     document := json.doc(payload_text) else { return Err(Error.Invalid) }
     if !claims_are_valid(document) { return Err(Error.Invalid) }

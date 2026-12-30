@@ -289,7 +289,7 @@ pub unsafe extern "C" fn align_rt_http2_header(
     let key = unsafe { std::slice::from_raw_parts(name, length) };
     for field in head.headers.as_slice() {
         let bytes = &head.bytes;
-        if bytes[field.name_start..field.name_start + field.name_len].eq_ignore_ascii_case(key) {
+        if ascii_case_equal(&bytes[field.name_start..field.name_start + field.name_len], key) {
             let value = &bytes[field.value_start..field.value_start + field.value_len];
             let Ok(len) = i64::try_from(value.len()) else {
                 return 0;

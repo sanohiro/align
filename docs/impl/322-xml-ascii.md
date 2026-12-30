@@ -1,5 +1,8 @@
 # ASCII decoding in the XML reader
 
+**Current characters:** [plan 440](440-xml-by-the-document.md) looks at all characters of a document
+together and decodes only the wide ones of a name.
+
 [pugixml v1.15](https://github.com/zeux/pugixml/blob/v1.15/src/pugixml.cpp#L2712-L2759)
 scans ordinary text bytes before handling markup, line endings and
 references. Align keeps the [reader input](std-design/xml.md) immutable.

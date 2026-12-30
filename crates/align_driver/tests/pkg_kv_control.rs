@@ -368,7 +368,7 @@ fn control_sources() -> (String, String) {
     let internal = fixture("apps/kv/pkg/kv/internal/resource.align");
     assert_eq!(
         (root.len(), source_fingerprint(root)),
-        (22_746, 0x74e773c2a60f0e68)
+        (24_857, 0xc8af_e409_0e17_7b59)
     );
     assert_eq!(
         (internal.len(), source_fingerprint(internal)),
@@ -1512,7 +1512,7 @@ static int32_t state_is_valid(void) {
         return 0;
     }
     if (selected_case == CASE_STRINGS) {
-        return writer_calls == 12 && reader_calls == 4 && header_calls == 4
+        return writer_calls == 4 && reader_calls == 4 && header_calls == 4
             && buffer_new_calls == 4 && buffer_free_calls == 4;
     }
     return writer_calls == 0 && reader_calls == 0 && header_calls == 0

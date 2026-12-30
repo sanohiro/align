@@ -297,6 +297,104 @@ pub fn context_v4_products() -> bool {
   }
 }
 
+// Offsets whose load would follow another pointer are left alone: 24 is the context of a rows
+// record and 88 its batch plan.
+fn accepted_bits(record: raw, size: i64, driver: u8) -> i64 {
+  unsafe {
+    mut accepted := 0
+    mut place := 0
+    mut at := 0
+    loop {
+      if at >= size { break }
+      skipped := driver == 0 && ((at >= 24 && at < 32) || (at >= 88 && at < 96))
+      original: u8 := raw.load(record, at)
+      mut mask: u8 := 1
+      loop {
+        if mask == 0 || skipped { break }
+        raw.store(record, at, original ^ mask)
+        valid := if driver == 0 {
+          pkg.db.internal.resource.rows_header_valid(record)
+        } else { pkg.db.internal.context_valid_v4(record, driver) }
+        if valid { accepted = accepted + 1 + at * 1000 }
+        mask = mask << 1
+      }
+      raw.store(record, at, original)
+      at = at + 1
+    }
+    return accepted
+  }
+}
+
+// Change every bit of each valid record shape. The sums name the bits which may differ: the low
+// three digits count them and the rest adds their offsets.
+pub fn single_bit_changes() -> array<i64> {
+  unsafe {
+    mut sums: array_builder<i64> := array_builder()
+    word := raw.alloc(8)
+    sqlite := pkg.db.internal.sqlite.new_context(word)
+    sums.push(accepted_bits(sqlite, 112, 1))
+    pkg.db.internal.sqlite.free_context(sqlite)
+    postgres := pkg.db.internal.postgres.new_context(word)
+    sums.push(accepted_bits(postgres, 112, 2))
+    ready := pkg.db.internal.ensure_postgres_parameters_v1(postgres, 1)
+    sums.push(accepted_bits(postgres, 112, 2))
+
+    plan := raw.alloc(72)
+    rows := raw.alloc(120)
+    mut shape := 0
+    loop {
+      if shape == 6 { break }
+      mut at := 0
+      loop {
+        if at == 120 { break }
+        raw.store(rows, at, 0)
+        if at < 72 { raw.store(plan, at, if at >= 16 && at < 64 && at != 48 { 1 } else { 0 }) }
+        at = at + 8
+      }
+      raw.store(plan, 0, 1 as u32)
+      // 0 SQLite direct, 1 SQLite prepared, 2 buffered, 3 single row, 4 portal batch, 5 finished.
+      raw.store(rows, 0, 4 as u32)
+      raw.store(rows, 4, if shape < 2 { 1 as u8 } else { 2 as u8 })
+      raw.store(rows, 56, word)
+      raw.store(rows, 64, 3)
+      raw.store(rows, 88, plan)
+      raw.store(rows, 104, -1)
+      raw.store(rows, 112, -1)
+      if shape == 5 { raw.store(rows, 5, 1 as u8) } else {
+        raw.store(rows, 8, word)
+        raw.store(rows, 24, postgres)
+        raw.store(rows, 32, word)
+        raw.store(rows, 40, word)
+        raw.store(rows, 48, word)
+        if shape == 1 { raw.store(rows, 16, word) } else { raw.store(rows, 72, 1 as u8) }
+      }
+      if shape == 0 { raw.store(rows, 73, 1 as u8) }
+      if shape < 2 { raw.store(rows, 96, 3 as u8) }
+      if shape == 3 { raw.store(rows, 96, 257 as u16) }
+      if shape == 4 {
+        raw.store(rows, 96, 258 as u16)
+        raw.store(rows, 100, 5 as i32)
+        raw.store(rows, 104, 7)
+        raw.store(rows, 112, 9)
+      }
+      if !pkg.db.internal.resource.rows_header_valid(rows) { sums.push(-1) }
+      sums.push(accepted_bits(rows, 120, 0))
+      if shape < 2 {
+        // SQLite rows without a statement are rejected before their context is read.
+        raw.store(rows, 8, 0)
+        raw.store(rows, 24, 16)
+        if pkg.db.internal.resource.rows_header_valid(rows) { sums.push(-2) }
+      }
+      shape = shape + 1
+    }
+    raw.free(rows)
+    raw.free(plan)
+    pkg.db.internal.postgres.free_context(postgres)
+    raw.free(word)
+    return sums.build()
+  }
+}
+
 pub fn restore_stmt_resolver<P, R>(
   borrow mut statement: pkg.db.stmt<P, R>, query: pkg.db.query<P, R>,
 ) {
@@ -2376,6 +2474,18 @@ fn main() -> i32 {
   if !pkg.db.a1_test.protocol_boundaries() { return 1 }
   if !pkg.db.a1_test.normalized_plan_products() { return 2 }
   if !pkg.db.a1_test.context_v4_products() { return 3 }
+  sums := pkg.db.a1_test.single_bit_changes()
+  expected := [
+    1311099, 1391100, 16687371,
+    18890351, 20138415, 16409319, 16409319, 33596476, 8129128,
+  ]
+  if sums.len() != expected.len() { return 4 }
+  mut index := 0
+  loop {
+    if index >= sums.len() { break }
+    if sums[index] != expected[index] { return 5 }
+    index = index + 1
+  }
   return 42
 }
 "#;
@@ -3181,21 +3291,21 @@ fn postgres_required_streamed_delivery_uses_real_libpq17() {
 ///
 /// Regenerate ONLY with a reviewed reason, from the panic message this emits.
 const LAYER1_FINGERPRINT_GOLDEN: &str = "\
-pkg-db-a1-postgres-batch-decode-failure e934fa4b827d7344
-pkg-db-a1-postgres-binary-boundaries 543113c0d6e3d6b8
-pkg-db-a1-postgres-binary-format-products fe62e2b915ad9168
-pkg-db-a1-postgres-binary-malformed f5147f6f40568d5f
-pkg-db-a1-postgres-buffered-batches 2e40921dad4c84b1
-pkg-db-a1-postgres-delivery-validation 1e37b4a4dc266d2f
-pkg-db-a1-postgres-prepared-streamed-modes 2ce825c4129518b1
-pkg-db-a1-postgres-streamed-failures 6b0aeba03b414028
-pkg-db-a1-postgres-streamed-modes 5d6a50af791450c7
-pkg-db-a1-postgres-streamed-one 485206604faf2733
-pkg-db-a1-postgres-streamed-timeout-drop f8c274359241b762
-pkg-db-a1-postgres-streamed-unsafe-statuses d174d9b087289404
-pkg-db-a1-postgres-value-matrix 900160246701aeff
-pkg-db-a1-sqlite-batches 46cb9aa82f01a537
-pkg-db-a1-zero-column-plan 866983be583f9bc9
+pkg-db-a1-postgres-batch-decode-failure 2556c3aa6212f248
+pkg-db-a1-postgres-binary-boundaries 5773d98863b19895
+pkg-db-a1-postgres-binary-format-products aaae24187f700e44
+pkg-db-a1-postgres-binary-malformed 7cbec0f57a5da879
+pkg-db-a1-postgres-buffered-batches deeb16aed3128c65
+pkg-db-a1-postgres-delivery-validation 9595e3d6aff71e1f
+pkg-db-a1-postgres-prepared-streamed-modes e51f5fb6ea660529
+pkg-db-a1-postgres-streamed-failures 55dffbaa49a4a1ee
+pkg-db-a1-postgres-streamed-modes fd473753b176231f
+pkg-db-a1-postgres-streamed-one 35ba01a1374e34b3
+pkg-db-a1-postgres-streamed-timeout-drop 1df8408af8853ce4
+pkg-db-a1-postgres-streamed-unsafe-statuses 53cbcfe7fd7d7946
+pkg-db-a1-postgres-value-matrix fece0abe3c134871
+pkg-db-a1-sqlite-batches b0e2c7899fdc44f9
+pkg-db-a1-zero-column-plan 5de3427d8441ee6b
 ";
 
 #[test]

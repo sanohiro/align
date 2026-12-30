@@ -44,7 +44,7 @@ unwinding guarantee. Native callers must supply valid allocated shell pointers;
 malformed compiler records are rejected before emission, not recovered by probing
 arbitrary native addresses.
 
-Initialize and update use `EVP_MD_CTX_new`, `EVP_sha256`,
+Initialize and update use `EVP_MD_CTX_new`, the fetched `EVP_MD`,
 `EVP_DigestInit_ex`, `EVP_DigestUpdate`, `EVP_DigestFinal_ex`, and
 `EVP_MD_CTX_free`. Keep at most one fixed shell/context independent of total input
 size; do not store chunks or promise zero OpenSSL allocations. No throughput or

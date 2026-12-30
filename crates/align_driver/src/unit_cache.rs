@@ -43,7 +43,7 @@
 //! carries its own digest — the key covers none of the summary, diagnostics, or link libraries, so
 //! without it a bit flip in `impl_hash` could address a genuine OLDER object for the same unit.
 
-use std::collections::HashSet;
+use align_hash::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 

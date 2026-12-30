@@ -2173,9 +2173,9 @@ fn checked_interface_program(
             interface_only: false,
         },
     ];
-    let mut external_effects = std::collections::HashMap::new();
+    let mut external_effects = align_hash::HashMap::default();
     external_effects.insert("dep$identity".to_string(), effect);
-    let mut external_provenance = align_sema::ExternalReturnProvenance::new();
+    let mut external_provenance = align_sema::ExternalReturnProvenance::default();
     if let Some(provenance) = provenance {
         external_provenance.insert(
             "dep$identity".to_string(),
@@ -4820,7 +4820,7 @@ fn str_trim_expr_depth(depth: usize) -> hir::Expr {
 
 fn individual_expr_span(
     next_offset: &mut u32,
-    ownership: &mut std::collections::HashMap<align_span::Span, bool>,
+    ownership: &mut align_hash::HashMap<align_span::Span, bool>,
 ) -> align_span::Span {
     let span = align_span::Span::new(0, *next_offset, *next_offset + 1);
     *next_offset += 1;
@@ -5601,7 +5601,7 @@ fn with_path_string_body_depth(depth: usize) -> hir::Program {
     let span = align_span::Span::new(0, 0, 0);
     let target_expr_depth = depth - 1;
     let inner_depth = target_expr_depth - 1;
-    let mut drop_individual_exprs = std::collections::HashMap::new();
+    let mut drop_individual_exprs = align_hash::HashMap::default();
     let mut next_offset = 1;
     let mut expr = hir::Expr {
         kind: hir::ExprKind::Str("x".to_string()),
@@ -5701,7 +5701,7 @@ fn with_path_string_body_depth(depth: usize) -> hir::Program {
 fn with_reader_buffered_body_depth(depth: usize) -> hir::Program {
     assert!(depth >= 2, "the root Block and leaf Expr need depth two");
     let span = align_span::Span::new(0, 0, 0);
-    let mut drop_individual_exprs = std::collections::HashMap::new();
+    let mut drop_individual_exprs = align_hash::HashMap::default();
     let mut next_offset = 1;
     let mut expr = hir::Expr {
         kind: hir::ExprKind::ReaderStdin,
@@ -5838,7 +5838,7 @@ fn with_regex_string_body_depth(depth: usize) -> hir::Program {
     let span = align_span::Span::new(0, 0, 0);
     let target_expr_depth = depth - 1;
     let inner_depth = target_expr_depth - 1;
-    let mut drop_individual_exprs = std::collections::HashMap::new();
+    let mut drop_individual_exprs = align_hash::HashMap::default();
     let mut next_offset = 1;
     let mut expr = hir::Expr {
         kind: hir::ExprKind::Str("x".to_string()),
@@ -5970,7 +5970,7 @@ fn with_template_body_depth(depth: usize) -> hir::Program {
         };
         expr_depth += 2;
     }
-    let mut drop_individual_exprs = std::collections::HashMap::new();
+    let mut drop_individual_exprs = align_hash::HashMap::default();
     let mut next_offset = 1;
     expr = hir::Expr {
         kind: hir::ExprKind::StrClone(Box::new(expr)),
@@ -6014,7 +6014,7 @@ fn with_file_body_depth(depth: usize) -> hir::Program {
     let mut program = baseline_program();
     let error_id = push_builtin_error(&mut program);
     let result_ty = Ty::Result(Scalar::File, Scalar::Enum(error_id));
-    let mut drop_individual_exprs = std::collections::HashMap::new();
+    let mut drop_individual_exprs = align_hash::HashMap::default();
     let mut next_offset = 1;
     let expr = hir::Expr {
         kind: hir::ExprKind::FileCreateRw {
@@ -6058,7 +6058,7 @@ fn with_array_builder_body_depth(depth: usize) -> hir::Program {
     let span = align_span::Span::new(0, 0, 0);
     let elem = ArrayBuilderElem::Scalar(scalar_int(64));
     let builder_ty = Ty::array_builder(elem);
-    let mut drop_individual_exprs = std::collections::HashMap::new();
+    let mut drop_individual_exprs = align_hash::HashMap::default();
     drop_individual_exprs.insert(span, true);
     let expr = hir::Expr {
         kind: hir::ExprKind::ArrayBuilderPush {
@@ -6115,7 +6115,7 @@ fn with_process_command_body_depth(depth: usize) -> hir::Program {
     );
     let span = align_span::Span::new(0, 0, 0);
     let argv_ty = Ty::Slice(Scalar::Str);
-    let mut drop_individual_exprs = std::collections::HashMap::new();
+    let mut drop_individual_exprs = align_hash::HashMap::default();
     let mut next_offset = 1;
     let expr = hir::Expr {
         kind: hir::ExprKind::ProcessCommand {
@@ -6173,7 +6173,7 @@ fn with_http_body_depth(depth: usize) -> hir::Program {
         "the root Block, expression statement, HTTP Expr, and method need depth four"
     );
     let span = align_span::Span::new(0, 0, 0);
-    let mut drop_individual_exprs = std::collections::HashMap::new();
+    let mut drop_individual_exprs = align_hash::HashMap::default();
     let mut next_offset = 1;
     let expr = hir::Expr {
         kind: hir::ExprKind::HttpRequest {
@@ -6339,7 +6339,7 @@ fn with_match_arm_body_depth(depth: usize) -> hir::Program {
     program
         .imported_fns
         .push(imported_fn("dep$wildcard_sentinel", Vec::new(), Ty::Unit));
-    let mut drop_individual_exprs = std::collections::HashMap::new();
+    let mut drop_individual_exprs = align_hash::HashMap::default();
     drop_individual_exprs.insert(span, true);
     program.fns.push(hir::Fn {
         name: "deep_match_arm".to_string(),
@@ -6531,7 +6531,7 @@ fn with_binary_match_body_depth(depth: usize) -> hir::Program {
         expr_depth += 2;
     }
     let ret = expr.ty;
-    let mut drop_individual_exprs = std::collections::HashMap::new();
+    let mut drop_individual_exprs = align_hash::HashMap::default();
     drop_individual_exprs.insert(span, true);
     let mut program = baseline_program();
     program.fns.push(hir::Fn {
@@ -6853,7 +6853,7 @@ fn with_stage_body_depth(depth: usize) -> hir::Program {
         drop_locals: vec![0],
         drop_individual_locals: vec![0],
         drop_individual_exprs: {
-            let mut facts = std::collections::HashMap::new();
+            let mut facts = align_hash::HashMap::default();
             facts.insert(span, true);
             facts
         },
@@ -8273,7 +8273,7 @@ fn body_test_named_function(
         span: align_span::Span::new(0, 0, 0),
         drop_locals: Vec::new(),
         drop_individual_locals: Vec::new(),
-        drop_individual_exprs: std::collections::HashMap::new(),
+        drop_individual_exprs: align_hash::HashMap::default(),
     }
 }
 

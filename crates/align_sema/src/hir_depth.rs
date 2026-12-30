@@ -2478,7 +2478,7 @@ mod tests {
                 );
                 let effects = crate::fn_effects(
                     &program,
-                    &std::collections::HashMap::new(),
+                    &align_hash::HashMap::default(),
                 );
                 assert_eq!(
                     effects.get("deep"),
@@ -2580,53 +2580,55 @@ mod tests {
                 for move_program in move_programs {
                     assert!(checked_hir_body_depth_is_valid(&move_program));
                     let mut diagnostics = crate::Diagnostics::new();
-                    let named_return_borrow = std::collections::HashMap::new();
-                    let named_param_modes = std::collections::HashMap::new();
-                    let named_borrow_mut_retention = std::collections::HashMap::new();
-                    let named_view_effect = std::collections::HashMap::new();
+                    let named_return_borrow = align_hash::HashMap::default();
+                    let named_param_modes = align_hash::HashMap::default();
+                    let named_borrow_mut_retention = align_hash::HashMap::default();
+                    let named_view_effect = align_hash::HashMap::default();
                     let callable_targets =
                         vec![crate::CallableTargetSet::new(); move_program.fn_types.len()];
-                    let callable_target_ids = std::collections::HashMap::new();
+                    let callable_target_ids = align_hash::HashMap::default();
                     let callable_parallel_targets = crate::CallableTransferSet::new();
+                    let no_access = crate::MutableAccessMap::default();
+                    let no_contracts = crate::callback_access::ContractMap::default();
                     crate::MoveCheck {
                         f: &move_program.fns[0],
                         diags: &mut diagnostics,
-                        named_return_borrow: &named_return_borrow,
-                        named_parallel_transfer: &named_return_borrow,
-                        named_mutable_access: &crate::MutableAccessMap::new(),
-                        named_callback_contracts: &crate::callback_access::ContractMap::new(),
-                        task_groups: std::collections::HashMap::new(),
+                        named_return_borrow: crate::Tracked::untracked(&named_return_borrow),
+                        named_parallel_transfer: crate::Tracked::untracked(&named_return_borrow),
+                        named_mutable_access: crate::Tracked::untracked(&no_access),
+                        named_callback_contracts: crate::Tracked::untracked(&no_contracts),
+                        task_groups: align_hash::HashMap::default(),
                         immediate_task_closures: Default::default(),
                         named_param_modes: &named_param_modes,
-                        named_borrow_mut_retention: &named_borrow_mut_retention,
-                        named_view_effect: &named_view_effect,
+                        named_borrow_mut_retention: crate::Tracked::untracked(&named_borrow_mut_retention),
+                        named_view_effect: crate::Tracked::untracked(&named_view_effect),
                         summary_dependencies: None,
                         tuples: &move_program.tuples,
                         structs: &move_program.structs,
                         enums: &move_program.enums,
                         tagged_types: &move_program.tagged_types,
                         fn_types: &move_program.fn_types,
-                        callable_targets: &callable_targets,
+                        callable_targets: crate::Tracked::untracked(&callable_targets),
                         callable_target_ids: &callable_target_ids,
-                        callable_parallel_targets: &callable_parallel_targets,
+                        callable_parallel_targets: crate::Tracked::untracked(&callable_parallel_targets),
                         loop_breaks: Vec::new(),
                         borrows: crate::BorrowState::default(),
                         next_pipeline_snapshot: 0,
                         loop_borrow_breaks: Vec::new(),
                         loop_value_breaks: Vec::new(),
-                        loop_value_facts: std::collections::HashMap::new(),
-                        control_value_facts: std::collections::HashMap::new(),
-                        walked_value_facts: std::collections::HashMap::new(),
-                        walked_self_contents: std::collections::HashMap::new(),
-                        walked_storage_facts: std::collections::HashMap::new(),
-                        walked_backing_facts: std::collections::HashMap::new(),
-                        pending_call_completions: std::collections::HashMap::new(),
-                        mutable_call_argument_snapshots: std::collections::HashSet::new(),
-                        borrow_mut_place_snapshots: std::collections::HashSet::new(),
+                        loop_value_facts: align_hash::HashMap::default(),
+                        control_value_facts: align_hash::HashMap::default(),
+                        walked_value_facts: align_hash::HashMap::default(),
+                        walked_self_contents: align_hash::HashMap::default(),
+                        walked_storage_facts: align_hash::HashMap::default(),
+                        walked_backing_facts: align_hash::HashMap::default(),
+                        pending_call_completions: align_hash::HashMap::default(),
+                        mutable_call_argument_snapshots: align_hash::HashSet::default(),
+                        borrow_mut_place_snapshots: align_hash::HashSet::default(),
                         value_snapshot_frames: Vec::new(),
-                        value_snapshot_places: std::collections::HashMap::new(),
-                        completed_origin_places: std::collections::HashMap::new(),
-                        reported_invalid_value_actions: std::collections::HashSet::new(),
+                        value_snapshot_places: align_hash::HashMap::default(),
+                        completed_origin_places: align_hash::HashMap::default(),
+                        reported_invalid_value_actions: align_hash::HashSet::default(),
                         loop_iter_drops: Vec::new(),
                         arena_depth: 0,
                         return_roots: crate::BorrowRoots::new(),
@@ -2640,7 +2642,7 @@ mod tests {
                             move_program.fns[0].params.len()
                         ],
                         view_effect_exits: None,
-                        non_fallthrough: std::collections::HashSet::new(),
+                        non_fallthrough: align_hash::HashSet::default(),
                         borrow_fact_cache: std::cell::RefCell::new(None),
                         collecting_move_children: false,
                         move_children: Vec::new(),
@@ -2654,11 +2656,11 @@ mod tests {
                 }
 
                 let mut diagnostics = crate::Diagnostics::new();
-                let named_return_region = std::collections::HashMap::new();
-                let named_param_modes = std::collections::HashMap::new();
-                let named_borrow_mut_retention = std::collections::HashMap::new();
-                let named_view_effect = std::collections::HashMap::new();
-                let callable_target_ids = std::collections::HashMap::new();
+                let named_return_region = align_hash::HashMap::default();
+                let named_param_modes = align_hash::HashMap::default();
+                let named_borrow_mut_retention = align_hash::HashMap::default();
+                let named_view_effect = align_hash::HashMap::default();
+                let callable_target_ids = align_hash::HashMap::default();
                 {
                     let function = &program.fns[0];
                     let mut escape = crate::EscapeCheck {
@@ -2676,14 +2678,14 @@ mod tests {
                         enums: &program.enums,
                         tagged_types: &program.tagged_types,
                         state: crate::EscapeState::default(),
-                        drop_region: std::collections::HashMap::new(),
-                        drop_individual: std::collections::HashMap::new(),
-                        drop_individual_exprs: std::collections::HashMap::new(),
-                        decl_depth: std::collections::HashMap::new(),
+                        drop_region: align_hash::HashMap::default(),
+                        drop_individual: align_hash::HashMap::default(),
+                        drop_individual_exprs: align_hash::HashMap::default(),
+                        decl_depth: align_hash::HashMap::default(),
                         task_group_regions: Vec::new(),
                         allocation_regions: Vec::new(),
-                        allocation_region_by_expr: std::collections::HashMap::new(),
-                        region_capabilities: std::collections::HashMap::new(),
+                        allocation_region_by_expr: align_hash::HashMap::default(),
+                        region_capabilities: align_hash::HashMap::default(),
                         borrowed_projection_owners: crate::borrowed_projection_owners(&function.body),
                         flow: crate::EscapeFlowCfg::new(),
                         flow_current: 0,

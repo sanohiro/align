@@ -1956,9 +1956,7 @@ The field contract is **strict and exactly-once**: every declared field must app
 the object — a missing declared field and a duplicate of a declared field are both `decode` errors
 (`Result` `Err`, not a silent last-wins). Undeclared keys are the only thing skipped. This is the one
 error model again: a malformed or unexpected shape surfaces as a value, never a silent partial decode.
-Both decode paths enforce this — the strict fallback and the Mison speculative fast path alike (a
-duplicate landing at a colon the learned pattern treats as unqueried is re-checked against the declared
-set and rejected; see `open-questions.md`).
+The rows of an array are held to it one by one, whatever the keys of the rows before.
 
 Grouped aggregation reads as a column pipeline too:
 
@@ -2532,10 +2530,10 @@ This replaces earlier mixed-view exclusions and JSON transport versions below.
 `Result<array<R>, Error>` for the same closed V4 graph used by record decoding and
 embedded arrays. Every reachable owner is individually allocated, including inside
 arenas; fully owned results allow input to expire after the call, while mixed
-results retain the text lifetimes above. Empty arrays allocate nothing. Full JSON
-array syntax precedes decoded allocation; schema failure frees completed rows and
-the partial row before `Error.Code(1)`. Element views remain bounded by the array
-owner and any borrowed text. Plan188 owns root admission and cleanup; Plan193
+results retain the text lifetimes above. Empty arrays allocate nothing. Rows are
+allocated as they are read; malformed text and schema failure alike free completed
+rows and the partial row before `Error.Code(1)`. Element views remain bounded by the
+array owner and any borrowed text. Plan188 owns root admission and cleanup; Plan193
 supersedes its mixed-view exclusion and graph version. SoA/scanner stay unchanged.
 
 **Owned string-array decoding (V005).** The inferred target of `json.decode(input)`
@@ -2742,10 +2740,10 @@ time to drive the scanner, but it is an internal artifact with no source-level n
 
 ### SIMD Scan
 
-The JSON scanner finds structural chars with SIMD.
+The JSON scanner finds the end of a string and its escapes with SIMD.
 
 ```text
-{ } [ ] : , " \ whitespace
+" \ control characters
 ```
 
 ### Dynamic (schema unknown): `json.doc`
@@ -5294,8 +5292,8 @@ Verification accepts at most
 payload JSON only after the authenticated payload is one unique-key object and optional integer-form
 i64 `exp`/`nbf` NumericDate seconds admit the required nonnegative caller-supplied Unix `now_ns`.
 Signature, valid-header policy, or time denial is `Error.Denied`; malformed/non-strict input,
-including authenticated header JSON, is `Error.Invalid`. An allocation-free package precheck rejects
-raw C0 string bytes and leading-zero integers before the shipped lenient `json.doc` parser.
+including authenticated header JSON, is `Error.Invalid`. `json.doc` rejects raw C0 string bytes and
+leading zeros.
 There is no clock read, issuer/audience policy, algorithm selector, key lookup, or unauthenticated
 JSON parse.
 
@@ -5570,8 +5568,9 @@ text, and bound failure best-effort send 1002, 1007, and 1009 respectively, then
 failure while fulfilling that reply wins. The fixed 512 MiB payload cap, 32 KiB scratch, simultaneous
 old/new builder growth, Text staging/result allocations, and a 128-byte shell budget have an exact
 64-bit producer-requested live-heap ceiling of 1073774720 bytes, excluding allocator metadata and
-owned by a resource probe. Server data frames are unmasked, FIN-complete, and borrow
-payload without copying. Server-initiated close validates the pinned sendable IANA code set and a
+owned by a resource probe. Server data frames are unmasked and
+FIN-complete. A payload up to 16384 bytes is copied behind its header for one write; a longer one is
+borrowed without copying. Server-initiated close validates the pinned sendable IANA code set and a
 123-byte reason, installs an explicit positive cumulative deadline, waits for peer Close while
 answering Ping without resetting that budget, then performs the server TCP close. Client mode,
 HTTP/2, extensions/compression, raw frames,

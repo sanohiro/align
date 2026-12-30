@@ -9,6 +9,8 @@ import pkg.web.types
 MAX_MESSAGE_BYTES: i64 := 536870912
 SOURCE_WORK_BYTES: i64 := 1048576
 SCRATCH_BYTES: i64 := 32768
+JOINED_BYTES: i64 := 16384
+MAX_HEAD_BYTES: i64 := 10
 MAX_TIMEOUT_NS: i64 := 86400000000000
 WEBSOCKET_GUID: str := "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -271,39 +273,35 @@ pub fn route(
 ) -> pkg.web.types.Route =
   pkg.web.upgrade("GET", pattern, protocols, protocols_valid(protocols), prepare, pump)
 
-fn write_frame_head(borrow mut connection: http_upgrade, opcode: u8, length: i64) -> Result<(), Error> {
-  mut header := [0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8,
-    0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8]
-  header[0] = 128 | opcode
-  mut count := 2
+fn put_frame_head(borrow mut frame: buffer, opcode: u8, length: i64) {
+  frame.put_u8(128 | opcode)
   if length <= 125 {
-    header[1] = length as u8
+    frame.put_u8(length as u8)
   } else if length <= 65535 {
-    header[1] = 126
-    header[2] = (length >> 8) as u8
-    header[3] = length as u8
-    count = 4
+    frame.put_u8(126)
+    frame.put_u16_be(length as u16)
   } else {
-    header[1] = 127
-    header[2] = (length >> 56) as u8
-    header[3] = (length >> 48) as u8
-    header[4] = (length >> 40) as u8
-    header[5] = (length >> 32) as u8
-    header[6] = (length >> 24) as u8
-    header[7] = (length >> 16) as u8
-    header[8] = (length >> 8) as u8
-    header[9] = length as u8
-    count = 10
+    frame.put_u8(127)
+    frame.put_u64_be(length as u64)
   }
-  return connection.write(header[0..count])
 }
 
+// A short payload is copied behind its header, so that the frame takes one write
+// and does not leave as two TCP segments. A longer payload is never copied.
 fn write_frame(
   borrow mut connection: http_upgrade,
   opcode: u8,
   payload: slice<u8>,
 ) -> Result<(), Error> {
-  write_frame_head(connection, opcode, payload.len())?
+  length := payload.len()
+  joined := length <= JOINED_BYTES
+  mut frame := buffer(if joined { length + MAX_HEAD_BYTES } else { MAX_HEAD_BYTES })
+  put_frame_head(frame, opcode, length)
+  if joined {
+    frame.append(payload)
+    return connection.write(frame.bytes())
+  }
+  connection.write(frame.bytes())?
   return connection.write(payload)
 }
 
@@ -312,10 +310,10 @@ fn send_close_frame(
   code: i64,
   reason: str,
 ) -> Result<(), Error> {
-  write_frame_head(connection, 8, reason.len() + 2)?
-  code_bytes := [(code >> 8) as u8, code as u8]
-  connection.write(code_bytes[0..2])?
-  return connection.write(reason.bytes())
+  mut payload := buffer(reason.len() + 2)
+  payload.put_u16_be(code as u16)
+  payload.append(reason)
+  return write_frame(connection, 8, payload.bytes())
 }
 
 fn terminal_error(borrow mut connection: http_upgrade, code: i64) -> Error {

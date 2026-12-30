@@ -21,7 +21,7 @@ pub use align_sema::{
 };
 use align_span::SourceMap;
 use align_watch as watch_inputs;
-use std::collections::HashMap;
+use align_hash::HashMap;
 use std::io::Read as _;
 
 pub mod cache;
@@ -2201,10 +2201,10 @@ fn dropped_resource_ids(program: &align_mir::Program, root: align_sema::Ty) -> V
 
     let mut found = std::collections::BTreeSet::new();
     let mut work = vec![root];
-    let mut structs = std::collections::HashSet::new();
-    let mut tuples = std::collections::HashSet::new();
-    let mut enums = std::collections::HashSet::new();
-    let mut tagged = std::collections::HashSet::new();
+    let mut structs = align_hash::HashSet::default();
+    let mut tuples = align_hash::HashSet::default();
+    let mut enums = align_hash::HashSet::default();
+    let mut tagged = align_hash::HashSet::default();
     while let Some(ty) = work.pop() {
         if !align_sema::ty_mentions_resource(
             ty,
@@ -2346,7 +2346,7 @@ fn test_reachable_process_command(
         .iter()
         .map(|function| (&function.name, function))
         .collect::<HashMap<_, _>>();
-    let mut visited = std::collections::HashSet::new();
+    let mut visited = align_hash::HashSet::default();
     let mut pending = roots
         .iter()
         .rev()
@@ -2610,15 +2610,15 @@ fn load_units(
         access_path: entry_path_on_disk,
         fid: entry_fid,
     }];
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::from([entry_path.clone()]);
+    let mut seen: align_hash::HashSet<String> = align_hash::HashSet::from_iter([entry_path.clone()]);
 
     // Edges of the module import graph (`importer path` -> `(imported modpath, import span)`),
     // collected for every `import` seen below regardless of the `seen` dedup — the dedup exists
     // only to avoid loading a shared module twice (the diamond case: `main` imports `b` and `c`,
     // both import `d`), not to license cycles. [`detect_import_cycles`] walks this graph
     // afterwards to tell that legal reconvergence apart from an actual cycle.
-    let mut edges: std::collections::HashMap<String, Vec<(String, align_span::Span)>> =
-        std::collections::HashMap::new();
+    let mut edges: align_hash::HashMap<String, Vec<(String, align_span::Span)>> =
+        align_hash::HashMap::default();
 
     // Breadth-first over user-module imports, resolving each to `<entry-dir>/<name>.align`.
     let mut i = 0;
@@ -2723,7 +2723,7 @@ fn direct_user_dependencies(loaded: &[LoadedUnit]) -> HashMap<String, Vec<String
     let paths = loaded
         .iter()
         .map(|unit| unit.path.as_str())
-        .collect::<std::collections::HashSet<_>>();
+        .collect::<align_hash::HashSet<_>>();
     loaded
         .iter()
         .map(|unit| {
@@ -2749,8 +2749,8 @@ fn direct_user_dependencies(loaded: &[LoadedUnit]) -> HashMap<String, Vec<String
 fn test_catalog_reachable_modules(
     loaded: &[LoadedUnit],
     direct: &HashMap<String, Vec<String>>,
-) -> std::collections::HashSet<String> {
-    let mut dependents: HashMap<&str, Vec<&str>> = HashMap::new();
+) -> align_hash::HashSet<String> {
+    let mut dependents: HashMap<&str, Vec<&str>> = HashMap::default();
     for (module, dependencies) in direct {
         for dependency in dependencies {
             dependents
@@ -2769,7 +2769,7 @@ fn test_catalog_reachable_modules(
                 .any(|item| matches!(item, align_ast::Item::Test(_)))
         })
         .map(|unit| unit.path.clone())
-        .collect::<std::collections::HashSet<_>>();
+        .collect::<align_hash::HashSet<_>>();
     let mut pending = reachable.iter().cloned().collect::<Vec<_>>();
     while let Some(dependency) = pending.pop() {
         for dependent in dependents
@@ -2792,7 +2792,7 @@ fn dependency_first_unit_paths(
     fn post(
         node: &str,
         direct: &HashMap<String, Vec<String>>,
-        visited: &mut std::collections::HashSet<String>,
+        visited: &mut align_hash::HashSet<String>,
         order: &mut Vec<String>,
     ) {
         if !visited.insert(node.to_owned()) {
@@ -2811,7 +2811,7 @@ fn dependency_first_unit_paths(
         .find(|unit| unit.is_entry)
         .map(|unit| unit.path.as_str())
         .unwrap_or_default();
-    let mut visited = std::collections::HashSet::new();
+    let mut visited = align_hash::HashSet::default();
     let mut order = Vec::new();
     post(entry, direct, &mut visited, &mut order);
     for unit in loaded {
@@ -2968,7 +2968,7 @@ pub fn build_interface_summaries(
             return (Vec::new(), diags);
         }
     };
-    let sources: std::collections::HashMap<String, String> = loaded
+    let sources: align_hash::HashMap<String, String> = loaded
         .iter()
         .map(|l| (l.path.clone(), l.src.clone()))
         .collect();
@@ -3066,7 +3066,7 @@ type ReadyUnitHook<'a> = dyn FnMut(
 ) + 'a;
 
 fn store_ready_unit(
-    mirs: &mut std::collections::HashMap<String, PendingPerUnitArtifact>,
+    mirs: &mut align_hash::HashMap<String, PendingPerUnitArtifact>,
     ready_index: &mut usize,
     unit: &str,
     dep_interface_hashes: &[(String, align_interface::Hash128)],
@@ -3091,12 +3091,12 @@ fn store_ready_unit(
 /// Transitive dependency closure of `start` (excluding `start`), deterministic (import order).
 fn transitive(
     start: &str,
-    direct: &std::collections::HashMap<String, Vec<String>>,
+    direct: &align_hash::HashMap<String, Vec<String>>,
 ) -> Vec<String> {
     fn go(
         node: &str,
-        direct: &std::collections::HashMap<String, Vec<String>>,
-        seen: &mut std::collections::HashSet<String>,
+        direct: &align_hash::HashMap<String, Vec<String>>,
+        seen: &mut align_hash::HashSet<String>,
         order: &mut Vec<String>,
     ) {
         if let Some(deps) = direct.get(node) {
@@ -3108,7 +3108,7 @@ fn transitive(
             }
         }
     }
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = align_hash::HashSet::default();
     let mut order = Vec::new();
     go(start, direct, &mut seen, &mut order);
     order
@@ -3123,8 +3123,8 @@ fn transitive(
 /// mutations.
 fn closure_of(
     start: &str,
-    direct: &std::collections::HashMap<String, Vec<String>>,
-    memo: &mut std::collections::HashMap<String, Vec<String>>,
+    direct: &align_hash::HashMap<String, Vec<String>>,
+    memo: &mut align_hash::HashMap<String, Vec<String>>,
 ) -> Vec<String> {
     if let Some(hit) = memo.get(start) {
         return hit.clone();
@@ -3179,7 +3179,7 @@ fn walk_inner(
     entry_access_path: Option<&std::path::Path>,
     test_mode: bool,
 ) -> PackageWalk {
-    use std::collections::HashMap;
+    use align_hash::HashMap;
     let mut diags = Diagnostics::new();
     let loaded = load_units(source_map, name, src, &mut diags, entry_access_path);
     let lexical_project_root = entry_access_path
@@ -3216,10 +3216,10 @@ fn walk_inner(
     // this terminate even if S0's cycle check already flagged a cycle (a best-effort order then).
     let order = dependency_first_unit_paths(&loaded, &direct_deps);
 
-    let mut summaries: HashMap<String, align_interface::InterfaceSummary> = HashMap::new();
+    let mut summaries: HashMap<String, align_interface::InterfaceSummary> = HashMap::default();
     // Per-unit compilation artifacts keyed by unit path. Populated only for cleanly-checked units;
     // assembled bottom-up into `PerUnitArtifact`s at the end.
-    let mut mirs: HashMap<String, PendingPerUnitArtifact> = HashMap::new();
+    let mut mirs: HashMap<String, PendingPerUnitArtifact> = HashMap::default();
     let mut dep_interface_hashes: Vec<(String, Vec<(String, align_interface::Hash128)>)> = Vec::new();
     // Cache of each dependency's synthesized interface AST, keyed by module path. Rendered and
     // parsed exactly once per dependency (not once per importer): `summary_to_source` is called
@@ -3229,10 +3229,10 @@ fn walk_inner(
     // transitive dependency's summary once per importer — O(N^2) in the DAG's fan-in.
     // The rendered source is retained alongside the AST: it is the exact text sema consumes for that
     // dependency, and therefore the per-unit memo's dependency key material (`memo::unit_key`).
-    let mut rendered = frontend_diagnostics::Rendered::new();
+    let mut rendered = frontend_diagnostics::Rendered::default();
     // File ids for the compiler-produced interfaces above. Located current-plan lowering uses this
     // registry to withhold synthetic anchors instead of trusting a bare numeric `FileId`.
-    let mut interface_fids: HashMap<String, align_span::FileId> = HashMap::new();
+    let mut interface_fids: HashMap<String, align_span::FileId> = HashMap::default();
     let mut publication_lock = None;
     let mut publication_lock_attempted = false;
     let mut publication_lock_span = None;
@@ -3241,8 +3241,8 @@ fn walk_inner(
     // shipped walk is already O(N) in renders and closures, and these must not introduce a
     // quadratic term. A summary is inserted into `summaries` once and never changes afterwards, so
     // caching its closure digest by module path is sound.
-    let mut closures: HashMap<String, Vec<String>> = HashMap::new();
-    let mut closure_digests: HashMap<String, align_interface::Hash128> = HashMap::new();
+    let mut closures: HashMap<String, Vec<String>> = HashMap::default();
+    let mut closure_digests: HashMap<String, align_interface::Hash128> = HashMap::default();
     // The persistent unit-frontend cache, active only when this is a package build against an
     // enabled cache. `located` opts out entirely: located MIR is a function of the walk's
     // `SourceMap`, which the key does not cover.
@@ -3253,9 +3253,9 @@ fn walk_inner(
     let unit_key_prefix = reuse_root.as_ref().and_then(|_| UnitKeyPrefix::current());
     // Per unit, in walk order: the frontend stage outcome, and the key it was looked up under
     // (retained so a later rehydration failure can unlink exactly that entry).
-    let mut frontend_outcomes: HashMap<String, CacheOutcome> = HashMap::new();
-    let mut unit_keys: HashMap<String, unit_cache::UnitKey> = HashMap::new();
-    let mut replayed_diagnostics: HashMap<String, Vec<unit_cache::CachedDiagnostic>> = HashMap::new();
+    let mut frontend_outcomes: HashMap<String, CacheOutcome> = HashMap::default();
+    let mut unit_keys: HashMap<String, unit_cache::UnitKey> = HashMap::default();
+    let mut replayed_diagnostics: HashMap<String, Vec<unit_cache::CachedDiagnostic>> = HashMap::default();
     let mut ready_index = 0usize;
 
     for unit_path in &order {
@@ -3364,10 +3364,10 @@ fn walk_inner(
         // Reconstruct each transitive dependency as an interface-only module from its summary,
         // reusing (or populating) `rendered` so each dependency is rendered and parsed
         // exactly once across the whole bottom-up walk, not once per importer.
-        let mut external_effects: HashMap<String, align_sema::FnEffect> = HashMap::new();
-        let mut external_return_provenance = align_sema::ExternalReturnProvenance::new();
-        let mut external_resources = align_sema::ExternalResourceFacts::new();
-        let mut external_resource_hooks = align_sema::ExternalResourceHookFacts::new();
+        let mut external_effects: HashMap<String, align_sema::FnEffect> = HashMap::default();
+        let mut external_return_provenance = align_sema::ExternalReturnProvenance::default();
+        let mut external_resources = align_sema::ExternalResourceFacts::default();
+        let mut external_resource_hooks = align_sema::ExternalResourceHookFacts::default();
         for d in &tdeps {
             let Some(dep_summary) = summaries.get(d) else { continue };
             match frontend_diagnostics::render(&mut rendered, d, dep_summary, &closures) {
@@ -3598,7 +3598,7 @@ fn walk_inner(
                     continue;
                 }
             };
-            let sources: HashMap<String, String> = HashMap::from([(u.path.clone(), u.src.clone())]);
+            let sources: HashMap<String, String> = HashMap::from_iter([(u.path.clone(), u.src.clone())]);
             let target = match current_owned_json_target() {
                 Ok(target) => target,
                 Err(reason) => {
@@ -4373,12 +4373,12 @@ impl std::fmt::Display for RehydrateFailure {
 /// across builds (Plan 10 §6.7 F-1 through F-4).
 struct RehydrateCtx {
     loaded: Vec<LoadedUnit>,
-    summaries: std::collections::HashMap<String, align_interface::InterfaceSummary>,
-    closures: std::collections::HashMap<String, Vec<String>>,
+    summaries: align_hash::HashMap<String, align_interface::InterfaceSummary>,
+    closures: align_hash::HashMap<String, Vec<String>>,
     rendered: frontend_diagnostics::Rendered,
     next_fid: usize,
-    replayed: std::collections::HashMap<String, Vec<unit_cache::CachedDiagnostic>>,
-    keys: std::collections::HashMap<String, unit_cache::UnitKey>,
+    replayed: align_hash::HashMap<String, Vec<unit_cache::CachedDiagnostic>>,
+    keys: align_hash::HashMap<String, unit_cache::UnitKey>,
     root: Option<std::path::PathBuf>,
     located: bool,
 }
@@ -4645,17 +4645,17 @@ impl RehydrateCtx {
     /// encoding, its `impl_hash`, its link libraries, and its diagnostics against the stored entry,
     /// so any drift fails the build closed instead of miscompiling.
     fn recompute(&mut self, unit_name: &str) -> Result<Recomputed, RehydrateFailure> {
-        use std::collections::HashMap;
+        use align_hash::HashMap;
         debug_assert!(!self.located, "a located walk never reuses, so it never rehydrates");
         let Some(position) = self.loaded.iter().position(|unit| unit.path == unit_name) else {
             return Err(RehydrateFailure::Errors);
         };
         let key = self.keys.get(unit_name).ok_or(RehydrateFailure::Summary)?;
         let present = key.present_dependencies();
-        let mut external_effects: HashMap<String, align_sema::FnEffect> = HashMap::new();
-        let mut external_return_provenance = align_sema::ExternalReturnProvenance::new();
-        let mut external_resources = align_sema::ExternalResourceFacts::new();
-        let mut external_resource_hooks = align_sema::ExternalResourceHookFacts::new();
+        let mut external_effects: HashMap<String, align_sema::FnEffect> = HashMap::default();
+        let mut external_return_provenance = align_sema::ExternalReturnProvenance::default();
+        let mut external_resources = align_sema::ExternalResourceFacts::default();
+        let mut external_resource_hooks = align_sema::ExternalResourceHookFacts::default();
         for (dep, hash) in &present {
             let dep_summary = self.summaries.get(dep).ok_or(RehydrateFailure::Summary)?;
             if dep_summary.interface_hash != *hash { return Err(RehydrateFailure::Summary); }
@@ -4755,7 +4755,7 @@ impl RehydrateCtx {
             interface_only: false,
         }];
         let sources: HashMap<String, String> =
-            HashMap::from([(unit.path.clone(), unit.src.clone())]);
+            HashMap::from_iter([(unit.path.clone(), unit.src.clone())]);
         let target = current_owned_json_target().map_err(|_| RehydrateFailure::Summary)?;
         let producer_certifications = align_mir::producer::validate_mir_producers(&mir)
             .map_err(|_| RehydrateFailure::Summary)?;
@@ -4842,7 +4842,7 @@ fn test_unit_views_reach_process_command(units: &[TestUnitView<'_>]) -> bool {
                 .collect::<HashMap<_, _>>()
         })
         .collect::<Vec<_>>();
-    let mut definitions = HashMap::new();
+    let mut definitions = HashMap::default();
     for (unit_index, functions) in local.iter().enumerate() {
         for name in functions.keys() {
             definitions.entry(name.clone()).or_insert(unit_index);
@@ -4852,7 +4852,7 @@ fn test_unit_views_reach_process_command(units: &[TestUnitView<'_>]) -> bool {
     // imported identity back to the declaring unit's real hook before walking the call graph; the
     // backend performs the same ownership-preserving substitution when it forms the resource
     // thunk. Any malformed or contradictory alias fails the closed test boundary.
-    let mut declared_resource_hooks = HashMap::new();
+    let mut declared_resource_hooks = HashMap::default();
     for unit in units {
         for resource in &unit.mir.resources {
             if resource.declaring_module != unit.unit {
@@ -4869,7 +4869,7 @@ fn test_unit_views_reach_process_command(units: &[TestUnitView<'_>]) -> bool {
             }
         }
     }
-    let mut resource_hook_aliases = HashMap::new();
+    let mut resource_hook_aliases = HashMap::default();
     for unit in units {
         for resource in &unit.mir.resources {
             let Some(actual) = declared_resource_hooks.get(resource.name.as_str()) else {
@@ -4894,7 +4894,7 @@ fn test_unit_views_reach_process_command(units: &[TestUnitView<'_>]) -> bool {
                 .map(|function| (unit_index, function))
         }));
     }
-    let mut visited = std::collections::HashSet::new();
+    let mut visited = align_hash::HashSet::default();
     while let Some((unit_index, name)) = pending.pop() {
         if !visited.insert((unit_index, name.clone())) {
             continue;
@@ -5106,7 +5106,7 @@ pub fn check_per_unit(source_map: &mut SourceMap, name: &str, src: &str) -> PerU
 /// walk stops (no cascading cyclic-import diagnostics for the same cycle).
 fn detect_import_cycles(
     start: &str,
-    edges: &std::collections::HashMap<String, Vec<(String, align_span::Span)>>,
+    edges: &align_hash::HashMap<String, Vec<(String, align_span::Span)>>,
     diags: &mut Diagnostics,
 ) {
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -5118,8 +5118,8 @@ fn detect_import_cycles(
 
     fn visit<'a>(
         node: &'a str,
-        edges: &'a std::collections::HashMap<String, Vec<(String, align_span::Span)>>,
-        color: &mut std::collections::HashMap<&'a str, Color>,
+        edges: &'a align_hash::HashMap<String, Vec<(String, align_span::Span)>>,
+        color: &mut align_hash::HashMap<&'a str, Color>,
         path: &mut Vec<&'a str>,
         diags: &mut Diagnostics,
     ) -> bool {
@@ -5160,7 +5160,7 @@ fn detect_import_cycles(
         false
     }
 
-    let mut color = std::collections::HashMap::new();
+    let mut color = align_hash::HashMap::default();
     let mut path = Vec::new();
     visit(start, edges, &mut color, &mut path, diags);
 }
@@ -7817,7 +7817,7 @@ pub fn build_thin_lto(
     let identity = if enabled { Some(resolve_thin_identity(target)?) } else { None };
     let n = units.len();
     let ids: Vec<String> = units.iter().map(|u| u.unit.clone()).collect();
-    let unit_index: std::collections::HashMap<&str, usize> =
+    let unit_index: align_hash::HashMap<&str, usize> =
         ids.iter().enumerate().map(|(i, s)| (s.as_str(), i)).collect();
     let bc_paths: Vec<std::path::PathBuf> =
         (0..n).map(|i| staging.join(format!("unit{i}.prelink.bc"))).collect();
@@ -8163,7 +8163,7 @@ fn encode_thin_response_records(objects: &[std::path::PathBuf]) -> Result<Vec<u8
 }
 
 fn thin_link_lib_union(units: &[PerUnitArtifact]) -> Vec<NativeLibrary> {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = align_hash::HashSet::default();
     let mut libraries = Vec::new();
     for unit in units {
         for library in &unit.mir.link_libs {
@@ -10405,15 +10405,15 @@ mod walk_tests {
     /// importer. `transitive` itself is unmemoized and stays the reference implementation.
     #[test]
     fn closure_of_computes_each_module_at_most_once() {
-        use std::collections::HashMap;
+        use align_hash::HashMap;
         // A diamond: main -> {left, right} -> leaf. `leaf`'s closure is asked for by both sides.
-        let direct: HashMap<String, Vec<String>> = HashMap::from([
+        let direct: HashMap<String, Vec<String>> = HashMap::from_iter([
             ("main".to_string(), vec!["left".to_string(), "right".to_string()]),
             ("left".to_string(), vec!["leaf".to_string()]),
             ("right".to_string(), vec!["leaf".to_string()]),
             ("leaf".to_string(), Vec::new()),
         ]);
-        let mut memo = HashMap::new();
+        let mut memo = HashMap::default();
         for module in ["main", "left", "right", "leaf", "left", "right", "leaf"] {
             let memoized = closure_of(module, &direct, &mut memo);
             assert_eq!(memoized, transitive(module, &direct), "the memo must not change the answer");
@@ -10475,7 +10475,7 @@ mod walk_tests {
             diagnostics.push(align_diag::Diagnostic {
                 severity: align_diag::Severity::Warning, message: "warning".into(), span,
             });
-            frontend_diagnostics::capture(&diagnostics, real, &[], &HashMap::new())
+            frontend_diagnostics::capture(&diagnostics, real, &[], &HashMap::default())
         };
         assert!(capture(None).is_none());
         // Even the exact spelling is insufficient without a registered dependency.
@@ -10570,7 +10570,7 @@ mod walk_tests {
         assert!(!diagnostics.has_errors());
         let non_hir = source_map.add_file("query.sql", "select 1");
         let interface = source_map.add_file("<interface:dep>", "module dep\n");
-        let interface_fids = HashMap::from([("dep".to_owned(), interface)]);
+        let interface_fids = HashMap::from_iter([("dep".to_owned(), interface)]);
         let (catalog, malformed) =
             located_plan_source_catalog(&source_map, &loaded, &interface_fids);
         assert!(!malformed);
@@ -10588,7 +10588,7 @@ mod walk_tests {
             align_mir::LocatedPlanSourceOrigin::SyntheticInterface
         ));
 
-        let conflict = HashMap::from([("dep".to_owned(), loaded[0].fid)]);
+        let conflict = HashMap::from_iter([("dep".to_owned(), loaded[0].fid)]);
         let (_, malformed) = located_plan_source_catalog(&source_map, &loaded, &conflict);
         assert!(malformed, "duplicate user/interface classification must fail closed");
     }

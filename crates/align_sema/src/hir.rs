@@ -933,7 +933,7 @@ pub struct Fn {
     /// lowering uses the per-branch facts to build a runtime ownership join; direct local moves
     /// still forward their path-local flag instead of consulting this conservative table.
     #[serde(skip)]
-    pub drop_individual_exprs: std::collections::HashMap<Span, bool>,
+    pub drop_individual_exprs: align_hash::HashMap<Span, bool>,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -1615,8 +1615,7 @@ pub enum ExprKind {
     JsonDecodeStructArray { struct_id: u32, input: Box<Expr> },
     /// `json.decode(input)` targeting a `soa<Struct>` (the cache-optimal decode) — parse a JSON
     /// array of objects **directly** into a column-major `soa<Struct>`, arena-allocated (the runtime
-    /// `align_rt_json_decode_soa`: a structural count pass discovers N, then values are written
-    /// straight into their columns — no AoS intermediate, no transpose; see #228).
+    /// `align_rt_json_decode_soa`: no AoS intermediate, no transpose; see #228).
     /// Fields must be primitive scalars (the `soa<T>` rule, so no `str` columns / input region tie),
     /// and it needs an enclosing `arena {}`. The expression `ty` is `Result<soa<Struct>, Error>`.
     JsonDecodeSoa { struct_id: u32, input: Box<Expr> },
@@ -2610,7 +2609,7 @@ pub enum ExprKind {
     /// (the ideal fixed-`array<u8; N>` form is not expressible with the current runtime-return ABI,
     /// which hands back a `{ptr,len}` heap array; the length is fixed by `algo` and re-checked in the
     /// runtime — crypto.md "Fixed-size digests as `array<u8>`"). `algo` selects SHA-1, SHA-256 or SHA-512.
-    /// Wraps OpenSSL libcrypto's one-shot `EVP_Q_digest`. **Impure** (a C-engine call — never `Pure`,
+    /// Wraps OpenSSL libcrypto's one-shot `EVP_Digest`. **Impure** (a C-engine call — never `Pure`,
     /// so excluded from `par_map`, matching `std.compress`; the determinism of hashing does not make
     /// it pure). `data` is borrowed, never consumed.
     CryptoHash { algo: HashAlgo, data: Box<Expr> },
@@ -2618,7 +2617,7 @@ pub enum ExprKind {
     /// the byte view `key`, as a freshly heap-allocated owned `array<u8>` of length 32 (the same
     /// owned-`array<u8>` shape as [`ExprKind::CryptoHash`]; the `ty` is [`crate::Ty::DynArray`] of
     /// `u8`). Empty `key` and empty `data` are both valid HMAC inputs. Wraps OpenSSL libcrypto's
-    /// one-shot `EVP_Q_mac`. **Impure** (a C-engine call — never `Pure`, so excluded from `par_map`).
+    /// `EVP_MAC`. **Impure** (a C-engine call — never `Pure`, so excluded from `par_map`).
     /// Both `key` and `data` are borrowed, never consumed.
     CryptoHmac { key: Box<Expr>, data: Box<Expr> },
     /// `crypto.hkdf_sha256(salt, ikm, info, len)` — derive `len` bytes with HKDF-SHA-256 over the byte

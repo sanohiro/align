@@ -16,9 +16,9 @@ int main(int argc,char **argv) {
  int32_t (*decode)(const void*,int64_t,int32_t,void*)=symbol(lib,"align_rt_json_decode_scalar");
  void (*free_buf)(const void*)=symbol(lib,"align_rt_free");
  Str (*clone)(const void*,int64_t)=symbol(lib,"align_rt_str_clone");
- void *(*new_init)(void*,int32_t,int64_t)=dlsym(lib,"align_rt_json_builder_init");
+ void *(*new_init)(void*,int32_t,int64_t,int64_t)=dlsym(lib,"align_rt_json_builder_init");
  int32_t (*new_finish)(void*,Str*)=new_init?symbol(lib,"align_rt_json_builder_finish"):NULL;
- void *(*old_init)(void*,void*,int64_t)=symbol(lib,"align_rt_builder_init_stack");
+ void *(*old_init)(void*,void*,int64_t,int64_t)=symbol(lib,"align_rt_builder_init_stack");
  Str (*old_finish)(void*)=symbol(lib,"align_rt_builder_into_string_stack");
  void (*encode)(void*,const void*,const Field*,int64_t)=symbol(lib,"align_rt_json_encode_object");
  const char *tokens[]={"0.3","2","-0","1e-30","1e30","1.1754944e-38"};
@@ -40,7 +40,7 @@ int main(int argc,char **argv) {
    if(new_init && copy)continue;
    uint64_t total=0;double start=now();
    for(int i=0;i<200000;i++) { _Alignas(16) unsigned char header[64]; Str out;
-     void *b=new_init?new_init(header,0,0):old_init(header,NULL,0);assert(b);encode(b,&row,fields,5);
+     void *b=new_init?new_init(header,0,0,0):old_init(header,NULL,0,0);assert(b);encode(b,&row,fields,5);
      if(new_init)assert(new_finish(b,&out)==0);else out=old_finish(b);
      if(copy){Str owned=clone(out.ptr,out.len);free_buf(out.ptr);out=owned;}
      total+=out.len;if(i==0){printf("encoded ");fwrite(out.ptr,1,out.len,stdout);putchar('\n');}

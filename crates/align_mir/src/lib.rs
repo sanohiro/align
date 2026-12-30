@@ -567,7 +567,7 @@ fn par_map_function_work_weight(f: &Function) -> u8 {
 fn combined_par_map_stage_work_weight(
     stages: &[ParMapStage],
     terminal: &ProgramCall,
-    weights: &std::collections::HashMap<ProgramCall, u8>,
+    weights: &align_hash::HashMap<ProgramCall, u8>,
 ) -> u8 {
     let stage_weights = stages.iter().map(|stage| match stage.kind {
         ParMapStageKind::FilterStrContains => PAR_MAP_STRING_CONTAINS_WORK_WEIGHT,
@@ -602,7 +602,7 @@ fn combined_par_map_stage_work_weight(
 /// post-pass means a staged node can sum the local cost of every source-first stage and terminal,
 /// while a separate-compilation import with no body remains the fail-closed default.
 fn annotate_par_map_work(fns: &mut [Function]) {
-    let weights: std::collections::HashMap<ProgramCall, u8> = fns
+    let weights: align_hash::HashMap<ProgramCall, u8> = fns
         .iter()
         .map(|f| (f.name.clone(), par_map_function_work_weight(f)))
         .collect();
@@ -3922,7 +3922,7 @@ fn lower_program_unchecked_with_plans(
                     .iter()
                     .map(|function| (function.name.clone(), function.return_cleanup)),
             )
-            .collect::<std::collections::HashMap<_, _>>(),
+            .collect::<align_hash::HashMap<_, _>>(),
     );
     let named_param_modes = Rc::new(
         program
@@ -3941,7 +3941,7 @@ fn lower_program_unchecked_with_plans(
                     .iter()
                     .map(|function| (function.name.clone(), function.param_modes.clone())),
             )
-            .collect::<std::collections::HashMap<_, _>>(),
+            .collect::<align_hash::HashMap<_, _>>(),
     );
     let sqlite_callback_targets = Rc::new(
         program
@@ -3984,7 +3984,7 @@ fn lower_program_unchecked_with_plans(
                     },
                 )
             }))
-            .collect::<std::collections::HashMap<_, _>>(),
+            .collect::<align_hash::HashMap<_, _>>(),
     );
     let mut fns = Vec::with_capacity(program.fns.len());
     let mut authenticated_user_functions = std::collections::BTreeSet::new();
@@ -4278,7 +4278,7 @@ pub fn current_plan_records_are_valid(program: &Program, source_map: &SourceMap)
     if program.plan_catalog_malformed || !program.plan_certification.matches(&program.plan_records) {
         return false;
     }
-    let mut function_index = std::collections::HashMap::with_capacity(program.fns.len());
+    let mut function_index = align_hash::HashMap::with_capacity_and_hasher(program.fns.len(), Default::default());
     for (index, function) in program.fns.iter().enumerate() {
         if function_index.insert(function.name.clone(), index).is_some() {
             return false;
@@ -4573,7 +4573,7 @@ fn canonicalize_tagged_types(program: &mut Program) {
         enums: &[hir::EnumDef],
     ) -> Option<String> {
         let mut key = String::new();
-        let mut active = std::collections::HashSet::new();
+        let mut active = align_hash::HashSet::default();
         let mut work = vec![ScalarKeyWork::Scalar(scalar)];
         while let Some(next) = work.pop() {
             match next {
@@ -4919,11 +4919,11 @@ fn derive_drop_state_effects(
         .iter()
         .enumerate()
         .map(|(index, function)| (function.name.clone(), index))
-        .collect::<std::collections::HashMap<_, _>>();
+        .collect::<align_hash::HashMap<_, _>>();
     let imported_effects = imported
         .iter()
         .map(|function| (ProgramCall::from_validated(&function.name), function.drop_state_effects.clone()))
-        .collect::<std::collections::HashMap<_, _>>();
+        .collect::<align_hash::HashMap<_, _>>();
 
     let mut effects = fns
         .iter()
@@ -5011,6 +5011,87 @@ fn derive_drop_state_effects(
     fns.iter().map(|function| function.name.clone()).zip(effects).collect()
 }
 
+/// A decided guard still loads its flag. Remove that load when nothing else reads it, and let every
+/// jump pass the guards which then only jump on. An early exit tests the flag of every owner in
+/// scope, so these blocks otherwise outnumber the useful ones in functions with many exits.
+fn skip_decided_guards(f: &mut Function, decided: &[Option<bool>]) {
+    use operand_inputs::OperandInputs;
+
+    let mut used = vec![false; f.value_tys.len()];
+    let mut note = |operand: &Operand| {
+        if let Operand::Value(value) = operand
+            && let Some(used) = used.get_mut(*value as usize)
+        {
+            *used = true;
+        }
+        true
+    };
+    for block in &f.blocks {
+        for statement in &block.stmts {
+            statement.operands_satisfy(&mut note);
+        }
+        match &block.term {
+            Term::Return(value) => {
+                value.operands_satisfy(&mut note);
+            }
+            Term::ReturnWithCleanup(returned) => {
+                returned.0.operands_satisfy(&mut note);
+                returned.1.operands_satisfy(&mut note);
+            }
+            Term::Branch(condition, ..) => {
+                condition.operands_satisfy(&mut note);
+            }
+            Term::StrMatch { scrutinee, .. } => {
+                scrutinee.operands_satisfy(&mut note);
+            }
+            Term::Goto(_) | Term::Unreachable => {}
+        }
+    }
+    for (block, _) in f.blocks.iter_mut().zip(decided).filter(|(_, decided)| decided.is_some()) {
+        if let Some(Stmt::Let(value, Rvalue::Load(_))) = block.stmts.last()
+            && used.get(*value as usize) == Some(&false)
+        {
+            block.stmts.pop();
+            block.stmt_lines.truncate(block.stmts.len());
+        }
+    }
+
+    // Where a jump to each block ends up. Only the emptied guards are skipped: loop analysis reads
+    // the other empty blocks, which join the arms of an `if`, leave a loop or jump back to its start.
+    let mut destination: Vec<BlockId> = (0..f.blocks.len() as BlockId).collect();
+    for start in (0..f.blocks.len()).rev() {
+        let mut target = start;
+        for _ in 0..f.blocks.len() {
+            let Block { stmts, term: Term::Goto(next), .. } = &f.blocks[target] else { break };
+            let Some(&next) = destination.get(*next as usize) else { break };
+            if !stmts.is_empty() || !matches!(decided.get(target), Some(Some(_))) {
+                break;
+            }
+            target = next as usize;
+        }
+        destination[start] = target as BlockId;
+    }
+    let redirect = |target: &mut BlockId| {
+        if let Some(&destination) = destination.get(*target as usize) {
+            *target = destination;
+        }
+    };
+    for block in &mut f.blocks {
+        match &mut block.term {
+            Term::Goto(target) => redirect(target),
+            Term::Branch(_, then_bb, else_bb) => {
+                redirect(then_bb);
+                redirect(else_bb);
+            }
+            Term::StrMatch { cases, otherwise, .. } => {
+                cases.iter_mut().for_each(|(_, target)| redirect(target));
+                redirect(otherwise);
+            }
+            Term::Return(_) | Term::ReturnWithCleanup(_) | Term::Unreachable => {}
+        }
+    }
+}
+
 /// Remove conditional-drop edges whose path-local flag has one compile-time value on every
 /// incoming path. Lowering deliberately materialises ownership as boolean slots so joins remain
 /// correct; this small forward pass recovers the straight-line cases after that conservative CFG
@@ -5094,8 +5175,8 @@ fn simplify_drop_state(
         block_id: BlockId,
         first_statement: usize,
         slot: Slot,
-        visiting: &mut std::collections::HashSet<BlockId>,
-        memo: &mut std::collections::HashMap<(BlockId, usize), bool>,
+        visiting: &mut align_hash::HashSet<BlockId>,
+        memo: &mut align_hash::HashMap<(BlockId, usize), bool>,
     ) -> bool {
         if let Some(result) = memo.get(&(block_id, first_statement)) {
             return *result;
@@ -5150,8 +5231,8 @@ fn simplify_drop_state(
                         block.id,
                         index + 2,
                         *slot,
-                        &mut std::collections::HashSet::new(),
-                        &mut std::collections::HashMap::new(),
+                        &mut align_hash::HashSet::default(),
+                        &mut align_hash::HashMap::default(),
                     )
                 {
                     removable.push((block_index, index));
@@ -5270,7 +5351,7 @@ fn simplify_drop_state(
         return;
     }
 
-    for (block, known) in f.blocks.iter_mut().zip(known_terms) {
+    for (block, known) in f.blocks.iter_mut().zip(&known_terms) {
         let Term::Branch(_, then_bb, else_bb) = block.term else {
             continue;
         };
@@ -5280,6 +5361,7 @@ fn simplify_drop_state(
             None => continue,
         };
     }
+    skip_decided_guards(f, &known_terms);
     f.exceptional_edges.retain(|edge| {
         f.blocks
             .get(edge.block as usize)
@@ -5378,7 +5460,7 @@ enum BuilderKey {
 /// the value was produced by `Load(slot)`), so repeated `Load(slot)` operands compare equal.
 fn builder_key(
     op: &Operand,
-    loads: &std::collections::HashMap<ValueId, (Slot, usize)>,
+    loads: &align_hash::HashMap<ValueId, (Slot, usize)>,
 ) -> Option<BuilderKey> {
     match op {
         Operand::Value(v) => Some(
@@ -5416,7 +5498,7 @@ fn fuse_builder_writes(f: &mut Function, receivers: &[(ValueId, ValueId)]) {
         if block.stmts.iter().filter(|s| matches!(s, Stmt::Let(_, Rvalue::BuilderWriteStr(..)))).nth(1).is_none() {
             continue;
         }
-        let loads: std::collections::HashMap<ValueId, (Slot, usize)> = block
+        let loads: align_hash::HashMap<ValueId, (Slot, usize)> = block
             .stmts
             .iter()
             .enumerate()
@@ -5489,7 +5571,7 @@ fn fuse_builder_writes(f: &mut Function, receivers: &[(ValueId, ValueId)]) {
         }
         // Remove only fresh single-use local loads belonging to erased
         // writes in this block. A stray load defeats the escape check.
-        let mut drop = std::collections::HashSet::new();
+        let mut drop = align_hash::HashSet::default();
         for i in removed {
             drop.insert(i);
             if let Stmt::Let(write, Rvalue::BuilderWriteStr(Operand::Value(load), _)
@@ -5533,7 +5615,7 @@ fn find_next_write(
     stmts: &[Stmt],
     start: usize,
     end: usize,
-    loads: &std::collections::HashMap<ValueId, (Slot, usize)>,
+    loads: &align_hash::HashMap<ValueId, (Slot, usize)>,
     key: BuilderKey,
     shape: WriteShape,
 ) -> Option<(usize, Operand)> {
@@ -5595,11 +5677,11 @@ struct Builder {
     drop_individual_locals: Vec<Slot>,
     /// Static per-expression allocation provenance produced by escape analysis. Branch lowering
     /// combines these constants with path-local flags loaded from moved locals.
-    drop_individual_exprs: std::collections::HashMap<Span, bool>,
+    drop_individual_exprs: align_hash::HashMap<Span, bool>,
     /// Match-arm Move bindings that are read-only projections into a stable borrowed sum place.
     /// These locals have no MIR storage initialization or cleanup; uses resolve directly to the
     /// retained pointer path while the arm body is lowered.
-    borrowed_bindings: std::collections::HashMap<Slot, BorrowedPlace>,
+    borrowed_bindings: align_hash::HashMap<Slot, BorrowedPlace>,
     /// Tuple defs — to tell whether a `Ty::Tuple` slot is a Move tuple (holds an owned element),
     /// which `null_moved_source` must null on move so its exit `Drop` doesn't double-free.
     tuples: Vec<hir::TupleDef>,
@@ -5628,13 +5710,13 @@ struct Builder {
 /// multiplies across the accepted expression-depth limit and can overflow the test thread stack.
 struct BuilderCtx {
     put_cursor: Option<counted_buffer::Cursor>,
-    regex_owners: std::collections::HashSet<Slot>,
+    regex_owners: align_hash::HashSet<Slot>,
     /// Values this function has proved non-negative at their definition: every `Rvalue::SliceLen`
     /// result, every fixed-array constant length, and `lower_chunks_count`'s guarded count. This is
     /// the per-guard precondition plan 69 §3.1 states for the fused unsigned bounds predicate — it
     /// is deliberately *not* the global claim `!range` makes about header loads (plan 69 I7), so a
     /// guard whose length operand is absent here keeps its signed three-way form.
-    non_negative_lengths: std::collections::HashSet<ValueId>,
+    non_negative_lengths: align_hash::HashSet<ValueId>,
     /// Monotone entry reachability for each MIR block. Kept out of `Builder` itself so recursive
     /// expression lowering retains its measured stack headroom.
     reachable_blocks: Vec<bool>,
@@ -5648,11 +5730,11 @@ struct BuilderCtx {
     /// (write, local load) pairs in ascending write ID order, private to MIR construction.
     write_receivers: Vec<(ValueId, ValueId)>,
     /// Borrow-owner unions accumulated for value-carrying control-flow result slots.
-    slot_borrow_owners: std::collections::HashMap<Slot, Vec<Slot>>,
+    slot_borrow_owners: align_hash::HashMap<Slot, Vec<Slot>>,
     /// Evaluated source transfers selected by a deferred control result. These are private
     /// lowering records; only their ordinary guarded clear statements enter MIR.
-    slot_pending_moves: std::collections::HashMap<Slot, Vec<PendingSourceMove>>,
-    value_pending_moves: std::collections::HashMap<ValueId, Vec<PendingSourceMove>>,
+    slot_pending_moves: align_hash::HashMap<Slot, Vec<PendingSourceMove>>,
+    value_pending_moves: align_hash::HashMap<ValueId, Vec<PendingSourceMove>>,
     /// Optional source-line tracking state.
     dbg: Option<Box<LineCtx>>,
     /// Located-only current-plan collector. `None` on every ordinary build path, so normal
@@ -5662,29 +5744,29 @@ struct BuilderCtx {
     /// in MIR. Kept behind the existing box to preserve recursive lowering stack headroom.
     fn_types: Rc<[hir::FnTy]>,
     /// Direct wrapping slice sums in this unit, keyed by their checked callable.
-    slice_sums: Rc<std::collections::HashMap<String, Ty>>,
+    slice_sums: Rc<align_hash::HashMap<String, Ty>>,
     /// Checked, capture-free scalar identity closures in this unit.
-    identity_keys: Rc<std::collections::HashSet<String>>,
+    identity_keys: Rc<align_hash::HashSet<String>>,
     /// Checked bodies of total integer and Boolean callables (plans 302, 315).
-    total_integer_callables: Rc<std::collections::HashMap<String, TotalIntegerCallable>>,
+    total_integer_callables: Rc<align_hash::HashMap<String, TotalIntegerCallable>>,
     /// Named, single-use heap buffers whose only consumer is a direct sort.
-    sort_sources: std::collections::HashSet<Slot>,
+    sort_sources: align_hash::HashSet<Slot>,
     /// Producer-owned physical return facts for every named callable visible to this unit.
-    named_return_cleanup: Rc<std::collections::HashMap<String, hir::ReturnCleanupAbi>>,
+    named_return_cleanup: Rc<align_hash::HashMap<String, hir::ReturnCleanupAbi>>,
     /// Checked physical parameter modes for direct named calls.
-    named_param_modes: Rc<std::collections::HashMap<String, Vec<align_ast::ParamMode>>>,
+    named_param_modes: Rc<align_hash::HashMap<String, Vec<align_ast::ParamMode>>>,
     /// Exact stored/imported declarations eligible for compiler-generated SQLite callback data.
-    sqlite_callback_targets: Rc<std::collections::HashMap<String, SqliteCallbackDescriptor>>,
+    sqlite_callback_targets: Rc<align_hash::HashMap<String, SqliteCallbackDescriptor>>,
     /// Physical return ABI of the function currently being lowered.
     return_cleanup: hir::ReturnCleanupAbi,
     /// Results produced by the active eager-expression worklist, keyed by stable HIR address.
     /// Recursive child requests consume these operands without re-entering `lower_expr`.
-    eager_expr_results: std::collections::HashMap<usize, Operand>,
+    eager_expr_results: align_hash::HashMap<usize, Operand>,
     /// Whether an outer `lower_expr` invocation currently owns `eager_expr_results`.
     eager_expr_active: bool,
     /// Fixed-array element places captured while lowering `ElemField`, so a consuming parent can
     /// null the selected resource slot without evaluating its index expression twice.
-    element_field_places: std::collections::HashMap<usize, (Slot, Operand, Vec<u32>)>,
+    element_field_places: align_hash::HashMap<usize, (Slot, Operand, Vec<u32>)>,
     /// Monotonic identity for indexed shared-borrow reservation markers. Kept behind the existing
     /// context box so the recursively passed [`Builder`] retains its established stack footprint.
     next_borrow_reservation: u32,
@@ -6316,13 +6398,13 @@ fn lower_fn(
     enums: &[hir::EnumDef],
     tagged_types: &[hir::TaggedType],
     fn_types: &Rc<[hir::FnTy]>,
-    loop_parameters: &std::collections::HashMap<&str, usize>,
-    slice_sums: &Rc<std::collections::HashMap<String, Ty>>,
-    identity_keys: &Rc<std::collections::HashSet<String>>,
-    total_integer_callables: &Rc<std::collections::HashMap<String, TotalIntegerCallable>>,
-    named_return_cleanup: &Rc<std::collections::HashMap<String, hir::ReturnCleanupAbi>>,
-    named_param_modes: &Rc<std::collections::HashMap<String, Vec<align_ast::ParamMode>>>,
-    sqlite_callback_targets: &Rc<std::collections::HashMap<String, SqliteCallbackDescriptor>>,
+    loop_parameters: &align_hash::HashMap<&str, usize>,
+    slice_sums: &Rc<align_hash::HashMap<String, Ty>>,
+    identity_keys: &Rc<align_hash::HashSet<String>>,
+    total_integer_callables: &Rc<align_hash::HashMap<String, TotalIntegerCallable>>,
+    named_return_cleanup: &Rc<align_hash::HashMap<String, hir::ReturnCleanupAbi>>,
+    named_param_modes: &Rc<align_hash::HashMap<String, Vec<align_ast::ParamMode>>>,
+    sqlite_callback_targets: &Rc<align_hash::HashMap<String, SqliteCallbackDescriptor>>,
     lines: Option<&Rc<SourceLines>>,
     plan_resolver: Option<&Rc<PlanSourceResolver>>,
 ) -> (Function, Vec<PendingPlanRecord>, bool) {
@@ -6365,7 +6447,7 @@ fn lower_fn(
         drop_flags,
         drop_individual_locals: f.drop_individual_locals.clone(),
         drop_individual_exprs: f.drop_individual_exprs.clone(),
-        borrowed_bindings: std::collections::HashMap::new(),
+        borrowed_bindings: align_hash::HashMap::default(),
         tuples: tuples.to_vec(),
         structs: structs.to_vec(),
         enums: enums.to_vec(),
@@ -6375,13 +6457,13 @@ fn lower_fn(
         ctx: Box::new(BuilderCtx {
             put_cursor: None,
             regex_owners: regex_loop::owners(f),
-            non_negative_lengths: std::collections::HashSet::new(),
+            non_negative_lengths: align_hash::HashSet::default(),
             reachable_blocks: Vec::new(),
             value_temp_drop_flags: Vec::new(),
             synthetic_drop_slots: Vec::new(),
             value_borrow_owners: Vec::new(),
             write_receivers: Vec::new(),
-            slot_borrow_owners: std::collections::HashMap::new(),
+            slot_borrow_owners: align_hash::HashMap::default(),
             slot_pending_moves: Default::default(),
             value_pending_moves: Default::default(),
             dbg: lines.map(|l| {
@@ -6404,9 +6486,9 @@ fn lower_fn(
             named_param_modes: Rc::clone(named_param_modes),
             sqlite_callback_targets: Rc::clone(sqlite_callback_targets),
             return_cleanup: f.return_cleanup,
-            eager_expr_results: std::collections::HashMap::new(),
+            eager_expr_results: align_hash::HashMap::default(),
             eager_expr_active: false,
-            element_field_places: std::collections::HashMap::new(),
+            element_field_places: align_hash::HashMap::default(),
             next_borrow_reservation: 0,
         }),
     };
@@ -7395,7 +7477,9 @@ fn lower_block_contents(
         if !lowering_continues(b) {
             return None;
         }
-        if let Some(consumed) = counted_builder::lower_prefix(b, block, stmts, &mut declarations) {
+        if let Some(consumed) = counted_builder::lower_indices(b, block, stmts)
+            .or_else(|| counted_builder::lower_prefix(b, block, stmts, &mut declarations))
+        {
             stmts = &stmts[consumed..];
             continue;
         }
@@ -17675,8 +17759,8 @@ fn transpose_to_soa(
 
 /// `json.decode(input)` into a `soa<Struct>` (runway step 2) — decode the JSON array of objects
 /// **directly** into arena-allocated column-major buffers via [`Rvalue::JsonDecodeSoa`]: the runtime
-/// counts the rows (so the column offsets can be computed), allocates the columns from the enclosing
-/// arena, and fills them in one value-parse pass — no AoS intermediate, no transpose. Mirrors
+/// reads the values into columns and allocates the final ones from the enclosing arena — no AoS
+/// intermediate, no transpose. Mirrors
 /// [`lower_json_decode_struct_array`]'s Ok/Err branch. The soa columns are all primitive scalars
 /// (sema-enforced), so the result is self-contained — bound to the arena, not the input.
 fn lower_json_decode_soa(
@@ -26222,6 +26306,49 @@ mod tests {
     }
 
     #[test]
+    fn decided_drop_guards_leave_no_blocks_behind() {
+        let blocks = |owners: usize| {
+            let owned = (0..owners)
+                .map(|index| format!("  s{index} := \"a\".clone()\n  if n == {index} {{ return n }}\n"))
+                .collect::<String>();
+            let program = lower(&format!("fn run(n: i64) -> i64 {{\n{owned}  return 0\n}}\nfn main() -> i32 = 0\n"));
+            let run = &program.fns[0];
+            for block in &run.blocks {
+                let flags = block.stmts.iter().filter(|statement| {
+                    matches!(statement, Stmt::Let(_, Rvalue::Load(slot)) if run.slots[*slot as usize] == Ty::Bool)
+                });
+                assert_eq!(flags.count(), 0, "{:?}", block.stmts);
+            }
+            run.blocks.len()
+        };
+        // Exit `n` drops `n + 1` owners and the last one all of them, in one block each. What is left
+        // is one block for each return, each body of an `if`, the code before each test, and the
+        // empty one which each `if` leaves to.
+        for owners in [2, 4, 8] {
+            let drops = owners * (owners + 1) / 2 + owners;
+            assert_eq!(blocks(owners), drops + (owners + 1) + 3 * owners);
+        }
+    }
+
+    #[test]
+    fn decided_drop_guards_keep_the_shape_of_loops() {
+        // The empty block after the last `if` is the only one which jumps back.
+        for tail in ["if n > 3 { sum = sum + 1 }", "if n > 3 { break }", "loop { break }"] {
+            let program = lower(&format!(
+                "fn run(n: i64) -> i64 {{\n  s := \"a\".clone()\n  mut i := 0\n  mut sum := 0\n  loop {{\n    \
+                 if i >= n {{ break }}\n    i = i + 1\n    {tail}\n  }}\n  return sum + s.len()\n}}\nfn main() -> i32 = 0\n"
+            ));
+            let run = &program.fns[0];
+            let start = run.blocks.iter().flat_map(|block| byte_ranges::successors(&block.term).into_iter()
+                .filter(|target| *target <= block.id)).min().unwrap_or(BlockId::MAX);
+            let back = run.blocks.iter().filter(|block| block.id >= start
+                && byte_ranges::successors(&block.term).contains(&start)).collect::<Vec<_>>();
+            assert_eq!(back.len(), 1, "{tail}");
+            assert!(matches!(back[0].term, Term::Goto(_)), "{tail}");
+        }
+    }
+
+    #[test]
     fn drop_state_effect_fixed_point_specializes_direct_edges_and_refuses_indirect_ones() {
         let program = lower(
             "fn leaf(borrow mut value: string) -> i64 = value.len()\n\
@@ -28439,7 +28566,7 @@ fn main() -> i32 {
             ctx: Box::new(BuilderCtx {
                 put_cursor: None,
                 regex_owners: Default::default(),
-                non_negative_lengths: std::collections::HashSet::new(),
+                non_negative_lengths: align_hash::HashSet::default(),
                 reachable_blocks: Vec::new(),
                 value_temp_drop_flags: Vec::new(),
                 synthetic_drop_slots: Vec::new(),
@@ -28451,17 +28578,17 @@ fn main() -> i32 {
                 dbg: None,
                 plans: None,
                 fn_types: Rc::from(Vec::<hir::FnTy>::new()),
-                slice_sums: Rc::new(std::collections::HashMap::new()),
-                identity_keys: Rc::new(std::collections::HashSet::new()),
-                total_integer_callables: Rc::new(std::collections::HashMap::new()),
-                sort_sources: std::collections::HashSet::new(),
-                named_return_cleanup: Rc::new(std::collections::HashMap::new()),
-                named_param_modes: Rc::new(std::collections::HashMap::new()),
-                sqlite_callback_targets: Rc::new(std::collections::HashMap::new()),
+                slice_sums: Rc::new(align_hash::HashMap::default()),
+                identity_keys: Rc::new(align_hash::HashSet::default()),
+                total_integer_callables: Rc::new(align_hash::HashMap::default()),
+                sort_sources: align_hash::HashSet::default(),
+                named_return_cleanup: Rc::new(align_hash::HashMap::default()),
+                named_param_modes: Rc::new(align_hash::HashMap::default()),
+                sqlite_callback_targets: Rc::new(align_hash::HashMap::default()),
                 return_cleanup: hir::ReturnCleanupAbi::None,
-                eager_expr_results: std::collections::HashMap::new(),
+                eager_expr_results: align_hash::HashMap::default(),
                 eager_expr_active: false,
-                element_field_places: std::collections::HashMap::new(),
+                element_field_places: align_hash::HashMap::default(),
                 next_borrow_reservation: 0,
             }),
         };

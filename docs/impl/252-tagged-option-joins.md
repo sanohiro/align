@@ -1,5 +1,8 @@
 # Tagged value completion and conditional Option joins
 
+[Plan 376](376-small-tagged-values.md) later replaced the freeze after short
+payloads without padding by one before their store.
+
 Status: implemented, 2026-10-28. Plan71 owns the unchanged
 tagged representation, active-payload and defined-value contract. This is a
 codegen-quality follow-up found while attributing R109; it does not remove a

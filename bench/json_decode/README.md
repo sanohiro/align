@@ -1,5 +1,8 @@
 # `json_decode` — JSON decode-throughput comparison (Align vs `serde_json`)
 
+The decoder reads the rows in one pass since [plan 412](../../docs/impl/412-json-rows-in-one-pass.md).
+The sections on the index and on speculation below describe earlier versions.
+
 Tracks the indexed JSON decoder and retains the historical recursive-descent baseline.
 Measures Align's `json.decode` against idiomatic Rust `serde_json` on a runtime-generated
 array of 4-field records, both folding `where(.active).pay.sum()` so the time is parser-dominated.

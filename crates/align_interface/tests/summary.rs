@@ -1,7 +1,7 @@
 //! M15 S1a gate tests: the interface summary's determinism, the interface/impl hash split, canonical
 //! round-trip (+ fail-closed versioning), `out[i]` markers, and per-unit capability capture.
 
-use std::collections::HashMap;
+use align_hash::HashMap;
 
 use align_interface::{
     DecodeError, Effect, Hash128, IFnBody, IParam, IType, ITypeParam, ImportCompatibilityError,
@@ -373,7 +373,7 @@ fn seed_holder() -> i64 {
         "one open-world export must not contaminate an unrelated export that reaches the same private helper with a fixed Pure callback"
     );
 
-    let mut external_effects = HashMap::new();
+    let mut external_effects = HashMap::default();
     external_effects.insert(
         "lib$apply".to_string(),
         align_sema::FnEffect::Unknown,

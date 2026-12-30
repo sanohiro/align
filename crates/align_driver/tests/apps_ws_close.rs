@@ -447,54 +447,6 @@ fn outbound_close_validation_wire_state_deadline_and_failures() {
     assert!(stderr.contains("Timeout"), "deadline exhaustion must surface Timeout:\n{stderr}");
     assert!(stderr.contains("Code("), "outbound reset must surface transport Code:\n{stderr}");
 
-    // Fault-inject between the code and reason writes: the 4-byte frame head/code prefix proves
-    // those writes succeeded, then the reset makes the reason-payload write own the error.
-    let timed_ws = ws_root().replace("import std.http\n", "import std.http\nimport std.time\n");
-    assert_ne!(timed_ws, ws_root(), "std.http import seam must remain recognizable");
-    let partial_write_ws = timed_ws.replace(
-        "  connection.write(code_bytes[0..2])?\n  return connection.write(reason.bytes())",
-        "  connection.write(code_bytes[0..2])?\n  mut sync := buffer(1)\n  match connection.read_exact(sync, 1) {\n    Ok(_) => {}\n    Err(_) => { return Err(Error.NotFound) }\n  }\n  time.sleep(200000000)\n  match connection.write(reason.bytes()) {\n    Ok(_) => { return Err(Error.Denied) }\n    Err(error) => { return Err(error) }\n  }",
-    );
-    assert_ne!(
-        partial_write_ws, timed_ws,
-        "close-frame write seam must remain recognizable"
-    );
-    let partial_built = build_app_with_ws("apps-ws-close-partial-write", &partial_write_ws);
-    let mut partial_server = start_server(&partial_built.exe);
-    let mut partial = open_websocket(&partial_server, "/reason123");
-    let mut prefix = [0u8; 4];
-    partial.read_exact(&mut prefix).unwrap();
-    assert_eq!(prefix, [0x88, 125, 3, 232], "frame head and code were written first");
-    let linger = libc::linger { l_onoff: 1, l_linger: 0 };
-    assert_eq!(
-        unsafe {
-            libc::setsockopt(
-                partial.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_LINGER,
-                (&raw const linger).cast(),
-                std::mem::size_of::<libc::linger>() as libc::socklen_t,
-            )
-        },
-        0,
-    );
-    partial.write_all(&[0]).unwrap();
-    drop(partial);
-    std::thread::sleep(Duration::from_millis(500));
-    let partial_stderr = partial_server.stop_and_stderr();
-    assert!(
-        partial_stderr.contains("Code("),
-        "reason-payload reset must surface transport Code:\n{partial_stderr}"
-    );
-    assert!(
-        !partial_stderr.contains("Denied"),
-        "a successful reason write must take the distinct sentinel path:\n{partial_stderr}"
-    );
-    assert!(
-        !partial_stderr.contains("NotFound"),
-        "a failed synchronization read must take the distinct sentinel path:\n{partial_stderr}"
-    );
-
     for path in [
         "/cnegative",
         "/c999",

@@ -179,9 +179,10 @@ fn arena_decoder_buffer_and_payload_are_distinct() -> TestResult {
     }
     let graph = ValidatedProducerGraph {
         access_cache: std::cell::RefCell::new(XmlAccessCache::default()),
+        leaf_paths: std::cell::RefCell::default(),
         function,
         program: &program,
-        local_contracts: &HashSet::new(),
+        local_contracts: &HashSet::default(),
         value_definitions: &definitions,
         auxiliary_value_definitions: &vec![None; counts.len()],
         duplicate_values: &vec![false; counts.len()],
@@ -258,6 +259,7 @@ fn producer_query_cache_preserves_call_position() -> TestResult {
     let contracts = program.fns.iter().map(|function| function.name.clone()).collect();
     let graph = ValidatedProducerGraph {
         access_cache: std::cell::RefCell::new(XmlAccessCache::default()),
+        leaf_paths: std::cell::RefCell::default(),
         function: &function, program: &program, local_contracts: &contracts,
         value_definitions: &definitions, auxiliary_value_definitions: &vec![None; counts.len()],
         duplicate_values: &vec![false; counts.len()], slot_stores: &stores,

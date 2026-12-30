@@ -1,106 +1,258 @@
 #[cfg(target_arch = "aarch64")]
 use super::json_escape_map_neon;
-use super::{json_hex4, json_needs_escape};
+use super::{copy_text, json_hex4, json_needs_escape};
 #[cfg(target_arch = "x86_64")]
 use super::{json_escape_mask_avx2, json_escape_mask_sse2};
 
-/// These short escapes keep their spelling when re-encoded. An escaped
-/// slash is legal on input but is rendered as a literal slash.
-#[inline]
-pub(super) fn canonical_short_escape(code: u8) -> Option<char> {
-    Some(match code {
-        b'"' => '"',
-        b'\\' => '\\',
-        b'b' => '\u{8}',
-        b'f' => '\u{c}',
-        b'n' => '\n',
-        b'r' => '\r',
-        b't' => '\t',
-        _ => return None,
-    })
-}
-
 /// Decode the escape at the beginning of a raw JSON fragment. A complete
 /// surrogate pair consumes twelve source bytes and produces a single scalar.
-#[inline]
+/// A text has many short escapes or many characters of four digits: both are
+/// read without a call, and no branch is taken on a digit.
+#[inline(always)]
 pub(super) fn json_escape_scalar(raw: &[u8]) -> Option<(char, usize)> {
-    if raw.first() != Some(&b'\\') {
+    let [b'\\', code, ..] = *raw else { return None };
+    let short = JSON_SHORT_ESCAPES[usize::from(code)];
+    if short != 0 {
+        // Each of them is one byte of UTF-8, which its seven bits say to the code after.
+        return Some((char::from(short & 0x7f), 2));
+    }
+    if code != b'u' {
         return None;
     }
-    let scalar = match *raw.get(1)? {
-        b'/' => '/',
-        b'u' => {
-            let hi = json_hex4(raw, 2)?;
-            if (0xd800..=0xdbff).contains(&hi) {
-                if raw.get(6..8) != Some(b"\\u") {
-                    return None;
-                }
-                let lo = json_hex4(raw, 8)?;
-                if !(0xdc00..=0xdfff).contains(&lo) {
-                    return None;
-                }
-                let cp = 0x10000 + ((hi - 0xd800) << 10) + (lo - 0xdc00);
-                return Some((char::from_u32(cp)?, 12));
-            }
-            return Some((char::from_u32(hi)?, 6));
-        }
-        code => canonical_short_escape(code)?,
+    let hi = json_hex4(raw, 2)?;
+    if !(0xd800..=0xdbff).contains(&hi) {
+        return Some((char::from_u32(hi)?, 6));
+    }
+    json_escaped_pair(raw, hi)
+}
+
+/// The character of the two escapes at the beginning of `raw`, of which the first one spells
+/// the high surrogate `hi`.
+fn json_escaped_pair(raw: &[u8], hi: u32) -> Option<(char, usize)> {
+    if raw.get(6..8) != Some(b"\\u") {
+        return None;
+    }
+    let lo = json_hex4(raw, 8)?;
+    if !(0xdc00..=0xdfff).contains(&lo) {
+        return None;
+    }
+    Some((char::from_u32(0x10000 + ((hi - 0xd800) << 10) + (lo - 0xdc00))?, 12))
+}
+
+/// What a short escape stands for, by the byte after its backslash; zero for every other
+/// byte. An escaped slash is legal on input.
+const JSON_SHORT_ESCAPES: [u8; 256] = {
+    let mut table = [0; 256];
+    let mut code = 0;
+    while code < table.len() {
+        table[code] = match code.to_le_bytes()[0] {
+            b'"' => b'"',
+            b'\\' => b'\\',
+            b'/' => b'/',
+            b'b' => 8,
+            b'f' => 12,
+            b'n' => b'\n',
+            b'r' => b'\r',
+            b't' => b'\t',
+            _ => 0,
+        };
+        code += 1;
+    }
+    table
+};
+
+/// This short escape keeps its spelling when it is encoded again. An escaped slash does not:
+/// it is written as a slash.
+#[inline]
+pub(super) fn json_keeps_escape(code: u8) -> bool {
+    code != b'/' && JSON_SHORT_ESCAPES[usize::from(code)] != 0
+}
+
+/// The UTF-8 bytes of a character, and how many of the four they are. They are made without
+/// memory: bytes stored one by one are not loaded together until they have left the store
+/// buffer.
+#[inline(always)]
+fn utf8_bytes(scalar: char) -> ([u8; 4], usize) {
+    let code = u32::from(scalar);
+    let low = |shift: u32| 0x80 | code >> shift & 0x3f;
+    let (word, length) = match code {
+        ..0x80 => (code, 1),
+        0x80..0x800 => (0xc0 | code >> 6 | low(0) << 8, 2),
+        0x800..0x1_0000 => (0xe0 | code >> 12 | low(6) << 8 | low(0) << 16, 3),
+        _ => (0xf0 | code >> 18 | low(12) << 8 | low(6) << 16 | low(0) << 24, 4),
     };
-    Some((scalar, 2))
+    (word.to_le_bytes(), length)
 }
 
-/// Walk validated UTF-8 as raw JSON string content. Count, copy and key
-/// comparison share one escape grammar. Clean runs never need a staging buffer.
-fn json_unescape_chunks(
-    mut raw: &[u8],
-    mut emit: impl FnMut(&[u8]) -> Option<()>,
-) -> Option<usize> {
-    let mut decoded = 0;
-    while let Some(at) = first_json_special(raw) {
-        let (clean, rest) = raw.split_at(at);
-        if !clean.is_empty() {
-            emit(clean)?;
+/// The bits which [`json_special_lanes`] sets for one byte.
+#[cfg(target_arch = "aarch64")]
+const LANE_BITS: usize = 4;
+#[cfg(target_arch = "x86_64")]
+const LANE_BITS: usize = 1;
+
+/// The bytes of a block which are a quote, a backslash or a control byte, the first one lowest.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline(always)]
+fn json_special_lanes(block: &[u8; 16]) -> u64 {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: the block is sixteen bytes, and NEON is in every AArch64 target.
+    return unsafe { json_escape_map_neon(block.as_ptr()) };
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: the block is sixteen bytes, and SSE2 is in every x86-64 target.
+    return u64::from(unsafe { json_escape_mask_sse2(block.as_ptr()) });
+}
+
+/// The quotes, backslashes and control bytes of a text, one after another. A text with many of
+/// them has several in a block, and the block is looked at once for all of them.
+struct JsonSpecials {
+    /// Where the text is looked at next.
+    at: usize,
+    /// The bytes from `at` to `end` which are one of them, the one at `at` lowest.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    hit: u64,
+    /// The end of the blocks looked at, which follow one another whatever they hold: the
+    /// address of a block does not wait for the escapes of the one before.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    end: usize,
+}
+
+impl JsonSpecials {
+    /// Nothing before `at` is looked at.
+    #[inline(always)]
+    fn from(at: usize) -> Self {
+        Self {
+            at,
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            hit: 0,
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            end: at,
         }
-        let (scalar, consumed) = json_escape_scalar(rest)?;
-        let mut buf = [0; 4];
-        emit(scalar.encode_utf8(&mut buf).as_bytes())?;
-        // Each decoded segment is no longer than the source segment it consumes.
-        decoded += at + scalar.len_utf8();
-        raw = &rest[consumed..];
     }
-    if !raw.is_empty() {
-        emit(raw)?;
+
+    /// Pass the bytes of an escape, which are at most twelve.
+    #[inline(always)]
+    fn skip(&mut self, bytes: usize) {
+        self.at += bytes;
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            self.hit = if bytes < 16 { self.hit >> (bytes * LANE_BITS) } else { 0 };
+        }
     }
-    Some(decoded + raw.len())
+
+    /// Where the next of them is, which is then where the text is looked at next.
+    #[inline(always)]
+    fn next(&mut self, src: &[u8]) -> Option<usize> {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        while self.hit == 0 {
+            // What is left of the block has none. The next one has some in a text with many
+            // of them; after one without any, the blocks are passed in a loop which keeps
+            // nothing but their count.
+            let rest = src.get(self.end..)?;
+            let mut found = rest.first_chunk().map(|block| (0, json_special_lanes(block)));
+            if let Some((_, 0)) = found {
+                let (blocks, _) = rest.as_chunks::<16>();
+                #[cfg(target_arch = "aarch64")]
+                {
+                    found = blocks.iter().map(json_special_lanes).enumerate().skip(1).find(|&(_, lanes)| lanes != 0);
+                }
+                // Where the processor has blocks of twice the width, `first_json_special` has them,
+                // and finds the block here.
+                #[cfg(target_arch = "x86_64")]
+                {
+                    found = first_json_special(rest.get(16..)?).and_then(|clean| {
+                        let index = 1 + clean / 16;
+                        Some((index, json_special_lanes(blocks.get(index)?)))
+                    });
+                }
+            }
+            let Some((index, lanes)) = found else {
+                self.end += rest.len() - rest.len() % 16;
+                self.at = self.at.max(self.end);
+                self.at += src.get(self.at..)?.iter().copied().position(json_needs_escape)?;
+                return Some(self.at);
+            };
+            // An escape may have ended after the block before.
+            let start = self.end + 16 * index;
+            let past = self.at.saturating_sub(start);
+            self.hit = if past < 16 { lanes >> (past * LANE_BITS) } else { 0 };
+            self.at = self.at.max(start);
+            self.end = start + 16;
+        }
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            let clean = self.hit.trailing_zeros();
+            self.hit >>= clean;
+            self.at += usize::try_from(clean).ok()? / LANE_BITS;
+            Some(self.at)
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            self.at += first_json_special(src.get(self.at..)?)?;
+            Some(self.at)
+        }
+    }
 }
 
-pub(super) fn json_unescaped_len(raw: &[u8]) -> Option<usize> {
-    json_unescape_chunks(raw, |_| Some(()))
-}
-
+/// Write the text which `raw` spells into `dst`, which is exactly as long as that text.
 pub(super) fn json_unescape_to(raw: &[u8], dst: &mut [u8]) -> Option<usize> {
-    let mut offset: usize = 0;
-    let len = json_unescape_chunks(raw, |bytes| {
-        let end = offset.checked_add(bytes.len())?;
-        dst.get_mut(offset..end)?.copy_from_slice(bytes);
-        offset = end;
-        Some(())
-    })?;
-    (len == dst.len()).then_some(len)
+    let (mut at, mut to) = (0, 0);
+    let mut specials = JsonSpecials::from(0);
+    while let Some(special) = specials.next(raw) {
+        let run = special - at;
+        let (from, into) = (raw.get(at..)?, dst.get_mut(to..)?);
+        if run > from.len() || run > into.len() {
+            return None;
+        }
+        match (from.first_chunk::<16>(), into.first_chunk_mut::<16>()) {
+            // A run of a block or less is copied as a block, and what follows it is written
+            // again. As one value, for two copies of bytes become one call with a length.
+            (Some(from), Some(into)) if run <= 16 => *into = u128::from_ne_bytes(*from).to_ne_bytes(),
+            // SAFETY: `run` bytes are left of both.
+            _ => unsafe { copy_text(from.as_ptr(), into.as_mut_ptr(), run) },
+        }
+        to += run;
+        let (scalar, consumed) = json_escape_scalar(raw.get(special..)?)?;
+        let (text, length) = utf8_bytes(scalar);
+        let into = dst.get_mut(to..)?;
+        if let Some(into) = into.first_chunk_mut() {
+            // The bytes after the character are written again.
+            *into = text;
+        } else if length <= into.len() {
+            // SAFETY: the character has `length` bytes, and as many are left.
+            unsafe { copy_text(text.as_ptr(), into.as_mut_ptr(), length) };
+        } else {
+            return None;
+        }
+        specials.skip(consumed);
+        (at, to) = (special + consumed, to + length);
+    }
+    let (rest, into) = (raw.get(at..)?, dst.get_mut(to..)?);
+    if rest.len() != into.len() {
+        return None;
+    }
+    // SAFETY: what is left of the text is as long as what is left of the storage.
+    unsafe { copy_text(rest.as_ptr(), into.as_mut_ptr(), rest.len()) };
+    Some(dst.len())
 }
 
-pub(super) fn json_string_equals(raw: &[u8], mut target: &[u8]) -> bool {
+/// The text which `raw` spells is `target`. No byte of it is written anywhere.
+pub(super) fn json_string_equals(mut raw: &[u8], mut target: &[u8]) -> bool {
     // Every escape consumes strictly more bytes than its UTF-8 spelling.
     // Only a clean, byte-identical span can match at equal length.
     if raw.len() <= target.len() {
         return raw == target && first_json_special(raw).is_none();
     }
-    json_unescape_chunks(raw, |bytes| {
-        target = target.strip_prefix(bytes)?;
-        Some(())
-    })
-    .is_some()
-        && target.is_empty()
+    let mut equal = || {
+        while let Some(at) = first_json_special(raw) {
+            let (run, escape) = raw.split_at_checked(at)?;
+            let (scalar, consumed) = json_escape_scalar(escape)?;
+            let (text, length) = utf8_bytes(scalar);
+            target = target.strip_prefix(run)?.strip_prefix(text.get(..length)?)?;
+            raw = escape.get(consumed..)?;
+        }
+        Some(raw == target)
+    };
+    equal() == Some(true)
 }
 
 /// Find a quote, backslash or raw C0 byte. Encoding and decoding use the same
@@ -168,54 +320,73 @@ pub(super) struct JsonStringBody<'a> {
     pub(super) escaped_len: Option<usize>,
 }
 
+/// The bytes of a word which are a quote, a backslash or a control byte. The top bit of the
+/// first of them is set and no bit below it; the bytes after that one may borrow from it.
+#[inline(always)]
+fn json_special_bytes(word: u64) -> u64 {
+    const EACH: u64 = 0x0101_0101_0101_0101;
+    // With the bit of 2 turned a quote is 0x20, next to the control bytes, and 0x20 is not.
+    let quote = word ^ (2 * EACH);
+    let backslash = word ^ (0x5c * EACH);
+    ((quote.wrapping_sub(0x21 * EACH) & !quote) | (backslash.wrapping_sub(EACH) & !backslash)) & (0x80 * EACH)
+}
+
+/// How many bytes of a block are before its first quote, backslash or control byte: sixteen
+/// where there is none. The place of the string after this one waits for it: two words are in
+/// the registers which it is counted in, and no branch is taken on the length, which has no
+/// pattern.
+#[inline(always)]
+fn json_short_run(block: &[u8; 16]) -> usize {
+    let (words, _) = block.as_chunks::<8>();
+    let look = |at: usize| words.get(at).map_or(0, |word| json_special_bytes(u64::from_le_bytes(*word)));
+    let (first, second) = (look(0), look(1));
+    let (hit, before) = if first != 0 { (first, 0) } else { (second, 8) };
+    before + usize::try_from(hit.trailing_zeros() / 8).unwrap_or(0)
+}
+
+/// The string at `start` and where it ends. One of at most a block is read here, where
+/// the caller has its place in a register.
+#[inline(always)]
 pub(super) fn json_string_span(src: &[u8], start: usize) -> Option<(JsonStringBody<'_>, usize)> {
-    scan_json_string(src, start, |body, end| (body, end))
+    let [b'"', rest @ ..] = src.get(start..)? else { return None };
+    if let Some(block) = rest.first_chunk() {
+        let clean = json_short_run(block);
+        if rest.get(clean) == Some(&b'"') {
+            return Some((JsonStringBody { raw: rest.get(..clean)?, escaped_len: None }, start + clean + 2));
+        }
+    }
+    let (raw, saved) = json_long_string(rest)?;
+    let escaped_len = (saved != 0).then(|| raw.len() - saved);
+    Some((JsonStringBody { raw, escaped_len }, start + raw.len() + 2))
 }
 
+#[inline(always)]
 pub(super) fn json_string_end(src: &[u8], start: usize) -> Option<usize> {
-    scan_json_string(src, start, |_, end| end)
+    json_string_span(src, start).map(|(_, end)| end)
 }
 
-/// Skip-only callers consume no string metadata.
-fn scan_json_string<'a, T>(
-    src: &'a [u8],
-    start: usize,
-    finish: impl FnOnce(JsonStringBody<'a>, usize) -> T,
-) -> Option<T> {
-    if src.get(start) != Some(&b'"') {
-        return None;
-    }
-    let body = start + 1;
-    let mut pos = body + first_json_special(&src[body..])?;
-    if src[pos] == b'"' {
-        return Some(finish(
-            JsonStringBody {
-                raw: &src[body..pos],
-                escaped_len: None,
-            },
-            pos + 1,
-        ));
-    }
+/// The body of the string whose text begins with `src`, and how many bytes its escapes are
+/// longer than what they spell. It is read from its beginning: the loads do not wait for what
+/// the short look found.
+#[inline(never)]
+fn json_long_string(src: &[u8]) -> Option<(&[u8], usize)> {
+    let mut specials = JsonSpecials::from(0);
+    let mut pos = specials.next(src)?;
     let mut saved = 0;
-    loop {
+    while src[pos] != b'"' {
         // A raw control fails the same escape check as a malformed backslash.
         // Each successful escape consumes more bytes than it emits, so the
         // total savings always fit within the prefix already scanned.
         let (scalar, consumed) = json_escape_scalar(&src[pos..])?;
         saved += consumed - scalar.len_utf8();
-        pos += consumed;
-        pos += first_json_special(&src[pos..])?;
-        if src[pos] == b'"' {
-            let raw = &src[body..pos];
-            return Some(finish(
-                JsonStringBody {
-                    raw,
-                    escaped_len: Some(raw.len() - saved),
-                },
-                pos + 1,
-            ));
-        }
+        specials.skip(consumed);
+        // A text often ends after its last escape, which is seen without a block.
+        pos = match src.get(specials.at) {
+            Some(b'"') => specials.at,
+            _ => specials.next(src)?,
+        };
     }
+    Some((&src[..pos], saved))
 }
 
 #[cfg(test)]
@@ -285,6 +456,229 @@ mod tests {
         }
     }
 
+    /// The text of a JSON string from its opening quote at `start`, read a byte at a time: the
+    /// characters it spells, whether it has an escape, and where it ends.
+    fn spelled(src: &[u8], start: usize) -> Option<(Vec<u8>, bool, usize)> {
+        if src.get(start) != Some(&b'"') {
+            return None;
+        }
+        let hex = |at: usize| {
+            let digits = src.get(at..at + 4)?;
+            digits.iter().all(u8::is_ascii_hexdigit).then(|| u32::from_str_radix(str::from_utf8(digits).ok()?, 16).ok())?
+        };
+        let (mut at, mut text, mut escaped) = (start + 1, Vec::new(), false);
+        loop {
+            match *src.get(at)? {
+                b'"' => return Some((text, escaped, at + 1)),
+                b'\\' => {
+                    escaped = true;
+                    let (scalar, bytes) = match *src.get(at + 1)? {
+                        b'"' => ('"', 2),
+                        b'\\' => ('\\', 2),
+                        b'/' => ('/', 2),
+                        b'b' => ('\u{8}', 2),
+                        b'f' => ('\u{c}', 2),
+                        b'n' => ('\n', 2),
+                        b'r' => ('\r', 2),
+                        b't' => ('\t', 2),
+                        b'u' => match hex(at + 2)? {
+                            hi @ 0xd800..=0xdbff => {
+                                let lo = (src.get(at + 6..at + 8)? == b"\\u").then(|| hex(at + 8))??;
+                                let low = lo.checked_sub(0xdc00).filter(|low| *low < 0x400)?;
+                                (char::from_u32(0x10000 + ((hi - 0xd800) << 10) + low)?, 12)
+                            }
+                            scalar => (char::from_u32(scalar)?, 6),
+                        },
+                        _ => return None,
+                    };
+                    text.extend_from_slice(scalar.encode_utf8(&mut [0; 4]).as_bytes());
+                    at += bytes;
+                }
+                0..0x20 => return None,
+                byte => {
+                    text.push(byte);
+                    at += 1;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn json_escapes_are_one_grammar() {
+        // The escapes of two bytes, and the table of them.
+        const SHORT: [(u8, char); 8] = [
+            (b'"', '"'), (b'\\', '\\'), (b'/', '/'), (b'b', '\u{8}'), (b'f', '\u{c}'), (b'n', '\n'), (b'r', '\r'), (b't', '\t'),
+        ];
+        for code in 0..=u8::MAX {
+            let short = SHORT.iter().find(|(escape, _)| *escape == code).map(|(_, scalar)| *scalar);
+            assert_eq!(json_keeps_escape(code), short.is_some() && code != b'/', "{code}");
+            assert_eq!(json_escape_scalar(&[b'\\', code]), short.map(|scalar| (scalar, 2)), "{code}");
+            assert_eq!(json_escape_scalar(&[b'\\', code, b'0', b'0', b'4', b'1']).map(|(_, bytes)| bytes), if code == b'u' { Some(6) } else { short.map(|_| 2) });
+            assert_eq!(char::from(JSON_SHORT_ESCAPES[usize::from(code)]), short.unwrap_or('\0'), "{code}");
+            assert_eq!(json_escape_scalar(&[code, b'n']), (code == b'\\').then_some(('\n', 2)));
+        }
+        // Four digits in either case, and what is no digit at each place of them.
+        for scalar in 0..=0xffffu32 {
+            let want = char::from_u32(scalar).map(|scalar| (scalar, 6));
+            for text in [format!("\\u{scalar:04x}"), format!("\\u{scalar:04X}")] {
+                assert_eq!(json_escape_scalar(text.as_bytes()), want, "{text}");
+                assert_eq!(json_escape_scalar(&text.as_bytes()[..5]), None, "{text}");
+            }
+        }
+        for at in 2..6 {
+            for byte in 0..=u8::MAX {
+                // With no digit of them is this the half of a pair.
+                let mut text = *b"\\u172B";
+                text[at] = byte;
+                assert_eq!(json_escape_scalar(&text).is_some(), byte.is_ascii_hexdigit(), "{at} {byte}");
+            }
+        }
+        // Two halves: every first one with the ends of the second, and every second one.
+        for hi in 0xd800..=0xdfffu32 {
+            for lo in [0xdc00, 0xdfff, 0xdbff, 0xe000, 0x41, 0xd800u32] {
+                for mid in ["\\u", "\\n", "\\U", "u\\", ""] {
+                    let text = format!("\\u{hi:04x}{mid}{lo:04X}");
+                    let pair = (mid == "\\u" && hi < 0xdc00 && (0xdc00..0xe000).contains(&lo))
+                        .then(|| (char::from_u32(0x10000 + ((hi - 0xd800) << 10) + (lo - 0xdc00)).unwrap(), 12));
+                    assert_eq!(json_escape_scalar(text.as_bytes()), pair, "{text}");
+                    assert_eq!(json_escape_scalar(&text.as_bytes()[..text.len() - 1]), None, "{text}");
+                }
+            }
+        }
+        for lo in 0..=0xffffu32 {
+            let text = format!("\\ud83d\\u{lo:04x}");
+            assert_eq!(json_escape_scalar(text.as_bytes()).is_some(), (0xdc00..0xe000).contains(&lo), "{text}");
+        }
+        for scalar in (0..=u32::from(char::MAX)).filter_map(char::from_u32) {
+            let (text, length) = utf8_bytes(scalar);
+            assert_eq!(&text[..length], scalar.encode_utf8(&mut [0; 4]).as_bytes());
+            assert!(text[length..].iter().all(|&byte| byte == 0));
+        }
+    }
+
+    #[test]
+    fn json_short_run_ends_at_the_first_special() {
+        // Every byte at every place, before every kind of byte which may borrow from it or lend.
+        for place in 0..16 {
+            for byte in 0..=u8::MAX {
+                for around in [b'a', b' ', b'!', b'#', b'[', b']', 0x7f, 0x80, 0xa2, 0xdc, 0xff] {
+                    for after in [around, b'"', b'\\', 0, 0x1f, b' ', b'!', b'#', b']', 0x80, 0xff] {
+                        let mut block = [around; 16];
+                        block[place] = byte;
+                        if let Some(next) = block.get_mut(place + 1) {
+                            *next = after;
+                        }
+                        let want = block.iter().copied().position(json_needs_escape).unwrap_or(16);
+                        assert_eq!(json_short_run(&block), want, "{block:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn json_specials_follow_one_another() {
+        // A text of every length up to more than four blocks, with many, few and none of the
+        // bytes: from each of its first 42 places, after escapes of every length and of more.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut found = 0;
+        for length in (0..=70).chain([95, 96, 97, 130]) {
+            for rarity in [2, 4, 16, 64, u64::MAX] {
+                let text: Vec<u8> = (0..length)
+                    .map(|_| {
+                        let draw = random();
+                        if draw % rarity == 0 { [b'"', b'\\', 0, 0x1f][usize::try_from(draw >> 32).unwrap() % 4] } else { [b'x', 0x20, 0x7f, 0x80, 0xff, b'#', b'['][usize::try_from(draw >> 40).unwrap() % 7] }
+                    })
+                    .collect();
+                for start in 0..=length.min(40) + 1 {
+                    for skips in [&[2usize][..], &[6], &[12], &[1], &[2, 6, 12, 1, 3], &[16], &[17, 2], &[40, 1]] {
+                        let mut specials = JsonSpecials::from(start);
+                        let (mut at, mut turn) = (start, 0);
+                        loop {
+                            let want = text.get(at..).and_then(|rest| rest.iter().copied().position(json_needs_escape)).map(|clean| at + clean);
+                            assert_eq!(specials.next(&text), want, "{text:?} from {start} at {at} after {skips:?}");
+                            let Some(special) = want else { break };
+                            let skip = skips[turn % skips.len()];
+                            specials.skip(skip);
+                            (at, turn, found) = (special + skip, turn + 1, found + 1);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(found > 100_000, "{found}");
+    }
+
+    #[test]
+    fn json_string_with_escapes_is_the_text_it_spells() {
+        // Pieces of every kind, three in a row, with runs of every length around a block
+        // between them and text of every such length after the string: the span, the length
+        // and the bytes are those of a reader of single bytes, in storage of exactly the text.
+        const PIECES: [&str; 23] = [
+            "\\n", "\\\"", "\\\\", "\\/", "\\b\\f\\r\\t", "\\u0041", "\\u00e9", "\\u65E5", "\\ud83d\\ude42", "\\n\\n\\n\\n\\n\\n\\n\\n\\n",
+            "\\u65e5\\u672c\\u8a9e", "\\x", "\\u12", "\\u12g4", "\\ud83d", "\\ud83d\\n", "\\ude42", "\\uD83D\\u0041", "\u{1f}", "\n", "\\",
+            "\u{65e5}\u{672c}", "",
+        ];
+        let runs = ["", "a", "ab", "seven b", "fifteen bytes..", "sixteen bytes...", "seventeen bytes..", "thirty-three bytes of clean text."];
+        let mut texts = 0;
+        for (first, second, third) in PIECES.iter().flat_map(|a| PIECES.iter().flat_map(move |b| PIECES.iter().map(move |c| (a, b, c)))) {
+            for (turn, run) in runs.iter().enumerate() {
+                let between = runs[(turn + first.len() + third.len()) % runs.len()];
+                let body = format!("{run}{first}{between}{second}{run}{third}{between}");
+                for (shift, after) in [(0, ""), (1, ","), (5, ",\"fifteen more\"]"), (15, ",\"more than a block\"]")] {
+                    let src = format!("{}\"{body}\"{after}", " ".repeat(shift));
+                    let src = src.as_bytes();
+                    let want = spelled(src, shift);
+                    let got = json_string_span(src, shift);
+                    assert_eq!(json_string_end(src, shift), want.as_ref().map(|(_, _, next)| *next), "{body}");
+                    let (Some((text, escaped, next)), Some((token, end))) = (&want, &got) else {
+                        assert!(want.is_none() && got.is_none(), "{body}");
+                        // A string which does not end is none, whatever was read of it.
+                        assert!(json_string_span(&src[..shift + 1 + body.len()], shift).is_none());
+                        continue;
+                    };
+                    assert_eq!((token.raw, *end), (&src[shift + 1..next - 1], *next), "{body}");
+                    assert_eq!(token.escaped_len, escaped.then_some(text.len()), "{body}");
+                    // The bytes after the storage are as they were, and storage of another
+                    // length is refused with nothing written after it.
+                    let mut storage = vec![0xa5; text.len() + 40];
+                    assert_eq!(json_unescape_to(token.raw, &mut storage[..text.len()]), Some(text.len()), "{body}");
+                    assert_eq!(&storage[..text.len()], &text[..], "{body}");
+                    assert!(storage[text.len()..].iter().all(|&byte| byte == 0xa5), "{body}");
+                    for other in [text.len().wrapping_sub(1), text.len().wrapping_sub(4), text.len().wrapping_sub(16), text.len() + 1, text.len() + 17, 0] {
+                        if other != text.len() && other <= storage.len() {
+                            storage.fill(0xa5);
+                            assert_eq!(json_unescape_to(token.raw, &mut storage[..other]), None, "{body} in {other}");
+                            assert!(storage[other..].iter().all(|&byte| byte == 0xa5), "{body} in {other}");
+                        }
+                    }
+                    // A name with one other byte, each place of them in turn, is another.
+                    assert!(json_string_equals(token.raw, text), "{body}");
+                    let mut other = text.clone();
+                    if let Some(byte) = other.get_mut(texts % text.len().max(1)) {
+                        *byte ^= 1;
+                        assert!(!json_string_equals(token.raw, &other), "{body}");
+                    }
+                    texts += 1;
+                }
+            }
+        }
+        // The others of the 389,344 are no string.
+        assert_eq!(texts, 79_132);
+        // What is no escape is no text, in storage of any length.
+        for raw in ["a\"b", "\u{1f}", "sixteen bytes...\\x", "sixteen bytes...\\u12", "\\ud83d", "a\\", "\\ud83d\\u0041 and more than a block of text"] {
+            for length in 0..=raw.len() {
+                assert_eq!(json_unescape_to(raw.as_bytes(), &mut vec![0; length]), None, "{raw} in {length}");
+            }
+        }
+    }
+
     #[test]
     fn json_string_chunks_share_decoded_length_bytes_and_key_equality() {
         let prefix = "界".repeat(29);
@@ -304,7 +698,6 @@ mod tests {
             let raw = format!("{prefix}{escape}{prefix}{escape}");
             let expected = format!("{prefix}{decoded}{prefix}{decoded}");
             let mut out = vec![0; expected.len()];
-            assert_eq!(json_unescaped_len(raw.as_bytes()), Some(out.len()));
             assert_eq!(
                 json_unescape_to(raw.as_bytes(), &mut out),
                 Some(expected.len())

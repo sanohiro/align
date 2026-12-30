@@ -152,7 +152,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
             },
         }
 
-        let mut drop_plans = HashMap::new();
+        let mut drop_plans = HashMap::default();
         let _ = cached_plan_needs_drop(
             &mut drop_plans,
             ty,

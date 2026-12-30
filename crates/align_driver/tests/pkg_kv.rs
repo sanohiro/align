@@ -2139,6 +2139,16 @@ fn exact_request_bounds_preserve_streaming_key_and_value_writes() {
     // admission and streaming code and makes the two sides of each boundary cheap to execute.
     let scaled_root = source.replacen(VALUE_BOUNDARY, "MAX_VALUE_BYTES: i64 := 8", 1);
     assert_ne!(scaled_root, source);
+    const JOINED_BOUNDARY: &str = "JOINED_BYTES: i64 := 16384";
+    assert_eq!(source.matches(JOINED_BOUNDARY).count(), 1);
+    // A request which is written in parts has the same bytes as a joined one.
+    let parted_root = scaled_root.replacen(JOINED_BOUNDARY, "JOINED_BYTES: i64 := 7", 1);
+    for (name, root) in [("joined", scaled_root), ("parted", parted_root)] {
+        assert_exact_request_bounds(name, &root);
+    }
+}
+
+fn assert_exact_request_bounds(name: &str, root: &str) {
     let (listener, port) = bind_loopback();
     let main = r#"module main
 import pkg.kv
@@ -2177,6 +2187,11 @@ fn main() -> i32 {
     condition: pkg.kv.SetCondition.Always,
     expires_in_ns: None,
   })) { return 8 }
+  limited := pkg.kv.set(owner, "12345678", "abcdefgh", pkg.kv.SetOptions {
+    condition: pkg.kv.SetCondition.IfPresent,
+    expires_in_ns: Some(1500000001),
+  }) else { return 12 }
+  if limited { return 13 }
   removed := pkg.kv.delete(owner, "12345678") else { return 9 }
   if removed { return 10 }
   if !invalid_bool(pkg.kv.delete(owner, "123456789")) { return 11 }
@@ -2186,7 +2201,7 @@ fn main() -> i32 {
     .replace("__PORT__", &port.to_string());
     let files = [
         ("pkg/kv/internal/resource.align", resource_source()),
-        ("pkg/kv.align", scaled_root.as_str()),
+        ("pkg/kv.align", root),
         ("main.align", main.as_str()),
     ];
     let sessions = vec![Session {
@@ -2196,11 +2211,15 @@ fn main() -> i32 {
                 b"*3\r\n$3\r\nSET\r\n$8\r\n12345678\r\n$8\r\nabcdefgh\r\n",
                 &[b"+OK\r\n"],
             ),
+            exchange(
+                b"*6\r\n$3\r\nSET\r\n$8\r\n12345678\r\n$8\r\nabcdefgh\r\n$2\r\nXX\r\n$2\r\nPX\r\n$4\r\n1501\r\n",
+                &[b"$-1\r\n"],
+            ),
             exchange(b"*2\r\n$3\r\nDEL\r\n$8\r\n12345678\r\n", &[b":0\r\n"]),
         ],
         expect_client_eof: true,
     }];
-    run_built_files("pkg-kv-request-bounds", &files, listener, sessions);
+    run_built_files(&format!("pkg-kv-request-bounds-{name}"), &files, listener, sessions);
 }
 
 #[test]

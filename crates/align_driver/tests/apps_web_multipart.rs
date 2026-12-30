@@ -265,6 +265,74 @@ fn the_boundary_may_appear_inside_a_part() {
 }
 
 #[test]
+fn the_delimiter_is_found_at_every_offset() {
+    if !backend_available() {
+        return;
+    }
+    // The search looks at eight bytes at a time. Move the end of the data and one decoy (CR, CR LF
+    // or a longer false delimiter) over every position, between bytes which differ from CR in one
+    // bit or by a borrow.
+    let main = r#"module main
+import pkg.web.multipart
+
+fn found(filler: u8, length: i64, decoy: str, at: i64) -> bool {
+  mut body := buffer(256)
+  body.append("--S\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n".bytes())
+  start := body.len()
+  mut index := 0
+  loop {
+    if index >= length { break }
+    if index == at { body.append(decoy.bytes()) }
+    body.put_u8(filler)
+    index = index + 1
+  }
+  end := body.len()
+  body.append("\r\n--S--".bytes())
+  match pkg.web.multipart.next(body.bytes(), "S", 0) {
+    Found(part) => { return part.data.len() == end - start && part.next == end + 2 }
+    Done => { return false }
+    Invalid => { return false }
+  }
+}
+
+fn main() -> Result<(), Error> {
+  fillers := [0 as u8, 12 as u8, 13 as u8, 14 as u8, 140 as u8, 141 as u8, 255 as u8]
+  decoys := ["", "\r", "\r\n", "\r\n--", "\r\n--Sx", "\r\r\n-"]
+  mut wrong := 0
+  mut cases := 0
+  mut f := 0
+  loop {
+    if f >= 7 { break }
+    mut d := 0
+    loop {
+      if d >= 6 { break }
+      mut length := 0
+      loop {
+        if length > 25 { break }
+        mut at := 0
+        loop {
+          if at > length { break }
+          cases = cases + 1
+          if !found(fillers[f], length, decoys[d], at) { wrong = wrong + 1 }
+          at = at + 1
+        }
+        length = length + 1
+      }
+      d = d + 1
+    }
+    f = f + 1
+  }
+  print(cases)
+  print(wrong)
+  return Ok(())
+}
+"#;
+    let out = run_multipart("multipart-offsets", main);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "14742\n0\n");
+}
+
+#[test]
 fn part_data_is_a_verbatim_byte_view() {
     if !backend_available() {
         return;
