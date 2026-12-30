@@ -1,5 +1,9 @@
 # Comparing a JSON key without a library call
 
+**Current keys:** since [plan 438](438-json-rows-by-whole-keys.md) `starts_with_name` compares the
+whole text between two values of a row, or a declared name. The key to skip is part of that text.
+The test below asks for the closing quote of a declared name only.
+
 The row decoder of [plan 412](412-json-rows-in-one-pass.md) takes a key by comparing the
 text with the spelling it expects. `starts_with` on a slice of unknown length is a call of
 `memcmp` through the linker stub: 9 % of the samples of 1,000 rows with three fields and

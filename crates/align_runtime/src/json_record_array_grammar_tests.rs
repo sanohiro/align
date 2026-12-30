@@ -510,7 +510,7 @@ fn json_keys_in_any_order_after_any_row() {
 /// row what the row gives alone, and is refused where one of them is.
 #[test]
 fn json_rows_with_small_changes_match_each_row_alone() {
-    const FIELDS: usize = 12;
+    const FIELDS: usize = 24;
     const WIDTH: usize = 16 * FIELDS;
     let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
     let mut random = move |below: usize| {
@@ -546,7 +546,7 @@ fn json_rows_with_small_changes_match_each_row_alone() {
     let blanks = ["", "", "", " ", "\n  ", "\t"];
     let (mut accepted, mut refused, mut wide) = (0, 0, 0);
     for round in 0..20_000 {
-        // The text before a key, the key, the text around its colon.
+        // A key and the blanks before its comma and its name, and around its colon.
         let mut keys: Vec<(usize, [&str; 4])> = (0..2 + random(FIELDS)).map(|key| (key, [""; 4])).collect();
         let mut rows = Vec::new();
         for _ in 0..1 + random(7) {
@@ -574,20 +574,22 @@ fn json_rows_with_small_changes_match_each_row_alone() {
                     _ => keys[at].1[random(4)] = blanks[random(blanks.len())],
                 }
             }
-            wide += usize::from(keys.len() > 8);
+            wide += usize::from(keys.len() > FEW_KEYS);
             let members: Vec<String> = keys
                 .iter()
-                .map(|&(key, [before, open, close, after])| {
+                .enumerate()
+                .map(|(at, &(key, [before, open, close, after]))| {
+                    let comma = if at > 0 { format!("{before},") } else { String::new() };
                     let value = match random(12) {
                         0 if key >= 2 => "null".to_string(),
                         1 if key >= FIELDS => "[{\"k0\":[]},\"}\"]".to_string(),
                         _ => random(100_000).to_string(),
                     };
                     let name = if random(40) == 0 { names[key].replacen('k', "\\u006b", 1) } else { names[key].clone() };
-                    format!("{before}{open}\"{name}\"{close}:{after}{value}")
+                    format!("{comma}{open}\"{name}\"{close}:{after}{value}")
                 })
                 .collect();
-            rows.push(format!("{{{}{}}}", members.join(","), blanks[random(blanks.len())]));
+            rows.push(format!("{{{}{}}}", members.concat(), blanks[random(blanks.len())]));
         }
         let want: Option<Vec<u8>> = rows.iter().map(|row| alone(row)).collect::<Option<Vec<_>>>().map(|rows| rows.concat());
         let text = format!("[{}]", rows.join(","));
@@ -609,7 +611,7 @@ fn json_rows_with_small_changes_match_each_row_alone() {
 /// row which has the last key twice is refused, whether the keys are kept on the stack or not.
 #[test]
 fn json_rows_forget_the_keys_behind_a_changed_one() {
-    let names: Vec<String> = (0..12).map(|i| format!("f{i}")).collect();
+    let names: Vec<String> = (0..20).map(|i| format!("f{i}")).collect();
     let descs: Vec<JsonField> = names
         .iter()
         .zip(0..)
@@ -625,7 +627,7 @@ fn json_rows_forget_the_keys_behind_a_changed_one() {
         let members: Vec<String> = keys.iter().map(|key| format!("\"f{key}\":{key}")).collect();
         format!("{{{}}}", members.join(","))
     };
-    for last in 2..12 {
+    for last in 2..20 {
         let all: Vec<usize> = (0..=last).collect();
         let short: Vec<usize> = (0..=last).filter(|key| *key != last - 1).collect();
         let twice = [&short[..], &[last]].concat();
@@ -635,7 +637,7 @@ fn json_rows_forget_the_keys_behind_a_changed_one() {
             let len = i64::try_from(text.len()).expect("bounded fixture");
             let null = core::ptr::null();
             let none = core::ptr::null_mut();
-            let got = unsafe { align_rt_json_decode_struct_array(text.as_ptr(), len, descs.as_ptr(), 12, 192, &mut out, null, 0, 0, none) };
+            let got = unsafe { align_rt_json_decode_struct_array(text.as_ptr(), len, descs.as_ptr(), 20, 320, &mut out, null, 0, 0, none) };
             assert_eq!(got, status, "{text}");
             unsafe { align_rt_free(out.ptr.cast_mut()) };
         }

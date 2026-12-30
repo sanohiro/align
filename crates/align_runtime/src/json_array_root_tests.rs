@@ -326,6 +326,28 @@ fn json_array_inline_staging() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// The keys of the rows leave the stack with the seventeenth, and then once for up to 32.
+#[cfg(feature = "alloc-count")]
+fn json_row_keys_inline_staging() -> Result<(), Box<dyn std::error::Error>> {
+    let desc = JsonField { name_ptr: b"k0".as_ptr(), name_len: 2, tag: 0x10008, offset: 0, sub: core::ptr::null(), opt_tag: -1 };
+    let mut counts = Vec::new();
+    for keys in [1, 16, 17, 32] {
+        let row = format!("{{{}}}", (0..keys).map(|key| format!("\"k{key}\":{key}")).collect::<Vec<_>>().join(","));
+        let text = format!("[{row},{row}]");
+        let mut out = AlignStr { ptr: core::ptr::null(), len: 0 };
+        let len = i64::try_from(text.len())?;
+        let (null, arena) = (core::ptr::null(), core::ptr::null_mut());
+        let before = global_alloc_count();
+        let status = unsafe { align_rt_json_decode_struct_array(text.as_ptr(), len, &desc, 1, 8, &mut out, null, 0, 0, arena) };
+        counts.push(global_alloc_count() - before);
+        assert_eq!((status, out.len), (0, 2), "{text}");
+        unsafe { align_rt_free(out.ptr.cast_mut()) };
+    }
+    let few = counts[0];
+    assert_eq!(counts, [few, few, few + 1, few + 1]);
+    Ok(())
+}
+
 #[cfg(feature = "alloc-count")]
 #[test]
 fn json_string_array_root_grammar_and_cleanup() -> Result<(), Box<dyn std::error::Error>> {
@@ -334,6 +356,7 @@ fn json_string_array_root_grammar_and_cleanup() -> Result<(), Box<dyn std::error
     };
     // The requested-live map uses Rust allocations. Check staging before activating it.
     json_array_inline_staging()?;
+    json_row_keys_inline_staging()?;
     align_rt_requested_live_reset();
     let success: &[(&[u8], &[&[u8]])] = &[
         (b"[]", &[]),

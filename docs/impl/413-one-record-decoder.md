@@ -1,7 +1,7 @@
 # One decoder for every record
 
 **Current keys:** [plan 438](438-json-rows-by-whole-keys.md) keeps the keys of every row of an array,
-the first eight without an allocation.
+the first sixteen without an allocation.
 
 After [plan 412](412-json-rows-in-one-pass.md) the rows of a root array were read by a new
 decoder, and every other object by the old one: a single record, a record in a field, the

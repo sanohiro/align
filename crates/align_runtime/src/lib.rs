@@ -6351,8 +6351,8 @@ struct LearnedKey<'a> {
     field: Option<usize>,
 }
 
-/// Whether `text` begins with `name`. A name of up to 32 bytes, as nearly every key is, is
-/// compared in two loads which may overlap. Out of line it is still cheaper than the library
+/// Whether `text` begins with `name`: a key, or the whole text between two values of a row. One of
+/// up to 32 bytes, as nearly every key is, is compared in two loads which may overlap. Out of line it is still cheaper than the library
 /// comparison of a length which is not known, and it keeps the row decoder small.
 #[inline(never)]
 fn starts_with_name(text: &[u8], name: &[u8]) -> bool {
@@ -6374,13 +6374,14 @@ fn starts_with_name(text: &[u8], name: &[u8]) -> bool {
 }
 
 /// How many keys of a row are kept without storage of their own.
-const FEW_KEYS: usize = 8;
+const FEW_KEYS: usize = 16;
 
-/// The keys of the row before, by position: `FEW` of them here, more on the heap. An object which
+/// The keys of an earlier row, by position: `FEW` of them here, more on the heap. An object which
 /// is no row of an array has no use for them, and `FEW` is zero.
 struct RowKeys<'a, const FEW: usize> {
-    few: [LearnedKey<'a>; FEW],
-    /// How many of `few` are keys, unless they are all in `many`.
+    few: [core::mem::MaybeUninit<LearnedKey<'a>>; FEW],
+    /// How many of `few` are written, from the first on. The keys are all in `many` instead where
+    /// that has any.
     len: usize,
     many: Vec<LearnedKey<'a>>,
 }
@@ -6388,7 +6389,11 @@ struct RowKeys<'a, const FEW: usize> {
 impl<'a, const FEW: usize> RowKeys<'a, FEW> {
     #[inline(always)]
     fn as_slice(&self) -> &[LearnedKey<'a>] {
-        if self.many.is_empty() { self.few.get(..self.len).unwrap_or_default() } else { &self.many }
+        if !self.many.is_empty() {
+            return &self.many;
+        }
+        // SAFETY: `set` writes a key before it counts it.
+        self.few.get(..self.len).map_or(&[], |keys| unsafe { keys.assume_init_ref() })
     }
 
     /// Set the key at position `at`, which is behind those which are kept or one of them. Those
@@ -6396,12 +6401,15 @@ impl<'a, const FEW: usize> RowKeys<'a, FEW> {
     #[inline(never)]
     fn set(&mut self, at: usize, key: LearnedKey<'a>) {
         if self.many.is_empty() {
+            let at = at.min(self.len);
             if let Some(slot) = self.few.get_mut(at) {
-                *slot = key;
+                slot.write(key);
                 self.len = at + 1;
                 return;
             }
-            self.many.extend_from_slice(&self.few);
+            let mut many = Vec::with_capacity(2 * FEW);
+            many.extend_from_slice(self.as_slice());
+            self.many = many;
         }
         self.many.truncate(at);
         self.many.push(key);
@@ -6420,7 +6428,7 @@ struct RowScratch<'a, const FEW: usize> {
 
 impl<const FEW: usize> RowScratch<'_, FEW> {
     fn new(fields: usize, depth: usize) -> Self {
-        let keys = RowKeys { few: [LearnedKey { text: &[], field: None }; FEW], len: 0, many: Vec::new() };
+        let keys = RowKeys { few: [const { core::mem::MaybeUninit::uninit() }; FEW], len: 0, many: Vec::new() };
         Self { keys, parents: Vec::new(), depth, seen: SeenSet::new(fields) }
     }
 }
@@ -6454,7 +6462,7 @@ fn json_decode_rows<'a>(
 }
 
 /// Decode the object at the cursor and leave the cursor after it. The rows of an array nearly
-/// always spell their keys alike and in one order, so `scratch` keeps those of the row before and
+/// always spell their keys alike and in one order, so `scratch` keeps those of an earlier row and
 /// the text of each is compared as a whole. Any other key, and that of an object which is no row,
 /// is read by its parts.
 ///
@@ -6484,7 +6492,7 @@ unsafe fn json_decode_row<'a, const FEW: usize, D: FieldDst>(
             pos = unsafe { json_decode_field(p, ctx, key.field, pos, parents, *depth)? };
             at += 1;
         }
-        // An earlier row had just these keys, each of them once and none missing.
+        // An earlier row had just these keys: each declared one once and no required one missing.
         if at > 0 && at == known.len() && let Some(end) = json_after(src, json_after_ws(src, pos), b'}') {
             p.pos = end;
             return Some(());
