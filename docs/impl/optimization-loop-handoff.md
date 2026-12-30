@@ -600,4 +600,4 @@ The times of a row compare with the tree before it, in one session.
 | [451](451-one-module-for-returns.md) | The module is not copied before its returns are rewritten | Work of the compiler: `emit-llvm` -5 to -7 %, `emit-obj` -2 to -3 % |
 | [452](452-tables-shared-until-changed.md) | Copies of the states of the move and escape checks share their tables until one changes | Work of the compiler: `emit-llvm` -2 to -7 %, `emit-obj` -1 to -3 % |
 | [453](453-json-fields-in-one-step.md) | A JSON field is written in one step with its name | lists of records 5 to 27 % less, texts 20 %, single records 1 to 9 % |
-| [454](454-builder-writes-without-a-frame.md) | The writers of a builder keep no registers | `write_int` 16 to 19 % less, texts above 64 bytes 8 to 13 %, short ones the same |
+| [454](454-builder-writes-without-a-frame.md) | The writers of a builder keep no registers | `write_int` 16 to 19 % less, a text of 100 bytes 13 %, short ones the same |

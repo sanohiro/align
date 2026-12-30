@@ -1095,10 +1095,12 @@ fn builder_writes_texts_and_integers_in_any_room() {
         for room in (2..want.len() + 24).filter(|room| room + 24 > want.len() || *room < 6) {
             for limited in [false, true] {
                 let mut storage = vec![0xa5_u8; room + 32];
-                let buf = if limited { BuilderBuf::new_bounded(room as i64) } else { BuilderBuf::new(room as i64) };
+                let buf = if limited { BuilderBuf::new_bounded(room as i64) } else { BuilderBuf::new(0) };
                 let mut b = Builder { buf: buf.in_storage(storage.as_mut_ptr(), room), arena: core::ptr::null_mut() };
                 b.buf.extend_from_slice(b"ab");
+                assert!(b.buf.borrowed);
                 write(&mut b);
+                assert_eq!(b.buf.borrowed, limited || want.len() <= room, "{} bytes in {room}", piece.len());
                 let fits = !limited || want.len() <= room;
                 assert_eq!(b.buf.failed_limit(), !fits, "{} bytes in {room}", piece.len());
                 assert_eq!(b.buf.as_slice(), if fits { &want } else { b"ab".as_slice() }, "in {room}");

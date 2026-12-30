@@ -1,8 +1,9 @@
 # The writers of a builder keep no registers
 
 `builder.write` and `write_int` are the calls which programs make most, 5,300 and 1,700 times in the
-sources of the consumers. Each began by saving six registers. They were needed only where the text finds
-no room and the builder grows, and across the copy of a text above 64 bytes.
+sources of the consumers. `write` began by saving six registers, which it needed only where the text finds no
+room and the builder grows, and across the copy of a text above 64 bytes. `write_int` saved two and called a
+function which saves ten.
 
 ## Rule
 
@@ -20,7 +21,7 @@ That a call at the end becomes a jump is left to LLVM. The result does not depen
 
 | Cell | Owner |
 | --- | --- |
-| Texts of 0 to 70, 100 and 140 bytes and integers of every number of digits and both signs, by the functions which a program calls. In rooms from too small to 24 bytes too many, with and without a limit, after a failure, in a storage whose next bytes must stay | `builder_writes_texts_and_integers_in_any_room` |
+| Texts of 0 to 70, 100 and 140 bytes and integers of every number of digits and both signs, by the functions which a program calls. In rooms from too small to 23 bytes too many, with a limit and with growth out of the storage, after a failure. The bytes after the storage must stay | `builder_writes_texts_and_integers_in_any_room` |
 
 All 1,016 unit tests of the runtime pass, and 132 of ten driver tests which build texts. Nothing in the
 compiler changed, so no output of it was compared.
