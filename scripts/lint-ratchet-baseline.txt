@@ -1,5 +1,5 @@
 # crate kind count — maintained by scripts/lint-ratchet.sh --update
 align_mir panics 381
 align_codegen_llvm panics 429
-align_runtime casts 234
+align_runtime casts 228
 workspace fixture-bake 50

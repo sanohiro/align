@@ -117,7 +117,7 @@ fn write_node(
                     if key.kind() != DOC_STR {
                         return None;
                     }
-                    // Keys do not increase JSON value depth, matching DocBuilder::object.
+                    // Keys do not increase JSON value depth, matching `doc_nodes`.
                     child = write_node(buf, input, nodes, child, depth, flags)?;
                     if child >= next {
                         return None;

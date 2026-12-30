@@ -5788,7 +5788,17 @@ fn scalar_array<const W: usize, const N: usize>(
     Some(publish_scalar_array(elements, i64::try_from(elements.len()).ok()?))
 }
 
-fn parse_array_elements(p: &mut JsonParser<'_>, mut element: impl FnMut(&mut JsonParser<'_>) -> Option<()>) -> Option<()> {
+/// Read an array. The elements are read from a copy of the parser: each begins where the one
+/// before it ends, and that place is then in a register.
+fn parse_array_elements(parser: &mut JsonParser<'_>, element: impl FnMut(&mut JsonParser<'_>) -> Option<()>) -> Option<()> {
+    let mut p = JsonParser { ..*parser };
+    let read = array_elements(&mut p, element);
+    parser.pos = p.pos;
+    read
+}
+
+#[inline(always)]
+fn array_elements(p: &mut JsonParser<'_>, mut element: impl FnMut(&mut JsonParser<'_>) -> Option<()>) -> Option<()> {
     p.ws();
     p.expect(b'[')?;
     p.ws();
@@ -8314,6 +8324,7 @@ impl<'a> JsonParser<'a> {
         }
     }
 
+    #[inline(always)]
     fn string_token(&mut self) -> Option<JsonStringBody<'a>> {
         let (body, next) = json_string_span(self.src, self.pos)?;
         self.pos = next;
@@ -8326,13 +8337,22 @@ impl<'a> JsonParser<'a> {
     }
 
     /// Clean strings borrow the input. Escaped selected strings use the active arena.
+    #[inline(always)]
     fn string_value(&mut self) -> Option<AlignStr> {
         let token = self.string_token()?;
-        let Some(len) = token.escaped_len else { return Some(str_subview(token.raw)); };
-        if self.arena.is_null() { return None; }
-        let dst = unsafe { (&mut *self.arena).alloc_uninit(len, 1) };
+        match token.escaped_len {
+            None => Some(str_subview(token.raw)),
+            Some(len) => Self::unescaped_view(token.raw, len, self.arena),
+        }
+    }
+
+    /// The text of `len` bytes which `raw` spells, in the arena.
+    #[inline(never)]
+    fn unescaped_view(raw: &[u8], len: usize, arena: *mut Arena) -> Option<AlignStr> {
+        if arena.is_null() { return None; }
+        let dst = unsafe { (&mut *arena).alloc_uninit(len, 1) };
         let output = unsafe { core::slice::from_raw_parts_mut(dst, len) };
-        json_unescape_to(token.raw, output)?;
+        json_unescape_to(raw, output)?;
         Some(AlignStr { ptr: dst, len: len as i64 })
     }
 
@@ -8447,55 +8467,14 @@ impl<'a> JsonParser<'a> {
             Some(v as u64)
         }
     }
-    /// Advance the cursor over a JSON number token (`-?int(.digits)?([eE][+-]?digits)?`),
-    /// returning its byte span, or `None` (restoring the cursor) when the cursor is not at a valid
-    /// number. Enforces the JSON grammar's mandatory digits — at least one in the integer part, and
-    /// at least one after a `.` or in an exponent — so malformed forms (`-`, `.5`, `1.`, `1e`,
-    /// `1e+`) are rejected rather than half-consumed. Used by [`skip_number`], which discards the
-    /// span. [`number`] checks the same grammar while it reads the digits
+    /// Advance the cursor over a JSON number token and return its byte span, or `None` with the
+    /// cursor where it was. Used by [`skip_number`], which discards the span. [`number`] checks
+    /// the same grammar while it reads the digits
     /// (`json_number_one_pass_matches_span_then_round` holds the two together).
     fn number_span(&mut self) -> Option<&'a [u8]> {
         let start = self.pos;
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
-        }
-        // Integer part: at least one digit (else a lone `-`, or a leading `.`).
-        let int_start = self.pos;
-        while matches!(self.peek(), Some(b'0'..=b'9')) {
-            self.pos += 1;
-        }
-        if self.pos == int_start || (self.pos - int_start > 1 && self.src.get(int_start) == Some(&b'0')) {
-            self.pos = start;
-            return None;
-        }
-        // Fraction: a `.` must be followed by at least one digit (rejects `1.`).
-        if self.peek() == Some(b'.') {
-            self.pos += 1;
-            let frac_start = self.pos;
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-            if self.pos == frac_start {
-                self.pos = start;
-                return None;
-            }
-        }
-        // Exponent: `[eE][+-]?` must be followed by at least one digit (rejects `1e`, `1e+`).
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            self.pos += 1;
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.pos += 1;
-            }
-            let exp_start = self.pos;
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-            if self.pos == exp_start {
-                self.pos = start;
-                return None;
-            }
-        }
-        Some(&self.src[start..self.pos])
+        self.pos = json_number_end(self.src, start)?;
+        self.src.get(start..self.pos)
     }
     /// Read a JSON number as `f64`.
     fn number(&mut self) -> Option<f64> {
@@ -8622,7 +8601,7 @@ impl<'a> JsonParser<'a> {
 // navigation hop at one nesting level is O(1) (a whole level is a linear walk — `elems()`, a later
 // slice, materializes it). This is deliberately NOT a serde-style per-node heap value tree.
 
-/// One tape node (16 bytes). Built by a full recursive-descent validate+emit pass over the input.
+/// One tape node (16 bytes). [`doc_nodes`] validates the whole input and writes them in one pass.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct DocNode {
@@ -8731,141 +8710,193 @@ fn json_hex4(raw: &[u8], i: usize) -> Option<u32> {
     Some(u32::from(a) << 12 | u32::from(b) << 8 | u32::from(c) << 4 | u32::from(d))
 }
 
-/// Validate and emit one node per value, including object keys. No decoded
-/// string storage is needed until an escaped string is actually selected.
-struct DocBuilder<'a> {
-    p: JsonParser<'a>,
-    nodes: Vec<DocNode>,
+/// The end of the digits at `at`.
+#[inline(always)]
+fn json_digits_end(src: &[u8], mut at: usize) -> usize {
+    while matches!(src.get(at), Some(b'0'..=b'9')) {
+        at += 1;
+    }
+    at
 }
 
-impl<'a> DocBuilder<'a> {
-    #[inline]
-    fn push_string(&mut self) -> Option<()> {
-        let start = u32::try_from(self.p.pos.checked_add(1)?).ok()?;
-        let token = self.p.string_token()?;
-        let len = u32::try_from(token.raw.len()).ok()?;
-        let tag = match token.escaped_len {
-            None => DOC_STR,
-            Some(decoded) => DocNode::string_tag(len, u32::try_from(decoded).ok()?)?,
-        };
-        self.push(tag, start, len);
-        Some(())
+/// The end of the digits at `at`. How many there are has no pattern: a word of them is looked at
+/// without a branch on any.
+#[inline(always)]
+fn json_long_digits_end(src: &[u8], mut at: usize) -> usize {
+    while let Some(word) = src.get(at..).and_then(|rest| rest.first_chunk()) {
+        let word = u64::from_le_bytes(*word);
+        // As in `eight_decimal_digits`: exact up to the first byte which is no digit.
+        let other = (word.wrapping_sub(0x3030_3030_3030_3030) | word.wrapping_add(0x4646_4646_4646_4646)) & 0x8080_8080_8080_8080;
+        if other != 0 {
+            return at + usize::try_from(other.trailing_zeros() / 8).unwrap_or(0);
+        }
+        at += 8;
     }
+    while matches!(src.get(at), Some(b'0'..=b'9')) {
+        at += 1;
+    }
+    at
+}
 
-    /// Parse one JSON value at the cursor, emitting its subtree. Depth-bounded like a skipped value.
-    fn value(&mut self, depth: u32) -> Option<()> {
-        const MAX_DEPTH: u32 = 128;
-        if depth > MAX_DEPTH {
+/// The end of the JSON number at `start` (`-?int(.digits)?([eE][+-]?digits)?`), or `None` where
+/// there is none. The digits which the grammar demands are there: at least one in the integer
+/// part, and at least one after a `.` or in an exponent, so `-`, `.5`, `1.`, `1e` and `1e+` are
+/// refused rather than read in part.
+#[inline(always)]
+fn json_number_end(src: &[u8], start: usize) -> Option<usize> {
+    let first = start + usize::from(src.get(start) == Some(&b'-'));
+    let mut end = json_digits_end(src, first);
+    if end == first || (end - first > 1 && src.get(first) == Some(&b'0')) {
+        return None;
+    }
+    if src.get(end) == Some(&b'.') {
+        let fraction = end + 1;
+        end = json_long_digits_end(src, fraction);
+        if end == fraction {
             return None;
         }
-        self.p.ws();
-        match self.p.peek()? {
-            b'{' => self.object(depth),
-            b'[' => self.array(depth),
-            b'"' => self.push_string(),
-            b't' | b'f' => {
-                let v = self.p.boolean()?;
-                self.push(DOC_BOOL, v as u32, 0);
-                Some(())
-            }
-            b'n' => {
-                self.p.skip_null()?;
-                self.push(DOC_NULL, 0, 0);
-                Some(())
+    }
+    if matches!(src.get(end), Some(b'e' | b'E')) {
+        let exponent = end + 1 + usize::from(matches!(src.get(end + 1), Some(b'+' | b'-')));
+        end = json_digits_end(src, exponent);
+        if end == exponent {
+            return None;
+        }
+    }
+    Some(end)
+}
+
+/// The container which is being read. One which has another open in it waits in its own node:
+/// its count and its width are there, and in place of the node after it the node which it is in.
+struct DocLevel {
+    node: usize,
+    object: bool,
+    /// The members or elements before the current one, and the nodes of each as
+    /// [`DocNode::b`] has them.
+    count: u32,
+    stride: u32,
+    /// The first node of the current one: its key, or its value.
+    start: usize,
+}
+
+/// Validate one value and emit a node for each value in it, including object keys. No decoded
+/// string storage is needed until an escaped string is actually selected. The parser is a
+/// local value and a container is no call: the place in the text, which each token waits for,
+/// stays in a register.
+fn doc_nodes(src: &[u8]) -> Option<Vec<DocNode>> {
+    /// The containers which a value may lie in.
+    const MAX_DEPTH: u32 = 128;
+    let mut p = JsonParser::new(src);
+    let mut nodes: Vec<DocNode> = Vec::new();
+    let mut level = DocLevel { node: 0, object: false, count: 0, stride: 0, start: 0 };
+    let mut depth = 0;
+    'value: loop {
+        p.ws();
+        let node = nodes.len();
+        match p.peek()? {
+            b'"' => doc_string(&mut p, &mut nodes)?,
+            opener @ (b'{' | b'[') => {
+                let object = opener == b'{';
+                p.pos += 1;
+                p.ws();
+                doc_push(&mut nodes, if object { DOC_OBJECT } else { DOC_ARRAY }, 0, 0)?;
+                if p.peek() != Some(if object { b'}' } else { b']' }) {
+                    if depth == MAX_DEPTH {
+                        return None;
+                    }
+                    if depth != 0 {
+                        let outer = nodes.get_mut(level.node)?;
+                        (outer.a, outer.b) = (level.count, level.stride);
+                        nodes.get_mut(node)?.next = u32::try_from(level.node).ok()?;
+                    }
+                    depth += 1;
+                    level = DocLevel { node, object, count: 0, stride: 0, start: node + 1 };
+                    if object {
+                        doc_key(&mut p, &mut nodes)?;
+                    }
+                    continue 'value;
+                }
+                p.pos += 1;
             }
             b'-' | b'0'..=b'9' => {
-                let start = self.p.pos;
-                self.p.number_span()?;
-                self.push(DOC_NUMBER, start as u32, (self.p.pos - start) as u32);
-                Some(())
+                let end = json_number_end(src, p.pos)?;
+                doc_push(&mut nodes, DOC_NUMBER, u32::try_from(p.pos).ok()?, u32::try_from(end - p.pos).ok()?)?;
+                p.pos = end;
             }
-            _ => None,
+            b't' | b'f' => {
+                let truth = p.boolean()?;
+                doc_push(&mut nodes, DOC_BOOL, u32::from(truth), 0)?;
+            }
+            b'n' => {
+                p.skip_null()?;
+                doc_push(&mut nodes, DOC_NULL, 0, 0)?;
+            }
+            _ => return None,
         }
-    }
-
-    /// Push a scalar/leaf node whose subtree is just itself (`next = idx + 1`).
-    fn push(&mut self, tag: u32, a: u32, b: u32) {
-        let next = self.nodes.len() as u32 + 1;
-        self.nodes.push(DocNode { tag, next, a, b });
-    }
-
-    // A mismatch is permanent since every child occupies at least one node.
-    fn child_stride(&self, start: usize, count: u32, previous: u32) -> Option<u32> {
-        let width = u32::try_from(self.nodes.len() - start).ok()?;
-        Some(if count == 0 || width == previous { width } else { 0 })
-    }
-
-    fn object(&mut self, depth: u32) -> Option<()> {
-        let oi = self.nodes.len();
-        self.nodes.push(DocNode { tag: DOC_OBJECT, next: 0, a: 0, b: 0 }); // patched below
-        self.p.expect(b'{')?;
-        self.p.ws();
-        let mut count = 0u32;
-        let mut stride = 0;
-        if self.p.peek() == Some(b'}') {
-            self.p.pos += 1;
-        } else {
-            loop {
-                let start = self.nodes.len();
-                self.p.ws();
-                // Member key: an emitted `Str` node immediately preceding the value subtree. Its
-                // `next` points at the value (`idx + 1`), so a whole member is `[key, value…]`.
-                self.push_string()?;
-                self.p.ws();
-                self.p.expect(b':')?;
-                self.value(depth + 1)?;
-                stride = self.child_stride(start, count, stride)?;
-                count = count.checked_add(1)?;
-                self.p.ws();
-                match self.p.peek() {
-                    Some(b',') => self.p.pos += 1,
-                    Some(b'}') => {
-                        self.p.pos += 1;
-                        break;
-                    }
-                    _ => return None,
+        // A value is complete, and with it each container which it is the last of.
+        while depth != 0 {
+            // A mismatch is permanent since every child occupies at least one node.
+            let width = u32::try_from(nodes.len() - level.start).ok()?;
+            level.stride = if level.count == 0 || width == level.stride { width } else { 0 };
+            level.count = level.count.checked_add(1)?;
+            p.ws();
+            let after = p.peek()?;
+            p.pos += 1;
+            if after == b',' {
+                level.start = nodes.len();
+                if level.object {
+                    doc_key(&mut p, &mut nodes)?;
                 }
+                continue 'value;
+            }
+            if after != if level.object { b'}' } else { b']' } {
+                return None;
+            }
+            let next = u32::try_from(nodes.len()).ok()?;
+            let closed = nodes.get_mut(level.node)?;
+            let outer = usize::try_from(core::mem::replace(&mut closed.next, next)).ok()?;
+            (closed.a, closed.b) = (level.count, level.stride);
+            depth -= 1;
+            if depth != 0 {
+                let DocNode { tag, a, b, .. } = *nodes.get(outer)?;
+                let object = tag == DOC_OBJECT;
+                // The container which is complete is the value of the current one: a member
+                // begins with its key, the node before.
+                level = DocLevel { node: outer, object, count: a, stride: b, start: level.node - usize::from(object) };
             }
         }
-        let end = self.nodes.len() as u32;
-        self.nodes[oi].next = end;
-        self.nodes[oi].a = count;
-        self.nodes[oi].b = stride;
-        Some(())
+        p.ws();
+        return (p.pos == src.len()).then_some(nodes);
     }
+}
 
-    fn array(&mut self, depth: u32) -> Option<()> {
-        let ai = self.nodes.len();
-        self.nodes.push(DocNode { tag: DOC_ARRAY, next: 0, a: 0, b: 0 }); // patched below
-        self.p.expect(b'[')?;
-        self.p.ws();
-        let mut count = 0u32;
-        let mut stride = 0;
-        if self.p.peek() == Some(b']') {
-            self.p.pos += 1;
-        } else {
-            loop {
-                let start = self.nodes.len();
-                self.value(depth + 1)?; // element subtree (skips leading ws itself)
-                stride = self.child_stride(start, count, stride)?;
-                count = count.checked_add(1)?;
-                self.p.ws();
-                match self.p.peek() {
-                    Some(b',') => self.p.pos += 1,
-                    Some(b']') => {
-                        self.p.pos += 1;
-                        break;
-                    }
-                    _ => return None,
-                }
-            }
-        }
-        let end = self.nodes.len() as u32;
-        self.nodes[ai].next = end;
-        self.nodes[ai].a = count;
-        self.nodes[ai].b = stride;
-        Some(())
-    }
+/// A node whose subtree is itself.
+#[inline(always)]
+fn doc_push(nodes: &mut Vec<DocNode>, tag: u32, a: u32, b: u32) -> Option<()> {
+    let next = u32::try_from(nodes.len() + 1).ok()?;
+    nodes.push(DocNode { tag, next, a, b });
+    Some(())
+}
+
+#[inline(always)]
+fn doc_string(p: &mut JsonParser<'_>, nodes: &mut Vec<DocNode>) -> Option<()> {
+    let start = u32::try_from(p.pos + 1).ok()?;
+    let token = p.string_token()?;
+    let len = u32::try_from(token.raw.len()).ok()?;
+    let tag = match token.escaped_len {
+        None => DOC_STR,
+        Some(decoded) => DocNode::string_tag(len, u32::try_from(decoded).ok()?)?,
+    };
+    doc_push(nodes, tag, start, len)
+}
+
+/// The key of a member and its colon: a string node directly before the value.
+#[inline(always)]
+fn doc_key(p: &mut JsonParser<'_>, nodes: &mut Vec<DocNode>) -> Option<()> {
+    p.ws();
+    doc_string(p, nodes)?;
+    p.ws();
+    p.expect(b':')
 }
 
 /// `json.doc(s)` — parse `input` into an arena-backed tape. On success writes the root `{ tape, 0 }`
@@ -8892,42 +8923,27 @@ pub unsafe extern "C" fn align_rt_json_doc_parse(input: *const u8, input_len: i6
     if !validate_utf8(src) {
         return AL_INVALID;
     }
-    let mut db = DocBuilder { p: JsonParser::new(src), nodes: Vec::new() };
-    let ok = (|| -> Option<()> {
-        db.value(0)?;
-        db.p.ws();
-        if db.p.pos != src.len() {
-            return None; // trailing garbage
-        }
-        // A node count past `u32::MAX` cannot be addressed by the `u32` sibling-skip offsets.
-        if db.nodes.len() > u32::MAX as usize {
-            return None;
-        }
-        Some(())
-    })();
-    if ok.is_none() {
-        return AL_INVALID;
-    }
-    let n = db.nodes.len();
+    let Some(mut nodes) = doc_nodes(src) else { return AL_INVALID };
+    let n = nodes.len();
     let Some(bytes) = n.checked_mul(core::mem::size_of::<DocNode>()) else { return AL_INVALID };
     let arena_ref = unsafe { &mut *arena };
     let header = |a: &mut Arena| {
         a.alloc_uninit(core::mem::size_of::<DocTape>(), core::mem::align_of::<DocTape>()).cast::<DocTape>()
     };
     if bytes >= CHUNK {
-        db.nodes.shrink_to_fit();
+        nodes.shrink_to_fit();
     }
-    let (nodes_ptr, tape_ptr) = if bytes >= CHUNK && db.nodes.capacity() == n {
+    let (nodes_ptr, tape_ptr) = if bytes >= CHUNK && nodes.capacity() == n {
         // Moving the Vec into the arena preserves the pointer. Only the header needs bump
         // storage. The sealed allocation never becomes a source of mutable arena bytes.
         let tape = header(arena_ref);
-        let ptr = db.nodes.as_ptr();
-        arena_ref.resources.push(ArenaResource::DocNodes { _nodes: db.nodes });
+        let ptr = nodes.as_ptr();
+        arena_ref.resources.push(ArenaResource::DocNodes { _nodes: nodes });
         (ptr, tape)
     } else {
         // A successful document has at least its root node.
         let dst = arena_ref.alloc_uninit(bytes, core::mem::align_of::<DocNode>()).cast::<DocNode>();
-        unsafe { core::ptr::copy_nonoverlapping(db.nodes.as_ptr(), dst, n) };
+        unsafe { core::ptr::copy_nonoverlapping(nodes.as_ptr(), dst, n) };
         (dst.cast_const(), header(arena_ref))
     };
     unsafe {
@@ -56361,6 +56377,134 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
         unsafe { align_rt_json_doc_keys(root.tape, root.node, core::ptr::null_mut(), &mut out[1]) };
         assert!(out[1].ptr.is_null());
         assert_eq!(out[1].len, 0);
+    }
+
+    /// Write a value of a random tree and, from the tree alone, the nodes it must have.
+    fn grow_doc(random: &mut dyn FnMut(usize) -> usize, room: usize, text: &mut String, nodes: &mut Vec<[u32; 4]>) {
+        const STRINGS: [(&str, u32); 10] = [
+            ("", 0), ("k", 0), ("name", 0), ("fifteen bytes..", 0), ("sixteen bytes...", 0), ("seventeen bytes..", 0),
+            (r"\n", 1), (r#"a \"quoted\" word"#, 2), (r"\u00e9", 4), (r"twenty bytes and an \ud83d\ude00", 8),
+        ];
+        const NUMBERS: [&str; 8] = ["0", "-1", "12", "1234567", "12345678", "-0.5", "3.14159265358979", "6.02e+23"];
+        let place = |at: usize| u32::try_from(at).unwrap();
+        fn space(random: &mut dyn FnMut(usize) -> usize, text: &mut String) {
+            text.push_str(["", "", "", " ", "\n\t", " \r\n  "][random(6)]);
+        }
+        let string = |random: &mut dyn FnMut(usize) -> usize, text: &mut String, nodes: &mut Vec<[u32; 4]>| {
+            let (body, saved) = STRINGS[random(STRINGS.len())];
+            let tag = if saved == 0 { DOC_STR } else { DOC_ESCAPE_BASE + saved };
+            nodes.push([tag, place(nodes.len() + 1), place(text.len() + 1), place(body.len())]);
+            text.extend(["\"", body, "\""]);
+        };
+        space(random, text);
+        let node = nodes.len();
+        match random(if room == 0 { 5 } else { 9 }) {
+            0 | 1 => string(random, text, nodes),
+            2 => {
+                let number = NUMBERS[random(NUMBERS.len())];
+                nodes.push([DOC_NUMBER, place(node + 1), place(text.len()), place(number.len())]);
+                text.push_str(number);
+            }
+            3 => {
+                let truth = random(2);
+                nodes.push([DOC_BOOL, place(node + 1), place(truth), 0]);
+                text.push_str(["false", "true"][truth]);
+            }
+            4 => {
+                nodes.push([DOC_NULL, place(node + 1), 0, 0]);
+                text.push_str("null");
+            }
+            kind => {
+                let object = kind < 7;
+                nodes.push([0; 4]);
+                text.push(if object { '{' } else { '[' });
+                let count = random(5);
+                let mut widths = Vec::new();
+                for child in 0..count {
+                    if child != 0 {
+                        text.push(',');
+                    }
+                    let start = nodes.len();
+                    if object {
+                        space(random, text);
+                        string(random, text, nodes);
+                        space(random, text);
+                        text.push(':');
+                    }
+                    grow_doc(random, room - 1, text, nodes);
+                    widths.push(nodes.len() - start);
+                }
+                if count == 0 {
+                    space(random, text);
+                }
+                text.push(if object { '}' } else { ']' });
+                let width = widths.first().copied().filter(|first| widths.iter().all(|width| width == first)).unwrap_or(0);
+                nodes[node] = [if object { DOC_OBJECT } else { DOC_ARRAY }, place(nodes.len()), place(count), place(width)];
+            }
+        }
+        space(random, text);
+    }
+
+    #[test]
+    fn json_doc_nodes_are_those_of_the_tree() {
+        let read = |text: &[u8]| {
+            doc_nodes(text).map(|nodes| nodes.iter().map(|node| [node.tag, node.next, node.a, node.b]).collect::<Vec<_>>())
+        };
+        // The walk over a value which is skipped knows the same grammar and keeps no nodes.
+        let valid = |text: &[u8]| {
+            let mut p = JsonParser::new(text);
+            p.ws();
+            p.skip_nested(&mut Vec::new(), MAX_SKIPPED_DEPTH).is_some() && p.at_end()
+        };
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut random = move |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            usize::try_from(state % u64::try_from(below).unwrap()).unwrap()
+        };
+        let (mut most, mut accepted, mut refused) = (0, 0, 0);
+        for round in 0..20_000 {
+            let (mut text, mut want) = (String::new(), Vec::new());
+            grow_doc(&mut random, round % 7, &mut text, &mut want);
+            assert_eq!(read(text.as_bytes()).as_deref(), Some(want.as_slice()), "{text}");
+            most = most.max(want.len());
+            // One byte of it cut, put in, exchanged, or everything after it cut.
+            for change in 0..8 {
+                let mut other = text.clone().into_bytes();
+                let at = random(other.len());
+                let byte = b"{}[]\",:\\ 01-.etfnu\n\x01"[random(20)];
+                match change % 4 {
+                    0 => { other.remove(at); }
+                    1 => other.insert(at, byte),
+                    2 => other[at] = byte,
+                    _ => other.truncate(at),
+                }
+                let same = valid(&other);
+                assert_eq!(read(&other).is_some(), same, "{}", String::from_utf8_lossy(&other));
+                if same { accepted += 1 } else { refused += 1 }
+            }
+        }
+        assert_eq!((most, accepted, refused), (150, 49_398, 110_602));
+        // No value may lie in more than 128 containers. Each has the ones in it as its subtree.
+        for (open, close, width) in [("[", "]", 1), ("{\"k\":", "}", 2)] {
+            for (containers, leaf, within) in [(1, "1", true), (127, "1", true), (128, "1", true), (129, "", true), (129, "1", false), (130, "", false)] {
+                let text = format!("{}{leaf}{}", open.repeat(containers), close.repeat(containers));
+                let text = if leaf.is_empty() { text.replacen("{\"k\":}", "{}", 1) } else { text };
+                let nodes = read(text.as_bytes());
+                assert_eq!(nodes.is_some(), within, "{containers} {open} {leaf}");
+                assert_eq!(within, valid(text.as_bytes()));
+                let Some(nodes) = nodes else { continue };
+                let total = nodes.len();
+                for level in 0..containers {
+                    let [_, next, count, stride] = nodes[level * width];
+                    let empty = leaf.is_empty() && level + 1 == containers;
+                    let inside = total - level * width - 1;
+                    let want = if empty { [total, 0, 0] } else { [total, 1, inside] };
+                    assert_eq!([next, count, stride].map(|value| usize::try_from(value).unwrap()), want, "{level} of {containers}");
+                }
+            }
+        }
     }
 
     #[test]

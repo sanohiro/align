@@ -320,37 +320,60 @@ pub(super) struct JsonStringBody<'a> {
     pub(super) escaped_len: Option<usize>,
 }
 
+/// The bytes of a word which are a quote, a backslash or a control byte. The top bit of the
+/// first of them is set and no bit below it; the bytes after that one may borrow from it.
+#[inline(always)]
+fn json_special_bytes(word: u64) -> u64 {
+    const EACH: u64 = 0x0101_0101_0101_0101;
+    // With the bit of 2 turned a quote is 0x20, next to the control bytes, and 0x20 is not.
+    let quote = word ^ (2 * EACH);
+    let backslash = word ^ (0x5c * EACH);
+    ((quote.wrapping_sub(0x21 * EACH) & !quote) | (backslash.wrapping_sub(EACH) & !backslash)) & (0x80 * EACH)
+}
+
+/// How many bytes of a block are before its first quote, backslash or control byte: sixteen
+/// where there is none. The place of the string after this one waits for it: two words are in
+/// the registers which it is counted in, and no branch is taken on the length, which has no
+/// pattern.
+#[inline(always)]
+fn json_short_run(block: &[u8; 16]) -> usize {
+    let (words, _) = block.as_chunks::<8>();
+    let look = |at: usize| words.get(at).map_or(0, |word| json_special_bytes(u64::from_le_bytes(*word)));
+    let (first, second) = (look(0), look(1));
+    let (hit, before) = if first != 0 { (first, 0) } else { (second, 8) };
+    before + usize::try_from(hit.trailing_zeros() / 8).unwrap_or(0)
+}
+
+/// The string at `start` and where it ends. One of at most a block is read here, where
+/// the caller has its place in a register.
+#[inline(always)]
 pub(super) fn json_string_span(src: &[u8], start: usize) -> Option<(JsonStringBody<'_>, usize)> {
-    scan_json_string(src, start, |body, end| (body, end))
+    let [b'"', rest @ ..] = src.get(start..)? else { return None };
+    if let Some(block) = rest.first_chunk() {
+        let clean = json_short_run(block);
+        if rest.get(clean) == Some(&b'"') {
+            return Some((JsonStringBody { raw: rest.get(..clean)?, escaped_len: None }, start + clean + 2));
+        }
+    }
+    let (raw, saved) = json_long_string(rest)?;
+    let escaped_len = (saved != 0).then(|| raw.len() - saved);
+    Some((JsonStringBody { raw, escaped_len }, start + raw.len() + 2))
 }
 
+#[inline(always)]
 pub(super) fn json_string_end(src: &[u8], start: usize) -> Option<usize> {
-    scan_json_string(src, start, |_, end| end)
+    json_string_span(src, start).map(|(_, end)| end)
 }
 
-/// Skip-only callers consume no string metadata.
-fn scan_json_string<'a, T>(
-    src: &'a [u8],
-    start: usize,
-    finish: impl FnOnce(JsonStringBody<'a>, usize) -> T,
-) -> Option<T> {
-    if src.get(start) != Some(&b'"') {
-        return None;
-    }
-    let body = start + 1;
-    let mut pos = body + first_json_special(&src[body..])?;
-    if src[pos] == b'"' {
-        return Some(finish(
-            JsonStringBody {
-                raw: &src[body..pos],
-                escaped_len: None,
-            },
-            pos + 1,
-        ));
-    }
+/// The body of the string whose text begins with `src`, and how many bytes its escapes are
+/// longer than what they spell. It is read from its beginning: the loads do not wait for what
+/// the short look found.
+#[inline(never)]
+fn json_long_string(src: &[u8]) -> Option<(&[u8], usize)> {
+    let mut specials = JsonSpecials::from(0);
+    let mut pos = specials.next(src)?;
     let mut saved = 0;
-    let mut specials = JsonSpecials::from(pos);
-    loop {
+    while src[pos] != b'"' {
         // A raw control fails the same escape check as a malformed backslash.
         // Each successful escape consumes more bytes than it emits, so the
         // total savings always fit within the prefix already scanned.
@@ -362,17 +385,8 @@ fn scan_json_string<'a, T>(
             Some(b'"') => specials.at,
             _ => specials.next(src)?,
         };
-        if src[pos] == b'"' {
-            let raw = &src[body..pos];
-            return Some(finish(
-                JsonStringBody {
-                    raw,
-                    escaped_len: Some(raw.len() - saved),
-                },
-                pos + 1,
-            ));
-        }
     }
+    Some((&src[..pos], saved))
 }
 
 #[cfg(test)]
@@ -539,6 +553,26 @@ mod tests {
             let (text, length) = utf8_bytes(scalar);
             assert_eq!(&text[..length], scalar.encode_utf8(&mut [0; 4]).as_bytes());
             assert!(text[length..].iter().all(|&byte| byte == 0));
+        }
+    }
+
+    #[test]
+    fn json_short_run_ends_at_the_first_special() {
+        // Every byte at every place, before every kind of byte which may borrow from it or lend.
+        for place in 0..16 {
+            for byte in 0..=u8::MAX {
+                for around in [b'a', b' ', b'!', b'#', b'[', b']', 0x7f, 0x80, 0xa2, 0xdc, 0xff] {
+                    for after in [around, b'"', b'\\', 0, 0x1f, b' ', b'!', b'#', b']', 0x80, 0xff] {
+                        let mut block = [around; 16];
+                        block[place] = byte;
+                        if let Some(next) = block.get_mut(place + 1) {
+                            *next = after;
+                        }
+                        let want = block.iter().copied().position(json_needs_escape).unwrap_or(16);
+                        assert_eq!(json_short_run(&block), want, "{block:?}");
+                    }
+                }
+            }
         }
     }
 
