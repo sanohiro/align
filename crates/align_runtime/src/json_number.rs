@@ -6,7 +6,12 @@
 //! The pinned dependency exposes these components. `read` and `integer` check the JSON grammar
 //! while they gather the digits; the other entries take a span whose grammar the caller has
 //! checked, as JsonParser::number_span does for a number which is only skipped.
-use minimal_lexical::{Float, extended_float::extended_to_float, number::Number};
+use minimal_lexical::{
+    Float,
+    extended_float::extended_to_float,
+    number::Number,
+    table::{POWER_OF_FIVE_128, SMALLEST_POWER_OF_FIVE},
+};
 
 #[inline]
 fn significand<const BLOCKS: bool>(bytes: &[u8]) -> (u64, i128, Option<usize>, usize) {
@@ -78,6 +83,9 @@ fn magnitude<F: Float>(bytes: &[u8]) -> F {
     let decimal_exponent = exponent
         .saturating_sub(fraction_len as i128)
         .saturating_add(discarded);
+    if discarded == 0 && let Some(value) = i64::try_from(decimal_exponent).ok().and_then(|scale| near(mantissa, scale)) {
+        return value;
+    }
     let num = Number {
         mantissa,
         exponent: i32::try_from(decimal_exponent).unwrap_or(if decimal_exponent < 0 {
@@ -126,6 +134,58 @@ pub(super) fn rounded<F: Float + core::ops::Neg<Output = F>>(text: &[u8]) -> F {
     }
 }
 
+/// The powers of five which [`near`] knows, from 5^-27: 128 bits of each, of which the first is set.
+const NEAR_POWERS: [(u64, u64); 46] = {
+    assert!(SMALLEST_POWER_OF_FIVE == -342);
+    let mut powers = [(0, 0); 46];
+    let mut at = 0;
+    while at < powers.len() {
+        powers[at] = POWER_OF_FIVE_128[342 - 27 + at];
+        at += 1;
+    }
+    powers
+};
+
+/// The nearest value of `mantissa * 10^scale`, or `None` for a zero and for a scale which is not
+/// in -27..=18. In it every value is normal and finite at either width, and 128 bits of the power
+/// of five decide each rounding. This is the Eisel-Lemire step of `minimal_lexical` without the
+/// cases which cannot arise there.
+#[inline(always)]
+fn near<F: Float>(mantissa: u64, scale: i64) -> Option<F> {
+    let &(high, low) = NEAR_POWERS.get(usize::try_from(scale.wrapping_add(27)).ok()?)?;
+    if mantissa == 0 {
+        return None;
+    }
+    let zeros = mantissa.leading_zeros();
+    let word = mantissa << zeros;
+    let wide = |factor: u64| {
+        let product = u128::from(word) * u128::from(factor);
+        ((product >> 64) as u64, product as u64)
+    };
+    // The significand, one bit to round by and up to one zero before them are kept.
+    let dropped = 64 - (F::MANTISSA_SIZE.unsigned_abs() + 3);
+    let (mut top, mut rest) = wide(high);
+    if top.trailing_ones() >= dropped {
+        // What the low half of the power adds could carry into the bits which are kept.
+        let (sum, carry) = rest.overflowing_add(wide(low).0);
+        rest = sum;
+        top += u64::from(carry);
+    }
+    let zero = top.leading_zeros();
+    let shift = dropped + 1 - zero;
+    let mut bits = top >> shift;
+    if rest == 0 && bits & 3 == 1 && bits << shift == top {
+        // Half way between an even significand and the next one. The product is exact for a power
+        // up to 5^27. With one from 5^-27 it is less than one off in `rest`, and where it is not
+        // half way it is 2^73 / 5^27 off at least, more than a thousand.
+        bits -= 1;
+    }
+    // floor(log2(10^scale)), as `minimal_lexical::lemire` has it, places the first bit of the
+    // word. The first bit of the significand adds one to the exponent, and so does a carry.
+    let exponent = ((scale * 217_706) >> 16) + 63 - i64::from(zeros + zero) - i64::from(F::MINIMUM_EXPONENT);
+    Some(F::from_bits((exponent.cast_unsigned() << F::MANTISSA_SIZE) + ((bits + (bits & 1)) >> 1)))
+}
+
 /// The nearest value of an exact significand times a power of ten, or `None` where only the
 /// digits themselves can decide the rounding.
 #[inline]
@@ -133,6 +193,9 @@ fn scaled<F: Float>(mantissa: u64, scale: i64) -> Option<F> {
     // An integer through 2^precision is exact under every rounding mode.
     if scale == 0 && mantissa <= F::MAX_MANTISSA_FAST_PATH {
         return Some(F::from_u64(mantissa));
+    }
+    if let Some(value) = near(mantissa, scale) {
+        return Some(value);
     }
     let exponent = i32::try_from(scale).unwrap_or(if scale < 0 { i32::MIN } else { i32::MAX });
     let fp = minimal_lexical::parse::moderate_path::<F>(&Number { mantissa, exponent, many_digits: false });
@@ -239,12 +302,20 @@ fn integer_of(digits: fn(&[u8]) -> Option<(u64, usize)>, src: &[u8], start: usiz
 /// The JSON number which starts at `start` and the place where it ends, or `None` where the text
 /// there is not a number (`-?int(.digits)?([eE][+-]?digits)?`, no leading zero before a digit).
 /// The grammar and the significand are read in one pass. A number of more than nineteen digits,
-/// and one whose rounding its first nineteen cannot decide, is read again by [`magnitude`].
-#[inline]
+/// and one whose rounding its first nineteen cannot decide, is read again by [`magnitude`]. It is
+/// part of its caller, so that the place in the text stays in a register.
+#[inline(always)]
 pub(super) fn read<F: Float + core::ops::Neg<Output = F>>(src: &[u8], start: usize) -> Option<(F, usize)> {
     let digit = |at: usize| src.get(at).map(|byte| byte.wrapping_sub(b'0')).filter(|&digit| digit < 10);
-    let negative = src.get(start) == Some(&b'-');
-    let first = start + usize::from(negative);
+    // A sign is guessed by a branch, as in [`integer_of`]. The digit after it is asked for here
+    // because this keeps it one.
+    let (first, negative) = match src.get(start) {
+        Some(b'-') => {
+            digit(start + 1)?;
+            (start + 1, true)
+        }
+        _ => (start, false),
+    };
     let mut at = first;
     // More than nineteen digits wrap; the count below finds them.
     let mut mantissa = 0_u64;
@@ -401,6 +472,53 @@ mod tests {
         }
         // Both the numbers read in one pass and those read again are well represented.
         assert!(accepted > 100_000 && long > 20_000 && accepted - long > 50_000, "{accepted} {long}");
+    }
+
+    /// Every power of ten of the short rounding with significands of each length, with ones half
+    /// way between two neighbours, and with those next to them, against the standard library.
+    #[test]
+    fn json_near_rounding_matches_the_standard_library() {
+        fn check<F: super::Float>(mantissa: u64, scale: i64, want: u64) {
+            let read = super::near::<F>(mantissa, scale).map(F::to_bits);
+            let inside = mantissa != 0 && (-27..=18).contains(&scale);
+            assert_eq!(read, inside.then_some(want), "{mantissa}e{scale}");
+        }
+        let check = |mantissa: u64, scale: i64| {
+            let text = format!("{mantissa}e{scale}");
+            check::<f64>(mantissa, scale, text.parse::<f64>().map_or(0, f64::to_bits));
+            check::<f32>(mantissa, scale, text.parse::<f32>().map_or(0, |value| u64::from(value.to_bits())));
+        };
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut halves = 0;
+        for scale in -29..=20_i64 {
+            for mantissa in [0, 1, 2, 3, 5, 9_999_999_999_999_999_999, u64::MAX - 1, u64::MAX] {
+                check(mantissa, scale);
+            }
+            for round in 0..4_000 {
+                check(random() >> (round % 64), scale);
+                // A significand of 25 or 54 bits which ends in one, times the five which the
+                // power of ten divides by or has already, and any power of two.
+                let bits = if round % 2 == 0 { 25 } else { 54 };
+                let half = random() >> (64 - bits) | 1 << (bits - 1) | 1;
+                let five = scale.unsigned_abs().try_into().ok().and_then(|power| 5_u64.checked_pow(power));
+                let even = five.and_then(|five| if scale < 0 { half.checked_mul(five) } else { Some(half / five | 1) });
+                if let Some(even) = even {
+                    let wide = u128::from(even) * u128::from(if scale < 0 { 1 } else { five.unwrap_or(0) });
+                    halves += usize::from(scale < 0 || wide.ilog2() + 1 == bits);
+                    let even = even << (random() % (u64::from(even.leading_zeros()) + 1));
+                    for near in [even - 1, even, even.saturating_add(1)] {
+                        check(near, scale);
+                    }
+                }
+            }
+        }
+        assert!(halves > 30_000, "{halves}");
     }
 
     #[test]

@@ -8364,12 +8364,14 @@ impl<'a> JsonParser<'a> {
         self.src.get(start..self.pos)
     }
     /// Read a JSON number as `f64`.
+    #[inline(always)]
     fn number(&mut self) -> Option<f64> {
         let (value, end) = json_number::read::<f64>(self.src, self.pos)?;
         self.pos = end;
         value.is_finite().then_some(value)
     }
     /// Parse directly at binary32 precision; rounding via binary64 is not equivalent.
+    #[inline(always)]
     fn number_f32(&mut self) -> Option<f32> {
         let (value, end) = json_number::read::<f32>(self.src, self.pos)?;
         self.pos = end;

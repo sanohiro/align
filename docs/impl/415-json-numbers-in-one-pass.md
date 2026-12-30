@@ -1,7 +1,8 @@
 # JSON numbers in one pass
 
 **Current integers:** [plan 434](434-json-integers-by-words.md) reads their digits by words,
-which the trials below refused.
+which the trials below refused. **Current rounding:** [plan 435](435-short-decimal-rounding.md)
+has a shorter step for the usual powers of ten.
 
 A JSON float was read twice: `number_span` walked its bytes for the grammar, then the
 significand reader of [plan 330](330-decimal-significands.md) walked the span again. In an
