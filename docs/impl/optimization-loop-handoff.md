@@ -10,27 +10,503 @@ The owner ended the last session on 2026-12-30, after
 [plan 440](440-xml-by-the-document.md). No trial is open and nothing after 440
 was begun. Resume only when asked.
 
-The branch `perf/local-index-arrays` began at `1710f33c`, the merge of pull
-request 1489. It carries plans 374 to 440 and, after them, the
-[closure of the whole batch](#cells-which-every-plan-closes). The owner asked to
-publish and merge it. This file is part of that branch, so look at the real state
-first. `ed445368` is plan 440:
+Plans 374 to 440 are one branch. It began at `1710f33c`, the merge of pull request
+1489, and this file is part of it. `ed445368` is plan 440. The owner asked on that
+day to publish the branch and to merge it. Find out how far that went:
 
 ```bash
 git fetch origin
-git merge-base --is-ancestor ed445368 origin/main && echo "merged: begin a branch from origin/main"
-gh pr list --state all --limit 5
+git merge-base --is-ancestor ed445368 origin/main && echo merged
+gh pr list --state all --search ed445368
 ```
 
-Every plan has its rule, owner tests, measurements, sources and rejected trials
-in its own document. Each was reviewed once by an independent reader, and the
-findings were fixed in the commit after it. All plans below were kept.
+| State | What to do |
+| --- | --- |
+| Merged | Begin a new branch from `origin/main` |
+| A pull request is open | Its merge was asked for. Finish it as [described below](#review-and-publish) and put nothing new on its branch. New plans go on a branch of their own, which begins at its last commit |
+| Neither | The publication stopped before the push. Ask the owner whether it still holds before you push. New plans go on a branch of their own, as above |
+
+All plans were kept. [Their results](#results-of-plans-374-to-440) are at the end.
+Each has its rule, owner tests, measurements, sources and rejected trials in its own
+document. An independent reader inspected each, and a later commit fixes the findings.
+
+## Prompt to start the next session
+
+> Resume the optimization loop in docs/impl/optimization-loop-handoff.md.
+> Read the repository instructions, establish the current baseline, and
+> start with the first still-relevant candidate. Work through the entire
+> loop in this session. After every accepted change or rejected trial,
+> immediately choose again, and follow the rule on reading the sources. Continue
+> until I stop you or no recommendation remains supported by evidence.
+> Review and commit locally on one branch. Leave publication to an explicit
+> request. Report progress in Japanese and write repository text in English.
+
+## Leave alone
+
+These belong to the owner or to other work. Do not commit, revert, stash or
+delete them.
+
+- `docs/impl/optimization-references.md` has an uncommitted rewrite by the owner
+  in the main worktree. Read the file as it is there. Stage explicit paths only,
+  and use no `git add -A`, `git stash`, `git checkout .` or `git reset --hard`.
+- The worktrees `align-hir-view-authority`, `align-http-stream-base`,
+  `align-nightly-borrow` and `align-product-process` beside this repository.
+- The stashes `sync-backup-20261025-before-pull` and `parked K1 plan 61; do not
+  resume without user authorization`.
+- Docker containers of others. `bcon-nix` belongs to another project, which starts
+  and removes it. `align-loop-arm64` and `align-loop-amd64` are those of the loop.
+- The consumers `../align-llm`, `../align-voice`, `../align-media`,
+  `../align-pipeline` and `../align-edit` are read only. Pull them with
+  `git pull --ff-only` before a survey if their trees are clean.
+- `.git/align-measurements-405-440/` holds the only copy of the [tools](#measure). Add
+  to it, and delete nothing.
+
+## Begin a session
+
+1. Read `CLAUDE.md`, `HANDOFF.md`, the plans near the candidate and
+   `.claude/skills/align-self-review/SKILL.md` with its `FINDINGS.md`. Follow
+   them where they have changed since this file was written. Read the applicable
+   specification before inferring semantics from generated code.
+2. Inspect the tree. Look for work left in the middle of a trial.
+
+```bash
+git status --short --branch
+git worktree list
+git log -10 --oneline --decorate
+git diff --stat
+df -h .
+```
+
+3. Choose the branch by the table above. The uncommitted reference list does not
+   hinder `git switch --no-track -c NAME origin/main` unless that file has changed
+   there. Work on one branch until it is published.
+4. Read `docs/align-requests.md` under each of `../align-llm`, `../align-media`
+   and `../align-voice`, and look at real call sites where they matter.
+5. Record the findings of the pull request which was merged last in
+   `.claude/skills/align-self-review/FINDINGS.md`, by the rules in that file, together
+   with the first plan of the new branch. It has nothing after 1486 yet. The findings
+   of plans 374 to 440 are in the messages of the commits which fix them.
+
+## Execute this loop directly in the active session
+
+1. **Return to the sources.** Choosing by measurement alone is fine until
+   one of the [source-reading triggers](#when-reading-the-sources-is-required)
+   applies. Then reopen
+   [optimization-references.md](optimization-references.md) before choosing.
+   Inspect the actual upstream implementation, its guards and tests. Record
+   a version or commit and source link. Check the corresponding Align code
+   and recent decisions with `rg` and `git log -S`. A popular project or
+   an old priority in the index is only a lead. Check licensing before
+   reusing any code.
+2. **Find a concrete cost.** Start from ordinary generated programs and
+   existing library calls. Prioritize avoidable allocation, peak live bytes,
+   copies, data locality, safe alignment, SIMD opportunities, closure and
+   parallel overhead, startup and linked size. Compiler cost also counts.
+   Locate the responsible MIR, optimized LLVM IR, object, or runtime call.
+   Choose the best remaining opportunity yourself. State the hypothesis,
+   baseline, expected benefit, plausible alternatives and stop criteria.
+   Do not introduce an API solely to make a benchmark win.
+3. **Make the trial falsifiable.** Pick the narrow regression owner and
+   include a control which must retain the old path. Follow the repository
+   matrix and independent boundary review rules before changing ownership,
+   cleanup, FFI, ABI, IR or multiple layers. Preserve the locked language
+   rules, in particular evaluation order, IEEE results, checked failures,
+   explicit allocation, purity and cleanup. Keep semantic decisions in MIR.
+4. **Try each defensible variant.** Hold the inputs and unrelated layers
+   fixed. Keep each diff separable. Verify correctness first. Measure the
+   isolated operation and its enclosing workload. A smaller helper can be
+   slower in the caller.
+5. **Decide.** Keep only a reproducible benefit with acceptable costs.
+   Reject wrong results, unproved preconditions, noise-only wins, displaced
+   work and disproportionate regressions. Restore only your trial's hunks on
+   rejection. Save decisive negative evidence and the condition for a retry in the
+   plan, or in the [table of trials](#trials-not-to-repeat-without-a-new-reason) if
+   there is no plan.
+6. **Close the iteration.** Go through the
+   [cells which every plan closes](#cells-which-every-plan-closes), run the
+   self-review gates, the owning tests and the mutations, and commit explicit
+   paths in English. Then have one fresh independent reader inspect the commit
+   without building. Fix all valid findings in one commit with a ledger of
+   finding and fix, and retest the affected slice. The last commit of a plan also
+   brings this file up to date, which is the memory of the loop: the state under
+   the [rule on sources](#when-reading-the-sources-is-required), the row of the
+   candidate, and the row of the result. Commit the same after a rejected trial.
+7. **Go straight back to step 1**, including after a rejection. A commit,
+   progress message, exhausted shortlist or context rollover is not a stop
+   signal. Give concise progress updates during work. Stop when the owner asks
+   or after a fresh source and workload pass leaves no defensible
+   recommendation. Never treat an incomplete test or review as a pass. A session
+   which must end in the middle writes here the last commit, the hypothesis, the
+   variants tried, the baseline with its command, the state of the review and the
+   next step.
+
+Each iteration ends locally. Only a separate owner instruction authorizes
+pushing, updating a pull request or merging. No release or Homebrew change is
+implied.
+
+### Cells which every plan closes
+
+The branch of plans 374 to 440 has 33 commits of fixes, nearly all after a review. A few change
+working code: a walk over types without a size (`83cebb73`), chunk framing which arrives in parts at
+the work limit (`f188a551`), an array whose storage a sort keeps (`f4b24337`), a copy which reads the
+original of its slot (`09a161f2`), loops whose shape was changed (`6ba10f33`). Nearly all other
+findings are one class, **what a replaced form leaves behind**: a text which still describes it, an
+owner which no longer reaches the decision, a target which kept it, an input which it served better.
+Close these cells before the review, not in it:
+
+| Cell | Question | How |
+| --- | --- | --- |
+| Other texts | Which plan, design document with its `ja` mirror, roadmap, ledger or comment names or describes what is gone? | `sweep.sh gone BASE`, then search for the words which describe the old way. An old plan keeps its history and gets a line "**Current ...:** plan N" at its head |
+| The plan itself | Does every rule, limit, count and time hold for the code as committed, after the last fix too? | Read the rule table beside the code. Take a table of times from one run of the final build |
+| Reach of the owners | Does a test run each branch, width, sign, length, place in a block, limit and refusal of the change? | `sweep.sh uncovered`, then the mutations |
+| Features | Does an owner need `alloc-count`? A run of `-p align_runtime` alone leaves it out | Run both. A test without the feature holds the values |
+| Other targets | Has each form for one architecture a counterpart or a stated reason, and a test beside the plain form? | The table below, and a Linux container |
+| The slowest input | What became slower: the smallest, the longest, quoted, escaped, signed, refused, the first of a kind? | A case in the set for each. The way which was left is the first candidate |
+| Refusals and storage | In which order are errors and limits found, what is published, what is freed, what does a growth or a bounded builder do? | Owner tests which count allocations |
+| Shared helpers | Who else calls what was moved or changed? | `rg`, and compare the sets of all callers |
+| Programs | Does a compiler change keep every verdict, diagnostic and object of the consumers? | `check-per-unit` and `emit-obj` over their sources, before and after |
+
+Plans 374 to 440 were closed by these cells once more, over their complete diff. The lines
+which no test runs, about 170 of 6,650 in the runtime and 50 in the compiler, decide nothing:
+sizes which no allocation can have, descriptors which no compiler output has, children which
+abort. The library tests of the runtime pass on Linux, on ARM64 and on emulated x86-64, but for
+eight which the emulator cannot run. This is the code for one architecture:
+
+| Code for one architecture | Plan | AArch64 | x86-64 | Any other | Owner, which compares with a plain form |
+| --- | --- | --- | --- | --- | --- |
+| `equal_bytes` in `str_split.rs` | 409 | NEON | SSE2 | bytes | `block_masks_name_exactly_the_equal_bytes` |
+| `marks` in `block_search.rs` | 439, 440 | NEON | SSE2 | bytes | `block_looks_find_the_first_needle` |
+| `json_special_lanes` in `json_string.rs` | 431, 432 | NEON | SSE2 | bytes | `json_short_run_ends_at_the_first_special`, `json_specials_follow_one_another` |
+| The digits of a float in `float_text.rs` | 425 | one block | the writer of plan 411 | as x86-64 | `float_text_agrees_with_the_standard_formatter` runs both |
+| JSON escapes, `json_body_in_place` in `lib.rs` | 429, 430 | in place | AVX2 or SSE2 after a look; a short text without escapes in place | bytes | `write_json_str_all_paths_match_byte_by_byte_oracle`, `json_string_is_escaped_where_it_stays`, `json_scalar_array_is_a_loop_over_single_values` |
+
+All other plans of the runtime work on words and tables, the same for every target. No form of
+x86-64 was timed.
+
+### When reading the sources is required
+
+Owner rule, in force for the whole loop. Before choosing the next candidate,
+return to [optimization-references.md](optimization-references.md) and read the
+actual source of the relevant projects when any of these holds:
+
+- two accepted improvements in a row gained less than 3 % on their target
+  measurement;
+- two trials in a row were rejected;
+- the profile no longer shows a clear cause with a share of 10 % or more;
+- the conclusion "no recommendation remains" is about to be drawn.
+
+Every rejected trial counts, also one which reworks the same plan. Write into the
+plan document a link pinned to a version or commit, how Align differs, and
+whether a trial is worthwhile. Do not merely imitate the source. Measurement
+still decides what is kept. Check the four conditions at the end of every
+iteration, after a context rollover as well.
+
+**State: the second condition holds.** The sources were last read for plan 440
+(pugixml, quick-xml and roxmltree, linked there). The last three trials after that
+reading were rejected: a whole reference of XML inlined, one function for the
+numbers of both bases, and the mark of a word in a function of its own. So take the
+area of the first candidate below which still holds, read the sources for that area,
+and decide only then what plan 441 is. It carries the pinned links.
+
+## Next candidates
+
+None of these has been tried. Measure the cost again before a trial. The sizes are
+estimates from profiles of the last plans. The first ones have a set which measures
+them.
+
+| Candidate | Where | Evidence |
+| --- | --- | --- |
+| A JSON string with escapes read once, into the free space of the arena | `json_long_string` finds the end, `json_unescape_to` reads it again | Plan 431; a string with an escape costs 2 to 4 times one without. Sets `json-strings-*` |
+| The first block of an arena which outgrows its frame | `alloc_in_new_block`, plans 395 and 424 | About 50 ns for `malloc` and `free` of a small document. Set `json-small-docs` |
+| Integers of mixed sizes written without a class for each size | `write_decimal_words`. Set `json-encode-integers` | Random lengths are mispredicted; the reader had the same cost before plan 434 |
+| The width of a field checked once for an array. It is checked for every value today | `field_width` in the readers of rows and of numbers. Set `json-records` | A few checks for each value of a row of about 31 ns |
+| Blocks of a long JSON string without escapes, four in a step. It is one of 16 bytes today | On AArch64 `json_body_in_place` writes them and `JsonSpecials::next` reads them | 950 bytes take 43 ns to write and 58 ns to read (430, 432) |
+| Columns of `pkg.csv` without zeroing | `align_rt_csv_decode_soa_v1` takes them from `alloc_zeroed` and writes every value. Set `csv` | About 2 % of a table of integers |
+| A name and an integer of a record in one reservation | `json_encode_object` | Two checks of the room for each field |
+| Rows of `json.scan` compare whole keys too | `align_rt_json_scan_next` keeps only a cursor between two rows, so the keys of the row before need a new argument: matrix and review of the boundary first | Rows of an array gained 25 to 35 % from this in plan 438. No set measures it, and the consumers use it only in five fixtures of align-llm |
+| Short integers of `str.parse_i64` as one word | `parse_decimal_i64` takes eight digits at once, and fewer one at a time | Unmeasured; plan 434 did this for JSON |
+| A table of powers for `f32` | `scaling` in `float_text.rs`, plan 426 | 0.3 to 0.6 ns for each `f32`, for 2 KB |
+| A string which does not leave its function in the frame | MIR and `align_codegen_llvm` | About 13 ns for its allocation and release |
+| Adjacent implicit `Stmt::TgWait` and `Stmt::TgEnd` | Five places in `crates/align_mir/src/lib.rs` | `align_rt_tg_end` joins already. Keep `Rvalue::TgWaitResult`, fallibility, cleanup and panic order |
+| A vector for each drain of several tasks | `TgEntries::claim` | Unmeasured |
+| Compile time | `infer_return_provenance`, `EscapeCheck::solve_flow` | The largest parts left in align-llm besides the replay below |
+
+This batch did not look at the areas below. The plans which did are in brackets. Read them
+before a survey: percent and form encoding (146, 155, 156, 167, 169, 177 to 179), UTF-8 (147,
+316, 342, 364), `rng` (126, 175), time formats (119, 130, 213), regular expressions (127, 301,
+341, 355, 357), `group_by` and dictionaries (263, 296, 313, 319), HTTP heads (310, 336), the
+copy loops of `pkg.db` (391, 392), the start of gzip (124, 226) and BLAKE3 (264).
+`http_serialize_core` was looked at and reserves its exact size already. What is left of an XML
+walk is `next` and the allocation of each owned result.
+
+The list "What to try next" in the reference file is done: commit `3b9c1a11` made
+those changes. Its row on the structural indexer of simdjson names
+`json_decode_index`, which plan 412 removed. The file is the owner's to correct.
+
+## Trials not to repeat without a new reason
+
+The plans list their own, from 431 on under "Not kept", before that in the text of the
+decision. These would be tempting again.
+
+| Trial | Why it lost |
+| --- | --- |
+| A block look at short things: strings of four bytes (432), names of XML (440) | The mask crosses from a vector to a general register before the next step can begin: +77 % and +17 to +44 % |
+| A choice without a branch where the next step waits for its result: the five names of references (440), every digit behind the point by words (436) | +20 to +37 %, in random order too. It pays where nothing waits for the choice, as in the end of a short string (432). The sign of a float has [both sides](#waiting-for-an-owner-decision) |
+| Everything inlined, or everything in functions (427, 439, 440) | 3 to 23 % slower either way. Decide for each function by measurement |
+| `memchr` behind the first sixteen bytes of a cell (439) | Texts of 20 to 45 bytes +46 % |
+| A larger slot of an arena in every frame (424) | Faster from 24 to 100 elements, but each frame with a block grows by 512 or 1,024 bytes. A slot only for functions on no cycle of calls would be another plan |
+| 128 bytes for the text of a builder, or storage for a named capacity (419) | 200 and 400 bytes slower; the finish then copies |
+| Room for the longest float before its text is known (427) | 3 to 5 % slower |
+| `BorrowState` shared until written (409) | Nearly every copy is written at once: 0.4 % |
+| Merge, builder read and task lock variants ([352](352-stable-merge-trials.md), [353](353-builder-read-address.md), [370](370-task-completion-lock.md)) | Noise, or slower in the caller |
+
+## Build and test
+
+Homebrew's Cargo comes first in `PATH` here and lays the target directory out in a way
+which the driver tests do not find. `rustup`'s `stable` is broken. Use 1.96.1:
+
+```bash
+export PATH=$HOME/.rustup/toolchains/1.96.1-aarch64-apple-darwin/bin:$PATH
+export BLAKE3_INCLUDE_DIR=$HOME/.local/align-blake3/include
+export LIBRARY_PATH=$HOME/.local/align-blake3/lib
+export MACOSX_DEPLOYMENT_TARGET=11.0
+scripts/cargo.sh build --release --locked -p align_runtime -p align_driver
+```
+
+`target/release/alignc` is then the compiler of the tree. The `alignc` in `PATH` is
+the released one. `alignc build main.align` writes `main` and has no `-o`. It refuses
+to link after an edit of the runtime until it is built again.
+
+For a change of the runtime, all of these. The three runs of its tests go one after the
+other, since they take ports from each other. Clippy may run beside them:
+
+```bash
+scripts/cargo.sh test --release --locked -p align_runtime --lib
+scripts/cargo.sh test --locked -p align_runtime --lib
+scripts/cargo.sh test --release --locked -p align_runtime --lib --features alloc-count  # 57 more tests
+CARGO_TARGET_DIR=target/clippy scripts/cargo.sh clippy --locked --workspace --lib --bins -- -D warnings
+scripts/lint-ratchet.sh
+```
+
+The driver tests link programs against more libraries:
+
+```bash
+export PATH=/opt/homebrew/opt/libpq/bin:$PATH
+export LIBRARY_PATH=$LIBRARY_PATH:/opt/homebrew/opt/openssl@3/lib:/opt/homebrew/lib:/opt/homebrew/opt/libpq/lib
+scripts/cargo.sh test --locked -p align_driver --test std_xml --test pkg_csv
+```
+
+`scripts/run-suite-binaries.sh` runs every test binary of the workspace, those of the runtime
+with `alloc-count`: 365 binaries, about 13 minutes here after the build. The nightly run does
+the same on x86-64 Linux. The gate of a pull request, `scripts/test-pr.sh`, has no test of the
+runtime and few of the driver, so a green pull request says nothing about them.
+
+For a change of the compiler also compare its verdicts over all consumer sources, with
+`consumers.sh` [below](#measure). This once found programs which `main` refused with "cannot
+certify" and no owner test covered.
+
+## Measure
+
+The programs and scripts of plans 405 to 440 are in
+`.git/align-measurements-405-440/` of the main worktree, with a `README.md`. They are
+not part of the repository, so another clone has to write its own from the tables of
+the plans. They set the environment above, and `ALIGNC_CACHE=off`. They work on the main worktree, or on another
+one with `ALIGN_REPO=/path/to/worktree`. Builds and results go to `$ALIGN_BENCH`, or to
+`align-bench` in the temporary directory. Remove `align-bench` when a plan is done, not
+the tools.
+
+```bash
+T=/Users/hiro/Projects/align/.git/align-measurements-405-440
+$T/bench.sh build before xml csv json-records    # the tree before the edit
+$T/bench.sh build after xml csv json-records     # the tree after it
+$T/bench.sh compare xml 5 before after           # ns of each case, best of 5, alternating
+$T/bench.sh profile xml w_svg                    # the hottest functions of one case
+```
+
+The sets are `xml`, `csv`, `json-floats`, `json-integers`, `json-number-kinds`,
+`json-records`, `json-keys`, `json-small-docs`, `json-doc`, `json-doc-large`,
+`json-strings-doc`, `json-strings-decode`, `json-strings-random`,
+`json-strings-escapes` and `json-encode-integers`. A new case is a function and a
+line of `main` in the program of its set, and a word in `names`.
+
+For a trial in the compiler:
+
+```bash
+$T/consumers.sh keep before                                       # the compiler of the tree, before the edit
+$T/consumers.sh keep after                                        # and after it
+$T/consumers.sh verdicts before after                             # check-per-unit of every consumer source
+$T/consumers.sh time ../align-llm/src/main.align 2 before after   # emit-obj of all units, user seconds, objects
+```
+
+- Build `before` first. Both versions must have the same program: after a new case
+  build both again.
+- Two builds of the same source differ by 1 to 2 % on an M1. Code which only moved
+  differs by up to 6 %, tight NEON loops by up to 10 %. A few cases have two speeds,
+  such as `p_tiny`. Take a result below that for nothing.
+- Time nothing while a build, a test or another agent's build is running.
+- For a runtime trial count allocations and look at the size of small inputs too.
+- Report medians or best of runs, small-input losses and code growth beside the gains.
+  Keep timing out of correctness tests.
+
+## Mutations
+
+Change one condition at a time and see whether a test finds it. This found more gaps
+in the owners than any other step.
+
+```bash
+$T/mutate.sh crate xml.rs $T/mutations/xml.py             # xml.rs or block_search.rs alone, 3 s each
+$T/mutate.sh tree WORKTREE csv.rs $T/mutations/csv.py csv # any other file of the runtime, 50 s each
+```
+
+The second form edits the file in a worktree of your own and puts it back. Make one
+with `git worktree add --detach WORKTREE HEAD`. It must have the change which is tested:
+commit first, or bring it over with `git diff HEAD -- crates | git -C WORKTREE apply`.
+A list is a Python file with `M = [(name, old text, new text), ...]` and `KNOWN`, the
+names which no test can find.
+There are lists for `xml.rs`, `block_search.rs`, `csv.rs`, `json_number.rs`,
+`json_string.rs`, `float_text.rs` and `lib.rs`. Each old text must be in the file once.
+
+## Sweep
+
+```bash
+$T/sweep.sh gone BASE                                        # names lost since BASE which a text still uses
+FEATURES=alloc-count $T/sweep.sh uncovered BASE align_runtime # added lines which no library test runs, 80 s
+$T/linux.sh test amd64                                       # runtime tests on Linux, arm64 or emulated amd64
+$T/linux.sh remove amd64                                     # its container
+```
+
+`BASE` is the commit before the plan or before the branch. A line which is not run is a
+question, not a defect: read it, and add a case where it decides something.
+
+## Pitfalls
+
+- Benchmark data without a pattern needs the high bits of the generator, `s / 65536 % k`.
+  The low bits of an LCG repeat, and the branch predictor learns them. Signs in every
+  second element are a pattern too.
+- A harness which times a writer into a local buffer has to read the buffer afterwards
+  with `black_box(&mut out)`, or the compiler removes the stores.
+- Splitting a small helper out of a hot loop can cost 13 % in a caller which was not
+  the target. Measure all sets which share a module.
+- `cargo test` takes one name filter before `--`. The rest go behind it.
+- `ALIGNC_CACHE=off` is for measurements only. With it two tests of `watch_build` fail.
+- The runtime does not build for x86-64 on this Mac itself, because of its C
+  dependencies. `linux.sh` builds and tests it in a container. Times from there say
+  nothing: two copies of the same code differed by -9 to +25 %.
+- A server test of the runtime which fails with status 53 has lost its port to another
+  run of the tests. Run it again alone.
+- Never run `cargo fmt`. The tree is not formatted with it, and it changes 170 files.
+- A long gate needs a session of its own with default signals:
+  `python3 -I $T/session.py LOG DIRECTORY COMMAND...`. Under `nohup` or `&` the tests
+  of the signal owners fail.
+- The build and test of the whole workspace needs 25 to 60 GB in `target`, and again as
+  much in another worktree. Look at `df -h` before it. `target/debug/incremental` can be
+  deleted when no build runs.
+- `alloc-count` runs print panics of `scoped_output_frees_or_transfers_once`. They are
+  part of that test.
+- Tests which crash on purpose leave macOS crash reports and sometimes probe children.
+
+## Review and publish
+
+One independent reader inspects each plan, without building. Its findings are fixed in
+one commit. The message names the reviewed commit and has a ledger of finding and fix.
+
+`scripts/pre-pr.sh` stops when three or more commits after the first of a branch have a
+subject which begins with `fix`, unless a commit which changes a document under
+`docs/impl` has the trailer `Closure-Matrix-Reopened: <axis>`. A branch with one fix
+commit for each plan reaches that after three plans. Tell the owner when a branch has two:
+it can still be published as it is. After that, do what the rule asks for before the
+publication: name the class which the reviews keep finding, close it over the whole diff at
+once, and commit that with the trailer. This batch had 33 such commits and did the second.
+Its class and matrix are [above](#cells-which-every-plan-closes).
+
+A batch is published only when the owner asks for it. In this order:
+
+1. `scripts/run-suite-binaries.sh` on the last commit which changes code, and
+   `scripts/db-verify-local.sh` with Docker if `apps/db` or a `pkg_db_*` test has changed.
+2. A worktree of your own with a branch of its own at that commit, `git worktree add -b
+   NAME DIR HEAD`. The main worktree is never clean, because of the owner's reference list.
+   All steps below run in the new one.
+3. A review log in `.git/` of the main worktree. `scripts/new-review-log.sh` writes the
+   frame. `ALIGN_REVIEW_HEAD` is the last commit which was reviewed, not the last one:
+   behind it is the commit with the fixes. The text says which commits each reader had.
+   Every commit has to be in one of them. The verdict is `FINDINGS`.
+4. `scripts/pre-pr.sh --reviewer ID --review-log FILE --findings-fixed -- OWNER COMMAND`,
+   in a session of its own (see [Pitfalls](#pitfalls)).
+5. `git push -u origin NAME`, then `scripts/open-pr.sh --title TITLE --body-file FILE`,
+   which opens a draft. `gh pr create` is not allowed.
+6. `gh workflow run nightly.yml --ref NAME`. This is the only run of the runtime and of
+   most driver tests on x86-64 before the merge.
+7. When all checks have passed, mark it ready and merge it with a merge commit.
+
+## Defects found and not fixed
+
+They were there before the plans, or lie outside of them. Do not mix them into an
+optimization. Each needs a change of its own with its own test, when the owner wants it.
+
+- `rows.to_soa()` on a `slice<Struct>` passes `alignc check`, and then fails in
+  `alignc build` with "passed checking but failed HIR validation at the MIR boundary",
+  rejected by `body_only_metadata_is_valid`:
+
+```align
+P { x: i64, y: i64 }
+
+fn total(rows: slice<P>) -> i64 {
+  arena {
+    s := rows.to_soa()
+    return s.x.sum()
+  }
+}
+```
+
+- `json.decode` takes `-0` for a field of `u8`, `u16` and `u32`, and refuses it for
+  `u64`.
+- A CSV header with more than 1,024 columns and an empty or repeated name among the
+  first 1,024 is refused as `LimitExceeded`. Step 5 of the validation order in
+  [`pkg-design/csv.md`](pkg-design/csv.md) says that the earlier name error wins.
+- `align_rt_builder_init_stack` is declared with `captures(none)` for its arena, but
+  the header which it writes keeps that pointer. No wrong code was seen.
+- `fs_read_tests::fifo_readers_complete_after_one_writer_closes` fails about once in 25
+  runs on macOS. `c_layout_raw_fields::fixed_numeric_fields_cross_c_storage_and_values`
+  can pass its deadline when the machine is busy.
+- `cargo doc` with `-D warnings --document-private-items` has errors for links to
+  private items.
+
+## Waiting for an owner decision
+
+- **Replay at the MIR boundary.** It repeats the move and escape analysis of HIR which
+  the checker has just made (`checked_hir_body_facts_are_valid`), about 45 % of the
+  analysis time of large units. The [validation ledger](19-hir-validation-ledger.md)
+  requires it, so skipping it changes the safety strategy. Proposal: a certificate type
+  which only the checker can build lets release builds skip the replay of unmodified
+  HIR. Debug and test builds always replay.
+- **Runtime tests on ARM64.** No workflow runs the library tests of `align_runtime` on
+  AArch64, apart from the filters of `scripts/test-process-native.sh` and
+  `scripts/test-client-admission.sh`. The nightly suite is x86-64. The NEON forms in
+  `lib.rs`, `block_search.rs`, `json_string.rs`, `str_find_any.rs`, `str_split.rs` and
+  `float_text.rs` are therefore tested on Apple silicon only, or by hand with `linux.sh`.
+  Proposal: the ARM64 leg, which has built the test binary already, runs
+  `scripts/cargo.sh test -p align_runtime --lib --locked` whole. It takes seven seconds
+  here. A workflow step can only be proved on the runner.
+- **x86-64 forms.** The float block of plan 425 and the escapes in place of plans 429
+  and 430 exist for AArch64 only, against the rule that hand-written vector code ships
+  for both. The other targets keep their former writers, two to three times slower for
+  floats. SSE2 steps are known (Zmij has them), but they need a measurement on a real
+  x86-64 machine.
+- **The sign of a float.** Reading it by a branch is 0.3 to 2.5 ns faster where signs
+  have a pattern and 0.5 to 2 ns slower where they have none (plan 435). The branch
+  was kept. Embeddings are the case which would gain from the other choice.
+- **One review commit for each plan.** Either smaller branches, or a rule which counts
+  fix commits for each plan instead of each branch.
+
+## Results of plans 374 to 440
+
+The times of a row compare with the tree before it, in one session.
 
 | Plan | What changed | Main result, Apple M1 |
 | --- | --- | --- |
-| 374 to 382 | Compiler: local index arrays, builder headers, small tagged values, block copies, shared producer checks, dominator tree, numbered solver | `prompt_verifier_smoke` of align-llm compiles in 65.7 s instead of 211.4 s |
+| 374 to 382 | Compiler: local index arrays, builder headers, small tagged values, block copies, shared producer checks, dominator tree, numbered solver | `prompt_verifier_smoke` of align-llm compiles in 65.7 s instead of 211.4 s (379) |
 | 383 to 399 | Runtime and packages: HTML, XML calls, NFC, CSV, SSE, WebSocket, KV, multipart, DB rows, OpenSSL lookup, builders, arenas, JWT, S3 | in each document |
-| 400 to 404 | Compiler: table hash, loop walks, parameter transport, aggregate copies, escape facts | align-llm, all units, 72.2 s before 401 and 40.5 s after 408 |
+| 400 to 404 | Compiler: table hash, loop walks, parameter transport, aggregate copies, escape facts | align-llm, all units, 72.2 s before 401 and 40.5 s after 408, over several sessions |
 | [405](405-settled-move-walks.md) | Move diagnostics come from the settled walks | compile of align-llm 51.1 to 46.7 s |
 | [406](406-decided-drop-guards.md) | Decided drop guards leave no blocks | `dev` compile 22.9 to 22.3 s |
 | [407](407-shared-transport-answers.md) | The answers about aggregate transport are shared | 42.6 to 41.1 s |
@@ -67,449 +543,3 @@ findings were fixed in the commit after it. All plans below were kept.
 | [438](438-json-rows-by-whole-keys.md) | JSON rows compare whole keys with the row before | three integers 45.2 to 31.3 ns |
 | [439](439-csv-cells-in-place.md) | CSV cells are read in place | 2,000 rows of four types 171 to 88 µs |
 | [440](440-xml-by-the-document.md) | XML by the document and by blocks | walk of a 229 KB listing 1,858 to 459 µs |
-
-## Prompt to start the next session
-
-> Resume the optimization loop in docs/impl/optimization-loop-handoff.md.
-> Read the repository instructions, establish the current baseline, and
-> start with the first still-relevant candidate. Work through the entire
-> loop in this session. After every accepted change or rejected trial,
-> immediately choose again, and follow the rule on reading the sources. Continue
-> until I stop you or no recommendation remains supported by evidence.
-> Review and commit locally on one branch. Leave publication to an explicit
-> request. Report progress in Japanese and write repository text in English.
-
-## Leave alone
-
-These belong to the owner or to other work. Do not commit, revert, stash or
-delete them.
-
-- `docs/impl/optimization-references.md` has an uncommitted rewrite by the owner
-  in the main worktree. Read the file as it is there. Stage explicit paths only,
-  and use no `git add -A`, `git stash`, `git checkout .` or `git reset --hard`.
-- The worktrees `align-hir-view-authority`, `align-http-stream-base`,
-  `align-nightly-borrow` and `align-product-process` beside this repository.
-- The stashes `sync-backup-20261025-before-pull` and `parked K1 plan 61; do not
-  resume without user authorization`.
-- Docker containers which the session did not start itself. `bcon-nix` belongs
-  to another project, which starts and removes it.
-- The consumers `../align-llm`, `../align-voice`, `../align-media`,
-  `../align-pipeline` and `../align-edit` are read only. Pull them with
-  `git pull --ff-only` before a survey if their trees are clean.
-
-## Begin a session
-
-1. Read `CLAUDE.md`, `HANDOFF.md`, the plans near the candidate and
-   `.claude/skills/align-self-review/SKILL.md` with its `FINDINGS.md`. Follow
-   them where they have changed since this file was written. Read the applicable
-   specification before inferring semantics from generated code.
-2. Inspect the tree. Look for work left in the middle of a trial.
-
-```bash
-git status --short --branch
-git worktree list
-git log -10 --oneline --decorate
-git diff --stat
-df -h .
-```
-
-3. If the last batch is merged, begin a new branch from `origin/main`. The
-   uncommitted reference list does not hinder `git switch -c NAME origin/main`
-   unless that file has changed there. Work on one branch until it is published.
-4. Read `docs/align-requests.md` under each of `../align-llm`, `../align-media`
-   and `../align-voice`, and look at real call sites where they matter.
-
-## Execute this loop directly in the active session
-
-1. **Return to the sources.** Choosing by measurement alone is fine until
-   one of the [source-reading triggers](#when-reading-the-sources-is-required)
-   applies. Then reopen
-   [optimization-references.md](optimization-references.md) before choosing.
-   Inspect the actual upstream implementation, its guards and tests. Record
-   a version or commit and source link. Check the corresponding Align code
-   and recent decisions with `rg` and `git log -S`. A popular project or
-   an old priority in the index is only a lead. Check licensing before
-   reusing any code.
-2. **Find a concrete cost.** Start from ordinary generated programs and
-   existing library calls. Prioritize avoidable allocation, peak live bytes,
-   copies, data locality, safe alignment, SIMD opportunities, closure and
-   parallel overhead, startup and linked size. Compiler cost also counts.
-   Locate the responsible MIR, optimized LLVM IR, object, or runtime call.
-   Choose the best remaining opportunity yourself. State the hypothesis,
-   baseline, expected benefit, plausible alternatives and stop criteria.
-   Do not introduce an API solely to make a benchmark win.
-3. **Make the trial falsifiable.** Pick the narrow regression owner and
-   include a control which must retain the old path. Follow the repository
-   matrix and independent boundary review rules before changing ownership,
-   cleanup, FFI, ABI, IR or multiple layers. Preserve the locked language
-   rules, in particular evaluation order, IEEE results, checked failures,
-   explicit allocation, purity and cleanup. Keep semantic decisions in MIR.
-4. **Try each defensible variant.** Hold the inputs and unrelated layers
-   fixed. Keep each diff separable. Verify correctness first. Measure the
-   isolated operation and its enclosing workload. A smaller helper can be
-   slower in the caller.
-5. **Decide.** Keep only a reproducible benefit with acceptable costs.
-   Reject wrong results, unproved preconditions, noise-only wins, displaced
-   work and disproportionate regressions. Restore only your trial's hunks on
-   rejection. Save decisive negative evidence and the condition for a retry.
-6. **Close the iteration.** Go through the
-   [cells which every plan closes](#cells-which-every-plan-closes), run the
-   self-review gates, the owning tests and the mutations, and commit explicit
-   paths in English. Then have one fresh independent reader inspect the commit
-   without building. Fix all valid findings in one commit with a ledger of
-   finding and fix, and retest the affected slice. Mind the
-   [limit of three such commits](#review-and-publish) for a branch.
-7. **Go straight back to step 1**, including after a rejection. A commit,
-   progress message, exhausted shortlist or context rollover is not a stop
-   signal. Give concise progress updates during work. Stop when the owner asks
-   or after a fresh source and workload pass leaves no defensible
-   recommendation. Never treat an incomplete test or review as a pass.
-
-Each iteration ends locally. Only a separate owner instruction authorizes
-pushing, updating a pull request or merging. No release or Homebrew change is
-implied.
-
-### Cells which every plan closes
-
-The branch of plans 374 to 440 has 32 commits of fixes, nearly all after a review. A few change
-working code: a walk over types without a size (`83cebb73`), chunk framing which arrives in parts at
-the work limit (`f188a551`), an array whose storage a sort keeps (`f4b24337`), a copy which reads the
-original of its slot (`09a161f2`), loops whose shape was changed (`6ba10f33`). Nearly all other
-findings are one class, **what a replaced form leaves behind**: a text which still describes it, an
-owner which no longer reaches the decision, a target which kept it, an input which it served better.
-Close these cells before the review, not in it:
-
-| Cell | Question | How |
-| --- | --- | --- |
-| Other texts | Which plan, design document with its `ja` mirror, roadmap, ledger or comment names or describes what is gone? | `sweep.sh gone BASE`, then search for the words which describe the old way. An old plan keeps its history and gets a line "**Current ...:** plan N" at its head |
-| The plan itself | Does every rule, limit, count and time hold for the code as committed, after the last fix too? | Read the rule table beside the code. Take a table of times from one run of the final build |
-| Reach of the owners | Does a test run each branch, width, sign, length, place in a block, limit and refusal of the change? | `sweep.sh uncovered`, then the mutations |
-| Features | Does the only owner need `alloc-count`, which no gate turns on? | A default test holds the values. The plan names the other |
-| Other targets | Has each form for one architecture a counterpart or a stated reason, and a test beside the plain form? | The table below, and a Linux container |
-| The slowest input | What became slower: the smallest, the longest, quoted, escaped, signed, refused, the first of a kind? | A case in the set for each. The way which was left is the first candidate |
-| Refusals and storage | In which order are errors and limits found, what is published, what is freed, what does a growth or a bounded builder do? | Owner tests which count allocations |
-| Shared helpers | Who else calls what was moved or changed? | `rg`, and compare the sets of all callers |
-| Programs | Does a compiler change keep every verdict, diagnostic and object of the consumers? | `check-per-unit` and `emit-obj` over their sources, before and after |
-
-**The whole batch, 1710f33c to its end.** These passes ran over the complete diff once more, after
-the reviews of the single plans:
-
-- `sweep.sh gone` finds 208 names which the code has lost. Seven documents still gave them as
-  current and are corrected. What it still lists has a note at its head, tells what was there
-  before, or is a dated record, except for one row of the owner's reference list.
-- `sweep.sh uncovered` with `alloc-count` leaves about 170 of 6,650 added lines of the runtime, and
-  none which decides anything: functions which run at compile time, sizes which no allocation can
-  have, descriptors which no compiler output has, failures of OpenSSL and children which abort.
-  It found two cells without an owner, which have one now: a body limit inside of a line of events
-  (387) and a field name which does not fit into a bounded builder (422).
-- The same for the compiler, by the library tests of its crates and 17 suites of the driver, leaves
-  50 added lines: tables which are made with another hash, and refusals of malformed input.
-- `linux.sh test` runs the library tests of the runtime on ARM64 and on emulated x86-64. All pass,
-  but for eight which the emulator cannot run.
-
-| Code for one architecture | Plan | AArch64 | x86-64 | Any other | Owner, which compares with a plain form |
-| --- | --- | --- | --- | --- | --- |
-| `equal_bytes` in `str_split.rs` | 409 | NEON | SSE2 | bytes | `block_masks_name_exactly_the_equal_bytes` |
-| `marks` in `block_search.rs` | 439, 440 | NEON | SSE2 | bytes | `block_looks_find_the_first_needle` |
-| `json_special_lanes` in `json_string.rs` | 431, 432 | NEON | SSE2 | bytes | `json_short_run_ends_at_the_first_special`, `json_specials_follow_one_another` |
-| The digits of a float in `float_text.rs` | 425 | one block | the writer of plan 411 | as x86-64 | `float_text_agrees_with_the_standard_formatter` runs both |
-| JSON escapes, `json_body_in_place` in `lib.rs` | 429, 430 | in place | AVX2 or SSE2 after a look; a short text without escapes in place | bytes | `write_json_str_all_paths_match_byte_by_byte_oracle`, `json_string_is_escaped_where_it_stays`, `json_scalar_array_is_a_loop_over_single_values` |
-
-All other plans of the runtime work on words and tables, the same for every target. No form of
-x86-64 was timed.
-
-### When reading the sources is required
-
-Owner rule, in force for the whole loop. Before choosing the next candidate,
-return to [optimization-references.md](optimization-references.md) and read the
-actual source of the relevant projects when any of these holds:
-
-- two accepted improvements in a row gained less than 3 % on their target
-  measurement;
-- two trials in a row were rejected;
-- the profile no longer shows a clear cause with a share of 10 % or more;
-- the conclusion "no recommendation remains" is about to be drawn.
-
-Every rejected trial counts, also one which reworks the same plan. Write into the
-plan document a link pinned to a version or commit, how Align differs, and
-whether a trial is worthwhile. Do not merely imitate the source. Measurement
-still decides what is kept. Check the four conditions at the end of every
-iteration, after a context rollover as well.
-
-**State: the second condition holds.** The sources were last read for plan 440
-(pugixml, quick-xml and roxmltree, linked there). The last three trials after that
-reading were rejected: a whole reference of XML inlined, one function for the
-numbers of both bases, and the mark of a word in a function of its own. Read the
-sources of the next area before choosing plan 441.
-
-## Next candidates
-
-None of these has been tried. Measure the cost again before a trial. The sizes are
-estimates from profiles of the last plans.
-
-| Candidate | Where | Evidence |
-| --- | --- | --- |
-| Rows of `json.scan` compare whole keys too | `align_rt_json_scan_next` calls `parse_object`, which keeps no keys from the row before | Rows of an array gained 25 to 35 % from this in plan 438 |
-| The width of a field is checked once for an array, not for every row | `field_width` in the readers of rows and of numbers | A few checks for each value of a row of about 31 ns |
-| Columns of `pkg.csv` without zeroing | `align_rt_csv_decode_soa_v1` takes them from `alloc_zeroed` and writes every value | About 2 % of a table of integers |
-| A JSON string with escapes read once, into the free space of the arena | `json_long_string` finds the end, `json_unescape_to` reads it again | Plan 431; a string with an escape costs 2 to 4 times one without |
-| The first block of an arena which outgrows its frame | `alloc_in_new_block`, plans 395 and 424 | About 50 ns for `malloc` and `free` of a small document |
-| Integers of mixed sizes written without a class for each size | `write_decimal_words`, set `json-encode-integers` | Random lengths are mispredicted; the reader had the same cost before plan 434 |
-| A name and an integer of a record in one reservation | `json_encode_object` | Two checks of the room for each field |
-| Clean blocks of a long JSON string four at a time | `first_json_special` | 950 bytes take 43 to 58 ns |
-| A table of powers for `f32` | `scaling` in `float_text.rs`, plan 426 | 0.3 to 0.6 ns for each `f32`, for 2 KB |
-| `parse_decimal_i64` by words | `json.doc` and the text to integer calls | One byte at a time |
-| A string which does not leave its function in the frame | MIR and `align_codegen_llvm` | About 13 ns for its allocation and release |
-| Adjacent implicit `Stmt::TgWait` and `Stmt::TgEnd` | Five places in `crates/align_mir/src/lib.rs` | `align_rt_tg_end` joins already. Keep `Rvalue::TgWaitResult`, fallibility, cleanup and panic order |
-| A vector for each drain of several tasks | `TgEntries::claim` | Unmeasured |
-| Compile time | `infer_return_provenance`, `EscapeCheck::solve_flow` | The largest parts left in align-llm besides the replay below |
-
-Not looked at yet: percent encoding, `from_utf8`, `rng` shuffling, time formats,
-regular expressions, `group_by` and dictionaries, HTTP header lookup, the start of
-gzip, BLAKE3 and the copy loops of `pkg.db`. `http_serialize_core` was looked at and
-reserves its exact size already. What is left of an XML walk is `next` and the
-allocation of each owned result.
-
-The list "What to try next" in the reference file is done: commit `3b9c1a11` made
-those changes. Its row on the structural indexer of simdjson names
-`json_decode_index`, which plan 412 removed. The file is the owner's to correct.
-
-## Trials not to repeat without a new reason
-
-Every plan lists its own under "Not kept". These would be tempting again.
-
-| Trial | Why it lost |
-| --- | --- |
-| A block look at short things: strings of four bytes (432), names of XML (440) | The mask crosses from a vector to a general register before the next step can begin: +77 % and +17 to +44 % |
-| A choice without a branch where the next step waits for its result: the sign of a float (435), the five names of references (440), digits behind the point by words (436) | Slower also in random order, up to +37 %. It pays where nothing waits for the choice, as in the end of a short string (432) |
-| Everything inlined, or everything in functions (427, 439, 440) | 3 to 23 % slower either way. Decide for each function by measurement |
-| `memchr` behind the first sixteen bytes of a cell (439) | Texts of 20 to 45 bytes +46 % |
-| A larger slot of an arena in every frame (424) | Faster from 24 to 100 elements, but each frame with a block grows by 512 or 1,024 bytes. A slot only for functions on no cycle of calls would be another plan |
-| 128 bytes for the text of a builder, or storage for a named capacity (419) | 200 and 400 bytes slower; the finish then copies |
-| Room for the longest float before its text is known (427) | 3 to 5 % slower |
-| `BorrowState` shared until written (409) | Nearly every copy is written at once: 0.4 % |
-| Merge, builder read and task lock variants ([352](352-stable-merge-trials.md), [353](353-builder-read-address.md), [370](370-task-completion-lock.md)) | Noise, or slower in the caller |
-
-## Build and test
-
-Homebrew's Cargo comes first in `PATH` here and lays the target directory out in a way
-which the driver tests do not find. `rustup`'s `stable` is broken. Use 1.96.1:
-
-```bash
-export PATH=$HOME/.rustup/toolchains/1.96.1-aarch64-apple-darwin/bin:$PATH
-export BLAKE3_INCLUDE_DIR=$HOME/.local/align-blake3/include
-export LIBRARY_PATH=$HOME/.local/align-blake3/lib
-export ALIGNC_CACHE=off MACOSX_DEPLOYMENT_TARGET=11.0
-scripts/cargo.sh build --release --locked -p align_runtime -p align_driver
-```
-
-`target/release/alignc` is then the compiler of the tree. The `alignc` in `PATH` is
-the released one. `alignc build main.align` writes `main` and has no `-o`. It refuses
-to link after an edit of the runtime until it is built again.
-
-For a change of the runtime, all of these, in parts at the same time where the machine
-allows:
-
-```bash
-scripts/cargo.sh test --release --locked -p align_runtime --lib
-scripts/cargo.sh test --locked -p align_runtime --lib
-scripts/cargo.sh test --release --locked -p align_runtime --lib --features alloc-count
-CARGO_TARGET_DIR=target/clippy scripts/cargo.sh clippy --locked --workspace --lib --bins -- -D warnings
-scripts/lint-ratchet.sh
-```
-
-The driver tests link programs against more libraries:
-
-```bash
-export PATH=/opt/homebrew/opt/libpq/bin:$PATH
-export LIBRARY_PATH=$LIBRARY_PATH:/opt/homebrew/opt/openssl@3/lib:/opt/homebrew/lib:/opt/homebrew/opt/libpq/lib
-scripts/cargo.sh test --locked -p align_driver --test std_xml --test pkg_csv
-```
-
-`scripts/run-suite-binaries.sh` runs every test binary of the workspace: 365 binaries, about
-13 minutes here after the build.
-For a change of the compiler also run `check-per-unit` over all consumer sources with
-the old and the new compiler and compare exit codes and diagnostics. This once found
-programs which `main` refused with "cannot certify" and no owner test covered.
-
-## Measure
-
-The programs and scripts of plans 405 to 440 are in
-`.git/align-measurements-405-440/` of the main worktree, with a `README.md`. They are
-not part of the repository, so another clone has to write its own from the tables of
-the plans. They find the repository from their own place, set the environment above
-and keep results in `$ALIGN_BENCH` or in `align-bench` of the temporary directory. Remove
-that directory when a plan is done.
-
-```bash
-T=.git/align-measurements-405-440
-$T/bench.sh build before xml csv json-records    # the tree before the edit
-$T/bench.sh build after xml csv json-records     # the tree after it
-$T/bench.sh compare xml 5 before after           # ns of each case, best of 5, alternating
-$T/bench.sh profile xml w_svg                    # the hottest functions of one case
-```
-
-`ALIGN_REPO=/path/to/worktree` builds another tree. The sets are `xml`, `csv`,
-`json-floats`, `json-integers`, `json-number-kinds`, `json-records`, `json-keys`,
-`json-small-docs`, `json-doc`, `json-doc-large`, `json-strings-doc`,
-`json-strings-decode`, `json-strings-random`, `json-strings-escapes` and
-`json-encode-integers`. A new case is a function and a line of `main` in the
-program of its set, and a word in `names`.
-
-- Build `before` first. Both versions must have the same program: after a new case
-  build both again.
-- Two builds of the same source differ by 1 to 2 % on an M1. Code which only moved
-  differs by up to 6 %, tight NEON loops by up to 10 %. A few cases have two speeds,
-  such as `p_tiny`. Take a result below that for nothing.
-- Time nothing while a build, a test or another agent's build is running.
-- For a compiler trial compare `emit-obj` of the consumers in user seconds, objects
-  and diagnostics as well. For a runtime trial count allocations and look at the size
-  of small inputs too.
-- Report medians or best of runs, small-input losses and code growth beside the gains.
-  Keep timing out of correctness tests.
-
-## Mutations
-
-Change one condition at a time and see whether a test finds it. This found more gaps
-in the owners than any other step.
-
-```bash
-$T/mutate.sh crate xml.rs $T/mutations/xml.py             # xml.rs or block_search.rs alone, 3 s each
-$T/mutate.sh tree WORKTREE csv.rs $T/mutations/csv.py csv # any other file of the runtime, 50 s each
-```
-
-The second form edits the file in a worktree of your own and puts it back. Make one
-with `git worktree add --detach DIR HEAD`. A list is a Python file with
-`M = [(name, old text, new text), ...]` and `KNOWN`, the names which no test can find.
-There are lists for `xml.rs`, `block_search.rs`, `csv.rs`, `json_number.rs`,
-`json_string.rs`, `float_text.rs` and `lib.rs`. Each old text must be in the file once.
-
-## Sweep
-
-```bash
-$T/sweep.sh gone BASE                                        # names lost since BASE which a text still uses
-FEATURES=alloc-count $T/sweep.sh uncovered BASE align_runtime # added lines which no library test runs, 80 s
-$T/linux.sh test amd64                                       # runtime tests on Linux, arm64 or emulated amd64
-$T/linux.sh remove amd64                                     # its container
-```
-
-`BASE` is the commit before the plan or before the branch. A line which is not run is a
-question, not a defect: read it, and add a case where it decides something.
-
-## Pitfalls
-
-- Benchmark data without a pattern needs the high bits of the generator, `s / 65536 % k`.
-  The low bits of an LCG repeat, and the branch predictor learns them. Signs in every
-  second element are a pattern too.
-- A harness which times a writer into a local buffer has to read the buffer afterwards
-  with `black_box(&mut out)`, or the compiler removes the stores.
-- Splitting a small helper out of a hot loop can cost 13 % in a caller which was not
-  the target. Measure all sets which share a module.
-- `cargo test` takes one name filter before `--`. The rest go behind it.
-- The runtime does not build for x86-64 on this Mac itself, because of its C
-  dependencies. `linux.sh` builds and tests it in a container. Times from there say
-  nothing: two copies of the same code differed by -9 to +25 %.
-- Two runs of the runtime tests at the same time can take a port from each other. A
-  server test then fails with status 53. Run it again alone.
-- Never run `cargo fmt`. The tree is not formatted with it, and it changes 170 files.
-- A long gate needs a session of its own with default signals:
-  `python3 -I $T/session.py LOG DIRECTORY COMMAND...`. Under `nohup` or `&` the tests
-  of the signal owners fail.
-- The build and test of the whole workspace needs 25 to 60 GB in `target`, and again as
-  much in another worktree. Look at `df -h` before it. `target/debug/incremental` can be
-  deleted when no build runs.
-- `alloc-count` runs print panics of `scoped_output_frees_or_transfers_once`. They are
-  part of that test.
-- Tests which crash on purpose leave macOS crash reports and sometimes probe children.
-
-## Review and publish
-
-One independent reader inspects each plan, without building. Its findings are fixed in
-one commit whose message has a ledger of finding and fix. Record the reviewed commit and
-the verdict.
-
-`scripts/pre-pr.sh` stops when three or more commits after the first of a branch have a
-subject which begins with `fix`, unless a commit which changes a document under
-`docs/impl` has the trailer `Closure-Matrix-Reopened: <axis>`. A branch with one fix
-commit for each plan reaches that after three plans. So publish after one or two
-plans, or do what the rule asks for: name the class which the reviews keep finding,
-close it over the whole diff at once, and commit that with the trailer. This batch had 32
-of them and did the second. Its class and matrix are
-[above](#cells-which-every-plan-closes).
-
-A batch is published only when the owner asks for it.
-
-1. The whole suite, `scripts/run-suite-binaries.sh`, on the last commit which changes
-   code. `scripts/db-verify-local.sh` with Docker if `apps/db` or a `pkg_db_*` test
-   has changed.
-2. The main worktree is never clean, because of the owner's reference list. Make a
-   branch in a worktree of your own and work from there.
-3. `scripts/new-review-log.sh` writes the frame of the review log. Its verdict must be
-   true for the whole range. Then
-   `scripts/pre-pr.sh --reviewer ID --review-log FILE --findings-fixed -- OWNER COMMAND`
-   on the final commit, in a session of its own.
-4. Push, then `scripts/open-pr.sh --title TITLE --body-file FILE`. It opens a draft.
-   `gh pr create` is not allowed. After CI has passed, mark it ready and merge it with
-   a merge commit.
-
-## Defects found and not fixed
-
-They were there before the plans, or lie outside of them.
-
-- `rows.to_soa()` on a `slice<Struct>` passes `alignc check`, and then fails in
-  `alignc build` with "passed checking but failed HIR validation at the MIR boundary",
-  rejected by `body_only_metadata_is_valid`:
-
-```align
-P { x: i64, y: i64 }
-
-fn total(rows: slice<P>) -> i64 {
-  arena {
-    s := rows.to_soa()
-    return s.x.sum()
-  }
-}
-```
-
-- `json.decode` takes `-0` for a field of `u8`, `u16` and `u32`, and refuses it for
-  `u64`.
-- A CSV header with more than 1,024 columns and an empty or repeated name among the
-  first 1,024 is refused as `LimitExceeded`. Step 5 of the validation order in
-  [`pkg-design/csv.md`](pkg-design/csv.md) says that the earlier name error wins.
-- `align_rt_builder_init_stack` is declared with `captures(none)` for its arena, but
-  the header which it writes keeps that pointer. No wrong code was seen.
-- `fs_read_tests::fifo_readers_complete_after_one_writer_closes` fails about once in 25
-  runs on macOS. `c_layout_raw_fields::fixed_numeric_fields_cross_c_storage_and_values`
-  can pass its deadline when the machine is busy.
-- 57 library tests of the runtime need the feature `alloc-count`, and no gate turns it
-  on. Among them are the only owners of what a refused JSON record frees.
-- `cargo doc` with `-D warnings --document-private-items` has errors for links to
-  private items.
-- The message of `d60e4bf2` has wrong numbers for two lists. `a86d2c13` corrects them.
-
-## Waiting for an owner decision
-
-- **Replay at the MIR boundary.** It repeats the move and escape analysis of HIR which
-  the checker has just made (`checked_hir_body_facts_are_valid`), about 45 % of the
-  analysis time of large units. The [validation ledger](19-hir-validation-ledger.md)
-  requires it, so skipping it changes the safety strategy. Proposal: a certificate type
-  which only the checker can build lets release builds skip the replay of unmodified
-  HIR. Debug and test builds always replay.
-- **Runtime tests on ARM64.** No workflow runs the library tests of `align_runtime` on
-  AArch64, apart from the filters of `scripts/test-process-native.sh` and
-  `scripts/test-client-admission.sh`. The nightly suite is x86-64. The NEON forms in
-  `lib.rs`, `block_search.rs`, `json_string.rs`, `str_find_any.rs`, `str_split.rs` and
-  `float_text.rs` are therefore tested on Apple silicon only, or by hand in a container.
-  Proposal: the ARM64 leg, which has built the test binary already, runs
-  `scripts/cargo.sh test -p align_runtime --lib --locked` whole. It takes seven seconds
-  here. A workflow step can only be proved on the runner.
-- **x86-64 forms.** The float block of plan 425 and the escapes in place of plans 429
-  and 430 exist for AArch64 only, against the rule that hand-written vector code ships
-  for both. The other targets keep their former writers, two to three times slower for
-  floats. SSE2 steps are known (Zmij has them), but they need a measurement on a real
-  x86-64 machine.
-- **The sign of a float.** Reading it by a branch is 0.3 to 2.5 ns faster where signs
-  have a pattern and 0.5 to 2 ns slower where they have none (plan 435). The branch
-  was kept. Embeddings are the case which would gain from the other choice.
-- **One review commit for each plan.** Either smaller branches, or a rule which counts
-  fix commits for each plan instead of each branch.

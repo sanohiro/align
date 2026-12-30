@@ -1101,7 +1101,9 @@ class AggregateCopies {
 
   // Every use of the slot of a call result, but the load and one lifetime end,
   // comes before the load in its block. A path to another use then passes the
-  // load again, so the slot keeps its value for every store.
+  // load again, so the slot keeps its value for every store. Uses are followed
+  // through field addresses only: any other pointer made from the slot could
+  // write to it later.
   static IntrinsicInst *singleResultEnd(LoadInst &Load) {
     auto *Slot = dyn_cast<AllocaInst>(Load.getPointerOperand());
     if (!Slot) return nullptr;
@@ -1114,6 +1116,7 @@ class AggregateCopies {
         if (Use->getParent() != Load.getParent()) return nullptr;
         if (Use->comesBefore(&Load)) {
           if (isa<GetElementPtrInst>(Use)) Pointers.push_back(Use);
+          else if (Use->getType()->isPtrOrPtrVectorTy()) return nullptr;
           continue;
         }
         auto *Marker = dyn_cast<IntrinsicInst>(Use);

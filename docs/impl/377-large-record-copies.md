@@ -20,7 +20,8 @@ pair with a block copy at the store. Take it only when:
 [Plan 378](378-large-result-exits.md) relaxes the last two for private slots,
 including one lifetime end, and looks through cleanup pairs.
 [Plan 403](403-aggregate-copy-memory-proof.md) replaces both rules by LLVM's own
-memory analysis.
+memory analysis, and takes a load with several stores and with extractions of
+small fields.
 
 Emit `memcpy` when the source or the destination is a whole local slot of the
 copied type, because the other side is then the same slot or a disjoint one.
@@ -30,7 +31,7 @@ Otherwise emit `memmove`: a load and store pair may overlap.
 
 | Boundary | Rule and owner |
 | --- | --- |
-| Value semantics | The copy reads the source at the store. Any write between, any call that may write or not return, and any restart of the source slot refuses. Owners `large_aggregate_copies_become_block_copies_only_when_the_source_is_unchanged` and `struct_by_value::long_records_keep_value_semantics`, on both sides of the size limit. |
+| Value semantics | The copy reads the source at the store. Any write to the source between, any call that may write it, and any restart of the source slot refuses. Owners `large_aggregate_copies_become_block_copies_only_when_the_source_is_unchanged` and `struct_by_value::long_records_keep_value_semantics`, on both sides of the size limit. |
 | Result transport | Transport keeps the [Plan 67](67-caller-result-placement-plan.md) proof and the separate result storage. This rule may then copy that storage to a destination as a block, and LLVM may forward it under its own alias proof. Owner `target_mismatch_and_nonlocal_materialization_do_not_guess`. |
 | Ownership and control | No change to MIR, moves, nulling, Drop, evaluation order, layout or ABI. |
 | Refusal | An unmatched pair keeps its load and store. |

@@ -33,5 +33,5 @@ order, user time. Objects and diagnostics are identical.
 
 The gain is smaller than the sampled share, and only very large functions show
 it. Memory no longer grows with the square of the block count. The worst case
-for time still does, but the walk ends at once when it reaches the entry, as
-it does for a shared error exit.
+for time still does: a loop which `n` blocks leave takes about `n²/2` steps. A
+walk which reaches the entry ends there.

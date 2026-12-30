@@ -942,6 +942,13 @@ next:
   %v = load %Big, ptr %slot, align 8
   store i64 7, ptr %either, align 8
   store %Big %v, ptr %to, align 8", &[]),
+            ("other_address_use_before_the_end", "%Big", "call void @fill(ptr %slot)
+  %c = icmp eq ptr %from, %to
+  %either = select i1 %c, ptr %slot, ptr %wide
+  %v = load %Big, ptr %slot, align 8
+  store i64 7, ptr %either, align 8
+  call void @llvm.lifetime.end.p0(ptr %slot)
+  store %Big %v, ptr %to, align 8", &[]),
             ("field_escapes", "%Big", "%part = getelementptr i8, ptr %slot, i64 8
   call void @keep(ptr %part)
   %v = load %Big, ptr %slot, align 8

@@ -6353,7 +6353,7 @@ struct LearnedKey<'a> {
 }
 
 /// Whether `text` begins with `name`: a key, the whole text between two values of a row, or an
-/// element name of XML. One of up to 32 bytes, as nearly every one is, is compared in two loads
+/// element name of XML. One of 4 to 32 bytes, as nearly every one is, is compared in two loads
 /// which may overlap. Out of line it is still cheaper than the library comparison of a length which
 /// is not known, and it keeps the row decoder small.
 #[inline(never)]

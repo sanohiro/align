@@ -17,7 +17,7 @@ aggregates of more than 64 bytes.
 | Step | Rule | Refused |
 | --- | --- | --- |
 | Copy | A load whose uses are plain stores and extractions of small fields disappears. Each store becomes a block copy, each extraction a load of the field. `MemorySSA` must find no write to the source between the load and each store. | Any other use; a volatile access; a possible write on any path, loops included |
-| Result slot | The slot of a call result needs no question when its other uses come before the load in the same block. Its lifetime ends behind the last store of each path. | A captured slot; a second end |
+| Result slot | The slot of a call result needs no question when its other uses come before the load in the same block. Its lifetime ends behind the last store of each path. | A captured slot; a second end; a pointer made from the slot by anything but a field address |
 | Clear | A zero store over the moved owner, between the load and the only store, moves behind the copy. | Any read or write of the owner in between, or a destination which may overlap it |
 | Region | Memory from a call with a fresh result keeps its value only up to the next call in the same block. LLVM assumes that a call cannot reach fresh memory which it was not given, but the end of an arena or task group releases it. | Another block; any call but an intrinsic in between |
 | Union | The store of a frozen tagged value stores the original value, and only the tag when nothing else is set yet. Inactive bytes in memory are never read, and in byte lanes an undefined byte stays alone. | Integer lanes ([Plan 376](376-small-tagged-values.md)), other shapes |
