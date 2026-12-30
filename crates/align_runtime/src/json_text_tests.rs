@@ -51,7 +51,7 @@ fn an_escaped_string_takes_exactly_its_text_of_the_arena() {
             // The byte before the cursor belongs to somebody else.
             let mark = arena.alloc_uninit(1, 1);
             unsafe { mark.write(0xa5) };
-            let (block, off, chunks) = (arena.bump.block, arena.bump.off, arena.chunks.len());
+            let (block, off, chunks) = (arena.bump.block, arena.bump.off, arena.blocks.len());
             let free = arena.bump.len - off;
 
             let (mut src, text) = string_of(len, dense);
@@ -67,10 +67,10 @@ fn an_escaped_string_takes_exactly_its_text_of_the_arena() {
             let arena = unsafe { &mut *handle };
             assert!(arena.holds(value.ptr, len));
             if len <= free {
-                assert_eq!((value.ptr, arena.bump.off, arena.chunks.len()), (unsafe { block.add(off) }.cast_const(), off + len, chunks));
+                assert_eq!((value.ptr, arena.bump.off, arena.blocks.len()), (unsafe { block.add(off) }.cast_const(), off + len, chunks));
                 in_place += 1;
             } else {
-                assert_eq!(arena.chunks.len(), chunks + 1, "{len} into {free}");
+                assert_eq!(arena.blocks.len(), chunks + 1, "{len} into {free}");
                 if len >= CHUNK {
                     assert_eq!((arena.bump.block, arena.bump.off), (block, off));
                 } else {
@@ -99,7 +99,7 @@ fn a_refused_string_leaves_the_arena_as_it_was() {
                 let arena = unsafe { &mut *handle };
                 // A block of zeros stays one for whoever asks for zeros next.
                 if zeroed { arena.alloc_zeroed(900, 1) } else { arena.alloc_uninit(900, 1) };
-                let before = (arena.bump.block, arena.bump.off, arena.chunks.len());
+                let before = (arena.bump.block, arena.bump.off, arena.blocks.len());
                 let (mut src, _) = string_of(len, true);
                 src.pop();
                 src.extend(bad.bytes());
@@ -108,7 +108,7 @@ fn a_refused_string_leaves_the_arena_as_it_was() {
                 assert_eq!(parser.pos, 0);
                 assert!(JsonParser::new(&src).owned_string_value().is_none(), "{len} {bad:?}");
                 let arena = unsafe { &mut *handle };
-                assert_eq!((arena.bump.block, arena.bump.off, arena.chunks.len()), before);
+                assert_eq!((arena.bump.block, arena.bump.off, arena.blocks.len()), before);
                 let free = arena.bump.len - arena.bump.off;
                 let zeros = arena.alloc_zeroed(free, 1);
                 assert!(unsafe { core::slice::from_raw_parts(zeros, free) }.iter().all(|&byte| byte == 0));

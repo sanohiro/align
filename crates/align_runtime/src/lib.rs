@@ -18794,52 +18794,109 @@ pub unsafe extern "C" fn align_rt_run_bytes_free(o: *mut RunBytes) {
     }
 }
 
-/// A bump allocator (`docs/impl/06-runtime-std.md` §3). Memory is carved from a list of
-/// fixed-size chunks; individual allocations are never freed — the whole arena is
-/// released at once by [`align_rt_arena_end`]. Chunk buffers are heap-stable (the outer
-/// `Vec` growing never moves an inner buffer), so returned pointers stay valid until end.
-enum ArenaChunk {
-    Zeroed(Vec<u8>),
-    Uninit(Vec<core::mem::MaybeUninit<u8>>),
+/// The beginning of each block which an arena or a task group has allocated. The bytes which the
+/// block hands out follow it.
+#[repr(C, align(16))]
+struct BlockHeader {
+    /// The block which was allocated before this one, or null.
+    before: *mut BlockHeader,
+    /// The whole allocation, with this header.
+    size: usize,
+}
+
+const BLOCK_HEADER: usize = core::mem::size_of::<BlockHeader>();
+
+/// The blocks of an arena or a task group (`docs/impl/06-runtime-std.md` §3), each of which names
+/// the one before it. A block never moves, and all are released together.
+struct Blocks {
+    last: *mut BlockHeader,
 }
 
 #[cfg(test)]
 thread_local! {
     /// The blocks which this thread allocated for arenas and has not freed. A test of one
     /// thread reads it around what it does, in every build of the tests.
-    static ARENA_CHUNKS_LIVE: core::cell::Cell<isize> = const { core::cell::Cell::new(0) };
+    static ARENA_BLOCKS_LIVE: core::cell::Cell<isize> = const { core::cell::Cell::new(0) };
 }
 
-#[cfg(test)]
-impl Drop for ArenaChunk {
-    fn drop(&mut self) {
-        // A block may outlive the thread-local of the thread which ends.
-        let _ = ARENA_CHUNKS_LIVE.try_with(|live| live.set(live.get() - 1));
+impl Blocks {
+    const EMPTY: Self = Self { last: core::ptr::null_mut() };
+
+    /// Allocate a block of `size` bytes, which hold the header and what the block hands out. The
+    /// latter begins at the result and is zero if asked for.
+    fn add(&mut self, size: usize, zeroed: bool) -> *mut u8 {
+        let layout = match std::alloc::Layout::from_size_align(size, core::mem::align_of::<BlockHeader>()) {
+            Ok(layout) if size > BLOCK_HEADER => layout,
+            _ => align_rt_alloc_size_fail(),
+        };
+        // The allocator has zeroed pages for a large block. Clearing it here would touch them all.
+        // SAFETY: the layout is not empty.
+        let block = unsafe { if zeroed { std::alloc::alloc_zeroed(layout) } else { std::alloc::alloc(layout) } };
+        if block.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        let header = block.cast::<BlockHeader>();
+        // SAFETY: the allocation is aligned for a header and larger than one.
+        let first = unsafe {
+            header.write(BlockHeader { before: self.last, size });
+            header.add(1).cast()
+        };
+        self.last = header;
+        #[cfg(test)]
+        ARENA_BLOCKS_LIVE.with(|live| live.set(live.get() + 1));
+        first
     }
-}
 
-impl ArenaChunk {
+    /// Release every block.
+    fn clear(&mut self) {
+        while !self.last.is_null() {
+            let block = self.last;
+            // SAFETY: `add` made this block with this layout, and nothing else releases it.
+            unsafe {
+                let BlockHeader { before, size } = block.read();
+                self.last = before;
+                let layout = std::alloc::Layout::from_size_align_unchecked(size, core::mem::align_of::<BlockHeader>());
+                std::alloc::dealloc(block.cast(), layout);
+            }
+            // A block may outlive the thread-local of the thread which ends.
+            #[cfg(test)]
+            let _ = ARENA_BLOCKS_LIVE.try_with(|live| live.set(live.get() - 1));
+        }
+    }
+
+    /// The bytes which each block hands out, in the order of their allocation.
+    #[cfg(test)]
+    fn ranges(&self) -> Vec<(usize, usize)> {
+        let (mut ranges, mut block) = (Vec::new(), self.last.cast_const());
+        while !block.is_null() {
+            let BlockHeader { before, size } = unsafe { block.read() };
+            ranges.push((block.addr() + BLOCK_HEADER, size - BLOCK_HEADER));
+            block = before;
+        }
+        ranges.reverse();
+        ranges
+    }
+
+    /// The size of each allocation, in their order.
+    #[cfg(test)]
+    fn sizes(&self) -> Vec<usize> {
+        self.ranges().into_iter().map(|(_, len)| len + BLOCK_HEADER).collect()
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
-        match self {
-            ArenaChunk::Zeroed(data) => data.len(),
-            ArenaChunk::Uninit(data) => data.len(),
-        }
+        self.ranges().len()
     }
 
     #[cfg(test)]
-    fn as_ptr(&self) -> *const u8 {
-        match self {
-            ArenaChunk::Zeroed(data) => data.as_ptr(),
-            ArenaChunk::Uninit(data) => data.as_ptr().cast::<u8>(),
-        }
+    fn is_empty(&self) -> bool {
+        self.last.is_null()
     }
+}
 
-    fn as_mut_ptr(&mut self) -> *mut u8 {
-        match self {
-            ArenaChunk::Zeroed(data) => data.as_mut_ptr(),
-            ArenaChunk::Uninit(data) => data.as_mut_ptr().cast::<u8>(),
-        }
+impl Drop for Blocks {
+    fn drop(&mut self) {
+        self.clear();
     }
 }
 
@@ -18857,7 +18914,7 @@ pub struct Arena {
     bump: Bump,
     /// Every block but the first, which follows this header: in the same C allocation, or in
     /// the frame which holds both.
-    chunks: Vec<ArenaChunk>,
+    blocks: Blocks,
     /// Storage outside the bump allocator, tied to the same reset/end boundary.
     resources: Vec<ArenaResource>,
     /// The bytes of the first block, which follows this header.
@@ -18914,7 +18971,7 @@ impl Arena {
     /// As [`Arena::first_bump`], and `header` must be valid for writing.
     unsafe fn open(header: *mut Self, first: u32, framed: bool) -> *mut Self {
         unsafe {
-            header.write(Self { bump: Self::first_bump(header, first), chunks: Vec::new(), resources: Vec::new(), first, framed });
+            header.write(Self { bump: Self::first_bump(header, first), blocks: Blocks::EMPTY, resources: Vec::new(), first, framed });
         }
         header
     }
@@ -18939,14 +18996,14 @@ impl Bump {
     const EMPTY: Self = Self { block: core::ptr::null_mut(), len: 0, off: 0, zeroed: false };
 
     /// Each request gets its own aligned range, which stays in place until the owner drops its
-    /// blocks. `own` receives every new block.
+    /// blocks.
     #[inline]
     fn alloc<const MAX_FLOOR: usize>(
         &mut self,
         size: usize,
         align: usize,
         zeroed: bool,
-        own: impl FnOnce(ArenaChunk),
+        blocks: &mut Blocks,
     ) -> *mut u8 {
         // The bit-trick below requires a power-of-two alignment; normalize so a future
         // ABI passing odd alignments stays correct.
@@ -18970,7 +19027,7 @@ impl Bump {
             }
             return ptr;
         }
-        self.alloc_in_new_block::<MAX_FLOOR>(size, align, zeroed, own)
+        self.alloc_in_new_block::<MAX_FLOOR>(size, align, zeroed, blocks)
     }
 
     #[inline(never)]
@@ -18979,10 +19036,10 @@ impl Bump {
         size: usize,
         align: usize,
         zeroed: bool,
-        own: impl FnOnce(ArenaChunk),
+        blocks: &mut Blocks,
     ) -> *mut u8 {
-        // Size the block so that an aligned range always fits.
-        let Some(need) = size.checked_add(align) else {
+        // Size the block so that an aligned range always fits behind its header.
+        let Some(need) = size.checked_add(align).and_then(|need| need.checked_add(BLOCK_HEADER)) else {
             align_rt_alloc_size_fail();
         };
         // A large request gets a block of its own. The active block keeps its cursor, so the unused
@@ -18993,33 +19050,18 @@ impl Bump {
         } else {
             // Most arenas and task groups need only a few slots, so grow from the active block.
             // The next size which fits leaves room for a header or a neighbour.
-            let mut floor = self.len.saturating_mul(4).clamp(FIRST_CHUNK, MAX_FLOOR);
+            let mut floor = (self.len + BLOCK_HEADER).saturating_mul(4).clamp(FIRST_CHUNK, MAX_FLOOR);
             while floor < need && floor < MAX_FLOOR {
                 floor = (floor * 4).min(MAX_FLOOR);
             }
             floor.max(need)
         };
-        let mut chunk = if zeroed {
-            // Preserve the platform allocator's lazy-zero/calloc behavior for a fresh large
-            // conservative allocation. An explicit exact-range memset here would fault every page.
-            ArenaChunk::Zeroed(vec![0u8; len])
-        } else {
-            let mut data = Vec::<core::mem::MaybeUninit<u8>>::with_capacity(len);
-            // `MaybeUninit<u8>` has no initialization invariant, so publishing this logical length
-            // is sound and performs no blanket memset of the fresh chunk.
-            unsafe { data.set_len(len) };
-            ArenaChunk::Uninit(data)
-        };
-        #[cfg(test)]
-        ARENA_CHUNKS_LIVE.with(|live| live.set(live.get() + 1));
-        let block = chunk.as_mut_ptr();
-        // Moving the Vec handle does not move its allocation.
-        own(chunk);
+        let block = blocks.add(len, zeroed);
         let skip = block.addr().wrapping_neg() & (align - 1);
         // SAFETY: `skip < align`, and the block holds `size + align` bytes.
         let ptr = unsafe { block.add(skip) };
         if !large {
-            *self = Self { block, len, off: skip + size, zeroed };
+            *self = Self { block, len: len - BLOCK_HEADER, off: skip + size, zeroed };
         }
         ptr
     }
@@ -19033,7 +19075,7 @@ impl Arena {
 
     fn holds(&self, ptr: *const u8, len: usize) -> bool {
         let first = (self.first_block(), usize::try_from(self.first).unwrap_or(0));
-        self.chunks.iter().map(|chunk| (chunk.as_ptr().addr(), chunk.len())).chain([first]).any(|(start, size)| {
+        self.blocks.ranges().into_iter().chain([first]).any(|(start, size)| {
             ptr.addr() >= start && ptr.addr().checked_add(len).is_some_and(|end| end <= start + size)
         })
     }
@@ -19042,8 +19084,7 @@ impl Arena {
 impl Arena {
     #[inline]
     fn alloc_class(&mut self, size: usize, align: usize, zeroed: bool) -> *mut u8 {
-        let chunks = &mut self.chunks;
-        self.bump.alloc::<CHUNK>(size, align, zeroed, |chunk| chunks.push(chunk))
+        self.bump.alloc::<CHUNK>(size, align, zeroed, &mut self.blocks)
     }
 
     /// The free bytes of the active block. A caller which writes there and then allocates what it
@@ -19141,7 +19182,7 @@ pub unsafe extern "C" fn align_rt_arena_reset(arena: *mut Arena) {
     let bump = unsafe { Arena::first_bump(arena, (*arena).first) };
     let arena = unsafe { &mut *arena };
     arena.release_resources();
-    arena.chunks.clear();
+    arena.blocks.clear();
     arena.bump = bump;
 }
 
@@ -19342,12 +19383,9 @@ impl TgGeneration {
     }
 }
 
-// Only private slots use this cursor. Task groups never register mappings or
-// document resources and usually need just one chunk.
-type TaskChunks = TgEntries<ArenaChunk, Vec<ArenaChunk>>;
-
 pub struct TaskGroup {
-    chunks: TaskChunks,
+    // Only private slots use this cursor and its blocks.
+    blocks: Blocks,
     bump: Bump,
     // Caller-owned records survive waits; workers only touch the separately allocated slots.
     result_cleanup: TgEntries<TgCleanup, Vec<TgCleanup>>,
@@ -19358,7 +19396,7 @@ pub struct TaskGroup {
 #[unsafe(no_mangle)]
 pub extern "C" fn align_rt_tg_begin() -> *mut TaskGroup {
     Box::into_raw(Box::new(TaskGroup {
-        chunks: TaskChunks::default(),
+        blocks: Blocks::EMPTY,
         bump: Bump::EMPTY,
         generation: None,
         result_cleanup: TgEntries::default(),
@@ -19377,8 +19415,7 @@ pub unsafe extern "C" fn align_rt_tg_alloc(tg: *mut TaskGroup, size: i64, align:
     let Ok(size_u) = safe_len(size) else { return core::ptr::null_mut() };
     let Ok(align_u) = safe_len(align) else { return core::ptr::null_mut() };
     let tg = unsafe { &mut *tg };
-    let chunks = &mut tg.chunks;
-    tg.bump.alloc::<TG_MAX_FLOOR>(size_u, align_u, true, |chunk| chunks.push(chunk, Vec::push))
+    tg.bump.alloc::<TG_MAX_FLOOR>(size_u, align_u, true, &mut tg.blocks)
 }
 
 /// Publish one fully initialized task for execution before returning to the caller.
@@ -37738,7 +37775,7 @@ mod tests {
         let source = value.as_ptr();
         let state = || {
             let (b, a) = unsafe { (&*valid, &*arena) };
-            (b.len, b.cap, b.head, b.tail, a.chunks.len(), a.bump.off)
+            (b.len, b.cap, b.head, b.tail, a.blocks.len(), a.bump.off)
         };
         let before = state();
         for (builder, ptr, count) in [
@@ -37965,7 +38002,7 @@ mod tests {
             for (p, size, mark) in slots {
                 assert!(unsafe { std::slice::from_raw_parts(p, size) }.iter().all(|&b| b == mark));
             }
-            let sizes: Vec<_> = arena.chunks.iter().map(ArenaChunk::len).collect();
+            let sizes = arena.blocks.sizes();
             assert_eq!(sizes[..5], [1024, 4096, 16 * 1024, CHUNK, CHUNK]);
             unsafe { align_rt_arena_reset(handle) };
             assert_eq!(unsafe { &*handle }.bump.off, 0);
@@ -37973,10 +38010,10 @@ mod tests {
         // The first block takes exactly its size. A medium request leaves room for the next one.
         let arena = unsafe { &mut *handle };
         let whole = arena.alloc_uninit(ARENA_FIRST, 1);
-        assert_eq!((whole.addr(), arena.bump.off, arena.chunks.len()), (arena.first_block(), ARENA_FIRST, 0));
+        assert_eq!((whole.addr(), arena.bump.off, arena.blocks.len()), (arena.first_block(), ARENA_FIRST, 0));
         arena.alloc_uninit(17_600, 8);
         arena.alloc_uninit(40, 8);
-        let sizes: Vec<_> = arena.chunks.iter().map(ArenaChunk::len).collect();
+        let sizes = arena.blocks.sizes();
         assert_eq!(sizes, [CHUNK]);
         // A large request leaves the first block active.
         unsafe { align_rt_arena_reset(handle) };
@@ -37985,8 +38022,8 @@ mod tests {
         arena.alloc_zeroed(CHUNK, 16);
         assert_eq!(arena.alloc_uninit(16, 16), before.wrapping_add(16));
         arena.alloc_uninit(ARENA_FIRST, 8);
-        let sizes: Vec<_> = arena.chunks.iter().map(ArenaChunk::len).collect();
-        assert_eq!(sizes, [CHUNK + 16, 1024]);
+        let sizes = arena.blocks.sizes();
+        assert_eq!(sizes, [CHUNK + 16 + BLOCK_HEADER, 1024]);
         unsafe { align_rt_arena_end(handle) };
     }
 
@@ -37995,7 +38032,7 @@ mod tests {
         let handle = align_rt_arena_begin();
         for zeroed in [false, true] {
             let arena = unsafe { &mut *handle };
-            assert!(arena.chunks.is_empty());
+            assert!(arena.blocks.is_empty());
             let mut ranges = Vec::new();
             for i in 0..64u8 {
                 for (size, align, init) in [(256, 8, zeroed || i % 2 == 1), (CHUNK, 64, !zeroed)] {
@@ -38010,9 +38047,9 @@ mod tests {
                 }
             }
             // Growth ignores the large blocks between the small ones.
-            let small: Vec<usize> = arena.chunks.iter().map(|chunk| chunk.len()).filter(|&len| len <= CHUNK).collect();
+            let small: Vec<usize> = arena.blocks.sizes().into_iter().filter(|&len| len <= CHUNK).collect();
             assert_eq!(small, [1024, 4096, 16 * 1024]);
-            assert_eq!(arena.chunks.len(), 64 + small.len());
+            assert_eq!(arena.blocks.len(), 64 + small.len());
             for (p, size, mark) in ranges {
                 assert!(unsafe { std::slice::from_raw_parts(p, size) }.iter().all(|&v| v == mark));
             }
@@ -38057,7 +38094,7 @@ mod tests {
         // `chunks`/`off` untouched. Pin this with an allocation-counter test: many size-0 allocs,
         // at several alignments, must never change the chunk count.
         let a = align_rt_arena_begin();
-        assert_eq!(unsafe { &*a }.chunks.len(), 0, "a fresh arena starts with no chunks");
+        assert_eq!(unsafe { &*a }.blocks.len(), 0, "a fresh arena starts with no blocks");
         for _ in 0..10_000 {
             for &align in &[1i64, 2, 8, 16, 64] {
                 let p = unsafe { align_rt_arena_alloc(a, 0, align) };
@@ -38072,7 +38109,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(unsafe { &*a }.chunks.len(), 0, "size-0 allocations must never grow the chunk list");
+        assert_eq!(unsafe { &*a }.blocks.len(), 0, "size-0 allocations must never add a block");
         assert_eq!(unsafe { &*a }.bump.off, 0, "size-0 allocations must never advance the bump cursor");
 
         // Mixed with real allocations: the fast path must not corrupt arena state for allocations
@@ -38081,13 +38118,13 @@ mod tests {
         assert!(!real.is_null());
         unsafe { *real = 99 };
         assert_eq!(unsafe { *real }, 99, "a real allocation after size-0 ones must be writable");
-        assert_eq!((unsafe { &*a }.chunks.len(), unsafe { &*a }.bump.off), (0, 8), "a small allocation uses the first block");
+        assert_eq!((unsafe { &*a }.blocks.len(), unsafe { &*a }.bump.off), (0, 8), "a small allocation uses the first block");
 
         // Zero-size allocations interleaved with a real one still never grow the chunk count.
         for _ in 0..1_000 {
             assert!(!unsafe { align_rt_arena_alloc(a, 0, 8) }.is_null());
         }
-        assert_eq!((unsafe { &*a }.chunks.len(), unsafe { &*a }.bump.off), (0, 8), "zero-size allocations after a real one change nothing");
+        assert_eq!((unsafe { &*a }.blocks.len(), unsafe { &*a }.bump.off), (0, 8), "zero-size allocations after a real one change nothing");
         unsafe { align_rt_arena_end(a) };
     }
 
@@ -38110,7 +38147,7 @@ mod tests {
         // Reset never rewinds a dirty chunk: it drops all backing storage, so the next
         // conservative allocation starts in a fresh zeroed chunk.
         unsafe { align_rt_arena_reset(a) };
-        assert!(unsafe { &*a }.chunks.is_empty());
+        assert!(unsafe { &*a }.blocks.is_empty());
         let fresh_zero = unsafe { &mut *a }.alloc_zeroed(19, 8);
         assert!(unsafe { std::slice::from_raw_parts(fresh_zero, 19) }.iter().all(|&b| b == 0));
 
@@ -40641,16 +40678,14 @@ mod tests {
     #[test]
     fn tg_arena_growth_keeps_slots_live_across_spills() {
         // Promotion by ordinary growth. A large first request leaves growth at its start.
-        for (n, next) in [(1023, 4096), (4095, 16_384), (65_536, 1024)] {
+        for (n, next) in [(1007, 4096), (4079, 16_384), (65_536, 1024)] {
             let group = align_rt_tg_begin();
             let p = unsafe { align_rt_tg_alloc(group, n, 1) };
             assert!(!p.is_null());
             unsafe { p.write(9) };
             assert!(!unsafe { align_rt_tg_alloc(group, 2, 1) }.is_null());
-            let TgEntries::Heap(items) = (unsafe { &(*group).chunks }) else { panic!() };
-            assert_eq!(items.len(), 2);
-            assert_eq!(items[0].as_ptr(), p.cast_const());
-            assert_eq!(items[1].len(), next);
+            let blocks = unsafe { &(*group).blocks };
+            assert_eq!((blocks.len(), blocks.ranges()[0].0, blocks.sizes()[1]), (2, p.addr(), next));
             assert_eq!(unsafe { p.read() }, 9);
             unsafe { align_rt_tg_end(group) };
         }
@@ -40660,7 +40695,8 @@ mod tests {
         assert_eq!(alloc(0, 3).addr(), 4);
         assert!(alloc(-1, 8).is_null());
         assert!(alloc(8, -1).is_null());
-        assert!(matches!(unsafe { &(*tg).chunks }, TgEntries::Inline(None)));
+        let blocks = || unsafe { &(*tg).blocks };
+        assert!(blocks().is_empty());
 
         let spawn = |env| {
             let slot = alloc(8, 8);
@@ -40686,28 +40722,21 @@ mod tests {
             p
         };
         let first = fill(16, 1, 1);
-        let base = match unsafe { &(*tg).chunks } {
-            TgEntries::Inline(Some(chunk)) => chunk.as_ptr(),
-            _ => panic!(),
-        };
+        let base = blocks().ranges()[0].0;
         fill(65_536, 4096, 2);
-        let TgEntries::Heap(items) = (unsafe { &(*tg).chunks }) else { panic!() };
-        assert_eq!(items[0].as_ptr(), base);
+        assert_eq!(blocks().ranges()[0].0, base);
         assert_eq!(fill(16, 1, 3), first.wrapping_add(16));
         // Each request misses but is smaller than the expected new block.
         for kib in [4, 16, 16] {
             fill(kib * 512 + 1, 1, 4);
         }
         fill(20_000, 1, 5);
-        let TgEntries::Heap(items) = (unsafe { &(*tg).chunks }) else { panic!() };
-        assert_eq!(items[0].as_ptr(), base);
+        assert_eq!(blocks().ranges()[0].0, base);
         let second_result = spawn(first_result);
         assert!(unsafe { align_rt_tg_wait(tg) }.is_null());
         assert_eq!(unsafe { first_result.cast::<i64>().read() }, 42);
         assert_eq!(unsafe { second_result.cast::<i64>().read() }, 84);
-        let TgEntries::Heap(items) = (unsafe { &(*tg).chunks }) else { panic!() };
-        let sizes: Vec<_> = items.iter().map(ArenaChunk::len).collect();
-        assert_eq!(sizes, [1024, 69_632, 4096, 16_384, 16_384, 20_001, 16_384]);
+        assert_eq!(blocks().sizes(), [1024, 69_632 + BLOCK_HEADER, 4096, 16_384, 16_384, 20_001 + BLOCK_HEADER, 16_384]);
         for (p, len, mark) in slots {
             assert!(unsafe { std::slice::from_raw_parts(p, len) }.iter().all(|&b| b == mark));
         }
@@ -56368,7 +56397,7 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
             let parse = ArenaOwner(parse);
             let separate = ArenaOwner(align_rt_arena_begin());
             let destination = if same_arena { parse.0 } else { separate.0 };
-            let parse_before = unsafe { ((*parse.0).chunks.len(), (*parse.0).bump.off) };
+            let parse_before = unsafe { ((*parse.0).blocks.len(), (*parse.0).bump.off) };
             let mut keys = empty();
             unsafe { align_rt_json_doc_keys(root.tape, root.node, destination, &mut keys) };
             assert_eq!(keys.len, i64::try_from(expected.len()).unwrap());
@@ -56386,7 +56415,7 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
                 }
             }
             if !same_arena {
-                assert_eq!(unsafe { ((*parse.0).chunks.len(), (*parse.0).bump.off) }, parse_before,
+                assert_eq!(unsafe { ((*parse.0).blocks.len(), (*parse.0).bump.off) }, parse_before,
                     "keys must not allocate into an unrelated parse arena");
             }
             let mut repeated = empty();
@@ -56825,7 +56854,7 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
                     2 => (dense.as_ptr(), i64::try_from(dense.len())?, threshold),
                     _ => (small.as_ptr(), i64::try_from(small.len())?, threshold - 1),
                 };
-                let state = || unsafe { ((*arena).resources.len(), (*arena).chunks.len(), (*arena).bump.off) };
+                let state = || unsafe { ((*arena).resources.len(), (*arena).blocks.len(), (*arena).bump.off) };
                 let before = state();
                 let mut out = DocHandle { tape: core::ptr::null(), node: 0 };
                 assert_eq!(unsafe { align_rt_json_doc_parse(ptr, len, arena, &mut out) }, 0);
@@ -56861,7 +56890,7 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
             if reset {
                 unsafe { align_rt_arena_reset(arena) };
                 assert!(unsafe { &*arena }.resources.is_empty());
-                assert!(unsafe { &*arena }.chunks.is_empty());
+                assert!(unsafe { &*arena }.blocks.is_empty());
                 assert_eq!(unsafe { (*arena).bump.off }, 0);
             } else {
                 drop(owner.take());
@@ -56881,11 +56910,11 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
             // Reuse a previously successful output: rejection must not leave that handle live.
             assert_eq!(unsafe { align_rt_json_doc_parse(good.as_ptr(), good.len() as i64, arena.0, &mut out) }, 0);
             assert!(!out.tape.is_null());
-            let before = unsafe { ((*arena.0).chunks.len(), (*arena.0).bump.off, (*arena.0).resources.len()) };
+            let before = unsafe { ((*arena.0).blocks.len(), (*arena.0).bump.off, (*arena.0).resources.len()) };
             assert_eq!(unsafe { align_rt_json_doc_parse(input.as_ptr(), input.len() as i64, arena.0, &mut out) }, AL_INVALID);
             assert!(out.tape.is_null());
             assert_eq!(out.node, 0);
-            assert_eq!(unsafe { ((*arena.0).chunks.len(), (*arena.0).bump.off, (*arena.0).resources.len()) }, before);
+            assert_eq!(unsafe { ((*arena.0).blocks.len(), (*arena.0).bump.off, (*arena.0).resources.len()) }, before);
         }
         for length in [-1, i64::from(u32::MAX) + 1] {
             assert_eq!(unsafe { align_rt_json_doc_parse(good.as_ptr(), length, arena.0, &mut out) }, AL_INVALID);

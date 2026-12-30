@@ -1,5 +1,8 @@
 # Small first block for every arena
 
+**Current blocks:** [plan 442](442-arena-blocks-in-a-list.md) keeps them in a list through themselves.
+The first block has 184 bytes, and the sizes of the others include a header of 16.
+
 An `arena { }` with one small allocation took a 64 KiB block from the C
 allocator, usually cleared to zero, and gave it back at the end. That costs
 about 600 ns on macOS, more than the work in many such regions. Task groups

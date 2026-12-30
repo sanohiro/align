@@ -196,10 +196,10 @@ whether a trial is worthwhile. Do not merely imitate the source. Measurement
 still decides what is kept. Check the four conditions at the end of every
 iteration, after a context rollover as well.
 
-**State: the second condition holds.** The sources were last read for plan 441 (simdjson,
-simd-json, sonic-rs and Glaze, linked there). Among its variants two in a row were rejected
-after that reading. So take the area of the first candidate below which still holds, read the
-sources for that area, and decide only then what plan 442 is. It carries the pinned links.
+**State: the second condition holds.** The sources were last read for plan 442 (bumpalo, protobuf
+and LLVM, linked there). Its last two variants were rejected after that reading. So take the area
+of the first candidate below which still holds, read the sources for that area, and decide only
+then what the next plan is. It carries the pinned links.
 
 ## Next candidates
 
@@ -209,7 +209,6 @@ them.
 
 | Candidate | Where | Evidence |
 | --- | --- | --- |
-| The first block of an arena which outgrows its frame | `alloc_in_new_block`, plans 395 and 424 | About 50 ns for `malloc` and `free` of a small document. Set `json-small-docs` |
 | Integers of mixed sizes written without a class for each size | `write_decimal_words`. Set `json-encode-integers` | Random lengths are mispredicted; the reader had the same cost before plan 434. Plan 418 rejected one path of eight digits for all numbers below 10^8: three digits took 5.4 ns against 4.9. A new trial has to show random lengths, and must not lose the others |
 | The width of a field checked once for an array. It is checked for every value today | `field_width` in the readers of rows and of numbers. Set `json-records` | A few checks for each value of a row of about 31 ns |
 | Blocks of a long JSON string without escapes, four in a step | On AArch64 `json_body_in_place` writes two blocks of 16 bytes in a step, and `JsonSpecials::next` reads one | 950 bytes take 43 ns to write and 58 ns to read (430, 432). Begin with the reader. Two blocks first in every round of the escape loop lost 37 % (429) |
@@ -325,7 +324,8 @@ $T/bench.sh profile xml w_svg                    # the hottest functions of one 
 The sets are `xml`, `csv`, `json-floats`, `json-integers`, `json-number-kinds`,
 `json-records`, `json-keys`, `json-small-docs`, `json-doc`, `json-doc-large`,
 `json-strings-doc`, `json-strings-decode`, `json-strings-random`,
-`json-strings-escapes`, `json-strings-one` and `json-encode-integers`. A new case is a function and a
+`json-strings-escapes`, `json-strings-one`, `arenas` and
+`json-encode-integers`. A new case is a function and a
 line of `main` in the program of its set, and a word in `names`.
 
 For a trial in the compiler:
@@ -553,3 +553,4 @@ The times of a row compare with the tree before it, in one session.
 | [439](439-csv-cells-in-place.md) | CSV cells are read in place | 2,000 rows of four types 171 to 88 µs |
 | [440](440-xml-by-the-document.md) | XML by the document and by blocks | walk of a 229 KB listing 1,858 to 459 µs |
 | [441](441-json-text-in-one-pass.md) | The text of a JSON string is written while its end is looked for | 25 lines of code 785 to 479 ns |
+| [442](442-arena-blocks-in-a-list.md) | The blocks of an arena are a list through themselves | a text of 300 bytes in an arena 61 to 44 ns, `json.doc` of a log event 117 to 62 ns |

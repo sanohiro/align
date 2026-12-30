@@ -1,5 +1,8 @@
 # Begin an arena in the frame of its function
 
+**Current header:** [plan 442](442-arena-blocks-in-a-list.md) made it 72 bytes long, so the first block
+has 184.
+
 An `arena { }` took 256 bytes from the C allocator for its header and first block
 ([plan 395](395-small-arena-first-block.md)) and gave them back at its end. An empty block
 cost 17 ns, and a block with one template 39 ns of which the allocator had a third.
