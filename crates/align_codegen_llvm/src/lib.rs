@@ -39516,10 +39516,12 @@ fn main() -> i32 = 0
             ("A(string, string), B(string)", 2, 2, 3),
             ("A(array<i64>), B(string)", 2, 2, 2),
             ("A(Option<string>), B(Option<string>)", 2, 1, 1),
+            // Both are a pointer, and each has a function of its own to free it.
+            ("A(crypto.digest), B(log.logger), C(crypto.digest)", 3, 2, 0),
         ];
         for (variants, owned, blocks, frees) in cases {
             let program = mir(&format!(
-                "One {{ a: string }}\nTwo {{ a: string, n: i64, b: string }}\nSum {{ {variants} }}\n\
+                "import std.crypto\nimport std.log\nOne {{ a: string }}\nTwo {{ a: string, n: i64, b: string }}\nSum {{ {variants} }}\n\
                  fn probe(value: Sum) -> i32 = 0\nfn main() -> i32 = 0\n"
             ));
             let ir = emit_llvm_ir(&program, &BuildTarget::Baseline, Profile::Release, false, &["probe".to_string()], None)?;

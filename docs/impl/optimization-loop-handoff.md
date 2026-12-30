@@ -252,6 +252,7 @@ decision. These would be tempting again.
 | Room for the longest float before its text is known (427) | 3 to 5 % slower |
 | `BorrowState` shared until written (409), or each of its parts, with joins which skip a part both sides share (after 445) | Nearly every copy is written at once: 0.4 %, by parts 1 to 2 % of the instructions of `emit-llvm` |
 | Another order of the functions in `infer_return_provenance` (after 445) | Each function is walked 1.0 times, in align-pipeline 1.07 times |
+| `freeze` for each scalar of a payload (after 448) | Machine code 0 to +0.6 %. The backend removes what the IR seems to do |
 | The number of digits from a table instead of a multiplication (after 445) | Mixed lengths up to +25 % |
 | Fewer than eight digits of `str.parse_i64` as one word (386) | Slower for lengths which repeat. `pkg.csv` has it, because the lengths of its cells differ |
 | Merge, builder read and task lock variants ([352](352-stable-merge-trials.md), [353](353-builder-read-address.md), [370](370-task-completion-lock.md)) | Noise, or slower in the caller |

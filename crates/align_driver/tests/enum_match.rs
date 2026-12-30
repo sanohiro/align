@@ -896,7 +896,7 @@ Short { id: Option<string>, text: string }
 Sum { A(Long), B(Short), C, D(Long), E(i64, string), F(f64, string), G(string, i64), H(Short), I(i64), J(array<i64>), K(string) }
 
 fn text(n: i64) -> string = \"0123456789abcdef\"[0..n].clone()
-fn long(n: i64) -> Long = Long { code: Some(text(n)), n: n, text: text(2), detail: if n > 4 { None } else { Some(text(3)) } }
+fn long(n: i64) -> Long = Long { code: if n > 4 { Some(text(n)) } else { None }, n: n, text: text(2), detail: if n > 4 { None } else { Some(text(3)) } }
 fn short(n: i64) -> Short = Short { id: if n > 4 { None } else { Some(text(n)) }, text: text(5) }
 fn make(which: i64, n: i64) -> Sum {
   if which == 0 { return Sum.A(long(n)) }
