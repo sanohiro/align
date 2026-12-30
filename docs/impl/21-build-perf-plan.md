@@ -3471,6 +3471,10 @@ consumer acceptance and K1/plan61 remain deferred.
 
 ## Item 23: hash internal escape-map identities with the canonical hash
 
+Replaced by [plan 400](400-compiler-table-hash.md): every table of the compiler uses one
+hasher, whose owner is `table_hash_spreads_small_keys_and_separates_fields`. The private
+hasher of this item and its two `escape_fact_hash_*` tests are gone.
+
 The post-item22 bounded profile still reaches SipHash inside fact-map joins and
 rehashing. A shared-table candidate was rejected after its alternating pilot:
 512-match whole/per-unit checking slowed 19.9%/16.2%, and fixed-loop controls

@@ -21,7 +21,8 @@ sixteen bytes was searched for a byte to escape one at a time.
 bytes, those to escape and their neighbours in value, at every position.
 `builder_frames_text_of_every_length` writes strings and objects with names of 0 to 140 bytes
 into exactly the room they need and up to three bytes less, and under a limit which fits or
-lacks one byte, and compares the text and the bytes after the room.
+lacks one byte, for names of up to 20 bytes under every limit which is shorter. It compares the
+text and the bytes after the room.
 `json_object_opens_with_the_first_field_it_writes` covers absent fields. They fail where the
 last block or the last word is not read, the clean part is taken one block too long, one byte
 less is reserved, the closing piece is one byte late, or an empty object lacks its brace.

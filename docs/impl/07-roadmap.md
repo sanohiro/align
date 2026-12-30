@@ -1829,7 +1829,8 @@ and http last (needs net + TLS).
     (`sodium_memcmp` contract). Pure → allowed in `par_map` (pinned). `crypto.random` = the
     generalized `fill_os_random` drain loop (getrandom short-read/EINTR; macOS 256-byte chunks)
     shared with `rand.seed`; abort on failure (key material); Impure (pinned).
-  - Slice 2 (#385) sha256/sha512: shared one-shot `EVP_Q_digest` wrapper; owned `array<u8>`
+  - Slice 2 (#385) sha256/sha512: shared one-shot `EVP_Q_digest` wrapper (one lookup per algorithm
+    since [plan 393](393-openssl-algorithm-lookup.md), for HMAC too); owned `array<u8>`
     digest via the RandSample `{ptr,len}` return path (fixed-size `array<u8; N>` not expressible
     in the runtime-return ABI — documented dynamic fallback); engine failure aborts (no
     invalid-input case, never a silent wrong digest); NIST vectors pinned. The gemini review's

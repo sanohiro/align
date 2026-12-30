@@ -21,6 +21,7 @@ take the general step.
 | Boundary | Owner |
 | --- | --- |
 | Same events, end and status for arbitrary text, chunk division and body limits | `http_sse_received_runs_match_the_bytewise_decoder` |
+| Body limit inside of a line, for a chunk and for a body which ends with its connection | `http_sse_explicit_body_limit_precedes_publication_and_is_stable` |
 | Body which ends exactly at the work limit, with its chunk framing divided at every byte | `http_sse_exact_work_limit_completes_divided_chunk_framing` |
 | Receive window, work limit, pooling, timeout, rollback | existing `http_sse_*` owners |
 | Source behavior | `http_sse_stream`, `http_read_stream` driver suites |

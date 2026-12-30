@@ -421,7 +421,9 @@ fn builder_frames_text_of_every_length() {
                 unsafe { align_rt_builder_free_stack(b) };
             }
             // Under a limit the last byte short of the text is a failure, and what is there stays.
-            for limit in [expected.len(), expected.len() - 1] {
+            // Any shorter limit ends a short text at each of its places, between two frames too.
+            let shortest = if len <= 20 { 0 } else { expected.len() - 1 };
+            for limit in shortest..=expected.len() {
                 let mut block = Box::new(Wide([FILL; 64 + WIDE + GUARD]));
                 let b = unsafe { align_rt_json_builder_init(block.0.as_mut_ptr(), 1, size(limit), size(WIDE)) };
                 write(b);

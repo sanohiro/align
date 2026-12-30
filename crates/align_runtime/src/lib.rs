@@ -50041,6 +50041,10 @@ event: first\nevent:\ndata: x\n\n";
                 7,
                 AL_HTTP_BODY_LIMIT,
             ),
+            // The limit ends inside of a line. A chunk is refused by its size, and a body which
+            // ends with its connection where a run of its bytes passes the limit.
+            ("chunked-line", http_sse_response(body, true), 3, AL_HTTP_BODY_LIMIT),
+            ("close-line", [b"HTTP/1.0 200 OK\r\n\r\n", body.as_slice()].concat(), 3, AL_HTTP_BODY_LIMIT),
         ] {
             let (port, server) = http_serve_once(response);
             let url = format!("http://127.0.0.1:{port}/{label}");
