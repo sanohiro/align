@@ -1,5 +1,9 @@
 # Read the escapes of a JSON string from one look at a block
 
+**Current scan:** [plan 432](432-json-short-strings.md) looks at the first sixteen bytes of a
+string by themselves. A string which is not read there is scanned as below, from its first
+byte and not from its first escape, by `json_long_string` in place of `scan_json_string`.
+
 A JSON string with an escape is read twice: `scan_json_string` finds its end, checks its
 escapes and counts the bytes it spells, and `json_unescape_to` writes them into storage of
 that size. Both passes started the search for the next quote, backslash or control byte

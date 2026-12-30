@@ -155,8 +155,8 @@ impl JsonSpecials {
                 {
                     found = blocks.iter().map(json_special_lanes).enumerate().skip(1).find(|&(_, lanes)| lanes != 0);
                 }
-                // Where the processor has blocks of twice the width, the first look at a text
-                // has them, and finds the block here.
+                // Where the processor has blocks of twice the width, `first_json_special` has them,
+                // and finds the block here.
                 #[cfg(target_arch = "x86_64")]
                 {
                     found = first_json_special(rest.get(16..)?).and_then(|clean| {

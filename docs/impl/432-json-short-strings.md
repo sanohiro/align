@@ -15,10 +15,10 @@ token waits for it: the end of one token was stored and loaded again before the 
 | Text and failure | Unchanged. The grammar, the values, the views, the nodes of a document and what is refused are the same, and nothing is published before the whole text is read. |
 | A string of at most a block | Where sixteen bytes follow the opening quote they are looked at as two words, and the first quote, backslash or control byte is counted, not branched on. A string which ends there ends here. No vector register is used: the count is wanted in a general one, where the next token waits for it. |
 | Any other string | One which is longer, has an escape or begins in the last sixteen bytes of the text is read from its beginning by the scan of [plan 431](431-json-string-unescape.md), which is now out of line and starts with a block, not with single bytes. |
-| The place in the text | The elements of an array are read from a copy of the parser, whose place is written back at the end, also where the array is refused. |
+| The place in the text | The elements of an array of numbers, truth values or strings are read from a copy of the parser, whose place is written back at the end, also where the array is refused. |
 | A document | `doc_nodes` writes the nodes in one loop instead of one call for each container. A container which has another open in it waits in its own node: its count and its width are there, and the node it is in is in place of the node after it, which is not known yet. There is no stack beside the nodes. |
 | Depth | Unchanged. A value may lie in 128 containers, and an empty container is a value. |
-| A number which is only skipped | `json_number_end` takes a place and gives the end. The digits of an integer and of an exponent are read one at a time, those of a fraction eight at a time. |
+| A number which is not converted | One which is skipped, or is a node of a document. `json_number_end` takes a place and gives the end. The digits of an integer and of an exponent are read one at a time, those of a fraction eight at a time. |
 | Targets | All. Nothing here depends on one. |
 
 ## Owner
@@ -32,6 +32,9 @@ alone. It then damages each text eight times: a byte cut, put in or exchanged, o
 off. Of these 160,000 texts 49,398 are still JSON; the walk of a skipped value, which keeps
 no nodes, says which. Texts of 1 to 130 containers in one another fix the depth and the nodes
 of each level.
+
+`json_array_leaves_the_parser_where_it_stopped` holds the place after an array which is read
+and after one which is refused.
 
 `json_string_with_escapes_is_the_text_it_spells` and `json_number_one_pass_matches_span_then_round`
 compare every path of a string and of a number with their references as before.

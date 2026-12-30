@@ -56508,6 +56508,24 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
     }
 
     #[test]
+    fn json_array_leaves_the_parser_where_it_stopped() {
+        // The elements are read from a copy of the parser, whose place is the parser's after them.
+        for (text, end, read) in [("[1, 2] ,", 6, Some(2)), ("[ ]", 3, Some(0)), ("[1,x", 3, None), ("[1 2]", 3, None), (" [", 2, None)] {
+            let mut p = JsonParser::new(text.as_bytes());
+            let array = decode_scalar_elements(&mut p, 0x1_0008, false);
+            assert_eq!((array.as_ref().map(|array| array.len), p.pos), (read, end), "{text}");
+            if let Some(array) = array {
+                unsafe { align_rt_free(array.ptr.cast_mut()) };
+            }
+        }
+        for (text, end, read) in [(r#"["a" , "b"]]"#, 11, Some(2)), (r#"["a",1]"#, 5, None), (r#"["a""b"]"#, 4, None)] {
+            let mut p = JsonParser::new(text.as_bytes());
+            let array = parse_borrowed_string_array(&mut p);
+            assert_eq!((array.map(|array| array.as_slice().len()), p.pos), (read, end), "{text}");
+        }
+    }
+
+    #[test]
     fn json_doc_uniform_and_mixed_widths() -> Result<(), Box<dyn std::error::Error>> {
         // Count tape positions independently for a container at node 2.
         // Its following sibling must never be included in the materialized level.

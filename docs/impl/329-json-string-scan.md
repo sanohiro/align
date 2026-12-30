@@ -1,6 +1,7 @@
 # Scan escaped JSON strings once
 
-**Current reader:** [Plan 431](431-json-string-unescape.md) looks at a block once for all the
+**Current reader:** [Plan 432](432-json-short-strings.md) has another first look at a string.
+[Plan 431](431-json-string-unescape.md) looks at a block once for all the
 escapes in it and reads the four digits of `\u` as one word, which replaces the scalar
 conversion kept below. The rules of the raw span, the length and the consumers stand.
 
