@@ -228,12 +228,41 @@ fn digits(text: &[u8], at: usize) -> Option<(u64, usize)> {
     Some(((quads & 0xffff) * 10_000 + (quads >> 32), usize::try_from(bits / 8).ok()?))
 }
 
+const POWERS: [u64; 9] = [1, 10, 100, 1000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000];
+
+/// `value` with the digits of `src` from `at` behind it, wrapping, and the place after them. Up to
+/// `BRANCHES` digits are told apart by branches: a list has often one such length, which is then
+/// guessed. More of them have no pattern and are counted without a branch.
+#[inline(always)]
+fn append_digits<const BRANCHES: usize>(src: &[u8], mut at: usize, mut value: u64) -> (u64, usize) {
+    while let Some(text) = src.get(at..).and_then(|text| text.first_chunk::<8>()) {
+        let mut few = value;
+        for (count, byte) in text.iter().enumerate().take(BRANCHES + 1) {
+            if !byte.is_ascii_digit() {
+                return (few, at + count);
+            }
+            few = few.wrapping_mul(10).wrapping_add(u64::from(byte - b'0'));
+        }
+        if let Some(block) = super::eight_decimal_digits(*text) {
+            value = value.wrapping_mul(100_000_000).wrapping_add(block);
+            at += 8;
+            continue;
+        }
+        let Some((low, count)) = digits(src, at) else { break };
+        return (value.wrapping_mul(POWERS.get(count).copied().unwrap_or(1)).wrapping_add(low), at + count);
+    }
+    while let Some(byte @ b'0'..=b'9') = src.get(at) {
+        value = value.wrapping_mul(10).wrapping_add(u64::from(byte - b'0'));
+        at += 1;
+    }
+    (value, at)
+}
+
 /// The value of the digits at the start of `text` and how many there are. `None` with twenty and
 /// more, and where the text ends within a word which has to be looked at: the first one, or the
 /// one after a full one.
 #[inline(always)]
 fn short_digits(text: &[u8]) -> Option<(u64, usize)> {
-    const POWERS: [u64; 9] = [1, 10, 100, 1000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000];
     let (mut value, mut count) = digits(text, 0)?;
     if count == 8 {
         let (low, more) = digits(text, 8)?;
@@ -324,13 +353,8 @@ pub(super) fn read<F: Float + core::ops::Neg<Output = F>>(src: &[u8], start: usi
         }
         _ => (start, false),
     };
-    let mut at = first;
     // More than nineteen digits wrap; the count below finds them.
-    let mut mantissa = 0_u64;
-    while let Some(value) = digit(at) {
-        mantissa = mantissa.wrapping_mul(10).wrapping_add(u64::from(value));
-        at += 1;
-    }
+    let (mut mantissa, mut at) = append_digits::<3>(src, first, 0);
     let mut digits = at - first;
     if digits == 0 || (digits > 1 && src.get(first) == Some(&b'0')) {
         return None;
@@ -339,14 +363,7 @@ pub(super) fn read<F: Float + core::ops::Neg<Output = F>>(src: &[u8], start: usi
     if src.get(at) == Some(&b'.') {
         let point = at;
         at += 1;
-        while let Some(block) = src.get(at..).and_then(|rest| rest.first_chunk::<8>()).and_then(|group| super::eight_decimal_digits(*group)) {
-            mantissa = mantissa.wrapping_mul(100_000_000).wrapping_add(block);
-            at += 8;
-        }
-        while let Some(value) = digit(at) {
-            mantissa = mantissa.wrapping_mul(10).wrapping_add(u64::from(value));
-            at += 1;
-        }
+        (mantissa, at) = append_digits::<2>(src, at, mantissa);
         let fraction = at - point - 1;
         if fraction == 0 {
             return None;
@@ -432,8 +449,8 @@ mod tests {
             "e-325", "e400", "e-400", "e0000000000000000000005", "e-00", "e99999999", "e100000000", "e-100000001", "e99999999999999999999",
             "e-99999999999999999999", "e1.5", "e5e5",
         ];
-        // Also bytes above ASCII, which the eight bytes examined after the point may hold.
-        let after = ["", "", ",", " ", "]", "}", "x", "-", "\"", "\n1", "é", "０１２", "\u{b0}\u{b9}\u{b3}\u{b2}"];
+        // Also bytes above ASCII, and the two next to the digits, among the eight bytes examined at once.
+        let after = ["", "", ",", " ", "]", "}", "x", "-", "\"", "\n1", ",12345678", "/12345678", ":12345678", "é", "０１２", "\u{b0}\u{b9}\u{b3}\u{b2}"];
         let mut accepted = 0;
         let mut long = 0;
         // Values between two neighbours of either width, and the ends of the finite range.
