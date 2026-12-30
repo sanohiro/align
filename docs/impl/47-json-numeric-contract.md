@@ -612,7 +612,8 @@ The author-side host-rounding owner found that Rust `FromStr`'s native
 multiply/divide fast path changes `0.3` bits under directed rounding. The shared
 conversion therefore uses pinned `minimal-lexical = 0.2.1`, without default or
 allocator features: validated borrowed digits feed its integer Eisel-Lemire path
-and bounded stack-bigint fallback directly. The adapter never invokes its native
+and bounded stack-bigint fallback directly. **Current rounding:** [plan 435](435-short-decimal-rounding.md)
+has a shorter step for the usual powers of ten, from the same table. The adapter never invokes its native
 floating fast path, changes floating environment state, or allocates token text.
 Long-significand/exponent and four rounding-mode owners supplement the independent
 bits/bytes vectors. This selects the implementation of the existing N1 contract;

@@ -16,9 +16,9 @@ text went through memory twice for each number, as it did for integers before
 | --- | --- |
 | Values | Unchanged: the nearest value of the width, a half to the even one, whatever the rounding mode of the caller ([plan 47](47-json-numeric-contract.md)). No native floating multiply or divide. |
 | Power of ten from -27 to 18 | `near`: the word of the significand times 64 bits of the power, the second 64 bits only where a carry could reach the bits which are kept, and one test for a half. No test for zero, infinite and subnormal results. |
-| A half | The rest of the product is exactly zero. A product with a power up to 5^27 is exact. One with a power from 5^-27 is less than one off in the last of its 128 bits, and a number which is not half way is off by more than a thousand. The bounds on the power which the general function checks are not needed. |
-| Another power, a zero, twenty digits and more | As before. |
-| Who uses it | JSON floats of both widths, and the reader of a complete text for `pkg.csv`, `json.doc`, the command line and `str`. |
+| A half | The rest of the product is exactly zero. A product with a power from 5^0 is exact. The table rounds a power below it up. A half then asks for both halves of the power, and their sum is less than one above it in the last of its 128 bits; any other sum is more than a thousand off a half. Where one half of the power is enough, a product which looks like a half would end in 73 zeros, and it has 72 at most: an assertion at compile time holds the table to that. The bounds on the power which the general function checks are not needed. |
+| Another power, a zero, a significand of twenty digits and more | As before. |
+| Who uses it | JSON floats of both widths, and the reader of a complete text for `pkg.csv`, `json.doc`, the command line and the PostgreSQL float text of `pkg.db`. |
 | The place in the text | Handed over and back by value: the reader is part of its caller. |
 | A sign | A branch, so that the place of the digits does not wait for the byte which could be one. |
 
@@ -27,14 +27,15 @@ text went through memory twice for each number, as it did for integers before
 | Source | What it does | Here |
 | --- | --- | --- |
 | [fast_float 8.0.2, `compute_float`](https://github.com/fastfloat/fast_float/blob/v8.0.2/include/fast_float/decimal_to_binary.h#L100-L200) | The step of the pinned dependency: every power, then tests for a subnormal, a half within bounds on the power, a carry and an infinite result. | The same product and the same table. Of the tests only that for a half is left. |
-| [yyjson 0.12.0, `read_num`](https://github.com/ibireme/yyjson/blob/0.12.0/src/yyjson.c#L4139-L4300) | First a native multiply or divide where significand and power are exact, then the product for powers whose results are normal, and any possible half to the slow reader. | The native operation depends on the rounding mode, which plan 47 rules out. A half is decided at once: `0.5` and `12.25` are such products, and prices have many of them. |
+| [yyjson 0.12.0, `read_num`](https://github.com/ibireme/yyjson/blob/0.12.0/src/yyjson.c#L4139-L4300) | First a native multiply or divide where significand and power are exact, then the product for powers whose results are normal, and any possible half to the slow reader. | The native operation depends on the rounding mode, which plan 47 rules out. A product which ends in zeros is decided at once: `0.5` and `12.25` have one, as many prices do. |
 
 ## Owner
 
 `json_near_rounding_matches_the_standard_library` asks for every power from -29 to 20 and both
-widths: significands of every length, more than 30,000 which are half way between two values
-with their neighbours, and the ends of the range. `json_number_one_pass_matches_span_then_round` and
-`r63_numeric_host_rounding_independence` hold the readers around it as before.
+widths: significands of every length, those which are half way between two values with their
+neighbours, more than 7,000 for either width and either side of 5^0, and the ends of the range. `json_number_one_pass_matches_span_then_round` and
+`r63_numeric_host_rounding_independence` hold the readers around it as before, and
+`float_text_read_matches_the_nearest_value` the text of a database.
 
 23 mutations of the rounding, the sign and the calls were each run against the tests of
 numbers, and 18 are found. Three of the others only take the time: without the short step in

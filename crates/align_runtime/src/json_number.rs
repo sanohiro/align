@@ -1,8 +1,9 @@
 //! Destination-width JSON decimal conversion using integer significands and rounding.
 //!
 //! Native floating-point multiply/divide fast paths depend on the caller's rounding mode.
-//! Convert exactly representable integers directly. Other inputs use minimal-lexical's
-//! integer Eisel-Lemire path and bounded stack bigint fallback.
+//! Convert exactly representable integers directly. [`near`] rounds with the usual powers of ten,
+//! from the table of minimal-lexical. Other inputs use its integer Eisel-Lemire path and bounded
+//! stack bigint fallback.
 //! The pinned dependency exposes these components. `read` and `integer` check the JSON grammar
 //! while they gather the digits; the other entries take a span whose grammar the caller has
 //! checked, as JsonParser::number_span does for a number which is only skipped.
@@ -135,12 +136,15 @@ pub(super) fn rounded<F: Float + core::ops::Neg<Output = F>>(text: &[u8]) -> F {
 }
 
 /// The powers of five which [`near`] knows, from 5^-27: 128 bits of each, of which the first is set.
+/// Those below 5^0 are rounded up.
 const NEAR_POWERS: [(u64, u64); 46] = {
     assert!(SMALLEST_POWER_OF_FIVE == -342);
     let mut powers = [(0, 0); 46];
     let mut at = 0;
     while at < powers.len() {
         powers[at] = POWER_OF_FIVE_128[342 - 27 + at];
+        // For the test of a half in `near`.
+        assert!(at >= 27 || powers[at].0.trailing_zeros() < 10);
         at += 1;
     }
     powers
@@ -175,9 +179,13 @@ fn near<F: Float>(mantissa: u64, scale: i64) -> Option<F> {
     let shift = dropped + 1 - zero;
     let mut bits = top >> shift;
     if rest == 0 && bits & 3 == 1 && bits << shift == top {
-        // Half way between an even significand and the next one. The product is exact for a power
-        // up to 5^27. With one from 5^-27 it is less than one off in `rest`, and where it is not
-        // half way it is 2^73 / 5^27 off at least, more than a thousand.
+        // Half way between an even significand and the next one. With a power from 5^0 the product
+        // is exact. One from 5^-27 to 5^-1 is rounded up:
+        // - A half fills the end of `top` with ones, so both halves of the power are asked. Their
+        //   sum is less than one above it, and `rest` is zero.
+        // - Any other product of both halves is 2^73 / 5^27 off a half at least, more than a
+        //   thousand.
+        // - A product of `high` alone ends in 73 zeros here. The word has 63 at most, `high` nine.
         bits -= 1;
     }
     // floor(log2(10^scale)), as `minimal_lexical::lemire` has it, places the first bit of the
@@ -495,7 +503,8 @@ mod tests {
             seed ^= seed << 17;
             seed
         };
-        let mut halves = 0;
+        // For powers below one and the others, and for either width.
+        let mut halves = [[0; 2]; 2];
         for scale in -29..=20_i64 {
             for mantissa in [0, 1, 2, 3, 5, 9_999_999_999_999_999_999, u64::MAX - 1, u64::MAX] {
                 check(mantissa, scale);
@@ -510,7 +519,9 @@ mod tests {
                 let even = five.and_then(|five| if scale < 0 { half.checked_mul(five) } else { Some(half / five | 1) });
                 if let Some(even) = even {
                     let wide = u128::from(even) * u128::from(if scale < 0 { 1 } else { five.unwrap_or(0) });
-                    halves += usize::from(scale < 0 || wide.ilog2() + 1 == bits);
+                    if (-27..=18).contains(&scale) && (scale < 0 || wide.ilog2() + 1 == bits) {
+                        halves[usize::from(scale < 0)][round % 2] += 1;
+                    }
                     let even = even << (random() % (u64::from(even.leading_zeros()) + 1));
                     for near in [even - 1, even, even.saturating_add(1)] {
                         check(near, scale);
@@ -518,7 +529,7 @@ mod tests {
                 }
             }
         }
-        assert!(halves > 30_000, "{halves}");
+        assert!(halves.as_flattened().iter().all(|&count| count > 7_000), "{halves:?}");
     }
 
     #[test]
