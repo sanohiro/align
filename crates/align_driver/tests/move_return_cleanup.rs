@@ -834,12 +834,12 @@ fn small(bad: i64) -> Result<i64, Failure> {
   return Ok(x + y + z + a.len() + b.len() + c.len())
 }
 fn code(n: i64) -> i64 {
-  a := "a".clone()
+  a := if n == 5 { "z".clone() } else { "a".clone() }
   if n == 1 { return 11 }
   b := "bb".clone()
   if n == 2 { return a.len() + 20 }
   match a {
-    "z" => { return 1 }
+    "z" => { return 60 }
     _ => { if n == 3 { return b.len() + 30 } }
   }
   mut i := 0
@@ -894,6 +894,19 @@ fn scopes(bad: i64) -> Result<i64, Failure> {
   }
 }
 
+fn tasks(bad: i64) -> Result<i64, Failure> {
+  a := "a".clone()
+  task_group {
+    x := check(1, bad)?
+    t := spawn(fn { x + 10 })
+    b := "bb".clone()
+    y := spelled(2, bad)?
+    wait()
+    z := check(3, bad)?
+    return Ok(t.get() + y + z + a.len() + b.len())
+  }
+}
+
 fn failed(e: Failure) -> i64 = match e {
   Code(n) => n
   Text(s) => 200 + s.len()
@@ -924,9 +937,11 @@ fn main() -> i32 {
     print(length(text(n)))
     print(total(big(n)))
     print(number(scopes(n)))
+    print(number(tasks(n)))
     print(unsafe { align_rt_requested_live_bytes() })
     n = n + 1
   }
+  print(code(5))
   print(code(9))
   print(unsafe { align_rt_requested_live_bytes() })
   return 0
@@ -940,11 +955,11 @@ fn exits_which_share_a_cleanup_keep_their_results_and_free_everything() {
     }
     let out = build_and_run("move-return-shared-exits", SHARED_EXITS_SOURCE);
     let expected = [
-        "101 11 101 101 101 101 101 101 0",
-        "207 21 207 207 207 207 207 207 0",
-        "103 32 4 5 3 103 103 103 0",
-        "12 43 4 5 3 2 34 9 0",
-        "50 0",
+        "101 11 101 101 101 101 101 101 101 0",
+        "207 21 207 207 207 207 207 207 207 0",
+        "103 32 4 5 3 103 103 103 103 0",
+        "12 43 4 5 3 2 34 9 19 0",
+        "60 50 0",
     ];
     assert_eq!(
         (out.status.code(), String::from_utf8_lossy(&out.stdout).split_whitespace().collect::<Vec<_>>().join(" ")),

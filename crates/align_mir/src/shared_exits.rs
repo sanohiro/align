@@ -3,9 +3,9 @@
 //! Lowering writes the whole cleanup at each `return` and `?`. An exit drops the owners which are
 //! live there, the newest first, so the cleanup of one exit is the end of the cleanup of the next.
 //! This pass finds equal ends, as rustc does with its `DropTree`, and lets the exits jump into one
-//! copy. An exit keeps its result in a slot meanwhile. Of a large `Err` only the error is kept, and
-//! the shared return builds the result again. Any other large result keeps its own cleanup and
-//! return, because codegen builds it in the storage of the caller.
+//! copy. An exit keeps its result in a slot meanwhile. Of a large result which is an `Err` built
+//! here, only the error is kept, and the shared return builds the result again. Any other large
+//! result keeps its own cleanup and return, because codegen builds it in the storage of the caller.
 
 use super::*;
 use align_hash::HashMap;
@@ -47,8 +47,10 @@ struct Class {
     next: Next,
     member: BlockId,
     members: usize,
-    /// Whether anything but a return is left to do.
+    /// Whether anything is left to do but to clear flags and return.
     works: bool,
+    /// Whether it is nothing but a return.
+    bare: bool,
 }
 
 /// The class of a block, and the block with the return which it reaches.
@@ -115,34 +117,39 @@ pub(super) fn share(f: &mut Function, small: impl Fn(Ty) -> bool) {
             }
             _ => continue,
         };
-        let works = !steps.is_empty() || !matches!(next, Next::Return { .. });
+        let works = steps.iter().any(|step| !matches!(step, Step::Clear(_))) || match next {
+            Next::Return { .. } => false,
+            Next::Goto(next) => classes[next].works,
+            Next::Guard(_, live, dead) => classes[live].works || classes[dead].works,
+        };
+        let bare = steps.is_empty() && matches!(next, Next::Return { .. });
         let class = *known.entry((steps, next.clone())).or_insert_with(|| {
-            classes.push(Class { next, member: id as BlockId, members: 0, works });
+            classes.push(Class { next, member: id as BlockId, members: 0, works, bare });
             classes.len() - 1
         });
         classes[class].members += 1;
         exits[id] = Some((class, leaf));
     }
-    if !classes.iter().any(|class| class.works && class.members > 1) {
+    // Shared is what several exits do, and all which follows it.
+    let mut shared: Vec<bool> = classes.iter().map(|class| class.works && class.members > 1).collect();
+    if !shared.contains(&true) {
         return;
     }
-
-    let shared = |class: usize| classes[class].works && classes[class].members > 1;
-    let mut returns = vec![false; classes.len()];
-    for (class, Class { next, .. }) in classes.iter().enumerate().filter(|(class, _)| shared(*class)) {
-        match *next {
-            Next::Return { .. } => returns[class] = true,
-            Next::Goto(next) => returns[next] = true,
-            Next::Guard(_, live, dead) => (returns[live], returns[dead]) = (true, true),
+    for class in (0..classes.len()).rev() {
+        match classes[class].next {
+            _ if !shared[class] => {}
+            Next::Return { .. } => {}
+            Next::Goto(next) => shared[next] = true,
+            Next::Guard(_, live, dead) => (shared[live], shared[dead]) = (true, true),
         }
     }
     let located = f.blocks.iter().any(|block| !block.stmt_lines.is_empty());
     let mut copies: Vec<Option<Shared>> = Vec::with_capacity(classes.len());
     for (class, Class { next, member, .. }) in classes.iter().enumerate() {
-        // What follows a shared cleanup is shared or only returns, and has its copy already.
+        // What follows a shared cleanup was classified before it, so its copy is there.
         copies.push(match *next {
-            Next::Return { kept, cleanup } => returns[class].then(|| shared_return(f, *member, kept, cleanup, located)),
-            _ if !shared(class) => None,
+            _ if !shared[class] => None,
+            Next::Return { kept, cleanup } => Some(shared_return(f, *member, kept, cleanup, located)),
             Next::Goto(next) => copies[next].map(|next| {
                 f.blocks[*member as usize].term = Term::Goto(next.block);
                 Shared { block: *member, ..next }
@@ -154,13 +161,14 @@ pub(super) fn share(f: &mut Function, small: impl Fn(Ty) -> bool) {
                 Shared { block: *member, ..dead }
             }),
         });
-        if shared(class) {
+        if copies[class].is_some() {
             let block = &mut f.blocks[*member as usize];
             block.stmt_lines = lines(located, block.stmts.len());
         }
     }
 
-    let copy = |class: usize| copies[class].filter(|_| shared(class));
+    // An exit which only returns does not go to a shared return.
+    let copy = |class: usize| copies[class].filter(|_| !classes[class].bare);
 
     for id in 0..exits.len() {
         if exits[id].is_some_and(|(class, _)| copy(class).is_some()) {
@@ -316,8 +324,8 @@ fn leaf(f: &Function, errors: &HashMap<ValueId, Operand>, small: &impl Fn(Ty) ->
     }
     let Operand::Value(value) = returned else { return None };
     let error = errors.get(value)?;
-    let leaf = Leaf { value: Some(error.clone()), cleanup, built: Some(*value) };
-    Some((Kept::Error(ty_of(error)?), leaf))
+    // An error of any size: one more copy where a function fails costs less than its cleanup again.
+    Some((Kept::Error(ty_of(error)?), Leaf { value: Some(error.clone()), cleanup, built: Some(*value) }))
 }
 
 /// Remove each of these values which nothing returns any more.

@@ -157,6 +157,7 @@ the review, not in it:
 | Features | Does an owner need `alloc-count`? A run of `-p align_runtime` alone leaves it out | Run both. A test without the feature holds the values |
 | Other targets | Has each form for one architecture a counterpart or a stated reason, and a test beside the plain form? | The table below, and a Linux container |
 | The slowest input | What became slower: the smallest, the longest, quoted, escaped, signed, refused, the first of a kind? | A case in the set for each. The way which was left is the first candidate |
+| Readers of a shape | Which later pass or validator asks for the form of the code and not for its meaning: a block with one edge, a statement at the start of its block, two which follow each other? | Read what runs after the change. A program for each, in which exits, turns of a loop or two paths meet. Plan 443 refused valid programs with `std.shm`, and none of the 801 sources of the consumers has such a one |
 | Refusals and storage | In which order are errors and limits found, what is published, what is freed, what does a growth or a bounded builder do? | Owner tests which count allocations |
 | Shared helpers | Who else calls what was moved or changed? | `rg`, and compare the sets of all callers |
 | Programs | Does a compiler change keep every verdict, diagnostic and object of the consumers? | `check-per-unit` and `emit-obj` over their sources, before and after |
@@ -217,7 +218,7 @@ them.
 | A string which does not leave its function in the frame | MIR and `align_codegen_llvm` | About 13 ns for its allocation and release |
 | Adjacent implicit `Stmt::TgWait` and `Stmt::TgEnd` | Five places in `crates/align_mir/src/lib.rs` | `align_rt_tg_end` joins already. Keep `Rvalue::TgWaitResult`, fallibility, cleanup and panic order |
 | A vector for each drain of several tasks | `TgEntries::claim` | Unmeasured |
-| Records of kilobytes as LLVM values | `align_codegen_llvm`. `prompt_verifier_smoke` of align-llm, whose `main` holds ninety records of up to 5,184 bytes | What is left of that build after plan 443, 20 s. Instruction selection takes more than half of it. Unmeasured which loads and stores of whole records cause it |
+| Records of kilobytes as LLVM values | `align_codegen_llvm`. `prompt_verifier_smoke` of align-llm, whose `main` holds ninety records of up to 5,184 bytes | What is left of that build after plan 443, 26 s of user time. Instruction selection takes more than half of it. Unmeasured which loads and stores of whole records cause it |
 | The cleanup of a `break` shared like that of an exit | `shared_exits.rs`, plan 443 | Unmeasured. The blocks go on to the end of the loop and not to a return |
 | Compile time | `validate_resource_rvalues` in `producer.rs`, `infer_return_provenance`, `EscapeCheck::solve_flow` | The first took 0.9 s of the 1.2 s which `emit-llvm` spent on one function of 22,000 blocks before plan 443. The others are the largest parts left in align-llm besides the replay below |
 

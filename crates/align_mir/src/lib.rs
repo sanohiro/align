@@ -26377,6 +26377,9 @@ mod tests {
         // The end of an arena belongs to the cleanup.
         let arena = format!("  arena a {{\n{checked}    return Ok(n)\n  }}\n");
         assert_eq!(count("Result<i64, Error>", &arena), [4, 1, 1, 4]);
+        // So do the wait and the end of a task group.
+        let tasks = format!("  task_group {{\n    t := spawn(fn {{ n + 1 }})\n{checked}    wait()\n    return Ok(t.get())\n  }}\n");
+        assert_eq!(count("Result<i64, Error>", &tasks), [4, 0, 1, 4]);
         // Exits which clean nothing up keep their returns, and so does a lone cleanup.
         assert_eq!(count("i64", "  if n == 1 { return 2 }\n  return 0\n"), [0, 0, 2, 0]);
         assert_eq!(count("i64", "  if n == 1 { return 2 }\n  s := \"a\".clone()\n  return 0\n"), [1, 0, 2, 0]);
@@ -26407,6 +26410,11 @@ mod tests {
             let next = match &block.term {
                 Term::Goto(next) => *next,
                 Term::Branch(condition, then_bb, else_bb) => if read(&values, condition) == 1 { *then_bb } else { *else_bb },
+                // Its cases are the texts "0" and "1".
+                Term::StrMatch { scrutinee, cases, otherwise } => {
+                    let text = read(&values, scrutinee).to_string();
+                    cases.iter().find(|(case, _)| *case == text).map_or(*otherwise, |(_, next)| *next)
+                }
                 Term::Return(value) => return (dropped, value.iter().map(|value| read(&values, value)).collect()),
                 Term::ReturnWithCleanup(pair) => return (dropped, vec![read(&values, &pair.0), read(&values, &pair.1)]),
                 other => panic!("{other:?}"),
@@ -26424,7 +26432,7 @@ mod tests {
         let with_bit = |value, bit| Term::ReturnWithCleanup(Box::new((Operand::Value(value), Operand::Value(bit))));
         let set = |slot, flag| Stmt::Store(slot, Operand::Const(Const::Bool(flag)));
         let err = |value, error| Stmt::Let(value, Rvalue::ResultErr(Operand::Value(error)));
-        // Slots 0 to 2 are flags and 3 and 4 have owners. Values 6 and 7 are large results. The two exits
+        // Slots 0 to 2 are flags and 3 and 4 have owners. Values from 6 on are large. The two exits
         // begin at blocks 1 and 4, as block 0 decides by the first flag.
         let start = || (vec![load(0, 0), load(1, 1), load(2, 2)], test(0, 1, 4));
         let exits = |first: [(Vec<Stmt>, Term); 3], second: [(Vec<Stmt>, Term); 3]| [start()].into_iter().chain(first).chain(second).collect::<Vec<_>>();
@@ -26449,6 +26457,21 @@ mod tests {
                 [(vec![load(4, 1)], test(4, 5, 6)), (vec![Stmt::Drop(3)], back(2)), (vec![Stmt::Drop(4)], back(1))],
             ), [2, 9, 7]),
             ("a flag which is set", 0, exits(plain(1, vec![set(1, true)], back(0)), plain(4, vec![set(1, false)], back(0))), [1, 5, 6]),
+            ("a text decides", 0, [(vec![load(0, 0), load(1, 1)], Term::StrMatch { scrutinee: Operand::Value(0), cases: vec![("0".into(), 1), ("1".into(), 3)], otherwise: 1 })]
+                .into_iter().chain([(vec![Stmt::Drop(3)], Term::Goto(2)), (vec![], back(0)), (vec![Stmt::Drop(3)], Term::Goto(4)), (vec![], back(1))]).collect(), [1, 6, 6]),
+            ("flags are cleared behind the drop", 0, exits(
+                [(vec![Stmt::Drop(3)], Term::Goto(2)), (vec![set(1, false)], Term::Goto(3)), (vec![], back(0))],
+                [(vec![Stmt::Drop(3)], Term::Goto(5)), (vec![set(1, false)], Term::Goto(6)), (vec![], back(2))],
+            ), [1, 6, 6]),
+            ("flags are cleared before the drop", 0, exits(
+                [(vec![set(1, false)], Term::Goto(2)), (vec![Stmt::Drop(3)], Term::Goto(3)), (vec![], back(0))],
+                [(vec![set(1, false)], Term::Goto(5)), (vec![Stmt::Drop(3)], Term::Goto(6)), (vec![], back(2))],
+            ), [1, 6, 6]),
+            ("flags are only cleared", 0, exits(
+                [(vec![set(1, false)], Term::Goto(2)), (vec![], back(0)), (vec![], back(0))],
+                [(vec![set(1, false)], Term::Goto(5)), (vec![], back(2)), (vec![], back(2))],
+            ), [0, 7, 5]),
+            ("an error which is large itself", 0, exits(plain(1, vec![load(6, 3), err(7, 6)], back(7)), plain(4, vec![set(4, true), load(8, 4), err(9, 8)], back(9))), [1, 5, 6]),
             ("a jump back", 0, exits([(vec![Stmt::Drop(3)], Term::Goto(0)), nothing(), (vec![], back(1))], plain(4, vec![], back(2))), [2, 7, 5]),
             ("the entry", 1, vec![(vec![Stmt::Drop(3)], Term::Goto(2)), (vec![Stmt::Drop(3)], Term::Goto(2)), (vec![], back(5)), (vec![], back(5))], [2, 4, 5]),
         ];
@@ -26456,7 +26479,7 @@ mod tests {
             let mut function = lower("fn run() -> bool = true\nfn main() -> i32 = 0\n").fns.remove(0);
             function.slots = vec![Ty::Bool, Ty::Bool, Ty::Bool, Ty::Str, Ty::Str];
             function.slot_align = vec![None; 5];
-            function.value_tys = [vec![Ty::Bool; 6], vec![Ty::Str; 2]].concat();
+            function.value_tys = [vec![Ty::Bool; 6], vec![Ty::Str; 4]].concat();
             function.entry = entry;
             let block = |(id, (stmts, term)): (usize, (Vec<Stmt>, Term))| Block { id: id as BlockId, stmt_lines: vec![(7, 7); stmts.len()], stmts, term };
             function.blocks = blocks.into_iter().enumerate().map(block).collect();
@@ -26467,6 +26490,12 @@ mod tests {
                 assert_eq!(walk(&function, flags), walk(&before, flags), "{case}, {flags:?}");
             }
             assert!(function.blocks.iter().all(|block| block.stmt_lines.len() == block.stmts.len()), "{case}");
+            // What two exits had in common has no line, and everything else keeps its own.
+            let dropping = |wanted: Slot| function.blocks.iter().filter(move |block| block.stmts.iter().any(|statement| matches!(statement, Stmt::Drop(slot) if *slot == wanted)));
+            for block in dropping(3) {
+                let line = if dropping(3).count() == 1 { (0, 0) } else { (7, 7) };
+                assert!(block.stmt_lines.iter().all(|found| *found == line), "{case}");
+            }
             let drops = function.blocks.iter().flat_map(|block| &block.stmts).filter(|statement| matches!(statement, Stmt::Drop(_))).count();
             assert_eq!([drops, function.blocks.len(), function.slots.len()], expected, "{case}");
         }

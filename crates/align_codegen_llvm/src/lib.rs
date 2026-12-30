@@ -13786,6 +13786,11 @@ impl<'c, 'a> FnGen<'c, 'a> {
     }
 
     fn gen_block(&mut self, b: &Block) -> Result<(), CodegenError> {
+        // A block which lowering made up, or which several exits share, has no line. The one before it
+        // in this list is another path.
+        if b.stmt_lines.first().is_some_and(|&(line, _)| line == 0) {
+            self.set_line(self.fn_line, 0);
+        }
         for (i, s) in b.stmts.iter().enumerate() {
             self.current_mir_statement = Some(i);
             // Anchor this statement's instructions to its source line (opt-in debug info). Keep the
@@ -44839,6 +44844,28 @@ fn main() -> i32 = 0
         let ir = module.print_to_string().to_string();
         assert!(!ir.contains("!dbg !{}"), "module contains invalid empty !dbg attachment:\n{ir}");
         assert!(module.verify().is_ok());
+    }
+    /// A block without lines, as the cleanup which several exits share, has the line of the function
+    /// and not that of the block which stands before it.
+    #[test]
+    fn blocks_without_lines_have_the_line_of_the_function() {
+        let mut program = mir("fn f(n: i64) -> i64 {\n  s := \"a\".clone()\n  if n == 1 { return 2 }\n  return 3\n}\nfn main() -> i32 = 0\n");
+        for (line, block) in program.fns.iter_mut().flat_map(|function| (20..).zip(&mut function.blocks)) {
+            let shared = block.stmts.iter().any(|stmt| matches!(stmt, Stmt::Drop(_)));
+            block.stmt_lines = vec![if shared { (0, 0) } else { (line, 1) }; block.stmts.len()];
+        }
+        let ctx = Context::create();
+        let module = ctx.create_module("shared_lines");
+        let target = BuildTarget::Baseline;
+        let tm = create_target_machine(&target, inkwell::OptimizationLevel::None).unwrap_or_else(|error| panic!("{error:?}"));
+        let debug = DebugInfo { file: "test.align".into(), directory: ".".into() };
+        build_module(&ctx, &module, &program, &tm, Some(&debug), &[], false, ModuleScope::Whole).unwrap_or_else(|error| panic!("{error:?}"));
+        let ir = module.print_to_string().to_string();
+        let frees: Vec<_> = ir.lines().filter(|line| line.contains("call void @align_rt_free")).filter_map(|line| line.rsplit_once("!dbg ")).collect();
+        assert!(!frees.is_empty(), "{ir}");
+        for (_, location) in frees {
+            assert!(ir.contains(&format!("{location} = !DILocation(line: 20, scope")), "{location}\n{ir}");
+        }
     }
     #[test]
     fn stream_codec_mir_signature_matrix() {
