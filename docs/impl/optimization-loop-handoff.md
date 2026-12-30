@@ -218,7 +218,7 @@ them.
 | A string which does not leave its function in the frame | MIR and `align_codegen_llvm` | About 13 ns for its allocation and release |
 | Adjacent implicit `Stmt::TgWait` and `Stmt::TgEnd` | Five places in `crates/align_mir/src/lib.rs` | `align_rt_tg_end` joins already. Keep `Rvalue::TgWaitResult`, fallibility, cleanup and panic order |
 | A vector for each drain of several tasks | `TgEntries::claim` | Unmeasured |
-| Records of kilobytes as LLVM values | `align_codegen_llvm`. `prompt_verifier_smoke` of align-llm, whose `main` holds ninety records of up to 5,184 bytes | What is left of that build after plan 443, 26 s of user time. Instruction selection takes more than half of it. Unmeasured which loads and stores of whole records cause it |
+| Records of kilobytes as LLVM values | `align_codegen_llvm`. `prompt_verifier_smoke` of align-llm | Their clears are done, plan 444. Of the 11 s which are left the SLP vectorizer, instruction combining and SROA take most in LLVM. Unmeasured which code causes it |
 | The cleanup of a `break` shared like that of an exit | `shared_exits.rs`, plan 443 | Unmeasured. The blocks go on to the end of the loop and not to a return |
 | Compile time | `validate_resource_rvalues` in `producer.rs`, `infer_return_provenance`, `EscapeCheck::solve_flow` | The first took 0.9 s of the 1.2 s which `emit-llvm` spent on one function of 22,000 blocks before plan 443. The others are the largest parts left in align-llm besides the replay below |
 
@@ -308,7 +308,7 @@ certify" and no owner test covered.
 
 ## Measure
 
-The programs and scripts of plans 405 to 443 are in
+The programs and scripts of plans 405 to 444 are in
 `.git/align-measurements-405-440/` of the main worktree, with a `README.md`. They are
 not part of the repository, so another clone has to write its own from the tables of
 the plans. They read `env.sh` themselves. They work on the main worktree, or on another
@@ -326,7 +326,8 @@ $T/bench.sh profile xml w_svg                    # the hottest functions of one 
 The sets are `xml`, `csv`, `json-floats`, `json-integers`, `json-number-kinds`,
 `json-records`, `json-keys`, `json-small-docs`, `json-doc`, `json-doc-large`,
 `json-strings-doc`, `json-strings-decode`, `json-strings-random`,
-`json-strings-escapes`, `json-strings-one`, `arenas`, `exits`
+`json-strings-escapes`, `json-strings-one`, `arenas`, `exits`,
+`records`
 and `json-encode-integers`. A new case is a function and a
 line of `main` in the program of its set, and a word in `names`.
 
@@ -557,3 +558,4 @@ The times of a row compare with the tree before it, in one session.
 | [441](441-json-text-in-one-pass.md) | The text of a JSON string is written while its end is looked for | 25 lines of code 785 to 479 ns |
 | [442](442-arena-blocks-in-a-list.md) | The blocks of an arena are a list through themselves | a text of 300 bytes in an arena 61 to 44 ns, `json.doc` of a log event 117 to 62 ns |
 | [443](443-shared-exits.md) | Exits share the cleanup which they have in common | a build of align-llm with 116 exits in one function 46 to 26 s, of align-pipeline 20 to 16 s with 26 % less machine code |
+| [444](444-large-clears.md) | Large records are cleared as a block | a build of align-llm with ninety records of kilobytes 26 to 11 s with 34 % less machine code, its main program 9 % faster |

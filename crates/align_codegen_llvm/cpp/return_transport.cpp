@@ -1498,6 +1498,23 @@ class AggregateCopies {
     }
   }
 
+  // A store of zeros is split into one for each scalar, and those of a record of
+  // kilobytes take longer than all else. Up to 256 bytes a block is no smaller
+  // and may be larger. This comes last, since the steps above look for the stores.
+  void clearAsBlocks(Function &F) {
+    for (BasicBlock &B : F) for (Instruction &I : make_early_inc_range(B)) {
+      auto *Store = dyn_cast<StoreInst>(&I);
+      if (!Store || !Store->isSimple()) continue;
+      Value *Zero = Store->getValueOperand();
+      if (!isa<ConstantAggregateZero>(Zero) || !Zero->getType()->isAggregateType()) continue;
+      TypeSize Size = DL.getTypeStoreSize(Zero->getType());
+      if (Size.isScalable() || Size.getFixedValue() <= 256) continue;
+      IRBuilder<> Builder(Store);
+      Builder.CreateMemSet(Store->getPointerOperand(), Builder.getInt8(0), Size, Store->getAlign());
+      Store->eraseFromParent();
+    }
+  }
+
 public:
   AggregateCopies(const DataLayout &DL, FunctionAnalysisManager &Analyses)
       : DL(DL), Analyses(Analyses) {}
@@ -1519,6 +1536,7 @@ public:
     for (Plan &P : Plans) apply(P);
     if (!Plans.empty()) Analyses.invalidate(F, PreservedAnalyses::none());
     removeSlots(F);
+    clearAsBlocks(F);
   }
 };
 

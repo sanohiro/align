@@ -867,6 +867,33 @@ entry:
     const BIG: &str = "%Big = type { [9 x i64] }";
 
     #[test]
+    fn large_clears_become_block_clears() -> Result<(), String> {
+        // (stored value, what stands there afterwards)
+        let cases = [
+            ("store [32 x i64] zeroinitializer, ptr %to, align 8", "store [32 x i64] zeroinitializer"),
+            ("store { [32 x i64], i8 } zeroinitializer, ptr %to, align 8", "call void @llvm.memset.p0.i64(ptr align 8 %to, i8 0, i64 264, i1 false)"),
+            ("store [257 x i8] zeroinitializer, ptr %to, align 1", "call void @llvm.memset.p0.i64(ptr align 1 %to, i8 0, i64 257, i1 false)"),
+            ("store volatile [40 x i64] zeroinitializer, ptr %to, align 8", "store volatile [40 x i64] zeroinitializer"),
+            ("store <40 x i64> zeroinitializer, ptr %to, align 8", "store <40 x i64> zeroinitializer"),
+            ("store [2 x [40 x i64]] [[40 x i64] zeroinitializer, [40 x i64] poison], ptr %to, align 8", "store [2 x [40 x i64]] ["),
+            ("store [40 x i64] poison, ptr %to, align 8", "store [40 x i64] poison"),
+        ];
+        let tm = target()?;
+        for (stored, expected) in cases {
+            let ctx = Context::create();
+            let module = parse(&ctx, &format!("define void @probe(ptr %to) {{\n  {stored}\n  ret void\n}}\n"))?;
+            module.set_data_layout(&tm.get_target_data().get_data_layout());
+            module.set_triple(&tm.get_triple());
+            let owned: Vec<_> = module.get_functions().collect();
+            normalize(&module, &tm, &owned).map_err(|error| error.to_string())?;
+            let text = module.print_to_string().to_string();
+            assert!(text.contains(expected), "{stored}: {text}");
+            assert_eq!(text.matches("%to").count(), 2, "{stored}: {text}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn large_aggregate_copies_become_block_copies_only_when_the_source_is_unchanged()
     -> Result<(), String> {
         // (name, type, body, expected copies in order). Most bodies move one value from %from to %to.
