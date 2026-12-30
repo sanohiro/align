@@ -3372,6 +3372,39 @@ impl BuilderBuf {
         self.len = end;
     }
 
+    /// Append a text into room which is there. Says whether it did, and changes nothing if not.
+    /// The copy comes last, so that a function which ends with this jumps to that of a long text.
+    #[inline(always)]
+    fn append_near(&mut self, text: &[u8]) -> bool {
+        let len = self.len;
+        if text.len() > self.cap - len || self.encode_failed {
+            return false;
+        }
+        self.len = len + text.len();
+        // SAFETY: there was room for the text after `len`, and it lies outside the builder.
+        unsafe { copy_text(text.as_ptr(), self.ptr.add(len), text.len()) };
+        true
+    }
+
+    /// [`Self::push_decimal`] into room which is there, without any call.
+    #[inline(always)]
+    fn push_decimal_near(&mut self, negative: bool, magnitude: u64) -> bool {
+        if magnitude >= DECIMAL_WORDS_END || self.cap - self.len < DECIMAL_WORDS_ROOM || self.encode_failed {
+            return false;
+        }
+        let digits = decimal_digits(magnitude);
+        // SAFETY: `DECIMAL_WORDS_ROOM` bytes are free after `len`. The sign takes the first,
+        // and a number without one begins there instead. Every store of a word begins at
+        // most nine bytes after `len` and ends within the room.
+        unsafe {
+            let start = self.ptr.add(self.len);
+            start.write(b'-');
+            write_decimal_words(start.add(usize::from(negative)), digits, magnitude);
+        }
+        self.len += digits + usize::from(negative);
+        true
+    }
+
     fn push(&mut self, byte: u8) {
         self.extend_from_slice(core::slice::from_ref(&byte));
     }
@@ -3398,22 +3431,13 @@ impl BuilderBuf {
     /// Append a decimal integer. The digits are counted first and written where they stay.
     #[inline]
     fn push_decimal(&mut self, negative: bool, magnitude: u64) {
-        let digits = decimal_digits(magnitude);
-        let total = digits + usize::from(negative);
         // With room for a sign and two words, up to sixteen digits are written as whole words
         // which the next write overlaps: no step depends on how many digits there are.
-        if magnitude < DECIMAL_WORDS_END && self.cap - self.len >= DECIMAL_WORDS_ROOM && !self.encode_failed {
-            // SAFETY: `DECIMAL_WORDS_ROOM` bytes are free after `len`. The sign takes the first,
-            // and a number without one begins there instead. Every store of a word begins at
-            // most nine bytes after `len` and ends within the room.
-            unsafe {
-                let start = self.ptr.add(self.len);
-                start.write(b'-');
-                write_decimal_words(start.add(usize::from(negative)), digits, magnitude);
-            }
-            self.len += total;
+        if self.push_decimal_near(negative, magnitude) {
             return;
         }
+        let digits = decimal_digits(magnitude);
+        let total = digits + usize::from(negative);
         if !self.reserve(total) {
             return;
         }
@@ -3601,8 +3625,17 @@ pub unsafe extern "C" fn align_rt_json_builder_init(out: *mut u8, mode: i32, max
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_builder_write(b: *mut Builder, ptr: *const u8, len: i64) {
     if b.is_null() { return; }
-    let b = unsafe { &mut *b };
-    b.buf.extend_from_slice(unsafe { safe_slice(ptr, len) });
+    if !unsafe { (*b).buf.append_near(safe_slice(ptr, len)) } {
+        unsafe { builder_write_far(b, ptr, len) };
+    }
+}
+
+/// [`align_rt_builder_write`] where the text finds no room. This and the others like it have the
+/// arguments of the function which ends in their call. So that one jumps to them, and saves no
+/// registers for a call which nearly never happens.
+#[inline(never)]
+unsafe extern "C" fn builder_write_far(b: *mut Builder, ptr: *const u8, len: i64) {
+    unsafe { (*b).buf.extend_from_slice(safe_slice(ptr, len)) };
 }
 
 /// Drop a single trailing `,` byte if the builder ends with one — the `json.encode` "omit `None`
@@ -4476,11 +4509,15 @@ fn builder_push_i64(buf: &mut BuilderBuf, v: i64) {
 /// `b` must be a valid `Builder` pointer for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_builder_write_int(b: *mut Builder, v: i64) {
-    let b = unsafe { &mut *b };
-    if b.buf.failed_limit() {
-        return;
+    if !unsafe { (*b).buf.push_decimal_near(v < 0, v.unsigned_abs()) } {
+        unsafe { builder_write_int_far(b, v) };
     }
-    builder_push_i64(&mut b.buf, v);
+}
+
+/// [`align_rt_builder_write_int`] of a long number, or without room.
+#[inline(never)]
+unsafe extern "C" fn builder_write_int_far(b: *mut Builder, v: i64) {
+    builder_push_i64(unsafe { &mut (*b).buf }, v);
 }
 
 /// Append an unsigned decimal integer without reinterpreting its high bit as a sign.
@@ -4489,11 +4526,15 @@ pub unsafe extern "C" fn align_rt_builder_write_int(b: *mut Builder, v: i64) {
 /// `b` must be a valid `Builder` pointer for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_builder_write_uint(b: *mut Builder, v: u64) {
-    let b = unsafe { &mut *b };
-    if b.buf.failed_limit() {
-        return;
+    if !unsafe { (*b).buf.push_decimal_near(false, v) } {
+        unsafe { builder_write_uint_far(b, v) };
     }
-    builder_push_u64(&mut b.buf, v);
+}
+
+/// [`align_rt_builder_write_uint`] of a long number, or without room.
+#[inline(never)]
+unsafe extern "C" fn builder_write_uint_far(b: *mut Builder, v: u64) {
+    builder_push_u64(unsafe { &mut (*b).buf }, v);
 }
 
 /// Append two adjacent writes, sharing the growth check for unbounded builders.

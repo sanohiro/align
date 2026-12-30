@@ -222,7 +222,7 @@ iteration, after a context rollover as well.
 
 **State: the third condition holds for the compiler.** After plan 452 its profile has no single cause
 of 10 % outside the replay, which [waits for the owner](#waiting-for-an-owner-decision). For plan 453
-Glaze and yyjson were read; it gained 5 to 27 % on its target. One trial was rejected since. Read the
+Glaze and yyjson were read; it gained 5 to 27 % on its target. Then one trial was rejected, and plan 454 gained up to 19 %. Read the
 sources before the next candidate in the compiler. One in the runtime may be chosen from a profile.
 
 ## Next candidates
@@ -331,7 +331,7 @@ sources with `consumers.sh` [below](#measure). This once found programs which `m
 
 ## Measure
 
-The programs and scripts of plans 405 to 453 are in
+The programs and scripts of plans 405 to 454 are in
 `.git/align-measurements-405-440/` of the main worktree, with a `README.md`. They are
 not part of the repository, so another clone has to write its own from the tables of
 the plans. They read `env.sh` themselves. They work on the main worktree, or on another
@@ -350,7 +350,7 @@ The sets are `xml`, `csv`, `json-floats`, `json-integers`, `json-number-kinds`,
 `json-records`, `json-keys`, `json-small-docs`, `json-doc`, `json-doc-large`,
 `json-strings-doc`, `json-strings-decode`, `json-strings-random`,
 `json-strings-escapes`, `json-strings-one`, `arenas`, `exits`,
-`records`, `json-encode-integers`, `json-encode-random`, `json-encode-records`, `empty-texts`
+`records`, `json-encode-integers`, `json-encode-random`, `json-encode-records`, `builder-writes`, `empty-texts`
 and `clones`. A new case is a function and a
 line of `main` in the program of its set, and a word in `names`.
 
@@ -600,3 +600,4 @@ The times of a row compare with the tree before it, in one session.
 | [451](451-one-module-for-returns.md) | The module is not copied before its returns are rewritten | Work of the compiler: `emit-llvm` -5 to -7 %, `emit-obj` -2 to -3 % |
 | [452](452-tables-shared-until-changed.md) | Copies of the states of the move and escape checks share their tables until one changes | Work of the compiler: `emit-llvm` -2 to -7 %, `emit-obj` -1 to -3 % |
 | [453](453-json-fields-in-one-step.md) | A JSON field is written in one step with its name | lists of records 5 to 27 % less, texts 20 %, single records 1 to 9 % |
+| [454](454-builder-writes-without-a-frame.md) | The writers of a builder keep no registers | `write_int` 16 to 19 % less, texts above 64 bytes 8 to 13 %, short ones the same |
