@@ -1,5 +1,8 @@
 # XML reader traversal
 
+**Current tags:** [plan 440](440-xml-by-the-document.md) keeps the tags of the entries and has one
+faster tag for the fixed fields. Attributes are compared by keys.
+
 Every call on an `xml.reader` validated and hashed the complete shell, byte by
 byte: the names of all open elements and all attributes of the current element.
 Reading the attributes of one element was therefore quadratic in their number,

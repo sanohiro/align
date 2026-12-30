@@ -1,17 +1,30 @@
-use super::{AL_INVALID, AlignStr, align_rt_alloc, align_rt_free, validate_utf8};
-use core::{mem, ptr};
+use super::block_search::{find, find_before, first_mark, marks};
+use super::{AL_INVALID, AlignStr, align_rt_alloc, align_rt_free, align_rt_realloc, owned_str_copy, starts_with_name, validate_utf8};
+use core::{
+    mem::{self, MaybeUninit},
+    ptr,
+};
 
 const XML_MAGIC: u64 = 0x414c_584d_4c52_4452;
 const MAX_DEPTH: usize = 256;
 const MAX_ATTRIBUTES: usize = 256;
 
-const CURRENT_NONE: u8 = 0;
-const CURRENT_START: u8 = 1;
-const CURRENT_END: u8 = 2;
-const CURRENT_TEXT: u8 = 3;
-const TEXT_NONE: u8 = 0;
-const TEXT_ORDINARY: u8 = 1;
-const TEXT_CDATA: u8 = 2;
+/// No event yet, or none left.
+const EVENT_NONE: u32 = 0;
+const EVENT_START: u32 = 1;
+/// The start of an empty element, whose end is the next event.
+const EVENT_EMPTY: u32 = 2;
+const EVENT_END: u32 = 3;
+const EVENT_TEXT: u32 = 4;
+const EVENT_CDATA: u32 = 5;
+
+/// The output of a call which has nothing to give.
+const EMPTY: AlignStr = AlignStr { ptr: ptr::null(), len: 0 };
+
+/// What is decoded in a text, in a CDATA section and in the value of an attribute.
+const IN_TEXT: [u8; 2] = *b"&\r";
+const IN_CDATA: [u8; 1] = *b"\r";
+const IN_VALUE: [u8; 4] = *b"&\r\n\t";
 
 #[cfg(test)]
 struct XmlWork {
@@ -59,74 +72,51 @@ struct Span {
 }
 
 impl Span {
-    fn valid_in(self, len: usize) -> bool {
-        self.start <= self.end && self.end <= len
-    }
-
-    fn nonempty_in(self, len: usize) -> bool {
-        self.start < self.end && self.end <= len
+    fn of(self, bytes: &[u8]) -> Option<&[u8]> {
+        bytes.get(self.start..self.end)
     }
 }
 
+/// One attribute of the current start event. `next` authenticates it for the call which reads it.
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct AttributeSpan {
     name: Span,
     value: Span,
-    hash: u64,
-    quote: u8,
-    /// Set by `next` when the attribute becomes readable. See [`attribute_tag`].
     tag: u64,
 }
 
 /// One open element. `next` authenticates it when the element ends.
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct OpenName {
     name: Span,
     tag: u64,
 }
 
+/// The fixed fields of a reader.
 #[repr(C)]
-pub struct XmlReader {
+#[derive(Clone, Copy)]
+struct State {
     magic: u64,
     input: *mut u8,
     len: usize,
+    /// Where the next event begins: at first the root, and the end of the input behind it.
     cursor: usize,
-    depth: usize,
-    current_name: Span,
-    current_text: Span,
-    pending_name: Span,
-    open_names: [OpenName; MAX_DEPTH],
-    attrs: [AttributeSpan; MAX_ATTRIBUTES],
-    attr_count: usize,
-    current: u8,
-    text_kind: u8,
-    pending_end: u8,
-    seen_root: u8,
-    root_done: u8,
+    /// The name of the element which starts or ends, or the raw text.
+    current: Span,
+    depth: u16,
+    attr_count: u16,
+    event: u32,
+}
+
+/// The entries of the two arrays below `depth` and `attr_count` are written, the others are not.
+#[repr(C)]
+pub struct XmlReader {
+    state: State,
     state_tag: u64,
-}
-
-#[derive(Clone, Copy)]
-struct StartTag {
-    name: Span,
-    end: usize,
-    attr_count: usize,
-    empty: bool,
-}
-
-#[derive(Clone, Copy)]
-struct EndTag {
-    name: Span,
-    end: usize,
-}
-
-#[derive(Clone, Copy)]
-enum DecodeMode {
-    Ordinary,
-    Cdata,
-    Attribute,
+    open_names: [MaybeUninit<OpenName>; MAX_DEPTH],
+    attrs: [MaybeUninit<AttributeSpan>; MAX_ATTRIBUTES],
 }
 
 fn range_end(address: usize, size: usize) -> Option<usize> {
@@ -137,73 +127,59 @@ fn ranges_overlap(a_start: usize, a_end: usize, b_start: usize, b_end: usize) ->
     a_start < b_end && b_start < a_end
 }
 
-// Each step is a bijection of the tag for a fixed word, and of the word for a fixed tag. A change of
-// one word therefore always changes the result.
+/// A product with an odd number and a rotation are bijections of the word, so a change of one word
+/// always changes the result. No word waits for another one.
+#[inline(always)]
 fn tag_words<const N: usize>(words: [u64; N]) -> u64 {
+    let mut turn = 0;
     words.into_iter().fold(0xcbf2_9ce4_8422_2325, |tag, word| {
-        (tag ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_right(29)
+        turn += 11;
+        tag ^ word.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(turn)
     })
 }
 
+#[inline(always)]
 fn word(value: usize) -> u64 {
     u64::try_from(value).unwrap_or(u64::MAX)
 }
 
 // The tags authenticate private fields without touching historic input bytes. They are invariant
 // checksums, not a security boundary: callers cannot construct `xml.reader`, while raw corruption of
-// any one in-range field must still fail before a view or cursor action uses it.
+// any one field must still fail before a view or cursor action uses it. Fields whose tag matches are
+// those which the last call has written, and that writes valid ones only.
 //
-// The shell tag covers the fixed fields. Each open element and each attribute has its own tag, which
-// is checked by the call that reads the entry, so that no call depends on the depth of the document
-// or on the number of attributes.
-fn shell_state_tag(shell: &XmlReader) -> u64 {
-    let flags = u64::from_le_bytes([
-        shell.current,
-        shell.text_kind,
-        shell.pending_end,
-        shell.seen_root,
-        shell.root_done,
-        0,
-        0,
-        0,
-    ]);
+// The tag of the state covers the fixed fields. Each open element and each attribute has its own
+// tag, which is checked by the call that reads the entry, so that no call depends on the depth of
+// the document or on the number of attributes.
+#[inline(always)]
+fn state_tag(state: &State) -> u64 {
     tag_words([
-        word(shell.input.addr()),
-        word(shell.len),
-        word(shell.cursor),
-        word(shell.depth),
-        word(shell.attr_count),
-        flags,
-        word(shell.current_name.start),
-        word(shell.current_name.end),
-        word(shell.current_text.start),
-        word(shell.current_text.end),
-        word(shell.pending_name.start),
-        word(shell.pending_name.end),
+        word(state.input.addr()),
+        word(state.len),
+        word(state.cursor),
+        word(state.current.start),
+        word(state.current.end),
+        u64::from(state.depth) | u64::from(state.attr_count) << 16 | u64::from(state.event) << 32,
     ])
 }
 
+#[inline(always)]
 fn open_name_tag(index: usize, name: Span) -> u64 {
     tag_words([word(index), word(name.start), word(name.end)])
 }
 
-// The cursor of the start event binds the entry to its element: entries of earlier elements stay in
-// the array.
-fn attribute_tag(cursor: usize, index: usize, attr: &AttributeSpan) -> u64 {
+/// The place of the element name binds the entry to its element: entries of earlier elements stay in
+/// the array.
+#[inline(always)]
+fn attribute_tag(element: usize, index: usize, name: Span, value: Span) -> u64 {
     tag_words([
-        word(cursor),
+        word(element),
         word(index),
-        word(attr.name.start),
-        word(attr.name.end),
-        word(attr.value.start),
-        word(attr.value.end),
-        attr.hash,
-        u64::from(attr.quote),
+        word(name.start),
+        word(name.end),
+        word(value.start),
+        word(value.end),
     ])
-}
-
-fn seal_shell(shell: &mut XmlReader) {
-    shell.state_tag = shell_state_tag(shell);
 }
 
 fn pointer_shape<T>(value: *const T) -> Option<(usize, usize)> {
@@ -237,10 +213,12 @@ fn xml_space(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
 }
 
-fn skip_space(bytes: &[u8], pos: &mut usize) {
-    while bytes.get(*pos).is_some_and(|byte| xml_space(*byte)) {
-        *pos += 1;
+#[inline(always)]
+fn skip_space(bytes: &[u8], mut pos: usize) -> usize {
+    while bytes.get(pos).is_some_and(|byte| xml_space(*byte)) {
+        pos += 1;
     }
+    pos
 }
 
 fn next_char(bytes: &[u8], pos: usize) -> Option<(char, usize)> {
@@ -264,6 +242,25 @@ fn xml_char(ch: char) -> bool {
     matches!(u32::from(ch), 0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF)
 }
 
+/// Whether valid UTF-8 has only characters of [`xml_char`]. No part of a document can hold another
+/// one, so all of it is looked at together. What is left to find is a control byte, and U+FFFE or
+/// U+FFFF, whose three bytes no other characters have in them. No branch is taken on a byte, so that
+/// the loops are vectorized.
+fn characters_allowed(bytes: &[u8]) -> bool {
+    let (control, lead) = bytes.iter().fold((false, false), |(control, lead), &byte| {
+        let refused = (byte < 0x20) & (byte != b'\t') & (byte != b'\n') & (byte != b'\r');
+        (control | refused, lead | (byte == 0xef))
+    });
+    // Most documents have no character whose first byte is that of the two.
+    let refused = lead && {
+        let (second, third) = (bytes.get(1..).unwrap_or_default(), bytes.get(2..).unwrap_or_default());
+        bytes.iter().zip(second).zip(third).fold(false, |found, ((&first, &second), &third)| {
+            found | ((first == 0xef) & (second == 0xbf) & (third >= 0xbe))
+        })
+    };
+    !(control || refused)
+}
+
 fn name_start(ch: char) -> bool {
     matches!(
         u32::from(ch),
@@ -279,822 +276,586 @@ fn name_char(ch: char) -> bool {
         || matches!(u32::from(ch), 0x2D | 0x2E | 0x30..=0x39 | 0xB7 | 0x300..=0x36F | 0x203F..=0x2040)
 }
 
-fn parse_name(bytes: &[u8], pos: &mut usize) -> Option<Span> {
-    let start = *pos;
-    let (first, next) = next_char(bytes, *pos)?;
-    if !name_start(first) {
-        return None;
+const NAME_START: u8 = 1;
+const NAME_CHAR: u8 = 2;
+/// A byte of a character which is not ASCII.
+const NAME_WIDE: u8 = 4;
+
+/// What each byte is in a name.
+static NAME_CLASSES: [u8; 256] = {
+    let mut classes = [0; 256];
+    let mut byte = 0;
+    while byte < classes.len() {
+        classes[byte] = match byte {
+            0x3a | 0x41..=0x5a | 0x5f | 0x61..=0x7a => NAME_START | NAME_CHAR,
+            0x2d | 0x2e | 0x30..=0x39 => NAME_CHAR,
+            0x80.. => NAME_WIDE,
+            _ => 0,
+        };
+        byte += 1;
     }
-    *pos = next;
-    while let Some((ch, next)) = next_char(bytes, *pos) {
-        if !name_char(ch) {
-            break;
+    classes
+};
+
+/// The end of the name which starts at `start`.
+#[inline(always)]
+fn name_end(bytes: &[u8], start: usize) -> Option<usize> {
+    #[inline(never)]
+    fn wide(bytes: &[u8], pos: usize, allowed: fn(char) -> bool) -> Option<usize> {
+        next_char(bytes, pos).and_then(|(ch, next)| allowed(ch).then_some(next))
+    }
+    let class = |pos: usize| bytes.get(pos).map_or(0, |&byte| NAME_CLASSES[usize::from(byte)]);
+    let mut pos = match class(start) {
+        NAME_WIDE => wide(bytes, start, name_start)?,
+        class if class & NAME_START != 0 => start + 1,
+        _ => return None,
+    };
+    loop {
+        match class(pos) {
+            0 => break,
+            NAME_WIDE => match wide(bytes, pos, name_char) {
+                Some(next) => pos = next,
+                None => break,
+            },
+            _ => pos += 1,
         }
-        *pos = next;
     }
     #[cfg(test)]
-    XML_WORK.with(|work| work.set_name_bytes(work.name_bytes().saturating_add(*pos - start)));
-    Some(Span { start, end: *pos })
+    XML_WORK.with(|work| work.set_name_bytes(work.name_bytes().saturating_add(pos - start)));
+    Some(pos)
 }
 
-fn name_hash(bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x100_0000_01b3);
+/// A number which differs for nearly all names which do.
+#[inline(always)]
+fn name_key(name: &[u8]) -> u64 {
+    let (first, last) = match (name.first_chunk(), name.last_chunk()) {
+        (Some(first), Some(last)) => (u64::from_le_bytes(*first), u64::from_le_bytes(*last)),
+        _ => match (name.first_chunk(), name.last_chunk()) {
+            (Some(first), Some(last)) => (u64::from(u32::from_le_bytes(*first)), u64::from(u32::from_le_bytes(*last))),
+            // The first, the middle and the last byte are all there are.
+            _ => {
+                let byte = |at: usize| u64::from(name.get(at).copied().unwrap_or(0));
+                (byte(0) | byte(name.len() / 2) << 8, byte(name.len().saturating_sub(1)))
+            }
+        },
+    };
+    (first ^ last.rotate_left(29) ^ word(name.len())).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+/// The names of the attributes of one element, as far as it is read.
+struct AttributeNames {
+    names: [MaybeUninit<(Span, u64)>; MAX_ATTRIBUTES],
+    len: usize,
+    /// A bit for six bits of each key. Where that of a new name is not set, it is a new one.
+    seen: u64,
+}
+
+impl AttributeNames {
+    /// Whether there is room for `name` and it is a new one.
+    #[inline(always)]
+    fn insert(&mut self, bytes: &[u8], name: Span, key: u64) -> bool {
+        let bit = 1 << (key >> 58);
+        if self.seen & bit != 0 && self.has(bytes, name, key) {
+            return false;
+        }
+        let Some(slot) = self.names.get_mut(self.len) else {
+            return false;
+        };
+        slot.write((name, key));
+        self.len += 1;
+        self.seen |= bit;
+        true
     }
-    hash
+
+    #[inline(never)]
+    fn has(&self, bytes: &[u8], name: Span, key: u64) -> bool {
+        // SAFETY: `insert` has written the names below `len`.
+        let names = unsafe { self.names[..self.len].assume_init_ref() };
+        names.iter().any(|&(other, other_key)| other_key == key && other.of(bytes) == name.of(bytes))
+    }
 }
 
-fn attribute_unique(bytes: &[u8], previous: &[AttributeSpan], attr: &AttributeSpan) -> bool {
-    !previous.iter().any(|previous| {
-        previous.hash == attr.hash
-            && bytes.get(previous.name.start..previous.name.end)
-                == bytes.get(attr.name.start..attr.name.end)
-    })
+impl Attributes for AttributeNames {
+    #[inline(never)]
+    fn value_end(&self, bytes: &[u8], start: usize, quote: u8) -> Option<usize> {
+        value_end(bytes, start, quote)
+    }
+
+    #[inline(never)]
+    fn take(&mut self, bytes: &[u8], name: Span, _value: Span) -> bool {
+        self.insert(bytes, name, name.of(bytes).map_or(0, name_key))
+    }
 }
 
+/// The attributes of the current element in a reader.
+struct AttributeSpans<'a> {
+    spans: &'a mut [MaybeUninit<AttributeSpan>; MAX_ATTRIBUTES],
+    len: u16,
+    /// The place of the element name.
+    element: usize,
+}
+
+impl Attributes for AttributeSpans<'_> {
+    /// The value has been checked: a quote in it would be a reference.
+    #[inline(never)]
+    fn value_end(&self, bytes: &[u8], start: usize, quote: u8) -> Option<usize> {
+        Some(find(bytes, start, quote))
+    }
+
+    #[inline(never)]
+    fn take(&mut self, _bytes: &[u8], name: Span, value: Span) -> bool {
+        let index = usize::from(self.len);
+        let Some(slot) = self.spans.get_mut(index) else {
+            return false;
+        };
+        slot.write(AttributeSpan { name, value, tag: attribute_tag(self.element, index, name, value) });
+        self.len += 1;
+        true
+    }
+}
+
+/// The character of the reference at `start`, where an ampersand is, and the place after it.
+#[inline(always)]
 fn parse_reference(bytes: &[u8], start: usize) -> Option<(char, usize)> {
-    if bytes.get(start) != Some(&b'&') {
-        return None;
-    }
-    let body = start.checked_add(1)?;
-    for (name, value) in [
-        (&b"amp;"[..], '&'),
-        (&b"lt;"[..], '<'),
-        (&b"gt;"[..], '>'),
-        (&b"apos;"[..], '\''),
-        (&b"quot;"[..], '"'),
-    ] {
-        if bytes.get(body..body.checked_add(name.len())?) == Some(name) {
-            return Some((value, body + name.len()));
-        }
-    }
-    if bytes.get(body) != Some(&b'#') {
-        return None;
-    }
-    let mut pos = body + 1;
-    let hexadecimal = matches!(bytes.get(pos), Some(b'x'));
-    if hexadecimal {
-        pos += 1;
-    }
-    let digit_start = pos;
-    let mut value = 0u32;
-    while let Some(byte) = bytes.get(pos).copied() {
-        let digit = if hexadecimal {
-            match byte {
-                b'0'..=b'9' => u32::from(byte - b'0'),
-                b'a'..=b'f' => u32::from(byte - b'a') + 10,
-                b'A'..=b'F' => u32::from(byte - b'A') + 10,
-                _ => break,
-            }
-        } else {
-            match byte {
-                b'0'..=b'9' => u32::from(byte - b'0'),
-                _ => break,
-            }
-        };
-        value = value
-            .checked_mul(if hexadecimal { 16 } else { 10 })?
-            .checked_add(digit)?;
-        pos += 1;
-    }
-    if pos == digit_start || bytes.get(pos) != Some(&b';') {
-        return None;
-    }
-    let ch = char::from_u32(value)?;
-    xml_char(ch).then_some((ch, pos + 1))
+    let body = start + 1;
+    let digits = match bytes.get(body..)? {
+        [b'a', b'm', b'p', b';', ..] => return Some(('&', body + 4)),
+        [b'l', b't', b';', ..] => return Some(('<', body + 3)),
+        [b'g', b't', b';', ..] => return Some(('>', body + 3)),
+        [b'a', b'p', b'o', b's', b';', ..] => return Some(('\'', body + 5)),
+        [b'q', b'u', b'o', b't', b';', ..] => return Some(('"', body + 5)),
+        [b'#', digits @ ..] => digits,
+        _ => return None,
+    };
+    let (ch, len) = match digits {
+        [b'x', digits @ ..] => parse_character::<16>(digits).map(|(ch, len)| (ch, len + 1))?,
+        _ => parse_character::<10>(digits)?,
+    };
+    Some((ch, body + 1 + len))
 }
 
-fn validate_text(bytes: &[u8], start: usize, end: usize) -> bool {
-    let mut pos = start;
-    while pos < end {
-        if bytes.get(pos) == Some(&b'&') {
-            let Some((_, next)) = parse_reference(bytes, pos) else {
-                return false;
-            };
-            if next > end {
-                return false;
-            }
-            pos = next;
-            continue;
-        }
-        if bytes.get(pos..pos.saturating_add(3)) == Some(&b"]]>"[..]) {
-            return false;
-        }
-        let Some((ch, next)) = next_char(bytes, pos) else {
-            return false;
-        };
-        if next > end || !xml_char(ch) {
-            return false;
-        }
-        pos = next;
-    }
-    true
-}
-
-fn validate_cdata(bytes: &[u8], start: usize, end: usize) -> bool {
-    let mut pos = start;
-    while pos < end {
-        let Some((ch, next)) = next_char(bytes, pos) else {
-            return false;
-        };
-        if next > end || !xml_char(ch) {
-            return false;
-        }
-        pos = next;
-    }
-    true
-}
-
-// Share the vector search between document admission, events and CDATA getters.
+/// The character whose number `text` starts with, and how many bytes that and its semicolon have.
 #[inline(never)]
-fn find_byte(needle: u8, bytes: &[u8]) -> Option<usize> {
-    memchr::memchr(needle, bytes)
-}
-
-fn scan_ordinary_end(bytes: &[u8], start: usize) -> usize {
-    find_byte(b'<', &bytes[start..]).map_or(bytes.len(), |offset| start + offset)
-}
-
-fn parse_comment(bytes: &[u8], start: usize) -> Option<usize> {
-    if bytes.get(start..start.checked_add(4)?) != Some(&b"<!--"[..]) {
+fn parse_character<const RADIX: u32>(text: &[u8]) -> Option<(char, usize)> {
+    let mut value = 0u32;
+    let mut len = 0;
+    while let Some(digit) = text.get(len).and_then(|&byte| char::from(byte).to_digit(RADIX)) {
+        value = value.checked_mul(RADIX)?.checked_add(digit)?;
+        len += 1;
+    }
+    if text.get(len) != Some(&b';') {
         return None;
     }
-    let mut pos = start + 4;
+    // No digit at all is a zero, which is no character of a document.
+    let ch = char::from_u32(value)?;
+    xml_char(ch).then_some((ch, len + 1))
+}
+
+/// The end of the text which starts at `start`: the next tag, or the end of the document.
+#[inline(always)]
+fn text_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let end = find(bytes, start, b'<');
+    let mut pos = start;
     loop {
-        if bytes.get(pos..pos.checked_add(3)?) == Some(&b"-->"[..]) {
-            return Some(pos + 3);
+        pos = find_before(bytes, pos, end, *b"&]");
+        if pos == end {
+            return Some(end);
         }
-        if bytes.get(pos..pos.checked_add(2)?) == Some(&b"--"[..]) {
+        if bytes[pos] == b'&' {
+            pos = parse_reference(bytes, pos)?.1;
+        } else if bytes[pos..].starts_with(b"]]>") {
             return None;
+        } else {
+            pos += 1;
         }
-        let (ch, next) = next_char(bytes, pos)?;
-        if !xml_char(ch) {
-            return None;
-        }
-        pos = next;
     }
 }
 
+/// The end of the value which starts at `start`: its quote, or the end of the document, where the
+/// tag cannot end.
+#[inline(always)]
+fn value_end(bytes: &[u8], start: usize, quote: u8) -> Option<usize> {
+    let end = find(bytes, start, quote);
+    let mut pos = start;
+    loop {
+        pos = find_before(bytes, pos, end, *b"<&");
+        if pos == end {
+            return Some(end);
+        }
+        if bytes[pos] == b'<' {
+            return None;
+        }
+        pos = parse_reference(bytes, pos)?.1;
+    }
+}
+
+/// The place after the comment at `start`.
+fn parse_comment(bytes: &[u8], start: usize) -> Option<usize> {
+    const OPEN: &[u8] = b"<!--";
+    let mut pos = start + OPEN.len();
+    if bytes.get(start..pos) != Some(OPEN) {
+        return None;
+    }
+    // The first two hyphens must be those of the end.
+    loop {
+        pos = find(bytes, pos, b'-') + 1;
+        if *bytes.get(pos)? == b'-' {
+            return (bytes.get(pos + 1) == Some(&b'>')).then_some(pos + 2);
+        }
+    }
+}
+
+/// The text of the CDATA section at `start` and the place after it.
 fn parse_cdata(bytes: &[u8], start: usize) -> Option<(Span, usize)> {
     const OPEN: &[u8] = b"<![CDATA[";
-    if bytes.get(start..start.checked_add(OPEN.len())?) != Some(OPEN) {
-        return None;
-    }
     let content = start + OPEN.len();
-    let tail = bytes.get(content..)?;
-    let offset = tail.windows(3).position(|window| window == b"]]>")?;
-    let end = content + offset;
-    validate_cdata(bytes, content, end).then_some((
-        Span {
-            start: content,
-            end,
-        },
-        end + 3,
-    ))
-}
-
-fn parse_quoted(bytes: &[u8], pos: &mut usize) -> Option<Span> {
-    let quote = *bytes.get(*pos)?;
-    if !matches!(quote, b'\'' | b'"') {
+    if bytes.get(start..content) != Some(OPEN) {
         return None;
     }
-    *pos += 1;
-    let start = *pos;
-    while let Some(byte) = bytes.get(*pos).copied() {
-        if byte == quote {
-            let value = Span { start, end: *pos };
-            *pos += 1;
-            return Some(value);
-        }
-        if byte == b'<' {
-            return None;
-        }
-        if byte == b'&' {
-            let (_, next) = parse_reference(bytes, *pos)?;
-            *pos = next;
-            continue;
-        }
-        let (ch, next) = next_char(bytes, *pos)?;
-        if !xml_char(ch) {
-            return None;
-        }
-        *pos = next;
-    }
-    None
-}
-
-fn parse_start_tag(
-    bytes: &[u8],
-    start: usize,
-    attrs: &mut [AttributeSpan; MAX_ATTRIBUTES],
-) -> Option<StartTag> {
-    if bytes.get(start) != Some(&b'<')
-        || matches!(bytes.get(start + 1), Some(b'/') | Some(b'!') | Some(b'?'))
-    {
-        return None;
-    }
-    let mut pos = start + 1;
-    let name = parse_name(bytes, &mut pos)?;
-    let mut attr_count = 0usize;
+    let mut end = content;
     loop {
-        if bytes.get(pos..pos.checked_add(2)?) == Some(&b"/>"[..]) {
-            return Some(StartTag {
-                name,
-                end: pos + 2,
-                attr_count,
-                empty: true,
-            });
-        }
-        if bytes.get(pos) == Some(&b'>') {
-            return Some(StartTag {
-                name,
-                end: pos + 1,
-                attr_count,
-                empty: false,
-            });
-        }
-        let before_space = pos;
-        skip_space(bytes, &mut pos);
-        if pos == before_space {
+        end = find(bytes, end, b']');
+        if end == bytes.len() {
             return None;
         }
-        if bytes.get(pos..pos.checked_add(2)?) == Some(&b"/>"[..]) {
-            return Some(StartTag {
-                name,
-                end: pos + 2,
-                attr_count,
-                empty: true,
-            });
+        if bytes[end..].starts_with(b"]]>") {
+            return Some((Span { start: content, end }, end + 3));
         }
-        if bytes.get(pos) == Some(&b'>') {
-            return Some(StartTag {
-                name,
-                end: pos + 1,
-                attr_count,
-                empty: false,
-            });
+        end += 1;
+    }
+}
+
+struct StartTag {
+    name: Span,
+    end: usize,
+    empty: bool,
+}
+
+/// What a pass over a document does with an attribute.
+trait Attributes {
+    /// The end of the value which starts at `start`: its quote, or the end of the document.
+    fn value_end(&self, bytes: &[u8], start: usize, quote: u8) -> Option<usize>;
+    /// Take the next attribute of the element, or refuse it.
+    fn take(&mut self, bytes: &[u8], name: Span, value: Span) -> bool;
+}
+
+/// The start tag whose name begins at `start`.
+#[inline(always)]
+fn parse_start_tag(bytes: &[u8], start: usize, attributes: &mut impl Attributes) -> Option<StartTag> {
+    let mut pos = name_end(bytes, start)?;
+    let name = Span { start, end: pos };
+    loop {
+        let before = pos;
+        pos = skip_space(bytes, pos);
+        match bytes.get(pos)? {
+            b'>' => return Some(StartTag { name, end: pos + 1, empty: false }),
+            b'/' => return (bytes.get(pos + 1) == Some(&b'>')).then_some(StartTag { name, end: pos + 2, empty: true }),
+            _ if pos == before => return None,
+            _ => {}
         }
-        if attr_count == MAX_ATTRIBUTES {
-            return None;
-        }
-        let attr_name = parse_name(bytes, &mut pos)?;
-        skip_space(bytes, &mut pos);
+        let end = name_end(bytes, pos)?;
+        let name = Span { start: pos, end };
+        pos = skip_space(bytes, end);
         if bytes.get(pos) != Some(&b'=') {
             return None;
         }
-        pos += 1;
-        skip_space(bytes, &mut pos);
+        pos = skip_space(bytes, pos + 1);
         let quote = *bytes.get(pos)?;
-        let value = parse_quoted(bytes, &mut pos)?;
-        let attr = AttributeSpan {
-            name: attr_name,
-            value,
-            hash: name_hash(bytes.get(attr_name.start..attr_name.end)?),
-            quote,
-            tag: 0,
-        };
-        if !attribute_unique(bytes, &attrs[..attr_count], &attr) {
+        if !matches!(quote, b'\'' | b'"') {
             return None;
         }
-        attrs[attr_count] = attr;
-        attr_count += 1;
+        let value = Span { start: pos + 1, end: attributes.value_end(bytes, pos + 1, quote)? };
+        if !attributes.take(bytes, name, value) {
+            return None;
+        }
+        pos = value.end + 1;
     }
 }
 
-fn parse_end_tag(bytes: &[u8], start: usize) -> Option<EndTag> {
-    if bytes.get(start..start.checked_add(2)?) != Some(&b"</"[..]) {
+/// The place after the end tag whose name begins at `start` and must be `name`.
+#[inline(always)]
+fn parse_end_tag(bytes: &[u8], start: usize, name: &[u8]) -> Option<usize> {
+    if !starts_with_name(bytes.get(start..)?, name) {
         return None;
     }
-    let mut pos = start + 2;
-    let name = parse_name(bytes, &mut pos)?;
-    skip_space(bytes, &mut pos);
-    if bytes.get(pos) != Some(&b'>') {
-        return None;
-    }
-    Some(EndTag { name, end: pos + 1 })
+    // A longer name has another byte here.
+    let pos = skip_space(bytes, start + name.len());
+    (bytes.get(pos) == Some(&b'>')).then_some(pos + 1)
 }
 
 fn parse_decl_value<'a>(bytes: &'a [u8], pos: &mut usize, name: &[u8]) -> Option<&'a [u8]> {
-    if bytes.get(*pos..pos.checked_add(name.len())?) != Some(name) {
+    if !bytes.get(*pos..)?.starts_with(name) {
         return None;
     }
-    *pos += name.len();
-    skip_space(bytes, pos);
+    *pos = skip_space(bytes, *pos + name.len());
     if bytes.get(*pos) != Some(&b'=') {
         return None;
     }
-    *pos += 1;
-    skip_space(bytes, pos);
+    *pos = skip_space(bytes, *pos + 1);
     let quote = *bytes.get(*pos)?;
     if !matches!(quote, b'\'' | b'"') {
         return None;
     }
-    *pos += 1;
-    let start = *pos;
-    while bytes.get(*pos).is_some_and(|byte| *byte != quote) {
-        *pos += 1;
-    }
-    if bytes.get(*pos) != Some(&quote) {
-        return None;
-    }
-    let value = bytes.get(start..*pos)?;
-    *pos += 1;
-    Some(value)
+    let start = *pos + 1;
+    let end = find(bytes, start, quote);
+    *pos = end + 1;
+    (end < bytes.len()).then(|| &bytes[start..end])
 }
 
+/// The place after the XML declaration at `start`.
 fn parse_xml_declaration(bytes: &[u8], start: usize) -> Option<usize> {
-    if bytes.get(start..start.checked_add(5)?) != Some(&b"<?xml"[..]) {
-        return None;
-    }
     let mut pos = start + 5;
     if !bytes.get(pos).is_some_and(|byte| xml_space(*byte)) {
         return None;
     }
-    skip_space(bytes, &mut pos);
+    pos = skip_space(bytes, pos);
     if parse_decl_value(bytes, &mut pos, b"version")? != b"1.0" {
         return None;
     }
     let mut stage = 0u8;
     loop {
-        if bytes.get(pos..pos.checked_add(2)?) == Some(&b"?>"[..]) {
+        let before = pos;
+        pos = skip_space(bytes, pos);
+        let rest = bytes.get(pos..)?;
+        if rest.starts_with(b"?>") {
             return Some(pos + 2);
         }
-        if !bytes.get(pos).is_some_and(|byte| xml_space(*byte)) {
+        if pos == before {
             return None;
         }
-        skip_space(bytes, &mut pos);
-        if bytes.get(pos..pos.checked_add(2)?) == Some(&b"?>"[..]) {
-            return Some(pos + 2);
-        }
-        if stage == 0 && bytes.get(pos..pos.saturating_add(8)) == Some(&b"encoding"[..]) {
-            let value = parse_decl_value(bytes, &mut pos, b"encoding")?;
-            if !value.eq_ignore_ascii_case(b"UTF-8") {
+        if stage == 0 && rest.starts_with(b"encoding") {
+            if !parse_decl_value(bytes, &mut pos, b"encoding")?.eq_ignore_ascii_case(b"UTF-8") {
                 return None;
             }
             stage = 1;
-            continue;
-        }
-        if stage <= 1 && bytes.get(pos..pos.saturating_add(10)) == Some(&b"standalone"[..]) {
-            let value = parse_decl_value(bytes, &mut pos, b"standalone")?;
-            if !matches!(value, b"yes" | b"no") {
+        } else if stage <= 1 && rest.starts_with(b"standalone") {
+            if !matches!(parse_decl_value(bytes, &mut pos, b"standalone")?, b"yes" | b"no") {
                 return None;
             }
             stage = 2;
-            continue;
+        } else {
+            return None;
         }
-        return None;
     }
 }
 
 fn initial_content_start(bytes: &[u8]) -> Option<usize> {
-    let mut pos = 0usize;
-    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        pos = 3;
+    let start = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) { 3 } else { 0 };
+    if bytes[start..].starts_with(b"<?xml") {
+        parse_xml_declaration(bytes, start)
+    } else {
+        Some(start)
     }
-    if bytes.get(pos..pos.saturating_add(5)) == Some(&b"<?xml"[..]) {
-        pos = parse_xml_declaration(bytes, pos)?;
-    }
-    Some(pos)
 }
 
-fn validate_document(bytes: &[u8]) -> bool {
-    if bytes.is_empty() || !validate_utf8(bytes) {
-        return false;
+/// Check a whole document and give the place of its root.
+fn validate_document(bytes: &[u8]) -> Option<usize> {
+    if bytes.is_empty() || !validate_utf8(bytes) || !characters_allowed(bytes) {
+        return None;
     }
-    let Some(mut pos) = initial_content_start(bytes) else {
-        return false;
-    };
-    let mut stack = [Span::default(); MAX_DEPTH];
-    let mut attrs = [AttributeSpan::default(); MAX_ATTRIBUTES];
+    let mut pos = initial_content_start(bytes)?;
+    let mut open = [const { MaybeUninit::<Span>::uninit() }; MAX_DEPTH];
     let mut depth = 0usize;
-    let mut seen_root = false;
-    let mut root_done = false;
-
+    let mut attributes = AttributeNames { names: [const { MaybeUninit::uninit() }; MAX_ATTRIBUTES], len: 0, seen: 0 };
+    let mut root = None;
     while pos < bytes.len() {
-        if bytes.get(pos..pos.saturating_add(4)) == Some(&b"<!--"[..]) {
-            let Some(end) = parse_comment(bytes, pos) else {
-                return false;
-            };
-            pos = end;
-            continue;
-        }
-        if bytes.get(pos..pos.saturating_add(9)) == Some(&b"<![CDATA["[..]) {
-            if depth == 0 {
-                return false;
+        if bytes[pos] != b'<' {
+            if depth > 0 {
+                pos = text_end(bytes, pos)?;
+                continue;
             }
-            let Some((_, end)) = parse_cdata(bytes, pos) else {
-                return false;
-            };
-            pos = end;
-            continue;
-        }
-        if bytes.get(pos..pos.saturating_add(2)) == Some(&b"</"[..]) {
-            if depth == 0 {
-                return false;
+            // Only spaces are outside of the root.
+            let next = skip_space(bytes, pos);
+            if next == pos {
+                return None;
             }
-            let Some(tag) = parse_end_tag(bytes, pos) else {
-                return false;
-            };
-            let open = stack[depth - 1];
-            if bytes.get(open.start..open.end) != bytes.get(tag.name.start..tag.name.end) {
-                return false;
-            }
-            depth -= 1;
-            pos = tag.end;
-            if depth == 0 {
-                root_done = true;
-            }
-            continue;
-        }
-        if bytes.get(pos) == Some(&b'<') {
-            if root_done || matches!(bytes.get(pos + 1), Some(b'!') | Some(b'?')) {
-                return false;
-            }
-            let Some(tag) = parse_start_tag(bytes, pos, &mut attrs) else {
-                return false;
-            };
-            if depth == 0 {
-                if seen_root {
-                    return false;
-                }
-                seen_root = true;
-            }
-            if depth == MAX_DEPTH {
-                return false;
-            }
-            pos = tag.end;
-            if tag.empty {
-                if depth == 0 {
-                    root_done = true;
-                }
-            } else {
-                stack[depth] = tag.name;
-                depth += 1;
-            }
-            continue;
-        }
-
-        let end = scan_ordinary_end(bytes, pos);
-        if depth == 0 {
-            if bytes[pos..end].iter().any(|byte| !xml_space(*byte)) {
-                return false;
-            }
-        } else if !validate_text(bytes, pos, end) {
-            return false;
-        }
-        pos = end;
-    }
-    seen_root && root_done && depth == 0
-}
-
-// Both passes have handled the first byte's mode-specific escapes. Search
-// after it so a run always advances. ASCII delimiters cannot split a scalar.
-#[inline]
-fn literal_len(raw: &[u8], mode: DecodeMode) -> Option<usize> {
-    let (&first, rest) = raw.split_first()?;
-    // Avoid search and decoder setup for isolated ASCII between escapes.
-    if first.is_ascii() && matches!(rest.first(), None | Some(b'&' | b'\r' | b'\n' | b'\t')) {
-        return Some(1);
-    }
-    literal_run(raw, mode)
-}
-
-#[inline(never)]
-fn literal_run(raw: &[u8], mode: DecodeMode) -> Option<usize> {
-    let rest = raw.get(1..)?;
-    let stop = match mode {
-        DecodeMode::Ordinary => memchr::memchr2(b'&', b'\r', rest),
-        DecodeMode::Cdata => find_byte(b'\r', rest),
-        DecodeMode::Attribute => rest
-            .iter()
-            .position(|b| matches!(b, b'&' | b'\r' | b'\n' | b'\t')),
-    };
-    let len = 1 + stop.unwrap_or(rest.len());
-    core::str::from_utf8(&raw[..len]).ok()?;
-    Some(len)
-}
-
-fn normalized_len(raw: &[u8], mode: DecodeMode) -> Option<usize> {
-    #[cfg(test)]
-    XML_WORK.with(|work| work.set_normalize_passes(work.normalize_passes() + 1));
-    let mut pos = 0usize;
-    let mut output = 0usize;
-    while pos < raw.len() {
-        if matches!(mode, DecodeMode::Ordinary | DecodeMode::Attribute) && raw[pos] == b'&' {
-            let (ch, next) = parse_reference(raw, pos)?;
-            output = output.checked_add(ch.len_utf8())?;
             pos = next;
             continue;
         }
-        if raw[pos] == b'\r' {
-            pos += 1;
-            if raw.get(pos) == Some(&b'\n') {
-                pos += 1;
+        match bytes.get(pos + 1)? {
+            b'/' => {
+                depth = depth.checked_sub(1)?;
+                // SAFETY: the start tags have written the names below the depth.
+                let name = unsafe { open[depth].assume_init() };
+                pos = parse_end_tag(bytes, pos + 2, name.of(bytes)?)?;
             }
-            output = output.checked_add(1)?;
-            continue;
+            b'!' => {
+                pos = match parse_comment(bytes, pos) {
+                    Some(end) => end,
+                    None if depth > 0 => parse_cdata(bytes, pos)?.1,
+                    None => return None,
+                };
+            }
+            _ => {
+                if depth == 0 && root.is_some() {
+                    return None;
+                }
+                (attributes.len, attributes.seen) = (0, 0);
+                let tag = parse_start_tag(bytes, pos + 1, &mut attributes)?;
+                root.get_or_insert(pos);
+                // An empty element also counts for the greatest depth.
+                let slot = open.get_mut(depth)?;
+                if !tag.empty {
+                    slot.write(tag.name);
+                    depth += 1;
+                }
+                pos = tag.end;
+            }
         }
-        if matches!(mode, DecodeMode::Attribute) && matches!(raw[pos], b'\n' | b'\t') {
-            pos += 1;
-            output = output.checked_add(1)?;
-            continue;
-        }
-        let count = literal_len(&raw[pos..], mode)?;
-        output = output.checked_add(count)?;
-        pos += count;
     }
-    Some(output)
+    root.filter(|_| depth == 0)
 }
 
-fn normalize_into(raw: &[u8], mode: DecodeMode, output: &mut [u8], expected_len: usize) -> bool {
+/// Write the decoded text of `span` to the start of `output` and give it. It is never longer than
+/// the span, because no character is longer than its reference.
+#[inline(always)]
+fn normalize_into<'a, const N: usize>(bytes: &[u8], span: Span, needles: [u8; N], output: &'a mut [MaybeUninit<u8>]) -> Option<&'a [u8]> {
     #[cfg(test)]
     XML_WORK.with(|work| work.set_normalize_passes(work.normalize_passes() + 1));
-    if output.len() != expected_len {
-        return false;
-    }
-    let mut pos = 0usize;
-    let mut written = 0usize;
-    while pos < raw.len() {
-        if matches!(mode, DecodeMode::Ordinary | DecodeMode::Attribute) && raw[pos] == b'&' {
-            let Some((ch, next)) = parse_reference(raw, pos) else {
-                return false;
-            };
-            let mut encoded = [0u8; 4];
-            let bytes = ch.encode_utf8(&mut encoded).as_bytes();
-            if written.checked_add(bytes.len()).is_none_or(|end| end > output.len()) {
-                return false;
-            }
-            output[written..written + bytes.len()].copy_from_slice(bytes);
-            written += bytes.len();
-            pos = next;
-            continue;
-        }
-        if raw[pos] == b'\r' {
-            pos += 1;
-            if raw.get(pos) == Some(&b'\n') {
-                pos += 1;
-            }
-            let Some(slot) = output.get_mut(written) else {
-                return false;
-            };
-            *slot = if matches!(mode, DecodeMode::Attribute) {
-                b' '
-            } else {
-                b'\n'
-            };
-            written += 1;
-            continue;
-        }
-        if matches!(mode, DecodeMode::Attribute) && matches!(raw[pos], b'\n' | b'\t') {
-            let Some(slot) = output.get_mut(written) else {
-                return false;
-            };
-            *slot = b' ';
-            written += 1;
-            pos += 1;
-            continue;
-        }
-        let Some(count) = literal_len(&raw[pos..], mode) else {
-            return false;
+    let line = if needles.contains(&b'\n') { b' ' } else { b'\n' };
+    let mut pos = span.start;
+    let mut written = 0;
+    while pos < span.end {
+        // A block is copied as a whole where there is room for it. What it has behind the first byte
+        // to decode or the text is written again or is no part of the output.
+        let block = bytes.get(pos..).and_then(|rest| rest.first_chunk::<16>());
+        let room = output.get_mut(written..).and_then(|rest| rest.first_chunk_mut::<16>());
+        let next = if let (Some(block), Some(room)) = (block, room) {
+            room.write_copy_of_slice(block);
+            let marks = marks(block, needles);
+            span.end.min(pos + if marks == 0 { block.len() } else { first_mark(marks) })
+        } else {
+            let next = find_before(bytes, pos, span.end, needles);
+            output.get_mut(written..written + (next - pos))?.write_copy_of_slice(&bytes[pos..next]);
+            next
         };
-        if written.checked_add(count).is_none_or(|end| end > output.len()) {
-            return false;
+        written += next - pos;
+        pos = next;
+        if pos == span.end || !needles.contains(&bytes[pos]) {
+            continue;
         }
-        output[written..written + count].copy_from_slice(&raw[pos..pos + count]);
-        written += count;
-        pos += count;
+        if bytes[pos] == b'&' {
+            let (ch, next) = parse_reference(bytes, pos)?;
+            let mut encoded = [0; 4];
+            let encoded = ch.encode_utf8(&mut encoded).as_bytes();
+            output.get_mut(written..written + encoded.len())?.write_copy_of_slice(encoded);
+            written += encoded.len();
+            pos = next;
+        } else {
+            output.get_mut(written)?.write(line);
+            written += 1;
+            pos += 1 + usize::from(bytes[pos..span.end].starts_with(b"\r\n"));
+        }
     }
-    written == output.len()
+    // SAFETY: each byte below `written` was written before that was moved behind it.
+    Some(unsafe { output.get(..written)?.assume_init_ref() })
 }
 
-unsafe fn publish_owned(raw: &[u8], mode: DecodeMode, out: *mut AlignStr) -> i32 {
-    let Some(len) = normalized_len(raw, mode) else {
-        return AL_INVALID;
-    };
-    if len == 0 {
+/// Decode a text of a document into an allocation of its own.
+#[inline(always)]
+unsafe fn publish_owned<const N: usize>(bytes: &[u8], span: Span, needles: [u8; N], out: *mut AlignStr) -> i32 {
+    let first = find_before(bytes, span.start, span.end, needles);
+    if first == span.end {
+        unsafe { out.write(owned_str_copy(&bytes[span.start..span.end])) };
         return 0;
     }
-    let Ok(len_i64) = i64::try_from(len) else {
+    unsafe { publish_normalized(bytes, span, needles, out) }
+}
+
+/// The same for a text with something to decode, in one pass over it. A short one is decoded on the
+/// stack, a long one in an allocation of the length of the span, which is then cut to that of the
+/// result.
+#[inline(never)]
+unsafe fn publish_normalized<const N: usize>(bytes: &[u8], span: Span, needles: [u8; N], out: *mut AlignStr) -> i32 {
+    let mut short = [const { MaybeUninit::uninit() }; 256];
+    if let Some(output) = short.get_mut(..span.end - span.start) {
+        let Some(text) = normalize_into(bytes, span, needles, output) else {
+            return AL_INVALID;
+        };
+        unsafe { out.write(owned_str_copy(text)) };
+        return 0;
+    }
+    let Ok(raw) = i64::try_from(span.end - span.start) else {
         return AL_INVALID;
     };
-    let allocation = align_rt_alloc(len_i64);
-    if allocation.is_null() {
-        return AL_INVALID;
-    }
-    let target = unsafe { core::slice::from_raw_parts_mut(allocation, len) };
-    if !normalize_into(raw, mode, target, len) {
+    let allocation = align_rt_alloc(raw);
+    // SAFETY: the allocation has this many bytes, and nothing else knows it.
+    let output = unsafe { core::slice::from_raw_parts_mut(allocation.cast::<MaybeUninit<u8>>(), span.end - span.start) };
+    let Some(len) = normalize_into(bytes, span, needles, output).and_then(|text| i64::try_from(text.len()).ok()) else {
         unsafe { align_rt_free(allocation) };
         return AL_INVALID;
-    }
-    unsafe {
-        out.write(AlignStr {
-            ptr: allocation,
-            len: len_i64,
-        })
     };
+    unsafe { out.write(AlignStr { ptr: align_rt_realloc(allocation, len), len }) };
     0
 }
 
-fn shell_shape(reader: *const XmlReader) -> Option<(usize, usize)> {
-    pointer_shape(reader)
-}
-
-unsafe fn shell_fields_valid(reader: *const XmlReader) -> Option<(*mut u8, usize)> {
-    // The caller has established only the fixed shell pointer shape and its raw-pointer access
-    // preconditions. Read fields without forming a Rust reference: the stored input may still name
-    // an overlapping range, and that must be rejected before any reference or slice exists.
-    let magic = unsafe { ptr::addr_of!((*reader).magic).read() };
-    let input = unsafe { ptr::addr_of!((*reader).input).read() };
-    let len = unsafe { ptr::addr_of!((*reader).len).read() };
-    let cursor = unsafe { ptr::addr_of!((*reader).cursor).read() };
-    let depth = unsafe { ptr::addr_of!((*reader).depth).read() };
-    let current_name = unsafe { ptr::addr_of!((*reader).current_name).read() };
-    let current_text = unsafe { ptr::addr_of!((*reader).current_text).read() };
-    let pending_name = unsafe { ptr::addr_of!((*reader).pending_name).read() };
-    let attr_count = unsafe { ptr::addr_of!((*reader).attr_count).read() };
-    let current = unsafe { ptr::addr_of!((*reader).current).read() };
-    let text_kind = unsafe { ptr::addr_of!((*reader).text_kind).read() };
-    let pending_end = unsafe { ptr::addr_of!((*reader).pending_end).read() };
-    let seen_root = unsafe { ptr::addr_of!((*reader).seen_root).read() };
-    let root_done = unsafe { ptr::addr_of!((*reader).root_done).read() };
-
-    let initial = seen_root == 0
-        && cursor == 0
-        && depth == 0
-        && attr_count == 0
-        && current == CURRENT_NONE
-        && text_kind == TEXT_NONE
-        && pending_end == 0
-        && root_done == 0
-        && current_name == Span::default()
-        && current_text == Span::default()
-        && pending_name == Span::default();
-    let eof = seen_root == 1
-        && root_done == 1
-        && cursor == len
-        && depth == 0
-        && attr_count == 0
-        && current == CURRENT_NONE
-        && text_kind == TEXT_NONE
-        && pending_end == 0
-        && current_name == Span::default()
-        && current_text == Span::default()
-        && pending_name == Span::default();
-    let event_state = match current {
-        CURRENT_START => {
-            seen_root == 1
-                && root_done == 0
-                && cursor > 0
-                && text_kind == TEXT_NONE
-                && current_text == Span::default()
-                && ((pending_end == 1 && pending_name == current_name)
-                    || (pending_end == 0 && pending_name == Span::default() && depth > 0))
-        }
-        CURRENT_END => {
-            seen_root == 1
-                && cursor > 0
-                && attr_count == 0
-                && text_kind == TEXT_NONE
-                && pending_end == 0
-                && pending_name == Span::default()
-                && current_text == Span::default()
-                && ((root_done == 1 && depth == 0) || (root_done == 0 && depth > 0))
-        }
-        CURRENT_TEXT => {
-            seen_root == 1
-                && root_done == 0
-                && cursor > 0
-                && depth > 0
-                && attr_count == 0
-                && pending_end == 0
-                && pending_name == Span::default()
-                && current_name == Span::default()
-                && matches!(text_kind, TEXT_ORDINARY | TEXT_CDATA)
-        }
-        CURRENT_NONE => initial || eof,
-        _ => false,
-    };
-
-    if magic != XML_MAGIC
-        || len == 0
-        || len > isize::MAX.unsigned_abs()
-        || input.is_null()
-        || cursor > len
-        || depth > MAX_DEPTH
-        || attr_count > MAX_ATTRIBUTES
-        || current > CURRENT_TEXT
-        || text_kind > TEXT_CDATA
-        || pending_end > 1
-        || seen_root > 1
-        || root_done > 1
-        || !event_state
-        || (current != CURRENT_START && attr_count != 0)
-        || (matches!(current, CURRENT_START | CURRENT_END) && !current_name.nonempty_in(len))
-        || (current == CURRENT_TEXT
-            && (!current_text.nonempty_in(len) || !matches!(text_kind, TEXT_ORDINARY | TEXT_CDATA)))
-        || (pending_end == 1
-            && (current != CURRENT_START
-                || !pending_name.nonempty_in(len)
-                || pending_name.start != current_name.start
-                || pending_name.end != current_name.end))
-        || (root_done == 1 && (seen_root != 1 || depth != 0 || pending_end != 0))
-    {
+/// The state of a reader whose fixed fields are as the last call has written them, and the addresses
+/// of the reader.
+///
+/// # Safety
+/// `reader` must be null, misaligned or name a live reader.
+#[inline(always)]
+unsafe fn checked_state(reader: *const XmlReader) -> Option<(State, usize, usize)> {
+    let (start, end) = pointer_shape(reader)?;
+    // The fields are read without forming a Rust reference: the stored input may still name an
+    // overlapping range, and that must be rejected before any reference or slice exists.
+    let state = unsafe { ptr::addr_of!((*reader).state).read() };
+    let tag = unsafe { ptr::addr_of!((*reader).state_tag).read() };
+    if state.magic != XML_MAGIC || tag != state_tag(&state) {
         return None;
     }
-
-    Some((input, len))
+    let input = state.input.addr();
+    (!ranges_overlap(start, end, input, range_end(input, state.len)?)).then_some((state, start, end))
 }
 
-fn utf8_boundary(bytes: &[u8], offset: usize) -> bool {
-    offset == bytes.len()
-        || bytes
-            .get(offset)
-            .is_some_and(|byte| !matches!(byte, 0x80..=0xbf))
-}
-
-fn span_boundaries_valid(bytes: &[u8], span: Span) -> bool {
-    span.valid_in(bytes.len()) && utf8_boundary(bytes, span.start) && utf8_boundary(bytes, span.end)
-}
-
-fn shell_content_fields_valid(shell: &XmlReader, bytes: &[u8]) -> bool {
-    utf8_boundary(bytes, shell.cursor)
-        && (!matches!(shell.current, CURRENT_START | CURRENT_END)
-            || (shell.current_name.nonempty_in(bytes.len())
-                && span_boundaries_valid(bytes, shell.current_name)))
-        && (shell.current != CURRENT_TEXT || span_boundaries_valid(bytes, shell.current_text))
-        && (shell.pending_end == 0
-            || (shell.pending_name.nonempty_in(bytes.len())
-                && span_boundaries_valid(bytes, shell.pending_name)))
-}
-
-/// Authenticate the innermost open element, whose name an end tag must repeat.
-fn open_name_valid(shell: &XmlReader, bytes: &[u8]) -> Option<Span> {
-    let index = shell.depth.checked_sub(1)?;
-    let open = shell.open_names.get(index)?;
-    (open.name.nonempty_in(bytes.len())
-        && span_boundaries_valid(bytes, open.name)
-        && open.tag == open_name_tag(index, open.name))
-    .then_some(open.name)
-}
-
-fn attribute_valid(shell: &XmlReader, bytes: &[u8], index: usize) -> bool {
-    shell.attrs[..shell.attr_count].get(index).is_some_and(|attr| {
-        attr.name.nonempty_in(bytes.len())
-            && span_boundaries_valid(bytes, attr.name)
-            && span_boundaries_valid(bytes, attr.value)
-            && matches!(attr.quote, b'\'' | b'"')
-            && attr.value.start > 0
-            && attr.value.end < bytes.len()
-            && bytes.get(attr.value.start - 1) == Some(&attr.quote)
-            && bytes.get(attr.value.end) == Some(&attr.quote)
-            && attr.tag == attribute_tag(shell.cursor, index, attr)
-    })
-}
-
-unsafe fn checked_shell(reader: *const XmlReader, out: *mut AlignStr) -> Option<*const XmlReader> {
-    let (shell_start, shell_end) = shell_shape(reader)?;
+/// The same for a call with an output, which must overlap neither the reader nor its input.
+///
+/// # Safety
+/// As for [`checked_state`].
+#[inline(always)]
+unsafe fn checked_output(reader: *const XmlReader, out: *mut AlignStr) -> Option<State> {
+    let (reader_start, reader_end) = pointer_shape(reader)?;
     let (out_start, out_end) = pointer_shape(out)?;
-    if ranges_overlap(shell_start, shell_end, out_start, out_end) {
+    if ranges_overlap(reader_start, reader_end, out_start, out_end) {
         return None;
     }
-    let (input, len) = unsafe { shell_fields_valid(reader) }?;
-    let input_start = input.addr();
-    let input_end = range_end(input_start, len)?;
-    if ranges_overlap(shell_start, shell_end, input_start, input_end)
-        || ranges_overlap(out_start, out_end, input_start, input_end)
-    {
-        return None;
-    }
-    let shell = unsafe { &*reader };
-    if shell.state_tag != shell_state_tag(shell) {
-        return None;
-    }
-    let bytes = unsafe { core::slice::from_raw_parts(input, len) };
-    if !shell_content_fields_valid(shell, bytes) {
-        return None;
-    }
-    Some(reader)
+    let (state, ..) = unsafe { checked_state(reader) }?;
+    let input = state.input.addr();
+    (!ranges_overlap(out_start, out_end, input, range_end(input, state.len)?)).then_some(state)
 }
 
-unsafe fn checked_shell_mut(reader: *mut XmlReader) -> Option<*mut XmlReader> {
-    let (shell_start, shell_end) = shell_shape(reader)?;
-    let (input, len) = unsafe { shell_fields_valid(reader) }?;
-    let input_start = input.addr();
-    let input_end = range_end(input_start, len)?;
-    if ranges_overlap(shell_start, shell_end, input_start, input_end) {
-        return None;
+/// The document of a reader.
+///
+/// # Safety
+/// `state` is that of a live reader, which the slice must not outlive.
+#[inline(always)]
+unsafe fn document<'a>(state: &State) -> &'a [u8] {
+    unsafe { core::slice::from_raw_parts(state.input, state.len) }
+}
+
+/// Write the state and its tag.
+///
+/// # Safety
+/// `reader` names a live or a new reader which the call holds alone.
+#[inline(always)]
+unsafe fn seal(reader: *mut XmlReader, state: State) {
+    unsafe {
+        ptr::addr_of_mut!((*reader).state).write(state);
+        ptr::addr_of_mut!((*reader).state_tag).write(state_tag(&state));
     }
-    let shell = unsafe { &*reader };
-    if shell.state_tag != shell_state_tag(shell) {
-        return None;
-    }
-    let bytes = unsafe { core::slice::from_raw_parts(input, len) };
-    if !shell_content_fields_valid(shell, bytes) {
-        return None;
-    }
-    Some(reader)
+}
+
+/// Write a view of the input.
+///
+/// # Safety
+/// `out` is writable and `span` is one of the document.
+#[inline(always)]
+unsafe fn publish_view(state: &State, span: Span, out: *mut AlignStr) -> i32 {
+    let Ok(len) = i64::try_from(span.end - span.start) else {
+        return AL_INVALID;
+    };
+    unsafe { out.write(AlignStr { ptr: state.input.add(span.start), len }) };
+    0
 }
 
 #[unsafe(no_mangle)]
@@ -1123,38 +884,114 @@ pub unsafe extern "C" fn align_rt_xml_parse(
         return -1;
     }
     let bytes = unsafe { core::slice::from_raw_parts(input, input_len) };
-    if !validate_document(bytes) {
+    let Some(root) = validate_document(bytes) else {
         unsafe { align_rt_free(input) };
         return -1;
-    }
+    };
     let Ok(shell_size) = i64::try_from(mem::size_of::<XmlReader>()) else {
         unsafe { align_rt_free(input) };
         return AL_INVALID;
     };
     let reader = align_rt_alloc(shell_size).cast::<XmlReader>();
-    let shell = XmlReader {
+    let state = State {
         magic: XML_MAGIC,
         input,
         len: input_len,
-        cursor: 0,
+        cursor: root,
+        current: Span::default(),
         depth: 0,
-        current_name: Span::default(),
-        current_text: Span::default(),
-        pending_name: Span::default(),
-        open_names: [OpenName::default(); MAX_DEPTH],
-        attrs: [AttributeSpan::default(); MAX_ATTRIBUTES],
         attr_count: 0,
-        current: CURRENT_NONE,
-        text_kind: TEXT_NONE,
-        pending_end: 0,
-        seen_root: 0,
-        root_done: 0,
-        state_tag: 0,
+        event: EVENT_NONE,
     };
-    unsafe { reader.write(shell) };
-    seal_shell(unsafe { &mut *reader });
-    unsafe { out.write(reader) };
+    unsafe {
+        seal(reader, state);
+        out.write(reader);
+    }
     0
+}
+
+/// Read the next event of a document which [`validate_document`] has checked. `None` where it is
+/// not as it was then, or where the open element is damaged.
+///
+/// # Safety
+/// `reader` names a live reader which the call holds alone, and `state` is its state.
+#[inline(always)]
+unsafe fn next_event(reader: *mut XmlReader, state: &mut State) -> Option<i32> {
+    let ended = state.event == EVENT_END;
+    state.attr_count = 0;
+    if state.event == EVENT_EMPTY {
+        state.event = EVENT_END;
+        return Some(2);
+    }
+    if ended && state.depth == 0 {
+        // Only spaces and comments are behind the root.
+        state.cursor = state.len;
+    }
+    let bytes = unsafe { document(state) };
+    loop {
+        let pos = state.cursor;
+        let Some(&first) = bytes.get(pos) else {
+            state.event = EVENT_NONE;
+            state.current = Span::default();
+            return Some(0);
+        };
+        if first != b'<' {
+            let end = find(bytes, pos, b'<');
+            state.cursor = end;
+            state.current = Span { start: pos, end };
+            state.event = EVENT_TEXT;
+            return Some(3);
+        }
+        match bytes.get(pos + 1)? {
+            b'/' => {
+                state.depth = state.depth.checked_sub(1)?;
+                let index = usize::from(state.depth);
+                // SAFETY: the start tags have written the entries below the depth.
+                let open = unsafe { ptr::addr_of!((*reader).open_names).cast::<OpenName>().add(index).read() };
+                if open.tag != open_name_tag(index, open.name) {
+                    return None;
+                }
+                state.cursor = parse_end_tag(bytes, pos + 2, open.name.of(bytes)?)?;
+                state.current = Span { start: pos + 2, end: pos + 2 + (open.name.end - open.name.start) };
+                state.event = EVENT_END;
+                return Some(2);
+            }
+            b'!' => {
+                if let Some(end) = parse_comment(bytes, pos) {
+                    state.cursor = end;
+                    continue;
+                }
+                let (content, end) = parse_cdata(bytes, pos)?;
+                state.cursor = end;
+                if content.start == content.end {
+                    continue;
+                }
+                state.current = content;
+                state.event = EVENT_CDATA;
+                return Some(3);
+            }
+            _ => {
+                let start = pos + 1;
+                // SAFETY: no other reference to the entries exists, and the input does not overlap them.
+                let spans = unsafe { &mut *ptr::addr_of_mut!((*reader).attrs) };
+                let mut attributes = AttributeSpans { spans, len: 0, element: start };
+                let tag = parse_start_tag(bytes, start, &mut attributes)?;
+                state.cursor = tag.end;
+                state.current = tag.name;
+                state.attr_count = attributes.len;
+                state.event = EVENT_EMPTY;
+                if !tag.empty {
+                    let index = usize::from(state.depth);
+                    // SAFETY: as for the attributes.
+                    let open = unsafe { &mut *ptr::addr_of_mut!((*reader).open_names) };
+                    open.get_mut(index)?.write(OpenName { name: tag.name, tag: open_name_tag(index, tag.name) });
+                    state.depth += 1;
+                    state.event = EVENT_START;
+                }
+                return Some(1);
+            }
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -1164,139 +1001,14 @@ pub unsafe extern "C" fn align_rt_xml_parse(
 ///
 /// `reader` must name a live reader shell returned by [`align_rt_xml_parse`].
 pub unsafe extern "C" fn align_rt_xml_next(reader: *mut XmlReader) -> i32 {
-    let Some(shell) = (unsafe { checked_shell_mut(reader) }) else {
+    let Some((mut state, ..)) = (unsafe { checked_state(reader) }) else {
         return -1;
     };
-    let shell = unsafe { &mut *shell };
-    let bytes = unsafe { core::slice::from_raw_parts(shell.input, shell.len) };
-    if shell.pending_end == 1 {
-        shell.pending_end = 0;
-        shell.current = CURRENT_END;
-        shell.current_name = shell.pending_name;
-        shell.pending_name = Span::default();
-        shell.current_text = Span::default();
-        shell.text_kind = TEXT_NONE;
-        shell.attr_count = 0;
-        if shell.depth == 0 {
-            shell.root_done = 1;
-        }
-        seal_shell(shell);
-        return 2;
-    }
-    if shell.cursor == 0 {
-        let Some(start) = initial_content_start(bytes) else {
-            return -1;
-        };
-        shell.cursor = start;
-    }
-    loop {
-        if shell.cursor == shell.len {
-            shell.current = CURRENT_NONE;
-            shell.current_name = Span::default();
-            shell.current_text = Span::default();
-            shell.pending_name = Span::default();
-            shell.text_kind = TEXT_NONE;
-            shell.attr_count = 0;
-            seal_shell(shell);
-            return 0;
-        }
-        let pos = shell.cursor;
-        if bytes.get(pos..pos.saturating_add(4)) == Some(&b"<!--"[..]) {
-            let Some(end) = parse_comment(bytes, pos) else {
-                return -1;
-            };
-            shell.cursor = end;
-            continue;
-        }
-        if bytes.get(pos..pos.saturating_add(9)) == Some(&b"<![CDATA["[..]) {
-            let Some((content, end)) = parse_cdata(bytes, pos) else {
-                return -1;
-            };
-            shell.cursor = end;
-            if content.start == content.end {
-                continue;
-            }
-            shell.current = CURRENT_TEXT;
-            shell.current_name = Span::default();
-            shell.text_kind = TEXT_CDATA;
-            shell.current_text = content;
-            shell.attr_count = 0;
-            seal_shell(shell);
-            return 3;
-        }
-        if bytes.get(pos..pos.saturating_add(2)) == Some(&b"</"[..]) {
-            let Some(tag) = parse_end_tag(bytes, pos) else {
-                return -1;
-            };
-            let Some(open) = open_name_valid(shell, bytes) else {
-                return -1;
-            };
-            if bytes.get(open.start..open.end) != bytes.get(tag.name.start..tag.name.end) {
-                return -1;
-            }
-            shell.depth -= 1;
-            shell.cursor = tag.end;
-            shell.current = CURRENT_END;
-            shell.current_name = tag.name;
-            shell.current_text = Span::default();
-            shell.pending_name = Span::default();
-            shell.text_kind = TEXT_NONE;
-            shell.attr_count = 0;
-            if shell.depth == 0 {
-                shell.root_done = 1;
-            }
-            seal_shell(shell);
-            return 2;
-        }
-        if bytes.get(pos) == Some(&b'<') {
-            let Some(tag) = parse_start_tag(bytes, pos, &mut shell.attrs) else {
-                return -1;
-            };
-            shell.cursor = tag.end;
-            shell.current = CURRENT_START;
-            shell.current_name = tag.name;
-            shell.current_text = Span::default();
-            shell.attr_count = tag.attr_count;
-            for (index, attr) in shell.attrs[..tag.attr_count].iter_mut().enumerate() {
-                attr.tag = attribute_tag(tag.end, index, attr);
-            }
-            shell.text_kind = TEXT_NONE;
-            shell.seen_root = 1;
-            if tag.empty {
-                shell.pending_end = 1;
-                shell.pending_name = tag.name;
-            } else {
-                if shell.depth == MAX_DEPTH {
-                    return -1;
-                }
-                shell.open_names[shell.depth] = OpenName {
-                    name: tag.name,
-                    tag: open_name_tag(shell.depth, tag.name),
-                };
-                shell.depth += 1;
-                shell.pending_end = 0;
-                shell.pending_name = Span::default();
-            }
-            seal_shell(shell);
-            return 1;
-        }
-        let end = scan_ordinary_end(bytes, pos);
-        shell.cursor = end;
-        if shell.depth == 0 {
-            continue;
-        }
-        if end == pos {
-            return -1;
-        }
-        shell.current = CURRENT_TEXT;
-        shell.current_name = Span::default();
-        shell.pending_name = Span::default();
-        shell.text_kind = TEXT_ORDINARY;
-        shell.current_text = Span { start: pos, end };
-        shell.attr_count = 0;
-        seal_shell(shell);
-        return 3;
-    }
+    let Some(event) = (unsafe { next_event(reader, &mut state) }) else {
+        return -1;
+    };
+    unsafe { seal(reader, state) };
+    event
 }
 
 #[unsafe(no_mangle)]
@@ -1307,30 +1019,14 @@ pub unsafe extern "C" fn align_rt_xml_next(reader: *mut XmlReader) -> i32 {
 /// `reader` must name a live reader shell and `out` must name writable, aligned `AlignStr`
 /// storage disjoint from both the shell and its input allocation.
 pub unsafe extern "C" fn align_rt_xml_name(reader: *const XmlReader, out: *mut AlignStr) -> i32 {
-    let Some(shell) = (unsafe { checked_shell(reader, out) }) else {
+    let Some(state) = (unsafe { checked_output(reader, out) }) else {
         return AL_INVALID;
     };
-    let shell = unsafe { &*shell };
-    unsafe {
-        out.write(AlignStr {
-            ptr: ptr::null(),
-            len: 0,
-        })
-    };
-    if !matches!(shell.current, CURRENT_START | CURRENT_END) {
+    if !matches!(state.event, EVENT_START | EVENT_EMPTY | EVENT_END) {
+        unsafe { out.write(EMPTY) };
         return AL_INVALID;
     }
-    let span = shell.current_name;
-    let Ok(len) = i64::try_from(span.end - span.start) else {
-        return AL_INVALID;
-    };
-    unsafe {
-        out.write(AlignStr {
-            ptr: shell.input.add(span.start),
-            len,
-        })
-    };
-    0
+    unsafe { publish_view(&state, state.current, out) }
 }
 
 #[unsafe(no_mangle)]
@@ -1340,53 +1036,29 @@ pub unsafe extern "C" fn align_rt_xml_name(reader: *const XmlReader, out: *mut A
 ///
 /// `reader` must name a live reader shell returned by [`align_rt_xml_parse`].
 pub unsafe extern "C" fn align_rt_xml_attribute_count(reader: *const XmlReader) -> i64 {
-    let Some((shell_start, shell_end)) = shell_shape(reader) else {
-        return -1;
-    };
-    let Some((input, len)) = (unsafe { shell_fields_valid(reader) }) else {
-        return -1;
-    };
-    let Some(input_end) = range_end(input.addr(), len) else {
-        return -1;
-    };
-    if ranges_overlap(shell_start, shell_end, input.addr(), input_end) {
-        return -1;
+    match unsafe { checked_state(reader) } {
+        Some((state, ..)) if matches!(state.event, EVENT_START | EVENT_EMPTY) => i64::from(state.attr_count),
+        _ => -1,
     }
-    let shell = unsafe { &*reader };
-    if shell.state_tag != shell_state_tag(shell) {
-        return -1;
-    }
-    let bytes = unsafe { core::slice::from_raw_parts(input, len) };
-    if !shell_content_fields_valid(shell, bytes) || shell.current != CURRENT_START {
-        return -1;
-    }
-    i64::try_from(shell.attr_count).unwrap_or(-1)
 }
 
-unsafe fn attribute_shell(
-    reader: *const XmlReader,
-    out: *mut AlignStr,
-    index: i64,
-) -> Result<(*const XmlReader, usize), i32> {
-    let Some(shell) = (unsafe { checked_shell(reader, out) }) else {
-        return Err(AL_INVALID);
+/// The state of a reader and one attribute of its current start event. The output stays untouched
+/// where the reader or that attribute is damaged, and is empty where there is no such attribute.
+///
+/// # Safety
+/// As for [`align_rt_xml_attribute_name`].
+#[inline(always)]
+unsafe fn attribute(reader: *const XmlReader, out: *mut AlignStr, index: i64) -> Option<(State, AttributeSpan)> {
+    let state = unsafe { checked_output(reader, out) }?;
+    // Only a start event has attributes.
+    let index = usize::try_from(index).ok().filter(|&index| index < usize::from(state.attr_count));
+    let Some(index) = index else {
+        unsafe { out.write(EMPTY) };
+        return None;
     };
-    let shell = unsafe { &*shell };
-    let index = usize::try_from(index)
-        .ok()
-        .filter(|index| shell.current == CURRENT_START && *index < shell.attr_count);
-    // A damaged entry is a preflight failure like a damaged shell: the output stays untouched.
-    let bytes = unsafe { core::slice::from_raw_parts(shell.input, shell.len) };
-    if index.is_some_and(|index| !attribute_valid(shell, bytes, index)) {
-        return Err(AL_INVALID);
-    }
-    unsafe {
-        out.write(AlignStr {
-            ptr: ptr::null(),
-            len: 0,
-        })
-    };
-    index.map(|index| (reader, index)).ok_or(AL_INVALID)
+    // SAFETY: the start event has written the entries below the count.
+    let attr = unsafe { ptr::addr_of!((*reader).attrs).cast::<AttributeSpan>().add(index).read() };
+    (attr.tag == attribute_tag(state.current.start, index, attr.name, attr.value)).then_some((state, attr))
 }
 
 #[unsafe(no_mangle)]
@@ -1401,21 +1073,10 @@ pub unsafe extern "C" fn align_rt_xml_attribute_name(
     out: *mut AlignStr,
     index: i64,
 ) -> i32 {
-    let Ok((shell, index)) = (unsafe { attribute_shell(reader, out, index) }) else {
-        return AL_INVALID;
-    };
-    let shell = unsafe { &*shell };
-    let span = shell.attrs[index].name;
-    let Ok(len) = i64::try_from(span.end - span.start) else {
-        return AL_INVALID;
-    };
-    unsafe {
-        out.write(AlignStr {
-            ptr: shell.input.add(span.start),
-            len,
-        })
-    };
-    0
+    match unsafe { attribute(reader, out, index) } {
+        Some((state, attr)) => unsafe { publish_view(&state, attr.name, out) },
+        None => AL_INVALID,
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -1430,14 +1091,13 @@ pub unsafe extern "C" fn align_rt_xml_attribute_value(
     out: *mut AlignStr,
     index: i64,
 ) -> i32 {
-    let Ok((shell, index)) = (unsafe { attribute_shell(reader, out, index) }) else {
-        return AL_INVALID;
-    };
-    let shell = unsafe { &*shell };
-    let span = shell.attrs[index].value;
-    let bytes =
-        unsafe { core::slice::from_raw_parts(shell.input.add(span.start), span.end - span.start) };
-    unsafe { publish_owned(bytes, DecodeMode::Attribute, out) }
+    match unsafe { attribute(reader, out, index) } {
+        Some((state, attr)) => unsafe {
+            out.write(EMPTY);
+            publish_owned(document(&state), attr.value, IN_VALUE, out)
+        },
+        None => AL_INVALID,
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -1448,28 +1108,15 @@ pub unsafe extern "C" fn align_rt_xml_attribute_value(
 /// `reader` must name a live reader shell and `out` must name writable, aligned `AlignStr`
 /// storage disjoint from both the shell and its input allocation.
 pub unsafe extern "C" fn align_rt_xml_text(reader: *const XmlReader, out: *mut AlignStr) -> i32 {
-    let Some(shell) = (unsafe { checked_shell(reader, out) }) else {
+    let Some(state) = (unsafe { checked_output(reader, out) }) else {
         return AL_INVALID;
     };
-    let shell = unsafe { &*shell };
-    unsafe {
-        out.write(AlignStr {
-            ptr: ptr::null(),
-            len: 0,
-        })
-    };
-    if shell.current != CURRENT_TEXT {
-        return AL_INVALID;
+    unsafe { out.write(EMPTY) };
+    match state.event {
+        EVENT_TEXT => unsafe { publish_owned(document(&state), state.current, IN_TEXT, out) },
+        EVENT_CDATA => unsafe { publish_owned(document(&state), state.current, IN_CDATA, out) },
+        _ => AL_INVALID,
     }
-    let span = shell.current_text;
-    let bytes =
-        unsafe { core::slice::from_raw_parts(shell.input.add(span.start), span.end - span.start) };
-    let mode = if shell.text_kind == TEXT_CDATA {
-        DecodeMode::Cdata
-    } else {
-        DecodeMode::Ordinary
-    };
-    unsafe { publish_owned(bytes, mode, out) }
 }
 
 #[unsafe(no_mangle)]
@@ -1483,14 +1130,12 @@ pub unsafe extern "C" fn align_rt_xml_free(reader: *mut XmlReader) {
     if reader.is_null() {
         return;
     }
-    let Some(shell) = (unsafe { checked_shell_mut(reader) }) else {
+    let Some((state, ..)) = (unsafe { checked_state(reader) }) else {
         super::panic_abort("xml.reader: malformed private shell");
     };
-    let shell = unsafe { &mut *shell };
-    let input = shell.input;
-    shell.magic = 0;
     unsafe {
-        align_rt_free(input);
+        ptr::addr_of_mut!((*reader).state.magic).write(0);
+        align_rt_free(state.input);
         align_rt_free(reader.cast::<u8>());
     }
 }
@@ -1620,37 +1265,35 @@ mod tests {
         }
     }
 
-    #[test]
-    fn literal_runs_are_checked_in_both_normalization_passes() {
-        let run = "abc雪é".repeat(17);
-        let input = format!("{run}\t{run}\n{run}\r\n{run}&amp;&#9;&#10;&#13;{run}\r");
-        for (mode, expected) in [
-            (
-                DecodeMode::Ordinary,
-                format!("{run}\t{run}\n{run}\n{run}&\t\n\r{run}\n"),
-            ),
-            (
-                DecodeMode::Cdata,
-                format!("{run}\t{run}\n{run}\n{run}&amp;&#9;&#10;&#13;{run}\n"),
-            ),
-            (
-                DecodeMode::Attribute,
-                format!("{run} {run} {run} {run}&\t\n\r{run} "),
-            ),
-        ] {
-            let len = expected.len();
-            let mut output = vec![0; len];
-            assert_eq!(normalized_len(input.as_bytes(), mode), Some(len));
-            assert!(normalize_into(input.as_bytes(), mode, &mut output, len));
-            assert_eq!(output, expected.as_bytes());
-            assert!(!normalize_into(input.as_bytes(), mode, &mut output[..8], 8));
-
-            for suffix in [&b"\r\x80\r"[..], b"\xe0\x80\x80", b"\xc2\r"] {
-                let malformed = [run.as_bytes(), suffix].concat();
-                let n = malformed.len();
-                assert_eq!(normalized_len(&malformed, mode), None);
-                assert!(!normalize_into(&malformed, mode, &mut output[..n], n));
+    /// The decoded text of a part of a document, between other bytes of every kind.
+    fn normalized<const N: usize>(text: &[u8], needles: [u8; N]) -> Vec<u8> {
+        for around in [&b""[..], b"\n&\r\n\t&\r\n\t&\r\n\t&\r", b"abcdefghijklmnopqr"] {
+            let bytes = [around, text, around].concat();
+            let span = Span { start: around.len(), end: around.len() + text.len() };
+            let mut out = AlignStr { ptr: ptr::null(), len: 0 };
+            assert_eq!(unsafe { publish_owned(&bytes, span, needles, &mut out) }, 0);
+            let found = if out.len == 0 { &[][..] } else { unsafe { core::slice::from_raw_parts(out.ptr, view_len(out.len)) } };
+            let found = found.to_vec();
+            unsafe { align_rt_free(out.ptr.cast_mut()) };
+            if around.len() == 18 { return found; }
+            // Every room which is large enough gives the same, and a smaller one nothing.
+            for room in found.len()..=text.len() {
+                assert_eq!(normalize_into(&bytes, span, needles, &mut vec![MaybeUninit::uninit(); room]), Some(&found[..]));
             }
+            if let Some(room) = found.len().checked_sub(1) {
+                assert_eq!(normalize_into(&bytes, span, needles, &mut vec![MaybeUninit::uninit(); room]), None);
+            }
+        }
+        unreachable!()
+    }
+
+    #[test]
+    fn literal_runs_are_kept_in_every_kind_of_text() {
+        for run in ["abc雪é".repeat(17), "x".repeat(16), "abcdefghijklmno".to_string(), "é".to_string(), String::new()] {
+            let input = format!("{run}\t{run}\n{run}\r\n{run}&amp;&#9;&#10;&#13;{run}\r");
+            assert_eq!(normalized(input.as_bytes(), IN_TEXT), format!("{run}\t{run}\n{run}\n{run}&\t\n\r{run}\n").as_bytes());
+            assert_eq!(normalized(input.as_bytes(), IN_CDATA), format!("{run}\t{run}\n{run}\n{run}&amp;&#9;&#10;&#13;{run}\n").as_bytes());
+            assert_eq!(normalized(input.as_bytes(), IN_VALUE), format!("{run} {run} {run} {run}&\t\n\r{run} ").as_bytes());
         }
     }
 
@@ -1692,6 +1335,19 @@ mod tests {
             "<a x='&missing;'/>",
             "<a x='&#x110000;'/>",
             "<a\u{b}/>",
+            "<?xml version='1.0' encoding='UTF-8' encoding='UTF-8'?><a/>",
+            "<?xml version='1.0' standalone='yes' standalone='yes'?><a/>",
+            "<![CDATA[x]]><a/>",
+            "<a/><![CDATA[x]]>",
+            "<a/><![CDATA[]]>",
+            "<a>&#;</a>",
+            "<a>&#x;</a>",
+            "<a>&#4294967361;</a>",
+            "<a>&#x100000041;</a>",
+            "<a x='1",
+            "<a x='1'",
+            "<\u{b7}/>",
+            "<a \u{300}='1'/>",
         ] {
             unsafe { assert_eq!(parse(source.as_bytes()), Err(-1), "{source:?}") };
         }
@@ -1702,6 +1358,7 @@ mod tests {
         for source in [
             "<?xml version = \"1.0\"?><a/>",
             "\u{feff}<?xml version='1.0' encoding='UtF-8' standalone='no'?><a/>",
+            "<a\u{b7}\u{300}\u{203f} b\u{36f}='1'/>",
             "<\u{c0}\u{37f}\u{200c}\u{10000} a-b.c='&#9;&#xA;&#13;&quot;&apos;&lt;&gt;&amp;'/>",
             "<ListBucketResult xmlns='http://s3.amazonaws.com/doc/2006-03-01/'><Name>bucket</Name><KeyCount>1</KeyCount><Contents><Key>a&amp;b</Key></Contents></ListBucketResult>",
             "<EnumerationResults ServiceEndpoint='https://example.blob.core.windows.net/' ContainerName='c'><Blobs><Blob><Name>a</Name></Blob></Blobs><NextMarker /></EnumerationResults>",
@@ -1765,7 +1422,7 @@ mod tests {
             assert!(out.ptr.is_null());
             assert_eq!(out.len, 0);
 
-            (*reader).magic = 0;
+            (*reader).state.magic = 0;
             out = AlignStr {
                 ptr: 2usize as *const u8,
                 len: 9,
@@ -1773,43 +1430,39 @@ mod tests {
             assert_eq!(align_rt_xml_name(reader, &mut out), AL_INVALID);
             assert_eq!(out.ptr.addr(), 2);
             assert_eq!(out.len, 9);
-            (*reader).magic = XML_MAGIC;
+            (*reader).state.magic = XML_MAGIC;
 
             macro_rules! malformed_field {
                 ($field:ident, $bad:expr) => {{
-                    let saved = (*reader).$field;
-                    (*reader).$field = $bad;
+                    let saved = (*reader).state.$field;
+                    (*reader).state.$field = $bad;
                     out = AlignStr {
                         ptr: 2usize as *const u8,
                         len: 9,
                     };
                     assert_eq!(align_rt_xml_name(reader, &mut out), AL_INVALID);
                     assert_eq!((out.ptr.addr(), out.len), (2, 9));
-                    (*reader).$field = saved;
+                    (*reader).state.$field = saved;
                 }};
             }
             malformed_field!(len, 0);
-            malformed_field!(cursor, (*reader).len + 1);
-            malformed_field!(depth, MAX_DEPTH + 1);
-            malformed_field!(attr_count, MAX_ATTRIBUTES + 1);
-            malformed_field!(current, CURRENT_TEXT + 1);
-            malformed_field!(text_kind, TEXT_CDATA + 1);
-            malformed_field!(pending_end, 2);
-            malformed_field!(seen_root, 2);
-            malformed_field!(root_done, 2);
+            malformed_field!(cursor, (*reader).state.len + 1);
+            malformed_field!(depth, 257);
+            malformed_field!(attr_count, 257);
+            malformed_field!(event, EVENT_CDATA + 1);
 
-            let input = (*reader).input;
-            let len = (*reader).len;
-            (*reader).input = reader.cast::<u8>();
-            (*reader).len = 1;
+            let input = (*reader).state.input;
+            let len = (*reader).state.len;
+            (*reader).state.input = reader.cast::<u8>();
+            (*reader).state.len = 1;
             out = AlignStr {
                 ptr: 4usize as *const u8,
                 len: 13,
             };
             assert_eq!(align_rt_xml_name(reader, &mut out), AL_INVALID);
             assert_eq!((out.ptr.addr(), out.len), (4, 13));
-            (*reader).input = input;
-            (*reader).len = len;
+            (*reader).state.input = input;
+            (*reader).state.len = len;
 
             let input_before = core::slice::from_raw_parts(input, len).to_vec();
             assert_eq!(
@@ -1819,32 +1472,13 @@ mod tests {
             assert_eq!(core::slice::from_raw_parts(input, len), input_before);
 
             assert_eq!(align_rt_xml_next(reader), 1);
-            (*reader).current_name = Span { start: 1, end: 99 };
-            out = AlignStr {
-                ptr: 3usize as *const u8,
-                len: 11,
-            };
-            assert_eq!(align_rt_xml_name(reader, &mut out), AL_INVALID);
-            assert_eq!(out.ptr.addr(), 3);
-            assert_eq!(out.len, 11);
-            (*reader).current_name = Span { start: 1, end: 2 };
-
-            let pending_end = (*reader).pending_end;
-            let pending_name = (*reader).pending_name;
-            (*reader).pending_end = 1;
-            (*reader).pending_name = Span { start: 2, end: 3 };
-            out = AlignStr {
-                ptr: 5usize as *const u8,
-                len: 15,
-            };
-            assert_eq!(align_rt_xml_name(reader, &mut out), AL_INVALID);
-            assert_eq!((out.ptr.addr(), out.len), (5, 15));
-            (*reader).pending_end = pending_end;
-            (*reader).pending_name = pending_name;
+            malformed_field!(current, Span { start: 1, end: 99 });
+            malformed_field!(current, Span { start: 2, end: 3 });
+            malformed_field!(event, EVENT_START);
 
             let alias = reader.cast::<AlignStr>();
             assert_eq!(align_rt_xml_name(reader, alias), AL_INVALID);
-            assert_eq!((*reader).magic, XML_MAGIC);
+            assert_eq!((*reader).state.magic, XML_MAGIC);
 
             out = AlignStr {
                 ptr: 6usize as *const u8,
@@ -1865,58 +1499,120 @@ mod tests {
         unsafe {
             let reader = parse("<a>雪</a>".as_bytes()).unwrap();
             assert_eq!(align_rt_xml_next(reader), 1);
-            (*reader).cursor += 1;
+            (*reader).state.cursor += 1;
             assert_eq!(align_rt_xml_next(reader), -1);
-            (*reader).cursor -= 1;
+            (*reader).state.cursor -= 1;
+            align_rt_xml_free(reader);
+        }
+    }
+
+    /// A document whose only text and value have a reference which is none any more.
+    unsafe fn parse_and_damage(length: usize) -> *mut XmlReader {
+        let run = "x".repeat(length);
+        unsafe {
+            let reader = parse(format!("<e v='{run}&amp;'>{run}&amp;</e>").as_bytes()).unwrap();
+            let bytes = core::slice::from_raw_parts_mut((*reader).state.input, (*reader).state.len);
+            bytes.iter_mut().filter(|byte| **byte == b'm').for_each(|byte| *byte = b'n');
+            reader
+        }
+    }
+
+    #[test]
+    fn a_text_which_cannot_be_decoded_any_more_is_not_published() {
+        for length in [0, 300] {
+            unsafe {
+                let reader = parse_and_damage(length);
+                for event in [1, 3] {
+                    assert_eq!(align_rt_xml_next(reader), event);
+                    let mut out = AlignStr { ptr: ptr::dangling(), len: 9 };
+                    let status = if event == 1 { align_rt_xml_attribute_value(reader, &mut out, 0) } else { align_rt_xml_text(reader, &mut out) };
+                    assert_eq!((status, out.ptr.is_null(), out.len), (AL_INVALID, true, 0), "{length} {event}");
+                }
+                align_rt_xml_free(reader);
+            }
+        }
+    }
+
+    #[test]
+    fn a_change_of_any_field_of_the_state_is_rejected() {
+        unsafe {
+            let reader = parse(b"<a x='v'>t<b/></a>").unwrap();
+            loop {
+                let state = (*reader).state;
+                for bit in 0..64 {
+                    let flip = |value: usize| value ^ 1 << bit;
+                    let mut changed = vec![
+                        State { magic: state.magic ^ 1 << bit, ..state },
+                        State { input: state.input.map_addr(flip), ..state },
+                        State { len: flip(state.len), ..state },
+                        State { cursor: flip(state.cursor), ..state },
+                        State { current: Span { start: flip(state.current.start), ..state.current }, ..state },
+                        State { current: Span { end: flip(state.current.end), ..state.current }, ..state },
+                    ];
+                    if bit < 16 {
+                        changed.push(State { depth: state.depth ^ 1 << bit, ..state });
+                        changed.push(State { attr_count: state.attr_count ^ 1 << bit, ..state });
+                    }
+                    if bit < 32 {
+                        changed.push(State { event: state.event ^ 1 << bit, ..state });
+                    }
+                    for (index, changed) in changed.into_iter().enumerate() {
+                        (*reader).state = changed;
+                        let mut out = AlignStr { ptr: 2usize as *const u8, len: 9 };
+                        assert_eq!(align_rt_xml_next(reader), -1, "field {index}, bit {bit}");
+                        assert_eq!(align_rt_xml_attribute_count(reader), -1, "field {index}, bit {bit}");
+                        for getter in [align_rt_xml_name, align_rt_xml_text] {
+                            assert_eq!(getter(reader, &mut out), AL_INVALID, "field {index}, bit {bit}");
+                        }
+                        for getter in [align_rt_xml_attribute_name, align_rt_xml_attribute_value] {
+                            assert_eq!(getter(reader, &mut out, 0), AL_INVALID, "field {index}, bit {bit}");
+                        }
+                        assert_eq!((out.ptr.addr(), out.len), (2, 9), "field {index}, bit {bit}");
+                    }
+                }
+                if state.current.start != state.current.end {
+                    (*reader).state = State { current: Span { start: state.current.end, end: state.current.start }, ..state };
+                    assert_eq!(align_rt_xml_next(reader), -1);
+                }
+                (*reader).state = state;
+                if align_rt_xml_next(reader) == 0 { break; }
+            }
             align_rt_xml_free(reader);
         }
     }
 
     #[test]
-    fn in_range_private_state_mutations_are_rejected_relationally() {
+    fn each_getter_has_its_events() {
         unsafe {
-            let reader = parse(b"<a x='v'/>").unwrap();
-
-            macro_rules! rejects_initial_mutation {
-                ($field:ident, $bad:expr) => {{
-                    let saved = (*reader).$field;
-                    (*reader).$field = $bad;
-                    assert!(
-                        checked_shell_mut(reader).is_none(),
-                        "initial mutation of {} was accepted",
-                        stringify!($field)
-                    );
-                    (*reader).$field = saved;
-                }};
+            let reader = parse(b"<a><b x='1'/>t<![CDATA[c]]><c y='2'></c></a>\n").unwrap();
+            // The event, and whether there are a name, a text and how many attributes.
+            for (event, name, text, attributes) in [
+                (1, true, false, 0), (1, true, false, 1), (2, true, false, -1), (3, false, true, -1), (3, false, true, -1),
+                (1, true, false, 1), (2, true, false, -1), (2, true, false, -1), (0, false, false, -1), (0, false, false, -1),
+            ] {
+                assert_eq!(align_rt_xml_next(reader), event);
+                assert_eq!(align_rt_xml_attribute_count(reader), attributes);
+                let check = |status: i32, out: AlignStr, valid: bool| {
+                    assert_eq!((status, out.ptr.is_null(), out.len > 0), if valid { (0, false, true) } else { (AL_INVALID, true, false) });
+                };
+                let mut out = AlignStr { ptr: 2usize as *const u8, len: 9 };
+                check(align_rt_xml_name(reader, &mut out), out, name);
+                out = AlignStr { ptr: 2usize as *const u8, len: 9 };
+                check(align_rt_xml_text(reader, &mut out), out, text);
+                if text { align_rt_free(out.ptr.cast_mut()); }
+                for index in [-1, 0, 1, 256, i64::MAX] {
+                    out = AlignStr { ptr: 2usize as *const u8, len: 9 };
+                    check(align_rt_xml_attribute_name(reader, &mut out, index), out, (0..attributes).contains(&index));
+                    out = AlignStr { ptr: 2usize as *const u8, len: 9 };
+                    check(align_rt_xml_attribute_value(reader, &mut out, index), out, (0..attributes).contains(&index));
+                    if (0..attributes).contains(&index) { align_rt_free(out.ptr.cast_mut()); }
+                }
             }
-            rejects_initial_mutation!(cursor, 1);
-            rejects_initial_mutation!(depth, 1);
-            rejects_initial_mutation!(attr_count, 1);
-            rejects_initial_mutation!(current, CURRENT_START);
-            rejects_initial_mutation!(text_kind, TEXT_ORDINARY);
-            rejects_initial_mutation!(pending_end, 1);
-            rejects_initial_mutation!(seen_root, 1);
-            rejects_initial_mutation!(root_done, 1);
-
-            assert_eq!(align_rt_xml_next(reader), 1);
-            macro_rules! rejects_start_mutation {
-                ($field:ident, $bad:expr) => {{
-                    let saved = (*reader).$field;
-                    (*reader).$field = $bad;
-                    assert!(
-                        checked_shell_mut(reader).is_none(),
-                        "start-event mutation of {} was accepted",
-                        stringify!($field)
-                    );
-                    (*reader).$field = saved;
-                }};
-            }
-            rejects_start_mutation!(pending_end, 0);
-            rejects_start_mutation!(seen_root, 0);
-            rejects_start_mutation!(root_done, 1);
-            rejects_start_mutation!(current, CURRENT_END);
-            rejects_start_mutation!(text_kind, TEXT_ORDINARY);
-            rejects_start_mutation!(cursor, (*reader).cursor - 1);
+            // A state whose input is the reader itself, although its tag is right.
+            let state = (*reader).state;
+            seal(reader, State { input: reader.cast(), len: 1, ..state });
+            assert_eq!((align_rt_xml_next(reader), align_rt_xml_attribute_count(reader)), (-1, -1));
+            seal(reader, state);
             align_rt_xml_free(reader);
         }
     }
@@ -1926,16 +1622,14 @@ mod tests {
         unsafe {
             let reader = parse(b"<ab xy='vw' zz='\"' q='1'><cd>t</cd></ab>").unwrap();
             assert_eq!(align_rt_xml_next(reader), 1);
-            let original = (*reader).attrs[0];
-            let other = (*reader).attrs[1];
+            let original = (*reader).attrs[0].assume_init();
+            let other = (*reader).attrs[1].assume_init();
             type Damage = fn(&mut AttributeSpan);
-            let damages: [Damage; 7] = [
+            let damages: [Damage; 5] = [
                 |attr| attr.name.start += 1,
                 |attr| attr.name.end -= 1,
                 |attr| attr.value.start += 1,
                 |attr| attr.value.end -= 1,
-                |attr| attr.hash ^= 1,
-                |attr| attr.quote ^= b'\'' ^ b'"',
                 |attr| attr.tag ^= 1,
             ];
             let reject = |reader: *mut XmlReader, label: &str| {
@@ -1949,28 +1643,28 @@ mod tests {
                 assert_eq!(owned_value(reader, 1), "\"", "{label}");
             };
             for (index, damage) in damages.into_iter().enumerate() {
-                damage(&mut (*reader).attrs[0]);
+                damage((*reader).attrs[0].assume_init_mut());
                 reject(reader, &format!("damage {index}"));
-                (*reader).attrs[0] = original;
+                (*reader).attrs[0].write(original);
             }
-            (*reader).attrs[0] = other;
+            (*reader).attrs[0].write(other);
             reject(reader, "another entry of the same element");
-            (*reader).attrs[0] = original;
+            (*reader).attrs[0].write(original);
             assert_eq!(owned_value(reader, 0), "vw");
 
             assert_eq!(align_rt_xml_next(reader), 1);
             assert_eq!(align_rt_xml_next(reader), 3);
             assert_eq!(align_rt_xml_next(reader), 2);
-            let open = (*reader).open_names[0];
+            let open = (*reader).open_names[0].assume_init();
             for damaged in [
                 OpenName { name: Span { start: open.name.start + 1, ..open.name }, ..open },
                 OpenName { name: Span { end: open.name.end - 1, ..open.name }, ..open },
                 OpenName { tag: open.tag ^ 1, ..open },
-                (*reader).open_names[1],
+                (*reader).open_names[1].assume_init(),
             ] {
-                (*reader).open_names[0] = damaged;
+                (*reader).open_names[0].write(damaged);
                 assert_eq!(align_rt_xml_next(reader), -1);
-                (*reader).open_names[0] = open;
+                (*reader).open_names[0].write(open);
             }
             assert_eq!(align_rt_xml_next(reader), 2);
             assert_eq!(align_rt_xml_next(reader), 0);
@@ -1996,7 +1690,7 @@ mod tests {
     }
 
     #[test]
-    fn cursor_getters_do_not_rescan_historic_names_and_owned_views_take_two_passes() {
+    fn cursor_getters_do_not_rescan_historic_names_and_owned_views_take_one_pass() {
         let root = "r".repeat(8192);
         let children = "<b/>".repeat(100);
         let source = format!("<{root} a='&amp;'>{children}</{root}>");
@@ -2023,7 +1717,7 @@ mod tests {
             assert_eq!(XML_WORK.with(XmlWork::name_bytes), 0);
 
             assert_eq!(owned_value(reader, 0), "&");
-            assert_eq!(XML_WORK.with(XmlWork::normalize_passes), 2);
+            assert_eq!(XML_WORK.with(XmlWork::normalize_passes), 1);
 
             XML_WORK.with(XmlWork::reset);
             for _ in 0..100 {
@@ -2040,27 +1734,16 @@ mod tests {
     }
 
     #[test]
-    fn forced_attribute_hash_collision_confirms_bytes() {
-        let bytes = b"a b a";
-        let distinct = [
-            AttributeSpan {
-                name: Span { start: 0, end: 1 },
-                hash: 7,
-                ..AttributeSpan::default()
-            },
-            AttributeSpan {
-                name: Span { start: 2, end: 3 },
-                hash: 7,
-                ..AttributeSpan::default()
-            },
-        ];
-        assert!(attribute_unique(bytes, &distinct[..1], &distinct[1]));
-        let duplicate = AttributeSpan {
-            name: Span { start: 4, end: 5 },
-            hash: 7,
-            ..AttributeSpan::default()
-        };
-        assert!(!attribute_unique(bytes, &distinct, &duplicate));
+    fn forced_attribute_key_collision_confirms_bytes() {
+        let bytes = b"a b a c";
+        let name = |start: usize| Span { start, end: start + 1 };
+        let mut names = AttributeNames { names: [const { MaybeUninit::uninit() }; MAX_ATTRIBUTES], len: 0, seen: 0 };
+        assert!(names.insert(bytes, name(0), 7));
+        assert!(names.insert(bytes, name(2), 7));
+        assert!(!names.insert(bytes, name(4), 7));
+        // The same bit of `seen`, but another key.
+        assert!(names.insert(bytes, name(6), 8));
+        assert_eq!(names.len, 3);
     }
 
     #[test]
@@ -2075,10 +1758,16 @@ mod tests {
         let mut depth_257 = String::from("<a>");
         depth_257.push_str(&depth_256);
         depth_257.push_str("</a>");
+        // An empty element counts too.
+        let empty = |depth: usize| format!("{}<b/>{}", "<a>".repeat(depth), "</a>".repeat(depth));
         unsafe {
-            let reader = parse(depth_256.as_bytes()).unwrap();
-            align_rt_xml_free(reader);
-            assert_eq!(parse(depth_257.as_bytes()), Err(-1));
+            for source in [&depth_256, &empty(MAX_DEPTH - 1)] {
+                let reader = parse(source.as_bytes()).unwrap();
+                align_rt_xml_free(reader);
+            }
+            for source in [&depth_257, &empty(MAX_DEPTH)] {
+                assert_eq!(parse(source.as_bytes()), Err(-1));
+            }
         }
 
         let attrs_256 = (0..MAX_ATTRIBUTES)
@@ -2090,6 +1779,279 @@ mod tests {
             let reader = parse(valid.as_bytes()).unwrap();
             align_rt_xml_free(reader);
             assert_eq!(parse(invalid.as_bytes()), Err(-1));
+        }
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum Event {
+        Start(String, Vec<(String, String)>),
+        End(String),
+        Text(String),
+    }
+
+    /// All events of a document as the reader gives them.
+    fn read(source: &str) -> Option<Vec<Event>> {
+        let mut events = Vec::new();
+        unsafe {
+            let reader = parse(source.as_bytes()).ok()?;
+            loop {
+                events.push(match align_rt_xml_next(reader) {
+                    1 => {
+                        let attributes = (0..align_rt_xml_attribute_count(reader)).map(|index| {
+                            let mut name = AlignStr { ptr: ptr::null(), len: 0 };
+                            assert_eq!(align_rt_xml_attribute_name(reader, &mut name, index), 0);
+                            let name = core::slice::from_raw_parts(name.ptr, view_len(name.len));
+                            (String::from_utf8(name.to_vec()).unwrap(), owned_value(reader, index))
+                        });
+                        Event::Start(borrowed_view(reader, align_rt_xml_name), attributes.collect())
+                    }
+                    2 => Event::End(borrowed_view(reader, align_rt_xml_name)),
+                    3 => Event::Text(owned_view(reader, align_rt_xml_text)),
+                    0 => break,
+                    status => panic!("{status} for a document which was accepted: {source:?}"),
+                });
+            }
+            assert_eq!(align_rt_xml_next(reader), 0);
+            align_rt_xml_free(reader);
+        }
+        Some(events)
+    }
+
+    const SPACES: [char; 3] = [' ', '\t', '\n'];
+
+    fn model_name(text: &str) -> Option<(&str, &str)> {
+        let end = text.find(|ch| !name_char(ch)).unwrap_or(text.len());
+        text.starts_with(name_start).then(|| text.split_at(end))
+    }
+
+    fn model_text(mut raw: &str, value: bool) -> Option<String> {
+        let mut text = String::new();
+        while let Some(ch) = raw.chars().next() {
+            raw = &raw[ch.len_utf8()..];
+            if ch != '&' {
+                text.push(if value && SPACES.contains(&ch) { ' ' } else { ch });
+                continue;
+            }
+            let (name, rest) = raw.split_once(';')?;
+            raw = rest;
+            text.push(match name {
+                "amp" => '&',
+                "lt" => '<',
+                "gt" => '>',
+                "apos" => '\'',
+                "quot" => '"',
+                _ => {
+                    let number = name.strip_prefix('#')?;
+                    let (radix, digits) = number.strip_prefix('x').map_or((10, number), |digits| (16, digits));
+                    if !digits.chars().all(|digit| digit.is_digit(radix)) { return None; }
+                    char::from_u32(u32::from_str_radix(digits, radix).ok()?).filter(|&ch| xml_char(ch))?
+                }
+            });
+        }
+        Some(text)
+    }
+
+    /// The part behind a name, an equals sign and a quoted text, and that text.
+    fn model_quoted(text: &str) -> Option<(&str, &str)> {
+        let text = text.trim_start_matches(SPACES).strip_prefix('=')?.trim_start_matches(SPACES);
+        let quote = text.chars().next().filter(|quote| matches!(quote, '\'' | '"'))?;
+        text[1..].split_once(quote)
+    }
+
+    fn model_declaration(text: &str) -> Option<&str> {
+        let mut rest = text;
+        for (name, values, required) in [("version", &["1.0"][..], true), ("encoding", &["utf-8"], false), ("standalone", &["yes", "no"], false)] {
+            let next = rest.trim_start_matches(SPACES);
+            if next.len() == rest.len() { continue; }
+            let Some(next) = next.strip_prefix(name) else {
+                if required { return None; }
+                continue;
+            };
+            let (value, next) = model_quoted(next)?;
+            let value = if name == "encoding" { value.to_ascii_lowercase() } else { value.to_string() };
+            if !values.contains(&value.as_str()) { return None; }
+            rest = next;
+        }
+        if rest.len() == text.len() { return None; }
+        rest.trim_start_matches(SPACES).strip_prefix("?>")
+    }
+
+    /// The same by the letter of the grammar: line ends first, then one production after another.
+    fn model(source: &str) -> Option<Vec<Event>> {
+        let source = source.replace("\r\n", "\n").replace('\r', "\n");
+        let mut rest = source.strip_prefix('\u{feff}').unwrap_or(&source);
+        if !rest.chars().all(xml_char) { return None; }
+        if let Some(declaration) = rest.strip_prefix("<?xml") { rest = model_declaration(declaration)?; }
+        let mut events = Vec::new();
+        let mut open: Vec<&str> = Vec::new();
+        while !rest.is_empty() {
+            if let Some(comment) = rest.strip_prefix("<!--") {
+                rest = comment.split_once("--")?.1.strip_prefix('>')?;
+            } else if let Some(section) = rest.strip_prefix("<![CDATA[") {
+                let (text, next) = section.split_once("]]>")?;
+                if open.is_empty() { return None; }
+                if !text.is_empty() { events.push(Event::Text(text.to_string())); }
+                rest = next;
+            } else if let Some(tag) = rest.strip_prefix("</") {
+                let (name, next) = tag.split_once('>')?;
+                let name = name.trim_end_matches(SPACES);
+                if open.pop()? != name { return None; }
+                events.push(Event::End(name.to_string()));
+                rest = next;
+            } else if let Some(tag) = rest.strip_prefix('<') {
+                let (name, mut tag) = model_name(tag)?;
+                if open.is_empty() && !events.is_empty() || open.len() == MAX_DEPTH { return None; }
+                let mut attributes: Vec<(String, String)> = Vec::new();
+                loop {
+                    let next = tag.trim_start_matches(SPACES);
+                    if let Some(next) = next.strip_prefix('>') {
+                        events.push(Event::Start(name.to_string(), attributes));
+                        open.push(name);
+                        rest = next;
+                        break;
+                    }
+                    if let Some(next) = next.strip_prefix("/>") {
+                        events.push(Event::Start(name.to_string(), attributes));
+                        events.push(Event::End(name.to_string()));
+                        rest = next;
+                        break;
+                    }
+                    let (name, next_tag) = model_name(next)?;
+                    let (value, next_tag) = model_quoted(next_tag)?;
+                    let known = attributes.iter().any(|(other, _)| other == name);
+                    if next.len() == tag.len() || known || value.contains('<') || attributes.len() == MAX_ATTRIBUTES { return None; }
+                    attributes.push((name.to_string(), model_text(value, true)?));
+                    tag = next_tag;
+                }
+            } else {
+                let (text, next) = rest.split_at(rest.find('<').unwrap_or(rest.len()));
+                if open.is_empty() {
+                    if !text.trim_matches(SPACES).is_empty() { return None; }
+                } else {
+                    if text.contains("]]>") { return None; }
+                    events.push(Event::Text(model_text(text, false)?));
+                }
+                rest = next;
+            }
+        }
+        (open.is_empty() && !events.is_empty()).then_some(events)
+    }
+
+    #[test]
+    fn documents_and_damaged_ones_are_read_as_the_grammar_says() {
+        const NAMES: [&str; 8] = ["a", "b:c", "Key", "LastModified", "a-name.of_more-than:16", "\u{8981}\u{7d20}", "\u{e9}t\u{e9}", "x1"];
+        const TEXTS: [&str; 24] = [
+            "x", "&lt;", "&amp;", "&gt;", "&apos;", "&quot;", "&#9;", "&#13;", "&#x10FFFF;", "&#0065;", "\r", "\r\n", "\n", "\t", "]", "]]", ">", "\u{96ea}", "\u{fffd}",
+            "\u{ff08}", "-", "a text of more than sixteen bytes", " ", "more than thirty-two bytes of text without anything to decode in them, and then some",
+        ];
+        const EDITS: [&str; 22] = ["<", ">", "&", ";", "]", "]]>", "'", "\"", "/", "!", "-", "--", "=", " ", "\u{1}", "\u{ffff}", "\u{fffe}", "#", "&#", "?", "<!--", "a"];
+        let mut state = 7u32;
+        let mut random = |below: usize| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            usize::try_from(state >> 16).unwrap() % below
+        };
+        let mut accepted = 0;
+        for round in 0..30_000 {
+            let mut source = String::new();
+            if random(4) == 0 { source.push('\u{feff}'); }
+            if random(3) == 0 {
+                source += ["<?xml version='1.0'?>", "<?xml version=\"1.0\" encoding=\"UTF-8\"?>", "<?xml\tversion = '1.0' encoding='utf-8' standalone='yes' ?>", "<?xml version='1.0' standalone='no'?>"][random(4)];
+            }
+            let mut open = Vec::new();
+            let mut parts = 1 + random(24);
+            loop {
+                parts = parts.saturating_sub(1);
+                let space = |random: &mut dyn FnMut(usize) -> usize| ["", "", "", " ", "\r\n  "][random(5)];
+                match if open.is_empty() { 4 + random(4) } else { random(11) } {
+                    0..=3 => for _ in 0..=random(4) { source += TEXTS[random(TEXTS.len())]; },
+                    4 => source += [" ", "\n", "\t\r\n"][random(3)],
+                    5 => source += ["<!---->", "<!-- a - b -->", "<!--<a>&-->", "<!-- a comment of more than sixteen bytes - and one of more than thirty-two -->"][random(4)],
+                    6 | 7 if parts > 0 => {
+                        let name = NAMES[random(NAMES.len())];
+                        source += "<";
+                        source += name;
+                        let mut names = NAMES.to_vec();
+                        for _ in 0..random(5) {
+                            source += [" ", "  ", "\n"][random(3)];
+                            source += names.swap_remove(random(names.len()));
+                            source += space(&mut random);
+                            source += "=";
+                            source += space(&mut random);
+                            let quote = ["'", "\""][random(2)];
+                            source += quote;
+                            for _ in 0..random(4) { source += TEXTS[random(TEXTS.len())]; }
+                            source += quote;
+                        }
+                        source += space(&mut random);
+                        let empty = random(4) == 0;
+                        source += if empty { "/>" } else { ">" };
+                        if !empty { open.push(name); } else if open.is_empty() { break; }
+                    }
+                    8 => {
+                        source += "<![CDATA[";
+                        for _ in 0..random(4) { source += [TEXTS[random(TEXTS.len())], "&", "<", "]]"][random(4)]; }
+                        source += "]]>";
+                    }
+                    _ => if let Some(name) = open.pop() {
+                        source += "</";
+                        source += name;
+                        source += space(&mut random);
+                        source += ">";
+                        if open.is_empty() { break; }
+                    },
+                }
+                if parts == 0 && open.is_empty() { break; }
+            }
+            source += ["", "", "\n", "<!-- end -->\r\n"][random(4)];
+            for _ in 0..round % 3 {
+                let places: Vec<usize> = source.char_indices().map(|(place, _)| place).chain([source.len()]).collect();
+                let start = random(places.len());
+                let end = (start + random(3)).min(places.len() - 1);
+                source.replace_range(places[start]..places[end], [EDITS[random(EDITS.len())], ""][random(2)]);
+            }
+            let want = model(&source);
+            accepted += usize::from(want.is_some());
+            assert_eq!(read(&source), want, "{source:?}");
+        }
+        assert!((12_000..25_000).contains(&accepted), "{accepted}");
+    }
+
+    #[test]
+    fn a_refused_character_is_found_at_every_place() {
+        assert_eq!((0..=255u8).filter(|&byte| NAME_CLASSES[usize::from(byte)] == NAME_WIDE).count(), 128);
+        for byte in 0..0x80u8 {
+            let class = NAME_CLASSES[usize::from(byte)];
+            assert_eq!((class & NAME_START != 0, class & NAME_CHAR != 0), (name_start(byte.into()), name_char(byte.into())), "{byte}");
+        }
+        let characters: Vec<char> = (0..0x21).chain([0x7f, 0x80, 0xfff, 0x1000, 0xd7ff, 0xe000, 0xfeff, 0xffbf]).chain(0xfff0..0x1_0001).filter_map(char::from_u32).collect();
+        for length in [0, 1, 15, 31, 32, 33, 63, 64, 65, 130] {
+            for place in 0..=length {
+                for &ch in &characters {
+                    let text = format!("{}{ch}{}", "x".repeat(place), "\u{ff08}".repeat(length - place));
+                    assert_eq!(characters_allowed(text.as_bytes()), xml_char(ch), "{text:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_is_one_attribute_among_many() {
+        let mut state = 1u32;
+        for count in [2usize, 3, 8, 40, 256] {
+            for round in 0..200 {
+                let mut names: Vec<String> = (0..count).map(|index| {
+                    state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    // Names which have the first and the last bytes in common.
+                    format!("{}{index}{}", ["a", "attribute-", "data-with-a-prefix-"][usize::try_from(state >> 16).unwrap() % 3], ["", "x", "-with-a-suffix"][round % 3])
+                }).collect();
+                state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                let (place, distance) = (usize::try_from(state >> 16).unwrap() % count, 1 + round % (count - 1));
+                let element = |names: &[String]| format!("<e {}/>", names.iter().map(|name| format!("{name}='1' ")).collect::<String>());
+                assert_eq!(read(&element(&names)), model(&element(&names)));
+                assert!(read(&element(&names)).is_some());
+                names[(place + distance) % count] = names[place].clone();
+                assert_eq!(read(&element(&names)), None, "{names:?}");
+            }
         }
     }
 
@@ -2151,6 +2113,32 @@ mod tests {
             let free_before_drop = super::super::align_rt_free_count();
             align_rt_xml_free(reader);
             assert_eq!(super::super::align_rt_free_count() - free_before_drop, 2);
+
+            // A decoded text has one allocation of its own length, whatever that of its source is.
+            super::super::align_rt_requested_live_reset();
+            for length in [1usize, 250, 251, 252, 253, 5000] {
+                let reader = parse(format!("<a>&amp;{}</a>", "x".repeat(length - 1)).as_bytes()).unwrap();
+                assert_eq!((align_rt_xml_next(reader), align_rt_xml_next(reader)), (1, 3));
+                let alloc_before = super::super::align_rt_alloc_count();
+                let bytes_before = super::super::align_rt_requested_live_bytes();
+                let mut out = AlignStr { ptr: ptr::null(), len: 0 };
+                assert_eq!(align_rt_xml_text(reader, &mut out), 0);
+                assert_eq!(super::super::align_rt_alloc_count() - alloc_before, 1);
+                assert_eq!(super::super::align_rt_requested_live_bytes() - bytes_before, i64::try_from(length).unwrap());
+                assert_eq!(out.len, i64::try_from(length).unwrap());
+                align_rt_free(out.ptr.cast_mut());
+                align_rt_xml_free(reader);
+            }
+
+            // One which cannot be decoded is given back.
+            let reader = parse_and_damage(300);
+            assert_eq!(align_rt_xml_next(reader), 1);
+            let (alloc_before, free_before) = (super::super::align_rt_alloc_count(), super::super::align_rt_free_count());
+            let mut out = EMPTY;
+            assert_eq!(align_rt_xml_attribute_value(reader, &mut out, 0), AL_INVALID);
+            assert_eq!(super::super::align_rt_alloc_count() - alloc_before, 1);
+            assert_eq!(super::super::align_rt_free_count() - free_before, 1);
+            align_rt_xml_free(reader);
 
             let alloc_before_invalid = super::super::align_rt_alloc_count();
             let free_before_invalid = super::super::align_rt_free_count();

@@ -1,5 +1,8 @@
 # Literal runs in XML getters
 
+**Current getters:** [plan 440](440-xml-by-the-document.md) decodes a text in one pass, with block
+looks instead of `memchr` for each run.
+
 [pugixml](https://github.com/zeux/pugixml/blob/v1.15/src/pugixml.cpp#L2712-L2759)
 scans literal runs between escapes and line endings. Keep the
 [Align reader](std-design/xml.md) immutable. Use the existing

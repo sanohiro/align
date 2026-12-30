@@ -130,6 +130,7 @@ mod fs_regular;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod fs_retained_tree;
 pub use crypto_asymmetric::*;
+mod block_search;
 mod csv;
 pub use csv::*;
 mod xml;
@@ -6351,9 +6352,10 @@ struct LearnedKey<'a> {
     field: Option<usize>,
 }
 
-/// Whether `text` begins with `name`: a key, or the whole text between two values of a row. One of
-/// up to 32 bytes, as nearly every key is, is compared in two loads which may overlap. Out of line it is still cheaper than the library
-/// comparison of a length which is not known, and it keeps the row decoder small.
+/// Whether `text` begins with `name`: a key, the whole text between two values of a row, or an
+/// element name of XML. One of up to 32 bytes, as nearly every one is, is compared in two loads
+/// which may overlap. Out of line it is still cheaper than the library comparison of a length which
+/// is not known, and it keeps the row decoder small.
 #[inline(never)]
 fn starts_with_name(text: &[u8], name: &[u8]) -> bool {
     /// The first and the last `N` bytes of both, which cover a length of `N` to `2 * N`.

@@ -9,6 +9,7 @@
 //! digits of a CSV cell end, and its reader checks what is there. The other entries take a span
 //! whose grammar the caller has checked, as JsonParser::number_span does for a number which is only
 //! skipped.
+use super::block_search::{before_mark, before_mark_of_two};
 use minimal_lexical::{
     Float,
     extended_float::extended_to_float,
@@ -218,20 +219,6 @@ fn scaled<F: Float>(mantissa: u64, scale: i64) -> Option<F> {
 fn other_marks(text: &[u8], at: usize) -> Option<u64> {
     let digits = u64::from_le_bytes(*text.get(at..)?.first_chunk()?) ^ 0x3030_3030_3030_3030;
     Some((digits | digits.wrapping_add(0x7676_7676_7676_7676)) & 0x8080_8080_8080_8080)
-}
-
-/// The number of bytes of a word before its first mark, eight where there is none.
-#[inline(always)]
-pub(super) fn before_mark(marks: u64) -> usize {
-    usize::try_from(marks.trailing_zeros() / 8).unwrap_or(0)
-}
-
-/// The same for two words. The place of what follows waits for it, and it has no pattern: no branch
-/// is taken on it.
-#[inline(always)]
-pub(super) fn before_mark_of_two(low: u64, high: u64) -> usize {
-    let (marks, before) = if low != 0 { (low, 0) } else { (high, 8) };
-    before + before_mark(marks)
 }
 
 /// The marks of the eight bytes at `start` without that of a sign, and the length of the sign.

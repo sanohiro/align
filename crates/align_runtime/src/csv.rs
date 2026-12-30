@@ -1,3 +1,4 @@
+use super::block_search::{blocks, bytes_before, find, first_mark, marks};
 use super::{align_rt_alloc_size_fail, eight_decimal_digits, json_number, safe_len, soa_column_start, validate_utf8, AlignStr, Arena};
 use align_hash::{wyhash, WyHashStream};
 use core::{mem, ptr, slice, str};
@@ -111,7 +112,7 @@ impl Cell {
                 && dst_end.addr() - to.addr() >= block.len()
             {
                 unsafe { ptr::copy_nonoverlapping(block.as_ptr(), to, block.len()) };
-                let clean = before_quote(block);
+                let clean = bytes_before(block, b'"');
                 if clean < block.len() {
                     to = unsafe { to.add(clean + 1) };
                     from += clean + 2;
@@ -157,94 +158,10 @@ struct Parser<'a> {
     crlf: bool,
 }
 
-/// How many bits of the word of [`marks`] stand for a byte.
-const MARK_BITS: u32 = if cfg!(target_arch = "aarch64") { 4 } else { 1 };
-
-/// A word whose lowest set bit is that of the first byte equal to one of `needles`. It is zero
-/// where there is none.
-#[inline(always)]
-fn marks<const N: usize>(block: &[u8; 16], needles: [u8; N]) -> u64 {
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: NEON is always there, and the block has the sixteen bytes which are loaded.
-    unsafe {
-        use core::arch::aarch64::*;
-        let bytes = vld1q_u8(block.as_ptr());
-        let found = needles.iter().fold(vdupq_n_u8(0), |found, &needle| vorrq_u8(found, vceqq_u8(bytes, vdupq_n_u8(needle))));
-        vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(found))))
-    }
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: SSE2 is always there, and the block has the sixteen bytes which are loaded.
-    unsafe {
-        use core::arch::x86_64::*;
-        let bytes = _mm_loadu_si128(block.as_ptr().cast());
-        let found = needles.iter().fold(_mm_setzero_si128(), |found, &needle| {
-            _mm_or_si128(found, _mm_cmpeq_epi8(bytes, _mm_set1_epi8(needle.cast_signed())))
-        });
-        u64::from(_mm_movemask_epi8(found).cast_unsigned())
-    }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    marks_by_bytes(block, needles)
-}
-
-/// [`marks`] with one bit for each byte, where there is no block look for the architecture.
-#[cfg(any(test, not(any(target_arch = "aarch64", target_arch = "x86_64"))))]
-fn marks_by_bytes<const N: usize>(block: &[u8; 16], needles: [u8; N]) -> u64 {
-    block.iter().rev().fold(0, |marks, byte| marks << 1 | u64::from(needles.contains(byte)))
-}
-
-/// The byte of the lowest set bit of [`marks`].
-#[inline(always)]
-fn first_mark(marks: u64) -> usize {
-    usize::try_from(marks.trailing_zeros() / MARK_BITS).unwrap_or(0)
-}
-
-/// The first of `needles` in up to four pairs of blocks, or how many bytes these have. No branch is
-/// taken on the block of a pair.
-#[inline(always)]
-fn blocks<const N: usize>(input: &[u8], needles: [u8; N]) -> Result<usize, usize> {
-    let mut searched = 0;
-    for pair in input.as_chunks::<16>().0.as_chunks::<2>().0.iter().take(4) {
-        let [first, second] = pair.map(|block| marks(&block, needles));
-        if first | second != 0 {
-            let (marks, before) = if first != 0 { (first, 0) } else { (second, 16) };
-            return Ok(searched + before + first_mark(marks));
-        }
-        searched += 32;
-    }
-    Err(searched)
-}
-
-/// How many bytes of a block are before its first quote: sixteen where there is none. This is by
-/// words, because the place of the next look waits for it.
-#[inline(always)]
-fn before_quote(block: &[u8; 16]) -> usize {
-    const ONES: u64 = 0x0101_0101_0101_0101;
-    let look = |word: Option<&[u8; 8]>| {
-        let different = word.map_or(0, |word| u64::from_le_bytes(*word)) ^ (ONES * u64::from(b'"'));
-        // A borrow can only mark bytes above an equal one, so the lowest mark is always exact.
-        different.wrapping_sub(ONES) & !different & (ONES << 7)
-    };
-    let (words, _) = block.as_chunks::<8>();
-    let (first, second) = (look(words.first()), look(words.get(1)));
-    json_number::before_mark_of_two(first, second)
-}
-
 /// The first quote from `at` on, or the end of the text.
 #[inline(always)]
 fn next_quote(src: &[u8], at: usize) -> usize {
-    #[inline(never)]
-    fn far(src: &[u8], at: usize) -> usize {
-        let rest = src.get(at..).unwrap_or_default();
-        match blocks(rest, [b'"']) {
-            Ok(index) => at + index,
-            Err(searched) => memchr::memchr(b'"', &rest[searched..]).map_or(src.len(), |index| at + searched + index),
-        }
-    }
-    match src.get(at..).and_then(|rest| rest.first_chunk()).map(before_quote) {
-        Some(clean @ 0..16) => at + clean,
-        Some(_) => far(src, at + 16),
-        None => far(src, at),
-    }
+    find(src, at, b'"')
 }
 
 /// The first comma, line break or quote from `at` on, or the end of the text.
@@ -264,7 +181,7 @@ fn next_unquoted_boundary(src: &[u8], at: usize) -> usize {
 #[inline(never)]
 fn unquoted_boundary_far(src: &[u8], mut at: usize) -> usize {
     let rest = src.get(at..).unwrap_or_default();
-    match blocks(rest, [b',', b'\r', b'\n', b'"']) {
+    match blocks(rest, [b',', b'\r', b'\n', b'"'], 4) {
         Ok(index) => return at + index,
         Err(searched) => at += searched,
     }
@@ -1105,24 +1022,6 @@ mod tests {
     }
 
     /// Every byte beside a needle at every place of a block, and all neighbours of the needles.
-    #[test]
-    fn block_looks_find_the_first_needle() {
-        for place in 0..16 {
-            for before in 0..=255 {
-                for needle in *b",\r\n\"" {
-                    let mut block = [before; 16];
-                    block[place..].fill(needle);
-                    let first = |needles: &[u8]| block.iter().position(|byte| needles.contains(byte));
-                    let (marks, by_bytes) = (marks(&block, *b",\r\n\""), marks_by_bytes(&block, *b",\r\n\""));
-                    assert_eq!((marks != 0).then(|| first_mark(marks)), first(b",\r\n\""), "{block:?}");
-                    assert_eq!((by_bytes != 0).then(|| by_bytes.trailing_zeros()), first(b",\r\n\"").and_then(|first| u32::try_from(first).ok()), "{block:?}");
-                    assert_eq!(before_quote(&block), first(b"\"").unwrap_or(16), "{block:?}");
-                }
-            }
-        }
-        assert_eq!(marks(&[b'x'; 16], *b",\r\n\""), 0);
-    }
-
     #[test]
     fn unquoted_search_matches_first_special_byte() {
         const ALPHABET: [u8; 6] = [b',', b'\r', b'\n', b'"', b'x', 0];

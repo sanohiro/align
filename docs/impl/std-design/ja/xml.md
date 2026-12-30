@@ -159,18 +159,22 @@ consume しない。
 ## Parser、resource、security contract
 
 `parse` は iterative complete-document validation pass。open-element name span 用 fixed 256-entry stack
-を使い、input depth 比例の recursive call はない。attribute uniqueness は fixed 256-entry span/hash
-scratch で source order に検査し、hash match は byte confirmation。collision は acceptance を変えない。
-limit は inclusive/deterministic。depth/attribute 256 は成功、next nesting/attribute admission は later byte
-inspection 前に `Error.Invalid`。
+を使い、input depth 比例の recursive call はない。先に document 全体の encoding と character を検査し、
+その後 grammar を left-to-right に検査するので、reject する document も end まで read することがある。
+attribute uniqueness は fixed 256-entry span/key
+scratch で source order に検査し、key match は byte confirmation。collision は acceptance を変えない。
+limit は inclusive/deterministic。depth/attribute 256 は成功、next nesting/attribute は `Error.Invalid`。
 
 success 時 runtime は fixed-size reader shell 1 個を allocation。shell は original string allocation、
-cursor/current-event offset、pending empty-end record 1 個、fixed current-start attribute offset を所有。
-tree/event tape/copied name/normalized value/entity table/namespace map/source location は保存しない。
+cursor/current-event offset、open element name と current-start attribute offset 用の fixed room を所有。
+empty element の start は独自の event kind で、pending end も表す。fixed room の未使用部分は
+initialize しない。tree/event tape/copied name/normalized value/entity table/namespace map/source location は保存しない。
 `next` は complete traversal で各 source byte を bounded 回 scanし allocation 0。name/count/attribute_name
-は current offset から O(1)。text/attribute_value は selected range を2回 scan（output length validation、
-exact fill）、nonempty result を1回 allocationし incremental growth はしない。parse + full traversal は
-O(input bytes)、resident memory は input allocation + constant-size shell。
+は current offset から O(1)。result は range より長くならないので、text/attribute_value は selected range を
+1 pass で decode する。nonempty result は exact length の allocation 1 個。256 byte を超える range に decode
+対象がある場合、その allocation は decode が終わるまで range の長さを持ち、その後 shrink する。buffer の
+growth はない。parse + full traversal は O(input bytes)、resident memory は input allocation +
+constant-size shell。
 
 XML operation は URL/path/environment/catalog/locale/timezone/MIME/network/process-global setting を
 read せず、validation 中 callback/user code なし。全 DTD/entity/element/attribute-list/notation declaration と
@@ -203,11 +207,10 @@ post-shape-check caller precondition 違反に behavior guarantee はなく、al
    を受けない。特に `(nonnull,0)` は reject して free しない。
 2. post-shape-check pointer precondition の成立後、output に null を store。canonical `{null,0}` の allocation
    なし、または positive-length allocator-owned input を受け入れる。
-3. empty input は public `Error.Invalid`。それ以外は optional BOM/declaration、その後 document を
-   left-to-right validate。grammar/character/name/reference/uniqueness/nesting/depth/attribute failure は全て
-   同じ public Invalid、input exactly once free、out null。diagnostic/subcode がないので二つの XML-invalid
-   byte の優先は public observable ではない。test は earliest-boundary work counter と beyond-boundary
-   read absence を pin。
+3. empty input は public `Error.Invalid`。それ以外は input 全体の encoding と character、その後 optional
+   BOM/declaration と document を left-to-right validate。grammar/character/name/reference/uniqueness/
+   nesting/depth/attribute failure は全て同じ public Invalid、input exactly once free、out null。
+   diagnostic/subcode がないので二つの XML-invalid byte の優先は public observable ではない。
 4. complete validation 後だけ shell allocate/init、input ownership を transfer、pointer publish。OOM abort。
 
 out を持つ getter は最初に output/reader pointer shape と output/fixed-shell disjoint を address value だけで
@@ -215,17 +218,18 @@ out を持つ getter は最初に output/reader pointer shape と output/fixed-s
 magic/field を検査し、stored shell/input internal disjoint と output/input disjoint を確認する。この complete
 mechanical preflight の failure は output untouched。その後だけ `{ptr,i64}` output を zero し、current
 state/index を検査して input view を形成する。state/index failure は borrowed/owned output とも canonical
-zero のまま。owned getter は exact decoded length を検査し、once allocate/fill、completed
-allocation だけ publish。`next` は genuine live shell の exclusive access を要求し、input を追う前に shell
+zero のまま。owned getter は一度だけ decode し、exact length の completed allocation だけ publish。
+stored input の byte が decode できなくなっている場合も canonical zero のまま。`next` は genuine live shell の exclusive access を要求し、input を追う前に shell
 を検査。`free` は null を受け入れ、nonnull は exclusively held genuine shell でなければならない。
 detectable malformed genuine shell は invalid stored input range を追う前 abort、valid Drop は input/shell を
 exactly once free。runtime は arbitrary dangling address の authentication を主張しない。
-shell-field validation は固定 field を constant time で検査する。attribute entry と open element name は、
+attribute entry と open element name は、
 それを読む call だけが検査する。attribute getter は選択した entry の破損を preflight failure として扱い、
 `next` は end tag で最内の open name を検査する。
 
-structural shell-field validation は magic、valid event discriminator、representable/in-bounds
-offset/count、consistent pending state を意味する。structurally valid だが selected getter が admit しない
+structural shell-field validation は、magic と、全固定 field を書いた call が一緒に保存した tag 1 個の
+検査を意味する。input range、cursor、current offset、count、event が対象で、constant time で終わり、
+どれか一つの変更でも reject する。structurally valid だが selected getter が admit しない
 event は output zero 後の later current-state check である。
 
 ## Compiler、interface、runtime shape
@@ -276,7 +280,7 @@ multiple cell を閉じてよく、existing mutation-discriminating owner があ
 | Existing container/view producer closure | unconditional producer validator は protected leaf を project/preserve し得る既存 operation 全てに exact typed equation を持つ。dynamic AoS element/field load、SoA field view、subslice は selected source path だけを preserveし、complete base/index/range/nominal shape を別途 validate。by-value structural carrier は selected leaf 自身が Move の場合だけ move authority を要求し、別 sibling が enclosing carrier を Move にしていても Copy view leaf は readable provenance だけを要求。 | valid non-XML owner が dynamic AoS whole/field string projection、SoA string-column view、slice-of-string subslice 後の index/forward、owned `string` と shared `str` を含む Move record を cover。per-operation base/result/nominal/field/index/path mutation と per-leaf Copy/Move authority mutation は whole/per-unit build の LLVM 前に reject。 |
 | LLVM/native ABI | exact existing-shape declaration/private out handling/aggregate/cleanup/destructor のみ。各 semantic XML rvalue が complete status contract を atomically lower：parse は `0` だけ cleanup true の `Ok(reader)`、`-1` だけ cleanup false の `Error.Invalid`、next は `0..=3` だけ fixed option/event table、name/attribute-name/value/text は zero only、attribute count は `0..=256` only、他は全 abort。generic MIR comparison/branch/enum/result wrapper/cleanup-bit producer は mapping に関与しない。address shape は dereference せず検査し、通過して access 対象となる pointer だけ provenance/access/exclusivity precondition を適用。getter の complete pointer-shape/shell-field/internal-range/output-alias preflight failure は untouched。preflight 後に zero し、later state/index failure は zero を保持。全 validation 前の typed input access なし。hand-written bypass/shape attribute mutation なし。 | exact declaration/call IR golden と per-operation codegen structural owner：parse は `0`/`-1`/default abort、exact Invalid ordinal、両 cleanup polarity、next は `0..=3`/全 event ordinal/default abort、zero-only getter は zero/default abort、count は両 boundary/default abort を区別。native owner は null/misalignment/noncanonical-empty/overflow/input-output-shell alias/malformed field、rejected-pointer no-dereference/no-free、sentinel untouched/canonical-zero、key/symbol reverse、base/export/collision、rt-LTO on/off を cover。 |
 | Interface/cache/generic | nominal event、72/48、mode/mutability/effect/view region/cleanup と、各 exported function record の `return_cleanup` 直後に one `ProducerCertification` byte を encode。exact tag `0 = RevalidateGenericBody` は type parameter nonempty かつ `generic_body` present の場合だけ validで、instantiated body は local function として同じ MIR validator を通す。exact tag `1 = ValidatedBody` は type parameter empty かつ `generic_body` absent の場合だけ validで、interface construction は exact local MIR body の validation 後だけ emit。他 tag と presence mismatch は reject。imported non-generic function は `ValidatedBody` を MIR に運び、exact parameter/return/borrow/region/cleanup fact を authenticateして全 bodyless call boundary で consume。byte は interface surface/hash の一部、format 9 は record parse 前に format 8 を rejectし、certification/surface が同じ private body edit は interface hash stable。by-value parameter が return root になれるのは type 自体が borrow 可能な場合だけ。dynamic cleanup または non-cleanup ownership だけを持つ opaque/self-owned Move value は `borrow`/`borrow mut` 経由でのみ returned view の root になれる。direct/concrete-sum/generic carrier に再帰適用し、cleanup capability だけを external borrow provenance としない。used runtime implementation を object/link identity に含める。 | bidirectional semantic-to-byte/byte-to-semantic v9 golden が certificate position と両 tag を固定。v8、unknown tag、generic/body-presence mismatch、truncation、trailing byte は reject。全 parameter mode を交差する direct/concrete/generic carrier summary、forged by-value XML root rejection と borrowed XML root acceptance、producer/consumer signature/certificate、generic whole/per-unit、two-build、surface/private edit-revert cache。 |
-| Allocation/work | invalid positive-length parse は shell 0/input free 1。canonical empty invalid は input allocation/free 0。mechanical rejection は ownership/free 0。valid は shell 1/retained input/event/tree allocation 0。next/view/count 0。nonempty owned getter 1、empty attr 0。fixed scratch/bounded pass。 | canonical-empty/rejected noncanonical-empty/positive-invalid を含む counter、early-invalid read bound、depth/attribute RSS/stack、long traversal、repeat getter。timing benchmark なし。 |
+| Allocation/work | invalid positive-length parse は shell 0/input free 1。canonical empty invalid は input allocation/free 0。mechanical rejection は ownership/free 0。valid は shell 1/retained input/event/tree allocation 0。next/view/count 0。nonempty owned getter 1（publish 時に exact）、empty attr 0。fixed scratch/bounded pass。 | canonical-empty/rejected noncanonical-empty/positive-invalid/undecodable を含む counter、depth/attribute RSS/stack、long traversal、repeat getter。timing benchmark なし。 |
 | Diagnostics/docs | exact qualified spelling、bound/mutable receiver、consuming input、wrong state/index、unsupported profile。spec/design/history/roadmap/runtime/HIR ledger と JA mirror を同期。 | diagnostic、example syntax、doc/mirror/link/source-of-truth。 |
 
 reopened producer-closure cell は次のとおり。

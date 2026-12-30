@@ -168,21 +168,25 @@ This gives consumers one error boundary and prevents partially consumed invalid 
 ## Parser, resource, and security contract
 
 `parse` is an iterative complete-document validation pass. It uses fixed 256-entry stack storage for
-open-element name spans and no recursive call proportional to input depth. Attribute uniqueness is
-checked in source order with fixed 256-entry span/hash scratch and byte confirmation after any hash
-match. Hash collisions cannot change acceptance. The limits are inclusive and deterministic:
-depth 256 and 256 attributes succeed; attempting to admit the next start nesting or attribute returns
-`Error.Invalid` before examining later document bytes.
+open-element name spans and no recursive call proportional to input depth. It first checks the
+encoding and the characters of the whole document, and then its grammar from left to right, so a
+refused document may have been read to its end. Attribute uniqueness is checked in source order with
+fixed 256-entry span/key scratch and byte confirmation after any key match. Key collisions cannot
+change acceptance. The limits are inclusive and deterministic: depth 256 and 256 attributes succeed;
+the next start nesting or attribute returns `Error.Invalid`.
 
 On success the runtime allocates one fixed-size reader shell. The shell owns the original string
-allocation, cursor and current-event offsets, one pending-empty-end record, and fixed current-start
-attribute offsets. It stores no tree, event tape, copied name, normalized value, entity table,
-namespace map, or source location. `next` scans each source byte a bounded number of times across a
-complete traversal; it performs no allocation. `name`, `attribute_count`, and `attribute_name` are
-O(1) from current offsets. `text` and `attribute_value` scan their selected source range twice
-(validated output length, then exact fill), allocate once for a nonempty result, and never grow a
-buffer incrementally. Total parse and one full event traversal are O(input bytes); resident memory
-is the input allocation plus one constant-size shell.
+allocation, cursor and current-event offsets, and fixed room for the names of the open elements and
+the attribute offsets of the current start. The start of an empty element is an event kind of its
+own, which stands for the pending end. An unused part of the fixed room is not initialized. The shell
+stores no tree, event tape, copied name, normalized value, entity table, namespace map, or source
+location. `next` scans each source byte a bounded number of times across a complete traversal; it
+performs no allocation. `name`, `attribute_count`, and `attribute_name` are O(1) from current
+offsets. `text` and `attribute_value` decode their selected source range in one pass, because the
+result is never longer than the range. A nonempty result is one allocation of its exact length.
+Where a range of more than 256 bytes has something to decode, that allocation has the length of the
+range until it is decoded, and is then shrunk. No buffer grows. Total parse and one full event
+traversal are O(input bytes); resident memory is the input allocation plus one constant-size shell.
 
 No XML operation reads a URL, path, environment variable, catalog, locale, timezone, MIME header,
 network response, or process-global parser setting. There is no callback or user code during
@@ -220,12 +224,11 @@ boundary uses this exact order:
    ownership; in particular, `(nonnull, 0)` is rejected and never freed.
 2. After the post-shape-check pointer preconditions hold, store null to the output and accept either
    no allocation for canonical `{null, 0}` or the positive-length allocator-owned input.
-3. Treat empty input as public `Error.Invalid`; otherwise validate optional BOM/declaration and then
-   the document left-to-right. Every grammar, character, name, reference, uniqueness, nesting,
-   depth, and attribute-bound failure returns the same public `Error.Invalid`, frees the input once,
-   and leaves output null. Because there is no diagnostic or subcode, order among two XML-invalid
-   bytes is not publicly distinguishable; tests pin the earliest-boundary work counters and absence
-   of reads beyond it.
+3. Treat empty input as public `Error.Invalid`; otherwise validate the encoding and the characters of
+   the whole input, and then optional BOM/declaration and the document left-to-right. Every grammar,
+   character, name, reference, uniqueness, nesting, depth, and attribute-bound failure returns the
+   same public `Error.Invalid`, frees the input once, and leaves output null. Because there is no
+   diagnostic or subcode, order among two XML-invalid bytes is not publicly distinguishable.
 4. After complete validation only, allocate and initialize one shell, transfer input ownership into
    it, and publish its pointer. OOM aborts under the language policy.
 
@@ -235,19 +238,21 @@ raw scalar loads to validate shell magic and fields without following the stored
 stored shell/input internal disjointness and output/input disjointness. Any failure in this complete
 mechanical preflight leaves output untouched. Only then does it zero `{ptr, i64}`, validate current
 state and index, and form input views. A state/index failure leaves canonical zero, for borrowed and
-owned outputs alike. An owned getter validates the exact decoded length,
-allocates and fills once, and publishes only the completed allocation. `next` requires exclusive
-access to a genuine live shell and validates the shell before following its input. `free` accepts
-null; a nonnull argument must be a genuine exclusively held shell. A detectable malformed genuine
-shell aborts before following an invalid stored input range, then a valid Drop frees input and shell
-exactly once. The runtime does not claim to authenticate an arbitrary dangling address.
+owned outputs alike. An owned getter decodes once and publishes only the completed allocation of the
+exact length. A stored input whose bytes no longer decode leaves canonical zero as well. `next`
+requires exclusive access to a genuine live shell and validates the shell before following its
+input. `free` accepts null; a nonnull argument must be a genuine exclusively held shell. A detectable
+malformed genuine shell aborts before following an invalid stored input range, then a valid Drop
+frees input and shell exactly once. The runtime does not claim to authenticate an arbitrary dangling
+address.
 
-Here structural shell-field validation means magic, a valid event discriminator, representable and
-in-bounds offsets/counts, and consistent pending state. It covers the fixed fields in constant
-time. An attribute entry or an open element name is validated only by the call which reads it: an
-attribute getter treats a damaged selected entry as a preflight failure, and `next` checks the
-innermost open name at an end tag. A structurally valid event that is not
-admitted by the selected getter is the later current-state check after output zeroing.
+Here structural shell-field validation means the magic and one tag over all fixed fields, which the
+call that wrote them has stored with them: the input range, the cursor, the current offsets, the
+counts and the event. It takes constant time and refuses a change of any one of them. An attribute
+entry or an open element name is validated only by the call which reads it: an attribute getter
+treats a damaged selected entry as a preflight failure, and `next` checks the innermost open name at
+an end tag. A structurally valid event that is not admitted by the selected getter is the later
+current-state check after output zeroing.
 
 ## Compiler, interface, and runtime shape
 
@@ -300,7 +305,7 @@ mutation-discriminating owner covers it.
 | Existing container/view producer closure | The unconditional producer validator gives exact typed equations to every existing operation that can project or preserve a protected leaf. Dynamic AoS element/field loads, SoA field views, and subslices preserve only the selected source path while independently validating the complete base/index/range/nominal shape. A by-value structural carrier requires move authority only for selected leaves whose own type is Move; Copy view leaves require readable provenance even when a different sibling makes the enclosing carrier Move. | Valid non-XML owners cover dynamic AoS whole/field string projections, SoA string-column views, slice-of-string subslicing followed by indexing/forwarding, and a Move record containing both owned `string` and shared `str`. Per-operation base/result/nominal/field/index/path mutations and per-leaf Copy/Move authority mutations reject before LLVM in whole/per-unit builds. |
 | LLVM/native ABI | Emit only the eight exact existing-shape declarations, private out-header handling, aggregate construction, owned-result cleanup, and reader destructor. Each semantic XML rvalue lowers its complete status contract atomically: parse maps only `0` to `Ok(reader)` with cleanup true and `-1` to `Error.Invalid` with cleanup false; next maps only `0..=3` to the fixed option/event table; name, attribute-name/value, and text accept only zero; attribute count accepts only `0..=256`; every other value aborts. No generic MIR comparison, branch, enum construction, result wrapper, or cleanup-bit producer participates in those mappings. Inspect address shapes without dereference, then apply provenance/access/exclusivity preconditions only to pointers that pass and would be accessed. For getters, complete pointer-shape/shell-field/internal-range/output-alias preflight failure is untouched; zeroing follows that preflight, and later state/index failures retain zero. No typed input access precedes all validation. No hand-written declaration bypass or shape attribute mutation. | Exact declaration/call IR goldens plus a codegen structural owner for every operation: parse distinguishes `0`, `-1`, and default abort including the exact Invalid ordinal and both cleanup polarities; next distinguishes `0..=3`, all event ordinals, and default abort; each zero-only getter distinguishes zero/default abort; count distinguishes both bounds and default abort. Native owners cover null/misalignment/noncanonical-empty/overflow/input-output-shell alias and malformed fields; rejected-pointer no-dereference/no-free; sentinel untouched versus canonical-zero output; key/symbol reverse lookup; base/export/collision parity; rt-LTO on/off. |
 | Interface/cache/generics | Encode exact nominal event plus type leaves 72/48, parameter modes, mutability, effects, returned view regions, cleanup, and one `ProducerCertification` byte immediately after `return_cleanup` in each exported function record. Exact tag `0 = RevalidateGenericBody` is valid iff type parameters are nonempty and `generic_body` is present; the instantiated body becomes a local function and must pass the same MIR validator. Exact tag `1 = ValidatedBody` is valid iff type parameters are empty and `generic_body` is absent, and interface construction may emit it only after validating that exact local MIR body. Other tags and either presence mismatch reject. Imported non-generic functions carry `ValidatedBody` into MIR; it authenticates the record's exact parameter/return/borrow/region/cleanup facts and is consumed at every bodyless call boundary. The byte is part of interface surface/hash, format 9 invalidates format 8 before record parsing, and private body edits that preserve certification and surface remain interface-hash stable. A return root is admitted from a by-value parameter only when its type itself may borrow; an opaque/self-owned Move value whose only capability is dynamic cleanup or non-cleanup ownership may root a returned view only through `borrow`/`borrow mut`. Apply that rule recursively to direct, concrete-sum, and generic carriers. Cleanup capability alone is never external borrow provenance. Include used capability/runtime implementation in object/link identity. | Bidirectional semantic-to-byte and byte-to-semantic v9 goldens pin the certificate position and both tags; v8, unknown tag, generic/body-presence mismatch, truncation, and trailing bytes reject. Direct and concrete/generic carrier summaries cross every parameter mode, with forged by-value XML roots rejected and borrowed XML roots accepted; producer/consumer signatures and certificates; generic whole/per-unit view/Move parity; two-build determinism; surface/private edit-and-revert cache matrix. |
-| Allocation and work bounds | Invalid positive-length parse: zero shell allocation and one input free. Canonical empty invalid: zero input allocation/free. Mechanical rejection: zero ownership/free. Valid parse: one shell, retained input, no event/tree/table allocation. `next`/view/count: zero allocation. Each nonempty owned getter: one exact allocation; empty attribute value: zero. Fixed 256 scratch and bounded per-byte passes. | Allocation/finder counters including canonical-empty, rejected noncanonical-empty, and positive-invalid cases; early-invalid read bounds, deep/attribute boundary RSS/stack owner, long document event traversal work counters, repeated getter allocation, no timing benchmark. |
+| Allocation and work bounds | Invalid positive-length parse: zero shell allocation and one input free. Canonical empty invalid: zero input allocation/free. Mechanical rejection: zero ownership/free. Valid parse: one shell, retained input, no event/tree/table allocation. `next`/view/count: zero allocation. Each nonempty owned getter: one allocation, exact when published; empty attribute value: zero. Fixed 256 scratch and bounded per-byte passes. | Allocation/finder counters including canonical-empty, rejected noncanonical-empty, positive-invalid and undecodable cases; deep/attribute boundary RSS/stack owner, long document event traversal work counters, repeated getter allocation, no timing benchmark. |
 | Diagnostics and documents | Diagnose exact qualified spellings, bound/mutable receiver requirements, consuming input, wrong state/index, and unsupported XML profile. Keep specification/design/history/roadmap/runtime/HIR ledgers and Japanese mirror synchronized. | Diagnostic assertions, syntax-check public example, doc/mirror/link consistency, and source-of-truth diff owner. |
 
 The reopened producer-closure cells are:
