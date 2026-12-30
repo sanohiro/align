@@ -253,6 +253,7 @@ decision. These would be tempting again.
 | `BorrowState` shared until written (409), or each of its parts, with joins which skip a part both sides share (after 445) | Nearly every copy is written at once: 0.4 %, by parts 1 to 2 % of the instructions of `emit-llvm` |
 | Another order of the functions in `infer_return_provenance` (after 445) | Each function is walked 1.0 times, in align-pipeline 1.07 times |
 | `freeze` for each scalar of a payload (after 448) | Machine code 0 to +0.6 %. The backend removes what the IR seems to do |
+| No inlining of functions with a large result behind a pointer (after 449), to keep their copies out of the callers | align-pipeline: machine code +6 %, work of the compiler +2 %. align-llm -0.3 % and -1.8 %. The many loads and stores of the IR come from SROA and mostly vanish in the backend |
 | The number of digits from a table instead of a multiplication (after 445) | Mixed lengths up to +25 % |
 | Fewer than eight digits of `str.parse_i64` as one word (386) | Slower for lengths which repeat. `pkg.csv` has it, because the lengths of its cells differ |
 | Merge, builder read and task lock variants ([352](352-stable-merge-trials.md), [353](353-builder-read-address.md), [370](370-task-completion-lock.md)) | Noise, or slower in the caller |
@@ -575,4 +576,4 @@ The times of a row compare with the tree before it, in one session.
 | [446](446-empty-texts.md) | An empty literal is cloned without a call, and the free of null disappears | a record with mostly empty texts 41 to 48 % less |
 | [447](447-short-owned-texts.md) | A short text is cloned without a call to copy it | `str.clone()` 10 to 14 % less up to 40 bytes, 31 % where lengths are mixed |
 | [448](448-shared-drop-blocks.md) | Variants which own the same share one block of the drop of their sum | align-pipeline: frees -51 %, optimized IR -15 %, machine code -3 %, work of the compiler -9 % |
-| [449](449-query-metadata-function.md) | The generated metadata of a query stores common fields once and returns in one place | align-pipeline: work of the compiler -7 %, machine code -1.3 % |
+| [449](449-query-metadata-function.md) | The generated metadata of a query stores common fields once and returns a row in one place | align-pipeline: work of the compiler -7 %, machine code -1.3 % |

@@ -13,7 +13,7 @@ left out.
 
 | Boundary | Rule |
 | --- | --- |
-| Fields which all rows have in common | Stored once, before the first test. Most of the 24 are: the query, its hashes, the driver restriction, and what only a checked query knows. |
+| Fields which all rows have in common | Stored once, before the first test. Most of the 24 are: the query, the hashes of its artifact and its source, the driver restriction, and what only a checked query knows. The driver and the hash of what is sent to it are common only if the query has one driver. |
 | Equal rows | Share one block. For a declared query the rows of `Summary` and `Full` are the same, and the one row of `Names` is the first of them. |
 | The result | One block loads the row, wraps it and returns it. |
 | Unchanged | Which row is returned for which driver, detail and index, none for every other, the signature, the symbol, the descriptor, and `generated_query_meta_rows`, from which the rows come. |
