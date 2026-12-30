@@ -13,7 +13,7 @@ written from it.
 | Boundary | Rule |
 | --- | --- |
 | Input | A verified module. `build_module` verifies it directly before, with the message for a defect of the lowering |
-| Refusal | The error as before. The module may be rewritten in part, and its caller drops it. Edges of calls which cannot be rewritten are still refused before the first change of their step |
+| Refusal | An error with the same messages, except that a function of another module is now named as that, and that another target is reported before it. The module may be rewritten in part, and its caller drops it |
 | Well-formed | Verified after the rewrite, before the copies of large values ask analyses about it, and at the end |
 | Unchanged | The rewrite itself, its order, messages and the result |
 
@@ -21,8 +21,9 @@ written from it.
 
 | Cell | Owner |
 | --- | --- |
-| Refused results, parameters and owners of another module, with the module as it was | `unsupported_call_edges_refuse_before_module_mutation` |
-| Another target | `target_mismatch_and_nonlocal_materialization_do_not_guess` |
+| Results and parameters refused before any change, and owners of another module | `unsupported_call_edges_refuse_before_module_mutation` |
+| Refused after a part is rewritten, and the module dropped then | `a_module_refused_after_a_change_can_be_dropped` |
+| Another target, or only its layout or triple | `target_mismatch_and_nonlocal_materialization_do_not_guess` |
 | The result | The other tests of `return_transport.rs` and all programs of the driver, unchanged |
 
 Five changes are found: a target of which only the layout or only the triple differs, a refusal which is ignored,

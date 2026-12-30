@@ -1568,8 +1568,9 @@ bool normalize(Module &M, Classifier &Classify, ArrayRef<LLVMValueRef> Owned,
   std::vector<CleanupCallPlan> CleanupCalls;
   DenseMap<Function *, size_t> Index;
   DenseMap<Function *, size_t> CleanupIndex;
-  // All classification and refusal happens before mutation. The classifier's
-  // machine functions belong to its own scratch module.
+  // Signatures and edges are classified and refused before anything changes. Some
+  // uses are found later, and the module is then refused half rewritten. The
+  // classifier's machine functions belong to its own scratch module.
   {
     for (Function &F : M) {
       if (!Selected.contains(&F)) continue;

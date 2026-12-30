@@ -744,6 +744,62 @@ attributes #0 = { "align.program.parameters" }
         Ok(())
     }
 
+    /// A step refuses when others have already changed the module, which then has one use left.
+    #[test]
+    fn a_module_refused_after_a_change_can_be_dropped() -> Result<(), String> {
+        let ctx = Context::create();
+        let tm = target()?;
+        for (source, message) in [
+            (
+                r#"
+%Big = type { [27 x i64] }
+declare { %Big, i1 } @make() #0
+define %Big @probe() {
+entry:
+  %dst = alloca %Big, align 8
+  %pair = call { %Big, i1 } @make()
+  %value = extractvalue { %Big, i1 } %pair, 0
+  store %Big %value, ptr %dst, align 8
+  br label %next
+next:
+  %later = phi %Big [ %value, %entry ]
+  ret %Big %later
+}
+attributes #0 = { "align.program.cleanup" }
+"#,
+                "materialized cleanup value has a nonlocal SSA user",
+            ),
+            (
+                r#"
+%Big = type { [27 x i64] }
+declare %Big @make()
+declare i64 @consume(%Big %value) #0
+define i64 @probe(%Big %value) #0 {
+entry:
+  %dst = alloca %Big, align 8
+  %made = call %Big @make()
+  store %Big %made, ptr %dst, align 8
+  %result = musttail call i64 @consume(%Big %value)
+  ret i64 %result
+}
+attributes #0 = { "align.program.parameters" }
+"#,
+                "unsupported target-indirect parameter call edge",
+            ),
+        ] {
+            let module = parse(&ctx, source)?;
+            module.set_data_layout(&tm.get_target_data().get_data_layout());
+            module.set_triple(&tm.get_triple());
+            let before = module.print_to_string().to_string();
+            let owned: Vec<_> = module.get_functions().collect();
+            let error = normalize(&module, &tm, &owned).expect_err(message).to_string();
+            assert!(error.contains(message), "{error}");
+            assert_ne!(module.print_to_string().to_string(), before);
+            drop(module);
+        }
+        Ok(())
+    }
+
     #[test]
     fn target_mismatch_and_nonlocal_materialization_do_not_guess() -> Result<(), String> {
         let ctx = Context::create();

@@ -18,6 +18,9 @@ times about 1,399 different structures. This was 2.9 % of its compile profile.
 | Threads | Packages are emitted in parallel, so one lock guards the table. The target is asked outside it. |
 | No size rule | The target still decides; no threshold is written down. |
 
+**Current rewrite:** [plan 451](451-one-module-for-returns.md) removed the clone, and with it what is
+said about it below.
+
 The rewrite first runs on a clone, so that a refusal leaves the module as it was
 (plan 71). Replacing copies of large aggregates (plan 403) refuses nothing, so it no
 longer runs on the clone. The module is still verified after it.

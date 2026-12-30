@@ -554,7 +554,7 @@ PR 2's author-side matrix-to-diff pass maps these cells to one closed chain:
 
 | Cell | Required closure and owner |
 | --- | --- |
-| Formation/validation | full target context, sizes/alignments/address spaces, parameter register pressure, split cleanup forms, malformed/multi-invalid refusal before mutation; classifier unit owners |
+| Formation/validation | full target context, sizes/alignments/address spaces, parameter register pressure, split cleanup forms, malformed/multi-invalid refusal, whose module the caller drops ([plan 451](451-one-module-for-returns.md)); classifier unit owners |
 | Definition/call agreement | direct/imported/generic/recursive, function values, captures, entry/export wrappers, whole/per-unit and partitioned emission; signature assertions and native cross-link matrix; explicit export wrapper uses the canonical conservative drop-state signature before this target transport is applied |
 | By-value parameters | direct small controls; target-selected byval large forms; caller isolation, exact attributes and no callee entry rebuild; parameter transport owner on x86-64 and aarch64 |
 | Cleanup results | direct pair, void sret value+cleanup_out, direct value+cleanup_out; canonical byte, normal-return initialization and terminating-call absence; return-transport owner |
@@ -587,7 +587,7 @@ transport chain:
   storage, reload payloads only in selected arms, and retain the aggregate
   fallback when aliases or intervening writes make delayed loads unsafe.
 - Unit owners cover target register pressure, exact attributes, native
-  negative controls, rollback, and cleanup-form classification. Driver owners
+  negative controls, refusals, and cleanup-form classification. Driver owners
   execute Move/Drop paths and whole/per-unit large by-value calls, and assert
   definition/call agreement and absence of redundant aggregate staging.
 
