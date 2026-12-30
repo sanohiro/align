@@ -18814,7 +18814,7 @@ struct Blocks {
 
 #[cfg(test)]
 thread_local! {
-    /// The blocks which this thread allocated for arenas and has not freed. A test of one
+    /// The blocks which this thread allocated for arenas and task groups and has not freed. A test of one
     /// thread reads it around what it does, in every build of the tests.
     static ARENA_BLOCKS_LIVE: core::cell::Cell<isize> = const { core::cell::Cell::new(0) };
 }
@@ -38091,8 +38091,8 @@ mod tests {
     fn arena_alloc_zero_size_never_grows_chunk_count() {
         // Codex audit item 6: a size-0 arena allocation must not fetch a fresh
         // buffer -- it takes a fast path that returns a canonical dangling pointer and leaves
-        // `chunks`/`off` untouched. Pin this with an allocation-counter test: many size-0 allocs,
-        // at several alignments, must never change the chunk count.
+        // `blocks` and the cursor untouched. Pin this with an allocation-counter test: many size-0 allocs,
+        // at several alignments, must never change the count of blocks.
         let a = align_rt_arena_begin();
         assert_eq!(unsafe { &*a }.blocks.len(), 0, "a fresh arena starts with no blocks");
         for _ in 0..10_000 {
@@ -38120,7 +38120,7 @@ mod tests {
         assert_eq!(unsafe { *real }, 99, "a real allocation after size-0 ones must be writable");
         assert_eq!((unsafe { &*a }.blocks.len(), unsafe { &*a }.bump.off), (0, 8), "a small allocation uses the first block");
 
-        // Zero-size allocations interleaved with a real one still never grow the chunk count.
+        // Zero-size allocations interleaved with a real one still never add a block.
         for _ in 0..1_000 {
             assert!(!unsafe { align_rt_arena_alloc(a, 0, 8) }.is_null());
         }
@@ -40677,7 +40677,7 @@ mod tests {
 
     #[test]
     fn tg_arena_growth_keeps_slots_live_across_spills() {
-        // Promotion by ordinary growth. A large first request leaves growth at its start.
+        // Ordinary growth. A large first request leaves growth at its start.
         for (n, next) in [(1007, 4096), (4079, 16_384), (65_536, 1024)] {
             let group = align_rt_tg_begin();
             let p = unsafe { align_rt_tg_alloc(group, n, 1) };

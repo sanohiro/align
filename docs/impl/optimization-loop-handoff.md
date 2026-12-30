@@ -211,7 +211,6 @@ them.
 | --- | --- | --- |
 | Integers of mixed sizes written without a class for each size | `write_decimal_words`. Set `json-encode-integers` | Random lengths are mispredicted; the reader had the same cost before plan 434. Plan 418 rejected one path of eight digits for all numbers below 10^8: three digits took 5.4 ns against 4.9. A new trial has to show random lengths, and must not lose the others |
 | The width of a field checked once for an array. It is checked for every value today | `field_width` in the readers of rows and of numbers. Set `json-records` | A few checks for each value of a row of about 31 ns |
-| Blocks of a long JSON string without escapes, four in a step | On AArch64 `json_body_in_place` writes two blocks of 16 bytes in a step, and `JsonSpecials::next` reads one | 950 bytes take 43 ns to write and 58 ns to read (430, 432). Begin with the reader. Two blocks first in every round of the escape loop lost 37 % (429) |
 | Columns of `pkg.csv` without zeroing | `align_rt_csv_decode_soa_v1` takes them from `alloc_zeroed` and writes every value. Set `csv` | About 2 % of a table of integers |
 | A name and an integer of a record in one reservation | `json_encode_object` | Two checks of the room for each field |
 | Rows of `json.scan` compare whole keys too | `align_rt_json_scan_next` keeps only a cursor between two rows, so the keys of the row before need a new argument: matrix and review of the boundary first | Rows of an array gained 25 to 35 % from this in plan 438. No set measures it, and the consumers use it only in five fixtures of align-llm |
@@ -242,6 +241,7 @@ decision. These would be tempting again.
 | --- | --- |
 | A block look at short things: strings of four bytes (432), names of XML (440) | The mask crosses from a vector to a general register before the next step can begin: +77 % and +17 to +44 % |
 | A choice without a branch where the next step waits for its result: the five names of references (440), every digit behind the point by words (436) | +20 to +37 %, in random order too. It pays where nothing waits for the choice, as in the end of a short string (432). The sign of a float has [both sides](#waiting-for-an-owner-decision) |
+| Four blocks of a clean JSON string answered for at once, as [memchr](https://github.com/BurntSushi/memchr/blob/2.7.6/src/arch/generic/memchr.rs#L171-L206) does for one byte, from the second block on or after 128 bytes (after 442) | 950 bytes -3 to -6 %, 2 KB -8 to -12 %, but 20 to 80 bytes +10 to +13 % and lines of 79 bytes up to +31 %. A block has seven vector operations and the M1 does four in a cycle, so the loop is limited by them and not by the way to a general register. A processor with fewer vector units may differ |
 | Everything inlined, or everything in functions (427, 439, 440) | 3 to 23 % slower either way. Decide for each function by measurement |
 | `memchr` behind the first sixteen bytes of a cell (439) | Texts of 20 to 45 bytes +46 % |
 | A larger slot of an arena in every frame (424) | Faster from 24 to 100 elements, but each frame with a block grows by 512 or 1,024 bytes. A slot only for functions on no cycle of calls would be another plan |
@@ -284,7 +284,7 @@ other, since they take ports from each other. Clippy may run beside them:
 ```bash
 scripts/cargo.sh test --release --locked -p align_runtime --lib
 scripts/cargo.sh test --locked -p align_runtime --lib
-scripts/cargo.sh test --release --locked -p align_runtime --lib --features alloc-count  # 57 more tests
+scripts/cargo.sh test --release --locked -p align_runtime --lib --features alloc-count  # 55 more tests
 CARGO_TARGET_DIR=target/clippy scripts/cargo.sh clippy --locked --workspace --lib --bins -- -D warnings
 scripts/lint-ratchet.sh
 ```
@@ -306,7 +306,7 @@ certify" and no owner test covered.
 
 ## Measure
 
-The programs and scripts of plans 405 to 441 are in
+The programs and scripts of plans 405 to 442 are in
 `.git/align-measurements-405-440/` of the main worktree, with a `README.md`. They are
 not part of the repository, so another clone has to write its own from the tables of
 the plans. They read `env.sh` themselves. They work on the main worktree, or on another

@@ -28,7 +28,9 @@ blocks and their release, with `alloc-count`, and the live blocks in every build
 371, 395 and 424 hold growth, sizes, spills, alignment, zeros, reset and end as before:
 `arena_blocks_grow_from_the_header_to_the_cap`,
 `arena_alloc_large_spills_keep_the_small_cursor_and_reset_together`,
-`tg_arena_growth_keeps_slots_live_across_spills` and the tests of `arena_frame_tests.rs`.
+`tg_arena_growth_keeps_slots_live_across_spills` and the tests of `arena_frame_tests.rs`. In a
+compiled program `arenas_in_the_frame_end_on_every_path_and_grow_out_of_it` fills the 184 bytes
+exactly and exceeds them by one request.
 
 Nine changes of single conditions of the list are all found by these tests. The library tests of the
 runtime pass in a release and a debug build (957) and with `alloc-count` (1,012), on ARM64 Linux
@@ -40,7 +42,7 @@ runtime pass in a release and a debug build (957) and with `alloc-count` (1,012)
 | --- | --- | --- |
 | bumpalo v3.19.0, [`ChunkFooter`](https://github.com/fitzgen/bumpalo/blob/v3.19.0/src/lib.rs#L300-L322) and [`dealloc_chunk_list`](https://github.com/fitzgen/bumpalo/blob/v3.19.0/src/lib.rs#L395-L401) | Each chunk ends with its layout, the cursor and the address of the chunk before it. One allocation for each chunk. | The same list. The cursor stays in the arena, where a request finds it without another load, and a large block leaves it alone. |
 | protobuf, [`ArenaBlock`](https://github.com/protocolbuffers/protobuf/blob/3632bc283221b549fbf8b05a09909609515eee92/src/google/protobuf/serial_arena.h#L46-L100) and [`SerialArena::Free`](https://github.com/protocolbuffers/protobuf/blob/3632bc283221b549fbf8b05a09909609515eee92/src/google/protobuf/arena.cc#L392-L403) | Each block begins with the next one and its size, 16 bytes. | The same header. Taken. |
-| LLVM, [`BumpPtrAllocatorImpl`](https://github.com/llvm/llvm-project/blob/1052795bf2d32b427c4c117d57c668e1787b1530/llvm/include/llvm/Support/Allocator.h#L330-L333) | Four handles inline, then an allocation for them. | Would take 32 bytes more of the frame. Not tried. |
+| LLVM, [`BumpPtrAllocatorImpl`](https://github.com/llvm/llvm-project/blob/1052795bf2d32b427c4c117d57c668e1787b1530/llvm/include/llvm/Support/Allocator.h#L330-L333) | Four handles inline, then an allocation for them. | Would take at least 32 bytes more of the frame. Not tried. |
 
 ## Decision
 
@@ -73,5 +75,5 @@ handle, but its time follows the wake of a thread and says nothing: the same bui
 
 | Trial | Result |
 | --- | --- |
-| 1,008 bytes for the first block, the largest which the small zone of the allocator of macOS has | The same |
+| 1,008 bytes for the first block, the largest which the tiny zone of the allocator of macOS has | The same |
 | 512 bytes for the first block | One text of 300 bytes 1 ns faster, 2,000 texts +24 % |
