@@ -60,37 +60,98 @@ pub enum BodyEvent<'a> {
     },
 }
 
+/// Whether control certainly never reaches the end of a record, without using the process stack.
+///
+/// What a record always evaluates stands in one list, for one of it which leaves is enough. Only the
+/// arms of an `if` or a `match` are alternatives, which have to leave all. The list of an arm begins
+/// behind that of the code around it.
+pub(crate) fn record_diverges(root: BodyRecord<'_>) -> bool {
+    struct Alternatives<'a> {
+        els: Option<&'a Block>,
+        arms: &'a [MatchArm],
+        start: usize,
+    }
+
+    let mut record = root;
+    let mut work = Vec::new();
+    let mut open = Vec::<Alternatives<'_>>::new();
+    loop {
+        let leaves = match record {
+            // `return` leaves the function and `break` the loop.
+            BodyRecord::Stmt(Stmt::Return(_) | Stmt::Break { .. }) => true,
+            BodyRecord::Expr(expression) => match &expression.kind {
+                ExprKind::If { cond, then, els } => {
+                    work.push((BodyRecord::Expr(cond), 0));
+                    open.push(Alternatives { els: Some(els), arms: &[], start: work.len() });
+                    work.push((BodyRecord::Block(then), 0));
+                    false
+                }
+                ExprKind::Match { scrutinee, arms, .. } if !arms.is_empty() => {
+                    work.push((BodyRecord::Expr(scrutinee), 0));
+                    open.push(Alternatives { els: None, arms: &arms[1..], start: work.len() });
+                    work.push((BodyRecord::Expr(&arms[0].body), 0));
+                    false
+                }
+                // A loop with no `break` never yields and control never reaches past it.
+                ExprKind::Loop { diverges, .. } => *diverges,
+                // Unit-typed only because Align has no Never type.
+                ExprKind::ProcessExit { .. } | ExprKind::ProcessAbort => true,
+                // The other operand is conditional.
+                ExprKind::Binary {
+                    op: align_ast::BinOp::And | align_ast::BinOp::Or,
+                    lhs: first,
+                    ..
+                }
+                | ExprKind::ElseUnwrap { opt: first, .. } => {
+                    work.push((BodyRecord::Expr(first), 0));
+                    false
+                }
+                // Every other child is evaluated. This is what makes a wrapper such as
+                // `id(loop {})`, a template hole or a capture of a pipeline leave.
+                _ => {
+                    push_children(record, 0, &mut work);
+                    false
+                }
+            },
+            _ => {
+                push_children(record, 0, &mut work);
+                false
+            }
+        };
+        if leaves {
+            // This decides its list, and the last arm of an expression the list around it.
+            loop {
+                let Some(alternatives) = open.last_mut() else { return true };
+                work.truncate(alternatives.start);
+                if let Some(els) = alternatives.els.take() {
+                    work.push((BodyRecord::Block(els), 0));
+                    break;
+                }
+                if let Some((arm, rest)) = alternatives.arms.split_first() {
+                    alternatives.arms = rest;
+                    work.push((BodyRecord::Expr(&arm.body), 0));
+                    break;
+                }
+                open.pop();
+            }
+        }
+        // An arm of which nothing is left goes on, and so does its expression.
+        while open.last().is_some_and(|alternatives| alternatives.start == work.len()) {
+            open.pop();
+        }
+        match work.pop() {
+            Some((next, _)) => record = next,
+            None => return false,
+        }
+    }
+}
+
 fn transparent_record_diverges(record: BodyRecord<'_>) -> bool {
     match record {
-        BodyRecord::Stmt(statement) => crate::hir_stmt_diverges(statement),
-        BodyRecord::Expr(expression) => crate::hir_expr_diverges(expression),
-        BodyRecord::Stage(stage) => match &stage.kind {
-            StageKind::Map { captures, .. } | StageKind::Where { captures, .. } => {
-                captures.iter().any(crate::hir_expr_diverges)
-            }
-            StageKind::WhereStrContains { needle } => crate::hir_expr_diverges(needle),
-            StageKind::WhereField { .. } | StageKind::Project { .. } => false,
-        },
-        BodyRecord::TemplatePart(part) => match part {
-            TemplatePart::Hole(expression)
-            | TemplatePart::JsonStr(expression) | TemplatePart::JsonDoc(expression)
-            | TemplatePart::OptionField {
-                access: expression, ..
-            }
-            | TemplatePart::OptionStructField {
-                access: expression, ..
-            }
-            | TemplatePart::StructArrayField {
-                access: expression, ..
-            }
-            | TemplatePart::ScalarArrayField {
-                access: expression, ..
-            }
-            | TemplatePart::UnionValue {
-                access: expression, ..
-            } => crate::hir_expr_diverges(expression),
-            TemplatePart::Text(_) | TemplatePart::PopComma => false,
-        },
+        BodyRecord::Stmt(_)
+        | BodyRecord::Expr(_)
+        | BodyRecord::Stage(_)
+        | BodyRecord::TemplatePart(_) => record_diverges(record),
         BodyRecord::Block(_)
         | BodyRecord::MatchArm { .. }
         | BodyRecord::BlockExit { .. }
@@ -1554,6 +1615,102 @@ mod tests {
     use crate::{IntTy, Ty};
     use align_ast::UnOp;
     use align_span::Span;
+
+    /// The same question as `record_diverges`, asked of each part in turn.
+    fn leaves(record: BodyRecord<'_>) -> bool {
+        match record {
+            BodyRecord::Stmt(Stmt::Return(_) | Stmt::Break { .. }) => return true,
+            BodyRecord::Expr(expression) => match &expression.kind {
+                ExprKind::If { cond, then, els } => {
+                    return leaves(BodyRecord::Expr(cond))
+                        || leaves(BodyRecord::Block(then)) && leaves(BodyRecord::Block(els));
+                }
+                ExprKind::Match { scrutinee, arms, .. } if !arms.is_empty() => {
+                    return leaves(BodyRecord::Expr(scrutinee))
+                        || arms.iter().all(|arm| leaves(BodyRecord::Expr(&arm.body)));
+                }
+                ExprKind::Loop { diverges, .. } => return *diverges,
+                ExprKind::ProcessExit { .. } | ExprKind::ProcessAbort => return true,
+                ExprKind::Binary { op: align_ast::BinOp::And | align_ast::BinOp::Or, lhs: first, .. }
+                | ExprKind::ElseUnwrap { opt: first, .. } => return leaves(BodyRecord::Expr(first)),
+                _ => {}
+            },
+            _ => {}
+        }
+        let mut children = Vec::new();
+        push_children(record, 0, &mut children);
+        children.into_iter().any(|(child, _)| leaves(child))
+    }
+
+    #[test]
+    fn code_leaves_if_a_part_or_all_arms_leave() {
+        struct Trees(u32);
+        impl Trees {
+            fn pick(&mut self, count: u32) -> u32 {
+                self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (self.0 >> 16) % count
+            }
+            fn boxed(&mut self, depth: u32) -> Box<Expr> {
+                Box::new(self.expr(depth))
+            }
+            fn block(&mut self, depth: u32) -> Block {
+                let stmts = (0..self.pick(3))
+                    .map(|_| match self.pick(8) {
+                        0 => Stmt::Return(None),
+                        1 => Stmt::Break { value: Some(self.expr(depth)), accepted: false },
+                        _ => Stmt::Expr(self.expr(depth)),
+                    })
+                    .collect();
+                Block { stmts, value: (self.pick(2) == 0).then(|| self.boxed(depth)) }
+            }
+            fn expr(&mut self, depth: u32) -> Expr {
+                let kind = match if depth == 0 { self.pick(3) } else { self.pick(12) } {
+                    0 => ExprKind::Unit,
+                    1 => ExprKind::Bool(true),
+                    2 if self.pick(2) == 0 => ExprKind::ProcessAbort,
+                    2 => ExprKind::Loop { body: self.block(0), diverges: self.pick(2) == 0, body_locals: 0..0 },
+                    3..6 => ExprKind::If {
+                        cond: self.boxed(depth - 1),
+                        then: self.block(depth - 1),
+                        els: self.block(depth - 1),
+                    },
+                    6..8 => ExprKind::Match {
+                        scrutinee: self.boxed(depth - 1),
+                        arms: (0..self.pick(4))
+                            .map(|_| MatchArm {
+                                variants: Vec::new(),
+                                values: Vec::new(),
+                                bindings: Vec::new(),
+                                borrowed_bindings: Vec::new(),
+                                body: self.expr(depth - 1),
+                            })
+                            .collect(),
+                        borrowed_place: None,
+                    },
+                    op @ 8..10 => ExprKind::Binary {
+                        op: if op == 8 { align_ast::BinOp::And } else { align_ast::BinOp::Add },
+                        float_mode: hir::FloatMode::STRICT,
+                        lhs: self.boxed(depth - 1),
+                        rhs: self.boxed(depth - 1),
+                    },
+                    10 => ExprKind::ElseUnwrap { opt: self.boxed(depth - 1), fallback: self.boxed(depth - 1) },
+                    _ => ExprKind::Unsafe(self.block(depth - 1)),
+                };
+                Expr { kind, ty: Ty::Unit, span: Span::new(0, 0, 0) }
+            }
+        }
+
+        let (mut trees, mut seen) = (Trees(1), [0; 2]);
+        for _ in 0..60_000 {
+            let root = trees.expr(4);
+            let expected = leaves(BodyRecord::Expr(&root));
+            assert_eq!(record_diverges(BodyRecord::Expr(&root)), expected, "{root:?}");
+            if matches!(root.kind, ExprKind::If { .. } | ExprKind::Match { .. }) {
+                seen[usize::from(expected)] += 1;
+            }
+        }
+        assert!(seen.iter().all(|count| *count > 4_000), "{seen:?}");
+    }
 
     #[derive(Clone, Copy, Debug)]
     enum Shape {

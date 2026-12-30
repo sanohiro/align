@@ -2575,6 +2575,157 @@ impl DropPlan {
     }
 }
 
+/// Whether a type owns storage or a handle itself, whatever definitions it names.
+fn ty_owns_itself(ty: Ty) -> bool {
+    matches!(
+        ty,
+        Ty::Box(_)
+            | Ty::Task(_)
+            | Ty::DynArray(_)
+            | Ty::DynVecArray(..)
+            | Ty::DynMaskArray(..)
+            | Ty::DynFixedArray(..)
+            | Ty::DynFixedStructArray(..)
+            | Ty::DynStructArray(..)
+            | Ty::DynSliceArray(_)
+            | Ty::DynResponseArray
+            | Ty::String
+            | Ty::Builder
+            | Ty::StrFinder
+            | Ty::Writer
+            | Ty::Logger
+            | Ty::XmlReader
+            | Ty::CryptoDigest
+            | Ty::FsDirectory
+            | Ty::FsDirCursor | Ty::FsWatcher
+            | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ShmRegion | Ty::ProcessImage | Ty::ProcessUserNamespace
+            | Ty::CodecEncoder
+            | Ty::Reader
+            | Ty::Buffer
+            | Ty::SignatureKey(_)
+            | Ty::ArrayBuilder(_)
+            | Ty::VecArrayBuilder(..)
+            | Ty::MaskArrayBuilder(..)
+            | Ty::FixedArrayBuilder(..)
+            | Ty::FixedStructArrayBuilder(..)
+            | Ty::Regex
+            | Ty::Captures
+            | Ty::CliCommand
+            | Ty::CliParsed
+            | Ty::TcpConn
+            | Ty::TcpListener | Ty::UnixConn | Ty::UnixListener
+            | Ty::UdpSocket
+            | Ty::Child
+            | Ty::File
+            | Ty::HttpRequest | Ty::Http2Streams
+            | Ty::HttpResponse
+            | Ty::HttpClient
+            | Ty::HttpServer
+            | Ty::HttpRequestCtx
+            | Ty::ResponseBuilder
+            | Ty::HttpStream
+            | Ty::HttpUpgrade
+            | Ty::HttpReadStream
+            | Ty::HttpSseStream
+            | Ty::Command
+            | Ty::RunOutput
+            | Ty::RunBytes
+            | Ty::DictEncoded(..)
+            | Ty::Resource(_)
+    )
+}
+
+/// The types of most values. Nothing stands behind a path in them, no header and no function either.
+fn ty_has_no_parts(ty: Ty) -> bool {
+    matches!(ty, Ty::Unit | Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Float(_) | Ty::Str | Ty::String)
+}
+
+/// The first answer of [`drop_plan`] alone: whether the plan of `ty` has a leaf to free or is
+/// malformed. This is asked for every use of a value, so nothing is built for it.
+fn ty_needs_drop(
+    ty: Ty,
+    structs: &[StructDef],
+    tuples: &[hir::TupleDef],
+    enums: &[hir::EnumDef],
+    tagged_types: &[hir::TaggedType],
+) -> bool {
+    enum Work {
+        Enter(Ty),
+        Exit(Ty),
+    }
+
+    if ty_owns_itself(ty) {
+        return true;
+    }
+    if !matches!(
+        ty,
+        Ty::Tagged(_) | Ty::Tuple(_) | Ty::Struct(_) | Ty::StructArray(..) | Ty::Array(..)
+            | Ty::Option(_) | Ty::Result(..) | Ty::Enum(_)
+    ) {
+        return false;
+    }
+    // Whether a definition which was entered is still open. One which is met inside itself is
+    // malformed, one which was left has nothing to free.
+    let mut open = HashMap::<Ty, bool>::default();
+    let mut work = vec![Work::Enter(ty)];
+    while let Some(item) = work.pop() {
+        let ty = match item {
+            Work::Enter(ty) => ty,
+            Work::Exit(ty) => {
+                open.insert(ty, false);
+                continue;
+            }
+        };
+        if matches!(ty, Ty::Tagged(_) | Ty::Tuple(_) | Ty::Struct(_) | Ty::Enum(_)) {
+            match open.get(&ty) {
+                Some(true) => return true,
+                Some(false) => continue,
+                None => {}
+            }
+            open.insert(ty, true);
+            work.push(Work::Exit(ty));
+        }
+        let mut enter = |ty: Ty| work.push(Work::Enter(ty));
+        match ty {
+            Ty::Tagged(id) => match tagged_types.get(id as usize) {
+                Some(hir::TaggedType::Option(payload)) => enter(scalar_to_ty(*payload)),
+                Some(hir::TaggedType::Result(ok, err)) => {
+                    enter(scalar_to_ty(*ok));
+                    enter(scalar_to_ty(*err));
+                }
+                None => return true,
+            },
+            Ty::Tuple(id) => match tuples.get(id as usize) {
+                Some(definition) if definition.elems.len() >= 2 => {
+                    definition.elems.iter().for_each(|element| enter(scalar_to_ty(*element)));
+                }
+                _ => return true,
+            },
+            Ty::Struct(id) => match structs.get(id as usize) {
+                Some(definition) => definition.fields.iter().for_each(|field| enter(field.ty)),
+                None => return true,
+            },
+            Ty::Enum(id) => match enums.get(id as usize) {
+                Some(definition) => definition
+                    .variants
+                    .iter()
+                    .flat_map(|variant| &variant.payload)
+                    .for_each(|payload| enter(scalar_to_ty(*payload))),
+                None => return true,
+            },
+            Ty::StructArray(id, _) => enter(Ty::Struct(id)),
+            Ty::Array(element, _) | Ty::Option(element) => enter(scalar_to_ty(element)),
+            Ty::Result(ok, err) => {
+                enter(scalar_to_ty(ok));
+                enter(scalar_to_ty(err));
+            }
+            ty if ty_owns_itself(ty) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Build the recursive Drop plan after named definitions have been resolved. The returned plan is
 /// finite for every valid Align type; inline recursive definitions produce [`DropPlan::Invalid`]
 /// rather than recursing or panicking.
@@ -2734,64 +2885,7 @@ pub fn drop_plan(
                     work.push(Work::Enter(scalar_to_ty(*payload)));
                 }
             }
-            Work::Enter(ty)
-                if matches!(
-                    ty,
-                    Ty::Box(_)
-                        | Ty::Task(_)
-                        | Ty::DynArray(_)
-                        | Ty::DynVecArray(..)
-                        | Ty::DynMaskArray(..)
-                        | Ty::DynFixedArray(..)
-                        | Ty::DynFixedStructArray(..)
-                        | Ty::DynStructArray(..)
-                        | Ty::DynSliceArray(_)
-                        | Ty::DynResponseArray
-                        | Ty::String
-                        | Ty::Builder
-                        | Ty::StrFinder
-                        | Ty::Writer
-                        | Ty::Logger
-                        | Ty::XmlReader
-                        | Ty::CryptoDigest
-                        | Ty::FsDirectory
-                        | Ty::FsDirCursor | Ty::FsWatcher
-                        | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ShmRegion | Ty::ProcessImage | Ty::ProcessUserNamespace
-                        | Ty::CodecEncoder
-                        | Ty::Reader
-                        | Ty::Buffer
-                        | Ty::SignatureKey(_)
-                        | Ty::ArrayBuilder(_)
-                        | Ty::VecArrayBuilder(..)
-                        | Ty::MaskArrayBuilder(..)
-                        | Ty::FixedArrayBuilder(..)
-                        | Ty::FixedStructArrayBuilder(..)
-                        | Ty::Regex
-                        | Ty::Captures
-                        | Ty::CliCommand
-                        | Ty::CliParsed
-                        | Ty::TcpConn
-                        | Ty::TcpListener | Ty::UnixConn | Ty::UnixListener
-                        | Ty::UdpSocket
-                        | Ty::Child
-                        | Ty::File
-                        | Ty::HttpRequest | Ty::Http2Streams
-                        | Ty::HttpResponse
-                        | Ty::HttpClient
-                        | Ty::HttpServer
-                        | Ty::HttpRequestCtx
-                        | Ty::ResponseBuilder
-                        | Ty::HttpStream
-                        | Ty::HttpUpgrade
-                        | Ty::HttpReadStream
-                        | Ty::HttpSseStream
-                        | Ty::Command
-                        | Ty::RunOutput
-                        | Ty::RunBytes
-                        | Ty::DictEncoded(..)
-                        | Ty::Resource(_)
-                ) =>
-            {
+            Work::Enter(ty) if ty_owns_itself(ty) => {
                 built.push(Built {
                     plan: DropPlanRef::new(DropPlan::Leaf(ty)),
                     needs_drop: true,
@@ -4491,7 +4585,7 @@ pub fn scalar_is_move(
     scalar.is_move()
         || matches!(scalar,
         Scalar::Struct(_) | Scalar::Tuple(_) | Scalar::Enum(_) | Scalar::Tagged(_)
-        if drop_plan(scalar_to_ty(scalar), structs, tuples, enums, tagged_types).needs_drop())
+        if ty_needs_drop(scalar_to_ty(scalar), structs, tuples, enums, tagged_types))
 }
 
 /// Whether a collection element can be loaded as an ordinary value without
@@ -4551,7 +4645,7 @@ pub fn struct_is_move(
     enums: &[hir::EnumDef],
     tagged_types: &[hir::TaggedType],
 ) -> bool {
-    drop_plan(Ty::Struct(id), structs, tuples, enums, tagged_types).needs_drop()
+    ty_needs_drop(Ty::Struct(id), structs, tuples, enums, tagged_types)
 }
 
 /// Whether a JSON scanner row is safe to reuse as one per-step slot. The complete recursive
@@ -4582,7 +4676,7 @@ pub fn enum_is_move(
     enums: &[hir::EnumDef],
     tagged_types: &[hir::TaggedType],
 ) -> bool {
-    drop_plan(Ty::Enum(id), structs, tuples, enums, tagged_types).needs_drop()
+    ty_needs_drop(Ty::Enum(id), structs, tuples, enums, tagged_types)
 }
 
 /// Byte threshold for the **huge struct copy** lint (`draft.md` §16): a struct passed/returned **by
@@ -4693,7 +4787,7 @@ pub fn ty_is_move(
     enums: &[hir::EnumDef],
     tagged_types: &[hir::TaggedType],
 ) -> bool {
-    drop_plan(ty, structs, tuples, enums, tagged_types).needs_drop()
+    ty_needs_drop(ty, structs, tuples, enums, tagged_types)
 }
 
 /// The pipeline stages of a stage-bearing pipeline node (else `None`). Lets the flow analyses
@@ -5133,7 +5227,7 @@ fn is_owned_droppable(
     // `Task<R>` (④b) is a box in the task_group region — bulk-freed with the region, never an
     // individually-dropped owned value (like `box<T>`).
     (!matches!(ty, Ty::Box(_) | Ty::Task(_))
-        && drop_plan(ty, structs, tuples, enums, tagged_types).needs_drop())
+        && ty_needs_drop(ty, structs, tuples, enums, tagged_types))
         // A fixed array of a Move struct — dropped element-by-element (Slice 4a).
         || matches!(ty, Ty::StructArray(id, _) if struct_is_move(id, structs, tuples, enums, tagged_types))
 }
@@ -15839,6 +15933,19 @@ fn fn_effect_leaf_paths(
         },
     }
 
+    if ty_has_no_parts(root) {
+        return Vec::new();
+    }
+    struct Children<'a>(&'a mut Vec<Work>);
+    impl Children<'_> {
+        fn push(&mut self, (projection, ty): (FnEffectProjection, Ty)) {
+            self.0.push(Work::Enter { ty, projection: Some(projection) });
+        }
+        fn extend(&mut self, children: impl Iterator<Item = (FnEffectProjection, Ty)>) {
+            children.for_each(|child| self.push(child));
+        }
+    }
+
     let mut work = vec![Work::Enter {
         ty: root,
         projection: None,
@@ -15887,7 +15994,9 @@ fn fn_effect_leaf_paths(
                     continue;
                 }
 
-                let mut children = Vec::new();
+                work.push(Work::Exit { ty, pop_projection });
+                let first = work.len();
+                let mut children = Children(&mut work);
                 match ty {
                     Ty::Struct(id) => {
                         if let Some(definition) = tables.structs.get(id as usize)
@@ -15959,13 +16068,7 @@ fn fn_effect_leaf_paths(
                     _ => {}
                 }
 
-                work.push(Work::Exit { ty, pop_projection });
-                for (projection, child) in children.into_iter().rev() {
-                    work.push(Work::Enter {
-                        ty: child,
-                        projection: Some(projection),
-                    });
-                }
+                work[first..].reverse();
             }
         }
     }
@@ -31161,11 +31264,11 @@ impl UnnecessaryHeapScan {
 /// diverges — including an intermediate one, after which the rest is dead — or a tail `if`/block
 /// that itself diverges); anything else is `false`, falling back to the safe union.
 fn hir_stmt_diverges(statement: &hir::Stmt) -> bool {
-    hir_diverges(HirDivergenceNode::Stmt(statement))
+    hir_depth::record_diverges(hir_depth::BodyRecord::Stmt(statement))
 }
 
 fn hir_block_diverges(b: &hir::Block) -> bool {
-    hir_diverges(HirDivergenceNode::Block(b))
+    hir_depth::record_diverges(hir_depth::BodyRecord::Block(b))
 }
 
 /// The structural type retained by a transparent block wrapper whose continuation is unreachable.
@@ -31183,147 +31286,7 @@ fn diverging_block_result_ty(block: &Block, expected: Option<Ty>) -> Ty {
 /// Whether a checked HIR expression certainly has no fallthrough edge. MIR validation consumes
 /// this same authority for operands whose value type matters only when evaluation continues.
 pub fn hir_expr_diverges(e: &Expr) -> bool {
-    hir_diverges(HirDivergenceNode::Expr(e))
-}
-
-#[derive(Clone, Copy)]
-enum HirDivergenceNode<'a> {
-    Expr(&'a Expr),
-    Block(&'a Block),
-    Stmt(&'a Stmt),
-}
-
-#[derive(Clone, Copy)]
-enum HirDivergenceWork<'a> {
-    Eval(HirDivergenceNode<'a>),
-    Value(bool),
-    Any(usize),
-    All(usize),
-}
-
-/// Evaluate the conservative HIR divergence predicate without using the process stack.
-fn hir_diverges(root: HirDivergenceNode<'_>) -> bool {
-    let mut work = vec![HirDivergenceWork::Eval(root)];
-    let mut values = Vec::new();
-    while let Some(item) = work.pop() {
-        match item {
-            HirDivergenceWork::Value(value) => values.push(value),
-            HirDivergenceWork::Any(count) | HirDivergenceWork::All(count) => {
-                let start = values.len() - count;
-                let value = match item {
-                    HirDivergenceWork::Any(_) => values[start..].iter().any(|value| *value),
-                    HirDivergenceWork::All(_) => values[start..].iter().all(|value| *value),
-                    _ => unreachable!(),
-                };
-                values.truncate(start);
-                values.push(value);
-            }
-            HirDivergenceWork::Eval(HirDivergenceNode::Block(block)) => {
-                let count = block.stmts.len() + usize::from(block.value.is_some());
-                work.push(HirDivergenceWork::Any(count));
-                if let Some(value) = block.value.as_deref() {
-                    work.push(HirDivergenceWork::Eval(HirDivergenceNode::Expr(value)));
-                }
-                for statement in block.stmts.iter().rev() {
-                    work.push(HirDivergenceWork::Eval(HirDivergenceNode::Stmt(statement)));
-                }
-            }
-            HirDivergenceWork::Eval(HirDivergenceNode::Stmt(statement)) => match statement {
-                // `return` leaves the function; `break` leaves the loop — either way control never
-                // falls through to the next statement in this block.
-                Stmt::Return(_) | Stmt::Break { .. } => {
-                    work.push(HirDivergenceWork::Value(true));
-                }
-                Stmt::Let { init, .. } | Stmt::LetTuple { init, .. } => {
-                    work.push(HirDivergenceWork::Eval(HirDivergenceNode::Expr(init)));
-                }
-                Stmt::Assign { value, .. }
-                | Stmt::AssignField { value, .. }
-                | Stmt::AssignVecLane { value, .. } => {
-                    work.push(HirDivergenceWork::Eval(HirDivergenceNode::Expr(value)));
-                }
-                Stmt::AssignIndex { index, value, .. }
-                | Stmt::AssignElemField { index, value, .. }
-                | Stmt::AssignElem { index, value, .. } => {
-                    work.push(HirDivergenceWork::Any(2));
-                    work.push(HirDivergenceWork::Eval(HirDivergenceNode::Expr(value)));
-                    work.push(HirDivergenceWork::Eval(HirDivergenceNode::Expr(index)));
-                }
-                Stmt::TestAssert { condition, .. } => {
-                    work.push(HirDivergenceWork::Eval(HirDivergenceNode::Expr(condition)));
-                }
-                Stmt::Expr(expression) => {
-                    work.push(HirDivergenceWork::Eval(HirDivergenceNode::Expr(expression)));
-                }
-            },
-            HirDivergenceWork::Eval(HirDivergenceNode::Expr(expression)) => {
-                match &expression.kind {
-                    ExprKind::If { cond, then, els } => {
-                        // The condition is strict. If it diverges the branches are unreachable;
-                        // otherwise the `if` diverges only when both alternatives do.
-                        work.push(HirDivergenceWork::Any(2));
-                        work.push(HirDivergenceWork::All(2));
-                        work.push(HirDivergenceWork::Eval(HirDivergenceNode::Block(els)));
-                        work.push(HirDivergenceWork::Eval(HirDivergenceNode::Block(then)));
-                        work.push(HirDivergenceWork::Eval(HirDivergenceNode::Expr(cond)));
-                    }
-                    ExprKind::Block(block)
-                    | ExprKind::FloatScope { block, .. }
-                    | ExprKind::Arena(block)
-                    | ExprKind::NamedArena { block, .. }
-                    | ExprKind::TaskGroup(block)
-                    | ExprKind::Unsafe(block) => {
-                        work.push(HirDivergenceWork::Eval(HirDivergenceNode::Block(block)));
-                    }
-                    ExprKind::Match { scrutinee, arms, .. } if !arms.is_empty() => {
-                        // The scrutinee is strict; arm bodies are alternatives.
-                        work.push(HirDivergenceWork::Any(2));
-                        work.push(HirDivergenceWork::All(arms.len()));
-                        for arm in arms.iter().rev() {
-                            work.push(HirDivergenceWork::Eval(HirDivergenceNode::Expr(&arm.body)));
-                        }
-                        work.push(HirDivergenceWork::Eval(HirDivergenceNode::Expr(scrutinee)));
-                    }
-                    // A loop with no `break` never yields and control never reaches past it.
-                    ExprKind::Loop { diverges, .. } => {
-                        work.push(HirDivergenceWork::Value(*diverges));
-                    }
-                    // Both operations terminate the process after their operands (if any) have
-                    // been evaluated. They are Unit-typed only because Align has no Never type.
-                    ExprKind::ProcessExit { .. } | ExprKind::ProcessAbort => {
-                        work.push(HirDivergenceWork::Value(true));
-                    }
-                    // Only the left/receiver operand is guaranteed to run. The right/fallback
-                    // expression is conditional and cannot make the whole expression always
-                    // diverge.
-                    ExprKind::Binary {
-                        op: align_ast::BinOp::And | align_ast::BinOp::Or,
-                        lhs,
-                        ..
-                    } => work.push(HirDivergenceWork::Eval(HirDivergenceNode::Expr(lhs))),
-                    ExprKind::ElseUnwrap { opt, .. } => {
-                        work.push(HirDivergenceWork::Eval(HirDivergenceNode::Expr(opt)));
-                    }
-                    // Every remaining direct HIR child is evaluated strictly in producer order.
-                    // Propagating `Any` is what makes a wrapper such as `id(loop {})`, a template
-                    // hole, or a pipeline capture diverge before its parent's later siblings.
-                    _ => {
-                        let children = hir_depth::direct_expr_children(expression);
-                        if children.is_empty() {
-                            work.push(HirDivergenceWork::Value(false));
-                        } else {
-                            work.push(HirDivergenceWork::Any(children.len()));
-                            for child in children.into_iter().rev() {
-                                work.push(HirDivergenceWork::Eval(HirDivergenceNode::Expr(child)));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    debug_assert_eq!(values.len(), 1);
-    values.pop().unwrap_or(false)
+    hir_depth::record_diverges(hir_depth::BodyRecord::Expr(e))
 }
 
 /// The inferred facts about other functions which one walk of `MoveCheck` read.
@@ -32711,10 +32674,23 @@ fn storage_type_paths(root: Ty, context: StorageTypeContext<'_>) -> StorageTypeP
         },
     }
 
+    struct Children<'a>(&'a mut Vec<Work>);
+    impl Children<'_> {
+        fn push(&mut self, (projection, ty): (BorrowProjection, Ty)) {
+            self.0.push(Work::Enter { ty, projection: Some(projection) });
+        }
+        fn extend(&mut self, children: impl Iterator<Item = (BorrowProjection, Ty)>) {
+            children.for_each(|child| self.push(child));
+        }
+    }
+
     let mut result = StorageTypePaths {
         valid: true,
         ..StorageTypePaths::default()
     };
+    if ty_has_no_parts(root) {
+        return result;
+    }
     let mut work = vec![Work::Enter {
         ty: root,
         projection: None,
@@ -32801,7 +32777,11 @@ fn storage_type_paths(root: Ty, context: StorageTypeContext<'_>) -> StorageTypeP
                     result.carriers.push(path.clone());
                 }
 
-                let mut children = Vec::new();
+                if aggregate {
+                    work.push(Work::Exit { ty, pop_projection });
+                }
+                let first = work.len();
+                let mut children = Children(&mut work);
                 match ty {
                     Ty::Struct(id) => match context.structs.get(id as usize) {
                         Some(definition) => children.extend(definition.fields.iter().enumerate().map(
@@ -32868,15 +32848,8 @@ fn storage_type_paths(root: Ty, context: StorageTypeContext<'_>) -> StorageTypeP
                     _ => {}
                 }
 
-                if aggregate {
-                    work.push(Work::Exit { ty, pop_projection });
-                    for (projection, child) in children.into_iter().rev() {
-                        work.push(Work::Enter {
-                            ty: child,
-                            projection: Some(projection),
-                        });
-                    }
-                } else if pop_projection {
+                work[first..].reverse();
+                if !aggregate && pop_projection {
                     path.pop();
                 }
             }
@@ -40432,15 +40405,16 @@ impl<'a> MoveCheck<'a> {
     }
 
     fn borrowed_value_snapshot_needed(&self, e: &Expr) -> bool {
-        let storage_paths = storage_type_paths(e.ty, self.storage_type_context());
+        let has_storage = || {
+            let paths = storage_type_paths(e.ty, self.storage_type_context());
+            !paths.headers.is_empty() || !paths.carriers.is_empty()
+        };
         matches!(e.kind, ExprKind::BorrowedIndex { .. })
             || self.borrow_mut_place_snapshots.contains(&Self::expr_key(e))
             // Append loads this opaque handle before its eager argument. Although it contains no
             // view, the completed pointer still depends on its owner surviving until the write.
             || e.ty == Ty::Builder
             || e.ty.is_array_builder()
-            || !storage_paths.headers.is_empty()
-            || !storage_paths.carriers.is_empty()
             || matches!(
                 expand_tagged_ty(e.ty, self.tagged_types),
                 Ty::DynArray(..) | Ty::DynStructArray(..)
@@ -40452,6 +40426,7 @@ impl<'a> MoveCheck<'a> {
                 self.enums,
                 self.tagged_types,
             )
+            || has_storage()
     }
 
     fn completion_snapshot_needed(&self, e: &Expr) -> bool {
@@ -54075,7 +54050,7 @@ impl<'a, 't> Checker<'a, 't> {
                 if !soa
                     && !is_dyn
                     && leaf_ty != Ty::String
-                    && drop_plan(leaf_ty, self.structs, self.tuples, self.enums, self.tagged_types).needs_drop()
+                    && ty_needs_drop(leaf_ty, self.structs, self.tuples, self.enums, self.tagged_types)
                 {
                     self.diags.error(
                         format!(
@@ -62259,7 +62234,7 @@ impl<'a, 't> Checker<'a, 't> {
         // Inline owned headers and in-place Move records have complete transfer/cleanup and
         // shared reads. Other Move scalars remain closed even when they fit a Scalar.
         if fixed_owned_header_scalar(elem_ty).is_none() && !matches!(elem_ty, Ty::Struct(_))
-            && drop_plan(elem_ty, self.structs, self.tuples, self.enums, self.tagged_types).needs_drop()
+            && ty_needs_drop(elem_ty, self.structs, self.tuples, self.enums, self.tagged_types)
         {
             self.diags.error(
                 format!(
@@ -72779,7 +72754,7 @@ impl<'a, 't> Checker<'a, 't> {
         let admitted_move_field = indexed_move_borrow || length_observation || copy_read || view
             || matches!((r.ty, leaf_ty), (Ty::StructArray(..), Ty::Resource(_)));
         if !admitted_move_field
-            && drop_plan(leaf_ty, self.structs, self.tuples, self.enums, self.tagged_types).needs_drop()
+            && ty_needs_drop(leaf_ty, self.structs, self.tuples, self.enums, self.tagged_types)
         {
             self.diags.error(
                 format!(
@@ -96482,6 +96457,89 @@ fn exit_branch(flag: bool) -> i64 {
             inner_fields[0].1.as_ref(),
             DropPlan::Option(payload) if matches!(payload.as_ref(), DropPlan::Leaf(Ty::String))
         ));
+    }
+
+    /// The question alone gets the answer of the whole plan, also for definitions which are missing,
+    /// too short, met again or met inside themselves.
+    #[test]
+    fn what_needs_a_drop_is_what_its_plan_says() {
+        let mut state = 1u32;
+        let mut pick = |count: u32| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 16) % count
+        };
+        let (mut seen, mut malformed) = ([0; 2], 0);
+        for round in 0..4_000 {
+            let mut scalars = |least: u32| (0..least + pick(3)).map(|_| match pick(16) {
+                0..3 => Scalar::Struct(pick(4)),
+                3..5 => Scalar::Tuple(pick(3)),
+                5..7 => Scalar::Enum(pick(3)),
+                7..9 => Scalar::Tagged(pick(3)),
+                // Not in all, or every graph of some size would own something.
+                9 if round % 2 == 0 => Scalar::String,
+                10 => Scalar::Str,
+                11 => Scalar::Unit,
+                _ => Scalar::Bool,
+            }).collect::<Vec<_>>();
+            let structs: Vec<_> = (0..3).map(|_| StructDef {
+                name: String::new(), source_name: String::new(), align: None, c_repr: false,
+                fields: scalars(0).into_iter().enumerate().map(|(index, field)| FieldDef {
+                    name: String::new(),
+                    ty: match (index, field) {
+                        (0, Scalar::Struct(id)) => Ty::StructArray(id, 2),
+                        (1, field) => Ty::Array(field, 1),
+                        (_, field) => scalar_to_ty(field),
+                    },
+                }).collect(),
+            }).collect();
+            let tuples: Vec<_> = (0..2).map(|index| hir::TupleDef { elems: scalars(1 + index) }).collect();
+            let enums: Vec<_> = (0..2).map(|_| hir::EnumDef {
+                name: String::new(), source_name: String::new(),
+                variants: (0..2).map(|_| hir::EnumVariant { name: String::new(), payload: scalars(0), field_base: 1 }).collect(),
+            }).collect();
+            let pair = scalars(2);
+            let tagged = [hir::TaggedType::Option(pair[0]), hir::TaggedType::Result(pair[0], pair[1])];
+            for ty in (0..4).flat_map(|id| [
+                Ty::Struct(id), Ty::Tuple(id), Ty::Enum(id), Ty::Tagged(id), Ty::StructArray(id, 0),
+                Ty::Array(Scalar::Tuple(id), 3), Ty::Option(Scalar::Enum(id)),
+                Ty::Result(Scalar::Bool, Scalar::Struct(id)), Ty::Result(Scalar::Tagged(id), Scalar::Unit),
+            ]).chain([Ty::Bool, Ty::Str, Ty::String, Ty::Error, Ty::Box(Scalar::Bool), Ty::Slice(Scalar::String)]) {
+                let plan = drop_plan(ty, &structs, &tuples, &enums, &tagged);
+                let needs = ty_needs_drop(ty, &structs, &tuples, &enums, &tagged);
+                assert_eq!(needs, plan.needs_drop(), "{ty:?}: {structs:?} {tuples:?} {enums:?} {tagged:?}");
+                seen[usize::from(needs)] += 1;
+                malformed += usize::from(!plan.is_valid());
+            }
+        }
+        assert!(seen[0] > 20_000 && malformed > 20_000, "{seen:?} {malformed}");
+    }
+
+    /// The types which are answered without a walk are those in which a walk finds nothing.
+    #[test]
+    fn types_without_parts_have_no_paths() {
+        let plain = [
+            Ty::Unit, Ty::Bool, Ty::Char, Ty::Int(IntTy { bits: 64, signed: true }),
+            Ty::Float(FloatTy { bits: 32 }), Ty::Str, Ty::String,
+        ];
+        for ty in plain.into_iter().chain([
+            Ty::Bitset, Ty::Slice(Scalar::Bool), Ty::DynArray(Scalar::Bool), Ty::XmlReader, Ty::Fn(0), Ty::Error,
+            Ty::DynResponseArray, Ty::Array(Scalar::Bool, 1), Ty::Option(Scalar::Bool), Ty::Tagged(0),
+        ]) {
+            let structs = [StructDef {
+                name: "S".into(), source_name: "S".into(), align: None, c_repr: false,
+                fields: vec![FieldDef { name: "f".into(), ty }],
+            }];
+            assert_eq!(ty_has_no_parts(ty), plain.contains(&ty));
+            let context = StorageTypeContext { structs: &structs, tuples: &[], enums: &[], tagged_types: &[] };
+            let tables = EffectTypeTables { structs: &structs, tuples: &[], enums: &[], tagged_types: &[] };
+            if ty_has_no_parts(ty) {
+                for root in [ty, Ty::Struct(0)] {
+                    let paths = storage_type_paths(root, context);
+                    assert!(paths.valid && paths.headers.is_empty() && paths.carriers.is_empty(), "{ty:?}");
+                    assert!(fn_effect_leaf_paths(root, tables, false).is_empty(), "{ty:?}");
+                }
+            }
+        }
     }
 
     #[test]

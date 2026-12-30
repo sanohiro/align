@@ -12,7 +12,7 @@
 
 use align_ast::{BinOp, UnOp};
 use align_sema::{
-    FloatTy, IntTy, Layout, Scalar, Ty, drop_plan, hir,
+    FloatTy, IntTy, Layout, Scalar, Ty, hir,
     may_need_synthetic_owner, needs_drop_flag, owns_hidden_string, struct_is_move,
 };
 use align_span::{SourceMap, Span};
@@ -7684,7 +7684,7 @@ fn lower_stmt(b: &mut Builder, s: &hir::Stmt, builder_hint: Option<Operand>) {
             // value-position struct producer: later members may read retained sources, replace
             // this root, or exit before publication. Fresh members retain its partial cleanup.
             let leaf_ty = field_ty_at(b, *root, path);
-            let leaf_plan = drop_plan(leaf_ty, &b.structs, &b.tuples, &b.enums, &b.tagged_types);
+            let leaf_owns = align_sema::ty_is_move(leaf_ty, &b.structs, &b.tuples, &b.enums, &b.tagged_types);
             let (replacement, owner) = if matches!(value.kind, hir::ExprKind::ArrayLit { .. }) {
                 // Fixed arrays keep their complete inline materializer and temporary ownership.
                 let Some((replacement, owner, _)) = materialize_array_literal(b, value) else {
@@ -7699,7 +7699,7 @@ fn lower_stmt(b: &mut Builder, s: &hir::Stmt, builder_hint: Option<Operand>) {
             // while a fresh-value arm leaves the old value live. Dropping the destination
             // afterwards therefore frees exactly the paths that still own the old payload.
             null_moved_source(b, value);
-            if leaf_plan.needs_drop() {
+            if leaf_owns {
                 let old = b.fresh_value(leaf_ty);
                 b.push(Stmt::Let(old, Rvalue::Field(*root, path.clone())));
                 b.emit_drop_value_if_owner_live(*root, Operand::Value(old));

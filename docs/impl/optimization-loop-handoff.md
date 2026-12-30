@@ -221,7 +221,7 @@ them.
 | A vector for each drain of several tasks | `TgEntries::claim` | Unmeasured |
 | Records of kilobytes as LLVM values | `align_codegen_llvm`. `prompt_verifier_smoke` of align-llm | Their clears are done, plan 444. In the profile after that plan the SLP vectorizer, instruction combining and SROA took most in LLVM. Unmeasured which code causes it |
 | The cleanup of a `break` shared like that of an exit | `shared_exits.rs`, plan 443 | Unmeasured. The blocks go on to the end of the loop and not to a return |
-| Compile time | `EscapeCheck::solve_flow`, `storage_type_paths` in `align_sema` | A sixth and 2 % of `emit-llvm` of the main program of align-llm, about half of each in the replay below. `MoveCheck` has 28 %, but no single cause above 2 % of the whole. In LLVM the passes take their usual shares. Compare instructions and not times, plan 445 |
+| Compile time | `EscapeCheck::solve_flow` in `align_sema` | 13 % of `emit-llvm` of the main program of align-llm after plan 450, about half of it in the replay below. `MoveCheck` has 28 %, but no single cause above 2 % of the whole. In LLVM the passes take their usual shares. Compare instructions and not times, plan 445 |
 
 This batch did not look at the areas below. The plans which did are in brackets. Read them
 before a survey: percent and form encoding (146, 155, 156, 167, 169, 177 to 179), UTF-8 (147,
@@ -313,7 +313,7 @@ certify" and no owner test covered.
 
 ## Measure
 
-The programs and scripts of plans 405 to 449 are in
+The programs and scripts of plans 405 to 450 are in
 `.git/align-measurements-405-440/` of the main worktree, with a `README.md`. They are
 not part of the repository, so another clone has to write its own from the tables of
 the plans. They read `env.sh` themselves. They work on the main worktree, or on another
@@ -577,3 +577,4 @@ The times of a row compare with the tree before it, in one session.
 | [447](447-short-owned-texts.md) | A short text is cloned without a call to copy it | `str.clone()` 10 to 14 % less up to 40 bytes, 31 % where lengths are mixed |
 | [448](448-shared-drop-blocks.md) | Variants which own the same share one block of the drop of their sum | align-pipeline: frees -51 %, optimized IR -15 %, machine code -3 %, work of the compiler -9 % |
 | [449](449-query-metadata-function.md) | The generated metadata of a query stores common fields once and returns a row in one place | align-pipeline: work of the compiler -7 %, machine code -1.3 % |
+| [450](450-questions-without-a-list.md) | Questions about ownership, leaving code, paths in types and dominators build no lists | Work of the compiler: `emit-llvm` -10 to -16 %, `emit-obj` -7 % |

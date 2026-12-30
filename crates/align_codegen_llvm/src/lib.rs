@@ -14033,8 +14033,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     let tagged_needs_drop = matches!(
                         ty,
                         Ty::Option(_) | Ty::Result(..) | Ty::Tagged(_)
-                    ) && drop_plan(ty, self.structs, self.tuples, self.enums, self.tagged_defs)
-                        .needs_drop();
+                    ) && align_sema::ty_is_move(ty, self.structs, self.tuples, self.enums, self.tagged_defs);
                     let z: BasicValueEnum = match slot_zero_shape(ty, tagged_needs_drop) {
                         // A builder / writer / reader / buffer / cli / socket / resource handle slot
                         // holds a bare (nullable) handle pointer.
@@ -14219,7 +14218,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                             .build_call(self.runtime(free_key), &[p.into()], "")
                             .map_err(|e| self.err(e))?;
                     } else if matches!(ty, Ty::Option(_) | Ty::Result(..) | Ty::Tagged(_))
-                        && drop_plan(ty, self.structs, self.tuples, self.enums, self.tagged_defs).needs_drop()
+                        && align_sema::ty_is_move(ty, self.structs, self.tuples, self.enums, self.tagged_defs)
                     {
                         // Tagged Drop is tag-switched and recursive. Only the active payload is
                         // inspected, and that payload uses the same destructor as a standalone value.
@@ -21378,13 +21377,12 @@ impl<'c, 'a> FnGen<'c, 'a> {
         self.builder.build_unreachable().map_err(|e| self.err(e))?;
 
         self.builder.position_at_end(ok_bb);
-        let needs_drop = drop_plan(
+        let needs_drop = align_sema::ty_is_move(
             elem_ty,
             self.structs, self.tuples,
             self.enums,
             self.tagged_defs,
-        )
-        .needs_drop();
+        );
 
         if needs_drop {
             let head = self.ctx.append_basic_block(self.func, "trunc.drop.head");
