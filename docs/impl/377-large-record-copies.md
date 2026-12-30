@@ -1,5 +1,7 @@
 # Block copies for large records
 
+**Current clears:** [plan 444](444-large-clears.md) writes the zeros of a large record as a block too.
+
 Lowering moves a record with one aggregate load and one aggregate store.
 LLVM splits such a pair into its scalars, and its block-copy pass runs too
 late to see it. The cost follows the number of scalars and is worst for long

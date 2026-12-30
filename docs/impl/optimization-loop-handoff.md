@@ -6,50 +6,43 @@ the evidence. They are not a backlog of approved changes.
 
 ## Where the loop stands
 
-The owner ended the last session on 2026-12-30, after
-[plan 440](440-xml-by-the-document.md). No trial is open and nothing after 440
-was begun. Resume only when asked.
-
-Plans 374 to 440 are one branch. It began at `1710f33c`, the merge of pull request
-1489, and this file is part of it. `ed445368` is plan 440. The owner asked on that
-day to publish the branch and to merge it. Find out how far that went:
+Plans 374 to 440 are merged with pull request 1492, and the reference list with 1493. Plans 441 to 455
+are on the branch `perf/optimization-plans-441`, which the owner asked on 2026-12-31 to publish and to
+merge when all checks have passed. What follows goes on a new branch from `origin/main`, local until the
+owner asks for more. Find out how far it went:
 
 ```bash
 git fetch origin
-git merge-base --is-ancestor ed445368 origin/main && echo merged
-gh pr list --state all --search ed445368
+git log --oneline origin/main..HEAD
+gh pr list --state all --limit 5
 ```
 
-| State | What to do |
+| Of the [present way of working](#how-the-loop-goes) | State |
 | --- | --- |
-| Merged | Begin a new branch from `origin/main` |
-| A pull request is open | The owner asked for this merge, which holds for this pull request and no other. Go on from step 6 of [the publication](#review-and-publish). Only a repair which a check asks for goes on its branch. New plans go on a branch of their own, which begins at its last commit |
-| Neither | The publication stopped before the push. Ask the owner whether it still holds before you push. New plans go on a branch of their own, as above |
+| Baseline of real programs | not measured yet |
+| List of candidates | none yet, so the next step is the survey |
+| Trials since the last measurement of real programs | 0 |
 
-All plans were kept. [Their results](#results-of-plans-374-to-440) are at the end.
-Each has its rule, owner tests, measurements, sources and rejected trials in its own
-document. Independent readers inspected them, and later commits fix the findings. Which
-reader had which commits is in `.git/align-review-ed445368.log` of the main worktree.
+All plans were kept. [Their results](#results-since-plan-374) are at the end. Each has its
+rule, owner tests, measurements, sources and rejected trials in its own document.
 
 ## Prompt to start the next session
 
 > Resume the optimization loop in docs/impl/optimization-loop-handoff.md.
-> Read the repository instructions, establish the current baseline, and
-> start with the first still-relevant candidate. Work through the entire
-> loop in this session. After every accepted change or rejected trial,
-> immediately choose again, and follow the rule on reading the sources. Continue
-> until I stop you or no recommendation remains supported by evidence.
-> Review and commit locally on one branch. Leave the publication of new plans
-> to an explicit request. Report progress in Japanese and write repository text
-> in English.
+> Compare that file with the real state of the branch first. Then go on in the
+> order of "How the loop goes": a survey if there is no list of candidates, or
+> the next candidate from the top of the list. Continue until I stop you,
+> without asking whether to go on. Commit locally only. Push and open pull
+> requests only when I ask. Report progress in Japanese and write repository
+> text in English.
 
 ## Leave alone
 
 These belong to the owner or to other work. Do not commit, revert, stash or
 delete them.
 
-- `docs/impl/optimization-references.md` has an uncommitted rewrite by the owner
-  in the main worktree. Read the file as it is there. Stage explicit paths only,
+- `CLAUDE.md` and four new `docs/impl/process-*.md` are uncommitted in the main worktree
+  and are not of the loop. Read them as they are there. Stage explicit paths only,
   and use no `git add -A`, `git stash`, `git checkout .` or `git reset --hard`.
 - The worktrees `align-hir-view-authority`, `align-http-stream-base`,
   `align-nightly-borrow` and `align-product-process` beside this repository.
@@ -81,72 +74,91 @@ git diff --stat
 df -h .
 ```
 
-3. Choose the branch by the table above. The uncommitted reference list does not
-   hinder `git switch --no-track -c NAME origin/main` unless that file has changed
-   there. Work on one branch until it is published.
+3. Choose the branch as above. Uncommitted files do not hinder
+   `git switch --no-track -c NAME origin/main` unless they have changed there. Work on
+   one branch until it is published.
 4. Read `docs/align-requests.md` under each of `../align-llm`, `../align-media`
    and `../align-voice`, and look at real call sites where they matter.
 5. Record the findings of the pull request which was merged last in
    `.claude/skills/align-self-review/FINDINGS.md`, by the rules in that file, together
-   with the first plan of the new branch. It has nothing after 1486 yet. The findings
-   of plans 374 to 440 are in the messages of the commits which fix them.
+   with the first plan of the new branch. It goes up to 1492.
 
-## Execute this loop directly in the active session
+## How the loop goes
 
-1. **Return to the sources.** Choosing by measurement alone is fine until
-   one of the [source-reading triggers](#when-reading-the-sources-is-required)
-   applies. Then reopen
-   [optimization-references.md](optimization-references.md) before choosing.
-   Inspect the actual upstream implementation, its guards and tests. Record
-   a version or commit and source link. Check the corresponding Align code
-   and recent decisions with `rg` and `git log -S`. A popular project or
-   an old priority in the index is only a lead. Check licensing before
-   reusing any code.
-2. **Find a concrete cost.** Start from ordinary generated programs and
-   existing library calls. Prioritize avoidable allocation, peak live bytes,
-   copies, data locality, safe alignment, SIMD opportunities, closure and
-   parallel overhead, startup and linked size. Compiler cost also counts.
-   Locate the responsible MIR, optimized LLVM IR, object, or runtime call.
-   Choose the best remaining opportunity yourself. State the hypothesis,
-   baseline, expected benefit, plausible alternatives and stop criteria.
-   Do not introduce an API solely to make a benchmark win.
-3. **Make the trial falsifiable.** Pick the narrow regression owner and
-   include a control which must retain the old path. Follow the repository
-   matrix and independent boundary review rules before changing ownership,
-   cleanup, FFI, ABI, IR or multiple layers. Preserve the locked language
-   rules, in particular evaluation order, IEEE results, checked failures,
-   explicit allocation, purity and cleanup. Keep semantic decisions in MIR.
-4. **Try each defensible variant.** Hold the inputs and unrelated layers
-   fixed. Keep each diff separable. Verify correctness first. Measure the
-   isolated operation and its enclosing workload. A smaller helper can be
-   slower in the caller.
-5. **Decide.** Keep only a reproducible benefit with acceptable costs.
-   Reject wrong results, unproved preconditions, noise-only wins, displaced
-   work and disproportionate regressions. Restore only your trial's hunks on
-   rejection. Save decisive negative evidence and the condition for a retry in the
-   plan, or in the [table of trials](#trials-not-to-repeat-without-a-new-reason) if
-   there is no plan.
-6. **Close the iteration.** Go through the
-   [cells which every plan closes](#cells-which-every-plan-closes), run the
-   self-review gates, the owning tests and the mutations, and commit explicit
-   paths in English. Then have one fresh independent reader inspect the commit
-   without building. Fix all valid findings in one commit with a ledger of
-   finding and fix, and retest the affected slice. The last commit of a plan also
-   brings this file up to date, which is the memory of the loop: the state under
-   the [rule on sources](#when-reading-the-sources-is-required), the row of the
-   candidate, and the row of the result. Commit the same after a rejected trial.
-7. **Go straight back to step 1**, including after a rejection. A commit,
-   progress message, exhausted shortlist or context rollover is not a stop
-   signal. Give concise progress updates during work. Stop when the owner asks
-   or after a fresh source and workload pass leaves no defensible
-   recommendation. Never treat an incomplete test or review as a pass. A session
-   which must end in the middle writes here the last commit, the hypothesis, the
-   variants tried, the baseline with its command, the state of the review and the
-   next step.
+Owner rule of 2026-12-31. It goes until the owner stops it, and nobody is asked whether to go on.
+A survey makes a list of candidates, trials work through it from the top, and an empty list begins
+the next survey.
 
-Each iteration ends locally. Only a separate owner instruction authorizes
-pushing, updating a pull request or merging. The pull request of plans 374 to 440
-has one, new plans have none. No release or Homebrew change is implied.
+### Survey
+
+1. **Measure real programs.** Where do the time of a build and the time of a run go in align-llm,
+   align-pipeline and the others? Keep the numbers, the commands and the versions of the sources:
+   they are the baseline of everything which follows.
+2. **Read the sources of other projects**, deeply, not their descriptions. Begin with
+   [optimization-references.md](optimization-references.md) and add others which may help. The areas are
+   compilers (analysis, the code given to LLVM, parallel and incremental builds), runtimes (allocation,
+   text, JSON, input and output, parallel work) and the quality of the generated code. Check licensing
+   before reusing any code. Do not merely imitate a source.
+3. **Write one document** in `docs/impl` with about fifteen candidates in order. For each: the source,
+   linked at a fixed version, and how Align differs; where it acts and which share of the time of the
+   real programs that is; the gain to expect, the work, the danger, and a cheap way to measure the most
+   which can be gained. What was [rejected before](#trials-not-to-repeat-without-a-new-reason) stays
+   out unless there is a new reason.
+4. **Order it** by effect on real programs times certainty, divided by work. What needs a decision of
+   the owner goes into a table of its own.
+5. Report the first five in a few lines, and go on without waiting for an answer.
+
+### Trials
+
+1. Take the first candidate of the list. **Measure the most which can be gained first.** If that is
+   small, record the rejection without building the thing, and take the next one.
+2. Hold the inputs and unrelated layers fixed. Follow the repository matrix and boundary rules before
+   changing ownership, cleanup, FFI, ABI, IR or several layers. Preserve the locked language rules, in
+   particular evaluation order, IEEE results, checked failures, explicit allocation, purity and cleanup.
+   Keep semantic decisions in MIR. Introduce no API solely to make a benchmark win.
+3. **Decide.** Keep only a reproducible benefit with acceptable costs. Reject wrong results, unproved
+   preconditions, noise and disproportionate regressions. Restore only the hunks of the trial. Record
+   the evidence and the condition for a retry in the plan, or in the
+   [table of trials](#trials-not-to-repeat-without-a-new-reason) if there is no plan.
+4. What is kept gets a plan of its own with its rule, owner tests, measurements and links. Close the
+   [cells of every plan](#cells-which-every-plan-closes), run the self-review gates and the owning tests
+   as far as [the rule on checks](#how-much-to-verify) goes, and commit explicit paths in English. Then
+   one fresh independent reader inspects the commit without building. Fix all valid findings in one
+   commit with a ledger of finding and fix.
+5. After every result, bring the order and the estimates of the list up to date, and the rows of this
+   file.
+6. **After every five trials measure the real programs again**, and report the change from the baseline.
+7. When the list is empty, begin the next survey.
+
+A commit, a progress message or a context rollover is not a stop signal. Never treat an incomplete test
+or review as a pass. A session which must end in the middle writes here the last commit, the hypothesis,
+the variants tried, the baseline with its command, the state of the review and the next step.
+
+Each result stays in local commits. Pushing, pull requests and merging need a request of the owner each
+time. No release or Homebrew change is implied.
+
+### How much to verify
+
+Owner rule of 2026-12-31, in force for the whole loop. It goes before every other text on checks,
+here and in older plans.
+
+1. The whole suite (346 programs of the compiler, `scripts/run-suite-binaries.sh`) runs for a release
+   only: not after an improvement, and not after the fixes of a review.
+2. An improvement is checked by the tests which own the changed part, and no others. Select them by
+   name, so that they end within a few minutes. The fixes of a review are checked in the same way.
+3. If a change of the compiler needs its output compared, compare a sample of the consumer sources,
+   not all of them.
+4. No mutations as a rule. Only a change to memory safety or ownership may have them, at three places
+   at the most.
+5. One comparison of a benchmark before and after the change. A second one only if the difference is
+   small and not clear.
+6. One heavy build or test at a time. No other one beside it.
+
+One exception to 2: a change which concerns the whole compiler or the whole runtime, and only such a
+one, is checked by all unit tests of the changed crate, a few driver tests which use the change, and a
+comparison of a sample of the consumer sources. The whole suite does not run in this case either.
+
+Remove copies of the tree and look for processes which a check has left as soon as it is done.
 
 ### Cells which every plan closes
 
@@ -163,13 +175,14 @@ the review, not in it:
 | --- | --- | --- |
 | Other texts | Which plan, design document with its `ja` mirror, roadmap, ledger or comment names or describes what is gone? | `sweep.sh gone BASE`, then search for the words which describe the old way. An old plan keeps its history and gets a line "**Current ...:** plan N" at its head |
 | The plan itself | Does every rule, limit, count and time hold for the code as committed, after the last fix too? | Read the rule table beside the code. Take a table of times from one run of the final build |
-| Reach of the owners | Does a test run each branch, width, sign, length, place in a block, limit and refusal of the change? | `sweep.sh uncovered`, then the mutations |
-| Features | Does an owner need `alloc-count`? A run of `-p align_runtime` alone leaves it out | Run both. A test without the feature holds the values |
-| Other targets | Has each form for one architecture a counterpart or a stated reason, and a test beside the plain form? | The table below, and a Linux container |
+| Reach of the owners | Does a test run each branch, width, sign, length, place in a block, limit and refusal of the change? | Read the branches of the change beside its owner tests |
+| Features | Does an owner need `alloc-count`? A run of `-p align_runtime` alone leaves it out | Run that owner with the feature. A test without the feature holds the values |
+| Other targets | Has each form for one architecture a counterpart or a stated reason, and a test beside the plain form? | The table below. A Linux container with the owner tests by name, if the change has a form for one architecture |
 | The slowest input | What became slower: the smallest, the longest, quoted, escaped, signed, refused, the first of a kind? | A case in the set for each. The way which was left is the first candidate |
+| Readers of a shape | Which later pass or validator asks for the form of the code and not for its meaning: a block with one edge, a statement at the start of its block, two which follow each other? | Read what runs after the change. A program for each, in which exits, turns of a loop or two paths meet. Plan 443 refused valid programs with `std.shm`, and none of the 801 sources of the consumers has such a one |
 | Refusals and storage | In which order are errors and limits found, what is published, what is freed, what does a growth or a bounded builder do? | Owner tests which count allocations |
 | Shared helpers | Who else calls what was moved or changed? | `rg`, and compare the sets of all callers |
-| Programs | Does a compiler change keep every verdict, diagnostic and object of the consumers? | `check-per-unit` and `emit-obj` over their sources, before and after |
+| Programs | Does a compiler change keep verdicts, diagnostics and objects of the consumers? | If its output may change: `check-per-unit` or `emit-llvm` over a sample of their sources, before and after |
 
 Plans 374 to 440 were closed by these cells once more, over their complete diff. The lines
 which no test runs, about 170 of 6,650 in the runtime and 50 in the compiler, decide nothing:
@@ -181,59 +194,33 @@ eight which the emulator cannot run. This is the code for one architecture:
 | --- | --- | --- | --- | --- | --- |
 | `equal_bytes` in `str_split.rs` | 409 | NEON | SSE2 | bytes | `block_masks_name_exactly_the_equal_bytes` |
 | `marks` in `block_search.rs` | 439, 440 | NEON | SSE2 | bytes | `block_looks_find_the_first_needle` |
-| `json_special_lanes` in `json_string.rs` | 431, 432 | NEON | SSE2 | bytes | `json_short_run_ends_at_the_first_special`, `json_specials_follow_one_another` |
+| `json_special_lanes` in `json_string.rs` | 431, 432, 441 | NEON | SSE2 | bytes | `json_short_run_ends_at_the_first_special`, `json_specials_follow_one_another` |
 | The digits of a float in `float_text.rs` | 425 | one block | the writer of plan 411 | as x86-64 | `float_text_agrees_with_the_standard_formatter` runs both |
 | JSON escapes, `json_body_in_place` in `lib.rs` | 429, 430 | in place | AVX2 or SSE2 after a look; a short text without escapes in place | bytes | `write_json_str_all_paths_match_byte_by_byte_oracle`, `json_string_is_escaped_where_it_stays`, `json_scalar_array_is_a_loop_over_single_values` |
 
 All other plans of the runtime work on words and tables, the same for every target. No form of
 x86-64 was timed.
 
-### When reading the sources is required
+## Leads for the survey
 
-Owner rule, in force for the whole loop. Before choosing the next candidate,
-return to [optimization-references.md](optimization-references.md) and read the
-actual source of the relevant projects when any of these holds:
-
-- two accepted improvements in a row gained less than 3 % on their target
-  measurement;
-- two trials in a row were rejected;
-- the profile no longer shows a clear cause with a share of 10 % or more;
-- the conclusion "no recommendation remains" is about to be drawn.
-
-Every rejected trial counts, also one which reworks the same plan. Write into the
-plan document a link pinned to a version or commit, how Align differs, and
-whether a trial is worthwhile. Do not merely imitate the source. Measurement
-still decides what is kept. Check the four conditions at the end of every
-iteration, after a context rollover as well.
-
-**State: the second condition holds.** The sources were last read for plan 440
-(pugixml, quick-xml and roxmltree, linked there). The last three trials after that
-reading were rejected: a whole reference of XML inlined, one function for the
-numbers of both bases, and the mark of a word in a function of its own. So take the
-area of the first candidate below which still holds, read the sources for that area,
-and decide only then what plan 441 is. It carries the pinned links.
-
-## Next candidates
-
-What was tried of them is in the row. Measure the cost again before a trial. The sizes
-are estimates from profiles of the last plans. The first ones have a set which measures
-them.
+The candidates which were left when the list of the survey replaced this table. They go into the first
+list if their share of a real program is worth it, and the table goes then. What was tried of them is
+in the row. The sizes are estimates from profiles of plans 441 to 454.
 
 | Candidate | Where | Evidence |
 | --- | --- | --- |
-| A JSON string with escapes read once, into the free space of the arena | `json_long_string` finds the end, `json_unescape_to` reads it again | Plan 431; a string with an escape costs 2 to 4 times one without. Sets `json-strings-*` |
-| The first block of an arena which outgrows its frame | `alloc_in_new_block`, plans 395 and 424 | About 50 ns for `malloc` and `free` of a small document. Set `json-small-docs` |
-| Integers of mixed sizes written without a class for each size | `write_decimal_words`. Set `json-encode-integers` | Random lengths are mispredicted; the reader had the same cost before plan 434. Plan 418 rejected one path of eight digits for all numbers below 10^8: three digits took 5.4 ns against 4.9. A new trial has to show random lengths, and must not lose the others |
-| The width of a field checked once for an array. It is checked for every value today | `field_width` in the readers of rows and of numbers. Set `json-records` | A few checks for each value of a row of about 31 ns |
-| Blocks of a long JSON string without escapes, four in a step | On AArch64 `json_body_in_place` writes two blocks of 16 bytes in a step, and `JsonSpecials::next` reads one | 950 bytes take 43 ns to write and 58 ns to read (430, 432). Begin with the reader. Two blocks first in every round of the escape loop lost 37 % (429) |
 | Columns of `pkg.csv` without zeroing | `align_rt_csv_decode_soa_v1` takes them from `alloc_zeroed` and writes every value. Set `csv` | About 2 % of a table of integers |
-| A name and an integer of a record in one reservation | `json_encode_object` | Two checks of the room for each field |
+| A float of a record in one step with its name | `json_encode_object`, plan 453. Set `json-encode-records` | One look for room, about 2 ns for each float. The fast writer of floats asks for its own room |
+| All short fields of a record after one look for room, as Glaze does | The same. The sum needs a walk over the descriptors for each list, or a field of the ABI | One look for each field, under 1 ns |
 | Rows of `json.scan` compare whole keys too | `align_rt_json_scan_next` keeps only a cursor between two rows, so the keys of the row before need a new argument: matrix and review of the boundary first | Rows of an array gained 25 to 35 % from this in plan 438. No set measures it, and the consumers use it only in five fixtures of align-llm |
 | A table of powers for `f32` | `scaling` in `float_text.rs`, plan 426 | 0.3 to 0.6 ns for each `f32`, for 2 KB. Measured there and left for a trial of its own on `json.encode` |
-| A string which does not leave its function in the frame | MIR and `align_codegen_llvm` | About 13 ns for its allocation and release |
+| A string which does not leave its function in the frame | MIR and `align_codegen_llvm` | About 13 ns for its allocation and release. 15 % of the clones of align-llm, 1 % of align-pipeline, before plan 446 removed the empty ones |
+| The allocator declared to LLVM as well | `align_rt_alloc` in `runtime_abi.rs`, plan 446 | Unmeasured. LLVM would remove allocations which nothing uses. It takes the result for not null, while `align_rt_alloc` of zero bytes is null, and tests count allocations |
 | Adjacent implicit `Stmt::TgWait` and `Stmt::TgEnd` | Five places in `crates/align_mir/src/lib.rs` | `align_rt_tg_end` joins already. Keep `Rvalue::TgWaitResult`, fallibility, cleanup and panic order |
 | A vector for each drain of several tasks | `TgEntries::claim` | Unmeasured |
-| Compile time | `infer_return_provenance`, `EscapeCheck::solve_flow` | The largest parts left in align-llm besides the replay below |
+| Records of kilobytes as LLVM values | `align_codegen_llvm`. `prompt_verifier_smoke` of align-llm | Their clears are done, plan 444. In the profile after that plan the SLP vectorizer, instruction combining and SROA took most in LLVM. Unmeasured which code causes it |
+| The cleanup of a `break` shared like that of an exit | `shared_exits.rs`, plan 443 | Unmeasured. The blocks go on to the end of the loop and not to a return |
+| Compile time | `EscapeCheck` in `align_sema` | 15 % of `emit-llvm` of the main program of align-llm after plan 452, about half of it in the replay below. `MoveCheck` has 31 %, but no single cause above 2 % of the whole. In LLVM the passes take their usual shares. Compare instructions and not times, plan 445 |
 
 This batch did not look at the areas below. The plans which did are in brackets. Read them
 before a survey: percent and form encoding (146, 155, 156, 167, 169, 177 to 179), UTF-8 (147,
@@ -256,12 +243,18 @@ decision. These would be tempting again.
 | --- | --- |
 | A block look at short things: strings of four bytes (432), names of XML (440) | The mask crosses from a vector to a general register before the next step can begin: +77 % and +17 to +44 % |
 | A choice without a branch where the next step waits for its result: the five names of references (440), every digit behind the point by words (436) | +20 to +37 %, in random order too. It pays where nothing waits for the choice, as in the end of a short string (432). The sign of a float has [both sides](#waiting-for-an-owner-decision) |
+| Four blocks of a clean JSON string answered for at once, as [memchr](https://github.com/BurntSushi/memchr/blob/2.7.6/src/arch/generic/memchr.rs#L171-L206) does for one byte, from the second block on or after 128 bytes (after 442) | 950 bytes -3 to -6 %, 2 KB -8 to -12 %, but 20 to 80 bytes +10 to +13 % and lines of 79 bytes up to +31 %. A block has seven vector operations and the M1 does four in a cycle, so the loop is limited by them and not by the way to a general register. A processor with fewer vector units may differ |
 | Everything inlined, or everything in functions (427, 439, 440) | 3 to 23 % slower either way. Decide for each function by measurement |
 | `memchr` behind the first sixteen bytes of a cell (439) | Texts of 20 to 45 bytes +46 % |
 | A larger slot of an arena in every frame (424) | Faster from 24 to 100 elements, but each frame with a block grows by 512 or 1,024 bytes. A slot only for functions on no cycle of calls would be another plan |
 | 128 bytes for the text of a builder, or storage for a named capacity (419) | 200 and 400 bytes slower; the finish then copies |
 | Room for the longest float before its text is known (427) | 3 to 5 % slower |
-| `BorrowState` shared until written (409) | Nearly every copy is written at once: 0.4 % |
+| `BorrowState` shared until written as a whole (409) | Nearly every copy is written at once: 0.4 % of the instructions of `emit-llvm`. By tables it is plan 452 |
+| Another order of the functions in `infer_return_provenance` (after 445) | Each function is walked 1.0 times, in align-pipeline 1.07 times |
+| `freeze` for each scalar of a payload (after 448) | Machine code 0 to +0.6 %. The backend removes what the IR seems to do |
+| No inlining of functions with a large result behind a pointer (after 449), to keep their copies out of the callers | align-pipeline: machine code +6 %, work of the compiler +2 %. align-llm -0.3 % and -1.8 %. The many loads and stores of the IR come from SROA and mostly vanish in the backend |
+| The number of digits from a table instead of a multiplication (after 445) | Mixed lengths up to +25 % |
+| The width and the place of a field checked once for an array of records (after 453). The checks were left out altogether, for the most which could be gained | Set `json-records`: 2 to 5 % less in most cases, 12 % for records of many fields, columns 6 % more. What a check once for each array leaves of that is less |
 | Fewer than eight digits of `str.parse_i64` as one word (386) | Slower for lengths which repeat. `pkg.csv` has it, because the lengths of its cells differ |
 | Merge, builder read and task lock variants ([352](352-stable-merge-trials.md), [353](353-builder-read-address.md), [370](370-task-completion-lock.md)) | Noise, or slower in the caller |
 
@@ -292,35 +285,29 @@ Build with `scripts/cargo.sh build --release --locked -p align_runtime -p align_
 the released one. `alignc build main.align` writes `main` and has no `-o`. It refuses
 to link after an edit of the runtime until it is built again.
 
-For a change of the runtime, all of these. The three runs of its tests go one after the
-other, since they take ports from each other. Clippy may run beside them:
+Test what owns the change, selected by name, one command after the other. Leave the name out only for
+a change which concerns the whole crate, see [the rule on checks](#how-much-to-verify):
 
 ```bash
-scripts/cargo.sh test --release --locked -p align_runtime --lib
-scripts/cargo.sh test --locked -p align_runtime --lib
-scripts/cargo.sh test --release --locked -p align_runtime --lib --features alloc-count  # 57 more tests
-CARGO_TARGET_DIR=target/clippy scripts/cargo.sh clippy --locked --workspace --lib --bins -- -D warnings
+scripts/cargo.sh test --locked -p align_runtime --lib -- json                 # `--features alloc-count` if an owner counts
+scripts/cargo.sh test --locked -p align_sema --lib -- borrow
+scripts/cargo.sh test --locked -p align_driver --test pkg_csv                 # the driver tests which own it
+CARGO_TARGET_DIR=target/clippy scripts/cargo.sh clippy --locked -p align_runtime --lib -- -D warnings
 scripts/lint-ratchet.sh
 ```
 
-Also the driver tests which own the change:
-
-```bash
-scripts/cargo.sh test --locked -p align_driver --test std_xml --test pkg_csv
-```
-
 `scripts/run-suite-binaries.sh` runs every test binary of the workspace, those of the runtime
-with `alloc-count`: 365 binaries, about 13 minutes here after the build. The nightly run does
+with `alloc-count`: 365 binaries, about 13 minutes here after the build. It is for a release. The nightly run does
 the same on x86-64 Linux. The gate of a pull request, `scripts/test-pr.sh`, has no test of the
 runtime and few of the driver, so a green pull request says nothing about them.
 
-For a change of the compiler also compare its verdicts over all consumer sources, with
-`consumers.sh` [below](#measure). This once found programs which `main` refused with "cannot
-certify" and no owner test covered.
+For a change of the compiler which may change its output, compare a sample of the consumer
+sources with `consumers.sh` [below](#measure). This once found programs which `main` refused with
+"cannot certify" and no owner test covered.
 
 ## Measure
 
-The programs and scripts of plans 405 to 440 are in
+The programs and scripts of plans 405 to 455 are in
 `.git/align-measurements-405-440/` of the main worktree, with a `README.md`. They are
 not part of the repository, so another clone has to write its own from the tables of
 the plans. They read `env.sh` themselves. They work on the main worktree, or on another
@@ -331,14 +318,16 @@ the tools.
 ```bash
 $T/bench.sh build before xml csv json-records    # the tree before the edit
 $T/bench.sh build after xml csv json-records     # the tree after it
-$T/bench.sh compare xml 5 before after           # ns of each case, best of 5, alternating
+$T/bench.sh compare xml 5 before after           # once: ns of each case, best of 5, alternating
 $T/bench.sh profile xml w_svg                    # the hottest functions of one case
 ```
 
 The sets are `xml`, `csv`, `json-floats`, `json-integers`, `json-number-kinds`,
 `json-records`, `json-keys`, `json-small-docs`, `json-doc`, `json-doc-large`,
 `json-strings-doc`, `json-strings-decode`, `json-strings-random`,
-`json-strings-escapes` and `json-encode-integers`. A new case is a function and a
+`json-strings-escapes`, `json-strings-one`, `arenas`, `exits`,
+`records`, `json-encode-integers`, `json-encode-random`, `json-encode-records`, `builder-writes`, `text-literals`, `empty-texts`
+and `clones`. A new case is a function and a
 line of `main` in the program of its set, and a word in `names`.
 
 For a trial in the compiler:
@@ -346,7 +335,7 @@ For a trial in the compiler:
 ```bash
 $T/consumers.sh keep before                                       # the compiler of the tree, before the edit
 $T/consumers.sh keep after                                        # and after it
-$T/consumers.sh verdicts before after                             # check-per-unit of every consumer source
+$T/consumers.sh verdicts before after 12                          # check-per-unit of every 12th consumer source
 $T/consumers.sh time ../align-llm/src/main.align 2 before after   # emit-obj of all units, user seconds, objects
 ```
 
@@ -362,23 +351,26 @@ $T/consumers.sh time ../align-llm/src/main.align 2 before after   # emit-obj of 
 
 ## Mutations
 
-Change one condition at a time and see whether a test finds it. This found more gaps
-in the owners than any other step.
+Not a step of the loop. Only for a change to memory safety or ownership, at three places at the
+most, see [the rule on checks](#how-much-to-verify). They change one condition at a time and show
+whether a test finds it. Write a list with those places only.
 
 ```bash
-$T/mutate.sh crate xml.rs $T/mutations/xml.py             # xml.rs or block_search.rs alone, 3 s each
-$T/mutate.sh tree WORKTREE csv.rs $T/mutations/csv.py csv # any other file of the runtime, 50 s each
+$T/mutate.sh crate xml.rs LIST                            # or block_search.rs or json_string.rs, 3 s each
+$T/mutate.sh tree WORKTREE csv.rs LIST csv                # any other file of the runtime, 50 s each
 ```
 
 The second form edits the file in a worktree of your own and puts it back. Make one
 with `git worktree add --detach WORKTREE HEAD`. It must have the change which is tested:
 commit first, or bring it over with `git diff HEAD -- crates | git -C WORKTREE apply`.
 A list is a Python file with `M = [(name, old text, new text), ...]` and `KNOWN`, the
-names which no test can find.
+names which no test can find. Remove the worktree afterwards.
 There are lists for `xml.rs`, `block_search.rs`, `csv.rs`, `json_number.rs`,
 `json_string.rs`, `float_text.rs` and `lib.rs`. Each old text must be in the file once.
 
 ## Sweep
+
+`gone` belongs to every plan. The others are for a question which reading does not answer.
 
 ```bash
 $T/sweep.sh gone BASE                                        # names lost since BASE which a text still uses
@@ -434,11 +426,10 @@ Its class and matrix are [above](#cells-which-every-plan-closes).
 
 A batch is published only when the owner asks for it. In this order:
 
-1. `scripts/run-suite-binaries.sh` on the last commit which changes code, and
-   `scripts/db-verify-local.sh` with Docker if `apps/db` or a `pkg_db_*` test has changed.
+1. `scripts/db-verify-local.sh` with Docker if `apps/db` or a `pkg_db_*` test has changed.
 2. A worktree of your own with a branch of its own at the last commit of all, also if that
    one changes documents only: `git worktree add -b NAME DIR HEAD`. The main worktree is
-   never clean, because of the owner's reference list. All steps below run in the new one.
+   seldom clean, because of files which are not of the loop. All steps below run in the new one.
 3. A review log in the main worktree: `scripts/new-review-log.sh
    /Users/hiro/Projects/align/.git/align-review-NAME.log` writes its frame. Without a path it
    goes with the worktree. `ALIGN_REVIEW_HEAD` is the last commit which was reviewed, not the
@@ -451,13 +442,12 @@ A batch is published only when the owner asks for it. In this order:
    in a session of its own (see [Pitfalls](#pitfalls)).
 5. `git push -u origin NAME`, then `scripts/open-pr.sh --title TITLE --body-file FILE`,
    which opens a draft. `gh pr create` is not allowed.
-6. `gh workflow run nightly.yml --ref NAME`, unless `gh run list --workflow nightly.yml
-   --branch NAME` shows one for the last commit. This is the only run of the runtime and of
-   most driver tests on x86-64 before the merge.
+6. For a release only: `scripts/run-suite-binaries.sh` here, and `gh workflow run nightly.yml
+   --ref NAME` on x86-64, on the last commit.
 7. When a check asks for a repair, commit it and go through steps 4 and 5 again, there with
    `scripts/open-pr.sh --update NUMBER` in place of a new pull request. The attestation in
    its text names the last commit, so a push without this turns it red.
-8. When all checks and the nightly run have passed, mark it ready and merge it with a merge
+8. When all checks have passed, mark it ready and merge it with a merge
    commit.
 
 ## Defects found and not fixed
@@ -517,10 +507,18 @@ fn total(rows: slice<P>) -> i64 {
 - **The sign of a float.** Reading it by a branch is 0.3 to 2.5 ns faster where signs
   have a pattern and 0.5 to 2 ns slower where they have none (plan 435). The branch
   was kept. Embeddings are the case which would gain from the other choice.
+- **Integers of mixed lengths.** Written without the class of three and four digits, and
+  with a shorter calculation of eight digits, arrays whose lengths meet at four and five
+  digits take 28 % less time (4.9 to 3.5 ns for each number) and times of thirteen digits
+  10 % less. Arrays of three digits only take 18 % more (3.0 to 3.5 ns), of one to four in a
+  fixed order 10 %. The rule for this trial was that nothing becomes slower, so it was not
+  kept. Numbers of tokens or identifiers would gain. The patch is
+  `trials/integers-without-the-class-of-four.patch` in the tools, the sets are
+  `json-encode-random` and `json-encode-integers`.
 - **One review commit for each plan.** Either smaller branches, or a rule which counts
   fix commits for each plan instead of each branch.
 
-## Results of plans 374 to 440
+## Results since plan 374
 
 The times of a row compare with the tree before it, in one session.
 
@@ -565,3 +563,18 @@ The times of a row compare with the tree before it, in one session.
 | [438](438-json-rows-by-whole-keys.md) | JSON rows compare whole keys with the row before | three integers 45.2 to 31.3 ns |
 | [439](439-csv-cells-in-place.md) | CSV cells are read in place | 2,000 rows of four types 171 to 88 µs |
 | [440](440-xml-by-the-document.md) | XML by the document and by blocks | walk of a 229 KB listing 1,858 to 459 µs |
+| [441](441-json-text-in-one-pass.md) | The text of a JSON string is written while its end is looked for | 25 lines of code 785 to 479 ns |
+| [442](442-arena-blocks-in-a-list.md) | The blocks of an arena are a list through themselves | a text of 300 bytes in an arena 61 to 44 ns, `json.doc` of a log event 117 to 62 ns |
+| [443](443-shared-exits.md) | Exits share the cleanup which they have in common | a build of align-llm with 116 exits in one function 46 to 26 s, of align-pipeline 20 to 16 s with 26 % less machine code |
+| [444](444-large-clears.md) | Large records are cleared as a block | a build of align-llm with ninety records of kilobytes 26 to 11 s with 34 % less machine code, its main program 9 % faster |
+| [445](445-questions-asked-once.md) | Two questions of the checks are not asked again and again | `emit-llvm` of large programs 9 to 13 % fewer instructions, of one with a function of 116 exits 65 % |
+| [446](446-empty-texts.md) | An empty literal is cloned without a call, and the free of null disappears | a record with mostly empty texts 41 to 48 % less |
+| [447](447-short-owned-texts.md) | A short text is cloned without a call to copy it | `str.clone()` 10 to 14 % less up to 40 bytes, 31 % where lengths are mixed |
+| [448](448-shared-drop-blocks.md) | Variants which own the same share one block of the drop of their sum | align-pipeline: frees -51 %, optimized IR -15 %, machine code -3 %, work of the compiler -9 % |
+| [449](449-query-metadata-function.md) | The generated metadata of a query stores common fields once and returns a row in one place | align-pipeline: work of the compiler -7 %, machine code -1.3 % |
+| [450](450-questions-without-a-list.md) | Questions about ownership, leaving code, paths in types and dominators build no lists | Work of the compiler: `emit-llvm` -10 to -16 %, `emit-obj` -7 % |
+| [451](451-one-module-for-returns.md) | The module is not copied before its returns are rewritten | Work of the compiler: `emit-llvm` -5 to -7 %, `emit-obj` -2 to -3 % |
+| [452](452-tables-shared-until-changed.md) | Copies of the states of the move and escape checks share their tables until one changes | Work of the compiler: `emit-llvm` -2 to -7 %, `emit-obj` -1 to -3 % |
+| [453](453-json-fields-in-one-step.md) | A JSON field is written in one step with its name | lists of records 5 to 27 % less, texts 20 %, single records 1 to 9 % |
+| [454](454-builder-writes-without-a-frame.md) | The writers of a builder keep no registers | `write_int` 16 to 19 % less, a text of 100 bytes 13 %, short ones the same |
+| [455](455-short-literals-compared-in-place.md) | A text is compared with a literal of up to 16 bytes in place | 9 to 26 % less, another length or a longer literal the same; code of real programs 0.3 to 0.7 % less |

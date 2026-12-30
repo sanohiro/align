@@ -60,37 +60,98 @@ pub enum BodyEvent<'a> {
     },
 }
 
+/// Whether control certainly never reaches the end of a record, without using the process stack.
+///
+/// What a record always evaluates stands in one list, for one of it which leaves is enough. Only the
+/// arms of an `if` or a `match` are alternatives, which have to leave all. The list of an arm begins
+/// behind that of the code around it.
+pub(crate) fn record_diverges(root: BodyRecord<'_>) -> bool {
+    struct Alternatives<'a> {
+        els: Option<&'a Block>,
+        arms: &'a [MatchArm],
+        start: usize,
+    }
+
+    let mut record = root;
+    let mut work = Vec::new();
+    let mut open = Vec::<Alternatives<'_>>::new();
+    loop {
+        let leaves = match record {
+            // `return` leaves the function and `break` the loop.
+            BodyRecord::Stmt(Stmt::Return(_) | Stmt::Break { .. }) => true,
+            BodyRecord::Expr(expression) => match &expression.kind {
+                ExprKind::If { cond, then, els } => {
+                    work.push((BodyRecord::Expr(cond), 0));
+                    open.push(Alternatives { els: Some(els), arms: &[], start: work.len() });
+                    work.push((BodyRecord::Block(then), 0));
+                    false
+                }
+                ExprKind::Match { scrutinee, arms, .. } if !arms.is_empty() => {
+                    work.push((BodyRecord::Expr(scrutinee), 0));
+                    open.push(Alternatives { els: None, arms: &arms[1..], start: work.len() });
+                    work.push((BodyRecord::Expr(&arms[0].body), 0));
+                    false
+                }
+                // A loop with no `break` never yields and control never reaches past it.
+                ExprKind::Loop { diverges, .. } => *diverges,
+                // Unit-typed only because Align has no Never type.
+                ExprKind::ProcessExit { .. } | ExprKind::ProcessAbort => true,
+                // The other operand is conditional.
+                ExprKind::Binary {
+                    op: align_ast::BinOp::And | align_ast::BinOp::Or,
+                    lhs: first,
+                    ..
+                }
+                | ExprKind::ElseUnwrap { opt: first, .. } => {
+                    work.push((BodyRecord::Expr(first), 0));
+                    false
+                }
+                // Every other child is evaluated. This is what makes a wrapper such as
+                // `id(loop {})`, a template hole or a capture of a pipeline leave.
+                _ => {
+                    push_children(record, 0, &mut work);
+                    false
+                }
+            },
+            _ => {
+                push_children(record, 0, &mut work);
+                false
+            }
+        };
+        if leaves {
+            // This decides its list, and the last arm of an expression the list around it.
+            loop {
+                let Some(alternatives) = open.last_mut() else { return true };
+                work.truncate(alternatives.start);
+                if let Some(els) = alternatives.els.take() {
+                    work.push((BodyRecord::Block(els), 0));
+                    break;
+                }
+                if let Some((arm, rest)) = alternatives.arms.split_first() {
+                    alternatives.arms = rest;
+                    work.push((BodyRecord::Expr(&arm.body), 0));
+                    break;
+                }
+                open.pop();
+            }
+        }
+        // An arm of which nothing is left goes on, and so does its expression.
+        while open.last().is_some_and(|alternatives| alternatives.start == work.len()) {
+            open.pop();
+        }
+        match work.pop() {
+            Some((next, _)) => record = next,
+            None => return false,
+        }
+    }
+}
+
 fn transparent_record_diverges(record: BodyRecord<'_>) -> bool {
     match record {
-        BodyRecord::Stmt(statement) => crate::hir_stmt_diverges(statement),
-        BodyRecord::Expr(expression) => crate::hir_expr_diverges(expression),
-        BodyRecord::Stage(stage) => match &stage.kind {
-            StageKind::Map { captures, .. } | StageKind::Where { captures, .. } => {
-                captures.iter().any(crate::hir_expr_diverges)
-            }
-            StageKind::WhereStrContains { needle } => crate::hir_expr_diverges(needle),
-            StageKind::WhereField { .. } | StageKind::Project { .. } => false,
-        },
-        BodyRecord::TemplatePart(part) => match part {
-            TemplatePart::Hole(expression)
-            | TemplatePart::JsonStr(expression) | TemplatePart::JsonDoc(expression)
-            | TemplatePart::OptionField {
-                access: expression, ..
-            }
-            | TemplatePart::OptionStructField {
-                access: expression, ..
-            }
-            | TemplatePart::StructArrayField {
-                access: expression, ..
-            }
-            | TemplatePart::ScalarArrayField {
-                access: expression, ..
-            }
-            | TemplatePart::UnionValue {
-                access: expression, ..
-            } => crate::hir_expr_diverges(expression),
-            TemplatePart::Text(_) | TemplatePart::PopComma => false,
-        },
+        BodyRecord::Stmt(_)
+        | BodyRecord::Expr(_)
+        | BodyRecord::Stage(_)
+        | BodyRecord::TemplatePart(_) => record_diverges(record),
         BodyRecord::Block(_)
         | BodyRecord::MatchArm { .. }
         | BodyRecord::BlockExit { .. }
@@ -142,7 +203,6 @@ pub fn checked_hir_body_depth_is_valid(program: &hir::Program) -> bool {
             None,
             None,
             false,
-            None,
         ) {
             return false;
         }
@@ -159,8 +219,1125 @@ pub(crate) fn checked_hir_block_depth_is_valid(body: &Block) -> bool {
         None,
         None,
         false,
-        None,
     )
+}
+
+/// The records directly below one, in producer order.
+fn push_children<'a>(record: BodyRecord<'a>, child_depth: usize, work: &mut Vec<(BodyRecord<'a>, usize)>) {
+    match record {
+        BodyRecord::Block(block) => {
+            work.extend(
+                block
+                    .stmts
+                    .iter()
+                    .map(|stmt| (BodyRecord::Stmt(stmt), child_depth)),
+            );
+            if let Some(value) = block.value.as_deref() {
+                work.push((BodyRecord::Expr(value), child_depth));
+            }
+        }
+        BodyRecord::Stmt(stmt) => match stmt {
+            Stmt::Let { init, .. } | Stmt::LetTuple { init, .. } => {
+                work.push((BodyRecord::Expr(init), child_depth));
+            }
+            Stmt::Assign { value, .. }
+            | Stmt::AssignVecLane { value, .. }
+            | Stmt::AssignField { value, .. } => {
+                work.push((BodyRecord::Expr(value), child_depth));
+            }
+            Stmt::AssignIndex { index, value, .. }
+            | Stmt::AssignElemField { index, value, .. }
+            | Stmt::AssignElem { index, value, .. } => {
+                work.push((BodyRecord::Expr(index), child_depth));
+                work.push((BodyRecord::Expr(value), child_depth));
+            }
+            Stmt::Return(value) | Stmt::Break { value, .. } => {
+                if let Some(value) = value.as_ref() {
+                    work.push((BodyRecord::Expr(value), child_depth));
+                }
+            }
+            Stmt::TestAssert { condition, .. } | Stmt::Expr(condition) => {
+                work.push((BodyRecord::Expr(condition), child_depth));
+            }
+        },
+        BodyRecord::MatchArm { arm, .. } => {
+            work.push((BodyRecord::Expr(&arm.body), child_depth));
+        }
+        BodyRecord::Stage(stage) => match &stage.kind {
+            StageKind::Map { captures, .. } | StageKind::Where { captures, .. } => {
+                work.extend(
+                    captures
+                        .iter()
+                        .map(|capture| (BodyRecord::Expr(capture), child_depth)),
+                );
+            }
+            StageKind::WhereStrContains { needle } => {
+                work.push((BodyRecord::Expr(needle), child_depth));
+            }
+            StageKind::WhereField { .. } | StageKind::Project { .. } => {}
+        },
+        BodyRecord::TemplatePart(part) => match part {
+            TemplatePart::Hole(expr) | TemplatePart::JsonStr(expr) | TemplatePart::JsonDoc(expr) => {
+                work.push((BodyRecord::Expr(expr), child_depth));
+            }
+            TemplatePart::OptionField { access, .. }
+            | TemplatePart::OptionStructField { access, .. }
+            | TemplatePart::StructArrayField { access, .. }
+            | TemplatePart::ScalarArrayField { access, .. }
+            | TemplatePart::UnionValue { access, .. } => {
+                work.push((BodyRecord::Expr(access), child_depth));
+            }
+            TemplatePart::Text(_) | TemplatePart::PopComma => {}
+        },
+        BodyRecord::Expr(expr) => match &expr.kind {
+            ExprKind::Unit
+            | ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Char(_)
+            | ExprKind::Str(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Local(_)
+            | ExprKind::FnValue(_)
+            | ExprKind::SqliteCallbackDescriptor { .. }
+            | ExprKind::Wait
+            | ExprKind::Field { .. }
+            | ExprKind::SoaColumn { .. }
+            | ExprKind::IndexField { .. }
+            | ExprKind::OptionNone
+            | ExprKind::ArrayGroupAgg { .. }
+            | ExprKind::ArrayGroupAggMulti { .. }
+            | ExprKind::ArrayDictEncode { .. }
+            | ExprKind::ReaderStdin
+            | ExprKind::WriterStd { .. }
+            | ExprKind::TimeNow
+            | ExprKind::TimeInstant
+            | ExprKind::OsHost
+    | ExprKind::OsIdentity
+    | ExprKind::OsMemory { .. }
+            | ExprKind::ProcessCpuCount
+            | ExprKind::ProcessAbort
+            | ExprKind::RandSeed
+    | ExprKind::CryptoDigestNew
+            | ExprKind::RawNull
+            | ExprKind::HttpClient
+            | ExprKind::TemplateHtmlNew { .. } => {}
+            ExprKind::Unary { expr, .. }
+            | ExprKind::Cast(expr)
+            | ExprKind::TaskGet(expr)
+            | ExprKind::OptionSome(expr)
+            | ExprKind::ResultOk(expr)
+            | ExprKind::ResultErr(expr)
+            | ExprKind::Try(expr)
+            | ExprKind::RawAlloc(expr) | ExprKind::RawTryAlloc(expr)
+            | ExprKind::RawFree(expr)
+            | ExprKind::RawIsNull(expr)
+            | ExprKind::ResourceBorrow { owner: expr, .. }
+            | ExprKind::ResourceRaw {
+                reference: expr, ..
+            }
+            | ExprKind::ResourceIntoRaw { owner: expr, .. }
+            | ExprKind::HeapNew(expr)
+            | ExprKind::BoxGet(expr)
+            | ExprKind::BoxClone(expr)
+            | ExprKind::StrClone(expr)
+            | ExprKind::StrBorrow(expr)
+            | ExprKind::BuilderToString(expr)
+            | ExprKind::ArrayToSlice(expr)
+            | ExprKind::Len(expr)
+            | ExprKind::BorrowedIndex { index: expr, .. }
+            | ExprKind::ArrayBuilderBuild(expr) => {
+                work.push((BodyRecord::Expr(expr), child_depth));
+            }
+            ExprKind::HttpCtxUpgradeReady { ctx: expr }
+            | ExprKind::HttpCtxPeerEof { ctx: expr }
+            | ExprKind::HttpUpgradeShutdown { upgrade: expr } => {
+                work.push((BodyRecord::Expr(expr), child_depth));
+            }
+            ExprKind::CloneIn { value, region } => {
+                work.push((BodyRecord::Expr(value), child_depth));
+                work.push((BodyRecord::Expr(region), child_depth));
+            }
+            ExprKind::Binary { lhs, rhs, .. }
+            | ExprKind::IntArith { lhs, rhs, .. }
+            | ExprKind::ResultMapErr {
+                result: lhs,
+                f: rhs,
+            }
+            | ExprKind::RawLoad {
+                ptr: lhs,
+                offset: rhs,
+                ..
+            }
+            | ExprKind::RawOffset {
+                ptr: lhs,
+                offset: rhs,
+            }
+            | ExprKind::StrSplit { source: lhs, separator: rhs }
+            | ExprKind::StrCharBoundary { receiver: lhs, index: rhs }
+            | ExprKind::ArrayTruncate { receiver: lhs, new_len: rhs, .. }
+            | ExprKind::StrPredicate {
+                haystack: lhs,
+                needle: rhs,
+                ..
+            }
+            | ExprKind::BuilderWrite {
+                builder: lhs,
+                arg: rhs,
+                ..
+            }
+            | ExprKind::ArrayDot { a: lhs, b: rhs, .. }
+            | ExprKind::ArrayChunks {
+                source: lhs,
+                n: rhs,
+                ..
+            }
+            | ExprKind::Index {
+                recv: lhs,
+                index: rhs,
+            }
+            | ExprKind::ElemField {
+                recv: lhs,
+                index: rhs,
+                ..
+            }
+            | ExprKind::JsonDocGet { doc: lhs, key: rhs }
+            | ExprKind::JsonDocAt {
+                doc: lhs,
+                index: rhs,
+            }
+            | ExprKind::JsonDocKey {
+                doc: lhs,
+                index: rhs,
+            }
+            | ExprKind::ReaderRead {
+                reader: lhs,
+                buffer: rhs,
+            }
+            | ExprKind::ReaderReadLine {
+                reader: lhs,
+                buffer: rhs,
+            }
+            | ExprKind::WriterWrite {
+                writer: lhs,
+                arg: rhs,
+                ..
+            }
+            | ExprKind::LogNew {
+                output: lhs,
+                minimum: rhs,
+            }
+            | ExprKind::LogEnabled {
+                logger: lhs,
+                level: rhs,
+            }
+            | ExprKind::XmlAttributeName {
+                reader: lhs,
+                index: rhs,
+            }
+            | ExprKind::XmlAttributeValue {
+                reader: lhs,
+                index: rhs,
+            }
+            | ExprKind::CodecBatchName {
+                batch: lhs,
+                index: rhs,
+            }
+            | ExprKind::CodecBatchKind {
+                batch: lhs,
+                index: rhs,
+            }
+            | ExprKind::CodecBatchFind {
+                batch: lhs,
+                name: rhs,
+            }
+            | ExprKind::CodecBatchI64s {
+                batch: lhs,
+                index: rhs,
+            }
+            | ExprKind::CodecBatchF64s {
+                batch: lhs,
+                index: rhs,
+            }
+            | ExprKind::CodecBatchBools {
+                batch: lhs,
+                index: rhs,
+            }
+            | ExprKind::CodecBatchStrs {
+                batch: lhs,
+                index: rhs,
+            }
+            | ExprKind::CodecColumnAt {
+                column: lhs,
+                index: rhs,
+            }
+            | ExprKind::IoCopy {
+                reader: lhs,
+                writer: rhs,
+            }
+            | ExprKind::BufferPut {
+                buffer: lhs,
+                value: rhs,
+                ..
+            }
+            | ExprKind::BufferAppend {
+                buffer: lhs,
+                data: rhs,
+            }
+            | ExprKind::ArrayBuilderPush {
+                builder: lhs,
+                value: rhs,
+                ..
+            }
+            | ExprKind::ArrayBuilderAppend {
+                builder: lhs,
+                data: rhs,
+            }
+            | ExprKind::FsWriteFile {
+                path: lhs,
+                data: rhs,
+                ..
+            }
+            | ExprKind::RenameNoReplace {
+                source: lhs,
+                destination: rhs,
+            }
+            | ExprKind::ReaderOpenBeneath {
+                root: lhs,
+                relative: rhs,
+            }
+            | ExprKind::ReaderOpenBeneathSingleLink {
+                root: lhs,
+                relative: rhs,
+            }
+            | ExprKind::CreateExclusiveBeneath {
+                root: lhs,
+                relative: rhs,
+            }
+            | ExprKind::TcpConnect {
+                host: lhs,
+                port: rhs,
+            }
+            | ExprKind::TcpReadTimeout { conn: lhs, ns: rhs }
+            | ExprKind::TcpWriteTimeout { conn: lhs, ns: rhs }
+            | ExprKind::TcpListen {
+                host: lhs,
+                port: rhs,
+            }
+            | ExprKind::UdpBind {
+                host: lhs,
+                port: rhs,
+            }
+            | ExprKind::UdpRecvFrom {
+                sock: lhs,
+                buffer: rhs,
+            }
+            | ExprKind::PathJoin { a: lhs, b: rhs }
+            | ExprKind::EnvSet {
+                name: lhs,
+                value: rhs,
+            }
+            | ExprKind::ProcessSpawn {
+                cmd: lhs,
+                args: rhs,
+            }
+            | ExprKind::ChildKill {
+                child: lhs,
+                sig: rhs,
+            }
+            | ExprKind::ProcessExec {
+                cmd: lhs,
+                args: rhs,
+            }
+            | ExprKind::ProcessCommand {
+                cmd: lhs,
+                args: rhs,
+            }
+            | ExprKind::CommandCwd {
+                command: lhs,
+                dir: rhs,
+            }
+            | ExprKind::CommandTimeout {
+                command: lhs,
+                ns: rhs,
+            }
+            | ExprKind::CommandMaxCapture {
+                command: lhs,
+                limit: rhs,
+            }
+            | ExprKind::RegexIsMatch {
+                regex: lhs,
+                text: rhs,
+            }
+            | ExprKind::RegexFindAll {
+                regex: lhs,
+                text: rhs,
+            }
+            | ExprKind::RegexSplit {
+                regex: lhs,
+                text: rhs,
+            }
+            | ExprKind::RegexCaptures {
+                regex: lhs,
+                text: rhs,
+            }
+            | ExprKind::RegexGroupIndex {
+                regex: lhs,
+                name: rhs,
+            }
+            | ExprKind::CapturesGroup {
+                caps: lhs,
+                index: rhs,
+            }
+            | ExprKind::CliParse {
+                cmd: lhs,
+                args: rhs,
+            }
+            | ExprKind::CliGetBool {
+                parsed: lhs,
+                name: rhs,
+            }
+            | ExprKind::CliGetI64 {
+                parsed: lhs,
+                name: rhs,
+            }
+            | ExprKind::CliGetF64 {
+                parsed: lhs,
+                name: rhs,
+            }
+            | ExprKind::CliOccurrences {
+                parsed: lhs,
+                name: rhs,
+            }
+            | ExprKind::CliGetStr {
+                parsed: lhs,
+                name: rhs,
+            }
+            | ExprKind::HttpRequest {
+                method: lhs,
+                url: rhs,
+            }
+            | ExprKind::HttpBody {
+                req: lhs,
+                data: rhs,
+            }
+            | ExprKind::HttpRequestTimeout { req: lhs, ns: rhs }
+            | ExprKind::HttpRequestMaxResponseBodyBytes {
+                req: lhs,
+                limit: rhs,
+            }
+            | ExprKind::HttpRespHeader {
+                resp: lhs,
+                name: rhs,
+            }
+            | ExprKind::HttpClientTimeout {
+                client: lhs,
+                ns: rhs,
+            }
+            | ExprKind::HttpClientMaxResponseBodyBytes {
+                client: lhs,
+                limit: rhs,
+            }
+            | ExprKind::HttpServerMaxRequestBodyBytes {
+                server: lhs,
+                limit: rhs,
+            }
+            | ExprKind::HttpClientGet {
+                client: lhs,
+                url: rhs,
+            }
+            | ExprKind::HttpClientRequest {
+                client: lhs,
+                req: rhs,
+                ..
+            }
+            | ExprKind::HttpClientRequestStream {
+                client: lhs,
+                req: rhs,
+            }
+            | ExprKind::HttpReadStreamHeader {
+                stream: lhs,
+                name: rhs,
+            }
+            | ExprKind::HttpReadStreamRead {
+                stream: lhs,
+                buffer: rhs,
+            }
+            | ExprKind::HttpSseStreamNext {
+                stream: lhs,
+                buffer: rhs,
+            }
+            | ExprKind::HttpCtxHeader {
+                headers: lhs,
+                name: rhs,
+            }
+            | ExprKind::HttpHeadersCount {
+                headers: lhs,
+                name: rhs,
+            }
+            | ExprKind::HttpHeadersTokensValid {
+                headers: lhs,
+                name: rhs,
+            }
+            | ExprKind::HttpRbBody { rb: lhs, data: rhs }
+            | ExprKind::HttpRespond { ctx: lhs, rb: rhs }
+            | ExprKind::HttpRespondStream { ctx: lhs, rb: rhs }
+            | ExprKind::HttpRespondUpgrade { ctx: lhs, rb: rhs }
+            | ExprKind::HttpUpgradeWrite {
+                upgrade: lhs,
+                data: rhs,
+            }
+            | ExprKind::HttpUpgradeDeadline {
+                upgrade: lhs,
+                timeout_ns: rhs,
+            }
+            | ExprKind::HttpStreamWriteTimeoutNs { stream: lhs, timeout_ns: rhs }
+            | ExprKind::HttpServerAcceptTimeoutNs { server: lhs, timeout_ns: rhs }
+            | ExprKind::HttpStreamSend {
+                stream: lhs,
+                chunk: rhs,
+                ..
+            }
+            | ExprKind::HttpStreamReject {
+                stream: lhs,
+                rb: rhs,
+            }
+            | ExprKind::CryptoCtEqual { a: lhs, b: rhs }
+    | ExprKind::CryptoDigestUpdate { digest: lhs, data: rhs }
+            | ExprKind::CryptoHmac {
+                key: lhs,
+                data: rhs,
+            } => {
+                work.push((BodyRecord::Expr(lhs), child_depth));
+                work.push((BodyRecord::Expr(rhs), child_depth));
+            }
+            ExprKind::LogLine {
+                logger,
+                level,
+                message,
+                ..
+            } => {
+                work.push((BodyRecord::Expr(message), child_depth));
+                work.push((BodyRecord::Expr(level), child_depth));
+                work.push((BodyRecord::Expr(logger), child_depth));
+            }
+            ExprKind::CodecEncoderPut {
+                encoder,
+                name,
+                values,
+                ..
+            } => {
+                work.push((BodyRecord::Expr(values), child_depth));
+                work.push((BodyRecord::Expr(name), child_depth));
+                work.push((BodyRecord::Expr(encoder), child_depth));
+            }
+            ExprKind::FrameInnerJoin {
+                left,
+                right,
+                max_pairs,
+                ..
+            } => {
+                work.push((BodyRecord::Expr(max_pairs), child_depth));
+                work.push((BodyRecord::Expr(right), child_depth));
+                work.push((BodyRecord::Expr(left), child_depth));
+            }
+            ExprKind::RawPointerLoad { ptr, offset } => {
+                work.push((BodyRecord::Expr(offset), child_depth));
+                work.push((BodyRecord::Expr(ptr), child_depth));
+            }
+            ExprKind::StaticDescriptorView { ptr, .. } => {
+                work.push((BodyRecord::Expr(ptr), child_depth));
+            }
+            ExprKind::MathOp { operands, .. }
+            | ExprKind::Closure {
+                captures: operands, ..
+            }
+            | ExprKind::EnumValue {
+                payload: operands, ..
+            }
+            | ExprKind::Call { args: operands, .. }
+            | ExprKind::HttpTlsClient { args: operands }
+            | ExprKind::FsTree { args: operands, .. }
+            | ExprKind::ProcessLive { args: operands, .. }
+            | ExprKind::StructLit {
+                fields: operands, ..
+            }
+            | ExprKind::Tuple {
+                elems: operands, ..
+            }
+            | ExprKind::ArrayLit {
+                elems: operands, ..
+            }
+            | ExprKind::ConstArray {
+                elems: operands, ..
+            }
+            | ExprKind::ArrayZip {
+                sources: operands, ..
+            }
+            | ExprKind::VecLit {
+                elems: operands, ..
+            } => {
+                work.extend(
+                    operands
+                        .iter()
+                        .map(|operand| (BodyRecord::Expr(operand), child_depth)),
+                );
+            }
+            ExprKind::CallFnValue { callee, args } => {
+                work.push((BodyRecord::Expr(callee), child_depth));
+                work.extend(args.iter().map(|arg| (BodyRecord::Expr(arg), child_depth)));
+            }
+            ExprKind::RawCall {
+                guard,
+                callee,
+                args,
+                ..
+            } => {
+                if let Some(guard) = guard.as_deref() {
+                    work.push((BodyRecord::Expr(guard), child_depth));
+                }
+                work.push((BodyRecord::Expr(callee), child_depth));
+                work.extend(args.iter().map(|arg| (BodyRecord::Expr(arg), child_depth)));
+            }
+            ExprKind::TaskGroup(block)
+            | ExprKind::Block(block)
+            | ExprKind::FloatScope { block, .. }
+            | ExprKind::Arena(block)
+            | ExprKind::NamedArena { block, .. }
+            | ExprKind::Unsafe(block) => {
+                work.push((BodyRecord::Block(block), child_depth));
+            }
+            ExprKind::Loop { body, .. } => {
+                work.push((BodyRecord::Block(body), child_depth));
+            }
+            ExprKind::Match { scrutinee, arms, .. } => {
+                work.push((BodyRecord::Expr(scrutinee), child_depth));
+                work.extend(
+                    arms.iter()
+                        .map(|arm| (BodyRecord::MatchArm { scrutinee, arm }, child_depth)),
+                );
+            }
+            ExprKind::Spawn { closure, .. } => {
+                work.push((BodyRecord::Expr(closure), child_depth));
+            }
+            ExprKind::If { cond, then, els } => {
+                work.push((BodyRecord::Expr(cond), child_depth));
+                work.push((BodyRecord::Block(then), child_depth));
+                work.push((BodyRecord::Block(els), child_depth));
+            }
+            ExprKind::CsvDecode {
+                input,
+                arena,
+                options,
+                ..
+            } => {
+                work.push((BodyRecord::Expr(input), child_depth));
+                work.push((BodyRecord::Expr(arena), child_depth));
+                work.push((BodyRecord::Expr(options), child_depth));
+            }
+            ExprKind::TemplateHtmlWrite { output, value, .. }
+            | ExprKind::TemplateHtmlRaw { output, value, .. } => {
+                work.push((BodyRecord::Expr(output), child_depth));
+                work.push((BodyRecord::Expr(value), child_depth));
+            }
+            ExprKind::TemplateHtmlToString { output, .. } => {
+                work.push((BodyRecord::Expr(output), child_depth));
+            }
+            ExprKind::TupleIndex { recv, .. }
+            | ExprKind::StrTrim { recv, .. }
+            | ExprKind::ArrayToSoa { source: recv, .. }
+            | ExprKind::JsonDecode { input: recv, .. }
+            | ExprKind::JsonOwnedDecode { input: recv, .. }
+            | ExprKind::JsonDecodeArray { input: recv, .. }
+            | ExprKind::StrParseI64 { input: recv }
+            | ExprKind::JsonDecodeScalar { input: recv, .. }
+            | ExprKind::JsonDecodeStructArray { input: recv, .. }
+            | ExprKind::JsonDecodeSoa { input: recv, .. }
+            | ExprKind::JsonDecodeUnion { input: recv, .. }
+            | ExprKind::JsonDoc { input: recv }
+            | ExprKind::JsonDocKind { doc: recv }
+            | ExprKind::JsonDocAsStr { doc: recv }
+            | ExprKind::JsonDocAsScalar { doc: recv, .. }
+            | ExprKind::JsonDocLen { doc: recv }
+            | ExprKind::JsonDocCollect { doc: recv, .. }
+            | ExprKind::JsonScan { input: recv, .. }
+            | ExprKind::FsReadFile { path: recv }
+            | ExprKind::FsCreatePrivateTempDir { prefix: recv }
+            | ExprKind::ReaderOpen { path: recv, .. }
+            | ExprKind::WriterCreate { path: recv }
+            | ExprKind::CreateExclusive { path: recv }
+            | ExprKind::ReaderBuffered { reader: recv }
+            | ExprKind::BytesAsStr { bytes: recv }
+            | ExprKind::WriterFlush { writer: recv } | ExprKind::WriterSync { writer: recv }
+            | ExprKind::LogFlush { logger: recv }
+            | ExprKind::XmlParse { input: recv }
+            | ExprKind::XmlNext { reader: recv }
+            | ExprKind::XmlName { reader: recv }
+            | ExprKind::XmlAttributeCount { reader: recv }
+            | ExprKind::XmlText { reader: recv }
+            | ExprKind::CodecOpen { input: recv }
+            | ExprKind::CodecBatchRows { batch: recv }
+            | ExprKind::CodecBatchColumns { batch: recv }
+            | ExprKind::CodecColumnLen { column: recv }
+            | ExprKind::CodecEncoderNew { rows: recv }
+            | ExprKind::CodecEncoderFinish { encoder: recv }
+    | ExprKind::CryptoDigestFinish { digest: recv }
+            | ExprKind::FileCreateRw { path: recv }
+            | ExprKind::FileOpenRw { path: recv }
+            | ExprKind::FileOpenRo { path: recv, .. } | ExprKind::FileCreateRwExclusive { path: recv }
+            | ExprKind::FileLen { file: recv } | ExprKind::FileSync { file: recv }
+            | ExprKind::BufferBytes { buffer: recv }
+            | ExprKind::BuilderBytes { builder: recv }
+            | ExprKind::StrBytes { inner: recv }
+            | ExprKind::BytesView { bytes: recv, .. }
+            | ExprKind::BitsetReduce { view: recv, .. }
+            | ExprKind::SliceAsBytes { slice: recv, .. }
+            | ExprKind::BufferLen { buffer: recv } | ExprKind::BufferCapacity { buffer: recv } | ExprKind::BuilderLen { builder: recv } | ExprKind::ArrayBuilderLen { builder: recv }
+            | ExprKind::FsExists { path: recv }
+            | ExprKind::FsRemove { path: recv }
+            | ExprKind::FsCreateDir { path: recv }
+            | ExprKind::FsIsDir { path: recv }
+            | ExprKind::FsRemoveEmptyDir { path: recv }
+            | ExprKind::FsReadDir { path: recv }
+            | ExprKind::DnsResolve { host: recv }
+            | ExprKind::ConnReader { conn: recv }
+            | ExprKind::ConnWriter { conn: recv }
+            | ExprKind::SocketLocalAddr { socket: recv }
+            | ExprKind::TcpAccept { listener: recv }
+            | ExprKind::UnixSocket { input: recv, .. }
+            | ExprKind::FsReadFileView { path: recv }
+            | ExprKind::FsReadBytesView { path: recv }
+            | ExprKind::PathComponent { path: recv, .. }
+            | ExprKind::PathNormalize { path: recv }
+            | ExprKind::EnvGet { name: recv }
+            | ExprKind::TimeSleep { ns: recv }
+            | ExprKind::ProcessExit { code: recv }
+            | ExprKind::ChildWait { child: recv }
+            | ExprKind::CommandEnvClear { command: recv }
+            | ExprKind::CommandRun { command: recv }
+            | ExprKind::CommandRunBytes { command: recv }
+            | ExprKind::RunOutputStdout { out: recv }
+            | ExprKind::RunOutputStderr { out: recv }
+            | ExprKind::RunBytesStdout { out: recv }
+            | ExprKind::RunBytesStderr { out: recv }
+            | ExprKind::EncodingEncode { data: recv, .. }
+            | ExprKind::TimeFormat { ns: recv, .. }
+            | ExprKind::TimeParse { input: recv, .. }
+            | ExprKind::UnicodeNfc { input: recv }
+            | ExprKind::EncodingDecode { input: recv, .. }
+            | ExprKind::Utf8Valid { data: recv }
+            | ExprKind::RandSeedWith { seed: recv }
+            | ExprKind::RandNext { rng: recv }
+            | ExprKind::RegexCompile { pattern: recv }
+            | ExprKind::RegexGroupCount { regex: recv }
+            | ExprKind::CliCommand { name: recv }
+            | ExprKind::CliUsage { cmd: recv }
+            | ExprKind::HttpParse { data: recv }
+            | ExprKind::HttpRespStatus { resp: recv }
+            | ExprKind::HttpRespBody { resp: recv }
+            | ExprKind::HttpReadStreamStatus { stream: recv, .. }
+            | ExprKind::HttpReadStreamSse { stream: recv }
+            | ExprKind::HttpSseStreamLastEventId { stream: recv }
+            | ExprKind::HttpSseStreamRetryMs { stream: recv }
+            | ExprKind::HttpAccept { server: recv }
+            | ExprKind::HttpCtxMethod { ctx: recv }
+            | ExprKind::HttpCtxPath { ctx: recv }
+            | ExprKind::HttpCtxView { ctx: recv }
+            | ExprKind::HttpCtxHeaders { ctx: recv }
+            | ExprKind::HttpCtxBody { ctx: recv }
+            | ExprKind::HttpResponseBuilder { status: recv }
+            | ExprKind::HttpStreamFinish { stream: recv }
+            | ExprKind::CryptoRandom { out: recv }
+            | ExprKind::CryptoHash { data: recv, .. } => {
+                work.push((BodyRecord::Expr(recv), child_depth));
+            }
+            ExprKind::ElseUnwrap { opt, fallback } => {
+                work.push((BodyRecord::Expr(opt), child_depth));
+                work.push((BodyRecord::Expr(fallback), child_depth));
+            }
+            ExprKind::RawStore { ptr, offset, value }
+            | ExprKind::Select {
+                mask: ptr,
+                a: offset,
+                b: value,
+            }
+            | ExprKind::VecStore {
+                dst: ptr,
+                index: offset,
+                value,
+                ..
+            }
+            | ExprKind::RegexReplace {
+                regex: ptr,
+                text: offset,
+                repl: value,
+                ..
+            }
+            | ExprKind::HttpHeader {
+                req: ptr,
+                name: offset,
+                value,
+            }
+            | ExprKind::HttpClientPost {
+                client: ptr,
+                url: offset,
+                body: value,
+            }
+            | ExprKind::HttpRbHeader {
+                rb: ptr,
+                name: offset,
+                value,
+            }
+            | ExprKind::HttpHeadersContainsToken {
+                headers: ptr,
+                name: offset,
+                token: value,
+                ..
+            }
+            | ExprKind::HttpRespondTimeoutNs { ctx: ptr, rb: offset, timeout_ns: value }
+            | ExprKind::HttpUpgradeReadExact {
+                upgrade: ptr,
+                out: offset,
+                count: value,
+            } => {
+                work.push((BodyRecord::Expr(ptr), child_depth));
+                work.push((BodyRecord::Expr(offset), child_depth));
+                work.push((BodyRecord::Expr(value), child_depth));
+            }
+            ExprKind::CompressStream { reader, writer, numeric, dictionary, .. } => {
+                for input in [reader, writer, numeric] { work.push((BodyRecord::Expr(input), child_depth)); }
+                if let Some(value) = dictionary { work.push((BodyRecord::Expr(value), child_depth)); }
+            }
+            ExprKind::Compress { data, level, dictionary, .. }
+            | ExprKind::Decompress { data, max_bytes: level, dictionary, .. } => {
+                work.push((BodyRecord::Expr(data), child_depth));
+                work.push((BodyRecord::Expr(level), child_depth));
+                if let Some(value) = dictionary { work.push((BodyRecord::Expr(value), child_depth)); }
+            }
+            ExprKind::ArrayBuilderNew { region, capacity, .. } => {
+                if let Some(region) = region {
+                    work.push((BodyRecord::Expr(region), child_depth));
+                }
+                work.push((BodyRecord::Expr(capacity), child_depth));
+            }
+            ExprKind::BufferNew { capacity, fill, alignment, pages } | ExprKind::BufferTryNew { capacity, fill, alignment, pages } => {
+                work.push((BodyRecord::Expr(capacity), child_depth));
+                if let Some(value) = fill { work.push((BodyRecord::Expr(value), child_depth)); }
+                work.push((BodyRecord::Expr(alignment), child_depth));
+                work.push((BodyRecord::Expr(pages), child_depth));
+            }
+            ExprKind::BuilderNew { capacity } => {
+                if let Some(value) = capacity.as_deref() {
+                    work.push((BodyRecord::Expr(value), child_depth));
+                }
+            }
+            ExprKind::RegexFind { regex, text, start } => {
+                work.push((BodyRecord::Expr(regex), child_depth));
+                work.push((BodyRecord::Expr(text), child_depth));
+                if let Some(start) = start.as_deref() {
+                    work.push((BodyRecord::Expr(start), child_depth));
+                }
+            }
+            ExprKind::CliFlag {
+                cmd, name, default, ..
+            } => {
+                work.push((BodyRecord::Expr(cmd), child_depth));
+                work.push((BodyRecord::Expr(name), child_depth));
+                if let Some(default) = default.as_deref() {
+                    work.push((BodyRecord::Expr(default), child_depth));
+                }
+            }
+            ExprKind::SliceRange { recv, start, end, .. } => {
+                work.push((BodyRecord::Expr(recv), child_depth));
+                if let Some(start) = start.as_deref() {
+                    work.push((BodyRecord::Expr(start), child_depth));
+                }
+                if let Some(end) = end.as_deref() {
+                    work.push((BodyRecord::Expr(end), child_depth));
+                }
+            }
+            ExprKind::VecSumWhere { vec, mask, .. } => {
+                work.push((BodyRecord::Expr(vec), child_depth));
+                work.push((BodyRecord::Expr(mask), child_depth));
+            }
+            ExprKind::VecDot { a, b, .. } => {
+                work.push((BodyRecord::Expr(a), child_depth));
+                work.push((BodyRecord::Expr(b), child_depth));
+            }
+            ExprKind::VecMinMax { vec, .. } | ExprKind::VecSum { vec, .. } => {
+                work.push((BodyRecord::Expr(vec), child_depth));
+            }
+            ExprKind::VecLoad { src, index, .. } => {
+                work.push((BodyRecord::Expr(src), child_depth));
+                work.push((BodyRecord::Expr(index), child_depth));
+            }
+            ExprKind::ArraySum { source, stages, .. }
+            | ExprKind::ArrayCount { source, stages }
+            | ExprKind::ArrayMinMax { source, stages, .. }
+            | ExprKind::ArraySort { source, stages, .. }
+            | ExprKind::ArrayToArray { source, stages, .. } => {
+                work.push((BodyRecord::Expr(source), child_depth));
+                work.extend(
+                    stages
+                        .iter()
+                        .map(|stage| (BodyRecord::Stage(stage), child_depth)),
+                );
+            }
+            ExprKind::ArrayAnyAll {
+                source,
+                stages,
+                captures,
+                ..
+            }
+            | ExprKind::ArraySortBy {
+                source,
+                stages,
+                captures,
+                ..
+            }
+            | ExprKind::ArraySortCmp { source, stages, captures, .. }
+            | ExprKind::ArrayPartition {
+                source,
+                stages,
+                captures,
+                ..
+            }
+            | ExprKind::ArrayParMap {
+                source,
+                stages,
+                captures,
+                ..
+            } => {
+                work.push((BodyRecord::Expr(source), child_depth));
+                work.extend(
+                    stages
+                        .iter()
+                        .map(|stage| (BodyRecord::Stage(stage), child_depth)),
+                );
+                work.extend(
+                    captures
+                        .iter()
+                        .map(|capture| (BodyRecord::Expr(capture), child_depth)),
+                );
+            }
+            ExprKind::ArrayReduce {
+                source,
+                stages,
+                captures,
+                init,
+                ..
+            }
+            | ExprKind::ArrayScan {
+                source,
+                stages,
+                captures,
+                init,
+                ..
+            } => {
+                work.push((BodyRecord::Expr(source), child_depth));
+                work.extend(
+                    stages
+                        .iter()
+                        .map(|stage| (BodyRecord::Stage(stage), child_depth)),
+                );
+                work.extend(
+                    captures
+                        .iter()
+                        .map(|capture| (BodyRecord::Expr(capture), child_depth)),
+                );
+                work.push((BodyRecord::Expr(init), child_depth));
+            }
+            ExprKind::ArrayMapInto {
+                source,
+                stages,
+                dst,
+                ..
+            } => {
+                work.push((BodyRecord::Expr(source), child_depth));
+                work.extend(
+                    stages
+                        .iter()
+                        .map(|stage| (BodyRecord::Stage(stage), child_depth)),
+                );
+                work.push((BodyRecord::Expr(dst), child_depth));
+            }
+            ExprKind::Template(parts) => {
+                work.extend(
+                    parts
+                        .iter()
+                        .map(|part| (BodyRecord::TemplatePart(part), child_depth)),
+                );
+            }
+            ExprKind::JsonEncode { plan, max_bytes, options, .. } => {
+                if let crate::hir::JsonEncodePlan::Pieces(parts) = plan {
+                    work.extend(parts.iter().map(|part| (BodyRecord::TemplatePart(part), child_depth)));
+                }
+                for argument in max_bytes.iter().chain(options.iter()) {
+                    work.push((BodyRecord::Expr(argument), child_depth));
+                }
+            }
+            ExprKind::FileReadAt { file, offset, destination } => {
+                for child in [file, offset, destination] { work.push((BodyRecord::Expr(child), child_depth)); }
+            }
+            ExprKind::FilePreadInto { file, buffer, destination_offset, length, offset } => {
+                for child in [file, buffer, destination_offset, length, offset] {
+                    work.push((BodyRecord::Expr(child), child_depth));
+                }
+            }
+            ExprKind::FilePread {
+                file,
+                buffer,
+                offset,
+            }
+            | ExprKind::FilePwrite {
+                file,
+                data: buffer,
+                offset,
+            } => {
+                work.push((BodyRecord::Expr(file), child_depth));
+                work.push((BodyRecord::Expr(buffer), child_depth));
+                work.push((BodyRecord::Expr(offset), child_depth));
+            }
+            ExprKind::BytesRead { bytes, offset, .. } => {
+                work.push((BodyRecord::Expr(bytes), child_depth));
+                work.push((BodyRecord::Expr(offset), child_depth));
+            }
+            ExprKind::BytesSet { bytes, offset, value, .. } => {
+                work.push((BodyRecord::Expr(bytes), child_depth));
+                work.push((BodyRecord::Expr(offset), child_depth));
+                work.push((BodyRecord::Expr(value), child_depth));
+            }
+            ExprKind::BytesFill { bytes, value, .. } => {
+                work.push((BodyRecord::Expr(bytes), child_depth));
+                work.push((BodyRecord::Expr(value), child_depth));
+            }
+            ExprKind::BufferAppendFilled { buffer, length, value } => {
+                work.push((BodyRecord::Expr(buffer), child_depth));
+                work.push((BodyRecord::Expr(length), child_depth));
+                work.push((BodyRecord::Expr(value), child_depth));
+            }
+            ExprKind::BytesCopyFrom { dst, src } => {
+                work.push((BodyRecord::Expr(dst), child_depth));
+                work.push((BodyRecord::Expr(src), child_depth));
+            }
+            ExprKind::UdpSendTo {
+                sock,
+                data,
+                host,
+                port,
+            } => {
+                work.push((BodyRecord::Expr(sock), child_depth));
+                work.push((BodyRecord::Expr(data), child_depth));
+                work.push((BodyRecord::Expr(host), child_depth));
+                work.push((BodyRecord::Expr(port), child_depth));
+            }
+            ExprKind::CommandEnv {
+                command,
+                name,
+                value,
+            } => {
+                work.push((BodyRecord::Expr(command), child_depth));
+                work.push((BodyRecord::Expr(name), child_depth));
+                work.push((BodyRecord::Expr(value), child_depth));
+            }
+            ExprKind::RandRange { rng, lo, hi } => {
+                work.push((BodyRecord::Expr(rng), child_depth));
+                work.push((BodyRecord::Expr(lo), child_depth));
+                work.push((BodyRecord::Expr(hi), child_depth));
+            }
+            ExprKind::RandShuffle { rng, xs, .. } => {
+                work.push((BodyRecord::Expr(rng), child_depth));
+                work.push((BodyRecord::Expr(xs), child_depth));
+            }
+            ExprKind::RandSample { rng, xs, k, .. } => {
+                work.push((BodyRecord::Expr(rng), child_depth));
+                work.push((BodyRecord::Expr(xs), child_depth));
+                work.push((BodyRecord::Expr(k), child_depth));
+            }
+            ExprKind::HttpGetMany {
+                client,
+                urls,
+                max_concurrency,
+            } => {
+                work.push((BodyRecord::Expr(client), child_depth));
+                work.push((BodyRecord::Expr(urls), child_depth));
+                work.push((BodyRecord::Expr(max_concurrency), child_depth));
+            }
+            ExprKind::HttpServe { host, port, .. } => {
+                work.push((BodyRecord::Expr(host), child_depth));
+                work.push((BodyRecord::Expr(port), child_depth));
+            }
+            ExprKind::CryptoHkdf {
+                salt,
+                ikm,
+                info,
+                len,
+            } => {
+                work.push((BodyRecord::Expr(salt), child_depth));
+                work.push((BodyRecord::Expr(ikm), child_depth));
+                work.push((BodyRecord::Expr(info), child_depth));
+                work.push((BodyRecord::Expr(len), child_depth));
+            }
+            ExprKind::CryptoAead {
+                key,
+                nonce,
+                input,
+                aad,
+                ..
+            } => {
+                work.push((BodyRecord::Expr(key), child_depth));
+                work.push((BodyRecord::Expr(nonce), child_depth));
+                work.push((BodyRecord::Expr(input), child_depth));
+                work.push((BodyRecord::Expr(aad), child_depth));
+            }
+            ExprKind::CryptoArgon2 {
+                password,
+                salt,
+                params,
+            } => {
+                work.push((BodyRecord::Expr(password), child_depth));
+                work.push((BodyRecord::Expr(salt), child_depth));
+                work.push((BodyRecord::Expr(params), child_depth));
+            }
+            ExprKind::CryptoPrivateKeyFromPem { pem, .. }
+            | ExprKind::CryptoPublicKeyFromPem { pem, .. } => {
+                work.push((BodyRecord::Expr(pem), child_depth));
+            }
+            ExprKind::CryptoPublicKeyFromJwk { first, second, .. } => {
+                work.push((BodyRecord::Expr(first), child_depth));
+                if let Some(second) = second {
+                    work.push((BodyRecord::Expr(second), child_depth));
+                }
+            }
+            ExprKind::CryptoSign { key, message, .. } => {
+                work.push((BodyRecord::Expr(key), child_depth));
+                work.push((BodyRecord::Expr(message), child_depth));
+            }
+            ExprKind::CryptoVerify { key, message, signature, .. } => {
+                work.push((BodyRecord::Expr(key), child_depth));
+                work.push((BodyRecord::Expr(message), child_depth));
+                work.push((BodyRecord::Expr(signature), child_depth));
+            }
+            ExprKind::ResourceFromRaw { raw, parent, .. } => {
+                work.push((BodyRecord::Expr(raw), child_depth));
+                if let Some(parent) = parent {
+                    work.push((BodyRecord::Expr(parent), child_depth));
+                }
+            }
+            ExprKind::ResourceViewFromRaw {
+                owner, ptr, len, ..
+            } => {
+                work.push((BodyRecord::Expr(owner), child_depth));
+                work.push((BodyRecord::Expr(ptr), child_depth));
+                work.push((BodyRecord::Expr(len), child_depth));
+            }
+        },
+        BodyRecord::BlockExit { .. }
+        | BodyRecord::StmtExit { .. }
+        | BodyRecord::ExprExit { .. }
+        | BodyRecord::MatchArmExit { .. }
+        | BodyRecord::StageExit { .. }
+        | BodyRecord::TemplatePartExit { .. } => {}
+    }
 }
 
 fn walk_body_records<'a>(
@@ -169,7 +1346,6 @@ fn walk_body_records<'a>(
     mut events: Option<&mut Vec<BodyEvent<'a>>>,
     mut clone_events: Option<&mut Vec<CloneEvent<'a>>>,
     reachable_only: bool,
-    stop_below_expression: Option<&'a Expr>,
 ) -> bool {
     let mut work = vec![(root, 1usize)];
     let mut next_clone_id = 1usize;
@@ -257,1137 +1433,9 @@ fn walk_body_records<'a>(
                 | BodyRecord::TemplatePartExit { .. } => {}
             }
         }
-        if let (Some(root_expression), BodyRecord::Expr(expression)) =
-            (stop_below_expression, record)
-            && !std::ptr::eq(root_expression, expression)
-        {
-            if let Some(events) = events.as_mut() {
-                events.push(BodyEvent::ExprExit {
-                    expression,
-                    children_completed: true,
-                });
-            }
-            if let Some(clone_events) = clone_events.as_mut() {
-                clone_events.push(CloneEvent::RecordExit { id: clone_id });
-            }
-            continue;
-        }
         let child_depth = depth + 1;
         let child_start = work.len();
-        match record {
-            BodyRecord::Block(block) => {
-                work.extend(
-                    block
-                        .stmts
-                        .iter()
-                        .map(|stmt| (BodyRecord::Stmt(stmt), child_depth)),
-                );
-                if let Some(value) = block.value.as_deref() {
-                    work.push((BodyRecord::Expr(value), child_depth));
-                }
-            }
-            BodyRecord::Stmt(stmt) => match stmt {
-                Stmt::Let { init, .. } | Stmt::LetTuple { init, .. } => {
-                    work.push((BodyRecord::Expr(init), child_depth));
-                }
-                Stmt::Assign { value, .. }
-                | Stmt::AssignVecLane { value, .. }
-                | Stmt::AssignField { value, .. } => {
-                    work.push((BodyRecord::Expr(value), child_depth));
-                }
-                Stmt::AssignIndex { index, value, .. }
-                | Stmt::AssignElemField { index, value, .. }
-                | Stmt::AssignElem { index, value, .. } => {
-                    work.push((BodyRecord::Expr(index), child_depth));
-                    work.push((BodyRecord::Expr(value), child_depth));
-                }
-                Stmt::Return(value) | Stmt::Break { value, .. } => {
-                    if let Some(value) = value.as_ref() {
-                        work.push((BodyRecord::Expr(value), child_depth));
-                    }
-                }
-                Stmt::TestAssert { condition, .. } | Stmt::Expr(condition) => {
-                    work.push((BodyRecord::Expr(condition), child_depth));
-                }
-            },
-            BodyRecord::MatchArm { arm, .. } => {
-                work.push((BodyRecord::Expr(&arm.body), child_depth));
-            }
-            BodyRecord::Stage(stage) => match &stage.kind {
-                StageKind::Map { captures, .. } | StageKind::Where { captures, .. } => {
-                    work.extend(
-                        captures
-                            .iter()
-                            .map(|capture| (BodyRecord::Expr(capture), child_depth)),
-                    );
-                }
-                StageKind::WhereStrContains { needle } => {
-                    work.push((BodyRecord::Expr(needle), child_depth));
-                }
-                StageKind::WhereField { .. } | StageKind::Project { .. } => {}
-            },
-            BodyRecord::TemplatePart(part) => match part {
-                TemplatePart::Hole(expr) | TemplatePart::JsonStr(expr) | TemplatePart::JsonDoc(expr) => {
-                    work.push((BodyRecord::Expr(expr), child_depth));
-                }
-                TemplatePart::OptionField { access, .. }
-                | TemplatePart::OptionStructField { access, .. }
-                | TemplatePart::StructArrayField { access, .. }
-                | TemplatePart::ScalarArrayField { access, .. }
-                | TemplatePart::UnionValue { access, .. } => {
-                    work.push((BodyRecord::Expr(access), child_depth));
-                }
-                TemplatePart::Text(_) | TemplatePart::PopComma => {}
-            },
-            BodyRecord::Expr(expr) => match &expr.kind {
-                ExprKind::Unit
-                | ExprKind::Int(_)
-                | ExprKind::Float(_)
-                | ExprKind::Char(_)
-                | ExprKind::Str(_)
-                | ExprKind::Bool(_)
-                | ExprKind::Local(_)
-                | ExprKind::FnValue(_)
-                | ExprKind::SqliteCallbackDescriptor { .. }
-                | ExprKind::Wait
-                | ExprKind::Field { .. }
-                | ExprKind::SoaColumn { .. }
-                | ExprKind::IndexField { .. }
-                | ExprKind::OptionNone
-                | ExprKind::ArrayGroupAgg { .. }
-                | ExprKind::ArrayGroupAggMulti { .. }
-                | ExprKind::ArrayDictEncode { .. }
-                | ExprKind::ReaderStdin
-                | ExprKind::WriterStd { .. }
-                | ExprKind::TimeNow
-                | ExprKind::TimeInstant
-                | ExprKind::OsHost
-        | ExprKind::OsIdentity
-        | ExprKind::OsMemory { .. }
-                | ExprKind::ProcessCpuCount
-                | ExprKind::ProcessAbort
-                | ExprKind::RandSeed
-        | ExprKind::CryptoDigestNew
-                | ExprKind::RawNull
-                | ExprKind::HttpClient
-                | ExprKind::TemplateHtmlNew { .. } => {}
-                ExprKind::Unary { expr, .. }
-                | ExprKind::Cast(expr)
-                | ExprKind::TaskGet(expr)
-                | ExprKind::OptionSome(expr)
-                | ExprKind::ResultOk(expr)
-                | ExprKind::ResultErr(expr)
-                | ExprKind::Try(expr)
-                | ExprKind::RawAlloc(expr) | ExprKind::RawTryAlloc(expr)
-                | ExprKind::RawFree(expr)
-                | ExprKind::RawIsNull(expr)
-                | ExprKind::ResourceBorrow { owner: expr, .. }
-                | ExprKind::ResourceRaw {
-                    reference: expr, ..
-                }
-                | ExprKind::ResourceIntoRaw { owner: expr, .. }
-                | ExprKind::HeapNew(expr)
-                | ExprKind::BoxGet(expr)
-                | ExprKind::BoxClone(expr)
-                | ExprKind::StrClone(expr)
-                | ExprKind::StrBorrow(expr)
-                | ExprKind::BuilderToString(expr)
-                | ExprKind::ArrayToSlice(expr)
-                | ExprKind::Len(expr)
-                | ExprKind::BorrowedIndex { index: expr, .. }
-                | ExprKind::ArrayBuilderBuild(expr) => {
-                    work.push((BodyRecord::Expr(expr), child_depth));
-                }
-                ExprKind::HttpCtxUpgradeReady { ctx: expr }
-                | ExprKind::HttpCtxPeerEof { ctx: expr }
-                | ExprKind::HttpUpgradeShutdown { upgrade: expr } => {
-                    work.push((BodyRecord::Expr(expr), child_depth));
-                }
-                ExprKind::CloneIn { value, region } => {
-                    work.push((BodyRecord::Expr(value), child_depth));
-                    work.push((BodyRecord::Expr(region), child_depth));
-                }
-                ExprKind::Binary { lhs, rhs, .. }
-                | ExprKind::IntArith { lhs, rhs, .. }
-                | ExprKind::ResultMapErr {
-                    result: lhs,
-                    f: rhs,
-                }
-                | ExprKind::RawLoad {
-                    ptr: lhs,
-                    offset: rhs,
-                    ..
-                }
-                | ExprKind::RawOffset {
-                    ptr: lhs,
-                    offset: rhs,
-                }
-                | ExprKind::StrSplit { source: lhs, separator: rhs }
-                | ExprKind::StrCharBoundary { receiver: lhs, index: rhs }
-                | ExprKind::ArrayTruncate { receiver: lhs, new_len: rhs, .. }
-                | ExprKind::StrPredicate {
-                    haystack: lhs,
-                    needle: rhs,
-                    ..
-                }
-                | ExprKind::BuilderWrite {
-                    builder: lhs,
-                    arg: rhs,
-                    ..
-                }
-                | ExprKind::ArrayDot { a: lhs, b: rhs, .. }
-                | ExprKind::ArrayChunks {
-                    source: lhs,
-                    n: rhs,
-                    ..
-                }
-                | ExprKind::Index {
-                    recv: lhs,
-                    index: rhs,
-                }
-                | ExprKind::ElemField {
-                    recv: lhs,
-                    index: rhs,
-                    ..
-                }
-                | ExprKind::JsonDocGet { doc: lhs, key: rhs }
-                | ExprKind::JsonDocAt {
-                    doc: lhs,
-                    index: rhs,
-                }
-                | ExprKind::JsonDocKey {
-                    doc: lhs,
-                    index: rhs,
-                }
-                | ExprKind::ReaderRead {
-                    reader: lhs,
-                    buffer: rhs,
-                }
-                | ExprKind::ReaderReadLine {
-                    reader: lhs,
-                    buffer: rhs,
-                }
-                | ExprKind::WriterWrite {
-                    writer: lhs,
-                    arg: rhs,
-                    ..
-                }
-                | ExprKind::LogNew {
-                    output: lhs,
-                    minimum: rhs,
-                }
-                | ExprKind::LogEnabled {
-                    logger: lhs,
-                    level: rhs,
-                }
-                | ExprKind::XmlAttributeName {
-                    reader: lhs,
-                    index: rhs,
-                }
-                | ExprKind::XmlAttributeValue {
-                    reader: lhs,
-                    index: rhs,
-                }
-                | ExprKind::CodecBatchName {
-                    batch: lhs,
-                    index: rhs,
-                }
-                | ExprKind::CodecBatchKind {
-                    batch: lhs,
-                    index: rhs,
-                }
-                | ExprKind::CodecBatchFind {
-                    batch: lhs,
-                    name: rhs,
-                }
-                | ExprKind::CodecBatchI64s {
-                    batch: lhs,
-                    index: rhs,
-                }
-                | ExprKind::CodecBatchF64s {
-                    batch: lhs,
-                    index: rhs,
-                }
-                | ExprKind::CodecBatchBools {
-                    batch: lhs,
-                    index: rhs,
-                }
-                | ExprKind::CodecBatchStrs {
-                    batch: lhs,
-                    index: rhs,
-                }
-                | ExprKind::CodecColumnAt {
-                    column: lhs,
-                    index: rhs,
-                }
-                | ExprKind::IoCopy {
-                    reader: lhs,
-                    writer: rhs,
-                }
-                | ExprKind::BufferPut {
-                    buffer: lhs,
-                    value: rhs,
-                    ..
-                }
-                | ExprKind::BufferAppend {
-                    buffer: lhs,
-                    data: rhs,
-                }
-                | ExprKind::ArrayBuilderPush {
-                    builder: lhs,
-                    value: rhs,
-                    ..
-                }
-                | ExprKind::ArrayBuilderAppend {
-                    builder: lhs,
-                    data: rhs,
-                }
-                | ExprKind::FsWriteFile {
-                    path: lhs,
-                    data: rhs,
-                    ..
-                }
-                | ExprKind::RenameNoReplace {
-                    source: lhs,
-                    destination: rhs,
-                }
-                | ExprKind::ReaderOpenBeneath {
-                    root: lhs,
-                    relative: rhs,
-                }
-                | ExprKind::ReaderOpenBeneathSingleLink {
-                    root: lhs,
-                    relative: rhs,
-                }
-                | ExprKind::CreateExclusiveBeneath {
-                    root: lhs,
-                    relative: rhs,
-                }
-                | ExprKind::TcpConnect {
-                    host: lhs,
-                    port: rhs,
-                }
-                | ExprKind::TcpReadTimeout { conn: lhs, ns: rhs }
-                | ExprKind::TcpWriteTimeout { conn: lhs, ns: rhs }
-                | ExprKind::TcpListen {
-                    host: lhs,
-                    port: rhs,
-                }
-                | ExprKind::UdpBind {
-                    host: lhs,
-                    port: rhs,
-                }
-                | ExprKind::UdpRecvFrom {
-                    sock: lhs,
-                    buffer: rhs,
-                }
-                | ExprKind::PathJoin { a: lhs, b: rhs }
-                | ExprKind::EnvSet {
-                    name: lhs,
-                    value: rhs,
-                }
-                | ExprKind::ProcessSpawn {
-                    cmd: lhs,
-                    args: rhs,
-                }
-                | ExprKind::ChildKill {
-                    child: lhs,
-                    sig: rhs,
-                }
-                | ExprKind::ProcessExec {
-                    cmd: lhs,
-                    args: rhs,
-                }
-                | ExprKind::ProcessCommand {
-                    cmd: lhs,
-                    args: rhs,
-                }
-                | ExprKind::CommandCwd {
-                    command: lhs,
-                    dir: rhs,
-                }
-                | ExprKind::CommandTimeout {
-                    command: lhs,
-                    ns: rhs,
-                }
-                | ExprKind::CommandMaxCapture {
-                    command: lhs,
-                    limit: rhs,
-                }
-                | ExprKind::RegexIsMatch {
-                    regex: lhs,
-                    text: rhs,
-                }
-                | ExprKind::RegexFindAll {
-                    regex: lhs,
-                    text: rhs,
-                }
-                | ExprKind::RegexSplit {
-                    regex: lhs,
-                    text: rhs,
-                }
-                | ExprKind::RegexCaptures {
-                    regex: lhs,
-                    text: rhs,
-                }
-                | ExprKind::RegexGroupIndex {
-                    regex: lhs,
-                    name: rhs,
-                }
-                | ExprKind::CapturesGroup {
-                    caps: lhs,
-                    index: rhs,
-                }
-                | ExprKind::CliParse {
-                    cmd: lhs,
-                    args: rhs,
-                }
-                | ExprKind::CliGetBool {
-                    parsed: lhs,
-                    name: rhs,
-                }
-                | ExprKind::CliGetI64 {
-                    parsed: lhs,
-                    name: rhs,
-                }
-                | ExprKind::CliGetF64 {
-                    parsed: lhs,
-                    name: rhs,
-                }
-                | ExprKind::CliOccurrences {
-                    parsed: lhs,
-                    name: rhs,
-                }
-                | ExprKind::CliGetStr {
-                    parsed: lhs,
-                    name: rhs,
-                }
-                | ExprKind::HttpRequest {
-                    method: lhs,
-                    url: rhs,
-                }
-                | ExprKind::HttpBody {
-                    req: lhs,
-                    data: rhs,
-                }
-                | ExprKind::HttpRequestTimeout { req: lhs, ns: rhs }
-                | ExprKind::HttpRequestMaxResponseBodyBytes {
-                    req: lhs,
-                    limit: rhs,
-                }
-                | ExprKind::HttpRespHeader {
-                    resp: lhs,
-                    name: rhs,
-                }
-                | ExprKind::HttpClientTimeout {
-                    client: lhs,
-                    ns: rhs,
-                }
-                | ExprKind::HttpClientMaxResponseBodyBytes {
-                    client: lhs,
-                    limit: rhs,
-                }
-                | ExprKind::HttpServerMaxRequestBodyBytes {
-                    server: lhs,
-                    limit: rhs,
-                }
-                | ExprKind::HttpClientGet {
-                    client: lhs,
-                    url: rhs,
-                }
-                | ExprKind::HttpClientRequest {
-                    client: lhs,
-                    req: rhs,
-                    ..
-                }
-                | ExprKind::HttpClientRequestStream {
-                    client: lhs,
-                    req: rhs,
-                }
-                | ExprKind::HttpReadStreamHeader {
-                    stream: lhs,
-                    name: rhs,
-                }
-                | ExprKind::HttpReadStreamRead {
-                    stream: lhs,
-                    buffer: rhs,
-                }
-                | ExprKind::HttpSseStreamNext {
-                    stream: lhs,
-                    buffer: rhs,
-                }
-                | ExprKind::HttpCtxHeader {
-                    headers: lhs,
-                    name: rhs,
-                }
-                | ExprKind::HttpHeadersCount {
-                    headers: lhs,
-                    name: rhs,
-                }
-                | ExprKind::HttpHeadersTokensValid {
-                    headers: lhs,
-                    name: rhs,
-                }
-                | ExprKind::HttpRbBody { rb: lhs, data: rhs }
-                | ExprKind::HttpRespond { ctx: lhs, rb: rhs }
-                | ExprKind::HttpRespondStream { ctx: lhs, rb: rhs }
-                | ExprKind::HttpRespondUpgrade { ctx: lhs, rb: rhs }
-                | ExprKind::HttpUpgradeWrite {
-                    upgrade: lhs,
-                    data: rhs,
-                }
-                | ExprKind::HttpUpgradeDeadline {
-                    upgrade: lhs,
-                    timeout_ns: rhs,
-                }
-                | ExprKind::HttpStreamWriteTimeoutNs { stream: lhs, timeout_ns: rhs }
-                | ExprKind::HttpServerAcceptTimeoutNs { server: lhs, timeout_ns: rhs }
-                | ExprKind::HttpStreamSend {
-                    stream: lhs,
-                    chunk: rhs,
-                    ..
-                }
-                | ExprKind::HttpStreamReject {
-                    stream: lhs,
-                    rb: rhs,
-                }
-                | ExprKind::CryptoCtEqual { a: lhs, b: rhs }
-        | ExprKind::CryptoDigestUpdate { digest: lhs, data: rhs }
-                | ExprKind::CryptoHmac {
-                    key: lhs,
-                    data: rhs,
-                } => {
-                    work.push((BodyRecord::Expr(lhs), child_depth));
-                    work.push((BodyRecord::Expr(rhs), child_depth));
-                }
-                ExprKind::LogLine {
-                    logger,
-                    level,
-                    message,
-                    ..
-                } => {
-                    work.push((BodyRecord::Expr(message), child_depth));
-                    work.push((BodyRecord::Expr(level), child_depth));
-                    work.push((BodyRecord::Expr(logger), child_depth));
-                }
-                ExprKind::CodecEncoderPut {
-                    encoder,
-                    name,
-                    values,
-                    ..
-                } => {
-                    work.push((BodyRecord::Expr(values), child_depth));
-                    work.push((BodyRecord::Expr(name), child_depth));
-                    work.push((BodyRecord::Expr(encoder), child_depth));
-                }
-                ExprKind::FrameInnerJoin {
-                    left,
-                    right,
-                    max_pairs,
-                    ..
-                } => {
-                    work.push((BodyRecord::Expr(max_pairs), child_depth));
-                    work.push((BodyRecord::Expr(right), child_depth));
-                    work.push((BodyRecord::Expr(left), child_depth));
-                }
-                ExprKind::RawPointerLoad { ptr, offset } => {
-                    work.push((BodyRecord::Expr(offset), child_depth));
-                    work.push((BodyRecord::Expr(ptr), child_depth));
-                }
-                ExprKind::StaticDescriptorView { ptr, .. } => {
-                    work.push((BodyRecord::Expr(ptr), child_depth));
-                }
-                ExprKind::MathOp { operands, .. }
-                | ExprKind::Closure {
-                    captures: operands, ..
-                }
-                | ExprKind::EnumValue {
-                    payload: operands, ..
-                }
-                | ExprKind::Call { args: operands, .. }
-                | ExprKind::HttpTlsClient { args: operands }
-                | ExprKind::FsTree { args: operands, .. }
-                | ExprKind::ProcessLive { args: operands, .. }
-                | ExprKind::StructLit {
-                    fields: operands, ..
-                }
-                | ExprKind::Tuple {
-                    elems: operands, ..
-                }
-                | ExprKind::ArrayLit {
-                    elems: operands, ..
-                }
-                | ExprKind::ConstArray {
-                    elems: operands, ..
-                }
-                | ExprKind::ArrayZip {
-                    sources: operands, ..
-                }
-                | ExprKind::VecLit {
-                    elems: operands, ..
-                } => {
-                    work.extend(
-                        operands
-                            .iter()
-                            .map(|operand| (BodyRecord::Expr(operand), child_depth)),
-                    );
-                }
-                ExprKind::CallFnValue { callee, args } => {
-                    work.push((BodyRecord::Expr(callee), child_depth));
-                    work.extend(args.iter().map(|arg| (BodyRecord::Expr(arg), child_depth)));
-                }
-                ExprKind::RawCall {
-                    guard,
-                    callee,
-                    args,
-                    ..
-                } => {
-                    if let Some(guard) = guard.as_deref() {
-                        work.push((BodyRecord::Expr(guard), child_depth));
-                    }
-                    work.push((BodyRecord::Expr(callee), child_depth));
-                    work.extend(args.iter().map(|arg| (BodyRecord::Expr(arg), child_depth)));
-                }
-                ExprKind::TaskGroup(block)
-                | ExprKind::Block(block)
-                | ExprKind::FloatScope { block, .. }
-                | ExprKind::Arena(block)
-                | ExprKind::NamedArena { block, .. }
-                | ExprKind::Unsafe(block) => {
-                    work.push((BodyRecord::Block(block), child_depth));
-                }
-                ExprKind::Loop { body, .. } => {
-                    work.push((BodyRecord::Block(body), child_depth));
-                }
-                ExprKind::Match { scrutinee, arms, .. } => {
-                    work.push((BodyRecord::Expr(scrutinee), child_depth));
-                    work.extend(
-                        arms.iter()
-                            .map(|arm| (BodyRecord::MatchArm { scrutinee, arm }, child_depth)),
-                    );
-                }
-                ExprKind::Spawn { closure, .. } => {
-                    work.push((BodyRecord::Expr(closure), child_depth));
-                }
-                ExprKind::If { cond, then, els } => {
-                    work.push((BodyRecord::Expr(cond), child_depth));
-                    work.push((BodyRecord::Block(then), child_depth));
-                    work.push((BodyRecord::Block(els), child_depth));
-                }
-                ExprKind::CsvDecode {
-                    input,
-                    arena,
-                    options,
-                    ..
-                } => {
-                    work.push((BodyRecord::Expr(input), child_depth));
-                    work.push((BodyRecord::Expr(arena), child_depth));
-                    work.push((BodyRecord::Expr(options), child_depth));
-                }
-                ExprKind::TemplateHtmlWrite { output, value, .. }
-                | ExprKind::TemplateHtmlRaw { output, value, .. } => {
-                    work.push((BodyRecord::Expr(output), child_depth));
-                    work.push((BodyRecord::Expr(value), child_depth));
-                }
-                ExprKind::TemplateHtmlToString { output, .. } => {
-                    work.push((BodyRecord::Expr(output), child_depth));
-                }
-                ExprKind::TupleIndex { recv, .. }
-                | ExprKind::StrTrim { recv, .. }
-                | ExprKind::ArrayToSoa { source: recv, .. }
-                | ExprKind::JsonDecode { input: recv, .. }
-                | ExprKind::JsonOwnedDecode { input: recv, .. }
-                | ExprKind::JsonDecodeArray { input: recv, .. }
-                | ExprKind::StrParseI64 { input: recv }
-                | ExprKind::JsonDecodeScalar { input: recv, .. }
-                | ExprKind::JsonDecodeStructArray { input: recv, .. }
-                | ExprKind::JsonDecodeSoa { input: recv, .. }
-                | ExprKind::JsonDecodeUnion { input: recv, .. }
-                | ExprKind::JsonDoc { input: recv }
-                | ExprKind::JsonDocKind { doc: recv }
-                | ExprKind::JsonDocAsStr { doc: recv }
-                | ExprKind::JsonDocAsScalar { doc: recv, .. }
-                | ExprKind::JsonDocLen { doc: recv }
-                | ExprKind::JsonDocCollect { doc: recv, .. }
-                | ExprKind::JsonScan { input: recv, .. }
-                | ExprKind::FsReadFile { path: recv }
-                | ExprKind::FsCreatePrivateTempDir { prefix: recv }
-                | ExprKind::ReaderOpen { path: recv, .. }
-                | ExprKind::WriterCreate { path: recv }
-                | ExprKind::CreateExclusive { path: recv }
-                | ExprKind::ReaderBuffered { reader: recv }
-                | ExprKind::BytesAsStr { bytes: recv }
-                | ExprKind::WriterFlush { writer: recv } | ExprKind::WriterSync { writer: recv }
-                | ExprKind::LogFlush { logger: recv }
-                | ExprKind::XmlParse { input: recv }
-                | ExprKind::XmlNext { reader: recv }
-                | ExprKind::XmlName { reader: recv }
-                | ExprKind::XmlAttributeCount { reader: recv }
-                | ExprKind::XmlText { reader: recv }
-                | ExprKind::CodecOpen { input: recv }
-                | ExprKind::CodecBatchRows { batch: recv }
-                | ExprKind::CodecBatchColumns { batch: recv }
-                | ExprKind::CodecColumnLen { column: recv }
-                | ExprKind::CodecEncoderNew { rows: recv }
-                | ExprKind::CodecEncoderFinish { encoder: recv }
-        | ExprKind::CryptoDigestFinish { digest: recv }
-                | ExprKind::FileCreateRw { path: recv }
-                | ExprKind::FileOpenRw { path: recv }
-                | ExprKind::FileOpenRo { path: recv, .. } | ExprKind::FileCreateRwExclusive { path: recv }
-                | ExprKind::FileLen { file: recv } | ExprKind::FileSync { file: recv }
-                | ExprKind::BufferBytes { buffer: recv }
-                | ExprKind::BuilderBytes { builder: recv }
-                | ExprKind::StrBytes { inner: recv }
-                | ExprKind::BytesView { bytes: recv, .. }
-                | ExprKind::BitsetReduce { view: recv, .. }
-                | ExprKind::SliceAsBytes { slice: recv, .. }
-                | ExprKind::BufferLen { buffer: recv } | ExprKind::BufferCapacity { buffer: recv } | ExprKind::BuilderLen { builder: recv } | ExprKind::ArrayBuilderLen { builder: recv }
-                | ExprKind::FsExists { path: recv }
-                | ExprKind::FsRemove { path: recv }
-                | ExprKind::FsCreateDir { path: recv }
-                | ExprKind::FsIsDir { path: recv }
-                | ExprKind::FsRemoveEmptyDir { path: recv }
-                | ExprKind::FsReadDir { path: recv }
-                | ExprKind::DnsResolve { host: recv }
-                | ExprKind::ConnReader { conn: recv }
-                | ExprKind::ConnWriter { conn: recv }
-                | ExprKind::SocketLocalAddr { socket: recv }
-                | ExprKind::TcpAccept { listener: recv }
-                | ExprKind::UnixSocket { input: recv, .. }
-                | ExprKind::FsReadFileView { path: recv }
-                | ExprKind::FsReadBytesView { path: recv }
-                | ExprKind::PathComponent { path: recv, .. }
-                | ExprKind::PathNormalize { path: recv }
-                | ExprKind::EnvGet { name: recv }
-                | ExprKind::TimeSleep { ns: recv }
-                | ExprKind::ProcessExit { code: recv }
-                | ExprKind::ChildWait { child: recv }
-                | ExprKind::CommandEnvClear { command: recv }
-                | ExprKind::CommandRun { command: recv }
-                | ExprKind::CommandRunBytes { command: recv }
-                | ExprKind::RunOutputStdout { out: recv }
-                | ExprKind::RunOutputStderr { out: recv }
-                | ExprKind::RunBytesStdout { out: recv }
-                | ExprKind::RunBytesStderr { out: recv }
-                | ExprKind::EncodingEncode { data: recv, .. }
-                | ExprKind::TimeFormat { ns: recv, .. }
-                | ExprKind::TimeParse { input: recv, .. }
-                | ExprKind::UnicodeNfc { input: recv }
-                | ExprKind::EncodingDecode { input: recv, .. }
-                | ExprKind::Utf8Valid { data: recv }
-                | ExprKind::RandSeedWith { seed: recv }
-                | ExprKind::RandNext { rng: recv }
-                | ExprKind::RegexCompile { pattern: recv }
-                | ExprKind::RegexGroupCount { regex: recv }
-                | ExprKind::CliCommand { name: recv }
-                | ExprKind::CliUsage { cmd: recv }
-                | ExprKind::HttpParse { data: recv }
-                | ExprKind::HttpRespStatus { resp: recv }
-                | ExprKind::HttpRespBody { resp: recv }
-                | ExprKind::HttpReadStreamStatus { stream: recv, .. }
-                | ExprKind::HttpReadStreamSse { stream: recv }
-                | ExprKind::HttpSseStreamLastEventId { stream: recv }
-                | ExprKind::HttpSseStreamRetryMs { stream: recv }
-                | ExprKind::HttpAccept { server: recv }
-                | ExprKind::HttpCtxMethod { ctx: recv }
-                | ExprKind::HttpCtxPath { ctx: recv }
-                | ExprKind::HttpCtxView { ctx: recv }
-                | ExprKind::HttpCtxHeaders { ctx: recv }
-                | ExprKind::HttpCtxBody { ctx: recv }
-                | ExprKind::HttpResponseBuilder { status: recv }
-                | ExprKind::HttpStreamFinish { stream: recv }
-                | ExprKind::CryptoRandom { out: recv }
-                | ExprKind::CryptoHash { data: recv, .. } => {
-                    work.push((BodyRecord::Expr(recv), child_depth));
-                }
-                ExprKind::ElseUnwrap { opt, fallback } => {
-                    work.push((BodyRecord::Expr(opt), child_depth));
-                    work.push((BodyRecord::Expr(fallback), child_depth));
-                }
-                ExprKind::RawStore { ptr, offset, value }
-                | ExprKind::Select {
-                    mask: ptr,
-                    a: offset,
-                    b: value,
-                }
-                | ExprKind::VecStore {
-                    dst: ptr,
-                    index: offset,
-                    value,
-                    ..
-                }
-                | ExprKind::RegexReplace {
-                    regex: ptr,
-                    text: offset,
-                    repl: value,
-                    ..
-                }
-                | ExprKind::HttpHeader {
-                    req: ptr,
-                    name: offset,
-                    value,
-                }
-                | ExprKind::HttpClientPost {
-                    client: ptr,
-                    url: offset,
-                    body: value,
-                }
-                | ExprKind::HttpRbHeader {
-                    rb: ptr,
-                    name: offset,
-                    value,
-                }
-                | ExprKind::HttpHeadersContainsToken {
-                    headers: ptr,
-                    name: offset,
-                    token: value,
-                    ..
-                }
-                | ExprKind::HttpRespondTimeoutNs { ctx: ptr, rb: offset, timeout_ns: value }
-                | ExprKind::HttpUpgradeReadExact {
-                    upgrade: ptr,
-                    out: offset,
-                    count: value,
-                } => {
-                    work.push((BodyRecord::Expr(ptr), child_depth));
-                    work.push((BodyRecord::Expr(offset), child_depth));
-                    work.push((BodyRecord::Expr(value), child_depth));
-                }
-                ExprKind::CompressStream { reader, writer, numeric, dictionary, .. } => {
-                    for input in [reader, writer, numeric] { work.push((BodyRecord::Expr(input), child_depth)); }
-                    if let Some(value) = dictionary { work.push((BodyRecord::Expr(value), child_depth)); }
-                }
-                ExprKind::Compress { data, level, dictionary, .. }
-                | ExprKind::Decompress { data, max_bytes: level, dictionary, .. } => {
-                    work.push((BodyRecord::Expr(data), child_depth));
-                    work.push((BodyRecord::Expr(level), child_depth));
-                    if let Some(value) = dictionary { work.push((BodyRecord::Expr(value), child_depth)); }
-                }
-                ExprKind::ArrayBuilderNew { region, capacity, .. } => {
-                    if let Some(region) = region {
-                        work.push((BodyRecord::Expr(region), child_depth));
-                    }
-                    work.push((BodyRecord::Expr(capacity), child_depth));
-                }
-                ExprKind::BufferNew { capacity, fill, alignment, pages } | ExprKind::BufferTryNew { capacity, fill, alignment, pages } => {
-                    work.push((BodyRecord::Expr(capacity), child_depth));
-                    if let Some(value) = fill { work.push((BodyRecord::Expr(value), child_depth)); }
-                    work.push((BodyRecord::Expr(alignment), child_depth));
-                    work.push((BodyRecord::Expr(pages), child_depth));
-                }
-                ExprKind::BuilderNew { capacity } => {
-                    if let Some(value) = capacity.as_deref() {
-                        work.push((BodyRecord::Expr(value), child_depth));
-                    }
-                }
-                ExprKind::RegexFind { regex, text, start } => {
-                    work.push((BodyRecord::Expr(regex), child_depth));
-                    work.push((BodyRecord::Expr(text), child_depth));
-                    if let Some(start) = start.as_deref() {
-                        work.push((BodyRecord::Expr(start), child_depth));
-                    }
-                }
-                ExprKind::CliFlag {
-                    cmd, name, default, ..
-                } => {
-                    work.push((BodyRecord::Expr(cmd), child_depth));
-                    work.push((BodyRecord::Expr(name), child_depth));
-                    if let Some(default) = default.as_deref() {
-                        work.push((BodyRecord::Expr(default), child_depth));
-                    }
-                }
-                ExprKind::SliceRange { recv, start, end, .. } => {
-                    work.push((BodyRecord::Expr(recv), child_depth));
-                    if let Some(start) = start.as_deref() {
-                        work.push((BodyRecord::Expr(start), child_depth));
-                    }
-                    if let Some(end) = end.as_deref() {
-                        work.push((BodyRecord::Expr(end), child_depth));
-                    }
-                }
-                ExprKind::VecSumWhere { vec, mask, .. } => {
-                    work.push((BodyRecord::Expr(vec), child_depth));
-                    work.push((BodyRecord::Expr(mask), child_depth));
-                }
-                ExprKind::VecDot { a, b, .. } => {
-                    work.push((BodyRecord::Expr(a), child_depth));
-                    work.push((BodyRecord::Expr(b), child_depth));
-                }
-                ExprKind::VecMinMax { vec, .. } | ExprKind::VecSum { vec, .. } => {
-                    work.push((BodyRecord::Expr(vec), child_depth));
-                }
-                ExprKind::VecLoad { src, index, .. } => {
-                    work.push((BodyRecord::Expr(src), child_depth));
-                    work.push((BodyRecord::Expr(index), child_depth));
-                }
-                ExprKind::ArraySum { source, stages, .. }
-                | ExprKind::ArrayCount { source, stages }
-                | ExprKind::ArrayMinMax { source, stages, .. }
-                | ExprKind::ArraySort { source, stages, .. }
-                | ExprKind::ArrayToArray { source, stages, .. } => {
-                    work.push((BodyRecord::Expr(source), child_depth));
-                    work.extend(
-                        stages
-                            .iter()
-                            .map(|stage| (BodyRecord::Stage(stage), child_depth)),
-                    );
-                }
-                ExprKind::ArrayAnyAll {
-                    source,
-                    stages,
-                    captures,
-                    ..
-                }
-                | ExprKind::ArraySortBy {
-                    source,
-                    stages,
-                    captures,
-                    ..
-                }
-                | ExprKind::ArraySortCmp { source, stages, captures, .. }
-                | ExprKind::ArrayPartition {
-                    source,
-                    stages,
-                    captures,
-                    ..
-                }
-                | ExprKind::ArrayParMap {
-                    source,
-                    stages,
-                    captures,
-                    ..
-                } => {
-                    work.push((BodyRecord::Expr(source), child_depth));
-                    work.extend(
-                        stages
-                            .iter()
-                            .map(|stage| (BodyRecord::Stage(stage), child_depth)),
-                    );
-                    work.extend(
-                        captures
-                            .iter()
-                            .map(|capture| (BodyRecord::Expr(capture), child_depth)),
-                    );
-                }
-                ExprKind::ArrayReduce {
-                    source,
-                    stages,
-                    captures,
-                    init,
-                    ..
-                }
-                | ExprKind::ArrayScan {
-                    source,
-                    stages,
-                    captures,
-                    init,
-                    ..
-                } => {
-                    work.push((BodyRecord::Expr(source), child_depth));
-                    work.extend(
-                        stages
-                            .iter()
-                            .map(|stage| (BodyRecord::Stage(stage), child_depth)),
-                    );
-                    work.extend(
-                        captures
-                            .iter()
-                            .map(|capture| (BodyRecord::Expr(capture), child_depth)),
-                    );
-                    work.push((BodyRecord::Expr(init), child_depth));
-                }
-                ExprKind::ArrayMapInto {
-                    source,
-                    stages,
-                    dst,
-                    ..
-                } => {
-                    work.push((BodyRecord::Expr(source), child_depth));
-                    work.extend(
-                        stages
-                            .iter()
-                            .map(|stage| (BodyRecord::Stage(stage), child_depth)),
-                    );
-                    work.push((BodyRecord::Expr(dst), child_depth));
-                }
-                ExprKind::Template(parts) => {
-                    work.extend(
-                        parts
-                            .iter()
-                            .map(|part| (BodyRecord::TemplatePart(part), child_depth)),
-                    );
-                }
-                ExprKind::JsonEncode { plan, max_bytes, options, .. } => {
-                    if let crate::hir::JsonEncodePlan::Pieces(parts) = plan {
-                        work.extend(parts.iter().map(|part| (BodyRecord::TemplatePart(part), child_depth)));
-                    }
-                    for argument in max_bytes.iter().chain(options.iter()) {
-                        work.push((BodyRecord::Expr(argument), child_depth));
-                    }
-                }
-                ExprKind::FileReadAt { file, offset, destination } => {
-                    for child in [file, offset, destination] { work.push((BodyRecord::Expr(child), child_depth)); }
-                }
-                ExprKind::FilePreadInto { file, buffer, destination_offset, length, offset } => {
-                    for child in [file, buffer, destination_offset, length, offset] {
-                        work.push((BodyRecord::Expr(child), child_depth));
-                    }
-                }
-                ExprKind::FilePread {
-                    file,
-                    buffer,
-                    offset,
-                }
-                | ExprKind::FilePwrite {
-                    file,
-                    data: buffer,
-                    offset,
-                } => {
-                    work.push((BodyRecord::Expr(file), child_depth));
-                    work.push((BodyRecord::Expr(buffer), child_depth));
-                    work.push((BodyRecord::Expr(offset), child_depth));
-                }
-                ExprKind::BytesRead { bytes, offset, .. } => {
-                    work.push((BodyRecord::Expr(bytes), child_depth));
-                    work.push((BodyRecord::Expr(offset), child_depth));
-                }
-                ExprKind::BytesSet { bytes, offset, value, .. } => {
-                    work.push((BodyRecord::Expr(bytes), child_depth));
-                    work.push((BodyRecord::Expr(offset), child_depth));
-                    work.push((BodyRecord::Expr(value), child_depth));
-                }
-                ExprKind::BytesFill { bytes, value, .. } => {
-                    work.push((BodyRecord::Expr(bytes), child_depth));
-                    work.push((BodyRecord::Expr(value), child_depth));
-                }
-                ExprKind::BufferAppendFilled { buffer, length, value } => {
-                    work.push((BodyRecord::Expr(buffer), child_depth));
-                    work.push((BodyRecord::Expr(length), child_depth));
-                    work.push((BodyRecord::Expr(value), child_depth));
-                }
-                ExprKind::BytesCopyFrom { dst, src } => {
-                    work.push((BodyRecord::Expr(dst), child_depth));
-                    work.push((BodyRecord::Expr(src), child_depth));
-                }
-                ExprKind::UdpSendTo {
-                    sock,
-                    data,
-                    host,
-                    port,
-                } => {
-                    work.push((BodyRecord::Expr(sock), child_depth));
-                    work.push((BodyRecord::Expr(data), child_depth));
-                    work.push((BodyRecord::Expr(host), child_depth));
-                    work.push((BodyRecord::Expr(port), child_depth));
-                }
-                ExprKind::CommandEnv {
-                    command,
-                    name,
-                    value,
-                } => {
-                    work.push((BodyRecord::Expr(command), child_depth));
-                    work.push((BodyRecord::Expr(name), child_depth));
-                    work.push((BodyRecord::Expr(value), child_depth));
-                }
-                ExprKind::RandRange { rng, lo, hi } => {
-                    work.push((BodyRecord::Expr(rng), child_depth));
-                    work.push((BodyRecord::Expr(lo), child_depth));
-                    work.push((BodyRecord::Expr(hi), child_depth));
-                }
-                ExprKind::RandShuffle { rng, xs, .. } => {
-                    work.push((BodyRecord::Expr(rng), child_depth));
-                    work.push((BodyRecord::Expr(xs), child_depth));
-                }
-                ExprKind::RandSample { rng, xs, k, .. } => {
-                    work.push((BodyRecord::Expr(rng), child_depth));
-                    work.push((BodyRecord::Expr(xs), child_depth));
-                    work.push((BodyRecord::Expr(k), child_depth));
-                }
-                ExprKind::HttpGetMany {
-                    client,
-                    urls,
-                    max_concurrency,
-                } => {
-                    work.push((BodyRecord::Expr(client), child_depth));
-                    work.push((BodyRecord::Expr(urls), child_depth));
-                    work.push((BodyRecord::Expr(max_concurrency), child_depth));
-                }
-                ExprKind::HttpServe { host, port, .. } => {
-                    work.push((BodyRecord::Expr(host), child_depth));
-                    work.push((BodyRecord::Expr(port), child_depth));
-                }
-                ExprKind::CryptoHkdf {
-                    salt,
-                    ikm,
-                    info,
-                    len,
-                } => {
-                    work.push((BodyRecord::Expr(salt), child_depth));
-                    work.push((BodyRecord::Expr(ikm), child_depth));
-                    work.push((BodyRecord::Expr(info), child_depth));
-                    work.push((BodyRecord::Expr(len), child_depth));
-                }
-                ExprKind::CryptoAead {
-                    key,
-                    nonce,
-                    input,
-                    aad,
-                    ..
-                } => {
-                    work.push((BodyRecord::Expr(key), child_depth));
-                    work.push((BodyRecord::Expr(nonce), child_depth));
-                    work.push((BodyRecord::Expr(input), child_depth));
-                    work.push((BodyRecord::Expr(aad), child_depth));
-                }
-                ExprKind::CryptoArgon2 {
-                    password,
-                    salt,
-                    params,
-                } => {
-                    work.push((BodyRecord::Expr(password), child_depth));
-                    work.push((BodyRecord::Expr(salt), child_depth));
-                    work.push((BodyRecord::Expr(params), child_depth));
-                }
-                ExprKind::CryptoPrivateKeyFromPem { pem, .. }
-                | ExprKind::CryptoPublicKeyFromPem { pem, .. } => {
-                    work.push((BodyRecord::Expr(pem), child_depth));
-                }
-                ExprKind::CryptoPublicKeyFromJwk { first, second, .. } => {
-                    work.push((BodyRecord::Expr(first), child_depth));
-                    if let Some(second) = second {
-                        work.push((BodyRecord::Expr(second), child_depth));
-                    }
-                }
-                ExprKind::CryptoSign { key, message, .. } => {
-                    work.push((BodyRecord::Expr(key), child_depth));
-                    work.push((BodyRecord::Expr(message), child_depth));
-                }
-                ExprKind::CryptoVerify { key, message, signature, .. } => {
-                    work.push((BodyRecord::Expr(key), child_depth));
-                    work.push((BodyRecord::Expr(message), child_depth));
-                    work.push((BodyRecord::Expr(signature), child_depth));
-                }
-                ExprKind::ResourceFromRaw { raw, parent, .. } => {
-                    work.push((BodyRecord::Expr(raw), child_depth));
-                    if let Some(parent) = parent {
-                        work.push((BodyRecord::Expr(parent), child_depth));
-                    }
-                }
-                ExprKind::ResourceViewFromRaw {
-                    owner, ptr, len, ..
-                } => {
-                    work.push((BodyRecord::Expr(owner), child_depth));
-                    work.push((BodyRecord::Expr(ptr), child_depth));
-                    work.push((BodyRecord::Expr(len), child_depth));
-                }
-            },
-            BodyRecord::BlockExit { .. }
-            | BodyRecord::StmtExit { .. }
-            | BodyRecord::ExprExit { .. }
-            | BodyRecord::MatchArmExit { .. }
-            | BodyRecord::StageExit { .. }
-            | BodyRecord::TemplatePartExit { .. } => {}
-        }
+        push_children(record, child_depth, &mut work);
         let mut expression_children_completed = true;
         if reachable_only {
             let first_diverging = work[child_start..]
@@ -1424,7 +1472,6 @@ pub(crate) fn expr_postorder_mut(root: &mut Expr) -> Vec<*mut Expr> {
         Some(&mut events),
         None,
         false,
-        None,
     );
     debug_assert!(valid);
     events
@@ -1453,7 +1500,6 @@ pub(crate) fn stmt_postorder_mut(root: &mut Expr) -> Vec<*mut Stmt> {
         Some(&mut events),
         None,
         false,
-        None,
     );
     debug_assert!(valid);
     events
@@ -1477,7 +1523,6 @@ pub(crate) fn expr_postorder(root: &Expr) -> Vec<&Expr> {
         Some(&mut events),
         None,
         false,
-        None,
     );
     debug_assert!(valid);
     events
@@ -1495,40 +1540,21 @@ pub(crate) fn expr_postorder(root: &Expr) -> Vec<&Expr> {
 /// Direct expression children in producer order.
 ///
 /// Non-expression body records (blocks, statements, stages, and template parts) are transparent
-/// here. The first expression entered below `root` is therefore a direct recursive HIR child of
-/// that root, while its descendants are skipped until the matching exit event. MIR lowering uses
-/// this relation to schedule eager child lowering without consuming the native call stack.
+/// here: they are opened in their place, while an expression is taken and not opened. MIR lowering
+/// uses this relation to schedule eager child lowering without consuming the native call stack.
 pub fn direct_expr_children(root: &Expr) -> Vec<&Expr> {
-    let mut events = Vec::new();
-    let valid = walk_body_records(
-        BodyRecord::Expr(root),
-        usize::MAX,
-        Some(&mut events),
-        None,
-        false,
-        Some(root),
-    );
-    debug_assert!(valid);
-
-    let mut expression_depth = 0usize;
-    let mut children = Vec::new();
-    for event in events {
-        match event {
-            BodyEvent::ExprEnter(expression) => {
-                if expression_depth == 1 {
-                    children.push(expression);
-                }
-                expression_depth += 1;
-            }
-            BodyEvent::ExprExit { .. } => {
-                expression_depth = expression_depth
-                    .checked_sub(1)
-                    .expect("expression exits follow their enters");
-            }
-            BodyEvent::StmtEnter(_) | BodyEvent::StmtExit(_) | BodyEvent::MatchArmEnter { .. } => {}
+    let (mut work, mut children) = (Vec::new(), Vec::new());
+    push_children(BodyRecord::Expr(root), 0, &mut work);
+    work.reverse();
+    while let Some((record, _)) = work.pop() {
+        if let BodyRecord::Expr(expression) = record {
+            children.push(expression);
+        } else {
+            let start = work.len();
+            push_children(record, 0, &mut work);
+            work[start..].reverse();
         }
     }
-    debug_assert_eq!(expression_depth, 0);
     children
 }
 
@@ -1541,7 +1567,6 @@ pub fn body_events(root: &Block) -> Vec<BodyEvent<'_>> {
         Some(&mut events),
         None,
         false,
-        None,
     );
     debug_assert!(valid);
     events
@@ -1560,7 +1585,6 @@ pub(crate) fn clone_events(root: &Block) -> Option<Vec<CloneEvent<'_>>> {
         None,
         Some(&mut events),
         false,
-        None,
     ) {
         return None;
     }
@@ -1580,7 +1604,6 @@ pub(crate) fn reachable_body_events(root: &Block) -> Vec<BodyEvent<'_>> {
         Some(&mut events),
         None,
         true,
-        None,
     );
     debug_assert!(valid);
     events
@@ -1592,6 +1615,102 @@ mod tests {
     use crate::{IntTy, Ty};
     use align_ast::UnOp;
     use align_span::Span;
+
+    /// The same question as `record_diverges`, asked of each part in turn.
+    fn leaves(record: BodyRecord<'_>) -> bool {
+        match record {
+            BodyRecord::Stmt(Stmt::Return(_) | Stmt::Break { .. }) => return true,
+            BodyRecord::Expr(expression) => match &expression.kind {
+                ExprKind::If { cond, then, els } => {
+                    return leaves(BodyRecord::Expr(cond))
+                        || leaves(BodyRecord::Block(then)) && leaves(BodyRecord::Block(els));
+                }
+                ExprKind::Match { scrutinee, arms, .. } if !arms.is_empty() => {
+                    return leaves(BodyRecord::Expr(scrutinee))
+                        || arms.iter().all(|arm| leaves(BodyRecord::Expr(&arm.body)));
+                }
+                ExprKind::Loop { diverges, .. } => return *diverges,
+                ExprKind::ProcessExit { .. } | ExprKind::ProcessAbort => return true,
+                ExprKind::Binary { op: align_ast::BinOp::And | align_ast::BinOp::Or, lhs: first, .. }
+                | ExprKind::ElseUnwrap { opt: first, .. } => return leaves(BodyRecord::Expr(first)),
+                _ => {}
+            },
+            _ => {}
+        }
+        let mut children = Vec::new();
+        push_children(record, 0, &mut children);
+        children.into_iter().any(|(child, _)| leaves(child))
+    }
+
+    #[test]
+    fn code_leaves_if_a_part_or_all_arms_leave() {
+        struct Trees(u32);
+        impl Trees {
+            fn pick(&mut self, count: u32) -> u32 {
+                self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (self.0 >> 16) % count
+            }
+            fn boxed(&mut self, depth: u32) -> Box<Expr> {
+                Box::new(self.expr(depth))
+            }
+            fn block(&mut self, depth: u32) -> Block {
+                let stmts = (0..self.pick(3))
+                    .map(|_| match self.pick(8) {
+                        0 => Stmt::Return(None),
+                        1 => Stmt::Break { value: Some(self.expr(depth)), accepted: false },
+                        _ => Stmt::Expr(self.expr(depth)),
+                    })
+                    .collect();
+                Block { stmts, value: (self.pick(2) == 0).then(|| self.boxed(depth)) }
+            }
+            fn expr(&mut self, depth: u32) -> Expr {
+                let kind = match if depth == 0 { self.pick(3) } else { self.pick(12) } {
+                    0 => ExprKind::Unit,
+                    1 => ExprKind::Bool(true),
+                    2 if self.pick(2) == 0 => ExprKind::ProcessAbort,
+                    2 => ExprKind::Loop { body: self.block(0), diverges: self.pick(2) == 0, body_locals: 0..0 },
+                    3..6 => ExprKind::If {
+                        cond: self.boxed(depth - 1),
+                        then: self.block(depth - 1),
+                        els: self.block(depth - 1),
+                    },
+                    6..8 => ExprKind::Match {
+                        scrutinee: self.boxed(depth - 1),
+                        arms: (0..self.pick(4))
+                            .map(|_| MatchArm {
+                                variants: Vec::new(),
+                                values: Vec::new(),
+                                bindings: Vec::new(),
+                                borrowed_bindings: Vec::new(),
+                                body: self.expr(depth - 1),
+                            })
+                            .collect(),
+                        borrowed_place: None,
+                    },
+                    op @ 8..10 => ExprKind::Binary {
+                        op: if op == 8 { align_ast::BinOp::And } else { align_ast::BinOp::Add },
+                        float_mode: hir::FloatMode::STRICT,
+                        lhs: self.boxed(depth - 1),
+                        rhs: self.boxed(depth - 1),
+                    },
+                    10 => ExprKind::ElseUnwrap { opt: self.boxed(depth - 1), fallback: self.boxed(depth - 1) },
+                    _ => ExprKind::Unsafe(self.block(depth - 1)),
+                };
+                Expr { kind, ty: Ty::Unit, span: Span::new(0, 0, 0) }
+            }
+        }
+
+        let (mut trees, mut seen) = (Trees(1), [0; 2]);
+        for _ in 0..60_000 {
+            let root = trees.expr(4);
+            let expected = leaves(BodyRecord::Expr(&root));
+            assert_eq!(record_diverges(BodyRecord::Expr(&root)), expected, "{root:?}");
+            if matches!(root.kind, ExprKind::If { .. } | ExprKind::Match { .. }) {
+                seen[usize::from(expected)] += 1;
+            }
+        }
+        assert!(seen.iter().all(|count| *count > 4_000), "{seen:?}");
+    }
 
     #[derive(Clone, Copy, Debug)]
     enum Shape {

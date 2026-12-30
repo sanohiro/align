@@ -187,6 +187,9 @@ arena-owned `Ok` and an individually owned `Err` may return different values of 
 the same `Result` ABI. `ReturnRegionSummary` supplies lifetime roots only and never reconstructs the
 ownership bit.
 
+Exits which end with the same cleanup share one copy of it, and keep a small result and its bit in
+slots until the shared return ([plan 443](443-shared-exits.md)).
+
 A resource Drop operation names the resource-declaring producer's generated hidden support thunk,
 whose symbol and ABI fingerprint come from the imported resource summary. The thunk calls the
 `pub` raw-only hook in the package's `internal` module. MIR never attempts to resolve or import that

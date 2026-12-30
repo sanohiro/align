@@ -1737,6 +1737,6 @@ mod tests {
         };
         assert_eq!(status, STATUS_INVALID);
         assert_eq!(probe().allocations, 0);
-        assert_eq!(unsafe { ((*arena.0).chunks.len(), (*arena.0).bump.off) }, (0, 0));
+        assert_eq!(unsafe { ((*arena.0).blocks.len(), (*arena.0).bump.off) }, (0, 0));
     }
 }

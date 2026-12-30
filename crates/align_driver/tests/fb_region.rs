@@ -88,8 +88,10 @@ fn arenas_in_the_frame_end_on_every_path_and_grow_out_of_it() {
     // and `nested_kept`, three in `kept`, ten in `many` and one in each of the other three.
     assert_eq!(ir.matches("call void @align_rt_arena_end(").count(), 26, "{ir}");
     let out = build_and_run("fb-region-arena-frames", src);
+    // The first block has 184 bytes: 23 boxes fill it and 10 texts of 17 bytes fit, one more of
+    // either does not.
     // The texts of the 301 calls of `kept` have 7,716 bytes, and no text was found changed.
-    let expected = "2\n10\n12\n-1\n4501500\n0\n190\n210\n231\n4999950000\n25\n400\n153\n170\n68000\n55\n7716\n0\n0\n0\n";
+    let expected = "2\n10\n12\n-1\n4501500\n0\n190\n253\n276\n4999950000\n25\n400\n170\n187\n68000\n55\n7716\n0\n0\n0\n";
     assert_eq!(
         (code(&out), String::from_utf8_lossy(&out.stdout).as_ref()),
         (Some(0), expected),

@@ -1,5 +1,7 @@
 # Classification of parameters for aggregate transport
 
+**Current rewrite:** [plan 451](451-one-module-for-returns.md) removed the clone.
+
 Before LLVM runs, `cpp/return_transport.cpp` asks the target which results and
 parameters it would pass through memory. For parameters it lowered a call with
 the first parameter, then with the first two, and so on, and compared the sizes

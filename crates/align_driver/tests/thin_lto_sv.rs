@@ -505,9 +505,9 @@ fn gate_sv4_rt_lto_changes_prelink_bitcode_end_to_end() {
     if !backend() {
         return;
     }
-    // A 2-unit program whose `lib` references the runtime string-equality primitive.
-    let lib = "module lib\npub fn eq(x: str) -> bool = x == \"hello\"\n";
-    let main = "import lib\nfn main() {\n  print(lib.eq(\"hello\"))\n}\n";
+    // A 2-unit program whose `lib` references the runtime string-equality primitive, with a literal too long for plan 455.
+    let lib = "module lib\npub fn eq(x: str) -> bool = x == \"hello, dear reader\"\n";
+    let main = "import lib\nfn main() {\n  print(lib.eq(\"hello, dear reader\"))\n}\n";
     let prelink_digest = |rt_lto: bool, tag: &str| -> Hash128 {
         let proj = Proj::new(tag, &[("lib.align", lib), ("main.align", main)], "main.align");
         let entry = proj.dir.join("main.align");

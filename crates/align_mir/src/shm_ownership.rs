@@ -119,11 +119,7 @@ pub(super) fn validate(program: &Program, function: &Function) -> Result<(), Pro
     let mut bindings = HashSet::default();
     let mut actions = HashSet::default();
     let mut guards = HashMap::default();
-    let mut inputs = HashMap::default();
     for block in &function.blocks {
-        for target in crate::byte_ranges::successors(&block.term) {
-            *inputs.entry(target).or_insert(0usize) += 1;
-        }
         if let (
             Some(Stmt::Let(id, Rvalue::Load(flag))),
             Term::Branch(Operand::Value(test), yes, no),
@@ -131,7 +127,7 @@ pub(super) fn validate(program: &Program, function: &Function) -> Result<(), Pro
             && id == test
             && yes != no
         {
-            guards.insert(*yes, *flag);
+            guards.insert(block.id, (*yes, *flag));
         }
         for (index, stmt) in block.stmts.iter().enumerate() {
             if let Stmt::DropFlagInit(slot) = stmt
@@ -193,11 +189,7 @@ pub(super) fn validate(program: &Program, function: &Function) -> Result<(), Pro
                     state.pending.remove(slot);
                 }
                 Stmt::Drop(slot) if slot_tracked(*slot) => {
-                    let guarded = index == 0
-                        && id != function.entry
-                        && inputs.get(&id) == Some(&1)
-                        && guards.get(&id).and_then(|flag| flags.get(flag)) == Some(slot);
-                    if state.pending.contains(slot) || (state.disarmed.contains(slot) && !guarded) {
+                    if state.pending.contains(slot) || state.disarmed.contains(slot) {
                         return Err(fail());
                     }
                     state.retire(Owner::Slot(*slot));
@@ -323,7 +315,16 @@ pub(super) fn validate(program: &Program, function: &Function) -> Result<(), Pro
         {
             return Err(fail());
         }
+        // On the edge which its set flag selects, an owner is armed, whatever was merged before the
+        // test. The drop itself may stand in a block which several exits share.
+        let armed = guards.get(&id).and_then(|(yes, flag)| Some((*yes, *flags.get(flag)?)));
         for next in crate::byte_ranges::successors(&block.term) {
+            let mut state = state.clone();
+            if let Some((yes, slot)) = armed
+                && yes == next
+            {
+                state.disarmed.remove(&slot);
+            }
             let entry = entries.get_mut(next as usize).ok_or_else(&fail)?;
             if let Some(previous) = entry {
                 if !previous.merge(&state) {

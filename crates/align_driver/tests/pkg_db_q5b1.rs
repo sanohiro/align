@@ -448,7 +448,7 @@ fn static_query_metadata_thunk_links_from_its_producer_unit() {
     }
     assert!(thunk.blocks.iter().all(|block| matches!(
         block.term,
-        align_mir::Term::Branch(..) | align_mir::Term::Return(..)
+        align_mir::Term::Branch(..) | align_mir::Term::Goto(..) | align_mir::Term::Return(..)
     )));
     Run::new("pkg-db-q5b1-query-meta-unit", built.link_and_run()).expect_exit(42);
 }

@@ -10,7 +10,7 @@ themselves.
 | --- | --- |
 | Up to 64 bytes | The first and the last 2, 4, 8, 16 or 32 bytes of the piece, which overlap unless the length is twice that. One byte is copied alone. |
 | Longer | The library, as before. |
-| Where | The one place where a builder appends pieces, so in every writer of text, templates and `json.encode`. |
+| Where | `copy_text`, with which a builder appends pieces, so in every writer of text, templates and `json.encode`. |
 | Reads and writes | Only the bytes of the piece and of its destination. Both ends are read before either is written. |
 
 Plan 366 rejected a dispatch over fixed sizes for the elements of an array builder. There

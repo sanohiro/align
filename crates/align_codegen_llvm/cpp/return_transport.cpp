@@ -29,9 +29,7 @@
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Target/TargetMachine.h"
-#include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/Local.h"
-#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -1498,6 +1496,23 @@ class AggregateCopies {
     }
   }
 
+  // A store of zeros is split into one for each scalar, and those of a record of
+  // kilobytes take longer than all else. Up to 256 bytes a block is no smaller
+  // and may be larger. This comes last, since the steps above look for the stores.
+  void clearAsBlocks(Function &F) {
+    for (BasicBlock &B : F) for (Instruction &I : make_early_inc_range(B)) {
+      auto *Store = dyn_cast<StoreInst>(&I);
+      if (!Store || !Store->isSimple()) continue;
+      Value *Zero = Store->getValueOperand();
+      if (!isa<ConstantAggregateZero>(Zero) || !Zero->getType()->isAggregateType()) continue;
+      TypeSize Size = DL.getTypeStoreSize(Zero->getType());
+      if (Size.isScalable() || Size.getFixedValue() <= 256) continue;
+      IRBuilder<> Builder(Store);
+      Builder.CreateMemSet(Store->getPointerOperand(), Builder.getInt8(0), Size, Store->getAlign());
+      Store->eraseFromParent();
+    }
+  }
+
 public:
   AggregateCopies(const DataLayout &DL, FunctionAnalysisManager &Analyses)
       : DL(DL), Analyses(Analyses) {}
@@ -1519,6 +1534,7 @@ public:
     for (Plan &P : Plans) apply(P);
     if (!Plans.empty()) Analyses.invalidate(F, PreservedAnalyses::none());
     removeSlots(F);
+    clearAsBlocks(F);
   }
 };
 
@@ -1552,8 +1568,9 @@ bool normalize(Module &M, Classifier &Classify, ArrayRef<LLVMValueRef> Owned,
   std::vector<CleanupCallPlan> CleanupCalls;
   DenseMap<Function *, size_t> Index;
   DenseMap<Function *, size_t> CleanupIndex;
-  // All classification and refusal happens before mutation. The classifier's
-  // machine functions belong to its own scratch module.
+  // Signatures and edges are classified and refused before anything changes. Some
+  // uses are found later, and the module is then refused half rewritten. The
+  // classifier's machine functions belong to its own scratch module.
   {
     for (Function &F : M) {
       if (!Selected.contains(&F)) continue;
@@ -1910,7 +1927,8 @@ bool normalize(Module &M, Classifier &Classify, ArrayRef<LLVMValueRef> Owned,
 } // namespace
 
 // Input handles belong to the caller's live LLVM context. Only the error message
-// escapes; LLVMDisposeMessage releases it. The module is unpublished on failure.
+// escapes; LLVMDisposeMessage releases it. The caller has verified the module and
+// drops it on failure, for a refusal may come when a part is already rewritten.
 extern "C" int align_normalize_return_transport(
     LLVMModuleRef MRef, LLVMTargetMachineRef TMRef, const LLVMValueRef *Owned,
     size_t Count, char **ErrorOut) {
@@ -1922,48 +1940,20 @@ extern "C" int align_normalize_return_transport(
   Module &M = *unwrap(MRef);
   std::string Error;
   raw_string_ostream Stream(Error);
-  if (verifyModule(M, &Stream)) {
-    *ErrorOut = LLVMCreateMessage(Error.c_str()); return 1;
-  }
-  ValueToValueMapTy Map;
-  std::unique_ptr<Module> Candidate = CloneModule(M, Map);
-  SmallVector<LLVMValueRef, 32> CandidateOwned;
-  CandidateOwned.reserve(Count);
-  for (size_t I = 0; I < Count; ++I) {
-    auto *Original = Owned[I] ? dyn_cast<Function>(unwrap(Owned[I])) : nullptr;
-    auto It = Original ? Map.find(Original) : Map.end();
-    auto *Cloned = It == Map.end() ? nullptr : dyn_cast<Function>(It->second);
-    if (!Cloned) {
-      *ErrorOut = LLVMCreateMessage("return owner was not cloned"); return 1;
-    }
-    CandidateOwned.push_back(wrap(Cloned));
-  }
   TargetMachine &TM = *reinterpret_cast<TargetMachine *>(TMRef);
   if (M.getDataLayout() != TM.createDataLayout() ||
       M.getTargetTriple() != TM.getTargetTriple()) {
     *ErrorOut = LLVMCreateMessage("module and target return context disagree"); return 1;
   }
-  // Function types and attributes belong to the context, so the answers for the clone hold for
-  // the original as well.
   Classifier Classify(TM, M);
-  if (!normalize(*Candidate, Classify, CandidateOwned, Error)) {
+  if (!normalize(M, Classify, ArrayRef<LLVMValueRef>(Owned, Count), Error)) {
     *ErrorOut = LLVMCreateMessage(Error.c_str()); return 1;
   }
+  // The copies ask analyses, which need a module that is well-formed.
   Error.clear();
-  if (verifyModule(*Candidate, &Stream)) {
+  if (verifyModule(M, &Stream)) {
     *ErrorOut = LLVMCreateMessage(Error.c_str()); return 1;
   }
-  // The verified clone proves every refusal path before publication, apart from
-  // the copies of large aggregates, which only the final module receives. Replay
-  // the deterministic rewrite on the stable Module object so finalized debug
-  // metadata and the caller's module handle keep their native owner identity.
-  // No original IR has changed if the preflight clone refuses.
-  Error.clear();
-  if (!normalize(M, Classify,
-                 ArrayRef<LLVMValueRef>(Owned, Count), Error)) {
-    *ErrorOut = LLVMCreateMessage(Error.c_str()); return 1;
-  }
-  // Refuses nothing, so the clone does without it.
   copyLargeAggregates(M, TM);
   Error.clear();
   if (verifyModule(M, &Stream)) {

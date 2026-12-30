@@ -3689,6 +3689,9 @@ fn build_module<'c>(
     lower_prepared_module(ctx, module, &prepared, tm, debug, exports, rt_lto_skip_guarded, scope)
 }
 
+/// The longest literal which `==` compares in place: two words of eight bytes.
+const STR_EQUAL_INLINE: u64 = 16;
+
 /// Lower a program which [`build_module`] has validated in exactly this form.
 #[allow(clippy::too_many_arguments)]
 fn lower_prepared_module<'c>(
@@ -4988,6 +4991,7 @@ fn lower_prepared_module<'c>(
             byte_storage: HashMap::default(),
             stack_header_slots: stack_headers.slots,
             stack_header_storage: stack_headers.storage,
+            str_equal_inline: if rt_lto_skip_guarded { STR_EQUAL_INLINE } else { 0 },
             stack_header_new_values: stack_headers.new_values,
             stack_header_load_values: stack_headers.load_values,
             stack_headers: HashMap::default(),
@@ -5017,10 +5021,9 @@ fn lower_prepared_module<'c>(
     if let Some(dc) = &debug_ctx {
         dc.dib.finalize();
     }
-    // Aggregate transport publishes a verified clone into the stable Module
-    // object. Dispose the finalized DIBuilder first: its native handle still
-    // points at the pre-publication module internals even though no more debug
-    // records will be emitted.
+    // Aggregate transport replaces functions of the module and their debug records.
+    // Dispose the finalized DIBuilder first: it still refers to those before that,
+    // even though it will emit no more.
     drop(debug_ctx);
     // A `Result`- or `Unit`-returning main needs a C `main` wrapper: `Result` maps Ok/Err to an
     // exit code (and, when `main(args: array<str>)`, marshals argv into the `array<str>`
@@ -7507,7 +7510,7 @@ fn result_struct_type<'c>(
     .unwrap_or(body)
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum PhysicalPayload<'c> {
     OmittedUnit,
     OmittedZero { llvm_type: BasicTypeEnum<'c> },
@@ -10115,6 +10118,8 @@ struct FnGen<'c, 'a> {
     /// maps choose the stack init and consuming runtime entry points.
     stack_header_slots: HashSet<Slot>,
     stack_header_storage: HashSet<Slot>,
+    /// The longest literal which `==` compares in place, 0 without the bodies of the runtime.
+    str_equal_inline: u64,
     stack_header_new_values: HashMap<ValueId, Slot>,
     stack_header_load_values: HashMap<ValueId, Slot>,
     stack_headers: HashMap<Slot, inkwell::values::PointerValue<'c>>,
@@ -13786,6 +13791,11 @@ impl<'c, 'a> FnGen<'c, 'a> {
     }
 
     fn gen_block(&mut self, b: &Block) -> Result<(), CodegenError> {
+        // A block which lowering made up, or which several exits share, has no line. The one before it
+        // in this list is another path.
+        if b.stmt_lines.first().is_some_and(|&(line, _)| line == 0) {
+            self.set_line(self.fn_line, 0);
+        }
         for (i, s) in b.stmts.iter().enumerate() {
             self.current_mir_statement = Some(i);
             // Anchor this statement's instructions to its source line (opt-in debug info). Keep the
@@ -14028,8 +14038,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     let tagged_needs_drop = matches!(
                         ty,
                         Ty::Option(_) | Ty::Result(..) | Ty::Tagged(_)
-                    ) && drop_plan(ty, self.structs, self.tuples, self.enums, self.tagged_defs)
-                        .needs_drop();
+                    ) && align_sema::ty_is_move(ty, self.structs, self.tuples, self.enums, self.tagged_defs);
                     let z: BasicValueEnum = match slot_zero_shape(ty, tagged_needs_drop) {
                         // A builder / writer / reader / buffer / cli / socket / resource handle slot
                         // holds a bare (nullable) handle pointer.
@@ -14214,7 +14223,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                             .build_call(self.runtime(free_key), &[p.into()], "")
                             .map_err(|e| self.err(e))?;
                     } else if matches!(ty, Ty::Option(_) | Ty::Result(..) | Ty::Tagged(_))
-                        && drop_plan(ty, self.structs, self.tuples, self.enums, self.tagged_defs).needs_drop()
+                        && align_sema::ty_is_move(ty, self.structs, self.tuples, self.enums, self.tagged_defs)
                     {
                         // Tagged Drop is tag-switched and recursive. Only the active payload is
                         // inspected, and that payload uses the same destructor as a standalone value.
@@ -16790,12 +16799,17 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 let agg = self.operand_by_value(op)?.into_struct_value();
                 let ptr = self.builder.build_extract_value(agg, 0, "srcptr").map_err(|e| self.err(e))?;
                 let len = self.builder.build_extract_value(agg, 1, "srclen").map_err(|e| self.err(e))?;
-                self.builder
-                    .build_call(self.runtime(RuntimeKey::StrClone), &[ptr.into(), len.into()], "strclone")
-                    .map_err(|e| self.err(e))?
-                    .try_as_basic_value()
-                    .basic()
-                    .expect("str_clone returns a {ptr,len}")
+                if len.is_int_value() && len.into_int_value().get_zero_extended_constant() == Some(0) {
+                    // The runtime answers an empty text without a buffer: a literal needs no call.
+                    slice_struct_type(self.ctx).const_zero().into()
+                } else {
+                    self.builder
+                        .build_call(self.runtime(RuntimeKey::StrClone), &[ptr.into(), len.into()], "strclone")
+                        .map_err(|e| self.err(e))?
+                        .try_as_basic_value()
+                        .basic()
+                        .expect("str_clone returns a {ptr,len}")
+                }
             }
             Rvalue::CloneIn { value, handle } => {
                 let ty = self.f.operand_ty(value);
@@ -21368,13 +21382,12 @@ impl<'c, 'a> FnGen<'c, 'a> {
         self.builder.build_unreachable().map_err(|e| self.err(e))?;
 
         self.builder.position_at_end(ok_bb);
-        let needs_drop = drop_plan(
+        let needs_drop = align_sema::ty_is_move(
             elem_ty,
             self.structs, self.tuples,
             self.enums,
             self.tagged_defs,
-        )
-        .needs_drop();
+        );
 
         if needs_drop {
             let head = self.ctx.append_basic_block(self.func, "trunc.drop.head");
@@ -21841,7 +21854,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
 
     fn gen_bin(&mut self, op: BinOp, a: &Operand, b: &Operand) -> Result<BasicValueEnum<'c>, CodegenError> {
         if self.f.operand_ty(a) == Ty::Str {
-            // `==`/`!=` use the length-fast-path `str_eq`; the four ordering ops use the
+            // `==`/`!=` use the length-fast-path `str_equal`; the four ordering ops use the
             // byte-lexicographic `str_cmp` (`Ord(str)`).
             return match op {
                 BinOp::Eq | BinOp::Ne => self.gen_str_eq(op, a, b),
@@ -25828,7 +25841,73 @@ impl<'c, 'a> FnGen<'c, 'a> {
         }
     }
 
-    /// `str == str` / `str != str` via the runtime `align_rt_str_eq`.
+    /// Whether two texts are equal. Where the runtime comparison would be inlined, a short literal is
+    /// compared here instead: first the length, then one or two words which may overlap. All others go
+    /// to the runtime.
+    fn str_equal(
+        &mut self,
+        (pa, la): (PointerValue<'c>, IntValue<'c>),
+        (pb, lb): (PointerValue<'c>, IntValue<'c>),
+    ) -> Result<IntValue<'c>, CodegenError> {
+        let known = |len: IntValue<'c>| len.get_zero_extended_constant();
+        let Some(len) = known(lb).or_else(|| known(la)).filter(|&len| len <= self.str_equal_inline) else {
+            let equal = self
+                .builder
+                .build_call(self.runtime(RuntimeKey::StrEq), &[pa.into(), la.into(), pb.into(), lb.into()], "streq")
+                .map_err(|e| self.err(e))?
+                .try_as_basic_value()
+                .basic()
+                .ok_or_else(|| self.err("str_eq returned no value"))?
+                .into_int_value();
+            // Not zero: equal.
+            return self
+                .builder
+                .build_int_compare(IntPredicate::NE, equal, self.ctx.i32_type().const_zero(), "eq")
+                .map_err(|e| self.err(e));
+        };
+        let same_length = self.builder.build_int_compare(IntPredicate::EQ, la, lb, "eq.length").map_err(|e| self.err(e))?;
+        if len == 0 {
+            return Ok(same_length);
+        }
+        let start = self.builder.get_insert_block().ok_or_else(|| self.err("no block for a comparison of texts"))?;
+        let bytes = self.ctx.append_basic_block(self.func, "eq.bytes");
+        let done = self.ctx.append_basic_block(self.func, "eq.done");
+        self.builder.build_conditional_branch(same_length, bytes, done).map_err(|e| self.err(e))?;
+        self.builder.position_at_end(bytes);
+        // The greatest word which is not longer than the text, at its beginning and at its end.
+        let (word, ty) = match len {
+            1 => (1, self.ctx.i8_type()),
+            2..=3 => (2, self.ctx.i16_type()),
+            4..=7 => (4, self.ctx.i32_type()),
+            _ => (8, self.ctx.i64_type()),
+        };
+        let mut differs: Option<IntValue<'c>> = None;
+        for at in [Some(0), Some(len - word).filter(|&at| at > 0)].into_iter().flatten() {
+            let mut words = [pa, pb].into_iter().map(|text| {
+                let at = self.codec_byte_ptr(text, self.ctx.i64_type().const_int(at, false), "eq.at")?;
+                let load = self.builder.build_load(ty, at, "eq.word").map_err(|e| self.err(e))?;
+                if let Some(load) = load.as_instruction_value() {
+                    load.set_alignment(1).map_err(|e| self.err(e))?;
+                }
+                Ok::<_, CodegenError>(load.into_int_value())
+            });
+            let (Some(a), Some(b)) = (words.next(), words.next()) else { continue };
+            let word = self.builder.build_xor(a?, b?, "eq.xor").map_err(|e| self.err(e))?;
+            differs = Some(match differs {
+                Some(first) => self.builder.build_or(first, word, "eq.or").map_err(|e| self.err(e))?,
+                None => word,
+            });
+        }
+        let differs = differs.ok_or_else(|| self.err("a text without a word"))?;
+        let same = self.builder.build_int_compare(IntPredicate::EQ, differs, ty.const_zero(), "eq.same").map_err(|e| self.err(e))?;
+        self.builder.build_unconditional_branch(done).map_err(|e| self.err(e))?;
+        self.builder.position_at_end(done);
+        let equal = self.builder.build_phi(self.ctx.bool_type(), "eq").map_err(|e| self.err(e))?;
+        equal.add_incoming(&[(&self.ctx.bool_type().const_zero(), start), (&same, bytes)]);
+        Ok(equal.as_basic_value().into_int_value())
+    }
+
+    /// `str == str` / `str != str`.
     fn gen_str_eq(&mut self, op: BinOp, a: &Operand, b: &Operand) -> Result<BasicValueEnum<'c>, CodegenError> {
         let sa = self.operand(a)?.into_struct_value();
         let sb = self.operand(b)?.into_struct_value();
@@ -25839,20 +25918,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
         let la = ext(self.builder, sa, 1, "la").map_err(|e| self.err(e))?;
         let pb = ext(self.builder, sb, 0, "pb").map_err(|e| self.err(e))?;
         let lb = ext(self.builder, sb, 1, "lb").map_err(|e| self.err(e))?;
-        let r = self
-            .builder
-            .build_call(self.runtime(RuntimeKey::StrEq), &[pa.into(), la.into(), pb.into(), lb.into()], "streq")
-            .map_err(|e| self.err(e))?
-            .try_as_basic_value()
-            .basic()
-            .expect("str_eq returns i32")
-            .into_int_value();
-        let zero = self.ctx.i32_type().const_zero();
-        // r != 0  ⇒  equal.
-        let eq = self
-            .builder
-            .build_int_compare(IntPredicate::NE, r, zero, "eq")
-            .map_err(|e| self.err(e))?;
+        let eq = self.str_equal((pa.into_pointer_value(), la.into_int_value()), (pb.into_pointer_value(), lb.into_int_value()))?;
         let v = match op {
             BinOp::Eq => eq,
             BinOp::Ne => self.builder.build_not(eq, "ne").map_err(|e| self.err(e))?,
@@ -30766,6 +30832,33 @@ fn main() -> i32 = 0
             "the negative control must expose LLVM's loaded-pointer exclusion:\n{false_argmem}",
         );
         assert!(!false_argmem.contains("load i32, ptr %payload"));
+    }
+
+    #[test]
+    fn empty_texts_need_no_call_and_nothing_is_freed_for_them() -> Result<(), CodegenError> {
+        // (body, clones in the IR as it is written, clones and frees after the optimization)
+        let cases = [
+            ("a := \"\".clone()\n  return a.len() + n", 0, 0, 0),
+            ("a := (if n > 3 { \"\" } else { \"\" }).clone()\n  return a.len() + n", 1, 1, 1),
+            ("a := \"x\".clone()\n  return a.len() + n", 1, 1, 1),
+            ("a := s.clone()\n  return a.len() + n", 1, 1, 1),
+            ("mut a := \"\".clone()\n  if n > 3 { a = s.clone() }\n  return a.len() + n", 1, 1, 1),
+        ];
+        for (body, written, clones, frees) in cases {
+            let program = mir(&format!("pub fn probe(s: str, n: i64) -> i64 {{\n  {body}\n}}\nfn main() -> i32 = 0\n"));
+            let roots = ["probe".to_string()];
+            let text = |optimized| emit_llvm_ir(&program, &BuildTarget::Baseline, Profile::Release, optimized, &roots, None);
+            let calls = |text: &str, name: &str| text.lines().filter(|line| line.contains("call ") && line.contains(name)).count();
+            assert_eq!(calls(&text(false)?, "@align_rt_str_clone("), written, "{body}");
+            let after = text(true)?;
+            assert_eq!((calls(&after, "@align_rt_str_clone("), calls(&after, "@align_rt_free(")), (clones, frees), "{body}: {after}");
+        }
+        // A write which only the free follows is dropped, also one of the source: it does not erase.
+        let program = mir("pub fn probe(n: i64) -> i64 {\n  unsafe {\n    p := raw.alloc(8)\n    raw.store(p, 0, n)\n    kept(p)\n    raw.store(p, 0, 0 as i64)\n    raw.free(p)\n  }\n  return n\n}\nextern \"C\" { fn kept(p: raw) -> () }\nfn main() -> i32 = 0\n");
+        let text = |optimized| emit_llvm_ir(&program, &BuildTarget::Baseline, Profile::Release, optimized, &["probe".to_string()], None);
+        let stores = |text: String| text.lines().filter(|line| line.contains(" store i64 ")).count();
+        assert_eq!((stores(text(false)?), stores(text(true)?)), (3, 1), "{}", text(true)?);
+        Ok(())
     }
 
     #[test]
@@ -39470,6 +39563,33 @@ fn main() -> i32 = 0
     }
 
     #[test]
+    fn variants_which_own_the_same_share_one_block_of_their_drop() -> Result<(), CodegenError> {
+        // (variants, those with something to free, the blocks which free it, their frees)
+        let cases = [
+            ("A(string), B(string), C, D(i64), E(string)", 3, 1, 1),
+            ("A(Two), B(Two), C(One), D(One), E", 4, 2, 3),
+            ("A(i64, string), B(f64, string), C(string, i64)", 3, 2, 2),
+            ("A(string, string), B(string)", 2, 2, 3),
+            ("A(array<i64>), B(string)", 2, 2, 2),
+            ("A(Option<string>), B(Option<string>)", 2, 1, 1),
+            // Both are a pointer, and each has a function of its own to free it.
+            ("A(crypto.digest), B(log.logger), C(crypto.digest)", 3, 2, 0),
+        ];
+        for (variants, owned, blocks, frees) in cases {
+            let program = mir(&format!(
+                "import std.crypto\nimport std.log\nOne {{ a: string }}\nTwo {{ a: string, n: i64, b: string }}\nSum {{ {variants} }}\n\
+                 fn probe(value: Sum) -> i32 = 0\nfn main() -> i32 = 0\n"
+            ));
+            let ir = emit_llvm_ir(&program, &BuildTarget::Baseline, Profile::Release, false, &["probe".to_string()], None)?;
+            let count = |part: &str| ir.lines().filter(|line| line.contains(part)).count();
+            let switched = ir.lines().filter(|line| line.contains("label %drop.enum.v") && line.contains("i32 ")).count();
+            let labels = ir.lines().filter(|line| line.starts_with("drop.enum.v")).count();
+            assert_eq!((switched, labels, count("call void @align_rt_free(")), (owned, blocks, frees), "{variants}: {ir}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn direct_tagged_slot_uses_its_recursive_drop_plan() {
         let i32_ty = Ty::Int(IntTy { bits: 32, signed: true });
         let mut program = Program::default();
@@ -43549,6 +43669,10 @@ fn main() -> i32 = 0
             free_attrs.contains("memory(argmem: readwrite, inaccessiblemem: readwrite)"),
             "free memory encoding drifted:\n{free_attrs}"
         );
+        // The free is one to LLVM as well. No allocator is, so no allocation can disappear.
+        assert!(free_attrs.contains("allockind(\"free\")"), "{free_attrs}");
+        assert!(out.contains("declare void @align_rt_free(ptr allocptr captures(none))"), "{out}");
+        assert_eq!(out.lines().filter(|line| line.starts_with("attributes") && line.contains("allockind")).count(), 1, "{out}");
         let scalar_ctx = Context::create();
         let scalar_module = scalar_ctx.create_module("runtime_effect_scalar_pin");
         let scalar = runtime_abi::unkeyed_runtime_abi(
@@ -44839,6 +44963,28 @@ fn main() -> i32 = 0
         let ir = module.print_to_string().to_string();
         assert!(!ir.contains("!dbg !{}"), "module contains invalid empty !dbg attachment:\n{ir}");
         assert!(module.verify().is_ok());
+    }
+    /// A block without lines, as the cleanup which several exits share, has the line of the function
+    /// and not that of the block which stands before it.
+    #[test]
+    fn blocks_without_lines_have_the_line_of_the_function() {
+        let mut program = mir("fn f(n: i64) -> i64 {\n  s := \"a\".clone()\n  if n == 1 { return 2 }\n  return 3\n}\nfn main() -> i32 = 0\n");
+        for (line, block) in program.fns.iter_mut().flat_map(|function| (20..).zip(&mut function.blocks)) {
+            let shared = block.stmts.iter().any(|stmt| matches!(stmt, Stmt::Drop(_)));
+            block.stmt_lines = vec![if shared { (0, 0) } else { (line, 1) }; block.stmts.len()];
+        }
+        let ctx = Context::create();
+        let module = ctx.create_module("shared_lines");
+        let target = BuildTarget::Baseline;
+        let tm = create_target_machine(&target, inkwell::OptimizationLevel::None).unwrap_or_else(|error| panic!("{error:?}"));
+        let debug = DebugInfo { file: "test.align".into(), directory: ".".into() };
+        build_module(&ctx, &module, &program, &tm, Some(&debug), &[], false, ModuleScope::Whole).unwrap_or_else(|error| panic!("{error:?}"));
+        let ir = module.print_to_string().to_string();
+        let frees: Vec<_> = ir.lines().filter(|line| line.contains("call void @align_rt_free")).filter_map(|line| line.rsplit_once("!dbg ")).collect();
+        assert!(!frees.is_empty(), "{ir}");
+        for (_, location) in frees {
+            assert!(ir.contains(&format!("{location} = !DILocation(line: 20, scope")), "{location}\n{ir}");
+        }
     }
     #[test]
     fn stream_codec_mir_signature_matrix() {

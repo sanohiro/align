@@ -72,8 +72,9 @@ pub(super) fn build_native_indirect_call<'ctx>(
     Ok(call)
 }
 
-/// All supplied handles are live members of the same module. Call only after
-/// ordinary lowering has stopped using its FunctionValue/argument handles.
+/// All supplied handles are live members of the same verified module. Call only after
+/// ordinary lowering has stopped using its FunctionValue/argument handles. A module
+/// which is refused may be rewritten in part. Its caller drops it.
 pub(super) fn normalize(
     module: &Module<'_>,
     target: &TargetMachine,
@@ -85,7 +86,7 @@ pub(super) fn normalize(
         .collect();
     let mut error = std::ptr::null_mut();
     // SAFETY: LLVM owns these call-scoped handles in its one matched library.
-    // The shim keeps no handle, never publishes a partial module, and allocates
+    // The shim keeps no handle, leaves a refused module to its owner, and allocates
     // only an optional LLVM error message for us to free below.
     let status = unsafe {
         align_normalize_return_transport(
@@ -743,20 +744,84 @@ attributes #0 = { "align.program.parameters" }
         Ok(())
     }
 
+    /// A step refuses when others have already changed the module, which then has one use left.
+    #[test]
+    fn a_module_refused_after_a_change_can_be_dropped() -> Result<(), String> {
+        let ctx = Context::create();
+        let tm = target()?;
+        for (source, message) in [
+            (
+                r#"
+%Big = type { [27 x i64] }
+declare { %Big, i1 } @make() #0
+define %Big @probe() {
+entry:
+  %dst = alloca %Big, align 8
+  %pair = call { %Big, i1 } @make()
+  %value = extractvalue { %Big, i1 } %pair, 0
+  store %Big %value, ptr %dst, align 8
+  br label %next
+next:
+  %later = phi %Big [ %value, %entry ]
+  ret %Big %later
+}
+attributes #0 = { "align.program.cleanup" }
+"#,
+                "materialized cleanup value has a nonlocal SSA user",
+            ),
+            (
+                r#"
+%Big = type { [27 x i64] }
+declare %Big @make()
+declare i64 @consume(%Big %value) #0
+define i64 @probe(%Big %value) #0 {
+entry:
+  %dst = alloca %Big, align 8
+  %made = call %Big @make()
+  store %Big %made, ptr %dst, align 8
+  %result = musttail call i64 @consume(%Big %value)
+  ret i64 %result
+}
+attributes #0 = { "align.program.parameters" }
+"#,
+                "unsupported target-indirect parameter call edge",
+            ),
+        ] {
+            let module = parse(&ctx, source)?;
+            module.set_data_layout(&tm.get_target_data().get_data_layout());
+            module.set_triple(&tm.get_triple());
+            let before = module.print_to_string().to_string();
+            let owned: Vec<_> = module.get_functions().collect();
+            let error = normalize(&module, &tm, &owned).expect_err(message).to_string();
+            assert!(error.contains(message), "{error}");
+            assert_ne!(module.print_to_string().to_string(), before);
+            drop(module);
+        }
+        Ok(())
+    }
+
     #[test]
     fn target_mismatch_and_nonlocal_materialization_do_not_guess() -> Result<(), String> {
         let ctx = Context::create();
         let tm = target()?;
-        let module = parse(&ctx, "declare { [27 x i64] } @make()\n")?;
-        let before = module.print_to_string().to_string();
-        let error = normalize(&module, &tm, &[module.get_function("make").ok_or("make")?])
-            .expect_err("missing target context");
-        assert!(
-            error
-                .to_string()
-                .contains("module and target return context disagree")
-        );
-        assert_eq!(module.print_to_string().to_string(), before);
+        for (layout, triple) in [(false, false), (true, false), (false, true)] {
+            let module = parse(&ctx, "declare { [27 x i64] } @make()\n")?;
+            if layout {
+                module.set_data_layout(&tm.get_target_data().get_data_layout());
+            }
+            if triple {
+                module.set_triple(&tm.get_triple());
+            }
+            let before = module.print_to_string().to_string();
+            let error = normalize(&module, &tm, &[module.get_function("make").ok_or("make")?])
+                .expect_err("missing target context");
+            assert!(
+                error
+                    .to_string()
+                    .contains("module and target return context disagree")
+            );
+            assert_eq!(module.print_to_string().to_string(), before);
+        }
         // The result always completes its own storage first. A block copy may then move it.
         for (store, copied) in [
             ("store %Big %r, ptr %destination, align 8", true),
@@ -865,6 +930,34 @@ entry:
     }
 
     const BIG: &str = "%Big = type { [9 x i64] }";
+
+    #[test]
+    fn large_clears_become_block_clears() -> Result<(), String> {
+        // (stored value, what stands there afterwards)
+        let cases = [
+            ("store [32 x i64] zeroinitializer, ptr %to, align 8", "store [32 x i64] zeroinitializer"),
+            ("store { [32 x i64], i8 } zeroinitializer, ptr %to, align 8", "call void @llvm.memset.p0.i64(ptr align 8 %to, i8 0, i64 264, i1 false)"),
+            ("store [257 x i8] zeroinitializer, ptr %to, align 1", "call void @llvm.memset.p0.i64(ptr align 1 %to, i8 0, i64 257, i1 false)"),
+            ("store volatile [40 x i64] zeroinitializer, ptr %to, align 8", "store volatile [40 x i64] zeroinitializer"),
+            ("store <40 x i64> zeroinitializer, ptr %to, align 8", "store <40 x i64> zeroinitializer"),
+            ("store [2 x [40 x i64]] [[40 x i64] zeroinitializer, [40 x i64] poison], ptr %to, align 8", "store [2 x [40 x i64]] ["),
+            ("store [40 x i64] poison, ptr %to, align 8", "store [40 x i64] poison"),
+            ("store { [40 x i64], i8 } { [40 x i64] zeroinitializer, i8 1 }, ptr %to, align 8", "store { [40 x i64], i8 } {"),
+        ];
+        let tm = target()?;
+        for (stored, expected) in cases {
+            let ctx = Context::create();
+            let module = parse(&ctx, &format!("define void @probe(ptr %to) {{\n  {stored}\n  ret void\n}}\n"))?;
+            module.set_data_layout(&tm.get_target_data().get_data_layout());
+            module.set_triple(&tm.get_triple());
+            let owned: Vec<_> = module.get_functions().collect();
+            normalize(&module, &tm, &owned).map_err(|error| error.to_string())?;
+            let text = module.print_to_string().to_string();
+            assert!(text.contains(expected), "{stored}: {text}");
+            assert_eq!(text.matches("%to").count(), 2, "{stored}: {text}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn large_aggregate_copies_become_block_copies_only_when_the_source_is_unchanged()
@@ -1080,6 +1173,13 @@ right:
   store i8 0, ptr %from, align 1
   store %Big %v, ptr %to, align 8
   call void @fill(ptr %slot)", &["memcpy"]),
+            ("large_moved_out", "[33 x i64]", "%large = alloca [33 x i64], align 8
+  call void @fill(ptr %large)
+  %v = load [33 x i64], ptr %large, align 8
+  store [33 x i64] zeroinitializer, ptr %large, align 8
+  store i8 0, ptr %from, align 1
+  store [33 x i64] %v, ptr %to, align 8
+  call void @fill(ptr %large)", &["memcpy", "memset"]),
             ("moved_out_and_read", "%Big", "call void @fill(ptr %slot)
   %v = load %Big, ptr %slot, align 8
   store %Big zeroinitializer, ptr %slot, align 8

@@ -76,7 +76,7 @@ default providerの各algorithmは、最初の使用時に一度だけ名前でf
 - **P3 (nonce reuse)**: 同じ鍵で nonce を再利用するのは（特に aes_gcm では）致命的であることを文書化する。v1 は nonce を自動生成しない（呼び出し側が渡す）が、文書には強い警告を書くこと。nonce を生成する補助関数は将来の候補として記録しておく。nonce の長さ検証を必須にすることも検討する。
 - **P4 (FFI memory safety, Gate 2)**: compress と同様に、FFI を越えるすべてのバッファに対して try_from / checked_mul / null ガードを適用する。
 - **P5 (don't self-host the primitives)**: SHA / AES / argon を Align 内で再実装したくなる誘惑を抑えること — constant-time と正しさを証明し直すのは、監査すべき面積が膨大になる。エンジンを借りる。自前実装するのは（自明な）`constant_time_equal` だけである。
-- **P6 (key material zeroization)**: 鍵を保持する buffer は Drop 時にゼロクリアされるのが望ましい（zeroize-on-drop の buffer 亜種を用意するか、呼び出し側の責務として文書化する）。v1 の検討事項として記録する — buffer の Drop は現状ただ解放するだけだが、暗号の鍵に関しては理想としては先にゼロクリアすべきである。
+- **P6 (key material zeroization)**: 鍵を保持する buffer は Drop 時にゼロクリアされるのが望ましい（zeroize-on-drop の buffer 亜種を用意するか、呼び出し側の責務として文書化する）。v1 の検討事項として記録する — buffer の Drop は現状ただ解放するだけだが、暗号の鍵に関しては理想としては先にゼロクリアすべきである。`raw` のメモリと所有配列では、呼び出し側が通常の書き込みで消去することはできない。解放だけが後に続く書き込みは最適化で取り除かれるため、消去には専用の操作が必要である。
 
 ## Test checklist
 

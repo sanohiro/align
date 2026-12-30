@@ -7,7 +7,8 @@
 //! links into the program module, exposing the constant-length `x == "literal"` fast path to the
 //! optimizer (probe: `str_eq` 2.1×). The identical file is also compiled into
 //! `libalign_runtime.a` (`mod str_prims; pub use str_prims::*;` in `lib.rs`), so there is one
-//! source of truth: the staticlib path and the bitcode path can never drift.
+//! source of truth: the staticlib path and the bitcode path can never drift. A program with the bodies
+//! compares a literal of up to 16 bytes without them (plan 455).
 //!
 //! `str_cmp` deliberately stays in `lib.rs` — the probe measured it *regressing* under a post-link
 //! reoptimization (~0.72×), so it must remain an opaque call resolved from the `.a`, never a body

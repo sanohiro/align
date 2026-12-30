@@ -2217,13 +2217,12 @@ impl<'a> PlacementValidator<'a> {
         }
         match payload {
             Scalar::Raw | Scalar::Struct(_) | Scalar::Tuple(_) | Scalar::Enum(_) | Scalar::Str | Scalar::Bitset => false,
-            Scalar::Tagged(id) => !align_sema::drop_plan(
+            Scalar::Tagged(id) => !align_sema::ty_is_move(
                 Ty::Tagged(id),
                 &self.program.structs, &self.program.tuples,
                 &self.program.enums,
                 &self.program.tagged_types,
-            )
-            .needs_drop(),
+            ),
             other => !other.is_move(),
         }
     }
@@ -4271,13 +4270,12 @@ impl<'a> BodyValidator<'a> {
             Ty::DynStructArray(_, Layout::Aos) => self.primitive_store_ty_ok(leaf),
             Ty::StructArray(_, _) => {
                 leaf == Ty::String
-                    || !align_sema::drop_plan(
+                    || !align_sema::ty_is_move(
                         leaf,
                         &self.program.structs, &self.program.tuples,
                         &self.program.enums,
                         &self.program.tagged_types,
                     )
-                    .needs_drop()
             }
             _ => false,
         }

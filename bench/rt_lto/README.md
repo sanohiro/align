@@ -8,6 +8,7 @@ real driver — once with `--no-rt-lto`, once with `--rt-lto` (rt-LTO defaults O
 - `eq_count = s.where(x == "hello").count()` — the constant-length equality filter. Under `--rt-lto`
   `align_rt_str_eq`'s body is linked in and inlined, so the literal's length (5) folds into an
   `icmp len, 5` fast path and the majority (length ≠ 5) elements are rejected with no call/`bcmp`.
+  Since plan 455 the bytes of so short a literal are compared in place too, also only with `--rt-lto`.
 - `sum_sq_pos = s.where(x > 0).map(x*x).sum()` — the numeric non-regression control. Already
   vectorized with zero in-loop runtime calls, so `--rt-lto` must leave it unchanged.
 

@@ -380,6 +380,46 @@ fn cross_process_publication() {
     }
 }
 
+/// Exits share the release of a region (plan 443), also when an earlier part of the function may have
+/// released or moved it: in the turn before of a loop, or on one of two paths which meet.
+#[test]
+fn exits_share_the_release_of_a_region() {
+    let shared = "import std.shm\n\
+         fn check(n: i64) -> Result<(), Error> = if n > 9 { Err(Error.Invalid) } else { Ok(()) }\n\
+         fn discard(r: shm.region) {}\n";
+    for (body, gone) in [
+        ("mut i := 0\n loop {\n  check(i)?\n  if i == n { break }\n  r := shm.open(name)?\n\
+         \x20 if i == 3 { discard(r) }\n  i = i + 1\n }\n return Ok(())", true),
+        // A move clears the slot, so that a drop of it does nothing.
+        ("r := shm.open(name)?\n if n == 3 { discard(r) }\n check(n)?\n check(n + 1)?\n return Ok(())", false),
+        ("mut maybe: Option<shm.region> := None\n if n > 3 { maybe = Some(shm.open(name)?) }\n\
+         \x20s := maybe else { check(n)?; return Err(Error.Invalid) }\n check(n + 1)?\n return Ok(())", true),
+    ] {
+        let source = format!("{shared}fn run(name: str, n: i64) -> Result<(), Error> {{\n {body}\n}}\nfn main() -> Result<(), Error> = run(\"/align-none\", 0)\n");
+        check(&source, true);
+        let checked = align_driver::check(&mut SourceMap::new(), "main.align", &source);
+        let mir = align_driver::lower_to_mir(&checked.hir);
+        let drops = mir.fns.iter().find(|function| function.name.as_str() == "run").into_iter().flat_map(|run| &run.blocks).flat_map(|block| &block.stmts);
+        assert!(drops.filter(|statement| matches!(statement, Stmt::Drop(_))).count() < 5, "{source}");
+        align_mir::producer::validate_mir_producers(&mir).unwrap_or_else(|error| panic!("{error}\n{source}"));
+        // On the other edge of the test, where the flag is not set, the region may be gone.
+        let mut swapped = mir;
+        let run = swapped.fns.iter_mut().find(|function| function.name.as_str() == "run").unwrap();
+        let first = |id: u32| matches!(run.blocks[id as usize].stmts.first(), Some(Stmt::Drop(_)));
+        // An exit may keep its result on the way to a shared drop.
+        let drops: Vec<_> = run.blocks.iter().map(|block| first(block.id) || matches!(block.term, Term::Goto(next) if first(next))).collect();
+        assert!(drops.contains(&true), "{source}");
+        for block in &mut run.blocks {
+            if let Term::Branch(_, yes, no) = &mut block.term
+                && drops[*yes as usize]
+            {
+                std::mem::swap(yes, no);
+            }
+        }
+        assert_eq!(align_mir::producer::validate_mir_producers(&swapped).is_err(), gone, "{source}");
+    }
+}
+
 #[test]
 fn malformed_records() {
     let source = r#"import std.shm

@@ -1070,3 +1070,47 @@ fn json_string_is_escaped_where_it_stays() {
         }
     }
 }
+
+/// Texts of every length around the steps of the copy, and numbers of every length and sign, by
+/// the functions which a program calls: in every room, with and without a limit, after another
+/// text and after a failure.
+#[test]
+fn builder_writes_texts_and_integers_in_any_room() {
+    let text: Vec<u8> = (0..140_u8).map(|at| b'!' + at % 90).collect();
+    let mut pieces: Vec<(Vec<u8>, Box<dyn Fn(*mut Builder)>)> = Vec::new();
+    for len in (0..=70).chain([100, 140]) {
+        let piece = text[..len].to_vec();
+        let source = piece.clone();
+        pieces.push((piece, Box::new(move |b| unsafe { align_rt_builder_write(b, source.as_ptr(), source.len() as i64) })));
+    }
+    let powers = (0..20).map(|digits| 10_u64.pow(digits));
+    for value in powers.flat_map(|power| [power - 1, power, power + 1]).chain([1 << 63, u64::MAX]) {
+        pieces.push((value.to_string().into(), Box::new(move |b| unsafe { align_rt_builder_write_uint(b, value) })));
+        for signed in [value.cast_signed(), value.cast_signed().wrapping_neg()] {
+            pieces.push((signed.to_string().into(), Box::new(move |b| unsafe { align_rt_builder_write_int(b, signed) })));
+        }
+    }
+    for (piece, write) in &pieces {
+        let want = [b"ab".as_slice(), piece].concat();
+        for room in (2..want.len() + 24).filter(|room| room + 24 > want.len() || *room < 6) {
+            for limited in [false, true] {
+                let mut storage = vec![0xa5_u8; room + 32];
+                let buf = if limited { BuilderBuf::new_bounded(room as i64) } else { BuilderBuf::new(0) };
+                let mut b = Builder { buf: buf.in_storage(storage.as_mut_ptr(), room), arena: core::ptr::null_mut() };
+                b.buf.extend_from_slice(b"ab");
+                assert!(b.buf.borrowed);
+                write(&mut b);
+                assert_eq!(b.buf.borrowed, limited || want.len() <= room, "{} bytes in {room}", piece.len());
+                let fits = !limited || want.len() <= room;
+                assert_eq!(b.buf.failed_limit(), !fits, "{} bytes in {room}", piece.len());
+                assert_eq!(b.buf.as_slice(), if fits { &want } else { b"ab".as_slice() }, "in {room}");
+                b.buf.encode_failed = true;
+                let len = b.buf.len();
+                write(&mut b);
+                assert_eq!(b.buf.len(), len, "a failed builder takes nothing");
+                drop(b);
+                assert!(storage[room..].iter().all(|&byte| byte == 0xa5), "behind {room}");
+            }
+        }
+    }
+}

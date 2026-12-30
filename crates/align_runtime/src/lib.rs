@@ -100,7 +100,9 @@ pub use str_find_any::align_rt_str_find_any;
 mod str_split;
 pub use str_split::align_rt_str_split;
 mod json_string;
-use json_string::{JsonStringBody, json_string_equals, json_string_span, json_unescape_to};
+use json_string::{
+    JsonCleanRun, JsonStringBody, json_clean_run, json_escaped_text, json_short_string, json_string_equals, json_string_span, json_unescape_to,
+};
 mod group_multi_cols;
 pub use group_multi_cols::{GroupColumnSpec, align_rt_group_multi_cols};
 mod compress_stream;
@@ -392,7 +394,7 @@ pub unsafe extern "C" fn align_rt_str_clone(ptr: *const u8, len: i64) -> AlignSt
         Err(_) => panic_abort("string length exceeds addressable memory"),
     };
     let dst = align_rt_alloc(len);
-    unsafe { core::ptr::copy_nonoverlapping(ptr, dst, n) };
+    unsafe { copy_whole_text(ptr, dst, n) };
     AlignStr { ptr: dst, len }
 }
 
@@ -3177,6 +3179,22 @@ unsafe fn copy_text(from: *const u8, to: *mut u8, len: usize) {
     }
 }
 
+/// Copy a text which is a value of its own and so may well be long: [`copy_text`], which asks for
+/// that first and not last.
+///
+/// # Safety
+/// As [`core::ptr::copy_nonoverlapping`].
+#[inline(always)]
+unsafe fn copy_whole_text(from: *const u8, to: *mut u8, len: usize) {
+    unsafe {
+        if len > 64 {
+            core::ptr::copy_nonoverlapping(from, to, len);
+        } else {
+            copy_text(from, to, len);
+        }
+    }
+}
+
 impl BuilderBuf {
     fn new(capacity: i64) -> BuilderBuf {
         let mut out = BuilderBuf {
@@ -3354,17 +3372,50 @@ impl BuilderBuf {
         self.len = end;
     }
 
+    /// Append a text into room which is there. Says whether it did, and changes nothing if not.
+    /// The copy comes last, so that a function which ends with this jumps to that of a long text.
+    #[inline(always)]
+    fn append_near(&mut self, text: &[u8]) -> bool {
+        let len = self.len;
+        if text.len() > self.cap - len || self.encode_failed {
+            return false;
+        }
+        self.len = len + text.len();
+        // SAFETY: there was room for the text after `len`, and it lies outside the builder.
+        unsafe { copy_text(text.as_ptr(), self.ptr.add(len), text.len()) };
+        true
+    }
+
+    /// [`Self::push_decimal`] into room which is there, without any call.
+    #[inline(always)]
+    fn push_decimal_near(&mut self, negative: bool, magnitude: u64) -> bool {
+        if magnitude >= DECIMAL_WORDS_END || self.cap - self.len < DECIMAL_WORDS_ROOM || self.encode_failed {
+            return false;
+        }
+        let digits = decimal_digits(magnitude);
+        // SAFETY: `DECIMAL_WORDS_ROOM` bytes are free after `len`. The sign takes the first,
+        // and a number without one begins there instead. Every store of a word begins at
+        // most nine bytes after `len` and ends within the room.
+        unsafe {
+            let start = self.ptr.add(self.len);
+            start.write(b'-');
+            write_decimal_words(start.add(usize::from(negative)), digits, magnitude);
+        }
+        self.len += digits + usize::from(negative);
+        true
+    }
+
     fn push(&mut self, byte: u8) {
         self.extend_from_slice(core::slice::from_ref(&byte));
     }
 
     /// Append `text` between two pieces whose lengths the compiler knows, in one reservation.
     #[inline]
-    fn append_framed<const A: usize, const B: usize>(&mut self, before: [u8; A], text: &[u8], after: [u8; B], slack: usize) {
+    fn append_framed<const A: usize, const B: usize>(&mut self, before: [u8; A], text: &[u8], after: [u8; B]) {
         let Some(total) = text.len().checked_add(A + B) else {
             panic_abort("builder allocation too large");
         };
-        if !self.reserve_with_slack(total, slack) {
+        if !self.reserve(total) {
             return;
         }
         // SAFETY: `total` bytes are free after `len`, and `text` lies outside the builder.
@@ -3380,22 +3431,13 @@ impl BuilderBuf {
     /// Append a decimal integer. The digits are counted first and written where they stay.
     #[inline]
     fn push_decimal(&mut self, negative: bool, magnitude: u64) {
-        let digits = decimal_digits(magnitude);
-        let total = digits + usize::from(negative);
         // With room for a sign and two words, up to sixteen digits are written as whole words
         // which the next write overlaps: no step depends on how many digits there are.
-        if magnitude < DECIMAL_WORDS_END && self.cap - self.len >= DECIMAL_WORDS_ROOM && !self.encode_failed {
-            // SAFETY: `DECIMAL_WORDS_ROOM` bytes are free after `len`. The sign takes the first,
-            // and a number without one begins there instead. Every store of a word begins at
-            // most nine bytes after `len` and ends within the room.
-            unsafe {
-                let start = self.ptr.add(self.len);
-                start.write(b'-');
-                write_decimal_words(start.add(usize::from(negative)), digits, magnitude);
-            }
-            self.len += total;
+        if self.push_decimal_near(negative, magnitude) {
             return;
         }
+        let digits = decimal_digits(magnitude);
+        let total = digits + usize::from(negative);
         if !self.reserve(total) {
             return;
         }
@@ -3444,7 +3486,7 @@ impl BuilderBuf {
             return (core::ptr::null_mut(), 0);
         }
         let heap = unsafe { align_rt_realloc(core::ptr::null_mut(), this.len as i64) };
-        unsafe { core::ptr::copy_nonoverlapping(this.ptr, heap, this.len) };
+        unsafe { copy_whole_text(this.ptr, heap, this.len) };
         (heap, this.len)
     }
 }
@@ -3583,8 +3625,17 @@ pub unsafe extern "C" fn align_rt_json_builder_init(out: *mut u8, mode: i32, max
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_builder_write(b: *mut Builder, ptr: *const u8, len: i64) {
     if b.is_null() { return; }
-    let b = unsafe { &mut *b };
-    b.buf.extend_from_slice(unsafe { safe_slice(ptr, len) });
+    if !unsafe { (*b).buf.append_near(safe_slice(ptr, len)) } {
+        unsafe { builder_write_far(b, ptr, len) };
+    }
+}
+
+/// [`align_rt_builder_write`] where the text finds no room. This and the others like it have the
+/// arguments of the function which ends in their call. So that one jumps to them, and saves no
+/// registers for a call which nearly never happens.
+#[inline(never)]
+unsafe extern "C" fn builder_write_far(b: *mut Builder, ptr: *const u8, len: i64) {
+    unsafe { (*b).buf.extend_from_slice(safe_slice(ptr, len)) };
 }
 
 /// Drop a single trailing `,` byte if the builder ends with one — the `json.encode` "omit `None`
@@ -3760,10 +3811,11 @@ unsafe fn read_le_uint(ptr: *const u8, w: usize) -> u64 {
 /// element objects of an `array<Struct>` field (and, recursively, nested-struct / array / str /
 /// scalar fields). A `None` `Option` field (tag 0) is **omitted** entirely (the settled policy);
 /// field names are identifiers, so the key needs no escaping (only `str` *values* are escaped).
+/// `end` is the brace which ends the object, with what follows it in a list.
 ///
 /// # Safety
 /// `base`/`descs` must describe the struct actually encoded; each nested `sub` must be valid.
-unsafe fn json_encode_object(b: &mut Builder, base: *const u8, descs: &[JsonField]) {
+unsafe fn json_encode_object<const N: usize>(b: &mut Builder, base: *const u8, descs: &[JsonField], end: [u8; N]) {
     // What comes before the name of the next field: the brace of the object, then a comma.
     let mut open = *b"{\"";
     for d in descs {
@@ -3778,19 +3830,117 @@ unsafe fn json_encode_object(b: &mut Builder, base: *const u8, descs: &[JsonFiel
                 continue;
             }
         }
-        b.buf.append_framed(open, unsafe { field_name(d) }, *b"\":", 0);
+        let key = JsonKey { open, name: unsafe { field_name(d) } };
         open = *b",\"";
         if d.offset < 0 {
-            b.buf.extend_from_slice(b"null"); // defensive: a mis-built descriptor
+            b.buf.append_framed(key.open, key.name, *b"\":null"); // defensive: a mis-built descriptor
             continue;
         }
         let fp = unsafe { base.add(d.offset as usize) };
-        unsafe { json_encode_value(b, fp, d, kind) };
+        if kind == 3 || kind == 8 {
+            #[cfg(test)]
+            JSON_ENCODER_VALUE_READS.with(|reads| reads.set(reads.get() + 1));
+            write_json_string_after(&mut b.buf, Some(key), unsafe { json_text_at(fp) });
+        } else if !(kind <= 1 && unsafe { json_push_short_field(&mut b.buf, key, fp, d.tag, kind) }) {
+            b.buf.append_framed(key.open, key.name, *b"\":");
+            unsafe { json_encode_value(b, fp, d, kind) };
+        }
     }
     if open[0] == b'{' {
         b.buf.push(b'{');
     }
-    b.buf.push(b'}');
+    b.buf.extend_from_slice(&end);
+}
+
+/// The name of a field with what comes before it. `":` follows.
+#[derive(Clone, Copy)]
+struct JsonKey<'a> {
+    open: [u8; 2],
+    name: &'a [u8],
+}
+
+impl JsonKey<'_> {
+    /// The bytes around the name.
+    const FRAME: usize = 4;
+
+    /// Write the key and say where its value begins.
+    ///
+    /// # Safety
+    /// The name and [`Self::FRAME`] bytes must be free at `start`, and the name must lie elsewhere.
+    #[inline(always)]
+    unsafe fn write(self, start: *mut u8) -> *mut u8 {
+        unsafe {
+            start.cast::<[u8; 2]>().write(self.open);
+            copy_text(self.name.as_ptr(), start.add(2), self.name.len());
+            let end = start.add(2 + self.name.len());
+            end.cast::<[u8; 2]>().write(*b"\":");
+            end.add(2)
+        }
+    }
+}
+
+/// The text of a `str` slot.
+///
+/// # Safety
+/// `slot` must hold a pointer and a length of bytes which stay readable for `'a`.
+#[inline(always)]
+unsafe fn json_text_at<'a>(slot: *const u8) -> &'a [u8] {
+    unsafe {
+        let text = usize::from_le_bytes(slot.cast::<[u8; 8]>().read()) as *const u8;
+        safe_slice(text, i64::from_le_bytes(slot.add(8).cast::<[u8; 8]>().read()))
+    }
+}
+
+/// The longest value which [`json_push_short_field`] writes: a sign and twenty digits.
+const JSON_SHORT_VALUE: usize = 21;
+
+/// Append a field whose value is an integer (kind 0) or a `bool` (kind 1), after one look for
+/// room. Says whether it did. It leaves a builder without room for the longest value to the
+/// writers of each piece, which also count exactly to a limit.
+///
+/// # Safety
+/// `value` must point at a value of the kind which `tag` and `kind` describe.
+#[inline(always)]
+unsafe fn json_push_short_field(buf: &mut BuilderBuf, key: JsonKey, value: *const u8, tag: i32, kind: i32) -> bool {
+    let around = JsonKey::FRAME + JSON_SHORT_VALUE;
+    let room = buf.cap - buf.len;
+    if buf.encode_failed || room < around || key.name.len() > room - around {
+        return false;
+    }
+    #[cfg(test)]
+    JSON_ENCODER_VALUE_READS.with(|reads| reads.set(reads.get() + 1));
+    // SAFETY: the name, four bytes around it and `JSON_SHORT_VALUE` bytes are free after `len`,
+    // and the name lies outside the builder. A truth value is written as a word, and an integer
+    // as its sign and digits, or as a sign and two words when it has at most sixteen digits.
+    unsafe {
+        let at = key.write(buf.ptr.add(buf.len));
+        let len = if kind == 1 {
+            let yes = value.read() != 0;
+            at.cast::<[u8; 8]>().write(if yes { *b"true    " } else { *b"false   " });
+            5 - usize::from(yes)
+        } else {
+            let width = usize::from(tag as u8);
+            let raw = read_le_uint(value, width);
+            let (negative, magnitude) = if tag & 0x1_0000 != 0 {
+                let shift = 64 - width * 8;
+                let signed = ((raw as i64) << shift) >> shift;
+                (signed < 0, signed.unsigned_abs())
+            } else {
+                (false, raw)
+            };
+            let digits = decimal_digits(magnitude);
+            at.write(b'-');
+            let first = at.add(usize::from(negative));
+            if magnitude < DECIMAL_WORDS_END {
+                write_decimal_words(first, digits, magnitude);
+            } else {
+                write_decimal(first, digits, magnitude);
+            }
+            digits + usize::from(negative)
+        };
+        buf.len += JsonKey::FRAME + key.name.len() + len;
+    }
+    true
 }
 
 #[cfg(test)]
@@ -3831,15 +3981,7 @@ unsafe fn json_encode_value(b: &mut Builder, fp: *const u8, d: &JsonField, kind:
         }
         3 | 8 => {
             // `str` field `{ptr,len}` → quoted + escaped.
-            let mut pb = [0u8; 8];
-            let mut lb = [0u8; 8];
-            unsafe {
-                core::ptr::copy_nonoverlapping(fp, pb.as_mut_ptr(), 8);
-                core::ptr::copy_nonoverlapping(fp.add(8), lb.as_mut_ptr(), 8);
-            }
-            let sptr = usize::from_le_bytes(pb) as *const u8;
-            let slen = i64::from_le_bytes(lb);
-            write_json_string(&mut b.buf, unsafe { safe_slice(sptr, slen) });
+            write_json_string(&mut b.buf, unsafe { json_text_at(fp) });
         }
         4 => {
             if d.sub.is_null() {
@@ -3847,7 +3989,7 @@ unsafe fn json_encode_value(b: &mut Builder, fp: *const u8, d: &JsonField, kind:
             } else {
                 let sub = unsafe { &*d.sub };
                 let sub_descs = unsafe { safe_slice(sub.descs, sub.n_fields) };
-                unsafe { json_encode_object(b, fp, sub_descs) };
+                unsafe { json_encode_object(b, fp, sub_descs, *b"}") };
             }
         }
         5 => unsafe { json_encode_struct_array_at(b, fp, d.sub) },
@@ -4288,24 +4430,27 @@ unsafe fn json_encode_struct_array_at(b: &mut Builder, slot: *const u8, sub: *co
     let sub = unsafe { &*sub };
     let esz = sub.store_size.max(0) as usize;
     let descs = unsafe { safe_slice(sub.descs, sub.n_fields) };
+    unsafe { json_encode_objects(b, ptr, len as usize, descs, esz) };
+}
+
+/// Encode `len` structs of `esz` bytes at `ptr` as a JSON array of objects, each of which ends with
+/// what comes before the next one or with the end of the array.
+///
+/// # Safety
+/// As [`json_encode_object`] for each of them.
+unsafe fn json_encode_objects(b: &mut Builder, ptr: *const u8, len: usize, descs: &[JsonField], esz: usize) {
+    if len == 0 {
+        b.buf.extend_from_slice(b"[]");
+        return;
+    }
     b.buf.push(b'[');
-    if b.buf.failed_limit() {
-        return;
-    }
-    for i in 0..len as usize {
+    for i in 0..len {
         if b.buf.failed_limit() {
-            break;
+            return;
         }
-        if i > 0 {
-            b.buf.push(b',');
-        }
-        let eptr = unsafe { ptr.add(i * esz) };
-        unsafe { json_encode_object(b, eptr, descs) };
+        let end = if i + 1 == len { *b"}]" } else { *b"}," };
+        unsafe { json_encode_object(b, ptr.add(i * esz), descs, end) };
     }
-    if b.buf.failed_limit() {
-        return;
-    }
-    b.buf.push(b']');
 }
 
 /// `json.encode` of an `array<Struct>` field: encode the owned AoS at `(ptr, len)` into the builder
@@ -4331,24 +4476,7 @@ pub unsafe extern "C" fn align_rt_json_encode_struct_array(
     let descs = unsafe { safe_slice(descs, n_descs) };
     let len = len.max(0);
     let esz = esz.max(0) as usize;
-    b.buf.push(b'[');
-    if b.buf.failed_limit() {
-        return;
-    }
-    for i in 0..len as usize {
-        if b.buf.failed_limit() {
-            break;
-        }
-        if i > 0 {
-            b.buf.push(b',');
-        }
-        let eptr = unsafe { ptr.add(i * esz) };
-        unsafe { json_encode_object(b, eptr, descs) };
-    }
-    if b.buf.failed_limit() {
-        return;
-    }
-    b.buf.push(b']');
+    unsafe { json_encode_objects(b, ptr, len as usize, descs, esz) };
 }
 
 /// `json.encode` of a **single** struct at `base` into the builder as a JSON object `{...}`, per its
@@ -4367,7 +4495,7 @@ pub unsafe extern "C" fn align_rt_json_encode_object(b: *mut Builder, base: *con
     }
     let b = unsafe { &mut *b };
     let descs = unsafe { safe_slice(descs, n_descs) };
-    unsafe { json_encode_object(b, base, descs) };
+    unsafe { json_encode_object(b, base, descs, *b"}") };
 }
 
 fn builder_push_i64(buf: &mut BuilderBuf, v: i64) {
@@ -4381,11 +4509,15 @@ fn builder_push_i64(buf: &mut BuilderBuf, v: i64) {
 /// `b` must be a valid `Builder` pointer for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_builder_write_int(b: *mut Builder, v: i64) {
-    let b = unsafe { &mut *b };
-    if b.buf.failed_limit() {
-        return;
+    if !unsafe { (*b).buf.push_decimal_near(v < 0, v.unsigned_abs()) } {
+        unsafe { builder_write_int_far(b, v) };
     }
-    builder_push_i64(&mut b.buf, v);
+}
+
+/// [`align_rt_builder_write_int`] of a long number, or without room.
+#[inline(never)]
+unsafe extern "C" fn builder_write_int_far(b: *mut Builder, v: i64) {
+    builder_push_i64(unsafe { &mut (*b).buf }, v);
 }
 
 /// Append an unsigned decimal integer without reinterpreting its high bit as a sign.
@@ -4394,11 +4526,15 @@ pub unsafe extern "C" fn align_rt_builder_write_int(b: *mut Builder, v: i64) {
 /// `b` must be a valid `Builder` pointer for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_builder_write_uint(b: *mut Builder, v: u64) {
-    let b = unsafe { &mut *b };
-    if b.buf.failed_limit() {
-        return;
+    if !unsafe { (*b).buf.push_decimal_near(false, v) } {
+        unsafe { builder_write_uint_far(b, v) };
     }
-    builder_push_u64(&mut b.buf, v);
+}
+
+/// [`align_rt_builder_write_uint`] of a long number, or without room.
+#[inline(never)]
+unsafe extern "C" fn builder_write_uint_far(b: *mut Builder, v: u64) {
+    builder_push_u64(unsafe { &mut (*b).buf }, v);
 }
 
 /// Append two adjacent writes, sharing the growth check for unbounded builders.
@@ -4559,29 +4695,39 @@ pub unsafe extern "C" fn align_rt_builder_write_json_str(b: *mut Builder, ptr: *
 /// append, and another continues from its first block with one.
 #[inline]
 fn write_json_string(buf: &mut BuilderBuf, bytes: &[u8]) {
+    write_json_string_after(buf, None, bytes);
+}
+
+/// [`write_json_string`] after a key, for which the same look for room answers.
+#[inline(always)]
+fn write_json_string_after(buf: &mut BuilderBuf, key: Option<JsonKey>, bytes: &[u8]) {
+    let before = key.map_or(0, |key| key.name.len() + JsonKey::FRAME);
+    let Some(total) = bytes.len().checked_add(before + 2) else {
+        panic_abort("builder allocation too large");
+    };
     #[cfg(target_arch = "aarch64")]
     {
-        let Some(total) = bytes.len().checked_add(2) else {
-            panic_abort("builder allocation too large");
-        };
         // A growth leaves room for three delimiters after the closing quote.
         if !buf.reserve_with_slack(total, 3) {
             return;
         }
-        // SAFETY: `total` bytes are free after `len`: a quote, the text as it is and a quote.
-        // The body has the free bytes but those two for its room, and its end leaves the last.
+        // SAFETY: `total` bytes are free after `len`: the key, a quote, the text as it is and a
+        // quote. The body has the free bytes but those for its room, and its end leaves the last.
         // The length of the text is counted from that of the builder and not from where the
         // body ends, so that the next write does not wait for this one to be looked at.
         unsafe {
-            let start = buf.ptr.add(buf.len);
+            let mut start = buf.ptr.add(buf.len);
+            if let Some(key) = key {
+                start = key.write(start);
+            }
             start.write(b'"');
-            match json_body_in_place(bytes, start.add(1), buf.cap - buf.len - 2) {
+            match json_body_in_place(bytes, start.add(1), buf.cap - buf.len - before - 2) {
                 Ok(body) => {
                     start.add(1 + body).write(b'"');
-                    buf.len += body + 2;
+                    buf.len += before + body + 2;
                 }
                 Err(clean) => {
-                    buf.len += 1 + clean;
+                    buf.len += before + 1 + clean;
                     json_escape_rest(buf, bytes, clean, *b"\"");
                 }
             }
@@ -4591,10 +4737,28 @@ fn write_json_string(buf: &mut BuilderBuf, bytes: &[u8]) {
     {
         let clean = json_clean_prefix(bytes);
         if clean == bytes.len() {
-            buf.append_framed(*b"\"", bytes, *b"\"", 3);
+            if !buf.reserve_with_slack(total, 3) {
+                return;
+            }
+            // SAFETY: `total` bytes are free after `len`: the key, the text and its quotes. Both
+            // texts lie outside the builder.
+            unsafe {
+                let mut start = buf.ptr.add(buf.len);
+                if let Some(key) = key {
+                    start = key.write(start);
+                }
+                start.write(b'"');
+                copy_text(bytes.as_ptr(), start.add(1), bytes.len());
+                start.add(1 + bytes.len()).write(b'"');
+            }
+            buf.len += total;
             return;
         }
-        buf.push(b'"');
+        if let Some(key) = key {
+            buf.append_framed(key.open, key.name, *b"\":\"");
+        } else {
+            buf.push(b'"');
+        }
         write_json_str_body(buf, bytes, clean);
         buf.push(b'"');
     }
@@ -8399,41 +8563,85 @@ impl<'a> JsonParser<'a> {
     /// Clean strings borrow the input. Escaped selected strings use the active arena.
     #[inline(always)]
     fn string_value(&mut self) -> Option<AlignStr> {
-        let token = self.string_token()?;
-        match token.escaped_len {
-            None => Some(str_subview(token.raw)),
-            Some(len) => Self::unescaped_view(token.raw, len, self.arena),
+        match json_short_string(self.src, self.pos)? {
+            Ok(text) => {
+                self.pos += text.len() + 2;
+                Some(str_subview(text))
+            }
+            Err(rest) => {
+                let clean = json_clean_run(rest);
+                let (text, raw) = if *rest.get(clean.len)? == b'"' {
+                    (str_subview(rest.get(..clean.len)?), clean.len)
+                } else {
+                    Self::escaped_string_value(rest, clean, self.arena)?
+                };
+                self.pos += raw + 2;
+                Some(text)
+            }
         }
     }
 
-    /// The text of `len` bytes which `raw` spells, in the arena.
+    /// The text of the string whose body begins with `src` and has its first escape after `clean`,
+    /// and how long the body is. The text is written into the free bytes of the active block of the
+    /// arena while the end of the string is looked for, and is allocated once its length is known.
     #[inline(never)]
-    fn unescaped_view(raw: &[u8], len: usize, arena: *mut Arena) -> Option<AlignStr> {
-        if arena.is_null() { return None; }
-        let dst = unsafe { (&mut *arena).alloc_uninit(len, 1) };
-        let output = unsafe { core::slice::from_raw_parts_mut(dst, len) };
-        json_unescape_to(raw, output)?;
-        Some(AlignStr { ptr: dst, len: len as i64 })
+    fn escaped_string_value(src: &[u8], clean: JsonCleanRun, arena: *mut Arena) -> Option<(AlignStr, usize)> {
+        // SAFETY: an arena which is there is live, and the parser has no other reference to it.
+        let arena = unsafe { arena.as_mut() }?;
+        let (start, room) = arena.spare();
+        if room.len() < src.len().min(JSON_ARENA_ROOM) {
+            return Self::framed_string_value(src, clean, Some(arena));
+        }
+        let (text, raw) = json_escaped_text(src, clean, room)?;
+        let len = text.len();
+        let dst = arena.alloc_uninit(len, 1);
+        // SAFETY: the range has `len` bytes. It begins at `start` if they fit there, and is in
+        // another block if not.
+        unsafe { text.put(start, dst)? };
+        Some((AlignStr { ptr: dst, len: i64::try_from(len).ok()? }, raw))
+    }
+
+    /// As [`Self::escaped_string_value`], by way of the frame: the text is allocated once its
+    /// length is known and copied there. Without an arena the caller owns it.
+    #[inline(never)]
+    fn framed_string_value(src: &[u8], clean: JsonCleanRun, arena: Option<&mut Arena>) -> Option<(AlignStr, usize)> {
+        let mut room = [core::mem::MaybeUninit::uninit(); JSON_TEXT_ROOM];
+        let (text, raw) = json_escaped_text(src, clean, &mut room)?;
+        let size = text.len();
+        let len = i64::try_from(size).ok()?;
+        let owned = arena.is_none();
+        let dst = arena.map_or_else(|| align_rt_alloc(len), |arena| arena.alloc_uninit(size, 1));
+        // SAFETY: the new range has as many bytes as the text.
+        if unsafe { text.put(room.as_ptr().cast(), dst) }.is_none() {
+            if owned {
+                unsafe { align_rt_free(dst) };
+            }
+            return None;
+        }
+        Some((AlignStr { ptr: dst, len }, raw))
     }
 
     /// Owned strings retain neither the input nor the current arena.
+    #[inline(always)]
     fn owned_string_value(&mut self) -> Option<AlignStr> {
-        let token = self.string_token()?;
-        let len = token.escaped_len.unwrap_or(token.raw.len());
-        let len_i64 = i64::try_from(len).ok()?;
-        let dst = align_rt_alloc(len_i64);
-        if len > 0 {
-            if token.escaped_len.is_some() {
-                let output = unsafe { core::slice::from_raw_parts_mut(dst, len) };
-                if json_unescape_to(token.raw, output).is_none() {
-                    unsafe { align_rt_free(dst) };
-                    return None;
+        let text = match json_short_string(self.src, self.pos)? {
+            Ok(text) => text,
+            Err(rest) => {
+                let clean = json_clean_run(rest);
+                if *rest.get(clean.len)? != b'"' {
+                    let (text, raw) = Self::framed_string_value(rest, clean, None)?;
+                    self.pos += raw + 2;
+                    return Some(text);
                 }
-            } else {
-                unsafe { core::ptr::copy_nonoverlapping(token.raw.as_ptr(), dst, len) };
+                rest.get(..clean.len)?
             }
-        }
-        Some(AlignStr { ptr: dst, len: len_i64 })
+        };
+        self.pos += text.len() + 2;
+        let len = i64::try_from(text.len()).ok()?;
+        let dst = align_rt_alloc(len);
+        // SAFETY: the new allocation has as many bytes as the text.
+        unsafe { copy_text(text.as_ptr(), dst, text.len()) };
+        Some(AlignStr { ptr: dst, len })
     }
 
     /// Read an integer for a field of `w` bytes, as its low bytes. `None`, with the cursor where it
@@ -13083,7 +13291,7 @@ fn owned_str_copy(v: &[u8]) -> AlignStr {
         align_rt_alloc_size_fail();
     };
     let dst = align_rt_alloc(len);
-    unsafe { core::ptr::copy_nonoverlapping(v.as_ptr(), dst, n) };
+    unsafe { copy_whole_text(v.as_ptr(), dst, n) };
     AlignStr { ptr: dst, len }
 }
 
@@ -18748,52 +18956,109 @@ pub unsafe extern "C" fn align_rt_run_bytes_free(o: *mut RunBytes) {
     }
 }
 
-/// A bump allocator (`docs/impl/06-runtime-std.md` §3). Memory is carved from a list of
-/// fixed-size chunks; individual allocations are never freed — the whole arena is
-/// released at once by [`align_rt_arena_end`]. Chunk buffers are heap-stable (the outer
-/// `Vec` growing never moves an inner buffer), so returned pointers stay valid until end.
-enum ArenaChunk {
-    Zeroed(Vec<u8>),
-    Uninit(Vec<core::mem::MaybeUninit<u8>>),
+/// The beginning of each block which an arena or a task group has allocated. The bytes which the
+/// block hands out follow it.
+#[repr(C, align(16))]
+struct BlockHeader {
+    /// The block which was allocated before this one, or null.
+    before: *mut BlockHeader,
+    /// The whole allocation, with this header.
+    size: usize,
+}
+
+const BLOCK_HEADER: usize = core::mem::size_of::<BlockHeader>();
+
+/// The blocks of an arena or a task group (`docs/impl/06-runtime-std.md` §3), each of which names
+/// the one before it. A block never moves, and all are released together.
+struct Blocks {
+    last: *mut BlockHeader,
 }
 
 #[cfg(test)]
 thread_local! {
-    /// The blocks which this thread allocated for arenas and has not freed. A test of one
+    /// The blocks which this thread allocated for arenas and task groups and has not freed. A test of one
     /// thread reads it around what it does, in every build of the tests.
-    static ARENA_CHUNKS_LIVE: core::cell::Cell<isize> = const { core::cell::Cell::new(0) };
+    static ARENA_BLOCKS_LIVE: core::cell::Cell<isize> = const { core::cell::Cell::new(0) };
 }
 
-#[cfg(test)]
-impl Drop for ArenaChunk {
-    fn drop(&mut self) {
-        // A block may outlive the thread-local of the thread which ends.
-        let _ = ARENA_CHUNKS_LIVE.try_with(|live| live.set(live.get() - 1));
+impl Blocks {
+    const EMPTY: Self = Self { last: core::ptr::null_mut() };
+
+    /// Allocate a block of `size` bytes, which hold the header and what the block hands out. The
+    /// latter begins at the result and is zero if asked for.
+    fn add(&mut self, size: usize, zeroed: bool) -> *mut u8 {
+        let layout = match std::alloc::Layout::from_size_align(size, core::mem::align_of::<BlockHeader>()) {
+            Ok(layout) if size > BLOCK_HEADER => layout,
+            _ => align_rt_alloc_size_fail(),
+        };
+        // The allocator has zeroed pages for a large block. Clearing it here would touch them all.
+        // SAFETY: the layout is not empty.
+        let block = unsafe { if zeroed { std::alloc::alloc_zeroed(layout) } else { std::alloc::alloc(layout) } };
+        if block.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        let header = block.cast::<BlockHeader>();
+        // SAFETY: the allocation is aligned for a header and larger than one.
+        let first = unsafe {
+            header.write(BlockHeader { before: self.last, size });
+            header.add(1).cast()
+        };
+        self.last = header;
+        #[cfg(test)]
+        ARENA_BLOCKS_LIVE.with(|live| live.set(live.get() + 1));
+        first
     }
-}
 
-impl ArenaChunk {
+    /// Release every block.
+    fn clear(&mut self) {
+        while !self.last.is_null() {
+            let block = self.last;
+            // SAFETY: `add` made this block with this layout, and nothing else releases it.
+            unsafe {
+                let BlockHeader { before, size } = block.read();
+                self.last = before;
+                let layout = std::alloc::Layout::from_size_align_unchecked(size, core::mem::align_of::<BlockHeader>());
+                std::alloc::dealloc(block.cast(), layout);
+            }
+            // A block may outlive the thread-local of the thread which ends.
+            #[cfg(test)]
+            let _ = ARENA_BLOCKS_LIVE.try_with(|live| live.set(live.get() - 1));
+        }
+    }
+
+    /// The bytes which each block hands out, in the order of their allocation.
+    #[cfg(test)]
+    fn ranges(&self) -> Vec<(usize, usize)> {
+        let (mut ranges, mut block) = (Vec::new(), self.last.cast_const());
+        while !block.is_null() {
+            let BlockHeader { before, size } = unsafe { block.read() };
+            ranges.push((block.addr() + BLOCK_HEADER, size - BLOCK_HEADER));
+            block = before;
+        }
+        ranges.reverse();
+        ranges
+    }
+
+    /// The size of each allocation, in their order.
+    #[cfg(test)]
+    fn sizes(&self) -> Vec<usize> {
+        self.ranges().into_iter().map(|(_, len)| len + BLOCK_HEADER).collect()
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
-        match self {
-            ArenaChunk::Zeroed(data) => data.len(),
-            ArenaChunk::Uninit(data) => data.len(),
-        }
+        self.ranges().len()
     }
 
     #[cfg(test)]
-    fn as_ptr(&self) -> *const u8 {
-        match self {
-            ArenaChunk::Zeroed(data) => data.as_ptr(),
-            ArenaChunk::Uninit(data) => data.as_ptr().cast::<u8>(),
-        }
+    fn is_empty(&self) -> bool {
+        self.last.is_null()
     }
+}
 
-    fn as_mut_ptr(&mut self) -> *mut u8 {
-        match self {
-            ArenaChunk::Zeroed(data) => data.as_mut_ptr(),
-            ArenaChunk::Uninit(data) => data.as_mut_ptr().cast::<u8>(),
-        }
+impl Drop for Blocks {
+    fn drop(&mut self) {
+        self.clear();
     }
 }
 
@@ -18811,7 +19076,7 @@ pub struct Arena {
     bump: Bump,
     /// Every block but the first, which follows this header: in the same C allocation, or in
     /// the frame which holds both.
-    chunks: Vec<ArenaChunk>,
+    blocks: Blocks,
     /// Storage outside the bump allocator, tied to the same reset/end boundary.
     resources: Vec<ArenaResource>,
     /// The bytes of the first block, which follows this header.
@@ -18835,6 +19100,11 @@ impl Arena {
     }
 }
 
+/// An arena whose active block has fewer free bytes, as a new one has, gets the text of a JSON
+/// string by way of the frame, unless they are as many as the rest of the input.
+const JSON_ARENA_ROOM: usize = 512;
+/// The bytes of a frame which the text of a JSON string is read into.
+const JSON_TEXT_ROOM: usize = 4096;
 const CHUNK: usize = 64 * 1024;
 /// An arena header with its first block.
 const ARENA_BYTES: usize = 256;
@@ -18863,7 +19133,7 @@ impl Arena {
     /// As [`Arena::first_bump`], and `header` must be valid for writing.
     unsafe fn open(header: *mut Self, first: u32, framed: bool) -> *mut Self {
         unsafe {
-            header.write(Self { bump: Self::first_bump(header, first), chunks: Vec::new(), resources: Vec::new(), first, framed });
+            header.write(Self { bump: Self::first_bump(header, first), blocks: Blocks::EMPTY, resources: Vec::new(), first, framed });
         }
         header
     }
@@ -18888,14 +19158,14 @@ impl Bump {
     const EMPTY: Self = Self { block: core::ptr::null_mut(), len: 0, off: 0, zeroed: false };
 
     /// Each request gets its own aligned range, which stays in place until the owner drops its
-    /// blocks. `own` receives every new block.
+    /// blocks.
     #[inline]
     fn alloc<const MAX_FLOOR: usize>(
         &mut self,
         size: usize,
         align: usize,
         zeroed: bool,
-        own: impl FnOnce(ArenaChunk),
+        blocks: &mut Blocks,
     ) -> *mut u8 {
         // The bit-trick below requires a power-of-two alignment; normalize so a future
         // ABI passing odd alignments stays correct.
@@ -18919,7 +19189,7 @@ impl Bump {
             }
             return ptr;
         }
-        self.alloc_in_new_block::<MAX_FLOOR>(size, align, zeroed, own)
+        self.alloc_in_new_block::<MAX_FLOOR>(size, align, zeroed, blocks)
     }
 
     #[inline(never)]
@@ -18928,10 +19198,10 @@ impl Bump {
         size: usize,
         align: usize,
         zeroed: bool,
-        own: impl FnOnce(ArenaChunk),
+        blocks: &mut Blocks,
     ) -> *mut u8 {
-        // Size the block so that an aligned range always fits.
-        let Some(need) = size.checked_add(align) else {
+        // Size the block so that an aligned range always fits behind its header.
+        let Some(need) = size.checked_add(align).and_then(|need| need.checked_add(BLOCK_HEADER)) else {
             align_rt_alloc_size_fail();
         };
         // A large request gets a block of its own. The active block keeps its cursor, so the unused
@@ -18942,33 +19212,18 @@ impl Bump {
         } else {
             // Most arenas and task groups need only a few slots, so grow from the active block.
             // The next size which fits leaves room for a header or a neighbour.
-            let mut floor = self.len.saturating_mul(4).clamp(FIRST_CHUNK, MAX_FLOOR);
+            let mut floor = (self.len + BLOCK_HEADER).saturating_mul(4).clamp(FIRST_CHUNK, MAX_FLOOR);
             while floor < need && floor < MAX_FLOOR {
                 floor = (floor * 4).min(MAX_FLOOR);
             }
             floor.max(need)
         };
-        let mut chunk = if zeroed {
-            // Preserve the platform allocator's lazy-zero/calloc behavior for a fresh large
-            // conservative allocation. An explicit exact-range memset here would fault every page.
-            ArenaChunk::Zeroed(vec![0u8; len])
-        } else {
-            let mut data = Vec::<core::mem::MaybeUninit<u8>>::with_capacity(len);
-            // `MaybeUninit<u8>` has no initialization invariant, so publishing this logical length
-            // is sound and performs no blanket memset of the fresh chunk.
-            unsafe { data.set_len(len) };
-            ArenaChunk::Uninit(data)
-        };
-        #[cfg(test)]
-        ARENA_CHUNKS_LIVE.with(|live| live.set(live.get() + 1));
-        let block = chunk.as_mut_ptr();
-        // Moving the Vec handle does not move its allocation.
-        own(chunk);
+        let block = blocks.add(len, zeroed);
         let skip = block.addr().wrapping_neg() & (align - 1);
         // SAFETY: `skip < align`, and the block holds `size + align` bytes.
         let ptr = unsafe { block.add(skip) };
         if !large {
-            *self = Self { block, len, off: skip + size, zeroed };
+            *self = Self { block, len: len - BLOCK_HEADER, off: skip + size, zeroed };
         }
         ptr
     }
@@ -18982,7 +19237,7 @@ impl Arena {
 
     fn holds(&self, ptr: *const u8, len: usize) -> bool {
         let first = (self.first_block(), usize::try_from(self.first).unwrap_or(0));
-        self.chunks.iter().map(|chunk| (chunk.as_ptr().addr(), chunk.len())).chain([first]).any(|(start, size)| {
+        self.blocks.ranges().into_iter().chain([first]).any(|(start, size)| {
             ptr.addr() >= start && ptr.addr().checked_add(len).is_some_and(|end| end <= start + size)
         })
     }
@@ -18991,8 +19246,23 @@ impl Arena {
 impl Arena {
     #[inline]
     fn alloc_class(&mut self, size: usize, align: usize, zeroed: bool) -> *mut u8 {
-        let chunks = &mut self.chunks;
-        self.bump.alloc::<CHUNK>(size, align, zeroed, |chunk| chunks.push(chunk))
+        self.bump.alloc::<CHUNK>(size, align, zeroed, &mut self.blocks)
+    }
+
+    /// The free bytes of the active block. A caller which writes there and then allocates what it
+    /// wrote, with an alignment of one, gets the same bytes if they fit. The pointer to their
+    /// beginning comes from the block, so it may read what was written through the slice.
+    fn spare(&mut self) -> (*const u8, &mut [core::mem::MaybeUninit<u8>]) {
+        self.bump.zeroed = false;
+        let free = self.bump.len - self.bump.off;
+        if free == 0 {
+            return (core::ptr::null(), &mut []);
+        }
+        // SAFETY: the range is the unused part of the active block, which nobody else has.
+        unsafe {
+            let start = self.bump.block.add(self.bump.off);
+            (start, core::slice::from_raw_parts_mut(start.cast(), free))
+        }
     }
 
     /// Allocate raw arena storage. The caller must initialize every byte it can later observe.
@@ -19074,7 +19344,7 @@ pub unsafe extern "C" fn align_rt_arena_reset(arena: *mut Arena) {
     let bump = unsafe { Arena::first_bump(arena, (*arena).first) };
     let arena = unsafe { &mut *arena };
     arena.release_resources();
-    arena.chunks.clear();
+    arena.blocks.clear();
     arena.bump = bump;
 }
 
@@ -19275,12 +19545,9 @@ impl TgGeneration {
     }
 }
 
-// Only private slots use this cursor. Task groups never register mappings or
-// document resources and usually need just one chunk.
-type TaskChunks = TgEntries<ArenaChunk, Vec<ArenaChunk>>;
-
 pub struct TaskGroup {
-    chunks: TaskChunks,
+    // Only private slots use this cursor and its blocks.
+    blocks: Blocks,
     bump: Bump,
     // Caller-owned records survive waits; workers only touch the separately allocated slots.
     result_cleanup: TgEntries<TgCleanup, Vec<TgCleanup>>,
@@ -19291,7 +19558,7 @@ pub struct TaskGroup {
 #[unsafe(no_mangle)]
 pub extern "C" fn align_rt_tg_begin() -> *mut TaskGroup {
     Box::into_raw(Box::new(TaskGroup {
-        chunks: TaskChunks::default(),
+        blocks: Blocks::EMPTY,
         bump: Bump::EMPTY,
         generation: None,
         result_cleanup: TgEntries::default(),
@@ -19310,8 +19577,7 @@ pub unsafe extern "C" fn align_rt_tg_alloc(tg: *mut TaskGroup, size: i64, align:
     let Ok(size_u) = safe_len(size) else { return core::ptr::null_mut() };
     let Ok(align_u) = safe_len(align) else { return core::ptr::null_mut() };
     let tg = unsafe { &mut *tg };
-    let chunks = &mut tg.chunks;
-    tg.bump.alloc::<TG_MAX_FLOOR>(size_u, align_u, true, |chunk| chunks.push(chunk, Vec::push))
+    tg.bump.alloc::<TG_MAX_FLOOR>(size_u, align_u, true, &mut tg.blocks)
 }
 
 /// Publish one fully initialized task for execution before returning to the caller.
@@ -35634,6 +35900,97 @@ mod tests {
         }
     }
 
+    /// Every kind of field behind names of several lengths, in every room and under every limit.
+    #[test]
+    fn json_records_fill_every_room_and_keep_every_limit() {
+        #[repr(C)]
+        struct Record {
+            text: AlignStr,
+            inner: [i16; 2],
+            float: f64,
+            unsigned: u64,
+            signed: i64,
+            word: i32,
+            byte: u8,
+            tiny: i8,
+            yes: u8,
+            some: u8,
+        }
+        fn field(name: &'static str, tag: i32, offset: usize) -> JsonField {
+            JsonField {
+                name_ptr: name.as_ptr(), name_len: name.len() as i64, tag,
+                offset: offset as i64, sub: core::ptr::null(), opt_tag: -1,
+            }
+        }
+        const SIGNED: i32 = 1 << 16;
+        let inner = [field("x", SIGNED | 2, 0), field("y", SIGNED | 2, 2)];
+        let sub = JsonSubTable {
+            descs: inner.as_ptr(), n_fields: 2, store_size: 4, phf: core::ptr::null(), phf_len: 0, phf_seed: 0,
+        };
+        let empty = JsonSubTable {
+            descs: inner.as_ptr(), n_fields: 0, store_size: 4, phf: core::ptr::null(), phf_len: 0, phf_seed: 0,
+        };
+        let long = "a_name_which_is_longer_than_any_of_the_blocks_which_one_copy_of_a_name_moves_at_once";
+        use core::mem::offset_of;
+        let fields = [
+            field("unsigned", 8, offset_of!(Record, unsigned)),
+            field("text", (3 << 8) | 16, offset_of!(Record, text)),
+            field(long, SIGNED | 8, offset_of!(Record, signed)),
+            field("w", SIGNED | 4, offset_of!(Record, word)),
+            field("w_unsigned", 4, offset_of!(Record, word)),
+            field("b", 1, offset_of!(Record, byte)),
+            field("yes", (1 << 8) | 1, offset_of!(Record, yes)),
+            JsonField { opt_tag: offset_of!(Record, some) as i64, ..field("option", SIGNED | 1, offset_of!(Record, tiny)) },
+            field("owned_text", (8 << 8) | 16, offset_of!(Record, text)),
+            field("float", (2 << 8) | 8, offset_of!(Record, float)),
+            JsonField { sub: &sub, ..field("inner", 4 << 8, offset_of!(Record, inner)) },
+            JsonField { sub: &empty, ..field("empty", 4 << 8, offset_of!(Record, inner)) },
+            JsonField { offset: -1, ..field("wrong", 8, 0) },
+        ];
+        let numbers = [(0, 0), (7, -7), (9_999_999_999_999_999, -9_999_999_999_999_999),
+            (10_000_000_000_000_000, -10_000_000_000_000_000), (u64::MAX, i64::MIN), (42, i64::MAX)];
+        let texts = ["", "abc", "a text of some length", "quote \" and\nline", "\u{1}"];
+        let records: Vec<Record> = (0..30_usize)
+            .map(|at| Record {
+                text: AlignStr { ptr: texts[at % 5].as_ptr(), len: texts[at % 5].len() as i64 },
+                inner: [at as i16 - 9, i16::MIN], float: at as f64 + 0.5,
+                unsigned: numbers[at % 6].0, signed: numbers[at % 6].1,
+                word: [-1, 1, i32::MIN, i32::MAX][at % 4], byte: at as u8 * 8, tiny: 3 - at as i8, yes: at as u8 % 2, some: at as u8 / 2 % 2,
+            })
+            .collect();
+        let object = |at: usize| {
+            let r = &records[at];
+            let text = String::from_utf8(json_encode_reference(texts[at % 5].as_bytes())).unwrap();
+            let option = if r.some == 0 { String::new() } else { format!(",\"option\":{}", r.tiny) };
+            format!(
+                "{{\"unsigned\":{},\"text\":{text},\"{long}\":{},\"w\":{},\"w_unsigned\":{},\"b\":{},\"yes\":{}{option},\"owned_text\":{text},\"float\":{:?},\"inner\":{{\"x\":{},\"y\":-32768}},\"empty\":{{}},\"wrong\":null}}",
+                r.unsigned, r.signed, r.word, r.word.cast_unsigned(), r.byte, r.yes == 1, r.float, r.inner[0],
+            )
+        };
+        let size = size_of::<Record>();
+        for (first, count) in (0..30).map(|at| (at, 1)).chain([(0, 0), (4, 2), (9, 3)]) {
+            let want = format!("[{}]", (first..first + count).map(object).collect::<Vec<_>>().join(","));
+            let encode = |buf: BuilderBuf| {
+                let mut b = Builder { buf, arena: core::ptr::null_mut() };
+                unsafe { json_encode_objects(&mut b, records.as_ptr().add(first).cast(), count, &fields, size) };
+                b
+            };
+            for room in 0..want.len() + 40 {
+                let room_i64 = room as i64;
+                assert_eq!(encode(BuilderBuf::new(room_i64)).buf.as_slice(), want.as_bytes(), "room {room}");
+                // A bounded builder fails if and only if the text is longer, and writes nothing
+                // behind the storage which it was given.
+                let mut storage = vec![0xa5_u8; room + 32];
+                let b = encode(BuilderBuf::new_bounded(room_i64).in_storage(storage.as_mut_ptr(), room));
+                assert_eq!(b.buf.failed_limit(), room < want.len(), "limit {room}");
+                assert!(want.as_bytes().starts_with(b.buf.as_slice()));
+                assert!(b.buf.failed_limit() || b.buf.len() == want.len());
+                drop(b);
+                assert!(storage[room..].iter().all(|&byte| byte == 0xa5), "behind {room}");
+            }
+        }
+    }
+
     #[test]
     fn write_json_str_all_paths_match_byte_by_byte_oracle() {
         let corpus = json_escape_differential_corpus();
@@ -37030,6 +37387,35 @@ mod tests {
     }
 
     #[test]
+    fn whole_texts_are_copied_at_every_length_and_nothing_beside_them() {
+        #[repr(C, align(16))]
+        struct Storage([u8; 64 + 256]);
+        let source: Vec<u8> = (0..=u8::MAX).map(|at| at | 1).collect();
+        for len in 0..=200usize {
+            for start in [0, 1, 7] {
+                let text = &source[start..start + len];
+                let mut out = vec![0u8; len + 128];
+                // SAFETY: 64 bytes of `out` are on either side of the copy.
+                unsafe { copy_whole_text(text.as_ptr(), out.as_mut_ptr().add(64), len) };
+                assert_eq!(&out[64..64 + len], text, "{len}");
+                assert!(out[..64].iter().chain(&out[64 + len..]).all(|&byte| byte == 0), "{len}");
+                let size = i64::try_from(len).unwrap_or_default();
+                let mut storage = Storage([0; 320]);
+                // SAFETY: the texts are valid, the header is consumed once, and each result is freed.
+                unsafe {
+                    let header = align_rt_builder_init_stack(storage.0.as_mut_ptr(), core::ptr::null_mut(), 0, 256);
+                    align_rt_builder_write(header, text.as_ptr(), size);
+                    for owned in [align_rt_str_clone(text.as_ptr(), size), owned_str_copy(text), align_rt_builder_into_string_stack(header)] {
+                        assert_eq!((owned.len, owned.ptr.is_null()), (size, len == 0));
+                        assert_eq!(safe_slice(owned.ptr, owned.len), text, "{len}");
+                        align_rt_free(owned.ptr.cast_mut());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn builder_write_int_matches_format() {
         // The hand-rolled itoa must equal `format!("{v}")` across the i64 range incl. edges.
         let mut values: Vec<i64> = (-100_000..=100_000).collect();
@@ -37671,7 +38057,7 @@ mod tests {
         let source = value.as_ptr();
         let state = || {
             let (b, a) = unsafe { (&*valid, &*arena) };
-            (b.len, b.cap, b.head, b.tail, a.chunks.len(), a.bump.off)
+            (b.len, b.cap, b.head, b.tail, a.blocks.len(), a.bump.off)
         };
         let before = state();
         for (builder, ptr, count) in [
@@ -37898,7 +38284,7 @@ mod tests {
             for (p, size, mark) in slots {
                 assert!(unsafe { std::slice::from_raw_parts(p, size) }.iter().all(|&b| b == mark));
             }
-            let sizes: Vec<_> = arena.chunks.iter().map(ArenaChunk::len).collect();
+            let sizes = arena.blocks.sizes();
             assert_eq!(sizes[..5], [1024, 4096, 16 * 1024, CHUNK, CHUNK]);
             unsafe { align_rt_arena_reset(handle) };
             assert_eq!(unsafe { &*handle }.bump.off, 0);
@@ -37906,10 +38292,10 @@ mod tests {
         // The first block takes exactly its size. A medium request leaves room for the next one.
         let arena = unsafe { &mut *handle };
         let whole = arena.alloc_uninit(ARENA_FIRST, 1);
-        assert_eq!((whole.addr(), arena.bump.off, arena.chunks.len()), (arena.first_block(), ARENA_FIRST, 0));
+        assert_eq!((whole.addr(), arena.bump.off, arena.blocks.len()), (arena.first_block(), ARENA_FIRST, 0));
         arena.alloc_uninit(17_600, 8);
         arena.alloc_uninit(40, 8);
-        let sizes: Vec<_> = arena.chunks.iter().map(ArenaChunk::len).collect();
+        let sizes = arena.blocks.sizes();
         assert_eq!(sizes, [CHUNK]);
         // A large request leaves the first block active.
         unsafe { align_rt_arena_reset(handle) };
@@ -37918,8 +38304,8 @@ mod tests {
         arena.alloc_zeroed(CHUNK, 16);
         assert_eq!(arena.alloc_uninit(16, 16), before.wrapping_add(16));
         arena.alloc_uninit(ARENA_FIRST, 8);
-        let sizes: Vec<_> = arena.chunks.iter().map(ArenaChunk::len).collect();
-        assert_eq!(sizes, [CHUNK + 16, 1024]);
+        let sizes = arena.blocks.sizes();
+        assert_eq!(sizes, [CHUNK + 16 + BLOCK_HEADER, 1024]);
         unsafe { align_rt_arena_end(handle) };
     }
 
@@ -37928,7 +38314,7 @@ mod tests {
         let handle = align_rt_arena_begin();
         for zeroed in [false, true] {
             let arena = unsafe { &mut *handle };
-            assert!(arena.chunks.is_empty());
+            assert!(arena.blocks.is_empty());
             let mut ranges = Vec::new();
             for i in 0..64u8 {
                 for (size, align, init) in [(256, 8, zeroed || i % 2 == 1), (CHUNK, 64, !zeroed)] {
@@ -37943,9 +38329,9 @@ mod tests {
                 }
             }
             // Growth ignores the large blocks between the small ones.
-            let small: Vec<usize> = arena.chunks.iter().map(|chunk| chunk.len()).filter(|&len| len <= CHUNK).collect();
+            let small: Vec<usize> = arena.blocks.sizes().into_iter().filter(|&len| len <= CHUNK).collect();
             assert_eq!(small, [1024, 4096, 16 * 1024]);
-            assert_eq!(arena.chunks.len(), 64 + small.len());
+            assert_eq!(arena.blocks.len(), 64 + small.len());
             for (p, size, mark) in ranges {
                 assert!(unsafe { std::slice::from_raw_parts(p, size) }.iter().all(|&v| v == mark));
             }
@@ -37987,10 +38373,10 @@ mod tests {
     fn arena_alloc_zero_size_never_grows_chunk_count() {
         // Codex audit item 6: a size-0 arena allocation must not fetch a fresh
         // buffer -- it takes a fast path that returns a canonical dangling pointer and leaves
-        // `chunks`/`off` untouched. Pin this with an allocation-counter test: many size-0 allocs,
-        // at several alignments, must never change the chunk count.
+        // `blocks` and the cursor untouched. Pin this with an allocation-counter test: many size-0 allocs,
+        // at several alignments, must never change the count of blocks.
         let a = align_rt_arena_begin();
-        assert_eq!(unsafe { &*a }.chunks.len(), 0, "a fresh arena starts with no chunks");
+        assert_eq!(unsafe { &*a }.blocks.len(), 0, "a fresh arena starts with no blocks");
         for _ in 0..10_000 {
             for &align in &[1i64, 2, 8, 16, 64] {
                 let p = unsafe { align_rt_arena_alloc(a, 0, align) };
@@ -38005,7 +38391,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(unsafe { &*a }.chunks.len(), 0, "size-0 allocations must never grow the chunk list");
+        assert_eq!(unsafe { &*a }.blocks.len(), 0, "size-0 allocations must never add a block");
         assert_eq!(unsafe { &*a }.bump.off, 0, "size-0 allocations must never advance the bump cursor");
 
         // Mixed with real allocations: the fast path must not corrupt arena state for allocations
@@ -38014,13 +38400,13 @@ mod tests {
         assert!(!real.is_null());
         unsafe { *real = 99 };
         assert_eq!(unsafe { *real }, 99, "a real allocation after size-0 ones must be writable");
-        assert_eq!((unsafe { &*a }.chunks.len(), unsafe { &*a }.bump.off), (0, 8), "a small allocation uses the first block");
+        assert_eq!((unsafe { &*a }.blocks.len(), unsafe { &*a }.bump.off), (0, 8), "a small allocation uses the first block");
 
-        // Zero-size allocations interleaved with a real one still never grow the chunk count.
+        // Zero-size allocations interleaved with a real one still never add a block.
         for _ in 0..1_000 {
             assert!(!unsafe { align_rt_arena_alloc(a, 0, 8) }.is_null());
         }
-        assert_eq!((unsafe { &*a }.chunks.len(), unsafe { &*a }.bump.off), (0, 8), "zero-size allocations after a real one change nothing");
+        assert_eq!((unsafe { &*a }.blocks.len(), unsafe { &*a }.bump.off), (0, 8), "zero-size allocations after a real one change nothing");
         unsafe { align_rt_arena_end(a) };
     }
 
@@ -38043,7 +38429,7 @@ mod tests {
         // Reset never rewinds a dirty chunk: it drops all backing storage, so the next
         // conservative allocation starts in a fresh zeroed chunk.
         unsafe { align_rt_arena_reset(a) };
-        assert!(unsafe { &*a }.chunks.is_empty());
+        assert!(unsafe { &*a }.blocks.is_empty());
         let fresh_zero = unsafe { &mut *a }.alloc_zeroed(19, 8);
         assert!(unsafe { std::slice::from_raw_parts(fresh_zero, 19) }.iter().all(|&b| b == 0));
 
@@ -40573,17 +40959,15 @@ mod tests {
 
     #[test]
     fn tg_arena_growth_keeps_slots_live_across_spills() {
-        // Promotion by ordinary growth. A large first request leaves growth at its start.
-        for (n, next) in [(1023, 4096), (4095, 16_384), (65_536, 1024)] {
+        // Ordinary growth. A large first request leaves growth at its start.
+        for (n, next) in [(1007, 4096), (4079, 16_384), (65_536, 1024)] {
             let group = align_rt_tg_begin();
             let p = unsafe { align_rt_tg_alloc(group, n, 1) };
             assert!(!p.is_null());
             unsafe { p.write(9) };
             assert!(!unsafe { align_rt_tg_alloc(group, 2, 1) }.is_null());
-            let TgEntries::Heap(items) = (unsafe { &(*group).chunks }) else { panic!() };
-            assert_eq!(items.len(), 2);
-            assert_eq!(items[0].as_ptr(), p.cast_const());
-            assert_eq!(items[1].len(), next);
+            let blocks = unsafe { &(*group).blocks };
+            assert_eq!((blocks.len(), blocks.ranges()[0].0, blocks.sizes()[1]), (2, p.addr(), next));
             assert_eq!(unsafe { p.read() }, 9);
             unsafe { align_rt_tg_end(group) };
         }
@@ -40593,7 +40977,8 @@ mod tests {
         assert_eq!(alloc(0, 3).addr(), 4);
         assert!(alloc(-1, 8).is_null());
         assert!(alloc(8, -1).is_null());
-        assert!(matches!(unsafe { &(*tg).chunks }, TgEntries::Inline(None)));
+        let blocks = || unsafe { &(*tg).blocks };
+        assert!(blocks().is_empty());
 
         let spawn = |env| {
             let slot = alloc(8, 8);
@@ -40619,28 +41004,21 @@ mod tests {
             p
         };
         let first = fill(16, 1, 1);
-        let base = match unsafe { &(*tg).chunks } {
-            TgEntries::Inline(Some(chunk)) => chunk.as_ptr(),
-            _ => panic!(),
-        };
+        let base = blocks().ranges()[0].0;
         fill(65_536, 4096, 2);
-        let TgEntries::Heap(items) = (unsafe { &(*tg).chunks }) else { panic!() };
-        assert_eq!(items[0].as_ptr(), base);
+        assert_eq!(blocks().ranges()[0].0, base);
         assert_eq!(fill(16, 1, 3), first.wrapping_add(16));
         // Each request misses but is smaller than the expected new block.
         for kib in [4, 16, 16] {
             fill(kib * 512 + 1, 1, 4);
         }
         fill(20_000, 1, 5);
-        let TgEntries::Heap(items) = (unsafe { &(*tg).chunks }) else { panic!() };
-        assert_eq!(items[0].as_ptr(), base);
+        assert_eq!(blocks().ranges()[0].0, base);
         let second_result = spawn(first_result);
         assert!(unsafe { align_rt_tg_wait(tg) }.is_null());
         assert_eq!(unsafe { first_result.cast::<i64>().read() }, 42);
         assert_eq!(unsafe { second_result.cast::<i64>().read() }, 84);
-        let TgEntries::Heap(items) = (unsafe { &(*tg).chunks }) else { panic!() };
-        let sizes: Vec<_> = items.iter().map(ArenaChunk::len).collect();
-        assert_eq!(sizes, [1024, 69_632, 4096, 16_384, 16_384, 20_001, 16_384]);
+        assert_eq!(blocks().sizes(), [1024, 69_632 + BLOCK_HEADER, 4096, 16_384, 16_384, 20_001 + BLOCK_HEADER, 16_384]);
         for (p, len, mark) in slots {
             assert!(unsafe { std::slice::from_raw_parts(p, len) }.iter().all(|&b| b == mark));
         }
@@ -56301,7 +56679,7 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
             let parse = ArenaOwner(parse);
             let separate = ArenaOwner(align_rt_arena_begin());
             let destination = if same_arena { parse.0 } else { separate.0 };
-            let parse_before = unsafe { ((*parse.0).chunks.len(), (*parse.0).bump.off) };
+            let parse_before = unsafe { ((*parse.0).blocks.len(), (*parse.0).bump.off) };
             let mut keys = empty();
             unsafe { align_rt_json_doc_keys(root.tape, root.node, destination, &mut keys) };
             assert_eq!(keys.len, i64::try_from(expected.len()).unwrap());
@@ -56319,7 +56697,7 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
                 }
             }
             if !same_arena {
-                assert_eq!(unsafe { ((*parse.0).chunks.len(), (*parse.0).bump.off) }, parse_before,
+                assert_eq!(unsafe { ((*parse.0).blocks.len(), (*parse.0).bump.off) }, parse_before,
                     "keys must not allocate into an unrelated parse arena");
             }
             let mut repeated = empty();
@@ -56758,7 +57136,7 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
                     2 => (dense.as_ptr(), i64::try_from(dense.len())?, threshold),
                     _ => (small.as_ptr(), i64::try_from(small.len())?, threshold - 1),
                 };
-                let state = || unsafe { ((*arena).resources.len(), (*arena).chunks.len(), (*arena).bump.off) };
+                let state = || unsafe { ((*arena).resources.len(), (*arena).blocks.len(), (*arena).bump.off) };
                 let before = state();
                 let mut out = DocHandle { tape: core::ptr::null(), node: 0 };
                 assert_eq!(unsafe { align_rt_json_doc_parse(ptr, len, arena, &mut out) }, 0);
@@ -56794,7 +57172,7 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
             if reset {
                 unsafe { align_rt_arena_reset(arena) };
                 assert!(unsafe { &*arena }.resources.is_empty());
-                assert!(unsafe { &*arena }.chunks.is_empty());
+                assert!(unsafe { &*arena }.blocks.is_empty());
                 assert_eq!(unsafe { (*arena).bump.off }, 0);
             } else {
                 drop(owner.take());
@@ -56814,11 +57192,11 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
             // Reuse a previously successful output: rejection must not leave that handle live.
             assert_eq!(unsafe { align_rt_json_doc_parse(good.as_ptr(), good.len() as i64, arena.0, &mut out) }, 0);
             assert!(!out.tape.is_null());
-            let before = unsafe { ((*arena.0).chunks.len(), (*arena.0).bump.off, (*arena.0).resources.len()) };
+            let before = unsafe { ((*arena.0).blocks.len(), (*arena.0).bump.off, (*arena.0).resources.len()) };
             assert_eq!(unsafe { align_rt_json_doc_parse(input.as_ptr(), input.len() as i64, arena.0, &mut out) }, AL_INVALID);
             assert!(out.tape.is_null());
             assert_eq!(out.node, 0);
-            assert_eq!(unsafe { ((*arena.0).chunks.len(), (*arena.0).bump.off, (*arena.0).resources.len()) }, before);
+            assert_eq!(unsafe { ((*arena.0).blocks.len(), (*arena.0).bump.off, (*arena.0).resources.len()) }, before);
         }
         for length in [-1, i64::from(u32::MAX) + 1] {
             assert_eq!(unsafe { align_rt_json_doc_parse(good.as_ptr(), length, arena.0, &mut out) }, AL_INVALID);
@@ -58663,6 +59041,32 @@ mod r63_tests {
         }
     }
 
+    #[test]
+    fn a_failed_encoder_reads_no_field_of_a_record() {
+        #[repr(C)]
+        struct Record { text: AlignStr, float: f64, number: i64, yes: u8 }
+        let field = |name: &'static [u8; 1], tag, offset: usize| JsonField {
+            name_ptr: name.as_ptr(), name_len: 1, tag, offset: offset as i64, sub: core::ptr::null(), opt_tag: -1,
+        };
+        let fields = [
+            field(b"a", (1 << 16) | 8, core::mem::offset_of!(Record, number)),
+            field(b"b", (2 << 8) | 8, core::mem::offset_of!(Record, float)),
+            field(b"c", (1 << 8) | 1, core::mem::offset_of!(Record, yes)),
+            field(b"d", (3 << 8) | 16, core::mem::offset_of!(Record, text)),
+        ];
+        // The float of the second of three records fails, or nothing does, or it has failed before.
+        for (float, before, expected) in [(f64::NAN, false, 6), (0.5, false, 12), (0.5, true, 0)] {
+            let records = [0.5, float, 0.5].map(|float| Record {
+                text: AlignStr { ptr: b"text".as_ptr(), len: 4 }, float, number: -1, yes: 1,
+            });
+            let mut b = Builder { buf: BuilderBuf::new(1000), arena: core::ptr::null_mut() };
+            b.buf.encode_failed = before;
+            JSON_ENCODER_VALUE_READS.with(|reads| reads.set(0));
+            unsafe { json_encode_objects(&mut b, records.as_ptr().cast(), 3, &fields, size_of::<Record>()) };
+            assert_eq!(JSON_ENCODER_VALUE_READS.with(core::cell::Cell::get), expected);
+        }
+    }
+
 }
 
 #[cfg(test)]
@@ -58818,6 +59222,8 @@ mod batch_byte_transform_tests {
     }
 }
 
+#[cfg(test)]
+mod json_text_tests;
 #[cfg(test)]
 mod json_array_root_tests;
 
