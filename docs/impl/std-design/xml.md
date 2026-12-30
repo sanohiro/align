@@ -239,7 +239,8 @@ stored shell/input internal disjointness and output/input disjointness. Any fail
 mechanical preflight leaves output untouched. Only then does it zero `{ptr, i64}`, validate current
 state and index, and form input views. A state/index failure leaves canonical zero, for borrowed and
 owned outputs alike. An owned getter decodes once and publishes only the completed allocation of the
-exact length. A stored input whose bytes no longer decode leaves canonical zero as well. `next`
+exact length. A reference which can no longer be read leaves canonical zero as well. Other bytes of
+the text are copied as `parse` accepted them, without a second look at their encoding. `next`
 requires exclusive access to a genuine live shell and validates the shell before following its
 input. `free` accepts null; a nonnull argument must be a genuine exclusively held shell. A detectable
 malformed genuine shell aborts before following an invalid stored input range, then a valid Drop

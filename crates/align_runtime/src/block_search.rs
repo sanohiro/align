@@ -125,6 +125,7 @@ pub(super) fn find_before<const N: usize>(src: &[u8], mut at: usize, end: usize,
 mod tests {
     use super::*;
 
+    /// Every byte beside a needle at every place of a block, and all neighbours of the needles.
     #[test]
     fn block_looks_find_the_first_needle() {
         for place in 0..16 {
@@ -145,13 +146,13 @@ mod tests {
 
     #[test]
     fn the_first_needle_is_found_from_every_place() {
-        // The last bytes are the needles with one bit less, which a borrow marks behind a needle.
-        for around in [b'x', 0, 0xff, b'&' - 1, b'<' ^ 1] {
+        // The last two are the needles with another lowest bit, which a borrow marks behind them.
+        for (around, second) in [(b'x', b'&'), (0, b'&'), (0xff, b'&'), (b'&' ^ 1, b'&'), (b'<' ^ 1, b'<' ^ 1)] {
             for length in [0usize, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 143, 144, 145, 146, 170] {
                 let mut text = vec![around; length];
                 for place in 0..=length {
                     if place < length { text[place] = b'<'; }
-                    if place + 1 < length { text[place + 1] = b'&'; }
+                    if place + 1 < length { text[place + 1] = second; }
                     for at in 0..=length {
                         let first = |needles: &[u8]| text[at..].iter().position(|byte| needles.contains(byte)).map_or(length, |index| at + index);
                         assert_eq!(find(&text, at, b'<'), first(b"<"), "{length} {place} {at}");

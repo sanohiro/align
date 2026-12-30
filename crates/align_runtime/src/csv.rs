@@ -1021,7 +1021,6 @@ mod tests {
         }
     }
 
-    /// Every byte beside a needle at every place of a block, and all neighbours of the needles.
     #[test]
     fn unquoted_search_matches_first_special_byte() {
         const ALPHABET: [u8; 6] = [b',', b'\r', b'\n', b'"', b'x', 0];

@@ -219,7 +219,8 @@ magic/field を検査し、stored shell/input internal disjoint と output/input
 mechanical preflight の failure は output untouched。その後だけ `{ptr,i64}` output を zero し、current
 state/index を検査して input view を形成する。state/index failure は borrowed/owned output とも canonical
 zero のまま。owned getter は一度だけ decode し、exact length の completed allocation だけ publish。
-stored input の byte が decode できなくなっている場合も canonical zero のまま。`next` は genuine live shell の exclusive access を要求し、input を追う前に shell
+読めなくなった reference がある場合も canonical zero のまま。text のほかの byte は `parse` が受理したものを
+そのまま copy し、encoding を再検査しない。`next` は genuine live shell の exclusive access を要求し、input を追う前に shell
 を検査。`free` は null を受け入れ、nonnull は exclusively held genuine shell でなければならない。
 detectable malformed genuine shell は invalid stored input range を追う前 abort、valid Drop は input/shell を
 exactly once free。runtime は arbitrary dangling address の authentication を主張しない。

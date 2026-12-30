@@ -28,10 +28,10 @@ compares only the new one.
 
 | Boundary | Owner |
 | --- | --- |
-| Damaged fixed fields | existing `getter_output_phases_are_distinct`, `in_range_private_state_mutations_are_rejected_relationally` |
+| Damaged fixed fields | `getter_output_phases_are_distinct`, `a_change_of_any_field_of_the_state_is_rejected` |
 | Damaged attribute or open name, untouched output, other entries readable | `damaged_entries_are_rejected_by_the_call_that_reads_them` |
 | Entry of an earlier element | `an_entry_of_an_earlier_element_is_not_readable` |
-| Duplicate names and hash collisions | `forced_attribute_hash_collision_confirms_bytes`, `invalid_profile_matrix_rejects_before_publication` |
+| Duplicate names and equal keys | `forced_attribute_key_collision_confirms_bytes`, `a_name_is_one_attribute_among_many`, `invalid_profile_matrix_rejects_before_publication` |
 | Source behavior | `std_xml` driver suite |
 
 A damaged entry which no later call reads no longer aborts `Drop`. `Drop` uses

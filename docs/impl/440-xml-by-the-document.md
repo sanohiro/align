@@ -27,15 +27,17 @@ in it was decoded both times.
 | Fixed fields of a reader | One tag over all of them, whose words do not wait for each other. `next` reads them once and writes them once. Where it fails, they stay as they were. |
 | Entries | As in plan 384: each has a tag, which the call that reads it checks. |
 | A decoded text or value | One pass. It is never longer than its source, because no reference is shorter than its character. Up to 256 bytes are decoded on the stack and copied, more of them in an allocation of the length of the source, which is then cut to the length of the result. A text with nothing to decode is copied once. |
+| A stored text | It is copied without a second look at its encoding, which every getter checked again before. `parse` has checked the whole document and the reader owns it. A reference is read again, and one which cannot be read any more leaves the output empty as before. |
 | Behind the root | `next` goes to the end of the document. Only spaces and comments are there. |
 
 `block_search.rs` is new. The block looks of [plan 439](439-csv-cells-in-place.md) and two helpers for
-marks in words have moved there from `csv.rs` and `json_number.rs`. Two searches over them are new:
-`find` for one byte, and `find_before` for one of a few before a known end.
+marks in words have moved there from `csv.rs` and `json_number.rs`. `find` is the search of plan 439
+for a quote, now for any one byte. `find_before` is new and finds one of a few before a known end.
 
 Two functions of an attribute are out of line, the one which searches the end of its value and the
-one which takes it. The rest of a start tag is inlined into the pass. The measurements below decided
-this: all of it inlined and all of it in a function were slower.
+one which takes it, and so is the look at a character of a name which is not ASCII. The rest of a
+start tag is inlined into the pass. The measurements below decided this: all of it inlined and all of
+it in a function were slower.
 
 ## Owner
 
@@ -52,8 +54,8 @@ room for a decoded text in `literal_runs_are_kept_in_every_kind_of_text`.
 
 Of 101 changes of single conditions, 93 are found by these tests. Three of the others only cost time.
 The other five cannot be observed: a later check refuses the same documents, or a checked document
-has no place where they matter. The tests of both files, built alone with a plain loop for `memchr`,
-also passed in an emulated x86-64 container. Times on x86-64 were not measured.
+has no place where they matter. The library tests of the runtime, these among them, also pass on
+Linux, on ARM64 and in an emulated x86-64 container. Times on x86-64 were not measured.
 
 ## Sources read
 
@@ -103,3 +105,4 @@ within 1.5 %, 57 of JSON within 2 %.
 | A text left in the allocation of the length of its source. | As fast. Each such text would hold more than it has. |
 | All of a reference inlined, numbers too. | Escaped markup 10 % faster, paragraphs with references 3 % slower. |
 | One function for the numbers of both bases. | Escaped markup 13 % faster, paragraphs with references 7 % slower. A function for each base has no loss. |
+| The mark of a word in a function of its own, shared by the looks at one and at two words. | Quoted cells of CSV with doubled quotes 13 to 14 % slower. |

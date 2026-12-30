@@ -1348,6 +1348,9 @@ mod tests {
             "<a x='1'",
             "<\u{b7}/>",
             "<a \u{300}='1'/>",
+            "<a\u{d7}/>",
+            "<a b\u{d7}='1'/>",
+            "<a></a\u{d7}>",
         ] {
             unsafe { assert_eq!(parse(source.as_bytes()), Err(-1), "{source:?}") };
         }
@@ -1693,7 +1696,7 @@ mod tests {
     fn cursor_getters_do_not_rescan_historic_names_and_owned_views_take_one_pass() {
         let root = "r".repeat(8192);
         let children = "<b/>".repeat(100);
-        let source = format!("<{root} a='&amp;'>{children}</{root}>");
+        let source = format!("<{root} a='&amp;'>{children}&amp;</{root}>");
         unsafe {
             let reader = parse(source.as_bytes()).unwrap();
             XML_WORK.with(XmlWork::reset);
@@ -1729,6 +1732,9 @@ mod tests {
                 100,
                 "only each newly encountered one-byte child name may be scanned"
             );
+            assert_eq!(align_rt_xml_next(reader), 3);
+            assert_eq!(owned_view(reader, align_rt_xml_text), "&");
+            assert_eq!(XML_WORK.with(XmlWork::normalize_passes), 1);
             align_rt_xml_free(reader);
         }
     }
@@ -1793,7 +1799,13 @@ mod tests {
     fn read(source: &str) -> Option<Vec<Event>> {
         let mut events = Vec::new();
         unsafe {
-            let reader = parse(source.as_bytes()).ok()?;
+            let reader = match parse(source.as_bytes()) {
+                Ok(reader) => reader,
+                Err(status) => {
+                    assert_eq!(status, -1, "{source:?}");
+                    return None;
+                }
+            };
             loop {
                 events.push(match align_rt_xml_next(reader) {
                     1 => {
