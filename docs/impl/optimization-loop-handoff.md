@@ -197,9 +197,12 @@ whether a trial is worthwhile. Do not merely imitate the source. Measurement
 still decides what is kept. Check the four conditions at the end of every
 iteration, after a context rollover as well.
 
-**State: no condition holds.** The sources were last read for plan 444 (Clang, linked there),
-which was kept and gained 57 % on its target. Plan 445 read none and was kept with 65 %. The next
-candidate may be chosen from a profile.
+**State: two trials in a row were rejected after plan 445, so the sources have to be read before
+the next choice.** They were the parts of `BorrowState` and the integers of mixed lengths. For the
+first, rustc 1.90 was read: [`ChunkedBitSet`](https://github.com/rust-lang/rust/blob/1.90.0/compiler/rustc_index/src/bit_set.rs#L499-L527)
+shares its chunks until written, which pays there because most chunks stay as they are. For the
+second, yyjson 0.12.0: [`write_u32_len_1_to_8`](https://github.com/ibireme/yyjson/blob/0.12.0/src/yyjson.c#L7118-L7163)
+has a class for every two digits, more branches than Align.
 
 ## Next candidates
 
@@ -209,7 +212,6 @@ them.
 
 | Candidate | Where | Evidence |
 | --- | --- | --- |
-| Integers of mixed sizes written without a class for each size | `write_decimal_words`. Set `json-encode-integers` | Random lengths are mispredicted; the reader had the same cost before plan 434. Plan 418 rejected one path of eight digits for all numbers below 10^8: three digits took 5.4 ns against 4.9. A new trial has to show random lengths, and must not lose the others |
 | The width of a field checked once for an array. It is checked for every value today | `field_width` in the readers of rows and of numbers. Set `json-records` | A few checks for each value of a row of about 31 ns |
 | Columns of `pkg.csv` without zeroing | `align_rt_csv_decode_soa_v1` takes them from `alloc_zeroed` and writes every value. Set `csv` | About 2 % of a table of integers |
 | A name and an integer of a record in one reservation | `json_encode_object` | Two checks of the room for each field |
@@ -220,7 +222,7 @@ them.
 | A vector for each drain of several tasks | `TgEntries::claim` | Unmeasured |
 | Records of kilobytes as LLVM values | `align_codegen_llvm`. `prompt_verifier_smoke` of align-llm | Their clears are done, plan 444. In the profile after that plan the SLP vectorizer, instruction combining and SROA took most in LLVM. Unmeasured which code causes it |
 | The cleanup of a `break` shared like that of an exit | `shared_exits.rs`, plan 443 | Unmeasured. The blocks go on to the end of the loop and not to a return |
-| Compile time | `MoveCheck`, `EscapeCheck::solve_flow` in `align_sema` | A third and a sixth of `emit-llvm` of the main program of align-llm, half of it in the replay below. `MoveCheck` copies its whole state at each branch. Compare instructions and not times, plan 445 |
+| Compile time | `EscapeCheck::solve_flow`, `storage_type_paths` in `align_sema` | A sixth and 2 % of `emit-llvm` of the main program of align-llm, about half of each in the replay below. `MoveCheck` has 28 %, but no single cause above 2 % of the whole. In LLVM the passes take their usual shares. Compare instructions and not times, plan 445 |
 
 This batch did not look at the areas below. The plans which did are in brackets. Read them
 before a survey: percent and form encoding (146, 155, 156, 167, 169, 177 to 179), UTF-8 (147,
@@ -249,7 +251,9 @@ decision. These would be tempting again.
 | A larger slot of an arena in every frame (424) | Faster from 24 to 100 elements, but each frame with a block grows by 512 or 1,024 bytes. A slot only for functions on no cycle of calls would be another plan |
 | 128 bytes for the text of a builder, or storage for a named capacity (419) | 200 and 400 bytes slower; the finish then copies |
 | Room for the longest float before its text is known (427) | 3 to 5 % slower |
-| `BorrowState` shared until written (409) | Nearly every copy is written at once: 0.4 % |
+| `BorrowState` shared until written (409), or each of its parts, with joins which skip a part both sides share (after 445) | Nearly every copy is written at once: 0.4 %, by parts 1 to 2 % of the instructions of `emit-llvm` |
+| Another order of the functions in `infer_return_provenance` (after 445) | Each function is walked 1.0 times, in align-pipeline 1.07 times |
+| The number of digits from a table instead of a multiplication (after 445) | Mixed lengths up to +25 % |
 | Fewer than eight digits of `str.parse_i64` as one word (386) | Slower for lengths which repeat. `pkg.csv` has it, because the lengths of its cells differ |
 | Merge, builder read and task lock variants ([352](352-stable-merge-trials.md), [353](353-builder-read-address.md), [370](370-task-completion-lock.md)) | Noise, or slower in the caller |
 
@@ -507,6 +511,14 @@ fn total(rows: slice<P>) -> i64 {
 - **The sign of a float.** Reading it by a branch is 0.3 to 2.5 ns faster where signs
   have a pattern and 0.5 to 2 ns slower where they have none (plan 435). The branch
   was kept. Embeddings are the case which would gain from the other choice.
+- **Integers of mixed lengths.** Written without the class of three and four digits, and
+  with a shorter calculation of eight digits, arrays whose lengths meet at four and five
+  digits take 28 % less time (4.9 to 3.5 ns for each number) and times of thirteen digits
+  10 % less. Arrays of three digits only take 18 % more (3.0 to 3.5 ns), of one to four in a
+  fixed order 10 %. The rule for this trial was that nothing becomes slower, so it was not
+  kept. Numbers of tokens or identifiers would gain. The patch is
+  `trials/integers-without-the-class-of-four.patch` in the tools, the sets are
+  `json-encode-random` and `json-encode-integers`.
 - **One review commit for each plan.** Either smaller branches, or a rule which counts
   fix commits for each plan instead of each branch.
 
