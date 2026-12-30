@@ -3778,10 +3778,11 @@ unsafe fn read_le_uint(ptr: *const u8, w: usize) -> u64 {
 /// element objects of an `array<Struct>` field (and, recursively, nested-struct / array / str /
 /// scalar fields). A `None` `Option` field (tag 0) is **omitted** entirely (the settled policy);
 /// field names are identifiers, so the key needs no escaping (only `str` *values* are escaped).
+/// `end` is the brace which ends the object, with what follows it in a list.
 ///
 /// # Safety
 /// `base`/`descs` must describe the struct actually encoded; each nested `sub` must be valid.
-unsafe fn json_encode_object(b: &mut Builder, base: *const u8, descs: &[JsonField]) {
+unsafe fn json_encode_object<const N: usize>(b: &mut Builder, base: *const u8, descs: &[JsonField], end: [u8; N]) {
     // What comes before the name of the next field: the brace of the object, then a comma.
     let mut open = *b"{\"";
     for d in descs {
@@ -3796,19 +3797,117 @@ unsafe fn json_encode_object(b: &mut Builder, base: *const u8, descs: &[JsonFiel
                 continue;
             }
         }
-        b.buf.append_framed(open, unsafe { field_name(d) }, *b"\":", 0);
+        let key = JsonKey { open, name: unsafe { field_name(d) } };
         open = *b",\"";
         if d.offset < 0 {
-            b.buf.extend_from_slice(b"null"); // defensive: a mis-built descriptor
+            b.buf.append_framed(key.open, key.name, *b"\":null", 0); // defensive: a mis-built descriptor
             continue;
         }
         let fp = unsafe { base.add(d.offset as usize) };
-        unsafe { json_encode_value(b, fp, d, kind) };
+        if kind == 3 || kind == 8 {
+            #[cfg(test)]
+            JSON_ENCODER_VALUE_READS.with(|reads| reads.set(reads.get() + 1));
+            write_json_string_after(&mut b.buf, Some(key), unsafe { json_text_at(fp) });
+        } else if !(kind <= 1 && unsafe { json_push_short_field(&mut b.buf, key, fp, d.tag, kind) }) {
+            b.buf.append_framed(key.open, key.name, *b"\":", 0);
+            unsafe { json_encode_value(b, fp, d, kind) };
+        }
     }
     if open[0] == b'{' {
         b.buf.push(b'{');
     }
-    b.buf.push(b'}');
+    b.buf.extend_from_slice(&end);
+}
+
+/// The name of a field with what comes before it. `":` follows.
+#[derive(Clone, Copy)]
+struct JsonKey<'a> {
+    open: [u8; 2],
+    name: &'a [u8],
+}
+
+impl JsonKey<'_> {
+    /// The bytes around the name.
+    const FRAME: usize = 4;
+
+    /// Write the key and say where its value begins.
+    ///
+    /// # Safety
+    /// The name and [`Self::FRAME`] bytes must be free at `start`, and the name must lie elsewhere.
+    #[inline(always)]
+    unsafe fn write(self, start: *mut u8) -> *mut u8 {
+        unsafe {
+            start.cast::<[u8; 2]>().write(self.open);
+            copy_text(self.name.as_ptr(), start.add(2), self.name.len());
+            let end = start.add(2 + self.name.len());
+            end.cast::<[u8; 2]>().write(*b"\":");
+            end.add(2)
+        }
+    }
+}
+
+/// The text of a `str` slot.
+///
+/// # Safety
+/// `slot` must hold a pointer and a length of bytes which stay readable for `'a`.
+#[inline(always)]
+unsafe fn json_text_at<'a>(slot: *const u8) -> &'a [u8] {
+    unsafe {
+        let text = usize::from_le_bytes(slot.cast::<[u8; 8]>().read()) as *const u8;
+        safe_slice(text, i64::from_le_bytes(slot.add(8).cast::<[u8; 8]>().read()))
+    }
+}
+
+/// The longest value which [`json_push_short_field`] writes: a sign and twenty digits.
+const JSON_SHORT_VALUE: usize = 21;
+
+/// Append a field whose value is an integer (kind 0) or a `bool` (kind 1), after one look for
+/// room. Says whether it did. It leaves a builder without room for the longest value to the
+/// writers of each piece, which also count exactly to a limit.
+///
+/// # Safety
+/// `value` must point at a value of the kind which `tag` and `kind` describe.
+#[inline(always)]
+unsafe fn json_push_short_field(buf: &mut BuilderBuf, key: JsonKey, value: *const u8, tag: i32, kind: i32) -> bool {
+    let around = JsonKey::FRAME + JSON_SHORT_VALUE;
+    let room = buf.cap - buf.len;
+    if buf.encode_failed || room < around || key.name.len() > room - around {
+        return false;
+    }
+    #[cfg(test)]
+    JSON_ENCODER_VALUE_READS.with(|reads| reads.set(reads.get() + 1));
+    // SAFETY: the name, four bytes around it and `JSON_SHORT_VALUE` bytes are free after `len`,
+    // and the name lies outside the builder. A truth value is written as a word, and an integer
+    // as its sign and digits, or as a sign and two words when it has at most sixteen digits.
+    unsafe {
+        let at = key.write(buf.ptr.add(buf.len));
+        let len = if kind == 1 {
+            let yes = value.read() != 0;
+            at.cast::<[u8; 8]>().write(if yes { *b"true    " } else { *b"false   " });
+            5 - usize::from(yes)
+        } else {
+            let width = usize::from(tag as u8);
+            let raw = read_le_uint(value, width);
+            let (negative, magnitude) = if tag & 0x1_0000 != 0 {
+                let shift = 64 - width * 8;
+                let signed = ((raw as i64) << shift) >> shift;
+                (signed < 0, signed.unsigned_abs())
+            } else {
+                (false, raw)
+            };
+            let digits = decimal_digits(magnitude);
+            at.write(b'-');
+            let first = at.add(usize::from(negative));
+            if magnitude < DECIMAL_WORDS_END {
+                write_decimal_words(first, digits, magnitude);
+            } else {
+                write_decimal(first, digits, magnitude);
+            }
+            digits + usize::from(negative)
+        };
+        buf.len += JsonKey::FRAME + key.name.len() + len;
+    }
+    true
 }
 
 #[cfg(test)]
@@ -3849,15 +3948,7 @@ unsafe fn json_encode_value(b: &mut Builder, fp: *const u8, d: &JsonField, kind:
         }
         3 | 8 => {
             // `str` field `{ptr,len}` → quoted + escaped.
-            let mut pb = [0u8; 8];
-            let mut lb = [0u8; 8];
-            unsafe {
-                core::ptr::copy_nonoverlapping(fp, pb.as_mut_ptr(), 8);
-                core::ptr::copy_nonoverlapping(fp.add(8), lb.as_mut_ptr(), 8);
-            }
-            let sptr = usize::from_le_bytes(pb) as *const u8;
-            let slen = i64::from_le_bytes(lb);
-            write_json_string(&mut b.buf, unsafe { safe_slice(sptr, slen) });
+            write_json_string(&mut b.buf, unsafe { json_text_at(fp) });
         }
         4 => {
             if d.sub.is_null() {
@@ -3865,7 +3956,7 @@ unsafe fn json_encode_value(b: &mut Builder, fp: *const u8, d: &JsonField, kind:
             } else {
                 let sub = unsafe { &*d.sub };
                 let sub_descs = unsafe { safe_slice(sub.descs, sub.n_fields) };
-                unsafe { json_encode_object(b, fp, sub_descs) };
+                unsafe { json_encode_object(b, fp, sub_descs, *b"}") };
             }
         }
         5 => unsafe { json_encode_struct_array_at(b, fp, d.sub) },
@@ -4306,24 +4397,27 @@ unsafe fn json_encode_struct_array_at(b: &mut Builder, slot: *const u8, sub: *co
     let sub = unsafe { &*sub };
     let esz = sub.store_size.max(0) as usize;
     let descs = unsafe { safe_slice(sub.descs, sub.n_fields) };
+    unsafe { json_encode_objects(b, ptr, len as usize, descs, esz) };
+}
+
+/// Encode `len` structs of `esz` bytes at `ptr` as a JSON array of objects, each of which ends with
+/// what comes before the next one or with the end of the array.
+///
+/// # Safety
+/// As [`json_encode_object`] for each of them.
+unsafe fn json_encode_objects(b: &mut Builder, ptr: *const u8, len: usize, descs: &[JsonField], esz: usize) {
+    if len == 0 {
+        b.buf.extend_from_slice(b"[]");
+        return;
+    }
     b.buf.push(b'[');
-    if b.buf.failed_limit() {
-        return;
-    }
-    for i in 0..len as usize {
+    for i in 0..len {
         if b.buf.failed_limit() {
-            break;
+            return;
         }
-        if i > 0 {
-            b.buf.push(b',');
-        }
-        let eptr = unsafe { ptr.add(i * esz) };
-        unsafe { json_encode_object(b, eptr, descs) };
+        let end = if i + 1 == len { *b"}]" } else { *b"}," };
+        unsafe { json_encode_object(b, ptr.add(i * esz), descs, end) };
     }
-    if b.buf.failed_limit() {
-        return;
-    }
-    b.buf.push(b']');
 }
 
 /// `json.encode` of an `array<Struct>` field: encode the owned AoS at `(ptr, len)` into the builder
@@ -4349,24 +4443,7 @@ pub unsafe extern "C" fn align_rt_json_encode_struct_array(
     let descs = unsafe { safe_slice(descs, n_descs) };
     let len = len.max(0);
     let esz = esz.max(0) as usize;
-    b.buf.push(b'[');
-    if b.buf.failed_limit() {
-        return;
-    }
-    for i in 0..len as usize {
-        if b.buf.failed_limit() {
-            break;
-        }
-        if i > 0 {
-            b.buf.push(b',');
-        }
-        let eptr = unsafe { ptr.add(i * esz) };
-        unsafe { json_encode_object(b, eptr, descs) };
-    }
-    if b.buf.failed_limit() {
-        return;
-    }
-    b.buf.push(b']');
+    unsafe { json_encode_objects(b, ptr, len as usize, descs, esz) };
 }
 
 /// `json.encode` of a **single** struct at `base` into the builder as a JSON object `{...}`, per its
@@ -4385,7 +4462,7 @@ pub unsafe extern "C" fn align_rt_json_encode_object(b: *mut Builder, base: *con
     }
     let b = unsafe { &mut *b };
     let descs = unsafe { safe_slice(descs, n_descs) };
-    unsafe { json_encode_object(b, base, descs) };
+    unsafe { json_encode_object(b, base, descs, *b"}") };
 }
 
 fn builder_push_i64(buf: &mut BuilderBuf, v: i64) {
@@ -4577,29 +4654,39 @@ pub unsafe extern "C" fn align_rt_builder_write_json_str(b: *mut Builder, ptr: *
 /// append, and another continues from its first block with one.
 #[inline]
 fn write_json_string(buf: &mut BuilderBuf, bytes: &[u8]) {
+    write_json_string_after(buf, None, bytes);
+}
+
+/// [`write_json_string`] after a key, for which the same look for room answers.
+#[inline(always)]
+fn write_json_string_after(buf: &mut BuilderBuf, key: Option<JsonKey>, bytes: &[u8]) {
+    let before = key.map_or(0, |key| key.name.len() + JsonKey::FRAME);
+    let Some(total) = bytes.len().checked_add(before + 2) else {
+        panic_abort("builder allocation too large");
+    };
     #[cfg(target_arch = "aarch64")]
     {
-        let Some(total) = bytes.len().checked_add(2) else {
-            panic_abort("builder allocation too large");
-        };
         // A growth leaves room for three delimiters after the closing quote.
         if !buf.reserve_with_slack(total, 3) {
             return;
         }
-        // SAFETY: `total` bytes are free after `len`: a quote, the text as it is and a quote.
-        // The body has the free bytes but those two for its room, and its end leaves the last.
+        // SAFETY: `total` bytes are free after `len`: the key, a quote, the text as it is and a
+        // quote. The body has the free bytes but those for its room, and its end leaves the last.
         // The length of the text is counted from that of the builder and not from where the
         // body ends, so that the next write does not wait for this one to be looked at.
         unsafe {
-            let start = buf.ptr.add(buf.len);
+            let mut start = buf.ptr.add(buf.len);
+            if let Some(key) = key {
+                start = key.write(start);
+            }
             start.write(b'"');
-            match json_body_in_place(bytes, start.add(1), buf.cap - buf.len - 2) {
+            match json_body_in_place(bytes, start.add(1), buf.cap - buf.len - before - 2) {
                 Ok(body) => {
                     start.add(1 + body).write(b'"');
-                    buf.len += body + 2;
+                    buf.len += before + body + 2;
                 }
                 Err(clean) => {
-                    buf.len += 1 + clean;
+                    buf.len += before + 1 + clean;
                     json_escape_rest(buf, bytes, clean, *b"\"");
                 }
             }
@@ -4609,10 +4696,28 @@ fn write_json_string(buf: &mut BuilderBuf, bytes: &[u8]) {
     {
         let clean = json_clean_prefix(bytes);
         if clean == bytes.len() {
-            buf.append_framed(*b"\"", bytes, *b"\"", 3);
+            if !buf.reserve_with_slack(total, 3) {
+                return;
+            }
+            // SAFETY: `total` bytes are free after `len`: the key, the text and its quotes. Both
+            // texts lie outside the builder.
+            unsafe {
+                let mut start = buf.ptr.add(buf.len);
+                if let Some(key) = key {
+                    start = key.write(start);
+                }
+                start.write(b'"');
+                copy_text(bytes.as_ptr(), start.add(1), bytes.len());
+                start.add(1 + bytes.len()).write(b'"');
+            }
+            buf.len += total;
             return;
         }
-        buf.push(b'"');
+        if let Some(key) = key {
+            buf.append_framed(key.open, key.name, *b"\":\"", 0);
+        } else {
+            buf.push(b'"');
+        }
         write_json_str_body(buf, bytes, clean);
         buf.push(b'"');
     }
@@ -35750,6 +35855,94 @@ mod tests {
                 assert!(cap <= limit_bytes);
                 assert_eq!(buf.failed_limit(), limit < exact);
                 assert_eq!(buf.as_slice(), &bytes[..limit_bytes.min(bytes.len())]);
+            }
+        }
+    }
+
+    /// Every kind of field behind names of several lengths, in every room and under every limit.
+    #[test]
+    fn json_records_fill_every_room_and_keep_every_limit() {
+        #[repr(C)]
+        struct Record {
+            text: AlignStr,
+            inner: [i16; 2],
+            float: f64,
+            unsigned: u64,
+            signed: i64,
+            byte: u8,
+            tiny: i8,
+            yes: u8,
+            some: u8,
+        }
+        fn field(name: &'static str, tag: i32, offset: usize) -> JsonField {
+            JsonField {
+                name_ptr: name.as_ptr(), name_len: name.len() as i64, tag,
+                offset: offset as i64, sub: core::ptr::null(), opt_tag: -1,
+            }
+        }
+        const SIGNED: i32 = 1 << 16;
+        let inner = [field("x", SIGNED | 2, 0), field("y", SIGNED | 2, 2)];
+        let sub = JsonSubTable {
+            descs: inner.as_ptr(), n_fields: 2, store_size: 4, phf: core::ptr::null(), phf_len: 0, phf_seed: 0,
+        };
+        let empty = JsonSubTable {
+            descs: inner.as_ptr(), n_fields: 0, store_size: 4, phf: core::ptr::null(), phf_len: 0, phf_seed: 0,
+        };
+        let long = "a_name_which_is_longer_than_any_of_the_blocks_which_one_copy_of_a_name_moves_at_once";
+        use core::mem::offset_of;
+        let fields = [
+            field("unsigned", 8, offset_of!(Record, unsigned)),
+            field("text", (3 << 8) | 16, offset_of!(Record, text)),
+            field(long, SIGNED | 8, offset_of!(Record, signed)),
+            field("b", 1, offset_of!(Record, byte)),
+            field("yes", (1 << 8) | 1, offset_of!(Record, yes)),
+            JsonField { opt_tag: offset_of!(Record, some) as i64, ..field("option", SIGNED | 1, offset_of!(Record, tiny)) },
+            field("owned_text", (8 << 8) | 16, offset_of!(Record, text)),
+            field("float", (2 << 8) | 8, offset_of!(Record, float)),
+            JsonField { sub: &sub, ..field("inner", 4 << 8, offset_of!(Record, inner)) },
+            JsonField { sub: &empty, ..field("empty", 4 << 8, offset_of!(Record, inner)) },
+            JsonField { offset: -1, ..field("wrong", 8, 0) },
+        ];
+        let numbers = [(0, 0), (7, -7), (9_999_999_999_999_999, -9_999_999_999_999_999),
+            (10_000_000_000_000_000, -10_000_000_000_000_000), (u64::MAX, i64::MIN), (42, i64::MAX)];
+        let texts = ["", "abc", "a text of some length", "quote \" and\nline", "\u{1}"];
+        let records: Vec<Record> = (0..30_usize)
+            .map(|at| Record {
+                text: AlignStr { ptr: texts[at % 5].as_ptr(), len: texts[at % 5].len() as i64 },
+                inner: [at as i16 - 9, i16::MIN], float: at as f64 + 0.5,
+                unsigned: numbers[at % 6].0, signed: numbers[at % 6].1,
+                byte: at as u8 * 8, tiny: 3 - at as i8, yes: at as u8 % 2, some: at as u8 / 2 % 2,
+            })
+            .collect();
+        let object = |at: usize| {
+            let r = &records[at];
+            let text = String::from_utf8(json_encode_reference(texts[at % 5].as_bytes())).unwrap();
+            let option = if r.some == 0 { String::new() } else { format!(",\"option\":{}", r.tiny) };
+            format!(
+                "{{\"unsigned\":{},\"text\":{text},\"{long}\":{},\"b\":{},\"yes\":{}{option},\"owned_text\":{text},\"float\":{:?},\"inner\":{{\"x\":{},\"y\":-32768}},\"empty\":{{}},\"wrong\":null}}",
+                r.unsigned, r.signed, r.byte, r.yes == 1, r.float, r.inner[0],
+            )
+        };
+        let size = size_of::<Record>();
+        for (first, count) in (0..30).map(|at| (at, 1)).chain([(0, 0), (4, 2), (9, 3)]) {
+            let want = format!("[{}]", (first..first + count).map(object).collect::<Vec<_>>().join(","));
+            let encode = |buf: BuilderBuf| {
+                let mut b = Builder { buf, arena: core::ptr::null_mut() };
+                unsafe { json_encode_objects(&mut b, records.as_ptr().add(first).cast(), count, &fields, size) };
+                b
+            };
+            for room in 0..want.len() + 40 {
+                let room_i64 = room as i64;
+                assert_eq!(encode(BuilderBuf::new(room_i64)).buf.as_slice(), want.as_bytes(), "room {room}");
+                // A bounded builder fails if and only if the text is longer, and writes nothing
+                // behind the storage which it was given.
+                let mut storage = vec![0xa5_u8; room + 32];
+                let b = encode(BuilderBuf::new_bounded(room_i64).in_storage(storage.as_mut_ptr(), room));
+                assert_eq!(b.buf.failed_limit(), room < want.len(), "limit {room}");
+                assert!(want.as_bytes().starts_with(b.buf.as_slice()));
+                assert!(b.buf.failed_limit() || b.buf.len() == want.len());
+                drop(b);
+                assert!(storage[room..].iter().all(|&byte| byte == 0xa5), "behind {room}");
             }
         }
     }

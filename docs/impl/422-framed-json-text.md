@@ -1,5 +1,7 @@
 # Write a JSON string and a field name in one step
 
+**Current writer of a field name:** [plan 453](453-json-fields-in-one-step.md), together with its value.
+
 `json.encode` wrote a string as a quote, its bytes and a quote, and a field name as a comma, a
 quote, the name and `":`. Each piece checked for room, and a string or the rest of one below
 sixteen bytes was searched for a byte to escape one at a time.

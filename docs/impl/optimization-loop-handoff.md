@@ -216,10 +216,10 @@ whether a trial is worthwhile. Do not merely imitate the source. Measurement
 still decides what is kept. Check the four conditions at the end of every
 iteration, after a context rollover as well.
 
-**State: no condition holds.** After plan 445 two trials in a row were rejected (the parts of
-`BorrowState`, the integers of mixed lengths), so sources were read, which plan 446 links.
-That plan was kept and gained 41 to 48 % on its target, plan 447 10 to 31 %. The next candidate may
-be chosen from a profile.
+**State: the third condition holds for the compiler.** After plan 452 its profile has no single cause
+of 10 % outside the replay, which [waits for the owner](#waiting-for-an-owner-decision). For plan 453
+Glaze and yyjson were read; it gained 5 to 27 % on its target. Nothing was rejected since. Read the
+sources before the next candidate in the compiler. One in the runtime may be chosen from a profile.
 
 ## Next candidates
 
@@ -231,7 +231,8 @@ them.
 | --- | --- | --- |
 | The width of a field checked once for an array. It is checked for every value today | `field_width` in the readers of rows and of numbers. Set `json-records` | A few checks for each value of a row of about 31 ns |
 | Columns of `pkg.csv` without zeroing | `align_rt_csv_decode_soa_v1` takes them from `alloc_zeroed` and writes every value. Set `csv` | About 2 % of a table of integers |
-| A name and an integer of a record in one reservation | `json_encode_object` | Two checks of the room for each field |
+| A float of a record in one step with its name | `json_encode_object`, plan 453. Set `json-encode-records` | One look for room, about 2 ns for each float. The fast writer of floats asks for its own room |
+| All short fields of a record after one look for room, as Glaze does | The same. The sum needs a walk over the descriptors for each list, or a field of the ABI | One look for each field, under 1 ns |
 | Rows of `json.scan` compare whole keys too | `align_rt_json_scan_next` keeps only a cursor between two rows, so the keys of the row before need a new argument: matrix and review of the boundary first | Rows of an array gained 25 to 35 % from this in plan 438. No set measures it, and the consumers use it only in five fixtures of align-llm |
 | A table of powers for `f32` | `scaling` in `float_text.rs`, plan 426 | 0.3 to 0.6 ns for each `f32`, for 2 KB. Measured there and left for a trial of its own on `json.encode` |
 | A string which does not leave its function in the frame | MIR and `align_codegen_llvm` | About 13 ns for its allocation and release. 15 % of the clones of align-llm, 1 % of align-pipeline, before plan 446 removed the empty ones |
@@ -325,7 +326,7 @@ sources with `consumers.sh` [below](#measure). This once found programs which `m
 
 ## Measure
 
-The programs and scripts of plans 405 to 452 are in
+The programs and scripts of plans 405 to 453 are in
 `.git/align-measurements-405-440/` of the main worktree, with a `README.md`. They are
 not part of the repository, so another clone has to write its own from the tables of
 the plans. They read `env.sh` themselves. They work on the main worktree, or on another
@@ -344,7 +345,7 @@ The sets are `xml`, `csv`, `json-floats`, `json-integers`, `json-number-kinds`,
 `json-records`, `json-keys`, `json-small-docs`, `json-doc`, `json-doc-large`,
 `json-strings-doc`, `json-strings-decode`, `json-strings-random`,
 `json-strings-escapes`, `json-strings-one`, `arenas`, `exits`,
-`records`, `json-encode-integers`, `json-encode-random`, `empty-texts`
+`records`, `json-encode-integers`, `json-encode-random`, `json-encode-records`, `empty-texts`
 and `clones`. A new case is a function and a
 line of `main` in the program of its set, and a word in `names`.
 
@@ -593,3 +594,4 @@ The times of a row compare with the tree before it, in one session.
 | [450](450-questions-without-a-list.md) | Questions about ownership, leaving code, paths in types and dominators build no lists | Work of the compiler: `emit-llvm` -10 to -16 %, `emit-obj` -7 % |
 | [451](451-one-module-for-returns.md) | The module is not copied before its returns are rewritten | Work of the compiler: `emit-llvm` -5 to -7 %, `emit-obj` -2 to -3 % |
 | [452](452-tables-shared-until-changed.md) | Copies of the states of the move and escape checks share their tables until one changes | Work of the compiler: `emit-llvm` -2 to -7 %, `emit-obj` -1 to -3 % |
+| [453](453-json-fields-in-one-step.md) | A JSON field is written in one step with its name | lists of records 5 to 27 % less, texts 20 %, single records 1 to 9 % |
