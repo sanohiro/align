@@ -355,9 +355,9 @@ fn integer_of(digits: fn(&[u8]) -> Option<(u64, usize)>, src: &[u8], start: usiz
 #[inline(always)]
 pub(super) fn read<F: Float + core::ops::Neg<Output = F>>(src: &[u8], start: usize) -> Option<(F, usize)> {
     let digit = |at: usize| src.get(at).map(|byte| byte.wrapping_sub(b'0')).filter(|&digit| digit < 10);
-    // A sign is guessed by a branch, as in [`integer_of`]. Where the signs have no pattern this
-    // loses 1 to 2 ns for each number, and everywhere else it wins as much. The digit after the
-    // sign is asked for here because this keeps it a branch.
+    // A sign is guessed by a branch, as in [`integer_of`]. This loses where the signs have no
+    // pattern and wins everywhere else. The digit after the sign is asked for here because this
+    // keeps it a branch.
     let (first, negative) = match src.get(start) {
         Some(b'-') => {
             digit(start + 1)?;

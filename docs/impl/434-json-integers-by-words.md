@@ -1,5 +1,8 @@
 # Read the digits of a JSON integer a word at a time
 
+**Current bytes:** [plan 437](437-json-bytes-by-branches.md) reads the two and three digits of a
+field of one byte by branches.
+
 `json.decode` read an integer one digit after the other, with a branch on each. How many digits
 an integer has seldom follows a pattern, so the branch which ends it is guessed wrong about
 once for each number: an element of 1 to 8 digits took 12.7 ns and one which always has 3

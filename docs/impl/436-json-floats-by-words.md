@@ -25,8 +25,8 @@ right and costs nothing.
 `json_number_one_pass_matches_span_then_round` reads 400,000 numbers with up to 40 digits, behind
 up to 39 zeros, on either side of the point at both widths, and compares them with the reader of a span and with the
 standard library. It now also has the two bytes next to the digits, `/` and `:`, at the end of
-the text, before more digits and before a blank with more digits: each of the three ways to find
-the end of the digits takes a wrong one for a digit in one of these texts only.
+the text, before more digits and before a blank with more digits. Without all of these, one of the
+three ways to find the end of the digits could take a wrong byte for a digit unnoticed.
 
 16 mutations of the reader were each run against the tests of numbers, and 15 are found. The
 other is a third branch after the point, which only takes time.
@@ -34,11 +34,13 @@ other is a third branch after the point, which only takes time.
 ## Decision
 
 Keep. Apple M1, release runtime, best of six runs, the versions alternating.
-Where a list has signs, half of its numbers are negative without a pattern.
+Where a list has signs, half of its numbers are negative without a pattern;
+[plan 435](435-short-decimal-rounding.md) says what the branch for a sign costs there.
 
 | Nanoseconds for each | Before | After | Change |
 | --- | ---: | ---: | ---: |
 | `f64` as `7.3` | 7.7 | 7.2 | -8 % |
+| `f64` as `7.3` with a sign | 10.6 | 10.2 | -4 % |
 | as `0.95` | 8.3 | 7.3 | -11 % |
 | a price of 1 to 3 digits and 2 decimals | 15.2 | 12.6 | -17 % |
 | a latitude with a sign, 5 to 8 decimals | 21.6 | 16.6 | -23 % |
@@ -49,10 +51,13 @@ Where a list has signs, half of its numbers are negative without a pattern.
 | `1.2345678e-05` | 18.0 | 13.6 | -24 % |
 | integer of 3 digits | 5.6 | 5.2 | -6 % |
 | integer of 1 to 8 digits | 12.8 | 8.6 | -33 % |
-| row of a latitude and a longitude | 64.4 | 54.1 | -16 % |
+| row of a latitude and a negative longitude | 64.4 | 54.1 | -16 % |
 | row of an integer, a price and an `f32` | 66.5 | 58.2 | -13 % |
 
 ## Not kept
+
+These trials were measured with a sign in exactly every second latitude and `0.012345678`, which
+a branch always guesses. The reader which is kept has -30 % and -5 % for these two lists.
 
 | Trial | Result, against the reader before this plan |
 | --- | --- |

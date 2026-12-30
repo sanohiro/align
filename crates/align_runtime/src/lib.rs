@@ -36739,8 +36739,8 @@ mod tests {
     /// An integer field of a record is written at its width: the bytes around it stay as they were.
     #[test]
     fn json_integer_fields_are_stored_at_their_width() {
-        for (width, value) in [(1_usize, 0x12_i64), (2, 0x1234), (4, 0x1234_5678), (8, 0x1234_5678_9abc_def0)] {
-            for value in [value, -value, 5] {
+        for (width, value) in [(1_usize, 0x7f_i64), (2, 0x1234), (4, 0x1234_5678), (8, 0x1234_5678_9abc_def0)] {
+            for value in [value, -value, 5, 12] {
                 let field = JsonField {
                     name_ptr: b"n".as_ptr(),
                     name_len: 1,
@@ -36749,7 +36749,8 @@ mod tests {
                     sub: core::ptr::null(),
                     opt_tag: -1,
                 };
-                let text = format!("{{\"n\":{value}}}");
+                // The blanks give each reader of the digits as many bytes as it asks for.
+                let text = format!("{{\"n\":{value}}}        ");
                 let mut row = [0xa5_u8; 24];
                 let mut want = row;
                 want[8..8 + width].copy_from_slice(&value.to_le_bytes()[..width]);

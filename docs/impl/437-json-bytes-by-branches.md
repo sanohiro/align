@@ -1,8 +1,8 @@
 # Read the two or three digits of a JSON byte by branches
 
 [Plan 434](434-json-integers-by-words.md) reads the digits of a JSON integer by words and has a
-branch for a single digit only, because a branch for each of two or three made every list with
-other lengths slower. An `array<u8>` has no other lengths. Its elements took 6.2 ns, as long as
+branch for a single digit only. A branch for each of two or three makes every list with other
+lengths slower, as a trial of [plan 436](436-json-floats-by-words.md) showed. An `array<u8>` has no other lengths. Its elements took 6.2 ns, as long as
 integers of three digits in an `i64`.
 
 ## Rule
@@ -10,13 +10,14 @@ integers of three digits in an `i64`.
 | Boundary | Rule |
 | --- | --- |
 | Values, grammar, range, the place after a failure | Unchanged. |
-| Fields of one byte | After the test for one digit, two and three digits are told apart by a branch each. A sign, a zero before another digit, a value beyond the field and the last four bytes of the text go to the reader by words. |
+| Fields of one byte | After the test for one digit, two and three digits are told apart by a branch each. A sign, a zero before another digit, a value beyond the field and an integer with fewer than four bytes up to the end of the text go to the reader of plan 434. |
 | Wider fields | As before. The width of a list is known at compile time, that of a field of a record is one more branch which is always the same. |
 
 ## Owner
 
 `json_integer_of_any_length_matches_checked_parse` compares every width with 128-bit arithmetic,
-and `json_integer_fields_are_stored_at_their_width` holds the bytes next to a field.
+and `json_integer_fields_are_stored_at_their_width` holds the bytes next to a field, now also
+after one, two and three digits of a byte.
 
 9 mutations were each run against the JSON tests, and 8 are found. The other admits fields of two
 bytes, which gives the same values.

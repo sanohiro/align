@@ -50,6 +50,7 @@ Where a list has signs, half of its numbers are negative without a pattern.
 | Nanoseconds for each | Before | After | Change |
 | --- | ---: | ---: | ---: |
 | `f64` as `7.3` | 14.1 | 7.7 | -45 % |
+| `f64` as `7.3` with a sign | 14.1 | 10.6 | -25 % |
 | as `0.95` | 12.2 | 8.2 | -32 % |
 | a price, `412.75` | 21.6 | 15.3 | -29 % |
 | a latitude with a sign, 5 to 8 decimals | 25.3 | 21.6 | -15 % |
@@ -60,7 +61,7 @@ Where a list has signs, half of its numbers are negative without a pattern.
 | `1.2345678e-05` | 23.3 | 18.0 | -23 % |
 | integer of 3 digits | 8.3 | 5.5 | -33 % |
 | integer of 1 to 8 digits | 17.3 | 12.7 | -26 % |
-| row of a latitude and a longitude | 71.3 | 64.6 | -9 % |
+| row of a latitude and a negative longitude | 71.3 | 64.6 | -9 % |
 | row of an integer, a price and an `f32` | 73.7 | 66.7 | -10 % |
 | row of two floats in `pkg.csv` | 80.6 | 78.1 | -3 % |
 | `as_f64` of a price in `json.doc` | 19.5 | 17.2 | -12 % |

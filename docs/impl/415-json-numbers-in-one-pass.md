@@ -1,7 +1,7 @@
 # JSON numbers in one pass
 
 **Current integers:** [plan 434](434-json-integers-by-words.md) reads their digits by words,
-which the trials below refused. **Current rounding:** [plan 435](435-short-decimal-rounding.md)
+which the trials below refused, except for [those of a byte](437-json-bytes-by-branches.md). **Current rounding:** [plan 435](435-short-decimal-rounding.md)
 has a shorter step for the usual powers of ten. **Current digits of a float:**
 [plan 436](436-json-floats-by-words.md).
 
