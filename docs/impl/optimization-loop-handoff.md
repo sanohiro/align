@@ -155,6 +155,10 @@ here and in older plans.
    small and not clear.
 6. One heavy build or test at a time. No other one beside it.
 
+One exception to 2: a change which concerns the whole compiler or the whole runtime, and only such a
+one, is checked by all unit tests of the changed crate, a few driver tests which use the change, and a
+comparison of a sample of the consumer sources. The whole suite does not run in this case either.
+
 Remove copies of the tree and look for processes which a check has left as soon as it is done.
 
 ### Cells which every plan closes
@@ -305,7 +309,8 @@ Build with `scripts/cargo.sh build --release --locked -p align_runtime -p align_
 the released one. `alignc build main.align` writes `main` and has no `-o`. It refuses
 to link after an edit of the runtime until it is built again.
 
-Test what owns the change, selected by name, one command after the other:
+Test what owns the change, selected by name, one command after the other. Leave the name out only for
+a change which concerns the whole crate, see [the rule on checks](#how-much-to-verify):
 
 ```bash
 scripts/cargo.sh test --locked -p align_runtime --lib -- json                 # `--features alloc-count` if an owner counts
