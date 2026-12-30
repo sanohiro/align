@@ -394,7 +394,7 @@ pub unsafe extern "C" fn align_rt_str_clone(ptr: *const u8, len: i64) -> AlignSt
         Err(_) => panic_abort("string length exceeds addressable memory"),
     };
     let dst = align_rt_alloc(len);
-    unsafe { core::ptr::copy_nonoverlapping(ptr, dst, n) };
+    unsafe { copy_whole_text(ptr, dst, n) };
     AlignStr { ptr: dst, len }
 }
 
@@ -3179,6 +3179,22 @@ unsafe fn copy_text(from: *const u8, to: *mut u8, len: usize) {
     }
 }
 
+/// Copy a text which is a value of its own and so may well be long: [`copy_text`], which asks for
+/// that first and not last.
+///
+/// # Safety
+/// As [`core::ptr::copy_nonoverlapping`].
+#[inline(always)]
+unsafe fn copy_whole_text(from: *const u8, to: *mut u8, len: usize) {
+    unsafe {
+        if len > 64 {
+            core::ptr::copy_nonoverlapping(from, to, len);
+        } else {
+            copy_text(from, to, len);
+        }
+    }
+}
+
 impl BuilderBuf {
     fn new(capacity: i64) -> BuilderBuf {
         let mut out = BuilderBuf {
@@ -3446,7 +3462,7 @@ impl BuilderBuf {
             return (core::ptr::null_mut(), 0);
         }
         let heap = unsafe { align_rt_realloc(core::ptr::null_mut(), this.len as i64) };
-        unsafe { core::ptr::copy_nonoverlapping(this.ptr, heap, this.len) };
+        unsafe { copy_whole_text(this.ptr, heap, this.len) };
         (heap, this.len)
     }
 }
@@ -37130,6 +37146,35 @@ mod tests {
             let (rc, got) = read("/proc/self/stat");
             assert_eq!(rc, 0, "/proc/self/stat readable via fallback");
             assert!(got.is_some_and(|b| !b.is_empty()), "/proc file returns content");
+        }
+    }
+
+    #[test]
+    fn whole_texts_are_copied_at_every_length_and_nothing_beside_them() {
+        #[repr(C, align(16))]
+        struct Storage([u8; 64 + 256]);
+        let source: Vec<u8> = (0..=u8::MAX).map(|at| at | 1).collect();
+        for len in 0..=200usize {
+            for start in [0, 1, 7] {
+                let text = &source[start..start + len];
+                let mut out = vec![0u8; len + 128];
+                // SAFETY: 64 bytes of `out` are on either side of the copy.
+                unsafe { copy_whole_text(text.as_ptr(), out.as_mut_ptr().add(64), len) };
+                assert_eq!(&out[64..64 + len], text, "{len}");
+                assert!(out[..64].iter().chain(&out[64 + len..]).all(|&byte| byte == 0), "{len}");
+                let size = i64::try_from(len).unwrap_or_default();
+                let mut storage = Storage([0; 320]);
+                // SAFETY: the texts are valid, the header is consumed once, and each result is freed.
+                unsafe {
+                    let header = align_rt_builder_init_stack(storage.0.as_mut_ptr(), core::ptr::null_mut(), 0, 256);
+                    align_rt_builder_write(header, text.as_ptr(), size);
+                    for owned in [align_rt_str_clone(text.as_ptr(), size), align_rt_builder_into_string_stack(header)] {
+                        assert_eq!((owned.len, owned.ptr.is_null()), (size, len == 0));
+                        assert_eq!(safe_slice(owned.ptr, owned.len), text, "{len}");
+                        align_rt_free(owned.ptr.cast_mut());
+                    }
+                }
+            }
         }
     }
 

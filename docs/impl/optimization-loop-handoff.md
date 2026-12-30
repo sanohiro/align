@@ -199,8 +199,8 @@ iteration, after a context rollover as well.
 
 **State: no condition holds.** After plan 445 two trials in a row were rejected (the parts of
 `BorrowState`, the integers of mixed lengths), so sources were read, which plan 446 links.
-That plan was kept and gained 41 to 48 % on its target. The next candidate may be chosen from a
-profile.
+That plan was kept and gained 41 to 48 % on its target, plan 447 10 to 31 %. The next candidate may be
+chosen from a profile.
 
 ## Next candidates
 
@@ -311,7 +311,7 @@ certify" and no owner test covered.
 
 ## Measure
 
-The programs and scripts of plans 405 to 446 are in
+The programs and scripts of plans 405 to 447 are in
 `.git/align-measurements-405-440/` of the main worktree, with a `README.md`. They are
 not part of the repository, so another clone has to write its own from the tables of
 the plans. They read `env.sh` themselves. They work on the main worktree, or on another
@@ -572,3 +572,4 @@ The times of a row compare with the tree before it, in one session.
 | [444](444-large-clears.md) | Large records are cleared as a block | a build of align-llm with ninety records of kilobytes 26 to 11 s with 34 % less machine code, its main program 9 % faster |
 | [445](445-questions-asked-once.md) | Two questions of the checks are not asked again and again | `emit-llvm` of large programs 9 to 13 % fewer instructions, of one with a function of 116 exits 65 % |
 | [446](446-empty-texts.md) | An empty literal is cloned without a call, and the free of null disappears | a record with mostly empty texts 41 to 48 % less |
+| [447](447-short-owned-texts.md) | A short text is cloned without a call to copy it | `str.clone()` 10 to 14 % less up to 40 bytes, 31 % where lengths are mixed |
