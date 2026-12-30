@@ -8768,8 +8768,10 @@ fn json_number_end(src: &[u8], start: usize) -> Option<usize> {
 
 /// The nodes which a document has on the stack before it takes storage for them.
 const DOC_STAGE_NODES: usize = 64;
-/// The most nodes which storage is taken for before the text of them is read: 16 MiB.
+/// The most nodes which storage is taken for because the text before was like that: 16 MiB.
 const DOC_MOST_NODES_AHEAD: usize = 1 << 20;
+
+type DocStage = [core::mem::MaybeUninit<DocNode>; DOC_STAGE_NODES];
 
 /// The nodes of a document while it is read: on the stack, and in a vector once they are more.
 /// Either way a node is reached by one pointer.
@@ -8785,9 +8787,8 @@ struct DocNodes<'a> {
 }
 
 impl<'a> DocNodes<'a> {
-    fn new(stage: &'a mut [core::mem::MaybeUninit<DocNode>], text: usize) -> Self {
-        let room = stage.len();
-        Self { first: stage.as_mut_ptr().cast(), len: 0, room, heap: Vec::new(), text, stage: core::marker::PhantomData }
+    fn new(stage: &'a mut DocStage, text: usize) -> Self {
+        Self { first: stage.as_mut_ptr().cast(), len: 0, room: DOC_STAGE_NODES, heap: Vec::new(), text, stage: core::marker::PhantomData }
     }
 
     /// Add a node, `read` bytes into the document.
@@ -8805,14 +8806,21 @@ impl<'a> DocNodes<'a> {
     #[inline(never)]
     fn grow(&mut self, read: usize) {
         // The text read so far says how many nodes the rest of it has, an eighth added. A text
-        // which begins sparse is not believed: the room at least doubles. No more is needed than
-        // a node for each two bytes of the rest, which are its first one and a comma, or for the
-        // first in a container the end of that, and the node which finds no room now.
+        // which begins sparse is not believed: the room at least doubles. A valid one needs no
+        // more than a node for each two bytes of the rest, which are its first one and a comma,
+        // or for the first in a container the end of that, and the node which finds no room now.
         let rest = self.text.saturating_sub(read);
         let like = self.len.saturating_mul(rest) / read.max(1);
         let more = like.saturating_add(like / 8).min(DOC_MOST_NODES_AHEAD).max(self.len).min(rest / 2 + 1);
-        let mut heap = Vec::with_capacity(self.len + more);
-        heap.extend_from_slice(self.as_slice());
+        let mut heap = core::mem::take(&mut self.heap);
+        if heap.capacity() == 0 {
+            heap.reserve_exact(self.len + more);
+            heap.extend_from_slice(self.as_slice());
+        } else {
+            // SAFETY: `first` is the storage of `heap`, and its first `len` nodes are written.
+            unsafe { heap.set_len(self.len) };
+            heap.reserve_exact(more);
+        }
         heap.clear();
         self.first = heap.as_mut_ptr();
         self.room = heap.capacity();
@@ -8858,22 +8866,23 @@ struct DocLevel {
 /// string storage is needed until an escaped string is actually selected. The parser is a
 /// local value and a container is no call: the place in the text, which each token waits for,
 /// stays in a register.
-fn doc_nodes(src: &[u8], nodes: &mut DocNodes<'_>) -> Option<()> {
+fn doc_nodes<'a>(src: &[u8], stage: &'a mut DocStage) -> Option<DocNodes<'a>> {
     /// The containers which a value may lie in.
     const MAX_DEPTH: u32 = 128;
     let mut p = JsonParser::new(src);
+    let mut nodes = DocNodes::new(stage, src.len());
     let mut level = DocLevel { node: 0, object: false, count: 0, stride: 0, start: 0 };
     let mut depth = 0;
     'value: loop {
         p.ws();
         let node = nodes.len;
         match p.peek()? {
-            b'"' => doc_string(&mut p, nodes)?,
+            b'"' => doc_string(&mut p, &mut nodes)?,
             opener @ (b'{' | b'[') => {
                 let object = opener == b'{';
                 p.pos += 1;
                 p.ws();
-                doc_push(nodes, p.pos, if object { DOC_OBJECT } else { DOC_ARRAY }, 0, 0)?;
+                doc_push(&mut nodes, p.pos, if object { DOC_OBJECT } else { DOC_ARRAY }, 0, 0)?;
                 if p.peek() != Some(if object { b'}' } else { b']' }) {
                     if depth == MAX_DEPTH {
                         return None;
@@ -8886,7 +8895,7 @@ fn doc_nodes(src: &[u8], nodes: &mut DocNodes<'_>) -> Option<()> {
                     depth += 1;
                     level = DocLevel { node, object, count: 0, stride: 0, start: node + 1 };
                     if object {
-                        doc_key(&mut p, nodes)?;
+                        doc_key(&mut p, &mut nodes)?;
                     }
                     continue 'value;
                 }
@@ -8894,16 +8903,16 @@ fn doc_nodes(src: &[u8], nodes: &mut DocNodes<'_>) -> Option<()> {
             }
             b'-' | b'0'..=b'9' => {
                 let end = json_number_end(src, p.pos)?;
-                doc_push(nodes, p.pos, DOC_NUMBER, u32::try_from(p.pos).ok()?, u32::try_from(end - p.pos).ok()?)?;
+                doc_push(&mut nodes, p.pos, DOC_NUMBER, u32::try_from(p.pos).ok()?, u32::try_from(end - p.pos).ok()?)?;
                 p.pos = end;
             }
             b't' | b'f' => {
                 let truth = p.boolean()?;
-                doc_push(nodes, p.pos, DOC_BOOL, u32::from(truth), 0)?;
+                doc_push(&mut nodes, p.pos, DOC_BOOL, u32::from(truth), 0)?;
             }
             b'n' => {
                 p.skip_null()?;
-                doc_push(nodes, p.pos, DOC_NULL, 0, 0)?;
+                doc_push(&mut nodes, p.pos, DOC_NULL, 0, 0)?;
             }
             _ => return None,
         }
@@ -8919,7 +8928,7 @@ fn doc_nodes(src: &[u8], nodes: &mut DocNodes<'_>) -> Option<()> {
             if after == b',' {
                 level.start = nodes.len;
                 if level.object {
-                    doc_key(&mut p, nodes)?;
+                    doc_key(&mut p, &mut nodes)?;
                 }
                 continue 'value;
             }
@@ -8940,7 +8949,7 @@ fn doc_nodes(src: &[u8], nodes: &mut DocNodes<'_>) -> Option<()> {
             }
         }
         p.ws();
-        return (p.pos == src.len()).then_some(());
+        return (p.pos == src.len()).then_some(nodes);
     }
 }
 
@@ -8998,10 +9007,7 @@ pub unsafe extern "C" fn align_rt_json_doc_parse(input: *const u8, input_len: i6
         return AL_INVALID;
     }
     let mut stage = [const { core::mem::MaybeUninit::uninit() }; DOC_STAGE_NODES];
-    let mut nodes = DocNodes::new(&mut stage, len);
-    if doc_nodes(src, &mut nodes).is_none() {
-        return AL_INVALID;
-    }
+    let Some(nodes) = doc_nodes(src, &mut stage) else { return AL_INVALID };
     let n = nodes.len;
     let Some(bytes) = n.checked_mul(core::mem::size_of::<DocNode>()) else { return AL_INVALID };
     let arena_ref = unsafe { &mut *arena };
@@ -56534,9 +56540,7 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
     fn json_doc_nodes_are_those_of_the_tree() {
         let read = |text: &[u8]| {
             let mut stage = [const { core::mem::MaybeUninit::uninit() }; DOC_STAGE_NODES];
-            let mut nodes = DocNodes::new(&mut stage, text.len());
-            doc_nodes(text, &mut nodes)?;
-            Some(nodes.as_slice().iter().map(|node| [node.tag, node.next, node.a, node.b]).collect::<Vec<_>>())
+            Some(doc_nodes(text, &mut stage)?.as_slice().iter().map(|node| [node.tag, node.next, node.a, node.b]).collect::<Vec<_>>())
         };
         // The walk over a value which is skipped knows the same grammar and keeps no nodes.
         let valid = |text: &[u8]| {
@@ -56615,6 +56619,21 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
 
     #[test]
     fn json_doc_nodes_take_room_from_what_was_read() {
+        let mut stage = [const { core::mem::MaybeUninit::uninit() }; DOC_STAGE_NODES];
+        // What a document gives as read is where its nodes are: storage is taken once for one of
+        // a kind.
+        let text = format!("[{}1]", "1234567,".repeat(9_998));
+        let nodes = doc_nodes(text.as_bytes(), &mut stage).expect("an array");
+        assert!(nodes.len == 10_000 && (10_500..=12_000).contains(&nodes.room), "{}", nodes.room);
+        // After a long string it is taken three times, while the containers around are open.
+        let text = format!("{{\"s\":\"{}\",\"v\":[{}[1]]}}", "x".repeat(4000), "[1],".repeat(199));
+        let nodes = doc_nodes(text.as_bytes(), &mut stage).expect("an object");
+        let read: Vec<_> = nodes.as_slice().iter().map(|node| (node.kind(), node.next, node.a, node.b)).collect();
+        assert_eq!((read[0], read[4], read.len()), ((DOC_OBJECT, 405, 2, 0), (DOC_ARRAY, 405, 200, 2), 405));
+        for (at, pair) in (5..).step_by(2).zip(read[5..].chunks(2)) {
+            let place = 4013 + (at - 5) * 2;
+            assert_eq!(pair, [(DOC_ARRAY, at + 2, 1, 1), (DOC_NUMBER, at + 2, place + 1, 1)], "{at}");
+        }
         // Every node of a text whose nodes end at `ends`, and the rooms there were for them.
         let rooms = |text: usize, ends: &mut dyn Iterator<Item = usize>| {
             let mut stage = [const { core::mem::MaybeUninit::uninit() }; DOC_STAGE_NODES];
