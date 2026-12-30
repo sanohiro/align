@@ -5401,43 +5401,6 @@ fn json_shape_class(first: u8) -> Option<i32> {
     }
 }
 
-/// Whether the parsed `i64` value `v` fits the target integer field of `w` bytes with signedness
-/// `signed` — the range-check that keeps `json.decode` from silently truncating/sign-wrapping
-/// out-of-range input (`{"n": 300}` into `u8`, `{"n": -1}` into `u32`, `{"n": 200}` into `i8`).
-/// `w` is 1/2/4/8 (caller-validated). A `w == 8` field spans the whole `i64`, so it always fits.
-/// **`u64` note:** a width-8 *unsigned* (`u64`) field never reaches this function — the decode sites
-/// route it through [`JsonParser::integer_field`] → [`JsonParser::integer_unsigned`], which parses the
-/// full `[0, u64::MAX]` range directly (the `i64` [`JsonParser::integer`] path can't represent
-/// `(i64::MAX, u64::MAX]`). This function still handles `(w >= 8, unsigned)` defensively (any `v >= 0`
-/// fits), so it remains correct if ever called that way.
-#[inline]
-fn int_in_range(v: i64, w: usize, signed: bool) -> bool {
-    // Defense in depth: a zero width is caller-validated as unreachable, but guard it so the
-    // `bits - 1` below can never underflow (no width fits a zero-byte field anyway).
-    if w == 0 {
-        return false;
-    }
-    if signed {
-        if w >= 8 {
-            return true;
-        }
-        let bits = (w as u32) * 8;
-        let min = -(1i64 << (bits - 1));
-        let max = (1i64 << (bits - 1)) - 1;
-        v >= min && v <= max
-    } else {
-        if v < 0 {
-            return false;
-        }
-        if w >= 8 {
-            return true;
-        }
-        let bits = (w as u32) * 8;
-        let max = (1i64 << bits) - 1;
-        v <= max
-    }
-}
-
 /// Parse the JSON object in `input` into the zeroed struct at `out` (size `out_size`),
 /// writing each known field per its descriptor. Returns 0 on success, nonzero on a parse
 /// error or a missing/duplicate field. M5 cut: a flat object of integer / boolean values.
@@ -6217,9 +6180,16 @@ unsafe fn write_value(p: &mut JsonParser, kind: i32, width: i64, d: &JsonField, 
             }
             // Parse + range-check per the field's (width, sign); a `u64` field takes the full-range
             // unsigned path. Rejects out-of-range instead of silently truncating/sign-wrapping.
-            let v = p.integer_field(w, (d.tag & 0x1_0000) != 0)?;
-            let bytes = v.to_le_bytes();
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, w) };
+            let bytes = p.integer_field(w, (d.tag & 0x1_0000) != 0)?.to_le_bytes();
+            // Each width is a store of its own, not a call which copies as many bytes as `w` says.
+            unsafe {
+                match w {
+                    1 => core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, 1),
+                    2 => core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, 2),
+                    4 => core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, 4),
+                    _ => core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, 8),
+                }
+            }
             Some(())
         }
     }
@@ -8376,96 +8346,13 @@ impl<'a> JsonParser<'a> {
         Some(AlignStr { ptr: dst, len: len_i64 })
     }
 
-    fn integer(&mut self) -> Option<i64> {
-        let neg = self.peek() == Some(b'-');
-        if neg {
-            self.pos += 1;
-        }
-        let digits = self.pos;
-        // Accumulate digits directly in one pass (no UTF-8 validation, no generic `parse`) — the
-        // hot path for integer fields. Accumulate as a *negative* magnitude so `i64::MIN` stays
-        // representable; `checked_*` rejects overflow (matching the old `parse::<i64>()` reject).
-        let mut v: i64 = 0;
-        while let Some(c @ b'0'..=b'9') = self.peek() {
-            match v.checked_mul(10).and_then(|x| x.checked_sub((c - b'0') as i64)) {
-                Some(nv) => {
-                    v = nv;
-                    self.pos += 1;
-                }
-                // Overflow: consume the rest of the digits (so the parser ends up past the whole
-                // number, matching the old `parse` behavior) and then reject. No branch is added to
-                // the success path — this arm is the cold error edge.
-                None => {
-                    while matches!(self.peek(), Some(b'0'..=b'9')) {
-                        self.pos += 1;
-                    }
-                    return None;
-                }
-            }
-        }
-        if self.pos == digits || (self.pos - digits > 1 && self.src.get(digits) == Some(&b'0')) {
-            return None;
-        }
-        if neg { Some(v) } else { v.checked_neg() }
-    }
-    /// Parse a non-negative JSON integer into the **full `u64` range** (unsigned accumulate +
-    /// `checked_*`). Used only for a width-8 *unsigned* (`u64`) field, where `[0, u64::MAX]` must all
-    /// be accepted — the `i64` [`integer`] path caps at `i64::MAX`, so a value in `(i64::MAX, u64::MAX]`
-    /// (e.g. `i64::MAX + 1`) is representable here but not there. A leading `-` (a `u64` rejects every
-    /// negative) or an overflow past `u64::MAX` is rejected (`None`); either way the cursor is left
-    /// past the whole number token (matching [`integer`]), so a failed parse aborts the record cleanly.
-    fn integer_unsigned(&mut self) -> Option<u64> {
-        // A `u64` field rejects any negative. Consume a leading `-` and its digits (so the cursor
-        // ends past the whole number token, matching `integer`'s overflow arm) and then reject.
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-            return None;
-        }
-        let digits = self.pos;
-        let mut v: u64 = 0;
-        while let Some(c @ b'0'..=b'9') = self.peek() {
-            match v.checked_mul(10).and_then(|x| x.checked_add((c - b'0') as u64)) {
-                Some(nv) => {
-                    v = nv;
-                    self.pos += 1;
-                }
-                // Overflow past `u64::MAX`: consume the rest of the digits (so the cursor ends past
-                // the whole number, matching `integer`) and reject. Cold error edge.
-                None => {
-                    while matches!(self.peek(), Some(b'0'..=b'9')) {
-                        self.pos += 1;
-                    }
-                    return None;
-                }
-            }
-        }
-        if self.pos == digits || (self.pos - digits > 1 && self.src.get(digits) == Some(&b'0')) {
-            return None;
-        }
-        Some(v)
-    }
-    /// Parse a JSON integer for a target field of `w` bytes and signedness `signed`, returning the
-    /// little-endian bit pattern to write as a `u64` (the caller stores its low `w` bytes). An
-    /// out-of-range value is rejected (`None`). A width-8 *unsigned* (`u64`) field routes to
-    /// [`integer_unsigned`] so the full `[0, u64::MAX]` range is accepted; every other width and every
-    /// signed field reuses the `i64` [`integer`] path + [`int_in_range`] (preserving the negative /
-    /// overflow / `i64::MIN`-edge handling), then reinterprets the `i64` as its `u64` bit pattern
-    /// (`i64 as u64` — the low `w` bytes are identical two's-complement). Single-sourced so the three
-    /// integer write sites (a field, an element of an array in a field or at the root) stay consistent.
-    #[inline]
+    /// Read an integer for a field of `w` bytes, as its low bytes. `None`, with the cursor where it
+    /// was, for one which the field cannot hold.
+    #[inline(always)]
     fn integer_field(&mut self, w: usize, signed: bool) -> Option<u64> {
-        if !signed && w == 8 {
-            self.integer_unsigned()
-        } else {
-            let v = self.integer()?;
-            if !int_in_range(v, w, signed) {
-                return None;
-            }
-            Some(v as u64)
-        }
+        let (value, end) = json_number::integer(self.src, self.pos, w, signed)?;
+        self.pos = end;
+        Some(value)
     }
     /// Advance the cursor over a JSON number token and return its byte span, or `None` with the
     /// cursor where it was. Used by [`skip_number`], which discards the span. [`number`] checks
@@ -36793,9 +36680,9 @@ mod tests {
         assert_eq!((nn, ov2[0]), (1, -5));
     }
 
-    /// An integer of any length gives what the checked parser of the standard library gives for
-    /// its digits, with the rules of JSON on top: a digit is required and a zero leads nothing.
-    /// The cursor ends after every digit either way.
+    /// An integer of any length gives what the parser of the standard library gives for its digits,
+    /// where a field of its width can hold that, with the rules of JSON on top: a digit is
+    /// required and a zero leads nothing. The cursor ends after the digits, or does not move.
     #[test]
     fn json_integer_of_any_length_matches_checked_parse() {
         let mut seed = 0x1357_9bdf_0246_8ace_u64;
@@ -36805,53 +36692,70 @@ mod tests {
             seed ^= seed << 17;
             usize::try_from(seed % u64::try_from(below).unwrap_or(1)).unwrap_or(0)
         };
-        let limits = [
-            "9223372036854775807", "9223372036854775808", "9223372036854775809", "18446744073709551615", "18446744073709551616",
-            "99999999", "100000000", "9999999999999999", "10000000000000000", "99999999999999999999", "0", "00", "000000000", "00000000",
-            "012345678", "1234567a", "12345678a", "1234567812345678a", "123456781234567812345678", "1234567812345678123456781234567812345678",
-            "000000000000000000000001",
-        ];
-        let after = ["", ",", "]", " ", "e5", ".5", ",12345678", "x1234567", "}        "];
-        let mut accepted = [0; 2];
-        for round in 0..200_000 + limits.len() {
-            let digits: String = match limits.get(round) {
-                Some(&digits) => digits.chars().take_while(char::is_ascii_digit).collect(),
-                None => {
-                    // Mostly within the twenty digits of a `u64`, sometimes far beyond them.
-                    let length = if random(8) == 0 { random(41) } else { random(23) };
-                    let zero = random(8) == 0;
-                    (0..length).map(|at| if at == 0 && zero { '0' } else { char::from(b"0123456789"[random(10)]) }).collect()
-                }
-            };
-            let rest = limits.get(round).map_or("", |limit| &limit[digits.len()..]);
-            let sign = ["", "", "-"][random(3)];
-            let text = format!("{sign}{digits}{rest}{}", after[random(after.len())]);
-            let valid = digits.len() == 1 || (digits.len() > 1 && !digits.starts_with('0'));
-            let end = sign.len() + digits.len();
-
-            let mut p = JsonParser::new(text.as_bytes());
-            let signed = p.integer();
-            assert_eq!(signed, format!("{sign}{digits}").parse::<i64>().ok().filter(|_| valid), "{text}");
-            assert_eq!(p.pos, end, "{text}");
-
-            let mut p = JsonParser::new(text.as_bytes());
-            let unsigned = p.integer_unsigned();
-            assert_eq!(unsigned, digits.parse::<u64>().ok().filter(|_| valid && sign.is_empty()), "{text}");
-            assert_eq!(p.pos, end, "{text}");
-
-            for (width, is_signed) in [(1, true), (1, false), (2, true), (2, false), (4, true), (4, false), (8, true), (8, false)] {
-                let mut p = JsonParser::new(text.as_bytes());
-                let want = match (is_signed, width) {
-                    (false, 8) => unsigned,
-                    _ => signed.filter(|&value| int_in_range(value, width, is_signed)).map(i64::cast_unsigned),
-                };
-                assert_eq!(p.integer_field(width, is_signed), want, "{width} {is_signed} {text}");
-            }
-            accepted[0] += usize::from(signed.is_some());
-            accepted[1] += usize::from(unsigned.is_some());
+        let fields = [(1, true), (1, false), (2, true), (2, false), (4, true), (4, false), (8, true), (8, false)];
+        // At last the bytes next to the digits, then a digit and room for the widest look.
+        let after = ["", ",", "]", " ", "e5", ".5", ",12345678", "x1234567", "}        ", "\u{b0}\u{b9}\u{b3}\u{b2}０１２", "/1                       ", ":1                       "];
+        // The ends of every field and their neighbours, and lengths around the words of digits.
+        let mut limits: Vec<String> = [
+            "", "0", "00", "00000000", "000000000", "012345678", "99999999", "100000000", "9999999999999999", "10000000000000000",
+            "9999999999999999999", "10000000000000000000", "99999999999999999999", "0000000000000000001",
+        ].map(String::from).into();
+        for bits in [7, 8, 15, 16, 31, 32, 63, 64] {
+            limits.extend([-1, 0, 1].map(|by| ((1_i128 << bits) + by).to_string()));
         }
-        // Both readers accept and refuse many numbers of each kind.
-        assert!(accepted.iter().all(|&count| (40_000..150_000).contains(&count)), "{accepted:?}");
+        let limits: Vec<(&str, &str, &str)> = limits
+            .iter()
+            .flat_map(|digits| after.iter().flat_map(move |&after| ["", "-"].map(|sign| (sign, digits.as_str(), after))))
+            .collect();
+        let mut accepted = [0; 8];
+        for round in 0..200_000 + limits.len() {
+            // Mostly within the twenty digits of a `u64`, sometimes far beyond them.
+            let length = if random(8) == 0 { random(41) } else { random(23) };
+            let zero = random(8) == 0;
+            let digits: String = (0..length).map(|at| if at == 0 && zero { '0' } else { char::from(b"0123456789"[random(10)]) }).collect();
+            let some = (["", "", "-"][random(3)], digits.as_str(), after[random(after.len())]);
+            let (sign, digits, after) = *limits.get(round).unwrap_or(&some);
+            let text = format!("{sign}{digits}{after}");
+            let valid = digits.len() == 1 || (digits.len() > 1 && !digits.starts_with('0'));
+            let value = format!("{sign}{digits}").parse::<i128>().ok().filter(|_| valid);
+            for (count, (width, signed)) in accepted.iter_mut().zip(fields) {
+                let bits = 8 * width - usize::from(signed);
+                let range = if signed { -(1_i128 << bits)..1 << bits } else { 0..1 << bits };
+                // The sign of a zero is refused by `u64` only.
+                let fits = |value: &i128| range.contains(value) && !(width == 8 && !signed && !sign.is_empty());
+                let want = value.filter(fits).map(|value| value.to_le_bytes().first_chunk().map_or(0, |low| u64::from_le_bytes(*low)));
+                let mut p = JsonParser::new(text.as_bytes());
+                assert_eq!(p.integer_field(width, signed), want, "{width} {signed} {text}");
+                assert_eq!(p.pos, if want.is_some() { sign.len() + digits.len() } else { 0 }, "{width} {signed} {text}");
+                *count += usize::from(want.is_some());
+            }
+        }
+        // Every field accepts and refuses many of them.
+        assert!(accepted.iter().all(|count| (10_000..190_000).contains(count)), "{accepted:?}");
+    }
+
+    /// An integer field of a record is written at its width: the bytes around it stay as they were.
+    #[test]
+    fn json_integer_fields_are_stored_at_their_width() {
+        for (width, value) in [(1_usize, 0x12_i64), (2, 0x1234), (4, 0x1234_5678), (8, 0x1234_5678_9abc_def0)] {
+            for value in [value, -value, 5] {
+                let field = JsonField {
+                    name_ptr: b"n".as_ptr(),
+                    name_len: 1,
+                    tag: i32::try_from(width).unwrap_or(0) | 1 << 16,
+                    offset: 8,
+                    sub: core::ptr::null(),
+                    opt_tag: -1,
+                };
+                let text = format!("{{\"n\":{value}}}");
+                let mut row = [0xa5_u8; 24];
+                let mut want = row;
+                want[8..8 + width].copy_from_slice(&value.to_le_bytes()[..width]);
+                let mut p = JsonParser::new(text.as_bytes());
+                assert_eq!(unsafe { parse_object(&mut p, &[field], row.as_mut_ptr(), 24, None, 0) }, Some(()), "{text}");
+                assert_eq!(row, want, "{width} {text}");
+            }
+        }
     }
 
     /// A name of any length is found exactly where the text begins with it: a text which differs
@@ -37694,99 +37598,6 @@ mod tests {
         let empty = unsafe { align_rt_array_builder_build(valid) };
         assert_eq!(empty.len, 0, "overflowing append size must be rejected");
         unsafe { align_rt_arena_end(arena) };
-    }
-
-    #[test]
-    fn integer_parses_edges() {
-        // The hand-rolled single-pass `integer()` must match the old `parse::<i64>()`: full range
-        // incl. `i64::MIN`, and reject overflow (return None) rather than wrap.
-        let cases: &[(&[u8], Option<i64>)] = &[
-            (b"0", Some(0)),
-            (b"7", Some(7)),
-            (b"-1", Some(-1)),
-            (b"9223372036854775807", Some(i64::MAX)),
-            (b"-9223372036854775808", Some(i64::MIN)),
-            (b"9223372036854775808", None),  // i64::MAX + 1 → overflow, reject
-            (b"-9223372036854775809", None), // i64::MIN - 1 → overflow, reject
-            (b"x", None),                    // no digits
-        ];
-        for (input, want) in cases {
-            let mut p = JsonParser { src: input, pos: 0, arena: core::ptr::null_mut() };
-            assert_eq!(p.integer(), *want, "integer({:?})", std::str::from_utf8(input).unwrap());
-        }
-        // On overflow the parser still consumes the whole number (ends past all digits), so it
-        // doesn't try to re-parse the tail as a new token.
-        let mut p = JsonParser { src: b"9223372036854775808,", pos: 0, arena: core::ptr::null_mut() };
-        assert_eq!(p.integer(), None);
-        assert_eq!(p.peek(), Some(b','), "overflow should consume all 19 digits, leaving pos at ','");
-    }
-
-    #[test]
-    fn integer_unsigned_parses_full_u64_range() {
-        // The full-range unsigned parser for u64 fields: [0, u64::MAX] accepted, overflow + any
-        // negative rejected, and (like `integer`) the cursor is left past the whole token on failure.
-        let cases: &[(&[u8], Option<u64>)] = &[
-            (b"0", Some(0)),
-            (b"7", Some(7)),
-            (b"9223372036854775807", Some(i64::MAX as u64)),
-            (b"9223372036854775808", Some(1u64 << 63)), // i64::MAX + 1 — unrepresentable in i64
-            (b"18446744073709551615", Some(u64::MAX)),
-            (b"18446744073709551616", None), // u64::MAX + 1 → overflow, reject
-            (b"-1", None),                   // a u64 has no negatives
-            (b"x", None),                    // no digits
-        ];
-        for (input, want) in cases {
-            let mut p = JsonParser { src: input, pos: 0, arena: core::ptr::null_mut() };
-            assert_eq!(p.integer_unsigned(), *want, "integer_unsigned({:?})", std::str::from_utf8(input).unwrap());
-        }
-        // On overflow / negative the cursor ends past the whole token (so a failed parse aborts cleanly).
-        let mut p = JsonParser { src: b"18446744073709551616,", pos: 0, arena: core::ptr::null_mut() };
-        assert_eq!(p.integer_unsigned(), None);
-        assert_eq!(p.peek(), Some(b','), "overflow consumes all digits");
-        let mut p = JsonParser { src: b"-5,", pos: 0, arena: core::ptr::null_mut() };
-        assert_eq!(p.integer_unsigned(), None);
-        assert_eq!(p.peek(), Some(b','), "negative consumes the sign + digits");
-
-        // `integer_field` routes width-8 unsigned to the full-range path, everything else to i64 +
-        // range check. Spot-check the routing boundary (i64::MAX+1 into u64 vs i64, and truncation).
-        let mut p = JsonParser { src: b"9223372036854775808", pos: 0, arena: core::ptr::null_mut() };
-        assert_eq!(p.integer_field(8, false), Some(1u64 << 63), "i64::MAX+1 fits u64");
-        let mut p = JsonParser { src: b"9223372036854775808", pos: 0, arena: core::ptr::null_mut() };
-        assert_eq!(p.integer_field(8, true), None, "i64::MAX+1 overflows i64 (signed)");
-        let mut p = JsonParser { src: b"256", pos: 0, arena: core::ptr::null_mut() };
-        assert_eq!(p.integer_field(1, false), None, "256 out of u8 range");
-        let mut p = JsonParser { src: b"-1", pos: 0, arena: core::ptr::null_mut() };
-        assert_eq!(p.integer_field(8, false), None, "-1 out of u64 range");
-        let mut p = JsonParser { src: b"-1", pos: 0, arena: core::ptr::null_mut() };
-        assert_eq!(p.integer_field(8, true), Some(u64::MAX), "-1 into i64 = all-ones bit pattern");
-    }
-
-    #[test]
-    fn int_in_range_covers_widths_and_signs() {
-        // Unsigned: [0, 2^(8w)-1]; a w==8 field spans the whole i64 (only < 0 is rejected).
-        assert!(int_in_range(0, 1, false));
-        assert!(int_in_range(255, 1, false));
-        assert!(!int_in_range(256, 1, false));
-        assert!(!int_in_range(-1, 1, false));
-        assert!(int_in_range(65535, 2, false));
-        assert!(!int_in_range(65536, 2, false));
-        assert!(int_in_range(4294967295, 4, false));
-        assert!(!int_in_range(4294967296, 4, false));
-        assert!(int_in_range(i64::MAX, 8, false));
-        assert!(!int_in_range(-1, 8, false)); // u64 field rejects a negative
-        // Signed: [-2^(8w-1), 2^(8w-1)-1]; a w==8 field is the whole i64.
-        assert!(int_in_range(-128, 1, true));
-        assert!(int_in_range(127, 1, true));
-        assert!(!int_in_range(128, 1, true));
-        assert!(!int_in_range(-129, 1, true));
-        assert!(int_in_range(-32768, 2, true));
-        assert!(int_in_range(32767, 2, true));
-        assert!(!int_in_range(32768, 2, true));
-        assert!(int_in_range(-2147483648, 4, true));
-        assert!(int_in_range(2147483647, 4, true));
-        assert!(!int_in_range(2147483648, 4, true));
-        assert!(int_in_range(i64::MIN, 8, true));
-        assert!(int_in_range(i64::MAX, 8, true));
     }
 
     #[test]
@@ -58608,8 +58419,8 @@ mod r63_tests {
             assert!(!accepted, "skip {token}");
         }
         for token in ["01", "-01"] {
-            assert!(JsonParser::new(token.as_bytes()).integer().is_none());
-            assert!(JsonParser::new(token.as_bytes()).integer_unsigned().is_none());
+            assert!(JsonParser::new(token.as_bytes()).integer_field(8, true).is_none());
+            assert!(JsonParser::new(token.as_bytes()).integer_field(8, false).is_none());
         }
         assert_eq!(JsonParser::new(b"1e999").skip_number(), Some(()));
         assert_eq!(json_number::f64(b"1e999"), None);

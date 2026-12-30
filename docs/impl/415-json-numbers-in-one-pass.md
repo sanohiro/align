@@ -1,5 +1,8 @@
 # JSON numbers in one pass
 
+**Current integers:** [plan 434](434-json-integers-by-words.md) reads their digits by words,
+which the trials below refused.
+
 A JSON float was read twice: `number_span` walked its bytes for the grammar, then the
 significand reader of [plan 330](330-decimal-significands.md) walked the span again. In an
 array of 1,536 `f64`, which took 29 ns for each number, the two had 70 % of the samples. The element

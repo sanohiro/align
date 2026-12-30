@@ -3695,10 +3695,11 @@ the same convention as the external audit: **CONFIRMED** = read against the code
   other width / any signed field to the `i64` path + `int_in_range` (unchanged negative / overflow /
   `i64::MIN`-edge handling). All three integer write sites (`parse_object` / `write_field_indexed` /
   `decode_array`) call `integer_field`, so the routing is consistent everywhere. Tests:
-  `int_in_range_covers_widths_and_signs`, `integer_unsigned_parses_full_u64_range`,
   `json_decode_range_checks_integer_fields`, `json_decode_array_range_checks_integers`,
   `json_decode_soa_u64_full_range` (runtime); `json_decode_rejects_out_of_range_integers`
-  (driver, `crates/align_driver/tests/m5.rs`).
+  (driver, `crates/align_driver/tests/m5.rs`). `json_number::integer` has since replaced the two
+  parsers and the check after them (`docs/impl/434-json-integers-by-words.md`), held to the same
+  ranges by `json_integer_of_any_length_matches_checked_parse`.
 - **Status: fixed.** **Parser depth guard doesn't cover iteratively-parsed chains — sema
   stack-overflows (ICE).** `align_parser/src/lib.rs` capped `MAX_EXPR_DEPTH=256`, but that budget is
   spent only by *recursive* parsing; the left-associative binary-operator loop and the postfix-chain

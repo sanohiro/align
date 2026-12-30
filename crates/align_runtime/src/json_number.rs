@@ -139,6 +139,102 @@ fn scaled<F: Float>(mantissa: u64, scale: i64) -> Option<F> {
     (fp.exp >= 0).then(|| extended_to_float::<F>(fp))
 }
 
+/// The value of the digits which the eight bytes at `at` begin with, and how many there are. That
+/// has no pattern, so no branch is taken on it. `None` where the text ends before.
+#[inline(always)]
+fn digits(text: &[u8], at: usize) -> Option<(u64, usize)> {
+    let word = u64::from_le_bytes(*text.get(at..)?.first_chunk()?);
+    // As in `eight_decimal_digits`: exact up to the first byte which is no digit.
+    let other = (word.wrapping_sub(0x3030_3030_3030_3030) | word.wrapping_add(0x4646_4646_4646_4646)) & 0x8080_8080_8080_8080;
+    let bits = other.trailing_zeros() & !7;
+    if bits == 0 {
+        return Some((0, 0));
+    }
+    // The digits move to the last bytes of the word, and zeros come before them.
+    let word = (word & 0x0f0f_0f0f_0f0f_0f0f) << (bits.wrapping_neg() & 63);
+    let pairs = (word * 10 + (word >> 8)) & 0x00ff_00ff_00ff_00ff;
+    let quads = (pairs * 100 + (pairs >> 16)) & 0x0000_ffff_0000_ffff;
+    Some(((quads & 0xffff) * 10_000 + (quads >> 32), usize::try_from(bits / 8).ok()?))
+}
+
+/// The value of the digits at the start of `text` and how many there are. `None` with twenty and
+/// more, and where the text ends within the word after a full one.
+#[inline(always)]
+fn short_digits(text: &[u8]) -> Option<(u64, usize)> {
+    const POWERS: [u64; 9] = [1, 10, 100, 1000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000];
+    let (mut value, mut count) = digits(text, 0)?;
+    if count == 8 {
+        let (low, more) = digits(text, 8)?;
+        value = value * POWERS.get(more)? + low;
+        count += more;
+        if more == 8 {
+            // Whatever nineteen digits are, they fit in 64 bits.
+            let (low, more) = digits(text, 16)?;
+            value = value * POWERS.get(..4)?.get(more)? + low;
+            count += more;
+        }
+    }
+    Some((value, count))
+}
+
+/// The same for any digits whose value fits in 64 bits.
+fn any_digits(text: &[u8]) -> Option<(u64, usize)> {
+    let mut value = 0_u64;
+    for (count, byte) in text.iter().enumerate() {
+        match byte.wrapping_sub(b'0') {
+            digit @ 0..=9 => value = value.checked_mul(10)?.checked_add(u64::from(digit))?,
+            _ => return Some((value, count)),
+        }
+    }
+    Some((value, text.len()))
+}
+
+/// The JSON integer which starts at `start` and the place where it ends, or `None` where the text
+/// there is not one (`-?int`, no leading zero before a digit) or a field of `width` bytes cannot
+/// hold it. The value is given as the low bytes of a word.
+#[inline(always)]
+pub(super) fn integer(src: &[u8], start: usize, width: usize, signed: bool) -> Option<(u64, usize)> {
+    // Where the text is not short enough, or is wrong.
+    #[inline(never)]
+    fn any_integer(src: &[u8], start: usize, width: usize, signed: bool) -> Option<(u64, usize)> {
+        integer_of(any_digits, src, start, width, signed)
+    }
+    // A single digit is worth a branch: a table of flags or classes has nothing else.
+    if let Some(&[digit @ b'0'..=b'9', next]) = src.get(start..).and_then(|text| text.first_chunk()) && !next.is_ascii_digit() {
+        return Some((u64::from(digit - b'0'), start + 1));
+    }
+    match integer_of(short_digits, src, start, width, signed) {
+        None => any_integer(src, start, width, signed),
+        read => read,
+    }
+}
+
+/// [`integer`] with one of the two ways to read its digits.
+#[inline(always)]
+fn integer_of(digits: fn(&[u8]) -> Option<(u64, usize)>, src: &[u8], start: usize, width: usize, signed: bool) -> Option<(u64, usize)> {
+    let text = src.get(start..)?;
+    // A sign is guessed by a branch: the place of the digits must not wait for that byte.
+    let (text, negative) = match text.split_first()? {
+        (b'-', text) => {
+            core::hint::cold_path();
+            (text, true)
+        }
+        _ => (text, false),
+    };
+    let (value, count) = digits(text)?;
+    // One branch, which is never taken for an integer.
+    if (count == 0) | ((count > 1) & (text.first() == Some(&b'0'))) {
+        return None;
+    }
+    // Only the sign of a zero is taken for an unsigned field, and by `u64` not even that.
+    if negative && !signed && (value != 0 || width == 8) {
+        return None;
+    }
+    let most = u64::MAX.checked_shr(u32::try_from(64 - 8 * width + usize::from(signed)).ok()?)? + u64::from(negative);
+    let end = start + usize::from(negative) + count;
+    (value <= most).then_some((if negative { value.wrapping_neg() } else { value }, end))
+}
+
 /// The JSON number which starts at `start` and the place where it ends, or `None` where the text
 /// there is not a number (`-?int(.digits)?([eE][+-]?digits)?`, no leading zero before a digit).
 /// The grammar and the significand are read in one pass. A number of more than nineteen digits,
