@@ -151,7 +151,9 @@ key, which is only copied. Keys and data of a caller never outlive a one-shot ca
   `constant_time_equal` (trivial) is self-hosted.
 - **P6 (key material zeroization)**: buffers holding keys should be zeroed on Drop (a
   zeroize-on-drop buffer variant, or document that the caller must). Record as a v1 consideration
-  — the buffer Drop currently just frees; crypto keys ideally zero first.
+  — the buffer Drop currently just frees; crypto keys ideally zero first. For `raw` memory and
+  owned arrays the caller cannot do it with ordinary writes: the optimizer drops a write which
+  only the free follows. Erasing needs an operation of its own.
 
 ## Test checklist
 

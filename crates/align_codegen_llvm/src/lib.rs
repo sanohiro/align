@@ -30797,6 +30797,11 @@ fn main() -> i32 = 0
             let after = text(true)?;
             assert_eq!((calls(&after, "@align_rt_str_clone("), calls(&after, "@align_rt_free(")), (clones, frees), "{body}: {after}");
         }
+        // A write which only the free follows is dropped, also one of the source: it does not erase.
+        let program = mir("pub fn probe(n: i64) -> i64 {\n  unsafe {\n    p := raw.alloc(8)\n    raw.store(p, 0, n)\n    kept(p)\n    raw.store(p, 0, 0 as i64)\n    raw.free(p)\n  }\n  return n\n}\nextern \"C\" { fn kept(p: raw) -> () }\nfn main() -> i32 = 0\n");
+        let text = |optimized| emit_llvm_ir(&program, &BuildTarget::Baseline, Profile::Release, optimized, &["probe".to_string()], None);
+        let stores = |text: String| text.lines().filter(|line| line.contains(" store i64 ")).count();
+        assert_eq!((stores(text(false)?), stores(text(true)?)), (3, 1), "{}", text(true)?);
         Ok(())
     }
 

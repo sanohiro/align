@@ -198,10 +198,9 @@ still decides what is kept. Check the four conditions at the end of every
 iteration, after a context rollover as well.
 
 **State: no condition holds.** After plan 445 two trials in a row were rejected (the parts of
-`BorrowState`, the integers of mixed lengths), so sources were read: `ChunkedBitSet` of rustc 1.90,
-which shares its chunks until written, the integers of yyjson 0.12, which have a class for every two
-digits, and those linked in plan 446. That plan was kept and gained 41 to 48 % on its target. The next
-candidate may be chosen from a profile.
+`BorrowState`, the integers of mixed lengths), so sources were read, which plan 446 links.
+That plan was kept and gained 41 to 48 % on its target. The next candidate may be chosen from a
+profile.
 
 ## Next candidates
 
