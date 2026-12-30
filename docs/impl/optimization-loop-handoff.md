@@ -221,7 +221,7 @@ them.
 | A vector for each drain of several tasks | `TgEntries::claim` | Unmeasured |
 | Records of kilobytes as LLVM values | `align_codegen_llvm`. `prompt_verifier_smoke` of align-llm | Their clears are done, plan 444. In the profile after that plan the SLP vectorizer, instruction combining and SROA took most in LLVM. Unmeasured which code causes it |
 | The cleanup of a `break` shared like that of an exit | `shared_exits.rs`, plan 443 | Unmeasured. The blocks go on to the end of the loop and not to a return |
-| Compile time | `EscapeCheck::solve_flow` in `align_sema` | 13 % of `emit-llvm` of the main program of align-llm after plan 450, about half of it in the replay below. `MoveCheck` has 28 %, but no single cause above 2 % of the whole. In LLVM the passes take their usual shares. Compare instructions and not times, plan 445 |
+| Compile time | `EscapeCheck::solve_flow` in `align_sema` | 13 % of `emit-llvm` of the main program of align-llm after plan 450, about half of it in the replay below. `MoveCheck` has 29 %, but no single cause above 2 % of the whole. In LLVM the passes take their usual shares. Compare instructions and not times, plan 445 |
 
 This batch did not look at the areas below. The plans which did are in brackets. Read them
 before a survey: percent and form encoding (146, 155, 156, 167, 169, 177 to 179), UTF-8 (147,

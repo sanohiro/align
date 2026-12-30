@@ -2641,7 +2641,7 @@ fn ty_has_no_parts(ty: Ty) -> bool {
 }
 
 /// The first answer of [`drop_plan`] alone: whether the plan of `ty` has a leaf to free or is
-/// malformed. This is asked for every use of a value, so nothing is built for it.
+/// malformed. This is asked for every use of a value, so no plan is built for it.
 fn ty_needs_drop(
     ty: Ty,
     structs: &[StructDef],

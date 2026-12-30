@@ -8,10 +8,10 @@ piece of code, each of which built lists, maps or a whole tree and threw them aw
 
 | Question | Before | Now |
 | --- | --- | --- |
-| Has a value of this type something to free? `ty_is_move` and its relatives | `drop_plan` built the tree of everything to free, in shared nodes, of which one bit was read | `ty_needs_drop` walks the definitions until it finds an owner and builds nothing. For a type without definitions it is one comparison. `drop_plan` remains for those who read the plan |
+| Has a value of this type something to free? `ty_is_move` and its relatives | `drop_plan` built the tree of everything to free, in shared nodes, of which one bit was read | `ty_needs_drop` walks the definitions until it finds an owner and builds no plan. A type which is neither an owner nor made of others needs no walk. `drop_plan` remains for those who read the plan |
 | Does this code always leave? `hir_diverges`, asked for every statement and expression by several checks | A list of children for each expression, and a second list of answers | `record_diverges` in `hir_depth.rs` puts everything which is always evaluated into one list and stops at the first part which leaves. Only the arms of `if` and `match` are kept apart |
 | Which headers and which functions are inside this type? `storage_type_paths`, `fn_effect_leaf_paths` | A walk with three lists, also for a number | Nothing is done for numbers, texts and unit. Children go into the list of the walk directly |
-| Must a borrowed value be remembered? `borrowed_value_snapshot_needed` | Walked the type first | Walks it last, after the conditions which need no walk |
+| Must a borrowed value be remembered? `borrowed_value_snapshot_needed` | Walked the type for its headers first | Does so last, if no other condition has answered |
 | Which blocks dominate which? `Cfg` in `loop_facts.rs` | A byte for each pair of blocks, a new row for each step, and everything again for each loop | A bit for each pair, and one row which is used again. Blocks, dominators and loops are found again only after a loop was rewritten |
 
 Results, order, diagnostics and limits do not change.
@@ -24,11 +24,10 @@ Results, order, diagnostics and limits do not change.
 | Types without parts are those in which a walk finds nothing | `types_without_parts_have_no_paths` |
 | Code leaves if a part or all arms leave, against a plain recursion over 60,000 trees | `code_leaves_if_a_part_or_all_arms_leave` |
 | A block dominates another if no path avoids it, up to 130 blocks, around the bounds of a word | `dominators_are_the_blocks_which_no_path_avoids` |
-| Loops after a rewrite | `two_loops_in_a_row_are_both_versioned` and the other tests of `loop_facts.rs` |
+| Loops after a rewrite | `a_loop_is_decided_from_the_function_as_it_is` and the other tests of `loop_facts.rs` |
 
-Fifteen of sixteen changes are found, among them one arm taken for all, a definition which is met twice taken
-for a cycle, and one word of a row. The facts of before a rewrite, kept for the next loop, are not: nested loops are
-refused, loops in a row do not ask about each other, and the end is derived again. All 5,455 tests of `align_sema`, `align_mir`, `align_codegen_llvm`
+Sixteen changes are found, among them one arm taken for all, a definition which is met twice taken for a cycle,
+one word of a row, and facts of before a rewrite. All 5,455 tests of `align_sema`, `align_mir`, `align_codegen_llvm`
 and the driver pass in 346 programs. All 801 sources of the consumers give the same raw IR, exit code and
 diagnostics, and the 229 objects of the main program of align-llm are the same, byte for byte. Nothing depends
 on the target.

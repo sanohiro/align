@@ -3377,15 +3377,31 @@ mod tests {
         Ok(())
     }
 
-    /// Versioning the first loop leaves the second one to be versioned too.
+    /// Each loop is decided from the function which the one before it has changed. If that has too many
+    /// blocks, the second loop is not decided at all.
     #[test]
-    fn two_loops_in_a_row_are_both_versioned() {
-        let mut function = unchecked_source(
+    fn a_loop_is_decided_from_the_function_as_it_is() {
+        let original = unchecked_source(
             "fn run(xs: slice<i64>, ys: slice<i64>) -> i64 {\n  mut sum := 0\n  mut i := 0\n  loop {\n    if i >= xs.len() { break }\n    sum = sum + xs[i]\n    i = i + 1\n  }\n  mut k := 0\n  loop {\n    if k >= ys.len() { break }\n    sum = sum * 3 + ys[k]\n    k = k + 1\n  }\n  return sum\n}",
         );
-        let (decisions, _) = version_loops(&mut function, &[]);
+        let mut small = original.clone();
+        let (decisions, _) = version_loops(&mut small, &[]);
         assert!(
             matches!(decisions[..], [LoopDecision::Versioned { .. }, LoopDecision::Versioned { .. }]),
+            "{decisions:?}"
+        );
+        let mut full = original;
+        for id in full.blocks.len()..MAX_ANALYSED_BLOCKS {
+            full.blocks.push(Block {
+                id: id as BlockId,
+                stmts: Vec::new(),
+                stmt_lines: Vec::new(),
+                term: Term::Unreachable,
+            });
+        }
+        let (decisions, _) = version_loops(&mut full, &[]);
+        assert!(
+            matches!(decisions[..], [LoopDecision::KeptChecks(KeptReason::RederivationFailed)]),
             "{decisions:?}"
         );
     }
