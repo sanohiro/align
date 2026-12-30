@@ -21,7 +21,7 @@ in a register.
 | The rest | Twenty digits, and a text which ends within the word, are read digit by digit with checks, in a function of its own. It gets the text and the place by value, so that the place of the caller stays in its register. |
 | Range | One comparison of the magnitude with the largest one of the field. Two readers for `i64` and `u64` and a check of the range after them are gone. |
 | Storage | A field is stored by one store of its width, not by a call which copies as many bytes as the width says. |
-| A refused integer | Leaves the cursor where it was, as a refused float does. It was moved past the digits before, which nothing used. |
+| A refused integer | Leaves the cursor where it was, also where the field cannot hold it. It was moved past the digits before, as it still is past a float beyond the finite range. Nothing reads it after a failure. |
 
 ## Owner
 

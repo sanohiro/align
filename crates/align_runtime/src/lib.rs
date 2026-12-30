@@ -5319,7 +5319,7 @@ fn write_json_escape(buf: &mut BuilderBuf, c: u8) {
 /// scalars (16 for a `str` view; the width byte is unused for a nested struct — its size comes from
 /// `sub.store_size`); bit 16 is the int sign flag (1 = signed, 0 = unsigned), only meaningful for
 /// kind 0. The sign flag lets the decoder range-check a parsed integer before writing (see
-/// [`int_in_range`]).
+/// [`json_number::integer`]).
 ///
 /// `sub` is null except for a nested-struct field (kind 4), where it points to the nested struct's
 /// own descriptor table ([`JsonSubTable`]) so the decoder recurses into [`parse_object`].
@@ -6178,8 +6178,8 @@ unsafe fn write_value(p: &mut JsonParser, kind: i32, width: i64, d: &JsonField, 
             if w != 1 && w != 2 && w != 4 && w != 8 {
                 return None;
             }
-            // Parse + range-check per the field's (width, sign); a `u64` field takes the full-range
-            // unsigned path. Rejects out-of-range instead of silently truncating/sign-wrapping.
+            // An integer which the width and the sign of the field cannot hold is refused, never
+            // truncated.
             let bytes = p.integer_field(w, (d.tag & 0x1_0000) != 0)?.to_le_bytes();
             // Each width is a store of its own, not a call which copies as many bytes as `w` says.
             unsafe {
@@ -37658,14 +37658,14 @@ mod tests {
         let (rc, out) = decode(b"{\"n\": 9223372036854775807}", I64, 8);
         assert_eq!((rc, i64::from_le_bytes(out)), (0, i64::MAX), "i64::MAX ok");
 
-        // u64 fields accept the full [0, u64::MAX] range (the i64 parser capped at i64::MAX before).
+        // u64 fields accept the full [0, u64::MAX] range.
         let (rc, out) = decode(b"{\"n\": 18446744073709551615}", U64, 8);
         assert_eq!((rc, u64::from_le_bytes(out)), (0, u64::MAX), "u64::MAX ok");
         let (rc, out) = decode(b"{\"n\": 9223372036854775808}", U64, 8);
         assert_eq!((rc, u64::from_le_bytes(out)), (0, 1u64 << 63), "i64::MAX+1 into u64 ok");
         let (rc, out) = decode(b"{\"n\": 0}", U64, 8);
         assert_eq!((rc, u64::from_le_bytes(out)), (0, 0), "u64 0 ok");
-        // u64::MAX + 1 overflows the u64 parser → rejected.
+        // u64::MAX + 1 does not fit → rejected.
         assert_eq!(decode(b"{\"n\": 18446744073709551616}", U64, 8).0, 1, "u64::MAX+1 rejected");
         // A negative into a u64 field is rejected (regression — a u64 has no negatives).
         assert_eq!(decode(b"{\"n\": -1}", U64, 8).0, 1, "-1 into u64 rejected");
@@ -37709,7 +37709,7 @@ mod tests {
             unsafe { std::ptr::copy_nonoverlapping(ptr.add(off), b.as_mut_ptr(), 8) };
             u64::from_le_bytes(b)
         };
-        // Two rows: i64::MAX+1 and u64::MAX — both representable only on the full-range path.
+        // Two rows: i64::MAX+1 and u64::MAX, which no signed integer of the width holds.
         let src = br#"[{"n":9223372036854775808},{"n":18446744073709551615}]"#;
         let arena = align_rt_arena_begin();
         let mut out = AlignStr { ptr: core::ptr::null_mut(), len: 0 };

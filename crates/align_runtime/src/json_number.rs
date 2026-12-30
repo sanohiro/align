@@ -3,9 +3,9 @@
 //! Native floating-point multiply/divide fast paths depend on the caller's rounding mode.
 //! Convert exactly representable integers directly. Other inputs use minimal-lexical's
 //! integer Eisel-Lemire path and bounded stack bigint fallback.
-//! The pinned dependency exposes these components. `read` checks the JSON grammar while it gathers
-//! the significand; the other entries take a span whose grammar the caller has checked, as
-//! JsonParser::number_span does for a number which is only skipped.
+//! The pinned dependency exposes these components. `read` and `integer` check the JSON grammar
+//! while they gather the digits; the other entries take a span whose grammar the caller has
+//! checked, as JsonParser::number_span does for a number which is only skipped.
 use minimal_lexical::{Float, extended_float::extended_to_float, number::Number};
 
 #[inline]
@@ -158,7 +158,8 @@ fn digits(text: &[u8], at: usize) -> Option<(u64, usize)> {
 }
 
 /// The value of the digits at the start of `text` and how many there are. `None` with twenty and
-/// more, and where the text ends within the word after a full one.
+/// more, and where the text ends within a word which has to be looked at: the first one, or the
+/// one after a full one.
 #[inline(always)]
 fn short_digits(text: &[u8]) -> Option<(u64, usize)> {
     const POWERS: [u64; 9] = [1, 10, 100, 1000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000];
@@ -194,7 +195,7 @@ fn any_digits(text: &[u8]) -> Option<(u64, usize)> {
 /// hold it. The value is given as the low bytes of a word.
 #[inline(always)]
 pub(super) fn integer(src: &[u8], start: usize, width: usize, signed: bool) -> Option<(u64, usize)> {
-    // Where the text is not short enough, or is wrong.
+    // With twenty digits, next to the end of the text, and for a text which is refused.
     #[inline(never)]
     fn any_integer(src: &[u8], start: usize, width: usize, signed: bool) -> Option<(u64, usize)> {
         integer_of(any_digits, src, start, width, signed)
