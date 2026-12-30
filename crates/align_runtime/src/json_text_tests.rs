@@ -25,9 +25,12 @@ fn text_of(value: &AlignStr) -> &[u8] {
     unsafe { core::slice::from_raw_parts(value.ptr, usize::try_from(value.len).unwrap()) }
 }
 
-/// Lengths around the free bytes of a new arena, the least which is written in place and the frame.
+/// Lengths around the free bytes of a new arena, the least which is written in place and the room
+/// in the frame, also without the sixteen bytes which a run needs beside it.
 const LENGTHS: [usize; 27] = [
-    1, 2, 5, 15, 16, 17, 60, 100, 170, 191, 192, 193, 255, 256, 491, 492, 493, 511, 512, 513, 1000, 4075, 4076, 4077, 4096, 4097, 5000,
+    1, 2, 5, 15, 16, 17, 60, 100, ARENA_FIRST - 2, ARENA_FIRST - 1, ARENA_FIRST, ARENA_FIRST + 1, 255, 256,
+    JSON_ARENA_ROOM - 17, JSON_ARENA_ROOM - 16, JSON_ARENA_ROOM - 15, JSON_ARENA_ROOM - 1, JSON_ARENA_ROOM, JSON_ARENA_ROOM + 1, 1000,
+    JSON_TEXT_ROOM - 17, JSON_TEXT_ROOM - 16, JSON_TEXT_ROOM - 15, JSON_TEXT_ROOM, JSON_TEXT_ROOM + 1, 5000,
 ];
 
 #[test]

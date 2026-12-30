@@ -8426,11 +8426,10 @@ impl<'a> JsonParser<'a> {
     fn escaped_string_value(src: &[u8], clean: JsonCleanRun, arena: *mut Arena) -> Option<(AlignStr, usize)> {
         // SAFETY: an arena which is there is live, and the parser has no other reference to it.
         let arena = unsafe { arena.as_mut() }?;
-        let room = arena.spare();
+        let (start, room) = arena.spare();
         if room.len() < src.len().min(JSON_ARENA_ROOM) {
             return Self::framed_string_value(src, clean, Some(arena));
         }
-        let start = room.as_ptr().cast();
         let (text, raw) = json_escaped_text(src, clean, room)?;
         let len = text.len();
         let dst = arena.alloc_uninit(len, 1);
@@ -18883,7 +18882,7 @@ impl Arena {
 }
 
 /// An arena whose active block has fewer free bytes, as a new one has, gets the text of a JSON
-/// string by way of the frame.
+/// string by way of the frame, unless they are as many as the rest of the input.
 const JSON_ARENA_ROOM: usize = 512;
 /// The bytes of a frame which the text of a JSON string is read into.
 const JSON_TEXT_ROOM: usize = 4096;
@@ -19048,15 +19047,19 @@ impl Arena {
     }
 
     /// The free bytes of the active block. A caller which writes there and then allocates what it
-    /// wrote, with an alignment of one, gets the same bytes if they fit.
-    fn spare(&mut self) -> &mut [core::mem::MaybeUninit<u8>] {
+    /// wrote, with an alignment of one, gets the same bytes if they fit. The pointer to their
+    /// beginning comes from the block, so it may read what was written through the slice.
+    fn spare(&mut self) -> (*const u8, &mut [core::mem::MaybeUninit<u8>]) {
         self.bump.zeroed = false;
         let free = self.bump.len - self.bump.off;
         if free == 0 {
-            return &mut [];
+            return (core::ptr::null(), &mut []);
         }
         // SAFETY: the range is the unused part of the active block, which nobody else has.
-        unsafe { core::slice::from_raw_parts_mut(self.bump.block.add(self.bump.off).cast(), free) }
+        unsafe {
+            let start = self.bump.block.add(self.bump.off);
+            (start, core::slice::from_raw_parts_mut(start.cast(), free))
+        }
     }
 
     /// Allocate raw arena storage. The caller must initialize every byte it can later observe.

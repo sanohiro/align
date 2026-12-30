@@ -2,8 +2,8 @@
 
 [Plan 431](431-json-string-unescape.md) left two passes for a string with an escape. The first
 found the end, checked every escape and counted the text. The second wrote the text into storage of
-exactly that size, and read every block and every escape once more. Such a string cost two to four
-times one without an escape. It is the content of most chat messages, of code in a string, and of
+exactly that size, and read every block and every escape once more. A short string cost two to four
+times one without an escape, and a page of code thirteen times. It is the content of most chat messages, of code in a string, and of
 every text whose writer spells its characters as `\u`.
 
 ## Rule
@@ -18,8 +18,8 @@ every text whose writer spells its characters as `\u`.
 | The room of a run | A run of at most sixteen bytes is stored as a block and a character as four bytes. Both lie within sixteen bytes more than the run, so less room than that ends the pass. The last run is then copied to its length if it fits. No byte behind the room is written. |
 | Bytes of the arena behind the text | They may hold anything afterwards. `Arena::spare` therefore takes from the block its promise that unused bytes are zero, also where the string is refused. The next allocation of zeros in that block clears its range. |
 | Where the pass begins | At the block which has the first escape, which `json_clean_run` returns beside the length. The load of that block does not wait for the length. |
-| Without an arena | A `str` with an escape is refused, as before. |
-| `json.doc`, `json.scan`, keys and skipped values | They count or compare and write no text. They use `json_string_span` as before. A string which is read later out of a document has its length already. |
+| Without an arena | A `str` with an escape is refused, as before, among them the declared fields of `json.scan`. |
+| `json.doc`, keys and skipped values | They count or compare and write no text. They use `json_string_span` as before. A string which is read later out of a document has its length already. |
 | Targets | All. The blocks are those of plan 431. A target with neither NEON nor SSE2 has the same functions over single bytes. |
 
 `json_long_string` and `JsonParser::unescaped_view` are gone.
