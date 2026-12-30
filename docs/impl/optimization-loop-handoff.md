@@ -313,7 +313,7 @@ certify" and no owner test covered.
 
 ## Measure
 
-The programs and scripts of plans 405 to 450 are in
+The programs and scripts of plans 405 to 451 are in
 `.git/align-measurements-405-440/` of the main worktree, with a `README.md`. They are
 not part of the repository, so another clone has to write its own from the tables of
 the plans. They read `env.sh` themselves. They work on the main worktree, or on another
@@ -578,3 +578,4 @@ The times of a row compare with the tree before it, in one session.
 | [448](448-shared-drop-blocks.md) | Variants which own the same share one block of the drop of their sum | align-pipeline: frees -51 %, optimized IR -15 %, machine code -3 %, work of the compiler -9 % |
 | [449](449-query-metadata-function.md) | The generated metadata of a query stores common fields once and returns a row in one place | align-pipeline: work of the compiler -7 %, machine code -1.3 % |
 | [450](450-questions-without-a-list.md) | Questions about ownership, leaving code, paths in types and dominators build no lists | Work of the compiler: `emit-llvm` -10 to -16 %, `emit-obj` -7 % |
+| [451](451-one-module-for-returns.md) | The module is not copied before its returns are rewritten | Work of the compiler: `emit-llvm` -5 to -7 %, `emit-obj` -2 to -3 % |

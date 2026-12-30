@@ -72,8 +72,9 @@ pub(super) fn build_native_indirect_call<'ctx>(
     Ok(call)
 }
 
-/// All supplied handles are live members of the same module. Call only after
-/// ordinary lowering has stopped using its FunctionValue/argument handles.
+/// All supplied handles are live members of the same verified module. Call only after
+/// ordinary lowering has stopped using its FunctionValue/argument handles. A module
+/// which is refused may be rewritten in part. Its caller drops it.
 pub(super) fn normalize(
     module: &Module<'_>,
     target: &TargetMachine,
@@ -85,7 +86,7 @@ pub(super) fn normalize(
         .collect();
     let mut error = std::ptr::null_mut();
     // SAFETY: LLVM owns these call-scoped handles in its one matched library.
-    // The shim keeps no handle, never publishes a partial module, and allocates
+    // The shim keeps no handle, leaves a refused module to its owner, and allocates
     // only an optional LLVM error message for us to free below.
     let status = unsafe {
         align_normalize_return_transport(
@@ -747,16 +748,24 @@ attributes #0 = { "align.program.parameters" }
     fn target_mismatch_and_nonlocal_materialization_do_not_guess() -> Result<(), String> {
         let ctx = Context::create();
         let tm = target()?;
-        let module = parse(&ctx, "declare { [27 x i64] } @make()\n")?;
-        let before = module.print_to_string().to_string();
-        let error = normalize(&module, &tm, &[module.get_function("make").ok_or("make")?])
-            .expect_err("missing target context");
-        assert!(
-            error
-                .to_string()
-                .contains("module and target return context disagree")
-        );
-        assert_eq!(module.print_to_string().to_string(), before);
+        for (layout, triple) in [(false, false), (true, false), (false, true)] {
+            let module = parse(&ctx, "declare { [27 x i64] } @make()\n")?;
+            if layout {
+                module.set_data_layout(&tm.get_target_data().get_data_layout());
+            }
+            if triple {
+                module.set_triple(&tm.get_triple());
+            }
+            let before = module.print_to_string().to_string();
+            let error = normalize(&module, &tm, &[module.get_function("make").ok_or("make")?])
+                .expect_err("missing target context");
+            assert!(
+                error
+                    .to_string()
+                    .contains("module and target return context disagree")
+            );
+            assert_eq!(module.print_to_string().to_string(), before);
+        }
         // The result always completes its own storage first. A block copy may then move it.
         for (store, copied) in [
             ("store %Big %r, ptr %destination, align 8", true),

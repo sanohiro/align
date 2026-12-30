@@ -29,9 +29,7 @@
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Target/TargetMachine.h"
-#include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/Local.h"
-#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -1928,7 +1926,8 @@ bool normalize(Module &M, Classifier &Classify, ArrayRef<LLVMValueRef> Owned,
 } // namespace
 
 // Input handles belong to the caller's live LLVM context. Only the error message
-// escapes; LLVMDisposeMessage releases it. The module is unpublished on failure.
+// escapes; LLVMDisposeMessage releases it. The caller has verified the module and
+// drops it on failure, for a refusal may come when a part is already rewritten.
 extern "C" int align_normalize_return_transport(
     LLVMModuleRef MRef, LLVMTargetMachineRef TMRef, const LLVMValueRef *Owned,
     size_t Count, char **ErrorOut) {
@@ -1940,48 +1939,20 @@ extern "C" int align_normalize_return_transport(
   Module &M = *unwrap(MRef);
   std::string Error;
   raw_string_ostream Stream(Error);
-  if (verifyModule(M, &Stream)) {
-    *ErrorOut = LLVMCreateMessage(Error.c_str()); return 1;
-  }
-  ValueToValueMapTy Map;
-  std::unique_ptr<Module> Candidate = CloneModule(M, Map);
-  SmallVector<LLVMValueRef, 32> CandidateOwned;
-  CandidateOwned.reserve(Count);
-  for (size_t I = 0; I < Count; ++I) {
-    auto *Original = Owned[I] ? dyn_cast<Function>(unwrap(Owned[I])) : nullptr;
-    auto It = Original ? Map.find(Original) : Map.end();
-    auto *Cloned = It == Map.end() ? nullptr : dyn_cast<Function>(It->second);
-    if (!Cloned) {
-      *ErrorOut = LLVMCreateMessage("return owner was not cloned"); return 1;
-    }
-    CandidateOwned.push_back(wrap(Cloned));
-  }
   TargetMachine &TM = *reinterpret_cast<TargetMachine *>(TMRef);
   if (M.getDataLayout() != TM.createDataLayout() ||
       M.getTargetTriple() != TM.getTargetTriple()) {
     *ErrorOut = LLVMCreateMessage("module and target return context disagree"); return 1;
   }
-  // Function types and attributes belong to the context, so the answers for the clone hold for
-  // the original as well.
   Classifier Classify(TM, M);
-  if (!normalize(*Candidate, Classify, CandidateOwned, Error)) {
+  if (!normalize(M, Classify, ArrayRef<LLVMValueRef>(Owned, Count), Error)) {
     *ErrorOut = LLVMCreateMessage(Error.c_str()); return 1;
   }
+  // The copies ask analyses, which need a module that is well-formed.
   Error.clear();
-  if (verifyModule(*Candidate, &Stream)) {
+  if (verifyModule(M, &Stream)) {
     *ErrorOut = LLVMCreateMessage(Error.c_str()); return 1;
   }
-  // The verified clone proves every refusal path before publication, apart from
-  // the copies of large aggregates, which only the final module receives. Replay
-  // the deterministic rewrite on the stable Module object so finalized debug
-  // metadata and the caller's module handle keep their native owner identity.
-  // No original IR has changed if the preflight clone refuses.
-  Error.clear();
-  if (!normalize(M, Classify,
-                 ArrayRef<LLVMValueRef>(Owned, Count), Error)) {
-    *ErrorOut = LLVMCreateMessage(Error.c_str()); return 1;
-  }
-  // Refuses nothing, so the clone does without it.
   copyLargeAggregates(M, TM);
   Error.clear();
   if (verifyModule(M, &Stream)) {
