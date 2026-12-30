@@ -23,12 +23,13 @@ gh pr list --state all --search ed445368
 | State | What to do |
 | --- | --- |
 | Merged | Begin a new branch from `origin/main` |
-| A pull request is open | Its merge was asked for. Finish it as [described below](#review-and-publish) and put nothing new on its branch. New plans go on a branch of their own, which begins at its last commit |
+| A pull request is open | The owner asked for this merge, which holds for this pull request and no other. Go on from step 6 of [the publication](#review-and-publish). Only a repair which a check asks for goes on its branch. New plans go on a branch of their own, which begins at its last commit |
 | Neither | The publication stopped before the push. Ask the owner whether it still holds before you push. New plans go on a branch of their own, as above |
 
 All plans were kept. [Their results](#results-of-plans-374-to-440) are at the end.
 Each has its rule, owner tests, measurements, sources and rejected trials in its own
-document. An independent reader inspected each, and a later commit fixes the findings.
+document. Independent readers inspected them, and later commits fix the findings. Which
+reader had which commits is in `.git/align-review-ed445368.log` of the main worktree.
 
 ## Prompt to start the next session
 
@@ -38,8 +39,9 @@ document. An independent reader inspected each, and a later commit fixes the fin
 > loop in this session. After every accepted change or rejected trial,
 > immediately choose again, and follow the rule on reading the sources. Continue
 > until I stop you or no recommendation remains supported by evidence.
-> Review and commit locally on one branch. Leave publication to an explicit
-> request. Report progress in Japanese and write repository text in English.
+> Review and commit locally on one branch. Leave the publication of new plans
+> to an explicit request. Report progress in Japanese and write repository text
+> in English.
 
 ## Leave alone
 
@@ -55,6 +57,8 @@ delete them.
   resume without user authorization`.
 - Docker containers of others. `bcon-nix` belongs to another project, which starts
   and removes it. `align-loop-arm64` and `align-loop-amd64` are those of the loop.
+  So is a worktree in a temporary directory: it holds a build, and can go once its
+  commits are merged and `git status` shows nothing in it.
 - The consumers `../align-llm`, `../align-voice`, `../align-media`,
   `../align-pipeline` and `../align-edit` are read only. Pull them with
   `git pull --ff-only` before a survey if their trees are clean.
@@ -141,18 +145,19 @@ df -h .
    next step.
 
 Each iteration ends locally. Only a separate owner instruction authorizes
-pushing, updating a pull request or merging. No release or Homebrew change is
-implied.
+pushing, updating a pull request or merging. The pull request of plans 374 to 440
+has one, new plans have none. No release or Homebrew change is implied.
 
 ### Cells which every plan closes
 
-The branch of plans 374 to 440 has 33 commits of fixes, nearly all after a review. A few change
-working code: a walk over types without a size (`83cebb73`), chunk framing which arrives in parts at
-the work limit (`f188a551`), an array whose storage a sort keeps (`f4b24337`), a copy which reads the
-original of its slot (`09a161f2`), loops whose shape was changed (`6ba10f33`). Nearly all other
-findings are one class, **what a replaced form leaves behind**: a text which still describes it, an
-owner which no longer reaches the decision, a target which kept it, an input which it served better.
-Close these cells before the review, not in it:
+The branch of plans 374 to 440 has 33 commits of fixes, nearly all after a review. A few
+change working code: a walk over types without a size (`83cebb73`), chunk framing which
+arrives in parts at the work limit (`f188a551`), an array whose storage a sort keeps
+(`f4b24337`), a copy which reads the original of its slot (`09a161f2`), loops whose shape
+was changed (`6ba10f33`). Nearly all other findings are one class, **what a replaced form
+leaves behind**: a text which still describes it, an owner which no longer reaches the
+decision, a target which kept it, an input which it served better. Close these cells before
+the review, not in it:
 
 | Cell | Question | How |
 | --- | --- | --- |
@@ -210,22 +215,21 @@ and decide only then what plan 441 is. It carries the pinned links.
 
 ## Next candidates
 
-None of these has been tried. Measure the cost again before a trial. The sizes are
-estimates from profiles of the last plans. The first ones have a set which measures
+What was tried of them is in the row. Measure the cost again before a trial. The sizes
+are estimates from profiles of the last plans. The first ones have a set which measures
 them.
 
 | Candidate | Where | Evidence |
 | --- | --- | --- |
 | A JSON string with escapes read once, into the free space of the arena | `json_long_string` finds the end, `json_unescape_to` reads it again | Plan 431; a string with an escape costs 2 to 4 times one without. Sets `json-strings-*` |
 | The first block of an arena which outgrows its frame | `alloc_in_new_block`, plans 395 and 424 | About 50 ns for `malloc` and `free` of a small document. Set `json-small-docs` |
-| Integers of mixed sizes written without a class for each size | `write_decimal_words`. Set `json-encode-integers` | Random lengths are mispredicted; the reader had the same cost before plan 434 |
+| Integers of mixed sizes written without a class for each size | `write_decimal_words`. Set `json-encode-integers` | Random lengths are mispredicted; the reader had the same cost before plan 434. Plan 418 rejected one path of eight digits for all numbers below 10^8: three digits took 5.4 ns against 4.9. A new trial has to show random lengths, and must not lose the others |
 | The width of a field checked once for an array. It is checked for every value today | `field_width` in the readers of rows and of numbers. Set `json-records` | A few checks for each value of a row of about 31 ns |
-| Blocks of a long JSON string without escapes, four in a step. It is one of 16 bytes today | On AArch64 `json_body_in_place` writes them and `JsonSpecials::next` reads them | 950 bytes take 43 ns to write and 58 ns to read (430, 432) |
+| Blocks of a long JSON string without escapes, four in a step | On AArch64 `json_body_in_place` writes two blocks of 16 bytes in a step, and `JsonSpecials::next` reads one | 950 bytes take 43 ns to write and 58 ns to read (430, 432). Begin with the reader. Two blocks first in every round of the escape loop lost 37 % (429) |
 | Columns of `pkg.csv` without zeroing | `align_rt_csv_decode_soa_v1` takes them from `alloc_zeroed` and writes every value. Set `csv` | About 2 % of a table of integers |
 | A name and an integer of a record in one reservation | `json_encode_object` | Two checks of the room for each field |
 | Rows of `json.scan` compare whole keys too | `align_rt_json_scan_next` keeps only a cursor between two rows, so the keys of the row before need a new argument: matrix and review of the boundary first | Rows of an array gained 25 to 35 % from this in plan 438. No set measures it, and the consumers use it only in five fixtures of align-llm |
-| Short integers of `str.parse_i64` as one word | `parse_decimal_i64` takes eight digits at once, and fewer one at a time | Unmeasured; plan 434 did this for JSON |
-| A table of powers for `f32` | `scaling` in `float_text.rs`, plan 426 | 0.3 to 0.6 ns for each `f32`, for 2 KB |
+| A table of powers for `f32` | `scaling` in `float_text.rs`, plan 426 | 0.3 to 0.6 ns for each `f32`, for 2 KB. Measured there and left for a trial of its own on `json.encode` |
 | A string which does not leave its function in the frame | MIR and `align_codegen_llvm` | About 13 ns for its allocation and release |
 | Adjacent implicit `Stmt::TgWait` and `Stmt::TgEnd` | Five places in `crates/align_mir/src/lib.rs` | `align_rt_tg_end` joins already. Keep `Rvalue::TgWaitResult`, fallibility, cleanup and panic order |
 | A vector for each drain of several tasks | `TgEntries::claim` | Unmeasured |
@@ -258,20 +262,31 @@ decision. These would be tempting again.
 | 128 bytes for the text of a builder, or storage for a named capacity (419) | 200 and 400 bytes slower; the finish then copies |
 | Room for the longest float before its text is known (427) | 3 to 5 % slower |
 | `BorrowState` shared until written (409) | Nearly every copy is written at once: 0.4 % |
+| Fewer than eight digits of `str.parse_i64` as one word (386) | Slower for lengths which repeat. `pkg.csv` has it, because the lengths of its cells differ |
 | Merge, builder read and task lock variants ([352](352-stable-merge-trials.md), [353](353-builder-read-address.md), [370](370-task-completion-lock.md)) | Noise, or slower in the caller |
 
 ## Build and test
 
 Homebrew's Cargo comes first in `PATH` here and lays the target directory out in a way
-which the driver tests do not find. `rustup`'s `stable` is broken. Use 1.96.1:
+which the driver tests do not find. `rustup`'s `stable` is broken. `env.sh` of the
+[tools](#measure) selects 1.96.1 and the libraries which the build and the programs of the
+driver tests need. The shell of an agent may forget variables between two calls, so begin
+each call with this line, before every command of this file:
 
 ```bash
-export PATH=$HOME/.rustup/toolchains/1.96.1-aarch64-apple-darwin/bin:$PATH
-export BLAKE3_INCLUDE_DIR=$HOME/.local/align-blake3/include
-export LIBRARY_PATH=$HOME/.local/align-blake3/lib
-export MACOSX_DEPLOYMENT_TARGET=11.0
-scripts/cargo.sh build --release --locked -p align_runtime -p align_driver
+T=/Users/hiro/Projects/align/.git/align-measurements-405-440; . $T/env.sh
 ```
+
+Without the tools, set the same by hand:
+
+```bash
+export PATH=$HOME/.rustup/toolchains/1.96.1-aarch64-apple-darwin/bin:/opt/homebrew/opt/libpq/bin:$PATH
+export BLAKE3_INCLUDE_DIR=$HOME/.local/align-blake3/include MACOSX_DEPLOYMENT_TARGET=11.0
+B=/opt/homebrew
+export LIBRARY_PATH=$HOME/.local/align-blake3/lib:$B/opt/openssl@3/lib:$B/lib:$B/opt/libpq/lib
+```
+
+Build with `scripts/cargo.sh build --release --locked -p align_runtime -p align_driver`.
 
 `target/release/alignc` is then the compiler of the tree. The `alignc` in `PATH` is
 the released one. `alignc build main.align` writes `main` and has no `-o`. It refuses
@@ -288,11 +303,9 @@ CARGO_TARGET_DIR=target/clippy scripts/cargo.sh clippy --locked --workspace --li
 scripts/lint-ratchet.sh
 ```
 
-The driver tests link programs against more libraries:
+Also the driver tests which own the change:
 
 ```bash
-export PATH=/opt/homebrew/opt/libpq/bin:$PATH
-export LIBRARY_PATH=$LIBRARY_PATH:/opt/homebrew/opt/openssl@3/lib:/opt/homebrew/lib:/opt/homebrew/opt/libpq/lib
 scripts/cargo.sh test --locked -p align_driver --test std_xml --test pkg_csv
 ```
 
@@ -310,13 +323,12 @@ certify" and no owner test covered.
 The programs and scripts of plans 405 to 440 are in
 `.git/align-measurements-405-440/` of the main worktree, with a `README.md`. They are
 not part of the repository, so another clone has to write its own from the tables of
-the plans. They set the environment above, and `ALIGNC_CACHE=off`. They work on the main worktree, or on another
+the plans. They read `env.sh` themselves. They work on the main worktree, or on another
 one with `ALIGN_REPO=/path/to/worktree`. Builds and results go to `$ALIGN_BENCH`, or to
 `align-bench` in the temporary directory. Remove `align-bench` when a plan is done, not
 the tools.
 
 ```bash
-T=/Users/hiro/Projects/align/.git/align-measurements-405-440
 $T/bench.sh build before xml csv json-records    # the tree before the edit
 $T/bench.sh build after xml csv json-records     # the tree after it
 $T/bench.sh compare xml 5 before after           # ns of each case, best of 5, alternating
@@ -388,7 +400,8 @@ question, not a defect: read it, and add a case where it decides something.
 - Splitting a small helper out of a hot loop can cost 13 % in a caller which was not
   the target. Measure all sets which share a module.
 - `cargo test` takes one name filter before `--`. The rest go behind it.
-- `ALIGNC_CACHE=off` is for measurements only. With it two tests of `watch_build` fail.
+- `ALIGNC_CACHE=off` is for measurements only: `bench.sh` and `consumers.sh` set it. With it
+  two tests of `watch_build` fail.
 - The runtime does not build for x86-64 on this Mac itself, because of its C
   dependencies. `linux.sh` builds and tests it in a container. Times from there say
   nothing: two copies of the same code differed by -9 to +25 %.
@@ -423,20 +436,29 @@ A batch is published only when the owner asks for it. In this order:
 
 1. `scripts/run-suite-binaries.sh` on the last commit which changes code, and
    `scripts/db-verify-local.sh` with Docker if `apps/db` or a `pkg_db_*` test has changed.
-2. A worktree of your own with a branch of its own at that commit, `git worktree add -b
-   NAME DIR HEAD`. The main worktree is never clean, because of the owner's reference list.
-   All steps below run in the new one.
-3. A review log in `.git/` of the main worktree. `scripts/new-review-log.sh` writes the
-   frame. `ALIGN_REVIEW_HEAD` is the last commit which was reviewed, not the last one:
-   behind it is the commit with the fixes. The text says which commits each reader had.
-   Every commit has to be in one of them. The verdict is `FINDINGS`.
+2. A worktree of your own with a branch of its own at the last commit of all, also if that
+   one changes documents only: `git worktree add -b NAME DIR HEAD`. The main worktree is
+   never clean, because of the owner's reference list. All steps below run in the new one.
+3. A review log in the main worktree: `scripts/new-review-log.sh
+   /Users/hiro/Projects/align/.git/align-review-NAME.log` writes its frame. Without a path it
+   goes with the worktree. `ALIGN_REVIEW_HEAD` is the last commit which was reviewed, not the
+   last one: behind it are the commits with its fixes. The text says which commits each reader
+   had. Compare that with `git log`: a commit is one which a reader had, or the fix of what a
+   reader found, or tests and documents which follow it. Three commits of this batch were
+   none of these and were found only so. The verdict is `FINDINGS`.
+   `.git/align-review-ed445368.log` is an example.
 4. `scripts/pre-pr.sh --reviewer ID --review-log FILE --findings-fixed -- OWNER COMMAND`,
    in a session of its own (see [Pitfalls](#pitfalls)).
 5. `git push -u origin NAME`, then `scripts/open-pr.sh --title TITLE --body-file FILE`,
    which opens a draft. `gh pr create` is not allowed.
-6. `gh workflow run nightly.yml --ref NAME`. This is the only run of the runtime and of
+6. `gh workflow run nightly.yml --ref NAME`, unless `gh run list --workflow nightly.yml
+   --branch NAME` shows one for the last commit. This is the only run of the runtime and of
    most driver tests on x86-64 before the merge.
-7. When all checks have passed, mark it ready and merge it with a merge commit.
+7. When a check asks for a repair, commit it and go through steps 4 and 5 again, there with
+   `scripts/open-pr.sh --update NUMBER` in place of a new pull request. The attestation in
+   its text names the last commit, so a push without this turns it red.
+8. When all checks and the nightly run have passed, mark it ready and merge it with a merge
+   commit.
 
 ## Defects found and not fixed
 
