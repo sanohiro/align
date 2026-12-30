@@ -304,6 +304,17 @@ pub(super) fn integer(src: &[u8], start: usize, width: usize, signed: bool) -> O
     if let Some(&[digit @ b'0'..=b'9', next]) = src.get(start..).and_then(|text| text.first_chunk()) && !next.is_ascii_digit() {
         return Some((u64::from(digit - b'0'), start + 1));
     }
+    // Two and three digits only for a byte, which has never more.
+    if width == 1 && let Some(&[a @ b'1'..=b'9', b @ b'0'..=b'9', c, d]) = src.get(start..).and_then(|text| text.first_chunk()) {
+        let two = u64::from(a - b'0') * 10 + u64::from(b - b'0');
+        if !c.is_ascii_digit() {
+            return Some((two, start + 2));
+        }
+        let three = two * 10 + u64::from(c - b'0');
+        if !d.is_ascii_digit() && three <= u64::MAX >> (56 + u32::from(signed)) {
+            return Some((three, start + 3));
+        }
+    }
     match integer_of(short_digits, src, start, width, signed) {
         None => any_integer(src, start, width, signed),
         read => read,
