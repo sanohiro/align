@@ -16,22 +16,26 @@ leave it shared too; and the escape check shares its tables in the same way.
 | --- | --- |
 | Table | `Shared<T>` in `align_sema/src/shared.rs`. A copy is a counted pointer. Reading goes through `Deref`. Taking a table to change it makes it the state's own first, if another state has it |
 | Join | `join_from` for both states and both kinds of tables. An entry which is missing is taken as it is, equal facts are not joined, and one table on both sides needs nothing. This holds because every fact joined with itself is that fact |
-| Kept shared | A join, a removal, a selection and a rename which change nothing |
+| Kept shared | A join, a removal (`remove`), a selection (`keep`), a rename and the marking of ended roots (`change`) which change nothing. `change` asks every value first. Beside each rename of a fact stands the question `generations_change`, which names the same parts |
 | Not of this form | Missing backing is unknown and not the identity, active alternatives and origins of places hold only if both paths know them. These keep their own rules |
-| Unchanged | Facts, order of walks, change bits of the fixed point, diagnostics, and that the states can be sent between threads |
+| Unchanged | Facts, change bits of the fixed point, diagnostics, and that the state of the escape check can be sent between threads |
+| Order of a table | A hash table may grow in another step than before, and so be walked in another order. One report depended on that order: which of several dependents of a resource it names. It names the first one declared now |
 
 `EscapeState` had a guard which reserved room before a join, and one for equal facts (plan 21, items on
-joins). The first is now the reservation of `extend`, the second is in `join_from`.
+joins). The first is retired: `extend` reserves by its own rule, for the new and the changed entries. The
+second is in `join_from`.
 
 ## Owner
 
 | Cell | Owner |
 | --- | --- |
 | Joins of all tables of three keys, against a plain union, for both kinds: result, change bit, still shared if unchanged, equal facts not asked about | `a_join_takes_what_is_new_and_keeps_an_unchanged_table_shared` |
-| Removal, selection and insertion: result, shared if nothing changed, the other copy untouched | `a_copy_shares_until_it_changes` |
+| Removal, selection, change and insertion: result, shared if nothing changed, the other copy untouched | `a_copy_shares_until_it_changes` |
 | Every fact of the move check joined with itself | `a_fact_joined_with_itself_is_that_fact` |
 | Every table of `BorrowState`, with keys on both paths and on one, in both orders | `a_join_of_borrow_states_joins_every_table` |
+| Every table of `BorrowState` and every part of a fact which can hold a generation: a rename of it is seen, a rename of another one leaves the table shared | `a_rename_changes_every_table_which_has_the_generation_and_no_other` |
 | Every table of `EscapeState` | `escape_state_join_preserves_facts_changes_and_storage`, as before |
+| The dependent which is named | `borrowed_resource_record_projection_keeps_ownership_and_provenance_rules` |
 | Entries which nothing reaches, and owners which are only observed | `only_an_owner_with_a_header_keeps_its_end_and_releases` |
 
 Twenty-four of twenty-five changes are found. The last removes the shortcut for one table on both sides, which

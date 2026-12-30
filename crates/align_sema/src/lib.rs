@@ -19518,15 +19518,7 @@ impl EscapeValueFact {
             individual: _,
             may_individual: _,
         } = self;
-        let changes = |leaf: &StorageHeaderLeaf| {
-            storage_set_any(&leaf.generations, |reference| renames.changes(&reference.generation))
-                || storage_set_any(&leaf.fallback_roots, |root| root.generation_changes(renames))
-        };
-        match headers.leaves.len() {
-            0 => false,
-            1 => headers.leaves.first_key_value().is_some_and(|(_, leaf)| changes(leaf)),
-            _ => headers.leaves.values().any(changes),
-        }
+        headers.generations_change(renames)
     }
 
     fn has_projected_evidence(&self, path: &[BorrowProjection]) -> bool {
@@ -19583,21 +19575,18 @@ impl<K: Eq + std::hash::Hash + Clone, V> EscapeFactMap<K, V> {
         self.values.remove(key)
     }
 
-    fn retain(&mut self, mut keep: impl FnMut(&K, &V) -> bool) {
-        self.values.retain(|key, value| keep(key, value));
+    fn retain(&mut self, keep: impl std::ops::Fn(&K, &V) -> bool) {
+        self.values.keep(|key, value| keep(key, value));
     }
 }
 
 impl<K: Eq + std::hash::Hash + Clone> EscapeFactMap<K, EscapeValueFact> {
     fn rename_generations(&mut self, renames: &StorageGenerationRenames) {
-        if !self.values.values().any(|value| value.generations_change(renames)) {
-            return;
-        }
-        for value in self.values.values_mut() {
+        self.values.change(|value| value.generations_change(renames), |value| {
             if value.generations_change(renames) {
                 std::sync::Arc::make_mut(value).rename_generations(renames);
             }
-        }
+        });
     }
 }
 
@@ -20029,9 +20018,10 @@ impl EscapeState {
         self.rename_storage_observers(renames);
         // Dependencies are value facts too. Rename them before folding the table keys so a carrier
         // or nested header cannot retain a stale Current reference to the newly formed generation.
-        for content in self.storage.contents.entries.values_mut() {
-            content.rename_generations(renames);
-        }
+        self.storage.contents.entries.change(
+            |content| content.dependencies.generations_change(renames),
+            |content| content.rename_generations(renames),
+        );
         self.storage
             .directory
             .rename_current_to_prior(renames, |existing, incoming| {
@@ -29001,14 +28991,13 @@ impl<'a> EscapeCheck<'a> {
     }
 
     fn end_escape_release(&mut self, local: LocalId, path: &[BorrowProjection], how: BorrowEnd) {
-        for entry in self.state.storage.directory.entries.values_mut() {
-            if entry.releases.contains(&EscapeReleasePlace::Local {
-                local,
-                path: path.to_vec(),
-            }) {
+        let place = EscapeReleasePlace::Local { local, path: path.to_vec() };
+        let released = |entry: &EscapeGenerationEntry| entry.releases.contains(&place);
+        self.state.storage.directory.entries.change(released, |entry| {
+            if released(entry) {
                 entry.ended = Some(entry.ended.map_or(how, |ended| ended.min(how)));
             }
-        }
+        });
     }
 
     /// Install one completed projected value into a local place. This is the Escape-side owner of
@@ -32072,6 +32061,11 @@ impl StorageGenerationRenames {
         }
     }
 
+    fn finds_a_key_of<T>(&self, entries: &std::collections::BTreeMap<StorageGeneration, T>) -> bool {
+        !entries.is_empty()
+            && self.origins.iter().any(|origin| entries.contains_key(&StorageGeneration::Current(origin.clone())))
+    }
+
     fn changes(&self, generation: &StorageGeneration) -> bool {
         match generation {
             StorageGeneration::Current(origin) => {
@@ -32273,6 +32267,12 @@ impl StorageHeaderLeaf {
         }
     }
 
+    fn generations_change(&self, renames: &StorageGenerationRenames) -> bool {
+        storage_set_any(&self.generations, |reference| renames.changes(&reference.generation))
+            || borrow_roots_change(&self.fallback_roots, renames)
+            || self.external_backing.as_ref().is_some_and(|roots| borrow_roots_change(roots, renames))
+    }
+
     fn rename_generations(&mut self, renames: &StorageGenerationRenames) {
         if storage_set_any(&self.generations, |reference| renames.changes(&reference.generation)) {
             self.generations = std::mem::take(&mut self.generations)
@@ -32370,6 +32370,14 @@ impl ProjectedHeaderFact {
         }
     }
 
+    fn generations_change(&self, renames: &StorageGenerationRenames) -> bool {
+        match self.leaves.len() {
+            0 => false,
+            1 => self.leaves.first_key_value().is_some_and(|(_, leaf)| leaf.generations_change(renames)),
+            _ => self.leaves.values().any(|leaf| leaf.generations_change(renames)),
+        }
+    }
+
     fn rename_generations(&mut self, renames: &StorageGenerationRenames) {
         match self.leaves.len() {
             0 => {}
@@ -32421,7 +32429,9 @@ impl<Entry: Clone> StorageGenerationDirectory<Entry> {
         renames: &StorageGenerationRenames,
         join: impl FnMut(&mut Entry, Entry),
     ) {
-        rename_storage_generation_map(&mut self.entries, renames, join);
+        if renames.finds_a_key_of(&self.entries) {
+            rename_storage_generation_map(&mut self.entries, renames, join);
+        }
     }
 }
 
@@ -32436,7 +32446,9 @@ impl<Fact: Clone> StorageGenerationContents<Fact> {
         renames: &StorageGenerationRenames,
         join: impl FnMut(&mut Fact, Fact),
     ) {
-        rename_storage_generation_map(&mut self.entries, renames, join);
+        if renames.finds_a_key_of(&self.entries) {
+            rename_storage_generation_map(&mut self.entries, renames, join);
+        }
     }
 }
 
@@ -33890,8 +33902,14 @@ fn storage_set_any<T: Ord>(
     }
 }
 
+/// Whether [`rename_borrow_roots`] changes anything. Each such question names all parts which the
+/// rename beside it changes.
+fn borrow_roots_change(roots: &BorrowRoots, renames: &StorageGenerationRenames) -> bool {
+    storage_set_any(roots, |root| root.generation_changes(renames))
+}
+
 fn rename_borrow_roots(roots: &mut BorrowRoots, renames: &StorageGenerationRenames) {
-    if !storage_set_any(roots, |root| root.generation_changes(renames)) {
+    if !borrow_roots_change(roots, renames) {
         return;
     }
     *roots = std::mem::take(roots)
@@ -33900,8 +33918,12 @@ fn rename_borrow_roots(roots: &mut BorrowRoots, renames: &StorageGenerationRenam
         .collect();
 }
 
+fn ended_roots_change(roots: &EndedRoots, renames: &StorageGenerationRenames) -> bool {
+    roots.keys().any(|root| root.generation_changes(renames))
+}
+
 fn rename_ended_roots(roots: &mut EndedRoots, renames: &StorageGenerationRenames) {
-    if !roots.keys().any(|root| root.generation_changes(renames)) {
+    if !ended_roots_change(roots, renames) {
         return;
     }
     let mut renamed = EndedRoots::new();
@@ -33915,6 +33937,11 @@ fn rename_ended_roots(roots: &mut EndedRoots, renames: &StorageGenerationRenames
 }
 
 impl BorrowFact {
+    fn generations_change(&self, renames: &StorageGenerationRenames) -> bool {
+        borrow_roots_change(&self.direct, renames)
+            || self.projected.values().any(|roots| borrow_roots_change(roots, renames))
+    }
+
     fn rename_generations(&mut self, renames: &StorageGenerationRenames) {
         rename_borrow_roots(&mut self.direct, renames);
         for roots in self.projected.values_mut() {
@@ -34235,6 +34262,10 @@ impl MoveValueFact {
         }
     }
 
+    fn generations_change(&self, renames: &StorageGenerationRenames) -> bool {
+        self.non_storage.generations_change(renames) || self.headers.generations_change(renames)
+    }
+
     fn rename_generations(&mut self, renames: &StorageGenerationRenames) {
         self.non_storage.rename_generations(renames);
         self.headers.rename_generations(renames);
@@ -34307,6 +34338,12 @@ impl ByteValidationBacking {
                 .collect(),
             unknown: self.unknown || other.unknown,
         }
+    }
+
+    fn generations_change(&self, renames: &StorageGenerationRenames) -> bool {
+        storage_set_any(&self.generations, |generation| renames.changes(generation))
+            || borrow_roots_change(&self.fallback_roots, renames)
+            || borrow_roots_change(&self.lifetime_roots, renames)
     }
 
     fn rename_generations(&mut self, renames: &StorageGenerationRenames) {
@@ -34430,6 +34467,11 @@ impl MoveGenerationEntry {
                 (None, None) => None,
             },
         }
+    }
+
+    fn generations_change(&self, renames: &StorageGenerationRenames) -> bool {
+        borrow_roots_change(&self.historical_release_roots, renames)
+            || self.byte_validation.as_ref().is_some_and(|backing| backing.generations_change(renames))
     }
 
     fn rename_generations(&mut self, renames: &StorageGenerationRenames) {
@@ -34831,45 +34873,29 @@ impl BorrowState {
         for task in self.tasks.pending.values_mut() {
             task.value.headers.rename_generations(renames);
         }
-        for headers in self.headers.values_mut() {
-            headers.rename_generations(renames);
-        }
-        for headers in self.value_headers.values_mut() {
-            headers.rename_generations(renames);
-        }
-        for headers in self.pipeline_headers.values_mut() {
-            headers.rename_generations(renames);
-        }
+        let headers_change = |headers: &ProjectedHeaderFact| headers.generations_change(renames);
+        self.headers.change(headers_change, |headers| headers.rename_generations(renames));
+        self.value_headers.change(headers_change, |headers| headers.rename_generations(renames));
+        self.pipeline_headers.change(headers_change, |headers| headers.rename_generations(renames));
     }
 
     fn rename_root_state(&mut self, renames: &StorageGenerationRenames) {
         for task in self.tasks.pending.values_mut() {
             task.value.non_storage.rename_generations(renames);
         }
-        for roots in self.sources.values_mut() {
-            rename_borrow_roots(roots, renames);
-        }
-        for fact in self.facts.values_mut() {
-            fact.rename_generations(renames);
-        }
-        for backing in self.mutable_backing.values_mut() {
-            backing.rename_generations(renames);
-        }
-        for invalid in self.invalid.values_mut() {
-            rename_ended_roots(invalid, renames);
-        }
-        for roots in self.pipeline_sources.values_mut() {
-            rename_borrow_roots(roots, renames);
-        }
-        for invalid in self.invalid_pipeline_sources.values_mut() {
-            rename_ended_roots(invalid, renames);
-        }
-        for roots in self.value_sources.values_mut() {
-            rename_borrow_roots(roots, renames);
-        }
-        for invalid in self.invalid_value_sources.values_mut() {
-            rename_ended_roots(invalid, renames);
-        }
+        let roots_change = |roots: &BorrowRoots| borrow_roots_change(roots, renames);
+        let ended_change = |ended: &EndedRoots| ended_roots_change(ended, renames);
+        self.sources.change(roots_change, |roots| rename_borrow_roots(roots, renames));
+        self.facts.change(|fact| fact.generations_change(renames), |fact| fact.rename_generations(renames));
+        self.mutable_backing.change(
+            |backing| borrow_roots_change(&backing.roots, renames),
+            |backing| backing.rename_generations(renames),
+        );
+        self.invalid.change(ended_change, |ended| rename_ended_roots(ended, renames));
+        self.pipeline_sources.change(roots_change, |roots| rename_borrow_roots(roots, renames));
+        self.invalid_pipeline_sources.change(ended_change, |ended| rename_ended_roots(ended, renames));
+        self.value_sources.change(roots_change, |roots| rename_borrow_roots(roots, renames));
+        self.invalid_value_sources.change(ended_change, |ended| rename_ended_roots(ended, renames));
     }
 
     fn rename_generations(&mut self, renames: &StorageGenerationRenames) {
@@ -34878,12 +34904,14 @@ impl BorrowState {
         }
         self.rename_header_state(renames);
         self.rename_root_state(renames);
-        for content in self.storage.contents.entries.values_mut() {
-            content.rename_generations(renames);
-        }
-        for entry in self.storage.directory.entries.values_mut() {
-            entry.rename_generations(renames);
-        }
+        self.storage.contents.entries.change(
+            |content| content.generations_change(renames),
+            |content| content.rename_generations(renames),
+        );
+        self.storage.directory.entries.change(
+            |entry| entry.generations_change(renames),
+            |entry| entry.rename_generations(renames),
+        );
         self.storage
             .directory
             .rename_current_to_prior(renames, |existing, incoming| {
@@ -35508,16 +35536,16 @@ impl BorrowState {
                     .collect();
             }
         };
-        for headers in state.headers.values_mut() {
-            mark_headers(headers);
-        }
-        for headers in state.value_headers.values_mut() {
-            mark_headers(headers);
-        }
-        for headers in state.pipeline_headers.values_mut() {
-            mark_headers(headers);
-        }
-        for content in state.storage.contents.entries.values_mut() {
+        let marks_headers = |headers: &ProjectedHeaderFact| {
+            headers.leaves.values().any(|leaf| leaf.fallback_roots.iter().any(&ended))
+        };
+        state.headers.change(marks_headers, mark_headers);
+        state.value_headers.change(marks_headers, mark_headers);
+        state.pipeline_headers.change(marks_headers, mark_headers);
+        let marks_content = |content: &MoveValueFact| {
+            marks_headers(&content.headers) || content.non_storage.live_roots().iter().any(&ended)
+        };
+        state.storage.contents.entries.change(marks_content, |content| {
             mark_headers(&mut content.headers);
             let invalid = content
                 .non_storage
@@ -35527,7 +35555,7 @@ impl BorrowState {
                 .map(|root| (root.clone(), how))
                 .collect();
             content.non_storage.mark_ended(&invalid);
-        }
+        });
     }
 
     fn invalidate_matching(
@@ -35800,16 +35828,20 @@ impl BorrowState {
         }
         // Record endings on the observing leaf, not the aggregate's flattened root. A record
         // may own the destination, contain an alias to it, and contain an independent sibling.
-        let mut local_headers = self.headers.clone();
-        for (&local, headers) in local_headers.iter_mut() {
-            for (path, leaf) in &mut headers.leaves {
+        let mut observing = Vec::new();
+        for (&local, headers) in self.headers.iter() {
+            for (path, leaf) in &headers.leaves {
                 if local == excluded && path.starts_with(excluded_path) { continue; }
                 let selected = ProjectedHeaderFact { leaves: [(Vec::new(), leaf.clone())].into() };
                 let observed = self.exclusive_header_observations(&selected, roots, target, false);
+                if !observed.is_empty() { observing.push((local, path.clone(), observed)); }
+            }
+        }
+        for (local, path, observed) in observing {
+            if let Some(leaf) = self.headers.get_mut(&local).and_then(|headers| headers.leaves.get_mut(&path)) {
                 leaf.fallback_roots.extend(observed.into_iter().map(|root| root.ended(how)));
             }
         }
-        self.headers = local_headers;
         if let Some(invalid) = self.invalid.get_mut(&excluded) {
             invalid.retain(|root, _| !roots.contains(root));
             if invalid.is_empty() {
@@ -37879,7 +37911,7 @@ impl<'a> MoveCheck<'a> {
             self.borrows.invalid.remove(&root);
             let path = path.unwrap_or(&[]).iter().copied()
                 .map(BorrowProjection::StructField).collect::<StoragePath>();
-            self.borrows.local_origin_places.retain(|local, (origin_root, origin_path)| {
+            self.borrows.local_origin_places.keep(|local, (origin_root, origin_path)| {
                 if *local == root {
                     return false;
                 }
@@ -44885,7 +44917,7 @@ impl<'a> MoveCheck<'a> {
             .invalidate_mutable_places(root, path, BorrowEnd::Consumed);
         let path = path.iter().copied().map(BorrowProjection::StructField)
             .collect::<StoragePath>();
-        self.borrows.local_origin_places.retain(|local, (origin_root, origin_path)| {
+        self.borrows.local_origin_places.keep(|local, (origin_root, origin_path)| {
             if *local == root {
                 return false;
             }
@@ -45104,10 +45136,11 @@ impl<'a> MoveCheck<'a> {
         span: Span,
     ) -> bool {
         let parameter_root = matches!(root, BorrowRoot::Param(_) | BorrowRoot::ParamStorage(_));
-        let dependent = self.borrows.sources.iter().find_map(|(&borrower, roots)| {
+        // The table has no order, and the report names the first one declared.
+        let dependent = self.borrows.sources.iter().filter_map(|(&borrower, roots)| {
             (borrower != owner
-                && !whole_moved(moved, borrower)
                 && roots.contains(&root)
+                && !whole_moved(moved, borrower)
                 && self.f.locals.get(borrower as usize).is_some_and(|local| {
                     let mentions_resource = ty_mentions_resource(
                         local.ty,
@@ -45131,7 +45164,7 @@ impl<'a> MoveCheck<'a> {
                             ))
                 }))
             .then_some(borrower)
-        });
+        }).min();
         if let Some(dependent) = dependent {
             let owner_name = self
                 .f
@@ -86952,6 +86985,11 @@ fn main() -> i32 = 0
         table!(invalid_pipeline_sources, snapshot, ended(last), ended(first), ended(first));
         table!(invalid_value_sources, snapshot, ended(last), ended(first), ended(first));
         table!(invalid_mutable_place_sources, snapshot, last, first, first);
+        // Alternatives are known only if both paths know them.
+        let sums = |field| [BorrowProjection::StructField(field)].into();
+        left.active_sum.extend([(1, sums(4)), (2, sums(4))]);
+        right.active_sum.extend([(1, sums(5)), (3, sums(5))]);
+        expected.active_sum.insert(1, &sums(4) | &sums(5));
         let place = MutablePlaceSnapshot { root: 4, path: vec![5] };
         table!(mutable_place_sources, snapshot, place.clone(), place.clone(), place.clone());
         let generation = |key| StorageGeneration::parameter_value(key, &[]);
@@ -86972,6 +87010,122 @@ fn main() -> i32 = 0
         for state in [&left, &right, &expected] {
             assert!(BorrowState::join_prepruned(state, state) == *state);
         }
+        // Two places of one snapshot: the first path decides.
+        right.mutable_place_sources.insert(1, MutablePlaceSnapshot { root: 6, path: Vec::new() });
+        for (a, b) in [(&left, &right), (&right, &left)] {
+            assert!(BorrowState::join_prepruned(a, b).mutable_place_sources[&1] == a.mutable_place_sources[&1]);
+        }
+    }
+
+    #[test]
+    fn a_rename_changes_every_table_which_has_the_generation_and_no_other() {
+        let origin = StorageOrigin::inline_place(7, &[]);
+        let current = StorageGeneration::Current(origin.clone());
+        let renames = StorageGenerationRenames::from_origins([origin]);
+        let elsewhere = StorageGenerationRenames::from_origins([StorageOrigin::inline_place(8, &[])]);
+        let roots = |generation: &StorageGeneration| {
+            BorrowRoots::from([BorrowRoot::Param(1), BorrowRoot::Observation(generation.clone())])
+        };
+        let path = vec![BorrowProjection::StructField(1)];
+        // Each value holds the generation in one place only.
+        let facts = |generation: &StorageGeneration| {
+            [
+                BorrowFact::from_direct(roots(generation)),
+                BorrowFact { projected: [(path.clone(), roots(generation))].into(), ..BorrowFact::default() },
+            ]
+        };
+        let leaves = |generation: &StorageGeneration| {
+            let descriptor = StorageHeaderDescriptor { ty: Ty::String, kind: StorageHeaderKind::OwnedOpaque };
+            let mut backed = StorageHeaderLeaf::unknown(BorrowRoots::new());
+            backed.external_backing = Some(roots(generation));
+            [
+                StorageHeaderLeaf::known_typed(generation.clone(), descriptor),
+                StorageHeaderLeaf::unknown(roots(generation)),
+                backed,
+            ]
+        };
+        let headers = |generation: &StorageGeneration| {
+            let other = StorageHeaderLeaf::unknown([BorrowRoot::Param(1)].into());
+            leaves(generation).map(|leaf| {
+                let one = ProjectedHeaderFact::from_leaf(path.clone(), leaf);
+                let mut two = one.clone();
+                two.leaves.insert(Vec::new(), other.clone());
+                [one, two]
+            }).concat()
+        };
+        let contents = |generation: &StorageGeneration| {
+            let plain = facts(generation)
+                .map(|non_storage| MoveValueFact { non_storage, ..MoveValueFact::default() });
+            let mut all = plain.to_vec();
+            all.extend(headers(generation).into_iter()
+                .map(|headers| MoveValueFact { headers, ..MoveValueFact::default() }));
+            all
+        };
+        let entries = |generation: &StorageGeneration| {
+            let backing = ByteValidationBacking {
+                generations: Default::default(),
+                fallback_roots: BorrowRoots::new(),
+                lifetime_roots: BorrowRoots::new(),
+                unknown: false,
+            };
+            let mut all = vec![MoveGenerationEntry {
+                historical_release_roots: roots(generation),
+                ..MoveGenerationEntry::default()
+            }];
+            all.extend([
+                ByteValidationBacking { generations: [generation.clone()].into(), ..backing.clone() },
+                ByteValidationBacking { fallback_roots: roots(generation), ..backing.clone() },
+                ByteValidationBacking { lifetime_roots: roots(generation), ..backing },
+            ].map(|backing| MoveGenerationEntry { byte_validation: Some(backing), ..Default::default() }));
+            all
+        };
+        let backings = |generation: &StorageGeneration| vec![MutableBackingFact { roots: roots(generation), unknown: false }];
+        let ended = |generation: &StorageGeneration| {
+            vec![roots(generation).into_iter().map(|root| (root, BorrowEnd::Consumed)).collect::<EndedRoots>()]
+        };
+        let sources = |generation: &StorageGeneration| vec![roots(generation)];
+        let prior = renames.apply(&current);
+        assert!(prior != current);
+        let stable = StorageGeneration::parameter_value(9, &[]);
+        macro_rules! table {
+            ($($field:ident).+, $key:expr, $values:expr) => {
+                for (before, after) in $values(&current).into_iter().zip($values(&prior)) {
+                    let mut state = BorrowState::default();
+                    state.$($field).+.insert($key, before);
+                    let same = state.clone();
+                    state.rename_generations(&elsewhere);
+                    assert!(state == same);
+                    assert!(state.$($field).+.shares(&same.$($field).+), "{} is copied", stringify!($($field).+));
+                    state.rename_generations(&renames);
+                    assert!(state.$($field).+.get(&$key) == Some(&after), "{} is left", stringify!($($field).+));
+                    assert!(state != same);
+                }
+            };
+        }
+        table!(sources, 1, sources);
+        table!(facts, 1, facts);
+        table!(headers, 1, headers);
+        table!(value_headers, 1, headers);
+        table!(pipeline_headers, 1, headers);
+        table!(mutable_backing, 1, backings);
+        table!(invalid, 1, ended);
+        table!(pipeline_sources, 1, sources);
+        table!(invalid_pipeline_sources, 1, ended);
+        table!(value_sources, 1, sources);
+        table!(invalid_value_sources, 1, ended);
+        table!(storage.contents.entries, stable.clone(), contents);
+        table!(storage.directory.entries, stable.clone(), entries);
+        // The key of an entry is a generation too.
+        let mut state = BorrowState::default();
+        state.storage.directory.entries.insert(current.clone(), MoveGenerationEntry::default());
+        state.storage.contents.entries.insert(current.clone(), MoveValueFact::default());
+        let same = state.clone();
+        state.rename_generations(&elsewhere);
+        assert!(state.storage.directory.entries.shares(&same.storage.directory.entries));
+        assert!(state.storage.contents.entries.shares(&same.storage.contents.entries));
+        state.rename_generations(&renames);
+        assert!(state.storage.directory.entries.keys().eq([&prior]));
+        assert!(state.storage.contents.entries.keys().eq([&prior]));
     }
 
     #[test]

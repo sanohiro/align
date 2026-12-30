@@ -19,6 +19,14 @@ impl<T> Clone for Shared<T> {
     }
 }
 
+#[cfg(test)]
+impl<T> Shared<T> {
+    /// Whether both are one table.
+    pub(super) fn shares(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 impl<T: Default> Default for Shared<T> {
     fn default() -> Self {
         Self(Arc::default())
@@ -55,6 +63,7 @@ pub(super) trait Table: Clone + Extend<(Self::Key, Self::Value)> {
     fn find(&self, key: &Self::Key) -> Option<&Self::Value>;
     fn take(&mut self, key: &Self::Key) -> Option<Self::Value>;
     fn retain_items(&mut self, kept: impl Fn(&Self::Key, &Self::Value) -> bool);
+    fn each_value(&mut self, change: impl FnMut(&mut Self::Value));
 }
 
 macro_rules! table {
@@ -77,6 +86,10 @@ macro_rules! table {
 
             fn retain_items(&mut self, kept: impl Fn(&K, &V) -> bool) {
                 self.retain(|key, value| kept(key, value));
+            }
+
+            fn each_value(&mut self, change: impl FnMut(&mut V)) {
+                self.values_mut().for_each(change);
             }
         }
     };
@@ -137,6 +150,13 @@ impl<T: Table> Shared<T> {
         any
     }
 
+    /// `change` every value if one of them `needs` it. For the others it must change nothing.
+    pub(super) fn change(&mut self, needs: impl Fn(&T::Value) -> bool, change: impl FnMut(&mut T::Value)) {
+        if self.items().any(|(_, value)| needs(value)) {
+            self.each_value(change);
+        }
+    }
+
     pub(super) fn remove(&mut self, key: &T::Key) -> Option<T::Value> {
         self.find(key)?;
         self.take(key)
@@ -146,10 +166,6 @@ impl<T: Table> Shared<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn same<T>(a: &Shared<T>, b: &Shared<T>) -> bool {
-        Arc::ptr_eq(&a.0, &b.0)
-    }
 
     /// All tables of up to three keys with two bits each.
     fn tables<T: Table<Key = u8, Value = u8> + Default>() -> Vec<Shared<T>> {
@@ -182,7 +198,7 @@ mod tests {
                 });
                 assert_eq!(*joined, plain);
                 assert_eq!(changed, plain != **a);
-                assert_eq!(same(&joined, a), !changed, "only a change ends the sharing");
+                assert_eq!(joined.shares(a), !changed, "only a change ends the sharing");
             }
         }
     }
@@ -203,14 +219,18 @@ mod tests {
             for key in 0..3 {
                 let mut copy = table.clone();
                 assert_eq!(copy.remove(&key), before.get(&key).copied());
-                assert_eq!(same(&copy, &table), !before.contains_key(&key));
+                assert_eq!(copy.shares(&table), !before.contains_key(&key));
                 assert!(!copy.contains_key(&key));
                 let mut copy = table.clone();
                 assert_eq!(copy.keep(|&other, _| other != key), before.contains_key(&key));
-                assert_eq!(same(&copy, &table), !before.contains_key(&key));
+                assert_eq!(copy.shares(&table), !before.contains_key(&key));
                 assert!(!copy.contains_key(&key));
                 let mut copy = table.clone();
-                assert!(!copy.replace(Vec::new()) && same(&copy, &table));
+                copy.change(|&value| value == key, |value| *value = if *value == key { 9 } else { *value });
+                assert_eq!(copy.shares(&table), before.values().all(|&value| value != key));
+                assert!(before.iter().all(|(at, &value)| copy[at] == if value == key { 9 } else { value }));
+                let mut copy = table.clone();
+                assert!(!copy.replace(Vec::new()) && copy.shares(&table));
                 assert!(copy.replace(vec![(key, 9)]) && copy.get(&key) == Some(&9));
                 assert_eq!(*table, before, "a change stays in its copy");
             }

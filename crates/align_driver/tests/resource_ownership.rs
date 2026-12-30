@@ -2180,6 +2180,12 @@ fn borrowed_resource_record_projection_keeps_ownership_and_provenance_rules() {
             "fn main() -> i32 { owner := pkg.db.open(); v: Option<PS> := Some(PS { owner: resource.borrow(owner), s: \"a\".clone() }); found := reference_of(v); sink(owner); return match found { Some(_) => 1, None => 0 } }\n",
             "while dependent resource/reference",
         ),
+        // Of several the first one declared is named, whatever order the analysis meets them in.
+        (
+            "owner-invalidation-of-many",
+            "fn main() -> i32 { owner := pkg.db.open(); v: Option<PS> := Some(PS { owner: resource.borrow(owner), s: \"a\".clone() }); a := reference_of(v); b := reference_of(v); c := reference_of(v); d := reference_of(v); e := reference_of(v); f := reference_of(v); g := reference_of(v); h := reference_of(v); sink(owner); return match a { Some(_) => 1, None => 0 } }\n",
+            "resource owner 'owner' while dependent resource/reference 'v' is live",
+        ),
         (
             "fixed-element-local-escape",
             "fn bad() -> resource_ref<pkg.db.conn> { owner := pkg.db.open(); held := Rows { rows: [PS { owner: resource.borrow(owner), s: \"a\".clone() }] }; return element_owner(held.rows[0]) }\nfn main() {}\n",
