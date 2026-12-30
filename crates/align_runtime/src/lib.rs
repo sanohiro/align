@@ -5477,7 +5477,7 @@ unsafe fn decode_union_value(p: &mut JsonParser, u: &JsonUnion, base: *mut u8) -
     let enum_tags = unsafe { core::slice::from_raw_parts(u.enum_tags, arms.len()) };
     let tag_val = *enum_tags.get(arm_idx as usize)?;
     let dst = unsafe { base.add(off) };
-    if unsafe { write_value(p, kind, width, d, dst) }.is_none() {
+    let Some(end) = (unsafe { write_value(p.src, p.pos, p.arena, kind, width, d, dst) }) else {
         // A partial record can contain scalar/text bytes even after its own buffers were freed.
         // Clean the selected descriptor, never the still-unpublished tag, then clear the entire
         // union so an enclosing cleanup cannot interpret those bytes as another arm's owner.
@@ -5486,7 +5486,8 @@ unsafe fn decode_union_value(p: &mut JsonParser, u: &JsonUnion, base: *mut u8) -
             core::ptr::write_bytes(base, 0, store);
         }
         return None;
-    }
+    };
+    p.pos = end.get();
     // Publish the enum tag (`i32` at offset 0) only after the complete payload is live.
     let tag_bytes = tag_val.to_le_bytes();
     unsafe { std::ptr::copy_nonoverlapping(tag_bytes.as_ptr(), base, 4) };
@@ -6050,17 +6051,96 @@ fn field_width(d: &JsonField, kind: i32) -> Option<i64> {
     }
 }
 
-/// Write one field's parsed value from `p` into `dst` (which addresses `width` writable bytes) per
-/// its `kind`/`width`/sign — the per-kind dispatch of [`json_decode_row`],
-/// [`decode_union_value`] and [`align_rt_json_decode_scalar`]. `dst` is the payload slot (the field
-/// itself for a required field, or the `Option`'s payload slot for an optional one). Returns `None`
-/// on a type mismatch / malformed value / null nested sub-table.
+/// Write one field's value, which starts at `pos` in `src`, into `dst` (which addresses `width`
+/// writable bytes) per its `kind`/`width`/sign, and give the place after it — the per-kind dispatch
+/// of [`json_decode_row`], [`decode_union_value`] and [`align_rt_json_decode_scalar`]. `dst` is the
+/// payload slot (the field itself for a required field, or the `Option`'s payload slot for an
+/// optional one). Returns `None` on a type mismatch / malformed value / null nested sub-table.
+/// The place is given and returned by value, so that it stays in a register from field to field.
 ///
 /// # Safety
 /// `dst` must be valid for `width` writable bytes; kind 4 requires a valid `d.sub`.
 #[inline]
-unsafe fn write_value(p: &mut JsonParser, kind: i32, width: i64, d: &JsonField, dst: *mut u8) -> Option<()> {
+unsafe fn write_value(
+    src: &[u8],
+    pos: usize,
+    arena: *mut Arena,
+    kind: i32,
+    width: i64,
+    d: &JsonField,
+    dst: *mut u8,
+) -> Option<core::num::NonZeroUsize> {
     let w = width as usize;
+    let mut p = JsonParser { src, pos, arena };
+    match kind {
+        4..=9 => {
+            // Another parser: this one is only read by functions which are part of this one.
+            let mut p = JsonParser { src, pos, arena };
+            unsafe { write_nested_value(&mut p, kind, w, d, dst)? };
+            return core::num::NonZeroUsize::new(p.pos);
+        }
+        1 => {
+            if w != 1 {
+                return None;
+            }
+            let v = p.boolean()?;
+            unsafe { *dst = v as u8 };
+        }
+        2 => {
+            if w != 4 && w != 8 {
+                return None;
+            }
+            // `bytes` is a local (stack) array from `to_le_bytes()`, `dst` a distinct heap/arena
+            // slot — they never alias, so a straight-line bulk copy is sound.
+            if w == 4 {
+                let bytes = p.number_f32()?.to_le_bytes();
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
+            } else {
+                let bytes = p.number()?.to_le_bytes();
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
+            }
+        }
+        3 => {
+            // Clean str values borrow the input; escaped selected values are arena materialized.
+            if w != 16 {
+                return None;
+            }
+            let s = p.string_value()?;
+            let ptr_bytes = (s.ptr as usize as u64).to_le_bytes();
+            let len_bytes = s.len.to_le_bytes();
+            unsafe {
+                std::ptr::copy_nonoverlapping(ptr_bytes.as_ptr(), dst, 8);
+                std::ptr::copy_nonoverlapping(len_bytes.as_ptr(), dst.add(8), 8);
+            }
+        }
+        _ => {
+            if w != 1 && w != 2 && w != 4 && w != 8 {
+                return None;
+            }
+            // An integer which the width and the sign of the field cannot hold is refused, never
+            // truncated.
+            let bytes = p.integer_field(w, (d.tag & 0x1_0000) != 0)?.to_le_bytes();
+            // Each width is a store of its own, not a call which copies as many bytes as `w` says.
+            unsafe {
+                match w {
+                    1 => core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, 1),
+                    2 => core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, 2),
+                    4 => core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, 4),
+                    _ => core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, 8),
+                }
+            }
+        }
+    }
+    core::num::NonZeroUsize::new(p.pos)
+}
+
+/// [`write_value`] for a value which has a parser of its own: a record, a union, an array and an
+/// owned string.
+///
+/// # Safety
+/// As for [`write_value`].
+#[inline(never)]
+unsafe fn write_nested_value(p: &mut JsonParser, kind: i32, w: usize, d: &JsonField, dst: *mut u8) -> Option<()> {
     match kind {
         // Nested struct: recurse into the sub-object at `dst`.
         4 => unsafe { decode_nested(p, d.sub, dst) },
@@ -6137,61 +6217,7 @@ unsafe fn write_value(p: &mut JsonParser, kind: i32, width: i64, d: &JsonField, 
             }
             Some(())
         }
-        1 => {
-            if w != 1 {
-                return None;
-            }
-            let v = p.boolean()?;
-            unsafe { *dst = v as u8 };
-            Some(())
-        }
-        2 => {
-            if w != 4 && w != 8 {
-                return None;
-            }
-            // `bytes` is a local (stack) array from `to_le_bytes()`, `dst` a distinct heap/arena
-            // slot — they never alias, so a straight-line bulk copy is sound.
-            if w == 4 {
-                let bytes = p.number_f32()?.to_le_bytes();
-                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
-            } else {
-                let bytes = p.number()?.to_le_bytes();
-                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
-            }
-            Some(())
-        }
-        3 => {
-            // Clean str values borrow the input; escaped selected values are arena materialized.
-            if w != 16 {
-                return None;
-            }
-            let s = p.string_value()?;
-            let ptr_bytes = (s.ptr as usize as u64).to_le_bytes();
-            let len_bytes = s.len.to_le_bytes();
-            unsafe {
-                std::ptr::copy_nonoverlapping(ptr_bytes.as_ptr(), dst, 8);
-                std::ptr::copy_nonoverlapping(len_bytes.as_ptr(), dst.add(8), 8);
-            }
-            Some(())
-        }
-        _ => {
-            if w != 1 && w != 2 && w != 4 && w != 8 {
-                return None;
-            }
-            // An integer which the width and the sign of the field cannot hold is refused, never
-            // truncated.
-            let bytes = p.integer_field(w, (d.tag & 0x1_0000) != 0)?.to_le_bytes();
-            // Each width is a store of its own, not a call which copies as many bytes as `w` says.
-            unsafe {
-                match w {
-                    1 => core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, 1),
-                    2 => core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, 2),
-                    4 => core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, 4),
-                    _ => core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, 8),
-                }
-            }
-            Some(())
-        }
+        _ => None,
     }
 }
 
@@ -6216,7 +6242,7 @@ unsafe fn parse_object(
     p.ws();
     let dst = AosDst { eptr: out, esz: out_size };
     let ctx = DecodeCtx { descs, dst: &dst, phf, phf_seed };
-    let mut scratch = RowScratch::new(descs.len(), MAX_SKIPPED_DEPTH, false);
+    let mut scratch = RowScratch::<0>::new(descs.len(), MAX_SKIPPED_DEPTH);
     let ok = unsafe { json_decode_row(p, &ctx, &mut scratch) };
     if ok.is_none() {
         unsafe { drop_decoded_owned(out, descs) };
@@ -6315,34 +6341,14 @@ struct DecodeCtx<'a, D: FieldDst> {
 /// How deep an unknown value may be nested, except directly in a row of a complete array text.
 const MAX_SKIPPED_DEPTH: usize = 128;
 
-/// A guess of the next key. The spelling of a key to skip is borrowed from the input, and only a
-/// lookup by the decoded name can establish that it is to be skipped.
+/// The text before a value of a row, from the end of the value before it to its own start: `{` or
+/// `,`, the key and `:`, with whatever whitespace. Where the next row has the same bytes, they mean
+/// the same key.
 #[derive(Clone, Copy)]
-enum LearnedKey<'a> {
-    Declared(usize),
-    Skipped(&'a [u8]),
-}
-
-impl LearnedKey<'_> {
-    /// Step over the key if it is spelled exactly as guessed.
-    #[inline]
-    fn take(&self, p: &mut JsonParser, descs: &[JsonField]) -> bool {
-        let raw = match *self {
-            LearnedKey::Declared(field) => {
-                let Some(d) = descs.get(field) else { return false };
-                unsafe { field_name(d) }
-            }
-            LearnedKey::Skipped(raw) => raw,
-        };
-        let Some((b'"', rest)) = p.src.get(p.pos..).and_then(|rest| rest.split_first()) else {
-            return false;
-        };
-        let found = rest.get(raw.len()) == Some(&b'"') && starts_with_name(rest, raw);
-        if found {
-            p.pos += raw.len() + 2;
-        }
-        found
-    }
+struct LearnedKey<'a> {
+    text: &'a [u8],
+    /// The declared field of the key, or `None` for a value to skip.
+    field: Option<usize>,
 }
 
 /// Whether `text` begins with `name`. A name of up to 32 bytes, as nearly every key is, is
@@ -6367,13 +6373,44 @@ fn starts_with_name(text: &[u8], name: &[u8]) -> bool {
     }
 }
 
+/// How many keys of a row are kept without storage of their own.
+const FEW_KEYS: usize = 8;
+
+/// The keys of the row before, by position: `FEW` of them here, more on the heap. An object which
+/// is no row of an array has no use for them, and `FEW` is zero.
+struct RowKeys<'a, const FEW: usize> {
+    few: [LearnedKey<'a>; FEW],
+    /// How many of `few` are keys, unless they are all in `many`.
+    len: usize,
+    many: Vec<LearnedKey<'a>>,
+}
+
+impl<'a, const FEW: usize> RowKeys<'a, FEW> {
+    #[inline(always)]
+    fn as_slice(&self) -> &[LearnedKey<'a>] {
+        if self.many.is_empty() { self.few.get(..self.len).unwrap_or_default() } else { &self.many }
+    }
+
+    /// Set the key at position `at`, which is behind those which are kept or one of them. Those
+    /// after it are not there until this row has them.
+    #[inline(never)]
+    fn set(&mut self, at: usize, key: LearnedKey<'a>) {
+        if self.many.is_empty() {
+            if let Some(slot) = self.few.get_mut(at) {
+                *slot = key;
+                self.len = at + 1;
+                return;
+            }
+            self.many.extend_from_slice(&self.few);
+        }
+        self.many.truncate(at);
+        self.many.push(key);
+    }
+}
+
 /// What the rows of one array share.
-struct RowScratch<'a> {
-    /// The keys of the row before, by position. Empty until a row has another key than the
-    /// declared fields in their order, which is the guess without it.
-    keys: Vec<LearnedKey<'a>>,
-    /// Whether there are rows to keep the keys for.
-    learn: bool,
+struct RowScratch<'a, const FEW: usize> {
+    keys: RowKeys<'a, FEW>,
     /// The open containers of an unknown value, empty between values.
     parents: Vec<u8>,
     /// How deep an unknown value may be nested.
@@ -6381,10 +6418,10 @@ struct RowScratch<'a> {
     seen: SeenSet,
 }
 
-impl RowScratch<'_> {
-    fn new(fields: usize, depth: usize, learn: bool) -> Self {
-        let seen = SeenSet::new(fields);
-        Self { keys: Vec::new(), learn, parents: Vec::new(), depth, seen }
+impl<const FEW: usize> RowScratch<'_, FEW> {
+    fn new(fields: usize, depth: usize) -> Self {
+        let keys = RowKeys { few: [LearnedKey { text: &[], field: None }; FEW], len: 0, many: Vec::new() };
+        Self { keys, parents: Vec::new(), depth, seen: SeenSet::new(fields) }
     }
 }
 
@@ -6394,9 +6431,9 @@ fn json_decode_rows<'a>(
     p: &mut JsonParser<'a>,
     fields: usize,
     depth: usize,
-    mut decode: impl FnMut(&mut JsonParser<'a>, usize, &mut RowScratch<'a>) -> Option<()>,
+    mut decode: impl FnMut(&mut JsonParser<'a>, usize, &mut RowScratch<'a, FEW_KEYS>) -> Option<()>,
 ) -> Option<usize> {
-    let mut scratch = RowScratch::new(fields, depth, true);
+    let mut scratch = RowScratch::new(fields, depth);
     let mut rows = 0;
     p.expect(b'[')?;
     p.ws();
@@ -6417,85 +6454,113 @@ fn json_decode_rows<'a>(
 }
 
 /// Decode the object at the cursor and leave the cursor after it. The rows of an array nearly
-/// always spell their keys alike and in one order, so `scratch` keeps those of the row before.
-/// Without such a row, the keys are expected in the order of the declared fields.
+/// always spell their keys alike and in one order, so `scratch` keeps those of the row before and
+/// the text of each is compared as a whole. Any other key, and that of an object which is no row,
+/// is read by its parts.
 ///
 /// # Safety
 /// `dst` must resolve to writable bytes for every field. After a failure the caller releases
 /// what has been written.
-unsafe fn json_decode_row<'a, D: FieldDst>(
+unsafe fn json_decode_row<'a, const FEW: usize, D: FieldDst>(
     p: &mut JsonParser<'a>,
     ctx: &DecodeCtx<D>,
-    scratch: &mut RowScratch<'a>,
+    scratch: &mut RowScratch<'a, FEW>,
 ) -> Option<()> {
-    p.expect(b'{')?;
-    p.ws();
-    let RowScratch { keys, learn, parents, depth, seen } = scratch;
-    seen.clear();
-    if p.peek() == Some(b'}') {
-        p.pos += 1;
-        return seen.all_required_seen(ctx.descs).then_some(());
-    }
+    let RowScratch { keys, parents, depth, seen } = scratch;
+    // The place in the text is a value of its own, which the parser gets back at the end.
+    let src = p.src;
+    let mut pos = p.pos;
     let mut at = 0;
     // The declared field after the last one found.
     let mut next = 0;
+    seen.clear();
+    if FEW > 0 {
+        let known = keys.as_slice();
+        for key in known {
+            if !starts_with_name(src.get(pos..)?, key.text) {
+                break;
+            }
+            pos = json_after_ws(src, pos + key.text.len());
+            pos = unsafe { json_decode_field(p, ctx, key.field, pos, parents, *depth)? };
+            at += 1;
+        }
+        // An earlier row had just these keys, each of them once and none missing.
+        if at > 0 && at == known.len() && let Some(end) = json_after(src, json_after_ws(src, pos), b'}') {
+            p.pos = end;
+            return Some(());
+        }
+        for field in known.iter().take(at).filter_map(|key| key.field) {
+            seen.mark(field);
+            next = field + 1;
+        }
+    }
     loop {
-        let key = match keys.get(at) {
-            Some(key) if key.take(p, ctx.descs) => *key,
-            _ => {
-                let mut key = LearnedKey::Declared(next);
-                let expected = at >= keys.len() && key.take(p, ctx.descs);
-                if !expected {
-                    let raw = p.string_body()?;
-                    key = match unsafe {
-                        find_field_token(ctx.descs, raw, ctx.phf, ctx.phf_seed)
-                    } {
-                        Some(field) => LearnedKey::Declared(field),
-                        None => LearnedKey::Skipped(raw),
-                    };
-                }
-                if let Some(slot) = keys.get_mut(at) {
-                    *slot = key;
-                } else if *learn && !(expected && keys.is_empty()) {
-                    // Without any kept key, the keys so far were the declared fields in order.
-                    keys.extend((keys.len()..at).map(LearnedKey::Declared));
-                    keys.push(key);
-                }
-                key
+        let start = pos;
+        pos = json_after_ws(src, pos);
+        if at > 0 && src.get(pos) == Some(&b'}') {
+            break;
+        }
+        pos = json_after_ws(src, json_after(src, pos, if at == 0 { b'{' } else { b',' })?);
+        if at == 0 && src.get(pos) == Some(&b'}') {
+            break;
+        }
+        // The keys are expected in the order of the declared fields.
+        let (field, end) = match ctx.descs.get(next).and_then(|d| json_after_key(src, pos, unsafe { field_name(d) })) {
+            Some(end) => (Some(next), end),
+            None => {
+                let (token, end) = json_string_span(src, pos)?;
+                (unsafe { find_field_token(ctx.descs, token.raw, ctx.phf, ctx.phf_seed) }, end)
             }
         };
-        p.ws();
-        p.expect(b':')?;
-        p.ws();
-        if let LearnedKey::Declared(field) = key {
+        if let Some(field) = field {
             if !seen.mark(field) {
                 return None; // duplicate field
             }
             next = field + 1;
-            let d = &ctx.descs[field];
-            let kind = (d.tag >> 8) & 0xff;
-            let width = field_width(d, kind)?;
-            let out = unsafe { ctx.dst.field_ptr(field, d, width)? };
-            // An optional field keeps its zeroed `None` for `null`.
-            if d.opt_tag < 0 || p.skip_null().is_none() {
-                unsafe { write_value(p, kind, width, d, out)? };
-                if d.opt_tag >= 0 {
-                    unsafe { *ctx.dst.byte_ptr(d.opt_tag, 1)? = 1 };
-                }
-            }
-        } else {
-            p.skip_nested(parents, *depth)?;
         }
+        pos = json_after_ws(src, json_after(src, json_after_ws(src, end), b':')?);
+        if FEW > 0 {
+            keys.set(at, LearnedKey { text: &src[start..pos], field });
+        }
+        pos = unsafe { json_decode_field(p, ctx, field, pos, parents, *depth)? };
         at += 1;
-        p.ws();
-        if p.peek() == Some(b',') {
-            p.pos += 1;
-            p.ws();
-        } else {
-            p.expect(b'}')?;
-            return seen.all_required_seen(ctx.descs).then_some(());
-        }
     }
+    p.pos = pos + 1;
+    seen.all_required_seen(ctx.descs).then_some(())
+}
+
+/// Decode the value at `pos` into the declared field `field`, or skip it if there is none, and
+/// give the place after it. The cursor of the parser is not used and left anywhere.
+///
+/// # Safety
+/// As for [`json_decode_row`].
+#[inline(always)]
+unsafe fn json_decode_field<D: FieldDst>(
+    p: &mut JsonParser,
+    ctx: &DecodeCtx<D>,
+    field: Option<usize>,
+    pos: usize,
+    parents: &mut Vec<u8>,
+    depth: usize,
+) -> Option<usize> {
+    let Some(field) = field else {
+        p.pos = pos;
+        p.skip_nested(parents, depth)?;
+        return Some(p.pos);
+    };
+    let d = ctx.descs.get(field)?;
+    let kind = (d.tag >> 8) & 0xff;
+    let width = field_width(d, kind)?;
+    let out = unsafe { ctx.dst.field_ptr(field, d, width)? };
+    // An optional field keeps its zeroed `None` for `null`.
+    if d.opt_tag >= 0 && p.src.get(pos..)?.starts_with(b"null") {
+        return Some(pos + 4);
+    }
+    let end = unsafe { write_value(p.src, pos, p.arena, kind, width, d, out)? };
+    if d.opt_tag >= 0 {
+        unsafe { *ctx.dst.byte_ptr(d.opt_tag, 1)? = 1 };
+    }
+    Some(end.get())
 }
 
 /// Parse the JSON array of objects in `input` into a freshly heap-allocated owned `array<Struct>`
@@ -6654,8 +6719,8 @@ pub unsafe extern "C" fn align_rt_json_scan_next(
     // A well-formed cursor is a non-negative byte offset we wrote on the previous step; clamp
     // defensively (negative / >usize on a 32-bit target → treat as exhausted at end-of-input).
     let start = usize::try_from(unsafe { *cursor }).unwrap_or(usize::MAX).min(src.len());
-    // On the first step (cursor == 0), validate UTF-8 once. String-token grammar is validated by
-    // string_body/skip_string while each row is decoded; scanner rows have no arena, so an escaped
+    // On the first step (cursor == 0), validate UTF-8 once. String-token grammar is validated where
+    // each token is read or skipped while a row is decoded; scanner rows have no arena, so an escaped
     // selected string returns the normal malformed-row status without hidden allocation.
     if start == 0 && !validate_utf8(src) {
         return 2;
@@ -6927,7 +6992,7 @@ pub unsafe extern "C" fn align_rt_json_decode_scalar(input: *const u8, input_len
     let width = (elem_tag & 0xff) as i64;
     let ed = JsonField { name_ptr: core::ptr::null(), name_len: 0, tag: elem_tag, offset: 0, sub: core::ptr::null(), opt_tag: -1 };
     let ok = (|| -> Option<()> {
-        unsafe { write_value(&mut p, kind, width, &ed, out)? };
+        p.pos = unsafe { write_value(p.src, p.pos, p.arena, kind, width, &ed, out)? }.get();
         p.ws();
         (p.pos == src.len()).then_some(())
     })();
@@ -8259,6 +8324,28 @@ unsafe fn find_field_token(descs: &[JsonField], raw: &[u8], phf: Option<&[i32]>,
     descs.iter().position(|d| json_string_equals(raw, unsafe { field_name(d) }))
 }
 
+/// The place after the whitespace at `pos`.
+#[inline(always)]
+fn json_after_ws(src: &[u8], mut pos: usize) -> usize {
+    while matches!(src.get(pos), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+        pos += 1;
+    }
+    pos
+}
+
+/// The place after the key at `pos` if it is `name`, spelled without an escape.
+#[inline(always)]
+fn json_after_key(src: &[u8], pos: usize, name: &[u8]) -> Option<usize> {
+    let rest = src.get(json_after(src, pos, b'"')?..)?;
+    (rest.get(name.len()) == Some(&b'"') && starts_with_name(rest, name)).then_some(pos + name.len() + 2)
+}
+
+/// The place after `byte`, which has to be at `pos`.
+#[inline(always)]
+fn json_after(src: &[u8], pos: usize, byte: u8) -> Option<usize> {
+    (src.get(pos) == Some(&byte)).then_some(pos + 1)
+}
+
 /// A minimal JSON scanner over a byte slice (just what `json.decode` needs: objects with
 /// integer / boolean values; strings only as keys).
 struct JsonParser<'a> {
@@ -8276,9 +8363,7 @@ impl<'a> JsonParser<'a> {
         self.src.get(self.pos).copied()
     }
     fn ws(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
-            self.pos += 1;
-        }
+        self.pos = json_after_ws(self.src, self.pos);
     }
     /// Whether only whitespace is left.
     fn at_end(&mut self) -> bool {
@@ -8299,11 +8384,6 @@ impl<'a> JsonParser<'a> {
         let (body, next) = json_string_span(self.src, self.pos)?;
         self.pos = next;
         Some(body)
-    }
-
-    /// Read and validate a JSON string body, returning the raw bytes between its quotes.
-    fn string_body(&mut self) -> Option<&'a [u8]> {
-        Some(self.string_token()?.raw)
     }
 
     /// Clean strings borrow the input. Escaped selected strings use the active arena.
@@ -36782,14 +36862,10 @@ mod tests {
             }
         }
         // A key is taken only where the quote closes it.
-        let fields = [JsonField { name_ptr: b"id".as_ptr(), name_len: 2, tag: 0x10008, offset: 0, sub: core::ptr::null(), opt_tag: -1 }];
         for (text, taken) in [("\"id\":1", true), ("\"idx\":1", false), ("\"i\":1", false), ("\"id", false), ("id\":1", false), ("\"iD\":1", false)] {
-            let mut p = JsonParser::new(text.as_bytes());
-            assert_eq!(LearnedKey::Declared(0).take(&mut p, &fields), taken, "{text}");
-            assert_eq!(p.pos, if taken { 4 } else { 0 }, "{text}");
-            let mut p = JsonParser::new(text.as_bytes());
-            assert_eq!(LearnedKey::Skipped(b"id").take(&mut p, &fields), taken, "{text}");
+            assert_eq!(json_after_key(text.as_bytes(), 0, b"id"), taken.then_some(4), "{text}");
         }
+        assert_eq!(json_after_key(b"\"id\"", 4, b"id"), None);
     }
 
     #[test]

@@ -1,5 +1,8 @@
 # Read an array of records in one pass
 
+**Current keys:** [plan 438](438-json-rows-by-whole-keys.md) compares the text between two values
+of a row as a whole.
+
 `json.decode` into `array<Record>` or `soa<Record>` read the text four times. It checked the
 UTF-8, walked the whole grammar to count the rows, recorded the places of `{ } [ ] :` with
 SIMD, and then found the fields of each row through those places. The third and fourth pass

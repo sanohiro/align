@@ -275,6 +275,7 @@ fn json_rows_do_not_depend_on_the_row_before() {
         r#"{"id:15}"#,
         r#"{"id":16,}"#,
         r#"{id:17}"#,
+        r#","id":18}"#,
     ];
     for soa in [false, true] {
         let alone = rows.map(|row| observe(format!("[{row}]").as_bytes(), soa));
@@ -500,6 +501,143 @@ fn json_keys_in_any_order_after_any_row() {
                 let array = format!("[{before},{text},{before} , {text}]");
                 assert_eq!(decode(&array, soa, false), want, "{array}");
             }
+        }
+    }
+}
+
+/// Rows which come from one another by small changes of their keys, of the blanks around them and of
+/// their number, on both sides of the keys which are kept without storage: an array gives for each
+/// row what the row gives alone, and is refused where one of them is.
+#[test]
+fn json_rows_with_small_changes_match_each_row_alone() {
+    const FIELDS: usize = 12;
+    const WIDTH: usize = 16 * FIELDS;
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut random = move |below: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        usize::try_from(seed % u64::try_from(below).unwrap_or(1)).unwrap_or(0)
+    };
+    // Names of the declared fields and, behind them, of others. The first two fields are required.
+    let names: Vec<String> = (0..FIELDS + 4).map(|i| ["k", "key_", "a_long_name_of_field_"][i % 3].to_string() + &i.to_string()).collect();
+    let descs: Vec<JsonField> = names
+        .iter()
+        .zip(0..)
+        .take(FIELDS)
+        .map(|(name, i)| JsonField {
+            name_ptr: name.as_ptr(),
+            name_len: i64::try_from(name.len()).unwrap_or(0),
+            offset: 16 * i,
+            opt_tag: if i < 2 { -1 } else { 16 * i + 8 },
+            ..fields()[0]
+        })
+        .collect();
+    let count = i64::try_from(FIELDS).unwrap_or(0);
+    let width = i64::try_from(WIDTH).unwrap_or(0);
+    let null = core::ptr::null();
+    let none = core::ptr::null_mut();
+    let alone = |text: &str| -> Option<[u8; WIDTH]> {
+        let mut row = [0_u8; WIDTH];
+        let len = i64::try_from(text.len()).expect("bounded fixture");
+        let status = unsafe { align_rt_json_decode(text.as_ptr(), len, descs.as_ptr(), count, row.as_mut_ptr(), width, null, 0, 0, none) };
+        (status == 0).then_some(row)
+    };
+    let blanks = ["", "", "", " ", "\n  ", "\t"];
+    let (mut accepted, mut refused, mut wide) = (0, 0, 0);
+    for round in 0..20_000 {
+        // The text before a key, the key, the text around its colon.
+        let mut keys: Vec<(usize, [&str; 4])> = (0..2 + random(FIELDS)).map(|key| (key, [""; 4])).collect();
+        let mut rows = Vec::new();
+        for _ in 0..1 + random(7) {
+            // Most rows are like the one before.
+            for _ in 0..[0, 0, 0, 1, 2][random(5)] {
+                let at = random(keys.len());
+                match random(8) {
+                    0 if keys[at].0 >= 2 => drop(keys.remove(at)),
+                    1 => keys.insert(at, (FIELDS + random(4), [""; 4])),
+                    2 => {
+                        // Also a second time, which is refused for a declared one.
+                        let key = if round % 4 == 0 { random(FIELDS) } else { FIELDS };
+                        keys.insert(at, (key, [""; 4]));
+                    }
+                    3 => {
+                        let other = random(keys.len());
+                        keys.swap(at, other);
+                    }
+                    4 => keys.truncate(keys.len().min(2 + random(FIELDS))),
+                    5 => {
+                        if let Some(key) = (2..FIELDS).find(|key| keys.iter().all(|have| have.0 != *key)) {
+                            keys.push((key, [""; 4]));
+                        }
+                    }
+                    _ => keys[at].1[random(4)] = blanks[random(blanks.len())],
+                }
+            }
+            wide += usize::from(keys.len() > 8);
+            let members: Vec<String> = keys
+                .iter()
+                .map(|&(key, [before, open, close, after])| {
+                    let value = match random(12) {
+                        0 if key >= 2 => "null".to_string(),
+                        1 if key >= FIELDS => "[{\"k0\":[]},\"}\"]".to_string(),
+                        _ => random(100_000).to_string(),
+                    };
+                    let name = if random(40) == 0 { names[key].replacen('k', "\\u006b", 1) } else { names[key].clone() };
+                    format!("{before}{open}\"{name}\"{close}:{after}{value}")
+                })
+                .collect();
+            rows.push(format!("{{{}{}}}", members.join(","), blanks[random(blanks.len())]));
+        }
+        let want: Option<Vec<u8>> = rows.iter().map(|row| alone(row)).collect::<Option<Vec<_>>>().map(|rows| rows.concat());
+        let text = format!("[{}]", rows.join(","));
+        let mut out = AlignStr { ptr: null.cast(), len: 0 };
+        let len = i64::try_from(text.len()).expect("bounded fixture");
+        let status = unsafe { align_rt_json_decode_struct_array(text.as_ptr(), len, descs.as_ptr(), count, width, &mut out, null, 0, 0, none) };
+        let got = (status == 0).then(|| {
+            let bytes = unsafe { safe_slice(out.ptr, out.len * width) }.to_vec();
+            unsafe { align_rt_free(out.ptr.cast_mut()) };
+            bytes
+        });
+        assert!(got == want, "{text}");
+        if want.is_some() { accepted += 1 } else { refused += 1 }
+    }
+    assert!(accepted > 10_000 && refused > 500 && wide > 10_000, "{accepted} {refused} {wide}");
+}
+
+/// After a row which leaves a key out, those behind it are not expected at their old positions: a
+/// row which has the last key twice is refused, whether the keys are kept on the stack or not.
+#[test]
+fn json_rows_forget_the_keys_behind_a_changed_one() {
+    let names: Vec<String> = (0..12).map(|i| format!("f{i}")).collect();
+    let descs: Vec<JsonField> = names
+        .iter()
+        .zip(0..)
+        .map(|(name, i)| JsonField {
+            name_ptr: name.as_ptr(),
+            name_len: i64::try_from(name.len()).unwrap_or(0),
+            offset: 16 * i,
+            opt_tag: 16 * i + 8,
+            ..fields()[0]
+        })
+        .collect();
+    let row = |keys: &[usize]| {
+        let members: Vec<String> = keys.iter().map(|key| format!("\"f{key}\":{key}")).collect();
+        format!("{{{}}}", members.join(","))
+    };
+    for last in 2..12 {
+        let all: Vec<usize> = (0..=last).collect();
+        let short: Vec<usize> = (0..=last).filter(|key| *key != last - 1).collect();
+        let twice = [&short[..], &[last]].concat();
+        for (third, status) in [(&all, 0), (&short, 0), (&twice, 1)] {
+            let text = format!("[{},{},{}]", row(&all), row(&short), row(third));
+            let mut out = AlignStr { ptr: core::ptr::null(), len: 0 };
+            let len = i64::try_from(text.len()).expect("bounded fixture");
+            let null = core::ptr::null();
+            let none = core::ptr::null_mut();
+            let got = unsafe { align_rt_json_decode_struct_array(text.as_ptr(), len, descs.as_ptr(), 12, 192, &mut out, null, 0, 0, none) };
+            assert_eq!(got, status, "{text}");
+            unsafe { align_rt_free(out.ptr.cast_mut()) };
         }
     }
 }
