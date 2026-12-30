@@ -43,7 +43,7 @@ pub mod print;
 pub mod producer;
 mod socket_observation;
 mod query_meta_layout;
-pub use query_meta_layout::QueryMetaTypes;
+pub use query_meta_layout::{QUERY_META_FIELDS, QueryMetaTypes};
 mod runtime_key;
 mod shared_exits;
 mod sort_reuse;

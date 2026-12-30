@@ -3,7 +3,8 @@
 use crate::Program;
 use align_sema::{IntTy, Scalar, Ty};
 
-const QUERY_META_FIELDS: [&str; 24] = [
+/// The fields of `pkg.db.QueryMeta` in their order.
+pub const QUERY_META_FIELDS: [&str; 24] = [
     "query_id",
     "driver",
     "driver_restriction",
