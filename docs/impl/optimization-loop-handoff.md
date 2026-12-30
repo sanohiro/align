@@ -220,7 +220,7 @@ them.
 | A vector for each drain of several tasks | `TgEntries::claim` | Unmeasured |
 | Records of kilobytes as LLVM values | `align_codegen_llvm`. `prompt_verifier_smoke` of align-llm | Their clears are done, plan 444. Of the 11 s which are left the SLP vectorizer, instruction combining and SROA take most in LLVM. Unmeasured which code causes it |
 | The cleanup of a `break` shared like that of an exit | `shared_exits.rs`, plan 443 | Unmeasured. The blocks go on to the end of the loop and not to a return |
-| Compile time | `validate_resource_rvalues` in `producer.rs`, `infer_return_provenance`, `EscapeCheck::solve_flow` | The first took 0.9 s of the 1.2 s which `emit-llvm` spent on one function of 22,000 blocks before plan 443. The others are the largest parts left in align-llm besides the replay below |
+| Compile time | `MoveCheck`, `EscapeCheck::solve_flow` in `align_sema` | A third and a sixth of `emit-llvm` of the main program of align-llm, half of it in the replay below. `MoveCheck` copies its whole state at each branch. Compare instructions and not times, plan 445 |
 
 This batch did not look at the areas below. The plans which did are in brackets. Read them
 before a survey: percent and form encoding (146, 155, 156, 167, 169, 177 to 179), UTF-8 (147,
@@ -308,7 +308,7 @@ certify" and no owner test covered.
 
 ## Measure
 
-The programs and scripts of plans 405 to 444 are in
+The programs and scripts of plans 405 to 445 are in
 `.git/align-measurements-405-440/` of the main worktree, with a `README.md`. They are
 not part of the repository, so another clone has to write its own from the tables of
 the plans. They read `env.sh` themselves. They work on the main worktree, or on another
@@ -559,3 +559,4 @@ The times of a row compare with the tree before it, in one session.
 | [442](442-arena-blocks-in-a-list.md) | The blocks of an arena are a list through themselves | a text of 300 bytes in an arena 61 to 44 ns, `json.doc` of a log event 117 to 62 ns |
 | [443](443-shared-exits.md) | Exits share the cleanup which they have in common | a build of align-llm with 116 exits in one function 46 to 26 s, of align-pipeline 20 to 16 s with 26 % less machine code |
 | [444](444-large-clears.md) | Large records are cleared as a block | a build of align-llm with ninety records of kilobytes 26 to 11 s with 34 % less machine code, its main program 9 % faster |
+| [445](445-questions-asked-once.md) | Two questions of the checks are not asked again and again | `emit-llvm` of large programs 9 to 13 % fewer instructions, of one with a function of 116 exits 65 % |

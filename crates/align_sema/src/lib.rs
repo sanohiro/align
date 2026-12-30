@@ -93443,6 +93443,43 @@ fn exit_branch(flag: bool) -> i64 {
         assert!(!d3.has_errors(), "a Copy-payload scrutinee is not moved by extraction");
     }
 
+    /// The direct children of each expression are the first ones which the walk of the whole body enters
+    /// below it, in that order, also through blocks, statements, arms, stages and parts of templates.
+    #[test]
+    fn direct_children_are_the_first_expressions_below() {
+        let (program, diagnostics) = check(
+            "P { a: i64, name: string }\nfn pair(a: i64, b: i64) -> i64 = a * b\nfn run(xs: slice<i64>, n: i64, p: P) -> Result<i64, Error> {\n  \
+             factor := if n > 3 { m := n + 1\n m * 2 } else { n }\n  mut ys := [1, 2, n]\n  ys[n - 1] = pair(n, factor)\n  \
+             total := xs.map(fn x { x * factor }).where(fn x { x > n }).sum()\n  \
+             mut i := 0\n  found := loop {\n    if i >= 3 { break i + total }\n    i = i + 1\n  }\n  \
+             arena {\n    text := template \"{p.name} has {found + 1} of {ys[0]}\"\n    print(text)\n  }\n  \
+             kept := Some(n + 2)\n  match kept {\n    Some(k) => { if k > 9 { return Err(Error.Code(4)) } }\n    None => {}\n  }\n  \
+             return Ok(p.a + found)\n}\nfn main() -> i32 = 0\n",
+        );
+        assert!(!diagnostics.has_errors(), "{:?}", diagnostics.iter().collect::<Vec<_>>());
+        let (mut below, mut open) = (HashMap::<*const Expr, Vec<*const Expr>>::default(), Vec::<&Expr>::new());
+        let (mut expressions, mut most) = (Vec::new(), 0);
+        for event in program.fns.iter().flat_map(|function| hir_depth::body_events(&function.body)) {
+            match event {
+                hir_depth::BodyEvent::ExprEnter(expression) => {
+                    if let Some(parent) = open.last() {
+                        below.entry(*parent).or_default().push(expression);
+                    }
+                    expressions.push(expression);
+                    open.push(expression);
+                }
+                hir_depth::BodyEvent::ExprExit { .. } => drop(open.pop()),
+                _ => {}
+            }
+        }
+        for expression in expressions {
+            let children: Vec<*const Expr> = direct_expr_children(expression).into_iter().map(std::ptr::from_ref).collect();
+            assert_eq!(children, below.remove(&std::ptr::from_ref(expression)).unwrap_or_default(), "{:?}", expression.span);
+            most = most.max(children.len());
+        }
+        assert_eq!(most, 4, "one has several children through its statements or parts");
+    }
+
     #[test]
     fn borrowed_sum_match_projects_move_payload_without_owning_it() {
         let accepted = [

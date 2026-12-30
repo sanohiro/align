@@ -321,6 +321,13 @@ struct ValidatedProducerGraph<'a> {
 }
 
 impl ValidatedProducerGraph<'_> {
+    /// Each of the many analyses of a function asks this.
+    fn has_bitset(&self) -> bool {
+        let function = self.function;
+        *self.access_cache.borrow_mut().has_bitset.get_or_insert_with(||
+            function.value_tys.contains(&Ty::Bitset) || function.slots.contains(&Ty::Bitset))
+    }
+
     /// The owned leaves of a type depend only on the immutable program.
     fn owned_leaf_paths(&self, ty: Ty) -> Option<XmlLeafPaths> {
         self.leaf_paths.borrow_mut().entry(ty)
@@ -2535,6 +2542,8 @@ fn xml_owning_buffer_ty(ty: Ty) -> bool {
 /// Conditional/invalid results answer exact roots only; they are never internal seeds.
 #[derive(Default)]
 struct XmlAccessCache {
+    /// Whether the function has a value or a slot which is a bitset.
+    has_bitset: Option<bool>,
     states: HashMap<XmlAccessNode, XmlProducerState>,
     /// Operands whose owned leaves are all final, present and readable. Their whole check
     /// holds in every later equation.
@@ -2578,7 +2587,7 @@ impl<'a> XmlAccessAnalyzer<'a> {
             reuses_results: false,
             #[cfg(test)]
             expands_whole_checks: false,
-            checks_packed_headers: graph.function.value_tys.contains(&Ty::Bitset) || graph.function.slots.contains(&Ty::Bitset),
+            checks_packed_headers: graph.has_bitset(),
             equations: HashMap::default(),
             whole_checks: HashMap::default(),
             scheduled: HashSet::default(),
