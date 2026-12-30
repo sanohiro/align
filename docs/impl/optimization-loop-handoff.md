@@ -119,8 +119,8 @@ df -h .
    there is no plan.
 6. **Close the iteration.** Go through the
    [cells which every plan closes](#cells-which-every-plan-closes), run the
-   self-review gates, the owning tests and the mutations, and commit explicit
-   paths in English. Then have one fresh independent reader inspect the commit
+   self-review gates and the owning tests, as far as [the rule on checks](#how-much-to-verify)
+   goes, and commit explicit paths in English. Then have one fresh independent reader inspect the commit
    without building. Fix all valid findings in one commit with a ledger of
    finding and fix, and retest the affected slice. The last commit of a plan also
    brings this file up to date, which is the memory of the loop: the state under
@@ -138,6 +138,25 @@ df -h .
 Each iteration ends locally. Only a separate owner instruction authorizes
 pushing, updating a pull request or merging. New plans have none. No release or Homebrew change is implied.
 
+### How much to verify
+
+Owner rule of 2026-12-31, in force for the whole loop. It goes before every other text on checks,
+here and in older plans.
+
+1. The whole suite (346 programs of the compiler, `scripts/run-suite-binaries.sh`) runs for a release
+   only: not after an improvement, and not after the fixes of a review.
+2. An improvement is checked by the tests which own the changed part, and no others. Select them by
+   name, so that they end within a few minutes. The fixes of a review are checked in the same way.
+3. If a change of the compiler needs its output compared, compare a sample of the consumer sources,
+   not all of them.
+4. No mutations as a rule. Only a change to memory safety or ownership may have them, at three places
+   at the most.
+5. One comparison of a benchmark before and after the change. A second one only if the difference is
+   small and not clear.
+6. One heavy build or test at a time. No other one beside it.
+
+Remove copies of the tree and look for processes which a check has left as soon as it is done.
+
 ### Cells which every plan closes
 
 The branch of plans 374 to 440 has 33 commits of fixes, nearly all after a review. A few
@@ -153,14 +172,14 @@ the review, not in it:
 | --- | --- | --- |
 | Other texts | Which plan, design document with its `ja` mirror, roadmap, ledger or comment names or describes what is gone? | `sweep.sh gone BASE`, then search for the words which describe the old way. An old plan keeps its history and gets a line "**Current ...:** plan N" at its head |
 | The plan itself | Does every rule, limit, count and time hold for the code as committed, after the last fix too? | Read the rule table beside the code. Take a table of times from one run of the final build |
-| Reach of the owners | Does a test run each branch, width, sign, length, place in a block, limit and refusal of the change? | `sweep.sh uncovered`, then the mutations |
-| Features | Does an owner need `alloc-count`? A run of `-p align_runtime` alone leaves it out | Run both. A test without the feature holds the values |
-| Other targets | Has each form for one architecture a counterpart or a stated reason, and a test beside the plain form? | The table below, and a Linux container |
+| Reach of the owners | Does a test run each branch, width, sign, length, place in a block, limit and refusal of the change? | Read the branches of the change beside its owner tests |
+| Features | Does an owner need `alloc-count`? A run of `-p align_runtime` alone leaves it out | Run that owner with the feature. A test without the feature holds the values |
+| Other targets | Has each form for one architecture a counterpart or a stated reason, and a test beside the plain form? | The table below. A Linux container with the owner tests by name, if the change has a form for one architecture |
 | The slowest input | What became slower: the smallest, the longest, quoted, escaped, signed, refused, the first of a kind? | A case in the set for each. The way which was left is the first candidate |
 | Readers of a shape | Which later pass or validator asks for the form of the code and not for its meaning: a block with one edge, a statement at the start of its block, two which follow each other? | Read what runs after the change. A program for each, in which exits, turns of a loop or two paths meet. Plan 443 refused valid programs with `std.shm`, and none of the 801 sources of the consumers has such a one |
 | Refusals and storage | In which order are errors and limits found, what is published, what is freed, what does a growth or a bounded builder do? | Owner tests which count allocations |
 | Shared helpers | Who else calls what was moved or changed? | `rg`, and compare the sets of all callers |
-| Programs | Does a compiler change keep every verdict, diagnostic and object of the consumers? | `check-per-unit` and `emit-obj` over their sources, before and after |
+| Programs | Does a compiler change keep verdicts, diagnostics and objects of the consumers? | If its output may change: `check-per-unit` or `emit-llvm` over a sample of their sources, before and after |
 
 Plans 374 to 440 were closed by these cells once more, over their complete diff. The lines
 which no test runs, about 170 of 6,650 in the runtime and 50 in the compiler, decide nothing:
@@ -285,31 +304,24 @@ Build with `scripts/cargo.sh build --release --locked -p align_runtime -p align_
 the released one. `alignc build main.align` writes `main` and has no `-o`. It refuses
 to link after an edit of the runtime until it is built again.
 
-For a change of the runtime, all of these. The three runs of its tests go one after the
-other, since they take ports from each other. Clippy may run beside them:
+Test what owns the change, selected by name, one command after the other:
 
 ```bash
-scripts/cargo.sh test --release --locked -p align_runtime --lib
-scripts/cargo.sh test --locked -p align_runtime --lib
-scripts/cargo.sh test --release --locked -p align_runtime --lib --features alloc-count  # 55 more tests
-CARGO_TARGET_DIR=target/clippy scripts/cargo.sh clippy --locked --workspace --lib --bins -- -D warnings
+scripts/cargo.sh test --locked -p align_runtime --lib -- json                 # `--features alloc-count` if an owner counts
+scripts/cargo.sh test --locked -p align_sema --lib -- borrow
+scripts/cargo.sh test --locked -p align_driver --test pkg_csv                 # the driver tests which own it
+CARGO_TARGET_DIR=target/clippy scripts/cargo.sh clippy --locked -p align_runtime --lib -- -D warnings
 scripts/lint-ratchet.sh
 ```
 
-Also the driver tests which own the change:
-
-```bash
-scripts/cargo.sh test --locked -p align_driver --test std_xml --test pkg_csv
-```
-
 `scripts/run-suite-binaries.sh` runs every test binary of the workspace, those of the runtime
-with `alloc-count`: 365 binaries, about 13 minutes here after the build. The nightly run does
+with `alloc-count`: 365 binaries, about 13 minutes here after the build. It is for a release. The nightly run does
 the same on x86-64 Linux. The gate of a pull request, `scripts/test-pr.sh`, has no test of the
 runtime and few of the driver, so a green pull request says nothing about them.
 
-For a change of the compiler also compare its verdicts over all consumer sources, with
-`consumers.sh` [below](#measure). This once found programs which `main` refused with "cannot
-certify" and no owner test covered.
+For a change of the compiler which may change its output, compare a sample of the consumer
+sources with `consumers.sh` [below](#measure). This once found programs which `main` refused with
+"cannot certify" and no owner test covered.
 
 ## Measure
 
@@ -324,7 +336,7 @@ the tools.
 ```bash
 $T/bench.sh build before xml csv json-records    # the tree before the edit
 $T/bench.sh build after xml csv json-records     # the tree after it
-$T/bench.sh compare xml 5 before after           # ns of each case, best of 5, alternating
+$T/bench.sh compare xml 5 before after           # once: ns of each case, best of 5, alternating
 $T/bench.sh profile xml w_svg                    # the hottest functions of one case
 ```
 
@@ -341,7 +353,7 @@ For a trial in the compiler:
 ```bash
 $T/consumers.sh keep before                                       # the compiler of the tree, before the edit
 $T/consumers.sh keep after                                        # and after it
-$T/consumers.sh verdicts before after                             # check-per-unit of every consumer source
+$T/consumers.sh verdicts before after 12                          # check-per-unit of every 12th consumer source
 $T/consumers.sh time ../align-llm/src/main.align 2 before after   # emit-obj of all units, user seconds, objects
 ```
 
@@ -357,23 +369,26 @@ $T/consumers.sh time ../align-llm/src/main.align 2 before after   # emit-obj of 
 
 ## Mutations
 
-Change one condition at a time and see whether a test finds it. This found more gaps
-in the owners than any other step.
+Not a step of the loop. Only for a change to memory safety or ownership, at three places at the
+most, see [the rule on checks](#how-much-to-verify). They change one condition at a time and show
+whether a test finds it. Write a list with those places only.
 
 ```bash
-$T/mutate.sh crate xml.rs $T/mutations/xml.py             # or block_search.rs or json_string.rs, 3 s each
-$T/mutate.sh tree WORKTREE csv.rs $T/mutations/csv.py csv # any other file of the runtime, 50 s each
+$T/mutate.sh crate xml.rs LIST                            # or block_search.rs or json_string.rs, 3 s each
+$T/mutate.sh tree WORKTREE csv.rs LIST csv                # any other file of the runtime, 50 s each
 ```
 
 The second form edits the file in a worktree of your own and puts it back. Make one
 with `git worktree add --detach WORKTREE HEAD`. It must have the change which is tested:
 commit first, or bring it over with `git diff HEAD -- crates | git -C WORKTREE apply`.
 A list is a Python file with `M = [(name, old text, new text), ...]` and `KNOWN`, the
-names which no test can find.
+names which no test can find. Remove the worktree afterwards.
 There are lists for `xml.rs`, `block_search.rs`, `csv.rs`, `json_number.rs`,
 `json_string.rs`, `float_text.rs` and `lib.rs`. Each old text must be in the file once.
 
 ## Sweep
+
+`gone` belongs to every plan. The others are for a question which reading does not answer.
 
 ```bash
 $T/sweep.sh gone BASE                                        # names lost since BASE which a text still uses
@@ -429,8 +444,7 @@ Its class and matrix are [above](#cells-which-every-plan-closes).
 
 A batch is published only when the owner asks for it. In this order:
 
-1. `scripts/run-suite-binaries.sh` on the last commit which changes code, and
-   `scripts/db-verify-local.sh` with Docker if `apps/db` or a `pkg_db_*` test has changed.
+1. `scripts/db-verify-local.sh` with Docker if `apps/db` or a `pkg_db_*` test has changed.
 2. A worktree of your own with a branch of its own at the last commit of all, also if that
    one changes documents only: `git worktree add -b NAME DIR HEAD`. The main worktree is
    seldom clean, because of files which are not of the loop. All steps below run in the new one.
@@ -446,13 +460,12 @@ A batch is published only when the owner asks for it. In this order:
    in a session of its own (see [Pitfalls](#pitfalls)).
 5. `git push -u origin NAME`, then `scripts/open-pr.sh --title TITLE --body-file FILE`,
    which opens a draft. `gh pr create` is not allowed.
-6. `gh workflow run nightly.yml --ref NAME`, unless `gh run list --workflow nightly.yml
-   --branch NAME` shows one for the last commit. This is the only run of the runtime and of
-   most driver tests on x86-64 before the merge.
+6. For a release only: `scripts/run-suite-binaries.sh` here, and `gh workflow run nightly.yml
+   --ref NAME` on x86-64, on the last commit.
 7. When a check asks for a repair, commit it and go through steps 4 and 5 again, there with
    `scripts/open-pr.sh --update NUMBER` in place of a new pull request. The attestation in
    its text names the last commit, so a push without this turns it red.
-8. When all checks and the nightly run have passed, mark it ready and merge it with a merge
+8. When all checks have passed, mark it ready and merge it with a merge
    commit.
 
 ## Defects found and not fixed
