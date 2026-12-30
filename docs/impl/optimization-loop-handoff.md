@@ -199,8 +199,8 @@ iteration, after a context rollover as well.
 
 **State: no condition holds.** After plan 445 two trials in a row were rejected (the parts of
 `BorrowState`, the integers of mixed lengths), so sources were read, which plan 446 links.
-That plan was kept and gained 41 to 48 % on its target, plan 447 10 to 31 %. The next candidate may be
-chosen from a profile.
+That plan was kept and gained 41 to 48 % on its target, plan 447 10 to 31 %. The next candidate may
+be chosen from a profile.
 
 ## Next candidates
 
@@ -330,8 +330,8 @@ The sets are `xml`, `csv`, `json-floats`, `json-integers`, `json-number-kinds`,
 `json-records`, `json-keys`, `json-small-docs`, `json-doc`, `json-doc-large`,
 `json-strings-doc`, `json-strings-decode`, `json-strings-random`,
 `json-strings-escapes`, `json-strings-one`, `arenas`, `exits`,
-`records`
-and `json-encode-integers`. A new case is a function and a
+`records`, `json-encode-integers`, `json-encode-random`, `empty-texts`
+and `clones`. A new case is a function and a
 line of `main` in the program of its set, and a word in `names`.
 
 For a trial in the compiler:

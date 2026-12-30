@@ -13145,7 +13145,7 @@ fn owned_str_copy(v: &[u8]) -> AlignStr {
         align_rt_alloc_size_fail();
     };
     let dst = align_rt_alloc(len);
-    unsafe { core::ptr::copy_nonoverlapping(v.as_ptr(), dst, n) };
+    unsafe { copy_whole_text(v.as_ptr(), dst, n) };
     AlignStr { ptr: dst, len }
 }
 
@@ -37168,7 +37168,7 @@ mod tests {
                 unsafe {
                     let header = align_rt_builder_init_stack(storage.0.as_mut_ptr(), core::ptr::null_mut(), 0, 256);
                     align_rt_builder_write(header, text.as_ptr(), size);
-                    for owned in [align_rt_str_clone(text.as_ptr(), size), align_rt_builder_into_string_stack(header)] {
+                    for owned in [align_rt_str_clone(text.as_ptr(), size), owned_str_copy(text), align_rt_builder_into_string_stack(header)] {
                         assert_eq!((owned.len, owned.ptr.is_null()), (size, len == 0));
                         assert_eq!(safe_slice(owned.ptr, owned.len), text, "{len}");
                         align_rt_free(owned.ptr.cast_mut());
