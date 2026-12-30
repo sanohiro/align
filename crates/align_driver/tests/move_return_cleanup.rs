@@ -804,3 +804,152 @@ fn main() -> i32 {
         "the monomorphized fresh destination must not receive a whole scratch value:\n{wrap}"
     );
 }
+
+/// Exits which share one cleanup: every way out of each function, with the result and the bytes
+/// which are still allocated once the result is dropped.
+const SHARED_EXITS_SOURCE: &str = r#"
+extern "C" fn align_rt_requested_live_reset()
+extern "C" fn align_rt_requested_live_bytes() -> i64
+
+Failure { Code(i64), Text(string) }
+Big { name: string, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64 }
+
+fn check(n: i64, bad: i64) -> Result<i64, Failure> {
+  if n == bad { return Err(Failure.Code(100 + n)) }
+  return Ok(n)
+}
+fn spelled(n: i64, bad: i64) -> Result<i64, Failure> {
+  if n == bad { return Err(Failure.Text("failure".clone())) }
+  return Ok(n)
+}
+fn take(s: string) -> i64 = s.len()
+
+fn small(bad: i64) -> Result<i64, Failure> {
+  a := "a".clone()
+  x := check(1, bad)?
+  b := "bb".clone()
+  y := spelled(2, bad)?
+  c := "ccc".clone()
+  z := check(3, bad)?
+  return Ok(x + y + z + a.len() + b.len() + c.len())
+}
+fn code(n: i64) -> i64 {
+  a := "a".clone()
+  if n == 1 { return 11 }
+  b := "bb".clone()
+  if n == 2 { return a.len() + 20 }
+  match a {
+    "z" => { return 1 }
+    _ => { if n == 3 { return b.len() + 30 } }
+  }
+  mut i := 0
+  loop {
+    c := "ccc".clone()
+    if i == n { return c.len() + 40 }
+    if i == 6 { break }
+    i = i + 1
+  }
+  return 50
+}
+fn moved(n: i64, bad: i64) -> Result<i64, Failure> {
+  a := "a".clone()
+  b := "bb".clone()
+  mut sum := 0
+  if n == 1 { sum = take(a) }
+  x := check(1, bad)?
+  if n == 2 { sum = take(b) }
+  y := spelled(2, bad)?
+  return Ok(sum + x + y)
+}
+fn text(bad: i64) -> Result<string, Failure> {
+  a := "a".clone()
+  _ := check(1, bad)?
+  b := "bb".clone()
+  _ := spelled(2, bad)?
+  c := "ccc".clone()
+  _ := check(3, bad)?
+  return Ok(b)
+}
+fn big(bad: i64) -> Result<Big, Failure> {
+  a := "a".clone()
+  x := check(1, bad)?
+  b := "bb".clone()
+  y := spelled(2, bad)?
+  c := "ccc".clone()
+  z := check(3, bad)?
+  return Ok(Big { name: b, a: x, b: y, c: z, d: 4, e: 5, f: 6, g: 7, h: a.len() + c.len() })
+}
+fn scopes(bad: i64) -> Result<i64, Failure> {
+  a := "a".clone()
+  arena outer {
+    kept := a.clone_in(outer)
+    x := check(1, bad)?
+    b := "bb".clone()
+    arena inner {
+      y := spelled(2, bad)?
+      copy := b.clone_in(inner)
+      z := check(3, bad)?
+      return Ok(x + y + z + kept.len() + copy.len())
+    }
+  }
+}
+
+fn failed(e: Failure) -> i64 = match e {
+  Code(n) => n
+  Text(s) => 200 + s.len()
+}
+fn number(r: Result<i64, Failure>) -> i64 = match r {
+  Ok(n) => n
+  Err(e) => failed(e)
+}
+fn length(r: Result<string, Failure>) -> i64 = match r {
+  Ok(s) => s.len()
+  Err(e) => failed(e)
+}
+fn total(r: Result<Big, Failure>) -> i64 = match r {
+  Ok(v) => v.name.len() + v.a + v.b + v.c + v.d + v.e + v.f + v.g + v.h
+  Err(e) => failed(e)
+}
+
+fn main() -> i32 {
+  unsafe { align_rt_requested_live_reset() }
+  mut n := 1
+  loop {
+    if n > 4 { break }
+    print(number(small(n)))
+    print(code(n))
+    print(number(moved(1, n)))
+    print(number(moved(2, n)))
+    print(number(moved(3, n)))
+    print(length(text(n)))
+    print(total(big(n)))
+    print(number(scopes(n)))
+    print(unsafe { align_rt_requested_live_bytes() })
+    n = n + 1
+  }
+  print(code(9))
+  print(unsafe { align_rt_requested_live_bytes() })
+  return 0
+}
+"#;
+
+#[test]
+fn exits_which_share_a_cleanup_keep_their_results_and_free_everything() {
+    if !backend_available() || !cc_available() {
+        return;
+    }
+    let out = build_and_run("move-return-shared-exits", SHARED_EXITS_SOURCE);
+    let expected = [
+        "101 11 101 101 101 101 101 101 0",
+        "207 21 207 207 207 207 207 207 0",
+        "103 32 4 5 3 103 103 103 0",
+        "12 43 4 5 3 2 34 9 0",
+        "50 0",
+    ];
+    assert_eq!(
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).split_whitespace().collect::<Vec<_>>().join(" ")),
+        (Some(0), expected.join(" ")),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

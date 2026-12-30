@@ -1,5 +1,8 @@
 # Large results at function exits
 
+**Current exits:** in [plan 443](443-shared-exits.md) the `Err`s of a function share one cleanup and
+one return. A large `Ok` keeps its own.
+
 A function with several `return`s of a large `Result` or `Option` paid for the
 whole payload at every exit, also for `Err`. Each exit stored one aggregate
 value into the caller's storage. LLVM merged these stores into one exit

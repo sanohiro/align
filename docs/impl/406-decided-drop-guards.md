@@ -1,5 +1,7 @@
 # Decided drop guards leave no blocks
 
+**Current exits:** [plan 443](443-shared-exits.md) shares the drops which are left between the exits.
+
 An early exit tests the drop flag of every owner in scope. `simplify_drop_state`
 decides most of those tests and turns each into a jump, but it left the load of the
 flag and a block holding only that load. With many owners and exits these blocks

@@ -196,10 +196,9 @@ whether a trial is worthwhile. Do not merely imitate the source. Measurement
 still decides what is kept. Check the four conditions at the end of every
 iteration, after a context rollover as well.
 
-**State: the second condition holds.** The sources were last read for plan 442 (bumpalo, protobuf
-and LLVM, linked there). Its last two variants were rejected after that reading. So take the area
-of the first candidate below which still holds, read the sources for that area, and decide only
-then what the next plan is. It carries the pinned links.
+**State: no condition holds.** The sources were last read for plan 443 (rustc and Clang, linked
+there), which was kept and gained 45 % on its target. The next candidate may be chosen from a
+profile.
 
 ## Next candidates
 
@@ -218,7 +217,9 @@ them.
 | A string which does not leave its function in the frame | MIR and `align_codegen_llvm` | About 13 ns for its allocation and release |
 | Adjacent implicit `Stmt::TgWait` and `Stmt::TgEnd` | Five places in `crates/align_mir/src/lib.rs` | `align_rt_tg_end` joins already. Keep `Rvalue::TgWaitResult`, fallibility, cleanup and panic order |
 | A vector for each drain of several tasks | `TgEntries::claim` | Unmeasured |
-| Compile time | `infer_return_provenance`, `EscapeCheck::solve_flow` | The largest parts left in align-llm besides the replay below |
+| Records of kilobytes as LLVM values | `align_codegen_llvm`. `prompt_verifier_smoke` of align-llm, whose `main` holds ninety records of up to 5,184 bytes | What is left of that build after plan 443, 20 s. Instruction selection takes more than half of it. Unmeasured which loads and stores of whole records cause it |
+| The cleanup of a `break` shared like that of an exit | `shared_exits.rs`, plan 443 | Unmeasured. The blocks go on to the end of the loop and not to a return |
+| Compile time | `validate_resource_rvalues` in `producer.rs`, `infer_return_provenance`, `EscapeCheck::solve_flow` | The first took 0.9 s of the 1.2 s which `emit-llvm` spent on one function of 22,000 blocks before plan 443. The others are the largest parts left in align-llm besides the replay below |
 
 This batch did not look at the areas below. The plans which did are in brackets. Read them
 before a survey: percent and form encoding (146, 155, 156, 167, 169, 177 to 179), UTF-8 (147,
@@ -306,7 +307,7 @@ certify" and no owner test covered.
 
 ## Measure
 
-The programs and scripts of plans 405 to 442 are in
+The programs and scripts of plans 405 to 443 are in
 `.git/align-measurements-405-440/` of the main worktree, with a `README.md`. They are
 not part of the repository, so another clone has to write its own from the tables of
 the plans. They read `env.sh` themselves. They work on the main worktree, or on another
@@ -324,8 +325,8 @@ $T/bench.sh profile xml w_svg                    # the hottest functions of one 
 The sets are `xml`, `csv`, `json-floats`, `json-integers`, `json-number-kinds`,
 `json-records`, `json-keys`, `json-small-docs`, `json-doc`, `json-doc-large`,
 `json-strings-doc`, `json-strings-decode`, `json-strings-random`,
-`json-strings-escapes`, `json-strings-one`, `arenas` and
-`json-encode-integers`. A new case is a function and a
+`json-strings-escapes`, `json-strings-one`, `arenas`, `exits`
+and `json-encode-integers`. A new case is a function and a
 line of `main` in the program of its set, and a word in `names`.
 
 For a trial in the compiler:
@@ -554,3 +555,4 @@ The times of a row compare with the tree before it, in one session.
 | [440](440-xml-by-the-document.md) | XML by the document and by blocks | walk of a 229 KB listing 1,858 to 459 µs |
 | [441](441-json-text-in-one-pass.md) | The text of a JSON string is written while its end is looked for | 25 lines of code 785 to 479 ns |
 | [442](442-arena-blocks-in-a-list.md) | The blocks of an arena are a list through themselves | a text of 300 bytes in an arena 61 to 44 ns, `json.doc` of a log event 117 to 62 ns |
+| [443](443-shared-exits.md) | Exits share the cleanup which they have in common | a build of align-llm with 116 exits in one function 46 to 26 s, of align-pipeline 20 to 16 s with 26 % less machine code |

@@ -45,6 +45,7 @@ mod socket_observation;
 mod query_meta_layout;
 pub use query_meta_layout::QueryMetaTypes;
 mod runtime_key;
+mod shared_exits;
 mod sort_reuse;
 mod source_shape;
 mod validate_hir;
@@ -4033,6 +4034,10 @@ fn lower_program_unchecked_with_plans(
     }
     for function in &mut fns {
         simplify_drop_state(function, &call_effects);
+        shared_exits::share(function, |ty| {
+            let (bytes, _) = align_sema::ty_abi_layout(ty, &program.structs, &program.tuples, &program.enums, &program.tagged_types);
+            bytes <= shared_exits::SMALL_RESULT
+        });
     }
     annotate_par_map_work(&mut fns);
     // User-declared `extern "C" link("name")` libraries come first (validated in sema); then the
@@ -5011,10 +5016,8 @@ fn derive_drop_state_effects(
     fns.iter().map(|function| function.name.clone()).zip(effects).collect()
 }
 
-/// A decided guard still loads its flag. Remove that load when nothing else reads it, and let every
-/// jump pass the guards which then only jump on. An early exit tests the flag of every owner in
-/// scope, so these blocks otherwise outnumber the useful ones in functions with many exits.
-fn skip_decided_guards(f: &mut Function, decided: &[Option<bool>]) {
+/// Which values a statement or terminator reads.
+fn read_values(f: &Function) -> Vec<bool> {
     use operand_inputs::OperandInputs;
 
     let mut used = vec![false; f.value_tys.len()];
@@ -5047,6 +5050,14 @@ fn skip_decided_guards(f: &mut Function, decided: &[Option<bool>]) {
             Term::Goto(_) | Term::Unreachable => {}
         }
     }
+    used
+}
+
+/// A decided guard still loads its flag. Remove that load when nothing else reads it, and let every
+/// jump pass the guards which then only jump on. An early exit tests the flag of every owner in
+/// scope, so these blocks otherwise outnumber the useful ones in functions with many exits.
+fn skip_decided_guards(f: &mut Function, decided: &[Option<bool>]) {
+    let used = read_values(f);
     for (block, _) in f.blocks.iter_mut().zip(decided).filter(|(_, decided)| decided.is_some()) {
         if let Some(Stmt::Let(value, Rvalue::Load(_))) = block.stmts.last()
             && used.get(*value as usize) == Some(&false)
@@ -5090,6 +5101,82 @@ fn skip_decided_guards(f: &mut Function, decided: &[Option<bool>]) {
             Term::Return(_) | Term::ReturnWithCleanup(_) | Term::Unreachable => {}
         }
     }
+}
+
+/// Do not leave discarded blocks in MIR: codegen intentionally lowers every block, and relying on a
+/// later LLVM unreachable-block cleanup is exactly what allowed handle-specific `free(null)` calls
+/// to remain.
+fn remove_unreachable_blocks(f: &mut Function) {
+    let mut reachable = vec![false; f.blocks.len()];
+    let mut pending = vec![f.entry];
+    while let Some(block_id) = pending.pop() {
+        if std::mem::replace(&mut reachable[block_id as usize], true) {
+            continue;
+        }
+        match f.blocks[block_id as usize].term {
+            Term::Goto(target) => pending.push(target),
+            Term::Branch(_, then_bb, else_bb) => {
+                pending.push(then_bb);
+                pending.push(else_bb);
+            }
+            Term::StrMatch { ref cases, otherwise, .. } => {
+                pending.extend(cases.iter().map(|(_, target)| *target));
+                pending.push(otherwise);
+            }
+            Term::Return(_) | Term::ReturnWithCleanup(_) | Term::Unreachable => {}
+        }
+    }
+    if reachable.iter().all(|value| *value) {
+        return;
+    }
+
+    let mut remap = vec![u32::MAX; f.blocks.len()];
+    let mut blocks = Vec::with_capacity(reachable.iter().filter(|value| **value).count());
+    for (old_id, mut block) in std::mem::take(&mut f.blocks).into_iter().enumerate() {
+        if !reachable[old_id] {
+            continue;
+        }
+        let new_id = blocks.len() as BlockId;
+        remap[old_id] = new_id;
+        block.id = new_id;
+        blocks.push(block);
+    }
+    for block in &mut blocks {
+        match &mut block.term {
+            Term::Goto(target) => *target = remap[*target as usize],
+            Term::Branch(_, then_bb, else_bb) => {
+                *then_bb = remap[*then_bb as usize];
+                *else_bb = remap[*else_bb as usize];
+            }
+            Term::StrMatch { cases, otherwise, .. } => {
+                for (_, target) in cases {
+                    if let Ok(index) = usize::try_from(*target)
+                        && let Some(mapped) = remap.get(index)
+                    {
+                        *target = *mapped;
+                    }
+                }
+                if let Ok(index) = usize::try_from(*otherwise)
+                    && let Some(mapped) = remap.get(index)
+                {
+                    *otherwise = *mapped;
+                }
+            }
+            Term::Return(_) | Term::ReturnWithCleanup(_) | Term::Unreachable => {}
+        }
+    }
+    f.entry = remap[f.entry as usize];
+    f.exceptional_edges.retain_mut(|edge| {
+        let Some(mapped) = remap.get(edge.block as usize).copied() else {
+            return false;
+        };
+        if mapped == u32::MAX {
+            return false;
+        }
+        edge.block = mapped;
+        true
+    });
+    f.blocks = blocks;
 }
 
 /// Remove conditional-drop edges whose path-local flag has one compile-time value on every
@@ -5368,80 +5455,7 @@ fn simplify_drop_state(
             .is_some_and(|block| matches!(block.term, Term::Branch(..)))
     });
 
-    // Do not leave the discarded destructor blocks in MIR: codegen intentionally lowers every
-    // block, and relying on a later LLVM unreachable-block cleanup is exactly what allowed
-    // handle-specific `free(null)` calls to remain.
-    let mut reachable = vec![false; f.blocks.len()];
-    let mut pending = vec![f.entry];
-    while let Some(block_id) = pending.pop() {
-        if std::mem::replace(&mut reachable[block_id as usize], true) {
-            continue;
-        }
-        match f.blocks[block_id as usize].term {
-            Term::Goto(target) => pending.push(target),
-            Term::Branch(_, then_bb, else_bb) => {
-                pending.push(then_bb);
-                pending.push(else_bb);
-            }
-            Term::StrMatch { ref cases, otherwise, .. } => {
-                pending.extend(cases.iter().map(|(_, target)| *target));
-                pending.push(otherwise);
-            }
-            Term::Return(_) | Term::ReturnWithCleanup(_) | Term::Unreachable => {}
-        }
-    }
-    if reachable.iter().all(|value| *value) {
-        remove_dead_move_outs(f);
-        return;
-    }
-
-    let mut remap = vec![u32::MAX; f.blocks.len()];
-    let mut blocks = Vec::with_capacity(reachable.iter().filter(|value| **value).count());
-    for (old_id, mut block) in std::mem::take(&mut f.blocks).into_iter().enumerate() {
-        if !reachable[old_id] {
-            continue;
-        }
-        let new_id = blocks.len() as BlockId;
-        remap[old_id] = new_id;
-        block.id = new_id;
-        blocks.push(block);
-    }
-    for block in &mut blocks {
-        match &mut block.term {
-            Term::Goto(target) => *target = remap[*target as usize],
-            Term::Branch(_, then_bb, else_bb) => {
-                *then_bb = remap[*then_bb as usize];
-                *else_bb = remap[*else_bb as usize];
-            }
-            Term::StrMatch { cases, otherwise, .. } => {
-                for (_, target) in cases {
-                    if let Ok(index) = usize::try_from(*target)
-                        && let Some(mapped) = remap.get(index)
-                    {
-                        *target = *mapped;
-                    }
-                }
-                if let Ok(index) = usize::try_from(*otherwise)
-                    && let Some(mapped) = remap.get(index)
-                {
-                    *otherwise = *mapped;
-                }
-            }
-            Term::Return(_) | Term::ReturnWithCleanup(_) | Term::Unreachable => {}
-        }
-    }
-    f.entry = remap[f.entry as usize];
-    f.exceptional_edges.retain_mut(|edge| {
-        let Some(mapped) = remap.get(edge.block as usize).copied() else {
-            return false;
-        };
-        if mapped == u32::MAX {
-            return false;
-        }
-        edge.block = mapped;
-        true
-    });
-    f.blocks = blocks;
+    remove_unreachable_blocks(f);
     remove_dead_move_outs(f);
 }
 
@@ -26321,12 +26335,140 @@ mod tests {
             }
             run.blocks.len()
         };
-        // Exit `n` drops `n + 1` owners and the last one all of them, in one block each. What is left
-        // is one block for each return, each body of an `if`, the code before each test, and the
-        // empty one which each `if` leaves to.
+        // The exits share one block for the drop of each owner and one return. What is left is the
+        // body of each `if`, the code before each test, and the empty block which each `if` leaves to.
         for owners in [2, 4, 8] {
-            let drops = owners * (owners + 1) / 2 + owners;
-            assert_eq!(blocks(owners), drops + (owners + 1) + 3 * owners);
+            assert_eq!(blocks(owners), owners + 1 + 3 * owners);
+        }
+    }
+
+    #[test]
+    fn exits_share_one_copy_of_equal_cleanup() {
+        const TYPES: &str = "Big { a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64 }\n\
+             fn check(n: i64) -> Result<i64, Error> = if n > 9 { Err(Error.Invalid) } else { Ok(n) }\n\
+             fn take(s: string) -> i64 = s.len()\n";
+        let owned = |after: &str| (0..4).map(|index| format!("  s{index} := \"a\".clone()\n{after}")).collect::<String>();
+        let checked = owned("  check(n)?\n");
+        // The drops, ends of arenas, returns and built errors of `run`.
+        let count = |result: &str, body: &str| {
+            let program = lower(&format!("{TYPES}fn run(n: i64) -> {result} {{\n{body}}}\nfn main() -> i32 = 0\n"));
+            let Some(run) = program.fns.iter().find(|function| function.name.as_str() == "run") else { panic!("run is not lowered") };
+            let statements = |wanted: fn(&Stmt) -> bool| run.blocks.iter().flat_map(|block| &block.stmts).filter(|statement| wanted(statement)).count();
+            let blocks = |wanted: fn(&Term) -> bool| run.blocks.iter().filter(|block| wanted(&block.term)).count();
+            [
+                statements(|statement| matches!(statement, Stmt::Drop(_))),
+                statements(|statement| matches!(statement, Stmt::ArenaEnd(_))),
+                blocks(|term| matches!(term, Term::Return(_) | Term::ReturnWithCleanup(_))),
+                statements(|statement| matches!(statement, Stmt::Let(_, Rvalue::ResultErr(_)))),
+            ]
+        };
+        // A small result goes through a slot, whether it is a value or an error.
+        assert_eq!(count("Result<i64, Error>", &format!("{checked}  return Ok(n)\n")), [4, 0, 1, 4]);
+        assert_eq!(count("i64", &format!("{}  return 0\n", owned("  if n == 7 { return n }\n"))), [4, 0, 1, 0]);
+        assert_eq!(count("()", &owned("  if n == 7 { return }\n")), [4, 0, 1, 0]);
+        // Of a large one only the error does. What is built in the storage of the caller stays apart.
+        let big = "Big { a: n, b: n, c: n, d: n, e: n, f: n, g: n, h: n }";
+        assert_eq!(count("Result<Big, Error>", &format!("{checked}  return Ok({big})\n")), [8, 0, 2, 1]);
+        // The owner which a success moves out has no drop there, so only the errors are alike.
+        assert_eq!(count("Result<string, Error>", &format!("{checked}  return Ok(s0)\n")), [7, 0, 2, 4]);
+        // A flag which not every path decides is tested once for all exits.
+        let maybe = format!("  s := \"a\".clone()\n  mut m := 0\n  if n == 1 {{ m = take(s) }}\n{checked}  return Ok(m)\n");
+        assert_eq!(count("Result<i64, Error>", &maybe), [5, 0, 1, 4]);
+        // The end of an arena belongs to the cleanup.
+        let arena = format!("  arena a {{\n{checked}    return Ok(n)\n  }}\n");
+        assert_eq!(count("Result<i64, Error>", &arena), [4, 1, 1, 4]);
+        // Exits which clean nothing up keep their returns, and so does a lone cleanup.
+        assert_eq!(count("i64", "  if n == 1 { return 2 }\n  return 0\n"), [0, 0, 2, 0]);
+        assert_eq!(count("i64", "  if n == 1 { return 2 }\n  s := \"a\".clone()\n  return 0\n"), [1, 0, 2, 0]);
+    }
+
+    /// What a function of the test below does: the slots it drops and the numbers it returns. A flag
+    /// is 0 or 1, an `Err` its error and 100, and a slot which nothing was stored in is -1.
+    fn walk(function: &Function, flags: [i64; 3]) -> (Vec<Slot>, Vec<i64>) {
+        let mut slots = vec![-1; function.slots.len()];
+        slots[..3].copy_from_slice(&flags);
+        let (mut values, mut dropped) = (vec![-1; function.value_tys.len()], Vec::new());
+        let read = |values: &[i64], operand: &Operand| match operand {
+            Operand::Value(value) => values[*value as usize],
+            Operand::Const(Const::Bool(flag)) => i64::from(*flag),
+            other => panic!("{other:?}"),
+        };
+        let mut block = &function.blocks[function.entry as usize];
+        for _ in 0..50 {
+            for statement in &block.stmts {
+                match statement {
+                    Stmt::Let(value, Rvalue::Load(slot)) => values[*value as usize] = slots[*slot as usize],
+                    Stmt::Let(value, Rvalue::ResultErr(error)) => values[*value as usize] = 100 + read(&values, error),
+                    Stmt::Store(slot, value) => slots[*slot as usize] = read(&values, value),
+                    Stmt::Drop(slot) => dropped.push(*slot),
+                    other => panic!("{other:?}"),
+                }
+            }
+            let next = match &block.term {
+                Term::Goto(next) => *next,
+                Term::Branch(condition, then_bb, else_bb) => if read(&values, condition) == 1 { *then_bb } else { *else_bb },
+                Term::Return(value) => return (dropped, value.iter().map(|value| read(&values, value)).collect()),
+                Term::ReturnWithCleanup(pair) => return (dropped, vec![read(&values, &pair.0), read(&values, &pair.1)]),
+                other => panic!("{other:?}"),
+            };
+            block = &function.blocks[next as usize];
+        }
+        (dropped, vec![-50])
+    }
+
+    #[test]
+    fn shared_exits_do_what_the_exits_did() {
+        let load = |value, slot| Stmt::Let(value, Rvalue::Load(slot));
+        let test = |value, live, dead| Term::Branch(Operand::Value(value), live, dead);
+        let back = |value| Term::Return(Some(Operand::Value(value)));
+        let with_bit = |value, bit| Term::ReturnWithCleanup(Box::new((Operand::Value(value), Operand::Value(bit))));
+        let set = |slot, flag| Stmt::Store(slot, Operand::Const(Const::Bool(flag)));
+        let err = |value, error| Stmt::Let(value, Rvalue::ResultErr(Operand::Value(error)));
+        // Slots 0 to 2 are flags and 3 and 4 have owners. Values 6 and 7 are large results. The two exits
+        // begin at blocks 1 and 4, as block 0 decides by the first flag.
+        let start = || (vec![load(0, 0), load(1, 1), load(2, 2)], test(0, 1, 4));
+        let exits = |first: [(Vec<Stmt>, Term); 3], second: [(Vec<Stmt>, Term); 3]| [start()].into_iter().chain(first).chain(second).collect::<Vec<_>>();
+        // An exit which tests a flag, drops, and returns.
+        let guarded = |at: BlockId, value, flag, returned| [(vec![load(value, flag)], test(value, at + 1, at + 2)), (vec![Stmt::Drop(3), set(1, false)], Term::Goto(at + 2)), (vec![], returned)];
+        let plain = |at: BlockId, stmts: Vec<Stmt>, returned| [(stmts, Term::Goto(at + 1)), (vec![Stmt::Drop(3)], Term::Goto(at + 2)), (vec![], returned)];
+        let nothing = || (vec![], Term::Unreachable);
+        // Each with the entry, and with the drops, blocks and slots there are afterwards.
+        let cases = [
+            ("a value each", 0, exits(guarded(1, 3, 1, back(0)), guarded(4, 4, 1, back(2))), [1, 6, 6]),
+            ("a cleanup bit each", 0, exits(guarded(1, 3, 1, with_bit(0, 1)), guarded(4, 4, 1, with_bit(2, 0))), [1, 6, 7]),
+            ("a large error each", 0, exits(plain(1, vec![err(6, 1)], back(6)), plain(4, vec![err(7, 2)], back(7))), [1, 5, 6]),
+            ("one large error", 0, exits(plain(1, vec![err(6, 1)], back(6)), plain(4, vec![], back(7))), [2, 7, 5]),
+            ("different flags", 0, exits(guarded(1, 3, 1, back(0)), guarded(4, 4, 2, back(0))), [1, 9, 6]),
+            ("the loaded flag is the result", 0, exits(guarded(1, 3, 1, back(3)), guarded(4, 4, 1, back(4))), [1, 9, 6]),
+            ("another value decides", 0, exits(
+                [(vec![load(3, 1)], test(1, 2, 3)), (vec![Stmt::Drop(3)], Term::Goto(3)), (vec![], back(0))],
+                [(vec![load(4, 1)], test(2, 5, 6)), (vec![Stmt::Drop(3)], Term::Goto(6)), (vec![], back(0))],
+            ), [1, 9, 6]),
+            ("the arms return apart", 0, exits(
+                [(vec![load(3, 1)], test(3, 2, 3)), (vec![Stmt::Drop(3)], back(1)), (vec![Stmt::Drop(4)], back(2))],
+                [(vec![load(4, 1)], test(4, 5, 6)), (vec![Stmt::Drop(3)], back(2)), (vec![Stmt::Drop(4)], back(1))],
+            ), [2, 9, 7]),
+            ("a flag which is set", 0, exits(plain(1, vec![set(1, true)], back(0)), plain(4, vec![set(1, false)], back(0))), [1, 5, 6]),
+            ("a jump back", 0, exits([(vec![Stmt::Drop(3)], Term::Goto(0)), nothing(), (vec![], back(1))], plain(4, vec![], back(2))), [2, 7, 5]),
+            ("the entry", 1, vec![(vec![Stmt::Drop(3)], Term::Goto(2)), (vec![Stmt::Drop(3)], Term::Goto(2)), (vec![], back(5)), (vec![], back(5))], [2, 4, 5]),
+        ];
+        for (case, entry, blocks, expected) in cases {
+            let mut function = lower("fn run() -> bool = true\nfn main() -> i32 = 0\n").fns.remove(0);
+            function.slots = vec![Ty::Bool, Ty::Bool, Ty::Bool, Ty::Str, Ty::Str];
+            function.slot_align = vec![None; 5];
+            function.value_tys = [vec![Ty::Bool; 6], vec![Ty::Str; 2]].concat();
+            function.entry = entry;
+            let block = |(id, (stmts, term)): (usize, (Vec<Stmt>, Term))| Block { id: id as BlockId, stmt_lines: vec![(7, 7); stmts.len()], stmts, term };
+            function.blocks = blocks.into_iter().enumerate().map(block).collect();
+            let before = function.clone();
+            shared_exits::share(&mut function, |ty| ty == Ty::Bool);
+            for flags in 0..8 {
+                let flags = [flags & 1, flags >> 1 & 1, flags >> 2];
+                assert_eq!(walk(&function, flags), walk(&before, flags), "{case}, {flags:?}");
+            }
+            assert!(function.blocks.iter().all(|block| block.stmt_lines.len() == block.stmts.len()), "{case}");
+            let drops = function.blocks.iter().flat_map(|block| &block.stmts).filter(|statement| matches!(statement, Stmt::Drop(_))).count();
+            assert_eq!([drops, function.blocks.len(), function.slots.len()], expected, "{case}");
         }
     }
 
