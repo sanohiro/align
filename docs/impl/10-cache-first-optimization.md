@@ -577,18 +577,16 @@ whole-program compilations fit — past the largest owner suite (44 distinct pro
 of a long-lived embedder's lifetime.
 
 `align_driver::memo` exposes `enabled`/`set_enabled`, `budget`/`set_budget`, `stats`, and `clear`.
-The memo is ON by default; `set_enabled(false)` lets the owner tests compare a replay against the
-uncached pipeline, and `set_budget` lets them drive the refusal path. Each stage's counters are a
-`hits` / `misses` pair where a MISS is a LOOKUP that found nothing; a stage the memo declines
+The memo is ON by default for the library; `set_enabled(false)` lets the owner tests compare a replay
+against the uncached pipeline, and `set_budget` lets them drive the refusal path. Each stage's counters
+are a `hits` / `misses` pair where a MISS is a LOOKUP that found nothing; a stage the memo declines
 outright (off, located, non-canonical file ids) performs no lookup and is counted in neither.
 
-`alignc` deliberately keeps the same default rather than opting out. A one-shot CLI build never
-hits, so it pays only the key hashes and the store-side copies. Measured on a cold
-`alignc build --no-rt-lto` of the eight-module `pkg.db` package plus a `main` (`ALIGNC_CACHE=off`,
-six runs each, debug compiler): 11.353 s median with the memo off, 11.326 s with it on — a
-difference smaller than the ±0.1 s run-to-run spread, so the overhead is under 0.5% and not
-separable from noise. One default keeps the CLI and the library on the same code path, which is what
-makes the on/off owner comparison meaningful for both.
+`alignc` turns the memo off unless it watches ([plan 457](457-no-memo-in-one-build.md)). No verb hits
+it otherwise, while the keys and the retained copies took 2.2 % of the instructions of a build of
+align-llm from nothing and nearly half of its peak memory. `alignc db` keeps the default. The REPL and
+`--watch` compile again in one process and keep the memo. The on/off owner comparison holds both forms
+to the same output.
 
 Only the object bytes are handed out behind an `Arc`. A checked HIR carries `Cell<FnEffect>` and is
 neither `Sync` nor safely shared, and a deep clone is what makes a hit indistinguishable from a miss:

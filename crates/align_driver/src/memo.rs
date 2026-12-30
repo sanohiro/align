@@ -69,10 +69,10 @@ const DEFAULT_BUDGET_BYTES: u64 = 768 * 1024 * 1024;
 /// The retention budget in estimated bytes. Configuration, not content: [`clear`] does not reset it.
 static BUDGET_BYTES: AtomicU64 = AtomicU64::new(DEFAULT_BUDGET_BYTES);
 
-/// Whether the memo is active. On by default: every in-process consumer that compiles the same
-/// input twice benefits, and a consumer that never repeats pays only one structural hash per
-/// object. [`set_enabled`] exists so a test can prove that the memo is unobservable by running the
-/// same build with it off.
+/// Whether the memo is active. On by default for the library, whose consumers compile the same input
+/// twice. A process that compiles once turns it off with [`set_enabled`], as `alignc` does: the keys
+/// render every unit's HIR and MIR, and the copies double the peak memory. Tests use the same switch
+/// to prove that the memo is unobservable.
 static ENABLED: AtomicBool = AtomicBool::new(true);
 
 /// One memoized per-unit frontend result: everything `walk_per_unit` publishes for a clean,

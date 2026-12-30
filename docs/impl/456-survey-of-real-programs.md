@@ -34,6 +34,10 @@ python3 $T/apps.py profile VERSION WORKLOAD
 | 400 changes of a scene | 1,692 | 690 | SQLite, writing to disk, sending the state; checking UTF-8 5 %, reading JSON 3 % |
 | 1.6 GB of a download | 663 | 510 | `read` and `writev` |
 
+The times of this computer vary with its state. The same version `c455` took 11.7 s and CPU 43 s for align-llm from
+nothing, and 1,067 ms for the states of the server, some hours after these tables. So a later version is compared
+with `c455` in the same run, in turn, and never with the numbers here. Shares and instructions hold.
+
 A server works on requests of one client after the other here. Its waiting is not in the CPU time.
 
 ### Builds
@@ -64,7 +68,7 @@ trial the row gets its result, and the order is looked at again.
 
 | | Candidate | Where it acts, share | Expected gain | Work, danger | Ceiling |
 | ---: | --- | --- | --- | --- | --- |
-| 1 | [No memo in one build of the command line](#1-no-memo-in-one-build-of-the-command-line) | Every build | Measured: 2.2 % of all instructions, peak memory 554 to 299 MB | Small, very low | done |
+| 1 | [No memo in one build of the command line](#1-no-memo-in-one-build-of-the-command-line) | Every build | **Kept**, [plan 457](457-no-memo-in-one-build.md): 2.2 % of all instructions, peak memory 544 to 336 MB | | |
 | 2 | [Trims in place and only where needed](#2-trims-in-place-and-only-where-needed) | 25 % of `--index` | 12 to 17 % of `--index` | Small, low | Bodies in `str_prims.rs`, then `--index` |
 | 3 | [No names of values in LLVM](#3-no-names-of-values-in-llvm) | Every build | Measured: 1.6 % of all instructions, same bytes | Small, low | done |
 | 4 | [One look at 64 bytes in a search for one byte](#4-one-look-at-64-bytes-in-a-search-for-one-byte) | 48 % of `--index` | 10 to 15 % of `--index` | Small to medium, medium | First sketch: ends of lines 14 % less, short texts up to 16 % more |

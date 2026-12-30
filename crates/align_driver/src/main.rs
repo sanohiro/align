@@ -152,6 +152,9 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // Only a watched build compiles the same input again in this process. Keys and copies of
+    // everything else would be made for nobody.
+    align_driver::memo::set_enabled(watch);
     // Pull the `--target-cpu` flag out before positional parsing (so it may sit anywhere up to the
     // program's own args, and `run` does not forward it to the built program).
     let (target, args) = match parse_target(&args) {
