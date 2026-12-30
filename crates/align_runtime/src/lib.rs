@@ -3378,11 +3378,11 @@ impl BuilderBuf {
 
     /// Append `text` between two pieces whose lengths the compiler knows, in one reservation.
     #[inline]
-    fn append_framed<const A: usize, const B: usize>(&mut self, before: [u8; A], text: &[u8], after: [u8; B], slack: usize) {
+    fn append_framed<const A: usize, const B: usize>(&mut self, before: [u8; A], text: &[u8], after: [u8; B]) {
         let Some(total) = text.len().checked_add(A + B) else {
             panic_abort("builder allocation too large");
         };
-        if !self.reserve_with_slack(total, slack) {
+        if !self.reserve(total) {
             return;
         }
         // SAFETY: `total` bytes are free after `len`, and `text` lies outside the builder.
@@ -3800,7 +3800,7 @@ unsafe fn json_encode_object<const N: usize>(b: &mut Builder, base: *const u8, d
         let key = JsonKey { open, name: unsafe { field_name(d) } };
         open = *b",\"";
         if d.offset < 0 {
-            b.buf.append_framed(key.open, key.name, *b"\":null", 0); // defensive: a mis-built descriptor
+            b.buf.append_framed(key.open, key.name, *b"\":null"); // defensive: a mis-built descriptor
             continue;
         }
         let fp = unsafe { base.add(d.offset as usize) };
@@ -3809,7 +3809,7 @@ unsafe fn json_encode_object<const N: usize>(b: &mut Builder, base: *const u8, d
             JSON_ENCODER_VALUE_READS.with(|reads| reads.set(reads.get() + 1));
             write_json_string_after(&mut b.buf, Some(key), unsafe { json_text_at(fp) });
         } else if !(kind <= 1 && unsafe { json_push_short_field(&mut b.buf, key, fp, d.tag, kind) }) {
-            b.buf.append_framed(key.open, key.name, *b"\":", 0);
+            b.buf.append_framed(key.open, key.name, *b"\":");
             unsafe { json_encode_value(b, fp, d, kind) };
         }
     }
@@ -4714,7 +4714,7 @@ fn write_json_string_after(buf: &mut BuilderBuf, key: Option<JsonKey>, bytes: &[
             return;
         }
         if let Some(key) = key {
-            buf.append_framed(key.open, key.name, *b"\":\"", 0);
+            buf.append_framed(key.open, key.name, *b"\":\"");
         } else {
             buf.push(b'"');
         }
@@ -35869,6 +35869,7 @@ mod tests {
             float: f64,
             unsigned: u64,
             signed: i64,
+            word: i32,
             byte: u8,
             tiny: i8,
             yes: u8,
@@ -35894,6 +35895,8 @@ mod tests {
             field("unsigned", 8, offset_of!(Record, unsigned)),
             field("text", (3 << 8) | 16, offset_of!(Record, text)),
             field(long, SIGNED | 8, offset_of!(Record, signed)),
+            field("w", SIGNED | 4, offset_of!(Record, word)),
+            field("w_unsigned", 4, offset_of!(Record, word)),
             field("b", 1, offset_of!(Record, byte)),
             field("yes", (1 << 8) | 1, offset_of!(Record, yes)),
             JsonField { opt_tag: offset_of!(Record, some) as i64, ..field("option", SIGNED | 1, offset_of!(Record, tiny)) },
@@ -35911,7 +35914,7 @@ mod tests {
                 text: AlignStr { ptr: texts[at % 5].as_ptr(), len: texts[at % 5].len() as i64 },
                 inner: [at as i16 - 9, i16::MIN], float: at as f64 + 0.5,
                 unsigned: numbers[at % 6].0, signed: numbers[at % 6].1,
-                byte: at as u8 * 8, tiny: 3 - at as i8, yes: at as u8 % 2, some: at as u8 / 2 % 2,
+                word: [-1, 1, i32::MIN, i32::MAX][at % 4], byte: at as u8 * 8, tiny: 3 - at as i8, yes: at as u8 % 2, some: at as u8 / 2 % 2,
             })
             .collect();
         let object = |at: usize| {
@@ -35919,8 +35922,8 @@ mod tests {
             let text = String::from_utf8(json_encode_reference(texts[at % 5].as_bytes())).unwrap();
             let option = if r.some == 0 { String::new() } else { format!(",\"option\":{}", r.tiny) };
             format!(
-                "{{\"unsigned\":{},\"text\":{text},\"{long}\":{},\"b\":{},\"yes\":{}{option},\"owned_text\":{text},\"float\":{:?},\"inner\":{{\"x\":{},\"y\":-32768}},\"empty\":{{}},\"wrong\":null}}",
-                r.unsigned, r.signed, r.byte, r.yes == 1, r.float, r.inner[0],
+                "{{\"unsigned\":{},\"text\":{text},\"{long}\":{},\"w\":{},\"w_unsigned\":{},\"b\":{},\"yes\":{}{option},\"owned_text\":{text},\"float\":{:?},\"inner\":{{\"x\":{},\"y\":-32768}},\"empty\":{{}},\"wrong\":null}}",
+                r.unsigned, r.signed, r.word, r.word.cast_unsigned(), r.byte, r.yes == 1, r.float, r.inner[0],
             )
         };
         let size = size_of::<Record>();
@@ -58994,6 +58997,32 @@ mod r63_tests {
             unsafe { align_rt_json_encode_scalar_array(&mut b, values.as_ptr().cast(), 1_000_000, (2 << 8) | 4) };
             let reads = JSON_ENCODER_VALUE_READS.with(core::cell::Cell::get);
             assert_eq!(reads, if failed { 0 } else { values.len() });
+        }
+    }
+
+    #[test]
+    fn a_failed_encoder_reads_no_field_of_a_record() {
+        #[repr(C)]
+        struct Record { text: AlignStr, float: f64, number: i64, yes: u8 }
+        let field = |name: &'static [u8; 1], tag, offset: usize| JsonField {
+            name_ptr: name.as_ptr(), name_len: 1, tag, offset: offset as i64, sub: core::ptr::null(), opt_tag: -1,
+        };
+        let fields = [
+            field(b"a", (1 << 16) | 8, core::mem::offset_of!(Record, number)),
+            field(b"b", (2 << 8) | 8, core::mem::offset_of!(Record, float)),
+            field(b"c", (1 << 8) | 1, core::mem::offset_of!(Record, yes)),
+            field(b"d", (3 << 8) | 16, core::mem::offset_of!(Record, text)),
+        ];
+        // The float of the second of three records fails, or nothing does, or it has failed before.
+        for (float, before, expected) in [(f64::NAN, false, 6), (0.5, false, 12), (0.5, true, 0)] {
+            let records = [0.5, float, 0.5].map(|float| Record {
+                text: AlignStr { ptr: b"text".as_ptr(), len: 4 }, float, number: -1, yes: 1,
+            });
+            let mut b = Builder { buf: BuilderBuf::new(1000), arena: core::ptr::null_mut() };
+            b.buf.encode_failed = before;
+            JSON_ENCODER_VALUE_READS.with(|reads| reads.set(0));
+            unsafe { json_encode_objects(&mut b, records.as_ptr().cast(), 3, &fields, size_of::<Record>()) };
+            assert_eq!(JSON_ENCODER_VALUE_READS.with(core::cell::Cell::get), expected);
         }
     }
 
