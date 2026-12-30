@@ -639,7 +639,7 @@ fn cli_build_capability_union_needs_libz_only() {
 
 // ---- 9. --rt-lto multi-file ----------------------------------------------------------------------
 
-const HOT_UNIT: &str = "module hot\nfn is_hello(x: str) -> bool = x == \"hello\"\npub fn eq_count(s: slice<str>) -> i64 = s.where(is_hello).count()\n";
+const HOT_UNIT: &str = "module hot\nfn is_hello(x: str) -> bool = x == \"hello, dear reader\"\npub fn eq_count(s: slice<str>) -> i64 = s.where(is_hello).count()\n";
 const HOT_MAIN: &str = "module main\nimport hot\nfn main() {}\n";
 
 #[test]

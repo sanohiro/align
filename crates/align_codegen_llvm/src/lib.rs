@@ -25835,7 +25835,73 @@ impl<'c, 'a> FnGen<'c, 'a> {
         }
     }
 
-    /// `str == str` / `str != str` via the runtime `align_rt_str_eq`.
+    /// Whether two texts are equal. A literal of up to [`STR_EQUAL_INLINE`] bytes is compared here:
+    /// first the length, then one or two words which may overlap. All others go to the runtime.
+    fn str_equal(
+        &mut self,
+        (pa, la): (PointerValue<'c>, IntValue<'c>),
+        (pb, lb): (PointerValue<'c>, IntValue<'c>),
+    ) -> Result<IntValue<'c>, CodegenError> {
+        const STR_EQUAL_INLINE: u64 = 16;
+        let known = |len: IntValue<'c>| len.get_zero_extended_constant().filter(|&len| len <= STR_EQUAL_INLINE);
+        let Some(len) = known(lb).or_else(|| known(la)) else {
+            let equal = self
+                .builder
+                .build_call(self.runtime(RuntimeKey::StrEq), &[pa.into(), la.into(), pb.into(), lb.into()], "streq")
+                .map_err(|e| self.err(e))?
+                .try_as_basic_value()
+                .basic()
+                .ok_or_else(|| self.err("str_eq returned no value"))?
+                .into_int_value();
+            // Not zero: equal.
+            return self
+                .builder
+                .build_int_compare(IntPredicate::NE, equal, self.ctx.i32_type().const_zero(), "eq")
+                .map_err(|e| self.err(e));
+        };
+        let same_length = self.builder.build_int_compare(IntPredicate::EQ, la, lb, "eq.length").map_err(|e| self.err(e))?;
+        if len == 0 {
+            return Ok(same_length);
+        }
+        let start = self.builder.get_insert_block().ok_or_else(|| self.err("no block for a comparison of texts"))?;
+        let bytes = self.ctx.append_basic_block(self.func, "eq.bytes");
+        let done = self.ctx.append_basic_block(self.func, "eq.done");
+        self.builder.build_conditional_branch(same_length, bytes, done).map_err(|e| self.err(e))?;
+        self.builder.position_at_end(bytes);
+        // The greatest word which is not longer than the text, at its beginning and at its end.
+        let (word, ty) = match len {
+            1 => (1, self.ctx.i8_type()),
+            2..=3 => (2, self.ctx.i16_type()),
+            4..=7 => (4, self.ctx.i32_type()),
+            _ => (8, self.ctx.i64_type()),
+        };
+        let mut differs: Option<IntValue<'c>> = None;
+        for at in [Some(0), Some(len - word).filter(|&at| at > 0)].into_iter().flatten() {
+            let mut words = [pa, pb].into_iter().map(|text| {
+                let at = self.codec_byte_ptr(text, self.ctx.i64_type().const_int(at, false), "eq.at")?;
+                let load = self.builder.build_load(ty, at, "eq.word").map_err(|e| self.err(e))?;
+                if let Some(load) = load.as_instruction_value() {
+                    load.set_alignment(1).map_err(|e| self.err(e))?;
+                }
+                Ok::<_, CodegenError>(load.into_int_value())
+            });
+            let (Some(a), Some(b)) = (words.next(), words.next()) else { continue };
+            let word = self.builder.build_xor(a?, b?, "eq.xor").map_err(|e| self.err(e))?;
+            differs = Some(match differs {
+                Some(first) => self.builder.build_or(first, word, "eq.or").map_err(|e| self.err(e))?,
+                None => word,
+            });
+        }
+        let differs = differs.ok_or_else(|| self.err("a text without a word"))?;
+        let same = self.builder.build_int_compare(IntPredicate::EQ, differs, ty.const_zero(), "eq.same").map_err(|e| self.err(e))?;
+        self.builder.build_unconditional_branch(done).map_err(|e| self.err(e))?;
+        self.builder.position_at_end(done);
+        let equal = self.builder.build_phi(self.ctx.bool_type(), "eq").map_err(|e| self.err(e))?;
+        equal.add_incoming(&[(&self.ctx.bool_type().const_zero(), start), (&same, bytes)]);
+        Ok(equal.as_basic_value().into_int_value())
+    }
+
+    /// `str == str` / `str != str`.
     fn gen_str_eq(&mut self, op: BinOp, a: &Operand, b: &Operand) -> Result<BasicValueEnum<'c>, CodegenError> {
         let sa = self.operand(a)?.into_struct_value();
         let sb = self.operand(b)?.into_struct_value();
@@ -25846,20 +25912,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
         let la = ext(self.builder, sa, 1, "la").map_err(|e| self.err(e))?;
         let pb = ext(self.builder, sb, 0, "pb").map_err(|e| self.err(e))?;
         let lb = ext(self.builder, sb, 1, "lb").map_err(|e| self.err(e))?;
-        let r = self
-            .builder
-            .build_call(self.runtime(RuntimeKey::StrEq), &[pa.into(), la.into(), pb.into(), lb.into()], "streq")
-            .map_err(|e| self.err(e))?
-            .try_as_basic_value()
-            .basic()
-            .expect("str_eq returns i32")
-            .into_int_value();
-        let zero = self.ctx.i32_type().const_zero();
-        // r != 0  ⇒  equal.
-        let eq = self
-            .builder
-            .build_int_compare(IntPredicate::NE, r, zero, "eq")
-            .map_err(|e| self.err(e))?;
+        let eq = self.str_equal((pa.into_pointer_value(), la.into_int_value()), (pb.into_pointer_value(), lb.into_int_value()))?;
         let v = match op {
             BinOp::Eq => eq,
             BinOp::Ne => self.builder.build_not(eq, "ne").map_err(|e| self.err(e))?,
