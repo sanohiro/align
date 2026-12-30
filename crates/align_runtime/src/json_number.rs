@@ -5,8 +5,10 @@
 //! from the table of minimal-lexical. Other inputs use its integer Eisel-Lemire path and bounded
 //! stack bigint fallback.
 //! The pinned dependency exposes these components. `read` and `integer` check the JSON grammar
-//! while they gather the digits; the other entries take a span whose grammar the caller has
-//! checked, as JsonParser::number_span does for a number which is only skipped.
+//! while they gather the digits. `digits_end`, `float_end` and `byte_end` give the place where the
+//! digits of a CSV cell end, and its reader checks what is there. The other entries take a span
+//! whose grammar the caller has checked, as JsonParser::number_span does for a number which is only
+//! skipped.
 use minimal_lexical::{
     Float,
     extended_float::extended_to_float,
@@ -210,6 +212,80 @@ fn scaled<F: Float>(mantissa: u64, scale: i64) -> Option<F> {
     (fp.exp >= 0).then(|| extended_to_float::<F>(fp))
 }
 
+/// The first bit of each of the eight bytes at `at` which is no digit. Behind one from 0x80 on the
+/// others may be wrong.
+#[inline(always)]
+fn other_marks(text: &[u8], at: usize) -> Option<u64> {
+    let digits = u64::from_le_bytes(*text.get(at..)?.first_chunk()?) ^ 0x3030_3030_3030_3030;
+    Some((digits | digits.wrapping_add(0x7676_7676_7676_7676)) & 0x8080_8080_8080_8080)
+}
+
+/// The number of bytes of a word before its first mark, eight where there is none.
+#[inline(always)]
+pub(super) fn before_mark(marks: u64) -> usize {
+    usize::try_from(marks.trailing_zeros() / 8).unwrap_or(0)
+}
+
+/// The same for two words. The place of what follows waits for it, and it has no pattern: no branch
+/// is taken on it.
+#[inline(always)]
+pub(super) fn before_mark_of_two(low: u64, high: u64) -> usize {
+    let (marks, before) = if low != 0 { (low, 0) } else { (high, 8) };
+    before + before_mark(marks)
+}
+
+/// The marks of the eight bytes at `start` without that of a sign, and the length of the sign.
+#[inline(always)]
+fn signed_marks(text: &[u8], start: usize) -> Option<(u64, usize)> {
+    let sign = *text.get(start)? == b'-';
+    Some((other_marks(text, start)? & !(u64::from(sign) << 7), usize::from(sign)))
+}
+
+/// The place after `-?digits` from `start` on. `None` where there are none or more than `most`, and
+/// near the end of the text.
+#[inline(always)]
+pub(super) fn digits_end(text: &[u8], start: usize, most: usize) -> Option<usize> {
+    let (mut marks, sign) = signed_marks(text, start)?;
+    let mut word = 0;
+    while marks == 0 {
+        word += 8;
+        marks = other_marks(text, start + word)?;
+    }
+    let length = word + before_mark(marks);
+    (length > sign && length - sign <= most).then_some(start + length)
+}
+
+/// The place after `-?digits(.digits)?` from `start` on. `None` where there is none and near the end
+/// of the text. With sixteen bytes before the point, or more digits there, that is a place where the
+/// number does not end, as before an exponent.
+#[inline(always)]
+pub(super) fn float_end(text: &[u8], start: usize) -> Option<usize> {
+    let (low, sign) = signed_marks(text, start)?;
+    let high = other_marks(text, start + 8)?;
+    let point = before_mark_of_two(low, high);
+    if point == sign {
+        return None;
+    }
+    let mut end = start + point;
+    if text.get(end) == Some(&b'.') {
+        // The mark behind that of the point.
+        let (low, high) = if low != 0 { (low & (low - 1), high) } else { (0, high & high.wrapping_sub(1)) };
+        let mut length = before_mark_of_two(low, high);
+        if length == 16 {
+            loop {
+                let marks = other_marks(text, start + length)?;
+                length += before_mark(marks);
+                if marks != 0 { break; }
+            }
+        }
+        if length == point + 1 {
+            return None;
+        }
+        end = start + length;
+    }
+    Some(end)
+}
+
 /// The value of the digits which the eight bytes at `at` begin with, and how many there are. That
 /// has no pattern, so no branch is taken on it. `None` where the text ends before.
 #[inline(always)]
@@ -226,6 +302,14 @@ fn digits(text: &[u8], at: usize) -> Option<(u64, usize)> {
     let pairs = (word * 10 + (word >> 8)) & 0x00ff_00ff_00ff_00ff;
     let quads = (pairs * 100 + (pairs >> 16)) & 0x0000_ffff_0000_ffff;
     Some(((quads & 0xffff) * 10_000 + (quads >> 32), usize::try_from(bits / 8).ok()?))
+}
+
+/// The place after up to eight digits from `start` on whose value is at most `most`. `None` where
+/// they are not that, and near the end of the text.
+#[inline(always)]
+pub(super) fn byte_end(text: &[u8], start: usize, most: u64) -> Option<usize> {
+    let (value, count) = digits(text, start)?;
+    ((count > 0) & (value <= most)).then_some(start + count)
 }
 
 const POWERS: [u64; 9] = [1, 10, 100, 1000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000];

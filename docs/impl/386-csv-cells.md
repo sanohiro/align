@@ -1,5 +1,8 @@
 # CSV cells
 
+**Current cells:** [plan 439](439-csv-cells-in-place.md) reads numbers and booleans without looking
+for the end of the cell first, and searches texts by blocks of sixteen bytes.
+
 `pkg.csv.decode` reads the input twice: it validates every selected cell, then
 allocates once and writes the columns. Each pass searched the end of a cell
 byte by byte, and both passes converted every number.
