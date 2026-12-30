@@ -197,9 +197,9 @@ whether a trial is worthwhile. Do not merely imitate the source. Measurement
 still decides what is kept. Check the four conditions at the end of every
 iteration, after a context rollover as well.
 
-**State: no condition holds.** The sources were last read for plan 443 (rustc and Clang, linked
-there), which was kept and gained 45 % on its target. The next candidate may be chosen from a
-profile.
+**State: no condition holds.** The sources were last read for plan 444 (Clang, linked there),
+which was kept and gained 57 % on its target. Plan 445 read none and was kept with 65 %. The next
+candidate may be chosen from a profile.
 
 ## Next candidates
 
@@ -218,7 +218,7 @@ them.
 | A string which does not leave its function in the frame | MIR and `align_codegen_llvm` | About 13 ns for its allocation and release |
 | Adjacent implicit `Stmt::TgWait` and `Stmt::TgEnd` | Five places in `crates/align_mir/src/lib.rs` | `align_rt_tg_end` joins already. Keep `Rvalue::TgWaitResult`, fallibility, cleanup and panic order |
 | A vector for each drain of several tasks | `TgEntries::claim` | Unmeasured |
-| Records of kilobytes as LLVM values | `align_codegen_llvm`. `prompt_verifier_smoke` of align-llm | Their clears are done, plan 444. Of the 11 s which are left the SLP vectorizer, instruction combining and SROA take most in LLVM. Unmeasured which code causes it |
+| Records of kilobytes as LLVM values | `align_codegen_llvm`. `prompt_verifier_smoke` of align-llm | Their clears are done, plan 444. In the profile after that plan the SLP vectorizer, instruction combining and SROA took most in LLVM. Unmeasured which code causes it |
 | The cleanup of a `break` shared like that of an exit | `shared_exits.rs`, plan 443 | Unmeasured. The blocks go on to the end of the loop and not to a return |
 | Compile time | `MoveCheck`, `EscapeCheck::solve_flow` in `align_sema` | A third and a sixth of `emit-llvm` of the main program of align-llm, half of it in the replay below. `MoveCheck` copies its whole state at each branch. Compare instructions and not times, plan 445 |
 

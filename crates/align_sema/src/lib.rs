@@ -93449,9 +93449,9 @@ fn exit_branch(flag: bool) -> i64 {
     fn direct_children_are_the_first_expressions_below() {
         let (program, diagnostics) = check(
             "P { a: i64, name: string }\nfn pair(a: i64, b: i64) -> i64 = a * b\nfn run(xs: slice<i64>, n: i64, p: P) -> Result<i64, Error> {\n  \
-             factor := if n > 3 { m := n + 1\n m * 2 } else { n }\n  mut ys := [1, 2, n]\n  ys[n - 1] = pair(n, factor)\n  \
+             factor := if n > 3 { m := n + 1\n m * 2 } else { n }\n  mut ys := [1, 2, n]\n  \
              total := xs.map(fn x { x * factor }).where(fn x { x > n }).sum()\n  \
-             mut i := 0\n  found := loop {\n    if i >= 3 { break i + total }\n    i = i + 1\n  }\n  \
+             mut i := 0\n  found := loop {\n    if i >= 3 { break i + total }\n    ys[n - 1] = pair(n, factor)\n    i = i + 1\n  }\n  \
              arena {\n    text := template \"{p.name} has {found + 1} of {ys[0]}\"\n    print(text)\n  }\n  \
              kept := Some(n + 2)\n  match kept {\n    Some(k) => { if k > 9 { return Err(Error.Code(4)) } }\n    None => {}\n  }\n  \
              return Ok(p.a + found)\n}\nfn main() -> i32 = 0\n",

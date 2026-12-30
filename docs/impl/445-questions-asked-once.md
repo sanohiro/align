@@ -9,7 +9,7 @@ expression always leaves.
 | Question | Before | Now |
 | --- | --- | --- |
 | Has the function a bitset? `XmlAccessAnalyzer` in `producer.rs` needs it for the checks of packed headers | Every analysis compared the types of all values and slots. A function has as many analyses as operands to check, so the cost was the square of its size | The first analysis stores the answer in the cache which all analyses of a function share |
-| Which expressions stand directly below this one? `direct_expr_children` in `hir_depth.rs`, for the question whether an expression leaves and for 13 other places | A walk with events for each record, from which the first level was taken, with three allocations even for a name or a number | `push_children`, the part of the walker which knows the children of each record, is a function of its own and is used directly. It is still the one list of all kinds |
+| Which expressions stand directly below this one? `direct_expr_children` in `hir_depth.rs`, for the question whether an expression leaves and for 15 other places | A walk with events for each record, from which the first level was taken, with two allocations even for a name or a number and more for others | `push_children`, the part of the walker which knows the children of each record, is a function of its own and is used directly. It is still the one list of all kinds |
 
 Results, order, diagnostics and limits of depth do not change.
 
@@ -22,7 +22,7 @@ Results, order, diagnostics and limits of depth do not change.
 | The limit of depth | The tests of `hir_depth.rs`, unchanged |
 
 Both orders in the new function and the lost answer are found by these. A bitset which stands in a slot
-and in no value has no test, as before: no source makes one. All 5,445 tests of `align_sema`,
+and in no value, such as a parameter which is never read, has no test, as before. All 5,445 tests of `align_sema`,
 `align_mir`, `align_codegen_llvm` and the driver pass in 346 programs. All 801 sources of the consumers
 give the same raw IR, exit code and diagnostics, byte for byte. Nothing depends on the target.
 

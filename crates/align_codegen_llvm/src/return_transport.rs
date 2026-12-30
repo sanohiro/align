@@ -877,6 +877,7 @@ entry:
             ("store <40 x i64> zeroinitializer, ptr %to, align 8", "store <40 x i64> zeroinitializer"),
             ("store [2 x [40 x i64]] [[40 x i64] zeroinitializer, [40 x i64] poison], ptr %to, align 8", "store [2 x [40 x i64]] ["),
             ("store [40 x i64] poison, ptr %to, align 8", "store [40 x i64] poison"),
+            ("store { [40 x i64], i8 } { [40 x i64] zeroinitializer, i8 1 }, ptr %to, align 8", "store { [40 x i64], i8 } {"),
         ];
         let tm = target()?;
         for (stored, expected) in cases {
@@ -1107,6 +1108,13 @@ right:
   store i8 0, ptr %from, align 1
   store %Big %v, ptr %to, align 8
   call void @fill(ptr %slot)", &["memcpy"]),
+            ("large_moved_out", "[33 x i64]", "%large = alloca [33 x i64], align 8
+  call void @fill(ptr %large)
+  %v = load [33 x i64], ptr %large, align 8
+  store [33 x i64] zeroinitializer, ptr %large, align 8
+  store i8 0, ptr %from, align 1
+  store [33 x i64] %v, ptr %to, align 8
+  call void @fill(ptr %large)", &["memcpy", "memset"]),
             ("moved_out_and_read", "%Big", "call void @fill(ptr %slot)
   %v = load %Big, ptr %slot, align 8
   store %Big zeroinitializer, ptr %slot, align 8

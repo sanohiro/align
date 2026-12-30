@@ -1479,9 +1479,8 @@ pub(crate) fn expr_postorder(root: &Expr) -> Vec<&Expr> {
 /// Direct expression children in producer order.
 ///
 /// Non-expression body records (blocks, statements, stages, and template parts) are transparent
-/// here. The first expression entered below `root` is therefore a direct recursive HIR child of
-/// that root, while its descendants are skipped until the matching exit event. MIR lowering uses
-/// this relation to schedule eager child lowering without consuming the native call stack.
+/// here: they are opened in their place, while an expression is taken and not opened. MIR lowering
+/// uses this relation to schedule eager child lowering without consuming the native call stack.
 pub fn direct_expr_children(root: &Expr) -> Vec<&Expr> {
     let (mut work, mut children) = (Vec::new(), Vec::new());
     push_children(BodyRecord::Expr(root), 0, &mut work);

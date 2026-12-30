@@ -26,10 +26,10 @@ of whole records into block copies.
 | Cell | Owner |
 | --- | --- |
 | Both sides of the size, the alignment, and each kind which is not taken | `large_clears_become_block_clears` |
-| Block copies decide as before | `large_aggregate_copies_become_block_copies_only_when_the_source_is_unchanged` |
+| Block copies decide as before, also when the value moved out is itself cleared by a `memset` | `large_aggregate_copies_become_block_copies_only_when_the_source_is_unchanged` |
 | Large records keep their values and free what they own | The tests of the driver |
 
-Six changes of single conditions are all found by the first. All 4,709 tests of the driver and of
+Six changes of single conditions are all found by the first, clears before the copies by the second. All 4,709 tests of the driver and of
 `align_codegen_llvm` pass in 344 programs. The step does not depend on the target, and only macOS on
 ARM64 was run.
 
