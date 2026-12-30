@@ -26,14 +26,12 @@ rule, owner tests, measurements, sources and rejected trials in its own document
 ## Prompt to start the next session
 
 > Resume the optimization loop in docs/impl/optimization-loop-handoff.md.
-> Read the repository instructions, establish the current baseline, and
-> start with the first still-relevant candidate. Work through the entire
-> loop in this session. After every accepted change or rejected trial,
-> immediately choose again, and follow the rule on reading the sources. Continue
-> until I stop you or no recommendation remains supported by evidence.
-> Review and commit locally on one branch. Leave the publication of new plans
-> to an explicit request. Report progress in Japanese and write repository text
-> in English.
+> Compare that file with the real state of the branch first. Then go on in the
+> order of "How the loop goes": a survey if there is no list of candidates, or
+> the next candidate from the top of the list. Continue until I stop you,
+> without asking whether to go on. Commit locally only. Push and open pull
+> requests only when I ask. Report progress in Japanese and write repository
+> text in English.
 
 ## Leave alone
 
@@ -82,61 +80,59 @@ df -h .
    `.claude/skills/align-self-review/FINDINGS.md`, by the rules in that file, together
    with the first plan of the new branch. It goes up to 1492.
 
-## Execute this loop directly in the active session
+## How the loop goes
 
-1. **Return to the sources.** Choosing by measurement alone is fine until
-   one of the [source-reading triggers](#when-reading-the-sources-is-required)
-   applies. Then reopen
-   [optimization-references.md](optimization-references.md) before choosing.
-   Inspect the actual upstream implementation, its guards and tests. Record
-   a version or commit and source link. Check the corresponding Align code
-   and recent decisions with `rg` and `git log -S`. A popular project or
-   an old priority in the index is only a lead. Check licensing before
-   reusing any code.
-2. **Find a concrete cost.** Start from ordinary generated programs and
-   existing library calls. Prioritize avoidable allocation, peak live bytes,
-   copies, data locality, safe alignment, SIMD opportunities, closure and
-   parallel overhead, startup and linked size. Compiler cost also counts.
-   Locate the responsible MIR, optimized LLVM IR, object, or runtime call.
-   Choose the best remaining opportunity yourself. State the hypothesis,
-   baseline, expected benefit, plausible alternatives and stop criteria.
-   Do not introduce an API solely to make a benchmark win.
-3. **Make the trial falsifiable.** Pick the narrow regression owner and
-   include a control which must retain the old path. Follow the repository
-   matrix and independent boundary review rules before changing ownership,
-   cleanup, FFI, ABI, IR or multiple layers. Preserve the locked language
-   rules, in particular evaluation order, IEEE results, checked failures,
-   explicit allocation, purity and cleanup. Keep semantic decisions in MIR.
-4. **Try each defensible variant.** Hold the inputs and unrelated layers
-   fixed. Keep each diff separable. Verify correctness first. Measure the
-   isolated operation and its enclosing workload. A smaller helper can be
-   slower in the caller.
-5. **Decide.** Keep only a reproducible benefit with acceptable costs.
-   Reject wrong results, unproved preconditions, noise-only wins, displaced
-   work and disproportionate regressions. Restore only your trial's hunks on
-   rejection. Save decisive negative evidence and the condition for a retry in the
-   plan, or in the [table of trials](#trials-not-to-repeat-without-a-new-reason) if
-   there is no plan.
-6. **Close the iteration.** Go through the
-   [cells which every plan closes](#cells-which-every-plan-closes), run the
-   self-review gates and the owning tests, as far as [the rule on checks](#how-much-to-verify)
-   goes, and commit explicit paths in English. Then have one fresh independent reader inspect the commit
-   without building. Fix all valid findings in one commit with a ledger of
-   finding and fix, and retest the affected slice. The last commit of a plan also
-   brings this file up to date, which is the memory of the loop: the state under
-   the [rule on sources](#when-reading-the-sources-is-required), the row of the
-   candidate, and the row of the result. Commit the same after a rejected trial.
-7. **Go straight back to step 1**, including after a rejection. A commit,
-   progress message, exhausted shortlist or context rollover is not a stop
-   signal. Give concise progress updates during work. Stop when the owner asks
-   or after a fresh source and workload pass leaves no defensible
-   recommendation. Never treat an incomplete test or review as a pass. A session
-   which must end in the middle writes here the last commit, the hypothesis, the
-   variants tried, the baseline with its command, the state of the review and the
-   next step.
+Owner rule of 2026-12-31. It goes until the owner stops it, and nobody is asked whether to go on.
+A survey makes a list of candidates, trials work through it from the top, and an empty list begins
+the next survey.
 
-Each iteration ends locally. Only a separate owner instruction authorizes
-pushing, updating a pull request or merging. New plans have none. No release or Homebrew change is implied.
+### Survey
+
+1. **Measure real programs.** Where do the time of a build and the time of a run go in align-llm,
+   align-pipeline and the others? Keep the numbers, the commands and the versions of the sources:
+   they are the baseline of everything which follows.
+2. **Read the sources of other projects**, deeply, not their descriptions. Begin with
+   [optimization-references.md](optimization-references.md) and add others which may help. The areas are
+   compilers (analysis, the code given to LLVM, parallel and incremental builds), runtimes (allocation,
+   text, JSON, input and output, parallel work) and the quality of the generated code. Check licensing
+   before reusing any code. Do not merely imitate a source.
+3. **Write one document** in `docs/impl` with about fifteen candidates in order. For each: the source,
+   linked at a fixed version, and how Align differs; where it acts and which share of the time of the
+   real programs that is; the gain to expect, the work, the danger, and a cheap way to measure the most
+   which can be gained. What was [rejected before](#trials-not-to-repeat-without-a-new-reason) stays
+   out unless there is a new reason.
+4. **Order it** by effect on real programs times certainty, divided by work. What needs a decision of
+   the owner goes into a table of its own.
+5. Report the first five in a few lines, and go on without waiting for an answer.
+
+### Trials
+
+1. Take the first candidate of the list. **Measure the most which can be gained first.** If that is
+   small, record the rejection without building the thing, and take the next one.
+2. Hold the inputs and unrelated layers fixed. Follow the repository matrix and boundary rules before
+   changing ownership, cleanup, FFI, ABI, IR or several layers. Preserve the locked language rules, in
+   particular evaluation order, IEEE results, checked failures, explicit allocation, purity and cleanup.
+   Keep semantic decisions in MIR. Introduce no API solely to make a benchmark win.
+3. **Decide.** Keep only a reproducible benefit with acceptable costs. Reject wrong results, unproved
+   preconditions, noise and disproportionate regressions. Restore only the hunks of the trial. Record
+   the evidence and the condition for a retry in the plan, or in the
+   [table of trials](#trials-not-to-repeat-without-a-new-reason) if there is no plan.
+4. What is kept gets a plan of its own with its rule, owner tests, measurements and links. Close the
+   [cells of every plan](#cells-which-every-plan-closes), run the self-review gates and the owning tests
+   as far as [the rule on checks](#how-much-to-verify) goes, and commit explicit paths in English. Then
+   one fresh independent reader inspects the commit without building. Fix all valid findings in one
+   commit with a ledger of finding and fix.
+5. After every result, bring the order and the estimates of the list up to date, and the rows of this
+   file.
+6. **After every five trials measure the real programs again**, and report the change from the baseline.
+7. When the list is empty, begin the next survey.
+
+A commit, a progress message or a context rollover is not a stop signal. Never treat an incomplete test
+or review as a pass. A session which must end in the middle writes here the last commit, the hypothesis,
+the variants tried, the baseline with its command, the state of the review and the next step.
+
+Each result stays in local commits. Pushing, pull requests and merging need a request of the owner each
+time. No release or Homebrew change is implied.
 
 ### How much to verify
 
@@ -202,34 +198,11 @@ eight which the emulator cannot run. This is the code for one architecture:
 All other plans of the runtime work on words and tables, the same for every target. No form of
 x86-64 was timed.
 
-### When reading the sources is required
+## Leads for the survey
 
-Owner rule, in force for the whole loop. Before choosing the next candidate,
-return to [optimization-references.md](optimization-references.md) and read the
-actual source of the relevant projects when any of these holds:
-
-- two accepted improvements in a row gained less than 3 % on their target
-  measurement;
-- two trials in a row were rejected;
-- the profile no longer shows a clear cause with a share of 10 % or more;
-- the conclusion "no recommendation remains" is about to be drawn.
-
-Every rejected trial counts, also one which reworks the same plan. Write into the
-plan document a link pinned to a version or commit, how Align differs, and
-whether a trial is worthwhile. Do not merely imitate the source. Measurement
-still decides what is kept. Check the four conditions at the end of every
-iteration, after a context rollover as well.
-
-**State: the third condition holds for the compiler.** After plan 452 its profile has no single cause
-of 10 % outside the replay, which [waits for the owner](#waiting-for-an-owner-decision). For plan 453
-Glaze and yyjson were read; it gained 5 to 27 % on its target. Then one trial was rejected, and plan 454 gained up to 19 %. Read the
-sources before the next candidate in the compiler. One in the runtime may be chosen from a profile.
-
-## Next candidates
-
-What was tried of them is in the row. Measure the cost again before a trial. The sizes
-are estimates from profiles of the last plans. The first ones have a set which measures
-them.
+The candidates which were left when the list of the survey replaced this table. They go into the first
+list if their share of a real program is worth it, and this section goes then. What was tried of them is
+in the row. The sizes are estimates from profiles of plans 441 to 454.
 
 | Candidate | Where | Evidence |
 | --- | --- | --- |
@@ -350,7 +323,7 @@ The sets are `xml`, `csv`, `json-floats`, `json-integers`, `json-number-kinds`,
 `json-records`, `json-keys`, `json-small-docs`, `json-doc`, `json-doc-large`,
 `json-strings-doc`, `json-strings-decode`, `json-strings-random`,
 `json-strings-escapes`, `json-strings-one`, `arenas`, `exits`,
-`records`, `json-encode-integers`, `json-encode-random`, `json-encode-records`, `builder-writes`, `empty-texts`
+`records`, `json-encode-integers`, `json-encode-random`, `json-encode-records`, `builder-writes`, `text-literals`, `empty-texts`
 and `clones`. A new case is a function and a
 line of `main` in the program of its set, and a word in `names`.
 
@@ -601,3 +574,4 @@ The times of a row compare with the tree before it, in one session.
 | [452](452-tables-shared-until-changed.md) | Copies of the states of the move and escape checks share their tables until one changes | Work of the compiler: `emit-llvm` -2 to -7 %, `emit-obj` -1 to -3 % |
 | [453](453-json-fields-in-one-step.md) | A JSON field is written in one step with its name | lists of records 5 to 27 % less, texts 20 %, single records 1 to 9 % |
 | [454](454-builder-writes-without-a-frame.md) | The writers of a builder keep no registers | `write_int` 16 to 19 % less, a text of 100 bytes 13 %, short ones the same |
+| [455](455-short-literals-compared-in-place.md) | A text is compared with a literal of up to 16 bytes in place | 9 to 26 % less, another length or a longer literal the same; code of real programs 0.3 to 0.7 % less |
