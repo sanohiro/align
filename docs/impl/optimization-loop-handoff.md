@@ -311,7 +311,7 @@ certify" and no owner test covered.
 
 ## Measure
 
-The programs and scripts of plans 405 to 447 are in
+The programs and scripts of plans 405 to 448 are in
 `.git/align-measurements-405-440/` of the main worktree, with a `README.md`. They are
 not part of the repository, so another clone has to write its own from the tables of
 the plans. They read `env.sh` themselves. They work on the main worktree, or on another
@@ -573,3 +573,4 @@ The times of a row compare with the tree before it, in one session.
 | [445](445-questions-asked-once.md) | Two questions of the checks are not asked again and again | `emit-llvm` of large programs 9 to 13 % fewer instructions, of one with a function of 116 exits 65 % |
 | [446](446-empty-texts.md) | An empty literal is cloned without a call, and the free of null disappears | a record with mostly empty texts 41 to 48 % less |
 | [447](447-short-owned-texts.md) | A short text is cloned without a call to copy it | `str.clone()` 10 to 14 % less up to 40 bytes, 31 % where lengths are mixed |
+| [448](448-shared-drop-blocks.md) | Variants which own the same share one block of the drop of their sum | align-pipeline: frees -51 %, optimized IR -15 %, machine code -3 %, work of the compiler -9 % |

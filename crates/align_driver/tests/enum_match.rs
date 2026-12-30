@@ -881,6 +881,63 @@ fn move_enum_option_result_payloads_drop_recursively() {
 }
 
 #[test]
+fn every_variant_of_a_sum_frees_what_it_owns_once() {
+    if !backend_available() {
+        return;
+    }
+    // Variants with the same payload share the code of their drop, the others must not.
+    let src = "\
+extern \"C\" {
+  fn align_rt_requested_live_reset()
+  fn align_rt_requested_live_bytes() -> i64
+}
+Long { code: Option<string>, n: i64, text: string, detail: Option<string> }
+Short { id: Option<string>, text: string }
+Sum { A(Long), B(Short), C, D(Long), E(i64, string), F(f64, string), G(string, i64), H(Short), I(i64), J(array<i64>), K(string) }
+
+fn text(n: i64) -> string = \"0123456789abcdef\"[0..n].clone()
+fn long(n: i64) -> Long = Long { code: Some(text(n)), n: n, text: text(2), detail: if n > 4 { None } else { Some(text(3)) } }
+fn short(n: i64) -> Short = Short { id: if n > 4 { None } else { Some(text(n)) }, text: text(5) }
+fn make(which: i64, n: i64) -> Sum {
+  if which == 0 { return Sum.A(long(n)) }
+  if which == 1 { return Sum.B(short(n)) }
+  if which == 2 { return Sum.C }
+  if which == 3 { return Sum.D(long(n)) }
+  if which == 4 { return Sum.E(n, text(n)) }
+  if which == 5 { return Sum.F(1.5, text(n)) }
+  if which == 6 { return Sum.G(text(n), n) }
+  if which == 7 { return Sum.H(short(n)) }
+  if which == 8 { return Sum.I(n) }
+  if which == 9 { return Sum.J([n, n].to_array()) }
+  return Sum.K(text(n))
+}
+fn fail(which: i64, n: i64) -> Result<i64, Sum> = Err(make(which, n))
+fn held(which: i64, n: i64) -> i64 {
+  value := make(which, n)
+  failed := fail(which, n)
+  return unsafe { align_rt_requested_live_bytes() }
+}
+fn main() -> i32 {
+  unsafe { align_rt_requested_live_reset() }
+  mut which := 0
+  mut most := 0
+  loop {
+    if which > 10 { break }
+    owns := which != 2 && which != 8
+    if (held(which, 4) > 0) != owns { return 1 }
+    if unsafe { align_rt_requested_live_bytes() } != 0 { return 2 + which as i32 }
+    most = most + held(which, 7)
+    if unsafe { align_rt_requested_live_bytes() } != 0 { return 20 + which as i32 }
+    which = which + 1
+  }
+  if most == 0 { return 40 }
+  return 0
+}
+";
+    assert_eq!(build_and_run("sum-frees-once", src).status.code(), Some(0));
+}
+
+#[test]
 fn move_enum_array_element_rejected() {
     // A fixed array of a Move sum type is deferred — its per-element tag-switched drop has no
     // consumer, and a fixed `array<Enum>` is not a droppable struct-array, so it would leak each

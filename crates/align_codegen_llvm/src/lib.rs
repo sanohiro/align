@@ -7507,7 +7507,7 @@ fn result_struct_type<'c>(
     .unwrap_or(body)
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum PhysicalPayload<'c> {
     OmittedUnit,
     OmittedZero { llvm_type: BasicTypeEnum<'c> },
@@ -39504,6 +39504,31 @@ fn main() -> i32 = 0
                 .contains("missing or recursive by-value definition"),
             "deep cycle produced an unexpected diagnostic: {err}"
         );
+    }
+
+    #[test]
+    fn variants_which_own_the_same_share_one_block_of_their_drop() -> Result<(), CodegenError> {
+        // (variants, those with something to free, the blocks which free it, their frees)
+        let cases = [
+            ("A(string), B(string), C, D(i64), E(string)", 3, 1, 1),
+            ("A(Two), B(Two), C(One), D(One), E", 4, 2, 3),
+            ("A(i64, string), B(f64, string), C(string, i64)", 3, 2, 2),
+            ("A(string, string), B(string)", 2, 2, 3),
+            ("A(array<i64>), B(string)", 2, 2, 2),
+            ("A(Option<string>), B(Option<string>)", 2, 1, 1),
+        ];
+        for (variants, owned, blocks, frees) in cases {
+            let program = mir(&format!(
+                "One {{ a: string }}\nTwo {{ a: string, n: i64, b: string }}\nSum {{ {variants} }}\n\
+                 fn probe(value: Sum) -> i32 = 0\nfn main() -> i32 = 0\n"
+            ));
+            let ir = emit_llvm_ir(&program, &BuildTarget::Baseline, Profile::Release, false, &["probe".to_string()], None)?;
+            let count = |part: &str| ir.lines().filter(|line| line.contains(part)).count();
+            let switched = ir.lines().filter(|line| line.contains("label %drop.enum.v") && line.contains("i32 ")).count();
+            let labels = ir.lines().filter(|line| line.starts_with("drop.enum.v")).count();
+            assert_eq!((switched, labels, count("call void @align_rt_free(")), (owned, blocks, frees), "{variants}: {ir}");
+        }
+        Ok(())
     }
 
     #[test]
