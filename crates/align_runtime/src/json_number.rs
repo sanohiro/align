@@ -232,7 +232,7 @@ const POWERS: [u64; 9] = [1, 10, 100, 1000, 10_000, 100_000, 1_000_000, 10_000_0
 
 /// `value` with the digits of `src` from `at` behind it, wrapping, and the place after them. Up to
 /// `BRANCHES` digits are told apart by branches: a list has often one such length, which is then
-/// guessed. More of them have no pattern and are counted without a branch.
+/// guessed. Between them and a block of eight the lengths have no pattern and decide no branch.
 #[inline(always)]
 fn append_digits<const BRANCHES: usize>(src: &[u8], mut at: usize, mut value: u64) -> (u64, usize) {
     while let Some(text) = src.get(at..).and_then(|text| text.first_chunk::<8>()) {
@@ -355,8 +355,9 @@ fn integer_of(digits: fn(&[u8]) -> Option<(u64, usize)>, src: &[u8], start: usiz
 #[inline(always)]
 pub(super) fn read<F: Float + core::ops::Neg<Output = F>>(src: &[u8], start: usize) -> Option<(F, usize)> {
     let digit = |at: usize| src.get(at).map(|byte| byte.wrapping_sub(b'0')).filter(|&digit| digit < 10);
-    // A sign is guessed by a branch, as in [`integer_of`]. The digit after it is asked for here
-    // because this keeps it one.
+    // A sign is guessed by a branch, as in [`integer_of`]. Where the signs have no pattern this
+    // loses 1 to 2 ns for each number, and everywhere else it wins as much. The digit after the
+    // sign is asked for here because this keeps it a branch.
     let (first, negative) = match src.get(start) {
         Some(b'-') => {
             digit(start + 1)?;
@@ -461,7 +462,7 @@ mod tests {
             "e-99999999999999999999", "e1.5", "e5e5",
         ];
         // Also bytes above ASCII, and the two next to the digits, among the eight bytes examined at once.
-        let after = ["", "", ",", " ", "]", "}", "x", "-", "\"", "\n1", ",12345678", "/12345678", ":12345678", "é", "０１２", "\u{b0}\u{b9}\u{b3}\u{b2}"];
+        let after = ["", "", ",", " ", "]", "}", "x", "-", "\"", "\n1", ",12345678", "/12345678", ":12345678", "/ 1234567", ": 1234567", "/", ":", "é", "０１２", "\u{b0}\u{b9}\u{b3}\u{b2}"];
         let mut accepted = 0;
         let mut long = 0;
         // Values between two neighbours of either width, and the ends of the finite range.

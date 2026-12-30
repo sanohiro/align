@@ -22,27 +22,29 @@ right and costs nothing.
 
 ## Owner
 
-`json_number_one_pass_matches_span_then_round` reads 400,000 numbers with zero to 40 digits on
-either side of the point at both widths, and compares them with the reader of a span and with the
-standard library. It now also has the two bytes next to the digits, `/` and `:`, before more
-digits.
+`json_number_one_pass_matches_span_then_round` reads 400,000 numbers with up to 40 digits, behind
+up to 39 zeros, on either side of the point at both widths, and compares them with the reader of a span and with the
+standard library. It now also has the two bytes next to the digits, `/` and `:`, at the end of
+the text, before more digits and before a blank with more digits: each of the three ways to find
+the end of the digits takes a wrong one for a digit in one of these texts only.
 
-12 mutations of the reader were each run against the tests of numbers, and 11 are found. The
+16 mutations of the reader were each run against the tests of numbers, and 15 are found. The
 other is a third branch after the point, which only takes time.
 
 ## Decision
 
 Keep. Apple M1, release runtime, best of six runs, the versions alternating.
+Where a list has signs, half of its numbers are negative without a pattern.
 
 | Nanoseconds for each | Before | After | Change |
 | --- | ---: | ---: | ---: |
 | `f64` as `7.3` | 7.7 | 7.2 | -8 % |
 | as `0.95` | 8.3 | 7.3 | -11 % |
 | a price of 1 to 3 digits and 2 decimals | 15.2 | 12.6 | -17 % |
-| a latitude, 5 to 8 decimals | 19.9 | 14.0 | -30 % |
-| 15 to 17 decimals, an embedding | 16.8 | 15.5 | -7 % |
-| `f32` with 6 to 8 decimals | 15.2 | 11.7 | -23 % |
-| `f32` as `0.012345678` | 10.6 | 10.0 | -5 % |
+| a latitude with a sign, 5 to 8 decimals | 21.6 | 16.6 | -23 % |
+| 15 to 17 decimals with a sign, an embedding | 18.5 | 17.8 | -4 % |
+| `f32` with a sign and 6 to 8 decimals | 17.3 | 13.8 | -20 % |
+| `f32` as `-0.012345678` | 13.0 | 12.7 | -3 % |
 | 1 to 8 digits on both sides of the point | 23.2 | 15.2 | -35 % |
 | `1.2345678e-05` | 18.0 | 13.6 | -24 % |
 | integer of 3 digits | 5.6 | 5.2 | -6 % |

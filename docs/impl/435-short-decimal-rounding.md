@@ -20,7 +20,7 @@ text went through memory twice for each number, as it did for integers before
 | Another power, a zero, a significand of twenty digits and more | As before. |
 | Who uses it | JSON floats of both widths, and the reader of a complete text for `pkg.csv`, `json.doc`, the command line and the PostgreSQL float text of `pkg.db`. |
 | The place in the text | Handed over and back by value: the reader is part of its caller. |
-| A sign | A branch, so that the place of the digits does not wait for the byte which could be one. |
+| A sign | A branch, so that the place of the digits does not wait for the byte which could be one. This is a choice for lists without signs or with a pattern in them; see below. |
 
 ## Sources read
 
@@ -45,16 +45,17 @@ showed that the bounds on the power, and a rest of one, cannot decide anything. 
 ## Decision
 
 Keep. Apple M1, release runtime, best of five or six runs, the versions alternating.
+Where a list has signs, half of its numbers are negative without a pattern.
 
 | Nanoseconds for each | Before | After | Change |
 | --- | ---: | ---: | ---: |
 | `f64` as `7.3` | 14.1 | 7.7 | -45 % |
 | as `0.95` | 12.2 | 8.2 | -32 % |
 | a price, `412.75` | 21.6 | 15.3 | -29 % |
-| a latitude, 5 to 8 decimals | 25.2 | 20.0 | -21 % |
-| 15 to 17 decimals, an embedding | 21.0 | 16.7 | -21 % |
-| `f32` with 6 to 8 decimals | 20.2 | 15.2 | -25 % |
-| `f32` as `0.012345678` | 13.4 | 10.5 | -22 % |
+| a latitude with a sign, 5 to 8 decimals | 25.3 | 21.6 | -15 % |
+| 15 to 17 decimals with a sign, an embedding | 21.1 | 18.5 | -12 % |
+| `f32` with a sign and 6 to 8 decimals | 20.2 | 17.3 | -14 % |
+| `f32` as `-0.012345678` | 13.5 | 13.0 | -3 % |
 | 1 to 8 digits on both sides of the point | 29.3 | 23.2 | -21 % |
 | `1.2345678e-05` | 23.3 | 18.0 | -23 % |
 | integer of 3 digits | 8.3 | 5.5 | -33 % |
@@ -70,4 +71,4 @@ Keep. Apple M1, release runtime, best of five or six runs, the versions alternat
 | Trial | Result |
 | --- | --- |
 | The reader stays a function which returns the value and the place in registers. | 1 to 8 % behind the reader as a part of its caller. |
-| A sign without a branch. | 5 to 14 % slower, also where every second number has one. |
+| A sign without a branch. | Measured with [plan 436](436-json-floats-by-words.md): lists without signs, or with one in every second number, take 0.3 to 2.5 ns more for each number. Lists with signs which have no pattern take 0.5 to 2 ns less: an embedding 16.6 instead of 17.8 ns, `-7.3` 8.2 instead of 10.2 ns. Neither is better for all, and most lists have no signs. |
