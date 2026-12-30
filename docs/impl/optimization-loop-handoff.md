@@ -6,21 +6,20 @@ the evidence. They are not a backlog of approved changes.
 
 ## Where the loop stands
 
-Plans 374 to 440 are merged with pull request 1492, and the reference list with 1493. Plans 441 to 455
-are on the branch `perf/optimization-plans-441`, which the owner asked on 2026-12-31 to publish and to
-merge when all checks have passed. What follows goes on a new branch from `origin/main`, local until the
-owner asks for more. Find out how far it went:
+Plans 374 to 440 are merged with pull request 1492, the reference list with 1493, and plans 441 to 455
+with 1494. The branch `perf/optimization-survey-1` begins at `e7389843`. It is local: the owner has asked
+for no push and no pull request. Find out how far it went:
 
 ```bash
 git fetch origin
-git log --oneline origin/main..HEAD
-gh pr list --state all --limit 5
+git log --oneline origin/main..perf/optimization-survey-1
+gh pr list --state all --head perf/optimization-survey-1
 ```
 
 | Of the [present way of working](#how-the-loop-goes) | State |
 | --- | --- |
-| Baseline of real programs | not measured yet |
-| List of candidates | none yet, so the next step is the survey |
+| Baseline of real programs | [2026-12-31](456-survey-of-real-programs.md#baseline) |
+| List of candidates | [2026-12-31](456-survey-of-real-programs.md#candidates-in-order), 15 of them |
 | Trials since the last measurement of real programs | 0 |
 
 All plans were kept. [Their results](#results-since-plan-374) are at the end. Each has its
@@ -81,7 +80,7 @@ df -h .
    and `../align-voice`, and look at real call sites where they matter.
 5. Record the findings of the pull request which was merged last in
    `.claude/skills/align-self-review/FINDINGS.md`, by the rules in that file, together
-   with the first plan of the new branch. It goes up to 1492.
+   with the first plan of the new branch. It goes up to 1494.
 
 ## How the loop goes
 
@@ -201,28 +200,10 @@ eight which the emulator cannot run. This is the code for one architecture:
 All other plans of the runtime work on words and tables, the same for every target. No form of
 x86-64 was timed.
 
-## Leads for the survey
+## Areas for the next survey
 
-The candidates which were left when the list of the survey replaced this table. They go into the first
-list if their share of a real program is worth it, and the table goes then. What was tried of them is
-in the row. The sizes are estimates from profiles of plans 441 to 454.
-
-| Candidate | Where | Evidence |
-| --- | --- | --- |
-| Columns of `pkg.csv` without zeroing | `align_rt_csv_decode_soa_v1` takes them from `alloc_zeroed` and writes every value. Set `csv` | About 2 % of a table of integers |
-| A float of a record in one step with its name | `json_encode_object`, plan 453. Set `json-encode-records` | One look for room, about 2 ns for each float. The fast writer of floats asks for its own room |
-| All short fields of a record after one look for room, as Glaze does | The same. The sum needs a walk over the descriptors for each list, or a field of the ABI | One look for each field, under 1 ns |
-| Rows of `json.scan` compare whole keys too | `align_rt_json_scan_next` keeps only a cursor between two rows, so the keys of the row before need a new argument: matrix and review of the boundary first | Rows of an array gained 25 to 35 % from this in plan 438. No set measures it, and the consumers use it only in five fixtures of align-llm |
-| A table of powers for `f32` | `scaling` in `float_text.rs`, plan 426 | 0.3 to 0.6 ns for each `f32`, for 2 KB. Measured there and left for a trial of its own on `json.encode` |
-| A string which does not leave its function in the frame | MIR and `align_codegen_llvm` | About 13 ns for its allocation and release. 15 % of the clones of align-llm, 1 % of align-pipeline, before plan 446 removed the empty ones |
-| The allocator declared to LLVM as well | `align_rt_alloc` in `runtime_abi.rs`, plan 446 | Unmeasured. LLVM would remove allocations which nothing uses. It takes the result for not null, while `align_rt_alloc` of zero bytes is null, and tests count allocations |
-| Adjacent implicit `Stmt::TgWait` and `Stmt::TgEnd` | Five places in `crates/align_mir/src/lib.rs` | `align_rt_tg_end` joins already. Keep `Rvalue::TgWaitResult`, fallibility, cleanup and panic order |
-| A vector for each drain of several tasks | `TgEntries::claim` | Unmeasured |
-| Records of kilobytes as LLVM values | `align_codegen_llvm`. `prompt_verifier_smoke` of align-llm | Their clears are done, plan 444. In the profile after that plan the SLP vectorizer, instruction combining and SROA took most in LLVM. Unmeasured which code causes it |
-| The cleanup of a `break` shared like that of an exit | `shared_exits.rs`, plan 443 | Unmeasured. The blocks go on to the end of the loop and not to a return |
-| Compile time | `EscapeCheck` in `align_sema` | 15 % of `emit-llvm` of the main program of align-llm after plan 452, about half of it in the replay below. `MoveCheck` has 31 %, but no single cause above 2 % of the whole. In LLVM the passes take their usual shares. Compare instructions and not times, plan 445 |
-
-This batch did not look at the areas below. The plans which did are in brackets. Read them
+The [first survey](456-survey-of-real-programs.md) holds the list and what it left out. Neither it nor plans 441
+to 455 looked at the areas below. The plans which did are in brackets. Read them
 before a survey: percent and form encoding (146, 155, 156, 167, 169, 177 to 179), UTF-8 (147,
 316, 342, 364), `rng` (126, 175), time formats (119, 130, 213), regular expressions (127, 301,
 341, 355, 357), `group_by` and dictionaries (263, 296, 313, 319), HTTP heads (310, 336), the
@@ -322,11 +303,16 @@ $T/bench.sh compare xml 5 before after           # once: ns of each case, best o
 $T/bench.sh profile xml w_svg                    # the hottest functions of one case
 ```
 
+The real programs are measured with `apps.py`, as in the [baseline](456-survey-of-real-programs.md#baseline).
+`trials/build_switches.py` builds align-llm from nothing with one compiler whose parts are switched off by
+`TRIAL`, and prints instructions, peak memory and whether the bytes are the same. Compare instructions: the time
+of a build varies by a second. Keep `align-bench/apps` and `align-bench/toolchains` between plans.
+
 The sets are `xml`, `csv`, `json-floats`, `json-integers`, `json-number-kinds`,
 `json-records`, `json-keys`, `json-small-docs`, `json-doc`, `json-doc-large`,
 `json-strings-doc`, `json-strings-decode`, `json-strings-random`,
 `json-strings-escapes`, `json-strings-one`, `arenas`, `exits`,
-`records`, `json-encode-integers`, `json-encode-random`, `json-encode-records`, `builder-writes`, `text-literals`, `empty-texts`
+`records`, `json-encode-integers`, `json-encode-random`, `json-encode-records`, `builder-writes`, `text-literals`, `short-search`, `empty-texts`
 and `clones`. A new case is a function and a
 line of `main` in the program of its set, and a word in `names`.
 
@@ -485,6 +471,7 @@ fn total(rows: slice<P>) -> i64 {
 
 ## Waiting for an owner decision
 
+- **The five questions of the survey**, in [its own table](456-survey-of-real-programs.md#for-the-owner).
 - **Replay at the MIR boundary.** It repeats the move and escape analysis of HIR which
   the checker has just made (`checked_hir_body_facts_are_valid`), about 45 % of the
   analysis time of large units. The [validation ledger](19-hir-validation-ledger.md)

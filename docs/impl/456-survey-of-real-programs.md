@@ -1,0 +1,234 @@
+# Survey of real programs and candidates in order
+
+The first survey of the [optimization loop](optimization-loop-handoff.md#how-the-loop-goes) in its form of
+2026-12-31. The first part is the baseline which every later measurement is compared with. The second part is
+the list which the trials work through from the top.
+
+## Baseline
+
+2026-12-31, Apple M1 (four fast and four slow cores), macOS 27.2, `release`, compiler and runtime of `e7389843`,
+which is plan 455 and all before. Sources: align-llm `da833e38`, align-pipeline `0319561`, model
+`Qwen3.5-0.8B-Q4_0.gguf`. `apps.py` of the [tools](optimization-loop-handoff.md#measure) makes the inputs,
+builds the programs and measures them:
+
+```bash
+python3 $T/apps.py build VERSION                 # both programs with target/release of the tree
+python3 $T/apps.py run 3 c455 VERSION            # each workload three times in turn, best, 1 minute
+python3 $T/apps.py builds 2 c455 VERSION         # from nothing, unchanged, one body changed, 2 minutes
+python3 $T/apps.py profile VERSION WORKLOAD
+```
+
+### Runs
+
+| Workload | Wall ms | CPU ms | Where the CPU time goes |
+| --- | ---: | ---: | --- |
+| `align-llm --index` of its own repository, 2,111 files | 4,997 | 4,752 | `str.find` 48 %, `trim`, `trim_start`, `trim_end` 25 %, code of the program 14 %, opening and reading files 11 % |
+| `--tokenize`, 1 MB of source | 247 | 244 | three generated functions 78 %, `malloc` and `free` 14 % |
+| `--tokenize`, 1 MB of Japanese | 311 | 307 | the same three 80 %, `malloc` and `free` 12 % |
+| `--detokenize`, 200 KB | 134 | 130 | loading the vocabulary: generated functions about half, start and digests of OpenSSL, copies |
+| Sampler, 152,000 entries for each token, 55 times | 24 | 19 | one generated loop, 0.24 ms for a token; the rest is the start of the process |
+| `--select-tests` | 99 | 64 | `git` processes |
+| `--inspect-gguf`, `--model-ir`, `--version` | 11, 12, 6 | 10, 10, 5 | start of the process and its libraries, about 5 ms |
+| align-pipeline as a server, 1,000 times the whole state | 1,931 | 1,080 | SQLite and the system calls which open its files for each request, over 80 % |
+| 3,000 times "not modified" | 760 | 240 | system calls of one connection for each request |
+| 400 changes of a scene | 1,692 | 690 | SQLite, writing to disk, sending the state; checking UTF-8 5 %, reading JSON 3 % |
+| 1.6 GB of a download | 663 | 510 | `read` and `writev` |
+
+A server works on requests of one client after the other here. Its waiting is not in the CPU time.
+
+### Builds
+
+| Program | From nothing | One body changed | Nothing changed |
+| --- | --- | --- | --- |
+| align-llm, 213 units | 16.8 s, CPU 58.2 s | 2.0 s, CPU 2.1 s | 0.9 s, CPU 0.9 s |
+| align-pipeline | 5.9 s, CPU 21.0 s | 0.8 s, CPU 1.2 s | 0.7 s, CPU 0.8 s |
+
+From nothing, the main thread reads, checks and lowers one unit after the other and is busy for about 90 % of the
+time, while the seven threads of the code generator are busy for 57 % of theirs. Of the CPU time the passes of LLVM
+take 39 % (the inliner and what runs with it 21 %), writing machine code 31 % (choosing instructions 10 %, their order
+5 %, registers 3 %), making the IR 10 %, and the front end 19 % (checks 8.5 %, MIR 8 %). When nothing has changed,
+two thirds of the time are the linker of the system, which runs again.
+
+### Changes since the baseline
+
+Measured again after every five trials.
+
+| Date | Trials since | What changed |
+| --- | --- | --- |
+
+## Candidates in order
+
+The order is effect on real programs, times how sure it is, divided by work. "Measured" is a ceiling which was
+measured on 2026-12-31. All other gains are estimates of a reading and have to pass their ceiling first. After each
+trial the row gets its result, and the order is looked at again.
+
+| | Candidate | Where it acts, share | Expected gain | Work, danger | Ceiling |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | [No memo in one build of the command line](#1-no-memo-in-one-build-of-the-command-line) | Every build | Measured: 2.2 % of all instructions, peak memory 554 to 299 MB | Small, very low | done |
+| 2 | [Trims in place and only where needed](#2-trims-in-place-and-only-where-needed) | 25 % of `--index` | 12 to 17 % of `--index` | Small, low | Bodies in `str_prims.rs`, then `--index` |
+| 3 | [No names of values in LLVM](#3-no-names-of-values-in-llvm) | Every build | Measured: 1.6 % of all instructions, same bytes | Small, low | done |
+| 4 | [One look at 64 bytes in a search for one byte](#4-one-look-at-64-bytes-in-a-search-for-one-byte) | 48 % of `--index` | 10 to 15 % of `--index` | Small to medium, medium | First sketch: ends of lines 14 % less, short texts up to 16 % more |
+| 5 | [The front end along the graph of units](#5-the-front-end-along-the-graph-of-units) | 90 % of the time of a build from nothing | align-llm 25 to 35 % less time, align-pipeline 5 % | Large, medium | Times of each unit in a calculated schedule |
+| 6 | [One answer for one question about a type](#6-one-answer-for-one-question-about-a-type) | About 14 % of the main thread | 5 to 8 % of the front end | Medium, low to medium | Count questions and different questions |
+| 7 | [Facts of headers for each parameter](#7-facts-of-headers-for-each-parameter) | Sampler, tokenizer | Sampler 15 %, tokenizer up to 2 % | Medium, high if wrong | Attributes on all parameters, for the trial |
+| 8 | [Traps cost the inliner nothing](#8-traps-cost-the-inliner-nothing) | 13 % of tokenizing | 1 to 3 % of tokenizing | Small, size of code | The attribute itself |
+| 9 | [A build after one changed body](#9-a-build-after-one-changed-body) | 2.0 s, half of it above an unchanged build | Unknown | Unknown | A profile |
+| 10 | [Short arrays of unknown length in the frame](#10-short-arrays-of-unknown-length-in-the-frame) | `malloc` and `free`, 12 to 14 % of tokenizing | 6 to 8 % of tokenizing | Large, ownership | The faster allocator below gave 7 % |
+| 11 | [Allocations of LLVM through mimalloc](#11-allocations-of-llvm-through-mimalloc) | 5.6 % of the code generator | 2 to 3 % of a build | Small, medium on macOS | The feature `override` |
+| 12 | [The block of the last search kept](#12-the-block-of-the-last-search-kept) | 48 % of `--index` | 0 to 20 %, readings disagree | Large, medium | A memo for the thread, for the trial |
+| 13 | [Keys of objects without interfaces](#13-keys-of-objects-without-interfaces) | Builds after a changed interface | Unknown | Small, medium | Count units whose key alone changed |
+| 14 | [One verification less](#14-one-verification-less) | Every build | Measured: 1.0 % for two of four, so about 0.5 % | Small, low | done |
+| 15 | [Conditions of scalars without branches](#15-conditions-of-scalars-without-branches) | 23 % of tokenizing | 3 % more to 5 % less | Small, slower elsewhere | `heap_less` rewritten in a copy of the source |
+
+### 1. No memo in one build of the command line
+
+`align_driver::memo` keeps lowerings and objects for a process which compiles the same thing again. `alignc build`
+never does, but it writes the whole checked HIR of every unit as hexadecimal text for the key, writes the MIR once
+more for the key of the object, and keeps copies. [Plan 10](10-cache-first-optimization.md) measured under 0.5 % with
+a debug compiler and eight modules, before the key had its present form. Found in the profile; no outside source.
+Keep it for `--watch`, the tests and the library.
+
+### 2. Trims in place and only where needed
+
+`align_rt_str_trim`, `_start` and `_end` are calls which step through bytes. Go does
+[the same with a table](https://github.com/golang/go/blob/64a77d9b6a53d426970e6464bff714a3fa65ab1b/src/strings/strings.go#L1093-L1120).
+Three parts, each measured alone:
+
+- The test of the first or last byte stands in the program, and only white space calls.
+- Eight bytes are looked at in one step, as `path_trim_slashes` does. 95 % of the lines of align-llm begin with at
+  most six spaces.
+- `trimmed := line.trim()` stands before a condition which most lines fail. LLVM has a pass which
+  [moves such a call into the branch](https://github.com/llvm/llvm-project/blob/ca7933e47d3a3451d81e72ac174dcb5aa28b59d1/llvm/lib/Transforms/Scalar/Sink.cpp#L103-L253),
+  but `default<O2>` does not run it. A pass of our own order is an [owner decision](#for-the-owner); moving the call in
+  MIR is not. In `opt` it moved in `has_public_symbol`.
+
+### 3. No names of values in LLVM
+
+rustc [drops the names](https://github.com/rust-lang/rust/blob/ded5c06cf21d2b93bffd5d884aa6e96934ee4234/compiler/rustc_codegen_llvm/src/lib.rs#L389-L434)
+of values unless [somebody will read the IR](https://github.com/rust-lang/rust/blob/ded5c06cf21d2b93bffd5d884aa6e96934ee4234/compiler/rustc_session/src/session.rs#L674-L684).
+Align keeps them for objects too. Names of functions and globals are not concerned. `emit-llvm` keeps all.
+
+### 4. One look at 64 bytes in a search for one byte
+
+memchr, which Align calls, tests
+[sixteen bytes, then aligned blocks, each with its own branch](https://github.com/BurntSushi/memchr/blob/9a179612d1a534ccd33546b9b21b44cc4ab3dfa6/src/arch/generic/memchr.rs#L143-L215).
+Ends of lines fall into all of these, so nearly every call has a branch which cannot be foreseen. simdjson makes
+[one mask of 64 bytes](https://github.com/simdjson/simdjson/blob/7ed5fb439a3063ffeb4678fffde2439c19d32944/include/simdjson/arm64/simd.h#L494-L512).
+Replayed over the input, `--index` searches 166 million times for the end of a line, 42 bytes away on average.
+The rejected trial after plan 442 was a loop with seven vector operations for a block. This is one look with one
+branch. The sketch (`trials/find-byte-64-first-sketch.patch` in the tools) made searches in texts under 64 bytes slower, so
+those need their present path without a detour. Set `short-search`.
+
+### 5. The front end along the graph of units
+
+`walk_inner` reads, checks and lowers all units on one thread while the seven of the code generator wait 43 % of their
+time. A unit needs only the interfaces of its imports. Cargo starts what
+[the most other work waits for](https://github.com/rust-lang/cargo/blob/344c4567c634a25837e3c3476aac08af84cf9203/src/cargo/util/dependency_queue.rs#L101-L161),
+and rustc and Go take [large](https://github.com/rust-lang/rust/blob/ded5c06cf21d2b93bffd5d884aa6e96934ee4234/compiler/rustc_codegen_ssa/src/back/write.rs#L1637-L1650)
+[pieces first](https://github.com/golang/go/blob/6e676ab2b809d46623acb5988248d95d1eb7939c/src/cmd/compile/internal/gc/compile.go#L134-L142).
+By size of source the longest chain is 22 % of align-llm and 73 % of align-pipeline, whose `pkg.db` is one chain.
+Larger pieces first without the parallel front end gain nothing. Before the first line: an audit of shared state, since
+[plan 10](10-cache-first-optimization.md) says that the checker was never audited for it, and a closure matrix for the
+order of diagnostics, numbers of files, descriptors and publication.
+
+### 6. One answer for one question about a type
+
+`solve_fn_type_effects`, `fn_effect_leaf_paths` and `storage_type_paths` walk the same types again for each question.
+rustc keeps [such properties as flags](https://github.com/rust-lang/rust/blob/ded5c06cf21d2b93bffd5d884aa6e96934ee4234/compiler/rustc_type_ir/src/flags.rs)
+of the type. Plan 450 skipped types without parts. The replay must not read answers of the checker.
+
+### 7. Facts of headers for each parameter
+
+`view_facts_plan` drops all facts of a function if one statement is not on its list. rustc states
+[size, `noalias` and `readonly` by the type alone](https://github.com/rust-lang/rust/blob/f8297e351a40c1439a467bbbb6879088047f50b3/compiler/rustc_ty_utils/src/abi.rs#L316-L360).
+With the attributes the loop of the sampler has 18 instructions instead of 22 and no bounds check. A wrong `noalias`
+is a wrong program, so plan 69 is opened again with its matrix first.
+
+### 8. Traps cost the inliner nothing
+
+Each bounds check adds the cost of a call to its function. LLVM reads
+[`call-inline-cost`](https://github.com/llvm/llvm-project/blob/ca7933e47d3a3451d81e72ac174dcb5aa28b59d1/llvm/lib/Analysis/InlineCost.cpp#L703-L717)
+at such calls, and Go [counts no panics](https://github.com/golang/go/blob/6e676ab2b809d46623acb5988248d95d1eb7939c/src/cmd/compile/internal/inline/inl.go#L55).
+With zero, `heap_swap` and `scalar_code` go into their callers for 0.5 % more code in the tokenizer.
+
+### 9. A build after one changed body
+
+The baseline has no profile of it. Take one first, and read a source for what it shows.
+
+### 10. Short arrays of unknown length in the frame
+
+`bpe_piece_append` makes nine arrays for each piece of four bytes or more. Go puts a `make` which does not escape
+[into the frame if it is short](https://github.com/golang/go/blob/6e676ab2b809d46623acb5988248d95d1eb7939c/src/cmd/compile/internal/walk/builtin.go#L569-L622),
+tested when it runs. The arrays come from a helper here, so the storage has to be passed to it.
+
+### 11. Allocations of LLVM through mimalloc
+
+`alignc` uses mimalloc for Rust alone. rustc [replaces `malloc` itself](https://github.com/rust-lang/rust/blob/ded5c06cf21d2b93bffd5d884aa6e96934ee4234/compiler/rustc/src/main.rs#L6-L75).
+A program with mimalloc 3 interposed did not start on macOS 27, so look at that first.
+
+### 12. The block of the last search kept
+
+memchr [begins again after each match](https://github.com/BurntSushi/memchr/blob/9ba486e4ba7e865c0510305c5dacba73988d9f31/src/arch/generic/memchr.rs#L1044-L1060).
+Plan 409 keeps the mask for `split` and halved it. For loops with `find` one reading expects 15 to 20 % of `--index`,
+the other nothing, because two lines of three need a new block. After 4.
+
+### 13. Keys of objects without interfaces
+
+The key of an object holds the hashes of all interfaces below, though the object depends on the MIR alone. Go keys
+[by the content of the inputs](https://github.com/golang/go/blob/6e676ab2b809d46623acb5988248d95d1eb7939c/src/cmd/go/internal/work/exec.go#L1352-L1392).
+Plan 10 made the present key on purpose, so look for inputs which the MIR does not show.
+
+### 14. One verification less
+
+`return_transport.cpp` verifies twice, and the merged module is verified again. Only the first of the two has a
+reader before the next. clang and rustc verify [only when asked](https://github.com/llvm/llvm-project/blob/4434dabb69916856b824f68a64b029c67175e532/clang/lib/CodeGen/BackendUtil.cpp#L1000-L1001);
+that is not proposed.
+
+### 15. Conditions of scalars without branches
+
+`lower_short_circuit` always branches, and LLVM
+[does not undo it](https://github.com/llvm/llvm-project/blob/ca7933e47d3a3451d81e72ac174dcb5aa28b59d1/llvm/lib/Transforms/Utils/SimplifyCFG.cpp#L3844-L3857).
+The heap of Rust [chooses the child without one](https://github.com/rust-lang/rust/blob/f8297e351a40c1439a467bbbb6879088047f50b3/library/alloc/src/collections/binary_heap/mod.rs#L790).
+Go avoids it where [the result is an address](https://github.com/golang/go/blob/6e676ab2b809d46623acb5988248d95d1eb7939c/src/cmd/compile/internal/ssa/branchelim.go#L75-L86),
+as here, and plans 432 and 440 rejected similar forms.
+
+## For the owner
+
+| Question | What it would bring | Why it needs a decision |
+| --- | --- | --- |
+| No link when nothing has changed | An unchanged build of align-pipeline from 0.7 to about 0.2 s, of align-llm from 0.9 to about 0.3 s | [Plan 21](21-build-perf-plan.md) says that a hit never suppresses the final link. Go [compares an identity in the output](https://github.com/golang/go/blob/6e676ab2b809d46623acb5988248d95d1eb7939c/src/cmd/go/internal/work/buildid.go#L464-L511). A changed library of the system which the key misses would leave an old program |
+| mimalloc in the runtime | Measured: tokenizing 7 % less, reading a vocabulary 7 % less, full states of the server 7 % more CPU, program 113 KB larger | A new dependency of every program. Plan 12 keeps the allocator of the system until evidence says otherwise |
+| A pass order of our own, here `sink` after `default<O2>` | A part of candidate 2 | The settled decision is the stock pipeline |
+| Files sent by the kernel (`sendfile`) | A download 25 to 40 % less CPU, unsure | A new operation of a stream. nginx [does it on macOS](https://github.com/nginx/nginx/blob/bf52e2adfa3120b2fcc7dea2fdddd851103249f1/src/os/unix/ngx_darwin_sendfile_chain.c#L13-L28) |
+| A cache of prepared statements as a connect option | About 10 of 80 µs for a "not modified", a guess | A new public option, as in [rusqlite](https://github.com/rusqlite/rusqlite/blob/83673365bc753fd1228024c936ce22ada029aca5/src/cache.rs) |
+
+## Seen in the consumers
+
+Nothing here is changed by this work. It is for the owner to pass on.
+
+- `is_imported_qualifier` in `repo_index.align` of align-llm reads the whole file again for nearly every `x.y`: 122 of
+  166 million lines. Collecting the imports once for a file would take about half of the time of `--index` away, more
+  than candidates 2 and 4 together, and would halve their gain.
+- `store.open` in align-pipeline opens SQLite, sets it up and creates its tables for each request. A connection which
+  is kept, for which `pkg.db.pool` exists, would remove most of the CPU time of a full state.
+- `pair_hash` in the tokenizer does seventeen multiplications in a chain, about 68 cycles for each lookup, and lookups
+  are about half of tokenizing.
+
+## Looked at and left
+
+| Idea | Why |
+| --- | --- |
+| A link with mold or LLD on macOS | The link is 0.7 % of a build from nothing |
+| No SLP vectorizer, a lighter inliner, lower levels | Plan 21: the output is always fully optimized |
+| Parsing in parallel | Three samples in the profile |
+| Several checkers for one graph, as typescript-go | Each repeats the caches of the others. Units are the boundary here |
+| One mask for several searches in one text | 5 % of the searches of `--index` |
+| StringZilla's search | The same first branch at sixteen bytes |
+| `read_file` without its last `read`, fewer socket options | 0.1 % of `--index`, about 3 of 80 µs |
+| A cache of size classes of our own | `align_rt_free` gets no size, so each block would need a header |
+| TBAA in more functions | Nothing beyond `noalias` in the tokenizer and the sampler |
+| Waking of the pool, more of JSON and text building | No workload of the baseline spends 3 % there |
+| The leads of plans 441 to 454 | 2 % or less of any workload here: columns of `pkg.csv`, floats and short fields of records, keys in `json.scan`, `f32`, waits of task groups, the cleanup of a `break`. Take one up if a program shows it |
+
+Not read in this survey: Swift, Codon, ty, sccache, the query system of rustc, the incremental compiler of Zig,
+`prove.go` of Go, simdutf, yyjson, sonic-rs, and x86-64 and Linux anywhere.
