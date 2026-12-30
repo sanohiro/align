@@ -738,6 +738,8 @@ The class-to-attribute derivation is closed:
 | `ProcessExit` | `memory(inaccessiblemem: readwrite)` | `nounwind noreturn` |
 
 `returns_fresh` adds return `noalias`; `diverges` adds `noreturn`.
+`align_rt_free` alone adds `allockind("free")` and `allocptr` on its pointer: it does nothing
+for null and never reads the buffer. No row declares an allocator to LLVM.
 Every admitted `params` entry is `Read` and adds `readonly`; callback, foreign,
 free, diverging, and exit rows forbid `params`. Every pointer ordinal absent
 from `escapes` gets `captures(none)`. The shape inventory below fixes types only. A single shape

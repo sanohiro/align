@@ -288,6 +288,9 @@ impl RuntimeEffects {
     }
 }
 
+/// `AllocFnKind::Free` of LLVM.
+const ALLOC_KIND_FREE: u64 = 1 << 2;
+
 #[derive(Clone, Copy)]
 pub(super) struct RuntimeAbi {
     pub(super) key: RuntimeAbiId,
@@ -979,6 +982,11 @@ impl RuntimeAbi {
                 memory,
             );
         }
+        if self.is_buffer_free() {
+            use inkwell::attributes::AttributeLoc::{Function, Param};
+            super::add_valued_enum_attr(ctx, function, Function, "allockind", ALLOC_KIND_FREE);
+            super::add_enum_attr(ctx, function, Param(0), "allocptr");
+        }
         for param in effects.params {
             let location = inkwell::attributes::AttributeLoc::Param(param.ordinal);
             match param.mode {
@@ -998,6 +1006,13 @@ impl RuntimeAbi {
                 );
             }
         }
+    }
+
+    /// The free of one owned buffer, which does nothing for null and never reads the buffer. LLVM is
+    /// told so and drops the frees of null and the writes which only a free follows. No allocator
+    /// is declared, so it never pairs an allocation with its free or removes one.
+    fn is_buffer_free(self) -> bool {
+        matches!(self.key, RuntimeAbiId::Keyed(RuntimeKey::Free))
     }
 
     /// Only ABI facts belong on the call: memory effects remain declaration promises.

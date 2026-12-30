@@ -16795,12 +16795,17 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 let agg = self.operand_by_value(op)?.into_struct_value();
                 let ptr = self.builder.build_extract_value(agg, 0, "srcptr").map_err(|e| self.err(e))?;
                 let len = self.builder.build_extract_value(agg, 1, "srclen").map_err(|e| self.err(e))?;
-                self.builder
-                    .build_call(self.runtime(RuntimeKey::StrClone), &[ptr.into(), len.into()], "strclone")
-                    .map_err(|e| self.err(e))?
-                    .try_as_basic_value()
-                    .basic()
-                    .expect("str_clone returns a {ptr,len}")
+                if len.is_int_value() && len.into_int_value().get_zero_extended_constant() == Some(0) {
+                    // The runtime answers an empty text without a buffer: a literal needs no call.
+                    slice_struct_type(self.ctx).const_zero().into()
+                } else {
+                    self.builder
+                        .build_call(self.runtime(RuntimeKey::StrClone), &[ptr.into(), len.into()], "strclone")
+                        .map_err(|e| self.err(e))?
+                        .try_as_basic_value()
+                        .basic()
+                        .expect("str_clone returns a {ptr,len}")
+                }
             }
             Rvalue::CloneIn { value, handle } => {
                 let ty = self.f.operand_ty(value);
@@ -30774,6 +30779,28 @@ fn main() -> i32 = 0
     }
 
     #[test]
+    fn empty_texts_need_no_call_and_nothing_is_freed_for_them() -> Result<(), CodegenError> {
+        // (body, clones in the IR as it is written, clones and frees after the optimization)
+        let cases = [
+            ("a := \"\".clone()\n  return a.len() + n", 0, 0, 0),
+            ("a := (if n > 3 { \"\" } else { \"\" }).clone()\n  return a.len() + n", 1, 1, 1),
+            ("a := \"x\".clone()\n  return a.len() + n", 1, 1, 1),
+            ("a := s.clone()\n  return a.len() + n", 1, 1, 1),
+            ("mut a := \"\".clone()\n  if n > 3 { a = s.clone() }\n  return a.len() + n", 1, 1, 1),
+        ];
+        for (body, written, clones, frees) in cases {
+            let program = mir(&format!("pub fn probe(s: str, n: i64) -> i64 {{\n  {body}\n}}\nfn main() -> i32 = 0\n"));
+            let roots = ["probe".to_string()];
+            let text = |optimized| emit_llvm_ir(&program, &BuildTarget::Baseline, Profile::Release, optimized, &roots, None);
+            let calls = |text: &str, name: &str| text.lines().filter(|line| line.contains("call ") && line.contains(name)).count();
+            assert_eq!(calls(&text(false)?, "@align_rt_str_clone("), written, "{body}");
+            let after = text(true)?;
+            assert_eq!((calls(&after, "@align_rt_str_clone("), calls(&after, "@align_rt_free(")), (clones, frees), "{body}: {after}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn runtime_fail_effect_preserves_caller_memory_summary() {
         let program = mir(
             "pub fn checked_load(values: slice<i64>, index: i64) -> i64 = values[index]\n\
@@ -43554,6 +43581,10 @@ fn main() -> i32 = 0
             free_attrs.contains("memory(argmem: readwrite, inaccessiblemem: readwrite)"),
             "free memory encoding drifted:\n{free_attrs}"
         );
+        // The free is one to LLVM as well. No allocator is, so no allocation can disappear.
+        assert!(free_attrs.contains("allockind(\"free\")"), "{free_attrs}");
+        assert!(out.contains("declare void @align_rt_free(ptr allocptr captures(none))"), "{out}");
+        assert_eq!(out.lines().filter(|line| line.starts_with("attributes") && line.contains("allockind")).count(), 1, "{out}");
         let scalar_ctx = Context::create();
         let scalar_module = scalar_ctx.create_module("runtime_effect_scalar_pin");
         let scalar = runtime_abi::unkeyed_runtime_abi(

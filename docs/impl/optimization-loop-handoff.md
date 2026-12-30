@@ -197,12 +197,11 @@ whether a trial is worthwhile. Do not merely imitate the source. Measurement
 still decides what is kept. Check the four conditions at the end of every
 iteration, after a context rollover as well.
 
-**State: two trials in a row were rejected after plan 445, so the sources have to be read before
-the next choice.** They were the parts of `BorrowState` and the integers of mixed lengths. For the
-first, rustc 1.90 was read: [`ChunkedBitSet`](https://github.com/rust-lang/rust/blob/1.90.0/compiler/rustc_index/src/bit_set.rs#L499-L527)
-shares its chunks until written, which pays there because most chunks stay as they are. For the
-second, yyjson 0.12.0: [`write_u32_len_1_to_8`](https://github.com/ibireme/yyjson/blob/0.12.0/src/yyjson.c#L7118-L7163)
-has a class for every two digits, more branches than Align.
+**State: no condition holds.** After plan 445 two trials in a row were rejected (the parts of
+`BorrowState`, the integers of mixed lengths), so sources were read: `ChunkedBitSet` of rustc 1.90,
+which shares its chunks until written, the integers of yyjson 0.12, which have a class for every two
+digits, and those linked in plan 446. That plan was kept and gained 41 to 48 % on its target. The next
+candidate may be chosen from a profile.
 
 ## Next candidates
 
@@ -217,7 +216,8 @@ them.
 | A name and an integer of a record in one reservation | `json_encode_object` | Two checks of the room for each field |
 | Rows of `json.scan` compare whole keys too | `align_rt_json_scan_next` keeps only a cursor between two rows, so the keys of the row before need a new argument: matrix and review of the boundary first | Rows of an array gained 25 to 35 % from this in plan 438. No set measures it, and the consumers use it only in five fixtures of align-llm |
 | A table of powers for `f32` | `scaling` in `float_text.rs`, plan 426 | 0.3 to 0.6 ns for each `f32`, for 2 KB. Measured there and left for a trial of its own on `json.encode` |
-| A string which does not leave its function in the frame | MIR and `align_codegen_llvm` | About 13 ns for its allocation and release |
+| A string which does not leave its function in the frame | MIR and `align_codegen_llvm` | About 13 ns for its allocation and release. 15 % of the clones of align-llm, 1 % of align-pipeline, before plan 446 removed the empty ones |
+| The allocator declared to LLVM as well | `align_rt_alloc` in `runtime_abi.rs`, plan 446 | Unmeasured. LLVM would remove allocations which nothing uses. It takes the result for not null, while `align_rt_alloc` of zero bytes is null, and tests count allocations |
 | Adjacent implicit `Stmt::TgWait` and `Stmt::TgEnd` | Five places in `crates/align_mir/src/lib.rs` | `align_rt_tg_end` joins already. Keep `Rvalue::TgWaitResult`, fallibility, cleanup and panic order |
 | A vector for each drain of several tasks | `TgEntries::claim` | Unmeasured |
 | Records of kilobytes as LLVM values | `align_codegen_llvm`. `prompt_verifier_smoke` of align-llm | Their clears are done, plan 444. In the profile after that plan the SLP vectorizer, instruction combining and SROA took most in LLVM. Unmeasured which code causes it |
@@ -312,7 +312,7 @@ certify" and no owner test covered.
 
 ## Measure
 
-The programs and scripts of plans 405 to 445 are in
+The programs and scripts of plans 405 to 446 are in
 `.git/align-measurements-405-440/` of the main worktree, with a `README.md`. They are
 not part of the repository, so another clone has to write its own from the tables of
 the plans. They read `env.sh` themselves. They work on the main worktree, or on another
@@ -572,3 +572,4 @@ The times of a row compare with the tree before it, in one session.
 | [443](443-shared-exits.md) | Exits share the cleanup which they have in common | a build of align-llm with 116 exits in one function 46 to 26 s, of align-pipeline 20 to 16 s with 26 % less machine code |
 | [444](444-large-clears.md) | Large records are cleared as a block | a build of align-llm with ninety records of kilobytes 26 to 11 s with 34 % less machine code, its main program 9 % faster |
 | [445](445-questions-asked-once.md) | Two questions of the checks are not asked again and again | `emit-llvm` of large programs 9 to 13 % fewer instructions, of one with a function of 116 exits 65 % |
+| [446](446-empty-texts.md) | An empty literal is cloned without a call, and the free of null disappears | a record with mostly empty texts 41 to 48 % less |
