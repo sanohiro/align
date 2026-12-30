@@ -1,3 +1,5 @@
+use core::mem::MaybeUninit;
+
 #[cfg(target_arch = "aarch64")]
 use super::json_escape_map_neon;
 use super::{copy_text, json_hex4, json_needs_escape};
@@ -126,6 +128,29 @@ impl JsonSpecials {
             hit: 0,
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             end: at,
+        }
+    }
+
+    /// Go on at the end of a clean run. Its block is looked at again: where that is does not
+    /// wait for the length of the run, which the next block would.
+    #[inline(always)]
+    fn after(run: JsonCleanRun) -> Self {
+        Self {
+            at: run.len,
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            hit: 0,
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            end: run.block,
+        }
+    }
+
+    /// The clean run from `from` to `at`, which was found last.
+    #[inline(always)]
+    fn run(&self, from: usize, at: usize) -> JsonCleanRun {
+        JsonCleanRun {
+            len: at - from,
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            block: if self.hit != 0 { self.end - 16 } else { self.end }.saturating_sub(from),
         }
     }
 
@@ -344,20 +369,34 @@ fn json_short_run(block: &[u8; 16]) -> usize {
     before + usize::try_from(hit.trailing_zeros() / 8).unwrap_or(0)
 }
 
-/// The string at `start` and where it ends. One of at most a block is read here, where
-/// the caller has its place in a register.
+/// The body of the string at `start`, or everything behind its quote where it is longer than a
+/// block, has an escape or lies at the end of the text.
 #[inline(always)]
-pub(super) fn json_string_span(src: &[u8], start: usize) -> Option<(JsonStringBody<'_>, usize)> {
+pub(super) fn json_short_string(src: &[u8], start: usize) -> Option<Result<&[u8], &[u8]>> {
     let [b'"', rest @ ..] = src.get(start..)? else { return None };
     if let Some(block) = rest.first_chunk() {
         let clean = json_short_run(block);
         if rest.get(clean) == Some(&b'"') {
-            return Some((JsonStringBody { raw: rest.get(..clean)?, escaped_len: None }, start + clean + 2));
+            return Some(Ok(rest.get(..clean)?));
         }
     }
-    let (raw, saved) = json_long_string(rest)?;
-    let escaped_len = (saved != 0).then(|| raw.len() - saved);
-    Some((JsonStringBody { raw, escaped_len }, start + raw.len() + 2))
+    Some(Err(rest))
+}
+
+/// The string at `start` and where it ends. One of at most a block is read here, where
+/// the caller has its place in a register.
+#[inline(always)]
+pub(super) fn json_string_span(src: &[u8], start: usize) -> Option<(JsonStringBody<'_>, usize)> {
+    let rest = match json_short_string(src, start)? {
+        Ok(raw) => return Some((JsonStringBody { raw, escaped_len: None }, start + raw.len() + 2)),
+        Err(rest) => rest,
+    };
+    let clean = json_clean_run(rest);
+    if *rest.get(clean.len)? == b'"' {
+        return Some((JsonStringBody { raw: rest.get(..clean.len)?, escaped_len: None }, start + clean.len + 2));
+    }
+    let (raw, saved) = json_escaped_string(rest, clean)?;
+    Some((JsonStringBody { raw, escaped_len: Some(raw.len() - saved) }, start + raw.len() + 2))
 }
 
 #[inline(always)]
@@ -365,15 +404,13 @@ pub(super) fn json_string_end(src: &[u8], start: usize) -> Option<usize> {
     json_string_span(src, start).map(|(_, end)| end)
 }
 
-/// The body of the string whose text begins with `src`, and how many bytes its escapes are
-/// longer than what they spell. It is read from its beginning: the loads do not wait for what
-/// the short look found.
+/// The body of the string whose text begins with `src` and has its first quote or escape after
+/// `clean`, and how many bytes its escapes are longer than what they spell.
 #[inline(never)]
-fn json_long_string(src: &[u8]) -> Option<(&[u8], usize)> {
-    let mut specials = JsonSpecials::from(0);
-    let mut pos = specials.next(src)?;
-    let mut saved = 0;
-    while src[pos] != b'"' {
+fn json_escaped_string(src: &[u8], clean: JsonCleanRun) -> Option<(&[u8], usize)> {
+    let mut specials = JsonSpecials::after(clean);
+    let (mut pos, mut saved) = (clean.len, 0);
+    while *src.get(pos)? != b'"' {
         // A raw control fails the same escape check as a malformed backslash.
         // Each successful escape consumes more bytes than it emits, so the
         // total savings always fit within the prefix already scanned.
@@ -387,6 +424,115 @@ fn json_long_string(src: &[u8]) -> Option<(&[u8], usize)> {
         };
     }
     Some((&src[..pos], saved))
+}
+
+/// The text of a string which was read into storage in one pass.
+pub(super) enum JsonText<'a> {
+    /// The text is the first bytes of the room.
+    Written(usize),
+    /// The room was too small. Its first `written` bytes are the text before `rest`, which is
+    /// what is left of the string and has a text of `more` bytes.
+    Cut { written: usize, rest: &'a [u8], more: usize },
+}
+
+impl JsonText<'_> {
+    pub(super) fn len(&self) -> usize {
+        match *self {
+            Self::Written(len) => len,
+            Self::Cut { written, more, .. } => written + more,
+        }
+    }
+
+    /// Bring the text to `dst`. It stays where it is if that is the room itself.
+    ///
+    /// # Safety
+    /// `room` is the storage which the text was read into, and `dst` is valid for writing
+    /// [`JsonText::len`] bytes. It either begins at `room` or does not overlap what was written.
+    pub(super) unsafe fn put(self, room: *const u8, dst: *mut u8) -> Option<()> {
+        let written = match self {
+            Self::Written(written) | Self::Cut { written, .. } => written,
+        };
+        if room != dst.cast_const() {
+            unsafe { copy_text(room, dst, written) };
+        }
+        if let Self::Cut { rest, more, .. } = self {
+            json_unescape_to(rest, unsafe { core::slice::from_raw_parts_mut(dst.add(written), more) })?;
+        }
+        Some(())
+    }
+}
+
+/// The beginning of a text up to its first quote, backslash or control byte. Both fields are
+/// returned in registers.
+#[derive(Clone, Copy)]
+pub(super) struct JsonCleanRun {
+    /// How long it is. The whole text where it has none of them.
+    pub(super) len: usize,
+    /// Where the block begins which has the first of them.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    block: usize,
+}
+
+/// Look for the first quote, backslash or control byte of a text.
+#[inline(never)]
+pub(super) fn json_clean_run(src: &[u8]) -> JsonCleanRun {
+    let mut specials = JsonSpecials::from(0);
+    let len = specials.next(src).unwrap_or(src.len());
+    specials.run(0, len)
+}
+
+/// The text of the string whose body begins with `src` and has its first escape after `clean`, and
+/// how long the body is. The room is written while the end of the string is looked for. No byte behind
+/// the room is touched, and what the bytes of it behind the text hold is not said.
+#[inline(always)]
+pub(super) fn json_escaped_text<'a>(
+    src: &'a [u8],
+    clean: JsonCleanRun,
+    room: &mut [MaybeUninit<u8>],
+) -> Option<(JsonText<'a>, usize)> {
+    let mut specials = JsonSpecials::after(clean);
+    let (mut pos, mut at, mut to) = (clean.len, 0, 0);
+    loop {
+        // The run before `pos` and, where one is there, the character of an escape.
+        let (from, run) = (src.get(at..)?, pos - at);
+        let last = src.get(pos) == Some(&b'"');
+        let into = room.get_mut(to..)?;
+        // Room for the run and a character, or for the block which a short run is copied as.
+        if into.len() < run + 16 {
+            if last && run <= into.len() {
+                // SAFETY: the run lies in the source, and as many bytes are left of the room.
+                unsafe { copy_text(from.as_ptr(), into.as_mut_ptr().cast(), run) };
+                return Some((JsonText::Written(to + run), pos));
+            }
+            let (rest, saved) = json_escaped_string(from, specials.run(at, pos))?;
+            return Some((JsonText::Cut { written: to, rest, more: rest.len() - saved }, at + rest.len()));
+        }
+        match from.first_chunk::<16>() {
+            // SAFETY: the room has sixteen bytes more than the run.
+            Some(block) if run <= 16 => unsafe {
+                into.as_mut_ptr().cast::<[u8; 16]>().write(u128::from_ne_bytes(*block).to_ne_bytes());
+            },
+            // SAFETY: as above, and the run lies in the source.
+            _ => unsafe { copy_text(from.as_ptr(), into.as_mut_ptr().cast(), run) },
+        }
+        to += run;
+        if last {
+            return Some((JsonText::Written(to), pos));
+        }
+        // A raw control byte fails here as a malformed escape does.
+        let (scalar, consumed) = json_escape_scalar(src.get(pos..)?)?;
+        let (text, length) = utf8_bytes(scalar);
+        // SAFETY: the room has sixteen bytes more than the run, and four of them are written.
+        unsafe { into.as_mut_ptr().add(run).cast::<[u8; 4]>().write(text) };
+        to += length;
+        specials.skip(consumed);
+        at = pos + consumed;
+        // A text often ends after its last escape, which is seen without a block.
+        pos = match src.get(at) {
+            Some(b'"') => at,
+            _ => specials.next(src)?,
+        };
+    }
 }
 
 #[cfg(test)]
@@ -605,7 +751,14 @@ mod tests {
                             assert_eq!(specials.next(&text), want, "{text:?} from {start} at {at} after {skips:?}");
                             let Some(special) = want else { break };
                             let skip = skips[turn % skips.len()];
+                            // Who goes on from this run alone, in the text from `at`, finds the same.
+                            let run = specials.run(at, special);
+                            assert_eq!(run.len, special - at);
+                            let mut resumed = JsonSpecials::after(run);
                             specials.skip(skip);
+                            resumed.skip(skip);
+                            let next = text.get(special + skip..).and_then(|rest| rest.iter().copied().position(json_needs_escape));
+                            assert_eq!(resumed.next(&text[at..]), next.map(|clean| run.len + skip + clean), "{text:?} from {at} after {skip}");
                             (at, turn, found) = (special + skip, turn + 1, found + 1);
                         }
                     }
@@ -626,7 +779,7 @@ mod tests {
             "\u{65e5}\u{672c}", "",
         ];
         let runs = ["", "a", "ab", "seven b", "fifteen bytes..", "sixteen bytes...", "seventeen bytes..", "thirty-three bytes of clean text."];
-        let mut texts = 0;
+        let (mut texts, mut whole, mut cut) = (0, 0, 0);
         for (first, second, third) in PIECES.iter().flat_map(|a| PIECES.iter().flat_map(move |b| PIECES.iter().map(move |c| (a, b, c)))) {
             for (turn, run) in runs.iter().enumerate() {
                 let between = runs[(turn + first.len() + third.len()) % runs.len()];
@@ -637,6 +790,30 @@ mod tests {
                     let want = spelled(src, shift);
                     let got = json_string_span(src, shift);
                     assert_eq!(json_string_end(src, shift), want.as_ref().map(|(_, _, next)| *next), "{body}");
+                    // The same in one pass, into rooms which hold the text and into smaller ones.
+                    let rest = &src[shift + 1..];
+                    let clean = json_clean_run(rest);
+                    assert_eq!(clean.len, rest.iter().copied().position(json_needs_escape).unwrap_or(rest.len()), "{body}");
+                    let length = want.as_ref().map_or(body.len(), |(text, ..)| text.len());
+                    for size in [0, 1, length / 2, length.saturating_sub(1), length, length + 15, length + 16, length + 40] {
+                        if rest[clean.len] == b'"' { break }
+                        let mut room = vec![MaybeUninit::new(0xa5u8); size + 24];
+                        let Some((text, raw)) = json_escaped_text(rest, clean, &mut room[..size]) else {
+                            assert!(want.is_none(), "{body} in {size}");
+                            continue;
+                        };
+                        let (wanted, _, next) = want.as_ref().expect("a string");
+                        assert_eq!((text.len(), shift + raw + 2), (wanted.len(), *next), "{body} in {size}");
+                        // SAFETY: every byte of the room was written above.
+                        let written = room.iter().map(|byte| unsafe { byte.assume_init() });
+                        assert!(written.skip(size).all(|byte| byte == 0xa5), "{body} in {size}");
+                        if matches!(text, JsonText::Written(_)) { whole += 1 } else { cut += 1 }
+                        let mut storage = vec![0xa5; wanted.len() + 24];
+                        // SAFETY: the storage is apart from the room and holds the text.
+                        assert_eq!(unsafe { text.put(room.as_ptr().cast(), storage.as_mut_ptr()) }, Some(()));
+                        let (text, after) = storage.split_at(wanted.len());
+                        assert!(text == &wanted[..] && after.iter().all(|&byte| byte == 0xa5), "{body} in {size}");
+                    }
                     let (Some((text, escaped, next)), Some((token, end))) = (&want, &got) else {
                         assert!(want.is_none() && got.is_none(), "{body}");
                         // A string which does not end is none, whatever was read of it.
@@ -671,6 +848,13 @@ mod tests {
         }
         // The others of the 389,344 are no string.
         assert_eq!(texts, 79_132);
+        assert!(whole > 200_000 && cut > 200_000, "{whole} {cut}");
+        // A text which has none of the bytes is one run and no string.
+        for length in 0..=70 {
+            let text = vec![b'x'; length];
+            assert_eq!(json_clean_run(&text).len, length);
+            assert!(json_escaped_text(&text, json_clean_run(&text), &mut [MaybeUninit::uninit(); 100]).is_none());
+        }
         // What is no escape is no text, in storage of any length.
         for raw in ["a\"b", "\u{1f}", "sixteen bytes...\\x", "sixteen bytes...\\u12", "\\ud83d", "a\\", "\\ud83d\\u0041 and more than a block of text"] {
             for length in 0..=raw.len() {

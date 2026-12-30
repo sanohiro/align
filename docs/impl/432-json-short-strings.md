@@ -1,5 +1,8 @@
 # Find the end of a short JSON string without a branch on its length
 
+**Current reader of longer strings:** [plan 441](441-json-text-in-one-pass.md) looks for the end of
+one without an escape by itself, and writes the text of any other while it looks for the end.
+
 Most strings of a JSON text are keys, names, words and numbers of an order: fewer than
 sixteen bytes. The scan looked at the first eight bytes of each one at a time and then at a
 block, so the processor had to guess where a string ends. A key of a record is as long as in

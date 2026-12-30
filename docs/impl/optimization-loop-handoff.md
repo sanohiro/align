@@ -6,30 +6,22 @@ the evidence. They are not a backlog of approved changes.
 
 ## Where the loop stands
 
-The owner ended the last session on 2026-12-30, after
-[plan 440](440-xml-by-the-document.md). No trial is open and nothing after 440
-was begun. Resume only when asked.
-
-Plans 374 to 440 are one branch. It began at `1710f33c`, the merge of pull request
-1489, and this file is part of it. `ed445368` is plan 440. The owner asked on that
-day to publish the branch and to merge it. Find out how far that went:
+The owner asked on 2026-12-30 to resume the loop. Plans 374 to 440 are merged, with pull request
+1492, and the reference list with 1493. New plans are on the branch `perf/optimization-plans-441`,
+which begins at `804dc6f3`. It is local: the owner has asked for no push and no pull request.
+Find out how far it went:
 
 ```bash
 git fetch origin
-git merge-base --is-ancestor ed445368 origin/main && echo merged
-gh pr list --state all --search ed445368
+git log --oneline origin/main..perf/optimization-plans-441
+gh pr list --state all --head perf/optimization-plans-441
 ```
 
-| State | What to do |
-| --- | --- |
-| Merged | Begin a new branch from `origin/main` |
-| A pull request is open | The owner asked for this merge, which holds for this pull request and no other. Go on from step 6 of [the publication](#review-and-publish). Only a repair which a check asks for goes on its branch. New plans go on a branch of their own, which begins at its last commit |
-| Neither | The publication stopped before the push. Ask the owner whether it still holds before you push. New plans go on a branch of their own, as above |
+If it is merged, begin a new branch from `origin/main`. If a pull request is open, only a repair
+which a check asks for goes on its branch, and new plans go on one of their own.
 
-All plans were kept. [Their results](#results-of-plans-374-to-440) are at the end.
-Each has its rule, owner tests, measurements, sources and rejected trials in its own
-document. Independent readers inspected them, and later commits fix the findings. Which
-reader had which commits is in `.git/align-review-ed445368.log` of the main worktree.
+All plans were kept. [Their results](#results-since-plan-374) are at the end. Each has its
+rule, owner tests, measurements, sources and rejected trials in its own document.
 
 ## Prompt to start the next session
 
@@ -48,8 +40,8 @@ reader had which commits is in `.git/align-review-ed445368.log` of the main work
 These belong to the owner or to other work. Do not commit, revert, stash or
 delete them.
 
-- `docs/impl/optimization-references.md` has an uncommitted rewrite by the owner
-  in the main worktree. Read the file as it is there. Stage explicit paths only,
+- `CLAUDE.md` and four new `docs/impl/process-*.md` are uncommitted in the main worktree
+  and are not of the loop. Read them as they are there. Stage explicit paths only,
   and use no `git add -A`, `git stash`, `git checkout .` or `git reset --hard`.
 - The worktrees `align-hir-view-authority`, `align-http-stream-base`,
   `align-nightly-borrow` and `align-product-process` beside this repository.
@@ -81,15 +73,14 @@ git diff --stat
 df -h .
 ```
 
-3. Choose the branch by the table above. The uncommitted reference list does not
-   hinder `git switch --no-track -c NAME origin/main` unless that file has changed
-   there. Work on one branch until it is published.
+3. Choose the branch as above. Uncommitted files do not hinder
+   `git switch --no-track -c NAME origin/main` unless they have changed there. Work on
+   one branch until it is published.
 4. Read `docs/align-requests.md` under each of `../align-llm`, `../align-media`
    and `../align-voice`, and look at real call sites where they matter.
 5. Record the findings of the pull request which was merged last in
    `.claude/skills/align-self-review/FINDINGS.md`, by the rules in that file, together
-   with the first plan of the new branch. It has nothing after 1486 yet. The findings
-   of plans 374 to 440 are in the messages of the commits which fix them.
+   with the first plan of the new branch. It goes up to 1492.
 
 ## Execute this loop directly in the active session
 
@@ -145,8 +136,7 @@ df -h .
    next step.
 
 Each iteration ends locally. Only a separate owner instruction authorizes
-pushing, updating a pull request or merging. The pull request of plans 374 to 440
-has one, new plans have none. No release or Homebrew change is implied.
+pushing, updating a pull request or merging. New plans have none. No release or Homebrew change is implied.
 
 ### Cells which every plan closes
 
@@ -181,7 +171,7 @@ eight which the emulator cannot run. This is the code for one architecture:
 | --- | --- | --- | --- | --- | --- |
 | `equal_bytes` in `str_split.rs` | 409 | NEON | SSE2 | bytes | `block_masks_name_exactly_the_equal_bytes` |
 | `marks` in `block_search.rs` | 439, 440 | NEON | SSE2 | bytes | `block_looks_find_the_first_needle` |
-| `json_special_lanes` in `json_string.rs` | 431, 432 | NEON | SSE2 | bytes | `json_short_run_ends_at_the_first_special`, `json_specials_follow_one_another` |
+| `json_special_lanes` in `json_string.rs` | 431, 432, 441 | NEON | SSE2 | bytes | `json_short_run_ends_at_the_first_special`, `json_specials_follow_one_another` |
 | The digits of a float in `float_text.rs` | 425 | one block | the writer of plan 411 | as x86-64 | `float_text_agrees_with_the_standard_formatter` runs both |
 | JSON escapes, `json_body_in_place` in `lib.rs` | 429, 430 | in place | AVX2 or SSE2 after a look; a short text without escapes in place | bytes | `write_json_str_all_paths_match_byte_by_byte_oracle`, `json_string_is_escaped_where_it_stays`, `json_scalar_array_is_a_loop_over_single_values` |
 
@@ -206,12 +196,10 @@ whether a trial is worthwhile. Do not merely imitate the source. Measurement
 still decides what is kept. Check the four conditions at the end of every
 iteration, after a context rollover as well.
 
-**State: the second condition holds.** The sources were last read for plan 440
-(pugixml, quick-xml and roxmltree, linked there). The last three trials after that
-reading were rejected: a whole reference of XML inlined, one function for the
-numbers of both bases, and the mark of a word in a function of its own. So take the
-area of the first candidate below which still holds, read the sources for that area,
-and decide only then what plan 441 is. It carries the pinned links.
+**State: the second condition holds.** The sources were last read for plan 441 (simdjson,
+simd-json, sonic-rs and Glaze, linked there). Among its variants two in a row were rejected
+after that reading. So take the area of the first candidate below which still holds, read the
+sources for that area, and decide only then what plan 442 is. It carries the pinned links.
 
 ## Next candidates
 
@@ -221,7 +209,6 @@ them.
 
 | Candidate | Where | Evidence |
 | --- | --- | --- |
-| A JSON string with escapes read once, into the free space of the arena | `json_long_string` finds the end, `json_unescape_to` reads it again | Plan 431; a string with an escape costs 2 to 4 times one without. Sets `json-strings-*` |
 | The first block of an arena which outgrows its frame | `alloc_in_new_block`, plans 395 and 424 | About 50 ns for `malloc` and `free` of a small document. Set `json-small-docs` |
 | Integers of mixed sizes written without a class for each size | `write_decimal_words`. Set `json-encode-integers` | Random lengths are mispredicted; the reader had the same cost before plan 434. Plan 418 rejected one path of eight digits for all numbers below 10^8: three digits took 5.4 ns against 4.9. A new trial has to show random lengths, and must not lose the others |
 | The width of a field checked once for an array. It is checked for every value today | `field_width` in the readers of rows and of numbers. Set `json-records` | A few checks for each value of a row of about 31 ns |
@@ -320,7 +307,7 @@ certify" and no owner test covered.
 
 ## Measure
 
-The programs and scripts of plans 405 to 440 are in
+The programs and scripts of plans 405 to 441 are in
 `.git/align-measurements-405-440/` of the main worktree, with a `README.md`. They are
 not part of the repository, so another clone has to write its own from the tables of
 the plans. They read `env.sh` themselves. They work on the main worktree, or on another
@@ -338,7 +325,7 @@ $T/bench.sh profile xml w_svg                    # the hottest functions of one 
 The sets are `xml`, `csv`, `json-floats`, `json-integers`, `json-number-kinds`,
 `json-records`, `json-keys`, `json-small-docs`, `json-doc`, `json-doc-large`,
 `json-strings-doc`, `json-strings-decode`, `json-strings-random`,
-`json-strings-escapes` and `json-encode-integers`. A new case is a function and a
+`json-strings-escapes`, `json-strings-one` and `json-encode-integers`. A new case is a function and a
 line of `main` in the program of its set, and a word in `names`.
 
 For a trial in the compiler:
@@ -366,7 +353,7 @@ Change one condition at a time and see whether a test finds it. This found more 
 in the owners than any other step.
 
 ```bash
-$T/mutate.sh crate xml.rs $T/mutations/xml.py             # xml.rs or block_search.rs alone, 3 s each
+$T/mutate.sh crate xml.rs $T/mutations/xml.py             # or block_search.rs or json_string.rs, 3 s each
 $T/mutate.sh tree WORKTREE csv.rs $T/mutations/csv.py csv # any other file of the runtime, 50 s each
 ```
 
@@ -438,7 +425,7 @@ A batch is published only when the owner asks for it. In this order:
    `scripts/db-verify-local.sh` with Docker if `apps/db` or a `pkg_db_*` test has changed.
 2. A worktree of your own with a branch of its own at the last commit of all, also if that
    one changes documents only: `git worktree add -b NAME DIR HEAD`. The main worktree is
-   never clean, because of the owner's reference list. All steps below run in the new one.
+   seldom clean, because of files which are not of the loop. All steps below run in the new one.
 3. A review log in the main worktree: `scripts/new-review-log.sh
    /Users/hiro/Projects/align/.git/align-review-NAME.log` writes its frame. Without a path it
    goes with the worktree. `ALIGN_REVIEW_HEAD` is the last commit which was reviewed, not the
@@ -520,7 +507,7 @@ fn total(rows: slice<P>) -> i64 {
 - **One review commit for each plan.** Either smaller branches, or a rule which counts
   fix commits for each plan instead of each branch.
 
-## Results of plans 374 to 440
+## Results since plan 374
 
 The times of a row compare with the tree before it, in one session.
 
@@ -565,3 +552,4 @@ The times of a row compare with the tree before it, in one session.
 | [438](438-json-rows-by-whole-keys.md) | JSON rows compare whole keys with the row before | three integers 45.2 to 31.3 ns |
 | [439](439-csv-cells-in-place.md) | CSV cells are read in place | 2,000 rows of four types 171 to 88 µs |
 | [440](440-xml-by-the-document.md) | XML by the document and by blocks | walk of a 229 KB listing 1,858 to 459 µs |
+| [441](441-json-text-in-one-pass.md) | The text of a JSON string is written while its end is looked for | 25 lines of code 785 to 479 ns |

@@ -100,7 +100,9 @@ pub use str_find_any::align_rt_str_find_any;
 mod str_split;
 pub use str_split::align_rt_str_split;
 mod json_string;
-use json_string::{JsonStringBody, json_string_equals, json_string_span, json_unescape_to};
+use json_string::{
+    JsonCleanRun, JsonStringBody, json_clean_run, json_escaped_text, json_short_string, json_string_equals, json_string_span, json_unescape_to,
+};
 mod group_multi_cols;
 pub use group_multi_cols::{GroupColumnSpec, align_rt_group_multi_cols};
 mod compress_stream;
@@ -8399,41 +8401,86 @@ impl<'a> JsonParser<'a> {
     /// Clean strings borrow the input. Escaped selected strings use the active arena.
     #[inline(always)]
     fn string_value(&mut self) -> Option<AlignStr> {
-        let token = self.string_token()?;
-        match token.escaped_len {
-            None => Some(str_subview(token.raw)),
-            Some(len) => Self::unescaped_view(token.raw, len, self.arena),
+        match json_short_string(self.src, self.pos)? {
+            Ok(text) => {
+                self.pos += text.len() + 2;
+                Some(str_subview(text))
+            }
+            Err(rest) => {
+                let clean = json_clean_run(rest);
+                let (text, raw) = if *rest.get(clean.len)? == b'"' {
+                    (str_subview(rest.get(..clean.len)?), clean.len)
+                } else {
+                    Self::escaped_string_value(rest, clean, self.arena)?
+                };
+                self.pos += raw + 2;
+                Some(text)
+            }
         }
     }
 
-    /// The text of `len` bytes which `raw` spells, in the arena.
+    /// The text of the string whose body begins with `src` and has its first escape after `clean`,
+    /// and how long the body is. The text is written into the free bytes of the active block of the
+    /// arena while the end of the string is looked for, and is allocated once its length is known.
     #[inline(never)]
-    fn unescaped_view(raw: &[u8], len: usize, arena: *mut Arena) -> Option<AlignStr> {
-        if arena.is_null() { return None; }
-        let dst = unsafe { (&mut *arena).alloc_uninit(len, 1) };
-        let output = unsafe { core::slice::from_raw_parts_mut(dst, len) };
-        json_unescape_to(raw, output)?;
-        Some(AlignStr { ptr: dst, len: len as i64 })
+    fn escaped_string_value(src: &[u8], clean: JsonCleanRun, arena: *mut Arena) -> Option<(AlignStr, usize)> {
+        // SAFETY: an arena which is there is live, and the parser has no other reference to it.
+        let arena = unsafe { arena.as_mut() }?;
+        let room = arena.spare();
+        if room.len() < src.len().min(JSON_ARENA_ROOM) {
+            return Self::framed_string_value(src, clean, Some(arena));
+        }
+        let start = room.as_ptr().cast();
+        let (text, raw) = json_escaped_text(src, clean, room)?;
+        let len = text.len();
+        let dst = arena.alloc_uninit(len, 1);
+        // SAFETY: the range has `len` bytes. It begins at `start` if they fit there, and is in
+        // another block if not.
+        unsafe { text.put(start, dst)? };
+        Some((AlignStr { ptr: dst, len: i64::try_from(len).ok()? }, raw))
+    }
+
+    /// As [`Self::escaped_string_value`], by way of the frame: the text is allocated once its
+    /// length is known and copied there. Without an arena the caller owns it.
+    #[inline(never)]
+    fn framed_string_value(src: &[u8], clean: JsonCleanRun, arena: Option<&mut Arena>) -> Option<(AlignStr, usize)> {
+        let mut room = [core::mem::MaybeUninit::uninit(); JSON_TEXT_ROOM];
+        let (text, raw) = json_escaped_text(src, clean, &mut room)?;
+        let size = text.len();
+        let len = i64::try_from(size).ok()?;
+        let owned = arena.is_none();
+        let dst = arena.map_or_else(|| align_rt_alloc(len), |arena| arena.alloc_uninit(size, 1));
+        // SAFETY: the new range has as many bytes as the text.
+        if unsafe { text.put(room.as_ptr().cast(), dst) }.is_none() {
+            if owned {
+                unsafe { align_rt_free(dst) };
+            }
+            return None;
+        }
+        Some((AlignStr { ptr: dst, len }, raw))
     }
 
     /// Owned strings retain neither the input nor the current arena.
+    #[inline(always)]
     fn owned_string_value(&mut self) -> Option<AlignStr> {
-        let token = self.string_token()?;
-        let len = token.escaped_len.unwrap_or(token.raw.len());
-        let len_i64 = i64::try_from(len).ok()?;
-        let dst = align_rt_alloc(len_i64);
-        if len > 0 {
-            if token.escaped_len.is_some() {
-                let output = unsafe { core::slice::from_raw_parts_mut(dst, len) };
-                if json_unescape_to(token.raw, output).is_none() {
-                    unsafe { align_rt_free(dst) };
-                    return None;
+        let text = match json_short_string(self.src, self.pos)? {
+            Ok(text) => text,
+            Err(rest) => {
+                let clean = json_clean_run(rest);
+                if *rest.get(clean.len)? != b'"' {
+                    let (text, raw) = Self::framed_string_value(rest, clean, None)?;
+                    self.pos += raw + 2;
+                    return Some(text);
                 }
-            } else {
-                unsafe { core::ptr::copy_nonoverlapping(token.raw.as_ptr(), dst, len) };
+                rest.get(..clean.len)?
             }
-        }
-        Some(AlignStr { ptr: dst, len: len_i64 })
+        };
+        self.pos += text.len() + 2;
+        let len = i64::try_from(text.len()).ok()?;
+        let dst = align_rt_alloc(len);
+        // SAFETY: the new allocation has as many bytes as the text.
+        unsafe { copy_text(text.as_ptr(), dst, text.len()) };
+        Some(AlignStr { ptr: dst, len })
     }
 
     /// Read an integer for a field of `w` bytes, as its low bytes. `None`, with the cursor where it
@@ -18835,6 +18882,11 @@ impl Arena {
     }
 }
 
+/// An arena whose active block has fewer free bytes, as a new one has, gets the text of a JSON
+/// string by way of the frame.
+const JSON_ARENA_ROOM: usize = 512;
+/// The bytes of a frame which the text of a JSON string is read into.
+const JSON_TEXT_ROOM: usize = 4096;
 const CHUNK: usize = 64 * 1024;
 /// An arena header with its first block.
 const ARENA_BYTES: usize = 256;
@@ -18993,6 +19045,18 @@ impl Arena {
     fn alloc_class(&mut self, size: usize, align: usize, zeroed: bool) -> *mut u8 {
         let chunks = &mut self.chunks;
         self.bump.alloc::<CHUNK>(size, align, zeroed, |chunk| chunks.push(chunk))
+    }
+
+    /// The free bytes of the active block. A caller which writes there and then allocates what it
+    /// wrote, with an alignment of one, gets the same bytes if they fit.
+    fn spare(&mut self) -> &mut [core::mem::MaybeUninit<u8>] {
+        self.bump.zeroed = false;
+        let free = self.bump.len - self.bump.off;
+        if free == 0 {
+            return &mut [];
+        }
+        // SAFETY: the range is the unused part of the active block, which nobody else has.
+        unsafe { core::slice::from_raw_parts_mut(self.bump.block.add(self.bump.off).cast(), free) }
     }
 
     /// Allocate raw arena storage. The caller must initialize every byte it can later observe.
@@ -58818,6 +58882,8 @@ mod batch_byte_transform_tests {
     }
 }
 
+#[cfg(test)]
+mod json_text_tests;
 #[cfg(test)]
 mod json_array_root_tests;
 

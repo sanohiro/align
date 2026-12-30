@@ -1,5 +1,9 @@
 # Read the escapes of a JSON string from one look at a block
 
+**Current text:** [plan 441](441-json-text-in-one-pass.md) writes the text of a `str` or an owned
+`string` in the pass which finds its end. The two passes below are those of `json.doc`, and of what
+is longer than the room. `json_escaped_string` has the place of `json_long_string`.
+
 **Current scan:** [plan 432](432-json-short-strings.md) looks at the first sixteen bytes of a
 string by themselves. A string which is not read there is scanned as below, from its first
 byte and not from its first escape, by `json_long_string` in place of `scan_json_string`.
