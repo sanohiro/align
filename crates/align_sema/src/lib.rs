@@ -22,11 +22,13 @@ pub use hir::*;
 mod hir_depth;
 mod unicode_package;
 mod replay_clone;
+mod shared;
 mod task_wait;
 mod known_bits;
 pub use hir_depth::{
     BodyEvent, MAX_CHECKED_HIR_DEPTH, body_events, checked_hir_body_depth_is_valid, direct_expr_children,
 };
+use shared::Shared;
 mod type_layout;
 pub use type_layout::{TypeLayoutCache, ty_abi_layout};
 
@@ -19548,12 +19550,12 @@ impl EscapeValueFact {
 /// only selected generation renaming mutates an installed payload, after detaching it.
 #[derive(PartialEq, Eq, Debug)]
 struct EscapeFactMap<K: Eq + std::hash::Hash, V> {
-    values: align_hash::HashMap<K, std::sync::Arc<V>>,
+    values: Shared<align_hash::HashMap<K, std::sync::Arc<V>>>,
 }
 
 impl<K: Eq + std::hash::Hash, V> Default for EscapeFactMap<K, V> {
     fn default() -> Self {
-        Self { values: align_hash::HashMap::default() }
+        Self { values: Shared::default() }
     }
 }
 
@@ -19564,7 +19566,7 @@ impl<K: Eq + std::hash::Hash + Clone, V> Clone for EscapeFactMap<K, V> {
     }
 }
 
-impl<K: Eq + std::hash::Hash, V> EscapeFactMap<K, V> {
+impl<K: Eq + std::hash::Hash + Clone, V> EscapeFactMap<K, V> {
     fn get(&self, key: &K) -> Option<&V> {
         self.values.get(key).map(std::sync::Arc::as_ref)
     }
@@ -19586,8 +19588,11 @@ impl<K: Eq + std::hash::Hash, V> EscapeFactMap<K, V> {
     }
 }
 
-impl<K: Eq + std::hash::Hash> EscapeFactMap<K, EscapeValueFact> {
+impl<K: Eq + std::hash::Hash + Clone> EscapeFactMap<K, EscapeValueFact> {
     fn rename_generations(&mut self, renames: &StorageGenerationRenames) {
+        if !self.values.values().any(|value| value.generations_change(renames)) {
+            return;
+        }
         for value in self.values.values_mut() {
             if value.generations_change(renames) {
                 std::sync::Arc::make_mut(value).rename_generations(renames);
@@ -19598,27 +19603,10 @@ impl<K: Eq + std::hash::Hash> EscapeFactMap<K, EscapeValueFact> {
 
 impl<K: Eq + std::hash::Hash + Clone, V: Eq> EscapeFactMap<K, V> {
     fn join_from(&mut self, incoming: &Self, join: impl std::ops::Fn(&V, &V) -> V) -> bool {
-        EscapeState::reserve_join(&mut self.values, incoming.values.len());
-        let mut changed = false;
-        for (key, value) in &incoming.values {
-            match self.values.entry(key.clone()) {
-                std::collections::hash_map::Entry::Occupied(mut entry) => {
-                    if entry.get() == value {
-                        continue;
-                    }
-                    let next = join(entry.get(), value);
-                    if entry.get().as_ref() != &next {
-                        entry.insert(std::sync::Arc::new(next));
-                        changed = true;
-                    }
-                }
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(std::sync::Arc::clone(value));
-                    changed = true;
-                }
-            }
-        }
-        changed
+        self.values.join_from(&incoming.values, |a, b| {
+            let next = join(a, b);
+            if a.as_ref() == &next { std::sync::Arc::clone(a) } else { std::sync::Arc::new(next) }
+        })
     }
 }
 
@@ -19888,13 +19876,13 @@ enum EscapeResolveKey {
 /// ownership.
 #[derive(Clone, Default, PartialEq, Eq)]
 struct EscapeState {
-    region: align_hash::HashMap<LocalId, Region>,
+    region: Shared<align_hash::HashMap<LocalId, Region>>,
     /// Runtime sum variants known on every path reaching this state. This is kept alongside
     /// projected storage so sum transformers do not manufacture an inactive payload subtree.
-    active_sum: align_hash::HashMap<
+    active_sum: Shared<align_hash::HashMap<
         LocalId,
         std::collections::BTreeSet<BorrowProjection>,
-    >,
+    >>,
     /// Generation-based storage facts formed from the shared closed classifier. These coexist
     /// with the legacy region/backing maps during E1, but already contain every value/completion
     /// surface required for the later authority switch.
@@ -19903,7 +19891,7 @@ struct EscapeState {
     storage_argument_snapshots: EscapeFactMap<(usize, usize), EscapeValueFact>,
     storage_completed_expressions: EscapeFactMap<usize, EscapeValueFact>,
     storage_callable_snapshots: EscapeFactMap<usize, EscapeValueFact>,
-    backing_storage: align_hash::HashMap<LocalId, EscapeBackingStorage>,
+    backing_storage: Shared<align_hash::HashMap<LocalId, EscapeBackingStorage>>,
     /// Completion-time eager-argument facts, keyed by call-expression identity and argument
     /// ordinal. Entries are overwritten on each loop iteration and consumed by `MutableCall`.
     argument_snapshots: EscapeFactMap<(usize, usize), EscapeArgumentSnapshot>,
@@ -19913,44 +19901,21 @@ struct EscapeState {
     /// Return-relevant capture region of an indirect callee, frozen immediately after the callee
     /// expression completes and before argument zero runs. The callable value itself may be
     /// rebound by a later eager argument, but the runtime still invokes the completed value.
-    callable_capture_snapshots: align_hash::HashMap<usize, Region>,
+    callable_capture_snapshots: Shared<align_hash::HashMap<usize, Region>>,
     /// Region contributed to an indirect result by the selected callable's captured values. This
     /// is distinct from `region`: a capturing closure value is frame-local because its environment
     /// buffer lives in this frame, while a view returned from that environment may point into a
     /// caller-owned `Static` parameter and remain returnable.
-    callable_capture_region: align_hash::HashMap<LocalId, CallableRegionFact>,
-    local_backed_slice: align_hash::HashSet<LocalId>,
+    callable_capture_region: Shared<align_hash::HashMap<LocalId, CallableRegionFact>>,
+    local_backed_slice: Shared<align_hash::HashSet<LocalId>>,
     /// True only when every reaching path holds individually owned storage.
-    individual: align_hash::HashMap<LocalId, bool>,
+    individual: Shared<align_hash::HashMap<LocalId, bool>>,
     /// True when at least one reaching path may hold individually owned storage. Together with
     /// `individual`, this distinguishes definite arena ownership from a heap/arena path join.
-    individual_may: align_hash::HashMap<LocalId, bool>,
+    individual_may: Shared<align_hash::HashMap<LocalId, bool>>,
 }
 
 impl EscapeState {
-    fn reserve_join<K: Eq + std::hash::Hash, V>(
-        current: &mut align_hash::HashMap<K, V>,
-        incoming_len: usize,
-    ) {
-        // Their union contains at least as many keys as either input.
-        current.reserve(incoming_len.saturating_sub(current.len()));
-    }
-
-    /// Every caller supplies an idempotent fact join. Equal operands need no construction;
-    /// unequal operands still need the ordinary join, even when its output is unchanged.
-    fn join_value<V: Eq>(current: &mut V, incoming: &V, join: impl FnOnce(&V, &V) -> V) -> bool {
-        if current == incoming {
-            return false;
-        }
-        let next = join(current, incoming);
-        if *current == next {
-            false
-        } else {
-            *current = next;
-            true
-        }
-    }
-
     /// The final initial successor can own the output directly. Earlier successors need
     /// independent copies; a present input retains the ordinary finite join.
     fn merge_input(input: &mut Option<Self>, output: &mut Self, last_successor: bool) -> bool {
@@ -19970,45 +19935,6 @@ impl EscapeState {
     /// Apply the same finite join in place. The worklist needs an exact change bit, not a
     /// second complete state. Exhaustive destructuring keeps future fields in this inventory.
     fn join_from(&mut self, other: &Self) -> bool {
-        fn hash_join<K: Eq + std::hash::Hash + Clone, V: Clone + Eq>(
-            current: &mut align_hash::HashMap<K, V>,
-            incoming: &align_hash::HashMap<K, V>,
-            join: impl std::ops::Fn(&V, &V) -> V,
-        ) -> bool {
-            EscapeState::reserve_join(current, incoming.len());
-            let mut changed = false;
-            for (key, value) in incoming {
-                match current.entry(key.clone()) {
-                    std::collections::hash_map::Entry::Occupied(mut entry) => {
-                        changed |= EscapeState::join_value(entry.get_mut(), value, &join);
-                    }
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        entry.insert(value.clone());
-                        changed = true;
-                    }
-                }
-            }
-            changed
-        }
-        fn tree_join<K: Ord + Clone, V: Clone + Eq>(
-            current: &mut std::collections::BTreeMap<K, V>,
-            incoming: &std::collections::BTreeMap<K, V>,
-            join: impl std::ops::Fn(&V, &V) -> V,
-        ) -> bool {
-            let mut changed = false;
-            for (key, value) in incoming {
-                match current.entry(key.clone()) {
-                    std::collections::btree_map::Entry::Occupied(mut entry) => {
-                        changed |= EscapeState::join_value(entry.get_mut(), value, &join);
-                    }
-                    std::collections::btree_map::Entry::Vacant(entry) => {
-                        entry.insert(value.clone());
-                        changed = true;
-                    }
-                }
-            }
-            changed
-        }
         let Self {
             region,
             active_sum,
@@ -20031,17 +19957,8 @@ impl EscapeState {
             individual_may,
         } = self;
         let mut changed = false;
-        active_sum.retain(|local, active| {
-            let Some(incoming) = other.active_sum.get(local) else {
-                changed = true;
-                return false;
-            };
-            let previous_len = active.len();
-            active.extend(incoming.iter().copied());
-            changed |= active.len() != previous_len;
-            true
-        });
-        changed |= hash_join(region, &other.region, |a, b| a.shorter(*b));
+        changed |= join_active_sum(active_sum, &other.active_sum);
+        changed |= region.join_from(&other.region, |a, b| a.shorter(*b));
         changed |= storage_values.join_from(&other.storage_values, EscapeValueFact::join);
         changed |= storage_argument_snapshots.join_from(
             &other.storage_argument_snapshots, EscapeValueFact::join,
@@ -20052,52 +19969,46 @@ impl EscapeState {
         changed |= storage_callable_snapshots.join_from(
             &other.storage_callable_snapshots, EscapeValueFact::join,
         );
-        changed |= tree_join(
-            directory,
-            &other.storage.directory.entries,
-            EscapeGenerationEntry::join,
-        );
-        changed |= tree_join(
-            contents,
-            &other.storage.contents.entries,
-            EscapeGenerationContent::join,
-        );
+        changed |= directory.join_from(&other.storage.directory.entries, EscapeGenerationEntry::join);
+        changed |= contents.join_from(&other.storage.contents.entries, EscapeGenerationContent::join);
         // A missing backing fact is unknown, not the identity. Treat both missing sides
         // explicitly before inserting incoming-only keys, retaining the original strict join.
-        for (local, current) in backing_storage.iter_mut() {
-            let unknown = EscapeBackingStorage::unknown();
-            let incoming = other.backing_storage.get(local).unwrap_or(&unknown);
-            changed |= Self::join_value(current, incoming, EscapeBackingStorage::join);
-        }
-        for (&local, incoming) in &other.backing_storage {
-            if let std::collections::hash_map::Entry::Vacant(entry) = backing_storage.entry(local) {
-                entry.insert(incoming.join(&EscapeBackingStorage::unknown()));
-                changed = true;
-            }
-        }
+        let unknown = EscapeBackingStorage::unknown();
+        let joined = backing_storage
+            .iter()
+            .filter_map(|(local, current)| {
+                let incoming = other.backing_storage.get(local).unwrap_or(&unknown);
+                let next = (current != incoming).then(|| current.join(incoming))?;
+                (*current != next).then_some((*local, next))
+            })
+            .chain(
+                other
+                    .backing_storage
+                    .iter()
+                    .filter(|(local, _)| !backing_storage.contains_key(local))
+                    .map(|(local, incoming)| (*local, incoming.join(&unknown))),
+            )
+            .collect();
+        changed |= backing_storage.replace(joined);
         changed |= argument_snapshots.join_from(&other.argument_snapshots, EscapeArgumentSnapshot::join);
         changed |= completed_expressions.join_from(&other.completed_expressions, EscapeArgumentSnapshot::join);
-        changed |= hash_join(
-            callable_capture_snapshots,
-            &other.callable_capture_snapshots,
-            |a, b| a.shorter(*b),
-        );
-        for (&local, incoming) in &other.callable_capture_region {
-            match callable_capture_region.entry(local) {
-                std::collections::hash_map::Entry::Occupied(mut entry) => {
-                    changed |= tree_join(entry.get_mut(), incoming, |a, b| a.shorter(*b));
-                }
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(incoming.clone());
-                    changed = true;
-                }
+        changed |= callable_capture_snapshots
+            .join_from(&other.callable_capture_snapshots, |a, b| a.shorter(*b));
+        changed |= callable_capture_region.join_from(&other.callable_capture_region, |a, b| {
+            let mut next = a.clone();
+            for (path, region) in b {
+                next.entry(path.clone())
+                    .and_modify(|current| *current = current.shorter(*region))
+                    .or_insert(*region);
             }
+            next
+        });
+        if !other.local_backed_slice.is_subset(local_backed_slice) {
+            local_backed_slice.extend(other.local_backed_slice.iter().copied());
+            changed = true;
         }
-        let previous_len = local_backed_slice.len();
-        local_backed_slice.extend(other.local_backed_slice.iter().copied());
-        changed |= local_backed_slice.len() != previous_len;
-        changed |= hash_join(individual, &other.individual, |a, b| *a && *b);
-        changed |= hash_join(individual_may, &other.individual_may, |a, b| *a || *b);
+        changed |= individual.join_from(&other.individual, |a, b| *a && *b);
+        changed |= individual_may.join_from(&other.individual_may, |a, b| *a || *b);
         changed
     }
 
@@ -28533,17 +28444,18 @@ impl<'a> EscapeCheck<'a> {
                         ended: None,
                     },
                 );
+                let direct_regions = if escape_storage_header_content_may_borrow(
+                    header.ty,
+                    self.storage_type_context(),
+                ) {
+                    selected.non_storage.clone()
+                } else {
+                    EscapeRegionFact::default()
+                };
                 self.state.storage.contents.entries.insert(
                     generation.clone(),
                     EscapeGenerationContent {
-                        direct_regions: if escape_storage_header_content_may_borrow(
-                            header.ty,
-                            self.storage_type_context(),
-                        ) {
-                            selected.non_storage.clone()
-                        } else {
-                            EscapeRegionFact::default()
-                        },
+                        direct_regions,
                         dependencies: selected.headers.clone(),
                     },
                 );
@@ -29213,6 +29125,7 @@ impl<'a> EscapeCheck<'a> {
                 content.rename_generations(&renames);
                 generation = StorageGeneration::current(origin);
             }
+            let region = self.mutable_root_storage_region(local, depth);
             self.state.storage.directory.entries.insert(
                 generation.clone(),
                 EscapeGenerationEntry {
@@ -29220,8 +29133,8 @@ impl<'a> EscapeCheck<'a> {
                         ty: header.ty,
                         kind: header.kind,
                     }),
-                    storage_region: self.mutable_root_storage_region(local, depth),
-                    retention_region: self.mutable_root_storage_region(local, depth),
+                    storage_region: region,
+                    retention_region: region,
                     allocation: EscapeAllocationMode {
                         individual: installed.individual,
                         may_individual: installed.may_individual,
@@ -29889,9 +29802,8 @@ impl<'a> EscapeCheck<'a> {
                         // only its contents because `backing_storage` owns the separate header/buffer
                         // lifetime. Otherwise rebinding a slice to longer-lived storage would make
                         // its static elements spuriously inherit that storage region.
-                        self.state
-                            .region
-                            .insert(*local, self.region_of(value, depth));
+                        let region = self.region_of(value, depth);
+                        self.state.region.insert(*local, region);
                     }
                 }
             }
@@ -32500,10 +32412,10 @@ fn rename_storage_generation_map<T>(
 
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
 struct StorageGenerationDirectory<Entry> {
-    entries: std::collections::BTreeMap<StorageGeneration, Entry>,
+    entries: Shared<std::collections::BTreeMap<StorageGeneration, Entry>>,
 }
 
-impl<Entry> StorageGenerationDirectory<Entry> {
+impl<Entry: Clone> StorageGenerationDirectory<Entry> {
     fn rename_current_to_prior(
         &mut self,
         renames: &StorageGenerationRenames,
@@ -32515,10 +32427,10 @@ impl<Entry> StorageGenerationDirectory<Entry> {
 
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
 struct StorageGenerationContents<Fact> {
-    entries: std::collections::BTreeMap<StorageGeneration, Fact>,
+    entries: Shared<std::collections::BTreeMap<StorageGeneration, Fact>>,
 }
 
-impl<Fact> StorageGenerationContents<Fact> {
+impl<Fact: Clone> StorageGenerationContents<Fact> {
     fn rename_current_to_prior(
         &mut self,
         renames: &StorageGenerationRenames,
@@ -32907,16 +32819,16 @@ impl<DirectoryEntry, ContentFact> Default
     fn default() -> Self {
         Self {
             directory: StorageGenerationDirectory {
-                entries: std::collections::BTreeMap::new(),
+                entries: Shared::default(),
             },
             contents: StorageGenerationContents {
-                entries: std::collections::BTreeMap::new(),
+                entries: Shared::default(),
             },
         }
     }
 }
 
-impl<DirectoryEntry, ContentFact>
+impl<DirectoryEntry: Clone, ContentFact: Clone>
     StorageGenerationTables<DirectoryEntry, ContentFact>
 {
     /// Validate every result leaf and initializer before publishing recency or either table.
@@ -34227,6 +34139,33 @@ impl BorrowFact {
 /// that was consumed on one path and dropped on another reports the consumption).
 type EndedRoots = std::collections::BTreeMap<BorrowRoot, BorrowEnd>;
 
+/// A root which ended on both paths ended in the way which is reported first.
+fn join_ended_roots(a: &EndedRoots, b: &EndedRoots) -> EndedRoots {
+    let mut out = a.clone();
+    for (root, &how) in b {
+        out.entry(root.clone())
+            .and_modify(|current| *current = (*current).min(how))
+            .or_insert(how);
+    }
+    out
+}
+
+type ActiveSums =
+    Shared<align_hash::HashMap<LocalId, std::collections::BTreeSet<BorrowProjection>>>;
+
+/// Alternatives are known after a join only if they are known on both paths.
+fn join_active_sum(into: &mut ActiveSums, other: &ActiveSums) -> bool {
+    let gone = into.keep(|local, _| other.contains_key(local));
+    let more = into
+        .iter()
+        .filter_map(|(&local, active)| {
+            let incoming = other.get(&local)?;
+            (!incoming.is_subset(active)).then(|| (local, active | incoming))
+        })
+        .collect();
+    into.replace(more) || gone
+}
+
 /// Storage identities reachable through a mutable collection value. These are deliberately kept
 /// separate from [`BorrowFact`]: a slice may contain views rooted in `Local(x)` while its writable
 /// slots live in an entirely different `Local(y)`. Conflating those two roles makes an element
@@ -34640,43 +34579,42 @@ impl PartialEq for TaskCaptureState {
 impl Eq for TaskCaptureState {}
 
 /// Heap-owned so adding another flow fact cannot silently consume the checked-HIR native-stack
-/// depth budget. Cloning this state already clones its map allocations; the one enclosing box
-/// keeps every recursive control walker frame at a stable pointer-sized footprint.
+/// depth budget. A clone shares its tables until they change; the one enclosing box keeps every recursive control walker frame at a stable pointer-sized footprint.
 #[derive(Clone, Default, PartialEq, Eq)]
 struct BorrowStateData {
     callbacks: callback_access::State,
     tasks: TaskCaptureState,
-    sources: align_hash::HashMap<LocalId, BorrowRoots>,
-    facts: align_hash::HashMap<LocalId, BorrowFact>,
+    sources: Shared<align_hash::HashMap<LocalId, BorrowRoots>>,
+    facts: Shared<align_hash::HashMap<LocalId, BorrowFact>>,
     /// Projected writable headers and read-only carrier dependencies owned by each value. Stable
     /// generation keys, not the current local name, are the identity authority.
-    headers: align_hash::HashMap<LocalId, ProjectedHeaderFact>,
+    headers: Shared<align_hash::HashMap<LocalId, ProjectedHeaderFact>>,
     storage: StorageGenerationTables<MoveGenerationEntry, MoveValueFact>,
     /// Known active top-level sum alternatives. Absence is unknown; a present set is exact and is
     /// unioned only when both joined paths retain exact knowledge.
-    active_sum: align_hash::HashMap<LocalId, std::collections::BTreeSet<BorrowProjection>>,
+    active_sum: Shared<align_hash::HashMap<LocalId, std::collections::BTreeSet<BorrowProjection>>>,
     /// Path-sensitive identities of the writable storage reached by collection locals. An owned
     /// array names itself; a slice copies the fact of the array/slice expression it views.
-    mutable_backing: align_hash::HashMap<LocalId, MutableBackingFact>,
-    invalid: align_hash::HashMap<LocalId, EndedRoots>,
-    pipeline_sources: align_hash::HashMap<usize, BorrowRoots>,
-    invalid_pipeline_sources: align_hash::HashMap<usize, EndedRoots>,
-    value_sources: align_hash::HashMap<usize, BorrowRoots>,
-    invalid_value_sources: align_hash::HashMap<usize, EndedRoots>,
-    value_headers: align_hash::HashMap<usize, ProjectedHeaderFact>,
-    pipeline_headers: align_hash::HashMap<usize, ProjectedHeaderFact>,
-    mutable_place_sources: align_hash::HashMap<usize, MutablePlaceSnapshot>,
-    invalid_mutable_place_sources: align_hash::HashMap<usize, BorrowEnd>,
+    mutable_backing: Shared<align_hash::HashMap<LocalId, MutableBackingFact>>,
+    invalid: Shared<align_hash::HashMap<LocalId, EndedRoots>>,
+    pipeline_sources: Shared<align_hash::HashMap<usize, BorrowRoots>>,
+    invalid_pipeline_sources: Shared<align_hash::HashMap<usize, EndedRoots>>,
+    value_sources: Shared<align_hash::HashMap<usize, BorrowRoots>>,
+    invalid_value_sources: Shared<align_hash::HashMap<usize, EndedRoots>>,
+    value_headers: Shared<align_hash::HashMap<usize, ProjectedHeaderFact>>,
+    pipeline_headers: Shared<align_hash::HashMap<usize, ProjectedHeaderFact>>,
+    mutable_place_sources: Shared<align_hash::HashMap<usize, MutablePlaceSnapshot>>,
+    invalid_mutable_place_sources: Shared<align_hash::HashMap<usize, BorrowEnd>>,
     /// BorrowMut parameters possibly mutated on a reaching path. Join by union; returning exits
     /// publish this independently of retained roots and of non-returning access observations.
     modified_borrow_mut_params: std::collections::BTreeSet<u32>,
     /// Parameter identities whose view headers flowed into each current local header.
-    view_flows: align_hash::HashMap<LocalId, std::collections::BTreeSet<u32>>,
+    view_flows: Shared<align_hash::HashMap<LocalId, std::collections::BTreeSet<u32>>>,
     /// Path-sensitive effects; control joins union may facts and intersect must facts.
     view_effects: Vec<Option<ViewEffectFlow>>,
     /// Typed origin places for projected locals/views and authenticated borrowed match bindings.
     /// Payload segments distinguish a field inside a sum from its enclosing record field.
-    local_origin_places: align_hash::HashMap<LocalId, (LocalId, StoragePath)>,
+    local_origin_places: Shared<align_hash::HashMap<LocalId, (LocalId, StoragePath)>>,
 }
 
 impl std::ops::Deref for BorrowState {
@@ -34935,6 +34873,9 @@ impl BorrowState {
     }
 
     fn rename_generations(&mut self, renames: &StorageGenerationRenames) {
+        if renames.origins.is_empty() {
+            return;
+        }
         self.rename_header_state(renames);
         self.rename_root_state(renames);
         for content in self.storage.contents.entries.values_mut() {
@@ -35037,22 +34978,22 @@ impl BorrowState {
                 break;
             }
         }
-        self.storage
-            .directory
-            .entries
-            .retain(|generation, _| reachable.contains(generation));
-        self.storage
-            .contents
-            .entries
-            .retain(|generation, _| reachable.contains(generation));
+        self.storage.directory.entries.keep(|generation, _| reachable.contains(generation));
+        self.storage.contents.entries.keep(|generation, _| reachable.contains(generation));
         // A scalar observation retains caller-origin metadata, not a live owner header. Its
         // edge-local invalidity is already in the observer facts; carrying a sticky release end
         // into a peer's still-live owner would reject a fresh observation after an optional
         // replacement. Array/header ending semantics are unchanged.
-        for (generation, entry) in &mut self.storage.directory.entries {
-            if entry.descriptor.is_some_and(|d| d.kind == StorageHeaderKind::OwnedOpaque)
-                && !header_reachable.contains(generation)
-            {
+        let observed = self.storage.directory.entries.iter()
+            .filter(|(generation, entry)| {
+                entry.descriptor.is_some_and(|d| d.kind == StorageHeaderKind::OwnedOpaque)
+                    && (entry.ended.is_some() || !entry.releases.is_empty())
+                    && !header_reachable.contains(generation)
+            })
+            .map(|(generation, _)| generation.clone())
+            .collect::<Vec<_>>();
+        for generation in observed {
+            if let Some(entry) = self.storage.directory.entries.get_mut(&generation) {
                 entry.ended = None;
                 entry.releases.clear();
             }
@@ -35860,7 +35801,7 @@ impl BorrowState {
         // Record endings on the observing leaf, not the aggregate's flattened root. A record
         // may own the destination, contain an alias to it, and contain an independent sibling.
         let mut local_headers = self.headers.clone();
-        for (&local, headers) in &mut local_headers {
+        for (&local, headers) in local_headers.iter_mut() {
             for (path, leaf) in &mut headers.leaves {
                 if local == excluded && path.starts_with(excluded_path) { continue; }
                 let selected = ProjectedHeaderFact { leaves: [(Vec::new(), leaf.clone())].into() };
@@ -35888,9 +35829,7 @@ impl BorrowState {
                 .and_modify(|current| current.value = current.value.join(&task.value))
                 .or_insert_with(|| task.clone());
         }
-        for (local, flows) in &b.view_flows {
-            out.view_flows.entry(*local).or_default().extend(flows);
-        }
+        out.view_flows.join_from(&b.view_flows, |a, b| a | b);
         for (into, other) in out.view_effects.iter_mut().zip(&b.view_effects) {
             match (into.as_mut(), other) {
                 (Some(current), Some(other)) => *current = current.join(other),
@@ -35900,119 +35839,34 @@ impl BorrowState {
         }
         out.modified_borrow_mut_params
             .extend(b.modified_borrow_mut_params.iter().copied());
-        out.active_sum.retain(|local, active| {
-            let Some(other) = b.active_sum.get(local) else {
-                return false;
-            };
-            active.extend(other.iter().copied());
-            true
-        });
-        for (&local, roots) in &b.sources {
-            out.sources
-                .entry(local)
-                .or_default()
-                .extend(roots.iter().cloned());
-        }
-        for (&local, fact) in &b.facts {
-            out.facts
-                .entry(local)
-                .and_modify(|current| *current = current.join(fact))
-                .or_insert_with(|| fact.clone());
-        }
-        for (&local, headers) in &b.headers {
-            out.headers
-                .entry(local)
-                .and_modify(|current| *current = current.join(headers))
-                .or_insert_with(|| headers.clone());
-        }
-        for (generation, entry) in &b.storage.directory.entries {
-            out.storage
-                .directory
-                .entries
-                .entry(generation.clone())
-                .and_modify(|current| *current = current.join(entry))
-                .or_insert_with(|| entry.clone());
-        }
-        for (generation, content) in &b.storage.contents.entries {
-            out.storage
-                .contents
-                .entries
-                .entry(generation.clone())
-                .and_modify(|current| *current = current.join(content))
-                .or_insert_with(|| content.clone());
-        }
-        for (&local, backing) in &b.mutable_backing {
-            out.mutable_backing
-                .entry(local)
-                .and_modify(|current| *current = current.join(backing))
-                .or_insert_with(|| backing.clone());
-        }
-        for (&local, roots) in &b.invalid {
-            let into = out.invalid.entry(local).or_default();
-            for (owner, &how) in roots {
-                let entry = into.entry(owner.clone()).or_insert(how);
-                *entry = (*entry).min(how);
-            }
-        }
-        for (&snapshot, roots) in &b.pipeline_sources {
-            out.pipeline_sources
-                .entry(snapshot)
-                .or_default()
-                .extend(roots.iter().cloned());
-        }
-        for (&snapshot, roots) in &b.invalid_pipeline_sources {
-            let into = out
-                .invalid_pipeline_sources
-                .entry(snapshot)
-                .or_default();
-            for (owner, &how) in roots {
-                let entry = into.entry(owner.clone()).or_insert(how);
-                *entry = (*entry).min(how);
-            }
-        }
-        for (&snapshot, roots) in &b.value_sources {
-            out.value_sources
-                .entry(snapshot)
-                .or_default()
-                .extend(roots.iter().cloned());
-        }
-        for (&snapshot, roots) in &b.invalid_value_sources {
-            let into = out
-                .invalid_value_sources
-                .entry(snapshot)
-                .or_default();
-            for (owner, &how) in roots {
-                let entry = into.entry(owner.clone()).or_insert(how);
-                *entry = (*entry).min(how);
-            }
-        }
-        for (&snapshot, headers) in &b.value_headers {
-            out.value_headers
-                .entry(snapshot)
-                .and_modify(|current| *current = current.join(headers))
-                .or_insert_with(|| headers.clone());
-        }
-        for (&snapshot, headers) in &b.pipeline_headers {
-            out.pipeline_headers
-                .entry(snapshot)
-                .and_modify(|current| *current = current.join(headers))
-                .or_insert_with(|| headers.clone());
-        }
-        for (&snapshot, place) in &b.mutable_place_sources {
-            out.mutable_place_sources
-                .entry(snapshot)
-                .or_insert_with(|| place.clone());
-        }
-        for (&snapshot, &how) in &b.invalid_mutable_place_sources {
-            let entry = out
-                .invalid_mutable_place_sources
-                .entry(snapshot)
-                .or_insert(how);
-            *entry = (*entry).min(how);
-        }
-        out.local_origin_places.retain(|local, place| {
-            b.local_origin_places.get(local) == Some(place)
-        });
+        join_active_sum(&mut out.active_sum, &b.active_sum);
+        out.sources.join_from(&b.sources, |a, b| a | b);
+        out.facts.join_from(&b.facts, BorrowFact::join);
+        out.headers.join_from(&b.headers, ProjectedHeaderFact::join);
+        out.storage
+            .directory
+            .entries
+            .join_from(&b.storage.directory.entries, MoveGenerationEntry::join);
+        out.storage
+            .contents
+            .entries
+            .join_from(&b.storage.contents.entries, MoveValueFact::join);
+        out.mutable_backing.join_from(&b.mutable_backing, MutableBackingFact::join);
+        out.invalid.join_from(&b.invalid, join_ended_roots);
+        out.pipeline_sources.join_from(&b.pipeline_sources, |a, b| a | b);
+        out.invalid_pipeline_sources
+            .join_from(&b.invalid_pipeline_sources, join_ended_roots);
+        out.value_sources.join_from(&b.value_sources, |a, b| a | b);
+        out.invalid_value_sources
+            .join_from(&b.invalid_value_sources, join_ended_roots);
+        out.value_headers.join_from(&b.value_headers, ProjectedHeaderFact::join);
+        out.pipeline_headers.join_from(&b.pipeline_headers, ProjectedHeaderFact::join);
+        out.mutable_place_sources
+            .join_from(&b.mutable_place_sources, |a, _| a.clone());
+        out.invalid_mutable_place_sources
+            .join_from(&b.invalid_mutable_place_sources, |a, b| *a.min(b));
+        out.local_origin_places
+            .keep(|local, place| b.local_origin_places.get(local) == Some(place));
         out
     }
 }
@@ -82538,6 +82392,11 @@ fn main() {owner:="owned".clone();value:=borrowed(owner);other:=fresh(owner)}
                 self.drops.set(self.drops.get() + 1);
             }
         }
+        impl Clone for Value {
+            fn clone(&self) -> Self {
+                panic!("a table with one owner is not copied")
+            }
+        }
         let drops = std::rc::Rc::new(std::cell::Cell::new(0));
         let value = |byte| Value {
             bytes: vec![byte],
@@ -86584,7 +86443,11 @@ fn main() -> i32 = 0
                 } else {
                     assert!(output == expected, "non-final or joining edges retain the output");
                     assert_eq!(output.region.get(&7).unwrap() as *const Region, address);
-                    assert_ne!(input.as_ref().unwrap().region.get(&7).unwrap() as *const Region, address);
+                    // A first arrival shares the table until one side changes it.
+                    let input = input.as_mut().unwrap();
+                    assert_eq!(std::ptr::eq(input.region.get(&7).unwrap(), address), !present);
+                    input.region.insert(7, Region::Static);
+                    assert!(output == expected, "a change of the input stays there");
                 }
             }
         }
@@ -86686,7 +86549,8 @@ fn main() -> i32 = 0
         map.insert(Key(7), Payload(&drops));
         let mut shared = map.clone();
         assert!(Arc::ptr_eq(map.values.get(&Key(7)).unwrap(), shared.values.get(&Key(7)).unwrap()));
-        assert_eq!(Arc::strong_count(map.values.get(&Key(7)).unwrap()), 2);
+        assert!(std::ptr::eq(&*map.values, &*shared.values), "both are one table");
+        assert_eq!(Arc::strong_count(map.values.get(&Key(7)).unwrap()), 1);
         map.insert(Key(7), Payload(&drops));
         assert_eq!(drops.get(), 0, "saved state still owns the replaced payload");
         let removed = shared.remove(&Key(7)).unwrap();
@@ -86793,7 +86657,7 @@ fn main() -> i32 = 0
         let first = Arc::downgrade(original.values.get(&7).unwrap());
         let mut copy = original.clone();
         assert!(Arc::ptr_eq(original.values.get(&7).unwrap(), copy.values.get(&7).unwrap()));
-        assert_eq!(Arc::strong_count(original.values.get(&7).unwrap()), 2);
+        assert!(std::ptr::eq(&*original.values, &*copy.values), "both are one table");
         let mut replacement = fact.clone();
         replacement.storage_is_local = true;
         copy.insert(7, replacement.clone());
@@ -86987,58 +86851,158 @@ fn main() -> i32 = 0
     }
 
     #[test]
-    fn escape_join_reserves_union_lower_bound() {
-        for current_len in [0, 1, 16, 128] {
-            for incoming_len in [0, 1, 16, 128, 257] {
-                let mut current: align_hash::HashMap<usize, usize> =
-                    (0..current_len).map(|key| (key, key + 1)).collect();
-                let facts = current.clone();
-                let previous_capacity = current.capacity();
-                EscapeState::reserve_join(&mut current, incoming_len);
-                assert_eq!(current, facts, "reservation changed facts");
-                assert!(current.capacity() >= current_len.max(incoming_len));
-                if incoming_len <= previous_capacity {
-                    assert_eq!(current.capacity(), previous_capacity);
-                }
-            }
+    fn a_fact_joined_with_itself_is_that_fact() {
+        // `Shared::join_from` does not ask about equal facts. Every combination of parts which a
+        // join treats in its own way.
+        let descriptor = StorageHeaderDescriptor {
+            ty: Ty::DynArray(Scalar::Int(IntTy { signed: true, bits: 64 })),
+            kind: StorageHeaderKind::OwnedDynamic,
+        };
+        let generation = StorageGeneration::parameter_value(0, &[]);
+        let root = BorrowRoot::Observation(generation.clone());
+        for seed in 0..256_u32 {
+            let bit = |place: u32| seed >> place & 1 != 0;
+            let roots: BorrowRoots = [root.clone(), BorrowRoot::ReadOnly]
+                .into_iter()
+                .take((seed & 3) as usize)
+                .collect();
+            let mut leaf = StorageHeaderLeaf::known_typed(generation.clone(), descriptor);
+            leaf.known = bit(2);
+            leaf.descriptor = bit(3).then_some(descriptor);
+            leaf.fallback_roots = roots.clone();
+            leaf.external_backing = bit(4).then(|| roots.clone());
+            leaf.readonly_contents = bit(5);
+            let path = vec![BorrowProjection::StructField(1)];
+            let fact = BorrowFact {
+                direct: roots.clone(),
+                projected: bit(6).then(|| (path.clone(), roots.clone())).into_iter().collect(),
+            };
+            assert!(fact.join(&fact) == fact);
+            let value = MoveValueFact {
+                non_storage: fact,
+                headers: ProjectedHeaderFact::from_leaf(path, leaf),
+            };
+            assert!(value.join(&value) == value);
+            let backing = MutableBackingFact { roots: roots.clone(), unknown: bit(2) };
+            assert!(backing.join(&backing) == backing);
+            let entry = MoveGenerationEntry {
+                byte_validation: bit(2).then(|| ByteValidationBacking {
+                    generations: [generation.clone()].into(),
+                    fallback_roots: roots.clone(),
+                    lifetime_roots: roots.clone(),
+                    unknown: bit(3),
+                }),
+                descriptor: bit(4).then_some(descriptor),
+                exact_cell_count: bit(5).then_some(7),
+                releases: bit(6)
+                    .then(|| MoveReleasePlace::Local { local: 7, path: Vec::new() })
+                    .into_iter()
+                    .collect(),
+                historical_release_roots: roots.clone(),
+                caller_origins: (0..seed & 3).collect(),
+                ended: bit(7).then_some(BorrowEnd::Dropped),
+            };
+            assert!(entry.join(&entry) == entry);
+            let ended = roots.into_iter().map(|root| (root, BorrowEnd::Consumed)).collect();
+            assert!(join_ended_roots(&ended, &ended) == ended);
         }
     }
 
     #[test]
-    fn escape_join_skips_only_equal_construction() {
-        let mut current = vec![1, 2];
-        let incoming = current.clone();
-        let address = current.as_ptr();
-        assert!(!EscapeState::join_value(&mut current, &incoming, |_, _| {
-            panic!("equal operands must not construct a joined value")
-        }));
-        assert_eq!(current.as_ptr(), address);
-        assert_eq!(incoming, [1, 2]);
+    fn a_join_of_borrow_states_joins_every_table() {
+        // Key 1 is on both paths, 2 and 3 on one of them each.
+        let roots = |parameter| BorrowRoots::from([BorrowRoot::Param(parameter)]);
+        let both = &roots(4) | &roots(5);
+        let ended = |how| EndedRoots::from([(BorrowRoot::Param(4), how)]);
+        let headers = |parameter| {
+            ProjectedHeaderFact::from_leaf(
+                vec![BorrowProjection::StructField(parameter)],
+                StorageHeaderLeaf::unknown(roots(parameter)),
+            )
+        };
+        let headers_of_both = headers(4).join(&headers(5));
+        let mut left = BorrowState::default();
+        let mut right = BorrowState::default();
+        let mut expected = BorrowState::default();
+        macro_rules! table {
+            ($($field:ident).+, $key:expr, $left:expr, $right:expr, $joined:expr) => {{
+                left.$($field).+.extend([($key(1), $left), ($key(2), $left)]);
+                right.$($field).+.extend([($key(1), $right), ($key(3), $right)]);
+                expected.$($field).+.extend([($key(1), $joined), ($key(2), $left), ($key(3), $right)]);
+            }};
+        }
+        let id = |key: u32| key;
+        let snapshot = |key: usize| key;
+        table!(sources, id, roots(4), roots(5), both.clone());
+        table!(facts, id, BorrowFact::from_direct(roots(4)), BorrowFact::from_direct(roots(5)),
+            BorrowFact::from_direct(both.clone()));
+        table!(headers, id, headers(4), headers(5), headers_of_both.clone());
+        let backing = |roots, unknown| MutableBackingFact { roots, unknown };
+        table!(mutable_backing, id, backing(roots(4), true), backing(roots(5), false),
+            backing(both.clone(), true));
+        table!(view_flows, id, [4].into(), [5].into(), [4, 5].into());
+        table!(pipeline_sources, snapshot, roots(4), roots(5), both.clone());
+        table!(value_sources, snapshot, roots(4), roots(5), both.clone());
+        table!(value_headers, snapshot, headers(4), headers(5), headers_of_both.clone());
+        table!(pipeline_headers, snapshot, headers(4), headers(5), headers_of_both.clone());
+        let (first, last) = (BorrowEnd::Consumed, BorrowEnd::Dropped);
+        let (first, last) = (first.min(last), first.max(last));
+        assert_ne!(first, last);
+        table!(invalid, id, ended(last), ended(first), ended(first));
+        table!(invalid_pipeline_sources, snapshot, ended(last), ended(first), ended(first));
+        table!(invalid_value_sources, snapshot, ended(last), ended(first), ended(first));
+        table!(invalid_mutable_place_sources, snapshot, last, first, first);
+        let place = MutablePlaceSnapshot { root: 4, path: vec![5] };
+        table!(mutable_place_sources, snapshot, place.clone(), place.clone(), place.clone());
+        let generation = |key| StorageGeneration::parameter_value(key, &[]);
+        let entry = |ended| MoveGenerationEntry { ended: Some(ended), ..Default::default() };
+        table!(storage.directory.entries, generation, entry(last), entry(first), entry(first));
+        let content = |parameter| MoveValueFact {
+            non_storage: BorrowFact::from_direct(roots(parameter)),
+            headers: headers(parameter),
+        };
+        table!(storage.contents.entries, generation, content(4), content(5), content(4).join(&content(5)));
+        // An origin holds only if both paths agree on it.
+        left.local_origin_places.extend([(1, (4, Vec::new())), (2, (4, Vec::new())), (4, (4, Vec::new()))]);
+        right.local_origin_places.extend([(1, (5, Vec::new())), (3, (5, Vec::new())), (4, (4, Vec::new()))]);
+        expected.local_origin_places.insert(4, (4, Vec::new()));
+        for (a, b) in [(&left, &right), (&right, &left)] {
+            assert!(BorrowState::join_prepruned(a, b) == expected);
+        }
+        for state in [&left, &right, &expected] {
+            assert!(BorrowState::join_prepruned(state, state) == *state);
+        }
+    }
 
-        for (incoming, expected, changed) in [
-            (vec![2], vec![1, 2], false),
-            (vec![3], vec![1, 2, 3], true),
-        ] {
-            let mut current = vec![1, 2];
-            let address = current.as_ptr();
-            let calls = std::cell::Cell::new(0);
-            let actual = EscapeState::join_value(&mut current, &incoming, |left, right| {
-                calls.set(calls.get() + 1);
-                left.iter()
-                    .chain(right)
-                    .copied()
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .into_iter()
-                    .collect()
-            });
-            assert_eq!(
-                calls.get(), 1,
-                "unequal inputs always require their ordinary join"
-            );
-            assert_eq!(actual, changed);
-            assert_eq!(current, expected);
-            if !changed {
-                assert_eq!(current.as_ptr(), address);
+    #[test]
+    fn only_an_owner_with_a_header_keeps_its_end_and_releases() {
+        let generation = StorageGeneration::parameter_value(0, &[]);
+        for kind in [StorageHeaderKind::OwnedOpaque, StorageHeaderKind::OwnedDynamic] {
+            let descriptor = StorageHeaderDescriptor { ty: Ty::String, kind };
+            for (ended, released, header) in (0..8).map(|bits| (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0)) {
+                let entry = MoveGenerationEntry {
+                    descriptor: Some(descriptor),
+                    ended: ended.then_some(BorrowEnd::Consumed),
+                    releases: released
+                        .then(|| MoveReleasePlace::Local { local: 7, path: Vec::new() })
+                        .into_iter()
+                        .collect(),
+                    ..MoveGenerationEntry::default()
+                };
+                let mut state = BorrowState::default();
+                state.storage.directory.entries.insert(generation.clone(), entry.clone());
+                state.sources.insert(1, [BorrowRoot::Observation(generation.clone())].into());
+                if header {
+                    let leaf = StorageHeaderLeaf::known_typed(generation.clone(), descriptor);
+                    state.headers.insert(2, ProjectedHeaderFact::from_leaf(Vec::new(), leaf));
+                }
+                state.retain_reachable_storage_with(&MoveValueFact::default());
+                let expected = if header || kind != StorageHeaderKind::OwnedOpaque {
+                    entry
+                } else {
+                    MoveGenerationEntry { descriptor: Some(descriptor), ..MoveGenerationEntry::default() }
+                };
+                assert!(state.storage.directory.entries.get(&generation) == Some(&expected));
             }
         }
     }
@@ -87407,7 +87371,9 @@ fn main() -> i32 = 0
             Arc::downgrade(input.as_ref().unwrap().completed_expressions.values.get(&7).unwrap())
         }).collect::<Vec<_>>();
         // A distinct saved state must keep shared payloads alive after this input retires.
-        let retained = inputs[3].clone();
+        let mut retained = inputs[3].clone();
+        // With a table of its own, which shares only the payload.
+        retained.as_mut().unwrap().completed_expressions.insert(8, EscapeArgumentSnapshot::fail_closed());
         inputs[4] = None; // unreachable
         let counts = || payloads.iter().map(std::sync::Weak::strong_count).collect::<Vec<_>>();
         assert_eq!(counts(), [1, 1, 1, 2, 0]);

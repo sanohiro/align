@@ -3318,6 +3318,7 @@ IR shape, interface or ABI changes. K1/plan61 remain deferred.
 
 | Axis | Implementation and owner |
 | --- | --- |
+| Current form | [Plan 452](452-tables-shared-until-changed.md) replaced both helpers below by `Shared::join_from`. The laws hold; their owners are named there. |
 | Hash capacity | `EscapeState::reserve_join` admits only the union-size lower bound before insertion. `escape_join_reserves_union_lower_bound` covers empty, smaller, equal and larger inputs and pre-existing capacity while comparing complete contents; disabling reservation fails it. The state-join owner covers overlapping, disjoint and one-sided actual map keys. |
 | Equal and unequal values | `EscapeState::join_value` bypasses construction only for exact equality. `escape_join_skips_only_equal_construction` observes zero calls for equal values and one call for unequal changed/unchanged outcomes, retaining unchanged backing identity; disabling the guard fails it. |
 | Idempotence and facts | `escape_state_join_preserves_facts_changes_and_storage` invokes the original joins directly on projected, unknown, empty, descriptor, lifetime, release and must/may combinations, independently of the optimized helper. Existing explicit expected states cover every field, both operand orders, repeated inputs, one-sided/disjoint keys and all fields together. |

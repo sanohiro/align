@@ -221,7 +221,7 @@ them.
 | A vector for each drain of several tasks | `TgEntries::claim` | Unmeasured |
 | Records of kilobytes as LLVM values | `align_codegen_llvm`. `prompt_verifier_smoke` of align-llm | Their clears are done, plan 444. In the profile after that plan the SLP vectorizer, instruction combining and SROA took most in LLVM. Unmeasured which code causes it |
 | The cleanup of a `break` shared like that of an exit | `shared_exits.rs`, plan 443 | Unmeasured. The blocks go on to the end of the loop and not to a return |
-| Compile time | `EscapeCheck::solve_flow` in `align_sema` | 13 % of `emit-llvm` of the main program of align-llm after plan 450, about half of it in the replay below. `MoveCheck` has 29 %, but no single cause above 2 % of the whole. In LLVM the passes take their usual shares. Compare instructions and not times, plan 445 |
+| Compile time | `EscapeCheck` in `align_sema` | 15 % of `emit-llvm` of the main program of align-llm after plan 452, about half of it in the replay below. `MoveCheck` has 31 %, but no single cause above 2 % of the whole. In LLVM the passes take their usual shares. Compare instructions and not times, plan 445 |
 
 This batch did not look at the areas below. The plans which did are in brackets. Read them
 before a survey: percent and form encoding (146, 155, 156, 167, 169, 177 to 179), UTF-8 (147,
@@ -250,7 +250,7 @@ decision. These would be tempting again.
 | A larger slot of an arena in every frame (424) | Faster from 24 to 100 elements, but each frame with a block grows by 512 or 1,024 bytes. A slot only for functions on no cycle of calls would be another plan |
 | 128 bytes for the text of a builder, or storage for a named capacity (419) | 200 and 400 bytes slower; the finish then copies |
 | Room for the longest float before its text is known (427) | 3 to 5 % slower |
-| `BorrowState` shared until written (409), or each of its parts, with joins which skip a part both sides share (after 445) | Nearly every copy is written at once: 0.4 %, by parts 1 to 2 % of the instructions of `emit-llvm` |
+| `BorrowState` shared until written as a whole (409) | Nearly every copy is written at once: 0.4 % of the instructions of `emit-llvm`. By tables it is plan 452 |
 | Another order of the functions in `infer_return_provenance` (after 445) | Each function is walked 1.0 times, in align-pipeline 1.07 times |
 | `freeze` for each scalar of a payload (after 448) | Machine code 0 to +0.6 %. The backend removes what the IR seems to do |
 | No inlining of functions with a large result behind a pointer (after 449), to keep their copies out of the callers | align-pipeline: machine code +6 %, work of the compiler +2 %. align-llm -0.3 % and -1.8 %. The many loads and stores of the IR come from SROA and mostly vanish in the backend |
@@ -313,7 +313,7 @@ certify" and no owner test covered.
 
 ## Measure
 
-The programs and scripts of plans 405 to 451 are in
+The programs and scripts of plans 405 to 452 are in
 `.git/align-measurements-405-440/` of the main worktree, with a `README.md`. They are
 not part of the repository, so another clone has to write its own from the tables of
 the plans. They read `env.sh` themselves. They work on the main worktree, or on another
@@ -579,3 +579,4 @@ The times of a row compare with the tree before it, in one session.
 | [449](449-query-metadata-function.md) | The generated metadata of a query stores common fields once and returns a row in one place | align-pipeline: work of the compiler -7 %, machine code -1.3 % |
 | [450](450-questions-without-a-list.md) | Questions about ownership, leaving code, paths in types and dominators build no lists | Work of the compiler: `emit-llvm` -10 to -16 %, `emit-obj` -7 % |
 | [451](451-one-module-for-returns.md) | The module is not copied before its returns are rewritten | Work of the compiler: `emit-llvm` -5 to -7 %, `emit-obj` -2 to -3 % |
+| [452](452-tables-shared-until-changed.md) | Copies of the states of the move and escape checks share their tables until one changes | Work of the compiler: `emit-llvm` -2 to -7 %, `emit-obj` -1 to -3 % |
