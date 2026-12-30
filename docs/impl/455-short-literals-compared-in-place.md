@@ -6,7 +6,7 @@ the call of `memcmp` for the bytes, because the comparison there is written for 
 
 ## Rule
 
-A comparison of two texts with `==` or `!=`, one of which has a constant length of at most 16 bytes, is
+Where the bodies of the runtime are linked into the program (`--rt-lto`, the default of `release` and `fast`), a comparison of two texts with `==` or `!=`, one of which has a constant length of at most 16 bytes, is
 emitted as a comparison of the lengths and, if they are the same, of the bytes. The bytes are read as one
 word of 1, 2, 4 or 8 bytes at the beginning, the greatest which is not longer than the text, and another of
 the same size at the end, which may overlap the first. The two differences are joined, so there is one
@@ -16,14 +16,14 @@ branch for the length and one for the bytes. All other comparisons call `align_r
 
 | Cell | Rule and owner |
 | --- | --- |
-| Reads | Only after the lengths are found to be the same, and only bytes of the text. Loads have an alignment of one. `literals_of_every_length_see_every_byte`: lengths 0 to 19, each byte changed, the literal on both sides, an odd address. |
-| Empty literal | The comparison of the lengths alone. No pointer is read, so a view without an address is fine. |
-| Limit | `only_a_longer_literal_calls_the_runtime`: 16 bytes in place, 17 by a call. |
+| Reads | Only after the lengths are found to be the same, and only bytes of the text. Loads have an alignment of one. `literals_of_every_length_see_every_byte`: lengths 0 to 19, each byte changed, the literal on both sides, an odd address, two literals, with and without the bodies. |
+| Empty literal | The comparison of the lengths alone, in every profile. No pointer is read, so a view without an address is fine: the same owner, with an empty clone. |
+| Limit | `only_a_longer_literal_calls_the_runtime`: 16 bytes in place, 17 by a call, and all but the empty one by a call without the bodies. |
 | Order and ownership | Both operands are evaluated before, as they were. They stay borrowed. No allocation, no change of MIR or of a type. |
 | ABI | No symbol and no signature changes. The bytes are only compared for equality, so the order of bytes in a word does not matter. |
 | `match` on literals | Unchanged. [Plan 72](72-string-literal-match-plan.md) promises the call at the end of its tree. |
-| Profiles | All, `dev` and `--no-rt-lto` included, which had a call of the runtime here. |
-| Longer literals | The gates of `--rt-lto` which want to see the call now use a literal of 18 bytes. |
+| Profiles | `small`, `tiny`, `dev` and `--no-rt-lto` keep the call. In place, the code of align-pipeline grew by 1.4 % (`small`), 1.7 % (`tiny`) and 1.5 % (`dev`). |
+| Longer literals | The gates of `--rt-lto` which want to see the body of the runtime, also that of `thin_lto_sv.rs`, now use a literal of 18 bytes. |
 
 ## Measurements
 

@@ -3689,6 +3689,9 @@ fn build_module<'c>(
     lower_prepared_module(ctx, module, &prepared, tm, debug, exports, rt_lto_skip_guarded, scope)
 }
 
+/// The longest literal which `==` compares in place: two words of eight bytes.
+const STR_EQUAL_INLINE: u64 = 16;
+
 /// Lower a program which [`build_module`] has validated in exactly this form.
 #[allow(clippy::too_many_arguments)]
 fn lower_prepared_module<'c>(
@@ -4988,6 +4991,7 @@ fn lower_prepared_module<'c>(
             byte_storage: HashMap::default(),
             stack_header_slots: stack_headers.slots,
             stack_header_storage: stack_headers.storage,
+            str_equal_inline: if rt_lto_skip_guarded { STR_EQUAL_INLINE } else { 0 },
             stack_header_new_values: stack_headers.new_values,
             stack_header_load_values: stack_headers.load_values,
             stack_headers: HashMap::default(),
@@ -10114,6 +10118,8 @@ struct FnGen<'c, 'a> {
     /// maps choose the stack init and consuming runtime entry points.
     stack_header_slots: HashSet<Slot>,
     stack_header_storage: HashSet<Slot>,
+    /// The longest literal which `==` compares in place, 0 without the bodies of the runtime.
+    str_equal_inline: u64,
     stack_header_new_values: HashMap<ValueId, Slot>,
     stack_header_load_values: HashMap<ValueId, Slot>,
     stack_headers: HashMap<Slot, inkwell::values::PointerValue<'c>>,
@@ -21848,7 +21854,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
 
     fn gen_bin(&mut self, op: BinOp, a: &Operand, b: &Operand) -> Result<BasicValueEnum<'c>, CodegenError> {
         if self.f.operand_ty(a) == Ty::Str {
-            // `==`/`!=` use the length-fast-path `str_eq`; the four ordering ops use the
+            // `==`/`!=` use the length-fast-path `str_equal`; the four ordering ops use the
             // byte-lexicographic `str_cmp` (`Ord(str)`).
             return match op {
                 BinOp::Eq | BinOp::Ne => self.gen_str_eq(op, a, b),
@@ -25835,16 +25841,16 @@ impl<'c, 'a> FnGen<'c, 'a> {
         }
     }
 
-    /// Whether two texts are equal. A literal of up to [`STR_EQUAL_INLINE`] bytes is compared here:
-    /// first the length, then one or two words which may overlap. All others go to the runtime.
+    /// Whether two texts are equal. Where the runtime comparison would be inlined, a short literal is
+    /// compared here instead: first the length, then one or two words which may overlap. All others go
+    /// to the runtime.
     fn str_equal(
         &mut self,
         (pa, la): (PointerValue<'c>, IntValue<'c>),
         (pb, lb): (PointerValue<'c>, IntValue<'c>),
     ) -> Result<IntValue<'c>, CodegenError> {
-        const STR_EQUAL_INLINE: u64 = 16;
-        let known = |len: IntValue<'c>| len.get_zero_extended_constant().filter(|&len| len <= STR_EQUAL_INLINE);
-        let Some(len) = known(lb).or_else(|| known(la)) else {
+        let known = |len: IntValue<'c>| len.get_zero_extended_constant();
+        let Some(len) = known(lb).or_else(|| known(la)).filter(|&len| len <= self.str_equal_inline) else {
             let equal = self
                 .builder
                 .build_call(self.runtime(RuntimeKey::StrEq), &[pa.into(), la.into(), pb.into(), lb.into()], "streq")

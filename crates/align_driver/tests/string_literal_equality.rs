@@ -3,6 +3,13 @@
 mod common;
 use common::*;
 
+fn mir_of(src: &str) -> align_driver::MirProgram {
+    let mut sm = SourceMap::new();
+    let checked = check(&mut sm, "literals", src);
+    assert!(!checked.diags.has_errors(), "{}", align_driver::format_diagnostics(&sm, &checked.diags));
+    lower_to_mir(&checked.hir)
+}
+
 const LETTERS: &str = "abcdefghijklmnopqrstuvwxyz";
 
 /// Every length around the limit, every place of a changed byte, neighbours of the length, the
@@ -40,13 +47,23 @@ fn literals_of_every_length_see_every_byte() {
             .sum();
         want.push_str(&format!("{found}\n"));
     }
-    src.push_str("  return 0\n}\n");
-    let out = build_and_run("literal-equality", &src);
-    assert_eq!(out.status.code(), Some(0));
-    assert_eq!(String::from_utf8_lossy(&out.stdout), want);
+    // Two literals, and an empty view.
+    src.push_str("  none := \"\".clone()\n  print(\"abc\" == \"abc\")\n  print(\"abc\" == \"abd\")\n  print(\"abc\" != \"ab\")\n");
+    src.push_str("  print(none == \"\")\n  return 0\n}\n");
+    want.push_str("true\nfalse\ntrue\ntrue\n");
+    let mir = mir_of(&src);
+    for bodies in [true, false] {
+        let stage = align_driver::ArtifactStage::temp("literal-equality").expect("stage");
+        let (obj, exe) = (stage.path().join("program.o"), stage.path().join("program"));
+        emit_object_file(&mir, &obj, BuildTarget::Baseline, Profile::Release, &[], bodies).expect("codegen");
+        link_executable(&align_driver::CDriver::default(), &obj, &exe, &mir.link_libs, Profile::Release).expect("link");
+        let out = std::process::Command::new(&exe).output().expect("run");
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), want, "runtime bodies: {bodies}");
+    }
 }
 
-/// The limit of 16 bytes, on both sides of the operator.
+/// The limit of 16 bytes, on both sides of the operator, and only the empty literal without the runtime bodies.
 #[test]
 fn only_a_longer_literal_calls_the_runtime() {
     if !backend_available() {
@@ -57,7 +74,13 @@ fn only_a_longer_literal_calls_the_runtime() {
         let src = format!(
             "pub fn is(s: str) -> bool = s == \"{literal}\"\npub fn is_not(s: str) -> bool = \"{literal}\" != s\nfn main() -> i32 = 0\n"
         );
-        let ir = emit_llvm_with_exports(&src, &["is", "is_not"]);
-        assert_eq!(ir.matches("call i32 @align_rt_str_eq(").count(), calls, "{len} bytes:\n{ir}");
+        let mir = mir_of(&src);
+        let calls_of = |bodies| {
+            let exports = ["is".to_string(), "is_not".to_string()];
+            let ir = emit_llvm_ir(&mir, BuildTarget::Baseline, Profile::Release, false, &exports, bodies).expect("IR");
+            ir.matches("call i32 @align_rt_str_eq(").count()
+        };
+        assert_eq!(calls_of(true), calls, "{len} bytes");
+        assert_eq!(calls_of(false), if len == 0 { 0 } else { 2 }, "{len} bytes without the bodies");
     }
 }

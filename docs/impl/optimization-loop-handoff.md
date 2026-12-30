@@ -6,19 +6,22 @@ the evidence. They are not a backlog of approved changes.
 
 ## Where the loop stands
 
-The owner asked on 2026-12-30 to resume the loop. Plans 374 to 440 are merged, with pull request
-1492, and the reference list with 1493. New plans are on the branch `perf/optimization-plans-441`,
-which begins at `804dc6f3`. It is local: the owner has asked for no push and no pull request.
-Find out how far it went:
+Plans 374 to 440 are merged with pull request 1492, and the reference list with 1493. Plans 441 to 455
+are on the branch `perf/optimization-plans-441`, which the owner asked on 2026-12-31 to publish and to
+merge when all checks have passed. What follows goes on a new branch from `origin/main`, local until the
+owner asks for more. Find out how far it went:
 
 ```bash
 git fetch origin
-git log --oneline origin/main..perf/optimization-plans-441
-gh pr list --state all --head perf/optimization-plans-441
+git log --oneline origin/main..HEAD
+gh pr list --state all --limit 5
 ```
 
-If it is merged, begin a new branch from `origin/main`. If a pull request is open, only a repair
-which a check asks for goes on its branch, and new plans go on one of their own.
+| Of the [present way of working](#how-the-loop-goes) | State |
+| --- | --- |
+| Baseline of real programs | not measured yet |
+| List of candidates | none yet, so the next step is the survey |
+| Trials since the last measurement of real programs | 0 |
 
 All plans were kept. [Their results](#results-since-plan-374) are at the end. Each has its
 rule, owner tests, measurements, sources and rejected trials in its own document.
@@ -201,7 +204,7 @@ x86-64 was timed.
 ## Leads for the survey
 
 The candidates which were left when the list of the survey replaced this table. They go into the first
-list if their share of a real program is worth it, and this section goes then. What was tried of them is
+list if their share of a real program is worth it, and the table goes then. What was tried of them is
 in the row. The sizes are estimates from profiles of plans 441 to 454.
 
 | Candidate | Where | Evidence |
@@ -304,7 +307,7 @@ sources with `consumers.sh` [below](#measure). This once found programs which `m
 
 ## Measure
 
-The programs and scripts of plans 405 to 454 are in
+The programs and scripts of plans 405 to 455 are in
 `.git/align-measurements-405-440/` of the main worktree, with a `README.md`. They are
 not part of the repository, so another clone has to write its own from the tables of
 the plans. They read `env.sh` themselves. They work on the main worktree, or on another
