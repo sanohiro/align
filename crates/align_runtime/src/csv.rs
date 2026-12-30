@@ -183,6 +183,12 @@ fn marks<const N: usize>(block: &[u8; 16], needles: [u8; N]) -> u64 {
         u64::from(_mm_movemask_epi8(found).cast_unsigned())
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    marks_by_bytes(block, needles)
+}
+
+/// [`marks`] with one bit for each byte, where there is no block look for the architecture.
+#[cfg(any(test, not(any(target_arch = "aarch64", target_arch = "x86_64"))))]
+fn marks_by_bytes<const N: usize>(block: &[u8; 16], needles: [u8; N]) -> u64 {
     block.iter().rev().fold(0, |marks, byte| marks << 1 | u64::from(needles.contains(byte)))
 }
 
@@ -517,10 +523,30 @@ fn boolean(src: &[u8], start: usize) -> Option<(bool, usize)> {
     (yes | no).then_some((yes, start + 5 - usize::from(yes)))
 }
 
-/// The place after the number or the boolean which starts at `start`. `None` where the text has to be
-/// looked at as a cell: it may be a number with leading zeros or none.
+/// The end of a cell whose number ends at `end`. `None` where the cell goes on.
 #[inline(always)]
-fn number_end(src: &[u8], start: usize, (kind, signed, width): (u32, bool, usize)) -> Option<usize> {
+fn after_number<const QUOTED: bool>(src: &[u8], end: usize) -> Option<usize> {
+    if QUOTED && src.get(end) != Some(&b'"') {
+        return None;
+    }
+    let end = end + usize::from(QUOTED);
+    ends_cell(src, end).then_some(end)
+}
+
+/// The end of the cell which starts at `start` and is a number or a boolean. `None` where the text
+/// has to be looked at as a cell: it may be such a value or none.
+#[inline(always)]
+fn number_end(src: &[u8], start: usize, shape: (u32, bool, usize)) -> Option<usize> {
+    // Out of line, so that the place of a number without quotes does not wait for its first byte.
+    #[inline(never)]
+    fn quoted(src: &[u8], start: usize, shape: (u32, bool, usize)) -> Option<usize> {
+        (src.get(start) == Some(&b'"')).then(|| number_end_at::<true>(src, start + 1, shape))?
+    }
+    number_end_at::<false>(src, start, shape).or_else(|| quoted(src, start, shape))
+}
+
+#[inline(always)]
+fn number_end_at<const QUOTED: bool>(src: &[u8], start: usize, (kind, signed, width): (u32, bool, usize)) -> Option<usize> {
     let end = match kind {
         KIND_INT if signed || src.get(start) != Some(&b'-') => {
             // Fewer digits than the largest value of the width has are always in its range.
@@ -532,6 +558,7 @@ fn number_end(src: &[u8], start: usize, (kind, signed, width): (u32, bool, usize
             };
             match end {
                 Some(end) => end,
+                None if !QUOTED && src.get(start) == Some(&b'"') => return None,
                 None => json_number::integer(src, start, width, signed)?.1,
             }
         }
@@ -539,26 +566,38 @@ fn number_end(src: &[u8], start: usize, (kind, signed, width): (u32, bool, usize
         KIND_BOOL => boolean(src, start)?.1,
         _ => return None,
     };
-    ends_cell(src, end).then_some(end)
+    after_number::<QUOTED>(src, end)
 }
 
-/// Read the number or the boolean which starts at `start` into `dst` and give the place after it.
-/// `None` as for [`number_end`].
+/// Read the number or the boolean which is the cell at `start` into `dst` and give the end of the
+/// cell. `None` as for [`number_end`].
 ///
 /// # Safety
 /// `dst` has room for a value of the shape.
 #[inline(always)]
-unsafe fn read_number(src: &[u8], start: usize, (kind, signed, width): (u32, bool, usize), dst: *mut u8) -> Option<usize> {
+unsafe fn read_number(src: &[u8], start: usize, shape: (u32, bool, usize), dst: *mut u8) -> Option<usize> {
+    #[inline(never)]
+    unsafe fn quoted(src: &[u8], start: usize, shape: (u32, bool, usize), dst: *mut u8) -> Option<usize> {
+        (src.get(start) == Some(&b'"')).then(|| unsafe { read_number_at::<true>(src, start + 1, shape, dst) })?
+    }
+    unsafe { read_number_at::<false>(src, start, shape, dst).or_else(|| quoted(src, start, shape, dst)) }
+}
+
+/// # Safety
+/// As for [`read_number`].
+#[inline(always)]
+unsafe fn read_number_at<const QUOTED: bool>(src: &[u8], start: usize, (kind, signed, width): (u32, bool, usize), dst: *mut u8) -> Option<usize> {
     let end = match (kind, width) {
         (KIND_INT, _) if signed || src.get(start) != Some(&b'-') => {
             let (value, end) = json_number::integer(src, start, width, signed)?;
-            let bytes = value.to_le_bytes();
+            // The low bytes of the value, in the order of the target.
+            let [a, b, c, d, ..] = value.to_le_bytes();
             unsafe {
                 match width {
-                    1 => ptr::copy_nonoverlapping(bytes.as_ptr(), dst, 1),
-                    2 => ptr::copy_nonoverlapping(bytes.as_ptr(), dst, 2),
-                    4 => ptr::copy_nonoverlapping(bytes.as_ptr(), dst, 4),
-                    _ => ptr::copy_nonoverlapping(bytes.as_ptr(), dst, 8),
+                    1 => *dst = a,
+                    2 => ptr::write_unaligned(dst.cast(), u16::from_le_bytes([a, b])),
+                    4 => ptr::write_unaligned(dst.cast(), u32::from_le_bytes([a, b, c, d])),
+                    _ => ptr::write_unaligned(dst.cast(), value),
                 }
             }
             end
@@ -580,7 +619,7 @@ unsafe fn read_number(src: &[u8], start: usize, (kind, signed, width): (u32, boo
         }
         _ => return None,
     };
-    ends_cell(src, end).then_some(end)
+    after_number::<QUOTED>(src, end)
 }
 
 /// Whether a cell holds a value of a field which is no text.
@@ -1074,8 +1113,9 @@ mod tests {
                     let mut block = [before; 16];
                     block[place..].fill(needle);
                     let first = |needles: &[u8]| block.iter().position(|byte| needles.contains(byte));
-                    let marks = marks(&block, *b",\r\n\"");
+                    let (marks, by_bytes) = (marks(&block, *b",\r\n\""), marks_by_bytes(&block, *b",\r\n\""));
                     assert_eq!((marks != 0).then(|| first_mark(marks)), first(b",\r\n\""), "{block:?}");
+                    assert_eq!((by_bytes != 0).then(|| by_bytes.trailing_zeros()), first(b",\r\n\"").and_then(|first| u32::try_from(first).ok()), "{block:?}");
                     assert_eq!(before_quote(&block), first(b"\"").unwrap_or(16), "{block:?}");
                 }
             }
@@ -1224,6 +1264,25 @@ mod tests {
                         assert_eq!(Some(u64::from_le_bytes(value)), want, "{}", label());
                     }
                     if index < 3 { read += usize::from(found.is_some()) + usize::from(written.is_some()); }
+                    // The same number in quotes, one of them, and an ending behind the quote.
+                    let mut src = b"1,\"".to_vec();
+                    src.extend_from_slice(text);
+                    for (quoted, end) in [(false, end + 1), (true, end + 2)] {
+                        if !quoted && behind.starts_with(b"\"") { continue; }
+                        src.truncate(3 + text.len());
+                        if quoted { src.push(b'"'); }
+                        src.extend_from_slice(behind);
+                        let label = || format!("{:?} {kind} {signed} {width}", src.escape_ascii().to_string());
+                        let found = number_end(&src, 2, (kind, signed, width));
+                        assert!(found.is_none_or(|found| quoted && ends && found == end), "{} {found:?}", label());
+                        let mut value = [0; 8];
+                        let written = unsafe { read_number(&src, 2, (kind, signed, width), value.as_mut_ptr()) };
+                        assert!(written.is_none_or(|found| quoted && ends && found == end), "{} {written:?}", label());
+                        if written.is_some() {
+                            assert_eq!(Some(u64::from_le_bytes(value)), want, "{}", label());
+                        }
+                        if index < 3 { read += usize::from(found.is_some()) + usize::from(written.is_some()); }
+                    }
                 }
             }
             read
@@ -1257,10 +1316,10 @@ mod tests {
                 }
             }
         }
-        // Three endings, a look and a value each. A float of sixteen digits before the point has the
-        // value only.
+        // Three endings, a look and a value each, without quotes and with them. A float of sixteen
+        // digits before the point has the value only.
         for (text, shapes) in [("true", 1), ("false", 1), ("7", 10), ("-7", 6), ("200", 9), ("-31000", 5), ("123456789", 6), ("12345678901234567", 3), ("0.5", 2), ("-73.985428", 2), ("0.12345678901234567", 2), ("1234567.125", 2), ("123456789.25", 2), ("-12345678901234.5", 2)] {
-            assert_eq!(check(text.as_bytes()), 6 * shapes, "{text}");
+            assert_eq!(check(text.as_bytes()), 12 * shapes, "{text}");
         }
         for text in ["truf", "tru", "True", "falsf", "fals", "true ", "false0", "t", ""] {
             assert_eq!(check(text.as_bytes()), 0, "{text}");
@@ -1656,6 +1715,35 @@ mod tests {
         for _ in 1..HEADER_CAP { at_cap.extend_from_slice(b",ignored"); }
         assert_eq!(unsafe { decode(&at_cap, &numeric, HEADER_PRESENT, EOL_LF, 1) }.0, STATUS_OK);
         assert_eq!(unsafe { decode(&header(HEADER_CAP + 1), &numeric, HEADER_PRESENT, EOL_LF, 0) }.0, STATUS_LIMIT);
+
+        // The limit of a header comes before what is wrong in the first cell above it. That of the
+        // rows comes after everything in the first row above it, and before the next one.
+        for tail in [&b",\"x"[..], &b",a\"b"[..]] {
+            let input = [header(HEADER_CAP), tail.to_vec()].concat();
+            assert_eq!(unsafe { decode(&input, &numeric, HEADER_PRESENT, EOL_LF, 0) }.0, STATUS_LIMIT);
+        }
+        let two = [field(b"x", 0x0008), field(b"y", 0x0008)];
+        for (input, fields, mode, expected) in [
+            (&b"x\n1\n2,3"[..], &numeric[..], HEADER_PRESENT, STATUS_INVALID),
+            (&b"x\n1\n2\n3,4"[..], &numeric[..], HEADER_PRESENT, STATUS_LIMIT),
+            (&b"1,2\n3"[..], &two[..], HEADER_ABSENT, STATUS_INVALID),
+            (&b"1,2\n3,4"[..], &two[..], HEADER_ABSENT, STATUS_LIMIT),
+            (&b"1\nx"[..], &numeric[..], HEADER_ABSENT, STATUS_INVALID),
+            (&b"1\n2\nx"[..], &numeric[..], HEADER_ABSENT, STATUS_LIMIT),
+        ] {
+            assert_eq!(unsafe { decode(input, fields, mode, EOL_LF, 1) }.0, expected, "{input:?}");
+        }
+
+        // Quoted names, a comma and a doubled quote in one of them.
+        let quoted = [field(b"note", 0x0310), field(b"symbol", 0x0310)];
+        let input = b"\"symbol\",\"a,\"\"b\"\"\",\"note\"\r\n\"A,B\",1,\"say \"\"hi\"\"\r\nnow\"";
+        let (status, out, _arena) = unsafe { decode(input, &quoted, HEADER_PRESENT, EOL_CRLF, 1) };
+        assert_eq!((status, out.len), (STATUS_OK, 1));
+        let texts = unsafe { slice::from_raw_parts(out.ptr.cast::<AlignStr>(), 2) };
+        let texts = texts.iter().map(|text| unsafe { slice::from_raw_parts(text.ptr, usize::try_from(text.len).unwrap()) });
+        assert!(texts.eq([&b"say \"hi\"\r\nnow"[..], &b"A,B"[..]]));
+        let input = b"\"no\"\"te\",symbol,\"no\"\"te\"\r\n1,2,3";
+        assert_eq!(unsafe { decode(input, &quoted[1..], HEADER_PRESENT, EOL_CRLF, 1) }.0, STATUS_INVALID);
     }
 
     /// The tables of a header have the size of its columns. Whatever that is, each name is found, a

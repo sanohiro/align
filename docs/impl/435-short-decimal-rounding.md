@@ -18,7 +18,7 @@ text went through memory twice for each number, as it did for integers before
 | Power of ten from -27 to 18 | `near`: the word of the significand times 64 bits of the power, the second 64 bits only where a carry could reach the bits which are kept, and one test for a half. No test for zero, infinite and subnormal results. |
 | A half | The rest of the product is exactly zero. A product with a power from 5^0 is exact. The table rounds a power below it up. A half then asks for both halves of the power, and their sum is less than one above it in the last of its 128 bits; any other sum is more than a thousand off a half. Where one half of the power is enough, a product which looks like a half would end in 73 zeros, and it has 72 at most: an assertion at compile time holds the table to that. The bounds on the power which the general function checks are not needed. |
 | Another power, a zero, a significand of twenty digits and more | As before. |
-| Who uses it | JSON floats of both widths, and the reader of a complete text for `pkg.csv`, `json.doc`, the command line and the PostgreSQL float text of `pkg.db`. |
+| Who uses it | JSON floats of both widths, the floats of `pkg.csv` which are read in place ([plan 439](439-csv-cells-in-place.md)), and the reader of a complete text for its other cells, `json.doc`, the command line and the PostgreSQL float text of `pkg.db`. |
 | The place in the text | Handed over and back by value: the reader is part of its caller. |
 | A sign | A branch, so that the place of the digits does not wait for the byte which could be one. This is a choice for lists without signs or with a pattern in them; see below. |
 
