@@ -91,6 +91,7 @@ KEY_FIELDS=(
     frontend_schema
     located
     impl_hash
+    dep_interface_hashes
     exports
     target_triple
     object_format

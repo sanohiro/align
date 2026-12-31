@@ -19,7 +19,7 @@ gh pr list --state all --head perf/optimization-survey-1
 | Of the [present way of working](#how-the-loop-goes) | State |
 | --- | --- |
 | Baseline of real programs | [2026-12-31](456-survey-of-real-programs.md#baseline) |
-| List of candidates | [2026-12-31](456-survey-of-real-programs.md#candidates-in-order), 15 of them |
+| List of candidates | [2026-12-31](456-survey-of-real-programs.md#candidates-in-order), 16 of them |
 | Trials since the last measurement of real programs | 1 |
 
 All plans were kept. [Their results](#results-since-plan-374) are at the end. Each has its

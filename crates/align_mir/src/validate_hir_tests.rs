@@ -21994,7 +21994,7 @@ fn select_broadcast_checked_hir_and_make_vec_producers() -> Result<(), String> {
             3 => *elem = int(64),
             4 => *n = 8,
             5 => elems[0] = Operand::Value(u32::MAX),
-            6 => elems[0] = Operand::Const(Const::Float(0.0, int(32))),
+            6 => elems[0] = Operand::Const(Const::Float(crate::FloatValue(0.0), int(32))),
             _ => {
                 *n = 3;
                 elems.push(elems[0].clone());
@@ -22127,8 +22127,8 @@ fn vector_operand_forms_and_dominating_definitions() -> Result<(), String> {
     let vector = Ty::Vec(scalar_int(32), 2);
     for (ty, invalid) in [
         (mask, Operand::Const(Const::Int(1, mask))),
-        (vector, Operand::Const(Const::Float(0.0, vector))),
-        (int(32), Operand::Const(Const::Float(0.0, int(32)))),
+        (vector, Operand::Const(Const::Float(crate::FloatValue(0.0), vector))),
+        (int(32), Operand::Const(Const::Float(crate::FloatValue(0.0), int(32)))),
         (mask, Operand::Arg(3)),
         (vector, Operand::Arg(4)),
         (int(32), Operand::Arg(5)),

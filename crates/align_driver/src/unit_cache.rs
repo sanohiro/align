@@ -118,8 +118,7 @@ pub enum DepState {
         /// Deliberately NOT a digest of the whole serialized summary: that encoding also carries
         /// `impl_hash`, so keying on it would make every private body edit in a dependency
         /// invalidate all of its consumers — exactly the interface/implementation split M15 exists
-        /// to provide. This is the same component the shipped `CodegenKey.dep_interface_hashes`
-        /// uses, so both cache stages agree on what a consumer depends on.
+        /// to provide.
         ///
         /// It covers everything the consumer actually reads: `summary_to_source` renders the
         /// surface, and the four external fact maps (effects, return/parallel provenance, resource

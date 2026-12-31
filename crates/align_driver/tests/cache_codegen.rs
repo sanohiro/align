@@ -814,7 +814,8 @@ fn gate3_transitive_invalidation() {
 
 /// Plan 466. The key has no interface any more, so the MIR alone must tell that something changed
 /// which a unit uses: directly, through the body which another unit gives to the inliner, as a
-/// value, as a worker, and in the layout of a type.
+/// value, as a stage of a pipeline, and in the layout of a type. The other units hit, except after a
+/// change of a type: each unit has the table of all types.
 #[test]
 fn gate3_a_used_part_of_an_interface_invalidates() {
     if !backend() {
@@ -839,7 +840,7 @@ fn gate3_a_used_part_of_an_interface_invalidates() {
     for (tag, changed, output, missed) in [
         ("value", c("2", "x * 2", "x: i64", "x: 5"), "12\n6\n12\n5\n", &["b"][..]),
         ("scale", c("1", "x * 3", "x: i64", "x: 5"), "11\n9\n18\n5\n", &["value", "stage"][..]),
-        ("layout", c("1", "x * 2", "w: i64, x: i64", "w: 9, x: 5"), "11\n6\n12\n5\n", &["layout"][..]),
+        ("layout", c("1", "x * 2", "w: i64, x: i64", "w: 9, x: 5"), "11\n6\n12\n5\n", &["b", "value", "stage", "layout"][..]),
     ] {
         let proj = Project::new(tag, files, "main.align");
         let cache = proj.cache();
@@ -849,11 +850,37 @@ fn gate3_a_used_part_of_an_interface_invalidates() {
         }
         proj.write("c.align", &changed);
         let hot = emit_all(&proj, &cache, Profile::Release, BuildTarget::Baseline, &no_exports(), false);
-        for unit in missed {
-            assert!(!hot.outcome(unit).hit, "{tag}: `{unit}` uses what changed");
+        for unit in ["b", "value", "stage", "layout"] {
+            assert_eq!(hot.outcome(unit).hit, !missed.contains(&unit), "{tag}: `{unit}`");
         }
         if cc_available() {
             assert_eq!(hot.run(&proj, Profile::Release), output, "{tag}");
+        }
+    }
+}
+
+/// `Debug` of `f64` writes every NaN alike, and the MIR is identified by its `Debug` form.
+#[test]
+fn gate3_the_sign_of_a_nan_invalidates() {
+    if !backend() {
+        return;
+    }
+    let main = "import c\nfn main() {\n  x := c.X\n  xs := c.XS\n  print(x.to_bits())\n  print(xs[1].to_bits())\n}\n";
+    let c = |value: &str, element: &str| format!("module c\npub X := {value}\npub XS := [1.0, {element}]\n");
+    let (plus, minus) = ("0.0 / 0.0", "-(0.0 / 0.0)");
+    let (plus_bits, minus_bits) = ("9221120237041090560", "18444492273895866368");
+    let proj = Project::new("nan-sign", &[("c.align", &c(plus, plus)), ("main.align", main)], "main.align");
+    let cache = proj.cache();
+    for (value, element, output) in [
+        (plus, plus, [plus_bits, plus_bits]),
+        (minus, plus, [minus_bits, plus_bits]),
+        (minus, minus, [minus_bits, minus_bits]),
+    ] {
+        proj.write("c.align", &c(value, element));
+        let built = emit_all(&proj, &cache, Profile::Release, BuildTarget::Baseline, &no_exports(), false);
+        assert!(!built.outcome("main").hit, "{value}, {element}");
+        if cc_available() {
+            assert_eq!(built.run(&proj, Profile::Release), format!("{}\n{}\n", output[0], output[1]));
         }
     }
 }

@@ -3342,10 +3342,25 @@ pub struct SignatureVerifyArgs {
 }
 }
 
+/// The value of a float constant, written with all of its bits: `f64` writes every NaN alike, and
+/// this text identifies an object in the cache.
+#[derive(Clone, Copy)]
+pub struct FloatValue(pub f64);
+
+impl std::fmt::Debug for FloatValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0.is_nan() {
+            write!(f, "NaN({:#x})", self.0.to_bits())
+        } else {
+            write!(f, "{:?}", self.0)
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Const {
     Int(i128, Ty),
-    Float(f64, Ty),
+    Float(FloatValue, Ty),
     Char(u32),
     Bool(bool),
     /// The unit value `()`.
@@ -3357,7 +3372,7 @@ pub enum Const {
 #[derive(Clone, Debug)]
 pub enum ConstElem {
     Int(i128),
-    Float(f64),
+    Float(FloatValue),
     Char(u32),
     Bool(bool),
     Str(String),
@@ -8135,7 +8150,7 @@ fn finish_const_array(
         .iter()
         .map(|element| match &element.kind {
             hir::ExprKind::Int(value) => ConstElem::Int(*value),
-            hir::ExprKind::Float(value) => ConstElem::Float(*value),
+            hir::ExprKind::Float(value) => ConstElem::Float(FloatValue(*value)),
             hir::ExprKind::Bool(value) => ConstElem::Bool(*value),
             hir::ExprKind::Char(value) => ConstElem::Char(*value),
             hir::ExprKind::Str(value) => ConstElem::Str(value.clone()),
@@ -9281,7 +9296,7 @@ fn lower_expr_recursive(b: &mut Builder, e: &hir::Expr) -> Operand {
         match &e.kind {
             hir::ExprKind::Unit => Operand::Const(Const::Unit),
             hir::ExprKind::Int(v) => Operand::Const(Const::Int(*v, e.ty)),
-            hir::ExprKind::Float(v) => Operand::Const(Const::Float(*v, e.ty)),
+            hir::ExprKind::Float(v) => Operand::Const(Const::Float(FloatValue(*v), e.ty)),
             hir::ExprKind::Char(v) => Operand::Const(Const::Char(*v)),
             hir::ExprKind::Str(s) => {
                 let v = b.fresh_value(e.ty);
@@ -14931,7 +14946,7 @@ fn ty_byte_size(ty: Ty) -> Option<i128> {
 /// a well-typed program; it stands in for every integer width.
 fn zero_of(ty: Ty) -> Operand {
     match ty {
-        Ty::Float(_) => Operand::Const(Const::Float(0.0, ty)),
+        Ty::Float(_) => Operand::Const(Const::Float(FloatValue(0.0), ty)),
         _ => Operand::Const(Const::Int(0, ty)),
     }
 }
@@ -14969,7 +14984,7 @@ fn extreme_of(ty: Ty, is_max: bool) -> Operand {
             } else {
                 f64::INFINITY
             };
-            Operand::Const(Const::Float(v, ty))
+            Operand::Const(Const::Float(FloatValue(v), ty))
         }
         Ty::Int(IntTy { bits, signed }) => {
             // `min` seeds with the type max; `max` seeds with the type min.
@@ -15216,7 +15231,7 @@ fn store_const_array_pooled(b: &mut Builder, slot: Slot, elems: &[hir::Expr], el
     fn fold(el: &hir::Expr) -> ConstElem {
         match &el.kind {
             hir::ExprKind::Int(v) => ConstElem::Int(*v),
-            hir::ExprKind::Float(v) => ConstElem::Float(*v),
+            hir::ExprKind::Float(v) => ConstElem::Float(FloatValue(*v)),
             hir::ExprKind::Bool(bl) => ConstElem::Bool(*bl),
             hir::ExprKind::Char(c) => ConstElem::Char(*c),
             // A negated numeric literal (`-5`, `-1.5`) — sema restricts the operand to Int/Float.
@@ -15225,7 +15240,7 @@ fn store_const_array_pooled(b: &mut Builder, slot: Slot, elems: &[hir::Expr], el
                 expr,
             } => match &expr.kind {
                 hir::ExprKind::Int(v) => ConstElem::Int(v.wrapping_neg()),
-                hir::ExprKind::Float(v) => ConstElem::Float(-*v),
+                hir::ExprKind::Float(v) => ConstElem::Float(FloatValue(-*v)),
                 _ => unreachable!("pooled negated element is a numeric literal (sema-checked)"),
             },
             _ => unreachable!("pooled array element is a folded constant scalar (sema-checked)"),

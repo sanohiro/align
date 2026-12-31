@@ -707,8 +707,7 @@ K8  the TRANSITIVE import closure, DFS order, EVERY member tagged
 `interface_hash` — not a digest of the dependency's whole summary. The full encoding also carries
 `impl_hash`, so keying on it would make a private body edit in a dependency invalidate all of its
 consumers, discarding exactly the interface/implementation split M15 exists to provide. It is the
-same component `CodegenKey.dep_interface_hashes` used until [plan 466](466-objects-by-what-they-use.md), so both stages agree on what a
-consumer depends on, and it covers everything a consumer reads: `summary_to_source` renders the
+same component `CodegenKey.dep_interface_hashes` used until [plan 466](466-objects-by-what-they-use.md), and it covers everything a consumer reads: `summary_to_source` renders the
 surface, and the four external fact maps are all derived from it. `closure_digest` covers the
 dependency's own closure names, which is the rendering's only other input — so the pair is
 equivalent to keying the rendered interface source without having to render anything on a hit.
@@ -1411,8 +1410,8 @@ fail-closed behavior.
 - [x] Canonicalize interface, implementation, and link summaries (`align_interface::codec`, M15 S2).
 - [x] Rebuild only reverse dependencies whose interface inputs changed — **M15 S3a** (opt-in codegen
   cache): the per-unit codegen key folds the unit's own `impl_hash`, which since
-  [plan 466](466-objects-by-what-they-use.md) covers what the unit uses of the interfaces below it, so an
-  edit which a dependent does not use misses only the edited unit
+  [plan 466](466-objects-by-what-they-use.md) covers what the unit uses of the interfaces below it, so a
+  function which a dependent does not use can change without a miss there; a new type cannot
   (`crates/align_driver/src/cache.rs`; gates in `crates/align_driver/tests/cache_codegen.rs`).
 - [x] Compile independent misses in parallel using the C0 publication mechanism — **M15 S3b**
   (`align_driver::codegen_units_parallel`): serial lookups, then `std::thread::scope` workers produce

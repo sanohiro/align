@@ -18,17 +18,22 @@ through any chain of such bodies. The hash of the MIR identifies the object, tog
 the versions as before. The keys of an object and of the bitcode of ThinLTO have no interfaces any more.
 
 This is sound because code generation sees nothing of an interface but the MIR, and the hash covers all of the MIR: it
-is taken of the derived `Debug` form, and no type inside writes its own. The one form written by hand, of a partition of
-ThinLTO, holds a fingerprint of every table which the partition is built from.
+is taken of the `Debug` form. That form is derived but for two types, which the interfaces in the key had covered before:
+
+- A float constant writes its bits if it is no number, because `f64` writes every NaN alike.
+- A partition of ThinLTO has a fingerprint of every table which it is built from, and for each function which it only
+  declares, what the declaration states because of the body: `cold`, and `noalias` of a borrow.
 
 The front end still checks each unit above again, because it reads the whole interface.
 
 | Cell | Owner |
 | --- | --- |
 | Something more on offer, declared or with a body | `gate3_transitive_invalidation`: only the changed unit misses |
-| Another body for the inliner, a function used as a value or in a pipeline, another layout of a type | `gate3_a_used_part_of_an_interface_invalidates`: the units which use it miss, and the program has the new result |
+| Another body for the inliner, a function used as a value or in a pipeline, another layout of a type | `gate3_a_used_part_of_an_interface_invalidates`: the units which use it miss, all units if it is a type, and the program has the new result |
 | The value of a public constant | `gate3b_aggregate_const_element_edit_invalidates_dependents` |
+| Another NaN as a public constant | `gate3_the_sign_of_a_nan_invalidates` |
 | ThinLTO, both phases | `gate2_only_a_used_change_of_an_interface_invalidates_dependents` |
+| ThinLTO, a declaration whose body changed | `gate2_what_a_body_lets_its_declaration_state_invalidates_dependents` |
 | Functions of tasks, resources, callbacks and static descriptors | `task_group`, `resource_ownership`, `pkg_db_callbacks`, `pkg_db_q1`. A function which the rule misses has no declaration, and code generation refuses the unit |
 | Types which only a dropped declaration used | Dropped before the tables of types are made canonical. The validation of the MIR refuses it otherwise |
 | Objects of an older compiler | Another build of the compiler has other keys, and both formats have a new version |
@@ -50,5 +55,15 @@ code and the constants of both programs are the same bytes.
 
 ## Not in it
 
-A public type more still compiles every unit above again, because it moves the numbers of the types. That is candidate
-16.
+A public type more still compiles every unit above again, because it moves the numbers of the types, and so does a
+public function which brings a new tuple type or whose body for the inliner calls a new C function. That is candidate 16.
+
+## Review
+
+| Finding | Closed by |
+| --- | --- |
+| P1. A public constant changed from one NaN to another was served stale, and the program printed the old bits. Inside one unit it was so before this plan | `FloatValue` writes the bits |
+| P2. A partition of ThinLTO declared a function with `noalias` after its new body had lost it. Between functions of one unit it was so before | `BodyFacts` in the fingerprint |
+| P3. The script which compares two old commits lost a field which these commits still have | Back in the script and in `json.md` |
+| P3. Too much was claimed for a new public function | This section, and `10-cache-first-optimization.md` |
+| P3. The test did not see whether the other units hit | It compares all four units |

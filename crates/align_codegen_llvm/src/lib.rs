@@ -3503,6 +3503,20 @@ pub enum PartitionCodegenView<'a> {
     },
 }
 
+/// All that a declaration states because of the body behind it. A partition only declares its peers,
+/// so its fingerprint needs these facts of them.
+#[derive(Debug)]
+struct BodyFacts {
+    cold: bool,
+    shared_borrows_are_stable: bool,
+}
+
+impl BodyFacts {
+    fn of(function: &Function) -> BodyFacts {
+        BodyFacts { cold: function.cold, shared_borrows_are_stable: shared_borrows_are_stable(function) }
+    }
+}
+
 impl std::fmt::Debug for PartitionCodegenView<'_> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -3510,14 +3524,15 @@ impl std::fmt::Debug for PartitionCodegenView<'_> {
                 selected,
                 definition,
                 peers,
+                peer_functions,
                 counted_loops,
                 shared,
-                ..
             } => formatter
                 .debug_struct("Function")
                 .field("selected", selected)
                 .field("definition", definition)
                 .field("peers", peers)
+                .field("peer_facts", &peer_functions.iter().map(|peer| BodyFacts::of(peer)).collect::<Vec<_>>())
                 .field("counted_loops", counted_loops)
                 .field("shared_fingerprint", &shared.fingerprint)
                 .finish(),
@@ -9120,7 +9135,8 @@ fn declare_fn<'c>(
     mark_nounwind(ctx, fv);
     mark_dynamic_cleanup(ctx, fv, f.return_cleanup);
     mark_program_transport(ctx, fv);
-    if f.cold {
+    let body = BodyFacts::of(f);
+    if body.cold {
         add_enum_attr(
             ctx,
             fv,
@@ -9159,7 +9175,7 @@ fn declare_fn<'c>(
         &param_tys,
         &param_values,
         program,
-        shared_borrows_are_stable(f),
+        body.shared_borrows_are_stable,
     );
     // Every Align program function is module-private (internal) EXCEPT:
     //  - the C entry: an `-> i32` `main` keeps the symbol name `main` and IS the C entry (`crt0`
@@ -17778,8 +17794,8 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 {
                     let raw_u64: Option<u64> = match c {
                         Const::Int(v, _) => Some(*v as u64),
-                        Const::Float(f, Ty::Float(FloatTy { bits: 32 })) => Some((*f as f32).to_bits() as u64),
-                        Const::Float(f, Ty::Float(FloatTy { bits: 64 })) => Some(f.to_bits()),
+                        Const::Float(f, Ty::Float(FloatTy { bits: 32 })) => Some((f.0 as f32).to_bits() as u64),
+                        Const::Float(f, Ty::Float(FloatTy { bits: 64 })) => Some(f.0.to_bits()),
                         _ => None,
                     };
                     if let Some(mut bits) = raw_u64 {
@@ -21998,7 +22014,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     .iter()
                     .map(|e| {
                         let ConstElem::Float(v) = e else { unreachable!("float-element array holds Float elements") };
-                        ft.const_float(*v)
+                        ft.const_float(v.0)
                     })
                     .collect();
                 ft.const_array(&vals)
@@ -26489,7 +26505,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 a == b && at == bt
             }
             (Operand::Const(Const::Float(a, at)), Operand::Const(Const::Float(b, bt))) => {
-                a.to_bits() == b.to_bits() && at == bt
+                a.0.to_bits() == b.0.to_bits() && at == bt
             }
             (Operand::Const(Const::Char(a)), Operand::Const(Const::Char(b))) => a == b,
             (Operand::Const(Const::Bool(a)), Operand::Const(Const::Bool(b))) => a == b,
@@ -27371,7 +27387,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
             Operand::Const(Const::Int(v, ty)) => {
                 int_type(self.ctx, *ty).const_int(*v as u64, is_signed(*ty)).into()
             }
-            Operand::Const(Const::Float(v, ty)) => float_type(self.ctx, *ty).const_float(*v).into(),
+            Operand::Const(Const::Float(v, ty)) => float_type(self.ctx, *ty).const_float(v.0).into(),
             Operand::Const(Const::Char(v)) => self.ctx.i32_type().const_int(*v as u64, false).into(),
             Operand::Const(Const::Bool(v)) => self.ctx.bool_type().const_int(*v as u64, false).into(),
             Operand::Const(Const::Unit) => self.ctx.i32_type().const_int(0, false).into(),
@@ -40341,7 +40357,7 @@ fn main() -> i32 = 0
                 rvalue(
                     ParallelSource::VirtualChunks {
                         base: Operand::Value(0),
-                        width: Operand::Const(Const::Float(2.0, f64_ty)),
+                        width: Operand::Const(Const::Float(align_mir::FloatValue(2.0), f64_ty)),
                         elem: i64_ty,
                     },
                     "chunk_sum", vec![], vec![], vec![], slice_i64,
@@ -40398,7 +40414,7 @@ fn main() -> i32 = 0
                     valid_source,
                     "chunk_sum",
                     vec![],
-                    vec![Operand::Const(Const::Float(1.0, f64_ty))],
+                    vec![Operand::Const(Const::Float(align_mir::FloatValue(1.0), f64_ty))],
                     vec![i64_ty],
                     slice_i64,
                 ),
@@ -40959,7 +40975,7 @@ fn main() -> i32 = 0
             available_externally: false,
         };
         let source_ty = Ty::Slice(Scalar::Int(IntTy { bits: 64, signed: true }));
-        let bad = Operand::Const(Const::Float(0.0, f64_ty));
+        let bad = Operand::Const(Const::Float(align_mir::FloatValue(0.0), f64_ty));
         let good = Operand::Const(Const::Int(1, i64_ty));
         let stage = ParMapStage {
             kind: ParMapStageKind::Map,

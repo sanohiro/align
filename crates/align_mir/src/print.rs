@@ -1434,7 +1434,8 @@ fn parallel_source_str(source: &ParallelSource) -> String {
 fn operand_str(op: &Operand) -> String {
     match op {
         Operand::Const(Const::Int(v, ty)) => format!("{v}_{}", ty_name(*ty)),
-        Operand::Const(Const::Float(v, ty)) => format!("{v}_{}", ty_name(*ty)),
+        Operand::Const(Const::Float(v, ty)) if v.0.is_nan() => format!("{v:?}_{}", ty_name(*ty)),
+        Operand::Const(Const::Float(v, ty)) => format!("{}_{}", v.0, ty_name(*ty)),
         Operand::Const(Const::Char(v)) => format!("'\\u{{{v:x}}}'"),
         Operand::Const(Const::Bool(v)) => v.to_string(),
         Operand::Const(Const::Unit) => "()".to_string(),

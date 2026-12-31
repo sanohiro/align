@@ -101,6 +101,23 @@ fn gate2_only_a_used_change_of_an_interface_invalidates_dependents() {
     assert!(used.prelink("d").hit && used.backend("d").hit, "d is independent of c");
 }
 
+/// A partition declares its peers, and `noalias` of a declaration depends on the body behind it
+/// (plan 463). So another body can make the declaring partition another module.
+#[test]
+fn gate2_what_a_body_lets_its_declaration_state_invalidates_dependents() {
+    if !backend() {
+        return;
+    }
+    let total = |body: &str| format!("module c\npub fn total(borrow s: slice<i64>, x: i64) -> i64 {{\n{body}  return x * 3\n}}\n");
+    let main = "import c\nfn use_it(borrow s: slice<i64>) -> i64 = c.total(s, 3)\nfn main() {\n  xs := [1, 2]\n  print(use_it(xs))\n}\n";
+    let proj = Proj::new("peer-facts", &[("c.align", &total("")), ("main.align", main)], "main.align");
+    let cache = proj.cache();
+    assert!(thin_build(&proj, &cache, 1).all_miss());
+    assert!(thin_build(&proj, &cache, 1).prelink("main").hit);
+    proj.write("c.align", &total("  p := unsafe { raw.null() }\n"));
+    assert!(!thin_build(&proj, &cache, 1).prelink("main").hit, "`total` may no longer say `noalias`");
+}
+
 // ---- Gate 3: import-sensitive precision (2-unit) -----------------------------------------------
 
 #[test]

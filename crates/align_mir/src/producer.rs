@@ -14916,7 +14916,7 @@ mod tests {
                 Rvalue::MathOp {
                     fn_: Abs,
                     ty: f64_ty,
-                    operands: vec![Operand::Const(Const::Float(0.0, f64_ty))],
+                    operands: vec![Operand::Const(Const::Float(crate::FloatValue(0.0), f64_ty))],
                 },
             );
             let target_block = if unreachable {
