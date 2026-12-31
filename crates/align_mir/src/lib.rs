@@ -3741,8 +3741,10 @@ fn lower_program_checked_with_catalog(
         per_unit,
     );
     // Validation is not the only way a checked program can vanish: lowering itself must publish a
-    // function for every checked function and a record for every checked struct.
-    if (mir.fns.is_empty() && !program.fns.is_empty())
+    // function for every checked function and a record for every checked struct. A body of another
+    // unit goes if nothing here uses it.
+    let own = |function: &hir::Fn| function.origin != hir::FnOrigin::ImportedInline;
+    if (mir.fns.is_empty() && program.fns.iter().any(own))
         || (mir.structs.is_empty() && !program.structs.is_empty())
     {
         return Err(rejected(ValidationPass::LoweringProducedNothing, None));

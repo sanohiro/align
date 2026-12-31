@@ -56,6 +56,7 @@ fn main() {
   call := tiny.add7
   print(call(35))
   print(tiny.with_local(34))
+  print(tiny.with_mutable_local(34))
   print(tiny.identity(42))
 }
 ";
@@ -217,7 +218,7 @@ fn consumer_llvm_uses_available_externally_and_runtime_matches_whole_program() {
     assert_eq!(whole.status.code(), Some(0));
     assert_eq!(per_unit.status.code(), Some(0));
     assert_eq!(whole.stdout, per_unit.stdout);
-    assert_eq!(String::from_utf8_lossy(&per_unit.stdout), "42\n42\n42\n42\n");
+    assert_eq!(String::from_utf8_lossy(&per_unit.stdout), "42\n42\n42\n42\n42\n");
 
     let consumer = built.unit("main");
     let llvm = emit_llvm_ir(

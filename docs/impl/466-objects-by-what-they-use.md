@@ -64,6 +64,7 @@ public function which brings a new tuple type or whose body for the inliner call
 | --- | --- |
 | P1. A public constant changed from one NaN to another was served stale, and the program printed the old bits. Inside one unit it was so before this plan | `FloatValue` writes the bits |
 | P2. A partition of ThinLTO declared a function with `noalias` after its new body had lost it. Between functions of one unit it was so before | `BodyFacts` in the fingerprint |
+| P1, found by the tests of plan 467. A module with types only which imports a small function no longer built: nothing was left of its MIR, and the lowering took that for a loss. The same for a module with tests only | Only functions of the unit itself have to be there: `a_unit_with_types_only_builds`, `core_test` |
 | P3. The script which compares two old commits lost a field which these commits still have | Back in the script and in `json.md` |
 | P3. Too much was claimed for a new public function | This section, and `10-cache-first-optimization.md` |
 | P3. The test did not see whether the other units hit | It compares all four units |

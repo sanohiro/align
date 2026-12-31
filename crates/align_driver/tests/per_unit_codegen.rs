@@ -479,3 +479,21 @@ fn gate_f_impl_hash_covers_codegen_type_tables() {
         "the object-cache digest must include the codegen-consumed struct table"
     );
 }
+
+/// A unit keeps no function of another one which it does not use (plan 466). So one which has only
+/// types, and imports a module with small functions, has no function at all.
+#[test]
+fn a_unit_with_types_only_builds() {
+    let lib = "module lib\npub P { x: i64 }\npub fn one(x: i64) -> i64 = x + 1\n";
+    let types = "module types\nimport lib\npub Q { p: lib.P, one: i64 }\n";
+    let main = "import types\nimport lib\nfn main() {\n  q := types.Q { p: lib.P { x: 2 }, one: lib.one(3) }\n  print(q.one + q.p.x)\n}\n";
+    let built = build_per_unit_multi(
+        "types-only",
+        &[("lib.align", lib), ("types.align", types), ("main.align", main)],
+        "main.align",
+    );
+    assert!(built.unit("types").mir.fns.is_empty());
+    if backend_available() && cc_available() {
+        assert_eq!(built.link_and_run().stdout, b"6\n");
+    }
+}
