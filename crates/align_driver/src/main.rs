@@ -38,6 +38,34 @@ use std::process::ExitCode;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// `operator new` and `operator delete` of C++, so that LLVM allocates like the rest of `alignc`
+/// (plan 465). The loader binds a weak definition to the one of the executable, and the other forms
+/// of the C++ library without an alignment call these two. The forms with an alignment stay with
+/// the system, both of them.
+#[cfg(all(unix, target_pointer_width = "64"))]
+mod cxx_allocator {
+    use std::ffi::c_void;
+
+    unsafe extern "C" {
+        fn mi_new(size: usize) -> *mut c_void;
+        fn mi_free(block: *mut c_void);
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn _Znwm(size: usize) -> *mut c_void {
+        // SAFETY: it takes every size, and does not return without memory.
+        unsafe { mi_new(size) }
+    }
+
+    /// # Safety
+    /// `block` is null or comes from [`_Znwm`], and nobody uses it any more.
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn _ZdlPv(block: *mut c_void) {
+        // SAFETY: the obligation of the caller.
+        unsafe { mi_free(block) }
+    }
+}
+
 use align_driver::{
     build_interface_summaries, build_per_unit, check, emit_llvm_ir, emit_object_cached,
     format_diagnostics, link_objects, mark_inspection_roots_with_note, BuildTarget,

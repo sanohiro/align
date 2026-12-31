@@ -300,3 +300,25 @@ fn inspection_uses_complete_profile_configuration() {
         }
     }
 }
+
+/// Plan 465. LLVM finds the allocator of `alignc` only through the dynamic symbols of the
+/// executable. One of the two without the other would free memory of the wrong allocator.
+#[cfg(all(unix, target_pointer_width = "64"))]
+#[test]
+fn the_executable_offers_both_operators_of_its_allocator() {
+    let Some(tool) = align_driver::llvm_tool("llvm-nm") else {
+        eprintln!("skipping: llvm-nm not found");
+        return;
+    };
+    let mut nm = std::process::Command::new(tool);
+    if cfg!(target_os = "linux") {
+        nm.arg("--dynamic");
+    }
+    let out = nm.args(["--defined-only", "--extern-only", "--format=just-symbols"]).arg(env!("CARGO_BIN_EXE_alignc")).output().expect("run llvm-nm");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let symbols = String::from_utf8_lossy(&out.stdout);
+    let underscore = if cfg!(target_os = "macos") { "_" } else { "" };
+    for name in ["_Znwm", "_ZdlPv"] {
+        assert!(symbols.lines().any(|line| line == format!("{underscore}{name}")), "{name} is not offered");
+    }
+}

@@ -78,12 +78,12 @@ trial the row gets its result, and the order is looked at again.
 | 7 | [Facts of headers for each parameter](#7-facts-of-headers-for-each-parameter) | Sampler, tokenizer | **Kept**, [plan 463](463-noalias-on-shared-borrows.md): sampler 15 % fewer instructions, tokenizer nothing | | |
 | 8 | [Traps cost the inliner nothing](#8-traps-cost-the-inliner-nothing) | 13 % of tokenizing | **Kept**, [plan 464](464-traps-cost-the-inliner-nothing.md): tokenizing 5 % fewer instructions, text of tokens 3 % | | |
 | 9 | [A build after one changed body](#9-a-build-after-one-changed-body) | 2.0 s, half of it above an unchanged build | **Not built**: 7 % at most, and only with an answer of the owner about the replay | | |
-| 10 | [Short arrays of unknown length in the frame](#10-short-arrays-of-unknown-length-in-the-frame) | `malloc` and `free`, 12 to 14 % of tokenizing | 6 to 8 % of tokenizing | Large, ownership | The faster allocator below gave 7 % |
-| 11 | [Allocations of LLVM through mimalloc](#11-allocations-of-llvm-through-mimalloc) | 5.6 % of the code generator | 2 to 3 % of a build | Small, medium on macOS | The feature `override` |
+| 10 | [Short arrays of unknown length in the frame](#10-short-arrays-of-unknown-length-in-the-frame) | `malloc` and `free`, 12 to 14 % of tokenizing | **Waits** for the answer about mimalloc in the runtime, which gives the same 7 % to every program for less work | | |
+| 11 | [Allocations of LLVM through mimalloc](#11-allocations-of-llvm-through-mimalloc) | 5.6 % of the code generator | **Kept**, [plan 465](465-llvm-allocates-with-mimalloc.md): a build 2.3 % fewer instructions, cycles -1.3 % | | |
 | 12 | [The block of the last search kept](#12-the-block-of-the-last-search-kept) | 26 % of `--index` after plan 460 | 0 to 8 %, readings disagree | Large, medium | A memo for the thread, for the trial |
 | 13 | [Keys of objects without interfaces](#13-keys-of-objects-without-interfaces) | Builds after a changed interface | Unknown | Small, medium | Count units whose key alone changed |
-| 14 | [One verification less](#14-one-verification-less) | Every build | Measured: 1.0 % for two of four, so about 0.5 % | Small, low | done |
-| 15 | [Conditions of scalars without branches](#15-conditions-of-scalars-without-branches) | 23 % of tokenizing | 3 % more to 5 % less | Small, slower elsewhere | `heap_less` rewritten in a copy of the source |
+| 14 | [One verification less](#14-one-verification-less) | Every build | **Not built**: 0.5 % at most, and a broken module would no longer be told from a broken merge | | |
+| 15 | [Conditions of scalars without branches](#15-conditions-of-scalars-without-branches) | 23 % of tokenizing | **Not built**: 3 % more to 5 % less in a copy of the source, no sure gain | | |
 
 ### 1. No memo in one build of the command line
 
@@ -181,6 +181,9 @@ All of it runs one after the other. Two ways were calculated and not built:
 `bpe_piece_append` makes nine arrays for each piece of four bytes or more. Go puts a `make` which does not escape
 [into the frame if it is short](https://github.com/golang/go/blob/6e676ab2b809d46623acb5988248d95d1eb7939c/src/cmd/compile/internal/walk/builtin.go#L569-L622),
 tested when it runs. The arrays come from a helper here, so the storage has to be passed to it.
+After plan 464 `malloc` and `free` are about 9 % of the program without its start, in 425 samples. A faster allocator
+gained 7 %, and an array in the frame can hardly gain more. This needs another way to return an array, and the
+allocator a few lines. So it is worth building only if the owner decides against the allocator.
 
 ### 11. Allocations of LLVM through mimalloc
 
