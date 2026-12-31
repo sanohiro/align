@@ -22,6 +22,9 @@ gh pr list --state all --head perf/optimization-survey-1
 | List of candidates | [2026-12-31](456-survey-of-real-programs.md#candidates-in-order), 16 of them |
 | Trials since the last measurement of real programs | 3 |
 
+The [order of what counts](#what-counts) changed on 2026-12-31, after plan 467: the speed of the generated
+programs is the purpose now, no longer the time of a build.
+
 All plans were kept. [Their results](#results-since-plan-374) are at the end. Each has its
 rule, owner tests, measurements, sources and rejected trials in its own document.
 
@@ -82,6 +85,39 @@ df -h .
    `.claude/skills/align-self-review/FINDINGS.md`, by the rules in that file, together
    with the first plan of the new branch. It goes up to 1494.
 
+## What counts
+
+Owner rule of 2026-12-31. It goes before older texts here and in the plans.
+
+**The purpose is the speed of the generated programs, libraries included**: what is written in Align and compiled
+is fast. The time of a build must not become worse than it is. New work on it waits until no candidate for the speed
+of programs is left.
+
+| Order | Area |
+| --- | --- |
+| 1 | `core`, and the code generated for the language, both alike. `core`: text (search, comparison, `split`, `trim`, concatenation, numbers to and from text, UTF-8, `template`), `buffer`, `builder`, `array_builder`, `bytes`, arenas. The language: pipelines, lambdas, `soa`, `vec`, `mask` and SIMD, loops, arrays and slices, bounds checks, arithmetic and conversion of integers and floats, `par_map` |
+| 2 | `std`: `json`, then `file`, then `http`. For the last two also fewer system calls and fewer copies |
+| 3 | The rest of `std`, and `pkg` |
+
+**Pipelines, lambdas, `soa` and `vec` count most even if no real program uses them.** The same holds for text and
+`buffer`. "It takes no time in the real programs" is no reason to put such a candidate off or to reject it. A use in
+a real program is a point in favor.
+
+Pipelines are the way in which Align is meant to be written. So each of these is looked at:
+
+- `map`, `where`, `reduce`, `sum`, `any` and `all`, `sort`, `group_by`, `to_array`, `to_soa` and the others, alone
+  and in chains.
+- A chain is one loop and makes no array in between.
+- It is as fast as a `loop` written by hand and as the same work in C or Rust. What is slower is a candidate.
+- Which inputs are vectorized: slice, array, a column of an `soa`, an array of records, an array of texts, for each
+  type and width of the elements.
+- A lambda which uses variables around it leaves no call.
+- `par_map` is not slower than one thread for a small input, and gains with the cores.
+
+The allocator of the system stays in the generated programs. mimalloc was measured (tokenizing 7 % less) and is
+**refused by the owner**: a program may be linked with a C library which brings its own mimalloc. Two of them in one
+process can corrupt memory. Make fewer allocations instead.
+
 ## How the loop goes
 
 Owner rule of 2026-12-31. It goes until the owner stops it, and nobody is asked whether to go on.
@@ -90,22 +126,25 @@ the next survey.
 
 ### Survey
 
-1. **Measure real programs.** Where do the time of a build and the time of a run go in align-llm,
-   align-pipeline and the others? Keep the numbers, the commands and the versions of the sources:
-   they are the baseline of everything which follows.
-2. **Read the sources of other projects**, deeply, not their descriptions. Begin with
-   [optimization-references.md](optimization-references.md) and add others which may help. The areas are
-   compilers (analysis, the code given to LLVM, parallel and incremental builds), runtimes (allocation,
-   text, JSON, input and output, parallel work) and the quality of the generated code. Check licensing
-   before reusing any code. Do not merely imitate a source.
+1. **Measure.** Two things, both kept with numbers, commands and versions as the baseline of everything
+   which follows:
+   - Small programs for each area of [what counts](#what-counts), beside the same work written plainly in C
+     (`clang -O2`) or Rust (`release`). Use what is in `bench/` first, and add only what is missing. Look at the
+     generated code too: is each loop vectorized which should be?
+   - The real programs: where does the time of a run go in align-llm, align-pipeline and the work of
+     align-media and align-voice on the CPU?
+2. **Read the sources of other projects**, deeply, not their descriptions, where a difference has to be
+   explained. Begin with [optimization-references.md](optimization-references.md) and add others which may
+   help. Check licensing before reusing any code. Do not merely imitate a source.
 3. **Write one document** in `docs/impl` with about fifteen candidates in order. For each: the source,
-   linked at a fixed version, and how Align differs; where it acts and which share of the time of the
-   real programs that is; the gain to expect, the work, the danger, and a cheap way to measure the most
+   linked at a fixed version, and how Align differs; where it acts and how far it is from C or Rust there;
+   whether a real program has it; the gain to expect, the work, the danger, and a cheap way to measure the most
    which can be gained. What was [rejected before](#trials-not-to-repeat-without-a-new-reason) stays
    out unless there is a new reason.
-4. **Order it** by effect on real programs times certainty, divided by work. What needs a decision of
-   the owner goes into a table of its own.
-5. Report the first five in a few lines, and go on without waiting for an answer.
+4. **Order it** by the effect on the small programs times certainty, divided by work, in the order of the areas. A use
+   in a real program counts in favor. What needs a decision of the owner goes into a table of its own.
+5. Report the table of differences from C and Rust and the first five in a few lines, and go on without
+   waiting for an answer.
 
 ### Trials
 
@@ -126,7 +165,8 @@ the next survey.
    commit with a ledger of finding and fix.
 5. After every result, bring the order and the estimates of the list up to date, and the rows of this
    file.
-6. **After every five trials measure the real programs again**, and report the change from the baseline.
+6. **After every five trials measure the small and the real programs again**, and report the change of both from
+   the baseline.
 7. When the list is empty, begin the next survey.
 
 A commit, a progress message or a context rollover is not a stop signal. Never treat an incomplete test
@@ -201,9 +241,9 @@ eight which the emulator cannot run. This is the code for one architecture:
 All other plans of the runtime work on words and tables, the same for every target. No form of
 x86-64 was timed.
 
-## Areas for the next survey
+## Areas which no plan has looked at
 
-The [first survey](456-survey-of-real-programs.md) holds the list and what it left out. Neither it nor plans 441
+[What counts](#what-counts) decides where to look. The [first survey](456-survey-of-real-programs.md) holds the list and what it left out. Neither it nor plans 441
 to 455 looked at the areas below. The plans which did are in brackets. Read them
 before a survey: percent and form encoding (146, 155, 156, 167, 169, 177 to 179), UTF-8 (147,
 316, 342, 364), `rng` (126, 175), time formats (119, 130, 213), regular expressions (127, 301,
@@ -477,7 +517,7 @@ fn total(rows: slice<P>) -> i64 {
 
 ## Waiting for an owner decision
 
-- **The five questions of the survey**, in [its own table](456-survey-of-real-programs.md#for-the-owner).
+- **The questions of the first survey**, in [its own table](456-survey-of-real-programs.md#for-the-owner).
 - **Replay at the MIR boundary.** It repeats the move and escape analysis of HIR which
   the checker has just made (`checked_hir_body_facts_are_valid`), about 45 % of the
   analysis time of large units. The [validation ledger](19-hir-validation-ledger.md)

@@ -1,7 +1,8 @@
 # Survey of real programs and candidates in order
 
 The first survey of the [optimization loop](optimization-loop-handoff.md#how-the-loop-goes) in its form of
-2026-12-31. The first part is the baseline which every later measurement is compared with. The second part is
+2026-12-31. **The order of what counts has changed since**, see [there](optimization-loop-handoff.md#what-counts), and
+the list here is done. The first part is the baseline which every later measurement is compared with. The second part is
 the list which the trials work through from the top.
 
 ## Baseline
@@ -79,7 +80,7 @@ trial the row gets its result, and the order is looked at again.
 | 7 | [Facts of headers for each parameter](#7-facts-of-headers-for-each-parameter) | Sampler, tokenizer | **Kept**, [plan 463](463-noalias-on-shared-borrows.md): sampler 15 % fewer instructions, tokenizer nothing | | |
 | 8 | [Traps cost the inliner nothing](#8-traps-cost-the-inliner-nothing) | 13 % of tokenizing | **Kept**, [plan 464](464-traps-cost-the-inliner-nothing.md): tokenizing 5 % fewer instructions, text of tokens 3 % | | |
 | 9 | [A build after one changed body](#9-a-build-after-one-changed-body) | 2.0 s, half of it above an unchanged build | **Not built**: 7 % at most, and only with an answer of the owner about the replay | | |
-| 10 | [Short arrays of unknown length in the frame](#10-short-arrays-of-unknown-length-in-the-frame) | `malloc` and `free`, 12 to 14 % of tokenizing | **Waits** for the answer about mimalloc in the runtime, which gives the same 7 % to every program for less work | | |
+| 10 | [Short arrays of unknown length in the frame](#10-short-arrays-of-unknown-length-in-the-frame) | `malloc` and `free`, 12 to 14 % of tokenizing | **Open again**: mimalloc is refused, so it goes into the list of the next survey as an ordinary candidate | | |
 | 11 | [Allocations of LLVM through mimalloc](#11-allocations-of-llvm-through-mimalloc) | 5.6 % of the code generator | **Kept**, [plan 465](465-llvm-allocates-with-mimalloc.md): a build 2.3 % fewer instructions, cycles -1.3 % | | |
 | 12 | [The block of the last search kept](#12-the-block-of-the-last-search-kept) | 26 % of `--index` after plan 460 | **Not built**: 2.8 % of the cycles of `--index` at most, in a form which is not sound, with 4.5 % more instructions | | |
 | 13 | [Keys of objects without interfaces](#13-keys-of-objects-without-interfaces) | Builds after a changed interface | **Kept**, [plan 466](466-objects-by-what-they-use.md): a build after a new public function 23 to 62 % shorter | | |
@@ -184,8 +185,8 @@ All of it runs one after the other. Two ways were calculated and not built:
 [into the frame if it is short](https://github.com/golang/go/blob/6e676ab2b809d46623acb5988248d95d1eb7939c/src/cmd/compile/internal/walk/builtin.go#L569-L622),
 tested when it runs. The arrays come from a helper here, so the storage has to be passed to it.
 After plan 464 `malloc` and `free` are about 9 % of the program without its start, in 425 samples. A faster allocator
-gained 7 %, and an array in the frame can hardly gain more. This needs another way to return an array, and the
-allocator a few lines. So it is worth building only if the owner decides against the allocator.
+gained 7 %, and an array in the frame can hardly gain more. This needs another way to return an array. The owner
+decided against the allocator on 2026-12-31, so this is a candidate again.
 
 ### 11. Allocations of LLVM through mimalloc
 
@@ -246,7 +247,7 @@ front end of align-llm. Callees first would save less than 1 % of a build.
 | Question | What it would bring | Why it needs a decision |
 | --- | --- | --- |
 | No link when nothing has changed | An unchanged build of align-pipeline from 0.7 to about 0.2 s, of align-llm from 0.9 to about 0.3 s | [Plan 21](21-build-perf-plan.md) says that a hit never suppresses the final link. Go [compares an identity in the output](https://github.com/golang/go/blob/6e676ab2b809d46623acb5988248d95d1eb7939c/src/cmd/go/internal/work/buildid.go#L464-L511). A changed library of the system which the key misses would leave an old program |
-| mimalloc in the runtime | Measured: tokenizing 7 % less, reading a vocabulary 7 % less, full states of the server 7 % more CPU, program 113 KB larger | A new dependency of every program. Plan 12 keeps the allocator of the system until evidence says otherwise |
+| mimalloc in the runtime | Measured: tokenizing 7 % less, reading a vocabulary 7 % less, full states of the server 7 % more CPU, program 113 KB larger | **Refused on 2026-12-31**: a program may be linked with a C library which brings its own mimalloc, and two of them in one process can corrupt memory. Fewer allocations instead |
 | A pass order of our own, here `sink` after `default<O2>` | Measured: 2 % of `--index` more than plan 459 brings, nothing elsewhere | The settled decision is the stock pipeline |
 | Files sent by the kernel (`sendfile`) | A download 25 to 40 % less CPU, unsure | A new operation of a stream. nginx [does it on macOS](https://github.com/nginx/nginx/blob/bf52e2adfa3120b2fcc7dea2fdddd851103249f1/src/os/unix/ngx_darwin_sendfile_chain.c#L13-L28) |
 | A cache of prepared statements as a connect option | About 10 of 80 µs for a "not modified", a guess | A new public option, as in [rusqlite](https://github.com/rusqlite/rusqlite/blob/83673365bc753fd1228024c936ce22ada029aca5/src/cache.rs) |
