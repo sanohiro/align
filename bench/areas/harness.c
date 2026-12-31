@@ -44,10 +44,15 @@ static uint32_t next(void) {
   return seed >> 33;
 }
 
+// Another number for each call which is timed: a case with `k=fresh:i64` makes new input of it, which no
+// branch predictor has seen.
+static int64_t fresh;
+
 // The value of one call, and with it what the call has written.
 static uint64_t result(uint64_t (*call)(int64_t), int64_t n) {
   int64_t bytes = (n < 256 ? 256 : n) * 8;
   memset(out_area_out, 0, bytes);
+  fresh = 1;
   uint64_t value = call(n);
   for (int64_t i = 0; i < bytes; i += 8) {
     uint64_t word;
@@ -61,7 +66,7 @@ static uint64_t result(uint64_t (*call)(int64_t), int64_t n) {
 static double measure(uint64_t (*call)(int64_t), int64_t n, int64_t rounds) {
   volatile uint64_t sink;
   double begin = now();
-  for (int64_t r = 0; r < rounds; r++) sink = call(n);
+  for (int64_t r = 0; r < rounds; r++, fresh++) sink = call(n);
   (void)sink;
   return (now() - begin) / rounds;
 }

@@ -20,6 +20,8 @@ It needs `clang` 22 (`CLANG`), `rustc` and the libraries of the runtime in `LIBR
   number is nanoseconds.
 - The arms take turns, and the lowest of all runs counts. All get the same arrays. A row ends with
   `DIFFERENT` if the results or the written arrays differ, and then its numbers say nothing.
+- A case gets the same arrays in each call, and the branch predictor learns short ones. `k=fresh:i64` is another number in each
+  timed call, to make new input of them where branches count, as for sorting.
 - `clang -O2` has `-fwrapv`, because integers of Align wrap. On an Apple computer it aims at `apple-m1`
   by itself, and `alignc` at the portable floor. `--align-cpu apple-m1` gives both the same.
 - The C control is entered by a jump, as an exported function of Align is. Rust is in a library of its own.

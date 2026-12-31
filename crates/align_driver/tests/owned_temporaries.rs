@@ -145,7 +145,7 @@ fn main() -> i32 = probe() as i32
     assert!(probe.contains("path_join"), "path producer missing:\n{probe}");
     assert!(probe.contains("encode_Hex"), "encoding producer missing:\n{probe}");
     assert!(
-        probe.contains("drop_value") && probe.contains("heap_alloc"),
+        probe.contains("call runtime sort_i64(") && probe.contains("heap_alloc"),
         "sort materialization missing:\n{probe}"
     );
     assert!(probe.contains("par_map"), "par_map producer missing:\n{probe}");

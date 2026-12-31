@@ -51,6 +51,29 @@ align-voice `524f132`, whose programs `apps.py` of the tools builds as well. Mil
 | Noise, normalizing, bytes, blending, 100 each | 510, 710, 810, 840 | `put_*` about half |
 | Sampling and WAV of align-voice | 270, 575 | one loop of floats; `put_*` |
 
+### After plans 469 to 473
+
+2026-12-31, the same machine, before 469 (`base2`) and after 473, in turns. The time of Align divided by the faster of C and
+Rust, the geometric mean over all cases of an area, long and short:
+
+| Area | Before | After |
+| --- | ---: | ---: |
+| Buffer | 2.86 | 1.08 |
+| `array_builder` | 0.67 | 0.45 |
+| Pipelines | 0.98 | 0.86 |
+| `vec` | 1.07 | 1.00 |
+| Columns | 0.88 | 0.85 |
+| Builder | 0.68 | 0.64 |
+| `sort` | 2.02 | 1.98 |
+
+44 of 498 cases are faster by 10 % or more. Of nine which were slower by as much, two stayed so when they were measured again:
+`pipeline_chunk_sums` with 4,000 numbers by 16 % and `texts_starts_with` by 15 %, both since plan 472. Functions like them have
+the same loop with fewer instructions before it, so the address of the loop is the likely reason. That was not proved.
+
+Real programs, cycles: align-media `normalize`, `blend` and `to_bytes` 59 to 64 % fewer, noise 20 %, finishing 16 %, guides 8 %, PNG the
+same; align-voice WAV 30 %, sampling 7 %; align-llm text of tokens 7 %, tokenizing and the index 1.5 to 2.6 %. `version` and
+`model_ir`, which run for some milliseconds, 3 % more with 0.1 % more and 9 % fewer instructions.
+
 ## Candidates in order
 
 The order is the effect on the small programs, times how sure it is, divided by work. A use in a real program counts in
@@ -61,7 +84,7 @@ favor. "Measured" is a ceiling of 2026-12-31. After each trial the row gets its 
 | 1 | [`put_*` in the program](#1-put_-in-the-program) | `buffer` 4.4 to 5.5 | **Done, [plan 469](469-puts-in-the-program.md):** 0.85 to 0.98; align-media up to 72 %, WAV 37 % fewer cycles | | |
 | 2 | [Loops of wide reads](#2-loops-of-wide-reads) | `i32_le` and others in a loop, 14 to 15 | **Done, [plan 472](472-lengths-of-views.md):** 1.0 | | |
 | 3 | [`any` and `all` stop early](#3-any-and-all-stop-early) | 26 to 200 with an early hit | **Done, [plan 473](473-any-and-all-stop-early.md), also after `where`, over texts and records:** as C and Rust; without a hit up to 9 % slower | | |
-| 4 | [Sorting](#4-sorting) | 3 to 8, texts 2 | As Rust or better | Medium; stable and total orders | |
+| 4 | [Sorting](#4-sorting) | 3 to 8, texts 2 | **Whole numbers done, [plan 474](474-integers-sorted-by-the-runtime.md):** as Rust or up to 5 times faster. Texts and keys are left | Medium; stable and total orders | |
 | 5 | [Checked reads in nests of loops](#5-checked-reads-in-nests-of-loops) | 2.2 to 2.6 | As C | Large; ranges of indices | align-media 22 % of finishing |
 | 6 | [Records into an `array_builder`](#6-records-into-an-array_builder) | 3.7 | **Done, [plan 470](470-pushes-in-the-program.md), with texts, conditional pushes and arenas:** 0.7 to 1.0; machine code of align-llm +0.8 % | | |
 | 7 | [`write_char` in the program](#7-write_char-in-the-program) | 5.0 | 3 times faster | Small, after 1 | text writers |
@@ -118,6 +141,8 @@ learns a small one):
 | `u8` | | Count the values | 0.9 |
 | Pairs of a key and a value | 175 | Radix | 28 |
 | `str` | 556 | Skip the common head, sort the next eight bytes with the address, compare whole texts only if those are equal | 122 |
+
+[Plan 474](474-integers-sorted-by-the-runtime.md) does this for `sort()` of whole numbers and `char`. Texts and `sort_by_key` are left.
 
 Sorted and reversed input must stay as cheap as it is, and short arrays must need no memory. Floats wait for the owner's
 word on their order.

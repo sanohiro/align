@@ -13771,6 +13771,11 @@ pub fn direct_runtime_key_is_valid(key: RuntimeKey, args: &[Ty], ret: Ty, progra
             args == [i64_ty, i64_ty] && ret == Ty::Unit
         }
         RuntimeKey::RangeFail => args == [i64_ty, i64_ty, i64_ty] && ret == Ty::Unit,
+        RuntimeKey::SortI16 | RuntimeKey::SortI32 | RuntimeKey::SortI64 | RuntimeKey::SortI8
+        | RuntimeKey::SortU16 | RuntimeKey::SortU32 | RuntimeKey::SortU64 | RuntimeKey::SortU8 => {
+            matches!(args, [Ty::Box(element), len] if *len == i64_ty && crate::runtime_sort(*element) == Some(key))
+                && ret == Ty::Unit
+        }
         _ => false,
     }
 }

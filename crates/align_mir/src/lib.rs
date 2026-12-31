@@ -19107,6 +19107,23 @@ fn sort_key_order(s: &align_sema::Scalar) -> KeyOrder {
 const SORT_BOUNDARY_MIN_WIDTH: i64 = 2 * SORT_INSERTION_THRESHOLD as i64;
 
 /// `let v = x <op> y` on `i64`, returning `v` as an operand.
+/// What sorts whole numbers and characters in place. Nobody can tell equal ones apart, so the runtime
+/// may move them in any order.
+fn runtime_sort(element: align_sema::Scalar) -> Option<RuntimeKey> {
+    use align_sema::Scalar;
+    Some(match element {
+        Scalar::Int(IntTy { bits: 8, signed: true }) => RuntimeKey::SortI8,
+        Scalar::Int(IntTy { bits: 16, signed: true }) => RuntimeKey::SortI16,
+        Scalar::Int(IntTy { bits: 32, signed: true }) => RuntimeKey::SortI32,
+        Scalar::Int(IntTy { bits: 64, signed: true }) => RuntimeKey::SortI64,
+        Scalar::Int(IntTy { bits: 8, signed: false }) => RuntimeKey::SortU8,
+        Scalar::Int(IntTy { bits: 16, signed: false }) => RuntimeKey::SortU16,
+        Scalar::Int(IntTy { bits: 32, signed: false }) | Scalar::Char => RuntimeKey::SortU32,
+        Scalar::Int(IntTy { bits: 64, signed: false }) => RuntimeKey::SortU64,
+        _ => return None,
+    })
+}
+
 fn sort_int(b: &mut Builder, op: BinOp, x: Operand, y: Operand) -> Operand {
     let v = b.fresh_value(i64_ty());
     b.push(Stmt::Let(v, Rvalue::Bin(op, x, y)));
@@ -19369,6 +19386,15 @@ fn lower_array_sort(
         b.push(Stmt::Let(l, Rvalue::SliceLen(arr.clone())));
         Operand::Value(l)
     };
+
+    if adaptive
+        && matches!(order, SortOrder::Direct)
+        && let Some(sort) = align_sema::ty_to_scalar(elem).and_then(runtime_sort)
+    {
+        let done = b.fresh_value(Ty::Unit);
+        b.push(Stmt::Let(done, Rvalue::Call(DirectCall::Runtime(sort), vec![arr_ptr, len])));
+        return arr;
+    }
 
     // Shared exit plumbing (all key types): `ret` returns `arr`; `free_keys` (created below, after
     // the `keys` allocation) frees the `sort_by_key` decorate buffer on every post-decorate exit;

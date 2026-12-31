@@ -319,7 +319,7 @@ fn main() -> i32 {
 fn mir_gate_adaptive_blocks_int_present_float_absent() {
     let mut sm = SourceMap::new();
 
-    let int_src = "pub fn f(xs: array<i64>) -> array<i64> = xs.sort()\n";
+    let int_src = "pub fn f(xs: array<i64>) -> array<i64> = xs.sort_by_key(fn x { 0 - x })\n";
     let int_mir = lower_to_mir(&check(&mut sm, "int_sort", int_src).hir);
     let int_text = align_mir::print::program_to_string(&int_mir);
     assert!(
@@ -333,7 +333,7 @@ fn mir_gate_adaptive_blocks_int_present_float_absent() {
         "int-key sort MIR must width-gate the boundary check (`>= 64_i64`):\n{int_text}"
     );
 
-    let float_src = "pub fn f(xs: array<f64>) -> array<f64> = xs.sort()\n";
+    let float_src = "pub fn f(xs: array<f64>) -> array<f64> = xs.sort_by_key(fn x { 0.0 - x })\n";
     let float_mir = lower_to_mir(&check(&mut sm, "float_sort", float_src).hir);
     let float_text = align_mir::print::program_to_string(&float_mir);
     assert!(
@@ -343,13 +343,13 @@ fn mir_gate_adaptive_blocks_int_present_float_absent() {
 }
 
 /// (6a) Scratch-gate MIR structural check: the ping-buffer `HeapAllocBuf` (the `tmp`/`ktmp` element
-/// scratch) does not appear before the `len > 32` merge gate. For a plain `sort()` the only two
+/// scratch) does not appear before the `len > 32` merge gate. For a plain `sort()` of floats the only two
 /// element heap allocations are the materialize buffer (before the gate) and the ping buffer
 /// (after) — so we assert the gate text sits between them.
 #[test]
 fn mir_gate_ping_scratch_behind_len_gate() {
     let mut sm = SourceMap::new();
-    let src = "pub fn f(xs: array<i64>) -> array<i64> = xs.sort()\n";
+    let src = "pub fn f(xs: array<f64>) -> array<f64> = xs.sort()\n";
     let mir = lower_to_mir(&check(&mut sm, "gate_sort", src).hir);
     let text = align_mir::print::program_to_string(&mir);
 
@@ -366,6 +366,55 @@ fn mir_gate_ping_scratch_behind_len_gate() {
         *allocs.last().unwrap() > gate,
         "the ping-buffer allocation must sit behind the len>32 gate:\n{text}"
     );
+}
+
+/// `sort()` of whole numbers and characters is one call for each type, without memory of the program but the
+/// result. `runtime/sort_ints.rs` owns the ways to sort. Here every type meets its own function: a wrong width
+/// or sign would leave the values out of order or lose one.
+#[test]
+fn whole_numbers_and_characters_are_sorted_by_the_runtime() {
+    let types = ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "char"];
+    let mut source = String::new();
+    let mut main = String::from("fn main() -> i32 {\n");
+    for ty in types {
+        let value = if ty == "char" { "(x & 0x7fff) as char".to_string() } else { format!("x as {ty}") };
+        source += &format!(
+            "fn make_{ty}(x: i64) -> {ty} = {value}\n\
+             pub fn sort_{ty}(xs: slice<i64>) -> array<{ty}> = xs.map(make_{ty}).sort()\n\
+             fn check_{ty}(xs: slice<i64>) -> bool {{\n\
+             \x20 ys := sort_{ty}(xs)\n\
+             \x20 mut sum := 0\n\
+             \x20 mut i := 0\n\
+             \x20 loop {{\n\
+             \x20   if i >= ys.len() {{ break }}\n\
+             \x20   if i > 0 {{ if ys[i] < ys[i - 1] {{ return false }} }}\n\
+             \x20   sum = sum + (ys[i] as i64)\n\
+             \x20   i = i + 1\n\
+             \x20 }}\n\
+             \x20 return ys.len() == xs.len() && sum == xs.map(fn x {{ make_{ty}(x) as i64 }}).sum()\n\
+             }}\n"
+        );
+        main += &format!("  if !check_{ty}(xs) {{ print(\"{ty}\"); print(n); return 1 }}\n");
+    }
+    main = main.replace(
+        "fn main() -> i32 {\n",
+        "fn main() -> i32 {\n  mut n := 0\n  loop {\n    if n > 3000 { break }\n    if check_all(n) != 0 { return 1 }\n    n = n + n / 2 + 1\n  }\n  return 0\n}\n\
+         fn check_all(n: i64) -> i32 {\n  mut b: array_builder<i64> := array_builder()\n  mut h := 1\n  mut i := 0\n  loop {\n    if i >= n { break }\n    h = (h ^ (h >> 17)) * 6364136223846793005 + 1442695040888963407\n    b.push(h ^ (h >> 32))\n    i = i + 1\n  }\n  xs := b.build()\n",
+    ) + "  return 0\n}\n";
+    source += &main;
+
+    let mut sm = SourceMap::new();
+    let mir = align_mir::print::program_to_string(&lower_to_mir(&check(&mut sm, "runtime_sorts", &source).hir));
+    for ty in types {
+        let key = if ty == "char" { "u32" } else { ty };
+        let body = mir.split_once(&format!("fn sort_{ty}(")).expect(ty).1.split_once("\n}").expect(ty).0;
+        assert!(body.contains(&format!("call runtime sort_{key}(")), "{ty}:\n{body}");
+        assert_eq!(body.matches("heap_alloc").count(), 1, "{ty}:\n{body}");
+    }
+    if backend_available() {
+        let out = build_and_run("runtime-sorts", &source);
+        assert_eq!(out.status.code(), Some(0), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    }
 }
 
 /// A float key excludes the ordered-run shortcut. Only the final odd pass can

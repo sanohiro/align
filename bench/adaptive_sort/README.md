@@ -1,5 +1,8 @@
 # `adaptive_sort` — total-order stable-sort fast-path probe (doc-12 §4.1, SHIPPED `w64`)
 
+Since [plan 474](../../docs/impl/474-integers-sorted-by-the-runtime.md) the runtime sorts whole numbers without a key. The
+rows of `sort_u64` below are from before it, and `real` now compares the runtime with the merge sort there.
+
 Measures the three adaptive refinements added to `lower_array_sort` for **total-order** keys:
 
 1. **whole-input ordered early exit** — return the input untouched (no ping buffer) when it is already

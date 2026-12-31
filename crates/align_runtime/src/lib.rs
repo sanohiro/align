@@ -143,6 +143,8 @@ mod xml;
 pub use xml::*;
 
 mod print_line;
+mod sort_ints;
+pub use sort_ints::*;
 
 /// Builtin `print` for signed integers, sign-extended to i64: decimal + newline.
 #[unsafe(no_mangle)]
