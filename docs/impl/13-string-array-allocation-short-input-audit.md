@@ -65,7 +65,7 @@ The strongest problems are instead ownership and fixed-cost gaps:
 | large constant local arrays | entry alloca plus O(N) stores remains after O2 | **SHIPPED 2026-07-17** (§8.4): a non-`mut`/non-`align(N)`, fixed `array<T>`, all-constant-scalar literal ≥32 elems pools into the #514 rodata via one memcpy (LLVM elides it to a direct rodata read); measured 1.40x/2.45x/9.3x/36x/288x at 32/64/256/1024/4096, exactly zero regression below the N=32 cutoff, type unchanged |
 | Base64/hex encode | exact final allocation; ARM Base64 NEON from 48 bytes, ARM hex from 16 bytes | **SHIPPED** in document 12 |
 | JSON escape scan | scalar `< 32`, else AVX2/SSE2 block classifier; long clean spans bulk-copied | **SHIPPED 2026-07-17** (§6.6); mostly-clean 5.8x, dense 1.5x, short neutral; arm64 NEON test-only |
-| sorting | stable O(n log n); adaptive total-order path (delayed `len>32` scratch + ordered early exit + ordered-boundary straight-copy from pass 2, `width>=64`) | **SHIPPED 2026-07-16** (document 12 §4.1, `w64` shape); ordered-input wins, plain-sort negatives within ≈ 2% (drift-immune control-corrected); one keyed low-cardinality-100k workload at ≈ 3.5% accepted as a bounded measured exception (document 12 §4.1); insertion base case kept |
+| sorting | `sort` and `sort_by_key` in the runtime (plans [474](474-integers-sorted-by-the-runtime.md), [476](476-texts-sorted-by-the-runtime.md), [478](478-elements-sorted-by-keys.md)); `sort_by` a stable merge sort in the program with an insertion base case and a delayed `len>32` scratch | **REPLACED 2026-12-31**; the adaptive merge sort of 2026-07-16 is gone (document 12 §4.1) |
 
 Correctness/resource work comes first. Several current leaks accidentally keep borrowed views alive;
 freeing them without owner/view liveness would convert a leak into a UAF.
@@ -1059,11 +1059,10 @@ IR gates:
   set). Gates: `crates/align_driver/tests/const_pool.rs` (optimized rodata-read shape, the six
   negative controls, run-parity through indexing and a materializing pipeline, never-freed rodata,
   toggle revert) + the `#[ignore]`d adoption/cutoff sweep `const_pool_probe.rs`;
-- **guarded ping-alloc for sorting (shipped 2026-07-16):** the merge ping buffer (`tmp`/keyed
-  `ktmp`) `HeapAllocBuf` sits behind the `len > 32` gate — it must not appear before it, so a
-  `len <= 32` sort allocates only the materialize buffer(s); an int-key sort's adaptive
-  ordered-boundary negate (`= !`) and its `w64` width gate (`>= 64_i64`) are present in MIR and a
-  float-key sort's are absent (`sort_adaptive.rs`).
+- **guarded ping-alloc for sorting (shipped 2026-07-16):** the merge ping buffer (`tmp`)
+  `HeapAllocBuf` sits behind the `len > 32` gate — it must not appear before it, so a `len <= 32`
+  sort allocates only the materialize buffer(s). Since plan 478 this holds for `sort_by`, the only
+  merge sort which is left in programs (`comparator_sort_scratch_and_drop` in `sort_comparator.rs`).
 - **JSON escape-scan classifier (shipped and regression-pinned 2026-07-17):** the SIMD bodies must
   stay byte-identical to the scalar oracle. `write_json_str_all_paths_match_byte_by_byte_oracle`
   (`align_runtime`) pins the shipped dispatch, the scalar body, and every host SIMD body (SSE2 always,

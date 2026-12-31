@@ -201,7 +201,7 @@ short-circuit. Inferred effects restrict transformations rather than source acce
 nested function-value environment.
 
 Plan221 admits the same independent Copy records as comparator sorting to
-`sort_by_key`; complete AoS elements use the existing key and merge columns.
+`sort_by_key`; complete AoS elements are moved whole, behind a column of their keys.
 Key-only captures remain call-live without becoming result contents.
 `sort_by_key` is stable and permits an Impure key callable. The implementation decorates in input
 order and calls the key exactly N times before reordering; the source contract now makes that
@@ -424,8 +424,8 @@ Replacing the SoA alignment checked-add with ordinary add fails the exact intrin
 | `map_into(out)` | No output allocation; one length-preserving loop into caller storage | Best materializing path; scoped input/output alias metadata removes overlap checks |
 | `to_soa` | One contiguous aligned arena buffer, one fused transpose | Good representation; wide schemas may benefit from already-planned blocking |
 | `partition` | Two upper-bound output buffers, one pass | Predictable but write-stream/RSS heavy; measure compaction before changing |
-| `sort` of whole numbers, `char` and texts | Materialize, then one call of the runtime ([plan 474](474-integers-sorted-by-the-runtime.md), [476](476-texts-sorted-by-the-runtime.md)) | Input in no order as Rust or faster; input nearly in order as in the tables there |
-| other `sort` / `sort_by_key` | Materialize, stable bottom-up merge sort with 32-element insertion runs; decorate keys once; **adaptive total-order fast paths (below), SHIPPED** | Good worst-case/stability shape; ordered-run adaptation (`w64`) SHIPPED for total-order keys — ordered-input wins, negatives within ≈ 2% — see §4.1 |
+| `sort`, `sort_by_key` | Materialize, write the keys once, then one call of the runtime ([plan 474](474-integers-sorted-by-the-runtime.md), [476](476-texts-sorted-by-the-runtime.md), [478](478-elements-sorted-by-keys.md)) | Input in no order as Rust or faster; input nearly in order as in the tables there |
+| `sort_by` | Materialize, stable bottom-up merge sort with 32-element insertion runs | The calls of the comparator are promised, so nothing is left out for input in order |
 | `scan` | Loop-carried dependency | Correctly scalar in the general case; lack of vectorization is not a missed LLVM flag |
 
 Plan223 composes `scan` with existing Copy record inputs and independent Copy record

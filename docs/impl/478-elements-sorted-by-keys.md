@@ -23,14 +23,16 @@ Only `u64` has its highest bit turned over. The elements stay where they are unt
 1. The least key is subtracted, and the lowest bits which all keys share are left out. A float is a whole number first, whose
    order is that of the floats. An `f32` has 29 such bits, a price in quarters more.
 2. Behind it goes the place of the element, both in one number of 64 bits. No two are the same, so any sort of them is stable.
-   If the last bits of the key find no room, keys which are the same without them are sorted again with them.
+   If the last bits of the key find no room, keys which are the same without them are sorted again by them. That is seldom, unless
+   one key is far from all others.
 3. These numbers are mended if they are nearly in order, moved byte by byte, or compared, as
    [whole numbers](474-integers-sorted-by-the-runtime.md) are. Only the bytes of the key are moved by.
 4. Each element is copied once to where it belongs, and all are copied back.
 
 | Input | Way |
 | --- | --- |
-| In order, or every key smaller than the one before | Nothing is sorted |
+| In order | Nothing is done |
+| Every key smaller than the one before | The elements change places |
 | Up to 20 keys | Insertion of pairs of a key and a place |
 | 512 or more, of which a sample shows less than 1,024 different ones and at most every second different, over more than two bytes | Counted, below |
 | Texts | As [texts](476-texts-sorted-by-the-runtime.md), with the place behind each. It decides where they are equal |
@@ -42,9 +44,10 @@ Only `u64` has its highest bit turned over. The elements stay where they are unt
   steps for one key, or more than 1,024 different ones, and the keys are put back and sorted as above.
 - `sort()` of floats turns the bits below the sign over for what is below zero, sorts whole numbers of that width and turns them
   back. If there is a `-0.0`, the floats are sorted by keys: it is equal to `0.0`, and everybody can tell them apart.
-- Memory: the keys, 8 or 16 bytes for each element and the elements once more. The stack holds up to 2 KiB of that, and the table
-  takes 50 KiB of it. The program ends if there is none, as it did.
-- The element is moved as bytes. For 1, 2, 4, 8, 16 and 24 no copy is a call.
+- Memory: the keys, 8 or 16 bytes for each element and the elements once more. With texts as keys it is 80 bytes for each element
+  and with a NaN 40, where the merge sort took 40 and 24. The stack holds up to 2 KiB of that, and the table takes 50 KiB of it. The
+  program ends if there is none, as it did.
+- The element is moved as bytes. For the sizes 1, 2, 4, 8, 16, 24, 32, 40, 48 and 64 no copy is a call.
 
 The switch `ALIGN_SORT_ADAPTIVE` and `bench/adaptive_sort`, which compared the merge sort with and without it, are gone: nothing is
 left to switch.
@@ -57,7 +60,8 @@ of Rust, which sorts pairs of both and swaps the elements afterwards. The number
 
 | Cell | Owner |
 | --- | --- |
-| Whole numbers: lengths around each threshold, ranges of 0 to 64 bits with and without room for the place, lowest bits which are the same, the ends of `i64`, elements of 1, 2, 4, 8, 12, 16, 24 and 72 bytes, input in no order, in order, falling, both nearly, given up half-way, of few different values, of two lists; null addresses and negative lengths | `sort_keys::tests::elements_are_sorted_by_whole_numbers` |
+| Whole numbers: lengths around each threshold, ranges of 0 to 64 bits with and without room for the place, lowest bits which are the same, the ends of `i64`, elements of 1, 2, 4, 8, 12, 16, 24, 32, 40, 48, 64 and 72 bytes, input in no order, in order, falling, both nearly, given up half-way, of few different values, of two lists; null addresses and negative lengths | `sort_keys::tests::elements_are_sorted_by_whole_numbers` |
+| One or three keys far from all others, with equal ones among them, so that thousands of keys are the same in all bits which find room | `a_far_key_leaves_no_room_for_the_places` |
 | 1 to 1,500 different keys, too many which a sample does not see, and keys which all want one slot | `keys_which_come_again_are_counted` |
 | Floats of both widths, with both zeros, as keys and alone | `elements_are_sorted_by_floats` |
 | Texts as keys which are equal, begin each other or are empty | `elements_are_sorted_by_texts` |
@@ -69,8 +73,8 @@ of Rust, which sorts pairs of both and swaps the elements afterwards. The number
 | Symbols, arguments, declarations and effects | `scripts/test-runtime-abi-exports.sh`, golden of the declarations, `runtime_abi` and `runtime_key` tests |
 | `sort_by` is as before | `sort_comparator`, `sort_merge` |
 
-60,000 random sorts three times gave the same as the programs before, of elements of 8, 24 and 64 bytes, by whole numbers, floats
-and texts, and of `f32` and `f64` alone.
+60,000 random sorts three times gave the same as the programs before, of elements of 3, 8, 16, 24, 32, 40, 48, 56, 64 and 72 bytes, by
+whole numbers, floats and texts, and of `f32` and `f64` alone.
 
 ## Measured
 
@@ -88,7 +92,8 @@ the keys. "Before" is the merge sort of a compiled program:
 | By 1,000 prices with one decimal | 13 / 21 / 36 / 51 | 13 / 14 / 17 / 12 | 11 / 8.5 / 14 / 9.8 |
 | By `f32` | 14 / 21 / 35 / 65 | 14 / 14 / 17 / 25 | 12 / 9.7 / 11 / 11 |
 | Records of 24 bytes, by `i64` below a million | 13 / 19 / 32 / 59 | 12 / 13 / 17 / 26 | 13 / 9.0 / 6.2 / 7.1 |
-| Records of 64 bytes, by the same | 15 / 22 / 38 / 71 | 14 / 17 / 25 / 46 | 17 / 12 / 18 / 21 |
+| Records of 64 bytes, by the same | 15 / 23 / 40 / 69 | 14 / 18 / 25 / 45 | 16 / 13 / 15 / 18 |
+| By numbers below a million, and one `i64::MAX` | - / 19 / 30 / 55 | - / 13 / 16 / 24 | - / 8.1 / 5.7 / 22 |
 | `f64` alone | 12 / 19 / 33 / 61 | 11 / 9.6 / 11 / 15 | 10 / 7.5 / 8.7 / 10 |
 | `f32` alone | 11 / 19 / 33 / 61 | 10 / 9.9 / 11 / 14 | 9.6 / 7.1 / 6.5 / 5.6 |
 
@@ -105,7 +110,7 @@ Input in some order, for 32 / 1,000 / 100,000 elements, positions by `i64` below
 | Input | Before | Rust | Now |
 | --- | ---: | ---: | ---: |
 | In order | 2.2 / 1.0 / 0.9 | 1.5 / 0.9 / 0.8 | 2.2 / 1.0 / 0.9 |
-| Falling | 2.2 / 4.8 / 17 | 1.3 / 2.1 / 17 | 2.0 / 1.7 / 3.1 |
+| Falling, with equal ones | 2.2 / 4.8 / 17 | 1.3 / 2.1 / 17 | 2.0 / 1.7 / 3.1 |
 | 1 % swapped with their neighbour | 2.9 / 3.1 / 5.4 | 3.9 / 8.2 / 21 | **3.6** / 2.6 / 2.7 |
 | 1 % swapped with a far one | 3.8 / 5.6 / 12 | 5.0 / 16 / 17 | **6.0** / 4.3 / 4.1 |
 | The last 2 % anew | 3.4 / 4.3 / 7.0 | 4.0 / 4.9 / 5.4 | **4.8** / 2.9 / 3.0 |
@@ -115,8 +120,22 @@ Input in some order, for 32 / 1,000 / 100,000 elements, positions by `i64` below
 | The last 2 % anew | 2.3 / 3.9 / 7.0 | 6.2 / 10 / 15 | **4.2** / 2.7 / 2.8 |
 | Two lists | 3.5 / 3.4 / 6.1 | 5.8 / 9.3 / 15 | **5.7 / 5.3** / 5.3 |
 
-Slower than before are 32 elements which are nearly in order, by 1 to 3 ns for each, lists whose elements take turns, up to 16
-records of 64 bytes by a quarter at most, and four elements by up to a tenth.
+Short input which falls, without equal ones, for 4 / 8 / 16 / 20 elements:
+
+| Elements and keys | Before | Rust | Now |
+| --- | ---: | ---: | ---: |
+| Positions, by `i64` | 11 / 6.1 / 3.7 / 3.0 | 4.7 / 5.1 / 7.2 / 8.5 | 9.5 / 4.3 / 2.6 / 2.5 |
+| Records of 64 bytes, by `i64` | 14 / 7.9 / 5.4 / 4.6 | 13 / 9.8 / 12 / 13 | 16 / 9.8 / 6.3 / 5.0 |
+| Positions, by texts | 17 / 12 / 9.3 / 9.4 | 13 / 22 / 49 / 60 | 13 / 9.2 / 7.4 / 7.5 |
+
+Slower than before are
+
+- 32 elements which are nearly in order, by 1 to 3 ns for each, and lists whose elements take turns;
+- up to 16 records of 64 bytes by a quarter at most, and 16 numbers which are in order already, 2.9 to 3.9 ns: their keys are
+  written first;
+- 128 to 1,000 keys of 63 bits with a new last tenth, 5.5 to 7.5 ns;
+- 16 texts which eight bytes do not tell apart, by a tenth to a quarter;
+- floats in order with a NaN among them, 100,000 from 9 to 19 ns, and four floats with a `-0.0`, 13 to 20 ns.
 
 In programs (cycles for one element with the work which makes the input, some hundred different values, `bench/areas`): `f64` 1,000
 from 94 to 27 and 100,000 from 111 to 18, 0.8 and 1.2 of Rust; records of 16 bytes by `i64` 1,000 from 80 to 17 and 100,000 from 117
@@ -131,3 +150,19 @@ are the same. A build of align-llm takes 265.9 G instructions, 269.4 before. Not
 
 - Replacing few different keys by their ranks and moving by the bytes of those: 11.5 ns, and 5.7 with one pass over all ranks. The high
   byte of a rank has two values, so its pass waits for its counters again.
+
+## Review
+
+One inspection of the commit `c25bdbc8`: eight findings, all valid, no wrong result in 1.4 million random sorts, 206,000 of them under
+the address sanitizer.
+
+| Finding | Fix |
+| --- | --- |
+| Up to 20 falling keys took every step of the insertion, 3.0 → 7.9 ns, and 1,000 falling records of 64 bytes were copied twice, 2.7 → 8.4 | Order is looked for first, and falling elements change places: 2.6 and 3.0 |
+| 9 to 16 texts whose first eight bytes are the same were slower, up to 1.7 times | Up to 12 are compared directly, by the words of [plan 479](479-first-bytes-and-ends-of-texts.md); 16 are left as above |
+| One key far from the others made 100,000 of them seven times slower, since groups of thousands were compared | Such a group is moved by the bits which found no room: 40 → 22 ns, as Rust |
+| The memory for texts and for NaN was not what the text said | Said above |
+| `sort_merge` reached the merge sort no more, since its programs call the runtime now | They call `sort_by` |
+| No unit test failed without the second sort of keys which find no room | `a_far_key_leaves_no_room_for_the_places` |
+| `sort()` of floats made a second exclusive reference and then used the first | One comes from the other |
+| Five statements in documents and tests about the merge sort, and the version of a manifest | Corrected |

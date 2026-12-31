@@ -1,11 +1,9 @@
-//! `sort()` of anything but whole numbers and characters (`sort_ints` in `align_runtime`) and
-//! `sort_by_key(f)` lower to a **stable, bottom-up merge sort** (O(n log n)) with an
+//! `sort_by(before)` lowers to a **stable, bottom-up merge sort** (O(n log n)) with an
 //! insertion-sort base case for short runs (`SORT_INSERTION_THRESHOLD` in `align_mir`). This file
-//! is the correctness net for that rewrite (Codex binary-optimization audit item 4): random /
-//! sorted / reverse / duplicate / all-equal / empty / single-element inputs, the base-case ⇄ merge
-//! threshold boundaries (N = threshold ± 1), and — the property the old insertion sort also had but
-//! that a naive merge would break — **stability** (equal keys keep their input relative order),
-//! tested both in the insertion base case and through several merge passes.
+//! is its correctness net: random / sorted / reverse / duplicate / all-equal inputs, the base-case ⇄
+//! merge threshold boundaries (N = threshold ± 1), and **stability** (equal keys keep their input
+//! relative order), both in the insertion base case and through several merge passes. A few programs
+//! with `sort()` and `sort_by_key(f)`, which the runtime does (plans 474, 476 and 478), are here too.
 //!
 //! Larger inputs are generated at runtime with `loop` + `array_builder` (no giant literals); a
 //! self-contained LCG stands in for randomness so the tests need no `import`. `main` returns a small
@@ -20,8 +18,8 @@ fn code(out: &std::process::Output) -> Option<i32> {
 
 /// Build a program that fills an `array<f64>` of length `n` with the whole number `expr` (in terms of
 /// loop index `i`), sorts it ascending, and returns 1 iff the result is non-decreasing (adjacent order
-/// holds) AND the element sum is preserved (no element dropped or duplicated). Floats have no shortcut
-/// for ordered input, so each input goes through every pass.
+/// holds) AND the element sum is preserved (no element dropped or duplicated). A comparator has no
+/// shortcut for ordered input, so each input goes through every pass.
 fn sorted_and_multiset_preserved(n: usize, expr: &str) -> String {
     format!(
         "fn main() -> i32 {{\n\
@@ -32,7 +30,7 @@ fn sorted_and_multiset_preserved(n: usize, expr: &str) -> String {
         \x20 mut before := 0.0\n\
         \x20 mut a := 0\n\
         \x20 loop {{ if a >= {n} {{ break 0 }}; before = before + xs[a]; a = a + 1 }}\n\
-        \x20 ys := xs.sort()\n\
+        \x20 ys := xs.sort_by(fn x, y {{ x < y }})\n\
         \x20 mut ok := 1\n\
         \x20 mut after := 0.0\n\
         \x20 mut j := 0\n\
@@ -142,14 +140,14 @@ fn stability_insertion_base_case() {
     if !backend_available() {
         return;
     }
-    let src = "fn k(x: i64) -> i64 = x % 3\nfn main() -> Result<(), Error> {\n  arena {\n    s := [6, 7, 8, 3, 4, 5, 0, 1, 2].sort_by_key(k)\n    mut i := 0\n    loop { if i >= 9 { break 0 }; print(s[i]); i = i + 1 }\n  }\n  return Ok(())\n}\n";
+    let src = "fn k(x: i64) -> i64 = x % 3\nfn main() -> Result<(), Error> {\n  arena {\n    s := [6, 7, 8, 3, 4, 5, 0, 1, 2].sort_by(fn a, b { k(a) < k(b) })\n    mut i := 0\n    loop { if i >= 9 { break 0 }; print(s[i]); i = i + 1 }\n  }\n  return Ok(())\n}\n";
     let out = build_and_run("sortm-stab-ins", src);
     assert_eq!(code(&out), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(String::from_utf8_lossy(&out.stdout), "6\n3\n0\n7\n4\n1\n8\n5\n2\n");
 }
 
 /// Stability *through several merge passes* (N well over the threshold): a descending input keyed by
-/// `x % 7` must, after `sort_by_key`, be non-decreasing in key and — within each equal-key run —
+/// `x % 7` must, after `sort_by`, be non-decreasing in key and — within each equal-key run —
 /// still descending in value (the preserved input order). Returns 1 iff both hold for every pair.
 #[test]
 fn stability_through_merge_passes() {
@@ -163,7 +161,7 @@ fn stability_through_merge_passes() {
         \x20 mut b: array_builder<i64> := array_builder()\n\
         \x20 mut i := 0\n\
         \x20 loop {{ if i >= {n} {{ break 0 }}; b.push({n} - 1 - i); i = i + 1 }}\n\
-        \x20 ys := b.build().sort_by_key(k)\n\
+        \x20 ys := b.build().sort_by(fn x, y {{ k(x) < k(y) }})\n\
         \x20 mut ok := 1\n\
         \x20 mut j := 0\n\
         \x20 loop {{\n\
@@ -207,10 +205,10 @@ fn char_sort_by_identity() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "a\na\nb\nc\nd\n");
 }
 
-/// A `str` key sorted through the merge (N over the threshold): three name buckets keyed by `x % 3`,
+/// A `str` key (N over the threshold of a direct comparison): three name buckets keyed by `x % 3`,
 /// a reversed input, must come out grouped as aaa… < mmm… < zzz… (byte-lexicographic key order).
 #[test]
-fn str_key_through_merge() {
+fn str_key_groups_its_elements() {
     if !backend_available() {
         return;
     }

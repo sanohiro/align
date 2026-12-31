@@ -61,7 +61,7 @@ pub const UNIT_KEY_FORMAT_VERSION: u32 = 1;
 
 /// The unit manifest wire-format version. Bump on ANY change to the encoded byte layout; an old
 /// manifest then fails closed on decode (a clean miss, its bytes unreferenced).
-const UNIT_MANIFEST_FORMAT_VERSION: u32 = 3;
+const UNIT_MANIFEST_FORMAT_VERSION: u32 = 4;
 
 /// The manifest phase discriminator, disjoint from `cache.rs`'s `PHASE_TAG_PRELINK` (1) and
 /// `PHASE_TAG_BACKEND` (2), so a unit manifest can never be mis-decoded as a ThinLTO one even under
@@ -874,7 +874,7 @@ mod tests {
     /// together. The 16-byte trailer is by definition `Hash128` OF the preceding value region, so it
     /// is checked as that rule rather than as a magic constant.
     const GOLDEN_PREFIX_HEX: &str = concat!(
-        "03000000",                         // manifest_format_version = 3 (u32 LE)
+        "04000000",                         // manifest_format_version = 4 (u32 LE)
         "03",                               // phase_tag = 3
         // -- key region --
         "01000000",                         // key_format_version = 1

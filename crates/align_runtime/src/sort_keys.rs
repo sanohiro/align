@@ -56,7 +56,7 @@ pub unsafe extern "C" fn align_rt_sort_by_text(data: *mut u8, keys: *mut AlignSt
         return;
     }
     if keys.windows(2).all(|pair| sort_texts::less(&pair[1], &pair[0])) {
-        return elements.arrange((0..count).rev());
+        return elements.reverse(count);
     }
     let mut on_stack;
     let mut in_heap;
@@ -106,7 +106,7 @@ macro_rules! sorts {
             };
             floats.iter_mut().for_each(turn);
             // SAFETY: both are as large, and all bits are allowed in both.
-            sort_ints::sort(unsafe { std::slice::from_raw_parts_mut(data.cast::<$integer>(), floats.len()) });
+            sort_ints::sort(unsafe { std::slice::from_raw_parts_mut(floats.as_mut_ptr().cast::<$integer>(), floats.len()) });
             floats.iter_mut().for_each(turn);
         }
     )*};
@@ -133,6 +133,12 @@ fn number(float: f64) -> i64 {
 fn by_ints(elements: Elements, keys: &mut [i64]) {
     let count = keys.len();
     if count <= FEW {
+        if keys.is_sorted() {
+            return;
+        }
+        if keys.windows(2).all(|pair| pair[1] < pair[0]) {
+            return elements.reverse(count);
+        }
         let mut order = [(0, 0); FEW];
         for (i, &key) in keys.iter().enumerate() {
             let mut at = i;
@@ -155,7 +161,7 @@ fn by_ints(elements: Elements, keys: &mut [i64]) {
         return;
     }
     if falls == count - 1 {
-        return elements.arrange((0..count).rev());
+        return elements.reverse(count);
     }
     // The lowest bits are the same in all keys if these were floats of 32 bits, or are multiples of something.
     let same = differ.trailing_zeros();
@@ -181,7 +187,7 @@ fn by_ints(elements: Elements, keys: &mut [i64]) {
         sort_joined(order, bits, place_bits, falls);
         return elements.arrange(order.iter().map(|&joined| place(joined)));
     }
-    // There is no room for the last bits of the key. Few keys differ only in these.
+    // There is no room for the last bits of the key. Few keys differ only in these, unless one is far from all others.
     let mut on_stack = [0; 32];
     let mut in_heap;
     let order = if count <= 32 {
@@ -197,7 +203,15 @@ fn by_ints(elements: Elements, keys: &mut [i64]) {
     sort_joined(order, bits - missing, place_bits, falls);
     for alike in order.chunk_by_mut(|a, b| a >> place_bits == b >> place_bits) {
         if alike.len() > 1 && !alike.is_sorted_by_key(|&joined| keys[place(joined)]) {
-            alike.sort_unstable_by_key(|&joined| (keys[place(joined)], joined));
+            // They are the same in all bits above these.
+            for joined in alike.iter_mut() {
+                let place = place(*joined);
+                *joined = (above(keys[place]) & ((1 << missing) - 1)) << place_bits | place as u64;
+            }
+            let digits = missing.div_ceil(8) as usize;
+            if !worth_moving(alike.len(), digits) || !move_by_digits(alike, digits, |joined| joined >> place_bits) {
+                alike.sort_unstable();
+            }
         }
     }
     elements.arrange(order.iter().map(|&joined| place(joined)));
@@ -266,6 +280,25 @@ fn sort_joined(order: &mut [u64], bits: u32, place_bits: u32, falls: usize) {
     }
 }
 
+/// Calls a method of `Elements` with their size as a constant, so that no copy of one is a call.
+macro_rules! of_known_size {
+    ($elements:ident.$method:ident($($argument:expr),*), |$size:ident| $otherwise:expr) => {
+        match $elements.size {
+            1 => $elements.$method::<1>($($argument),*),
+            2 => $elements.$method::<2>($($argument),*),
+            4 => $elements.$method::<4>($($argument),*),
+            8 => $elements.$method::<8>($($argument),*),
+            16 => $elements.$method::<16>($($argument),*),
+            24 => $elements.$method::<24>($($argument),*),
+            32 => $elements.$method::<32>($($argument),*),
+            40 => $elements.$method::<40>($($argument),*),
+            48 => $elements.$method::<48>($($argument),*),
+            64 => $elements.$method::<64>($($argument),*),
+            $size => $otherwise,
+        }
+    };
+}
+
 impl Elements {
     /// Puts the elements from `places` one after another. Each place is there once.
     fn arrange(self, places: impl ExactSizeIterator<Item = usize>) {
@@ -280,25 +313,30 @@ impl Elements {
         };
         // SAFETY: both hold `bytes` bytes, and no place is beyond the elements. They are read and written as bytes.
         unsafe {
-            match self.size {
-                1 => self.copy::<1>(to, places),
-                2 => self.copy::<2>(to, places),
-                4 => self.copy::<4>(to, places),
-                8 => self.copy::<8>(to, places),
-                16 => self.copy::<16>(to, places),
-                24 => self.copy::<24>(to, places),
-                size => places.enumerate().for_each(|(i, place)| {
-                    std::ptr::copy_nonoverlapping(self.data.add(place * size), to.add(i * size), size);
-                }),
-            }
+            of_known_size!(self.copy(to, places), |size| places.enumerate().for_each(|(i, place)| {
+                std::ptr::copy_nonoverlapping(self.data.add(place * size), to.add(i * size), size);
+            }));
             std::ptr::copy_nonoverlapping(to, self.data, bytes);
         }
     }
 
-    /// The same for elements of a size which is known, so that no copy is a call.
     unsafe fn copy<const SIZE: usize>(&self, to: *mut u8, places: impl Iterator<Item = usize>) {
         let (from, to) = (self.data.cast::<[MaybeUninit<u8>; SIZE]>(), to.cast::<[MaybeUninit<u8>; SIZE]>());
         places.enumerate().for_each(|(i, place)| unsafe { *to.add(i) = *from.add(place) });
+    }
+
+    /// Turns the order of all `count` elements over.
+    fn reverse(self, count: usize) {
+        // SAFETY: there are as many, and no two are swapped with themselves.
+        unsafe {
+            of_known_size!(self.swap(count), |size| (0..count / 2).for_each(|i| {
+                std::ptr::swap_nonoverlapping(self.data.add(i * size), self.data.add((count - 1 - i) * size), size);
+            }));
+        }
+    }
+
+    unsafe fn swap<const SIZE: usize>(&self, count: usize) {
+        unsafe { std::slice::from_raw_parts_mut(self.data.cast::<[MaybeUninit<u8>; SIZE]>(), count) }.reverse();
     }
 }
 
@@ -417,6 +455,9 @@ mod tests {
                     check(&keys, align_rt_sort_by_int, |i| i as u32);
                     check(&keys, align_rt_sort_by_int, |i| [i as u32, 2, !i as u32]);
                     check(&keys, align_rt_sort_by_int, |i| [i, !i]);
+                    check(&keys, align_rt_sort_by_int, |i| [i, 1, 2, !i]);
+                    check(&keys, align_rt_sort_by_int, |i| [i, 1, 2, 3, 4, !i]);
+                    check(&keys, align_rt_sort_by_int, |i| [i, 1, 2, 3, 4, 5, 6, !i]);
                     check(&keys, align_rt_sort_by_int, |i| [i, 1, 2, 3, 4, 5, 6, 7, !i]);
                 }
             }
@@ -424,6 +465,25 @@ mod tests {
         // Nothing to sort, whatever the address.
         for count in [-1, 0, 1] {
             unsafe { align_rt_sort_by_int(std::ptr::null_mut(), std::ptr::null_mut(), 8, count) };
+        }
+    }
+
+    /// One key far from the others takes the room for the last bits of all, so many have the same bits above them.
+    #[test]
+    fn a_far_key_leaves_no_room_for_the_places() {
+        for count in [2, 20, 21, 32, 33, 200, 3000, 40_000u64] {
+            for (different, spread) in [(5, 1), (count / 3 + 1, 1), (count, 3), (count, 1 << 30)] {
+                for far in [&[i64::MAX][..], &[i64::MIN], &[i64::MAX, i64::MIN, i64::MAX]] {
+                    let mut keys: Vec<i64> = (0..count).map(|i| (i * 7919 % count % different * spread) as i64 - 100).collect();
+                    for (i, &far) in far.iter().enumerate() {
+                        keys[(i * 17 + 5) % count as usize] = far;
+                    }
+                    check(&keys, align_rt_sort_by_int, |i| i);
+                    keys.sort();
+                    keys.rotate_right(count as usize / 9);
+                    check(&keys, align_rt_sort_by_int, |i| [i; 5]);
+                }
+            }
         }
     }
 

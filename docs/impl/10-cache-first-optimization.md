@@ -693,7 +693,7 @@ K1  key-format version                     UNIT_KEY_FORMAT_VERSION
 K2  compiler fingerprint                   cache::compiler_build_id(); an enabled CacheContext
                                            guarantees it is a REAL identity, never a guessed one
 K3  frontend schema                        align_interface::FORMAT_VERSION
-K4  the four ALIGN_* toggles               fixed order, Absent | Present(value)
+K4  the three ALIGN_* toggles              fixed order, Absent | Present(value)
 K5  target triple + object format          defensive for the shipped target-independent MIR;
                                            an active safety partition for Request 9 target-bound
                                            interface descriptors once that plan ships
@@ -731,6 +731,7 @@ new environment variable, no second identity gate, no schema bump — the two su
 and every key carries K2.
 
 [Plan 290](290-interface-diagnostics.md) version 3 encodes diagnostic origins.
+Version 4 has one toggle less ([plan 478](478-elements-sorted-by-keys.md)).
 After the summary bytes a u32 count precedes the ordered warnings. Each
 contains a u8 severity, length-prefixed UTF-8 message, u8 origin tag and
 its payload, then u32 lo and hi byte offsets. Tag 0 names the real unit

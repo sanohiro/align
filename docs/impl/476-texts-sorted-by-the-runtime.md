@@ -13,7 +13,7 @@ Every comparison of two texts read both headers, called `memcmp` and branched on
 | Input | Way | Memory |
 | --- | --- | --- |
 | Every text smaller than the one before it | Turned round | None |
-| Up to 8 texts | Compared (`sort_by` of Rust, an insertion sort here) | None |
+| Up to 12 texts | Compared (`sort_by` of Rust, an insertion sort here) | None |
 | Nearly in order | Texts out of order are taken out, sorted and put back, as [whole numbers](474-integers-sorted-by-the-runtime.md) are, but only a text next to its place is put there at once. It gives up behind one text in eight, or if half is taken out | 16 bytes for each text; of the stack up to 32 texts |
 | The rest | By the next eight bytes, below | 32 bytes for each text, up to 61 if the numbers are nearly in order; of the stack up to 32 texts |
 | `2^32` texts or more, no memory | Compared | What `sort_by` of Rust takes |
@@ -24,7 +24,7 @@ Every comparison of two texts read both headers, called `memcmp` and branched on
 3. These numbers are sorted: nearly ordered ones are mended as [whole numbers](474-integers-sorted-by-the-runtime.md) are,
    others go to `sort_unstable`. No text is read.
 4. The views are put in that order.
-5. Texts with the same eight bytes and more behind them begin again at 1, eight bytes further. Up to 8 of them are compared
+5. Texts with the same eight bytes and more behind them begin again at 1, eight bytes further. Up to 12 of them are compared
    instead. So are more than half of the texts when that happens the third time. Where each text is the beginning of the next,
    eight more bytes tell one text from the others, and it would go on for as many times as there are texts.
 

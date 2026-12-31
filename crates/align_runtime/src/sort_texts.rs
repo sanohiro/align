@@ -5,11 +5,11 @@
 //! the same there are looked at again, eight bytes further.
 
 use crate::sort_ints::{mend, room, sort_unlike};
-use crate::{AlignStr, safe_slice};
+use crate::{AlignStr, safe_slice, text_order};
 use std::mem::MaybeUninit;
 
 /// So few texts are compared directly.
-const FEW: usize = 8;
+const FEW: usize = 12;
 /// So often most texts may turn out to be the same in eight more bytes, before the rest of them is compared. Where one
 /// text after the other ends, it would go on for as many times as there are texts.
 const MOST: u32 = 2;
@@ -46,7 +46,7 @@ impl Text for AlignStr {
 }
 
 pub(crate) fn less<T: Text>(a: &T, b: &T) -> bool {
-    unsafe { (bytes(a), a.place()) < (bytes(b), b.place()) }
+    unsafe { text_order(bytes(a), bytes(b)).then_with(|| a.place().cmp(&b.place())).is_lt() }
 }
 
 pub(crate) fn sort<T: Text>(texts: &mut [T]) {
@@ -79,7 +79,9 @@ pub(crate) fn sort<T: Text>(texts: &mut [T]) {
 
 /// Compares the texts behind their first `from` bytes.
 fn by_rest<T: Text>(texts: &mut [T], from: usize) {
-    texts.sort_by(|a, b| unsafe { (&bytes(a)[from..], a.place()).cmp(&(&bytes(b)[from..], b.place())) });
+    texts.sort_by(|a, b| unsafe {
+        text_order(&bytes(a)[from..], &bytes(b)[from..]).then_with(|| a.place().cmp(&b.place()))
+    });
 }
 
 /// # Safety
