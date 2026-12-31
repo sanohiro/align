@@ -131,6 +131,7 @@ mark_borrow_param_contracts   /_at stops `continue`ing on every mode that is not
 abi_param_type                unchanged. Borrow and BorrowMut still pass a bare
                               `ptr` to the {ptr,i64} header (slice_struct_type);
                               ByValue/Out still pass the header by value
+                              (as a pointer and a length since plan 472)
 add_enum_attr /
   add_valued_enum_attr        emit the new parameter attributes; enum_kind_id
                               resolves their kind ids
@@ -164,7 +165,8 @@ readonly                  already emitted for Borrow; unchanged, and never
                           emitted for BorrowMut
 captures(none)            already emitted for Borrow when the borrow is not
                           returned; unchanged
-!range !{i64 0, i64 -9223372036854775808}
+!range !{i64 0, i64 4611686018427387904}
+                          (superseded: `[0, 2^63)` until plan 472)
                           on the load that materializes a length from a borrowed
                           header, and on a fixed-array constant length where it
                           is a no-op. "A length" is the semantic test, not the
@@ -181,23 +183,15 @@ into undefined behavior rather than into a diagnostic. `BorrowMut` therefore
 gains only the non-aliasing facts (`nonnull dereferenceable(16) align 8`), which
 is what 1079 §1 observes it lacks entirely today.
 
-`!range` is attached to loads, and to nothing else: LLVM accepts `!range` on a
-`load`, `call`, `invoke` and `callbr`, and an `extractvalue` cannot carry it. A
-slice passed by value arrives as a `{ptr,i64}` aggregate parameter, so its length
-is produced by `extractvalue` and the integer `range(...)` parameter attribute
-does not apply to the aggregate either. That path therefore carries no range
-fact under this plan, and supplying one would require exactly the `llvm.assume`
-mechanism §4.2 admits only for a different, narrower purpose. This costs nothing
-measured: every `llvm.smax` clamp 1080 counted came from the borrowed-header
-path, which is covered.
+`!range` is attached to loads: LLVM accepts it on a `load`, `call`, `invoke` and
+`callbr`, and an `extractvalue` cannot carry it. A slice passed by value arrives
+as a pointer and a length, and the parameter of the length states the same range
+as an attribute. Until [plan 472](472-lengths-of-views.md) it arrived as one
+`{ptr,i64}` aggregate, for which LLVM has no such attribute.
 
-The `!range` pair is the half-open wrapped range `[0, 2^63)`, which is exactly
-"this `i64` is non-negative" and nothing more. A tighter per-element bound is
-expressible in principle — no `slice<T>` can exceed `isize::MAX` bytes — but is
-deliberately not claimed: 1080's experiment measured that non-negativity alone
-removes every `llvm.smax`/`llvm.umin` guard and widens the two-length kernels,
-and a tighter bound would require auditing every length producer for a fact no
-measurement needs.
+The range is `[0, 2^62)`, and `[0, 2^63)` for elements without a size. This plan
+stated only the latter, because no measurement needed more. Plan 472 measured
+loops which do, and audited what makes a length.
 
 Not emitted by this PR, and each for a stated reason: `dereferenceable` on the
 data buffer (PR 3 owns it; `dereferenceable(16)` on the header provably does not
@@ -235,9 +229,9 @@ I5  no TBAA node is attached to an access whose pointer did not come from an
     anything reached through `unsafe raw` are untagged
 I6  two element accesses never claim no-alias against each other. The split is
     header-versus-element only; element-versus-element aliasing is unchanged
-I7  !range asserts non-negativity of the length a borrowed header load
-    produces, which is true at every profile, so that attachment is
-    unconditional and profile-independent. It is not a claim about every
+I7  !range asserts the range of the length a header load produces, which is
+    true at every profile, so that attachment is unconditional and
+    profile-independent. It is not a claim about every
     operand any guard calls a "length" — §3.1 states the separate
     non-negativity precondition the fusion needs, per guard
 ```
@@ -282,7 +276,7 @@ restriction later cannot silently invalidate it.
 | Cache kill on write, call, back-edge | a re-read after any of the three (I2) | new `loop_facts` owner with a store, an opaque call, and a loop-carried reassignment |
 | Conditionally initialized view | no preheader materialization (I1) | new `loop_facts` owner |
 | `map_into` scoped metadata | unchanged domain, unchanged nodes, now coexisting with TBAA | `map_into::map_into_emits_scoped_noalias_metadata`, `map_into_fixed_source_omits_load_metadata` |
-| Length fact coverage | `!range` on the borrowed header field load and on a fixed-array constant length (a no-op there); asserted absent on the by-value `extractvalue` path, where no IR mechanism exists | new `loop_facts` owner, positive and negative; `fixed_array_len` |
+| Length fact coverage | `!range` on the borrowed header field load and on a fixed-array constant length (a no-op there); on the parameter of a by-value length as an attribute since [plan 472](472-lengths-of-views.md) | new `loop_facts` owner, positive and negative; `fixed_array_len` |
 | Inline byte read in a borrowed-view loop | `BytesRead` is a non-retaining element load and therefore keeps the whole-body header proof alive; the borrowed length is still materialized once with `!range`. Byte writes and every unaudited byte operation continue to fail closed | `g1_len_range_survives_inline_byte_reads`, the exact `all_zero` client shape |
 | Trap parity | `align_rt_bounds_fail` and `align_rt_range_fail` text byte-identical | `runway_a2_binary_codec::read_past_end_aborts`, `negative_offset_aborts`, `out_params::out_write_out_of_bounds_aborts` |
 

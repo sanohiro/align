@@ -796,3 +796,56 @@ fn g3_width_one_byte_accessor_reaches_counted_loop() {
         );
     }
 }
+
+/// Loops which take several bytes or elements at a time. A step past the end cannot wrap, because
+/// a view is shorter than `2^62` (plan 472), so the check of the loop covers those in its body.
+const WIDE_STEPS: &str = r#"
+fn stepped(raw: slice<u8>) -> i32 {
+  mut total: i32 := 0
+  mut i := 0
+  loop {
+    if i + 4 > raw.len() { break }
+    total = total + raw.i32_le(i)
+    i = i + 4
+  }
+  return total
+}
+fn unrolled(values: slice<i64>, seed: i64) -> i64 {
+  mut total := seed
+  mut i := 0
+  loop {
+    if i + 3 >= values.len() { break }
+    total = total + values[i] + values[i + 1] + values[i + 2] + values[i + 3]
+    i = i + 4
+  }
+  return total
+}
+fn borrowed(borrow text: str) -> i32 {
+  raw := text.bytes()
+  mut total: i32 := 0
+  mut i := 0
+  loop {
+    if i + 4 > raw.len() { break }
+    total = total + raw.i32_le(i)
+    i = i + 4
+  }
+  return total
+}
+"#;
+
+#[test]
+fn wide_steps_need_only_the_check_of_the_loop() {
+    let roots = ["stepped", "unrolled", "borrowed"];
+    let ir = if x86_backend() {
+        opt_ir_rooted("wide-steps", WIDE_STEPS, V2, &roots)
+    } else if aarch64_backend() {
+        emit_llvm_optimized(WIDE_STEPS, &roots)
+    } else {
+        return;
+    };
+    for root in roots {
+        let body = fn_body(&ir, root);
+        assert!(!body.contains("_fail("), "{root} keeps a check:\n{body}");
+        assert!(body.contains("vector.body"), "{root} is not vectorized:\n{body}");
+    }
+}

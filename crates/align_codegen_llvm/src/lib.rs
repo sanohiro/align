@@ -4244,20 +4244,15 @@ fn lower_prepared_module<'c>(
                     .ok_or_else(|| CodegenError::from(callable_target_error(&function.name)))
             })
             .collect::<Result<Vec<_>, CodegenError>>()?;
-        let params = function
-            .params
+        let params: Vec<BasicMetadataTypeEnum> = semantic_params
             .iter()
             .zip(&function.param_modes)
-            .map(|(slot, mode)| {
-                let ty = function
-                    .slots
-                    .get(*slot as usize)
-                    .copied()
-                    .ok_or_else(|| callable_target_error(&function.name))?;
-                Ok(abi_param_type(
+            .flat_map(|(&ty, &mode)| {
+                abi_param_types(
                     ctx,
+                    ty,
                     map(ty),
-                    *mode,
+                    mode,
                     align_sema::needs_drop_flag(
                         ty,
                         &program.structs,
@@ -4265,9 +4260,9 @@ fn lower_prepared_module<'c>(
                         &program.enums,
                         &program.tagged_types,
                     ),
-                ))
+                )
             })
-            .collect::<Result<Vec<_>, CodegenError>>()?;
+            .collect();
         let wrapper_ty = if function.ret == Ty::Unit {
             ctx.void_type().fn_type(&params, false)
         } else {
@@ -4277,23 +4272,26 @@ fn lower_prepared_module<'c>(
         mark_nounwind(ctx, wrapper);
         mark_dynamic_cleanup(ctx, wrapper, function.return_cleanup);
         mark_program_transport(ctx, wrapper);
-        mark_borrow_param_contracts(ctx, wrapper, &function.param_modes, &function.return_borrow);
+        mark_borrow_param_contracts_at(
+            ctx,
+            wrapper,
+            &semantic_params,
+            &function.param_modes,
+            &function.return_borrow,
+            0,
+        );
+        mark_length_params(ctx, wrapper, &semantic_params, &function.param_modes, program, 0);
         let entry = ctx.append_basic_block(wrapper, "entry");
         let builder = ctx.create_builder();
         builder.position_at_end(entry);
-        let mut forwarded = Vec::with_capacity(function.params.len());
-        for (index, parameter) in wrapper.get_params().iter().enumerate() {
-            if program.drop_state_effects.get(&function.name).and_then(|effects| effects.get(index)) == Some(&hir::DropStateEffect::Invariant)
-                && function.param_modes.get(index) == Some(&align_ast::ParamMode::BorrowMut)
-            {
-                let pointer = builder
-                    .build_extract_value(parameter.into_struct_value(), 0, "export.borrow.ptr")
-                    .map_err(|error| CodegenError::Lowering(error.to_string()))?;
-                forwarded.push(pointer.into());
-            } else {
-                forwarded.push((*parameter).into());
-            }
-        }
+        let forwarded = forward_parameters(
+            &builder,
+            wrapper,
+            0,
+            &semantic_params,
+            &function.param_modes,
+            program.drop_state_effects.get(&function.name).map_or(&[], Vec::as_slice),
+        )?;
         let call = builder.build_call(core, &forwarded, "export.call")
             .map_err(|error| CodegenError::Lowering(error.to_string()))?;
         add_scalar_call_facts(
@@ -4463,9 +4461,10 @@ fn lower_prepared_module<'c>(
             .get(name)
             .ok_or_else(|| CodegenError::Lowering(format!("unknown function {name}")))?;
         let mut params: Vec<BasicMetadataTypeEnum> = vec![ptr.into()];
-        params.extend(declaration.signature.params.iter().zip(&declaration.signature.modes).map(|(&ty, &mode)| {
-            abi_param_type(
+        params.extend(declaration.signature.params.iter().zip(&declaration.signature.modes).flat_map(|(&ty, &mode)| {
+            abi_param_types(
                 ctx,
+                ty,
                 abi_map_ty(ctx, ty, &struct_types, &enum_types, tagged_types, &tuple_types),
                 mode,
                 align_sema::needs_drop_flag(ty, &program.structs, &program.tuples, &program.enums, &program.tagged_types),
@@ -4492,31 +4491,31 @@ fn lower_prepared_module<'c>(
         mark_borrow_param_contracts_at(
             ctx,
             thunk,
+            &declaration.signature.params,
             &declaration.signature.modes,
             &declaration.signature.borrow,
+            1,
+        );
+        mark_length_params(
+            ctx,
+            thunk,
+            &declaration.signature.params,
+            &declaration.signature.modes,
+            program,
             1,
         );
         mark_private_helper(thunk);
         let bb = ctx.append_basic_block(thunk, "entry");
         let tb = ctx.create_builder();
         tb.position_at_end(bb);
-        let mut fwd = Vec::with_capacity(declaration.signature.params.len());
-        for (index, parameter) in thunk.get_params().iter().skip(1).enumerate() {
-            let effect = declaration.signature.drop_state_effects
-                .get(index)
-                .copied()
-                .unwrap_or(hir::DropStateEffect::MayChange);
-            if effect == hir::DropStateEffect::Invariant
-                && declaration.signature.modes.get(index) == Some(&align_ast::ParamMode::BorrowMut)
-            {
-                let pointer = tb
-                    .build_extract_value(parameter.into_struct_value(), 0, "adapter.borrow.ptr")
-                    .map_err(|error| CodegenError::Lowering(error.to_string()))?;
-                fwd.push(pointer.into());
-            } else {
-                fwd.push((*parameter).into());
-            }
-        }
+        let fwd = forward_parameters(
+            &tb,
+            thunk,
+            1,
+            &declaration.signature.params,
+            &declaration.signature.modes,
+            &declaration.signature.drop_state_effects,
+        )?;
         let cs = tb.build_call(orig, &fwd, "r").map_err(|e| CodegenError::Lowering(e.to_string()))?;
         add_scalar_call_facts(
             ctx,
@@ -4611,18 +4610,25 @@ fn lower_prepared_module<'c>(
             .get(lifted)
             .ok_or_else(|| CodegenError::Lowering(format!("unknown lifted function {lifted}")))?;
         let orig_ty = orig.get_type();
-        let all_params = orig_ty.get_param_types();
-        let _n_explicit = all_params.len().checked_sub(capture_tys.len()).ok_or_else(|| {
-            CodegenError::Lowering(format!(
-                "lifted function {lifted} has {} parameters, fewer than its {} captures",
-                all_params.len(),
-                capture_tys.len()
-            ))
-        })?;
+        // The captures are the last parameters of the lifted function.
+        let lifted_captures = declaration
+            .signature
+            .modes
+            .len()
+            .checked_sub(capture_tys.len())
+            .and_then(|explicit| declaration.signature.modes.get(explicit..))
+            .ok_or_else(|| {
+                CodegenError::Lowering(format!(
+                    "lifted function {lifted} has {} parameters, fewer than its {} captures",
+                    declaration.signature.modes.len(),
+                    capture_tys.len()
+                ))
+            })?;
         let mut tparams: Vec<BasicMetadataTypeEnum> = vec![ptr.into()];
-        tparams.extend(explicit_params.iter().zip(explicit_modes).map(|(&ty, &mode)| {
-            abi_param_type(
+        tparams.extend(explicit_params.iter().zip(explicit_modes).flat_map(|(&ty, &mode)| {
+            abi_param_types(
                 ctx,
+                ty,
                 abi_map_ty(ctx, ty, &struct_types, &enum_types, tagged_types, &tuple_types),
                 mode,
                 align_sema::needs_drop_flag(ty, &program.structs, &program.tuples, &program.enums, &program.tagged_types),
@@ -4645,7 +4651,15 @@ fn lower_prepared_module<'c>(
             explicit_signature.cleanup,
             1,
         )?;
-        mark_borrow_param_contracts_at(ctx, thunk, explicit_modes, &explicit_signature.borrow, 1);
+        mark_borrow_param_contracts_at(
+            ctx,
+            thunk,
+            explicit_params,
+            explicit_modes,
+            &explicit_signature.borrow,
+            1,
+        );
+        mark_length_params(ctx, thunk, explicit_params, explicit_modes, program, 1);
         mark_private_helper(thunk);
         let bb = ctx.append_basic_block(thunk, "entry");
         let tb = ctx.create_builder();
@@ -4657,24 +4671,15 @@ fn lower_prepared_module<'c>(
             .collect();
         let env_struct = ctx.struct_type(&env_fields, false);
         // The explicit parameters are forwarded as-is; the captures are loaded from the env.
-        let mut call_args = Vec::with_capacity(all_params.len());
-        for (index, parameter) in thunk.get_params().iter().skip(1).enumerate() {
-            let effect = declaration.signature.drop_state_effects
-                .get(index)
-                .copied()
-                .unwrap_or(hir::DropStateEffect::MayChange);
-            if effect == hir::DropStateEffect::Invariant
-                && explicit_modes.get(index) == Some(&align_ast::ParamMode::BorrowMut)
-            {
-                let pointer = tb
-                    .build_extract_value(parameter.into_struct_value(), 0, "closure.adapter.borrow.ptr")
-                    .map_err(|error| CodegenError::Lowering(error.to_string()))?;
-                call_args.push(pointer.into());
-            } else {
-                call_args.push((*parameter).into());
-            }
-        }
-        for (i, cty) in capture_tys.iter().enumerate() {
+        let mut call_args = forward_parameters(
+            &tb,
+            thunk,
+            1,
+            explicit_params,
+            explicit_modes,
+            &declaration.signature.drop_state_effects,
+        )?;
+        for (i, (cty, mode)) in capture_tys.iter().zip(lifted_captures).enumerate() {
             let fld = tb
                 .build_struct_gep(env_struct, env, i as u32, "capg")
                 .map_err(|e| CodegenError::Lowering(e.to_string()))?;
@@ -4685,7 +4690,7 @@ fn lower_prepared_module<'c>(
                     "capv",
                 )
                 .map_err(|e| CodegenError::Lowering(e.to_string()))?;
-            call_args.push(v.into());
+            push_argument(&tb, &mut call_args, *cty, *mode, v)?;
         }
         let cs = tb.build_call(orig, &call_args, "r").map_err(|e| CodegenError::Lowering(e.to_string()))?;
         add_scalar_call_facts(
@@ -5040,8 +5045,8 @@ fn lower_prepared_module<'c>(
             view_facts: view_facts.enabled,
             view_parts: HashMap::default(),
             view_headers: HashMap::default(),
+            params: Vec::new(),
             view_tbaa: view_facts.enabled.then(|| view_tbaa_tags(ctx)),
-            view_len_range: nonnegative_i64_range(ctx),
             dibuilder: debug_ctx.as_ref().map(|dc| &dc.dib),
             subprogram,
             fn_line,
@@ -5079,7 +5084,7 @@ fn lower_prepared_module<'c>(
                 .copied()
                 .ok_or_else(|| callable_target_error(&f.name))?,
             f.ret,
-            !f.params.is_empty(),
+            f.params.first().and_then(|slot| f.slots.get(*slot as usize)).copied(),
             MainWrapperTypes {
                 extern_fn_types: &extern_fn_types,
                 struct_types: &struct_types,
@@ -7211,8 +7216,8 @@ fn validate_static_data_record(
 /// on `Err(code)` report the error and exit with `code`; on `Ok` or a plain `Unit` return, exit 0.
 /// A `Unit` Align body is `void`, so there is no tag/payload to inspect; the wrapper's only job
 /// for that case is to turn the void call into `ret i32 0` (never leave the ABI return register
-/// undefined — the bug this function exists to close for the `Unit` case, `has_args` always
-/// `false` there since sema restricts the `args: array<str>` form to a `Result`-returning `main`).
+/// undefined — the bug this function exists to close for the `Unit` case, `args` always
+/// `None` there since sema restricts the `args: array<str>` form to a `Result`-returning `main`).
 struct MainWrapperTypes<'c, 'a> {
     extern_fn_types: &'a HashMap<String, FunctionType<'c>>,
     struct_types: &'a [StructType<'c>],
@@ -7226,7 +7231,7 @@ fn emit_main_wrapper<'c>(
     module: &Module<'c>,
     align_body: FunctionValue<'c>,
     ret: Ty,
-    has_args: bool,
+    args: Option<Ty>,
     types: MainWrapperTypes<'c, '_>,
 ) -> Result<(), CodegenError> {
     let MainWrapperTypes { extern_fn_types, struct_types, enum_types, enums, tagged: tagged_types } =
@@ -7252,7 +7257,7 @@ fn emit_main_wrapper<'c>(
     let report = unkeyed(runtime_abi::UnkeyedRuntimeKey::ReportError);
     // `main(args: array<str>)`: the C entry takes (argc, argv) and the runtime builds the
     // `array<str>` value; otherwise the C entry takes no args.
-    let main_ty = if has_args {
+    let main_ty = if args.is_some() {
         i32t.fn_type(&[i32t.into(), ptr_t.into()], false)
     } else {
         i32t.fn_type(&[], false)
@@ -7264,7 +7269,8 @@ fn emit_main_wrapper<'c>(
     builder.position_at_end(entry);
 
     // Admit and marshal argv before entering the Align body, or call with no args.
-    let call_args: Vec<inkwell::values::BasicMetadataValueEnum> = if has_args {
+    let mut call_args = Vec::new();
+    if let Some(args) = args {
         let args_build = unkeyed(runtime_abi::UnkeyedRuntimeKey::ArgsBuild);
         let argc = main.get_nth_param(0).expect("argc").into_int_value();
         let argv = main.get_nth_param(1).expect("argv").into_pointer_value();
@@ -7293,10 +7299,8 @@ fn emit_main_wrapper<'c>(
         builder.build_return(Some(&exit)).map_err(lower)?;
         builder.position_at_end(admitted);
         let args_val = builder.build_load(args_type, args_slot, "args").map_err(lower)?;
-        vec![args_val.into()]
-    } else {
-        vec![]
-    };
+        push_argument(&builder, &mut call_args, args, align_ast::ParamMode::ByValue, args_val)?;
+    }
 
     let call = builder.build_call(align_body, &call_args, "r").map_err(lower)?;
     if ret == Ty::Unit {
@@ -8892,28 +8896,108 @@ fn mark_program_transport(ctx: &Context, function: FunctionValue<'_>) {
     );
 }
 
-fn abi_param_type<'c>(
+/// Whether a program function takes this parameter as two: the pointer, then the length.
+///
+/// LLVM has no attribute for one field of an aggregate, so a view passed as `{ptr, i64}` cannot
+/// say that its length is a length. Both forms use the same registers.
+fn passes_in_parts(ty: Ty, mode: align_ast::ParamMode) -> bool {
+    matches!(mode, align_ast::ParamMode::ByValue | align_ast::ParamMode::Out)
+        && view_len_field_is_a_length(ty)
+}
+
+/// The LLVM parameters of one Align parameter of type `ty`, whose value has the type `value`.
+fn abi_param_types<'c>(
     ctx: &'c Context,
+    ty: Ty,
     value: BasicTypeEnum<'c>,
     mode: align_ast::ParamMode,
     move_pointee: bool,
-) -> BasicMetadataTypeEnum<'c> {
-    match mode {
-        align_ast::ParamMode::Borrow => {
-            ctx.ptr_type(AddressSpace::default()).into()
+) -> impl Iterator<Item = BasicMetadataTypeEnum<'c>> {
+    let ptr = ctx.ptr_type(AddressSpace::default());
+    let (first, second) = match mode {
+        align_ast::ParamMode::Borrow => (ptr.into(), None),
+        align_ast::ParamMode::BorrowMut if move_pointee => {
+            (ctx.struct_type(&[ptr.into(), ptr.into()], false).into(), None)
         }
-        align_ast::ParamMode::BorrowMut if move_pointee => ctx
-            .struct_type(
-                &[
-                    ctx.ptr_type(AddressSpace::default()).into(),
-                    ctx.ptr_type(AddressSpace::default()).into(),
-                ],
-                false,
-            )
-            .into(),
-        align_ast::ParamMode::BorrowMut => ctx.ptr_type(AddressSpace::default()).into(),
-        align_ast::ParamMode::ByValue | align_ast::ParamMode::Out => value.into(),
+        align_ast::ParamMode::BorrowMut => (ptr.into(), None),
+        align_ast::ParamMode::ByValue | align_ast::ParamMode::Out if passes_in_parts(ty, mode) => {
+            (ptr.into(), Some(ctx.i64_type().into()))
+        }
+        align_ast::ParamMode::ByValue | align_ast::ParamMode::Out => (value.into(), None),
+    };
+    std::iter::once(first).chain(second)
+}
+
+/// The number of the first LLVM parameter of each Align parameter, and after them the number of
+/// all LLVM parameters. `offset` LLVM parameters stand before the first one.
+fn physical_params(params: &[Ty], modes: &[align_ast::ParamMode], offset: u32) -> Vec<u32> {
+    let mut next = offset;
+    let mut starts = Vec::with_capacity(params.len() + 1);
+    starts.push(next);
+    for (&ty, &mode) in params.iter().zip(modes) {
+        next += 1 + u32::from(passes_in_parts(ty, mode));
+        starts.push(next);
     }
+    starts
+}
+
+/// Add the LLVM arguments of one Align argument.
+fn push_argument<'c>(
+    builder: &Builder<'c>,
+    arguments: &mut Vec<BasicMetadataValueEnum<'c>>,
+    ty: Ty,
+    mode: align_ast::ParamMode,
+    value: BasicValueEnum<'c>,
+) -> Result<(), CodegenError> {
+    if !passes_in_parts(ty, mode) {
+        arguments.push(value.into());
+        return Ok(());
+    }
+    let BasicValueEnum::StructValue(view) = value else {
+        return Err(CodegenError::Lowering("a view argument is not a pointer and a length".into()));
+    };
+    for (index, name) in [(0, "arg.ptr"), (1, "arg.len")] {
+        let part = builder
+            .build_extract_value(view, index, name)
+            .map_err(|error| CodegenError::Lowering(error.to_string()))?;
+        arguments.push(part.into());
+    }
+    Ok(())
+}
+
+/// Forward the parameters of an adapter, which start at `offset`, to a function with the same
+/// Align parameters. The function takes the bare pointer of a `borrow mut` parameter whose drop
+/// state it does not change.
+fn forward_parameters<'c>(
+    builder: &Builder<'c>,
+    adapter: FunctionValue<'c>,
+    offset: u32,
+    params: &[Ty],
+    modes: &[align_ast::ParamMode],
+    effects: &[hir::DropStateEffect],
+) -> Result<Vec<BasicMetadataValueEnum<'c>>, CodegenError> {
+    let starts = physical_params(params, modes, offset);
+    if starts.last() != Some(&adapter.count_params()) {
+        return Err(CodegenError::Lowering("an adapter does not have the parameters which it forwards".into()));
+    }
+    let mut arguments = Vec::with_capacity(adapter.count_params() as usize);
+    for (index, range) in starts.windows(2).enumerate() {
+        let bare = modes.get(index) == Some(&align_ast::ParamMode::BorrowMut)
+            && effects.get(index) == Some(&hir::DropStateEffect::Invariant);
+        for ordinal in range[0]..range[1] {
+            let parameter = adapter.get_nth_param(ordinal).ok_or_else(|| {
+                CodegenError::Lowering(format!("parameter {ordinal} of an adapter is missing"))
+            })?;
+            arguments.push(match parameter {
+                BasicValueEnum::StructValue(pair) if bare => builder
+                    .build_extract_value(pair, 0, "adapter.borrow.ptr")
+                    .map_err(|error| CodegenError::Lowering(error.to_string()))?
+                    .into(),
+                parameter => parameter.into(),
+            });
+        }
+    }
+    Ok(arguments)
 }
 
 #[derive(Clone, Copy)]
@@ -8951,10 +9035,8 @@ fn add_scalar_function_facts(
     cleanup: hir::ReturnCleanupAbi,
     offset: u32,
 ) -> Result<(), CodegenError> {
-    let expected = u32::try_from(params.len())
-        .ok()
-        .and_then(|count| count.checked_add(offset));
-    if params.len() != modes.len() || expected != Some(function.count_params()) {
+    let starts = physical_params(params, modes, offset);
+    if params.len() != modes.len() || starts.last() != Some(&function.count_params()) {
         return Err(CodegenError::Lowering(
             "scalar ABI facts do not match the physical function parameter inventory".into(),
         ));
@@ -8964,10 +9046,7 @@ fn add_scalar_function_facts(
             continue;
         }
         let Some(facts) = scalar_boundary_facts(ty) else { continue };
-        let ordinal = u32::try_from(index)
-            .ok()
-            .and_then(|index| index.checked_add(offset))
-            .ok_or_else(|| CodegenError::Lowering("scalar ABI parameter ordinal overflows".into()))?;
+        let ordinal = starts[index];
         let location = inkwell::attributes::AttributeLoc::Param(ordinal);
         let physical = function
             .get_nth_param(ordinal)
@@ -9015,9 +9094,8 @@ fn add_scalar_call_facts(
     cleanup: hir::ReturnCleanupAbi,
     offset: u32,
 ) -> Result<(), CodegenError> {
-    let expected = u32::try_from(params.len())
-        .ok()
-        .and_then(|count| count.checked_add(offset));
+    let starts = physical_params(params, modes, offset);
+    let expected = starts.last().copied();
     if params.len() != modes.len() || expected != Some(call.count_arguments()) {
         return Err(CodegenError::Lowering(
             "scalar ABI facts do not match the physical call parameter inventory".into(),
@@ -9034,10 +9112,7 @@ fn add_scalar_call_facts(
             continue;
         }
         let Some(facts) = scalar_boundary_facts(ty) else { continue };
-        let ordinal = u32::try_from(index)
-            .ok()
-            .and_then(|index| index.checked_add(offset))
-            .ok_or_else(|| CodegenError::Lowering("scalar ABI call ordinal overflows".into()))?;
+        let ordinal = starts[index];
         let physical = usize::try_from(ordinal)
             .ok()
             .and_then(|ordinal| physical_params.get(ordinal))
@@ -9115,10 +9190,11 @@ fn declare_fn<'c>(
         .iter()
         .zip(&f.param_modes)
         .zip(effects)
-        .map(|((s, mode), effect)| {
+        .flat_map(|((s, mode), effect)| {
             let ty = f.slots[*s as usize];
-            abi_param_type(
+            abi_param_types(
                 ctx,
+                ty,
                 map(ty),
                 *mode,
                 *effect != hir::DropStateEffect::Invariant && align_sema::needs_drop_flag(
@@ -9149,7 +9225,6 @@ fn declare_fn<'c>(
             "cold",
         );
     }
-    mark_borrow_param_contracts(ctx, fv, &f.param_modes, &f.return_borrow);
     // Index-preserving and index-safe: a parameter whose slot is out of range degrades to `Unit`,
     // which is not a view header, so it simply states no header fact.
     let param_tys: Vec<Ty> = f
@@ -9157,6 +9232,8 @@ fn declare_fn<'c>(
         .iter()
         .map(|slot| f.slots.get(*slot as usize).copied().unwrap_or(Ty::Unit))
         .collect();
+    mark_borrow_param_contracts_at(ctx, fv, &param_tys, &f.param_modes, &f.return_borrow, 0);
+    mark_length_params(ctx, fv, &param_tys, &f.param_modes, program, 0);
     let direct_main = !test_mode
         && f.name.as_str() == "main"
         && !matches!(f.ret, Ty::Result(..))
@@ -9245,9 +9322,10 @@ fn declare_imported_fn<'c>(
         .iter()
         .zip(&imp.param_modes)
         .zip(&imp.drop_state_effects)
-        .map(|((&ty, &mode), &effect)| {
-            abi_param_type(
+        .flat_map(|((&ty, &mode), &effect)| {
+            abi_param_types(
                 ctx,
+                ty,
                 map(ty),
                 mode,
                 effect != hir::DropStateEffect::Invariant && align_sema::needs_drop_flag(
@@ -9269,7 +9347,8 @@ fn declare_imported_fn<'c>(
     mark_nounwind(ctx, fv);
     mark_dynamic_cleanup(ctx, fv, imp.return_cleanup);
     mark_program_transport(ctx, fv);
-    mark_borrow_param_contracts(ctx, fv, &imp.param_modes, &imp.return_borrow);
+    mark_borrow_param_contracts_at(ctx, fv, &imp.params, &imp.param_modes, &imp.return_borrow, 0);
+    mark_length_params(ctx, fv, &imp.params, &imp.param_modes, program, 0);
     // An imported declaration has no body, so it never carries `noalias` (plan 69 I3); the
     // structural header facts are unaffected by that.
     let param_values: Vec<BasicTypeEnum<'c>> = imp.params.iter().copied().map(map).collect();
@@ -9294,27 +9373,54 @@ fn declare_imported_fn<'c>(
     Ok(fv)
 }
 
-fn mark_borrow_param_contracts(
+/// State the length of each view parameter which is passed by value.
+fn mark_length_params(
     ctx: &Context,
     function: FunctionValue<'_>,
+    params: &[Ty],
     modes: &[align_ast::ParamMode],
-    return_borrow: &hir::ReturnBorrowSummary,
+    program: &Program,
+    offset: u32,
 ) {
-    mark_borrow_param_contracts_at(ctx, function, modes, return_borrow, 0);
+    let starts = physical_params(params, modes, offset);
+    for ((&ty, &mode), start) in params.iter().zip(modes).zip(starts) {
+        if passes_in_parts(ty, mode) {
+            function.add_attribute(
+                inkwell::attributes::AttributeLoc::Param(start + 1),
+                range_attribute(ctx, view_len_end(ty, program)),
+            );
+        }
+    }
+}
+
+/// `range(i64 0, end)`.
+fn range_attribute(ctx: &Context, end: u64) -> inkwell::attributes::Attribute {
+    // SAFETY: the kind takes a range, both words are one integer of 64 bits, and LLVM copies them.
+    unsafe {
+        inkwell::attributes::Attribute::new(llvm_sys::core::LLVMCreateConstantRangeAttribute(
+            ctx.raw(),
+            enum_kind_id("range"),
+            64,
+            [0_u64].as_ptr(),
+            [end].as_ptr(),
+        ))
+    }
 }
 
 fn mark_borrow_param_contracts_at(
     ctx: &Context,
     function: FunctionValue<'_>,
+    params: &[Ty],
     modes: &[align_ast::ParamMode],
     return_borrow: &hir::ReturnBorrowSummary,
     offset: u32,
 ) {
+    let starts = physical_params(params, modes, offset);
     for (index, mode) in modes.iter().copied().enumerate() {
         if mode != align_ast::ParamMode::Borrow {
             continue;
         }
-        let location = inkwell::attributes::AttributeLoc::Param(index as u32 + offset);
+        let location = inkwell::attributes::AttributeLoc::Param(starts[index]);
         add_enum_attr(ctx, function, location, "nonnull");
         let returned = matches!(
             return_borrow,
@@ -9347,6 +9453,7 @@ fn mark_view_header_param_facts<'c>(
     body_states_noalias: bool,
 ) {
     let header_ty: BasicTypeEnum<'c> = slice_struct_type(ctx).into();
+    let starts = physical_params(param_tys, modes, 0);
     for (index, mode) in modes.iter().copied().enumerate() {
         let Some(ty) = param_tys.get(index).copied() else {
             continue;
@@ -9374,7 +9481,7 @@ fn mark_view_header_param_facts<'c>(
         if !pointer_param {
             continue;
         }
-        let location = inkwell::attributes::AttributeLoc::Param(index as u32);
+        let location = inkwell::attributes::AttributeLoc::Param(starts[index]);
         // `nonnull` is already emitted for `Borrow`; adding it again is idempotent, and this is the
         // only site that emits it for `BorrowMut` (which carried no parameter attribute at all).
         add_enum_attr(ctx, function, location, "nonnull");
@@ -10220,9 +10327,9 @@ struct FnGen<'c, 'a> {
     view_headers: HashMap<Slot, BasicValueEnum<'c>>,
     /// The `(header, element)` TBAA access tags, present only while `view_facts` holds.
     view_tbaa: Option<(inkwell::values::MetadataValue<'c>, inkwell::values::MetadataValue<'c>)>,
-    /// `!range !{i64 0, i64 -9223372036854775808}` for every length load — unconditional, because a
-    /// length is non-negative at every profile (plan 69 I7), so it is *not* gated on `view_facts`.
-    view_len_range: inkwell::values::MetadataValue<'c>,
+    /// The value of each Align parameter. A view arrives as a pointer and a length, which the entry
+    /// block joins.
+    params: Vec<BasicValueEnum<'c>>,
     /// Opt-in debug info (`explain-opt`): the module's `DebugInfoBuilder` and this function's
     /// `DISubprogram`, plus a fallback line. `None` in a normal build → [`FnGen::set_line`] is a
     /// no-op and no `DILocation`s are emitted.
@@ -10550,17 +10657,56 @@ fn owner_tbaa_tags(ctx: &Context) -> (inkwell::values::MetadataValue<'_>, inkwel
     (tag("align.owner.header"), tag("align.owner.content"))
 }
 
-/// `!range !{i64 0, i64 -9223372036854775808}` — the half-open wrapped range `[0, 2^63)`, i.e.
-/// exactly "this `i64` is non-negative" and nothing more (issue 1080; plan 69 §2.2). Deliberately
-/// not a tighter per-element bound: non-negativity alone removes every `llvm.smax`/`llvm.umin`
-/// length clamp, and a tighter claim would need auditing every length producer for a fact no
-/// measurement needs.
-fn nonnegative_i64_range(ctx: &Context) -> inkwell::values::MetadataValue<'_> {
+/// The end of the lengths of a view whose elements take memory.
+///
+/// Each element takes one byte at least, and no process can map `2^62` bytes: an address has 57
+/// bits at most on x86-64 and 56 on ARM64. `resource.view_from_raw` refuses a longer foreign
+/// view. With this bound `i + 8` cannot wrap for an `i` below a length, so a loop over the parts
+/// of a view needs one check for its end and none for the wrap.
+const MAPPED_LEN_END: u64 = 1 << 62;
+
+/// The end of every other count. A count of elements without a size has no memory behind it.
+const COUNT_END: u64 = 1 << 63;
+
+/// The end of the lengths of a `view_len_field_is_a_length` type.
+fn view_len_end(ty: Ty, program: &Program) -> u64 {
+    let sized = match ty {
+        Ty::Slice(elem) | Ty::DynArray(elem) => takes_memory(align_sema::scalar_to_ty(elem), program),
+        Ty::Soa(id) | Ty::DynStructArray(id, _) => takes_memory(Ty::Struct(id), program),
+        Ty::DynFixedArray(elem, len) => takes_memory(Ty::Array(elem, len), program),
+        Ty::DynFixedStructArray(id, len) => takes_memory(Ty::StructArray(id, len), program),
+        Ty::Str
+        | Ty::String
+        | Ty::DynVecArray(..)
+        | Ty::DynMaskArray(..)
+        | Ty::DynSliceArray(_)
+        | Ty::DynResponseArray => true,
+        _ => false,
+    };
+    if sized { MAPPED_LEN_END } else { COUNT_END }
+}
+
+/// Whether a value of this type has a size other than zero. Only products can be empty.
+fn takes_memory(ty: Ty, program: &Program) -> bool {
+    match ty {
+        Ty::Struct(id) => program
+            .structs
+            .get(id as usize)
+            .is_some_and(|def| def.fields.iter().any(|field| takes_memory(field.ty, program))),
+        Ty::Tuple(id) => program
+            .tuples
+            .get(id as usize)
+            .is_some_and(|def| def.elems.iter().any(|elem| takes_memory(align_sema::scalar_to_ty(*elem), program))),
+        Ty::Array(elem, len) => len != 0 && takes_memory(align_sema::scalar_to_ty(elem), program),
+        Ty::StructArray(id, len) => len != 0 && takes_memory(Ty::Struct(id), program),
+        _ => true,
+    }
+}
+
+/// `!range !{i64 0, i64 end}`.
+fn len_range(ctx: &Context, end: u64) -> inkwell::values::MetadataValue<'_> {
     let i64_ty = ctx.i64_type();
-    ctx.metadata_node(&[
-        i64_ty.const_int(0, false).into(),
-        i64_ty.const_int(1u64 << 63, false).into(),
-    ])
+    ctx.metadata_node(&[i64_ty.const_zero().into(), i64_ty.const_int(end, false).into()])
 }
 
 /// The bytes which the runtime needs for the header of a builder that does not escape.
@@ -11183,7 +11329,8 @@ impl<'c, 'a> FnGen<'c, 'a> {
         Ok(())
     }
 
-    /// Attach `!range !{i64 0, i64 -9223372036854775808}` to a length load (issue 1080).
+    /// Attach the range of a length to its load (issue 1080). A length has it at every profile
+    /// (plan 69 I7), so it does not depend on `view_facts`.
     fn tag_length_nonnegative(
         &self,
         instruction: inkwell::values::InstructionValue<'c>,
@@ -11194,7 +11341,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
             return Ok(());
         }
         instruction
-            .set_metadata(self.view_len_range, self.ctx.get_kind_id("range"))
+            .set_metadata(len_range(self.ctx, view_len_end(view_ty, self.program)), self.ctx.get_kind_id("range"))
             .map_err(|_| self.err("set length range"))?;
         Ok(())
     }
@@ -11471,6 +11618,23 @@ impl<'c, 'a> FnGen<'c, 'a> {
             .ok_or_else(|| self.err(format!("par_map capture type has no supported Copy ABI, got {ty:?}")))
     }
 
+    /// The arguments of one call in a range kernel: the element, then the captures.
+    fn push_kernel_arguments(
+        &self,
+        arguments: &mut Vec<BasicMetadataValueEnum<'c>>,
+        params: &[Ty],
+        element: BasicValueEnum<'c>,
+        captures: &[BasicValueEnum<'c>],
+    ) -> Result<(), CodegenError> {
+        if params.len() != captures.len() + 1 {
+            return Err(self.err("par_map call does not match the parameters of its function"));
+        }
+        for (&ty, &value) in params.iter().zip(std::iter::once(&element).chain(captures)) {
+            push_argument(self.builder, arguments, ty, align_ast::ParamMode::ByValue, value)?;
+        }
+        Ok(())
+    }
+
     /// Validate one direct callable at the range-kernel boundary. Comparing only LLVM types is not
     /// enough: `i64` carries no signedness, so a malformed MIR node could call a `u64` function as
     /// though it were `i64` and still produce verifier-clean IR. The semantic signature map catches
@@ -11498,7 +11662,10 @@ impl<'c, 'a> FnGen<'c, 'a> {
             .get(name)
             .copied()
             .ok_or_else(|| self.err(format!("{role} function `{name}` is missing from codegen")))?;
-        let llvm_params: Vec<BasicMetadataTypeEnum<'c>> = params.iter().map(|ty| self.llvm_type(*ty).into()).collect();
+        let llvm_params: Vec<BasicMetadataTypeEnum<'c>> = params
+            .iter()
+            .flat_map(|&ty| abi_param_types(self.ctx, ty, self.llvm_type(ty), align_ast::ParamMode::ByValue, false))
+            .collect();
         let expected = if ret == Ty::Unit {
             self.ctx.void_type().fn_type(&llvm_params, false)
         } else {
@@ -13444,17 +13611,21 @@ impl<'c, 'a> FnGen<'c, 'a> {
                         .copied()
                         .ok_or_else(|| self.err(format!("par_map stage function `{stage_func}` is missing from codegen")))?;
                     let mut call_args: Vec<BasicMetadataValueEnum<'c>> = Vec::with_capacity(1 + stage.capture_tys.len());
-                    call_args.push(current.into());
-                    call_args.extend(capture_values[capture_start..capture_end].iter().map(|value| BasicMetadataValueEnum::from(*value)));
-                    let stage_call = self
-                        .builder
-                        .build_call(target, &call_args, "stage")
-                        .map_err(|e| self.err(e))?;
                     let stage_declaration = self
                         .callable_preflight
                         .declarations
                         .get(stage_func)
                         .ok_or_else(|| callable_target_error(stage_func))?;
+                    self.push_kernel_arguments(
+                        &mut call_args,
+                        &stage_declaration.signature.params,
+                        current,
+                        &capture_values[capture_start..capture_end],
+                    )?;
+                    let stage_call = self
+                        .builder
+                        .build_call(target, &call_args, "stage")
+                        .map_err(|e| self.err(e))?;
                     add_scalar_call_facts(
                         self.ctx,
                         stage_call,
@@ -13564,17 +13735,21 @@ impl<'c, 'a> FnGen<'c, 'a> {
             if filter_scatter {
                 let mut call_args: Vec<BasicMetadataValueEnum<'c>> =
                     Vec::with_capacity(1 + capture_values.len().saturating_sub(capture_start));
-                call_args.push(current.into());
-                call_args.extend(capture_values[capture_start..].iter().map(|value| BasicMetadataValueEnum::from(*value)));
-                let terminal_call = self
-                    .builder
-                    .build_call(target, &call_args, "r")
-                    .map_err(|e| self.err(e))?;
                 let terminal_declaration = self
                     .callable_preflight
                     .declarations
                     .get(func)
                     .ok_or_else(|| callable_target_error(func))?;
+                self.push_kernel_arguments(
+                    &mut call_args,
+                    &terminal_declaration.signature.params,
+                    current,
+                    &capture_values[capture_start..],
+                )?;
+                let terminal_call = self
+                    .builder
+                    .build_call(target, &call_args, "r")
+                    .map_err(|e| self.err(e))?;
                 add_scalar_call_facts(
                     self.ctx,
                     terminal_call,
@@ -13628,17 +13803,21 @@ impl<'c, 'a> FnGen<'c, 'a> {
         } else {
             let mut call_args: Vec<BasicMetadataValueEnum<'c>> =
                 Vec::with_capacity(1 + capture_values.len().saturating_sub(capture_start));
-            call_args.push(current.into());
-            call_args.extend(capture_values[capture_start..].iter().map(|value| BasicMetadataValueEnum::from(*value)));
-            let terminal_call = self
-                .builder
-                .build_call(target, &call_args, "r")
-                .map_err(|e| self.err(e))?;
             let terminal_declaration = self
                 .callable_preflight
                 .declarations
                 .get(func)
                 .ok_or_else(|| callable_target_error(func))?;
+            self.push_kernel_arguments(
+                &mut call_args,
+                &terminal_declaration.signature.params,
+                current,
+                &capture_values[capture_start..],
+            )?;
+            let terminal_call = self
+                .builder
+                .build_call(target, &call_args, "r")
+                .map_err(|e| self.err(e))?;
             add_scalar_call_facts(
                 self.ctx,
                 terminal_call,
@@ -13756,6 +13935,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
         // Allocate slots at the start of the entry block.
         let entry = self.blocks[self.f.entry as usize];
         self.builder.position_at_end(entry);
+        self.params = self.join_parameters()?;
         for (i, ty) in self.f.slots.iter().enumerate() {
             if let Some(parameter) = self.f.params.iter().position(|slot| *slot as usize == i)
                 && matches!(
@@ -13763,9 +13943,9 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     Some(align_ast::ParamMode::Borrow | align_ast::ParamMode::BorrowMut)
                 )
             {
-                let incoming = self
-                    .func
-                    .get_nth_param(parameter as u32)
+                let incoming = *self
+                    .params
+                    .get(parameter)
                     .ok_or_else(|| self.err(format!("borrowed parameter {parameter} is missing")))?;
                 let pointer = if self
                     .f
@@ -15696,7 +15876,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     self.ctx.bool_type().const_int(1, false)
                 };
                 let max_elements = self.ctx.i64_type().const_int(
-                    (i64::MAX as u64) / u64::from(*check_alignment),
+                    (MAPPED_LEN_END - 1) / u64::from(*check_alignment),
                     false,
                 );
                 let length_representable = self
@@ -17496,7 +17676,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 let handle = self.operand(buf)?.into_pointer_value();
                 let bytes = self.array_builder_field_ptr(handle, BUFFER_LAYOUT[0], "bytes.ptr")?;
                 let bytes = self.load_owner_field(self.ctx.ptr_type(AddressSpace::default()).into(), bytes, "bytes")?;
-                let len = self.gen_owner_len(handle)?;
+                let len = self.gen_owner_len(handle, MAPPED_LEN_END)?;
                 let view = self
                     .builder
                     .build_insert_value(slice_struct_type(self.ctx).get_poison(), bytes, 0, "bytes.view")
@@ -17516,8 +17696,11 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     .map_err(|e| self.err(e))?;
                 self.builder.build_load(slice_struct_type(self.ctx), slot, "bytes").map_err(|e| self.err(e))?
             }
-            Rvalue::BufferLen(owner) | Rvalue::ArrayBuilderLen(owner) => {
-                self.gen_owner_len(self.operand(owner)?.into_pointer_value())?
+            Rvalue::BufferLen(owner) => {
+                self.gen_owner_len(self.operand(owner)?.into_pointer_value(), MAPPED_LEN_END)?
+            }
+            Rvalue::ArrayBuilderLen(owner) => {
+                self.gen_owner_len(self.operand(owner)?.into_pointer_value(), COUNT_END)?
             }
             Rvalue::BuilderLen(owner) => {
                 let pointer = self.operand(owner)?.into();
@@ -20212,23 +20395,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                         }
                         v
                     }
-                    None => args
-                        .iter()
-                        .enumerate()
-                        .map(|(index, operand)| {
-                            let mode = declaration
-                                .signature
-                                .modes
-                                .get(index)
-                                .copied()
-                                .unwrap_or(align_ast::ParamMode::ByValue);
-                            let effect = declaration.signature.drop_state_effects
-                                .get(index)
-                                .copied()
-                                .unwrap_or(hir::DropStateEffect::MayChange);
-                            Ok(self.operand_for_mode_effect(operand, mode, effect)?.into())
-                        })
-                        .collect::<Result<_, CodegenError>>()?,
+                    None => self.program_arguments(args, &declaration.signature)?,
                 };
                 let cs = self
                     .builder
@@ -20308,12 +20475,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     .get(target)
                     .copied()
                     .ok_or_else(|| callable_target_error(target))?;
-                let argv = args
-                    .iter()
-                    .zip(&declaration.signature.modes)
-                    .zip(&declaration.signature.drop_state_effects)
-                    .map(|((operand, mode), effect)| self.operand_for_mode_effect(operand, *mode, *effect).map(Into::into))
-                    .collect::<Result<Vec<BasicMetadataValueEnum<'c>>, _>>()?;
+                let argv = self.program_arguments(args, &declaration.signature)?;
                 let call_site = self
                     .builder
                     .build_call(callee, &argv, "call.cleanup")
@@ -20480,26 +20642,9 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 let env = self.builder.build_extract_value(clos, 1, "ce").map_err(|e| self.err(e))?;
                 let mut param_meta: Vec<BasicMetadataTypeEnum> =
                     vec![self.ctx.ptr_type(AddressSpace::default()).into()];
-                param_meta.extend(param_tys.iter().zip(&signature.param_modes).map(|(ty, mode)| {
-                    abi_param_type(
-                        self.ctx,
-                        self.llvm_type(*ty),
-                        *mode,
-                        align_sema::needs_drop_flag(
-                            *ty,
-                            &self.program.structs,
-                            &self.program.tuples,
-                            &self.program.enums,
-                            &self.program.tagged_types,
-                        ),
-                    )
-                }));
+                param_meta.extend(self.indirect_param_types(param_tys, &signature.param_modes));
                 let mut argv: Vec<inkwell::values::BasicMetadataValueEnum> = vec![env.into()];
-                for (o, mode) in args.iter().zip(&signature.param_modes) {
-                    argv.push(inkwell::values::BasicMetadataValueEnum::from(
-                        self.operand_for_mode(o, *mode)?,
-                    ));
-                }
+                self.push_indirect_arguments(&mut argv, args, param_tys, &signature.param_modes)?;
                 if *ret_ty == Ty::Unit {
                     // Align `()` functions use LLVM `void`, including their env-ABI fn-value
                     // thunks. Calling such a thunk through an `i32` signature is an ABI mismatch
@@ -20552,29 +20697,9 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     return Err(self.err("raw indirect call cannot return a dynamic cleanup bit"));
                 }
                 let fn_ptr = self.operand(callee)?.into_pointer_value();
-                let param_meta = param_tys
-                    .iter()
-                    .zip(&signature.param_modes)
-                    .map(|(ty, mode)| {
-                        abi_param_type(
-                            self.ctx,
-                            self.llvm_type(*ty),
-                            *mode,
-                            align_sema::needs_drop_flag(
-                                *ty,
-                                &self.program.structs,
-                                &self.program.tuples,
-                                &self.program.enums,
-                                &self.program.tagged_types,
-                            ),
-                        )
-                    })
-                    .collect::<Vec<BasicMetadataTypeEnum>>();
-                let argv = args
-                    .iter()
-                    .zip(&signature.param_modes)
-                    .map(|(operand, mode)| self.operand_for_mode(operand, *mode).map(Into::into))
-                    .collect::<Result<Vec<BasicMetadataValueEnum<'c>>, _>>()?;
+                let param_meta: Vec<_> = self.indirect_param_types(param_tys, &signature.param_modes).collect();
+                let mut argv = Vec::with_capacity(param_meta.len());
+                self.push_indirect_arguments(&mut argv, args, param_tys, &signature.param_modes)?;
                 if *ret_ty == Ty::Unit {
                     let fn_ty = self.ctx.void_type().fn_type(&param_meta, false);
                     return_transport::build_native_indirect_call(self.ctx, self.builder, fn_ty, fn_ptr, &argv, "")
@@ -20612,31 +20737,9 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     .map_err(|e| self.err(e))?;
                 let mut param_meta: Vec<BasicMetadataTypeEnum> =
                     vec![self.ctx.ptr_type(AddressSpace::default()).into()];
-                param_meta.extend(
-                    param_tys
-                        .iter()
-                        .zip(&signature.param_modes)
-                        .map(|(ty, mode)| {
-                            abi_param_type(
-                                self.ctx,
-                                self.llvm_type(*ty),
-                                *mode,
-                                align_sema::needs_drop_flag(
-                                    *ty,
-                                    &self.program.structs,
-                                    &self.program.tuples,
-                                    &self.program.enums,
-                                    &self.program.tagged_types,
-                                ),
-                            )
-                        }),
-                );
+                param_meta.extend(self.indirect_param_types(param_tys, &signature.param_modes));
                 let mut argv: Vec<inkwell::values::BasicMetadataValueEnum> = vec![env.into()];
-                for (operand, mode) in args.iter().zip(&signature.param_modes) {
-                    argv.push(inkwell::values::BasicMetadataValueEnum::from(
-                        self.operand_for_mode(operand, *mode)?,
-                    ));
-                }
+                self.push_indirect_arguments(&mut argv, args, param_tys, &signature.param_modes)?;
                 let return_ty = align_return_type(
                     self.ctx,
                     self.llvm_type(*ret_ty),
@@ -25851,12 +25954,12 @@ impl<'c, 'a> FnGen<'c, 'a> {
         Ok(())
     }
 
-    fn gen_owner_len(&self, buffer: PointerValue<'c>) -> Result<BasicValueEnum<'c>, CodegenError> {
+    fn gen_owner_len(&self, buffer: PointerValue<'c>, end: u64) -> Result<BasicValueEnum<'c>, CodegenError> {
         let pointer = self.array_builder_field_ptr(buffer, BUFFER_LAYOUT[1], "len.ptr")?;
         let len = self.load_owner_field(self.ctx.i64_type().into(), pointer, "len")?;
         len.as_instruction_value()
             .ok_or_else(|| self.err("expected a load of a length"))?
-            .set_metadata(nonnegative_i64_range(self.ctx), self.ctx.get_kind_id("range"))
+            .set_metadata(len_range(self.ctx, end), self.ctx.get_kind_id("range"))
             .map_err(|_| self.err("set length range"))?;
         Ok(len)
     }
@@ -27265,6 +27368,94 @@ impl<'c, 'a> FnGen<'c, 'a> {
     /// borrowed match payload itself never uses this helper; tag tests, length/pointer reads, and
     /// explicit string cloning use the projection pointer directly or load the selected leaf at
     /// this seam.
+    /// The value of each Align parameter of this function.
+    fn join_parameters(&self) -> Result<Vec<BasicValueEnum<'c>>, CodegenError> {
+        let mut ordinal = 0;
+        let mut next = || {
+            let value = self.func.get_nth_param(ordinal);
+            ordinal += 1;
+            value.ok_or_else(|| self.err("the function has fewer LLVM parameters than it needs"))
+        };
+        let mut params = Vec::with_capacity(self.f.params.len());
+        for (slot, &mode) in self.f.params.iter().zip(&self.f.param_modes) {
+            let ty = self.f.slots.get(*slot as usize).copied();
+            let first = next()?;
+            params.push(if ty.is_some_and(|ty| passes_in_parts(ty, mode)) {
+                let view = self
+                    .builder
+                    .build_insert_value(slice_struct_type(self.ctx).get_poison(), first, 0, "param.ptr")
+                    .map_err(|e| self.err(e))?;
+                self.builder
+                    .build_insert_value(view, next()?, 1, "param.view")
+                    .map_err(|e| self.err(e))?
+                    .into_struct_value()
+                    .into()
+            } else {
+                first
+            });
+        }
+        Ok(params)
+    }
+
+    /// The LLVM arguments of a direct call of a program function.
+    fn program_arguments(
+        &self,
+        args: &[Operand],
+        signature: &ProgramSignature,
+    ) -> Result<Vec<BasicMetadataValueEnum<'c>>, CodegenError> {
+        let mut arguments = Vec::with_capacity(args.len());
+        for (index, operand) in args.iter().enumerate() {
+            let (Some(&ty), Some(&mode)) = (signature.params.get(index), signature.modes.get(index)) else {
+                return Err(self.err("a call has more arguments than its function has parameters"));
+            };
+            let effect = signature
+                .drop_state_effects
+                .get(index)
+                .copied()
+                .unwrap_or(hir::DropStateEffect::MayChange);
+            let value = self.operand_for_mode_effect(operand, mode, effect)?;
+            push_argument(self.builder, &mut arguments, ty, mode, value)?;
+        }
+        Ok(arguments)
+    }
+
+    /// The LLVM parameters of a function which is called through a pointer.
+    fn indirect_param_types<'p>(
+        &'p self,
+        params: &'p [Ty],
+        modes: &'p [align_ast::ParamMode],
+    ) -> impl Iterator<Item = BasicMetadataTypeEnum<'c>> + 'p {
+        params.iter().zip(modes).flat_map(|(&ty, &mode)| {
+            abi_param_types(
+                self.ctx,
+                ty,
+                self.llvm_type(ty),
+                mode,
+                align_sema::needs_drop_flag(
+                    ty,
+                    &self.program.structs,
+                    &self.program.tuples,
+                    &self.program.enums,
+                    &self.program.tagged_types,
+                ),
+            )
+        })
+    }
+
+    fn push_indirect_arguments(
+        &self,
+        arguments: &mut Vec<BasicMetadataValueEnum<'c>>,
+        args: &[Operand],
+        params: &[Ty],
+        modes: &[align_ast::ParamMode],
+    ) -> Result<(), CodegenError> {
+        for ((operand, &ty), &mode) in args.iter().zip(params).zip(modes) {
+            let value = self.operand_for_mode(operand, mode)?;
+            push_argument(self.builder, arguments, ty, mode, value)?;
+        }
+        Ok(())
+    }
+
     fn operand_for_mode(
         &self,
         op: &Operand,
@@ -27482,9 +27673,9 @@ impl<'c, 'a> FnGen<'c, 'a> {
             Operand::Value(id) => *self.values.get(id).ok_or_else(|| {
                 self.err(format!("value %{id} has no LLVM value (a `()`-valued operand is not a value)"))
             })?,
-            Operand::Arg(i) => self
-                .func
-                .get_nth_param(*i)
+            Operand::Arg(i) => *self
+                .params
+                .get(*i as usize)
                 .ok_or_else(|| self.err(format!("parameter index {i} is out of range")))?,
             Operand::BorrowedPlace(place) => {
                 // The whole header of a borrowed view parameter is the entry-block materialization
@@ -29782,6 +29973,84 @@ fn main() -> i32 = 0
         emit_llvm_ir(&mir(src), &BuildTarget::Baseline, Profile::Release, false, &[], None).unwrap()
     }
 
+    /// Plan 472: a view passed by value is a pointer and a length, and every definition, import and
+    /// adapter says which lengths there are. The attributes of the parameters after it stay theirs.
+    #[test]
+    fn a_view_passed_by_value_states_its_length_at_every_boundary() {
+        const VIEW: &str = "ptr, i64 range(i64 0, 4611686018427387904)";
+        let program = mir("Nothing {}\nRow { id: i64, score: f64 }\n\
+            fn text(value: str) -> i64 = value.len()\n\
+            fn owned(value: string) -> i64 = value.len()\n\
+            fn fill(out value: slice<i64>) { value[0] = 1 }\n\
+            fn columns(value: soa<Row>) -> i64 = value.len()\n\
+            fn nothing(value: slice<Nothing>) -> i64 = value.len()\n\
+            fn mixed(flag: bool, value: str, borrow other: str, last: i8) -> i64 = \
+              if flag { value.len() } else { other.len() + last as i64 }\n\
+            fn through(value: str) -> i64 { f := text\nreturn f(value) }\n\
+            fn captured(value: str, xs: slice<i64>) -> i64 = xs.map(fn x { x + value.len() }).sum()\n\
+            fn parallel(value: str, xs: slice<i64>) -> array<i64> = xs.par_map(fn x { x + value.len() })\n\
+            fn main() -> i32 = 0\n");
+        let emit = |program: &Program, exports: &[String]| {
+            emit_llvm_ir(program, &BuildTarget::Baseline, Profile::Release, false, exports, None)
+                .expect("the fixture is valid")
+        };
+        // The head of a function, without the numbers of its parameters.
+        let head = |ir: &str, start: &str, symbol: &str| -> String {
+            let line = ir
+                .lines()
+                .find(|line| {
+                    line.starts_with(start)
+                        && (line.contains(&format!("@\"{symbol}\"(")) || line.contains(&format!("@{symbol}(")))
+                })
+                .unwrap_or_else(|| panic!("{start}{symbol} is missing:\n{ir}"));
+            (0..10).fold(line.to_string(), |line, number| line.replace(&format!(" %{number}"), ""))
+        };
+        let encoded = |name: &str| encoded_program_symbol(&program_call(name));
+        let ir = emit(&program, &["text".to_string()]);
+        for (name, wanted) in [
+            ("owned", format!("({VIEW})")),
+            ("fill", format!("({VIEW})")),
+            ("columns", format!("({VIEW})")),
+            // Elements without a size have no memory which bounds their number.
+            ("nothing", "(ptr, i64 range(i64 0, -9223372036854775808))".to_string()),
+            (
+                "mixed",
+                format!(
+                    "(i1 zeroext, {VIEW}, ptr noalias nonnull readonly align 8 captures(none) \
+                     dereferenceable(16), i8 signext)"
+                ),
+            ),
+            ("through", format!("({VIEW})")),
+            ("captured", format!("({VIEW}, {VIEW})")),
+            ("captured$lambda0", format!("(i64, {VIEW})")),
+            ("parallel$lambda0", format!("(i64, {VIEW})")),
+        ] {
+            let found = head(&ir, "define ", &encoded(name));
+            assert!(found.contains(&wanted), "{name}: want {wanted}, found {found}");
+        }
+        let exported = head(&ir, "define ", "text");
+        assert!(exported.contains(&format!("({VIEW})")), "{exported}");
+        let thunk = ir.lines().find(|line| line.starts_with("define ") && line.contains("align_gen$fnval$"));
+        let thunk = thunk.unwrap_or_else(|| panic!("the thunk of `text` is missing:\n{ir}"));
+        assert!(thunk.contains("(ptr %0, ptr %1, i64 range(i64 0, 4611686018427387904) %2)"), "{thunk}");
+        // The declaration of an import has the type of the definition.
+        let mut importer = mir("fn main() -> i32 = 0\n");
+        importer.imported_fns.push(align_mir::ImportedFn {
+            name: program_call("text"),
+            params: vec![Ty::Str],
+            param_modes: vec![align_ast::ParamMode::ByValue],
+            ret: Ty::Int(IntTy { bits: 64, signed: true }),
+            return_borrow: hir::ReturnBorrowSummary::None,
+            return_region: hir::ReturnRegionSummary::None,
+            return_cleanup: hir::ReturnCleanupAbi::None,
+            drop_state_effects: vec![hir::DropStateEffect::NotApplicable],
+            mutable_view_effect: None,
+            producer_certified: true,
+        });
+        let import = head(&emit(&importer, &[]), "declare ", &encoded("text"));
+        assert!(import.contains(&format!("({VIEW})")), "{import}");
+    }
+
     #[test]
     fn drop_state_effect_specializes_direct_abis_and_keeps_adapters_and_exports_conservative() {
         // The unwraps and expects in this owner are test-only fixture invariants: the source is
@@ -30832,6 +31101,7 @@ fn main() -> i32 = 0
         mark_borrow_param_contracts_at(
             &ctx,
             thunk,
+            &[Ty::Str],
             &[align_ast::ParamMode::Borrow],
             &hir::ReturnBorrowSummary::Roots {
                 params: vec![0],
@@ -31032,7 +31302,7 @@ fn main() -> i32 = 0
             "a surviving bounds-fail edge must not erase the caller's memory summary:\n{out}",
         );
         assert!(
-            attrs.contains("memory(read, inaccessiblemem: readwrite"),
+            attrs.contains("memory(argmem: read, inaccessiblemem: readwrite"),
             "the successful load path must remain visible in the caller summary:\n{attrs}",
         );
     }
@@ -42613,9 +42883,7 @@ fn main() -> i32 = 0
         );
         let argv_body = argv.lines().find(|line| line.starts_with("define internal")
             && line.contains(&format!("@\"{encoded_main}\"("))).ok_or("missing argv body")?;
-        assert!(argv_body.contains("{ ptr, i64 }"), "{argv_body}");
-        assert!(argv_body.contains(&format!("@\"{encoded_main}\"({{ ptr, i64 }}"))
-            || argv_body.contains(&format!("@\"{encoded_main}\"(ptr sret(")), "{argv_body}");
+        assert!(argv_body.contains("ptr %0, i64 range(i64 0, 4611686018427387904) %1)"), "{argv_body}");
         assert!(argv.contains("define i32 @main(i32"));
         assert!(argv.contains("ptr %1"));
 

@@ -20,7 +20,7 @@ gh pr list --state all --head perf/optimization-survey-1
 | --- | --- |
 | Baseline | Small programs beside C and Rust, and real programs: [2026-12-31](468-survey-of-generated-code.md#baseline). The older one of [real programs](456-survey-of-real-programs.md#baseline) |
 | List of candidates | [The second](468-survey-of-generated-code.md#candidates-in-order), 16 of them. [The first](456-survey-of-real-programs.md#candidates-in-order) is done |
-| Trials since the last measurement | 3 |
+| Trials since the last measurement | 4 |
 
 The [order of what counts](#what-counts) changed on 2026-12-31, after plan 467: the speed of the generated
 programs is the purpose now, no longer the time of a build.
@@ -639,3 +639,4 @@ The times of a row compare with the tree before it, in one session.
 | [469](469-puts-in-the-program.md) | `put_*` writes into free room without a call, and a loop which only puts keeps the position in registers | 4,000 puts 8.5 to 11 cycles each to 1.3 to 2.4; align-media up to 72 % fewer cycles, WAV of align-voice 37 % |
 | [470](470-pushes-in-the-program.md) | Every element is pushed into free room without a call, also records, texts and builders of an arena, and a loop keeps the position in registers | 4,000 records 15 to 4.2 cycles each, in an arena 19 to 2.8, numbers under a condition 5.8 to 2.3 |
 | [471](471-json-reads-the-record-in-place.md) | `json.encode` reads a record where it is, without a copy | a build of align-llm 14 % fewer instructions, machine code -2.6 %, encoding the same |
+| [472](472-lengths-of-views.md) | LLVM knows that a length is below `2^62`, also of a view passed by value, which is a pointer and a length now | reads of four bytes in a loop 1.6 to 1.8 cycles each to 0.12, as C and Rust; guides of align-media 14.5 % fewer instructions |

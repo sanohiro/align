@@ -2953,9 +2953,9 @@ hidden per-field ownership state.
 resource generation; the compiler keeps the parent alive until the child drops.
 `resource.view_from_raw(owner_ref, ptr, len)` is the native zero-copy view constructor: inside
 `unsafe`, and only in the resource's declaring/internal code, it returns an expected `Option<str>`
-or `Option<slice<FFIScalar>>` tied to that owner generation. `None` reports a negative or
-unrepresentable length, a non-empty null pointer, misalignment, pointer-end overflow, or invalid UTF-8 for `str`; an empty
-null pointer is a valid empty view. Foreign range validity remains the unsafe wrapper's proof
+or `Option<slice<FFIScalar>>` tied to that owner generation. `None` reports a negative
+length, a length of `2^62` bytes or more, a non-empty null pointer, misalignment, pointer-end
+overflow, or invalid UTF-8 for `str`; an empty null pointer is a valid empty view. Foreign range validity remains the unsafe wrapper's proof
 obligation. There is no owner-free safe conversion from `raw` to a view.
 
 

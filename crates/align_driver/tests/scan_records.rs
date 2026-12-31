@@ -541,14 +541,20 @@ fn assert_weighted_scan_ir(bytes: i64) {
             .find(|f| f.contains("@align_rt_alloc("))
             .unwrap_or_else(|| panic!("missing reservation:\n{ir}"));
         let entry = body.split("\n\n").next().unwrap();
-        let n = entry
-            .lines()
-            .find(|l| l.contains("extractvalue { ptr, i64 }") && l.ends_with(", 1"))
-            .and_then(|l| l.split_whitespace().next())
-            .expect("input length");
+        // The length is a parameter. Before optimization it is read out of the view.
+        let n = if optimized {
+            entry.split_once("i64 range(i64 0, 4611686018427387904) ").map(|(_, rest)| &rest[..2])
+        } else {
+            entry
+                .lines()
+                .find(|l| l.contains("extractvalue { ptr, i64 }") && l.ends_with(", 1"))
+                .and_then(|l| l.split_whitespace().next())
+        }
+        .expect("input length");
         assert!(
             entry.contains(&format!(
-                "%alloc.count.too.large = icmp ugt i64 {n}, {}",
+                "%alloc.count.too.large = icmp {}ugt i64 {n}, {}",
+                if optimized { "samesign " } else { "" },
                 i64::MAX / bytes
             )),
             "{body}"
@@ -561,7 +567,9 @@ fn assert_weighted_scan_ir(bytes: i64) {
         );
         let block = |name: &str| body.split("\n\n").find(|b| b.starts_with(name)).unwrap();
         assert!(
-            block("alloc.size.fail:").contains("@align_rt_alloc_size_fail()\n  unreachable"),
+            block("alloc.size.fail:")
+                .split_once("@align_rt_alloc_size_fail()")
+                .is_some_and(|(_, rest)| rest.lines().nth(1) == Some("  unreachable")),
             "{body}"
         );
         let ok = block("alloc.size.ok:");

@@ -21,9 +21,9 @@
 //!   * **`noalias`.** Only on a read-only `borrow` header, and only when the body has no raw pointer:
 //!     the checker lets nobody else write it during the call. A `borrow mut` header has no `readonly` companion claim, so `noalias` on it would
 //!     turn an aliasing pair of arguments into undefined behaviour instead of a diagnostic.
-//!   * **`!range !{i64 0, i64 -9223372036854775808}`.** A length is non-negative by construction.
-//!     It is attached to the length *load*; LLVM accepts `!range` on a load and not on an
-//!     `extractvalue`, so a by-value header carries no range fact — pinned negatively below.
+//!   * **`!range !{i64 0, i64 4611686018427387904}`.** A length is non-negative by construction, and
+//!     no process maps `2^62` bytes (plan 472). It is attached to the length *load*. A view passed
+//!     by value is a pointer and a length, and the parameter of the length states the same range.
 
 mod common;
 use common::*;
@@ -375,10 +375,9 @@ fn touch(borrow xs: slice<i64>) -> i64 {
     );
 }
 
-/// 1080: every length that is materialized by a load says it is non-negative. The by-value header
-/// path produces its length with `extractvalue`, which LLVM does not let carry `!range`, and a
-/// fixed array's length is a constant where the fact is a no-op — both pinned negatively, so the
-/// absence is a recorded decision rather than an oversight.
+/// 1080: every length that is materialized by a load states its range, and so does the parameter of
+/// a length which arrives by value. A fixed array's length is a constant where the fact is a no-op;
+/// that is pinned negatively, so the absence is a recorded decision rather than an oversight.
 #[test]
 fn g1_len_range_on_borrowed_and_fixed_lengths() {
     let borrowed = emit_llvm_with_exports(
@@ -394,23 +393,19 @@ fn g1_len_range_on_borrowed_and_fixed_lengths() {
             .unwrap_or_else(|| panic!("[{name}] no length load in:\n{body}"));
         assert!(
             length.contains("!range !"),
-            "[{name}] a length load states its non-negativity:\n{length}"
+            "[{name}] a length load states its range:\n{length}"
         );
     }
     assert!(
-        borrowed.contains("!{i64 0, i64 -9223372036854775808}"),
-        "the range is exactly the half-open `[0, 2^63)`:\n{borrowed}"
+        borrowed.contains("!{i64 0, i64 4611686018427387904}"),
+        "the range is exactly the half-open `[0, 2^62)`:\n{borrowed}"
     );
 
     let by_value = emit_llvm_with_exports("fn value_len(xs: slice<i64>) -> i64 = xs.len()\n", &["value_len"]);
-    let body = function_ir(&by_value, "value_len");
+    let head = signature(&by_value, "value_len");
     assert!(
-        body.contains("extractvalue"),
-        "a by-value header produces its length with `extractvalue`:\n{body}"
-    );
-    assert!(
-        !body.contains("!range"),
-        "`extractvalue` cannot carry `!range`; no other mechanism is used here:\n{body}"
+        head.contains("i64 range(i64 0, 4611686018427387904)"),
+        "a length which arrives by value is a parameter with the same range:\n{head}"
     );
 
     let fixed = emit_llvm_with_exports("fn fixed_len() -> i64 { xs := [1, 2, 3]\n  return xs[1] }\n", &["fixed_len"]);
@@ -488,8 +483,8 @@ fn scan(borrow rows: array<Row>, i: i64) -> i64 {
     let raw = emit_llvm_with_exports(source, &["get", "scan"]);
     let range = raw
         .lines()
-        .find_map(|line| line.strip_suffix(" = !{i64 0, i64 -9223372036854775808}"))
-        .expect("missing non-negative i64 range");
+        .find_map(|line| line.strip_suffix(" = !{i64 0, i64 4611686018427387904}"))
+        .expect("missing range of a length");
     let fact = format!("!range {range}");
     for (name, expected) in [("get", 1), ("scan", 2)] {
         let body = function_ir(&raw, name);
@@ -542,8 +537,8 @@ fn selected(borrow rows: array<Row>, i: i64) -> i64 {
     let raw = emit_llvm_with_exports(source, &["same", "size", "selected"]);
     let range = raw
         .lines()
-        .find_map(|line| line.strip_suffix(" = !{i64 0, i64 -9223372036854775808}"))
-        .expect("missing non-negative i64 range");
+        .find_map(|line| line.strip_suffix(" = !{i64 0, i64 4611686018427387904}"))
+        .expect("missing range of a length");
     let fact = format!("!range {range}");
     // The retained fixed field has a constant length. Only the two dynamic fields load it.
     for (name, expected) in [("same", 2), ("size", 3), ("selected", 2)] {

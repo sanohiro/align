@@ -984,6 +984,15 @@ fn rejects_unrepresentable_length() -> bool {
     return values.len() == 99
   }
 }
+// No process maps this many bytes, and the compiler states that no view is as long.
+fn rejects_unmappable_length() -> bool {
+  owner := owner()
+  reference := resource.borrow(owner)
+  unsafe {
+    text: str := resource.view_from_raw(reference, resource.raw(reference), 4611686018427387904) else { return true }
+    return text.len() == 99
+  }
+}
 fn rejects_misalignment() -> bool {
   owner := owner()
   reference := resource.borrow(owner)
@@ -1009,6 +1018,7 @@ pub fn validate_views() -> bool {
     && rejects_nonempty_null()
     && rejects_negative_length()
     && rejects_unrepresentable_length()
+    && rejects_unmappable_length()
     && rejects_misalignment()
     && rejects_invalid_utf8()
 }

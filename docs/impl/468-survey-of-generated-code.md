@@ -59,7 +59,7 @@ favor. "Measured" is a ceiling of 2026-12-31. After each trial the row gets its 
 | | Candidate | Where, times slower than C or Rust | Expected | Work, danger | Real programs |
 | ---: | --- | --- | --- | --- | --- |
 | 1 | [`put_*` in the program](#1-put_-in-the-program) | `buffer` 4.4 to 5.5 | **Done, [plan 469](469-puts-in-the-program.md):** 0.85 to 0.98; align-media up to 72 %, WAV 37 % fewer cycles | | |
-| 2 | [Loops of wide reads](#2-loops-of-wide-reads) | `i32_le` and others in a loop, 14 to 15 | Vectors as in C | Medium; the version of a loop without checks exists | align-media, readers of models |
+| 2 | [Loops of wide reads](#2-loops-of-wide-reads) | `i32_le` and others in a loop, 14 to 15 | **Done, [plan 472](472-lengths-of-views.md):** 1.0 | | |
 | 3 | [`any` and `all` stop early](#3-any-and-all-stop-early) | 26 to 200 with an early hit | No loss without a hit | Small; only without traps and effects | |
 | 4 | [Sorting](#4-sorting) | 3 to 8, texts 2 | As Rust or better | Medium; stable and total orders | |
 | 5 | [Checked reads in nests of loops](#5-checked-reads-in-nests-of-loops) | 2.2 to 2.6 | As C | Large; ranges of indices | align-media 22 % of finishing |
@@ -96,6 +96,9 @@ and LLVM [cuts the range of the loop](https://github.com/llvm/llvm-project/blob/
 in a pass which `default<O2>` does not have. A failing test must keep the first loop as it is: a check which fails
 earlier than today loses what was written before it.
 
+Plan 472 found that LLVM lacked only the range of a length. What is left are loops whose end is `i + 4 > xs.len()` with
+reads of `xs[i]` to `xs[i + 3]`: they have vectors and keep four checks.
+
 ### 3. `any` and `all` stop early
 
 They look at all elements, because a predicate may have effects. A predicate without effects, traps and loops cannot
@@ -104,7 +107,20 @@ tell the difference. In blocks, with one test for each, the vectors stay.
 ### 4. Sorting
 
 `lower_array_sort` writes a merge sort from the bottom up into each program. Every merge has a branch which nobody can
-foresee. The order of equal integers cannot be seen, that of records and texts can.
+foresee. The order of equal integers cannot be seen, that of records and texts can. Cycles for one element of a model
+with 100,000 elements and new input each time (the benchmark sorts one input again and again, and the branch predictor
+learns a small one):
+
+| Elements | Now | Way | Then |
+| --- | ---: | --- | ---: |
+| `i64` | 155 | [`sort_unstable`](https://github.com/rust-lang/rust/tree/31fca3adb283cc9dfd56b49cdee9a96eb9c96ffd/library/core/src/slice/sort/unstable) of the runtime | 33 |
+| `i64`, `i32` | 155 | Radix from about 1,000 elements, after subtracting the least, as [DuckDB](https://github.com/duckdb/duckdb/tree/b9d35b2778576a838489ffd8770f54f8376ae69a/third_party/ska_sort) and [ClickHouse](https://github.com/ClickHouse/ClickHouse/blob/d14c03aebdd69f692978c47073a612d0ec0b5baf/src/Common/RadixSort.h) | 24, 12.5 |
+| `u8` | | Count the values | 0.9 |
+| Pairs of a key and a value | 175 | Radix | 28 |
+| `str` | 556 | Skip the common head, sort the next eight bytes with the address, compare whole texts only if those are equal | 122 |
+
+Sorted and reversed input must stay as cheap as it is, and short arrays must need no memory. Floats wait for the owner's
+word on their order.
 
 ### 5. Checked reads in nests of loops
 
