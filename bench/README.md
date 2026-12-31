@@ -153,19 +153,13 @@ compiler code quality rather than the benefit of changing a data representation.
   supported integer sum uses range partials instead. The threshold probe keeps the body-agnostic
   caller-only floor at 65,536 elements on the current host. Cheap maps can still lose to the
   sequential fused loop; measure before choosing explicit parallelism.
-- **Adaptive stable sort (`bench/adaptive_sort/`): recorded improvements on ordered input
-  (already-sorted 3.6×, tail-swap/1%-swap 1.14–1.17×), with merge-heavy controls within ≈2%.**
-  On WSL2 without CPU-frequency control, a block-sequential AB comparison of two
-  differently-sized kernels was affected by ±25% frequency drift between the after-block and
-  before-block, and state-dependent cross-kernel i-cache/position bias (up to 10% for fast sorts). The
-  fix — used here as the standard for two-build comparisons in one binary — is **median of per-pair
-  adjacent ratios** (after and before measured back-to-back share the instantaneous frequency) plus an
-  **identical-code control** (`after` vs a second copy of `after` under different symbols; its
-  deviation from 1.00 is pure bias, and `corrected = real/control` removes it). That control caught a
-  throughput-neutral refinement being misread as a 10% regression, and an isolation sweep (each
-  refinement toggled independently from one compiler via an env knob + baseline) localized a real 7%
-  regression to a single pass-1 check, fixed by gating it to wider passes. Read the `corrected`
-  column, pin with `taskset -c`; see `bench/adaptive_sort/README.md`.
+- **Two builds in one binary: median of per-pair adjacent ratios.** On WSL2 without CPU-frequency
+  control, a block-sequential AB comparison of two differently-sized kernels was affected by ±25%
+  frequency drift between the after-block and before-block, and by state-dependent cross-kernel
+  i-cache/position bias (up to 10% for fast loops). After and before measured back-to-back share the
+  instantaneous frequency. An **identical-code control** (`after` vs a second copy of `after` under
+  different symbols) shows the pure bias as its deviation from 1.00, and `corrected = real/control`
+  removes it. That control caught a throughput-neutral refinement being misread as a 10% regression.
 
 ## Choose a measurement for the changed work
 
@@ -175,7 +169,7 @@ compiler code quality rather than the benefit of changing a data representation.
 | Fused loops, layout and stage depth | [base kernels](kernels.align), [deep pipelines](deep_pipeline/README.md) |
 | Parallel setup, grain size and task composition | [parallel map](par_map/README.md), [task groups](task_group/README.md) |
 | Decode, text conversion and output allocation | [JSON decode](json_decode/README.md), [JSON SoA](json_soa/README.md), [encoding writes](encoding_writes/README.md), [lossy UTF-8](utf8_lossy/README.md) |
-| Grouping, sorting and repeated analytics | [grouping](group_by/README.md), [group reuse](group_by_reuse/README.md), [adaptive sort](adaptive_sort/README.md) |
+| Grouping, sorting and repeated analytics | [grouping](group_by/README.md), [group reuse](group_by_reuse/README.md), sorting in [areas](areas/README.md) |
 | Compiler startup, edits and link/optimization cost | [startup](startup/README.md), [build pipeline](build_pipeline/README.md), [function incremental](function_incremental/README.md), [runtime LTO](rt_lto/README.md) |
 
 Read the selected harness's preparation, input and cleanup contract first.

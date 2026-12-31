@@ -463,6 +463,11 @@ key|ShmOpen|shm_open|HostState|declare i32 @align_rt_shm_open(ptr, i64, ptr) #2
 key|ShmReadInto|shm_read_into|HostState|declare i32 @align_rt_shm_read_into(ptr, i64, ptr, i64, ptr) #2
 key|ShmUnlink|shm_unlink|HostState|declare i32 @align_rt_shm_unlink(ptr) #2
 key|ShmWrite|shm_write|HostState|declare i32 @align_rt_shm_write(ptr, i64, i64, ptr, i64, ptr) #2
+key|SortByFloat|sort_by_float|IndirectStorage|declare void @align_rt_sort_by_float(ptr captures(none), ptr captures(none), i64, i64) #2
+key|SortByInt|sort_by_int|IndirectStorage|declare void @align_rt_sort_by_int(ptr captures(none), ptr captures(none), i64, i64) #2
+key|SortByText|sort_by_text|IndirectStorage|declare void @align_rt_sort_by_text(ptr captures(none), ptr captures(none), i64, i64) #2
+key|SortF32|sort_f32|IndirectStorage|declare void @align_rt_sort_f32(ptr captures(none), i64) #2
+key|SortF64|sort_f64|IndirectStorage|declare void @align_rt_sort_f64(ptr captures(none), i64) #2
 key|SortI16|sort_i16|IndirectStorage|declare void @align_rt_sort_i16(ptr captures(none), i64) #2
 key|SortI32|sort_i32|IndirectStorage|declare void @align_rt_sort_i32(ptr captures(none), i64) #2
 key|SortI64|sort_i64|IndirectStorage|declare void @align_rt_sort_i64(ptr captures(none), i64) #2

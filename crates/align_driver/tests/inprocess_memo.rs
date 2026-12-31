@@ -489,8 +489,7 @@ fn warning_bearing_unit_replays_its_warnings() {
 
 /// M5. The process-global compiler toggles are key material.
 ///
-/// `ALIGN_CONST_POOL` (sema), `ALIGN_NEEDLE_HOIST`, `ALIGN_BUFFER_DONATE`, and `ALIGN_SORT_ADAPTIVE`
-/// (MIR lowering) are read at each lowering, and the measurement suites flip them with `set_var`
+/// `ALIGN_CONST_POOL` (sema), `ALIGN_NEEDLE_HOIST` and `ALIGN_BUFFER_DONATE` (MIR lowering) are read at each lowering, and the measurement suites flip them with `set_var`
 /// inside one test binary. A flipped toggle must therefore address a DIFFERENT key for every unit,
 /// whether or not this particular fixture's output happens to change under it — the memo cannot know
 /// which sources a toggle reaches. Flipping back must re-address the original artifacts.

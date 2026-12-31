@@ -1691,9 +1691,7 @@ stop when width covers the input. Scratch copies invoke no comparator.
 
 There are no ordered-input or boundary shortcuts for `sort_by`. It allocates no
 key-decoration/owner column. Merge scratch is delayed until after insertion:
-none for at most 32 elements, one element spine for larger inputs, including with
-`ALIGN_SORT_ADAPTIVE=off`. That diagnostic's old up-front scratch baseline applies
-only to direct/key sorting. Ordinary as-if optimization must preserve observable
+none for at most 32 elements, one element spine for larger inputs. Ordinary as-if optimization must preserve observable
 calls, hard errors and divergence; Pure does not imply total/speculatable.
 
 

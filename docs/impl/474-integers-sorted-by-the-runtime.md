@@ -1,7 +1,8 @@
 # Integers sorted by the runtime
 
 First part of candidate 4 of the [survey](468-survey-of-generated-code.md#4-sorting): `sort()` of whole numbers and `char`.
-Texts followed with [plan 476](476-texts-sorted-by-the-runtime.md). `sort_by_key` keeps the merge sort.
+Texts followed with [plan 476](476-texts-sorted-by-the-runtime.md), floats and `sort_by_key` with
+[plan 478](478-elements-sorted-by-keys.md).
 
 `sort()` wrote a stable merge sort into each program. Every step of a merge is a branch which nobody can foresee: 90
 cycles for one element of 100,000, where Rust takes 12 to 34. Equal integers cannot be told apart, so nothing asks for a
@@ -36,7 +37,6 @@ function sorts in place. It chooses by what it finds:
   same function and merged from behind. The walk gives up where more than half is taken out or a quarter was put in its place.
 - Counted values are written eight at a time, whatever their number. The branch on the number was missed 256 times: 30
   cycles for one of 256 elements, now 9 to 11.
-- `ALIGN_SORT_ADAPTIVE=off` still gives the merge sort for all.
 
 Eight functions and not one with a width, so that a program holds only what it uses.
 
@@ -52,7 +52,7 @@ the same digits of eight bits. `sort_unstable` is
 | Each type of Align meets the function of its width and sign, and the only memory of the program is the result | `whole_numbers_and_characters_are_sorted_by_the_runtime` |
 | Results which take the memory of their source, regions, sources which are read later | `buffer_donate`, `owned_temporaries` |
 | Symbols, declarations and effects | `scripts/test-runtime-abi-exports.sh`, golden of the declarations |
-| Floats, keys and comparators sort as before | `sort_adaptive`, `sort_merge` (floats of every length around the merge), `sort_strings`, `sort_comparator`, `sort_records` |
+| Comparators sort as before | `sort_merge`, `sort_strings`, `sort_comparator`, `sort_records` |
 
 ## Measured
 
@@ -151,6 +151,4 @@ before is complete. It also corrected "up to eight places", the memory and the l
 
 ## Left
 
-- `sort_by_key` with keys of whole numbers: candidate 4. Texts have [plan 476](476-texts-sorted-by-the-runtime.md).
-- Floats, until their order is specified.
 - Lists which fall between lists which rise. Rust turns them round.

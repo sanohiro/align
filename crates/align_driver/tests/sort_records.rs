@@ -516,19 +516,17 @@ fn traced()->bool {{values:=[3,1,2].map(fn n:i64 {{print(n+100);Row {{key:n,tag:
 fn main() {{unsafe {{align_rt_requested_live_reset()}}
 "#));
         let mut expected = String::new();
-        let adaptive = std::env::var("ALIGN_SORT_ADAPTIVE").as_deref() != Ok("off");
         for n in [0, 1, 32, 33, 65] {
             let mixed: Vec<i64> = (0..n).map(|i| (i * 7) % 9).collect();
             let mut ascending = mixed.clone();
             ascending.sort();
-            let mut cases = vec![(mixed, false), (ascending, true)];
+            let mut cases = vec![mixed, ascending];
             if n == 33 {
-                // Cross the scratch threshold. A tie at the very last pair must keep
-                // both records in input order and take the ordinary merge path.
-                cases.push(((0..n).rev().collect(), true));
-                cases.push(((0..n).rev().map(|k| k.max(1)).collect(), false));
+                // A tie at the very last pair must keep both records in input order.
+                cases.push((0..n).rev().collect());
+                cases.push((0..n).rev().map(|k| k.max(1)).collect());
             }
-            for (keys, skip_merge) in cases {
+            for keys in cases {
                 let mut ids: Vec<usize> = (0..keys.len()).collect();
                 ids.sort_by_key(|&i| keys[i]);
                 let elements = keys
@@ -547,15 +545,9 @@ fn main() {{unsafe {{align_rt_requested_live_reset()}}
                 for kind in 0..3 {
                     for region in [false, true] {
                         let nonempty = usize::from(n > 0);
-                        let scratch = if adaptive {
-                            usize::from(n > 32 && !skip_merge) * 2
-                        } else {
-                            nonempty * 2
-                        };
                         let count = 1
                             + usize::from(n > 0 && !region)
                             + nonempty
-                            + scratch
                             + if kind == 2 { nonempty + keys.len() } else { 0 };
                         source.push_str(&format!(
                             "measure({rows},{},{kind},{region},{count})\n",
@@ -584,10 +576,10 @@ fn main() {{unsafe {{align_rt_requested_live_reset()}}
                 source.push_str(&format!("zero(zeros[0..{n}],{region})\n"));
                 expected.push_str(&"0\n".repeat(n));
                 expected.push_str("true\n");
-                zero_allocations += usize::from(n > 0) * if adaptive { 1 } else { 2 };
+                zero_allocations += usize::from(n > 0);
             }
         }
-        // The result and element scratch have zero-byte extent; only key columns allocate.
+        // The result has no bytes; only the keys allocate.
         source.push_str(&format!("print(allocated()-za=={zero_allocations} && freed()-zf=={zero_allocations} && live()==0)\n}}\n"));
         expected.push_str("true\n");
         let files = [("main.align", source.as_str())];

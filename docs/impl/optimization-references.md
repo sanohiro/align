@@ -388,7 +388,7 @@ rejected input before comparing rates.
 timed 100 million integers on an M1 Max with ten threads. The redesign
 cut the median from 1.028 to 0.587 s on random input and from 0.912 to
 0.181 s on ascending input. Separate those distributions in Align's
-[stable sort probe](../../bench/adaptive_sort/README.md). Measure scratch,
+[cases for each area](../../bench/areas/README.md). Measure scratch,
 decoration, movement and any final permutation with the sort.
 
 | Read | Mechanism | Align experiment and limit |

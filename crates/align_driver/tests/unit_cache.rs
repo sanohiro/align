@@ -1466,7 +1466,7 @@ fn a_synthetic_key_round_trips_through_the_store() {
         key_format_version: unit_cache::UNIT_KEY_FORMAT_VERSION,
         compiler_fingerprint: align_interface::Hash128 { lo: 1, hi: 2 },
         frontend_schema: align_interface::FORMAT_VERSION,
-        env_toggles: vec![EnvToggle::Absent; 4],
+        env_toggles: vec![EnvToggle::Absent; 3],
         target_triple: "x86_64-unknown-linux-gnu".to_string(),
         object_format: 0,
         unit: "synthetic".to_string(),

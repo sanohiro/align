@@ -13771,7 +13771,14 @@ pub fn direct_runtime_key_is_valid(key: RuntimeKey, args: &[Ty], ret: Ty, progra
             args == [i64_ty, i64_ty] && ret == Ty::Unit
         }
         RuntimeKey::RangeFail => args == [i64_ty, i64_ty, i64_ty] && ret == Ty::Unit,
-        RuntimeKey::SortI16 | RuntimeKey::SortI32 | RuntimeKey::SortI64 | RuntimeKey::SortI8 | RuntimeKey::SortStr
+        // The elements, and a column of what they are sorted by.
+        RuntimeKey::SortByFloat | RuntimeKey::SortByInt | RuntimeKey::SortByText => {
+            matches!(args, [Ty::DynArray(_) | Ty::DynStructArray(_, align_sema::Layout::Aos), Ty::DynArray(column)]
+                if crate::runtime_sort_by(align_sema::scalar_to_ty(*column)) == Some((key, align_sema::scalar_to_ty(*column))))
+                && ret == Ty::Unit
+        }
+        RuntimeKey::SortF32 | RuntimeKey::SortF64
+        | RuntimeKey::SortI16 | RuntimeKey::SortI32 | RuntimeKey::SortI64 | RuntimeKey::SortI8 | RuntimeKey::SortStr
         | RuntimeKey::SortU16 | RuntimeKey::SortU32 | RuntimeKey::SortU64 | RuntimeKey::SortU8 => {
             matches!(args, [Ty::Box(element), len] if *len == i64_ty && crate::runtime_sort(*element) == Some(key))
                 && ret == Ty::Unit

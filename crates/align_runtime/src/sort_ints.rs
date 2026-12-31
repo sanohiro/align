@@ -7,11 +7,11 @@ use std::mem::MaybeUninit;
 /// Shorter arrays are compared: a pass over 256 counters costs more.
 pub(crate) const COUNTED: usize = 128;
 /// Up to here `sort_unstable` puts one element after the other in its place.
-const FEW: usize = 20;
+pub(crate) const FEW: usize = 20;
 /// More runs than this are never merged.
 const RUNS: usize = 8;
 
-trait Integer: Copy + Ord {
+pub(crate) trait Integer: Copy + Ord {
     /// How far it is above the least one.
     fn above(self, least: Self) -> u64;
     fn at(least: Self, above: u8) -> Self;
@@ -55,7 +55,7 @@ sorts! {
     u64 u64 align_rt_sort_u64
 }
 
-fn sort<T: Integer>(values: &mut [T]) {
+pub(crate) fn sort<T: Integer>(values: &mut [T]) {
     let count = values.len();
     if count <= FEW {
         return sort_few(values);
@@ -76,14 +76,13 @@ fn sort<T: Integer>(values: &mut [T]) {
     if digits <= 1 && count >= COUNTED {
         return count_values(values, least);
     }
-    // Clearing and adding up the counters is work for each digit, and each digit is a pass.
-    let moved = count >= COUNTED.max(64 + 32 * digits * digits);
-    // A round of merging costs as much as four passes.
-    let rounds = if moved { digits / 4 } else { rounds_for_compared(count) };
-    if nearly(values, falls as usize, rounds, sort) {
+    if nearly(values, falls as usize, rounds(count, digits), sort) {
         return;
     }
-    if !moved || few_different(values, digits) || !move_by_digits(values, least, digits) {
+    if !worth_moving(count, digits)
+        || few_different(values, digits)
+        || !move_by_digits(values, digits, |value| value.above(least))
+    {
         values.sort_unstable();
     }
 }
@@ -94,7 +93,7 @@ pub(crate) fn sort_unlike<T: Copy + Ord>(values: &mut [T]) {
         return sort_few(values);
     }
     let falls = values.windows(2).filter(|pair| pair[1] < pair[0]).count();
-    if !nearly(values, falls, rounds_for_compared(values.len()), sort_unlike) {
+    if !nearly(values, falls, rounds(values.len(), usize::MAX), sort_unlike) {
         values.sort_unstable();
     }
 }
@@ -108,17 +107,32 @@ fn sort_few<T: Copy + Ord>(values: &mut [T]) {
     }
 }
 
-/// So many rounds of merging cost as much as sorting `count` values by comparing them.
-fn rounds_for_compared(count: usize) -> usize {
-    count.ilog2() as usize / 6
+/// Whether `move_by_digits` is faster than comparing. Clearing and adding up the counters is work for each digit, and each
+/// digit is a pass.
+pub(crate) fn worth_moving(count: usize, digits: usize) -> bool {
+    digits <= 8 && count >= COUNTED.max(64 + 32 * digits * digits) && u32::try_from(count).is_ok()
+}
+
+/// So many rounds of merging cost as much as sorting. One is as much as four passes, or as six rounds of comparing.
+pub(crate) fn rounds(count: usize, digits: usize) -> usize {
+    if worth_moving(count, digits) { digits / 4 } else { count.ilog2() as usize / 6 }
+}
+
+/// Whether `falls` of `count` values which are smaller than the one before are so few, or so many, that `nearly` is
+/// worth a try. Short arrays are compared in so little time that only a few places are.
+pub(crate) fn orderly(count: usize, falls: usize) -> bool {
+    falls >= count - count / 8 || falls <= count / if count < COUNTED { 16 } else { 8 }
 }
 
 /// Sorts values of which only `falls` are smaller than the one before, or almost all. Answers `false` if that is not
 /// so or needs more than `rounds` rounds of merging, and has only changed the order then.
-fn nearly<T: Copy + Ord>(values: &mut [T], falls: usize, rounds: usize, sort: impl Fn(&mut [T])) -> bool {
+pub(crate) fn nearly<T: Copy + Ord>(values: &mut [T], falls: usize, rounds: usize, sort: impl Fn(&mut [T])) -> bool {
     let count = values.len();
     if falls == 0 {
         return true;
+    }
+    if !orderly(count, falls) {
+        return false;
     }
     let falling = falls >= count - count / 8;
     if falling {
@@ -126,10 +140,6 @@ fn nearly<T: Copy + Ord>(values: &mut [T], falls: usize, rounds: usize, sort: im
         if falls == count - 1 || values.is_sorted() {
             return true;
         }
-    }
-    // Short arrays are compared in so little time that only a few places are worth it.
-    if !falling && falls > count / if count < COUNTED { 16 } else { 8 } {
-        return false;
     }
     let mut on_stack = [const { MaybeUninit::uninit() }; COUNTED];
     let mut in_heap;
@@ -294,10 +304,16 @@ fn merge<T: Copy + Ord>(values: &mut [T], starts: &[usize], taken: &mut [MaybeUn
 }
 
 /// Whether the same values come again and again, which comparisons need few steps for. Behind the first pass
-/// they stand side by side, so every later one waits for the counter which it has just moved. A sample
-/// says how many there are: of `n` draws from `d` values about `n * n / 2 / d` pairs are equal.
-#[inline(never)]
+/// they stand side by side, so every later one waits for the counter which it has just moved.
 fn few_different<T: Integer>(values: &[T], digits: usize) -> bool {
+    let different = different(values);
+    different < values.len() && different.max(1).ilog2() < 3 * digits as u32 - 1
+}
+
+/// About how many different values there are, from a sample: of `n` draws from `d` values about `n * n / 2 / d` pairs
+/// are equal.
+#[inline(never)]
+pub(crate) fn different<T: Copy + Ord>(values: &[T]) -> usize {
     let mut sample = [values[0]; 512];
     let sample = &mut sample[..(values.len() / 32).clamp(1, 512)];
     let step = values.len() / sample.len();
@@ -308,9 +324,7 @@ fn few_different<T: Integer>(values: &[T], digits: usize) -> bool {
         same = if pair[0] == pair[1] { same + 1 } else { 0 };
         pairs += same;
     }
-    (sample.len() * sample.len() / 2).checked_div(pairs).is_some_and(|different| {
-        different < values.len() && different.max(1).ilog2() < 3 * digits as u32 - 1
-    })
+    (sample.len() * sample.len() / 2).checked_div(pairs).unwrap_or(usize::MAX)
 }
 
 /// All values are less than 256 above the least one, so how often each occurs is all there is to know.
@@ -343,19 +357,19 @@ fn count_values<T: Integer>(values: &mut [T], least: T) {
     }
 }
 
-/// Moves every value to the place of its digit, for each byte in which they differ, the lowest first.
+/// Moves every value to the place of its digit, for each of the lowest `digits` bytes of its number, the lowest first.
 /// Answers `false` if there is no memory for that, and has changed nothing then.
 #[inline(never)]
-fn move_by_digits<T: Integer>(values: &mut [T], least: T, digits: usize) -> bool {
+pub(crate) fn move_by_digits<T: Copy>(values: &mut [T], digits: usize, number: impl Fn(T) -> u64) -> bool {
     let count = values.len();
     let Some(mut spare) = room::<T>(count) else { return false };
     let mut places = [[0u32; 256]; 8];
-    let places = &mut places[..digits.min(size_of::<T>())];
+    let places = &mut places[..digits];
     for value in values.iter() {
-        let mut above = value.above(least);
+        let mut number = number(*value);
         for places in places.iter_mut() {
-            places[above as usize & 0xff] += 1;
-            above >>= 8;
+            places[number as usize & 0xff] += 1;
+            number >>= 8;
         }
     }
     let home = values.as_mut_ptr();
@@ -374,7 +388,7 @@ fn move_by_digits<T: Integer>(values: &mut [T], least: T, digits: usize) -> bool
             // values together take each place below `count` once.
             unsafe {
                 let value = *from.add(i);
-                let place = &mut places[(value.above(least) >> (8 * digit)) as usize & 0xff];
+                let place = &mut places[(number(value) >> (8 * digit)) as usize & 0xff];
                 *to.add(*place as usize) = value;
                 *place += 1;
             }

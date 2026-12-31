@@ -228,8 +228,8 @@ pub fn clear() {
 
 /// The process-global compiler toggles that change lowering or checking, folded into every key.
 ///
-/// `ALIGN_CONST_POOL` (sema), `ALIGN_NEEDLE_HOIST`, `ALIGN_BUFFER_DONATE`, and `ALIGN_SORT_ADAPTIVE`
-/// (MIR lowering) are read at each lowering, not once per process, and the measurement tests flip
+/// `ALIGN_CONST_POOL` (sema), `ALIGN_NEEDLE_HOIST` and `ALIGN_BUFFER_DONATE` (MIR lowering) are read
+/// at each lowering, not once per process, and the measurement tests flip
 /// them with `set_var` *inside* one test binary. They are therefore genuine key material: without
 /// them a toggled build could be served an artifact produced under the opposite setting. Codegen
 /// itself reads no environment, but the object key carries the same fingerprint so that a future
@@ -239,7 +239,6 @@ fn env_toggles(out: &mut String) {
         "ALIGN_CONST_POOL",
         "ALIGN_NEEDLE_HOIST",
         "ALIGN_BUFFER_DONATE",
-        "ALIGN_SORT_ADAPTIVE",
     ] {
         // Through `field`, like every other component: a bare `NAME=value` line is not injective
         // (a value containing a newline could impersonate the next toggle).

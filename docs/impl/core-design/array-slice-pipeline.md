@@ -210,7 +210,7 @@ merges of widths 32, 64, and so on (`cmp(right_head, left_head)`, false selects
 left). Empty/singleton inputs and tail drains make no calls. No adaptive probes
 are allowed. The exact observable procedure is specified in [plan208](../208-comparator-sorting.md). There are no key columns;
 merge scratch is allocated only after insertion
-for more than 32 elements, including with `ALIGN_SORT_ADAPTIVE=off`.
+for more than 32 elements.
 
 ## Type & ownership classification
 

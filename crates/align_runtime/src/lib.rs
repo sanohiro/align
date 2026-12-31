@@ -145,6 +145,8 @@ pub use xml::*;
 mod print_line;
 mod sort_ints;
 pub use sort_ints::*;
+mod sort_keys;
+pub use sort_keys::*;
 mod sort_texts;
 pub use sort_texts::*;
 
@@ -20192,8 +20194,8 @@ unsafe fn owned_raw_realloc(ptr: *mut u8, size: usize) -> *mut u8 {
 /// Test-only allocation counters (feature `alloc-count`, off by default). `ALLOC_CALLS` is the
 /// monotonic count of successful `try_owned_alloc` allocations (the hard-OOM wrapper and NFC);
 /// `FREE_CALLS` counts non-null
-/// [`align_rt_free`]s. The `bench/adaptive_sort` probe snapshots [`align_rt_alloc_count`] around a
-/// sort to prove the short-size (`len <= 32`) path allocates only the materialize buffer(s). Zero
+/// [`align_rt_free`]s. The `bench/buffer_donate` probe snapshots [`align_rt_alloc_count`] around each
+/// kernel. Zero
 /// cost when the feature is off (the whole block, the increments, and the getter compile out).
 #[cfg(feature = "alloc-count")]
 static ALLOC_CALLS: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(0);

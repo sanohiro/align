@@ -20,7 +20,7 @@ gh pr list --state all --head perf/optimization-survey-1
 | --- | --- |
 | Baseline | Small programs beside C and Rust, and real programs: [2026-12-31](468-survey-of-generated-code.md#baseline). The older one of [real programs](456-survey-of-real-programs.md#baseline) |
 | List of candidates | [The second](468-survey-of-generated-code.md#candidates-in-order), 16 of them. [The first](456-survey-of-real-programs.md#candidates-in-order) is done |
-| Trials since the last measurement | 4. The last is [behind plan 473](468-survey-of-generated-code.md#after-plans-469-to-473) |
+| Trials since the last measurement | 5, so it is due. The last is [behind plan 473](468-survey-of-generated-code.md#after-plans-469-to-473) |
 
 The [order of what counts](#what-counts) changed on 2026-12-31, after plan 467: the speed of the generated
 programs is the purpose now, no longer the time of a build.
@@ -645,3 +645,4 @@ The times of a row compare with the tree before it, in one session.
 | [475](475-lists-of-characters-in-pipelines.md) | A loop which could have vectors calls a form of a function which computes both sides of `&&` and `\|\|` and both arms of an `if`; others keep the branches | lists of characters and short ranges 2 to 14 times faster, faster than C and Rust, also before `reduce`; machine code of the real programs unchanged |
 | [476](476-texts-sorted-by-the-runtime.md) | The runtime sorts texts by eight bytes at a time, as numbers | 1,000 words 366 to 39 cycles each, 100,000 from 676 to 91, a quarter of Rust; machine code of one sort 2,364 to 228 bytes |
 | [477](477-where-before-other-stages.md) | What stands behind a `where` is computed for every element and left out by a `select`, also before `min` and `max` of floats | `where(…).max()` of `f64` 4.0 to 0.39 cycles, `f32` to 0.20, with a `map` of `i32` 3.0 to 0.26, a tenth of C and Rust; two `where` over a `soa` 2.6 to 0.9 |
+| [478](478-elements-sorted-by-keys.md) | The runtime sorts floats, and elements by keys: a key and the place of its element are one number, and each element moves once | 1,000 records by a number 80 to 17 cycles each, half of Rust, by a text 376 to 54, a seventh; 1,000 `f64` 94 to 27; machine code of one sort 2,936 to 420 bytes |

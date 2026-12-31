@@ -84,7 +84,7 @@ favor. "Measured" is a ceiling of 2026-12-31. After each trial the row gets its 
 | 1 | [`put_*` in the program](#1-put_-in-the-program) | `buffer` 4.4 to 5.5 | **Done, [plan 469](469-puts-in-the-program.md):** 0.85 to 0.98; align-media up to 72 %, WAV 37 % fewer cycles | | |
 | 2 | [Loops of wide reads](#2-loops-of-wide-reads) | `i32_le` and others in a loop, 14 to 15 | **Done, [plan 472](472-lengths-of-views.md):** 1.0 | | |
 | 3 | [`any` and `all` stop early](#3-any-and-all-stop-early) | 26 to 200 with an early hit | **Done, [plan 473](473-any-and-all-stop-early.md), also after `where`, over texts and records:** as C and Rust; without a hit up to 9 % slower. Lists and ranges in every pipeline have vectors with [plan 475](475-lists-of-characters-in-pipelines.md): 2 to 14 times faster | | |
-| 4 | [Sorting](#4-sorting) | 3 to 8, texts 2 | **Whole numbers done, [plan 474](474-integers-sorted-by-the-runtime.md):** as Rust or up to 5 times faster, nearly ordered input up to 5 times faster than before. **Texts done, [plan 476](476-texts-sorted-by-the-runtime.md):** 1,000 words 366 to 39 cycles each, a quarter of Rust. Keys are left | Medium; stable and total orders | |
+| 4 | [Sorting](#4-sorting) | 3 to 8, texts 2 | **Whole numbers done, [plan 474](474-integers-sorted-by-the-runtime.md):** as Rust or up to 5 times faster, nearly ordered input up to 5 times faster than before. **Texts done, [plan 476](476-texts-sorted-by-the-runtime.md):** 1,000 words 366 to 39 cycles each, a quarter of Rust. **Floats and keys done, [plan 478](478-elements-sorted-by-keys.md):** 1,000 records by a number 80 to 17 cycles each, half of Rust; `f64` 94 to 27. Comparators keep their promised calls, 1.3 to 6 times Rust | | |
 | 5 | [Checked reads in nests of loops](#5-checked-reads-in-nests-of-loops) | 2.2 to 2.6 | As C | Large; ranges of indices | align-media 22 % of finishing |
 | 6 | [Records into an `array_builder`](#6-records-into-an-array_builder) | 3.7 | **Done, [plan 470](470-pushes-in-the-program.md), with texts, conditional pushes and arenas:** 0.7 to 1.0; machine code of align-llm +0.8 % | | |
 | 7 | [`write_char` in the program](#7-write_char-in-the-program) | 5.0 | 3 times faster | Small, after 1 | text writers |
@@ -142,10 +142,9 @@ learns a small one):
 | Pairs of a key and a value | 175 | Radix | 28 |
 | `str` | 556 | Skip the common head, sort the next eight bytes with the address, compare whole texts only if those are equal | 122 |
 
-[Plan 474](474-integers-sorted-by-the-runtime.md) does this for `sort()` of whole numbers and `char`, [plan 476](476-texts-sorted-by-the-runtime.md) for texts. `sort_by_key` is left.
+[Plan 474](474-integers-sorted-by-the-runtime.md) does this for `sort()` of whole numbers and `char`, [plan 476](476-texts-sorted-by-the-runtime.md) for texts, [plan 478](478-elements-sorted-by-keys.md) for floats and keys.
 
-Sorted and reversed input must stay as cheap as it is, and short arrays must need no memory. Floats wait for the owner's
-word on their order.
+Sorted and reversed input must stay as cheap as it is, and short arrays must need no memory.
 
 ### 5. Checked reads in nests of loops
 

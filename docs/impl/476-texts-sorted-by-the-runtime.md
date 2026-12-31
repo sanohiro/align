@@ -1,7 +1,7 @@
 # Texts sorted by the runtime
 
 Second part of candidate 4 of the [survey](468-survey-of-generated-code.md#4-sorting): `sort()` of `str`.
-`sort_by_key` and floats keep the merge sort.
+Floats and `sort_by_key` followed with [plan 478](478-elements-sorted-by-keys.md).
 
 Every comparison of two texts read both headers, called `memcmp` and branched on the answer, which nobody can foresee:
 17 of them for each of 100,000 texts, 680 cycles. Rust, which compares the same way but merges without a branch, takes 340.
@@ -30,7 +30,6 @@ Every comparison of two texts read both headers, called `memcmp` and branched on
 
 - The number of bytes tells `"a"` from `"a\0"`. Texts with the same number of up to eight bytes are equal.
 - The place makes all numbers different, so any sort of them will do. Equal texts may change places, which nobody can tell.
-- `ALIGN_SORT_ADAPTIVE=off` still gives the merge sort.
 
 The first bytes as a number are from
 [DuckDB](https://github.com/duckdb/duckdb/blob/b9d35b2778576a838489ffd8770f54f8376ae69a/src/include/duckdb/common/sorting/sort_key.hpp#L236-L260),
@@ -135,5 +134,4 @@ or in the wrong order in 151,641 sorts with an address sanitizer, and in 3.6 mil
 
 ## Left
 
-- `sort_by_key` with whole numbers and texts as keys: the same pairs of key and place, candidate 4.
 - Lists which fall behind others. Rust turns them round without reading the texts again.

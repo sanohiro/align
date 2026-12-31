@@ -29,11 +29,27 @@ pub unsafe extern "C" fn align_rt_sort_str(data: *mut AlignStr, count: i64) {
     sort(texts);
 }
 
-fn less(a: &AlignStr, b: &AlignStr) -> bool {
-    unsafe { bytes(a) < bytes(b) }
+/// What is sorted by a text.
+pub(crate) trait Text: Copy {
+    fn view(&self) -> AlignStr;
+    /// Decides between equal texts, if somebody can tell them apart.
+    fn place(&self) -> usize;
 }
 
-fn sort(texts: &mut [AlignStr]) {
+impl Text for AlignStr {
+    fn view(&self) -> AlignStr {
+        *self
+    }
+    fn place(&self) -> usize {
+        0
+    }
+}
+
+pub(crate) fn less<T: Text>(a: &T, b: &T) -> bool {
+    unsafe { (bytes(a), a.place()) < (bytes(b), b.place()) }
+}
+
+pub(crate) fn sort<T: Text>(texts: &mut [T]) {
     let count = texts.len();
     if count <= FEW {
         return by_rest(texts, 0);
@@ -43,7 +59,7 @@ fn sort(texts: &mut [AlignStr]) {
             return;
         }
         let mut order = [0; 32];
-        let mut spare = [AlignStr { ptr: std::ptr::null(), len: 0 }; 32];
+        let mut spare = [texts[0]; 32];
         return unsafe { by_heads(texts, &mut order[..count], &mut spare[..count], 0, 0) };
     }
     if u32::try_from(count).is_ok()
@@ -62,14 +78,15 @@ fn sort(texts: &mut [AlignStr]) {
 }
 
 /// Compares the texts behind their first `from` bytes.
-fn by_rest(texts: &mut [AlignStr], from: usize) {
-    texts.sort_by(|a, b| unsafe { bytes(a)[from..].cmp(&bytes(b)[from..]) });
+fn by_rest<T: Text>(texts: &mut [T], from: usize) {
+    texts.sort_by(|a, b| unsafe { (&bytes(a)[from..], a.place()).cmp(&(&bytes(b)[from..], b.place())) });
 }
 
 /// # Safety
 /// The bytes of the text can be read while the answer is in use.
 #[inline(always)]
-unsafe fn bytes<'a>(text: &AlignStr) -> &'a [u8] {
+unsafe fn bytes<'a>(text: &impl Text) -> &'a [u8] {
+    let text = text.view();
     unsafe { safe_slice(text.ptr, text.len) }
 }
 
@@ -78,9 +95,9 @@ unsafe fn bytes<'a>(text: &AlignStr) -> &'a [u8] {
 ///
 /// # Safety
 /// The bytes of all texts can be read, and there are less than `2^32`.
-unsafe fn by_heads(texts: &mut [AlignStr], order: &mut [u128], spare: &mut [AlignStr], known: usize, before: u32) {
+unsafe fn by_heads<T: Text>(texts: &mut [T], order: &mut [u128], spare: &mut [T], known: usize, before: u32) {
     let from = shared(texts, known);
-    // The next eight bytes, how many there are, and the place. All differ, and equal texts stay as they are.
+    // The next eight bytes, how many there are, and where the text is now. All differ.
     for (i, (order, text)) in order.iter_mut().zip(&*texts).enumerate() {
         let text = unsafe { bytes(text) };
         *order = u128::from(head(text, from)) << 64 | ((text.len() - from).min(9) as u128) << 32 | i as u128;
@@ -98,8 +115,10 @@ unsafe fn by_heads(texts: &mut [AlignStr], order: &mut [u128], spare: &mut [Alig
         while end < count && order[end] >> 32 == alike {
             end += 1;
         }
-        // Texts which end within these eight bytes are the same.
-        if end - start > 1 && alike as u32 == 9 {
+        if end - start > 1 && alike as u32 != 9 {
+            // Texts which end within these eight bytes are the same.
+            texts[start..end].sort_unstable_by_key(T::place);
+        } else if end - start > 1 {
             let (texts, next) = (&mut texts[start..end], from + 8);
             let times = before + u32::from(end - start > count / 2);
             if end - start <= FEW || times > MOST {
@@ -113,7 +132,7 @@ unsafe fn by_heads(texts: &mut [AlignStr], order: &mut [u128], spare: &mut [Alig
 }
 
 /// How many bytes all texts share, of which `from` are known.
-fn shared(texts: &[AlignStr], from: usize) -> usize {
+fn shared<T: Text>(texts: &[T], from: usize) -> usize {
     let first = unsafe { bytes(&texts[0]) };
     let mut shared = first.len();
     for text in &texts[1..] {

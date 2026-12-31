@@ -79,11 +79,7 @@ After those are closed, the highest-value performance refinements from this audi
    `io.copy` remains a separate throughput fast path.
 5. ~~Add the measured total-order stable-sort fast path: avoid unused tiny scratch, detect a fully
    ordered input, and skip comparison-merging adjacent runs whose boundary is already ordered.~~
-   **SHIPPED 2026-07-16 (the `w64` shape — see §4.1):** all three refinements are in
-   `lower_array_sort`, total-order keys only, correctness-verified (`sort_adaptive.rs`). The
-   ordered-boundary check is applied only from pass 2 (`width >= 64`); a drift-immune, control-
-   corrected sweep localized the first cut's ≈ 7 % random/reverse regression to the pass-1 check and
-   the fix keeps every negative workload within ≈ 2 % while retaining the ordered-input wins.
+   **SHIPPED 2026-07-16**, and replaced by sorting in the runtime (§4.1).
 
 The priority is cache traffic, not novelty. A global replacement allocator, blanket `alwaysinline`,
 and compiler-internal SIMD over enum-heavy MIR are not recommended.
@@ -218,7 +214,7 @@ exact insertion/merge procedure in [plan208](208-comparator-sorting.md): complet
 collection, insertion runs of at most 32, then widths 32, 64 and so on. Insertion
 calls `cmp(current, predecessor)`; merging calls `cmp(right_head, left_head)`.
 False preserves the earlier element. No ordered-input/boundary probes are emitted,
-and scratch is delayed until merging under both adaptive settings. Empty/singleton
+and scratch is delayed until merging. Empty/singleton
 inputs invoke no comparator. Comparator captures are call-only; no key columns
 are allocated. Ordering laws are the caller's responsibility, while a terminating
 inconsistent comparator must still yield an initialized permutation.
@@ -228,8 +224,7 @@ a singleton invokes it once through ordinary decoration. Direct and comparator s
 comparison work at length one. `sort_adaptive::tiny_key_evaluation_preserves_survivor_order` owns
 empty, direct singleton, filtered singleton and pair evaluation traces for integer, float,
 borrowed-string and captured keys. It fails against the former shared `len < 2` bypass.
-Existing total-order precheck, insertion-only and non-adaptive cleanup paths free the
-singleton decorate storage normally; no ownership or allocation strategy changes.
+The decorate storage of a singleton is freed as any other.
 
 Section 3.1 is independent: even when a callable is Pure, it may abort and cannot be speculated
 without the stronger inactive-lane proof.
@@ -474,85 +469,10 @@ only the unused ping buffers, retain the insertion run, and gate this mechanical
 scratch allocations plus the document-13 short-size matrix rather than claiming a broad throughput
 win.
 
-**SHIPPED 2026-07-16 (the `w64` shape; total-order keys only).** All three refinements are in
-`lower_array_sort` ([`crates/align_mir/src/lib.rs`](../../crates/align_mir/src/lib.rs)):
-`sort_key_order` classifies the key scalar (fail-closed — every non-total scalar keeps the plain
-merge; float structurally cannot take any new path), a whole-input ordered early exit before scratch
-allocation, an ordered run-boundary straight-copy, and delayed `len > 32`-gated ping-buffer
-allocation. Correctness is fully covered by
-[`crates/align_driver/tests/sort_adaptive.rs`](../../crates/align_driver/tests/sort_adaptive.rs) (a
-packed strictly-ascending differential/stability oracle across every input state and structural size
-boundary, str keys, an impure-key evaluation-count pin, float/NaN behavior + a MIR gate, the
-ping-scratch-behind-the-gate and width-gate MIR gates, and leak/double-free coverage). The measurement
-probe is [`bench/adaptive_sort`](../../bench/adaptive_sort/README.md).
-
-**Root-cause of the first-cut regression, and the fix (`w64`).** The first implementation applied the
-ordered-boundary check on *every* merge pass and measured a real ≈ 7% regression on random/reverse.
-An isolation sweep — one compiler emitting the pre-change baseline and each refinement independently
-via `ALIGN_SORT_ADAPTIVE`, compared with a **drift-immune** median-of-adjacent-ratios harness plus an
-identical-code control (WSL2 has no CPU-frequency control, so block-sequential timing is corrupted by
-±25% between-block drift; the control quantifies the residual cross-kernel i-cache bias) — localized
-the cost precisely: the ordered-run-boundary check on **pass 1** (`width == 32`), which has the most
-run pairs and the least straight-copy benefit, is pure overhead on merge-heavy inputs. The
-delayed-scratch refinement is throughput-neutral (its apparent cost was 100 % measurement bias:
-control == real), and the whole-input precheck is free on out-of-order inputs (it exits at the first
-inversion). Skipping the boundary check below `2 * SORT_INSERTION_THRESHOLD == 64`
-([`SORT_BOUNDARY_MIN_WIDTH`]) removes the regression while keeping the wins, which come mostly from
-higher passes. Drift-immune, control-corrected `before/after` on `sort_u64` (before =
-`ALIGN_SORT_ADAPTIVE=off`; three runs, `taskset`-pinned):
-
-| `u64` input state | 100,000 | 1,000,000 |
-|---|---:|---:|
-| already sorted | 3.5x | 3.5-3.6x |
-| only a tail swap | 1.13-1.16x | 1.13x |
-| 1% adjacent swaps | 1.16-1.20x | 1.13-1.14x |
-| random | 1.00x | 1.00x |
-| reverse | 0.99x | 0.99x |
-| 16-value cardinality | 1.00x | 1.00x |
-
-(Since [plan 474](474-integers-sorted-by-the-runtime.md) the runtime sorts whole numbers. Its table has these inputs too.)
-
-For **plain `sort_u64`** all three negative workloads are within ≈ 2 % of baseline (gate met) and
-already-sorted / tail-swap / 1 %-swap keep material wins. `sort_by_key` adds a large already-sorted
-win via the precheck (4.6-15.6x — the decorate cost dominates the tiny scan); `sort_str` (byte-lex
-key) is 10.9x already-sorted and within ≈ 1 % on random/reverse. The delayed-scratch cleanup is proven
-separately (a `len <= 32` sort allocates only the materialize buffer — plain: 1, keyed: 2 — versus
-2 / 4 before). Worst case stays a stable O(n log n) merge; the NaN/total-order caveat holds (float
-keys excluded).
-
-**One keyed negative workload is over the 3 % line (recorded, keyed-width sweep run):**
-`sort_by_key` on a ≤ 16-distinct-value key at 100,000 elements measures a **stable ≈ 3.4-3.7 %
-regression** (corrected 0.963 / 0.966 / 0.963x across three runs; identical-code control 0.996-0.999x,
-so it is real, not measurement bias). The same key at 1,000,000 elements is fine (≈ 1.00x), and every
-other keyed workload (random/reverse at both sizes, low-cardinality at 1M) is within ≈ 2 %. Cause: the
-keyed straight-copy must copy **two** buffers (elements + decorated keys), so refinement 2 has less
-upside for keyed sorts, while a 16-value key makes the pass-2 boundary decision a coin flip
-(mispredict) that the copy no longer offsets — plain low-cardinality has the same tie pattern but a
-one-buffer copy, so it stays ≈ 1.00x.
-
-A **key-mode-dependent boundary width was swept and rejected.** Keyed boundary min-width over
-{32, 64, 128, 256, 512}, corrected (drift-immune + control), at 100k — the failing lowcard cell and
-the tail-swap/1 %-swap wins that must stay ≥ 1.10x:
-
-| keyed width | lowcard-100k | tail-swap-100k | 1 %-swap-100k |
-|---|---:|---:|---:|
-| 32 | 0.91-0.94 | 1.04-1.14 | 1.08-1.10 |
-| **64 (shipped)** | **0.94-0.96** | **1.03-1.13** | **1.06-1.16** |
-| 128 | 0.93-0.94 | 1.01-1.08 | 1.03-1.12 |
-| 256 | 0.96-0.99 | 1.02-1.08 | 1.03-1.11 |
-| 512 | 0.97 | 1.04 | 1.08 |
-
-`w64` is the **peak**: it maximizes the tail-swap / 1 %-swap wins (only `w64` reliably keeps them
-≥ 1.10x). Lower (`w32`) regresses every keyed workload; higher widths pull the lowcard cell a little
-closer to 1.0 but drop tail-swap / 1 %-swap below 1.10x (forfeiting the wins). **No width satisfies
-"all keyed negatives within 3 % AND keyed tail-swap/1 % ≥ 1.10x"** — the two constraints cross on
-opposite sides of `w64`, and the ≈ 2-3 % measurement floor is comparable to the ≈ 3.5 % cell. Skipping
-refinement 2 for keyed entirely is rejected upstream (it recreates the doc-rejected precheck-alone
-shape for keyed tail-swap). The single `w64` threshold ships for both key modes; the keyed
-lowcard-100k cell is **ACCEPTED (2026-07-16) as a bounded, measured single-cell exception**: it is
-one workload at one size, comparable to the measurement floor, and the price of the retained keyed
-tail-swap/1 %-swap wins (≥ 1.10x at 100k) and the ordered-input wins (keyed 4.6-15.6x). Reconsider
-only if a real consumer is dominated by keyed low-cardinality sorts near 100k elements.
+**SHIPPED 2026-07-16, REPLACED 2026-12-31.** All three refinements were in the merge sort which each program had, with
+the check of the boundary only from the second pass on. The runtime sorts now: [whole numbers](474-integers-sorted-by-the-runtime.md),
+[texts](476-texts-sorted-by-the-runtime.md), [floats and by keys](478-elements-sorted-by-keys.md). Only `sort_by(cmp)` keeps the
+merge sort, whose calls of the comparator are fixed and which never had these refinements.
 
 ### 4.2 SHIPPED / GOOD — vectorization parity with C
 

@@ -20324,6 +20324,12 @@ impl<'c, 'a> FnGen<'c, 'a> {
             Rvalue::Call(DirectCall::Runtime(RuntimeKey::Hash128), args) => {
                 return self.gen_hash(RuntimeKey::Hash128, args);
             }
+            Rvalue::Call(
+                DirectCall::Runtime(key @ (RuntimeKey::SortByFloat | RuntimeKey::SortByInt | RuntimeKey::SortByText)),
+                args,
+            ) => {
+                return self.gen_sort_by(*key, args);
+            }
             Rvalue::Call(DirectCall::Runtime(key), args) => {
                 let argv = args
                     .iter()
@@ -21946,6 +21952,27 @@ impl<'c, 'a> FnGen<'c, 'a> {
             .build_call(self.runtime(key), &[ptr.into(), len.into()], "hash")
             .map_err(|e| self.err(e))?;
         Ok(cs.try_as_basic_value().basic())
+    }
+
+    /// Hands the elements, their keys, the size of an element and how many there are to the runtime.
+    fn gen_sort_by(&mut self, key: RuntimeKey, args: &[Operand]) -> Result<Option<BasicValueEnum<'c>>, CodegenError> {
+        let [elements, keys] = args else {
+            return Err(self.err("a sort by keys takes elements and keys"));
+        };
+        let elem = match self.f.operand_ty(elements) {
+            Ty::DynArray(element) => align_sema::scalar_to_ty(element),
+            Ty::DynStructArray(id, _) => Ty::Struct(id),
+            other => return Err(self.err(format!("a sort by keys takes an array, got {other:?}"))),
+        };
+        let size = self.ctx.i64_type().const_int(self.target_data.get_abi_size(&self.llvm_type(elem)), false);
+        let (data, count) = self.split_str(elements)?;
+        let (keys, _) = self.split_str(keys)?;
+        let call = self
+            .builder
+            .build_call(self.runtime(key), &[data.into(), keys.into(), size.into(), count.into()], "")
+            .map_err(|e| self.err(e))?;
+        self.apply_native_call_attributes(key, call);
+        Ok(None)
     }
 
     /// Builtin `print`. Dispatches on [`align_sema::print_kind`] — the SAME single classification

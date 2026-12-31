@@ -165,17 +165,17 @@ fn mir_without_donation(dir: &std::path::Path, src: &str) -> String {
 #[test]
 fn identity_sort_key() {
     for (name, key, sites) in [
-        ("identity", "x", 2),
-        ("changed", "-x", 4),
-        ("effect", "print(x); x", 4),
-        ("capture", "x + bias", 4),
+        ("identity", "x", 1),
+        ("changed", "-x", 2),
+        ("effect", "print(x); x", 2),
+        ("capture", "x + bias", 2),
     ] {
         let src = format!(
             "pub fn f(xs: array<f64>, bias: f64) -> array<f64> = xs.sort_by_key(fn x {{ {key} }})\n"
         );
         let body = fn_f_body(&mir_of(name, &src));
         assert_eq!(body.matches("heap_alloc(").count(), sites, "{name}");
-        assert_eq!(body.contains("call program f$lambda"), sites == 4, "{name}");
+        assert_eq!(body.contains("call program f$lambda"), sites == 2, "{name}");
     }
 }
 
@@ -258,8 +258,8 @@ fn named_sort_reuse_in(stage: &std::path::Path) {
     let src = named_sort("ids := b.build(); view: slice<i64> := values; sorted := ids.sort_by_key(fn t { view[t] })");
     let enabled = fn_f_body(&mir_of("named_sort", &src));
     let disabled = mir_without_donation(stage, &src);
-    assert_eq!(enabled.matches("heap_alloc(").count(), 3);
-    assert_eq!(disabled.matches("heap_alloc(").count(), 4);
+    assert_eq!(enabled.matches("heap_alloc(").count(), 1);
+    assert_eq!(disabled.matches("heap_alloc(").count(), 2);
     // The result takes the array after loading the unrelated capture, before decoration.
     let (_, after_capture) = enabled.split_once("load _3").expect("key capture");
     let (_, after_move) = after_capture.split_once("drop_move_out _2 flag").expect("ids transfer");
@@ -272,14 +272,14 @@ fn named_sort_reuse_in(stage: &std::path::Path) {
         ));
         let enabled = fn_f_body(&mir_of("returned_key", &src));
         let disabled = mir_without_donation(stage, &src);
-        assert_eq!(enabled.matches("heap_alloc(").count(), 3);
-        assert_eq!(disabled.matches("heap_alloc(").count(), 4);
+        assert_eq!(enabled.matches("heap_alloc(").count(), 1);
+        assert_eq!(disabled.matches("heap_alloc(").count(), 2);
         assert_eq!(enabled.matches("drop_move_out _2 flag").count(), 1);
         assert!(!disabled.contains("drop_move_out _2 flag"));
         let (_, captured) = enabled.split_once("load _3").expect("key capture");
         let (_, moved) = captured.split_once("drop_move_out _2 flag").expect("ids transfer");
         assert!(moved.contains("call program f$lambda"));
-        // Integers are sorted by the runtime, everything else needs an array to merge into.
+        // The runtime sorts, but for a comparator, which needs an array to merge into.
         for (expr, scratch) in [("ids.sort()", 0), ("ids.sort_by(fn x, y { x < y })", 1)] {
             let src = returned_sort(&format!("ids := b.build(); {ret}{expr}"));
             let body = fn_f_body(&mir_of("returned_sort", &src));
@@ -300,7 +300,7 @@ fn named_sort_reuse_in(stage: &std::path::Path) {
     let disabled = mir_without_donation(stage, INDEX_SORT);
     for (body, moves) in [(&enabled, 1), (&disabled, 0)] {
         assert!(!body.contains("array_builder_"), "{body}");
-        assert_eq!(body.matches("heap_alloc(").count(), 5 - moves, "{body}");
+        assert_eq!(body.matches("heap_alloc(").count(), 3 - moves, "{body}");
         assert_eq!(body.matches("drop_move_out ").count(), moves, "{body}");
     }
 }
@@ -311,7 +311,7 @@ fn named_sort_exclusions() {
         ("read", "ids := b.build(); sorted := ids.sort(); print(ids[0])", 1),
         ("branch", "ids := b.build(); if values.len() < 3 { print(ids[1]) }; sorted := ids.sort()", 1),
         ("alias", "ids := b.build(); view: slice<i64> := ids; sorted := ids.sort(); print(view[0])", 1),
-        ("capture", "ids := b.build(); view: slice<i64> := ids; sorted := ids.sort_by_key(fn t { view[t] })", 4),
+        ("capture", "ids := b.build(); view: slice<i64> := ids; sorted := ids.sort_by_key(fn t { view[t] })", 2),
         ("cmp", "ids := b.build(); view: slice<i64> := ids; sorted := ids.sort_by(fn x, y { view[x] < view[y] })", 2),
         ("loop", "ids := b.build(); sorted := loop { if values.len() > 0 { result := ids.sort(); break result } }", 1),
         ("mutable", "mut ids := b.build(); sorted := ids.sort()", 1),

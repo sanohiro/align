@@ -4,7 +4,7 @@
 //! test binary (this is the only test here) — never in the shared `needle_plan_hoist` binary, whose
 //! other tests compile in parallel and would race on the env. The toggle is read at MIR lowering, so
 //! the two shapes are cache-distinct and `CacheContext::from_env` force-disables the object cache
-//! when it is set (mirroring `ALIGN_SORT_ADAPTIVE`).
+//! when it is set.
 
 mod common;
 use common::*;

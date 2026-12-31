@@ -15,8 +15,8 @@ crate-type = ["lib", "staticlib", "cdylib"]
 
 [features]
 # Off by default and zero-cost when off: gate allocation counters plus the requested-live-byte
-# measurement used by the `pkg.ws` resource owner. Also used by `bench/adaptive_sort` to prove the
-# short-size scratch matrix allocates only the materialize buffer(s). Not a runtime capability — a
+# measurement used by the `pkg.ws` resource owner. Also used by `bench/buffer_donate` to count
+# the allocations around each kernel. Not a runtime capability — a
 # measurement aid whose extra exports never enter the compiler registry.
 alloc-count = []
 # Measurement aid for `bench/par_map`: expose a caller-only switch so the threshold probe can

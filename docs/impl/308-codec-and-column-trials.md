@@ -70,7 +70,7 @@ Apple M1, Rust 1.96.1. These observations compare release builds with
   permutation, benefited on random strings. A 16-byte cached prefix
   doubled each 16-byte view in both working buffers and gave no consistent
   benefit on long common prefixes. Also relinked the generated
-  `bench/adaptive_sort/kernel.align` string sort with two scratch
+  string sort of a probe (removed with [plan 478](478-elements-sorted-by-keys.md)) with two scratch
   comparators that read four or eight initial bytes directly and compare
   the suffix on a tie. Across 63 rotated samples of 16,384 rows, long
   random strings took about 30% less time, but repeated six-byte labels

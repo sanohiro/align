@@ -102,7 +102,7 @@ for stable sorted results. An inconsistent terminating comparator still preserve
 element. Comparator-only captures are not retained by the result; borrowed source text is.
 Comparisons follow the fixed insertion/merge procedure in [plan208](../impl/208-comparator-sorting.md),
 with no calls on empty/singleton input and no adaptive probes. For `sort_by`, merge scratch
-is allocated only above 32 elements, after insertion, even with `ALIGN_SORT_ADAPTIVE=off`.
+is allocated only above 32 elements, after insertion.
 
 > **Cost:** All three sorts are stable under their ordering contract, have O(n log n) worst-case time, and materialize an owned result. Additional working storage is O(n) in the worst case. `sort_by_key` evaluates its key function exactly once per element, in input order. For `sort_by`, O(n log n) bounds comparison count; callback work is additional. Its observable call procedure is fixed; direct/key internal strategy may change while preserving their guarantees.
 

@@ -70,16 +70,15 @@ const UNIT_PHASE_TAG: u8 = 3;
 
 /// The process-global compiler toggles folded into every unit key, in this exact order.
 ///
-/// They change what the frontend lowers (`ALIGN_CONST_POOL` in sema; the other three in MIR
+/// They change what the frontend lowers (`ALIGN_CONST_POOL` in sema; the other two in MIR
 /// lowering) and the measurement suites flip them with `set_var` inside one process, so they are
 /// genuine key material. [`crate::cache::CacheContext::from_env`] additionally forces the whole
 /// cache off while any is set, which means two addressable entries can never actually disagree
 /// here — they are keyed anyway so that relaxing that guard later cannot silently unkey them.
-pub const KEYED_ENV_TOGGLES: [&str; 4] = [
+pub const KEYED_ENV_TOGGLES: [&str; 3] = [
     "ALIGN_CONST_POOL",
     "ALIGN_NEEDLE_HOIST",
     "ALIGN_BUFFER_DONATE",
-    "ALIGN_SORT_ADAPTIVE",
 ];
 
 // ---- key ------------------------------------------------------------------------------------
@@ -152,7 +151,7 @@ pub struct UnitKey {
     pub compiler_fingerprint: Hash128,
     /// K3 the interface-codec schema (`align_interface::FORMAT_VERSION`).
     pub frontend_schema: u32,
-    /// K4 the four keyed toggles, in [`KEYED_ENV_TOGGLES`] order.
+    /// K4 the keyed toggles, in [`KEYED_ENV_TOGGLES`] order.
     pub env_toggles: Vec<EnvToggle>,
     /// K5 the resolved target triple. MIR lowering is target-independent today; this is kept for
     /// the same reason `PrelinkKey` keeps it — a future target-dependent layout decision must not
@@ -812,7 +811,6 @@ mod tests {
                 EnvToggle::Absent,
                 EnvToggle::Present("off".to_string()),
                 EnvToggle::Absent,
-                EnvToggle::Absent,
             ],
             target_triple: "x86_64-unknown-linux-gnu".to_string(),
             object_format: 0,
@@ -882,11 +880,10 @@ mod tests {
         "01000000",                         // key_format_version = 1
         "01000000000000000200000000000000", // compiler_fingerprint = Hash128 { lo: 1, hi: 2 }
         "15000000", // frontend_schema = align_interface::FORMAT_VERSION = 21
-        "04000000",                         // env_toggles: exactly 4
+        "03000000",                         // env_toggles: exactly 3
         "10000000414c49474e5f434f4e53545f504f4f4c", "00",             // ALIGN_CONST_POOL   Absent
         "12000000414c49474e5f4e4545444c455f484f495354", "01", "030000006f6666", // ..NEEDLE_HOIST Present("off")
         "13000000414c49474e5f4255464645525f444f4e415445", "00",       // ALIGN_BUFFER_DONATE Absent
-        "13000000414c49474e5f534f52545f414441505449564500",           // ALIGN_SORT_ADAPTIVE Absent
         "180000007838365f36342d756e6b6e6f776e2d6c696e75782d676e75",   // target_triple
         "00",                               // object_format = 0 (ELF)
         "06000000706b672e6462",             // unit = "pkg.db"
@@ -919,7 +916,6 @@ mod tests {
             env_toggles: vec![
                 EnvToggle::Absent,
                 EnvToggle::Present("off".to_string()),
-                EnvToggle::Absent,
                 EnvToggle::Absent,
             ],
             target_triple: "x86_64-unknown-linux-gnu".to_string(),
@@ -1014,11 +1010,10 @@ mod tests {
         assert_eq!(key.key_format_version, 1);
         assert_eq!(key.compiler_fingerprint, Hash128 { lo: 1, hi: 2 });
         assert_eq!(key.frontend_schema, align_interface::FORMAT_VERSION);
-        assert_eq!(key.env_toggles.len(), 4);
+        assert_eq!(key.env_toggles.len(), 3);
         assert_eq!(key.env_toggles[0], EnvToggle::Absent);
         assert_eq!(key.env_toggles[1], EnvToggle::Present("off".to_string()));
         assert_eq!(key.env_toggles[2], EnvToggle::Absent);
-        assert_eq!(key.env_toggles[3], EnvToggle::Absent);
         assert_eq!(key.target_triple, "x86_64-unknown-linux-gnu");
         assert_eq!(key.object_format, 0);
         assert_eq!(key.unit, "pkg.db");
@@ -1278,7 +1273,7 @@ mod tests {
         let key = sample_key();
         let bytes = serialize_manifest(&key, &sample_entry());
         // A different count or a renamed toggle is a foreign/damaged manifest, never a shorter valid
-        // one: the four toggles are a fixed-shape record, not an open list.
+        // one: the toggles are a fixed-shape record, not an open list.
         let mut short = key.clone();
         short.env_toggles.pop();
         let mut w = Writer::new();
