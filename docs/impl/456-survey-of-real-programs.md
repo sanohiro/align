@@ -57,8 +57,9 @@ two thirds of the time are the linker of the system, which runs again.
 
 Measured again after every five trials.
 
-| Date | Trials since | What changed |
+| Date | Plans | `c455` and the new version in turn |
 | --- | --- | --- |
+| 2026-12-31 | 457 to 461 | `--index` 4,650 to 3,017 ms (-35 %). Tokenizing, text of tokens, sampler and selection of tests within 2 %. The server within 3 %, its spread. align-llm from nothing 11.4 to 8.7 s (-23 %), with 661 to 576 MB; align-pipeline 4.1 to 3.6 s (-12 %), with 439 to 376 MB, both without the link, which the older compiler refuses once the source of the runtime has changed |
 
 ## Candidates in order
 
