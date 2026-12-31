@@ -870,7 +870,8 @@ against One way, Nothing hidden, predictable performance, and inferred regions:
 6. **RESOLVED 2026-07-17 — repeated dynamic search needs no visible compiled Pattern.**
    Loop-invariant memmem Finder hoisting with no language change (§6.6, `StageKind::WhereStrContains`)
    captures the common `xs.where(fn s { s.contains(NEEDLE) }).…` case and reproduced the short-input
-   win through the real pipeline. No public `Pattern` type was added; it would be justified only if a
+   win through the real pipeline. (Gone since [plan 488](488-search-without-preparation.md): no search
+   prepares anything, so there is nothing to hoist or to compile.) No public `Pattern` type was added; it would be justified only if a
    real dynamic consumer surfaced that the compiler cannot safely recognize.
 7. **Resolve existing clone text drift.** Some prose suggests arena-local clone allocation, while
    implementation and escape examples require `str.clone()` to be heap-owned and returnable. Decide

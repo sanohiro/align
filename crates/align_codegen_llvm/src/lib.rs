@@ -8178,7 +8178,7 @@ enum SlotZeroShape {
 fn slot_zero_shape(ty: Ty, tagged_needs_drop: bool) -> SlotZeroShape {
     if align_sema::is_move_handle(ty)
         // Move values that are also a single pointer but deliberately not handles: they have
-        // non-pointer drops (`builder_free` / boxed searcher / the resource drop thunk).
+        // non-pointer drops (`builder_free` / the resource drop thunk).
         || ty.is_array_builder()
         || matches!(ty, Ty::Builder | Ty::Resource(_))
     {

@@ -204,33 +204,85 @@ unsafe fn same(a: *const u8, b: *const u8, size: usize) -> bool {
     }
 }
 
+/// Whether the bytes of a needle at its begin and at `gap` are the same. A blank before and after a word is found at each
+/// place of an indentation.
+///
+/// # Safety
+/// The needle has more than `gap` bytes, which can be read.
+#[inline(always)]
+unsafe fn alike(needle: *const u8, gap: usize) -> bool {
+    // The searches load both bytes right into vectors. Without `volatile` LLVM would take them there from the registers
+    // which this comparison needs, which is later, for each needle and not only for one which comes here.
+    unsafe { needle.read_volatile() == needle.add(gap).read_volatile() }
+}
+
+/// The last byte of a needle up to `gap` which is not the same as the first, or `gap` if there is none.
+///
+/// # Safety
+/// As there.
+#[inline(never)]
+unsafe fn other_byte(needle: *const u8, gap: usize) -> usize {
+    (1..gap).rev().find(|&at| unsafe { !alike(needle, at) }).unwrap_or(gap)
+}
+
+/// The places in a text of 17 to 64 bytes which have two bytes of a needle: marks, and the place of each.
+///
+/// # Safety
+/// Both can be read. The needle has more than `gap` bytes, and the text at least 16 more.
+#[inline(always)]
+unsafe fn places(text: *const u8, len: usize, needle: *const u8, gap: usize) -> (u64, impl Fn(usize) -> usize) {
+    // The last block of places ends with the text, and may repeat some of the one before.
+    let end = len - 16 - gap;
+    // SAFETY: behind each place of a block there is the byte `gap` later.
+    let found = unsafe {
+        let (one, two) = (block::of(*needle), block::of(*needle.add(gap)));
+        [0, end.min(16), end.min(32), end].map(|from| block::pairs(text.add(from), gap, one, two))
+    };
+    (block::marks(found), move |mark| (mark & !15).min(end) + mark % 16)
+}
+
 /// The first place of a needle in a text of up to 64 bytes.
 ///
 /// # Safety
 /// Both can be read, and the needle is neither empty nor longer than the text.
 #[inline(always)]
 pub(super) unsafe fn find(text: *const u8, len: usize, needle: *const u8, size: usize) -> Option<usize> {
-    // SAFETY: every place below has room for the needle, and each block of places for the byte `gap` behind them.
+    /// The same with another byte than the one at `gap`. As a call which nearly no needle needs, it costs the others
+    /// neither registers nor a frame.
+    #[inline(never)]
+    unsafe fn with_other_byte(text: *const u8, len: usize, needle: *const u8, size: usize, gap: usize) -> Option<usize> {
+        unsafe {
+            let (marks, place) = places(text, len, needle, other_byte(needle, gap));
+            first(marks, place, |at| at + size <= len && same(text.add(at), needle, size))
+        }
+    }
+    // SAFETY: only a place which has room for the needle is compared.
     unsafe {
         if len <= 16 {
             let marks = block::short(text, len, size - 1, block::of(*needle), block::of(*needle.add(size - 1)));
             let marks = marks & ALL_MARKS >> (64 - MARK_BITS * (len - size + 1));
             return first(marks, |mark| mark / MARK_BITS, |at| size <= 2 || same(text.add(at), needle, size));
         }
-        // The last block of places ends with the text, and may repeat some of the one before.
         let gap = (size - 1).min(len - 16);
-        let end = len - 16 - gap;
-        let (one, two) = (block::of(*needle), block::of(*needle.add(gap)));
-        let found = [0, end.min(16), end.min(32), end].map(|from| block::pairs(text.add(from), gap, one, two));
-        let place = |mark: usize| (mark & !15).min(end) + mark % 16;
-        first(block::marks(found), place, |at| size <= 2 || at + size <= len && same(text.add(at), needle, size))
+        let (mut marks, place) = places(text, len, needle, gap);
+        while marks != 0 {
+            let at = place(marks.trailing_zeros() as usize);
+            if size <= 2 || at + size <= len && same(text.add(at), needle, size) {
+                return Some(at);
+            }
+            if alike(needle, gap) {
+                return with_other_byte(text, len, needle, size, gap);
+            }
+            marks &= marks - 1;
+        }
+        None
     }
 }
 
 /// The same for a text of more than 64 bytes. The first bytes of a needle cost nothing to pick, and most needles are not
-/// where these are often. If they are, the two bytes which texts have least are looked for. If that does not help either,
-/// `far` searches from a place on, and says how far behind that the needle is. A longer needle gets no more comparisons
-/// in a longer text, so their work never grows with both.
+/// where these are often. If they are, and the rest of the text is worth it, the two bytes which texts have least are
+/// looked for. If that does not help either, `far` searches from a place on, and says how far behind that the needle is.
+/// A longer needle gets no more comparisons in a longer text, so their work never grows with both.
 ///
 /// # Safety
 /// As there. The needle has two bytes or more.
@@ -245,12 +297,12 @@ pub(super) unsafe fn find_long(
     /// The searcher of `memchr` takes about a thousand cycles to prepare. It has 32 bytes in a vector on x86-64.
     const FAR: Option<usize> = if cfg!(target_arch = "x86_64") { Some(8192) } else { None };
     // SAFETY: each block of places has room for the byte which is `b` behind, and a place is only compared if the needle
-    // has room.
+    // has room. `b` grows only where more than 256 bytes are left.
     unsafe {
         let far = |at: usize| far(at).map(|behind| at + behind);
         let (mut a, mut b, mut picked) = (0, (size - 1).min(len - 64), size == 2);
         let (mut at, mut wrong) = (0, 0);
-        loop {
+        'pair: loop {
             let end = len - 64 - b;
             let (one, two) = (block::of(*needle.add(a)), block::of(*needle.add(b)));
             loop {
@@ -267,14 +319,18 @@ pub(super) unsafe fn find_long(
                         }
                         marks &= marks - 1;
                         wrong += 1;
+                        if wrong == 1 && alike(needle, b) {
+                            b = other_byte(needle, b);
+                            continue 'pair;
+                        }
+                        if wrong >= 4 && !picked && len - at > 256 {
+                            picked = true;
+                            (a, b) = rare_bytes(core::slice::from_raw_parts(needle, size.min(16)));
+                            continue 'pair;
+                        }
                     }
                     if wrong > 64 + if size <= 64 { at / 128 } else { 0 } {
                         return far(at);
-                    }
-                    if wrong >= 4 && !picked && len - at > 256 {
-                        picked = true;
-                        (a, b) = rare_bytes(core::slice::from_raw_parts(needle, size.min(16)));
-                        break;
                     }
                 }
                 if at >= end {

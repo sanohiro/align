@@ -11,13 +11,14 @@ Now one look at 64 places decides, for each length up to 64 bytes and each needl
 
 1. Two bytes of the needle are looked for, its first and one `gap` behind it. A place counts if both are there. Four blocks of sixteen places
    overlap as the length wants, so the length is in their addresses and not in a branch. `gap` is the last byte of the needle, or as far as the
-   text has room for it.
+   text has room for it. If a place is wrong and both bytes are the same, as in `" = "`, the last byte which is another one takes the place of the
+   second: a blank before and after a word is at every place of an indentation.
 2. A needle of one or two bytes is found with that. A longer one is compared at the places which are left, in order.
 3. A text of 1 to 16 bytes is read with two loads of sixteen bytes at addresses which are multiples of sixteen. Both have a byte of the text, so no
    load touches a page, or a granule of tagged memory, without one. Rust knows no such load, so it stands in `asm!`. The bytes which are not of the
    text are moved away or masked.
-4. A longer text is searched in the same way, 64 places in each step. After four places which only looked right, the two bytes which texts have least
-   are looked for instead: `Pair` of `memchr` picks them among the first sixteen, for 85 cycles. After 64 wrong places, and one more for each 128
+4. A longer text is searched in the same way, 64 places in each step. After four places which only looked right, if more than 256 bytes are left, the two
+   bytes which texts have least are looked for instead: `Pair` of `memchr` picks them among the first sixteen, for 85 cycles. After 64 wrong places, and one more for each 128
    bytes, `memchr::memmem` takes the rest, so the work never grows with the product of the lengths. On x86-64, where it has vectors of 32 bytes, it
    takes the rest from 8,192 bytes on.
 5. Nothing is prepared. `WhereStrContains`, `StrFinder`, `StrFinderNew`, `StrFinderFind`, the entries `align_rt_str_finder_*` and the switch
@@ -85,3 +86,17 @@ Apple M1, cycles for one text, mean over three to nine needles of 1 to 77 bytes,
 ## Left
 
 `split` with separators of more than one byte and the search for one of several texts still use `memchr::memmem` for each.
+
+## Review
+
+One independent reader compared six million searches at the edges of pages and 3.7 million short ones with a plain scan, on both architectures,
+and 400 calls of the entries with those before. All agreed. The tests pass again on both after the corrections.
+
+| Finding | Correction |
+| --- | --- |
+| A needle whose first and last byte are the same took up to 14 times as long as before in a text with a run of that byte. `" = "`, `" as "`, `" && "` and `"    pub "` in lines of source text: 68 cycles before this plan, 103 with it | The second half of rule 1, now 48. In 65 to 128 bytes 78, 181, now 58; in 257 to 1,024 bytes 150, 268, 135. The other needles take 0 to 2 cycles more |
+| The two rare bytes were chosen only after all places of the block, not after four, and not in the last 256 bytes | They are chosen at the fourth. Rule 4 says the rest |
+| Documents 10, 13 and 17 and two comments named what is gone; a comment miscounted the exports | Corrected |
+
+To compare both bytes before the search costs each short text 2 to 4 cycles, and so does a second search in the same function, which then needs more
+registers. So they are compared at the first wrong place, and the second search is a function of its own.

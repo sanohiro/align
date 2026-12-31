@@ -693,7 +693,7 @@ K1  key-format version                     UNIT_KEY_FORMAT_VERSION
 K2  compiler fingerprint                   cache::compiler_build_id(); an enabled CacheContext
                                            guarantees it is a REAL identity, never a guessed one
 K3  frontend schema                        align_interface::FORMAT_VERSION
-K4  the three ALIGN_* toggles              fixed order, Absent | Present(value)
+K4  the two ALIGN_* toggles                fixed order, Absent | Present(value)
 K5  target triple + object format          defensive for the shipped target-independent MIR;
                                            an active safety partition for Request 9 target-bound
                                            interface descriptors once that plan ships

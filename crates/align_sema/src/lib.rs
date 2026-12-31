@@ -75947,7 +75947,6 @@ fn ty_name(ty: Ty) -> String {
         Ty::Resource(id) => format!("resource#{id}"),
         Ty::ResourceRef(id) => format!("resource_ref<resource#{id}>"),
         Ty::Builder => "builder".to_string(),
-        // Compiler-internal (no surface syntax); named only for diagnostics/debug completeness.
         // The surface type names (`fn f(w: writer)`), so diagnostics match what the user writes.
         Ty::Writer => "writer".to_string(),
         Ty::Logger => "log.logger".to_string(),
