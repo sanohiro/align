@@ -329,6 +329,40 @@ fn a_unit_reads_what_it_names_and_nothing_else() {
     }
 }
 
+/// Names which reach an item in another way than `module.item` in the source.
+#[test]
+fn a_unit_reads_what_it_reaches_without_a_plain_path() {
+    let _serial = serial();
+    let c = "module lib\nextern \"C\" { fn abs(x: i32) -> i32 }\npub fn wrap(x: i32) -> i32 { return unsafe { abs(x) } }\n\
+             pub fn other(x: i32) -> i32 = x + 1\npub fn through<T>(x: T, y: i32) -> i32 { return unsafe { abs(y) } }\n";
+    let call = "import lib\nfn main() {\n  y: i32 := 0 - 5\n  print(lib.other(1))\n  print(unsafe { abs(y) })\n}\n";
+    let generic = "import lib\nfn main() {\n  y: i32 := 0 - 5\n  print(lib.through(true, y))\n}\n";
+    let behind = "import mid\nfn main() {\n  y: i32 := 0 - 5\n  print(mid.id(unsafe { abs(y) }))\n}\n";
+    let mid = "module mid\nimport lib\npub fn id(x: i32) -> i32 = x\npub fn more(x: i32) -> i32 = lib.other(x)\n";
+    let declares = "import lib\nextern \"C\" { fn abs(x: i64) -> i64 }\nfn main() {\n  print(lib.other(1))\n}\n";
+    let defines = "import lib\nfn abs(x: i64) -> i64 = x\nfn main() {\n  print(lib.other(1))\n}\n";
+    let escape = "import lib\nfn main() {\n  y: i32 := 1\n  print(template \"{lib.\\nother(y)}\")\n}\n";
+    let one = "module a.util\npub Pair { x: i64 }\npub fn make() -> Pair = Pair { x: 1 }\n";
+    let two = "module b.util\npub Pair { x: bool }\npub fn flag() -> Pair = Pair { x: true }\n";
+    let segments = "import a.util\nimport b.util\nfn main() {\n  p := a.util.make()\n  q := b.util.flag()\n  print(p.x)\n  print(q.x)\n}\n";
+    for (name, files, error) in [
+        ("call", vec![("lib.align", c), ("main.align", call)], None),
+        ("generic", vec![("lib.align", c), ("main.align", generic)], None),
+        ("behind", vec![("lib.align", c), ("mid.align", mid), ("main.align", behind)], None),
+        ("declares", vec![("lib.align", c), ("main.align", declares)], Some("re-declared with a different signature")),
+        ("defines", vec![("lib.align", c), ("main.align", defines)], Some("conflicts with a function of the same name")),
+        ("escape", vec![("lib.align", c), ("main.align", escape)], None),
+        ("segments", vec![("a/util.align", one), ("b/util.align", two), ("main.align", segments)], None),
+    ] {
+        let proj = Proj::new(name, &files);
+        let (_, text) = proj.build_dirty(UnitReuse::Allowed);
+        match error {
+            None => assert!(!text.contains("error"), "{name}:\n{text}"),
+            Some(error) => assert!(text.contains(error), "{name}:\n{text}"),
+        }
+    }
+}
+
 // ---- P2: the key is content-only -------------------------------------------------------------
 
 #[test]
@@ -1651,18 +1685,17 @@ fn a_closure_member_moving_within_the_loaded_set_misses_its_dependents() {
     let _serial = serial();
     // The discriminating shape for `closure_digest`. `main` imports `m1` and `m2`; `m1` imports
     // `leaf`, so all four modules are loaded either way and `main`'s dependency LIST is byte-equal
-    // before and after. What changes is that `m2` gains an import of `leaf` without touching its own
-    // public surface — so `m2`'s interface_hash is unchanged, its position in `main`'s DFS order is
-    // unchanged, and only the rendering of `m2` (which carries its import lines) differs. Without
-    // `closure_digest` in the key, `main` would be served an entry checked against a DIFFERENT
-    // interface source.
+    // before and after. What changes is that `m2` gains an import of `leaf`, whose name stands in
+    // what `main` reads of `m2`. No item of `m2` changes, so its interface_hash is unchanged, and
+    // only the rendering of `m2` (which carries its import lines) differs. Without `closure_digest`
+    // in the key, `main` would be served an entry checked against a DIFFERENT interface source.
     let proj = Proj::new(
         "closure-member-moves",
         &[
             ("leaf.align", "module leaf\n\npub fn one() -> i64 = 1\n"),
             ("m1.align", "module m1\n\nimport leaf\n\npub fn a() -> i64 = leaf.one()\n"),
-            ("m2.align", "module m2\n\npub fn b() -> i64 = 2\n"),
-            ("main.align", "import m1\nimport m2\n\nfn main() {\n    print(m1.a() + m2.b())\n}\n"),
+            ("m2.align", "module m2\n\npub fn b<T>(x: T) -> i64 = \"leaf\".len()\n"),
+            ("main.align", "import m1\nimport m2\n\nfn main() {\n    print(m1.a() + m2.b(true))\n}\n"),
         ],
     );
     let cold = proj.build(UnitReuse::Allowed);
@@ -1678,7 +1711,7 @@ fn a_closure_member_moving_within_the_loaded_set_misses_its_dependents() {
     let cold_m2 = cold.units.iter().find(|u| u.unit == "m2").expect("m2").summary.interface_hash;
 
     // `m2` gains an import; its public surface does not move.
-    proj.write("m2.align", "module m2\n\nimport leaf\n\npub fn b() -> i64 = 2\n");
+    proj.write("m2.align", "module m2\n\nimport leaf\n\npub fn b<T>(x: T) -> i64 = \"leaf\".len()\n");
     let warm = proj.build(UnitReuse::Allowed);
     let warm_m2 = warm.units.iter().find(|u| u.unit == "m2").expect("m2").summary.interface_hash;
 

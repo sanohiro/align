@@ -2,6 +2,8 @@
 //! source, and what these name in turn. The check of a unit is a function of its own source and of
 //! this part, so the identity of the part is the identity of the interfaces for the unit.
 
+use std::collections::BTreeSet;
+
 use align_hash::{HashMap, HashSet};
 use align_interface::{Hash128, InterfaceSummary};
 
@@ -14,12 +16,12 @@ pub(super) struct Interfaces {
     places: HashMap<String, usize>,
     /// By the last segment of the path, which stands in every reference to a module.
     by_last: HashMap<String, Vec<usize>>,
+    /// The items which declare a C function. It is called without a path, from any module.
+    foreign: HashMap<String, Vec<(usize, usize)>>,
 }
 
 struct Module {
     path: String,
-    /// The modules which it imports, also the indirect ones, in the order of the walk.
-    closure: Vec<usize>,
     items: Vec<Item>,
     by_name: HashMap<String, usize>,
 }
@@ -29,13 +31,15 @@ struct Item {
     hash: Hash128,
     /// Module and item.
     uses: Vec<(usize, usize)>,
+    /// The modules whose names stand in it.
+    modules: Vec<usize>,
 }
 
 /// The part of one interface which a unit reads.
 pub(super) struct Used {
     pub module: String,
     names: HashSet<String>,
-    /// The modules which this part can refer to and which the unit reads something of.
+    /// The modules which this part names, sorted.
     imports: Vec<String>,
     pub key: unit_cache::DepState,
 }
@@ -66,24 +70,29 @@ impl Interfaces {
         let place = self.modules.len();
         let path = summary.unit.clone();
         let offers = align_interface::offers(summary);
-        let module = Module {
-            closure: self.places_of(closure),
+        let mut scope: HashSet<usize> = self.places_of(closure).into_iter().collect();
+        self.by_last.entry(last_segment(&path).to_owned()).or_default().push(place);
+        self.places.insert(path.clone(), place);
+        for (item, offer) in offers.iter().enumerate() {
+            for name in &offer.foreign {
+                self.foreign.entry((*name).to_owned()).or_default().push((place, item));
+            }
+        }
+        self.modules.push(Module {
+            path,
             by_name: offers.iter().enumerate().map(|(item, offer)| (offer.name.to_owned(), item)).collect(),
             items: Vec::new(),
-            path: path.clone(),
-        };
-        self.by_last.entry(last_segment(&path).to_owned()).or_default().push(place);
-        self.places.insert(path, place);
-        self.modules.push(module);
-        let scope: HashSet<usize> = self.modules[place].closure.iter().copied().collect();
+        });
+        scope.insert(place);
         let items = offers
             .iter()
             .map(|offer| {
-                let mut uses = self.named_by(&offer.names, &scope);
+                let modules = self.modules_named_by(&offer.names, &scope);
+                let mut uses = self.named_by(&offer.names, &modules, &scope);
                 // Its own module needs no path.
                 let own = &self.modules[place].by_name;
                 uses.extend(offer.names.iter().filter_map(|name| Some((place, *own.get(*name)?))));
-                Item { name: offer.name.to_owned(), hash: offer.hash, uses }
+                Item { name: offer.name.to_owned(), hash: offer.hash, uses, modules }
             })
             .collect();
         self.modules[place].items = items;
@@ -96,23 +105,25 @@ impl Interfaces {
         let closure = self.places_of(closure);
         let scope: HashSet<usize> = closure.iter().copied().collect();
         let names: HashSet<&str> = align_interface::identifiers(source).collect();
-        let mut used: HashMap<usize, std::collections::BTreeSet<usize>> = HashMap::default();
-        for module in self.places_of(imports) {
+        let mut used: HashMap<usize, BTreeSet<usize>> = HashMap::default();
+        let named = self.modules_named_by(&names, &scope);
+        let mut work = self.named_by(&names, &named, &scope);
+        for module in self.places_of(imports).into_iter().chain(named) {
             used.entry(module).or_default();
         }
-        let mut work = self.named_by(&names, &scope);
         for &module in &closure {
-            let path = &self.modules[module].path;
-            if is_read_whole(path) || names.contains(last_segment(path)) {
+            if is_read_whole(&self.modules[module].path) {
                 used.entry(module).or_default();
-            }
-            if is_read_whole(path) {
                 work.extend((0..self.modules[module].items.len()).map(|item| (module, item)));
             }
         }
         while let Some((module, item)) = work.pop() {
             if used.entry(module).or_default().insert(item) {
-                work.extend(&self.modules[module].items[item].uses);
+                let item = &self.modules[module].items[item];
+                work.extend(&item.uses);
+                for &module in &item.modules {
+                    used.entry(module).or_default();
+                }
             }
         }
         closure
@@ -120,12 +131,13 @@ impl Interfaces {
             .filter_map(|place| {
                 let module = &self.modules[*place];
                 let items = used.get(place)?;
-                let imports: Vec<String> = module
-                    .closure
+                let imports: BTreeSet<&str> = items
                     .iter()
-                    .filter(|import| used.contains_key(import))
-                    .map(|import| self.modules[*import].path.clone())
+                    .flat_map(|item| &module.items[*item].modules)
+                    .filter(|import| *import != place)
+                    .map(|import| self.modules[*import].path.as_str())
                     .collect();
+                let imports: Vec<String> = imports.into_iter().map(str::to_owned).collect();
                 let mut hashes = Vec::with_capacity(16 * items.len());
                 for item in items {
                     let hash = module.items[*item].hash;
@@ -145,12 +157,18 @@ impl Interfaces {
             .collect()
     }
 
-    /// The items in `scope` which a text with these identifiers can name with a path.
-    fn named_by(&self, names: &HashSet<&str>, scope: &HashSet<usize>) -> Vec<(usize, usize)> {
-        let modules = names.iter().filter_map(|name| self.by_last.get(*name)).flatten().filter(|place| scope.contains(place));
-        modules
-            .flat_map(|&place| names.iter().filter_map(move |name| Some((place, *self.modules[place].by_name.get(*name)?))))
-            .collect()
+    /// The modules in `scope` which a text with these identifiers can name.
+    fn modules_named_by(&self, names: &HashSet<&str>, scope: &HashSet<usize>) -> Vec<usize> {
+        names.iter().filter_map(|name| self.by_last.get(*name)).flatten().copied().filter(|place| scope.contains(place)).collect()
+    }
+
+    /// The items in `scope` which such a text can name: with a path to one of `modules`, or a C function.
+    fn named_by(&self, names: &HashSet<&str>, modules: &[usize], scope: &HashSet<usize>) -> Vec<(usize, usize)> {
+        let with_path = modules
+            .iter()
+            .flat_map(|&place| names.iter().filter_map(move |name| Some((place, *self.modules[place].by_name.get(*name)?))));
+        let foreign = names.iter().filter_map(|name| self.foreign.get(*name)).flatten().copied();
+        with_path.chain(foreign.filter(|(place, _)| scope.contains(place))).collect()
     }
 
     /// A module without an interface, because it has an error, has no place.

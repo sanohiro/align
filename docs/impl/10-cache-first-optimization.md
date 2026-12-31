@@ -785,8 +785,8 @@ at all.
 
 The disk lookup precedes the memo on every fresh walk. Only validation of
 a referenced diagnostic origin needs a rendering on the hit path. It uses
-the named dependency's own closure and no parser. A later actual check
-parses this text once. A memo hit still PUBLISHES when the disk stage
+the part which the unit reads and no parser. A later actual check of the unit
+renders and parses its parts. A memo hit still PUBLISHES when the disk stage
 missed — the memo answers "this process already computed this unit", which says nothing about
 whether the persistent store has it (the earlier computation may have been a reuse-forbidden walk,
 or against a different root).

@@ -467,6 +467,11 @@ fn total(rows: slice<P>) -> i64 {
 - `fs_read_tests::fifo_readers_complete_after_one_writer_closes` fails about once in 25
   runs on macOS. `c_layout_raw_fields::fixed_numeric_fields_cross_c_storage_and_values`
   can pass its deadline when the machine is busy.
+- A module may call a C function which only another module declares, and `alignc check` takes that.
+  `alignc build` takes it only if the declaring body is one for the inliner, because an interface
+  holds no other declarations: otherwise it says "undefined function". In the same way it does not
+  see that two modules declare one C function differently. Either the declarations belong in the
+  interface, or a call needs a declaration in its own module.
 - `cargo doc` with `-D warnings --document-private-items` has errors for links to
   private items.
 
