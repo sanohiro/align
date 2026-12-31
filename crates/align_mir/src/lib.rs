@@ -30,6 +30,7 @@ mod counted_builder;
 mod early_exit;
 mod higher_order_choice;
 mod imports;
+mod lanes;
 pub mod regex_loop;
 mod text_batch;
 #[macro_use]
@@ -16342,10 +16343,29 @@ fn lower_array_reduce(
     };
     let straight = computed::is_straight(&b.ctx.unobserved_callables, stages, terminal, folds);
     let stop = early_exit::stop(b, stages, &reducer);
+    // Every callable has a result for a rejected element too, and nobody can tell that it was called.
+    let in_blocks = stop.is_some_and(|stop| stop != early_exit::Stop::Elements);
+    let masked = in_blocks || straight && computed::is_masked(&b.ctx.unobserved_callables, stages, terminal);
+    let source_elem = element_ty(source.ty, source.ty);
+    let rejects = stages.iter().any(|stage| !matches!(stage.kind, hir::StageKind::Map { .. } | hir::StageKind::Project { .. }));
+    let lane = if straight && (masked || !rejects) {
+        lanes::lane(&b.ctx.unobserved_callables, source.ty, stages, &reducer, rejects, acc_ty)
+    } else {
+        None
+    };
     let Some(reducer) = prepare_reducer(b, reducer, straight) else {
         return Operand::Const(Const::Unit);
     };
 
+    // With lanes, `acc` holds what was added up since `total` was.
+    let total = lane.map(|_| {
+        let total = b.new_slot(acc_ty);
+        b.push(Stmt::Store(total, init.clone()));
+        total
+    });
+    let wide = acc_ty;
+    let acc_ty = lane.unwrap_or(acc_ty);
+    let init = if lane.is_some() { zero_of(acc_ty) } else { init };
     let acc = b.new_slot(acc_ty);
     b.push(Stmt::Store(acc, init.clone()));
     let iv = b.new_slot(i64_ty());
@@ -16382,9 +16402,6 @@ fn lower_array_reduce(
     if seen_where && matches!(&reducer, Reducer::Fold { .. } | Reducer::AnyAll { .. }) {
         guard_rejected = true;
     }
-    // Every callable has a result for a rejected element too, and nobody can tell that it was called.
-    let in_blocks = stop.is_some_and(|stop| stop != early_exit::Stop::Elements);
-    let masked = in_blocks || straight && computed::is_masked(&b.ctx.unobserved_callables, stages, terminal);
     if masked {
         guard_rejected = false;
     }
@@ -16393,17 +16410,43 @@ fn lower_array_reduce(
     // over the blocks, for each length of a block, and for what is shorter than all. The last block of little
     // work ends with the input and may begin inside the one before it, since nobody can tell that a predicate
     // was called again. Other work goes on in the next smaller blocks.
+    //
+    // With lanes there is one length of a block, and what is shorter fits into them too.
     let again = stop == Some(early_exit::Stop::Again);
-    let source_elem = element_ty(source.ty, source.ty);
     let known = if let Operand::Const(Const::Int(n, _)) = bound { Some(n) } else { None };
     let mut blocks = Vec::new();
     if in_blocks {
-        blocks.extend(early_exit::blocks(source_elem, stages).iter().filter(|block| known.is_none_or(|n| n >= **block as i128)));
+        blocks.extend(early_exit::blocks(source_elem, stages));
+    } else if lane.is_some() {
+        blocks.push(lanes::BLOCK);
     }
-    let compute = |b: &mut Builder, op, x: &Operand, y: &Operand| {
-        let result = b.fresh_value(if matches!(op, BinOp::Add | BinOp::Sub) { i64_ty() } else { Ty::Bool });
+    blocks.retain(|&block| known.is_none_or(|n| n >= block as i128));
+    let compute_as = |b: &mut Builder, op, x: &Operand, y: &Operand, ty| {
+        let result = b.fresh_value(ty);
         b.push(Stmt::Let(result, Rvalue::Bin(op, x.clone(), y.clone())));
         Operand::Value(result)
+    };
+    let compute = |b: &mut Builder, op, x: &Operand, y: &Operand| {
+        compute_as(b, op, x, y, if matches!(op, BinOp::Add | BinOp::Sub) { i64_ty() } else { Ty::Bool })
+    };
+    let cast = |b: &mut Builder, operand, from, to| {
+        let value = b.fresh_value(to);
+        b.push(Stmt::Let(value, Rvalue::Cast { operand, from, to }));
+        Operand::Value(value)
+    };
+    let add_up = |b: &mut Builder, total: Slot| {
+        let part = load_slot(b, acc, acc_ty);
+        let part = cast(b, part, acc_ty, wide);
+        let before = load_slot(b, total, wide);
+        compute_as(b, BinOp::Add, &before, &part, wide)
+    };
+    // What an element adds, which is nothing if it was rejected.
+    let contribution = |b: &mut Builder, value: Operand, mask: &Option<Operand>| {
+        let value = if lane.is_some() { cast(b, value, wide, acc_ty) } else { value };
+        let Some(mask) = mask else { return value };
+        let kept = b.fresh_value(acc_ty);
+        b.push(Stmt::Let(kept, Rvalue::Select { cond: mask.clone(), a: value, b: zero_of(acc_ty) }));
+        Operand::Value(kept)
     };
     let plain = blocks.is_empty();
     let mut exit = if plain { b.cur } else { b.new_block() };
@@ -16606,7 +16649,7 @@ fn lower_array_reduce(
         let next: Operand = match &reducer {
             // `count`: acc + (mask ? 1 : 0).
             Reducer::Count => {
-                let one = index_const(1);
+                let one = Operand::Const(Const::Int(1, acc_ty));
                 let inc = match &mask {
                     Some(m) => {
                         let s = b.fresh_value(acc_ty);
@@ -16615,7 +16658,7 @@ fn lower_array_reduce(
                             Rvalue::Select {
                                 cond: m.clone(),
                                 a: one,
-                                b: index_const(0),
+                                b: zero_of(acc_ty),
                             },
                         ));
                         Operand::Value(s)
@@ -16632,21 +16675,7 @@ fn lower_array_reduce(
             // `sum`: acc + (mask ? cur : 0).
             Reducer::Sum(mode) => {
                 let cur = cur.expect("sum needs a scalar element");
-                let contribution = match &mask {
-                    Some(m) => {
-                        let s = b.fresh_value(acc_ty);
-                        b.push(Stmt::Let(
-                            s,
-                            Rvalue::Select {
-                                cond: m.clone(),
-                                a: cur,
-                                b: zero_of(acc_ty),
-                            },
-                        ));
-                        Operand::Value(s)
-                    }
-                    None => cur,
-                };
+                let contribution = contribution(b, cur, &mask);
                 let n = b.fresh_value(acc_ty);
                 let value = if matches!(acc_ty, Ty::Float(_)) {
                     Rvalue::FloatBin {
@@ -16669,10 +16698,16 @@ fn lower_array_reduce(
                     "a callable reducer after where must use control flow"
                 );
                 let cur = element(b, cur);
-                let mut args = vec![Operand::Value(a), cur];
+                // In lanes it adds something to nothing, which is then added up.
+                let before = if lane.is_some() { zero_of(wide) } else { Operand::Value(a) };
+                let mut args = vec![before, cur];
                 args.extend(captures.iter().cloned());
-                let next = emit_named_call(b, func.clone(), args, acc_ty);
+                let next = emit_named_call(b, func.clone(), args, wide);
                 match &mask {
+                    _ if lane.is_some() => {
+                        let part = contribution(b, next, &mask);
+                        compute_as(b, BinOp::Add, &Operand::Value(a), &part, acc_ty)
+                    }
                     Some(mask) => {
                         let kept = b.fresh_value(acc_ty);
                         b.push(Stmt::Let(kept, Rvalue::Select { cond: mask.clone(), a: next, b: Operand::Value(a) }));
@@ -16772,7 +16807,16 @@ fn lower_array_reduce(
         // Behind a block: stop if it has decided or was the last one. That is one branch, on both: LLVM would
         // make a `switch` out of one on the last comparisons of the loop, and take its vectors away. It is a
         // `select` and no `or`, so that what the vectors say comes first.
-        if let Some((blocks, short, first, last, block)) = after {
+        if let Some((blocks, short, first, last, block)) = &after && let Some(total) = total {
+            b.cur = done;
+            let sum = add_up(b, total);
+            b.push(Stmt::Store(total, sum));
+            b.push(Stmt::Store(acc, init.clone()));
+            let behind = compute(b, BinOp::Add, first, block);
+            b.push(Stmt::Store(iv, behind.clone()));
+            let was_last = compute(b, BinOp::Lt, last, &behind);
+            b.terminate(Term::Branch(was_last, *short, *blocks));
+        } else if let Some((blocks, short, first, last, block)) = after {
             let all = matches!(&reducer, Reducer::AnyAll { all: true, .. });
             let choose = |b: &mut Builder, ty, cond, x, y| {
                 let result = b.fresh_value(ty);
@@ -16780,7 +16824,7 @@ fn lower_array_reduce(
                 Operand::Value(result)
             };
             b.cur = done;
-            let value = sort_load(b, acc);
+            let value = load_slot(b, acc, acc_ty);
             let decided = if all {
                 let not = b.fresh_value(Ty::Bool);
                 b.push(Stmt::Let(not, Rvalue::Un(UnOp::Not, value)));
@@ -16828,14 +16872,13 @@ fn lower_array_reduce(
     }
 
     b.cur = exit;
-    let r = b.fresh_value(elem_ty);
-    b.push(Stmt::Let(r, Rvalue::Load(acc)));
+    let r = if let Some(total) = total { add_up(b, total) } else { load_slot(b, acc, acc_ty) };
     // Free a free-standing `.to_array()` temporary now that the fold has consumed it. The
     // result `r` is a scalar accumulator independent of the buffer, so this is safe.
     if let Some(tmp) = temp_free {
         drop_borrow_owners(b, &tmp);
     }
-    Operand::Value(r)
+    r
 }
 
 /// `json.scan(view).<stages>.{sum,count}()` — the **streaming** fused terminal (J5). Unlike
@@ -19134,7 +19177,11 @@ fn sort_min(b: &mut Builder, x: Operand, y: Operand) -> Operand {
 
 /// Load the `i64` slot `s`.
 fn sort_load(b: &mut Builder, s: Slot) -> Operand {
-    let v = b.fresh_value(i64_ty());
+    load_slot(b, s, i64_ty())
+}
+
+fn load_slot(b: &mut Builder, s: Slot, ty: Ty) -> Operand {
+    let v = b.fresh_value(ty);
     b.push(Stmt::Let(v, Rvalue::Load(s)));
     Operand::Value(v)
 }

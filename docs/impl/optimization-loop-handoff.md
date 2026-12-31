@@ -19,8 +19,8 @@ gh pr list --state all --head perf/optimization-survey-1
 | Of the [present way of working](#how-the-loop-goes) | State |
 | --- | --- |
 | Baseline | Small programs beside C and Rust, and real programs: [2026-12-31](468-survey-of-generated-code.md#baseline). The older one of [real programs](456-survey-of-real-programs.md#baseline) |
-| List of candidates | [The second](468-survey-of-generated-code.md#candidates-in-order), 18 of them, 7 done. [The first](456-survey-of-real-programs.md#candidates-in-order) is done |
-| Trials since the last measurement | 0. The last is [behind plan 479](468-survey-of-generated-code.md#after-plans-474-to-479) |
+| List of candidates | [The second](468-survey-of-generated-code.md#candidates-in-order), 18 of them, 8 done. [The first](456-survey-of-real-programs.md#candidates-in-order) is done |
+| Trials since the last measurement | 1. The last is [behind plan 479](468-survey-of-generated-code.md#after-plans-474-to-479) |
 
 The [order of what counts](#what-counts) changed on 2026-12-31, after plan 467: the speed of the generated
 programs is the purpose now, no longer the time of a build.
@@ -651,3 +651,4 @@ The times of a row compare with the tree before it, in one session.
 | [477](477-where-before-other-stages.md) | What stands behind a `where` is computed for every element and left out by a `select`, also before `min` and `max` of floats | `where(…).max()` of `f64` 4.0 to 0.39 cycles, `f32` to 0.20, with a `map` of `i32` 3.0 to 0.26, a tenth of C and Rust; two `where` over a `soa` 2.6 to 0.9 |
 | [478](478-elements-sorted-by-keys.md) | The runtime sorts floats, and elements by keys: a key and the place of its element are one number, and each element moves once | 1,000 records by a number 80 to 17 cycles each, half of Rust, by a text 376 to 54, a seventh; 1,000 `f64` 94 to 27; machine code of one sort 2,936 to 420 bytes |
 | [479](479-first-bytes-and-ends-of-texts.md) | `<` of texts looks at the first bytes in the program, `trim` at both ends; the runtime compares up to 32 bytes by words | `<` over words 6 ns to 1, a third of Rust; `trim` 13 cycles to 2; `sort_by(a < b)` over words a half to a quarter; align-llm 0.3 % larger |
+| [480](480-lanes-of-counts-and-sums.md) | `count`, and sums of small numbers as large ones, are added up in lanes as wide as the elements, 64 elements at a time | 4,000 bytes counted in 0.04 cycles each instead of 0.49, a twelfth of C and Rust; `(x as i64) * 3 - 7` of `i8` 0.91 to 0.045; `x as i64` 0.19 to 0.04 |

@@ -126,7 +126,7 @@ Looked at again after plan 479. The next ones, with what the measurement and the
 | | Candidate | Times slower now | Expected |
 | ---: | --- | --- | --- |
 | 1 | [`sort_by` which compares one key](#17-sort_by-which-compares-one-key) | 6.2 with 100,000 | As `sort_by_key`: 99 to 13 cycles |
-| 2 | [Narrow counters](#18-narrow-counters) | 3.3 to 3.9, `count` as C | `count` and `sum` of bytes 5 to 10 times faster |
+| 2, done | [Narrow counters](#18-narrow-counters) | 3.3 to 3.9, `count` as C | `count` and `sum` of bytes 5 to 10 times faster |
 | 3 | [7](#7-write_char-in-the-program) | 5.0 | As Rust |
 | 4 | [9](#9-records-and-columns-through-where), `to_array` | 3.3 | As C |
 | 5 | [10](#10-short-texts), `contains` | 1.8 to 3.2 | Half |
@@ -252,6 +252,7 @@ without effects is called. With `>` the key is turned over. Each other comparato
 `xs.where(p).count()` over bytes adds 64 bits for each element, in C as here: 0.49 cycles. A lane of a byte can count 255 elements before
 it is full. The same holds for sums of `i8` and `u8` into a wide type. ClickHouse
 [counts the bytes which are not zero in blocks of 64](https://github.com/ClickHouse/ClickHouse/blob/d14c03aebdd69f692978c47073a612d0ec0b5baf/src/Columns/ColumnsCommon.cpp#L26-L51).
+[Plan 480](480-lanes-of-counts-and-sums.md) does this.
 
 ## Looked at and left
 

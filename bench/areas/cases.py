@@ -148,6 +148,8 @@ case(PIPE, 'sum', 'xs:$T', '= xs.sum()', f'$CT s = 0; {LOOP} s += xs[i]; return 
 case(PIPE, 'sum', 'xs:$T', '= xs.sum()', f'$CT s = 0; {LOOP} s += xs[i]; return s;', ret='$T', types='f32 f64')
 case(PIPE, 'sum_relaxed', 'xs:$T', '= float(reassoc) { xs.sum() }', f'_Pragma("clang fp reassociate(on)") $CT s = 0; {LOOP} s += xs[i]; return s;', ret='$T', types='f32 f64')
 case(PIPE, 'sum_wide', 'xs:$T', '= xs.map(fn x { x as $W }).sum()', f'$CW s = 0; {LOOP} s += xs[i]; return s;', ret='$W', types='i8 i16 i32 u8 u16 u32')
+case(PIPE, 'sum_scaled', 'xs:$T', '= xs.map(fn x { (x as i64) * 3 - 7 }).sum()', f'int64_t s = 0; {LOOP} s += (int64_t)xs[i] * 3 - 7; return s;', types='i8 i16 i32 u8')
+case(PIPE, 'where_reduce', 'xs:$T', '= xs.where(fn x { x > 5 }).reduce(0, fn a, x { a + x as i64 })', f'int64_t s = 0; {LOOP} if (xs[i] > 5) s += xs[i]; return s;', types='i16 i32 u8')
 case(PIPE, 'min', 'xs:$T', '= xs.min()', f'$CT m = xs[0]; {LOOP} m = xs[i] < m ? xs[i] : m; return m;', '*xs.iter().min().unwrap()', '$T', types=INTS)
 case(PIPE, 'max', 'xs:$T', '= xs.max()', f'$CT m = xs[0]; {LOOP} m = xs[i] > m ? xs[i] : m; return m;', ret='$T', types='f32 f64')
 case(PIPE, 'map_sum', 'xs:$T k=3:$T', '= xs.map(fn x { x * k + 1$D }).sum()', f'$CT s = 0; {LOOP} s += ($CT)(xs[i] * k + 1); return s;', ret='$T', types=ALL)

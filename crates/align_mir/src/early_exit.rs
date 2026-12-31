@@ -21,7 +21,6 @@ pub(super) enum Stop {
 }
 
 /// A callable whose calls may be left out.
-#[derive(Clone, Copy)]
 pub(super) struct Callable {
     pub(super) stop: Stop,
     /// What it computes, in bytes of operands, and how much of that only for some input.
@@ -31,6 +30,9 @@ pub(super) struct Callable {
     pub(super) chooses: bool,
     /// As the callable of a `reduce` over integers it only adds up or the like, in any order.
     pub(super) gathers: bool,
+    /// What it does with numbers, in either place.
+    pub(super) stage: lanes::Use,
+    pub(super) reducer: Option<lanes::Use>,
 }
 
 const LIMIT: usize = 256;
@@ -52,7 +54,7 @@ fn check<'a>(f: &'a hir::Fn, bodies: &align_hash::HashMap<&'a str, &'a hir::Fn>)
     // With each part, whether some input skips it.
     let mut pending = vec![(Part::Call(f), false)];
     let mut cost = 0;
-    let mut callable = Callable { stop: Stop::Vectors, work: 0, skipped: 0, chooses: false, gathers: gathers(f) };
+    let mut callable = Callable { stop: Stop::Vectors, work: 0, skipped: 0, chooses: false, gathers: gathers(f), stage: lanes::stage(f), reducer: lanes::reducer(f) };
     while let Some((part, skipped)) = pending.pop() {
         let mut works = |bytes: u32| {
             callable.work += bytes;
@@ -177,7 +179,7 @@ fn check<'a>(f: &'a hir::Fn, bodies: &align_hash::HashMap<&'a str, &'a hir::Fn>)
 }
 
 /// `fn a, x { a + … }` and the like, where nothing else reads the accumulator.
-fn gathers(f: &hir::Fn) -> bool {
+pub(super) fn gathers(f: &hir::Fn) -> bool {
     let Some(value) = f.body.value.as_deref().filter(|_| f.body.stmts.is_empty()) else { return false };
     let E::Binary { op, lhs, rhs, .. } = &value.kind else { return false };
     let is_accumulator = |expr: &hir::Expr| matches!(expr.kind, E::Local(local) if Some(&local) == f.params.first());
@@ -199,7 +201,7 @@ fn is_value(ty: Ty) -> bool {
     matches!(ty, Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Str)
 }
 
-fn bytes(ty: Ty) -> u32 {
+pub(super) fn bytes(ty: Ty) -> u32 {
     match ty {
         Ty::Int(int) => u32::from(int.bits) / 8,
         Ty::Float(float) => u32::from(float.bits) / 8,
@@ -213,7 +215,7 @@ fn bytes(ty: Ty) -> u32 {
 pub(super) fn stop(b: &Builder, stages: &[hir::Stage], reducer: &ReducerSpec<'_>) -> Option<Stop> {
     let ReducerSpec::AnyAll { func, .. } = reducer else { return None };
     let known = &b.ctx.unobserved_callables;
-    let Callable { mut stop, mut work, .. } = *known.get(*func)?;
+    let &Callable { mut stop, mut work, .. } = known.get(*func)?;
     for stage in stages {
         match &stage.kind {
             hir::StageKind::Map { func, .. } | hir::StageKind::Where { func, .. } => {

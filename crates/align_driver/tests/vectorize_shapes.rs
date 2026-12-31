@@ -880,6 +880,34 @@ fn the_largest_of_what_is_kept_has_vectors() {
     }
 }
 
+/// Plan 480. A counter, or a sum of small numbers, of 64 bits for each element would leave two of them in a vector.
+#[test]
+fn a_block_is_counted_in_lanes_as_wide_as_its_elements() {
+    let source = r#"
+fn bytes(xs: slice<u8>) -> i64 = xs.where(fn x { x == 32 }).count()
+fn floats(xs: slice<f32>) -> i64 = xs.where(fn x { x > 0.5 }).count()
+fn sum(xs: slice<i8>) -> i64 = xs.map(fn x { x as i64 }).sum()
+fn scaled(xs: slice<i16>) -> i64 = xs.map(fn x { (x as i64) * 3 - 7 }).sum()
+fn products(xs: slice<u8>, ys: slice<u8>) -> i64 = zip(xs, ys).map(fn v { (v.0 as i64) * (v.1 as i64) }).sum()
+fn reduced(xs: slice<u8>) -> i64 = xs.where(fn x { x > 3 }).reduce(9, fn a, x { a + x as i64 })
+fn squares(xs: slice<i16>) -> i64 = xs.map(fn x { (x as i64) * (x as i64) }).sum()
+fn main() -> i32 = 0
+"#;
+    let names = ["bytes", "floats", "sum", "scaled", "products", "reduced", "squares"];
+    let ir = if x86_backend() {
+        opt_ir_rooted("narrow-lanes", source, V2, &names)
+    } else if aarch64_backend() {
+        emit_llvm_optimized(source, &names)
+    } else {
+        return;
+    };
+    for (name, bits) in [("bytes", 8), ("floats", 32), ("sum", 16), ("scaled", 32), ("products", 32), ("reduced", 16), ("squares", 64)] {
+        let body = fn_body(&ir, name);
+        let sums: Vec<&str> = body.split("@llvm.vector.reduce.add.v").skip(1).filter_map(|call| call.split('(').next()).collect();
+        assert!(!sums.is_empty() && sums.iter().all(|lanes| lanes.ends_with(&format!("i{bits}"))), "`{name}` {sums:?}:\n{body}");
+    }
+}
+
 /// Loops which take several bytes or elements at a time. A step past the end cannot wrap, because
 /// a view is shorter than `2^62` (plan 472), so the check of the loop covers those in its body.
 const WIDE_STEPS: &str = r#"

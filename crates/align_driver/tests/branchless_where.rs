@@ -520,6 +520,59 @@ fn main() -> i32 {
     assert_eq!(String::from_utf8_lossy(&result.stdout), "3\n3\n28\n5\n1\n44\n111\ntrue\n0\n", "{}", String::from_utf8_lossy(&result.stderr));
 }
 
+/// Plan 480. The lanes of a block are full of the least and the largest numbers, and what is behind the last block
+/// has every length.
+#[test]
+fn counts_and_sums_in_lanes_are_those_of_a_loop() {
+    if !backend_available() {
+        return;
+    }
+    let source = r#"
+fn counted(xs: slice<u8>) -> i64 = xs.where(fn x { x != 1 }).count()
+fn bytes(xs: slice<u8>) -> i64 = xs.map(fn x { x as i64 }).sum()
+fn signed(xs: slice<i8>) -> i64 = xs.where(fn x { x != 1 }).map(fn x { 1 - (x as i64) * 3 }).sum()
+fn unsigned(xs: slice<i16>) -> u64 = xs.map(fn x { x as u64 }).sum()
+fn wrapped(xs: slice<u8>) -> i64 = xs.map(fn x { x * 3 }).map(fn x { x as i64 }).sum()
+fn product(xs: slice<i8>, ys: slice<i8>) -> i64 = zip(xs, ys).map(fn v { (v.0 as i64) * (v.1 as i64) }).sum()
+fn folded(xs: slice<i8>) -> i64 = xs.where(fn x { x != 1 }).reduce(5, fn a, x { a + (x as i64) * 2 })
+fn check(a: u8, b: i8, c: i16) -> i64 {
+  mut wrong := 0
+  mut n := 0
+  loop {
+    if n > 200 { break }
+    mut us: array_builder<u8> := array_builder()
+    mut ss: array_builder<i8> := array_builder()
+    mut ws: array_builder<i16> := array_builder()
+    mut i := 0
+    mut sums := (0, 0, 0, 0 as u64, 0, 0)
+    loop {
+      if i >= n { break }
+      us.push(a); ss.push(b); ws.push(c)
+      sums = (
+        sums.0 + if a != 1 { 1 } else { 0 }, sums.1 + a as i64, sums.2 + if b != 1 { 1 - (b as i64) * 3 } else { 0 },
+        sums.3 + c as u64, sums.4 + (a * 3) as i64, sums.5 + (b as i64) * (b as i64),
+      )
+      i = i + 1
+    }
+    u := us.build()
+    s := ss.build()
+    w := ws.build()
+    if counted(u) != sums.0 || bytes(u) != sums.1 || signed(s) != sums.2 { wrong = wrong + 1 }
+    if folded(s) != 5 + if b != 1 { 2 * n * (b as i64) } else { 0 } { wrong = wrong + 1 }
+    if unsigned(w) != sums.3 || wrapped(u) != sums.4 || product(s, s) != sums.5 { wrong = wrong + 1 }
+    n = n + 1
+  }
+  return wrong
+}
+fn main() -> i32 {
+  print(check(255, 127, 32767)); print(check(0, 128 as i8, 32768 as i16)); print(check(1, 1, 0 - 1)); print(check(85, 0 - 1, 7))
+  return 0
+}
+"#;
+    let result = build_and_run("lanes-results", source);
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "0\n0\n0\n0\n", "{}", String::from_utf8_lossy(&result.stderr));
+}
+
 /// The unit which owns the function, one which imports it, and one which has both calls hold both forms. A module
 /// named as the function may have one named `computed`.
 #[test]
