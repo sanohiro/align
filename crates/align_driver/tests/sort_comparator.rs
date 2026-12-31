@@ -247,29 +247,38 @@ const _: extern "C" fn() -> i64 = align_runtime::align_rt_free_count;
 
 fn comparator_sort_scratch_and_drop_body() {
     if !backend_available() { return; }
-    let values: Vec<_> = (0..65).rev().collect();
-    let source = format!(r#"extern "C" fn align_rt_alloc_count()->i64
+    let values: Vec<_> = (0..129).map(|i| i * 37 % 129).collect();
+    // Beside the result: nothing for the runtime, one buffer for merges and for splitting (plan 482), and one after the
+    // other for a comparator which is no order, with which each split takes one element away.
+    for (comparator, buffers) in [
+        ("a < b", [0, 0, 0, 0]),
+        ("a < b && 1 / one == 1", [0, 0, 1, 1]),
+        ("a % 1000 < b % 1000", [0, 0, 1, 1]),
+        ("if (a - b) * (a - b) == 37 * 37 { a % 3 == 0 } else { a != b }", [0, 0, 1, 2]),
+    ] {
+        let source = format!(r#"extern "C" fn align_rt_alloc_count()->i64
 extern "C" fn align_rt_free_count()->i64
-fn exercise(xs:slice<i64>)->i64 {{
-  sorted := xs.sort_by(fn a:i64,b:i64 {{ a < b }})
-  return sorted[0]
+fn exercise(xs:slice<i64>,one:i64)->i64 {{
+  sorted := xs.sort_by(fn a:i64,b:i64 {{ {comparator} }})
+  return sorted[0] + sorted.len()
 }}
-fn measure(xs:slice<i64>,count:i64) {{
+fn measure(xs:slice<i64>,buffers:i64) {{
   before_alloc := unsafe {{ align_rt_alloc_count() }}
   before_free := unsafe {{ align_rt_free_count() }}
-  first := exercise(xs)
+  first := exercise(xs,1)
   allocated := unsafe {{ align_rt_alloc_count() }} - before_alloc
   freed := unsafe {{ align_rt_free_count() }} - before_free
-  print(first == xs[xs.len()-1]); print(allocated == count); print(freed == count)
+  print(first >= xs.len()); print(allocated - 1 - buffers); print(freed - allocated)
 }}
 fn main() {{
   xs := {}
-  measure(xs[0..1],1); measure(xs[0..32],1); measure(xs[0..33],2); measure(xs[..],2)
+  measure(xs[0..1],{}); measure(xs[0..32],{}); measure(xs[0..33],{}); measure(xs[..],{})
 }}
-"#, ints(&values));
-    let output = build_and_run("comparator-scratch", &source);
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "true\n".repeat(12));
+"#, ints(&values), buffers[0], buffers[1], buffers[2], buffers[3]);
+        let output = build_and_run("comparator-scratch", &source);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "true\n0\n0\n".repeat(4), "{comparator}");
+    }
 }
 
 fn comparator_capture_write_authority_body() {
@@ -308,6 +317,121 @@ fn main()->Result<(),Error> {
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         assert_eq!(String::from_utf8_lossy(&output.stdout), "1\n2\n");
     }
+}
+
+/// Nobody can tell how often such a comparator is called, so another procedure sorts (plan 482). `1 / one` may stop
+/// the program, so with it the fixed one does, and must give the same.
+const UNOBSERVED: &str = r#"
+Row { k: i64, id: i64 }
+Wide { id: i64, k: i64, rest: [i64; 6] }
+fn next(seed: i64) -> i64 = (seed * 1103515245 + 12345) % 2147483648
+fn key(shape: i64, i: i64, n: i64, seed: i64) -> i64 {
+  if shape == 0 { return seed / 8 }
+  if shape == 1 { return seed / 8 % 5 }
+  if shape == 2 { return i / 3 }
+  if shape == 3 { return -i }
+  if shape == 4 { return if i * 2 < n { i } else { n - i } }
+  if shape == 5 { return if seed / 8 % 6 == 0 { seed % 64 } else { i } }
+  return 7
+}
+fn rows(shape: i64, n: i64) -> array<Row> {
+  mut out: array_builder<Row> := array_builder(n)
+  mut seed := shape * 77 + n
+  mut i := 0
+  loop {
+    if i >= n { break }
+    seed = next(seed)
+    out.push(Row { k: key(shape, i, n, seed), id: i })
+    i = i + 1
+  }
+  return out.build()
+}
+fn same(xs: slice<Row>, ys: slice<Row>) -> bool {
+  if xs.len() != ys.len() { return false }
+  mut i := 0
+  loop {
+    if i == xs.len() { return true }
+    if xs[i].k != ys[i].k || xs[i].id != ys[i].id { return false }
+    i = i + 1
+  }
+  return true
+}
+// Whether each number below `xs.len()` is there once.
+fn is_permutation(xs: slice<Row>) -> bool {
+  ids := xs.map(fn r { r.id }).sort()
+  mut i := 0
+  loop {
+    if i == ids.len() { return true }
+    if ids[i] != i { return false }
+    i = i + 1
+  }
+  return true
+}
+fn wrong(name: str, shape: i64, n: i64) { print(template "{name} {shape} {n}") }
+fn check(shape: i64, n: i64, one: i64) {
+  xs := rows(shape, n)
+  up := xs.sort_by(fn a, b { a.k < b.k })
+  if !same(up, xs.sort_by(fn a, b { a.k < b.k && 1 / one == 1 })) { wrong("up", shape, n) }
+  if !same(up, xs.sort_by_key(fn r { r.k })) { wrong("key", shape, n) }
+  if !same(xs.sort_by(fn a, b { b.k < a.k }), xs.sort_by(fn a, b { b.k < a.k && 1 / one == 1 })) { wrong("down", shape, n) }
+  // Equal elements stand before each other, so their order comes from what is compared when.
+  if !same(xs.sort_by(fn a, b { a.k <= b.k }), xs.sort_by(fn a, b { a.k <= b.k && 1 / one == 1 })) { wrong("equal", shape, n) }
+  if !same(
+    xs.sort_by(fn a, b { a.k % 4 > b.k % 4 || (a.k % 4 == b.k % 4 && a.id > b.id) }),
+    xs.sort_by(fn a, b { (a.k % 4 > b.k % 4 || (a.k % 4 == b.k % 4 && a.id > b.id)) && 1 / one == 1 })) { wrong("two", shape, n) }
+  if !same(
+    xs.sort_by(fn a, b { if a.k * one == b.k { false } else { a.k as f64 > b.k as f64 } }),
+    xs.sort_by(fn a, b { 1 / one == 1 && a.k > b.k })) { wrong("capture", shape, n) }
+  wide := xs[..].map(fn r { Wide { id: r.id, k: r.k, rest: [r.id, 1, 2, 3, 4, r.k] } }).sort_by(fn a, b { a.k < b.k })
+  if !same(up, wide.map(fn r { Row { k: r.rest[5], id: r.rest[0] } }).to_array()) { wrong("wide", shape, n) }
+  // No orders.
+  if !is_permutation(xs.sort_by(fn a, b { (a.k + a.id) % 3 == b.k % 2 })) { wrong("odd", shape, n) }
+  // Nearly every element stands before every other, so each pivot takes only itself away.
+  if !is_permutation(xs.sort_by(fn a, b { if (a.id - b.id) * (a.id - b.id) == 1 { a.id % 3 == 0 } else { a.id != b.id } })) { wrong("bad", shape, n) }
+}
+fn floats(n: i64, one: i64) {
+  source := rows(1, n)
+  xs := source.map(fn r { if r.k == 2 { 0.0 } else { if r.k == 3 { -0.0 } else { r.k as f64 } } }).to_array()
+  high := xs.sort_by(fn a, b { a > b })
+  fixed := xs.sort_by(fn a, b { a > b && 1 / one == 1 })
+  low := xs.sort_by(fn a, b { b > a })
+  again := xs.sort_by(fn a, b { a < b && 1 / one == 1 })
+  mut i := 0
+  loop {
+    if i == n { break }
+    if high[i].to_bits() != fixed[i].to_bits() || low[i].to_bits() != again[i].to_bits() { wrong("floats", i, n) }
+    i = i + 1
+  }
+}
+fn main() -> i32 {
+  lengths := [0, 1, 2, 31, 32, 33, 34, 64, 255, 256, 257, 700, 3000]
+  mut at := 0
+  loop {
+    if at == lengths.len() { break }
+    mut shape := 0
+    loop {
+      if shape == 7 { break }
+      check(shape, lengths[at], 1)
+      shape = shape + 1
+    }
+    floats(lengths[at], 1)
+    at = at + 1
+  }
+  words := ["b", "", "ab", "b", "a"].sort_by(fn a, b { a > b })
+  print(template "{words[0]},{words[1]},{words[2]},{words[3]},{words[4]}")
+  letters := ['b', 'é', 'a'].sort_by(fn a, b { b <= a })
+  print(letters[0])
+  small := [3 as u8, 200, 7].sort_by(fn a, b { a >= b })
+  print(small[0])
+  return 0
+}
+"#;
+
+#[test]
+fn a_comparator_which_nobody_can_observe_gives_the_same_order() {
+    if !backend_available() { return; }
+    let output = build_and_run("comparator-unobserved", UNOBSERVED);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "b,b,ab,a,\né\n200\n", "{}", String::from_utf8_lossy(&output.stderr));
 }
 
 #[test]

@@ -125,7 +125,7 @@ Looked at again after plan 479. The next ones, with what the measurement and the
 
 | | Candidate | Times slower now | Expected |
 | ---: | --- | --- | --- |
-| 1 | [`sort_by` which compares one key](#17-sort_by-which-compares-one-key) | 6.2 with 100,000 | As `sort_by_key`: 99 to 13 cycles |
+| 1, done | [`sort_by` which compares one key](#17-sort_by-which-compares-one-key) | 6.2 with 100,000 | As `sort_by_key`: 99 to 13 cycles |
 | 2, done | [Narrow counters](#18-narrow-counters) | 3.3 to 3.9, `count` as C | `count` and `sum` of bytes 5 to 10 times faster |
 | 3 | [7](#7-write_char-in-the-program) | 5.0 | As Rust |
 | 4 | [9](#9-records-and-columns-through-where), `to_array` | 3.3 | As C |
@@ -246,6 +246,8 @@ A call and a `memcpy` for each text.
 
 `xs.sort_by(fn a, b { a.x < b.x })` is `xs.sort_by_key(fn a { a.x })`: both are stable, and nobody can tell how often a comparator
 without effects is called. With `>` the key is turned over. Each other comparator keeps the merge sort, whose calls are promised.
+[Plan 482](482-sort-by-without-merges.md) goes another way, since the language says that `sort_by` allocates no column of keys: `a > b` of
+the elements calls the runtime, and all other comparators whose calls nobody can tell split the elements by pivots.
 
 ### 18. Narrow counters
 
@@ -270,6 +272,7 @@ it is full. The same holds for sums of `i8` and `u8` into a wide type. ClickHous
 | `apple-m1` as the floor on macOS | Every Mac which runs an ARM64 program has at least that. Sums of `i8` and `u8` as `i64` 3 to 4 times faster, because they need `sdot`. Sums of `i16` and `i32` as `i64` 1.3 to 1.9 times slower, the rest within the spread. Mixed, so not proposed today | The [settled floor](../open-questions.md) of ARM64 is `armv8-a` |
 | Lambdas over whole rows of an `soa` (`cols.where(fn p { p.active && p.id > 500 })`), and columns as a source of `map_into` | Both are refused today. LLVM would drop the columns which are not read | The language grows |
 | Pipelines in generic functions, and function values as stages | Refused as "not yet" | The same |
+| A column of keys for `sort_by` with one key, where nobody can tell the calls | 100,000 records of 16 bytes by a number 23 ns to 5 to 8, as `sort_by_key` | The language says that it allocates none |
 
 ## Seen in the consumers
 

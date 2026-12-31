@@ -299,8 +299,8 @@ fn main() -> i32 {
 }
 
 /// Each type of key meets the function of the runtime for it, wide enough for all its values: `sort_by_key` gives what
-/// `sort_by` gives with the same keys, which compares them in the program. That holds for NaN too, which stands before and
-/// behind nothing.
+/// the fixed procedure of `sort_by` gives with the same keys, which compares them in the program. That holds for NaN too,
+/// which stands before and behind nothing. `1 / one()` may stop the program, so no other procedure stands in (plan 482).
 #[test]
 fn elements_are_sorted_by_keys_of_every_type() {
     let i64_max = i64::MAX;
@@ -320,10 +320,10 @@ fn elements_are_sorted_by_keys_of_every_type() {
         ("str", "sort_by_text", "if x % 3 == 0 { \"\" } else { if x % 3 == 1 { \"the same beginning, one\" } else { \"the same beginning, other\" } }".to_string()),
         ("string", "sort_by_text", "{ t := template \"{x % 100}\"\n t.clone() }".to_string()),
     ];
-    let mut source = String::from("Wide { x: i64, a: i64, b: i64 }\nSmall { x: i32, y: i8 }\n");
+    let mut source = String::from("fn one() -> i64 = 1\nWide { x: i64, a: i64, b: i64 }\nSmall { x: i32, y: i8 }\n");
     let mut checks = String::new();
     for (ty, _, key) in &keys {
-        let less = |x: &str| if *ty == "string" { format!("{{ s := key_{ty}(a{x})\n t := key_{ty}(b{x})\n s < t }}") } else { format!("{{ key_{ty}(a{x}) < key_{ty}(b{x}) }}") };
+        let less = |x: &str| if *ty == "string" { format!("{{ s := key_{ty}(a{x})\n t := key_{ty}(b{x})\n s < t }}") } else { format!("{{ key_{ty}(a{x}) < key_{ty}(b{x}) && 1 / one() == 1 }}") };
         source.push_str(&format!(
             "fn key_{ty}(x: i64) -> {ty} = {key}\n\
              pub fn by_{ty}(xs: slice<i64>) -> array<i64> = xs.sort_by_key(key_{ty})\n\

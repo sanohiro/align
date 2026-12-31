@@ -51,6 +51,7 @@ older direct/key terminals. This procedure fixes observable invocation order/cou
 comparators to be effect-free. Ordinary as-if optimization may still remove or
 transform operations only when it preserves all observable behavior, including
 hard errors and divergence; Pure alone does not imply total/speculatable.
+[Plan 482](482-sort-by-without-merges.md) does so where no call can be observed.
 
 ## Implementation closure matrix
 

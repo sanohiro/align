@@ -19,8 +19,8 @@ gh pr list --state all --head perf/optimization-survey-1
 | Of the [present way of working](#how-the-loop-goes) | State |
 | --- | --- |
 | Baseline | Small programs beside C and Rust, and real programs: [2026-12-31](468-survey-of-generated-code.md#baseline). The older one of [real programs](456-survey-of-real-programs.md#baseline) |
-| List of candidates | [The second](468-survey-of-generated-code.md#candidates-in-order), 18 of them, 8 done. [The first](456-survey-of-real-programs.md#candidates-in-order) is done |
-| Trials since the last measurement | 1. The last is [behind plan 479](468-survey-of-generated-code.md#after-plans-474-to-479) |
+| List of candidates | [The second](468-survey-of-generated-code.md#candidates-in-order), 18 of them, 9 done. [The first](456-survey-of-real-programs.md#candidates-in-order) is done |
+| Trials since the last measurement | 2. The last is [behind plan 479](468-survey-of-generated-code.md#after-plans-474-to-479) |
 
 The [order of what counts](#what-counts) changed on 2026-12-31, after plan 467: the speed of the generated
 programs is the purpose now, no longer the time of a build.
@@ -653,3 +653,4 @@ The times of a row compare with the tree before it, in one session.
 | [479](479-first-bytes-and-ends-of-texts.md) | `<` of texts looks at the first bytes in the program, `trim` at both ends; the runtime compares up to 32 bytes by words | `<` over words 6 ns to 1, a third of Rust; `trim` 13 cycles to 2; `sort_by(a < b)` over words a half to a quarter; align-llm 0.3 % larger |
 | [480](480-lanes-of-counts-and-sums.md) | `count`, and sums of small numbers as large ones, are added up in lanes as wide as the elements, 64 elements at a time | 4,000 bytes counted in 0.04 cycles each instead of 0.49, a twelfth of C and Rust; `(x as i64) * 3 - 7` of `i8` 0.91 to 0.045; `x as i64` 0.19 to 0.04 |
 | [481](481-loops-which-subtract.md) | **A wrong result:** LLVM 22 unrolls a small loop which subtracts from a total wrongly, for processors of Apple. The option which does that is off, for programs and for the runtime | `total = total - xs[i]` beside a value which depends on the one before gave -69 in place of -2,609, on macOS since the change to LLVM 22. No program became slower |
+| [482](482-sort-by-without-merges.md) | `sort_by` with a comparator whose calls nobody can tell: `a > b` is sorted by the runtime, all others by pivots without branches | 100,000 `i64` 92 to 15 cycles each, records 104 to 27, by two keys 116 to 43; 1.7 to 6 times slower than Rust before, 0.8 to 1.5 now; ordered input 3 to 9 times faster; machine code of one sort 1.3 to 3.4 KB |

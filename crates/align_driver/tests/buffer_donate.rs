@@ -279,8 +279,13 @@ fn named_sort_reuse_in(stage: &std::path::Path) {
         let (_, captured) = enabled.split_once("load _3").expect("key capture");
         let (_, moved) = captured.split_once("drop_move_out _2 flag").expect("ids transfer");
         assert!(moved.contains("call program f$lambda"));
-        // The runtime sorts, but for a comparator, which needs an array to merge into.
-        for (expr, scratch) in [("ids.sort()", 0), ("ids.sort_by(fn x, y { x < y })", 1)] {
+        // The runtime sorts, but for other comparators, which need an array to merge into, or before it one to split.
+        for (expr, scratch) in [
+            ("ids.sort()", 0),
+            ("ids.sort_by(fn x, y { x < y })", 0),
+            ("ids.sort_by(fn x, y { x % 9 < y % 9 })", 2),
+            ("ids.sort_by(fn x, y { x < y && 9 / x < 9 })", 1),
+        ] {
             let src = returned_sort(&format!("ids := b.build(); {ret}{expr}"));
             let body = fn_f_body(&mir_of("returned_sort", &src));
             assert_eq!(body.matches("heap_alloc(").count(), scratch);

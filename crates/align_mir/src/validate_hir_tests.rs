@@ -576,19 +576,25 @@ fn comparator_effect_replay_rejects_forged_parallel_purity() -> Result<(), &'sta
 
 #[test]
 fn comparator_sort_uses_shared_storage_and_calls() -> Result<(), String> {
-    for (source, elem) in [
-        ("fn f(xs:slice<str>,k:i64)->array<str> { value:=xs.sort_by(fn a:str,b:str { if k > 0 { a < b } else { a > b } }); return value }", Ty::Str),
-        ("Row {key:i64,tag:u8}\nfn f(xs:slice<Row>,k:i64)->array<Row> { value:=xs.sort_by(fn a:Row,b:Row { if k > 0 { a.key < b.key } else { a.key > b.key } }); return value }", Ty::Struct(0)),
+    const TEXT: &str = "fn f(xs:slice<str>,k:i64)->array<str> { value:=xs.sort_by(fn a:str,b:str { if COND { a < b } else { a > b } }); return value }";
+    const RECORD: &str = "Row {key:i64,tag:u8}\nfn f(xs:slice<Row>,k:i64)->array<Row> { value:=xs.sort_by(fn a:Row,b:Row { if COND { a.key < b.key } else { a.key > b.key } }); return value }";
+    // The program stops if `k` is 0, so what is compared when is fixed: one insertion and two directions of merges, and
+    // nothing else. Nobody can tell the calls of `k > 0`, so they may split the elements first (plan 482).
+    for (source, elem, cond, comparisons, buffers) in [
+        (TEXT, Ty::Str, "1 / k > 0", 3, 2),
+        (RECORD, Ty::Struct(0), "1 / k > 0", 3, 2),
+        (TEXT, Ty::Str, "k > 0", 12, 3),
+        (RECORD, Ty::Struct(0), "k > 0", 12, 3),
     ] {
-        let hir = checked_source_program(source);
+        let hir = checked_source_program(&source.replace("COND", cond));
         let target = hir.fns.iter().find(|f| matches!(f.origin, hir::FnOrigin::Lifted { .. })).ok_or("comparator")?.name.clone();
         for per_unit in [false, true] {
             let program = lower_program_checked(&hir, per_unit, None).map_err(|e| format!("{e:?}"))?;
             producer::validate_mir_producers(&program).map_err(|e| format!("{e:?}"))?;
             let function = program.fns.iter().find(|f| f.name.as_str() == "f").ok_or("sort function")?;
             let values: Vec<_> = function.blocks.iter().flat_map(|b| &b.stmts).filter_map(|s| match s { Stmt::Let(_, value) => Some(value), _ => None }).collect();
-            let calls: Vec<_> = values.iter().filter_map(|v| match v { Rvalue::Call(name, args) if direct_program_name(name) == Some(target.as_str()) => Some(args), _ => None }).collect();
-            assert_eq!(calls.len(), 3, "one insertion and two merge directions, no adaptive probes");
+            let calls: Vec<_> = values.iter().filter_map(|v| match v { Rvalue::Call(name, args) if direct_program_name(name).is_some_and(|name| name.strip_suffix("$$computed").unwrap_or(name) == target) => Some(args), _ => None }).collect();
+            assert_eq!(calls.len(), comparisons, "{cond}");
             assert!(calls.iter().all(|args| args.len() == 3), "two compared values followed by one capture");
             let Operand::Value(capture) = &calls[0][2] else { return Err("expected a captured value".into()) };
             for args in &calls {
@@ -602,7 +608,7 @@ fn comparator_sort_uses_shared_storage_and_calls() -> Result<(), String> {
                     assert_eq!(function.value_tys[*value as usize], collected_array_type(elem));
                 }
             }
-            assert_eq!(values.iter().filter(|v| matches!(v, Rvalue::HeapAllocBuf { elem: allocated, .. } if *allocated == elem)).count(), 2, "one result and one merge scratch spine");
+            assert_eq!(values.iter().filter(|v| matches!(v, Rvalue::HeapAllocBuf { elem: allocated, .. } if *allocated == elem)).count(), buffers, "one result, and one scratch spine for each procedure");
             assert!(!values.iter().any(|v| matches!(v, Rvalue::StrClone(_) | Rvalue::CallWithCleanup(_))), "no key owners, cleanup calls or hidden byte clones");
         }
     }

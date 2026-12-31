@@ -4320,6 +4320,8 @@ are allowed; effects reach enclosing parallel checks. After collection, the
 fixed 32-element insertion runs and bottom-up merge procedure in `draft.md` §8
 controls observable calls. Empty/singleton inputs invoke none; no adaptive probes
 or key columns exist. Scratch is delayed until merging even in diagnostic off-mode.
+Where no call can be observed, another procedure with the same result for every strict
+weak order may stand in ([plan 482](impl/482-sort-by-without-merges.md)).
 [Plan208](impl/208-comparator-sorting.md) owns the exact contract and closure matrix.
 [Plan220](impl/220-copy-record-comparator-sort.md) additionally admits already-formed
 records without explicit `align(N)` whose complete inline graph is independent

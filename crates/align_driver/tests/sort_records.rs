@@ -251,7 +251,8 @@ fn comparator_record_scratch_and_drop() {
         let mut source = format!("{COUNTERS}\nRow {{key:i64,tag:u8}}\nZero {{empty:[i64;0]}}\n");
         source.push_str(
             r#"
-fn before(a:Row,b:Row)->bool = a.key<b.key
+// The division may stop the program, so what is compared when is fixed, and the merges take their buffer.
+fn before(a:Row,b:Row)->bool = a.key<b.key && 9/a.tag==0
 fn exercise(xs:slice<Row>,region:bool)->i64 {
   if region {return arena {sorted:=xs.sort_by(before);if sorted.len()==0 {0} else {sorted[0].key}}}
   sorted:=xs.sort_by(before)

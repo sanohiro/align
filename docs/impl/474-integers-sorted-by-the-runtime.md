@@ -52,7 +52,7 @@ the same digits of eight bits. `sort_unstable` is
 | Each type of Align meets the function of its width and sign, and the only memory of the program is the result | `whole_numbers_and_characters_are_sorted_by_the_runtime` |
 | Results which take the memory of their source, regions, sources which are read later | `buffer_donate`, `owned_temporaries` |
 | Symbols, declarations and effects | `scripts/test-runtime-abi-exports.sh`, golden of the declarations |
-| Comparators sort as before | `sort_merge`, `sort_strings`, `sort_comparator`, `sort_records` |
+| Comparators which can be observed sort as before | `sort_merge`, `sort_strings`, `sort_comparator`, `sort_records` |
 
 ## Measured
 

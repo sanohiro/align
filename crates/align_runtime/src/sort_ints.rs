@@ -66,6 +66,10 @@ pub(crate) fn sort<T: Integer>(values: &mut [T]) {
     if count >= COUNTED && values.is_sorted() {
         return;
     }
+    // The first value which is larger than the one before ends this.
+    if values.is_sorted_by(|value, next| value >= next) {
+        return values.reverse();
+    }
     let (mut least, mut most, mut falls) = (values[0], values[0], 0u32);
     for pair in values.windows(2) {
         least = least.min(pair[1]);
@@ -100,7 +104,7 @@ pub(crate) fn sort_unlike<T: Copy + Ord>(values: &mut [T]) {
 
 /// That is fast for what is nearly in order, and slow for what falls.
 fn sort_few<T: Copy + Ord>(values: &mut [T]) {
-    if values.windows(2).all(|pair| pair[1] < pair[0]) {
+    if values.windows(2).all(|pair| pair[1] <= pair[0]) {
         values.reverse();
     } else {
         values.sort_unstable();
@@ -427,6 +431,7 @@ pub(crate) mod tests {
                 let step = (u64::MAX >> (64 - bits.max(1))) / count.max(1);
                 let rising: Vec<u64> = (0..count).map(|i| i * step).collect();
                 inputs.push(rising.iter().rev().copied().collect());
+                inputs.push((0..count).rev().map(|i| i / 3 * step).collect());
                 // Nearly in order: neighbours swapped, some swapped with one far away, elements at the wrong end,
                 // so many that they are looked at again or not, a last part in no order, runs behind each other, more
                 // of them than are merged.

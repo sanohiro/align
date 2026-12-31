@@ -52,6 +52,7 @@ mod query_meta_layout;
 pub use query_meta_layout::{QUERY_META_FIELDS, QueryMetaTypes};
 mod runtime_key;
 mod shared_exits;
+mod sort_by;
 mod sort_reuse;
 mod source_shape;
 mod validate_hir;
@@ -3927,6 +3928,9 @@ fn lower_program_unchecked_with_plans(
     let slice_sums = Rc::new(program.fns.iter()
         .filter_map(|f| chunk_sum::direct_sum(f).map(|ty| (f.name.clone(), ty)))
         .collect());
+    let direct_orders = Rc::new(program.fns.iter()
+        .filter_map(|f| sort_by::direct_order(f).map(|turned| (f.name.clone(), turned)))
+        .collect());
     let identity_keys = Rc::new(program.fns.iter()
         .filter(|f| sort_reuse::identity_key(f))
         .map(|f| f.name.clone())
@@ -4037,6 +4041,7 @@ fn lower_program_unchecked_with_plans(
             &loop_parameters,
             &slice_sums,
             &identity_keys,
+            &direct_orders,
             &total_integer_callables,
             &unobserved_callables,
             &computed_forms,
@@ -5800,6 +5805,8 @@ struct BuilderCtx {
     slice_sums: Rc<align_hash::HashMap<String, Ty>>,
     /// Checked, capture-free scalar identity closures in this unit.
     identity_keys: Rc<align_hash::HashSet<String>>,
+    /// Comparators which are `<` or `>` of the two elements, and whether the highest stands first (plan 482).
+    direct_orders: Rc<align_hash::HashMap<String, bool>>,
     /// Checked bodies of total integer and Boolean callables (plans 302, 315).
     total_integer_callables: Rc<align_hash::HashMap<String, TotalIntegerCallable>>,
     /// Callables whose calls may be left out (plan 473).
@@ -6459,6 +6466,7 @@ fn lower_fn(
     loop_parameters: &align_hash::HashMap<&str, usize>,
     slice_sums: &Rc<align_hash::HashMap<String, Ty>>,
     identity_keys: &Rc<align_hash::HashSet<String>>,
+    direct_orders: &Rc<align_hash::HashMap<String, bool>>,
     total_integer_callables: &Rc<align_hash::HashMap<String, TotalIntegerCallable>>,
     unobserved_callables: &Rc<align_hash::HashMap<String, early_exit::Callable>>,
     computed_forms: &Rc<computed::Forms>,
@@ -6541,6 +6549,7 @@ fn lower_fn(
             fn_types: Rc::clone(fn_types),
             slice_sums: Rc::clone(slice_sums),
             identity_keys: Rc::clone(identity_keys),
+            direct_orders: Rc::clone(direct_orders),
             total_integer_callables: Rc::clone(total_integer_callables),
             unobserved_callables: Rc::clone(unobserved_callables),
             computed_forms: Rc::clone(computed_forms),
@@ -19257,9 +19266,17 @@ fn lower_array_sort(
     terminal: &hir::Expr,
 ) -> Operand {
     // A key which is the element needs no buffer. Effectful and captured keys still run exactly once.
+    let mut turned = false;
     let order = match order {
         SortOrder::Key { ref func, captures: [], key_ty }
             if key_ty == elem && b.ctx.identity_keys.contains(func.as_str()) => SortOrder::Direct,
+        SortOrder::Comparator { ref func, captures: [] }
+            if align_sema::ty_to_scalar(elem).and_then(runtime_sort).is_some()
+                && let Some(&highest_first) = b.ctx.direct_orders.get(func.as_str()) =>
+        {
+            turned = highest_first;
+            SortOrder::Direct
+        }
         other => other,
     };
     let terminal_captures = match &order {
@@ -19294,8 +19311,16 @@ fn lower_array_sort(
             };
             let data = b.fresh_value(Ty::Box(scalar_of(elem)));
             b.push(Stmt::Let(data, Rvalue::SlicePtr(arr.clone())));
+            let elements = sort_by::Elements { view: arr.clone(), data: Operand::Value(data), ty: elem };
+            // Zeros of two signs are equal and keep their order, so they are turned over twice.
+            if turned && matches!(elem, Ty::Float(_)) {
+                sort_by::turn(b, &elements, &len);
+            }
             let done = b.fresh_value(Ty::Unit);
-            b.push(Stmt::Let(done, Rvalue::Call(DirectCall::Runtime(sort), vec![Operand::Value(data), len])));
+            b.push(Stmt::Let(done, Rvalue::Call(DirectCall::Runtime(sort), vec![Operand::Value(data), len.clone()])));
+            if turned {
+                sort_by::turn(b, &elements, &len);
+            }
             arr
         }
         SortOrder::Key { func, key_ty, .. } => {
@@ -19407,20 +19432,25 @@ fn lower_comparator_sort(
     func: &ProgramCall,
     captures: &[Operand],
 ) {
-    let before = |b: &mut Builder, left: Operand, right: Operand| -> Operand {
+    let call = |b: &mut Builder, func: ProgramCall, left: Operand, right: Operand| -> Operand {
         let mut args = Vec::with_capacity(2 + captures.len());
         args.extend([left, right]);
         args.extend(captures.iter().cloned());
-        emit_named_call(b, func.clone(), args, Ty::Bool)
+        emit_named_call(b, func, args, Ty::Bool)
     };
+    let before = |b: &mut Builder, left: Operand, right: Operand| call(b, func.clone(), left, right);
     let arr_ptr = {
         let p = b.fresh_value(Ty::Box(scalar_of(elem)));
         b.push(Stmt::Let(p, Rvalue::SlicePtr(arr.clone())));
         Operand::Value(p)
     };
     let ret = b.new_block();
+    if b.ctx.unobserved_callables.contains_key(func.as_str()) {
+        let elements = sort_by::Elements { view: arr.clone(), data: arr_ptr.clone(), ty: elem };
+        let computed = computed::callable(b, func.as_str(), true);
+        sort_by::split(b, &elements, &len, &|b, left, right| call(b, computed.clone(), left, right), &before, ret);
+    }
 
-    // Base case: insertion-sort each run of up to THRESHOLD elements in place.
     let rs = b.new_slot(i64_ty());
     b.push(Stmt::Store(rs, index_const(0)));
     let base_head = b.new_block();
@@ -19435,83 +19465,10 @@ fn lower_comparator_sort(
 
     b.cur = base_run;
     let run_start = sort_load(b, rs);
-    let run_end = {
-        let e = sort_int(
-            b,
-            BinOp::Add,
-            run_start.clone(),
-            index_const(SORT_INSERTION_THRESHOLD),
-        );
-        sort_min(b, e, len.clone())
-    };
-    // insertion sort arr[run_start .. run_end): i from run_start+1, shift down to run_start.
-    let ii = b.new_slot(i64_ty());
-    let i0 = sort_int(b, BinOp::Add, run_start.clone(), index_const(1));
-    b.push(Stmt::Store(ii, i0));
-    let ins_head = b.new_block();
-    let ins_body = b.new_block();
-    let base_next = b.new_block();
-    b.terminate(Term::Goto(ins_head));
-
-    b.cur = ins_head;
-    let iv = sort_load(b, ii);
-    let icond = sort_cmp(b, BinOp::Lt, iv, run_end.clone());
-    b.terminate(Term::Branch(icond, ins_body, base_next));
-
-    b.cur = ins_body;
-    let ivb = sort_load(b, ii);
-    // Save the element being inserted before any shifting overwrites arr[i].
-    let cur_elem = sort_read(b, arr, ivb.clone(), elem);
-    let jj = b.new_slot(i64_ty());
-    let j0 = sort_int(b, BinOp::Sub, ivb.clone(), index_const(1));
-    b.push(Stmt::Store(jj, j0));
-    let ins_jhead = b.new_block();
-    let ins_jcmp = b.new_block();
-    let ins_shift = b.new_block();
-    let ins_place = b.new_block();
-    b.terminate(Term::Goto(ins_jhead));
-
-    // ins_jhead: while j >= run_start (then ask in ins_jcmp whether it stands before arr[j]).
-    b.cur = ins_jhead;
-    let jv = sort_load(b, jj);
-    let jge = sort_cmp(b, BinOp::Ge, jv, run_start.clone());
-    b.terminate(Term::Branch(jge, ins_jcmp, ins_place));
-
-    // ins_jcmp: stop at an equal element (stable).
-    b.cur = ins_jcmp;
-    let jvc = sort_load(b, jj);
-    let predecessor = sort_read(b, arr, jvc, elem);
-    let shift = before(b, cur_elem.clone(), predecessor);
-    b.terminate(Term::Branch(shift, ins_shift, ins_place));
-
-    // ins_shift: arr[j+1] = arr[j]; j -= 1.
-    b.cur = ins_shift;
-    let jvs = sort_load(b, jj);
-    let jp1 = sort_int(b, BinOp::Add, jvs.clone(), index_const(1));
-    let ej = sort_read(b, arr, jvs.clone(), elem);
-    b.push(Stmt::PtrStore(arr_ptr.clone(), jp1, ej));
-    let jdec = sort_int(b, BinOp::Sub, jvs, index_const(1));
-    b.push(Stmt::Store(jj, jdec));
-    b.terminate(Term::Goto(ins_jhead));
-
-    // ins_place: arr[j+1] = cur_elem; i += 1.
-    b.cur = ins_place;
-    let jvp = sort_load(b, jj);
-    let jf1 = sort_int(b, BinOp::Add, jvp, index_const(1));
-    b.push(Stmt::PtrStore(arr_ptr.clone(), jf1, cur_elem));
-    let inext = sort_int(b, BinOp::Add, ivb, index_const(1));
-    b.push(Stmt::Store(ii, inext));
-    b.terminate(Term::Goto(ins_head));
-
-    // base_next: advance to the next run.
-    b.cur = base_next;
-    let rsn = sort_int(
-        b,
-        BinOp::Add,
-        run_start,
-        index_const(SORT_INSERTION_THRESHOLD),
-    );
-    b.push(Stmt::Store(rs, rsn));
+    let next_run = sort_int(b, BinOp::Add, run_start.clone(), index_const(SORT_INSERTION_THRESHOLD));
+    let run_end = sort_min(b, next_run.clone(), len.clone());
+    sort_insertion(b, elem, arr, &arr_ptr, run_start, run_end, &before);
+    b.push(Stmt::Store(rs, next_run));
     b.terminate(Term::Goto(base_head));
 
     b.cur = merge_setup;
@@ -19576,6 +19533,77 @@ fn lower_comparator_sort(
     b.terminate(Term::Goto(ret));
 
     b.cur = ret;
+}
+
+/// Sorts the elements of `arr` from `start` on and below `end`, each by moving those behind it which it stands before.
+fn sort_insertion(
+    b: &mut Builder,
+    elem: Ty,
+    arr: &Operand,
+    arr_ptr: &Operand,
+    start: Operand,
+    end: Operand,
+    before: &impl Fn(&mut Builder, Operand, Operand) -> Operand,
+) {
+    let ii = b.new_slot(i64_ty());
+    let i0 = sort_int(b, BinOp::Add, start.clone(), index_const(1));
+    b.push(Stmt::Store(ii, i0));
+    let ins_head = b.new_block();
+    let ins_body = b.new_block();
+    let done = b.new_block();
+    b.terminate(Term::Goto(ins_head));
+
+    b.cur = ins_head;
+    let iv = sort_load(b, ii);
+    let icond = sort_cmp(b, BinOp::Lt, iv, end);
+    b.terminate(Term::Branch(icond, ins_body, done));
+
+    b.cur = ins_body;
+    let ivb = sort_load(b, ii);
+    // Save the element being inserted before any shifting overwrites arr[i].
+    let cur_elem = sort_read(b, arr, ivb.clone(), elem);
+    let jj = b.new_slot(i64_ty());
+    let j0 = sort_int(b, BinOp::Sub, ivb.clone(), index_const(1));
+    b.push(Stmt::Store(jj, j0));
+    let ins_jhead = b.new_block();
+    let ins_jcmp = b.new_block();
+    let ins_shift = b.new_block();
+    let ins_place = b.new_block();
+    b.terminate(Term::Goto(ins_jhead));
+
+    // ins_jhead: while j >= start (then ask in ins_jcmp whether it stands before arr[j]).
+    b.cur = ins_jhead;
+    let jv = sort_load(b, jj);
+    let jge = sort_cmp(b, BinOp::Ge, jv, start);
+    b.terminate(Term::Branch(jge, ins_jcmp, ins_place));
+
+    // ins_jcmp: stop at an equal element (stable).
+    b.cur = ins_jcmp;
+    let jvc = sort_load(b, jj);
+    let predecessor = sort_read(b, arr, jvc, elem);
+    let shift = before(b, cur_elem.clone(), predecessor);
+    b.terminate(Term::Branch(shift, ins_shift, ins_place));
+
+    // ins_shift: arr[j+1] = arr[j]; j -= 1.
+    b.cur = ins_shift;
+    let jvs = sort_load(b, jj);
+    let jp1 = sort_int(b, BinOp::Add, jvs.clone(), index_const(1));
+    let ej = sort_read(b, arr, jvs.clone(), elem);
+    b.push(Stmt::PtrStore(arr_ptr.clone(), jp1, ej));
+    let jdec = sort_int(b, BinOp::Sub, jvs, index_const(1));
+    b.push(Stmt::Store(jj, jdec));
+    b.terminate(Term::Goto(ins_jhead));
+
+    // ins_place: arr[j+1] = cur_elem; i += 1.
+    b.cur = ins_place;
+    let jvp = sort_load(b, jj);
+    let jf1 = sort_int(b, BinOp::Add, jvp, index_const(1));
+    b.push(Stmt::PtrStore(arr_ptr.clone(), jf1, cur_elem));
+    let inext = sort_int(b, BinOp::Add, ivb, index_const(1));
+    b.push(Stmt::Store(ii, inext));
+    b.terminate(Term::Goto(ins_head));
+
+    b.cur = done;
 }
 
 /// Merges the runs of `width` elements in `arr` by pairs into the buffer at `tmp_ptr`.
@@ -28684,6 +28712,7 @@ fn main() -> i32 {
                 fn_types: Rc::from(Vec::<hir::FnTy>::new()),
                 slice_sums: Rc::new(align_hash::HashMap::default()),
                 identity_keys: Rc::new(align_hash::HashSet::default()),
+                direct_orders: Rc::new(align_hash::HashMap::default()),
                 total_integer_callables: Rc::new(align_hash::HashMap::default()),
                 unobserved_callables: Rc::new(align_hash::HashMap::default()),
                 computed_forms: Rc::default(),

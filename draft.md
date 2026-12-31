@@ -1693,6 +1693,8 @@ There are no ordered-input or boundary shortcuts for `sort_by`. It allocates no
 key-decoration/owner column. Merge scratch is delayed until after insertion:
 none for at most 32 elements, one element spine for larger inputs. Ordinary as-if optimization must preserve observable
 calls, hard errors and divergence; Pure does not imply total/speculatable.
+Only where no call can be observed may another procedure stand in. It gives the
+same result for every strict weak order, and has at most one scratch spine at a time.
 
 
 ### Core Array Functions

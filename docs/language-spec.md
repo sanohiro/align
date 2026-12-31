@@ -870,7 +870,8 @@ permutation. After collection it performs left-to-right insertion runs of at mos
 merges of widths 32, 64, and so on (`cmp(right_head, left_head)`, false selects
 left). Empty/singleton inputs and tail drains make no calls. No adaptive probes
 are allowed. The exact observable procedure is specified in `draft.md` §8 and
-plan208. There are no key columns; merge scratch is allocated only after insertion
+plan208. Only where no call can be observed may another one stand in, with the same
+result for every strict weak order. There are no key columns; merge scratch is allocated only after insertion
 for more than 32 elements.
 
 A pipeline **materializes** either into a fresh owned `array<T>` (`.to_array()`) or into a

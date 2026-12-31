@@ -122,6 +122,10 @@ pub(super) fn forms(program: &hir::Program, callables: &Callables, per_unit: boo
                 }
                 E::ArraySortBy { source, stages, key_func: func, .. } | E::ArraySortCmp { source, stages, cmp_func: func, .. } => {
                     wants_branching.push(func);
+                    // Splitting by pivots asks for one bit of each element. The insertion and the merges branch on it.
+                    if matches!(expr.kind, E::ArraySortCmp { .. }) {
+                        wants_computed.push(func.as_str());
+                    }
                     (source, stages, None, Some(false))
                 }
                 _ => return,

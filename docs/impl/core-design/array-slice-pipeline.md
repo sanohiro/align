@@ -208,7 +208,9 @@ permutation. After collection it performs left-to-right insertion runs of at mos
 32 elements (`cmp(current, predecessor)`, scanning right to left), then bottom-up
 merges of widths 32, 64, and so on (`cmp(right_head, left_head)`, false selects
 left). Empty/singleton inputs and tail drains make no calls. No adaptive probes
-are allowed. The exact observable procedure is specified in [plan208](../208-comparator-sorting.md). There are no key columns;
+are allowed. The exact observable procedure is specified in [plan208](../208-comparator-sorting.md).
+Only where no call can be observed may [another one](../482-sort-by-without-merges.md) stand in, with the same
+result for every strict weak order. There are no key columns;
 merge scratch is allocated only after insertion
 for more than 32 elements.
 
