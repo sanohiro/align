@@ -82,9 +82,10 @@ trial the row gets its result, and the order is looked at again.
 | 10 | [Short arrays of unknown length in the frame](#10-short-arrays-of-unknown-length-in-the-frame) | `malloc` and `free`, 12 to 14 % of tokenizing | **Waits** for the answer about mimalloc in the runtime, which gives the same 7 % to every program for less work | | |
 | 11 | [Allocations of LLVM through mimalloc](#11-allocations-of-llvm-through-mimalloc) | 5.6 % of the code generator | **Kept**, [plan 465](465-llvm-allocates-with-mimalloc.md): a build 2.3 % fewer instructions, cycles -1.3 % | | |
 | 12 | [The block of the last search kept](#12-the-block-of-the-last-search-kept) | 26 % of `--index` after plan 460 | 0 to 8 %, readings disagree | Large, medium | A memo for the thread, for the trial |
-| 13 | [Keys of objects without interfaces](#13-keys-of-objects-without-interfaces) | Builds after a changed interface | Unknown | Small, medium | Count units whose key alone changed |
+| 13 | [Keys of objects without interfaces](#13-keys-of-objects-without-interfaces) | Builds after a changed interface | **Kept**, [plan 466](466-objects-by-what-they-use.md): a build after a new public function 23 to 62 % shorter | | |
 | 14 | [One verification less](#14-one-verification-less) | Every build | **Not built**: 0.5 % at most, and a broken module would no longer be told from a broken merge | | |
 | 15 | [Conditions of scalars without branches](#15-conditions-of-scalars-without-branches) | 23 % of tokenizing | **Not built**: 3 % more to 5 % less in a copy of the source, no sure gain | | |
+| 16 | [A public type more](#16-a-public-type-more) | Builds after a new public type | As plan 466: 23 to 62 % of such a build | Medium, medium | The objects of plan 466, which have no other bytes |
 
 ### 1. No memo in one build of the command line
 
@@ -217,6 +218,13 @@ that is not proposed.
 The heap of Rust [chooses the child without one](https://github.com/rust-lang/rust/blob/f8297e351a40c1439a467bbbb6879088047f50b3/library/alloc/src/collections/binary_heap/mod.rs#L790).
 Go avoids it where [the result is an address](https://github.com/golang/go/blob/6e676ab2b809d46623acb5988248d95d1eb7939c/src/cmd/compile/internal/ssa/branchelim.go#L75-L86),
 as here, and plans 432 and 440 rejected similar forms.
+
+### 16. A public type more
+
+Found by plan 466. A type more in an interface moves the numbers of the types behind it, so every unit above has another
+MIR. The tables of function types and of nested options are already made canonical at the end of the lowering; those of
+records, sums and tuples are not. A unit would keep the types which it reaches, numbered in the order in which it
+reaches them.
 
 ## For the owner
 

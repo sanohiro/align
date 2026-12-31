@@ -3062,7 +3062,6 @@ struct PendingTestArtifact {
 type ReadyUnitHook<'a> = dyn FnMut(
     usize,
     &str,
-    &[(String, align_interface::Hash128)],
     &mut PendingPerUnitArtifact,
 ) + 'a;
 
@@ -3129,12 +3128,11 @@ fn store_ready_unit(
     mirs: &mut align_hash::HashMap<String, PendingPerUnitArtifact>,
     ready_index: &mut usize,
     unit: &str,
-    dep_interface_hashes: &[(String, align_interface::Hash128)],
     mut pending: PendingPerUnitArtifact,
     on_ready: &mut Option<&mut ReadyUnitHook<'_>>,
 ) {
     if let Some(hook) = on_ready.as_deref_mut() {
-        hook(*ready_index, unit, dep_interface_hashes, &mut pending);
+        hook(*ready_index, unit, &mut pending);
     }
     *ready_index += 1;
     mirs.insert(unit.to_string(), pending);
@@ -3350,7 +3348,7 @@ fn walk_inner(
                     let unit_path = &order[committed];
                     committed += 1;
                     diags.append(prepared.diags);
-                    store_ready_unit(&mut mirs, &mut ready_index, unit_path, &prepared.hset, *pending, &mut on_ready);
+                    store_ready_unit(&mut mirs, &mut ready_index, unit_path, *pending, &mut on_ready);
                     dep_interface_hashes.push((unit_path.clone(), prepared.hset));
                     continue;
                 }
@@ -3476,7 +3474,6 @@ fn walk_inner(
                     &mut mirs,
                     &mut ready_index,
                     &u.path,
-                    &hset,
                     pending,
                     &mut on_ready,
                 );
@@ -3630,7 +3627,6 @@ fn walk_inner(
                 &mut mirs,
                 &mut ready_index,
                 &u.path,
-                &hset,
                 pending,
                 &mut on_ready,
             );
@@ -5479,7 +5475,6 @@ pub struct TestObjectInput<'a> {
     pub unit: &'a str,
     pub mir: &'a align_mir::Program,
     pub roots: &'a [TestRoot],
-    pub dep_interface_hashes: &'a [(String, Hash128)],
     pub object: &'a std::path::Path,
 }
 
@@ -5512,7 +5507,6 @@ pub fn emit_test_objects(
                     build_codegen_key(
                         &format!("@test/{}", input.unit),
                         test_program_impl_hash(input.mir, input.roots)?,
-                        input.dep_interface_hashes,
                         target,
                         profile,
                         &[],
@@ -5529,7 +5523,6 @@ pub fn emit_test_objects(
             build_codegen_key(
                 "@test/harness",
                 test_harness_impl_hash(all_roots, catalog_ids)?,
-                &[],
                 target,
                 profile,
                 &[],
@@ -5644,14 +5637,13 @@ pub fn emit_test_objects(
 /// Build the S3 codegen cache key (`docs/impl/10-cache-first-optimization.md` §6.2) for one unit. The
 /// target-dependent components come from [`align_codegen_llvm::resolve_target_identity`] and the exact
 /// LLVM version from [`align_codegen_llvm::llvm_version`] — the SAME resolution codegen uses, so a
-/// cache hit implies byte-identical object bytes. `impl_hash` + `dep_interface_hashes` are the unit's
-/// `PerUnitArtifact` fields; `exports` is sorted+deduped and `dep_interface_hashes` sorted by unit
-/// name so semantically equivalent inputs share a key.
+/// cache hit implies byte-identical object bytes. `impl_hash` covers the whole MIR, and with it all
+/// that code generation sees of the interfaces below the unit (plan 466). `exports` is sorted and
+/// deduped, so semantically equivalent inputs share a key.
 #[allow(clippy::too_many_arguments)]
 pub fn build_codegen_key(
     unit: &str,
     impl_hash: Hash128,
-    dep_interface_hashes: &[(String, Hash128)],
     target: &BuildTarget,
     profile: Profile,
     exports: &[String],
@@ -5663,8 +5655,6 @@ pub fn build_codegen_key(
         ObjectFormat::Elf => 0u8,
         ObjectFormat::MachO => 1u8,
     };
-    let mut dep_hashes = dep_interface_hashes.to_vec();
-    dep_hashes.sort_by(|a, b| a.0.cmp(&b.0));
     let mut exp = exports.to_vec();
     exp.sort();
     exp.dedup();
@@ -5677,7 +5667,6 @@ pub fn build_codegen_key(
         frontend_schema: align_interface::FORMAT_VERSION,
         located: false,
         impl_hash,
-        dep_interface_hashes: dep_hashes,
         exports: exp,
         target_triple: rt.triple,
         sdk_version: rt.sdk_version,
@@ -5705,7 +5694,6 @@ pub fn build_codegen_key(
 pub fn build_codegen_key_with_static_inputs(
     unit: &str,
     impl_hash: Hash128,
-    dep_interface_hashes: &[(String, Hash128)],
     static_inputs: &StaticInputManifest,
     target: &BuildTarget,
     profile: Profile,
@@ -5717,7 +5705,6 @@ pub fn build_codegen_key_with_static_inputs(
     build_codegen_key(
         unit,
         compose_codegen_impl_hash(impl_hash, static_digest),
-        dep_interface_hashes,
         target,
         profile,
         exports,
@@ -5737,7 +5724,6 @@ pub fn emit_object_cached(
     cache: &CacheContext,
     unit: &str,
     impl_hash: Hash128,
-    dep_interface_hashes: &[(String, Hash128)],
     mir: &align_mir::Program,
     obj: &std::path::Path,
     target: BuildTarget,
@@ -5763,7 +5749,7 @@ pub fn emit_object_cached(
     }
     // The `emit-obj` verb has no `--pgo-*` surface (PGO is `build`/`run`/`size` only), so this path is
     // always `PgoKey::Off` — a non-PGO object, keyed disjoint from any instrumented/use object.
-    let key = build_codegen_key(unit, impl_hash, dep_interface_hashes, &target, profile, exports, rt_lto, cache::PgoKey::Off)?;
+    let key = build_codegen_key(unit, impl_hash, &target, profile, exports, rt_lto, cache::PgoKey::Off)?;
     cache.codegen(&key, obj, |out| emit_object_file(mir, out, target.clone(), profile, exports, rt_lto))
 }
 
@@ -5836,7 +5822,6 @@ pub fn codegen_units_parallel(
         .map(|unit| CodegenUnitInput {
             unit: unit.unit.as_str(),
             impl_hash: unit.summary.impl_hash,
-            dep_interface_hashes: &unit.dep_interface_hashes,
         })
         .collect();
     let phase1 = codegen_lookup_phase(&inputs, obj_paths, cache, target, profile, rt_lto, staged.key)?;
@@ -5893,7 +5878,6 @@ pub fn codegen_package_parallel(
             .map(|unit| CodegenUnitInput {
                 unit: unit.unit.as_str(),
                 impl_hash: unit.summary.impl_hash,
-                dep_interface_hashes: &unit.dep_interface_hashes,
             })
             .collect();
         codegen_lookup_phase(&inputs, obj_paths, cache, target, profile, rt_lto, staged.key)
@@ -5915,7 +5899,6 @@ pub fn codegen_package_parallel(
         .map(|unit| CodegenUnitInput {
             unit: unit.unit.as_str(),
             impl_hash: unit.summary.impl_hash,
-            dep_interface_hashes: &unit.dep_interface_hashes,
         })
         .collect();
     // A HIT unit is never compiled, so its absent MIR is never read; a placeholder keeps the slice
@@ -5934,7 +5917,6 @@ pub fn codegen_package_parallel(
 struct CodegenUnitInput<'a> {
     unit: &'a str,
     impl_hash: Hash128,
-    dep_interface_hashes: &'a [(String, Hash128)],
 }
 
 /// The serial lookup phase's result: per-unit keys and outcomes, plus the DAG indices still needing
@@ -6229,7 +6211,6 @@ fn build_package_pipelined_at(
     let walk = {
         let mut on_ready = |index: usize,
                             unit: &str,
-                            dep_interface_hashes: &[(String, Hash128)],
                             pending: &mut PendingPerUnitArtifact| {
             debug_assert_eq!(
                 index,
@@ -6262,7 +6243,6 @@ fn build_package_pipelined_at(
                 match build_codegen_key(
                     unit,
                     pending.summary.impl_hash,
-                    dep_interface_hashes,
                     target,
                     profile,
                     &[],
@@ -6665,7 +6645,6 @@ mod pipeline_tests {
         let mut actual_map = SourceMap::new();
         let mut noop = |_: usize,
                         _: &str,
-                        _: &[(String, Hash128)],
                         _: &mut PendingPerUnitArtifact| {};
         let actual = walk_inner(
             &mut actual_map,
@@ -6734,7 +6713,6 @@ mod pipeline_tests {
         let mut actual_map = SourceMap::new();
         let mut noop = |_: usize,
                         _: &str,
-                        _: &[(String, Hash128)],
                         _: &mut PendingPerUnitArtifact| {};
         let actual = walk_inner(
             &mut actual_map,
@@ -6856,7 +6834,6 @@ fn codegen_lookup_phase(
             let key = build_codegen_key(
                 input.unit,
                 input.impl_hash,
-                input.dep_interface_hashes,
                 target,
                 profile,
                 &[],
@@ -7274,14 +7251,11 @@ fn build_prelink_key(
     unit: &str,
     partition: cache::PartitionKey,
     impl_hash: Hash128,
-    dep_interface_hashes: &[(String, Hash128)],
     exports: &[String],
     id: &ThinTargetIdentity,
     profile: Profile,
     rt_lto: bool,
 ) -> cache::PrelinkKey {
-    let mut dep_hashes = dep_interface_hashes.to_vec();
-    dep_hashes.sort_by(|a, b| a.0.cmp(&b.0));
     let mut exp = exports.to_vec();
     exp.sort();
     exp.dedup();
@@ -7291,7 +7265,6 @@ fn build_prelink_key(
         frontend_schema: align_interface::FORMAT_VERSION,
         located: false,
         impl_hash,
-        dep_interface_hashes: dep_hashes,
         exports: exp,
         target_triple: id.rt.triple.clone(),
         sdk_version: id.rt.sdk_version.clone(),
@@ -7855,7 +7828,6 @@ pub fn build_thin_lto(
                 &ids[i],
                 cache::PartitionKey::WholeUnit,
                 units[i].summary.impl_hash,
-                &units[i].dep_interface_hashes,
                 unit_exports(i),
                 id,
                 profile,
@@ -8395,7 +8367,6 @@ pub fn build_function_thin_lto(
             cache,
             &units[0].unit,
             units[0].summary.impl_hash,
-            &units[0].dep_interface_hashes,
             &units[0].mir,
             &object,
             target.clone(),
@@ -8469,7 +8440,6 @@ pub fn build_function_thin_lto(
                 partition.unit,
                 partition.key(),
                 partition.impl_hash,
-                &unit.dep_interface_hashes,
                 unit_exports,
                 identity,
                 profile,
@@ -9792,7 +9762,6 @@ mod tests {
             build_codegen_key(
                 "@test/main",
                 unit_hash,
-                &[],
                 &BuildTarget::Baseline,
                 profile,
                 &[],
@@ -9810,7 +9779,6 @@ mod tests {
         let with_lto = build_codegen_key(
             "@test/main",
             unit_hash,
-            &[],
             &BuildTarget::Baseline,
             Profile::Release,
             &[],
@@ -9824,7 +9792,6 @@ mod tests {
         let native = build_codegen_key(
             "@test/main",
             unit_hash,
-            &[],
             &BuildTarget::Native,
             Profile::Release,
             &[],
@@ -10357,8 +10324,8 @@ mod front_end_tests {
         let source = std::fs::read_to_string(entry).expect("entry");
         let mut map = SourceMap::new();
         let mut ready = Vec::new();
-        let mut on_ready = |index: usize, unit: &str, hashes: &[(String, Hash128)], _: &mut PendingPerUnitArtifact| {
-            ready.push(format!("{index} {unit} {hashes:?}"));
+        let mut on_ready = |index: usize, unit: &str, pending: &mut PendingPerUnitArtifact| {
+            ready.push(format!("{index} {unit} {:?} {:?}", pending.summary.interface_hash, pending.summary.impl_hash));
         };
         let name = entry.to_str().expect("utf-8 entry");
         let walk = walk_inner(

@@ -20,7 +20,7 @@ gh pr list --state all --head perf/optimization-survey-1
 | --- | --- |
 | Baseline of real programs | [2026-12-31](456-survey-of-real-programs.md#baseline) |
 | List of candidates | [2026-12-31](456-survey-of-real-programs.md#candidates-in-order), 15 of them |
-| Trials since the last measurement of real programs | 0 |
+| Trials since the last measurement of real programs | 1 |
 
 All plans were kept. [Their results](#results-since-plan-374) are at the end. Each has its
 rule, owner tests, measurements, sources and rejected trials in its own document.
@@ -289,7 +289,7 @@ sources with `consumers.sh` [below](#measure). This once found programs which `m
 
 ## Measure
 
-The programs and scripts of plans 405 to 465 are in
+The programs and scripts of plans 405 to 466 are in
 `.git/align-measurements-405-440/` of the main worktree, with a `README.md`. They are
 not part of the repository, so another clone has to write its own from the tables of
 the plans. They read `env.sh` themselves. They work on the main worktree, or on another
@@ -575,3 +575,4 @@ The times of a row compare with the tree before it, in one session.
 | [463](463-noalias-on-shared-borrows.md) | A shared borrow of a header carries `noalias` in every body without a raw pointer | sampler 15 % fewer instructions |
 | [464](464-traps-cost-the-inliner-nothing.md) | A call which ends the program costs the inliner nothing | tokenizing 5 % fewer instructions, text of tokens 3 % |
 | [465](465-llvm-allocates-with-mimalloc.md) | LLVM takes its memory from the mimalloc of `alignc` | a build 2.3 % fewer instructions, cycles -1.3 % |
+| [466](466-objects-by-what-they-use.md) | The identity of an object holds what the unit uses of other units, not all that they offer | a build after a new public function: align-llm 23 to 50 % shorter, align-pipeline 62 % |

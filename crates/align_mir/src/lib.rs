@@ -26,6 +26,7 @@ mod cold;
 mod counted_buffer;
 mod counted_builder;
 mod higher_order_choice;
+mod imports;
 pub mod regex_loop;
 mod text_batch;
 #[macro_use]
@@ -4132,6 +4133,7 @@ fn lower_program_unchecked_with_plans(
     // Public lowering validates the complete HIR envelope before this point. The unchecked helper
     // is also exercised directly by malformed-continuation owners, where an invalid function id
     // must remain fail-closed inside its function rather than erase unrelated lowered bodies.
+    mir.retain_used_imports();
     let _ = canonical_graph::canonicalize_function_types(&mut mir);
     canonicalize_tagged_types(&mut mir);
     mir

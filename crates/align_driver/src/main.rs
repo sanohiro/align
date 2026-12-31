@@ -2162,7 +2162,6 @@ fn run_emit_obj(path: &str, out: Option<&str>, target: BuildTarget, profile: Pro
             &cache,
             &unit.unit,
             unit.summary.impl_hash,
-            &unit.dep_interface_hashes,
             &unit.mir,
             &obj,
             target,
@@ -2199,7 +2198,6 @@ fn run_emit_obj(path: &str, out: Option<&str>, target: BuildTarget, profile: Pro
             &cache,
             &unit.unit,
             unit.summary.impl_hash,
-            &unit.dep_interface_hashes,
             &unit.mir,
             &obj,
             target.clone(),
@@ -2709,7 +2707,6 @@ fn form_test_artifact(
             unit: &unit.unit,
             mir: &unit.mir,
             roots,
-            dep_interface_hashes: &unit.dep_interface_hashes,
             object,
         })
         .collect::<Vec<_>>();

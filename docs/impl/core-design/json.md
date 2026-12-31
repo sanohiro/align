@@ -812,7 +812,7 @@ the few boundaries that remain:
   (`align_mir::print::codegen_input_to_string`), raw LLVM, object bytes from
   `emit_object_file` with `BuildTarget::Baseline` and `Profile::Release`, and the cache-key inputs
   (`InterfaceSummary.interface_hash` and the actual `CodegenKey` fields: `cache_format_version`,
-  `compiler_build_id`, `frontend_schema`, `located`, `impl_hash`, `dep_interface_hashes`, `exports`,
+  `compiler_build_id`, `frontend_schema`, `located`, `impl_hash`, `exports`,
   `target_triple`, `object_format`, `resolved_cpu`, `resolved_features`, `profile_name`, `pipeline`,
   `codegen_opt`, `reloc_model`, `code_model`, `llvm_version`, `rt_lto`, `rt_lto_digest`, `pgo_mode`,
   and `unit`). `interface_hash` is not a `CodegenKey` field; the interface artifact and the codegen

@@ -121,7 +121,6 @@ fn emit_all(
             cache,
             &unit.unit,
             unit.summary.impl_hash,
-            &unit.dep_interface_hashes,
             &unit.mir,
             &obj,
             target.clone(),
@@ -729,7 +728,6 @@ fn json_scan_copy_row_codegen_key_identity_owner() {
     let key = build_codegen_key(
         &unit.unit,
         unit.summary.impl_hash,
-        &unit.dep_interface_hashes,
         &BuildTarget::Baseline,
         Profile::Release,
         &[],
@@ -759,7 +757,6 @@ fn json_scan_copy_row_codegen_key_identity_owner() {
     let static_key = build_codegen_key_with_static_inputs(
         &unit.unit,
         unit.summary.impl_hash,
-        &unit.dep_interface_hashes,
         &StaticInputManifest::empty(Hash128 { lo: 91, hi: 92 }),
         &BuildTarget::Baseline,
         Profile::Release,
@@ -783,15 +780,15 @@ fn gate3_transitive_invalidation() {
         return;
     }
     let c_v1 = "module c\nfn helper() -> i64 = 1\npub fn cval() -> i64 = helper()\n";
-    // A public-SURFACE change (a new pub fn) flips c's interface_hash — b and a both key on it.
-    let c_pub = "module c\nfn helper() -> i64 = 1\npub fn cval() -> i64 = helper()\npub fn extra() -> i64 = 7\n";
+    // More on offer: a function with a body for the inliner, and one which is only declared.
+    let c_pub = "module c\nfn helper() -> i64 = 1\npub fn cval() -> i64 = helper()\npub fn extra() -> i64 = 7\npub fn more(s: str) -> Option<i64> {\n  if s.len() == 0 { return None }\n  return Some(s.len())\n}\n";
     // A private-BODY change (existing fn body only) flips only c's impl_hash.
     let c_body = "module c\nfn helper() -> i64 = 2\npub fn cval() -> i64 = helper()\n";
     let b = "module b\nimport c\npub fn bval() -> i64 = c.cval() + 10\n";
     let a = "import b\nfn main() {\n  print(b.bval())\n}\n";
     let files = &[("c.align", c_v1), ("b.align", b), ("main.align", a)];
 
-    // Case 1: public-surface change to C forces A and B to miss.
+    // Case 1: what C offers more, and nobody uses, costs only C (plan 466).
     let proj = Project::new("trans-pub", files, "main.align");
     let cache = proj.cache();
     let cold = emit_all(&proj, &cache, Profile::Release, BuildTarget::Baseline, &no_exports(), false);
@@ -799,8 +796,8 @@ fn gate3_transitive_invalidation() {
     proj.write("c.align", c_pub);
     let hot = emit_all(&proj, &cache, Profile::Release, BuildTarget::Baseline, &no_exports(), false);
     assert!(!hot.outcome("c").hit, "C's own impl_hash changed → C misses");
-    assert!(!hot.outcome("b").hit, "B keys on C's interface hash → B misses");
-    assert!(!hot.outcome("main").hit, "A keys on C's transitive interface hash → A misses");
+    assert!(hot.outcome("b").hit, "B uses nothing new");
+    assert!(hot.outcome("main").hit, "A uses nothing new");
 
     // Case 2: private-body change to C forces only C to miss.
     let proj = Project::new("trans-body", files, "main.align");
@@ -811,8 +808,54 @@ fn gate3_transitive_invalidation() {
     let hot = emit_all(&proj, &cache, Profile::Release, BuildTarget::Baseline, &no_exports(), false);
     assert!(!hot.outcome("c").hit, "C's private body changed → C misses");
     assert_eq!(hot.outcome("c").miss_reason, Some(FirstDiff::MirDigest));
-    assert!(hot.outcome("b").hit, "B's interface inputs unchanged → B hits");
-    assert!(hot.outcome("main").hit, "A's interface inputs unchanged → A hits");
+    assert!(hot.outcome("b").hit, "B's MIR is unchanged → B hits");
+    assert!(hot.outcome("main").hit, "A's MIR is unchanged → A hits");
+}
+
+/// Plan 466. The key has no interface any more, so the MIR alone must tell that something changed
+/// which a unit uses: directly, through the body which another unit gives to the inliner, as a
+/// value, as a worker, and in the layout of a type.
+#[test]
+fn gate3_a_used_part_of_an_interface_invalidates() {
+    if !backend() {
+        return;
+    }
+    let c = |value: &str, scaled: &str, fields: &str, point: &str| {
+        format!(
+            "module c\npub Point {{ {fields} }}\npub fn cval() -> i64 = {value}\n\
+             pub fn scale(x: i64) -> i64 = {scaled}\npub fn point() -> Point = Point {{ {point} }}\n"
+        )
+    };
+    let first = c("1", "x * 2", "x: i64", "x: 5");
+    let b = "module b\nimport c\npub fn bval() -> i64 = c.cval() + 10\n";
+    let value = "module value\nimport c\nfn apply(f: fn(i64) -> i64, x: i64) -> i64 = f(x)\npub fn used() -> i64 {\n  return apply(c.scale, 3)\n}\n";
+    let stage = "module stage\nimport c\npub fn used() -> i64 {\n  xs := [1, 2, 3]\n  return xs.map(c.scale).sum()\n}\n";
+    let layout = "module layout\nimport c\npub fn used() -> i64 {\n  p := c.point()\n  return p.x\n}\n";
+    let main = "import b\nimport value\nimport stage\nimport layout\nfn main() {\n  print(b.bval())\n  print(value.used())\n  print(stage.used())\n  print(layout.used())\n}\n";
+    let files: &[(&str, &str)] = &[
+        ("c.align", &first), ("b.align", b), ("value.align", value), ("stage.align", stage), ("layout.align", layout),
+        ("main.align", main),
+    ];
+    for (tag, changed, output, missed) in [
+        ("value", c("2", "x * 2", "x: i64", "x: 5"), "12\n6\n12\n5\n", &["b"][..]),
+        ("scale", c("1", "x * 3", "x: i64", "x: 5"), "11\n9\n18\n5\n", &["value", "stage"][..]),
+        ("layout", c("1", "x * 2", "w: i64, x: i64", "w: 9, x: 5"), "11\n6\n12\n5\n", &["layout"][..]),
+    ] {
+        let proj = Project::new(tag, files, "main.align");
+        let cache = proj.cache();
+        let cold = emit_all(&proj, &cache, Profile::Release, BuildTarget::Baseline, &no_exports(), false);
+        if cc_available() {
+            assert_eq!(cold.run(&proj, Profile::Release), "11\n6\n12\n5\n");
+        }
+        proj.write("c.align", &changed);
+        let hot = emit_all(&proj, &cache, Profile::Release, BuildTarget::Baseline, &no_exports(), false);
+        for unit in missed {
+            assert!(!hot.outcome(unit).hit, "{tag}: `{unit}` uses what changed");
+        }
+        if cc_available() {
+            assert_eq!(hot.run(&proj, Profile::Release), output, "{tag}");
+        }
+    }
 }
 
 // ---- Gate 3b: a pub aggregate-constant value edit re-keys dependents -----------------------------
@@ -822,8 +865,8 @@ fn gate3b_aggregate_const_element_edit_invalidates_dependents() {
     if !backend() {
         return;
     }
-    // A `pub` aggregate constant's value (its initializer source) is part of the exported interface
-    // hash, so editing one element must miss every dependent that materializes it. The defining
+    // A `pub` aggregate constant's value is part of the MIR of each unit which materializes it, so
+    // editing one element must miss every such dependent. The defining
     // unit has no codegen representation for the const and therefore stays hot under the exact
     // structural MIR digest — the real cross-unit cache proof (not just a hash inequality).
     let cfg_v1 = "module cfg\npub WEIGHTS := [2, 3, 5]\n";
@@ -844,7 +887,7 @@ fn gate3b_aggregate_const_element_edit_invalidates_dependents() {
     assert!(hot.outcome("cfg").hit, "the defining unit's exact codegen input is unchanged");
     assert!(
         !hot.outcome("main").hit,
-        "a dependent keying on cfg's interface hash must miss when a pub constant's value changes"
+        "a dependent which materializes the constant must miss when its value changes"
     );
     if cc_available() {
         assert_eq!(hot.run(&proj, Profile::Release), "11\n"); // 2 + 3 + 6, proves the rebuild took effect
@@ -1511,7 +1554,6 @@ fn gate14_codegen_key_triple_is_the_resolved_identity() {
     let key = build_codegen_key(
         "main",
         Hash128::of(b"impl"),
-        &[],
         &BuildTarget::Baseline,
         Profile::Release,
         &no_exports(),

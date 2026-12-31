@@ -3054,8 +3054,7 @@ fn valid_hir_declaration_header_preflight_is_mir_identity() {
             crate::print::codegen_input_to_string(&located),
             crate::print::codegen_input_to_string(&located_unchecked),
         );
-        assert_eq!(checked.imported_fns.len(), 1);
-        assert_eq!(checked.imported_fns[0].name.as_str(), "dep$read");
+        assert!(checked.imported_fns.is_empty(), "nothing calls `dep$read`");
     }
 
     let mut lifted = declaration_header_program();
