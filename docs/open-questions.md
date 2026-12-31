@@ -1476,7 +1476,7 @@ Record: `impl/03-types.md` §8
 **Decision (2026-07-13): Impure is allowed; guarded source order is normative.** Sequential
 `map`/`where`/`reduce`/`scan`/`partition`/`any`/`all` callables run in input-index order and stage
 order, exactly once for each element that reaches them. A false `where` suppresses every later
-stage/reducer for that element; `any`/`all` do not short-circuit. Inferred effects constrain
+stage/reducer for that element; `any`/`all` do not short-circuit where a call can be observed. Inferred effects constrain
 reordering, speculation, erasure, duplication, and parallelization instead of rejecting ordinary
 sequential code. Pure is not a proof of total/non-trapping execution. Explicit `par_map` remains
 Pure-required and independently rejects a non-Send `region` at every reachable callable-environment

@@ -153,6 +153,7 @@ case(PIPE, 'where_sum', 'xs:$T k=7:$T', '= xs.where(fn x { x > k }).sum()', f'$C
 case(PIPE, 'where_count', 'xs:$T k=7:$T', '= xs.where(fn x { x > k }).count()', f'int64_t c = 0; {LOOP} if (xs[i] > k) c++; return c;', 'xs.iter().filter(|x| **x > k).count() as i64', types=ALL)
 case(PIPE, 'any_none', 'xs:$T k=126:$T', '{ return if xs.any(fn x { x == k }) { 1 } else { 0 } }', f'{LOOP} if (xs[i] == k) return 1; return 0;', 'xs.iter().any(|x| *x == k) as i64', types='i8 u16 i32 i64 f32 f64')
 case(PIPE, 'any_early', 'xs:$T k=5:$T', '{ return if xs.any(fn x { x > k }) { 1 } else { 0 } }', f'{LOOP} if (xs[i] > k) return 1; return 0;', 'xs.iter().any(|x| *x > k) as i64', types='u8 i64')
+case(PIPE, 'any_long', 'xs:u8', '= xs.any(fn x { (x > 201 as u8 && x < 210 as u8) || (x > 211 as u8 && x < 220 as u8) || (x > 221 as u8 && x < 230 as u8) || x == 240 as u8 || x == 250 as u8 })', None, 'xs.iter().any(|&x| (x > 201 && x < 210) || (x > 211 && x < 220) || (x > 221 && x < 230) || x == 240 || x == 250)', ret='bool', sizes=(16, 36, 4000))
 case(PIPE, 'any_text', 'ws:str', '{ return if ws.any(fn w { w == "cat!" }) { 1 } else { 0 } }', None, 'ws.iter().any(|w| *w == "cat!") as i64')
 case(PIPE, 'any_text_early', 'ws:str', '{ return if ws.any(fn w { w < "m" }) { 1 } else { 0 } }', None, 'ws.iter().any(|w| *w < "m") as i64')
 case(PIPE, 'any_record', 'rows:P', '{ return if rows.any(fn p { p.id < 0 }) { 1 } else { 0 } }', 'for (int64_t i = 0; i < rows_n; i++) if (rows[i].id < 0) return 1; return 0;', 'rows.iter().any(|p| p.id < 0) as i64')

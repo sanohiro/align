@@ -227,8 +227,9 @@ fn where_min_max_extreme_int_values() {
     assert_eq!(max.status.code(), Some(255)); // i64::MAX → (-1i32) as u8
 }
 
-/// Every length around the size of a block, with the deciding element at every place or nowhere, for elements which
-/// are looked at in blocks, one after another, and all.
+/// Every length up to 300, with the deciding element at every place or nowhere up to 40, then at every seventh and
+/// around the ends of all blocks. The forms are looked at in blocks which overlap (numbers), in blocks which do not
+/// (`small`, equal texts), and one after another (ordered and searched texts).
 #[test]
 fn any_and_all_find_the_element_wherever_it_is() {
     if !backend_available() {
@@ -280,6 +281,10 @@ fn check(n: i64, at: i64) -> i64 {
     if rs.where(.on).score.any(fn s { s > 1.0 }) != hit { worse = worse + 1024 }
     if rs.on.any(fn o { o }) != hit { worse = worse + 2048 }
     if rs.all(fn w { w.score < 1.0 }) == hit { worse = worse + 8192 }
+    if rs.name.any(fn s { s < "ist" }) != hit { worse = worse + 16384 }
+    if rs.name.all(fn s { s.contains("the") }) == hit { worse = worse + 32768 }
+    if rs.where(fn w { w.name < "ist" }).any(fn w { w.on }) != hit { worse = worse + 65536 }
+    if rs.reduce(0, fn a, w { a + w.id }) != n * (n - 1) / 2 { worse = worse + 131072 }
     worse
   })
   return bad
@@ -297,7 +302,7 @@ fn main() -> i32 {
       if c != 0 { print(template "n {n} at {at}: {c}") }
       if c != 0 { bad = bad + 1 }
       runs = runs + 1
-      at = at + (if n < 40 { 1 } else { 7 })
+      at = at + (if n < 40 || at % 8 == 7 || at % 8 == 0 { 1 } else { 7 })
     }
     n = n + 1
   }
@@ -307,6 +312,46 @@ fn main() -> i32 {
 "#;
     let result = build_and_run("any-all-places", source);
     assert_eq!(result.status.code(), Some(0), "{}", String::from_utf8_lossy(&result.stdout));
+}
+
+/// Whole records of columns and arrays inside of records reach a callable like those of an array.
+#[test]
+fn every_source_hands_its_elements_to_a_reduction() {
+    if !backend_available() {
+        return;
+    }
+    let source = r#"Row { id: i64, w: i64 }
+Held { xs: [i64; 3], rows: [Row; 2] }
+fn held(borrow h: Held) -> i64 {
+  mut bad := 0
+  if !h.xs.any(fn x { x == 4 }) { bad = bad + 1 }
+  if h.xs.all(fn x { x == 4 }) { bad = bad + 2 }
+  if h.xs.reduce(0 as i32, fn a, x { a + (x as i32) }) != 7 as i32 { bad = bad + 4 }
+  if h.xs.scan(0 as i32, fn a, x { a + (x as i32) }).sum() != 11 as i32 { bad = bad + 8 }
+  if !h.rows.any(fn r { r.id == 5 }) { bad = bad + 16 }
+  if h.rows.reduce(0, fn a, r { a + r.id * r.w }) != 17 { bad = bad + 32 }
+  if h.rows.scan(0, fn a, r { a + r.id }).sum() != 7 { bad = bad + 64 }
+  return bad
+}
+fn main() -> i32 {
+  rows := [Row { id: 1, w: 2 }, Row { id: 5, w: 3 }]
+  h := Held { xs: [1, 2, 4], rows: rows }
+  mut bad := held(h)
+  bad = bad + (arena {
+    all := rows.to_array()
+    s := all.to_soa()
+    mut worse := 0
+    if !s.any(fn r { r.id == 5 && r.w == 3 }) { worse = worse + 128 }
+    if s.all(fn r { r.id == 5 }) { worse = worse + 256 }
+    if s.reduce(0, fn a, r { a + r.id * r.w }) != 17 { worse = worse + 512 }
+    worse
+  })
+  print(bad)
+  return 0
+}
+"#;
+    let result = build_and_run("reduction-sources", source);
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "0\n", "{}", String::from_utf8_lossy(&result.stderr));
 }
 
 /// The first two may stop the program or print, so every element is looked at.

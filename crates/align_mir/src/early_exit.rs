@@ -8,13 +8,15 @@ use hir::ExprKind as E;
 /// How the loop stops.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Stop {
-    /// Little work: looked at in blocks, which LLVM computes in vectors if it can, with one test for each.
+    /// Numbers: looked at in blocks, which LLVM computes in vectors, with one test for each. The last block
+    /// may look at elements again.
+    Vectors,
+    /// Texts are compared or integers divided, one after another. Also in blocks, but no element twice.
     Blocks,
-    /// The callable orders texts or is long. That is more work than the test of one element.
+    /// Texts are ordered or searched. That is more work than the test of one element.
     Elements,
 }
 
-const LONG: usize = 32;
 const LIMIT: usize = 256;
 
 /// The callables whose calls may be left out.
@@ -32,7 +34,7 @@ fn check<'a>(f: &'a hir::Fn, bodies: &align_hash::HashMap<&'a str, &'a hir::Fn>)
     }
     let mut pending = vec![Part::Call(f)];
     let mut cost = 0;
-    let mut stop = Stop::Blocks;
+    let mut stop = Stop::Vectors;
     while let Some(part) = pending.pop() {
         cost += 1;
         if cost > LIMIT {
@@ -92,9 +94,12 @@ fn check<'a>(f: &'a hir::Fn, bodies: &align_hash::HashMap<&'a str, &'a hir::Fn>)
                 }
                 // Texts are rarely equal in length, so `==` costs less than a branch for each. The order of
                 // two texts is a call.
-                if lhs.ty == Ty::Str && !matches!(op, BinOp::Eq | BinOp::Ne) {
-                    stop = Stop::Elements;
-                }
+                stop = stop.max(match (lhs.ty, op) {
+                    (Ty::Str, BinOp::Eq | BinOp::Ne) => Stop::Blocks,
+                    (Ty::Str, _) => Stop::Elements,
+                    _ if divides => Stop::Blocks,
+                    _ => Stop::Vectors,
+                });
                 pending.extend([Part::Expr(lhs), Part::Expr(rhs)]);
             }
             E::IntArith { mode: hir::ArithMode::Saturating, lhs, rhs, .. } => {
@@ -105,9 +110,10 @@ fn check<'a>(f: &'a hir::Fn, bodies: &align_hash::HashMap<&'a str, &'a hir::Fn>)
             }
             E::Len(text) if text.ty == Ty::Str => pending.push(Part::Expr(text)),
             E::StrPredicate { kind, haystack, needle } => {
-                if !matches!(kind, hir::StrPredKind::StartsWith | hir::StrPredKind::EndsWith) {
-                    stop = Stop::Elements;
-                }
+                stop = stop.max(match kind {
+                    hir::StrPredKind::StartsWith | hir::StrPredKind::EndsWith => Stop::Blocks,
+                    _ => Stop::Elements,
+                });
                 pending.extend([Part::Expr(haystack), Part::Expr(needle)]);
             }
             E::Call { func, args, .. } => {
@@ -117,7 +123,7 @@ fn check<'a>(f: &'a hir::Fn, bodies: &align_hash::HashMap<&'a str, &'a hir::Fn>)
             _ => return None,
         }
     }
-    Some(if cost > LONG { Stop::Elements } else { stop })
+    Some(stop)
 }
 
 fn is_value(ty: Ty) -> bool {
@@ -132,14 +138,15 @@ pub(super) fn stop(b: &Builder, stages: &[hir::Stage], reducer: &ReducerSpec<'_>
         Some(stop.max(match &stage.kind {
             hir::StageKind::Map { func, .. } | hir::StageKind::Where { func, .. } => *known.get(func)?,
             hir::StageKind::WhereStrContains { .. } => Stop::Elements,
-            hir::StageKind::WhereField { .. } | hir::StageKind::Project { .. } => Stop::Blocks,
+            hir::StageKind::WhereField { .. } | hir::StageKind::Project { .. } => Stop::Vectors,
         }))
     })
 }
 
 /// Elements of a block. A large one has enough vectors that its test does not count, and few enough
 /// that what is computed behind the deciding element does not either. An input which is shorter than
-/// that is looked at in small ones.
+/// that is looked at in small ones. LLVM unrolls a loop over eight elements before it looks for vectors,
+/// and then keeps the branches of a predicate with `&&` or `||`, hence the sixteen before it.
 pub(super) fn blocks(element: Ty, stages: &[hir::Stage]) -> &'static [usize] {
     let bytes = |ty: Ty| match ty {
         Ty::Int(int) => u32::from(int.bits) / 8,
@@ -149,8 +156,8 @@ pub(super) fn blocks(element: Ty, stages: &[hir::Stage]) -> &'static [usize] {
         _ => 16,
     };
     match stages.iter().map(|stage| bytes(stage.out_ty)).fold(bytes(element), u32::max) {
-        1 => &[128, 32, 8],
-        2..=4 => &[64, 8],
+        1 => &[128, 16, 8],
+        2..=4 => &[64, 16, 8],
         8 => &[16, 4],
         _ => &[16],
     }
@@ -164,19 +171,19 @@ mod tests {
     fn only_calls_which_nobody_can_miss_are_left_out() {
         let cases = [
             ("fn f(x: i64) -> bool = x > 3 && x % 7 != 1", Some(Stop::Blocks)),
-            ("fn f(x: f64) -> bool = (x / 0.0).abs() >= 2.5 || !(x == x)", Some(Stop::Blocks)),
-            ("fn f(x: u8) -> bool = (x as i64 + 1).saturating_add(5).min(9) == 7", Some(Stop::Blocks)),
-            ("fn f(x: char) -> bool = x == 'a'", Some(Stop::Blocks)),
-            ("fn f(x: i64) -> bool {\n  if x < 0 { return false }\n  y := x * x\n  return if y > 10 { y < 100 } else { true }\n}", Some(Stop::Blocks)),
-            ("fn f(x: i64) -> bool {\n  mut y := x\n  if x < 0 { y = 0 - x }\n  return y > 4\n}", Some(Stop::Blocks)),
-            ("fn f(r: Row) -> bool = r.on && r.score > 1.0", Some(Stop::Blocks)),
-            ("fn f(x: i64) -> bool = double(x) > 3\nfn double(x: i64) -> i64 = x + x", Some(Stop::Blocks)),
+            ("fn f(x: f64) -> bool = (x / 0.0).abs() >= 2.5 || !(x == x)", Some(Stop::Vectors)),
+            ("fn f(x: u8) -> bool = (x as i64 + 1).saturating_add(5).min(9) == 7", Some(Stop::Vectors)),
+            ("fn f(x: char) -> bool = x == 'a'", Some(Stop::Vectors)),
+            ("fn f(x: i64) -> bool {\n  if x < 0 { return false }\n  y := x * x\n  return if y > 10 { y < 100 } else { true }\n}", Some(Stop::Vectors)),
+            ("fn f(x: i64) -> bool {\n  mut y := x\n  if x < 0 { y = 0 - x }\n  return y > 4\n}", Some(Stop::Vectors)),
+            ("fn f(r: Row) -> bool = r.on && r.score > 1.0", Some(Stop::Vectors)),
+            ("fn f(x: i64) -> bool = double(x) > 3\nfn double(x: i64) -> i64 = x + x", Some(Stop::Vectors)),
             ("fn f(x: str) -> bool = x == \"a\" || x < \"b\"", Some(Stop::Elements)),
             ("fn f(r: Row) -> bool = r.name == \"a\"", Some(Stop::Blocks)),
             ("fn f(x: str) -> bool = x.starts_with(\"a\") && x.len() > 4", Some(Stop::Blocks)),
             ("fn f(x: str) -> bool = x.contains(\"a\")", Some(Stop::Elements)),
-            // Longer than the test of one element.
-            ("fn f(x: i64) -> bool = x+x*3+x*5+x*7+x*9+x*11+x*13+x*15+x*17+x*19+x*21 > 3", Some(Stop::Elements)),
+            // Long, and in vectors all the same.
+            ("fn f(x: i64) -> bool = x+x*3+x*5+x*7+x*9+x*11+x*13+x*15+x*17+x*19+x*21 > 3", Some(Stop::Vectors)),
             // It may stop the program.
             ("fn f(x: i64) -> bool = 10 / x > 1", None),
             ("fn f(x: i64) -> bool = 10 % x > 1", None),

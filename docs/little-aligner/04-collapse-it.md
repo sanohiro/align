@@ -22,7 +22,7 @@
 
 **Q4.** What is `[2, 4, 6].all(fn x { x % 2 == 0 })`?
 
-**A4.** `true`. And for `[2, 4, 7]`? `false`, because `7` fails the predicate. Align's `any` and `all` **do not short-circuit**: they scan the full input even after the answer is known. This approach suits vectorization (chapter 13).
+**A4.** `true`. And for `[2, 4, 7]`? `false`, because `7` fails the predicate. Align's `any` and `all` **do not short-circuit**: a predicate that prints, prints for every element. If nobody could notice, the compiler may still stop soon after the answer is known.
 
 ---
 

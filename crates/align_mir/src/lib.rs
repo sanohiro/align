@@ -16260,6 +16260,15 @@ fn decided(reducer: &Reducer, value: Operand, exit: BlockId, next: BlockId) -> T
     }
 }
 
+/// The elements of an array, a view or columns. `other` is for sources which hold none.
+fn element_ty(source: Ty, other: Ty) -> Ty {
+    match source {
+        Ty::Slice(s) | Ty::DynArray(s) | Ty::Array(s, _) => align_sema::scalar_to_ty(s),
+        Ty::StructArray(id, _) | Ty::DynStructArray(id, _) | Ty::Soa(id) => Ty::Struct(id),
+        _ => other,
+    }
+}
+
 fn lower_array_reduce(
     b: &mut Builder,
     source: &hir::Expr,
@@ -16349,21 +16358,20 @@ fn lower_array_reduce(
         guard_rejected = true;
     }
     // Every callable has a result for a rejected element too, and nobody can tell that it was called.
-    if stop == Some(early_exit::Stop::Blocks) {
+    let in_blocks = matches!(stop, Some(early_exit::Stop::Vectors | early_exit::Stop::Blocks));
+    if in_blocks {
         guard_rejected = false;
     }
 
     // `any` and `all` in blocks have the loop several times: over the elements of one block, inside a loop
-    // over the blocks, for each length of a block, and for an input which is shorter than all. The last block
-    // ends with the input and may begin inside the one before it, since nobody can tell that a predicate was
-    // called again.
-    let source_elem = match source.ty {
-        Ty::Slice(s) | Ty::DynArray(s) | Ty::Array(s, _) => align_sema::scalar_to_ty(s),
-        ty => ty,
-    };
+    // over the blocks, for each length of a block, and for what is shorter than all. The last block of
+    // little work ends with the input and may begin inside the one before it, since nobody can tell that a
+    // predicate was called again. Other work goes on in the next smaller blocks.
+    let again = stop == Some(early_exit::Stop::Vectors);
+    let source_elem = element_ty(source.ty, source.ty);
     let known = if let Operand::Const(Const::Int(n, _)) = bound { Some(n) } else { None };
     let mut blocks = Vec::new();
-    if stop == Some(early_exit::Stop::Blocks) {
+    if in_blocks {
         blocks.extend(early_exit::blocks(source_elem, stages).iter().filter(|block| known.is_none_or(|n| n >= **block as i128)));
     }
     let compute = |b: &mut Builder, op, x: &Operand, y: &Operand| {
@@ -16390,7 +16398,12 @@ fn lower_array_reduce(
             Some((block, short, blocks)) => {
                 let block = index_const(block);
                 let last = compute(b, BinOp::Sub, &bound, &block);
-                let less = compute(b, BinOp::Lt, &bound, &block);
+                let less = if again {
+                    compute(b, BinOp::Lt, &bound, &block)
+                } else {
+                    let begin = sort_load(b, iv);
+                    compute(b, BinOp::Lt, &last, &begin)
+                };
                 b.terminate(Term::Branch(less, short, blocks));
 
                 b.cur = blocks;
@@ -16403,7 +16416,7 @@ fn lower_array_reduce(
                 b.push(Stmt::Store(acc, init.clone()));
                 b.terminate(Term::Goto(header));
 
-                after = Some((blocks, first.clone(), last, block.clone()));
+                after = Some((blocks, short, first.clone(), last, block.clone()));
                 (b.new_block(), Some(first), counter, block)
             }
             None => {
@@ -16442,20 +16455,15 @@ fn lower_array_reduce(
             None
         } else if let Some(sv) = &slice_val {
             let src_elem = match source.ty {
-                Ty::Slice(s) | Ty::DynArray(s) => align_sema::scalar_to_ty(s),
                 Ty::DynSliceArray(_) if consumer == ChunksConsumer::WrappingSum => acc_ty,
                 Ty::DynSliceArray(p) => Ty::Slice(align_sema::prim_to_scalar(p)),
-                _ => elem_ty,
+                ty => element_ty(ty, elem_ty),
             };
             let x = b.fresh_value(src_elem);
             b.push(Stmt::Let(x, Rvalue::SliceIndex(sv.clone(), index.clone())));
             Some(Operand::Value(x))
         } else if scalar_slot_src {
-            let src_elem = match source.ty {
-                Ty::Array(s, _) => align_sema::scalar_to_ty(s),
-                _ => elem_ty,
-            };
-            let x = b.fresh_value(src_elem);
+            let x = b.fresh_value(element_ty(source.ty, elem_ty));
             b.push(Stmt::Let(x, Rvalue::Index(slot, index.clone())));
             Some(Operand::Value(x))
         } else {
@@ -16465,7 +16473,7 @@ fn lower_array_reduce(
         // The element for a callable. A record which no stage has projected is not loaded yet.
         let element = |b: &mut Builder, loaded: Option<Operand>| {
             loaded.unwrap_or_else(|| {
-                let (Ty::StructArray(id, _) | Ty::DynStructArray(id, _)) = source.ty else {
+                let Ty::Struct(id) = source_elem else {
                     unreachable!("only the elements of an array of records are loaded late")
                 };
                 Operand::Value(lower_struct_elem(b, struct_view, &slice_val, slot, &index, id))
@@ -16640,15 +16648,14 @@ fn lower_array_reduce(
                 args.extend(captures.iter().cloned());
                 emit_named_call(b, func.clone(), args, acc_ty)
             }
-            // `any`/`all` are likewise guarded after `where`. They deliberately remain a full fold (no
-            // early exit), preserving exactly-once predicate calls for every surviving element.
+            // `any`/`all` are likewise guarded after `where`, unless nobody can tell which calls were made.
             Reducer::AnyAll {
                 func,
                 captures,
                 all,
             } => {
                 debug_assert!(
-                    mask.is_none() || stop == Some(early_exit::Stop::Blocks),
+                    mask.is_none() || in_blocks,
                     "a callable predicate after where must use control flow"
                 );
                 let cur = element(b, cur);
@@ -16730,7 +16737,7 @@ fn lower_array_reduce(
         b.terminate(Term::Goto(header));
 
         // Behind a block: stop if it has decided or was the last one.
-        if let Some((blocks, first, last, block)) = after {
+        if let Some((blocks, short, first, last, block)) = after {
             let next = b.new_block();
             let step = b.new_block();
             b.cur = done;
@@ -16739,16 +16746,26 @@ fn lower_array_reduce(
             b.terminate(decided(&reducer, Operand::Value(found), exit, next));
 
             b.cur = next;
-            let end = compute(b, BinOp::Eq, &first, &last);
-            b.terminate(Term::Branch(end, exit, step));
+            if again {
+                let end = compute(b, BinOp::Eq, &first, &last);
+                b.terminate(Term::Branch(end, exit, step));
 
-            b.cur = step;
-            let behind = compute(b, BinOp::Add, &first, &block);
-            let fits = compute(b, BinOp::Lt, &behind, &last);
-            let at = b.fresh_value(i64_ty());
-            b.push(Stmt::Let(at, Rvalue::Select { cond: fits, a: behind, b: last }));
-            b.push(Stmt::Store(iv, Operand::Value(at)));
-            b.terminate(Term::Goto(blocks));
+                b.cur = step;
+                let behind = compute(b, BinOp::Add, &first, &block);
+                let fits = compute(b, BinOp::Lt, &behind, &last);
+                let at = b.fresh_value(i64_ty());
+                b.push(Stmt::Let(at, Rvalue::Select { cond: fits, a: behind, b: last }));
+                b.push(Stmt::Store(iv, Operand::Value(at)));
+                b.terminate(Term::Goto(blocks));
+            } else {
+                b.terminate(Term::Goto(step));
+
+                b.cur = step;
+                let behind = compute(b, BinOp::Add, &first, &block);
+                b.push(Stmt::Store(iv, behind.clone()));
+                let less = compute(b, BinOp::Lt, &last, &behind);
+                b.terminate(Term::Branch(less, short, blocks));
+            }
         }
         if let Some((_, short, _)) = early {
             b.cur = short;
@@ -17315,19 +17332,14 @@ fn lower_array_collect(
         None
     } else if let Some(sv) = &slice_val {
         let src_elem = match source.ty {
-            Ty::Slice(s) | Ty::DynArray(s) => align_sema::scalar_to_ty(s),
             Ty::DynSliceArray(p) => Ty::Slice(align_sema::prim_to_scalar(p)),
-            _ => elem,
+            ty => element_ty(ty, elem),
         };
         let x = b.fresh_value(src_elem);
         b.push(Stmt::Let(x, Rvalue::SliceIndex(sv.clone(), index.clone())));
         Some(Operand::Value(x))
     } else if scalar_slot_src {
-        let src_elem = match source.ty {
-            Ty::Array(s, _) => align_sema::scalar_to_ty(s),
-            _ => elem,
-        };
-        let x = b.fresh_value(src_elem);
+        let x = b.fresh_value(element_ty(source.ty, elem));
         b.push(Stmt::Let(x, Rvalue::Index(slot, index.clone())));
         Some(Operand::Value(x))
     } else {
@@ -17666,9 +17678,8 @@ fn lower_array_map_into(
         None
     } else if let Some(sv) = &slice_val {
         let src_elem = match source.ty {
-            Ty::Slice(s) | Ty::DynArray(s) => align_sema::scalar_to_ty(s),
             Ty::DynSliceArray(p) => Ty::Slice(align_sema::prim_to_scalar(p)),
-            _ => elem,
+            ty => element_ty(ty, elem),
         };
         let x = b.fresh_value(src_elem);
         let load = if emit_noalias {
@@ -17683,11 +17694,7 @@ fn lower_array_map_into(
         b.push(Stmt::Let(x, load));
         Some(Operand::Value(x))
     } else if scalar_slot {
-        let src_elem = match source.ty {
-            Ty::Array(s, _) => align_sema::scalar_to_ty(s),
-            _ => elem,
-        };
-        let x = b.fresh_value(src_elem);
+        let x = b.fresh_value(element_ty(source.ty, elem));
         b.push(Stmt::Let(x, Rvalue::Index(slot, index.clone())));
         Some(Operand::Value(x))
     } else {
@@ -18780,19 +18787,14 @@ fn lower_array_partition(
         None
     } else if let Some(sv) = &slice_val {
         let src_elem = match source.ty {
-            Ty::Slice(s) | Ty::DynArray(s) => align_sema::scalar_to_ty(s),
             Ty::DynSliceArray(p) => Ty::Slice(align_sema::prim_to_scalar(p)),
-            _ => elem,
+            ty => element_ty(ty, elem),
         };
         let x = b.fresh_value(src_elem);
         b.push(Stmt::Let(x, Rvalue::SliceIndex(sv.clone(), index.clone())));
         Some(Operand::Value(x))
     } else if scalar_slot_src {
-        let src_elem = match source.ty {
-            Ty::Array(s, _) => align_sema::scalar_to_ty(s),
-            _ => elem,
-        };
-        let x = b.fresh_value(src_elem);
+        let x = b.fresh_value(element_ty(source.ty, elem));
         b.push(Stmt::Let(x, Rvalue::Index(slot, index.clone())));
         Some(Operand::Value(x))
     } else {

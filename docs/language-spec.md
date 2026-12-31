@@ -855,7 +855,7 @@ ordinary lexical-region rule.
 Sequential `map` / `where` / `reduce` / `scan` / `partition` / `any` / `all` callables may be
 Impure. They run in input-index and stage order, exactly once for each element that reaches them; a
 false `where` suppresses every later stage and reducer for that element. `any` / `all` do not
-short-circuit. Effects restrict optimization legality, while explicit `par_map` still requires
+short-circuit; an implementation may stop at the deciding element only where no call can be observed. Effects restrict optimization legality, while explicit `par_map` still requires
 Pure callables and transitively worker-Send captures; `region` is rejected even when the callable
 is Pure or only a nested callable environment reaches it. Pure
 alone does not make a trapping or nonterminating call safe to speculate.
