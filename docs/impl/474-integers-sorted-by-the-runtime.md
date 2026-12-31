@@ -15,9 +15,11 @@ function sorts in place. It chooses by what it finds:
 | Input | Way | Memory |
 | --- | --- | --- |
 | In order | Nothing | None |
-| Up to 127 elements | `sort_unstable` of Rust | None |
-| All values less than 256 above the least | How often each value occurs is counted, and written back | 4 KiB of the stack |
-| Nearly in order, or turned round nearly so: at most one step in eight goes the wrong way | An element which is up to 16 places from its own is put there. Any other begins a run, and up to four runs are merged. A last part in no order, up to an eighth, is sorted by itself ([plan 476](476-texts-sorted-by-the-runtime.md)) | One more array at most |
+| Up to 20 elements | Turned round if every step falls, else `sort_unstable` of Rust | None |
+| 128 elements or more, less than 256 above the least | How often each value occurs is counted, and written back | 4 KiB of the stack |
+| Nearly in order, or turned round nearly so: at most one step in eight goes the wrong way, below 128 elements one in 16 | What is out of order is taken out, sorted and put back, as below | Two more arrays at most; of the stack below 128 elements |
+| Up to eight lists in order behind each other | Merged | One more array |
+| Up to 127 elements | `sort_unstable` | None |
 | `64 + 32 * d * d` elements or more, for values which differ in `d` bytes | One pass for each byte, the lowest first, which moves every value to the place of its digit | One more array, and 8 KiB of the stack |
 | As above, but the same values again and again | `sort_unstable` | 4 KiB of the stack |
 | The rest, more than `2^32 - 1` elements, no memory for the array | `sort_unstable` | None |
@@ -28,8 +30,10 @@ function sorts in place. It chooses by what it finds:
   different ones there are: `n * n / 2 / d` of the pairs among `n` elements are equal. Below `2^(3 * d - 1)` different values
   of `d` bytes comparisons are faster.
 - Nearly ordered input is the usual one: times, numbers which are given in turn, a sorted list with new elements at its end.
-  Putting an element in its place gives up where the elements before have moved twice as often as there are of them.
-  Two runs are merged only from the first element which is not in its place to the last.
+  One walk keeps what is in order. An element up to eight places from its own is put there. Any other is taken out. If the same
+  few elements stand before their place eight times, they are taken out instead. If eight are taken out one after another, but
+  no more of those before them are larger, those go and the eight are looked at again. What was taken out is sorted by the
+  same function and merged from behind. The walk gives up where more than half is taken out or a quarter was put in its place.
 - Counted values are written eight at a time, whatever their number. The branch on the number was missed 256 times: 30
   cycles for one of 256 elements, now 9 to 11.
 - `ALIGN_SORT_ADAPTIVE=off` still gives the merge sort for all.
@@ -43,12 +47,12 @@ the same digits of eight bits. `sort_unstable` is
 
 | Cell | Owner |
 | --- | --- |
-| Every way through, for each type: lengths around each threshold, ranges of 0 to 64 bits, three different values, input which rises, falls or nearly does, two to five runs, values around the ends of the type, a negative length | `sort_ints::tests::integers_are_sorted_in_every_way` |
-| The same where every request for memory fails | `sort_ints::tests::integers_are_sorted_without_memory` |
+| Every way through, for each type: lengths around each threshold, ranges of 0 to 64 bits, three different values, input which rises, falls or nearly does, elements at the wrong end, swapped with a far one, or new at the end, two to ten lists, values around the ends of the type, a negative length | `sort_ints::tests::integers_are_sorted_in_every_way` |
+| The same where every request for memory fails, or all after the first or second | `sort_ints::tests::integers_are_sorted_without_memory` |
 | Each type of Align meets the function of its width and sign, and the only memory of the program is the result | `whole_numbers_and_characters_are_sorted_by_the_runtime` |
 | Results which take the memory of their source, regions, sources which are read later | `buffer_donate`, `owned_temporaries` |
 | Symbols, declarations and effects | `scripts/test-runtime-abi-exports.sh`, golden of the declarations |
-| Floats, texts, keys and comparators sort as before | `sort_adaptive`, `sort_merge` (floats of every length around the merge), `sort_strings`, `sort_comparator`, `sort_records` |
+| Floats, keys and comparators sort as before | `sort_adaptive`, `sort_merge` (floats of every length around the merge), `sort_strings`, `sort_comparator`, `sort_records` |
 
 ## Measured
 
@@ -71,31 +75,42 @@ different values.
 | Sums of steps of which one in twenty is negative | 1,000 | 10.5 | 7.9 | 20.7 |
 | The same | 100,000 | 14.9 | 8.9 | 31.6 |
 
-A program of its own around the function, `i64`, nanoseconds for one element, for 1,000 / 100,000 / 1,048,576 elements. "Before"
-is the merge sort in the program:
+A program of its own around the function, `i64`, nanoseconds for one element, for 64 / 1,000 / 100,000 elements. "Before" is
+the merge sort of a compiled program:
 
 | Input | Before | `sort` of Rust | `sort_unstable` | Here |
 | --- | ---: | ---: | ---: | ---: |
-| In order | 0.8 / 0.8 / 0.9 | 0.4 / 0.4 / 0.3 | 0.4 / 0.4 / 0.3 | 0.2 / 0.2 / 0.2 |
-| In order but for the first two | 2.0 / 2.8 / 4.5 | 0.7 / 0.4 / 0.3 | 5.0 / 8.2 / 9.9 | 0.8 / 0.8 / 0.8 |
-| 1 % swapped with their neighbour | 2.1 / 2.9 / 4.6 | 4.2 / 13 / 13 | 5.1 / 8.3 / 10 | 0.9 / 0.9 / 0.9 |
-| 10 % swapped with their neighbour | 2.7 / 3.7 / 5.9 | 6.0 / 10 / 13 | 5.2 / 8.7 / 10 | 1.5 / 1.6 / 1.6 |
-| 1 % anywhere | 3.3 / 7.7 / 10 | 6.1 / 20 / 14 | 5.7 / 10 / 12 | **4.4** / 4.8 / 8.4 |
-| Two ordered halves which overlap | 3.1 / 4.1 / 4.9 | 3.3 / 3.2 / 3.7 | 6.3 / 11 / 13 | 2.2 / 2.1 / 2.1 |
-| Up to the middle, then down | 5.4 / 6.8 / 8.6 | 3.3 / 3.2 / 3.3 | 5.8 / 11 / 14 | **6.3 / 8.1 / 14** |
-| Falling but for one pair | 7.8 / 9.6 / 12 | 3.3 / 3.3 / 3.4 | 5.5 / 9.7 / 12 | 0.9 / 0.9 / 1.0 |
-| 63 random bits | 26 / 49 / 63 | 11 / 15 / 19 | 7.3 / 11 / 13 | 7.5 / 7.3 / 9.3 |
-| 24 random bits | 26 / 50 / 64 | 11 / 15 / 19 | 7.2 / 11 / 13 | 3.9 / 3.2 / 4.1 |
-| The numbers below the length, shuffled | 26 / 50 / 64 | 11 / 15 / 19 | 7.2 / 11 / 13 | 3.9 / 6.3 / 13 |
-| Two different values of 16 bits | 9.7 / 13 / 16 | 1.7 / 1.6 / 3.7 | 1.2 / 1.3 / 1.3 | 1.6 / 1.5 / 1.6 |
-| 16 different values of 24 bits | 17 / 21 / 24 | 3.9 / 3.2 / 6.2 | 2.8 / 2.5 / 2.7 | 3.3 / 2.9 / 3.0 |
-| 90 % one value, the rest of 24 bits | 6.8 / 13 / 17 | 2.0 / 2.6 / 5.6 | 1.3 / 1.9 / 2.1 | 2.3 / 2.1 / 2.4 |
+| In order | 2.3 / 1.0 / 0.8 | 0.6 / 0.5 / 0.4 | 0.5 / 0.4 / 0.4 | 0.6 / 0.2 / 0.2 |
+| In order but for the first two | 2.9 / 2.0 / 2.8 | 2.7 / 0.7 / 0.3 | 3.2 / 5.1 / 8.2 | 1.7 / 1.3 / 1.2 |
+| 1 % swapped with their neighbour | 3.0 / 2.1 / 2.9 | 2.2 / 4.3 / 14 | 3.3 / 5.1 / 8.3 | 1.4 / 1.3 / 1.3 |
+| 10 % swapped with their neighbour | 3.6 / 2.8 / 3.8 | 3.9 / 6.1 / 10 | 3.3 / 5.3 / 8.7 | 3.2 / 2.1 / 2.1 |
+| Five pairs swapped, anywhere | 6.5 / 3.3 / 4.3 | 6.3 / 6.5 / 7.7 | 4.0 / 5.4 / 8.7 | 4.3 / 1.9 / 1.3 |
+| 1 % replaced by random values | 3.3 / 3.6 / 7.7 | 3.0 / 5.8 / 20 | 3.3 / 5.6 / 10 | 1.9 / 2.0 / 2.1 |
+| 10 % anywhere | 5.5 / 7.4 / 13 | 5.6 / 7.6 / 12 | 4.1 / 7.2 / 11 | 4.5 / 5.3 / 5.0 |
+| The last 2 % anew | 3.3 / 3.3 / 4.5 | 2.0 / 2.7 / 3.3 | 3.4 / 6.1 / 11 | 1.3 / 1.5 / 1.6 |
+| The last 10 % anew | 4.6 / 4.7 / 7.9 | 3.4 / 3.8 / 4.3 | 4.1 / 6.8 / 11 | 3.1 / 2.9 / 2.8 |
+| Two lists in order | 3.1 / 3.0 / 3.9 | 3.0 / 3.1 / 3.1 | 3.4 / 6.0 / 10 | 3.0 / 2.5 / 2.4 |
+| Four | 5.0 / 3.9 / 4.9 | 4.8 / 6.0 / 5.9 | 3.3 / 5.5 / 10 | 4.9 / 3.8 / 3.8 |
+| Eight | 5.4 / 4.8 / 5.4 | 5.5 / 8.7 / 8.7 | 3.3 / 5.4 / 10 | 3.7 / 4.8 / 4.7 |
+| Up to the middle, then down | 5.8 / 5.4 / 6.7 | 4.8 / 3.2 / 3.2 | 4.1 / 5.7 / 11 | 4.4 / **6.4 / 8.0** |
+| Falling | 1.7 / 0.9 / 0.9 | 0.5 / 0.5 / 0.5 | 0.4 / 0.4 / 0.5 | 0.5 / 0.4 / 0.4 |
+| Falling but for one pair | 8.1 / 7.6 / 9.7 | 3.8 / 3.3 / 3.3 | 3.4 / 5.4 / 9.5 | 1.2 / 0.9 / 0.9 |
+| 63 random bits | 14 / 26 / 49 | 9.5 / 10 / 14 | 5.1 / 6.8 / 10 | 5.3 / 7.0 / 7.3 |
+| 24 random bits | 15 / 26 / 49 | 9.5 / 10 / 14 | 5.3 / 6.9 / 10 | 5.5 / 3.8 / 3.2 |
+| The numbers below the length, shuffled | 14 / 26 / 49 | 9.5 / 10 / 14 | 5.2 / 7.0 / 10 | 5.4 / 3.8 / 6.2 |
+| Two different values of 24 bits | 9.0 / 9.3 / 13 | 7.4 / 1.6 / 1.5 | 2.8 / 1.2 / 1.2 | 3.1 / 1.6 / 1.5 |
+| 90 % one value, the rest of 24 bits | 5.2 / 6.9 / 13 | 6.1 / 2.0 / 2.5 | 2.2 / 1.4 / 1.8 | 2.9 / 2.3 / 2.3 |
 
-Slower than before are 1,000 elements of which 1 % stand anywhere, and input which goes up and then down.
+Slower than before is only input which goes up and then down, and 127 elements in four lists (3.2 → 4.3).
 
 Shuffled numbers of a length which is a power of two have 256 places for the next element which lie in the same sets of the
 cache. Gathering eight or sixteen elements for each place before they are written brings 13 ns to 7.8, but takes 1.6 to 2.0
 times longer for every other input. Rejected.
+
+Taking out what is not in order is the idea of
+[drop-merge sort](https://github.com/emilk/drop-merge-sort/blob/ccef37cca71d2b538b1f17856a458f5cd74dfaf0/src/dmsort.rs#L98-L150). Behind
+eight dropped elements it takes out all kept ones which are larger than those eight, so eight small elements behind a long
+list take out the list. Here no more go than were dropped one after another.
 
 The code of one sort shrinks from 1,084 to 120 bytes, and a program with any gets 7 to 12 KB of the runtime. align-llm, with 12
 of them, and align-pipeline are 0.5 KB larger. A build of align-llm takes 1 % fewer instructions. The outputs
@@ -114,8 +129,18 @@ One inspection of the commit `2f13e278`, five findings, all valid. It found noth
 | Tests of the merge sort used whole numbers and no longer reached it | They sort floats |
 | A comment stood at the wrong function, two described the merge sort for all | Corrected |
 
+The inspection of the commits `d28c0084` and `95d785df` (all findings in [plan 476](476-texts-sorted-by-the-runtime.md#review)) found
+three more here, all valid. The first two are why `mend` was written again: before, it began a run at each element far from its
+place and gave up behind the fourth.
+
+| Finding | Fix |
+| --- | --- |
+| A few elements far from their place: 2 to 2.5 times slower than the merge sort before (five pairs in 1,000: 3.5 → 8.3 ns), and the table said 4.4 | They are taken out; the table is of a compiled program |
+| 24 to 127 elements nearly in order, 8 to 16 which fall, and 1,000 which fall were slower too | The walk begins at 21 elements; input which falls is seen first and not walked over again |
+| "Floats, texts, keys and comparators sort as before" was no longer true for texts | Corrected |
+
 ## Left
 
 - `sort_by_key` with keys of whole numbers: candidate 4. Texts have [plan 476](476-texts-sorted-by-the-runtime.md).
 - Floats, until their order is specified.
-- Runs which fall between runs which rise. Rust turns them round.
+- Lists which fall between lists which rise. Rust turns them round.

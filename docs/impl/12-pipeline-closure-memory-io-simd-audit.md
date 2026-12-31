@@ -427,7 +427,7 @@ Replacing the SoA alignment checked-add with ordinary add fails the exact intrin
 | `map_into(out)` | No output allocation; one length-preserving loop into caller storage | Best materializing path; scoped input/output alias metadata removes overlap checks |
 | `to_soa` | One contiguous aligned arena buffer, one fused transpose | Good representation; wide schemas may benefit from already-planned blocking |
 | `partition` | Two upper-bound output buffers, one pass | Predictable but write-stream/RSS heavy; measure compaction before changing |
-| `sort` of whole numbers, `char` and texts | Materialize, then one call of the runtime ([plan 474](474-integers-sorted-by-the-runtime.md), [476](476-texts-sorted-by-the-runtime.md)) | As Rust or faster |
+| `sort` of whole numbers, `char` and texts | Materialize, then one call of the runtime ([plan 474](474-integers-sorted-by-the-runtime.md), [476](476-texts-sorted-by-the-runtime.md)) | Input in no order as Rust or faster; input nearly in order as in the tables there |
 | other `sort` / `sort_by_key` | Materialize, stable bottom-up merge sort with 32-element insertion runs; decorate keys once; **adaptive total-order fast paths (below), SHIPPED** | Good worst-case/stability shape; ordered-run adaptation (`w64`) SHIPPED for total-order keys — ordered-input wins, negatives within ≈ 2% — see §4.1 |
 | `scan` | Loop-carried dependency | Correctly scalar in the general case; lack of vectorization is not a missed LLVM flag |
 

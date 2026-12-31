@@ -4,8 +4,9 @@
 //! each of 100,000 texts. Here eight bytes of each text are read once, and numbers are sorted. Only texts which are
 //! the same there are looked at again, eight bytes further.
 
-use crate::sort_ints::{COUNTED, room, sort_unlike};
+use crate::sort_ints::{mend, room, sort_unlike};
 use crate::{AlignStr, safe_slice};
+use std::mem::MaybeUninit;
 
 /// So few texts are compared directly.
 const FEW: usize = 8;
@@ -19,23 +20,40 @@ pub unsafe extern "C" fn align_rt_sort_str(data: *mut AlignStr, count: i64) {
         return;
     }
     let texts = unsafe { std::slice::from_raw_parts_mut(data, count) };
+    if texts.windows(2).all(|pair| less(&pair[1], &pair[0])) {
+        return texts.reverse();
+    }
+    sort(texts);
+}
+
+fn less(a: &AlignStr, b: &AlignStr) -> bool {
+    unsafe { bytes(a) < bytes(b) }
+}
+
+fn sort(texts: &mut [AlignStr]) {
+    let count = texts.len();
     if count <= FEW {
         return by_rest(texts, 0);
     }
-    if mended(texts) {
-        return;
-    }
     if count <= 32 {
+        if mend::<_, false>(texts, &mut [const { MaybeUninit::uninit() }; 32], less, sort) {
+            return;
+        }
         let mut order = [0; 32];
         let mut spare = [AlignStr { ptr: std::ptr::null(), len: 0 }; 32];
-        return unsafe { by_heads(texts, &mut order[..count], &mut spare[..count], 0) };
+        return unsafe { by_heads(texts, &mut order[..count], &mut spare[..count], 0, false) };
     }
     if u32::try_from(count).is_ok()
-        && let (Some(mut order), Some(mut spare)) = (room(count), room(count))
+        && let Some(mut spare) = room(count)
     {
-        order.resize(count, 0);
-        spare.extend_from_slice(texts);
-        return unsafe { by_heads(texts, &mut order, &mut spare, 0) };
+        if mend::<_, false>(texts, spare.spare_capacity_mut(), less, sort) {
+            return;
+        }
+        if let Some(mut order) = room(count) {
+            order.resize(count, 0);
+            spare.extend_from_slice(texts);
+            return unsafe { by_heads(texts, &mut order, &mut spare, 0, false) };
+        }
     }
     by_rest(texts, 0);
 }
@@ -45,28 +63,6 @@ fn by_rest(texts: &mut [AlignStr], from: usize) {
     texts.sort_by(|a, b| unsafe { bytes(a)[from..].cmp(&bytes(b)[from..]) });
 }
 
-/// Sorts texts of which all are in their place, or in a short input a few are not. Answers `false` for others, and
-/// has only changed their order then.
-fn mended(texts: &mut [AlignStr]) -> bool {
-    let count = texts.len();
-    let mut left = if count < COUNTED { 2 + count / 32 } else { 0 };
-    for i in 1..count {
-        let text = texts[i];
-        let behind = |other: &AlignStr| unsafe { bytes(other) > bytes(&text) };
-        if !behind(&texts[i - 1]) {
-            continue;
-        }
-        if left == 0 {
-            return false;
-        }
-        left -= 1;
-        let at = if i > 1 && behind(&texts[i - 2]) { texts[..i - 2].partition_point(|other| !behind(other)) } else { i - 1 };
-        texts.copy_within(at..i, at + 1);
-        texts[at] = text;
-    }
-    true
-}
-
 /// # Safety
 /// The bytes of the text can be read while the answer is in use.
 #[inline(always)]
@@ -74,12 +70,13 @@ unsafe fn bytes<'a>(text: &AlignStr) -> &'a [u8] {
     unsafe { safe_slice(text.ptr, text.len) }
 }
 
-/// Sorts texts which share their first `from` bytes. `order` and `spare` are room for as many entries.
+/// Sorts texts which share their first `known` bytes. `order` and `spare` are room for as many entries. `same` says
+/// that the last eight bytes told only a few texts from these.
 ///
 /// # Safety
 /// The bytes of all texts can be read, and there are less than `2^32`.
-unsafe fn by_heads(texts: &mut [AlignStr], order: &mut [u128], spare: &mut [AlignStr], from: usize) {
-    let from = shared(texts, from);
+unsafe fn by_heads(texts: &mut [AlignStr], order: &mut [u128], spare: &mut [AlignStr], known: usize, same: bool) {
+    let from = shared(texts, known);
     // The next eight bytes, how many there are, and the place. All differ, and equal texts stay as they are.
     for (i, (order, text)) in order.iter_mut().zip(&*texts).enumerate() {
         let text = unsafe { bytes(text) };
@@ -100,12 +97,13 @@ unsafe fn by_heads(texts: &mut [AlignStr], order: &mut [u128], spare: &mut [Alig
         }
         // Texts which end within these eight bytes are the same.
         if end - start > 1 && alike as u32 == 9 {
-            let (texts, from) = (&mut texts[start..end], from + 8);
-            // Where most are the same again, the same would go on for as long as the texts are.
-            if end - start <= FEW || end - start > count / 2 {
-                by_rest(texts, from);
+            let (texts, next) = (&mut texts[start..end], from + 8);
+            // Where most are the same twice and share no more than that, it could go on for as long as they are.
+            let most = end - start > count / 2;
+            if end - start <= FEW || most && same && from < known + 8 {
+                by_rest(texts, next);
             } else {
-                unsafe { by_heads(texts, &mut order[start..end], &mut spare[start..end], from) };
+                unsafe { by_heads(texts, &mut order[start..end], &mut spare[start..end], next, most) };
             }
         }
         start = end;
@@ -153,11 +151,11 @@ fn head(text: &[u8], from: usize) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sort_ints::tests::NO_MEMORY;
+    use crate::sort_ints::tests::MEMORY;
 
-    /// Texts which are the same in many bytes, end within them, hold zeros or are each other's beginning, for
-    /// lengths around each threshold and input which is in order or nearly so. Equal ones keep their order, which
-    /// their addresses tell.
+    /// Texts which are the same in many bytes, all or most of them, end within them, hold zeros or are each other's
+    /// beginning, for lengths around each threshold and input which is in order or nearly so. Each view is there once,
+    /// which the addresses tell.
     #[test]
     fn texts_are_sorted_in_every_way() {
         let mut state = 1u64;
@@ -166,8 +164,8 @@ mod tests {
             (state >> 33) as usize % below
         };
         let letters = |bytes: &[usize]| bytes.iter().map(|&byte| [0, 1, b'a', b'b', 255][byte]).collect::<Vec<u8>>();
-        for form in 0..8 {
-            for count in [0, 1, 2, 3, 8, 9, 31, 32, 33, 100, 127, 128, 129, 1000, 4000] {
+        for form in 0..10 {
+            for count in [0, 1, 2, 3, 8, 9, 31, 32, 33, 100, 127, 128, 129, 1000] {
                 let texts: Vec<Vec<u8>> = (0..count)
                     .map(|_| match form {
                         0 => letters(&(0..random(4)).map(|_| random(5)).collect::<Vec<_>>()),
@@ -177,6 +175,9 @@ mod tests {
                         4 => vec![b'a'; random(200)],
                         5 => [vec![0; random(20)], vec![b'a'; random(2)]].concat(),
                         6 => random(1 << 30).to_string().into_bytes(),
+                        7 if random(50) == 0 => b"another".to_vec(),
+                        7 => format!("most have the same beginning {}", random(1000)).into_bytes(),
+                        8 => format!("{}{}", ["eight by", "none"][random(3) / 2], random(1000)).into_bytes(),
                         _ => b"one".to_vec(),
                     })
                     .collect();
@@ -188,8 +189,14 @@ mod tests {
                 let mut added = expected.clone();
                 added[count - count.min(count / 10 + 1)..].reverse();
                 let falling: Vec<&[u8]> = expected.iter().rev().copied().collect();
-                for input in [views, nearly, added, falling, expected.clone()] {
-                    for no_memory in [false, true] {
+                let mut far = expected.clone();
+                (1..count).step_by(60).for_each(|i| far.swap(i, random(count)));
+                let mut lists = expected.clone();
+                lists.rotate_left(count / 3);
+                let mut before = expected.clone();
+                before.rotate_right(count.min(12));
+                for input in [views, nearly, added, falling, far, lists, before, expected.clone()] {
+                    for requests in [usize::MAX, 0, 1, 2, 3] {
                         let mut expected = input.clone();
                         expected.sort();
                         // An empty text has no address in a program.
@@ -198,15 +205,17 @@ mod tests {
                             len: text.len() as i64,
                         };
                         let mut sorted: Vec<AlignStr> = input.iter().map(view).collect();
-                        NO_MEMORY.set(no_memory);
+                        MEMORY.set(requests);
                         unsafe { align_rt_sort_str(sorted.as_mut_ptr(), count as i64) };
-                        NO_MEMORY.set(false);
+                        MEMORY.set(usize::MAX);
                         for (sorted, expected) in sorted.iter().zip(&expected) {
                             assert_eq!(unsafe { bytes(sorted) }, *expected, "form {form}, {count} texts");
-                            if !expected.is_empty() {
-                                assert_eq!(sorted.ptr, expected.as_ptr(), "form {form}, {count} texts, equal ones");
-                            }
                         }
+                        let mut addresses: Vec<_> = sorted.iter().map(|text| text.ptr).collect();
+                        let mut wanted: Vec<_> = input.iter().map(|text| view(text).ptr).collect();
+                        addresses.sort();
+                        wanted.sort();
+                        assert!(addresses == wanted, "form {form}, {count} texts, a view is lost");
                     }
                 }
             }

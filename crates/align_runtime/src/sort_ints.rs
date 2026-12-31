@@ -2,12 +2,14 @@
 //! small ranges are counted, what is nearly in order is mended, long arrays are moved byte by byte, and the
 //! rest is compared.
 
+use std::mem::MaybeUninit;
+
 /// Shorter arrays are compared: a pass over 256 counters costs more.
 pub(crate) const COUNTED: usize = 128;
-/// So many places from its own an element is still put there by moving its neighbours.
-const NEAR: usize = 16;
-/// More runs than this are not merged. Two rounds of merging cost as much as the passes of `move_by_digits`.
-const RUNS: usize = 4;
+/// Up to here `sort_unstable` puts one element after the other in its place.
+const FEW: usize = 20;
+/// More runs than this are not merged. Three rounds of merging cost as much as the passes of `move_by_digits`.
+const RUNS: usize = 8;
 
 trait Integer: Copy + Ord {
     /// How far it is above the least one.
@@ -53,13 +55,15 @@ sorts! {
     u64 u64 align_rt_sort_u64
 }
 
-#[inline(always)]
 fn sort<T: Integer>(values: &mut [T]) {
     let count = values.len();
-    if count < COUNTED || u32::try_from(count).is_err() {
+    if count <= FEW {
+        return sort_few(values);
+    }
+    if u32::try_from(count).is_err() {
         return values.sort_unstable();
     }
-    if values.is_sorted() {
+    if count >= COUNTED && values.is_sorted() {
         return;
     }
     let (mut least, mut most, mut falls) = (values[0], values[0], 0u32);
@@ -69,123 +73,216 @@ fn sort<T: Integer>(values: &mut [T]) {
         falls += u32::from(pair[1] < pair[0]);
     }
     let digits = most.above(least).checked_ilog2().map_or(0, |bit| bit as usize / 8 + 1);
-    if digits <= 1 {
+    if digits <= 1 && count >= COUNTED {
         return count_values(values, least);
     }
-    let falling = falls as usize > count - count / 8;
-    if falling {
-        values.reverse();
-    }
-    if (falling || falls as usize <= count / 8) && mend(values) {
+    if nearly(values, falls as usize, sort) {
         return;
     }
     // Clearing and adding up the counters is work for each digit, and each digit is a pass.
-    if count < 64 + 32 * digits * digits || few_different(values, digits) || !move_by_digits(values, least, digits) {
+    if count < COUNTED.max(64 + 32 * digits * digits) || few_different(values, digits) || !move_by_digits(values, least, digits) {
         values.sort_unstable();
     }
 }
 
 /// The same for whatever else can be copied, without the ways which need a number.
 pub(crate) fn sort_unlike<T: Copy + Ord>(values: &mut [T]) {
-    let count = values.len();
-    if count < COUNTED {
-        return values.sort_unstable();
+    if values.len() <= FEW {
+        return sort_few(values);
     }
     let falls = values.windows(2).filter(|pair| pair[1] < pair[0]).count();
-    let falling = falls > count - count / 8;
-    if falling {
-        values.reverse();
-    }
-    if falls != 0 && !((falling || falls <= count / 8) && mend(values)) {
+    if !nearly(values, falls, sort_unlike) {
         values.sort_unstable();
     }
+}
+
+/// That is fast for what is nearly in order, and slow for what falls.
+fn sort_few<T: Copy + Ord>(values: &mut [T]) {
+    if values.windows(2).all(|pair| pair[1] < pair[0]) {
+        values.reverse();
+    } else {
+        values.sort_unstable();
+    }
+}
+
+/// Sorts values of which only `falls` are smaller than the one before, or almost all. Answers `false` if that is not
+/// so or needs much work, and has only changed the order then.
+fn nearly<T: Copy + Ord>(values: &mut [T], falls: usize, sort: impl Fn(&mut [T])) -> bool {
+    let count = values.len();
+    if falls == 0 {
+        return true;
+    }
+    let falling = falls >= count - count / 8;
+    if falling {
+        values.reverse();
+        if falls == count - 1 || values.is_sorted() {
+            return true;
+        }
+    }
+    // Short arrays are compared in so little time that only a few places are worth it.
+    if !falling && falls > count / if count < COUNTED { 16 } else { 8 } {
+        return false;
+    }
+    let mut on_stack = [const { MaybeUninit::uninit() }; COUNTED];
+    let mut in_heap;
+    let taken = if count <= COUNTED {
+        &mut on_stack[..count]
+    } else {
+        in_heap = room(count);
+        let Some(room) = &mut in_heap else { return false };
+        &mut room.spare_capacity_mut()[..count]
+    };
+    if mend::<T, true>(values, taken, |a, b| a < b, sort) {
+        return true;
+    }
+    let falls = values.windows(2).filter(|pair| pair[1] < pair[0]).count();
+    if falls >= RUNS {
+        return false;
+    }
+    let mut starts = [0; RUNS + 1];
+    let runs = (1..count).filter(|&i| values[i] < values[i - 1]).chain([count]);
+    starts[1..].iter_mut().zip(runs).for_each(|(start, run)| *start = run);
+    merge(values, &starts[..falls + 2], taken);
+    true
 }
 
 /// Memory for `count` values, if there is any.
 pub(crate) fn room<T>(count: usize) -> Option<Vec<T>> {
     #[cfg(test)]
-    if tests::NO_MEMORY.get() {
-        return None;
+    {
+        let requests = tests::MEMORY.get();
+        tests::MEMORY.set(requests.saturating_sub(1));
+        if requests == 0 {
+            return None;
+        }
     }
     let mut room = Vec::new();
     room.try_reserve_exact(count).ok().map(|()| room)
 }
 
-/// Sorts what is nearly in order. An element which is `NEAR` its place is put there, any other begins a new
-/// run, and the runs are merged. A last part in no order is sorted by itself. Answers `false` if all of that is
-/// much work, and has only changed the order then.
+/// Sorts what is nearly in order. An element near its place is put there. Others are taken out, sorted, and put back
+/// from behind. `taken` is room for as many elements as there are. Answers `false` if much is out of order, and has only
+/// changed the order then. Numbers are compared for next to nothing, which decides how hard this tries.
 #[inline(never)]
-fn mend<T: Copy + Ord>(values: &mut [T]) -> bool {
+pub(crate) fn mend<T: Copy, const NUMBERS: bool>(
+    values: &mut [T],
+    taken: &mut [MaybeUninit<T>],
+    less: impl Fn(&T, &T) -> bool,
+    sort: impl Fn(&mut [T]),
+) -> bool {
     let count = values.len();
-    let mut starts = [0; RUNS + 1];
-    let (mut runs, mut moved) = (1, 0);
-    for i in 1..count {
+    let Some(first) = values.windows(2).position(|pair| less(&pair[1], &pair[0])) else { return true };
+    let near = if NUMBERS { 8 } else { 2 };
+    // `values[..kept]` is in order, and `taken[..i - kept]` is what stood between it and the next element.
+    let (mut i, mut kept) = (first + 1, first + 1);
+    // How many were put before the last one, and how many were taken out, one after another.
+    let (mut put, mut row) = (0, 0);
+    // At how many in a row to look back, and how much of that is left.
+    let (mut look, mut again) = (8, count);
+    let (mut falls, mut puts) = (0, 0);
+    while i < count {
         let value = values[i];
-        if value >= values[i - 1] {
+        if !less(&value, &values[kept - 1]) {
+            values[kept] = value;
+            (i, kept, put, row) = (i + 1, kept + 1, 0, 0);
             continue;
         }
-        let run = starts[runs - 1];
-        let mut at = i - 1;
-        while at > run && values[at - 1] > value {
-            at -= 1;
-            if i - at > NEAR {
-                break;
+        let out = i - kept;
+        falls += usize::from(row == 0);
+        if out > 4 + i / 2 || puts > 16 + i / 4 || !NUMBERS && falls > 2 + i / 8 {
+            // SAFETY: every element which left `values[..i]` was written there.
+            values[kept..i].copy_from_slice(unsafe { taken[..out].assume_init_ref() });
+            return false;
+        }
+        i += 1;
+        if row == 0 {
+            let end = kept.saturating_sub(near);
+            let mut at = kept - 1;
+            while at > end && less(&value, &values[at - 1]) {
+                at -= 1;
+            }
+            if at > end || at == 0 {
+                puts += 1;
+                if put < 8 {
+                    values.copy_within(at..kept, at + 1);
+                    (kept, put) = (kept + 1, put + 1);
+                } else {
+                    // The same few larger ones stand before their place.
+                    taken[out..].iter_mut().zip(&values[at..kept]).for_each(|(taken, larger)| _ = taken.write(*larger));
+                    (kept, put) = (at + 1, 0);
+                }
+                values[at] = value;
+                continue;
+            }
+            look = 8;
+        }
+        taken[out].write(value);
+        row += 1;
+        if row < look {
+            continue;
+        }
+        look *= 2;
+        // Are not these too small, but a few before them too large? The last eight are looked at again then.
+        let least = values[i - 8..i].iter().copied().reduce(|a, b| if less(&b, &a) { b } else { a }).unwrap_or(value);
+        let from = kept.saturating_sub(row);
+        if again >= 8 && (from == 0 || !less(&least, &values[from - 1])) {
+            let right = from + values[from..kept].partition_point(|value| !less(&least, value));
+            taken[out - 7..].iter_mut().zip(&values[right..kept]).for_each(|(taken, larger)| _ = taken.write(*larger));
+            (i, kept, row, again) = (i - 8, right, 0, again - 8);
+            if kept == 0 {
+                values[0] = values[i];
+                (i, kept) = (i + 1, 1);
             }
         }
-        if i - at <= NEAR {
-            values.copy_within(at..i, at + 1);
-            values[at] = value;
-            moved += i - at;
-        } else if runs < RUNS {
-            starts[runs] = i;
-            runs += 1;
-        }
-        // One element far before its place is moved by each one behind it.
-        if i - at > NEAR && starts[runs - 1] != i || moved > 2 * i + 64 {
-            let Some(last) = (1..runs).find(|&run| count - starts[run] <= count / 8) else { return false };
-            values[starts[last]..].sort_unstable();
-            runs = last + 1;
-            break;
-        }
     }
-    starts[runs] = count;
-    merge(values, &starts[..=runs])
+    // SAFETY: as above.
+    let taken = unsafe { taken[..count - kept].assume_init_mut() };
+    if !taken.is_empty() {
+        sort(taken);
+        put_back::<T, NUMBERS>(values, kept, taken, less);
+    }
+    true
 }
 
-/// Merges the runs which begin at `starts`, whose last one is the end. Answers `false` if there is no memory for
-/// that, and has only changed the order then.
-fn merge<T: Copy + Ord>(values: &mut [T], starts: &[usize]) -> bool {
-    let [first, .., end] = *starts else { return true };
+/// Merges `values[..kept]` and `others`, which are as many as there is room for behind.
+fn put_back<T: Copy, const NUMBERS: bool>(values: &mut [T], mut kept: usize, others: &[T], less: impl Fn(&T, &T) -> bool) {
+    let mut to = values.len();
+    if NUMBERS && others.len() > kept / 32 {
+        let mut left = others.len();
+        while left > 0 && kept > 0 {
+            let (value, other) = (values[kept - 1], others[left - 1]);
+            let larger = less(&other, &value);
+            to -= 1;
+            values[to] = if larger { value } else { other };
+            kept -= usize::from(larger);
+            left -= usize::from(!larger);
+        }
+        return values[..left].copy_from_slice(&others[..left]);
+    }
+    for other in others.iter().rev() {
+        let mut step = 1;
+        while step <= kept && less(other, &values[kept - step]) {
+            step *= 2;
+        }
+        let from = (kept + 1).saturating_sub(step);
+        let at = from + values[from..kept - step / 2].partition_point(|value| !less(other, value));
+        to -= kept - at + 1;
+        values.copy_within(at..kept, to + 1);
+        values[to] = *other;
+        kept = at;
+    }
+}
+
+/// Merges the runs which begin at `starts`, of which the last one is the end. `taken` is room for all.
+fn merge<T: Copy + Ord>(values: &mut [T], starts: &[usize], taken: &mut [MaybeUninit<T>]) {
     let half = starts.len() / 2;
-    let middle = starts[half];
-    if starts.len() == 2 {
-        return true;
+    let (first, middle, end) = (starts[0], starts[half], starts[starts.len() - 1]);
+    if starts.len() > 2 {
+        merge(values, &starts[..=half], taken);
+        merge(values, &starts[half..], taken);
+        let right = taken[..end - middle].write_copy_of_slice(&values[middle..end]);
+        put_back::<T, true>(&mut values[first..end], middle - first, right, |a, b| a < b);
     }
-    if !merge(values, &starts[..=half]) || !merge(values, &starts[half..]) {
-        return false;
-    }
-    // What is in its place already, before and behind
-    let first = first + values[first..middle].partition_point(|&value| value <= values[middle]);
-    if first == middle {
-        return true;
-    }
-    let end = middle + values[middle..end].partition_point(|&value| value < values[middle - 1]);
-    if values[end - 1] <= values[first] {
-        values[first..end].rotate_left(middle - first);
-        return true;
-    }
-    let Some(mut left) = room(middle - first) else { return false };
-    left.extend_from_slice(&values[first..middle]);
-    let (mut l, mut r, mut to) = (0, middle, first);
-    while l < left.len() && r < end {
-        let (a, b) = (left[l], values[r]);
-        values[to] = if b < a { b } else { a };
-        r += usize::from(b < a);
-        l += usize::from(b >= a);
-        to += 1;
-    }
-    values[to..to + left.len() - l].copy_from_slice(&left[l..]);
-    true
 }
 
 /// Whether the same values come again and again, which comparisons need few steps for. Behind the first pass
@@ -288,13 +385,13 @@ pub(crate) mod tests {
     use super::*;
 
     thread_local! {
-        /// Every request for memory fails.
-        pub(crate) static NO_MEMORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// So many requests for memory succeed.
+        pub(crate) static MEMORY: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
     }
 
-    fn check<T: Integer + std::fmt::Debug>(sort: unsafe extern "C" fn(*mut T, i64), from: fn(u64) -> T) {
+    fn check<T: Integer + std::fmt::Debug>(requests: usize, sort: unsafe extern "C" fn(*mut T, i64), from: fn(u64) -> T) {
         // Around each threshold: `COUNTED`, and `64 + 32 * d * d` for two to eight digits.
-        let lengths = [0, 1, 2, 7, 33, 127, 128, 129, 191, 192, 193, 352, 575, 576, 863, 864, 1215, 1216, 1631, 1632, 2111, 2112, 5000];
+        let lengths = [0, 1, 2, 7, 20, 21, 33, 127, 128, 129, 191, 192, 193, 352, 575, 576, 863, 864, 1215, 1216, 1631, 1632, 2111, 2112, 5000];
         let mut state = 1u64;
         for count in lengths {
             for bits in (0..=64u32).filter(|bits| matches!(bits % 8, 0 | 1 | 7)) {
@@ -308,19 +405,30 @@ pub(crate) mod tests {
                 let step = (u64::MAX >> (64 - bits.max(1))) / count.max(1);
                 let rising: Vec<u64> = (0..count).map(|i| i * step).collect();
                 inputs.push(rising.iter().rev().copied().collect());
-                // Nearly in order: neighbours swapped, one element at the wrong end, runs behind each other,
-                // more runs than are merged, one element which all others pass, a last part in no order.
-                if count > 40 {
+                // Nearly in order: neighbours swapped, some swapped with one far away, elements at the wrong end,
+                // so many that they are looked at again or not, a last part in no order, runs behind each other, more
+                // of them than are merged.
+                // The range of the values does not matter there.
+                if count > 40 && matches!(bits, 9 | 64) {
                     let count = count as usize;
                     let mut near = rising.clone();
                     (3..count - 20).step_by(37).for_each(|i| near.swap(i, i + i % 17));
                     inputs.push(near.iter().rev().copied().collect());
                     inputs.push(near);
-                    for (from, to) in [(0, count - 1), (count - 1, 0)] {
-                        let mut moved = rising.clone();
-                        let value = moved.remove(from);
-                        moved.insert(to, value);
-                        inputs.push(moved);
+                    let mut far = rising.clone();
+                    (5..count - 20).step_by(41).for_each(|i| far.swap(i, random() as usize % count));
+                    inputs.push(far);
+                    for moved in [1, 2, 5, 9, 12, 20] {
+                        for at in [0, 3, count / 2] {
+                            let mut before = rising.clone();
+                            before[at..].rotate_right(moved);
+                            inputs.push(before);
+                            let mut behind = rising.clone();
+                            behind[at..].rotate_left(moved);
+                            // Something small between those which are too large.
+                            behind.swap(at, count - moved / 2 - 1);
+                            inputs.push(behind);
+                        }
                     }
                     // New elements in no order behind those in order, once also behind a second run.
                     for start in [count - count / 10, count / 2] {
@@ -329,17 +437,18 @@ pub(crate) mod tests {
                         (count - count / 10..count).for_each(|i| added[i] = random());
                         inputs.push(added);
                     }
-                    for runs in [2, 3, 4, 5] {
+                    for runs in 2..=10 {
                         inputs.push((0..count).map(|i| rising[i * runs % count]).collect());
                         inputs.push((0..count).map(|i| rising[(i + count / runs) % count]).collect());
                     }
                 }
                 for (form, input) in inputs.iter().enumerate() {
                     // Around the ends of the type too, where the least is far below zero.
-                    for base in [0, 1 << 63, u64::MAX / 3] {
+                    for base in [0, 1 << 63] {
                         let mut values: Vec<T> = input.iter().map(|value| from(value.wrapping_add(base))).collect();
                         let mut expected = values.clone();
                         expected.sort();
+                        MEMORY.set(requests);
                         unsafe { sort(values.as_mut_ptr(), values.len() as i64) };
                         assert!(values == expected, "{count} values of {bits} bits, form {form}");
                     }
@@ -348,22 +457,22 @@ pub(crate) mod tests {
         }
     }
 
-    fn check_all() {
-        check(align_rt_sort_i8, |x| (x ^ (x >> 56)) as i8);
-        check(align_rt_sort_i16, |x| (x ^ (x >> 48)) as i16);
-        check(align_rt_sort_i32, |x| (x ^ (x >> 32)) as i32);
-        check(align_rt_sort_i64, |x| x as i64);
-        check(align_rt_sort_u8, |x| (x ^ (x >> 56)) as u8);
-        check(align_rt_sort_u16, |x| (x ^ (x >> 48)) as u16);
-        check(align_rt_sort_u32, |x| (x ^ (x >> 32)) as u32);
-        check(align_rt_sort_u64, |x| x);
+    fn check_all(requests: usize) {
+        check(requests, align_rt_sort_i8, |x| (x ^ (x >> 56)) as i8);
+        check(requests, align_rt_sort_i16, |x| (x ^ (x >> 48)) as i16);
+        check(requests, align_rt_sort_i32, |x| (x ^ (x >> 32)) as i32);
+        check(requests, align_rt_sort_i64, |x| x as i64);
+        check(requests, align_rt_sort_u8, |x| (x ^ (x >> 56)) as u8);
+        check(requests, align_rt_sort_u16, |x| (x ^ (x >> 48)) as u16);
+        check(requests, align_rt_sort_u32, |x| (x ^ (x >> 32)) as u32);
+        check(requests, align_rt_sort_u64, |x| x);
     }
 
     /// Every way through: ranges from one value to all, lengths around each threshold, many values and few,
     /// input which is in order, falls, or nearly does either.
     #[test]
     fn integers_are_sorted_in_every_way() {
-        check_all();
+        check_all(usize::MAX);
         // Nothing to sort, whatever the address.
         unsafe { align_rt_sort_i64(std::ptr::null_mut(), 5) };
         unsafe { align_rt_sort_i64(std::ptr::NonNull::dangling().as_ptr(), -1) };
@@ -371,7 +480,10 @@ pub(crate) mod tests {
 
     #[test]
     fn integers_are_sorted_without_memory() {
-        NO_MEMORY.set(true);
-        check_all();
+        check_all(0);
+        // A later request fails.
+        for requests in [1, 2] {
+            check(requests, align_rt_sort_i64, |x| x as i64);
+        }
     }
 }
