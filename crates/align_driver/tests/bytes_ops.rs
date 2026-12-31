@@ -457,7 +457,7 @@ fn main() -> i32 {
         "want exactly one bulk append call:\n{ir}"
     );
     assert!(
-        !ir.contains("call void @align_rt_buffer_put"),
+        !ir.contains("call ptr @align_rt_buffer_put"),
         "a bulk append must not emit any per-byte put:\n{ir}"
     );
     let out = build_and_run("bo-append-filled-64k", src);

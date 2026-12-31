@@ -1,11 +1,12 @@
-//! A `put_*` writes into free room by itself, and a loop which only puts keeps the position in registers (plan 469).
+//! A `put_*` or `push` writes into free room by itself, and a loop which does nothing else with the buffer or builder
+//! keeps the position in registers (plans 469 and 470).
 
 mod common;
 use common::*;
 
 use align_mir::{Rvalue, Stmt, cursor};
 
-/// How many puts of `main` a cursor serves, how many it does not, and how many cursors there are.
+/// How many puts and pushes a cursor serves, how many it does not, and how many cursors there are.
 fn planned(source: &str) -> (usize, usize, usize) {
     let mut sm = SourceMap::new();
     let checked = check(&mut sm, "buffer-put", source);
@@ -16,8 +17,8 @@ fn planned(source: &str) -> (usize, usize, usize) {
         let plan = cursor::plan(f);
         counts.2 += plan.cursors().len();
         for stmt in f.blocks.iter().flat_map(|block| &block.stmts) {
-            if let Stmt::Let(value, Rvalue::BufferPut { .. }) = stmt {
-                if plan.put(*value).is_some() { counts.0 += 1 } else { counts.1 += 1 }
+            if let Stmt::Let(value, Rvalue::BufferPut { .. } | Rvalue::ArrayBuilderPush { .. } | Rvalue::ArrayBuilderPushStr { .. }) = stmt {
+                if plan.cursor(*value).is_some() { counts.0 += 1 } else { counts.1 += 1 }
             }
         }
     }
@@ -65,8 +66,7 @@ fn a_loop_which_only_puts_has_a_cursor() {
         ("out.put_u8(1); out.append_filled(2, 7 as u8)", (0, 1, 0)),
         ("out.put_u8(1); grow(out, 3); other.put_u8(2)", (1, 1, 1)),
         ("out.put_u8(1); if look(out) > 99 { break }; other.put_u8(2)", (1, 1, 1)),
-        // A new buffer comes from a statement which the plan does not know, so it refuses the whole loop.
-        ("out.put_u8(1); out = buffer(4); other.put_u8(2)", (0, 2, 0)),
+        ("out.put_u8(1); out = buffer(4); other.put_u8(2)", (1, 1, 1)),
         // Inside, a loop on its own still qualifies.
         ("grow(out, 1); mut k := 0; loop { if k == 3 { break }; out.put_u8(2); k = k + 1 }", (1, 0, 1)),
     ] {
@@ -80,21 +80,67 @@ fn a_loop_which_only_puts_has_a_cursor() {
     assert_eq!(planned(straight), (0, 2, 0));
 }
 
-/// No source reaches this alone today: a new handle in the slot also is a value which the plan does not know.
+const PUSHES: &str = "\
+Row { a: i64, name: string }
+fn grow(borrow mut b: array_builder<i64>) { b.push(7) }
+fn fill(borrow mut out: array_builder<i64>, borrow mut rows: array_builder<Row>, xs: slice<i64>) {
+  mut i := 0
+  loop {
+    if i >= xs.len() { break }
+    if xs[i] > 0 { out.push(xs[i]) }
+    i = i + 1
+  }
+}
+fn main() -> i32 {
+  mut a: array_builder<i64> := array_builder()
+  mut b: array_builder<Row> := array_builder()
+  xs := [1, 2, 3]
+  fill(a, b, xs[..])
+  return a.len() as i32
+}
+";
+
 #[test]
-fn a_statement_which_names_the_slot_refuses_it() {
-    let mut sm = SourceMap::new();
-    let checked = check(&mut sm, "buffer-put", LOOP);
-    let mut mir = lower_to_mir(&checked.hir);
-    let f = mir.fns.iter_mut().find(|f| !cursor::plan(f).cursors().is_empty()).expect("the loop has a cursor");
-    let slot = cursor::plan(f).cursors()[0].slot;
-    let block = f
-        .blocks
-        .iter_mut()
-        .find(|block| block.stmts.iter().any(|stmt| matches!(stmt, Stmt::Let(_, Rvalue::BufferPut { .. }))))
-        .expect("the put is in a block");
-    block.stmts.push(Stmt::Drop(slot));
-    assert!(cursor::plan(f).cursors().is_empty());
+fn a_loop_which_only_pushes_has_a_cursor() {
+    assert_eq!(planned(PUSHES), (1, 1, 1), "one more push is outside the loop, in `grow`");
+    for (body, expected) in [
+        // Records with owned fields, two builders, and reads of what was pushed.
+        ("out.push(1); rows.push(Row { a: i, name: \"x\".clone() })", (2, 1, 2)),
+        ("out.push(1); if out.len() > 9 { break }; if out[0] == 5 { return }", (1, 1, 1)),
+        // The plain push of what something else may touch.
+        ("out.push(1); grow(out)", (0, 2, 0)),
+        ("out.push(1); out.append(xs)", (0, 2, 0)),
+        ("rows.push(Row { a: 1, name: \"y\".clone() }); grow(out)", (1, 1, 1)),
+    ] {
+        assert_eq!(planned(&PUSHES.replace("if xs[i] > 0 { out.push(xs[i]) }", body)), expected, "{body}");
+    }
+    let arena = PUSHES.replace("  fill(a, b, xs[..])\n", "  arena r {\n    mut c: array_builder<i64> := array_builder(r)\n    mut i := 0\n    loop {\n      if i == 9 { break }\n      c.push(i)\n      i = i + 1\n    }\n  }\n");
+    assert_eq!(planned(&arena), (2, 1, 2), "`fill` and the loop in the arena");
+    // A builder which is finished and made anew in the loop around it.
+    let anew = "\
+fn main() -> i32 {
+  mut total := 0
+  mut turn := 0
+  loop {
+    if turn == 3 { return total as i32 }
+    mut b: array_builder<i64> := array_builder()
+    mut i := 0
+    loop {
+      if i == 9 { break }
+      if i % 2 == 0 { b.push(i) }
+      i = i + 1
+    }
+    total = total + b.build().len()
+    turn = turn + 1
+  }
+}
+";
+    assert_eq!(planned(anew), (1, 0, 1));
+    // A statement which the plan does not know refuses what the loop writes.
+    let unknown = format!("import std.time\n{PUSHES}").replace("if xs[i] > 0 { out.push(xs[i]) }", "if i == 0 { print(time.now()) }; out.push(1)");
+    assert_eq!(planned(&unknown), (0, 2, 0));
+    let after = unknown.replace("if i == 0 { print(time.now()) }; out.push(1)", "out.push(1); if i == 0 { print(time.now()) }");
+    assert_eq!(planned(&after), (0, 2, 0));
 }
 
 #[test]
@@ -103,7 +149,8 @@ fn a_loop_reads_the_handle_before_it_and_after_growth_only() {
         return;
     }
     let source = "\
-pub fn fill(xs: slice<f32>) -> i64 {
+Row { a: f32, b: i64 }
+pub fn put(xs: slice<f32>) -> i64 {
   mut b := buffer(xs.len() * 4)
   mut i := 0
   loop {
@@ -113,17 +160,40 @@ pub fn fill(xs: slice<f32>) -> i64 {
   }
   return b.len()
 }
+pub fn push(xs: slice<f32>) -> i64 {
+  mut b: array_builder<Row> := array_builder()
+  mut i := 0
+  loop {
+    if i >= xs.len() { break }
+    if xs[i] > 0.5 { b.push(Row { a: xs[i], b: i }) }
+    i = i + 1
+  }
+  return b.len()
+}
 ";
-    let ir = emit_llvm_optimized(source, &["fill"]);
-    let fast = ir
-        .split("put.fast:")
-        .nth(1)
-        .and_then(|tail| tail.split("\n\n").next())
-        .unwrap_or_else(|| panic!("no fast path:\n{ir}"));
-    assert!(!fast.contains(" load ") && !fast.contains(" call "), "{fast}");
-    assert_eq!(fast.matches(" store ").count(), 2, "the value and the length:\n{fast}");
-    assert_eq!(ir.matches("call void @align_rt_buffer_put(").count(), 1, "{ir}");
-    assert!(!ir.contains("@align_rt_buffer_len("), "{ir}");
+    for (name, call) in [("put", "call ptr @align_rt_buffer_put("), ("push", "call ptr @align_rt_array_builder_push(")] {
+        let ir = emit_llvm_optimized(source, &[name]);
+        assert_eq!(ir.matches(call).count(), 1, "{name}:\n{ir}");
+        assert!(!ir.contains("@align_rt_buffer_len(") && !ir.contains("@align_rt_array_builder_len("), "{name}:\n{ir}");
+        let block = |label: &str| {
+            let start = ir.find(&format!("\n{label}:")).unwrap_or_else(|| panic!("{name}: no {label}:\n{ir}"));
+            ir[start..].split("\n\n").next().unwrap_or_default()
+        };
+        let fast = block("push.fast");
+        assert!(!fast.contains(" load ") && !fast.contains(" call "), "{name}:\n{fast}");
+        assert!(block("push.slow").contains(call), "{name}:\n{ir}");
+        // Among the loads those of the fields of a handle have a TBAA tag. From the head of the loop on, where the
+        // address first is one or the other, only growth may read them.
+        let head = ir.lines().position(|line| line.contains("%cursor.base") && line.contains(" = phi ptr ")).expect("the address is in a register");
+        let after: Vec<_> = ir.lines().skip(head).take_while(|line| *line != "}").collect();
+        let reads: Vec<_> = after
+            .split(|line| line.is_empty())
+            .filter(|block| !block[0].starts_with("push.slow:"))
+            .flatten()
+            .filter(|line| line.contains(" load ") && line.contains("!tbaa"))
+            .collect();
+        assert!(reads.is_empty(), "{name}: {reads:?}\n{ir}");
+    }
 }
 
 /// Everything which a put may meet, against a list of the bytes which has to come out.
@@ -257,4 +327,104 @@ pub fn main(args: array<str>) -> Result<(), Error> {
     let result = build_and_run_args("buffer-put-window", source, &[&input.display().to_string()]);
     let _ = std::fs::remove_file(&input);
     assert_eq!(result.status.code(), Some(0), "{}", String::from_utf8_lossy(&result.stderr));
+}
+
+/// Elements of every shape in the heap, in the frame and in an arena, through growth, and dropped before `build`.
+#[test]
+fn pushes_keep_every_element_through_growth() {
+    if !backend_available() {
+        return;
+    }
+    let source = "\
+Small { a: u8, b: bool }
+Row { a: i64, name: string, flag: bool, x: f32 }
+View { text: str, n: i64 }
+fn rows(borrow mut b: array_builder<Row>, n: i64) {
+  mut i := 0
+  loop {
+    if i == n { break }
+    if i % 3 != 1 { b.push(Row { a: i, name: \"row {i}\".clone(), flag: i % 2 == 0, x: i as f32 }) }
+    i = i + 1
+  }
+}
+fn kept(n: i64) -> i64 = n - (n + 1) / 3
+fn main() -> i32 {
+  mut n := 0
+  loop {
+    if n == 40 { break }
+    mut b: array_builder<Row> := array_builder()
+    rows(b, n)
+    if b.len() != kept(n) { return 1 }
+    done := b.build()
+    mut i := 0
+    mut at := 0
+    loop {
+      if i == n { break }
+      if i % 3 != 1 {
+        if done[at].a != i || done[at].name != \"row {i}\" || done[at].flag != (i % 2 == 0) || done[at].x != i as f32 { return 2 }
+        at = at + 1
+      }
+      i = i + 1
+    }
+    if at != done.len() { return 3 }
+    // Dropped with what it holds.
+    mut dropped: array_builder<Row> := array_builder(n)
+    rows(dropped, n)
+    mut texts: array_builder<string> := array_builder()
+    mut small: array_builder<Small> := array_builder()
+    mut chars: array_builder<char> := array_builder(3)
+    mut k := 0
+    loop {
+      if k == n { break }
+      if k % 2 == 0 { texts.push(\"{k}\".clone()) } else { chars.push('é') }
+      small.push(Small { a: k as u8, b: k % 5 == 0 })
+      k = k + 1
+    }
+    if texts.len() != (n + 1) / 2 || chars.len() != n / 2 { return 4 }
+    strings := texts.build()
+    smalls := small.build()
+    letters := chars.build()
+    k = 0
+    loop {
+      if k == n { break }
+      if k % 2 == 0 { if strings[k / 2] != \"{k}\" { return 5 } } else { if letters[k / 2] != 'é' { return 6 } }
+      if smalls[k].a as i64 != k || smalls[k].b != (k % 5 == 0) { return 7 }
+      k = k + 1
+    }
+    right := arena r {
+      mut views: array_builder<View> := array_builder(r)
+      mut numbers: array_builder<i64> := array_builder(r, n / 2)
+      mut bytes: array_builder<u8> := array_builder(r)
+      mut j := 0
+      loop {
+        if j == n { break }
+        views.push(View { text: done[j % done.len()].name, n: j })
+        if j % 4 != 0 { numbers.push(j) }
+        bytes.push(j as u8)
+        if numbers.len() > 0 { if numbers[numbers.len() - 1] > j { return 8 } }
+        j = j + 1
+      }
+      tail := [100, 101, 102, 103, 104]
+      numbers.append(tail[..])
+      seen := views.build()
+      counted := numbers.build()
+      small_bytes := bytes.build()
+      j = 0
+      mut good := counted.len() == n - (n + 3) / 4 + 5 && counted[counted.len() - 1] == 104
+      mut c := 0
+      loop {
+        if j == n { break }
+        if seen[j].n != j || seen[j].text != done[j % done.len()].name || small_bytes[j] as i64 != j { good = false }
+        if j % 4 != 0 { if counted[c] != j { good = false }; c = c + 1 }
+        j = j + 1
+      }
+      good
+    }
+    if !right { return 9 }
+    n = n + 1
+  }
+  return 0
+}
+";
+    assert_eq!(build_and_run("push-elements", source).status.code(), Some(0));
 }

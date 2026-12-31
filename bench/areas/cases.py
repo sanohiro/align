@@ -558,6 +558,31 @@ case(ARR, 'push_records', 'xs:i64', """{
   return a.len()
 }""", None, 'let mut b: Vec<(i64, i64)> = Vec::new(); for (i, x) in xs.iter().enumerate() { b.push((*x, i as i64)) } std::hint::black_box(&b); b.len() as i64')
 
+case(ARR, 'push_some', 'xs:i64', """{
+  mut b: array_builder<i64> := array_builder()
+  mut i := 0
+  loop {
+    if i >= xs.len() { break }
+    if i % 4 != 3 { b.push(xs[i]) }
+    i = i + 1
+  }
+  a := b.build()
+  return a.len()
+}""", None, 'let mut b: Vec<i64> = Vec::new(); for (i, x) in xs.iter().enumerate() { if i % 4 != 3 { b.push(*x) } } std::hint::black_box(&b); b.len() as i64')
+case(ARR, 'push_records_in', 'xs:i64', """{
+  return arena r {
+    mut b: array_builder<Pair> := array_builder(r)
+    mut i := 0
+    loop {
+      if i >= xs.len() { break }
+      b.push(Pair { a: xs[i], b: i })
+      i = i + 1
+    }
+    a := b.build()
+    a.len()
+  }
+}""", None, 'let mut b: Vec<(i64, i64)> = Vec::new(); for (i, x) in xs.iter().enumerate() { b.push((*x, i as i64)) } std::hint::black_box(&b); b.len() as i64')
+
 # ---- Memory --------------------------------------------------------------------------------------------
 
 MEM = 'memory'

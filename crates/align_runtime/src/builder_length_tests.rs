@@ -95,7 +95,7 @@ fn builder_lengths_observe_initialized_prefix() {
         } else { align_rt_array_builder_new(8, 1) }, stack);
         observe_array(&owner, 0);
         for value in 0..19u64 {
-            unsafe { align_rt_array_builder_push(owner.0, value) };
+            unsafe { pushes_in_tests::word(owner.0, value) };
             observe_array(&owner, i64::try_from(value + 1).unwrap());
         }
         let suffix = [20u64, 21];
@@ -108,7 +108,7 @@ fn builder_lengths_observe_initialized_prefix() {
         let owner = ArrayOwner(unsafe { align_rt_array_builder_new_in(arena.0, stride, 8, 1) }, false);
         observe_array(&owner, 0);
         for value in 0..19u64 {
-            unsafe { align_rt_array_builder_push_bytes(owner.0, (&value as *const u64).cast()) };
+            unsafe { pushes_in_tests::row(owner.0, (&value as *const u64).cast()) };
             observe_array(&owner, i64::try_from(value + 1).unwrap());
         }
         if stride != 0 {

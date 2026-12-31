@@ -238,7 +238,7 @@ impl BufferStorage {
     pub(super) fn try_reserve(&mut self, additional: usize) -> Result<(), ()> {
         self.grow(self.len.checked_add(additional).ok_or(())?, false, false)
     }
-    fn reserve(&mut self, additional: usize) {
+    pub(super) fn reserve(&mut self, additional: usize) {
         if self.try_reserve(additional).is_err() {
             crate::panic_abort("buffer allocation failed");
         }

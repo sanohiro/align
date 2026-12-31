@@ -68,27 +68,26 @@ fn main() -> i32 = 0
     ] {
         let body = function_ir(&ir, name);
         let fast = body
-            .split("ab.push.fast:")
+            .split("push.fast:")
             .nth(1)
-            .and_then(|tail| tail.split("ab.push.slow:").next())
+            .and_then(|tail| tail.split("push.slow:").next())
             .unwrap_or_else(|| panic!("{name} fast block missing:\n{body}"));
         assert_eq!(
             fast.lines()
-                .filter(|line| line.contains(store) && line.contains("ptr %ab.destination"))
+                .filter(|line| line.contains(store) && line.contains("ptr %push.free"))
                 .count(),
             1,
             "{name}:\n{fast}",
         );
-        assert_eq!(fast.matches(" add i64 ").count(), 1, "{name}:\n{fast}");
         assert!(!fast.contains(" call ") && !fast.contains("memcpy"), "{name}:\n{fast}");
         assert_eq!(
-            body.matches("call void @align_rt_array_builder_push(").count(),
+            body.matches("call ptr @align_rt_array_builder_push(").count(),
             1,
             "{name} must retain exactly one slow growth call:\n{body}",
         );
         assert!(
-            body.contains(&format!("icmp eq i64 %ab.elem_size, {width}")),
-            "{name} must guard the exact runtime stride, including zero-stride forged headers:\n{body}",
+            width == 1 || fast.lines().any(|line| line.contains("%push.offset") && line.ends_with(&format!(", {width}"))),
+            "{name} must count places in its own stride:\n{fast}",
         );
         assert!(!body.contains("alwaysinline") && !body.contains("inlinehint"));
         if name == "push_bool" {
@@ -98,20 +97,24 @@ fn main() -> i32 = 0
 }
 
 #[test]
-fn string_and_record_pushes_keep_their_existing_runtime_paths() {
+fn texts_and_records_are_pushed_like_scalars() {
     let source = "\
 Row { value: i64 }
+Wide { a: i64, b: string, c: bool }
 fn record(value: i64) -> i64 { mut b: array_builder<Row> := array_builder(1)\n b.push(Row { value: value })\n return b.build()[0].value }
 fn text(value: string) -> i64 { mut b: array_builder<string> := array_builder(1)\n b.push(value)\n return b.build().len() }
+fn wide(value: string) -> i64 { mut b: array_builder<Wide> := array_builder(1)\n b.push(Wide { a: 1, b: value, c: true })\n return b.build().len() }
 fn main() -> i32 = 0
 ";
-    let ir = emit_llvm_with_exports(source, &["record", "text"]);
-    let record = function_ir(&ir, "record");
-    assert!(record.contains("@align_rt_array_builder_push_bytes"), "{record}");
-    assert!(!record.contains("ab.push.fast:"), "{record}");
-    let text = function_ir(&ir, "text");
-    assert!(text.contains("@align_rt_array_builder_push_str"), "{text}");
-    assert!(!text.contains("ab.push.fast:"), "{text}");
+    let ir = emit_llvm_with_exports(source, &["record", "text", "wide"]);
+    for (name, stores) in [("record", 2), ("text", 2), ("wide", 1)] {
+        let body = function_ir(&ir, name);
+        // Small elements are stored on each path, a large one once behind both.
+        let content = body.lines().filter(|line| line.contains("store {") || line.contains("store %")).filter(|line| line.contains("ptr %push.")).count();
+        assert_eq!(content, stores, "{name}:\n{body}");
+        assert_eq!(body.matches("call ptr @align_rt_array_builder_push(").count(), 1, "{name}:\n{body}");
+        assert!(body.contains("push.fast:"), "{name}:\n{body}");
+    }
 }
 
 #[test]
@@ -123,11 +126,11 @@ fn main() -> i32 { mut b: array_builder<i64> := array_builder(1)\n b.push(7)\n r
     let ir = emit_llvm_with_exports(source, &["arena_value"]);
     let stack = function_ir(&ir, "main");
     assert!(stack.contains("@align_rt_array_builder_init_stack"), "{stack}");
-    assert!(stack.contains("ab.push.fast:"), "{stack}");
+    assert!(stack.contains("push.fast:"), "{stack}");
     let arena = function_ir(&ir, "arena_value");
     assert!(arena.contains("@align_rt_array_builder_new_in"), "{arena}");
-    assert!(arena.contains("ab.arena") && arena.contains("ab.push.slow:"), "{arena}");
-    assert_eq!(arena.matches("call void @align_rt_array_builder_push(").count(), 1, "{arena}");
+    assert!(arena.contains("push.fast:"), "{arena}");
+    assert_eq!(arena.matches("call ptr @align_rt_array_builder_push(").count(), 1, "{arena}");
 }
 
 #[test]
@@ -147,12 +150,12 @@ pub fn fill(capacity: i64, n: i64) -> array<i64> {
     let ir = emit_llvm_optimized(source, &["fill"]);
     let body = function_ir(&ir, "fill");
     let fast = body
-        .split("ab.push.fast:")
+        .split("push.fast:")
         .nth(1)
-        .and_then(|tail| tail.split("ab.push.slow:").next())
+        .and_then(|tail| tail.split("push.slow:").next())
         .unwrap_or_else(|| panic!("optimized fast block missing:\n{body}"));
     assert!(!fast.contains(" call ") && !fast.contains("memcpy"), "{fast}");
-    assert_eq!(body.matches("call void @align_rt_array_builder_push(").count(), 1, "{body}");
+    assert_eq!(body.matches("call ptr @align_rt_array_builder_push(").count(), 1, "{body}");
     assert!(
         body.lines()
             .any(|line| line.contains("@align_rt_array_builder_push(ptr nonnull %ab.stack")),
@@ -186,13 +189,13 @@ fn scalar_push_fast_path_is_identical_at_the_per_unit_codegen_boundary() {
     .expect("per-unit array-builder LLVM emission");
 
     for (mode, ir) in [("whole", whole), ("per-unit", split)] {
-        assert_eq!(ir.matches("ab.push.fast:").count(), 1, "{mode}:\n{ir}");
+        assert_eq!(ir.matches("push.fast:").count(), 1, "{mode}:\n{ir}");
         assert_eq!(
-            ir.matches("call void @align_rt_array_builder_push(").count(),
+            ir.matches("call ptr @align_rt_array_builder_push(").count(),
             1,
             "{mode}:\n{ir}",
         );
-        assert!(ir.contains("store i64") && ir.contains("%ab.destination"), "{mode}:\n{ir}");
+        assert!(ir.contains("store i64") && ir.contains("%push.free"), "{mode}:\n{ir}");
     }
 }
 
@@ -1563,7 +1566,7 @@ fn counted_builder_borrowed_copy() {
         second.replace("xs[i]", "ys[i]"),
     ] {
         let body = function_ir(&emit_llvm(&source), "duplicate");
-        assert!(body.contains("call void @align_rt_array_builder_push("), "{source}\n{body}");
+        assert!(body.contains("call ptr @align_rt_array_builder_push("), "{source}\n{body}");
     }
 }
 
@@ -1604,7 +1607,7 @@ fn counted_slice_append() {
         two.replace("xs[i]", "ys[i]"),
     ] {
         let body = function_ir(&emit_llvm(&src), "extend");
-        assert!(body.contains("call void @align_rt_array_builder_push("), "{src}\n{body}");
+        assert!(body.contains("call ptr @align_rt_array_builder_push("), "{src}\n{body}");
         assert!(!body.contains("@align_rt_array_builder_append("), "{src}\n{body}");
     }
 
@@ -1891,7 +1894,7 @@ fn counted_builder_array_prefix() {
         let body = function_ir(&emit_llvm(src), "prefix");
         assert_eq!(body.matches("call void @align_rt_array_builder_append(").count(), usize::from(bulk), "{src}\n{body}");
         // A short input must still take the indexed loop.
-        assert!(body.contains("call void @align_rt_array_builder_push("), "{src}\n{body}");
+        assert!(body.contains("call ptr @align_rt_array_builder_push("), "{src}\n{body}");
     };
     for ty in ["i64", "u8", "f32", "char"] {
         check(&prefix.replace("<i64>", &format!("<{ty}>")), true);
@@ -2106,7 +2109,7 @@ fn counted_builder_precision_and_storage() {
             "{ty}: {body}"
         );
         assert!(
-            !body.contains("call void @align_rt_array_builder_push("),
+            !body.contains("call ptr @align_rt_array_builder_push("),
             "{ty}: {body}"
         );
     }
@@ -2117,7 +2120,7 @@ fn counted_builder_precision_and_storage() {
         let body = function_ir(&emit_llvm(&source), "fill");
         assert_eq!(body.matches("call ptr @align_rt_alloc(").count(), 1, "{pushed}: {body}");
         assert!(
-            !body.contains("call void @align_rt_array_builder_push("),
+            !body.contains("call ptr @align_rt_array_builder_push("),
             "{pushed}: {body}"
         );
     }
@@ -2162,7 +2165,7 @@ fn counted_builder_precision_and_storage() {
     ] {
         let ir = emit_llvm_with_exports(&COUNTED.replace(from, to), &["fill"]);
         assert!(
-            function_ir(&ir, "fill").contains("call void @align_rt_array_builder_push("),
+            function_ir(&ir, "fill").contains("call ptr @align_rt_array_builder_push("),
             "{to}"
         );
     }

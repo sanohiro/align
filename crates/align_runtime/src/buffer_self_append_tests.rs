@@ -245,7 +245,7 @@ fn matrix() {
                                 measured[usize::from(reference)],
                                 (
                                     u64::from(grows) + u64::from(snapshot),
-                                    if grows { b.data.capacity() } else { 0 }
+                                    if grows { b.storage().capacity() } else { 0 }
                                         + if snapshot { length } else { 0 }
                                 ),
                                 "{source:?}/{alignment}/{size}/{reserved}/reference={reference}"

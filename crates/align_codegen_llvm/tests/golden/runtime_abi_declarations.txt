@@ -16,9 +16,7 @@ key|ArrayBuilderInitStack|array_builder_init_stack|IndirectStorage|declare ptr @
 key|ArrayBuilderLen|array_builder_len|IndirectStorage|declare i64 @align_rt_array_builder_len(ptr) #2
 key|ArrayBuilderNew|array_builder_new|AllocNew|declare noalias ptr @align_rt_array_builder_new(i64, i64) #0
 key|ArrayBuilderNewIn|array_builder_new_in|IndirectStorage|declare noalias ptr @align_rt_array_builder_new_in(ptr, i64, i64, i64) #2
-key|ArrayBuilderPush|array_builder_push|IndirectStorage|declare void @align_rt_array_builder_push(ptr, i64) #2
-key|ArrayBuilderPushBytes|array_builder_push_bytes|IndirectStorage|declare void @align_rt_array_builder_push_bytes(ptr, ptr) #2
-key|ArrayBuilderPushStr|array_builder_push_str|IndirectStorage|declare void @align_rt_array_builder_push_str(ptr, ptr, i64) #2
+key|ArrayBuilderPush|array_builder_push|IndirectStorage|declare ptr @align_rt_array_builder_push(ptr) #2
 key|Base64Decode|base64_decode|IndirectStorage|declare i32 @align_rt_base64_decode(ptr, i64, ptr) #2
 key|Base64Encode|base64_encode|ArgRead|declare { ptr, i64 } @align_rt_base64_encode(ptr readonly captures(none), i64) #3
 key|Base64urlDecode|base64url_decode|IndirectStorage|declare i32 @align_rt_base64url_decode(ptr, i64, ptr) #2
@@ -32,7 +30,7 @@ key|BufferFilled|buffer_filled|AllocNew|declare noalias ptr @align_rt_buffer_fil
 key|BufferFree|buffer_free|IndirectStorage|declare void @align_rt_buffer_free(ptr) #2
 key|BufferLen|buffer_len|IndirectStorage|declare i64 @align_rt_buffer_len(ptr) #2
 key|BufferNew|buffer_new|AllocNew|declare noalias ptr @align_rt_buffer_new(i64, i64, i32) #0
-key|BufferPut|buffer_put|IndirectStorage|declare void @align_rt_buffer_put(ptr, i64, i64, i32) #2
+key|BufferPut|buffer_put|IndirectStorage|declare ptr @align_rt_buffer_put(ptr, i64) #2
 key|BufferTryFilled|buffer_try_filled|IndirectStorage|declare i32 @align_rt_buffer_try_filled(i64, i8 zeroext, i64, i32, ptr) #2
 key|BufferTryNew|buffer_try_new|IndirectStorage|declare i32 @align_rt_buffer_try_new(i64, i64, i32, ptr) #2
 key|BuilderBytes|builder_bytes|IndirectStorage|declare void @align_rt_builder_bytes(ptr, ptr) #2

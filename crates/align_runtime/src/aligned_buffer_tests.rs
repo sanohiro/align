@@ -33,7 +33,7 @@ fn aligned_buffer_construction_growth_reads_and_matching_drop() {
                 };
                 inspect(&owner);
                 unsafe {
-                    align_rt_buffer_put(owner.0, 0x04030201, 4, 0);
+                    pushes_in_tests::put(owner.0, 0x04030201, 4);
                     align_rt_buffer_append(owner.0, b"hello".as_ptr(), 5);
                     align_rt_buffer_append_filled(owner.0, 9000, 0x5a);
                 }

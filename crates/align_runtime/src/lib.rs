@@ -15,6 +15,8 @@
 // here. `pub use` re-exports `safe_slice` (used by `str_cmp`/`str_contains`/… below) and the four
 // `align_rt_str_*` symbols.
 mod buffer;
+#[cfg(test)]
+mod pushes_in_tests;
 mod buffer_storage;
 mod buffer_pages;
 #[cfg(all(test, feature = "alloc-count"))]
@@ -13073,31 +13075,23 @@ pub unsafe extern "C" fn align_rt_buffer_free(b: *mut Buffer) {
     }
 }
 
-/// `b.put_<scalar>_<le|be>(v)` — append `width` (1/2/4/8) bytes of the scalar `bits` to the buffer,
-/// growing it. `bits` holds the value's raw bits in its low `width` bytes (little-endian order — a
-/// float is bit-reinterpreted, a narrower int zero-extended, so the low bytes are its
-/// two's-complement value). `be != 0` writes them big-endian (reversed). A program writes into free
-/// room by itself ([`BUFFER_LAYOUT`]) and calls this where the bytes do not fit. Null-safe; an
-/// invalid `width` is a no-op.
+/// `b.put_<scalar>_<le|be>(v)` where the program found no room: grow, and return the place of the `width` bytes. They
+/// are counted already, so the program must write them before anything else happens to the buffer. While there is
+/// room it does the same by itself ([`BUFFER_LAYOUT`]).
 ///
 /// # Safety
-/// `b` must be null or a valid [`Buffer`] pointer.
+/// `b` must be a live [`Buffer`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn align_rt_buffer_put(b: *mut Buffer, bits: u64, width: i64, be: i32) {
-    if b.is_null() {
-        return;
+pub unsafe extern "C" fn align_rt_buffer_put(b: *mut Buffer, width: i64) -> *mut u8 {
+    let width = safe_len(width).unwrap_or_else(|()| align_rt_alloc_size_fail());
+    let storage = unsafe { (*b).storage_mut() };
+    storage.reserve(width);
+    let len = storage.len();
+    unsafe {
+        let place = storage.as_mut_ptr().add(len);
+        storage.set_len(len + width);
+        place
     }
-    let w = match usize::try_from(width) {
-        Ok(w) if (1..=8).contains(&w) => w,
-        _ => return,
-    };
-    // Put the requested low bytes at the start of the array in either order.
-    let bytes = if be != 0 {
-        (bits << ((8 - w) * 8)).to_be_bytes()
-    } else {
-        bits.to_le_bytes()
-    };
-    unsafe { (*b).storage_mut() }.extend_from_slice(&bytes[..w]);
 }
 
 /// `b.append(data)` — copy a raw `slice<u8>` blob onto the growable buffer, growing it. Like
@@ -20529,7 +20523,7 @@ pub unsafe extern "C" fn align_rt_realloc(ptr: *mut u8, new_size: i64) -> *mut u
 // sema; they never realloc a previously written chunk.
 
 /// Test-only live-count of pushed-but-not-yet-freed `string` entries stored in an `array_builder`
-/// (via [`align_rt_array_builder_push_str`]): incremented there, decremented wherever that entry's
+/// (via [`pushes_in_tests::text`]): incremented there, decremented wherever that entry's
 /// buffer is actually reclaimed — the builder's own deep-free loop
 /// ([`align_rt_array_builder_free_strings`], for a builder dropped before `build`) or the frozen
 /// `array<string>`'s deep-free loop ([`align_rt_free_string_array`], for a builder that *did*
@@ -20546,17 +20540,21 @@ static LIVE_ARRAY_BUILDER_STRINGS: core::sync::atomic::AtomicI64 = core::sync::a
 static REGION_ARRAY_BUILDER_COMPACTIONS: core::sync::atomic::AtomicI64 =
     core::sync::atomic::AtomicI64::new(0);
 
+/// A chunk follows only one which is full, so its length is not kept.
 #[repr(C)]
 struct RegionArrayBuilderChunk {
     next: *mut RegionArrayBuilderChunk,
     data: *mut u8,
-    len: usize,
     cap: usize,
 }
 
 /// A growable typed array builder (`array_builder<T>`). A null `arena` is the existing heap mode,
 /// where `data` is realloc-compatible storage. A non-null `arena` selects linked geometric chunks
 /// allocated in that arena; `head`/`tail` own no independent heap allocation.
+///
+/// In both modes the next element belongs `len * elem_size` bytes behind `data` while `len < cap`. `cap` counts the
+/// room of all chunks, and `data` lies as far before the last one as the full ones are long, so it is an address to
+/// count from and not one to read ([`ArrayBuilder::place`]).
 #[repr(C)]
 pub struct ArrayBuilder {
     data: *mut u8,
@@ -20569,21 +20567,13 @@ pub struct ArrayBuilder {
     elem_align: usize,
 }
 
-/// Stable native layout consumed by the compiler's scalar-push fast path: data, len, cap,
-/// elem_size, arena, and total size.
-pub const ARRAY_BUILDER_LAYOUT: [usize; 6] = [
+/// Stable native layout consumed by a push of the program: data, len, cap, and total size.
+pub const ARRAY_BUILDER_LAYOUT: [usize; 4] = [
     core::mem::offset_of!(ArrayBuilder, data),
     core::mem::offset_of!(ArrayBuilder, len),
     core::mem::offset_of!(ArrayBuilder, cap),
-    core::mem::offset_of!(ArrayBuilder, elem_size),
-    core::mem::offset_of!(ArrayBuilder, arena),
     core::mem::size_of::<ArrayBuilder>(),
 ];
-const _: () = assert!(core::mem::offset_of!(ArrayBuilder, data) == 0);
-const _: () = assert!(core::mem::offset_of!(ArrayBuilder, len) == 8);
-const _: () = assert!(core::mem::offset_of!(ArrayBuilder, cap) == 16);
-const _: () = assert!(core::mem::offset_of!(ArrayBuilder, elem_size) == 24);
-const _: () = assert!(core::mem::offset_of!(ArrayBuilder, arena) == 32);
 const _: () = assert!(
     core::mem::size_of::<ArrayBuilder>() == 64
         && core::mem::align_of::<ArrayBuilder>() <= 16
@@ -20626,8 +20616,8 @@ pub unsafe extern "C" fn align_rt_array_builder_at(b: *const ArrayBuilder, index
     let mut chunk = b.head;
     while !chunk.is_null() {
         let current = unsafe { &*chunk };
-        if ordinal < current.len { return unsafe { current.data.add(offset(ordinal)) }; }
-        ordinal -= current.len;
+        if ordinal < current.cap { return unsafe { current.data.add(offset(ordinal)) }; }
+        ordinal -= current.cap;
         chunk = current.next;
     }
     // Unreachable for a valid header. Never turn an inconsistent native count into an address.
@@ -20655,7 +20645,8 @@ impl ArrayBuilder {
             let chunk = arena.alloc_uninit(core::mem::size_of::<RegionArrayBuilderChunk>(), core::mem::align_of::<RegionArrayBuilderChunk>())
                 .cast::<RegionArrayBuilderChunk>();
             let data = arena.alloc_uninit(bytes, self.elem_align);
-            unsafe { chunk.write(RegionArrayBuilderChunk { next: core::ptr::null_mut(), data, len: 0, cap: count }); }
+            unsafe { chunk.write(RegionArrayBuilderChunk { next: core::ptr::null_mut(), data, cap: count }); }
+            self.data = data;
             self.head = chunk;
             self.tail = chunk;
         }
@@ -20673,18 +20664,10 @@ impl ArrayBuilder {
             return;
         }
         if needed <= self.cap {
-            if self.arena.is_null() {
-                return;
-            }
-            let tail_has_room = !self.tail.is_null()
-                && unsafe { (*self.tail).len.checked_add(additional) }
-                    .is_some_and(|length| length <= unsafe { (*self.tail).cap });
-            if tail_has_room {
-                return;
-            }
+            return;
         }
         if !self.arena.is_null() {
-            unsafe { self.reserve_region(additional) };
+            unsafe { self.add_chunk() };
             return;
         }
         // Amortized doubling with a small floor, so tiny builders don't realloc on every push.
@@ -20703,12 +20686,11 @@ impl ArrayBuilder {
         self.cap = new_cap;
     }
 
-    unsafe fn reserve_region(&mut self, additional: usize) {
+    /// Add a chunk behind the last one, which is full, for one element or more.
+    unsafe fn add_chunk(&mut self) {
+        debug_assert_eq!(self.len, self.cap, "a chunk follows only one which is full");
         let previous = if self.tail.is_null() { 0 } else { unsafe { (*self.tail).cap } };
         let mut chunk_cap = previous.max(4);
-        while chunk_cap < additional {
-            chunk_cap = chunk_cap.checked_mul(2).unwrap_or(additional);
-        }
         if previous != 0 {
             chunk_cap = chunk_cap.checked_mul(2).unwrap_or_else(|| {
                 panic_abort("array_builder capacity overflow")
@@ -20730,7 +20712,6 @@ impl ArrayBuilder {
             chunk_ptr.write(RegionArrayBuilderChunk {
                 next: core::ptr::null_mut(),
                 data,
-                len: 0,
                 cap: chunk_cap,
             });
             if self.tail.is_null() {
@@ -20740,27 +20721,16 @@ impl ArrayBuilder {
             }
         }
         self.tail = chunk_ptr;
+        self.data = data.wrapping_sub(self.cap.wrapping_mul(self.elem_size));
         self.cap = self.cap.checked_add(chunk_cap).unwrap_or_else(|| {
             panic_abort("array_builder capacity overflow")
         });
     }
 
-    unsafe fn push_destination(&mut self) -> *mut u8 {
-        // For a positive heap stride the checked allocation bounds both
-        // the next count and its byte end. Region capacity spans chunks.
-        if self.len >= self.cap || !self.arena.is_null() || self.elem_size == 0 {
-            unsafe { self.reserve(1) };
-        }
-        if self.elem_size == 0 {
-            return self.elem_align as *mut u8;
-        }
-        if self.arena.is_null() {
-            return unsafe { self.data.add(self.len * self.elem_size) };
-        }
-        let tail = unsafe { &mut *self.tail };
-        let destination = unsafe { tail.data.add(tail.len * self.elem_size) };
-        tail.len += 1;
-        destination
+    /// Where the next element belongs, if there is room for it. The way to it may pass by the ends of allocations
+    /// ([`ArrayBuilder`]), but the place is inside the last one.
+    fn place(&self) -> *mut u8 {
+        self.data.wrapping_add(self.len.wrapping_mul(self.elem_size))
     }
 }
 
@@ -20860,70 +20830,22 @@ pub unsafe extern "C" fn align_rt_array_builder_init_stack(out: *mut u8, elem_si
     b
 }
 
-/// `b.push(v)` for a Copy-scalar element — append `elem_size` (`<= 8`) bytes of the scalar `bits`
-/// (its raw value in the low bytes, little-endian — a float bit-reinterpreted, a narrower int
-/// zero/sign-extended, like [`align_rt_buffer_put`]). Grows amortized. Null-safe.
+/// `b.push(v)` where the program found no room: grow, and return the place of the element. It is counted already, so
+/// the program must write it before anything else happens to the builder. A pushed `string` or record with owned
+/// fields belongs to the builder from then on. While there is room the program does the same by itself
+/// ([`ARRAY_BUILDER_LAYOUT`]). Nothing is written to the place of an element without bytes.
 ///
 /// # Safety
-/// `b` must be null or a valid [`ArrayBuilder`] whose `elem_size <= 8` (a scalar element).
+/// `b` must be a live [`ArrayBuilder`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn align_rt_array_builder_push(b: *mut ArrayBuilder, bits: u64) {
-    if b.is_null() {
-        return;
-    }
+pub unsafe extern "C" fn align_rt_array_builder_push(b: *mut ArrayBuilder) -> *mut u8 {
     let b = unsafe { &mut *b };
-    debug_assert!(b.elem_size <= 8, "elem_size must be <= 8 for scalar push");
-    let dst = unsafe { b.push_destination() };
-    let le = bits.to_le_bytes();
-    let w = b.elem_size.min(8);
-    unsafe {
-        core::ptr::copy_nonoverlapping(le.as_ptr(), dst, w);
+    if b.len >= b.cap {
+        unsafe { b.reserve(1) };
     }
+    let place = b.place();
     b.len += 1;
-}
-
-/// `b.push(s)` for a `string` element — store the moved-in owned string as a 16-byte `AlignStr`
-/// `{ptr,len}` entry (the caller has already nulled the source; the builder now owns the buffer).
-/// Grows amortized. Null-safe.
-///
-/// # Safety
-/// `b` must be null or a valid [`ArrayBuilder`] with `elem_size == 16` (a `string` element);
-/// `ptr`/`len` are an owned `string`'s `{ptr,len}` whose buffer ownership transfers to the builder.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn align_rt_array_builder_push_str(b: *mut ArrayBuilder, ptr: *const u8, len: i64) {
-    if b.is_null() {
-        return;
-    }
-    let b = unsafe { &mut *b };
-    debug_assert_eq!(b.elem_size, core::mem::size_of::<AlignStr>(), "elem_size must match AlignStr size");
-    let dst = unsafe { b.push_destination() };
-    let entry = AlignStr { ptr, len };
-    unsafe {
-        core::ptr::write_unaligned(dst.cast::<AlignStr>(), entry);
-    }
-    b.len += 1;
-    #[cfg(test)]
-    LIVE_ARRAY_BUILDER_STRINGS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-}
-
-/// Append one arbitrary Copy element by copying exactly `elem_size` initialized bytes from `src`.
-/// Used for RegionPlain views, Options, sums, and structs whose physical value does not fit in the
-/// scalar-bits entry point.
-///
-/// # Safety
-/// `b` must be a live builder and `src` must address one initialized element of its exact layout.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn align_rt_array_builder_push_bytes(
-    b: *mut ArrayBuilder,
-    src: *const u8,
-) {
-    if b.is_null() || src.is_null() {
-        return;
-    }
-    let b = unsafe { &mut *b };
-    let dst = unsafe { b.push_destination() };
-    if b.elem_size != 0 { unsafe { core::ptr::copy_nonoverlapping(src, dst, b.elem_size) }; }
-    b.len += 1;
+    place
 }
 
 /// `b.append(xs)` — bulk-copy `count` Copy elements (`count * elem_size` bytes) from `src` onto the
@@ -20952,51 +20874,37 @@ pub unsafe extern "C" fn align_rt_array_builder_append(b: *mut ArrayBuilder, src
         b.len += n;
         return;
     }
-    let bytes = match n
+    match n
         .checked_mul(b.elem_size)
         .filter(|bytes| (*bytes as u64) <= isize::MAX as u64)
     {
-        Some(bytes) => bytes,
+        Some(_) => {}
         None => return,
-    };
+    }
     debug_assert!(
         !b.arena.is_null() || b.elem_size <= 8,
         "heap append elements must fit the scalar ABI"
     );
-    if b.arena.is_null() {
-        // For positive strides the entire heap capacity fits in isize
-        // bytes. A run fitting the spare slots also fits the signed count.
-        if n > b.cap.saturating_sub(b.len) {
-            unsafe { b.reserve(n) };
+    // In the heap grow once for all. For positive strides the entire heap capacity fits in isize
+    // bytes, so a run fitting the spare slots also fits the signed count.
+    if b.arena.is_null() && n > b.cap.saturating_sub(b.len) {
+        unsafe { b.reserve(n) };
+    }
+    let mut copied = 0;
+    while copied < n {
+        // Chunks grow at exactly the same boundaries and capacities as with individual pushes.
+        if b.len >= b.cap {
+            unsafe { b.reserve(1) };
         }
-        unsafe {
-            let dst = b.data.add(b.len * b.elem_size);
-            core::ptr::copy_nonoverlapping(src, dst, bytes);
-        }
-        b.len += n;
-    } else {
-        let mut copied = 0;
-        while copied < n {
-            // Grow at exactly the same boundaries and capacities as individual pushes.
-            if b.tail.is_null() || unsafe { (*b.tail).len == (*b.tail).cap } {
-                unsafe { b.reserve(1) };
-            }
-            let tail = unsafe { &mut *b.tail };
-            // Stop before the first element that would overflow the signed count.
-            let room = isize::MAX.unsigned_abs().saturating_sub(b.len);
-            let run = (n - copied).min(tail.cap - tail.len).min(room);
-            if run == 0 { align_rt_alloc_size_fail(); }
-            // The input and chunk byte extents were checked before use. This run fits
-            // both, and the spare tail is disjoint from the readable source.
-            unsafe {
-                let source = src.add(copied * b.elem_size);
-                let destination = tail.data.add(tail.len * b.elem_size);
-                core::ptr::copy_nonoverlapping(source, destination, run * b.elem_size);
-            }
-            tail.len += run;
-            b.len += run;
-            copied += run;
-        }
+        // Stop before the first element that would overflow the signed count.
+        let room = isize::MAX.unsigned_abs().saturating_sub(b.len);
+        let run = (n - copied).min(b.cap - b.len).min(room);
+        if run == 0 { align_rt_alloc_size_fail(); }
+        // The input and the storage extents were checked before use. This run fits both, and the
+        // spare places are disjoint from the readable source.
+        unsafe { core::ptr::copy_nonoverlapping(src.add(copied * b.elem_size), b.place(), run * b.elem_size) };
+        b.len += run;
+        copied += run;
     }
 }
 
@@ -21035,10 +20943,8 @@ pub unsafe extern "C" fn align_rt_array_builder_build(b: *mut ArrayBuilder) -> A
     let mut chunk = builder.head;
     while !chunk.is_null() {
         let current = unsafe { &*chunk };
-        let chunk_bytes = current
-            .len
-            .checked_mul(builder.elem_size)
-            .unwrap_or_else(|| panic_abort("array_builder allocation too large"));
+        // Only the last chunk may be longer than what is left. The room of each was allocated, so its bytes fit.
+        let chunk_bytes = (current.cap * builder.elem_size).min(bytes - written);
         unsafe {
             core::ptr::copy_nonoverlapping(current.data, destination.add(written), chunk_bytes);
         }
@@ -33150,7 +33056,7 @@ mod tests {
             for reserved in [3, 32] {
                 let mut reader = Reader { fd: -1, owns_fd: false, buffered: true,
                     buf: input.to_vec(), start: 0, filled: input.len() };
-                let mut buffer = Buffer { data: Vec::with_capacity(reserved).into(), cap: reserved, len: 0 };
+                let mut buffer = Buffer::new(Vec::with_capacity(reserved).into(), reserved);
                 let before = global_alloc_count();
                 let status = read_line_with_cap(&mut reader, &mut buffer, 3);
                 let allocations = global_alloc_count() - before;
@@ -33913,12 +33819,12 @@ mod tests {
             (*b.0).storage_mut().reserve_exact(64);
             assert!((*b.0).storage().capacity() > 3);
             let pointer = (*b.0).storage().writable_ptr();
-            align_rt_buffer_put(b.0, 0x41, 1, 0);
+            pushes_in_tests::put(b.0, 0x41, 1);
             assert_eq!(align_rt_buffer_capacity(b.0), 3);
             assert_eq!(align_rt_buffer_len(b.0), 1);
-            align_rt_buffer_put(b.0, 0x4243, 2, 0);
+            pushes_in_tests::put(b.0, 0x4243, 2);
             assert_eq!(align_rt_buffer_capacity(b.0), 3);
-            align_rt_buffer_put(b.0, 0x44, 1, 0);
+            pushes_in_tests::put(b.0, 0x44, 1);
             assert_eq!(align_rt_buffer_capacity(b.0), 4);
             align_rt_buffer_append(b.0, b"xyz".as_ptr(), 3);
             assert_eq!(align_rt_buffer_capacity(b.0), 7);
@@ -33984,21 +33890,19 @@ mod tests {
     }
 
     #[test]
-    fn buffer_put_and_append_layout_and_endianness() {
-        // A2 encode: typed puts append `width` bytes in the requested order; `append` copies a raw
-        // blob after. LE writes the low bytes first, BE reverses; a single byte is order-agnostic.
+    fn buffer_put_and_append_layout() {
+        // Typed puts append `width` bytes, `append` copies a raw blob behind them.
         let b = align_rt_buffer_new(0, 1, 0);
         unsafe {
-            align_rt_buffer_put(b, 0x41, 1, 0); // u8 -> 41
-            align_rt_buffer_put(b, 0x1234, 2, 0); // u16 LE -> 34 12
-            align_rt_buffer_put(b, 0x1234, 2, 1); // u16 BE -> 12 34
-            align_rt_buffer_put(b, 0x0102_0304_0506_0708, 8, 0); // u64 LE -> 08..01
+            pushes_in_tests::put(b, 0x41, 1); // u8 -> 41
+            pushes_in_tests::put(b, 0x1234, 2); // u16 LE -> 34 12
+            pushes_in_tests::put(b, 0x0102_0304_0506_0708, 8); // u64 LE -> 08..01
             align_rt_buffer_append(b, b"!!".as_ptr(), 2); // -> 21 21
         }
         let bref = unsafe { &*b };
         assert_eq!(
             &bref.storage()[..bref.len()],
-            &[0x41, 0x34, 0x12, 0x12, 0x34, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0x21, 0x21]
+            &[0x41, 0x34, 0x12, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0x21, 0x21]
         );
         assert_eq!(unsafe { align_rt_buffer_len(b) } as usize, bref.len());
         unsafe { align_rt_buffer_free(b) };
@@ -34008,44 +33912,35 @@ mod tests {
     fn buffer_put_widths_at_the_cursor() {
         let bits = 0x9182_7364_5546_3728_u64;
         for cap in [1, 64] {
-            for be in [0, -1] {
-                for w in 1..=8 {
-                    let b = BufferTestHandle(align_rt_buffer_filled(cap, 0xaa, 64, 0));
-                    unsafe {
-                        // Bytes of the longer buffer are behind the cursor.
-                        (*b.0).storage_mut().truncate(1);
-                        align_rt_buffer_put(b.0, bits, w, be);
-                        let actual = &*b.0;
-                        let mut expected = vec![0xaa];
-                        for i in 0..w {
-                            let byte = if be == 0 { i } else { w - i - 1 };
-                            expected.push(u8::try_from((bits >> (byte * 8)) & 0xff).unwrap());
-                        }
-                        assert_eq!(&actual.storage()[..actual.len()], &expected);
-                        assert_eq!(actual.window(), usize::try_from(cap).unwrap().max(expected.len()));
-                    }
+            for w in 1..=8 {
+                let b = BufferTestHandle(align_rt_buffer_filled(cap, 0xaa, 64, 0));
+                unsafe {
+                    // Bytes of the longer buffer are behind the cursor.
+                    (*b.0).storage_mut().truncate(1);
+                    pushes_in_tests::put(b.0, bits, w);
+                    let actual = &*b.0;
+                    let mut expected = vec![0xaa];
+                    expected.extend(&bits.to_le_bytes()[..w]);
+                    assert_eq!(&actual.storage()[..actual.len()], &expected);
+                    assert_eq!(actual.window(), usize::try_from(cap).unwrap().max(expected.len()));
                 }
             }
         }
     }
 
     #[test]
-    fn buffer_put_append_are_null_and_bounds_safe() {
-        // Null handle / pointer, invalid width, and non-positive length are all no-ops (never a
+    fn buffer_append_is_null_and_bounds_safe() {
+        // Null handle / pointer and non-positive length are all no-ops (never a
         // wrapping `as usize`, a panic, or a null deref) — Gate 2.
         unsafe {
-            align_rt_buffer_put(core::ptr::null_mut(), 0, 4, 0); // null handle: no-op
             align_rt_buffer_append(core::ptr::null_mut(), b"x".as_ptr(), 1);
         }
         let b = align_rt_buffer_new(0, 1, 0);
         unsafe {
-            align_rt_buffer_put(b, 0xdead, 0, 0); // width 0 -> no-op
-            align_rt_buffer_put(b, 0xdead, 9, 0); // width > 8 -> no-op
-            align_rt_buffer_put(b, 0xdead, -1, 0); // negative width -> no-op
             align_rt_buffer_append(b, core::ptr::null(), 4); // null blob -> no-op
             align_rt_buffer_append(b, b"x".as_ptr(), -1); // negative len -> no-op
         }
-        assert_eq!(unsafe { align_rt_buffer_len(b) }, 0, "every invalid put/append left the buffer empty");
+        assert_eq!(unsafe { align_rt_buffer_len(b) }, 0, "every invalid append left the buffer empty");
         unsafe { align_rt_buffer_free(b) };
     }
 
@@ -37807,7 +37702,7 @@ mod tests {
                     assert!((*builder).cap >= capacity);
                     let payload = if mode == 2 && capacity > 0 { (*(*builder).head).data } else { (*builder).data };
                     let tail = (*builder).tail;
-                    for value in 0..capacity { align_rt_array_builder_push(builder, u64::try_from(value).unwrap()); }
+                    for value in 0..capacity { pushes_in_tests::word(builder, u64::try_from(value).unwrap()); }
                     assert_eq!((*builder).len, capacity);
                     assert_eq!((*builder).tail, tail, "initial capacity must not add a chunk");
                     if mode != 2 { assert_eq!((*builder).data, payload, "initial capacity must not grow"); }
@@ -37848,7 +37743,7 @@ mod tests {
         // It extends: already-published bytes survive, and repeated calls accumulate.
         let b = align_rt_buffer_new(0, 1, 0);
         unsafe {
-            align_rt_buffer_put(b, 0x11, 1, 0);
+            pushes_in_tests::put(b, 0x11, 1);
             align_rt_buffer_append_filled(b, 3, 0xaa);
             align_rt_buffer_append_filled(b, 0, 0xbb);
             align_rt_buffer_append_filled(b, 2, 0xcc);
@@ -37870,9 +37765,9 @@ mod tests {
         let b = unsafe { align_rt_array_builder_init_stack(storage.0.as_mut_ptr(), 8, 0) };
         assert_eq!(b.cast::<u8>(), storage.0.as_mut_ptr());
         unsafe {
-            align_rt_array_builder_push(b, 10);
-            align_rt_array_builder_push(b, 20);
-            align_rt_array_builder_push(b, 30);
+            pushes_in_tests::word(b, 10);
+            pushes_in_tests::word(b, 20);
+            pushes_in_tests::word(b, 30);
         }
         let frozen = unsafe { align_rt_array_builder_build_stack(b) };
         assert_eq!(frozen.len, 3);
@@ -37881,7 +37776,7 @@ mod tests {
 
         let b = unsafe { align_rt_array_builder_init_stack(storage.0.as_mut_ptr(), 8, 0) };
         unsafe {
-            align_rt_array_builder_push(b, 99);
+            pushes_in_tests::word(b, 99);
             align_rt_array_builder_free_stack(b);
         }
     }
@@ -37901,7 +37796,7 @@ mod tests {
             let builder = unsafe { align_rt_array_builder_new_in(arena, 8, 8, 0) };
             assert!(!builder.is_null());
             for value in 0..count {
-                unsafe { align_rt_array_builder_push(builder, value as u64) };
+                unsafe { pushes_in_tests::word(builder, value as u64) };
             }
             let frozen = unsafe { align_rt_array_builder_build(builder) };
             assert_eq!(frozen.len, count as i64);
@@ -37942,7 +37837,7 @@ mod tests {
         let expected = [Pair { left: 1, right: 2 }, Pair { left: 3, right: 5 }];
         for value in &expected {
             unsafe {
-                align_rt_array_builder_push_bytes(
+                pushes_in_tests::row(
                     builder,
                     (value as *const Pair).cast::<u8>(),
                 )
@@ -37972,8 +37867,8 @@ mod tests {
             unsafe { core::ptr::copy_nonoverlapping(expected.as_ptr(), source, expected.len()) };
             for index in 0..65 {
                 let row = unsafe { source.add(index).cast() };
-                unsafe { align_rt_array_builder_push_bytes(pushed, row) };
-                if index < prefix { unsafe { align_rt_array_builder_push_bytes(bulk, row) }; }
+                unsafe { pushes_in_tests::row(pushed, row) };
+                if index < prefix { unsafe { pushes_in_tests::row(bulk, row) }; }
             }
             unsafe {
                 align_rt_array_builder_append(bulk, source.add(prefix).cast(), i64::try_from(65 - prefix).unwrap());
@@ -37985,7 +37880,7 @@ mod tests {
             while !reference.is_null() {
                 assert!(!actual.is_null());
                 let (a, r) = unsafe { (&*actual, &*reference) };
-                assert_eq!((a.len, a.cap), (r.len, r.cap));
+                assert_eq!(a.cap, r.cap);
                 actual = a.next;
                 reference = r.next;
             }
@@ -37994,7 +37889,7 @@ mod tests {
                 let ptr = unsafe { align_rt_array_builder_at(bulk, i64::try_from(index).unwrap()) };
                 assert_eq!(unsafe { ptr.cast::<[u64; 2]>().read_unaligned() }, *row);
             }
-            unsafe { align_rt_array_builder_push_bytes(bulk, source.add(65).cast()) };
+            unsafe { pushes_in_tests::row(bulk, source.add(65).cast()) };
             let frozen = unsafe { align_rt_array_builder_build(bulk) };
             assert_eq!(frozen.len, 66);
             assert_eq!(unsafe { core::slice::from_raw_parts(frozen.ptr.cast::<[u64; 2]>(), 66) }, expected);
@@ -38010,7 +37905,7 @@ mod tests {
         assert!(!builder.is_null());
         let element = 0u8;
         for _ in 0..3 {
-            unsafe { align_rt_array_builder_push_bytes(builder, &element) };
+            unsafe { pushes_in_tests::row(builder, &element) };
         }
         let frozen = unsafe { align_rt_array_builder_build(builder) };
         assert_eq!(frozen.len, 3);
@@ -46975,7 +46870,7 @@ mod tests {
         fn boxed_array(n: usize) -> i64 {
             let b = black_box(align_rt_array_builder_new(8, 0));
             for i in 0..n {
-                unsafe { align_rt_array_builder_push(b, i as u64) };
+                unsafe { pushes_in_tests::word(b, i as u64) };
             }
             let out = unsafe { align_rt_array_builder_build(b) };
             let len = out.len;
@@ -46988,7 +46883,7 @@ mod tests {
             let mut b = array_builder_value(8);
             let ptr = black_box(&mut b as *mut ArrayBuilder);
             for i in 0..n {
-                unsafe { align_rt_array_builder_push(ptr, i as u64) };
+                unsafe { pushes_in_tests::word(ptr, i as u64) };
             }
             let out = array_builder_build_value(b);
             let len = out.len;
@@ -51385,7 +51280,7 @@ event: first\nevent:\ndata: x\n\n";
         unsafe { align_rt_buffer_free(zero) };
 
         let buffer = align_rt_buffer_new(4, 1, 0);
-        unsafe { align_rt_buffer_put(buffer, u64::from(b'x'), 1, 0) };
+        unsafe { pushes_in_tests::put(buffer, u64::from(b'x'), 1) };
         assert_eq!(unsafe { align_rt_buffer_len(buffer) }, 1);
         assert_eq!(
             unsafe {
@@ -56291,7 +56186,7 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
     // --- array_builder<string> deep-free leak guard (M12 Slice A6) ------------------------------
 
     /// Allocate an `align_rt_alloc` buffer holding `s`'s bytes and hand back an owned `{ptr,len}` —
-    /// what codegen passes to [`align_rt_array_builder_push_str`] for an already-owned `string`
+    /// what codegen passes to [`pushes_in_tests::text`] for an already-owned `string`
     /// (the caller has nulled its own source; ownership of the buffer transfers to the builder).
     fn owned_string_buf(s: &str) -> (*const u8, i64) {
         let len = s.len() as i64;
@@ -56309,7 +56204,7 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
     /// `len` assertion in `crates/align_driver/tests/m12_array_builder.rs` green (the builder's
     /// public API surface never observes a leaked buffer) — only [`LIVE_ARRAY_BUILDER_STRINGS`], a
     /// live count of pushed-but-unfreed string entries incremented in
-    /// [`align_rt_array_builder_push_str`] and decremented in the deep-free loop, exposes it.
+    /// [`pushes_in_tests::text`] and decremented in the deep-free loop, exposes it.
     ///
     /// 100 cycles x 4 strings = 400 entries pushed-and-dropped this run. A deleted free loop leaves
     /// every one of those 400 live (delta +400) — a >6x margin over the slack below, which only
@@ -56325,7 +56220,7 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
             let b = align_rt_array_builder_new(16, 0);
             for s in ["alpha", "beta", "gamma", "delta"] {
                 let (ptr, len) = owned_string_buf(s);
-                unsafe { align_rt_array_builder_push_str(b, ptr, len) };
+                unsafe { pushes_in_tests::text(b, ptr, len) };
             }
             unsafe { align_rt_array_builder_free_strings(b) };
         }
@@ -56344,7 +56239,7 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
             let b = unsafe { align_rt_array_builder_init_stack(storage.0.as_mut_ptr(), 16, 0) };
             for s in ["stack", "header", "deep", "drop"] {
                 let (ptr, len) = owned_string_buf(s);
-                unsafe { align_rt_array_builder_push_str(b, ptr, len) };
+                unsafe { pushes_in_tests::text(b, ptr, len) };
             }
             unsafe { align_rt_array_builder_free_strings_stack(b) };
         }
@@ -56379,8 +56274,8 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
                 third: 3000 + value,
             };
             unsafe {
-                align_rt_array_builder_push_bytes(left, (&a as *const Record).cast());
-                align_rt_array_builder_push_bytes(right, (&b as *const Record).cast());
+                pushes_in_tests::row(left, (&a as *const Record).cast());
+                pushes_in_tests::row(right, (&b as *const Record).cast());
             }
         }
         let left = unsafe { align_rt_array_builder_build(left) };
@@ -56423,7 +56318,7 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
             }
             let record = [0_u8; 24];
             unsafe {
-                align_rt_array_builder_push_bytes(
+                pushes_in_tests::row(
                     builder.as_mut(),
                     record.as_ptr(),
                 )
@@ -56470,7 +56365,7 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
             let b = align_rt_array_builder_new(16, 0);
             for s in ["one", "two", "three"] {
                 let (ptr, len) = owned_string_buf(s);
-                unsafe { align_rt_array_builder_push_str(b, ptr, len) };
+                unsafe { pushes_in_tests::text(b, ptr, len) };
             }
             let frozen = unsafe { align_rt_array_builder_build(b) };
             unsafe { align_rt_free_string_array(frozen.ptr as *mut u8, frozen.len) };

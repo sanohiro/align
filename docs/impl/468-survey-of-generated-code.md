@@ -63,7 +63,7 @@ favor. "Measured" is a ceiling of 2026-12-31. After each trial the row gets its 
 | 3 | [`any` and `all` stop early](#3-any-and-all-stop-early) | 26 to 200 with an early hit | No loss without a hit | Small; only without traps and effects | |
 | 4 | [Sorting](#4-sorting) | 3 to 8, texts 2 | As Rust or better | Medium; stable and total orders | |
 | 5 | [Checked reads in nests of loops](#5-checked-reads-in-nests-of-loops) | 2.2 to 2.6 | As C | Large; ranges of indices | align-media 22 % of finishing |
-| 6 | [Records into an `array_builder`](#6-records-into-an-array_builder) | 3.7 | As Rust | Small | tokenizer, all lists of records |
+| 6 | [Records into an `array_builder`](#6-records-into-an-array_builder) | 3.7 | **Done, [plan 470](470-pushes-in-the-program.md), with texts, conditional pushes and arenas:** 0.7 to 1.0; machine code of align-llm +0.8 % | | |
 | 7 | [`write_char` in the program](#7-write_char-in-the-program) | 5.0 | 3 times faster | Small, after 1 | text writers |
 | 8 | [`load` and `store` of vectors without a check](#8-load-and-store-of-vectors-without-a-check) | 1.5 to 2.4 | As intrinsics in C | Small after 2 | |
 | 9 | [Records and columns through `where`](#9-records-and-columns-through-where) | 1.9 to 2.9 | As C | Medium | |
@@ -146,6 +146,8 @@ and Swift to [`inout`](https://github.com/swiftlang/swift/blob/6228f6664b2322eb5
 [Plan 69](69-loop-facts-plan.md) says that `borrow mut` never carries `noalias`. The matrix has to say why it may.
 
 ### 13. `json.encode` copies its record as a block
+
+Taken before the others: it pays for the code which plans 469 and 470 have added to a build of align-llm.
 
 The record is loaded before the builder is made and stored behind it, so the pass which makes a block copy of the two does
 not see them side by side. 5,184 bytes become 650 loads and stores. clang and rustc

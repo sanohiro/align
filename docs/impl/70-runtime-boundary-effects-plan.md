@@ -704,6 +704,9 @@ Mirrors           04-mir.md §2.1; 05-backend-llvm.md is unchanged, because the
 
 ### 2.7 The inline fast-path contract (PR 3)
 
+[Plan 470](470-pushes-in-the-program.md) has replaced this contract: every element has the fast path, also in an arena
+and with the stride of its type, and the call returns the place.
+
 ```text
 Surface           codegen for Rvalue::ArrayBuilderPush with a statically sized
                   scalar element
