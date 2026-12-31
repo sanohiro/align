@@ -74,6 +74,29 @@ Real programs, cycles: align-media `normalize`, `blend` and `to_bytes` 59 to 64 
 same; align-voice WAV 30 %, sampling 7 %; align-llm text of tokens 7 %, tokenizing and the index 1.5 to 2.6 %. `version` and
 `model_ir`, which run for some milliseconds, 3 % more with 0.1 % more and 9 % fewer instructions.
 
+### After plans 474 to 479
+
+2026-12-31, the same machine, before 469, after 473 and after 479, in turns, least of six rounds. New cases came in with the plans, so
+the first two columns differ from those above:
+
+| Area | Before 469 | After 473 | After 479 |
+| --- | ---: | ---: | ---: |
+| Pipelines | 0.94 | 0.84 | 0.73 |
+| `sort` | 2.11 | 1.13 | 0.68 |
+| Records | 1.03 | 1.03 | 0.96 |
+| Columns | 0.84 | 0.85 | 0.74 |
+| Text | 0.62 | 0.61 | 0.47 |
+| `buffer` | 2.87 | 1.07 | 1.06 |
+| `array_builder` | 0.67 | 0.45 | 0.45 |
+| All 584 cases | 1.04 | 0.89 | 0.78 |
+
+159 cases took 10 % more than the faster of C and Rust or worse before plan 469, and 88 do now. 62 cases are faster than after 473 by
+10 % or more. Three which seemed slower stayed so when they were measured again, all with 16 elements: `map_into` with a predicate of
+seven characters 0.58 → 0.77 cycles ([plan 475](475-lists-of-characters-in-pipelines.md#measured)), and `sort` and `sort_by_key` of
+the same 16 numbers again and again 12.5 → 14.2 and 14.9 → 17.9 ([plan 478](478-elements-sorted-by-keys.md#measured)).
+
+Real programs, cycles: the index of align-llm 6 % fewer, 8 % since before 469; all others as after 473.
+
 ## Candidates in order
 
 The order is the effect on the small programs, times how sure it is, divided by work. A use in a real program counts in
@@ -97,6 +120,18 @@ favor. "Measured" is a ceiling of 2026-12-31. After each trial the row gets its 
 | 14 | [Short arrays in the frame](#14-short-arrays-in-the-frame) | `malloc` and `free` 40 cycles for an array of four | 9 % of tokenizing | Large | tokenizer |
 | 15 | [`to_soa` and `chunks`](#15-to_soa-and-chunks) | 1.7 and 1.2 to 1.7 | As C | Medium | |
 | 16 | [`append` of short texts to a buffer](#16-append-of-short-texts-to-a-buffer) | 1.4 | As Rust | Small, after 1 | |
+
+Looked at again after plan 479. The next ones, with what the measurement and the reading of other sources added:
+
+| | Candidate | Times slower now | Expected |
+| ---: | --- | --- | --- |
+| 1 | [`sort_by` which compares one key](#17-sort_by-which-compares-one-key) | 6.2 with 100,000 | As `sort_by_key`: 99 to 13 cycles |
+| 2 | [Narrow counters](#18-narrow-counters) | 3.3 to 3.9, `count` as C | `count` and `sum` of bytes 5 to 10 times faster |
+| 3 | [7](#7-write_char-in-the-program) | 5.0 | As Rust |
+| 4 | [9](#9-records-and-columns-through-where), `to_array` | 3.3 | As C |
+| 5 | [10](#10-short-texts), `contains` | 1.8 to 3.2 | Half |
+| 6 | [5](#5-checked-reads-in-nests-of-loops) | 1.8 to 2.6 | As C |
+| 7 | [11](#11-par_map-by-the-cost-of-its-body), [8](#8-load-and-store-of-vectors-without-a-check), [15](#15-to_soa-and-chunks), [16](#16-append-of-short-texts-to-a-buffer), [12](#12-noalias-and-capturesnone-on-borrow-mut), [14](#14-short-arrays-in-the-frame) | 1.3 to 1.9 | |
 
 ### 1. `put_*` in the program
 
@@ -206,6 +241,17 @@ The transposition of two columns is not a vector loop, and `chunks` makes an arr
 ### 16. `append` of short texts to a buffer
 
 A call and a `memcpy` for each text.
+
+### 17. `sort_by` which compares one key
+
+`xs.sort_by(fn a, b { a.x < b.x })` is `xs.sort_by_key(fn a { a.x })`: both are stable, and nobody can tell how often a comparator
+without effects is called. With `>` the key is turned over. Each other comparator keeps the merge sort, whose calls are promised.
+
+### 18. Narrow counters
+
+`xs.where(p).count()` over bytes adds 64 bits for each element, in C as here: 0.49 cycles. A lane of a byte can count 255 elements before
+it is full. The same holds for sums of `i8` and `u8` into a wide type. ClickHouse
+[counts the bytes which are not zero in blocks of 64](https://github.com/ClickHouse/ClickHouse/blob/d14c03aebdd69f692978c47073a612d0ec0b5baf/src/Columns/ColumnsCommon.cpp#L26-L51).
 
 ## Looked at and left
 

@@ -19,8 +19,8 @@ gh pr list --state all --head perf/optimization-survey-1
 | Of the [present way of working](#how-the-loop-goes) | State |
 | --- | --- |
 | Baseline | Small programs beside C and Rust, and real programs: [2026-12-31](468-survey-of-generated-code.md#baseline). The older one of [real programs](456-survey-of-real-programs.md#baseline) |
-| List of candidates | [The second](468-survey-of-generated-code.md#candidates-in-order), 16 of them. [The first](456-survey-of-real-programs.md#candidates-in-order) is done |
-| Trials since the last measurement | 6, so it is due. The last is [behind plan 473](468-survey-of-generated-code.md#after-plans-469-to-473) |
+| List of candidates | [The second](468-survey-of-generated-code.md#candidates-in-order), 18 of them, 7 done. [The first](456-survey-of-real-programs.md#candidates-in-order) is done |
+| Trials since the last measurement | 0. The last is [behind plan 479](468-survey-of-generated-code.md#after-plans-474-to-479) |
 
 The [order of what counts](#what-counts) changed on 2026-12-31, after plan 467: the speed of the generated
 programs is the purpose now, no longer the time of a build.
@@ -528,6 +528,10 @@ fn total(rows: slice<P>) -> i64 {
   interface, or a call needs a declaration in its own module.
 - `cargo doc` with `-D warnings --document-private-items` has errors for links to
   private items.
+- A function `f` with a lambda in the entry file and a module `f` with a function `lambda0` have the same name in the
+  program, and the build ends in an internal error.
+- `emit-obj --export` of a function which returns `i8` or `i16` does not extend the sign as C on ARM64 for macOS expects.
+- `where(.field)` refuses a `slice<Struct>` as its source.
 
 ## Waiting for an owner decision
 
