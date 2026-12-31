@@ -783,6 +783,9 @@ Mirrors           13-string-array-allocation-short-input-audit.md §8.1, whose
                   constructor ABI section
 ```
 
+[Plan 469](469-puts-in-the-program.md) has replaced this decision: `Buffer` is `#[repr(C)]` now, and every `put_*` has
+a fast path. What follows is why this plan left it out.
+
 `buffer.put_u8` gets **no** fast path. `Buffer` is not `#[repr(C)]` and its
 storage is `BufferStorage { bytes: Vec<u8>, writable: *mut u8 }`
 (`align_runtime/src/buffer_storage.rs`), whose `Vec` layout Rust does not

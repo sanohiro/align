@@ -33,8 +33,9 @@ A handle had two lengths: the number of its bytes and a window for reads, which 
 now raised lazily: `Buffer::window` is the larger of both, and `storage_mut`, without which nothing becomes shorter,
 writes it down first. The fields are private, so no part of the runtime can pass that by.
 
-A second fact lets LLVM keep the cursor: the handle and the bytes are two allocations. The accesses of a put carry
-TBAA tags which say so, with a root of their own, so they say nothing about any other access.
+The handle and the bytes are two allocations. The accesses of a put, `len()` and `bytes()` carry TBAA tags which say so,
+with a root of their own, so they say nothing about any other access. The cursor does not need them: it lives in slots
+of the frame whose address nobody has. They save loads of the room between puts without a cursor.
 
 | Cell | Owner |
 | --- | --- |
@@ -51,6 +52,17 @@ TBAA tags which say so, with a root of their own, so they say nothing about any 
 
 Three mistakes were put in and found: no reload after growth, a window which is not raised first, and a slot which is
 admitted although another statement names it.
+
+## Ledger of the review
+
+One independent reader inspected the first commit, compared 1,222 generated programs and 121 more under other profiles
+with the compiler before, and found no wrong result. Three findings of the lowest class:
+
+| Finding | Closed by |
+| --- | --- |
+| The test for "no load while there is room" looks at the block of the store only, not at the test for room before it | [Plan 470](470-pushes-in-the-program.md), whose version of the test looks at the whole loop |
+| [Plan 70](70-runtime-boundary-effects-plan.md) still refuses a fast path for `put_u8`; three plans name `BufferStorage::with_mut`, which is gone | Notes and names in plans 37, 70, 102 and 310 |
+| The TBAA tags do not keep the cursor, as this document said | The text above and the comment |
 
 ## Measurements
 
