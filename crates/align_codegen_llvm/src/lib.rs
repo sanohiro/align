@@ -9159,9 +9159,7 @@ fn declare_fn<'c>(
         &param_tys,
         &param_values,
         program,
-        // The body is right here, so `noalias` is decided by the same whole-body proof the
-        // entry-block materialization uses.
-        view_facts_plan(f).enabled,
+        shared_borrows_are_stable(f),
     );
     // Every Align program function is module-private (internal) EXCEPT:
     //  - the C entry: an `-> i32` `main` keeps the symbol name `main` and IS the C entry (`crt0`
@@ -9314,7 +9312,7 @@ fn mark_borrow_param_contracts_at(
 /// A `borrow`/`borrow mut` view parameter is a pointer to the function's own `{ptr,len}` header, so
 /// `nonnull dereferenceable(16) align 8` is structural and unconditional. `noalias` is not: it is
 /// emitted only on a read-only `borrow` header, and only when `body_states_noalias` says this
-/// function's body is available and writes no view header at all. A writable header has no
+/// function's body is available and has no raw pointer. A writable header has no
 /// `readonly` companion claim, so `noalias` on it would turn an aliasing pair of arguments into
 /// undefined behaviour rather than into a diagnostic — `borrow mut` therefore gains only the
 /// non-aliasing facts, and an imported declaration (no body) gains no `noalias` either.
@@ -10213,6 +10211,8 @@ fn is_builder_header_ty(ty: Ty) -> bool {
 //
 // The first two are only sound while nothing in the body can write header memory a parameter
 // pointer may reach, so they are gated on [`view_facts_plan`], a whitelist proof that fails closed.
+// A shared `borrow` also carries `noalias`, by the rule of the language in
+// [`shared_borrows_are_stable`], so LLVM keeps its header in a loop where that proof fails.
 
 /// The byte size of the `{ptr,len}` view header (`slice_struct_type`) — the extent claimed by
 /// `dereferenceable` on a borrowed header parameter. Asserted against the real data layout in
@@ -10315,8 +10315,7 @@ fn operand_is_pod_scalar(f: &Function, op: &Operand) -> bool {
 /// The view facts a function may state (plan 69 §2.3 I1–I5).
 struct ViewFactsPlan {
     /// The body provably writes no view-header memory and introduces no foreign pointer, so the
-    /// entry-block materialization, the TBAA pair and `noalias` on a read-only `borrow` header are
-    /// all admissible. `!range` is *not* gated on this: a length is non-negative unconditionally.
+    /// entry-block materialization and the TBAA pair are admissible. `!range` is *not* gated on this: a length is non-negative unconditionally.
     enabled: bool,
     /// Borrowed header parameters materialized once in the entry block, in slot order.
     headers: Vec<Slot>,
@@ -10410,6 +10409,14 @@ fn stmt_keeps_view_facts(f: &Function, stmt: &Stmt) -> bool {
         Stmt::StoreConstArray { elem, .. } => is_pod_scalar_ty(*elem),
         _ => false,
     }
+}
+
+/// Whether what a shared `borrow` parameter of `f` points to stays as it is until `f` returns, which
+/// is what `noalias` states beside `readonly` (plan 463). The checker sees to it: no argument of a
+/// call may write what another one borrows, a closure captures no exclusive borrow, and a task writes
+/// nothing which it captured. Only a raw pointer could get past these rules.
+fn shared_borrows_are_stable(f: &Function) -> bool {
+    !f.slots.iter().chain(&f.value_tys).any(|ty| *ty == Ty::Raw)
 }
 
 /// Decide which view facts this function may state. Deliberately small and auditable, exactly like

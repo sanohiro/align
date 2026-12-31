@@ -18,8 +18,8 @@
 //!   * **`!tbaa`.** `align.view.header` and `align.elem` are siblings under one root, so a header
 //!     access and an element access are proven not to alias. There is exactly one element class for
 //!     every element type, so two element accesses still may alias.
-//!   * **`noalias`.** Only on a read-only `borrow` header, and only when the body writes no header
-//!     at all. A `borrow mut` header has no `readonly` companion claim, so `noalias` on it would
+//!   * **`noalias`.** Only on a read-only `borrow` header, and only when the body has no raw pointer:
+//!     the checker lets nobody else write it during the call. A `borrow mut` header has no `readonly` companion claim, so `noalias` on it would
 //!     turn an aliasing pair of arguments into undefined behaviour instead of a diagnostic.
 //!   * **`!range !{i64 0, i64 -9223372036854775808}`.** A length is non-negative by construction.
 //!     It is attached to the length *load*; LLVM accepts `!range` on a load and not on an
@@ -123,8 +123,7 @@ fn g1_view_header_hoisted() {
     }
 }
 
-/// The header parameter attributes. `noalias` lands on a read-only `borrow` header whose body
-/// writes no header; `dereferenceable(16) align 8` is the header's own extent, never the buffer's.
+/// The header parameter attributes. `noalias` lands on a read-only `borrow` header; `dereferenceable(16) align 8` is the header's own extent, never the buffer's.
 #[test]
 fn g1_borrow_header_attributes() {
     let ir = emit_llvm_with_exports(DOT, &["dot"]);
@@ -204,11 +203,11 @@ fn g1_tbaa_absent_for_header_bearing_elements() {
     );
 }
 
-/// I3: a body that writes a view header anywhere loses `noalias` on *every* header parameter, and
-/// loses the entry-block materialization with it. Both shapes below compile today: a borrowed
+/// I3: a body that writes a view header anywhere loses the entry-block materialization of every
+/// header parameter. Only a shared `borrow` keeps `noalias`. Both shapes below compile today: a borrowed
 /// replacement through a `borrow mut` binding, and an owned struct field replacement.
 #[test]
-fn g1_noalias_absent_when_header_written() {
+fn g1_header_cache_absent_when_header_written() {
     let source = "\
 Row { xs: slice<i64>, n: i64 }
 fn replace_view(borrow mut cur: slice<i64>, next: slice<i64>) {
@@ -233,9 +232,10 @@ fn observe(borrow xs: slice<i64>, borrow mut cur: slice<i64>) -> i64 {
             body.contains("{ ptr, i64 }"),
             "[{name}] the fixture must actually handle a view header:\n{body}"
         );
-        assert!(
-            !body.contains("noalias"),
-            "[{name}] a body that writes a header states no `noalias`:\n{body}"
+        assert_eq!(
+            body.matches("noalias").count(),
+            usize::from(name == "observe"),
+            "[{name}] only a shared borrow states `noalias`:\n{body}"
         );
         assert!(
             !body.contains("!tbaa"),
@@ -246,13 +246,81 @@ fn observe(borrow xs: slice<i64>, borrow mut cur: slice<i64>) -> i64 {
             "[{name}] a header that may be written is not materialized once:\n{body}"
         );
     }
-    // The read-only header of `observe` is a `borrow` — it would have carried `noalias` had the
-    // body not replaced the *other* view's header. That is the whole-function gate, on purpose.
+    // `cur` cannot be the place which `xs` borrows, so its replacement says nothing about `xs`.
     let define = signature(&ir, "observe");
-    assert!(
-        define.contains("readonly"),
-        "the read-only header keeps its ordinary contracts:\n{define}"
-    );
+    let shared = define.split(',').next().expect("first parameter");
+    for attribute in ["noalias", "readonly"] {
+        assert!(shared.contains(attribute), "the shared header states `{attribute}`:\n{define}");
+    }
+}
+
+/// Plan 463: what a shared `borrow` points to stays as it is until the call returns, whatever the
+/// body allocates, calls or writes elsewhere. With `noalias` the optimizer reads the header once and
+/// drops the bounds check of a loop to the length.
+#[test]
+fn g1_noalias_on_a_shared_borrow_in_a_body_which_allocates_and_calls() {
+    let source = "\
+fn note(borrow mut log: array_builder<i64>, value: i64) { log.push(value) }
+fn sums(borrow xs: slice<i64>, borrow mut log: array_builder<i64>) -> i64 {
+  scratch := [0].to_array()
+  mut total := scratch[0]
+  mut i := 0
+  loop {
+    if i >= xs.len() { break }
+    if xs[i] == 7 { note(log, i) }
+    total = total + xs[i]
+    i = i + 1
+  }
+  return total
+}
+";
+    let define = signature(&emit_llvm_with_exports(source, &["sums"]), "sums");
+    let (shared, exclusive) = define.split_once(',').expect("two parameters");
+    assert!(shared.contains("noalias"), "{define}");
+    assert!(!exclusive.contains("noalias"), "{define}");
+    let optimized = emit_llvm_optimized(source, &["sums"]);
+    let checks = optimized.lines().filter(|line| line.contains("call") && line.contains("bounds_fail"));
+    assert_eq!(checks.count(), 0, "the length is read once:\n{optimized}");
+}
+
+/// The rule behind it: no other argument, function value or closure may write what one borrows.
+#[test]
+fn no_call_may_write_what_it_borrows() {
+    let row = "Row { a: string, b: string }\n";
+    let aliases = "aliases argument";
+    for (name, source, expected) in [
+        ("the owner of a field", format!("{row}fn g(borrow x: string, borrow mut r: Row) -> i64 = x.len()
+fn main() -> i32 {{ mut r := Row {{ a: \"abc\".clone(), b: \"d\".clone() }}
+  return g(r.a, r) as i32 }}\n"), aliases),
+        ("a field of the owner", format!("{row}fn g(borrow x: Row, borrow mut y: string) -> i64 = x.b.len()
+fn main() -> i32 {{ mut r := Row {{ a: \"abc\".clone(), b: \"d\".clone() }}
+  return g(r, r.b) as i32 }}\n"), aliases),
+        ("an owner which moves", format!("{row}fn g(borrow x: string, r: Row) -> i64 = x.len()
+fn main() -> i32 {{ mut r := Row {{ a: \"abc\".clone(), b: \"d\".clone() }}
+  return g(r.a, r) as i32 }}\n"), aliases),
+        ("a function value", "fn g(borrow x: slice<i64>, borrow mut y: slice<i64>) -> i64 = x.len()
+fn main() -> i32 { mut d := [1, 2, 3]
+  mut xs: slice<i64> := d[0..3]
+  h := g
+  return h(xs, xs) as i32 }\n".into(), aliases),
+        ("elements which hold headers", "fn g(borrow x: slice<str>, out y: slice<str>) -> i64 = x[0].len()
+fn main() -> i32 { mut d := [\"abc\", \"d\"]
+  xs: slice<str> := d[0..2]
+  return g(xs, d) as i32 }\n".into(), aliases),
+        ("a closure", "fn g(borrow x: slice<i64>, f: fn() -> i64) -> i64 = x.len() + f()
+fn main() -> i32 { mut d := [1, 2, 3]
+  mut xs: slice<i64> := d[0..3]
+  return g(xs, fn { xs = xs[0..1]
+    xs.len() }) as i32 }\n".into(), "invalid assignment target"),
+        ("an operand after it", "fn set(borrow mut s: string) -> i64 { s = \"zz\".clone()
+  return 1 }
+fn g(borrow x: string, n: i64) -> i64 = x.len() + n
+fn main() -> i32 { mut s := \"abcd\".clone()
+  return g(s, set(s)) as i32 }\n".into(), "invalidated before the enclosing operation"),
+    ] {
+        let diagnostics = check_diagnostics("loop-facts-borrowed-write", &source);
+        assert!(diagnostics.contains(expected), "{name}:\n{diagnostics}");
+    }
 }
 
 /// `noalias` is never stated for a writable header, and `readonly` never is either. The structural
@@ -520,7 +588,6 @@ fn g1_len_range_survives_uncached_borrowed_header() {
     let plain = function_ir(&raw, "all_zero");
     assert!(plain.contains("load i64, ptr %view.len"), "plain scan must retain its cached header:\n{plain}");
     let allocated = function_ir(&raw, "allocated");
-    assert!(!signature(&raw, "allocated").contains("noalias"), "allocation must still disable the alias claim");
     assert!(!allocated.contains("!tbaa"), "allocation must still disable header caching's alias class");
     assert!(
         allocated.lines().any(|line| line.contains("load i64, ptr %uncached.view.len") && line.contains("!range !")),
@@ -588,9 +655,9 @@ fn g1_len_range_is_not_stated_for_a_non_length_header_field() {
     );
 }
 
-/// Two views of the same buffer stay correct. `noalias` lands only on read-only headers of bodies
-/// that write no header, so passing one place as two `borrow` arguments — and as a
-/// `borrow`/`borrow mut` pair — cannot be made unsound by it. This owner is executable, not
+/// Two views of the same buffer stay correct. `noalias` lands only on read-only headers
+/// which nothing writes during the call, so passing one place as two `borrow` arguments cannot be made
+/// unsound by it. This owner is executable, not
 /// IR-shape: it runs the aliasing calls and checks the values.
 #[test]
 fn g1_two_views_of_one_buffer_stay_correct() {

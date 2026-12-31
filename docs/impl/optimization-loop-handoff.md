@@ -20,7 +20,7 @@ gh pr list --state all --head perf/optimization-survey-1
 | --- | --- |
 | Baseline of real programs | [2026-12-31](456-survey-of-real-programs.md#baseline) |
 | List of candidates | [2026-12-31](456-survey-of-real-programs.md#candidates-in-order), 15 of them |
-| Trials since the last measurement of real programs | 1 |
+| Trials since the last measurement of real programs | 2 |
 
 All plans were kept. [Their results](#results-since-plan-374) are at the end. Each has its
 rule, owner tests, measurements, sources and rejected trials in its own document.
@@ -289,7 +289,7 @@ sources with `consumers.sh` [below](#measure). This once found programs which `m
 
 ## Measure
 
-The programs and scripts of plans 405 to 462 are in
+The programs and scripts of plans 405 to 463 are in
 `.git/align-measurements-405-440/` of the main worktree, with a `README.md`. They are
 not part of the repository, so another clone has to write its own from the tables of
 the plans. They read `env.sh` themselves. They work on the main worktree, or on another
@@ -572,3 +572,4 @@ The times of a row compare with the tree before it, in one session.
 | [460](460-one-look-at-64-bytes.md) | A search for one byte looks at the first 64 bytes at once | `--index` of align-llm 18 to 29 % less |
 | [461](461-front-end-along-the-graph.md) | Units which do not import one another are checked at the same time | align-llm from nothing 22 % less time, align-pipeline 8 % |
 | [462](462-ask-about-effects-and-types-once.md) | Effects and the parts of types are asked for only where an answer is needed | front end 9 % fewer instructions for align-llm, 14 % for align-pipeline |
+| [463](463-noalias-on-shared-borrows.md) | A shared borrow of a header carries `noalias` in every body without a raw pointer | sampler 15 % fewer instructions |
