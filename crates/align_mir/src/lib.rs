@@ -1484,7 +1484,7 @@ pub enum Rvalue {
         elem_out: Ty,
         work_weight: u8,
     },
-    /// `par_map(f).sum()` over a scalar or chunk source, optionally preceded by total integer
+    /// `par_map(f).sum()` over a scalar or chunk source, optionally preceded by
     /// map/filter stages. Apply the Pure `func` and combine one wrapping partial sum per claimed
     /// range, without materializing the transformed array. A materialized chunk source retains its
     /// owned header array through the synchronous reduction; an immediate virtual chunk source

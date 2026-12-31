@@ -2610,11 +2610,14 @@ const PAR_SURE: u64 = 5_000;
 /// Elements which take less than this, in nanoseconds, stay with the caller: a sleeping worker needs 10,000 to 30,000
 /// until it runs.
 const PAR_WORTH: u64 = 50_000;
-/// The caller looks at the clock about as often as this, in nanoseconds.
-const PAR_LOOK: u64 = 10_000;
+/// The caller looks at the clock about as often as this, in nanoseconds. Elements which it began before it saw that they are
+/// slow stay with it.
+const PAR_LOOK: u64 = 2_000;
 /// The least work for which a further thread is asked, and for which one goes back to the common place, in nanoseconds.
 const PAR_THREAD: u64 = 10_000;
 const PAR_GRAIN: u64 = 5_000;
+/// The most bytes of results which wait for their place behind a `where`. They stay in the cache for so long.
+const PAR_BUFFER: usize = 128 << 10;
 
 #[cfg(feature = "par-map-probe")]
 static PAR_MAP_FORCE_CALLER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2712,17 +2715,20 @@ unsafe impl Send for ParLoop {}
 unsafe impl Sync for ParLoop {}
 
 impl ParLoop {
-    /// Run the elements from `start` to `end`, and write kept ones behind `place` others.
-    fn run(&self, start: usize, end: usize, place: usize) -> usize {
-        let output = self.output.wrapping_add(place * self.kept_stride);
-        (self.kernel)(self.context, self.input, output, start as i64, end as i64) as usize
+    fn run(&self, start: usize, end: usize, output: *mut u8) -> i64 {
+        (self.kernel)(self.context, self.input, output, start as i64, end as i64)
+    }
+
+    /// Where a result goes which has `before` others before it.
+    fn place(&self, before: i64) -> *mut u8 {
+        self.output.wrapping_add(before as usize * self.kept_stride)
     }
 
     /// Run all elements. The result is the wrapping sum of what the kernel says; kept elements are at the start of `output`.
     ///
     /// Nobody knows how long an element takes. The caller runs some, looks at the clock, and gives the others to the pool if
     /// they are worth it. `weight` says how many it runs before: a clock takes as long as some short elements.
-    fn run_all(&self, count: usize, weight: i64) -> usize {
+    fn run_all(&self, count: usize, weight: i64) -> i64 {
         let mut size = match weight {
             1 => 4096,
             2 => 256,
@@ -2730,14 +2736,14 @@ impl ParLoop {
         };
         let threads = par_threads();
         if count <= size || threads <= 1 {
-            return self.run(0, count, 0);
+            return self.run(0, count, self.output);
         }
-        let (mut start, mut total) = (0usize, 0usize);
+        let (mut start, mut total) = (0usize, 0i64);
         let begin = std::time::Instant::now();
         let mut before = 0;
         loop {
             let end = start.saturating_add(size).min(count);
-            total = total.wrapping_add(self.run(start, end, total));
+            total = total.wrapping_add(self.run(start, end, self.place(total)));
             if end == count {
                 return total;
             }
@@ -2745,8 +2751,8 @@ impl ParLoop {
             let took = now - before;
             let each = took as f64 / (end - start) as f64;
             let left = each * (count - end) as f64;
-            if now >= PAR_SURE && left >= PAR_WORTH as f64 {
-                let threads = threads.min((left / PAR_THREAD as f64) as usize);
+            let threads = threads.min((left / PAR_THREAD as f64) as usize).min(count - end);
+            if now >= PAR_SURE && left >= PAR_WORTH as f64 && threads > 1 {
                 let grain = (PAR_GRAIN as f64 / each.max(1e-3)) as usize;
                 return self.share(end, count, total, threads, grain);
             }
@@ -2759,7 +2765,7 @@ impl ParLoop {
     }
 
     /// Run the elements from `start` on with other threads. `total` is what the kernel has said about those before.
-    fn share(&self, start: usize, count: usize, total: usize, threads: usize, grain: usize) -> usize {
+    fn share(&self, start: usize, count: usize, total: i64, threads: usize, grain: usize) -> i64 {
         let work = std::sync::Arc::new(ParMapWork {
             run: *self,
             next: std::sync::atomic::AtomicUsize::new(start),
@@ -2767,28 +2773,18 @@ impl ParLoop {
             threads,
             // However wrong the time was, there are some ranges for each thread.
             grain: grain.min((count - start) / (8 * threads)).max(1),
+            most: PAR_BUFFER.checked_div(self.kept_stride).unwrap_or(usize::MAX),
+            rejected: std::sync::atomic::AtomicBool::new(total != start as i64),
             open: std::sync::atomic::AtomicUsize::new(count - start),
-            results: std::sync::Mutex::new(ParMapResults { total, kept: Vec::new(), waiting: false }),
+            results: std::sync::Mutex::new(ParMapResults { total, waiting: false, next: start, early: Default::default(), buffers: Vec::new() }),
             complete: std::sync::Condvar::new(),
         });
         let (pool, _) = par_pool();
         pool.submit_helpers(&work, threads - 1);
         drain_par_map(&work);
-        let mut results = work.join();
+        let total = work.join().total;
         pool.withdraw(&work);
-        if self.kept_stride == 0 {
-            return results.total;
-        }
-        // Each range has written behind the place of its first element, and those before it fill less.
-        results.kept.sort_unstable();
-        let mut end = total;
-        for &(start, kept) in &results.kept {
-            let place = |index: usize| self.output.wrapping_add(index * self.kept_stride);
-            // SAFETY: both places are in `output`, which has room for `count` elements, and the range has written these.
-            unsafe { core::ptr::copy(place(start), place(end), kept * self.kept_stride) };
-            end += kept;
-        }
-        end
+        total
     }
 }
 
@@ -2800,35 +2796,131 @@ struct ParMapWork {
     next: std::sync::atomic::AtomicUsize,
     count: usize,
     threads: usize,
-    /// The fewest elements which are claimed at once.
+    /// The fewest elements which are claimed at once, and the most whose results go into a buffer.
     grain: usize,
-    /// How many elements have not been run. It changes only under the lock of `results`.
+    most: usize,
+    /// Whether a `where` is known to have rejected an element.
+    rejected: std::sync::atomic::AtomicBool,
+    /// How many elements have not been run, or their results have no place yet. It changes only under the lock of `results`.
     open: std::sync::atomic::AtomicUsize,
     results: std::sync::Mutex<ParMapResults>,
     complete: std::sync::Condvar,
 }
 
 struct ParMapResults {
-    total: usize,
-    /// The first element of a range, and how many of the range are kept.
-    kept: Vec<(usize, usize)>,
+    /// What the kernel has said. With a `where` this is the place of the next result, and `next` the element after those
+    /// whose results have one.
+    total: i64,
+    next: usize,
+    /// Ranges which are run, but not all before them, by their first element.
+    early: std::collections::BTreeMap<usize, ParMapKept>,
+    /// Buffers which nobody uses.
+    buffers: Vec<Vec<u128>>,
     waiting: bool,
+}
+
+/// What a `where` has kept of a range up to `end`. An allocation has the alignment of its elements, like the output.
+struct ParMapKept {
+    end: usize,
+    count: i64,
+    /// Where they are, or nothing if they are already in the output, at the place which they have if nothing is rejected.
+    buffer: Option<Vec<u128>>,
 }
 
 impl ParMapWork {
     /// Many elements while there are many, fewer to the end, so that all threads end at about the same time.
-    fn claim(&self) -> Option<(usize, usize)> {
+    fn claim(&self, most: usize) -> Option<(usize, usize)> {
         use std::sync::atomic::Ordering::Relaxed;
         let mut start = self.next.load(Relaxed);
         while start < self.count {
             let left = self.count - start;
-            let end = start + (left / (4 * self.threads)).max(self.grain).min(left);
+            let end = start + (left / (4 * self.threads)).max(self.grain).min(most).max(1).min(left);
             match self.next.compare_exchange_weak(start, end, Relaxed, Relaxed) {
                 Ok(_) => return Some((start, end)),
                 Err(now) => start = now,
             }
         }
         None
+    }
+
+    /// Run ranges until none is left. The results are how many elements are done, and what the kernel said about them.
+    fn run_ranges(&self) -> (usize, i64) {
+        let (mut done, mut total) = (0, 0i64);
+        while let Some((start, end)) = self.claim(usize::MAX) {
+            total = total.wrapping_add(self.run.run(start, end, self.run.output));
+            done += end - start;
+        }
+        (done, total)
+    }
+
+    /// The same behind a `where`. The place of a result is known when all elements before are run. As long as none is
+    /// rejected, it is that of the element. After that each range is written into a buffer, and whoever runs the range which
+    /// all wait for gives the ones behind it their places too.
+    fn keep_ranges(&self) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (run, stride) = (&self.run, self.run.kept_stride);
+        let mut done = 0;
+        let mut spare: Vec<u128> = Vec::new();
+        loop {
+            let buffered = self.rejected.load(Relaxed);
+            let Some((start, end)) = self.claim(if buffered { self.most } else { usize::MAX }) else { return done };
+            let mut buffer = buffered.then(|| std::mem::take(&mut spare));
+            let place = match &mut buffer {
+                Some(buffer) => {
+                    buffer.reserve(((end - start) * stride).div_ceil(size_of::<u128>()));
+                    buffer.as_mut_ptr().cast()
+                }
+                None => run.place(start as i64),
+            };
+            let count = run.run(start, end, place);
+            let mut placed = Vec::new();
+            {
+                let mut results = self.lock();
+                results.early.insert(start, ParMapKept { end, count, buffer });
+                while let Some(range) = { let next = results.next; results.early.remove(&next) } {
+                    let (start, place) = (results.next, results.total);
+                    done += range.end - start;
+                    results.next = range.end;
+                    results.total += range.count;
+                    if results.total != range.end as i64 {
+                        self.rejected.store(true, Relaxed);
+                    }
+                    match range.buffer {
+                        Some(buffer) => placed.push((place, range.count, buffer)),
+                        // At most one for each thread, those which were claimed before the first rejection was known.
+                        // SAFETY: the kernel has written so many results from the place of `start` on. All results before
+                        // have their places, and nothing behind them is needed. Later ones are behind its last element.
+                        None if place != start as i64 => unsafe {
+                            core::ptr::copy(run.place(start as i64), run.place(place), range.count as usize * stride);
+                        },
+                        None => {}
+                    }
+                }
+                if placed.is_empty() && spare.capacity() == 0 {
+                    spare = results.buffers.pop().unwrap_or_default();
+                }
+            }
+            for (place, count, buffer) in placed {
+                // SAFETY: the buffer has as many results, and the output has room for all elements. Every range has a place
+                // of its own, and those behind it are moved only after it has got it.
+                unsafe { core::ptr::copy_nonoverlapping(buffer.as_ptr().cast(), run.place(place), count as usize * stride) };
+                let unused = std::mem::replace(&mut spare, buffer);
+                if unused.capacity() != 0 {
+                    self.lock().buffers.push(unused);
+                }
+            }
+        }
+    }
+
+    /// The others hold it for some hundred nanoseconds. To sleep and to be woken takes many times as long.
+    fn lock(&self) -> std::sync::MutexGuard<'_, ParMapResults> {
+        for _ in 0..1000 {
+            if let Ok(results) = self.results.try_lock() {
+                return results;
+            }
+            std::hint::spin_loop();
+        }
+        self.results.lock().unwrap()
     }
 
     /// Wait for the elements which others have claimed. They were the last ones, so this is short: look again and again
@@ -2853,22 +2945,13 @@ impl ParMapWork {
 /// Claim and run elements until none is left.
 fn drain_par_map(work: &ParMapWork) {
     use std::sync::atomic::Ordering::Relaxed;
-    let (mut ran, mut total, mut kept) = (0, 0usize, Vec::new());
-    while let Some((start, end)) = work.claim() {
-        let result = work.run.run(start, end, start);
-        total = total.wrapping_add(result);
-        if work.run.kept_stride != 0 {
-            kept.push((start, result));
-        }
-        ran += end - start;
-    }
-    if ran == 0 {
+    let (done, total) = if work.run.kept_stride == 0 { work.run_ranges() } else { (work.keep_ranges(), 0) };
+    if done == 0 {
         return;
     }
-    let mut results = work.results.lock().unwrap();
+    let mut results = work.lock();
     results.total = results.total.wrapping_add(total);
-    results.kept.append(&mut kept);
-    let open = work.open.load(Relaxed) - ran;
+    let open = work.open.load(Relaxed) - done;
     work.open.store(open, Relaxed);
     if open == 0 && results.waiting {
         drop(results);
@@ -2937,7 +3020,7 @@ pub unsafe extern "C" fn align_rt_par_map_filter(
     let output = par_map_output(count, out_stride);
     // `par_map_output` has seen that this is a length.
     let len = ParLoop { kernel, context, input: in_buf, output, kept_stride: out_stride as usize }.run_all(count, work_weight);
-    AlignStr { ptr: output, len: len as i64 }
+    AlignStr { ptr: output, len }
 }
 
 /// `par_map(f).sum()`: the wrapping sum of what `kernel` returns for its elements. The caller cuts it to the width of the
@@ -2954,7 +3037,7 @@ pub unsafe extern "C" fn align_rt_par_map_reduce(
     kernel: ParKernel,
 ) -> i64 {
     let Some(count) = safe_len(count).ok().filter(|&count| count != 0) else { return 0 };
-    ParLoop { kernel, context, input: in_buf, output: core::ptr::null_mut(), kept_stride: 0 }.run_all(count, work_weight) as i64
+    ParLoop { kernel, context, input: in_buf, output: core::ptr::null_mut(), kept_stride: 0 }.run_all(count, work_weight)
 }
 
 /// A growable byte buffer allocated by the same C malloc/realloc/free family as Align owned
@@ -40479,8 +40562,16 @@ mod tests {
             count: 1,
             threads: 2,
             grain: 1,
+            most: usize::MAX,
+            rejected: std::sync::atomic::AtomicBool::new(false),
             open: std::sync::atomic::AtomicUsize::new(1),
-            results: std::sync::Mutex::new(ParMapResults { total: 0, kept: Vec::new(), waiting: false }),
+            results: std::sync::Mutex::new(ParMapResults {
+                total: 0,
+                waiting: false,
+                next: 0,
+                early: Default::default(),
+                buffers: Vec::new(),
+            }),
             complete: std::sync::Condvar::new(),
         });
         let generation = Arc::new(TgGeneration::default());
@@ -41188,10 +41279,10 @@ mod tests {
         for (count, weight, context) in
             [(1_i64, 1, core::ptr::null()), (4097, 1, core::ptr::null()), (100_000, 1, core::ptr::null()), (1000, 4, slow.as_ptr())]
         {
-            // All kept, all rejected, one of three, and only at both ends.
-            for case in 0..4 {
-                let keeps = |x: i64| if (8..count - 8).contains(&x) { 1 } else { x };
-                let element = |x| [3 * x, 3 * x + 1, x, keeps(x)][case];
+            // All kept, all rejected, one of three, only at both ends, and all but one in the middle.
+            for case in 0..5 {
+                let ends = |x: i64| if (8..count - 8).contains(&x) { 1 } else { x };
+                let element = |x| [3 * x, 3 * x + 1, x, ends(x), 3 * x + i64::from(x == count / 2)][case];
                 let input: Vec<i64> = (0..count).map(element).collect();
                 let result = unsafe {
                     align_rt_par_map_filter(context, input.as_ptr().cast(), count, 8, weight, par_map_filter_thirds)

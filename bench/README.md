@@ -149,9 +149,9 @@ compiler code quality rather than the benefit of changing a data representation.
   (100k went ~7× slower → same order as sequential).** The current whole-range kernel emits one
   typed loop per claimed range, so direct bodies can inline and vectorize; the remaining cost is
   range scheduling and, for materializing forms, intermediate output. A directly consumed
-  supported integer sum uses range partials instead. The threshold probe keeps the body-agnostic
-  caller-only floor at 65,536 elements on the current host. Cheap maps can still lose to the
-  sequential fused loop; measure before choosing explicit parallelism.
+  supported integer sum uses range partials instead. The caller shares elements when their time
+  shows that it is worth it (`docs/impl/486-par-map-by-its-time.md`), so a short input stays with it.
+  Cheap maps can still lose to the sequential fused loop; measure before choosing explicit parallelism.
 - **Two builds in one binary: median of per-pair adjacent ratios.** On WSL2 without CPU-frequency
   control, a block-sequential AB comparison of two differently-sized kernels was affected by ±25%
   frequency drift between the after-block and before-block, and by state-dependent cross-kernel

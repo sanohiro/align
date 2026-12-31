@@ -381,9 +381,8 @@ fn validate_call(value: &ProgramCall) -> Result<(), CanonicalCodecError> {
     }
 }
 
-/// Check the record-local element chain in both codec directions. The declaration registry
-/// owns callable signatures. Only staged reductions require an integer source and each
-/// filter preserves its input type, while maps may change integer width or signedness.
+/// Check in both codec directions what the record itself says: only a kernel with a filter may keep fewer elements, and a
+/// sum is one of integers. The declaration registry owns callable signatures.
 fn validate_parallel_prefix(value: &ParallelGeneratedId) -> Result<(), CanonicalCodecError> {
     validate_call(&value.terminal)?;
     checked_count(value.terminal_captures.len())?;

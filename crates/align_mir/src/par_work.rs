@@ -68,8 +68,17 @@ fn calls(bodies: &Bodies, func: &ProgramCall, left: &mut u32) -> bool {
         };
         forward && block.stmts.iter().all(|stmt| match stmt {
             Stmt::Let(_, Rvalue::Call(DirectCall::Program(func), _)) => spend(left, 1) && calls(bodies, func, left),
-            Stmt::Let(_, value) => operations(value).is_some_and(|operations| spend(left, operations)),
-            Stmt::Store(..) | Stmt::StoreField(..) | Stmt::StoreIndex(..) => true,
+            // A comparison takes as long as the texts are, and a copy as long as the array.
+            Stmt::Let(_, Rvalue::Bin(_, a, _)) if f.operand_ty(a) == Ty::Str => false,
+            Stmt::Let(id, value) => operations(value).is_some_and(|operations| {
+                let copied = match f.value_tys[*id as usize] {
+                    Ty::Array(_, count) | Ty::StructArray(_, count) => count,
+                    _ => 0,
+                };
+                spend(left, operations.saturating_add(copied))
+            }),
+            Stmt::StoreIndex(..) => spend(left, 1),
+            Stmt::Store(..) | Stmt::StoreField(..) => true,
             _ => false,
         })
     })

@@ -4,7 +4,7 @@
 //! Copy-capturing forms use the same range kernel through an immutable call-scoped context;
 //! primitive-scalar/AoS length-preserving map/filter/projection stages are fused into that range
 //! kernel; `chunks` supplies borrowed `slice` range values to the same kernel; recognised invariant
-//! `str.contains` filters use the same stable count/scatter path, while unsupported layouts such
+//! `str.contains` filters use the same path, which keeps the order, while unsupported layouts such
 //! as SoA retain the sequential fallback. Move captures are rejected by
 //! ownership checks.
 
@@ -681,6 +681,13 @@ fn unknown(x: i64) -> i64 {
 }
 fn endless(x: i64) -> i64 = if x < 1 { 0 } else { endless(x - 1) }
 fn calls(x: i64) -> i64 = cheap(x) + unknown(x)
+fn same(s: str) -> i64 = if s == "key" { 1 } else { 0 }
+fn listed(x: i64) -> i64 {
+  a := [x, x + 1, x + 2, x + 3, x + 4, x + 5, x + 6, x + 7, x + 8]
+  return a[x & 7]
+}
+pub fn same_sum(xs: slice<str>) -> i64 = xs.par_map(same).sum()
+pub fn listed_sum(xs: slice<i64>) -> i64 = xs.par_map(listed).sum()
 pub fn unknown_sum(xs: slice<i64>) -> i64 = xs.par_map(unknown).sum()
 pub fn endless_sum(xs: slice<i64>) -> i64 = xs.par_map(endless).sum()
 pub fn calls_sum(xs: slice<i64>) -> i64 = xs.par_map(calls).sum()
@@ -702,6 +709,9 @@ fn main() -> i32 = 0
         ("endless", 4),
         ("calls", 4),
         ("unknown -> cheap", 4),
+        // A comparison takes as long as the texts are, and an array as many operations as it has elements.
+        ("same", 4),
+        ("listed", 2),
     ] {
         let node = text.lines().find(|line| line.contains(&format!("par_map_reduce[{chain}]("))).expect(chain);
         assert!(node.contains(&format!("work={weight}")), "{chain} should carry weight {weight}:\n{node}");

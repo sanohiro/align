@@ -13,9 +13,9 @@ time of the first elements decides, and then the ranges are those of `guided`.
 ## Rule
 
 1. The caller runs elements. It looks at the clock after 4096, 256 or one of them, by the weight below, and then after twice as many each time, until
-   one part takes 10 µs.
+   one part takes 2 µs.
 2. After 5 µs it asks whether the others take 50 µs or more, at the speed of the last part. If so it shares them.
-3. One thread for each 10 µs of remaining work takes part, at most all.
+3. One thread for each 10 µs of remaining work takes part, at most all, and not more than there are elements.
 4. Each takes a quarter of its share of what is left, but not less than 5 µs of work, or an eighth of its share of all if that is less.
 5. The caller takes part too. At the end it looks for up to 10 µs whether the others are ready before it sleeps, and takes back the requests which no
    thread has begun.
@@ -24,11 +24,14 @@ The numbers are from the costs on an Apple M1: a look at the clock takes 26 ns, 
 it runs.
 
 The weight says how much an element is known to do, all stages and what they call together: 1 for up to 8 operations, 2 for up to 64, and 4 if there is
-a loop, a recursion, a call into the runtime, or a function of another unit without its body.
+a loop, a recursion, a call into the runtime, a comparison of texts, or a function of another unit without its body. A copy of an array counts for
+each of its elements.
 
-An array with a `where` has room for all elements, like the one which a single thread writes. Each range writes what it keeps from the place of
-its first element, and at the end the ranges are moved together. So a stage and the function behind it run for an element once and one after the
-other, as they do in one thread.
+An array with a `where` has room for all elements, like the one which a single thread writes. As long as no element is rejected, each range writes
+its results at the places of its elements. After that it writes them into a buffer of at most 128 KiB, and they are copied when all ranges before it
+are run and the place is known, by the thread which has run the last of those. So a stage and the function behind it run for an element once and one
+after the other, as they do in one thread. [ParlayLib](https://github.com/cmuparlay/parlaylib/blob/51017699dcc421f80479cdb238d3092233ad0d26/include/parlay/internal/delayed/filter_op.h#L77-L91)
+filters blocks into arrays of their own too.
 
 [Plan 302](302-staged-parallel-sums.md) had added a sum without the array only for stages which surely end and cannot stop the program, because the
 first pass ran all filters before the first mapped element. There is no such pass now. `par_map(f).sum()` of integers needs no array behind any stages.
@@ -58,19 +61,19 @@ Apple M1, 8 cores, microseconds for one call, the median of calls one after anot
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | 64 multiplications, sum | One thread | 10 | 167 | 669 | 2,688 | 10,523 | 42,535 |
 | | Before | 10 | 167 | 669 | 2,682 | 2,891 | 8,961 |
-| | Now | 11 | 75 | 205 | 608 | 1,945 | 8,024 |
+| | Now | 11 | 61 | 184 | 582 | 1,950 | 7,811 |
 | `where`, and 64 multiplications for one half | One thread | 6.1 | 99 | 388 | 1,539 | 6,040 | 24,421 |
 | | Before | 6.3 | 102 | 397 | 1,567 | 1,747 | 5,445 |
-| | Now | 6.2 | 71 | 142 | 409 | 1,386 | 4,663 |
+| | Now | 6.2 | 64 | 143 | 368 | 1,216 | 4,531 |
 | `where` and `x * 3 + 1` | One thread | 0.21 | 3.3 | 12.7 | 49 | 193 | 793 |
 | | Before | 0.39 | 13.7 | 87 | 363 | 453 | 1,571 |
-| | Now | 0.26 | 12.5 | 70 | 148 | 365 | 1,104 |
+| | Now | 0.26 | 9.7 | 69 | 136 | 320 | 1,081 |
 | One multiplication, sum | One thread | 0.08 | 1.3 | 5.2 | 20 | 80 | 326 |
 | | Before | 0.09 | 1.3 | 5.1 | 20 | 50 | 136 |
-| | Now | 0.08 | 1.3 | 5.3 | 21 | 58 | 127 |
+| | Now | 0.08 | 1.3 | 5.3 | 21 | 39 | 115 |
 | One multiplication, array | One thread | 0.09 | 0.9 | 3.6 | 12 | 48 | 210 |
 | | Before | 0.08 | 0.8 | 3.5 | 12 | 48 | 155 |
-| | Now | 0.10 | 0.9 | 3.9 | 13 | 49 | 171 |
+| | Now | 0.08 | 0.8 | 3.5 | 13 | 49 | 178 |
 
 Eight elements of 0.3 s: 2.4 s before, 0.66 s now. With 1 ms of sleep before each call, and with eight other busy programs, the order is the same.
 
@@ -97,3 +100,23 @@ The machine code of the ten functions above is 2,088 bytes instead of 3,024.
 ## Left
 
 `par_map(f)` followed by `map`, `where`, `min`, `max` or `count` still writes the array, and so does a sum of floats, whose order is fixed.
+
+## Review
+
+An independent reader compared about 110,000 shared calls and 24 generated programs with one thread and found no wrong result. The findings:
+
+| Finding | Correction |
+| --- | --- |
+| If a `where` rejects one early element and keeps the others, the caller moved nearly all results alone: 1,000,000 elements took 1.10 ms, and 0.38 ms before this plan | Ranges behind a rejected element are written into buffers and copied by all threads: 0.42 ms, and one thread takes 0.83 ms |
+| A comparison of texts had the weight of an addition | It has none that is known |
+| Array literals and copies of arrays were free | Each element counts |
+| Up to five helpers were asked for one element | Not more than there are elements, and nobody for the last one |
+| Slow elements behind 32,768 quick ones stayed with the caller, 65,537 elements of up to 4,000 multiplications 125 ms | The caller looks at the clock every 2 µs and not every 10 µs: 34 ms |
+| A sum went through `usize` and would lose its upper half with 32 bits | It stays an `i64` |
+| Six statements about counting first and scattering then, and about the old threshold | Rewritten |
+
+Two slow elements still run one after the other, because the first one tells the time.
+
+The first form of the buffers made 4,000 elements of 25 ns 35 µs slower, more than all their results are worth. The threads take the lock for every
+range now, and one which finds it held slept in the kernel. They try for about a microsecond before they do that. Buffers of 32 KiB were a quarter
+slower than those of 128 KiB, and 512 KiB as fast.
