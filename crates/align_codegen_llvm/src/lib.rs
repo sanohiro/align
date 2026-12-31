@@ -9791,6 +9791,7 @@ fn inline_single_use_predicates(ctx: &Context, module: &Module<'_>, runtime: &Ru
 /// size profiles leave those bodies to their established optimization policy.
 ///
 /// Filters to definitions (`count_basic_blocks() > 0`), so it never touches a native declaration.
+/// Release and fast also price the calls of `noreturn` functions ([`price_traps`]).
 /// Called on the object path (after `build_module`, before the opt pipeline);
 /// Raw IR and LLVM remarks use the same selected profile attributes.
 fn apply_profile_attrs<'c>(
@@ -10438,8 +10439,9 @@ fn stmt_keeps_view_facts(f: &Function, stmt: &Stmt) -> bool {
 
 /// Whether what a shared `borrow` parameter of `f` points to stays as it is until `f` returns, which
 /// is what `noalias` states beside `readonly` (plan 463). The checker sees to it: no argument of a
-/// call may write what another one borrows, a closure captures no exclusive borrow, and a task writes
-/// nothing which it captured. Only a raw pointer could get past these rules.
+/// call may write what another one borrows, a closure captures no exclusive borrow, a view passed or
+/// captured by value is read-only, and a task writes nothing which it captured. Only a raw pointer
+/// could get past these rules.
 fn shared_borrows_are_stable(f: &Function) -> bool {
     !f.slots.iter().chain(&f.value_tys).any(|ty| *ty == Ty::Raw)
 }

@@ -2824,7 +2824,8 @@ unsafe {
 new `raw`, for stepping through a buffer or handing an interior pointer to C. It is distinct from
 the inline byte offset of `load`/`store` — that one addresses a value, this one produces the pointer
 itself. The result's validity is the enclosing `unsafe` block's obligation, exactly like the
-pointer it derives from.
+pointer it derives from. So is what it writes: memory which a shared `borrow` holds at that time
+does not change until the borrow ends, and the compiler relies on it.
 
 `raw.null()` is the only null-pointer constructor and is explicit at the unsafe boundary; a raw
 pointer is tested with `p.is_null()`. The sole compile-time exception is the exact initializer of an

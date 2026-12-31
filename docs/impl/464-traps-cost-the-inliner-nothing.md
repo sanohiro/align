@@ -12,13 +12,14 @@ of their callers for calls which never run. Go
 In the profiles `release` and `fast`, each direct call of a function which carries `noreturn` gets `call-inline-cost` 0,
 an attribute which
 [the cost model of LLVM reads](https://github.com/llvm/llvm-project/blob/ca7933e47d3a3451d81e72ac174dcb5aa28b59d1/llvm/lib/Analysis/InlineCost.cpp#L703-L717).
-The comparison and the branch before it keep their price. `small` and `tiny` keep the price of the call too, because
+The comparison and the branch before it keep their price. The model also no longer takes the call for a write which ends
+the reuse of loads before it. `small` and `tiny` keep the price of the call too, because
 there it stands for its size. The attribute has no other meaning, so a wrong number costs speed and no more.
 
 | Cell | Owner |
 | --- | --- |
 | Every trap in `release` and `fast`, no other call, nothing in the other profiles | `traps_cost_the_inliner_nothing_in_fast_profiles` |
-| Traps which come with the bodies of the runtime | The calls are found by the function which they call, wherever they stand |
+| Traps which come with the bodies of the runtime | Held by the order in `build_program_module`, which merges the runtime first. No test, only speed depends on it |
 
 ## Measurements
 

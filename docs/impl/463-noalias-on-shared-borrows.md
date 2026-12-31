@@ -23,13 +23,16 @@ passes the former proof. A `borrow mut` never carries `noalias`, and neither doe
 | A slice whose elements are headers | The same check follows the storage of both | `no_call_may_write_what_it_borrows` |
 | An owner which moves into the call | Rejected | the same |
 | A call through a function value | The same check | the same |
-| A closure which the function calls | It captures no exclusive borrow | the same |
+| A closure which the function calls | It captures no exclusive borrow, and a view which it captures is read-only | the same |
+| A view of the same storage, passed by value | It is read-only, also through a copy in a `mut` local | the same |
+| An element field of a fixed array, `rows[0].name`, beside `borrow mut rows` | Rejected | the same |
 | An operand evaluated behind the borrow | Rejected, the owner has changed | the same |
-| A task | It cannot modify captured backing | The checks of `task_group` |
+| A task | It cannot modify captured backing | `task_capture_lifetime_and_access_matrix` |
 | The result of the call, assigned to the borrowed place | A result is returned by value and stored behind the call | Reading |
 | Two shared borrows of one place | Nobody writes, which `noalias` allows | `g1_two_views_of_one_buffer_stay_correct` |
 | A raw pointer in the body | No `noalias` | `g1_no_tbaa_on_foreign_pointers`, fails without this rule |
-| A raw pointer in a function which it calls | What an `unsafe` block does with memory is its obligation (`draft.md` §15), and a place which is borrowed is not its to write | Reading |
+| A C function which the body calls | It gets the data, not the header | Reading |
+| A raw pointer in a function which it calls | The `unsafe` block must not write what is borrowed (`draft.md` §15) | None: a program which does it has no meaning |
 
 ## Measurements
 

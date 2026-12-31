@@ -1556,7 +1556,8 @@ unsafe
 Only inside an unsafe block: the `raw.*` flat-memory ops
 (`null`/`alloc`/`try_alloc`/`free`/`load`/`store`/`offset`) and
 a foreign call. A C function is declared `extern "C" fn name(params) -> ret` (or a braced group) and
-called like any other function, but only inside `unsafe` — foreign code is outside the safe core. A
+called like any other function, but only inside `unsafe` — foreign code is outside the safe core. An
+`unsafe` block writes no memory which a shared `borrow` holds at that time. A
 direct call or non-escaping pipeline/reducer/sort callback requires that lexical `unsafe`
 invocation site. An extern declaration cannot become a first-class function value because the
 function-value type carries no visible unsafe-call permission. The

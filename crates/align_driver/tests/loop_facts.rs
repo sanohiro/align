@@ -312,6 +312,25 @@ fn main() -> i32 { mut d := [1, 2, 3]
   mut xs: slice<i64> := d[0..3]
   return g(xs, fn { xs = xs[0..1]
     xs.len() }) as i32 }\n".into(), "invalid assignment target"),
+        ("a closure with a copy of the view", "fn set(borrow mut s: slice<str>) { s[0] = \"zzzzzz\" }
+fn g(borrow x: slice<str>, f: fn() -> ()) -> i64 { f()
+  return x[0].len() }
+fn main() -> i32 { mut d := [\"abc\", \"d\"]
+  xs: slice<str> := d[0..2]
+  return g(xs, fn { mut c := xs
+    set(c) }) as i32 }\n".into(), "read-only view"),
+        ("a copy of the view", "fn set(borrow mut s: slice<str>) { s[0] = \"zzzzzz\" }
+fn g(borrow x: slice<str>, y: slice<str>) -> i64 { mut c := y
+  set(c)
+  return x[0].len() }
+fn main() -> i32 { mut d := [\"abc\", \"d\"]
+  xs: slice<str> := d[0..2]
+  return g(xs, xs) as i32 }\n".into(), "read-only view"),
+        ("an element field of a fixed array", "Row { a: str, n: i64 }
+fn g(borrow x: str, borrow mut rs: [Row; 2]) -> i64 { rs[0].a = \"zzzzzz\"
+  return x.len() }
+fn main() -> i32 { mut rs := [Row { a: \"abc\", n: 1 }, Row { a: \"d\", n: 2 }]
+  return g(rs[0].a, rs) as i32 }\n".into(), aliases),
         ("an operand after it", "fn set(borrow mut s: string) -> i64 { s = \"zz\".clone()
   return 1 }
 fn g(borrow x: string, n: i64) -> i64 = x.len() + n
