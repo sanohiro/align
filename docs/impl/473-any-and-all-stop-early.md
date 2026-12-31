@@ -60,7 +60,7 @@ took the type of the accumulator for that of the element and were refused; `elem
 | Cell | Owner |
 | --- | --- |
 | Which callables may be left out | `only_calls_which_nobody_can_miss_are_left_out` |
-| 22 forms of `any` and `all` over numbers of one to eight bytes, texts, records, columns, with `map` and `where`, in blocks of every length, with and without an overlap, and one after another, and `reduce` over records, for each length up to 300. The deciding element is nowhere, at every place up to length 40, and then first, second and last of each eight | `any_and_all_find_the_element_wherever_it_is` |
+| 26 forms of `any` and `all` over numbers of one to eight bytes, texts, records, columns, with `map` and `where`, in blocks of every length, with and without an overlap, and one after another, and `reduce` over records, for each length up to 300. The deciding element is nowhere, at every place up to length 40, and then first, second and last of each eight | `any_and_all_find_the_element_wherever_it_is` |
 | Whole records of a `soa`, and numbers and records of an array inside of a record, reach `any`, `all`, `reduce` and `scan` | `every_source_hands_its_elements_to_a_reduction` |
 | A predicate which prints or divides by zero is called for every element | `any_and_all_call_a_predicate_which_somebody_can_notice` |
 | The loop of every other reduction has the shape which `chunk_sum` knows | `chunk_sum_proof_requires_the_complete_wrapping_loop` |
@@ -133,6 +133,12 @@ Two more came with the inspection of `3d0488b0`, both valid:
 | --- | --- |
 | "However long the predicate is" contradicted the text below the table, and the overlap computed a long predicate twice: 17 numbers with a polynomial 5.6 → 10.6 ns | An overlap only for little work; the text above |
 | `any_and_all_find_the_element_wherever_it_is` had only elements of eight bytes and more, so blocks of 128, 64 and 8 never ran, and it never tried the last element of a block | Elements of one, two and four bytes; the last of each eight |
+
+One more came with the inspection of `480f3df3`, valid:
+
+| Finding | Fix |
+| --- | --- |
+| All forms over elements of one, two and four bytes had little work, so blocks of 128, 64 and 8 ran only with an overlap | Four forms with more than 16 bytes of work |
 
 Found beside it, older than this plan: `reduce` and `scan` over an array inside of a record were refused. Fixed with
 `element_ty`.

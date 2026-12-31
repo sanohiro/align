@@ -3,7 +3,8 @@
 //! callables before the reduction, the loop ends soon after the element which decides.
 
 use super::*;
-use hir::ExprKind as E;
+use align_ast::ParamMode;
+use hir::{ExprKind as E, MathFn as M};
 
 /// How the loop stops.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -28,6 +29,8 @@ pub(super) struct Callable {
     pub(super) skipped: u32,
     /// It has `&&`, `||` or `if`.
     pub(super) chooses: bool,
+    /// As the callable of a `reduce` over integers it only adds up or the like, in any order.
+    pub(super) gathers: bool,
 }
 
 const LIMIT: usize = 256;
@@ -49,7 +52,7 @@ fn check<'a>(f: &'a hir::Fn, bodies: &align_hash::HashMap<&'a str, &'a hir::Fn>)
     // With each part, whether some input skips it.
     let mut pending = vec![(Part::Call(f), false)];
     let mut cost = 0;
-    let mut callable = Callable { stop: Stop::Vectors, work: 0, skipped: 0, chooses: false };
+    let mut callable = Callable { stop: Stop::Vectors, work: 0, skipped: 0, chooses: false, gathers: gathers(f) };
     while let Some((part, skipped)) = pending.pop() {
         let mut works = |bytes: u32| {
             callable.work += bytes;
@@ -61,7 +64,9 @@ fn check<'a>(f: &'a hir::Fn, bodies: &align_hash::HashMap<&'a str, &'a hir::Fn>)
         }
         let expr = match part {
             Part::Call(f) => {
-                if !f.drop_locals.is_empty()
+                // The caller of a function with a `borrow mut` or `out` parameter sees what was assigned.
+                if f.param_modes.iter().any(|mode| !matches!(mode, ParamMode::ByValue | ParamMode::Borrow))
+                    || !f.drop_locals.is_empty()
                     || !f.locals.iter().all(|local| is_value(local.ty) || matches!(local.ty, Ty::Struct(_) | Ty::Tuple(_)))
                 {
                     return None;
@@ -120,22 +125,33 @@ fn check<'a>(f: &'a hir::Fn, bodies: &align_hash::HashMap<&'a str, &'a hir::Fn>)
                 callable.stop = callable.stop.max(match (lhs.ty, op) {
                     (Ty::Str, BinOp::Eq | BinOp::Ne) => Stop::Blocks,
                     (Ty::Str, _) => Stop::Elements,
-                    _ if divides => Stop::Blocks,
+                    // Vectors divide by a literal with a product of twice the width.
+                    (Ty::Int(IntTy { bits: 64, .. }), _) if divides => Stop::Blocks,
+                    (Ty::Float(_), BinOp::Rem) => Stop::Elements,
                     _ => Stop::Vectors,
                 });
                 let chooses = matches!(op, BinOp::And | BinOp::Or);
                 callable.chooses |= chooses;
-                // No common processor has vectors which multiply 64 bits.
-                let slow = matches!((lhs.ty, op), (Ty::Int(IntTy { bits: 64, .. }), BinOp::Mul));
-                works(if chooses { 0 } else { bytes(lhs.ty) * if slow { 4 } else { 1 } });
+                works(bytes(lhs.ty) * match (lhs.ty, op) {
+                    _ if chooses => 0,
+                                        // No common processor has vectors which multiply 64 bits.
+                    (Ty::Int(IntTy { bits: 64, .. }), BinOp::Mul) | (_, BinOp::Div | BinOp::Rem) => 4,
+                    _ => 1,
+                });
                 pending.extend([(Part::Expr(lhs), skipped), (Part::Expr(rhs), skipped || chooses)]);
             }
             E::IntArith { mode: hir::ArithMode::Saturating, lhs, rhs, .. } => {
                 works(bytes(expr.ty));
                 pending.extend([(Part::Expr(lhs), skipped), (Part::Expr(rhs), skipped)]);
             }
-            E::MathOp { fn_: hir::MathFn::Abs | hir::MathFn::Min | hir::MathFn::Max, operands } => {
-                works(bytes(expr.ty));
+            E::MathOp { fn_, operands } => {
+                works(operands.iter().map(|operand| bytes(operand.ty)).max()? * if *fn_ == M::Sqrt { 4 } else { 1 });
+                callable.stop = callable.stop.max(match fn_ {
+                    M::Abs | M::Min | M::Max | M::Sqrt | M::Floor | M::Ceil | M::Round | M::RoundEven | M::Trunc
+                    | M::ToBits | M::IsFinite | M::IsNan | M::IsInfinite => Stop::Vectors,
+                    // A call, `fma` only on some processors.
+                    _ => Stop::Elements,
+                });
                 pending.extend(operands.iter().map(|operand| (Part::Expr(operand), skipped)));
             }
             E::Len(text) if text.ty == Ty::Str => pending.push((Part::Expr(text), skipped)),
@@ -154,6 +170,25 @@ fn check<'a>(f: &'a hir::Fn, bodies: &align_hash::HashMap<&'a str, &'a hir::Fn>)
         }
     }
     Some(callable)
+}
+
+/// `fn a, x { a + … }` and the like, where nothing else reads the accumulator.
+fn gathers(f: &hir::Fn) -> bool {
+    let Some(value) = f.body.value.as_deref().filter(|_| f.body.stmts.is_empty()) else { return false };
+    let E::Binary { op, lhs, rhs, .. } = &value.kind else { return false };
+    let is_accumulator = |expr: &hir::Expr| matches!(expr.kind, E::Local(local) if Some(&local) == f.params.first());
+    let mut reads = 0;
+    let mut pending = vec![value];
+    while let Some(expr) = pending.pop() {
+        reads += u32::from(is_accumulator(expr));
+        pending.extend(align_sema::direct_expr_children(expr));
+    }
+    let in_vectors = match (value.ty, op) {
+        (Ty::Int(int), BinOp::Mul) => int.bits < 64,
+        (Ty::Int(_), BinOp::Add | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor) => true,
+        _ => false,
+    };
+    in_vectors && reads == 1 && (is_accumulator(lhs) || is_accumulator(rhs))
 }
 
 fn is_value(ty: Ty) -> bool {
@@ -213,6 +248,11 @@ mod tests {
             ("fn f(x: f64) -> bool = (x / 0.0).abs() >= 2.5 || !(x == x)", Some(Stop::Vectors)),
             ("fn f(x: u8) -> bool = (x as i64 + 1).saturating_add(5).min(9) == 7", Some(Stop::Vectors)),
             ("fn f(x: char) -> bool = x == 'a'", Some(Stop::Vectors)),
+            ("fn f(x: i32) -> bool = x / 10 == 3 || x % 7 == 1", Some(Stop::Vectors)),
+            ("fn f(x: f64) -> bool = x.sqrt().floor() == 2.0 || x.is_nan()", Some(Stop::Vectors)),
+            ("fn f(x: f64) -> bool = x % 2.0 == 1.0", Some(Stop::Elements)),
+            ("fn f(x: f64) -> bool = x.exp() > 2.0", Some(Stop::Elements)),
+            ("fn f(x: i64) -> bool {\n  mut y := x\n  return bump(y) && y > 4\n}\nfn bump(borrow mut y: i64) -> bool {\n  y = y + 1\n  return true\n}", None),
             ("fn f(x: i64) -> bool {\n  if x < 0 { return false }\n  y := x * x\n  return if y > 10 { y < 100 } else { true }\n}", Some(Stop::Vectors)),
             ("fn f(x: i64) -> bool {\n  mut y := x\n  if x < 0 { y = 0 - x }\n  return y > 4\n}", Some(Stop::Vectors)),
             ("fn f(r: Row) -> bool = r.on && r.score > 1.0", Some(Stop::Vectors)),

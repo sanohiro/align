@@ -814,6 +814,7 @@ fn by_local(text: slice<u8>, out o: slice<u8>) {
   }).map_into(o)
 }
 fn by_any(text: slice<u8>) -> bool = text.any(fn c { mark(c) || c == 34 as u8 })
+fn by_sum(text: slice<u8>) -> i64 = text.where(mark).reduce(0, fn a, c { a + c as i64 })
 fn by_array(text: slice<u8>) -> array<u8> = text.where(mark).to_array()
 fn by_loop(text: slice<u8>) -> i64 {
   mut n := 0
@@ -829,7 +830,7 @@ fn by_loop(text: slice<u8>) -> i64 {
 
 #[test]
 fn a_list_of_characters_is_computed_where_a_pipeline_calls_it() {
-    let roots = ["by_lambda", "by_name", "by_field", "by_calls", "by_local", "by_any", "by_array", "by_loop"];
+    let roots = ["by_lambda", "by_name", "by_field", "by_calls", "by_local", "by_any", "by_sum", "by_array", "by_loop"];
     let ir = if x86_backend() {
         opt_ir_rooted("lists-of-characters", LISTS_OF_CHARACTERS, V2, &roots)
     } else if aarch64_backend() {
@@ -837,14 +838,14 @@ fn a_list_of_characters_is_computed_where_a_pipeline_calls_it() {
     } else {
         return;
     };
-    for root in &roots[..6] {
+    for root in &roots[..7] {
         let body = fn_body(&ir, root);
         // A block of known length needs no loop.
         let vectors = body.contains("vector.body") || body.contains("= load <16 x i8>");
         assert!(!body.contains("switch i") && vectors, "{root} is not vectorized:\n{body}");
     }
     // These branch on it, and there the `switch` is the faster form, also where a pipeline shares the function.
-    for root in &roots[6..] {
+    for root in &roots[7..] {
         let body = fn_body(&ir, root);
         assert!(body.contains("switch i8"), "{root} computes every comparison:\n{body}");
     }

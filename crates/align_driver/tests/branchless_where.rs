@@ -271,6 +271,11 @@ fn check(n: i64, at: i64) -> i64 {
   ints := xs.map(fn x { x as i32 }).to_array()
   if ints.any(fn x { x * 7 - 3 == 6990 as i32 }) != hit { bad = bad + 2097152 }
   if ints.all(fn x { x as f32 < 950.5 as f32 }) == hit { bad = bad + 4194304 }
+  // More than 16 bytes of work, so the last block does not begin inside the one before it.
+  if bytes.any(fn x { x as i32 * 5 + x as i32 * x as i32 == 54516 }) != hit { bad = bad + 8388608 }
+  if xs.map(fn x { x as i16 }).to_array().all(fn x { x as i32 * 5 + x as i32 * x as i32 != 1002996 }) == hit { bad = bad + 16777216 }
+  if ints.any(fn x { x * 5 + x * x - 3 == 1002993 as i32 }) != hit { bad = bad + 33554432 }
+  if xs.all(fn x { x + x * 3 != 3996 }) == hit { bad = bad + 67108864 }
   if xs.any(fn x { x == k }) != hit { bad = bad + 1 }
   if xs.any(small) != hit { bad = bad + 2 }
   if xs.all(fn x { x != k }) == hit { bad = bad + 4 }
@@ -379,6 +384,20 @@ fn by_branch(x: i64, on: bool) -> bool {
 }
 fn small(x: i64) -> bool = x > 1 && x < 4
 fn by_calls(x: i64, on: bool) -> bool = small(x) || (if on { x == 0 - 1 } else { x > 6 && x < 9 }) || x == 12
+fn bump(borrow mut n: i64) -> bool {
+  n = n + 1
+  return n > 0
+}
+fn bumped(x: i64) -> bool {
+  mut n := x
+  hit := x > 3 && bump(n)
+  return (n & 1) == 1 || hit && x == 100
+}
+fn bumped_arm(x: i64) -> i64 {
+  mut n := x
+  k := if x > 3 { if bump(n) { 1 } else { 0 } } else { 0 }
+  return n + k
+}
 fn main() -> i32 {
   xs := [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
   ys := [5, 6, 7]
@@ -386,6 +405,7 @@ fn main() -> i32 {
   print(xs.where(fn x { x == 0 || 12 / x > 4 }).count())
   print(xs.where(fn x { x != 0 && 12 % x == 0 }).sum())
   print([1, 5].where(fn x { x > 4 && said(x) }).count())
+  print(xs.where(bumped).sum()); print(xs.map(bumped_arm).sum()); print([4, 6].any(bumped))
   mut bad := 0
   mut turn := 0
   loop {
@@ -415,10 +435,11 @@ fn main() -> i32 {
 }
 "#;
     let result = build_and_run("noticed-right-side", source);
-    assert_eq!(String::from_utf8_lossy(&result.stdout), "3\n3\n28\n5\n1\n0\n", "{}", String::from_utf8_lossy(&result.stderr));
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "3\n3\n28\n5\n1\n44\n111\ntrue\n0\n", "{}", String::from_utf8_lossy(&result.stderr));
 }
 
-/// The unit which owns the function, one which imports it, and one which has both calls hold both forms.
+/// The unit which owns the function, one which imports it, and one which has both calls hold both forms. A module
+/// named as the function may have one named `computed`.
 #[test]
 fn a_function_in_both_forms_is_one_function_to_other_units() {
     if !backend_available() {
@@ -428,8 +449,11 @@ fn a_function_in_both_forms_is_one_function_to_other_units() {
 pub fn sign(c: u8) -> bool = c == 123 as u8 || c == 125 as u8 || c == 91 as u8 || c == 44 as u8
 pub fn count(text: slice<u8>) -> i64 = text.where(sign).count()
 "#;
+    let named = "module named\npub fn computed(c: u8) -> bool {\n  print(\"called\")\n  return c == 1 as u8\n}\n";
     let main = r#"module main
 import signs
+import named
+fn named(c: u8) -> bool = c == 97 as u8 || c == 98 as u8 || c == 99 as u8
 fn main() {
   text := "a{b},[c]{d}"
   xs := text.bytes()
@@ -438,17 +462,18 @@ fn main() {
   loop {
     if i >= xs.len() { break }
     if signs.sign(xs[i]) { n = n + 1 }
+    if named(xs[i]) { n = n + 100 }
     i = i + 1
   }
-  print(n); print(signs.count(xs)); print(xs.where(signs.sign).count()); print(xs.where(signs.sign).to_array().len())
+  print(n); print(xs.where(named).count()); print(named.computed(1)); print(signs.count(xs)); print(xs.where(signs.sign).count()); print(xs.where(signs.sign).to_array().len())
 }
 "#;
-    let files = [("main.align", main), ("signs.align", signs)];
+    let files = [("main.align", main), ("signs.align", signs), ("named.align", named)];
     for output in [
         build_and_run_multi("forms-whole", &files, "main.align"),
         build_per_unit_multi("forms-unit", &files, "main.align").link_and_run(),
     ] {
-        assert_eq!(String::from_utf8_lossy(&output.stdout), "6\n6\n6\n6\n", "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "306\n3\ncalled\ntrue\n6\n6\n6\n", "{}", String::from_utf8_lossy(&output.stderr));
     }
 }
 

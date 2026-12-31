@@ -16384,7 +16384,8 @@ fn lower_array_reduce(
     }
     // Every callable has a result for a rejected element too, and nobody can tell that it was called.
     let in_blocks = stop.is_some_and(|stop| stop != early_exit::Stop::Elements);
-    if in_blocks {
+    let masked = in_blocks || straight && computed::is_masked(&b.ctx.unobserved_callables, stages);
+    if masked {
         guard_rejected = false;
     }
 
@@ -16600,8 +16601,8 @@ fn lower_array_reduce(
         // contributes the reducer's identity so it cannot change the result — additive `0` (`sum`/
         // `count`) or `+∞`/`−∞` (`min`/`max`, exactly the fold seed).
         //
-        // General callables never reach this masked path after a `where`; their predicates branch to
-        // `cont`, so later stages and the reducer run only for accepted elements.
+        // General callables reach this masked path after a `where` only if nobody can tell; else their predicates
+        // branch to `cont`, so later stages and the reducer run only for accepted elements.
         let next: Operand = match &reducer {
             // `count`: acc + (mask ? 1 : 0).
             Reducer::Count => {
@@ -16661,16 +16662,24 @@ fn lower_array_reduce(
                 Operand::Value(n)
             }
             // A callable reducer is control-flow guarded after `where`, so only surviving elements call
-            // it. Without `where`, every element reaches it directly.
+            // it, unless nobody can tell. Without `where`, every element reaches it directly.
             Reducer::Fold { func, captures } => {
                 debug_assert!(
-                    mask.is_none(),
+                    mask.is_none() || masked,
                     "a callable reducer after where must use control flow"
                 );
                 let cur = element(b, cur);
                 let mut args = vec![Operand::Value(a), cur];
                 args.extend(captures.iter().cloned());
-                emit_named_call(b, func.clone(), args, acc_ty)
+                let next = emit_named_call(b, func.clone(), args, acc_ty);
+                match &mask {
+                    Some(mask) => {
+                        let kept = b.fresh_value(acc_ty);
+                        b.push(Stmt::Let(kept, Rvalue::Select { cond: mask.clone(), a: next, b: Operand::Value(a) }));
+                        Operand::Value(kept)
+                    }
+                    None => next,
+                }
             }
             // `any`/`all` are likewise guarded after `where`, unless nobody can tell which calls were made.
             Reducer::AnyAll {
@@ -16679,7 +16688,7 @@ fn lower_array_reduce(
                 all,
             } => {
                 debug_assert!(
-                    mask.is_none() || in_blocks,
+                    mask.is_none() || masked,
                     "a callable predicate after where must use control flow"
                 );
                 let cur = element(b, cur);

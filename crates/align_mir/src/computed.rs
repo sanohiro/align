@@ -35,16 +35,18 @@ impl Forms {
 }
 
 fn copy_name(function: &str) -> String {
-    format!("{function}$computed")
+    // Not `f$computed`, which is the function `computed` of a module `f`.
+    format!("{function}$$computed")
 }
 
 type Callables = align_hash::HashMap<String, Callable>;
 
 /// Whether LLVM could give a loop over the elements vectors: all callables compute numbers, and nothing after a
-/// `where` depends on how many elements are left. `folds` is for reductions which take any element without
-/// changing the result.
+/// `where` depends on which elements are left. `folds` is for reductions which can take any element without
+/// changing the result, and `reduce` is one if its callable only gathers.
 pub(super) fn is_straight(callables: &Callables, stages: &[hir::Stage], terminal: Option<&str>, folds: bool) -> bool {
     let numbers = |func: &str| callables.get(func).is_some_and(|callable| callable.stop == Stop::Vectors);
+    let folds = folds || terminal.is_some_and(|func| callables.get(func).is_some_and(|callable| callable.gathers));
     terminal.is_none_or(numbers)
         && stages.iter().all(|stage| match &stage.kind {
             hir::StageKind::Map { func, .. } => numbers(func),
@@ -53,6 +55,20 @@ pub(super) fn is_straight(callables: &Callables, stages: &[hir::Stage], terminal
             hir::StageKind::Project { .. } => true,
             hir::StageKind::WhereStrContains { .. } => false,
         })
+}
+
+/// Whether the callables behind a `where` are called for rejected elements too, whose results are then left out.
+/// LLVM makes a `switch` out of a branch on several comparisons of one value, and gives such a loop no vectors.
+pub(super) fn is_masked(callables: &Callables, stages: &[hir::Stage]) -> bool {
+    let (mut chooses, mut skipped) = (false, 0);
+    for stage in stages {
+        if let hir::StageKind::Map { func, .. } | hir::StageKind::Where { func, .. } = &stage.kind {
+            let Some(callable) = callables.get(func) else { return false };
+            skipped += if chooses { callable.work } else { 0 };
+            chooses |= callable.chooses && matches!(stage.kind, hir::StageKind::Where { .. });
+        }
+    }
+    chooses && skipped <= SKIPPED
 }
 
 /// Who wants which form. A function which is not mentioned here has only the one with branches, which is right
@@ -76,7 +92,7 @@ pub(super) fn forms(program: &hir::Program, callables: &Callables, per_unit: boo
             // mentioned has branches.
             let (source, stages, terminal, folds) = match &expr.kind {
                 E::Call { func, .. } if chooses => return calls.entry(&f.name).or_default().push(func),
-                E::Call { func, .. } | E::FnValue(func) => return wants_branching.push(func),
+                E::Call { func, .. } | E::FnValue(func) | E::Closure { lifted: func, .. } => return wants_branching.push(func),
                 E::ArraySum { source, stages, .. } | E::ArrayCount { source, stages } | E::ArrayMinMax { source, stages, .. } => {
                     (source, stages, None, Some(true))
                 }
@@ -159,11 +175,19 @@ mod tests {
             (F, "if xs.any(f) { 1 } else { 0 }", (true, false)),
             (F, "xs.map(f).to_array().len()", (true, false)),
             (F, "xs.map(f).reduce(0, fn a, x { if x { a * 3 } else { a + 1 } })", (true, false)),
+            (F, "xs.where(f).reduce(0, fn a, x { a + x })", (true, false)),
+            (F, "xs.where(f).reduce(-1, fn a, x { x * 3 & a })", (true, false)),
+            (F, "xs.where(f).min()", (true, false)),
+            (F, "xs.par_map(f).len()", (true, false)),
+            ("fn f(x: i64) -> bool = x as i32 / 10 == 3 || (x as f64).sqrt().floor() == 2.0 || (x as f64).is_nan()", "xs.where(f).count()", (true, false)),
             ("fn f(x: i64) -> bool = g(x) || x == 9\nfn g(x: i64) -> bool = x > 1 && x < 5", "xs.where(f).count()", (true, false)),
             ("fn f(x: i64) -> i64 {\n  hit := x == 1 || x == 5\n  return if hit { 0 } else { x }\n}", "xs.map(f).sum()", (true, false)),
             // Somebody else branches on it.
             (F, "xs.where(f).count() + (if f(xs.len()) { 1 } else { 0 })", (true, true)),
             (F, "xs.where(f).count() + xs.where(f).to_array().len()", (true, true)),
+            (F, "xs.where(f).count() + xs.where(f).sort().len()", (true, true)),
+            (F, "xs.where(f).count() + taken(f)", (true, true)),
+            (F, "{ k := xs.len()\n  g := fn x: i64 { f(x) && x != k }\n  return xs.where(f).count() + (if g(3) { 1 } else { 0 }) }", (true, true)),
             (F, "xs.where(f).count() + xs.where(fn x { x / 3 == 2 && f(x) }).count()", (true, true)),
             (F, "{ (a, b) := xs.partition(f)\n  return xs.where(f).count() + a.len() - b.len() }", (true, true)),
             (F, "xs.where(f).count() + xs.sort_by(fn a, b { f(a) && !f(b) }).len()", (true, true)),
@@ -171,16 +195,23 @@ mod tests {
             // What follows depends on how many elements are left, or on the one before.
             (F, "xs.where(f).to_array().len()", (false, false)),
             (F, "xs.where(f).reduce(0, fn a, x { a * 3 + x })", (false, false)),
+            (F, "xs.where(f).reduce(0, fn a, x { a + (x & a) })", (false, false)),
             (F, "xs.scan(0, fn a, x { if f(x) { a } else { a + x } }).sum()", (false, false)),
             // Something else in the loop has no vectors.
             (F, "xs.where(f).where(fn x { xs[x] == 3 }).count()", (false, false)),
-            // Nothing to choose, too much for nothing, or not a number for every input.
+            // Nothing to choose, too much for nothing, not a number for every input, or a local which a call changes.
             ("fn f(x: i64) -> bool = x * x > 9", "xs.where(f).count()", (false, false)),
             ("fn f(x: i64) -> bool = x > 9 && x*x*x*5 + x*x*7 != 78", "xs.where(f).count()", (false, false)),
             ("fn f(x: i64) -> bool = x > 9 && 100 / x > 3", "xs.where(f).count()", (false, false)),
+            ("fn f(x: i64) -> bool = (x as f64).exp() > 9.0 && x != 5", "xs.where(f).count()", (false, false)),
+            (
+                "fn f(x: i64) -> bool {\n  mut n := x\n  hit := x > 3 && bump(n)\n  return hit || n == 2\n}\nfn bump(borrow mut n: i64) -> bool {\n  n = n + 1\n  return n > 0\n}",
+                "xs.where(f).count()",
+                (false, false),
+            ),
         ];
         for (function, value, wanted) in cases {
-            let source = format!("{function}\nfn used(xs: slice<i64>) -> i64 = {value}\nfn main() -> i32 = 0\n");
+            let source = format!("{function}\nfn used(xs: slice<i64>) -> i64 = {value}\nfn taken(g: fn(i64) -> bool) -> i64 = if g(3) {{ 1 }} else {{ 0 }}\nfn main() -> i32 = 0\n");
             let mut diagnostics = align_diag::Diagnostics::new();
             let tokens = align_lexer::tokenize(0, &source, &mut diagnostics);
             let file = align_parser::parse_file(tokens, &mut diagnostics);
