@@ -1936,9 +1936,6 @@ fn assert_send_set_arg_dataflow(function: &align_mir::Function, arg: u32, label:
         if matches!(
             rvalue,
             Rvalue::BuilderWriteInt(_, Operand::Value(found)) if *found == length
-        ) || matches!(
-            rvalue,
-            Rvalue::BuilderWriteStrIntStr(_, _, Operand::Value(found), _) if *found == length
         ) {
             framing_lengths += 1;
         }

@@ -73,17 +73,17 @@ fn builder_lengths_observe_initialized_prefix() {
                 unsafe { align_rt_builder_init_stack(storage.0.as_mut_ptr(), core::ptr::null_mut(), capacity, 0) }
             } else { align_rt_builder_new(core::ptr::null_mut(), capacity) }, stack);
             observe_text(&owner, 0);
-            unsafe { align_rt_builder_write(owner.0, "あ\0".as_ptr(), 4) };
+            unsafe { pushes_in_tests::builder_write(owner.0, "あ\0".as_ptr(), 4) };
             observe_text(&owner, 4);
-            unsafe { align_rt_builder_write_int(owner.0, -42) };
+            unsafe { pushes_in_tests::builder_write_int(owner.0, -42) };
             observe_text(&owner, 7);
-            unsafe { align_rt_builder_write_bool(owner.0, 1) };
+            unsafe { pushes_in_tests::builder_write_bool(owner.0, 1) };
             observe_text(&owner, 11);
-            unsafe { align_rt_builder_write_char(owner.0, u32::from('界')) };
+            unsafe { pushes_in_tests::builder_write_char(owner.0, u32::from('界')) };
             observe_text(&owner, 14);
-            unsafe { align_rt_builder_write_f64(owner.0, 1.5) };
+            unsafe { pushes_in_tests::builder_write_f64(owner.0, 1.5) };
             observe_text(&owner, 17);
-            unsafe { align_rt_builder_write_f32(owner.0, 2.0) };
+            unsafe { pushes_in_tests::builder_write_f32(owner.0, 2.0) };
             observe_text(&owner, 20);
             let expected = "あ\0-42true界1.52.0".as_bytes();
             let actual = unsafe { core::slice::from_raw_parts((*owner.0).buf.ptr, (*owner.0).buf.len) };

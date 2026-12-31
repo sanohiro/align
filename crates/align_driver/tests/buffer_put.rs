@@ -28,6 +28,7 @@ fn planned(source: &str) -> (usize, usize, usize) {
 #[test]
 fn the_layout_of_a_handle_matches_the_runtime() {
     assert_eq!(align_codegen_llvm::BUFFER_LAYOUT, align_runtime::BUFFER_LAYOUT.map(|offset| offset as u64));
+    assert_eq!(align_codegen_llvm::BUILDER_LAYOUT, align_runtime::BUILDER_LAYOUT.map(|offset| offset as u64));
 }
 
 const LOOP: &str = "\
@@ -61,9 +62,10 @@ fn a_loop_which_only_puts_has_a_cursor() {
         ("out.put_u8(xs[i] as u8); other.put_u8(2)", (2, 0, 2)),
         // A loop inside belongs to the cursor of the one around it.
         ("out.put_u8(1); mut k := 0; loop { if k == 3 { break }; out.put_u8(2); k = k + 1 }", (2, 0, 1)),
+        // An append returns the length.
+        ("out.put_u8(1); out.append(\"x\".bytes())", (1, 0, 1)),
+        ("out.put_u8(1); out.append_filled(2, 7 as u8)", (1, 0, 1)),
         // Whatever else may touch the buffer keeps the plain put, for this buffer alone.
-        ("out.put_u8(1); out.append(\"x\".bytes())", (0, 1, 0)),
-        ("out.put_u8(1); out.append_filled(2, 7 as u8)", (0, 1, 0)),
         ("out.put_u8(1); grow(out, 3); other.put_u8(2)", (1, 1, 1)),
         ("out.put_u8(1); if look(out) > 99 { break }; other.put_u8(2)", (1, 1, 1)),
         ("out.put_u8(1); out = buffer(4); other.put_u8(2)", (1, 1, 1)),
@@ -107,9 +109,9 @@ fn a_loop_which_only_pushes_has_a_cursor() {
         // Records with owned fields, two builders, and reads of what was pushed.
         ("out.push(1); rows.push(Row { a: i, name: \"x\".clone() })", (2, 1, 2)),
         ("out.push(1); if out.len() > 9 { break }; if out[0] == 5 { return }", (1, 1, 1)),
+        ("out.push(1); out.append(xs)", (1, 1, 1)),
         // The plain push of what something else may touch.
         ("out.push(1); grow(out)", (0, 2, 0)),
-        ("out.push(1); out.append(xs)", (0, 2, 0)),
         ("rows.push(Row { a: 1, name: \"y\".clone() }); grow(out)", (1, 1, 1)),
     ] {
         assert_eq!(planned(&PUSHES.replace("if xs[i] > 0 { out.push(xs[i]) }", body)), expected, "{body}");
@@ -258,6 +260,19 @@ fn replaced(n: i64) -> buffer {
   }
   return b
 }
+fn mixed(n: i64) -> buffer {
+  mut b := buffer(0)
+  mut i := 0
+  loop {
+    if i == n { break }
+    b.put_u8(i as u8)
+    if i % 2 == 1 { b.append_filled(i, 7 as u8) }
+    if i == 3 { b.append(b.bytes()) }
+    b.put_u16_le(i as u16)
+    i = i + 1
+  }
+  return b
+}
 fn main() -> i32 {
   once: slice<u8> := [255, 254, 254, 255, 2, 1, 1, 2, 3, 4, 4, 3, 2, 1,
     1, 2, 3, 4, 5, 6, 7, 8, 8, 7, 6, 5, 4, 3, 2, 1,
@@ -289,6 +304,10 @@ fn main() -> i32 {
   r := replaced(9)
   tail: slice<u8> := [6, 7, 8]
   if !same(r, tail) { return 5 }
+  m := mixed(6)
+  mixture: slice<u8> := [0, 0, 0, 1, 7, 1, 0, 2, 2, 0, 3, 7, 7, 7, 0, 0, 0, 1, 7, 1, 0, 2, 2, 0, 3, 7, 7, 7, 3, 0,
+    4, 4, 0, 5, 7, 7, 7, 7, 7, 5, 0]
+  if !same(m, mixture) { return 6 }
   return 0
 }
 ";
@@ -349,6 +368,45 @@ fn rows(borrow mut b: array_builder<Row>, n: i64) {
   }
 }
 fn kept(n: i64) -> i64 = n - (n + 1) / 3
+fn spliced(xs: slice<i64>, n: i64) -> bool {
+  mut b: array_builder<i64> := array_builder()
+  same := arena r {
+    mut c: array_builder<i64> := array_builder(r)
+    mut i := 0
+    loop {
+      if i == n { break }
+      b.push(i)
+      c.push(i)
+      if i % 2 == 0 {
+        b.append(xs)
+        c.append(xs)
+      }
+      i = i + 1
+    }
+    left := b.build()
+    right := c.build()
+    mut good := left.len() == n + (n + 1) / 2 * xs.len() && right.len() == left.len()
+    mut at := 0
+    mut k := 0
+    loop {
+      if k == n || !good { break }
+      if left[at] != k || right[at] != k { good = false }
+      at = at + 1
+      if k % 2 == 0 {
+        mut j := 0
+        loop {
+          if j == xs.len() { break }
+          if left[at + j] != xs[j] || right[at + j] != xs[j] { good = false }
+          j = j + 1
+        }
+        at = at + xs.len()
+      }
+      k = k + 1
+    }
+    good
+  }
+  return same
+}
 fn main() -> i32 {
   mut n := 0
   loop {
@@ -426,6 +484,8 @@ fn main() -> i32 {
       good
     }
     if !right { return 9 }
+    five := [-1, -2, -3, -4, -5]
+    if !spliced(five[..], n) || !spliced(five[..n % 5], n) { return 10 }
     n = n + 1
   }
   return 0

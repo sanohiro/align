@@ -1717,13 +1717,6 @@ pub enum Rvalue {
     BuilderWriteChar(Operand, Operand),
     /// `b.write_float(x)` — append an `f32`/`f64` (codegen picks the width). Yields unit.
     BuilderWriteFloat(Operand, Operand),
-    /// Two adjacent string writes to one builder. Yields unit.
-    BuilderWritePair(Operand, Operand, Operand),
-    /// `b.write(s1); b.write_int(n); b.write(s2)` fused into one runtime call — the common
-    /// `literal + int + literal` append sequence (e.g. a `reduce`-builder body). Operands are
-    /// `(builder, str1, int, str2)`; codegen passes both `str`s as `ptr,len` and widens the int to
-    /// `i64`. Produced by the [`fuse_builder_writes`] peephole, never by direct lowering. Yields unit.
-    BuilderWriteStrIntStr(Operand, Operand, Operand, Operand),
     /// `b.to_string()` — finish the builder into an owned `string` `{ptr,len}` (a fresh heap
     /// buffer freed by a later [`Stmt::Drop`]), consuming the builder handle.
     BuilderToString(Operand),
@@ -5503,202 +5496,6 @@ fn simplify_drop_state(
     remove_dead_move_outs(f);
 }
 
-/// Identifies which builder a write targets, so a `write_str`/`write_int`/`write_str` triple can be
-/// confirmed to act on the *same* builder. Each `b.<write>` re-loads the builder from its slot, so
-/// the three writes carry distinct value ids that all resolve to the same `Load(slot)` — hence the
-/// slot identity rather than operand identity.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BuilderKey {
-    Slot(Slot),
-    Arg(u32),
-    Value(ValueId),
-}
-
-/// Resolve a builder operand to a [`BuilderKey`]. `loads` maps a value id to the slot it loads (when
-/// the value was produced by `Load(slot)`), so repeated `Load(slot)` operands compare equal.
-fn builder_key(
-    op: &Operand,
-    loads: &align_hash::HashMap<ValueId, (Slot, usize)>,
-) -> Option<BuilderKey> {
-    match op {
-        Operand::Value(v) => Some(
-            loads
-                .get(v)
-                .map(|&(slot, _)| BuilderKey::Slot(slot))
-                .unwrap_or(BuilderKey::Value(*v)),
-        ),
-        Operand::Arg(i) => Some(BuilderKey::Arg(*i)),
-        Operand::Const(_)
-        | Operand::BorrowedPlace(_)
-        | Operand::BorrowedElementPlace(_)
-        | Operand::BorrowedFixedElementPlace(_)
-        | Operand::BorrowedCleanupArg(_) => None,
-    }
-}
-
-/// A statement is "movable" past the fused appends iff it has no observable side effect — only then
-/// is deferring the first two appends to the third write's position sound. The builder-append code
-/// only ever interleaves `Load`/`StrLit`/`Use` between the three writes, so this narrow whitelist
-/// covers the real generated shape while staying conservative (anything else blocks the fusion).
-fn is_movable_stmt(s: &Stmt) -> bool {
-    matches!(
-        s,
-        Stmt::Let(_, Rvalue::Load(_))
-            | Stmt::Let(_, Rvalue::StrLit(_))
-            | Stmt::Let(_, Rvalue::Use(_))
-    )
-}
-
-/// Merge adjacent string writes. Prefer str/int/str whenever a pair would
-/// consume the first operand of the existing triplet optimization.
-fn fuse_builder_writes(f: &mut Function, receivers: &[(ValueId, ValueId)]) {
-    for block in &mut f.blocks {
-        if block.stmts.iter().filter(|s| matches!(s, Stmt::Let(_, Rvalue::BuilderWriteStr(..)))).nth(1).is_none() {
-            continue;
-        }
-        let loads: align_hash::HashMap<ValueId, (Slot, usize)> = block
-            .stmts
-            .iter()
-            .enumerate()
-            .filter_map(|(index, s)| match s {
-                Stmt::Let(v, Rvalue::Load(slot)) => Some((*v, (*slot, index))),
-                _ => None,
-            })
-            .collect();
-
-        // Indices of the str writes and int writes, with their resolved builder + payload operands.
-        let mut removed: Vec<usize> = Vec::new();
-        let mut fused: Vec<(usize, Rvalue)> = Vec::new();
-        let n = block.stmts.len();
-        let mut i = 0;
-        while i < n {
-            // Anchor on a `write(str)`.
-            let (b1, s1) = match &block.stmts[i] {
-                Stmt::Let(_, Rvalue::BuilderWriteStr(b, s)) => (b.clone(), s.clone()),
-                _ => {
-                    i += 1;
-                    continue;
-                }
-            };
-            // Bail unless the anchor builder resolves to a concrete key — never fuse on an unresolved
-            // (`None`) builder, which would otherwise let two distinct unresolved builders match.
-            let Some(key1) = builder_key(&b1, &loads) else {
-                i += 1;
-                continue;
-            };
-            // Find the next `write_int` on the same builder, allowing only movable statements between.
-            let int_idx = find_next_write(&block.stmts, i + 1, n, &loads, key1, WriteShape::Int);
-            let Some((j, n_op)) = int_idx else {
-                if let Some((j, s2)) = find_next_write(&block.stmts, i + 1, n, &loads, key1, WriteShape::Str)
-                    && find_next_write(&block.stmts, j + 1, n, &loads, key1, WriteShape::Int).is_none()
-                    && let Stmt::Let(_, Rvalue::BuilderWriteStr(b2, _)) = &block.stmts[j]
-                {
-                    fused.push((j, Rvalue::BuilderWritePair(b2.clone(), s1, s2)));
-                    removed.push(i);
-                    i = j + 1;
-                    continue;
-                }
-                i += 1;
-                continue;
-            };
-            // Then a closing `write(str)` on the same builder, again only movable stmts between.
-            let str_idx = find_next_write(&block.stmts, j + 1, n, &loads, key1, WriteShape::Str);
-            let Some((k, s2_op)) = str_idx else {
-                i += 1;
-                continue;
-            };
-            // The builder operand of the third write is live at position `k` (where we emit the fused
-            // call); reuse it so the call's receiver is in scope.
-            let b3 = match &block.stmts[k] {
-                Stmt::Let(_, Rvalue::BuilderWriteStr(b, _)) => b.clone(),
-                _ => unreachable!("str_idx points at a BuilderWriteStr"),
-            };
-            fused.push((k, Rvalue::BuilderWriteStrIntStr(b3, s1, n_op, s2_op)));
-            removed.push(i);
-            removed.push(j);
-            i = k + 1;
-        }
-
-        if removed.is_empty() {
-            continue;
-        }
-        for (k, rv) in fused {
-            if let Stmt::Let(_, slot) = &mut block.stmts[k] {
-                *slot = rv;
-            }
-        }
-        // Remove only fresh single-use local loads belonging to erased
-        // writes in this block. A stray load defeats the escape check.
-        let mut drop = align_hash::HashSet::default();
-        for i in removed {
-            drop.insert(i);
-            if let Stmt::Let(write, Rvalue::BuilderWriteStr(Operand::Value(load), _)
-                | Rvalue::BuilderWriteInt(Operand::Value(load), _)) = &block.stmts[i]
-                && receivers.binary_search(&(*write, *load)).is_ok()
-                && let Some(&(_, index)) = loads.get(load)
-            {
-                drop.insert(index);
-            }
-        }
-        let mut idx = 0;
-        block.stmts.retain(|_| {
-            let keep = !drop.contains(&idx);
-            idx += 1;
-            keep
-        });
-        // Keep the parallel `stmt_lines` in lock-step with the retained `stmts` (same drop set), so
-        // codegen's index pairing stays valid after fusion. The kept fused call lands at index `k`
-        // (a survivor), so its line is preserved.
-        if block.stmt_lines.len() == idx {
-            let mut idx = 0;
-            block.stmt_lines.retain(|_| {
-                let keep = !drop.contains(&idx);
-                idx += 1;
-                keep
-            });
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum WriteShape {
-    Str,
-    Int,
-}
-
-/// Scan forward from `start` for the next builder write of `shape` on builder `key`, requiring every
-/// statement in between to be [movable](is_movable_stmt) (else the appends can't be safely reordered
-/// to one call). Returns the write's index and its payload operand (the str or the int).
-fn find_next_write(
-    stmts: &[Stmt],
-    start: usize,
-    end: usize,
-    loads: &align_hash::HashMap<ValueId, (Slot, usize)>,
-    key: BuilderKey,
-    shape: WriteShape,
-) -> Option<(usize, Operand)> {
-    for (offset, s) in stmts[start..end].iter().enumerate() {
-        let idx = start + offset;
-        match (shape, s) {
-            (WriteShape::Int, Stmt::Let(_, Rvalue::BuilderWriteInt(b, n)))
-                if builder_key(b, loads) == Some(key) =>
-            {
-                return Some((idx, n.clone()));
-            }
-            (WriteShape::Str, Stmt::Let(_, Rvalue::BuilderWriteStr(b, s2)))
-                if builder_key(b, loads) == Some(key) =>
-            {
-                return Some((idx, s2.clone()));
-            }
-            _ if is_movable_stmt(s) => continue,
-            // Any non-movable statement (another write, a call, a store, …) ends the search: the
-            // pattern must be contiguous over movable statements only.
-            _ => return None,
-        }
-    }
-    None
-}
-
 struct BBuild {
     stmts: Vec<Stmt>,
     /// Parallel source (line, col) per statement (see [`Block::stmt_lines`]).
@@ -5785,8 +5582,6 @@ struct BuilderCtx {
     synthetic_drop_slots: Vec<Slot>,
     /// Hidden owners keeping each SSA borrowed view alive.
     value_borrow_owners: Vec<Vec<Slot>>,
-    /// (write, local load) pairs in ascending write ID order, private to MIR construction.
-    write_receivers: Vec<(ValueId, ValueId)>,
     /// Borrow-owner unions accumulated for value-carrying control-flow result slots.
     slot_borrow_owners: align_hash::HashMap<Slot, Vec<Slot>>,
     /// Evaluated source transfers selected by a deferred control result. These are private
@@ -6531,7 +6326,6 @@ fn lower_fn(
             value_temp_drop_flags: Vec::new(),
             synthetic_drop_slots: Vec::new(),
             value_borrow_owners: Vec::new(),
-            write_receivers: Vec::new(),
             slot_borrow_owners: align_hash::HashMap::default(),
             slot_pending_moves: Default::default(),
             value_pending_moves: Default::default(),
@@ -6674,7 +6468,7 @@ fn lower_fn(
         || (Vec::new(), false),
         |plans| (plans.records, plans.malformed),
     );
-    let mut function = Function {
+    let function = Function {
         name: ProgramCall::from_validated(&f.name),
         params,
         param_modes: f.param_modes.clone(),
@@ -6694,7 +6488,6 @@ fn lower_fn(
         exportable: false,
         available_externally: false,
     };
-    fuse_builder_writes(&mut function, &b.ctx.write_receivers);
     (function, plans, plan_malformed)
 }
 
@@ -11324,7 +11117,6 @@ fn lower_expr_recursive(b: &mut Builder, e: &hir::Expr) -> Operand {
                 new_text_builder(b, cap)
             }
             hir::ExprKind::BuilderWrite { builder, arg, kind } => {
-                let first = b.value_tys.len();
                 lower_required_binding!(
                     b,
                     bop = lower_borrowed_owned(b, builder),
@@ -11332,16 +11124,6 @@ fn lower_expr_recursive(b: &mut Builder, e: &hir::Expr) -> Operand {
                 );
                 lower_required_binding!(b, aop = lower_expr(b, arg), Operand::Const(Const::Unit));
                 let v = b.fresh_value(Ty::Unit);
-                // A direct local read creates a new value solely for this
-                // receiver. The write returns unit and never exports it.
-                if matches!(kind, hir::BuilderWriteKind::Str | hir::BuilderWriteKind::Int)
-                    && matches!(builder.kind, hir::ExprKind::Local(_))
-                    && let Operand::Value(load) = &bop
-                    && usize::try_from(*load) == Ok(first)
-                    && b.borrow_owners(&bop).is_empty()
-                {
-                    b.ctx.write_receivers.push((v, *load));
-                }
                 let rv = match kind {
                     hir::BuilderWriteKind::Str => Rvalue::BuilderWriteStr(bop.clone(), aop.clone()),
                     hir::BuilderWriteKind::Int => Rvalue::BuilderWriteInt(bop.clone(), aop.clone()),
@@ -28703,7 +28485,6 @@ fn main() -> i32 {
                 value_temp_drop_flags: Vec::new(),
                 synthetic_drop_slots: Vec::new(),
                 value_borrow_owners: Vec::new(),
-                write_receivers: Vec::new(),
                 slot_borrow_owners: Default::default(),
                 slot_pending_moves: Default::default(),
                 value_pending_moves: Default::default(),
@@ -28877,8 +28658,6 @@ fn main() -> i32 = 0
                             | Rvalue::BuilderWriteBool(..)
                             | Rvalue::BuilderWriteChar(..)
                             | Rvalue::BuilderWriteFloat(..)
-                            | Rvalue::BuilderWritePair(..)
-                            | Rvalue::BuilderWriteStrIntStr(..)
                     )
                 ),
                 _ => unreachable!("matrix function"),
@@ -33350,18 +33129,6 @@ fn main() -> i32 = 0
             .count()
     }
 
-    const BUILDER_WRITE_SRC: &str = "pub fn build() -> i64 {\n  b := builder()\n  b.write(\"item-\")\n  b.write_int(1)\n  b.write(\"-status \")\n  res := b.to_string()\n  return res.len()\n}\n";
-
-    #[test]
-    fn builder_length_is_a_write_fusion_barrier() {
-        let p = lower("pub fn observe() -> i64 { b := builder(); b.write(\"a\"); first := b.len(); b.write_int(42); second := b.len(); b.write(\"b\"); return first + second + b.to_string().len() }\n");
-        assert_eq!(count_stmts(&p, |statement| matches!(statement, Stmt::Let(_, Rvalue::BuilderLen(_)))), 2);
-        assert_eq!(count_stmts(&p, |statement| matches!(statement, Stmt::Let(_, Rvalue::BuilderWriteStrIntStr(..)))), 0);
-        assert_eq!(count_stmts(&p, |statement| matches!(statement, Stmt::Let(_, Rvalue::BuilderWriteStr(..)))), 2);
-        let adjacent = lower(BUILDER_WRITE_SRC);
-        assert_eq!(count_stmts(&adjacent, |statement| matches!(statement, Stmt::Let(_, Rvalue::BuilderWriteStrIntStr(..)))), 1);
-    }
-
     #[test]
     fn builder_capacity_requires_an_uninterrupted_string_result() {
         let src = r#"fn join(a: str, z: str) -> string {
@@ -33382,7 +33149,6 @@ fn main() -> i32 = 0
             assert_eq!(count_stmts(&p, |s| matches!(s,
                 Stmt::Let(_, Rvalue::Bin(BinOp::Add, _, Operand::Const(Const::Int(3, _))))
             )), 1);
-            assert_eq!(count_stmts(&p, |s| matches!(s, Stmt::Let(_, Rvalue::BuilderWritePair(..)))), 1);
         }
         let two = src.replace("b := builder()", "other := builder(); b := builder()");
         for excluded in [
@@ -33400,85 +33166,5 @@ fn main() -> i32 = 0
         ] {
             assert_eq!(hinted(&lower(&excluded)), 0, "{excluded}");
         }
-    }
-
-    #[test]
-    fn builder_str_int_str_is_fused() {
-        let p = lower(BUILDER_WRITE_SRC);
-        // The `str,int,str` triple collapses to one fused write; the two component writes are gone.
-        assert_eq!(
-            count_stmts(&p, |s| matches!(
-                s,
-                Stmt::Let(_, Rvalue::BuilderWriteStrIntStr(..))
-            )),
-            1
-        );
-        assert_eq!(
-            count_stmts(&p, |s| matches!(
-                s,
-                Stmt::Let(_, Rvalue::BuilderWriteStr(..))
-            )),
-            0
-        );
-        assert_eq!(
-            count_stmts(&p, |s| matches!(
-                s,
-                Stmt::Let(_, Rvalue::BuilderWriteInt(..))
-            )),
-            0
-        );
-    }
-
-    #[test]
-    fn builder_fusion_preserves_surviving_lines_and_loads() {
-        let src = "fn show(a: str, b: str) -> string {\n  out := builder()\n  out.write(a)\n  out.write(b)\n  out.write(a)\n  out.write_int(3)\n  out.write(b)\n  return out.to_string()\n}\n";
-        let (program, _) = lower_current_plan(src);
-        let f = &program.fns[0];
-        let mut lines = Vec::new();
-        let mut loads = 0;
-        for block in &f.blocks {
-            assert_eq!(block.stmts.len(), block.stmt_lines.len());
-            for (stmt, &(line, _)) in block.stmts.iter().zip(&block.stmt_lines) {
-                match stmt {
-                    Stmt::Let(_, Rvalue::BuilderWritePair(..) | Rvalue::BuilderWriteStrIntStr(..)) => lines.push(line),
-                    Stmt::Let(_, Rvalue::Load(2)) => loads += 1,
-                    _ => {}
-                }
-            }
-        }
-        assert_eq!(lines, [4, 7]);
-        assert_eq!(loads, 3, "one receiver per batch and finish");
-    }
-
-    #[test]
-    fn builder_int_str_str_fuses_only_the_trailing_pair() {
-        // The leading integer must stay separate and precede the two batched strings.
-        let src = "pub fn build() -> i64 {\n  b := builder()\n  b.write_int(1)\n  b.write(\"-a-\")\n  b.write(\"-b-\")\n  res := b.to_string()\n  return res.len()\n}\n";
-        let p = lower(src);
-        assert_eq!(
-            count_stmts(&p, |s| matches!(
-                s,
-                Stmt::Let(_, Rvalue::BuilderWriteStrIntStr(..))
-            )),
-            0
-        );
-        assert_eq!(
-            count_stmts(&p, |s| matches!(
-                s,
-                Stmt::Let(_, Rvalue::BuilderWriteInt(..))
-            )),
-            1
-        );
-        assert_eq!(
-            count_stmts(&p, |s| matches!(
-                s,
-                Stmt::Let(_, Rvalue::BuilderWriteStr(..))
-            )),
-            0
-        );
-        assert_eq!(
-            count_stmts(&p, |s| matches!(s, Stmt::Let(_, Rvalue::BuilderWritePair(..)))),
-            1
-        );
     }
 }

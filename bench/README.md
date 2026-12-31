@@ -140,11 +140,10 @@ compiler code quality rather than the benefit of changing a data representation.
   the basic Rust control and ≈1.4× slower than the optimized control (previously ≈1.5×).** Replacing the runtime integer write
   (`write!` → itoa) halved the original gap (Gemini measured the old builder ~2.8× behind optimized).
   The residual was **per-append FFI-call overhead** (3 runtime calls/element) — measured, *not* the
-  `Vec` realloc: adding `builder(capacity)` did **not** close it (`+cap` ≈ `build`). The compiler now
-  **batch-lowers** `literal + int + literal` to one `align_rt_builder_write_str_int_str` call
-  (`fuse_builder_writes` MIR peephole), which moved generated `build` ~1.65 → ~1.30 ms at 100k
-  (≈21%, same-host before/after), within ~0.19 ms of the direct batch probe. The recorded follow-up
-  is a general builder-chain batcher for shapes beyond `str,int,str`. This is the string-accumulation
+  `Vec` realloc: adding `builder(capacity)` did **not** close it (`+cap` ≈ `build`). One call for
+  `literal + int + literal` moved generated `build` ~1.65 → ~1.30 ms at 100k. Since
+  [plan 483](../docs/impl/483-short-texts-in-the-program.md) the program writes the literals itself
+  and the batch is gone. This is the string-accumulation
   tool the `str + str`-in-a-lambda error points to.
 - **Data-parallel map (`bench/par_map/`): the persistent worker pool removed the spawn regression
   (100k went ~7× slower → same order as sequential).** The current whole-range kernel emits one

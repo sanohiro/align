@@ -8,15 +8,29 @@ ownership. Six native-observation rows and the lossy/SHA-1 rows are implemented.
 returning independently owned pointer/length results from borrowed bytes. Canonical leaf tags are unchanged. R88 adds the ordinary-path regular-reader row (plan 58). Plan 65's
 SIMD-surface consistency capability adds `BufferAppendFilled`. Unsigned integer display adds `PrintU64`, a non-retaining `u64` input with
 `void(i64)` native ABI and the same stdout/flush behavior as signed display.
-Current inventory: 543 keyed,
-563 base, 570 alloc-count, 567 par-map-probe and 574 maximum exports.
+Current inventory: 541 keyed,
+561 base, 568 alloc-count, 565 par-map-probe and 572 maximum exports.
 
 [Plan 301](301-loop-regex-validation.md) adds A140 for repeated searches.
 The trailing exclusive validation byte belongs to one generated search
 site and one immutable owned input per caller frame. No pointer is retained.
 
-[Plan 297](297-text-batching.md) adds the A77 builder append pair. Both inputs
-are borrowed and may overlap each other. Neither aliases the output buffer.
+[Plan 483](483-short-texts-in-the-program.md) removes the two batched builder writes and gives the
+others the length of the builder: they take it as their last argument and return the length after the
+write. The three appends of buffers and array builders return it too. No effect changes.
+
+| Runtime key | Exact declaration |
+| --- | --- |
+| `BuilderWrite`, `BuilderWriteJsonStr` | `i64 @SYM(ptr builder, ptr, i64, i64 at)` |
+| `BuilderWriteInt`, `BuilderWriteUint` | `i64 @SYM(ptr builder, i64, i64 at)` |
+| `BuilderWriteBool`, `BuilderWriteChar` | `i64 @SYM(ptr builder, i32, i64 at)` |
+| `BuilderWriteF32`, `JsonBuilderWriteF32` | `i64 @SYM(ptr builder, float, i64 at)` |
+| `BuilderWriteF64`, `JsonBuilderWriteF64` | `i64 @SYM(ptr builder, double, i64 at)` |
+| `BufferAppend`, `ArrayBuilderAppend` | `i64 @SYM(ptr owner, ptr, i64)` |
+| `BufferAppendFilled` | `i64 @SYM(ptr buffer, i64, i8 zeroext)` |
+
+The builder is live, and `at` is its length: a null builder is not accepted. An append to a null buffer
+or array builder does nothing and returns zero.
 
 [Plan 284](284-http2-streams.md) adds seven HTTP/2 stream operations for one
 independent Move owner. All have HostState effects and no parameter attributes.
@@ -102,7 +116,7 @@ owned JSON, exclusive filesystem publication, retained-root regular-file access,
 lifecycle, HTTP client
 raw/SSE receive streaming, asymmetric signatures, `std.log`, `core.codec`, `pkg.frame`, `pkg.kv`,
 `pkg.csv`, `pkg.ws`, `pkg.template`, named time/path wire formats, incremental SHA-256 host observation and ordinary directory operations, there
-are 543 `RuntimeKey` variants and a one-to-one native-symbol record. Relative to Am-c1, F-B added
+are 541 `RuntimeKey` variants and a one-to-one native-symbol record. Relative to Am-c1, F-B added
 `ArrayBuilderNewIn`; the four
 AEAD symbols that were previously selected from `AeadCipher × AeadDir` become
 ordinary typed keys; they may no longer bypass the registry. Twenty always-built
@@ -117,7 +131,7 @@ runtime records have no `RuntimeKey` and instead use the twenty-variant
 `align_rt_f64_text_read`, plus the four compiler-private
 `core.test` child-control rows recorded below and the package-internal checked TCP timeout row
 `align_rt_tcp_conn_set_io_timeout`. R63 replaces Request 12's two bounded-only rows with four unified JSON builder rows
-(A127–A130), including separate finite-only f32/f64 writers.
+(A127, A128 and two writers), including separate finite-only f32/f64 writers.
 The explicit `alloc-count` runtime feature may expose seven
 test/benchmark-only definitions: the allocation/free and finder counters plus
 `align_rt_requested_live_reset`, `align_rt_requested_live_bytes`, and
@@ -150,7 +164,7 @@ added six keyed rows, `core.codec` then added eight, `pkg.frame` added two, `pkg
 source-reachable unkeyed row, `pkg.csv` added one keyed row, `pkg.ws` added eleven keyed rows, and
 `pkg.template` added five keyed rows. Their runtime
 definitions and registry entries activated atomically at their respective capability boundaries: the current exact counts
-are 543 keyed records, 563 base records, and 574 records in the maximum optional-probe export table.
+are 541 keyed records, 561 base records, and 572 records in the maximum optional-probe export table.
 No new probe category was introduced. The implemented `pkg.kv` row reuses an existing ABI shape. Its two
 independently useful prerequisites first hardened the shared TCP timeout substrate and existing
 TCP-derived writers without changing a symbol, key, shape, attribute, or count.
@@ -222,8 +236,6 @@ declaration golden owns the emitted declaration and the class token together.
 | `BuilderWriteF64` | `align_rt_builder_write_f64` | `IndirectStorage` |
 | `BuilderWriteInt` | `align_rt_builder_write_int` | `IndirectStorage` |
 | `BuilderWriteJsonStr` | `align_rt_builder_write_json_str` | `IndirectStorage` |
-| `BuilderWritePair` | `align_rt_builder_write_pair` | `IndirectStorage` |
-| `BuilderWriteStrIntStr` | `align_rt_builder_write_str_int_str` | `IndirectStorage` |
 | `BuilderWriteUint` | `align_rt_builder_write_uint` | `IndirectStorage` |
 | `BytesAsStr` | `align_rt_bytes_as_str` | `IndirectStorage` |
 | `ChildFree` | `align_rt_child_free` | `HostState` |
@@ -1442,7 +1454,7 @@ one keyed base record while reusing an existing LLVM function shape:
 
 | Runtime key | Exact symbol | Existing ABI row and exact declaration |
 |---|---|---|
-| `BuilderWriteUint` | `align_rt_builder_write_uint` | A66: `void @SYM(ptr, i64)`; Rust receives `(*mut Builder, u64)`; effects record above |
+| `BuilderWriteUint` | `align_rt_builder_write_uint` | `i64 @SYM(ptr, i64, i64)` since Plan 483; Rust receives `(*mut Builder, u64, i64)`; effects record above |
 
 The implementation changed the exact counts from 293 to 294 `RuntimeKey`
 variants, 306 to 307 base records, and 314 to 315 maximum optional-probe exports.
@@ -1680,8 +1692,6 @@ from the bodies. A merged body also carries no producer string attribute.
 | A19 | `i32 @SYM(ptr, ptr)` | `align_rt_tcp_conn_local_addr`, `align_rt_tcp_listener_local_addr`, `align_rt_udp_local_addr`, `align_rt_tcp_accept`, `align_rt_unix_accept`, `align_rt_command_run`, `align_rt_io_writer_write_builder`, `align_rt_http_accept`, `align_rt_http_respond`, `align_rt_http_stream_reject`, `align_rt_fs_watcher_next`, `align_rt_shm_generation` |
 | A127 | `ptr @SYM(ptr, i32, i64, i64)` | `align_rt_json_builder_init` |
 | A128 | `i32 @SYM(ptr, ptr)` | `align_rt_json_builder_finish` |
-| A129 | `void @SYM(ptr, float)` | `align_rt_json_builder_write_f32` |
-| A130 | `void @SYM(ptr, double)` | `align_rt_json_builder_write_f64` |
 | A131 | `void @SYM(ptr, i8)` | `align_rt_command_new_session` |
 | A132 | `i32 @SYM(ptr, i32, i64, ptr)` | `align_rt_child_poll` |
 | A133 | `i64 @SYM(i32)` | `align_rt_process_signal_number` |
@@ -1733,20 +1743,16 @@ from the bodies. A merged body also carries no producer string attribute.
 | A60 | `void @SYM(i64, i64)` | `align_rt_bounds_fail`, `align_rt_len_mismatch_fail`, `align_rt_utf8_boundary_fail` |
 | A61 | `void @SYM(i64, i64, i64)` | `align_rt_range_fail` |
 | A62 | `void @SYM(ptr)` | `align_rt_http2_free`, `align_rt_arena_end`, `align_rt_tg_end`, `align_rt_free`, `align_rt_str_finder_free`, `align_rt_builder_pop_comma`, `align_rt_tcp_conn_free`, `align_rt_tcp_listener_free`, `align_rt_udp_socket_free`, `align_rt_child_free`, `align_rt_command_env_clear`, `align_rt_command_free`, `align_rt_run_output_free`, `align_rt_io_reader_free`, `align_rt_io_writer_free`, `align_rt_io_file_free`, `align_rt_buffer_free`, `align_rt_array_builder_free`, `align_rt_array_builder_free_stack`, `align_rt_array_builder_free_strings`, `align_rt_array_builder_free_strings_stack`, `align_rt_crypto_random`, `align_rt_crypto_key_free`, `align_rt_rng_seed_os`, `align_rt_cli_command_free`, `align_rt_cli_parsed_free`, `align_rt_http_request_free`, `align_rt_http_read_stream_free`, `align_rt_http_resp_free`, `align_rt_http_client_free`, `align_rt_http_server_free`, `align_rt_regex_captures_free`, `align_rt_regex_free`, `align_rt_http_ctx_free`, `align_rt_http_response_free`, `align_rt_http_stream_free`, `align_rt_builder_free`, `align_rt_builder_free_stack`, `align_rt_crypto_digest_free`, `align_rt_fs_watcher_free`, `align_rt_shm_free` |
-| A63 | `void @SYM(ptr, double)` | `align_rt_builder_write_f64` |
-| A64 | `void @SYM(ptr, float)` | `align_rt_builder_write_f32` |
-| A65 | `void @SYM(ptr, i32)` | `align_rt_builder_write_bool`, `align_rt_builder_write_char` |
-| A66 | `void @SYM(ptr, i64)` | `align_rt_print_str`, `align_rt_builder_write_int`, `align_rt_tcp_read_timeout`, `align_rt_tcp_write_timeout`, `align_rt_command_timeout`, `align_rt_free_string_array`, `align_rt_rng_seed_with`, `align_rt_http_timeout`, `align_rt_http_client_timeout`, `align_rt_http_max_response_body_bytes`, `align_rt_http_client_max_response_body_bytes`, `align_rt_http_server_max_request_body_bytes`, `align_rt_free_response_array`, `align_rt_shm_finish`, `align_rt_sort_f32`, `align_rt_sort_f64`, `align_rt_sort_i16`, `align_rt_sort_i32`, `align_rt_sort_i64`, `align_rt_sort_i8`, `align_rt_sort_str`, `align_rt_sort_u16`, `align_rt_sort_u32`, `align_rt_sort_u64`, `align_rt_sort_u8` |
+| A66 | `void @SYM(ptr, i64)` | `align_rt_print_str`, `align_rt_tcp_read_timeout`, `align_rt_tcp_write_timeout`, `align_rt_command_timeout`, `align_rt_free_string_array`, `align_rt_rng_seed_with`, `align_rt_http_timeout`, `align_rt_http_client_timeout`, `align_rt_http_max_response_body_bytes`, `align_rt_http_client_max_response_body_bytes`, `align_rt_http_server_max_request_body_bytes`, `align_rt_free_response_array`, `align_rt_shm_finish`, `align_rt_sort_f32`, `align_rt_sort_f64`, `align_rt_sort_i16`, `align_rt_sort_i32`, `align_rt_sort_i64`, `align_rt_sort_i8`, `align_rt_sort_str`, `align_rt_sort_u16`, `align_rt_sort_u32`, `align_rt_sort_u64`, `align_rt_sort_u8` |
 | A68 | `void @SYM(ptr, i64, i64, i64, ptr)` | `align_rt_gather_i64` |
 | A69 | `void @SYM(ptr, i64, i64, ptr)` | `align_rt_json_doc_at` |
 | A70 | `void @SYM(ptr, i64, ptr, i64, ptr)` | `align_rt_json_doc_get`, `align_rt_dict_lookup` |
 | A71 | `void @SYM(ptr, i64, ptr, ptr)` | `align_rt_json_doc_elems`, `align_rt_json_doc_keys` |
 | A72 | `void @SYM(ptr, ptr)` | `align_rt_buffer_bytes`, `align_rt_builder_bytes` |
-| A73 | `void @SYM(ptr, ptr, i64)` | `align_rt_builder_write`, `align_rt_builder_write_json_str`, `align_rt_command_cwd`, `align_rt_buffer_append`, `align_rt_array_builder_append`, `align_rt_cli_flag_bool`, `align_rt_http_body`, `align_rt_http_rb_body`, `align_rt_crypto_digest_update` |
+| A73 | `void @SYM(ptr, ptr, i64)` | `align_rt_command_cwd`, `align_rt_cli_flag_bool`, `align_rt_http_body`, `align_rt_http_rb_body`, `align_rt_crypto_digest_update` |
 | A74 | `void @SYM(ptr, ptr, i64, i32)` | `align_rt_json_encode_scalar_array`, `align_rt_json_encode_doc` |
 | A75 | `void @SYM(ptr, ptr, i64, i64)` | `align_rt_rng_shuffle`, `align_rt_cli_flag_i64`, `align_rt_sort_by_float`, `align_rt_sort_by_int`, `align_rt_sort_by_text` |
-| A76 | `void @SYM(ptr, ptr, i64, i64, ptr, i64)` | `align_rt_builder_write_str_int_str` |
-| A77 | `void @SYM(ptr, ptr, i64, ptr, i64)` | `align_rt_builder_write_pair`, `align_rt_command_env`, `align_rt_cli_flag_str`, `align_rt_http_header`, `align_rt_http_rb_header` |
+| A77 | `void @SYM(ptr, ptr, i64, ptr, i64)` | `align_rt_command_env`, `align_rt_cli_flag_str`, `align_rt_http_header`, `align_rt_http_rb_header` |
 | A78 | `void @SYM(ptr, ptr, i64, ptr, i64, i64)` | `align_rt_json_encode_struct_array` |
 | A79 | `void @SYM(ptr, ptr, ptr)` | `align_rt_json_encode_union` |
 | A80 | `void @SYM(ptr, ptr, ptr, i64)` | `align_rt_json_encode_object` |
@@ -1891,7 +1897,7 @@ LLVM construction and receives no runtime-feature input.
 
 Tests compare:
 
-- all 543 keys, mapped symbols, LLVM declaration types, and derived effects
+- all 541 keys, mapped symbols, LLVM declaration types, and derived effects
   against this table through the checked-in
   `crates/align_codegen_llvm/tests/golden/runtime_abi_declarations.txt`;
 - the base native symbols against default-feature `align_runtime` exports,
@@ -2184,7 +2190,7 @@ migrate together; no compatibility exports are retained.
 | --- | --- | --- |
 | BufferFilled | `ptr @align_rt_buffer_filled(i64 length, i8 value, i64 alignment, i32 pages)` | Validate alignment then page policy (plans 131/161), then length against target layout limits before allocation; OOM aborts. Return one owned handle with exactly initialized length. Zero has no payload; nonzero has one payload acquisition. |
 | BufferNew | `ptr @align_rt_buffer_new(i64 capacity, i64 alignment, i32 pages)` | Plan 131: power-of-two alignment 1..536870912, checked before size or allocation. Best-effort capacity reserve still degrades to zero; the aligned empty sentinel owns no payload. Nonempty storage and all growth retain the requested alignment; Drop uses its exact Layout or original mapping extent (plan 161). |
-| BufferAppendFilled | `void @align_rt_buffer_append_filled(ptr buffer, i64 length, i8 value)` | Row B's append member. A null handle is a no-op. Validate length against target isize, then the published length plus it, before touching the payload; an invalid or overflowing request aborts with the window unchanged, and OOM aborts. Truncate to the logical length, then one reserve plus one resize — never a growth sequence. Zero length publishes nothing. |
+| BufferAppendFilled | `i64 @align_rt_buffer_append_filled(ptr buffer, i64 length, i8 value)` | Row B's append member. Returns the new length. A null handle is a no-op. Validate length against target isize, then the published length plus it, before touching the payload; an invalid or overflowing request aborts with the window unchanged, and OOM aborts. Truncate to the logical length, then one reserve plus one resize — never a growth sequence. Zero length publishes nothing. |
 | ArrayBuilderCapacity | `noalias ptr @align_rt_array_builder_new(i64 stride, i64 capacity) {nofree nounwind}` | Fresh heap header; validated count × stride before any acquisition; initialized length zero; nonzero requested storage reserved. |
 | ArrayBuilderRegionCapacity | `noalias ptr @align_rt_array_builder_new_in(ptr arena, i64 stride, i64 align, i64 capacity) {nounwind}` | Existing arena/stride/alignment validation precedes count/layout validation and allocation. Header and initial chunk belong to the arena; length zero. |
 | ArrayBuilderStackCapacity | `ptr @align_rt_array_builder_init_stack(ptr out, i64 stride, i64 capacity)` | Existing writable 64-byte/16-aligned header precondition; same count/layout validation; heap payload with stack header. |

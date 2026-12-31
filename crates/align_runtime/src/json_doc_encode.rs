@@ -35,9 +35,7 @@ fn write_reescaped(buf: &mut BuilderBuf, mut raw: &[u8]) -> Option<()> {
         }
         // Every fragment emits at least one byte. Bound the literal scan by
         // available output, but allow a complete escape to shrink into it.
-        let window = buf.limit.map_or(raw.len(), |limit| {
-            raw.len().min(limit.saturating_sub(buf.len()))
-        });
+        let window = raw.len().min(buf.limit.saturating_sub(buf.len()));
         if window == 0 {
             buf.encode_failed = true;
             return None;

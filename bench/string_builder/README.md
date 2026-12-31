@@ -58,6 +58,9 @@ the main lever: remove the three per-row runtime calls.
 
 ### Batch lowering implemented (2026-06-29)
 
+Plan 483 (2027-01-01) removed it again. Literals are written by the program, and the runtime gets and returns the
+length in registers, so three writes are faster than one batch: 10.3 → 7.7 ns with texts, 10.3 → 5.2 with literals.
+
 The compiler now lowers the `b.write("literal"); b.write_int(x); b.write("literal")` sequence in a
 builder-reduce body to a single `align_rt_builder_write_str_int_str` call (a MIR peephole,
 `fuse_builder_writes` in `align_mir`, gated to exactly the `str,int,str` shape on one builder). Honest

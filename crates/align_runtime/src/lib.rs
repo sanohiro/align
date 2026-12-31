@@ -3143,13 +3143,18 @@ pub unsafe extern "C" fn align_rt_par_map_reduce(
 /// A growable byte buffer allocated by the same C malloc/realloc/free family as Align owned
 /// strings. This makes an owned builder freeze a pointer transfer rather than a full second
 /// allocation/copy, including on targets where Rust's global allocator is not the C allocator.
+///
+/// A program appends by itself while there is room ([`BUILDER_LAYOUT`]). It need not know a limit: `cap` is never above
+/// one. `len` is not beside `cap` or `ptr`: LLVM would load both at once, and a load of two words waits for a store of
+/// one of them, which the write before was.
+#[repr(C)]
 struct BuilderBuf {
     ptr: *mut u8,
-    len: usize,
     cap: usize,
-    /// Inclusive emitted-byte ceiling for bounded JSON encoding. `None` preserves the ordinary
-    /// builder's unbounded growth policy.
-    limit: Option<usize>,
+    /// Inclusive emitted-byte ceiling for bounded JSON encoding. [`UNBOUNDED`] preserves the ordinary
+    /// builder's growth policy.
+    limit: usize,
+    len: usize,
     /// Sticky JSON failure: a nonfinite float or exceeded limit prevents later growth;
     /// JSON finalization rejects the complete partial value.
     encode_failed: bool,
@@ -3205,13 +3210,16 @@ unsafe fn copy_whole_text(from: *const u8, to: *mut u8, len: usize) {
     }
 }
 
+/// No ceiling. A ceiling comes from an `i64` and is smaller.
+const UNBOUNDED: usize = usize::MAX;
+
 impl BuilderBuf {
     fn new(capacity: i64) -> BuilderBuf {
         let mut out = BuilderBuf {
             ptr: core::ptr::null_mut(),
             len: 0,
             cap: 0,
-            limit: None,
+            limit: UNBOUNDED,
             encode_failed: false,
             borrowed: false,
         };
@@ -3235,7 +3243,7 @@ impl BuilderBuf {
                 ptr: core::ptr::null_mut(),
                 len: 0,
                 cap: 0,
-                limit: Some(limit),
+                limit,
                 encode_failed: false,
                 borrowed: false,
             },
@@ -3243,7 +3251,7 @@ impl BuilderBuf {
                 ptr: core::ptr::null_mut(),
                 len: 0,
                 cap: 0,
-                limit: Some(0),
+                limit: 0,
                 encode_failed: true,
                 borrowed: false,
             },
@@ -3254,7 +3262,7 @@ impl BuilderBuf {
     /// buffer takes no more of them than its limit, so that its capacity keeps answering for the
     /// limit. The bytes must stay writable for as long as the buffer is.
     fn in_storage(mut self, ptr: *mut u8, storage: usize) -> BuilderBuf {
-        let cap = self.limit.map_or(storage, |limit| storage.min(limit));
+        let cap = storage.min(self.limit);
         if cap != 0 && self.ptr.is_null() && !self.encode_failed {
             self.ptr = ptr;
             self.cap = cap;
@@ -3304,7 +3312,7 @@ impl BuilderBuf {
         let Some(required) = self.len.checked_add(additional) else {
             panic_abort("builder allocation too large");
         };
-        if self.limit.is_some_and(|limit| required > limit) {
+        if required > self.limit {
             self.encode_failed = true;
             return false;
         }
@@ -3319,7 +3327,7 @@ impl BuilderBuf {
         } else {
             doubled
         };
-        let new_cap = self.limit.map_or(desired, |limit| desired.min(limit));
+        let new_cap = desired.min(self.limit);
         if self.borrowed {
             // The first allocation: what the storage of the caller holds moves into it.
             let heap = unsafe { align_rt_realloc(core::ptr::null_mut(), new_cap as i64) };
@@ -3347,18 +3355,6 @@ impl BuilderBuf {
         self.append_with_slack([bytes], 4);
     }
 
-    #[inline]
-    fn append_writes<const N: usize>(&mut self, parts: [&[u8]; N]) {
-        if self.limit.is_some() {
-            // Bounded writers commit each fitting piece before a sticky failure.
-            for part in parts {
-                self.extend_from_slice(part);
-            }
-        } else {
-            self.append_parts(parts);
-        }
-    }
-
     // All sources must stay readable through growth (Plan210). The checked sum
     // covers every copy, including when the input slices overlap one another.
     #[inline]
@@ -3382,37 +3378,38 @@ impl BuilderBuf {
         self.len = end;
     }
 
-    /// Append a text into room which is there. Says whether it did, and changes nothing if not.
-    /// The copy comes last, so that a function which ends with this jumps to that of a long text.
+    /// Append a text into room which is there, behind the `len` bytes. The new length, or `None` and nothing changed.
     #[inline(always)]
-    fn append_near(&mut self, text: &[u8]) -> bool {
-        let len = self.len;
+    fn append_near(&mut self, len: usize, text: &[u8]) -> Option<usize> {
         if text.len() > self.cap - len || self.encode_failed {
-            return false;
+            return None;
         }
-        self.len = len + text.len();
+        let end = len + text.len();
+        self.len = end;
         // SAFETY: there was room for the text after `len`, and it lies outside the builder.
         unsafe { copy_text(text.as_ptr(), self.ptr.add(len), text.len()) };
-        true
+        Some(end)
     }
 
-    /// [`Self::push_decimal`] into room which is there, without any call.
+    /// [`Self::push_decimal`] behind the `len` bytes into room which is there, without any call. As
+    /// [`Self::append_near`].
     #[inline(always)]
-    fn push_decimal_near(&mut self, negative: bool, magnitude: u64) -> bool {
-        if magnitude >= DECIMAL_WORDS_END || self.cap - self.len < DECIMAL_WORDS_ROOM || self.encode_failed {
-            return false;
+    fn push_decimal_near(&mut self, len: usize, negative: bool, magnitude: u64) -> Option<usize> {
+        if magnitude >= DECIMAL_WORDS_END || self.cap - len < DECIMAL_WORDS_ROOM || self.encode_failed {
+            return None;
         }
         let digits = decimal_digits(magnitude);
+        let end = len + digits + usize::from(negative);
+        self.len = end;
         // SAFETY: `DECIMAL_WORDS_ROOM` bytes are free after `len`. The sign takes the first,
         // and a number without one begins there instead. Every store of a word begins at
         // most nine bytes after `len` and ends within the room.
         unsafe {
-            let start = self.ptr.add(self.len);
+            let start = self.ptr.add(len);
             start.write(b'-');
             write_decimal_words(start.add(usize::from(negative)), digits, magnitude);
         }
-        self.len += digits + usize::from(negative);
-        true
+        Some(end)
     }
 
     fn push(&mut self, byte: u8) {
@@ -3443,7 +3440,7 @@ impl BuilderBuf {
     fn push_decimal(&mut self, negative: bool, magnitude: u64) {
         // With room for a sign and two words, up to sixteen digits are written as whole words
         // which the next write overlaps: no step depends on how many digits there are.
-        if self.push_decimal_near(negative, magnitude) {
+        if self.push_decimal_near(self.len, negative, magnitude).is_some() {
             return;
         }
         let digits = decimal_digits(magnitude);
@@ -3513,6 +3510,7 @@ impl Drop for BuilderBuf {
 /// desugaring. The grow buffer is heap-backed once it has outgrown any storage its header came
 /// with; finishing either copies bytes into an arena or hands an allocation of them to a
 /// separately owned `string`.
+#[repr(C)]
 pub struct Builder {
     buf: BuilderBuf,
     /// Where an arena finish places the bytes; null selects an individually owned finish.
@@ -3523,6 +3521,13 @@ pub struct Builder {
 // entry alloca; fail compilation here if a future Rust layout change outgrows that conservative
 // envelope instead of silently writing past the caller's stack storage.
 const _: () = assert!(core::mem::size_of::<Builder>() <= BUILDER_HEADER_BYTES && core::mem::align_of::<Builder>() <= 16);
+
+/// What a program knows of a live builder, as of a buffer ([`BUFFER_LAYOUT`]).
+pub const BUILDER_LAYOUT: [usize; 3] = [
+    core::mem::offset_of!(Builder, buf) + core::mem::offset_of!(BuilderBuf, ptr),
+    core::mem::offset_of!(Builder, buf) + core::mem::offset_of!(BuilderBuf, len),
+    core::mem::offset_of!(Builder, buf) + core::mem::offset_of!(BuilderBuf, cap),
+];
 
 fn initialized_builder_len(count: usize) -> i64 {
     i64::try_from(count).unwrap_or_else(|_| align_rt_alloc_size_fail())
@@ -3628,15 +3633,34 @@ pub unsafe extern "C" fn align_rt_json_builder_init(out: *mut u8, mode: i32, max
     b
 }
 
-/// Append raw bytes (a static template part or a `str` value).
+/// A write behind the `at` bytes of a builder, which returns their number after it. The program has the length in a
+/// register and gets it back in one: read from the header, it would wait for the store of the write before.
 ///
 /// # Safety
-/// `ptr`/`len` must describe a valid byte range.
+/// `b` is live and `at` its length.
+#[inline(always)]
+unsafe fn write_behind(b: *mut Builder, at: i64, write: impl FnOnce(&mut BuilderBuf)) -> i64 {
+    let buf = unsafe { &mut (*b).buf };
+    debug_assert_eq!(initialized_builder_len(buf.len), at, "the length of a builder which the program knows");
+    // No length is larger than an address, so nothing is lost.
+    buf.len = at as usize;
+    if !buf.failed_limit() {
+        write(buf);
+    }
+    buf.len as i64
+}
+
+/// Append raw bytes (a static template part or a `str` value). As all functions which write into a
+/// builder, it takes the length before and returns the length after ([`write_behind`]).
+///
+/// # Safety
+/// `b` must be a valid `Builder` pointer for the call and `at` its length. `ptr`/`len` must describe a valid byte
+/// range.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn align_rt_builder_write(b: *mut Builder, ptr: *const u8, len: i64) {
-    if b.is_null() { return; }
-    if !unsafe { (*b).buf.append_near(safe_slice(ptr, len)) } {
-        unsafe { builder_write_far(b, ptr, len) };
+pub unsafe extern "C" fn align_rt_builder_write(b: *mut Builder, ptr: *const u8, len: i64, at: i64) -> i64 {
+    match unsafe { (*b).buf.append_near(at as usize, safe_slice(ptr, len)) } {
+        Some(end) => end as i64,
+        None => unsafe { builder_write_far(b, ptr, len, at) },
     }
 }
 
@@ -3644,8 +3668,8 @@ pub unsafe extern "C" fn align_rt_builder_write(b: *mut Builder, ptr: *const u8,
 /// arguments of the function which ends in their call. So that one jumps to them, and saves no
 /// registers for a call which nearly never happens.
 #[inline(never)]
-unsafe extern "C" fn builder_write_far(b: *mut Builder, ptr: *const u8, len: i64) {
-    unsafe { (*b).buf.extend_from_slice(safe_slice(ptr, len)) };
+unsafe extern "C" fn builder_write_far(b: *mut Builder, ptr: *const u8, len: i64, at: i64) -> i64 {
+    unsafe { write_behind(b, at, |buf| buf.extend_from_slice(safe_slice(ptr, len))) }
 }
 
 /// Drop a single trailing `,` byte if the builder ends with one — the `json.encode` "omit `None`
@@ -4516,133 +4540,74 @@ fn builder_push_i64(buf: &mut BuilderBuf, v: i64) {
 /// formatter (runtime format-string parsing + trait dispatch), the builder's hot path.
 ///
 /// # Safety
-/// `b` must be a valid `Builder` pointer for the call.
+/// `b` must be a valid `Builder` pointer for the call and `at` its length.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn align_rt_builder_write_int(b: *mut Builder, v: i64) {
-    if !unsafe { (*b).buf.push_decimal_near(v < 0, v.unsigned_abs()) } {
-        unsafe { builder_write_int_far(b, v) };
+pub unsafe extern "C" fn align_rt_builder_write_int(b: *mut Builder, v: i64, at: i64) -> i64 {
+    match unsafe { (*b).buf.push_decimal_near(at as usize, v < 0, v.unsigned_abs()) } {
+        Some(end) => end as i64,
+        None => unsafe { builder_write_int_far(b, v, at) },
     }
 }
 
 /// [`align_rt_builder_write_int`] of a long number, or without room.
 #[inline(never)]
-unsafe extern "C" fn builder_write_int_far(b: *mut Builder, v: i64) {
-    builder_push_i64(unsafe { &mut (*b).buf }, v);
+unsafe extern "C" fn builder_write_int_far(b: *mut Builder, v: i64, at: i64) -> i64 {
+    unsafe { write_behind(b, at, |buf| builder_push_i64(buf, v)) }
 }
 
 /// Append an unsigned decimal integer without reinterpreting its high bit as a sign.
 ///
 /// # Safety
-/// `b` must be a valid `Builder` pointer for the call.
+/// `b` must be a valid `Builder` pointer for the call and `at` its length.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn align_rt_builder_write_uint(b: *mut Builder, v: u64) {
-    if !unsafe { (*b).buf.push_decimal_near(false, v) } {
-        unsafe { builder_write_uint_far(b, v) };
+pub unsafe extern "C" fn align_rt_builder_write_uint(b: *mut Builder, v: u64, at: i64) -> i64 {
+    match unsafe { (*b).buf.push_decimal_near(at as usize, false, v) } {
+        Some(end) => end as i64,
+        None => unsafe { builder_write_uint_far(b, v, at) },
     }
 }
 
 /// [`align_rt_builder_write_uint`] of a long number, or without room.
 #[inline(never)]
-unsafe extern "C" fn builder_write_uint_far(b: *mut Builder, v: u64) {
-    builder_push_u64(unsafe { &mut (*b).buf }, v);
-}
-
-/// Append two adjacent writes, sharing the growth check for unbounded builders.
-///
-/// # Safety
-/// The builder must be null or exclusively writable. Both ranges must stay
-/// readable across growth and cannot point into the builder storage.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn align_rt_builder_write_pair(b: *mut Builder, p1: *const u8, l1: i64, p2: *const u8, l2: i64) {
-    if b.is_null() { return; }
-    let b = unsafe { &mut *b };
-    if !b.buf.failed_limit() {
-        b.buf.append_writes([unsafe { safe_slice(p1, l1) }, unsafe { safe_slice(p2, l2) }]);
-    }
-}
-
-/// Append `prefix + decimal integer + suffix` in one runtime call. This is the batched form of the
-/// common generated pattern `b.write("..."); b.write_int(x); b.write("...")`.
-///
-/// # Safety
-/// The builder must be null or exclusively writable. Both input ranges must
-/// stay readable across growth and may not alias the builder storage.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn align_rt_builder_write_str_int_str(b: *mut Builder, p1: *const u8, l1: i64, v: i64, p2: *const u8, l2: i64) {
-    if b.is_null() { return; }
-    let b = unsafe { &mut *b };
-    if b.buf.failed_limit() {
-        return;
-    }
-    let prefix = unsafe { safe_slice(p1, l1) };
-    let suffix = unsafe { safe_slice(p2, l2) };
-    let magnitude = v.unsigned_abs();
-    // One growth covers all three pieces. A bounded writer commits each piece which fits.
-    if b.buf.limit.is_none() {
-        let number = decimal_digits(magnitude) + usize::from(v < 0);
-        let Some(total) = prefix.len().checked_add(suffix.len()).and_then(|n| n.checked_add(number))
-        else {
-            panic_abort("builder allocation too large");
-        };
-        b.buf.reserve(total);
-    }
-    b.buf.extend_from_slice(prefix);
-    b.buf.push_decimal(v < 0, magnitude);
-    b.buf.extend_from_slice(suffix);
+unsafe extern "C" fn builder_write_uint_far(b: *mut Builder, v: u64, at: i64) -> i64 {
+    unsafe { write_behind(b, at, |buf| builder_push_u64(buf, v)) }
 }
 
 /// Append `true`/`false`.
 ///
 /// # Safety
-/// `b` must be a valid `Builder` pointer for the call.
+/// `b` must be a valid `Builder` pointer for the call and `at` its length.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn align_rt_builder_write_bool(b: *mut Builder, v: i32) {
-    let b = unsafe { &mut *b };
-    if b.buf.failed_limit() {
-        return;
-    }
-    b.buf.extend_from_slice(if v != 0 { &b"true"[..] } else { &b"false"[..] });
+pub unsafe extern "C" fn align_rt_builder_write_bool(b: *mut Builder, v: i32, at: i64) -> i64 {
+    unsafe { write_behind(b, at, |buf| buf.extend_from_slice(if v != 0 { &b"true"[..] } else { &b"false"[..] })) }
 }
 
 /// Append a `char`'s UTF-8 encoding.
 ///
 /// # Safety
-/// `b` must be a valid `Builder` pointer for the call.
+/// `b` must be a valid `Builder` pointer for the call and `at` its length.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn align_rt_builder_write_char(b: *mut Builder, c: u32) {
-    let b = unsafe { &mut *b };
-    if b.buf.failed_limit() {
-        return;
-    }
+pub unsafe extern "C" fn align_rt_builder_write_char(b: *mut Builder, c: u32, at: i64) -> i64 {
     let ch = char::from_u32(c).unwrap_or('\u{FFFD}');
-    let mut tmp = [0u8; 4];
-    b.buf.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+    unsafe { write_behind(b, at, |buf| buf.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes())) }
 }
 
 /// Append an `f64`'s shortest round-trip decimal.
 ///
 /// # Safety
-/// `b` must be a valid `Builder` pointer for the call.
+/// `b` must be a valid `Builder` pointer for the call and `at` its length.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn align_rt_builder_write_f64(b: *mut Builder, x: f64) {
-    let b = unsafe { &mut *b };
-    if b.buf.failed_limit() {
-        return;
-    }
-    b.buf.push_float(x);
+pub unsafe extern "C" fn align_rt_builder_write_f64(b: *mut Builder, x: f64, at: i64) -> i64 {
+    unsafe { write_behind(b, at, |buf| buf.push_float(x)) }
 }
 
 /// Append an `f32`'s shortest round-trip decimal.
 ///
 /// # Safety
-/// `b` must be a valid `Builder` pointer for the call.
+/// `b` must be a valid `Builder` pointer for the call and `at` its length.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn align_rt_builder_write_f32(b: *mut Builder, x: f32) {
-    let b = unsafe { &mut *b };
-    if b.buf.failed_limit() {
-        return;
-    }
-    b.buf.push_float(x);
+pub unsafe extern "C" fn align_rt_builder_write_f32(b: *mut Builder, x: f32, at: i64) -> i64 {
+    unsafe { write_behind(b, at, |buf| buf.push_float(x)) }
 }
 
 #[inline]
@@ -4668,19 +4633,19 @@ fn json_push_f64(buf: &mut BuilderBuf, value: f64) {
 /// Append a finite JSON binary32 value, or mark the private builder failed.
 ///
 /// # Safety
-/// `b` is a live, uniquely borrowed initialized Builder.
+/// `b` is a live, uniquely borrowed initialized Builder and `at` its length.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn align_rt_json_builder_write_f32(b: *mut Builder, value: f32) {
-    json_push_f32(unsafe { &mut (*b).buf }, value);
+pub unsafe extern "C" fn align_rt_json_builder_write_f32(b: *mut Builder, value: f32, at: i64) -> i64 {
+    unsafe { write_behind(b, at, |buf| json_push_f32(buf, value)) }
 }
 
 /// Append a finite JSON binary64 value, or mark the private builder failed.
 ///
 /// # Safety
-/// `b` is a live, uniquely borrowed initialized Builder.
+/// `b` is a live, uniquely borrowed initialized Builder and `at` its length.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn align_rt_json_builder_write_f64(b: *mut Builder, value: f64) {
-    json_push_f64(unsafe { &mut (*b).buf }, value);
+pub unsafe extern "C" fn align_rt_json_builder_write_f64(b: *mut Builder, value: f64, at: i64) -> i64 {
+    unsafe { write_behind(b, at, |buf| json_push_f64(buf, value)) }
 }
 
 /// Append a `str` as a JSON string literal: a leading/trailing `"` with the content
@@ -4688,14 +4653,11 @@ pub unsafe extern "C" fn align_rt_json_builder_write_f64(b: *mut Builder, value:
 /// UTF-8). Backs `json.encode` for `str` fields.
 ///
 /// # Safety
-/// `ptr`/`len` must describe a valid byte range for the call.
+/// `b` must be a valid `Builder` pointer for the call and `at` its length. `ptr`/`len` must describe a valid byte
+/// range for the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn align_rt_builder_write_json_str(b: *mut Builder, ptr: *const u8, len: i64) {
-    let b = unsafe { &mut *b };
-    if b.buf.failed_limit() {
-        return;
-    }
-    write_json_string(&mut b.buf, unsafe { safe_slice(ptr, len) });
+pub unsafe extern "C" fn align_rt_builder_write_json_str(b: *mut Builder, ptr: *const u8, len: i64, at: i64) -> i64 {
+    unsafe { write_behind(b, at, |buf| write_json_string(buf, safe_slice(ptr, len))) }
 }
 
 /// Write a JSON string with its quotes. On AArch64, where NEON is in every target, the text is
@@ -13102,15 +13064,15 @@ pub unsafe extern "C" fn align_rt_buffer_put(b: *mut Buffer, width: i64) -> *mut
 
 /// `b.append(data)` — copy a raw `slice<u8>` blob onto the growable buffer, growing it. Like
 /// [`align_rt_buffer_put`] it writes behind the last byte. A null pointer or non-positive length
-/// appends nothing.
+/// appends nothing. Returns the length after it.
 ///
 /// # Safety
 /// `b` must be null or a valid [`Buffer`]; `ptr`/`len` must describe a readable byte range (or be
 /// null / `<= 0`).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn align_rt_buffer_append(b: *mut Buffer, ptr: *const u8, len: i64) {
+pub unsafe extern "C" fn align_rt_buffer_append(b: *mut Buffer, ptr: *const u8, len: i64) -> i64 {
     if b.is_null() {
-        return;
+        return 0;
     }
     let b = unsafe { &mut *b };
     if let Ok(n) = safe_len(len)
@@ -13146,20 +13108,21 @@ pub unsafe extern "C" fn align_rt_buffer_append(b: *mut Buffer, ptr: *const u8, 
             b.storage_mut().extend_from_slice(src);
         }
     }
+    initialized_builder_len(b.len())
 }
 
 /// `b.append_filled(length, value)` — append exactly `length` bytes of `value` to the published
 /// window, the append member of the `buffer.filled` / `slice<u8>.fill` bulk-write family. Like
 /// [`align_rt_buffer_append`] it writes behind the last byte. Zero length is a no-op; a negative or
 /// unrepresentable length aborts before any write, exactly as [`align_rt_buffer_filled`] does before allocating. One growth
-/// (`Vec::resize` over one reserve), never a per-byte sequence.
+/// (`Vec::resize` over one reserve), never a per-byte sequence. Returns the length after it.
 ///
 /// # Safety
 /// `b` must be null or a valid [`Buffer`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn align_rt_buffer_append_filled(b: *mut Buffer, length: i64, value: u8) {
+pub unsafe extern "C" fn align_rt_buffer_append_filled(b: *mut Buffer, length: i64, value: u8) -> i64 {
     if b.is_null() {
-        return;
+        return 0;
     }
     let b = unsafe { &mut *b };
     // Validate the request completely before touching the payload, so an invalid or overflowing
@@ -13178,6 +13141,7 @@ pub unsafe extern "C" fn align_rt_buffer_append_filled(b: *mut Buffer, length: i
         }
         data.resize(total, value);
     }
+    initialized_builder_len(total)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -20628,13 +20592,13 @@ struct RegionArrayBuilderChunk {
 ///
 /// In both modes the next element belongs `len * elem_size` bytes behind `data` while `len < cap`. `cap` counts the
 /// room of all chunks, and `data` lies as far before the last one as the full ones are long, so it is an address to
-/// count from and not one to read ([`ArrayBuilder::place`]).
+/// count from and not one to read ([`ArrayBuilder::place`]). `len` stands apart as in [`BuilderBuf`].
 #[repr(C)]
 pub struct ArrayBuilder {
     data: *mut u8,
-    len: usize,
     cap: usize,
     elem_size: usize,
+    len: usize,
     arena: *mut Arena,
     head: *mut RegionArrayBuilderChunk,
     tail: *mut RegionArrayBuilderChunk,
@@ -20925,18 +20889,25 @@ pub unsafe extern "C" fn align_rt_array_builder_push(b: *mut ArrayBuilder) -> *m
 /// `b.append(xs)` — bulk-copy `count` Copy elements (`count * elem_size` bytes) from `src` onto the
 /// builder. Heap mode remains scalar-only; region mode also accepts validated RegionPlain layouts.
 /// A null `src` or non-positive `count` appends nothing. Grows amortized.
-/// Null-safe.
+/// Null-safe. Returns the length after it.
 ///
 /// # Safety
 /// A non-null `b` must be a live, exclusively borrowed builder. An accepted source
 /// must remain readable for the call and disjoint from builder writes, including
 /// across growth. A separate allocation in the same arena is valid.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn align_rt_array_builder_append(b: *mut ArrayBuilder, src: *const u8, count: i64) {
+pub unsafe extern "C" fn align_rt_array_builder_append(b: *mut ArrayBuilder, src: *const u8, count: i64) -> i64 {
     if b.is_null() {
-        return;
+        return 0;
     }
     let b = unsafe { &mut *b };
+    unsafe { array_builder_append(b, src, count) };
+    initialized_builder_len(b.len)
+}
+
+/// [`align_rt_array_builder_append`] to a builder which there is.
+#[inline(always)]
+unsafe fn array_builder_append(b: &mut ArrayBuilder, src: *const u8, count: i64) {
     let Ok(n) = safe_len(count) else {
         return;
     };
@@ -31343,6 +31314,16 @@ mod tests {
             "align_rt_fs_reader_set_mode",
             "align_rt_fs_writer_metadata",
             "align_rt_fs_writer_set_mode",
+            "align_rt_sort_f32",
+            "align_rt_sort_f64",
+            "align_rt_sort_i16",
+            "align_rt_sort_i32",
+            "align_rt_sort_i64",
+            "align_rt_sort_i8",
+            "align_rt_sort_u16",
+            "align_rt_sort_u32",
+            "align_rt_sort_u64",
+            "align_rt_sort_u8",
         ]
         .into_iter()
         .map(str::to_string)
@@ -32542,7 +32523,7 @@ mod tests {
             }
             "builder" => {
                 let builder = align_rt_builder_new(core::ptr::null_mut(), 0);
-                unsafe { align_rt_builder_write(builder, b"x".as_ptr(), 1) };
+                unsafe { pushes_in_tests::builder_write(builder, b"x".as_ptr(), 1) };
                 assert_eq!(
                     unsafe { align_rt_io_writer_write_builder(writer, builder) },
                     expected,
@@ -32724,7 +32705,7 @@ mod tests {
             0,
         );
         let builder = align_rt_builder_new(core::ptr::null_mut(), 0);
-        unsafe { align_rt_builder_write(builder, b"built\nline".as_ptr(), 10) };
+        unsafe { pushes_in_tests::builder_write(builder, b"built\nline".as_ptr(), 10) };
         assert_eq!(unsafe { align_rt_log_line_builder(logger, 2, builder) }, 0);
         assert_eq!(unsafe { align_rt_log_line(logger, 3, b"\0\t".as_ptr(), 2) }, 0);
         // The builder is borrowed and remains independently owned by its caller.
@@ -35950,7 +35931,7 @@ mod tests {
             // The shipped, runtime-dispatched entry point.
             let got_dispatch = {
                 let mut b = builder_value(core::ptr::null_mut(), 0);
-                unsafe { align_rt_builder_write_json_str(&mut b, s.as_ptr(), s.len() as i64) };
+                unsafe { pushes_in_tests::builder_write_json_str(&mut b, s.as_ptr(), s.len() as i64) };
                 b.buf.as_slice().to_vec()
             };
             assert_eq!(got_dispatch, want, "dispatch mismatch (len {})", s.len());
@@ -37355,7 +37336,7 @@ mod tests {
                 // SAFETY: the texts are valid, the header is consumed once, and each result is freed.
                 unsafe {
                     let header = align_rt_builder_init_stack(storage.0.as_mut_ptr(), core::ptr::null_mut(), 0, 256);
-                    align_rt_builder_write(header, text.as_ptr(), size);
+                    pushes_in_tests::builder_write(header, text.as_ptr(), size);
                     for owned in [align_rt_str_clone(text.as_ptr(), size), owned_str_copy(text), align_rt_builder_into_string_stack(header)] {
                         assert_eq!((owned.len, owned.ptr.is_null()), (size, len == 0));
                         assert_eq!(safe_slice(owned.ptr, owned.len), text, "{len}");
@@ -37384,7 +37365,7 @@ mod tests {
         }
         for v in values {
             let mut b = builder_value(std::ptr::null_mut(), 0);
-            unsafe { align_rt_builder_write_int(&mut b, v) };
+            unsafe { pushes_in_tests::builder_write_int(&mut b, v) };
             assert_eq!(String::from_utf8(b.buf.as_slice().to_vec()).unwrap(), format!("{v}"), "write_int({v})");
         }
     }
@@ -37404,90 +37385,12 @@ mod tests {
         }
         for value in values {
             let mut builder = builder_value(std::ptr::null_mut(), 0);
-            unsafe { align_rt_builder_write_uint(&mut builder, value) };
+            unsafe { pushes_in_tests::builder_write_uint(&mut builder, value) };
             assert_eq!(
                 String::from_utf8(builder.buf.as_slice().to_vec()).unwrap(),
                 format!("{value}"),
                 "write_uint({value})"
             );
-        }
-    }
-
-    #[test]
-    fn builder_write_pair_preserves_each_bounded_prefix() {
-        let input = b"abcd\0ef";
-        for (left, right) in [(0, 0), (0, 5), (5, 0), (6, 5)] {
-            let append = |b: &mut Builder| unsafe {
-                align_rt_builder_write_pair(b, input.as_ptr(), left, input[2..].as_ptr(), right);
-            };
-            let mut fresh = builder_value(core::ptr::null_mut(), 0);
-            append(&mut fresh);
-            let a = &input[..usize::try_from(left).unwrap()];
-            let z = &input[2..][..usize::try_from(right).unwrap()];
-            assert_eq!(fresh.buf.as_slice(), [a, z].concat());
-            let total = a.len() + z.len();
-            assert_eq!(fresh.buf.cap, if total == 0 { 0 } else { total.max(32) });
-            for limit in 0..=initialized_builder_len(a.len() + z.len()) + 1 {
-                let mut pair = bounded_builder_value(limit);
-                let mut separate = bounded_builder_value(limit);
-                for _ in 0..2 {
-                    append(&mut pair);
-                    separate.buf.extend_from_slice(a);
-                    separate.buf.extend_from_slice(z);
-                    assert_eq!(pair.buf.failed_limit(), separate.buf.failed_limit());
-                    assert_eq!(pair.buf.as_slice(), separate.buf.as_slice());
-                    assert_eq!(pair.buf.cap, separate.buf.cap);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn builder_write_str_int_str_matches_three_writes() {
-        for v in [0i64, 7, -1, 42, -123, 999, -999, i64::MAX, i64::MIN] {
-            let mut batched = builder_value(std::ptr::null_mut(), 0);
-            unsafe {
-                align_rt_builder_write_str_int_str(&mut batched, b"item-".as_ptr(), 5, v, b"-status ".as_ptr(), 8);
-            }
-
-            let mut separate = builder_value(std::ptr::null_mut(), 0);
-            unsafe {
-                align_rt_builder_write(&mut separate, b"item-".as_ptr(), 5);
-                align_rt_builder_write_int(&mut separate, v);
-                align_rt_builder_write(&mut separate, b"-status ".as_ptr(), 8);
-            }
-
-            assert_eq!(batched.buf.as_slice(), separate.buf.as_slice(), "batched writes match separate writes for {v}");
-        }
-    }
-
-    #[test]
-    fn builder_write_str_int_str_reserves_whole_append() {
-        // Prefix and suffix can be overlapping slices of the same input.
-        let text = b"item-code.wav";
-        let append = |b: &mut Builder, value| unsafe {
-            align_rt_builder_write_str_int_str(b, text.as_ptr(), 9, value, text[5..].as_ptr(), 8);
-        };
-        for value in [0, 999, -999, 1000, -1000, i64::MIN, i64::MAX] {
-            let expected = format!("item-code{value}code.wav");
-            let mut fresh = builder_value(core::ptr::null_mut(), 0);
-            append(&mut fresh, value);
-            assert_eq!(fresh.buf.as_slice(), expected.as_bytes());
-            assert_eq!(fresh.buf.cap, expected.len().max(32));
-            append(&mut fresh, value);
-            assert_eq!(fresh.buf.as_slice(), expected.repeat(2).as_bytes());
-
-            for limit in 0..=initialized_builder_len(expected.len()) + 1 {
-                let mut bounded = bounded_builder_value(limit);
-                let mut separate = bounded_builder_value(limit);
-                append(&mut bounded, value);
-                separate.buf.extend_from_slice(&text[..9]);
-                builder_push_i64(&mut separate.buf, value);
-                separate.buf.extend_from_slice(&text[5..]);
-                assert_eq!(bounded.buf.failed_limit(), separate.buf.failed_limit());
-                assert_eq!(bounded.buf.as_slice(), separate.buf.as_slice());
-                assert_eq!(bounded.buf.cap, separate.buf.cap);
-            }
         }
     }
 
@@ -37499,7 +37402,7 @@ mod tests {
         let arena = align_rt_arena_begin();
         let b = unsafe { align_rt_builder_init_stack(storage.0.as_mut_ptr(), arena, 8, 0) };
         assert_eq!(b.cast::<u8>(), storage.0.as_mut_ptr());
-        unsafe { align_rt_builder_write(b, b"arena".as_ptr(), 5) };
+        unsafe { pushes_in_tests::builder_write(b, b"arena".as_ptr(), 5) };
         let grow_ptr = unsafe { (*b).buf.as_ptr() };
         let view = unsafe { align_rt_builder_finish_stack(b) };
         assert_eq!(unsafe { safe_slice(view.ptr, view.len) }, b"arena");
@@ -37509,7 +37412,7 @@ mod tests {
         // The same storage can be initialized again after consumption. Owned finish transfers a
         // fresh allocation to the result, which remains valid after the header value is gone.
         let b = unsafe { align_rt_builder_init_stack(storage.0.as_mut_ptr(), core::ptr::null_mut(), 0, 0) };
-        unsafe { align_rt_builder_write(b, b"owned".as_ptr(), 5) };
+        unsafe { pushes_in_tests::builder_write(b, b"owned".as_ptr(), 5) };
         let grow_ptr = unsafe { (*b).buf.as_ptr() };
         let owned = unsafe { align_rt_builder_into_string_stack(b) };
         assert_eq!(owned.ptr, grow_ptr, "owned stack-header freeze must transfer the grow buffer");
@@ -37518,7 +37421,7 @@ mod tests {
 
         // An unfinished value drops its Vec payload without trying to free the caller's bytes.
         let b = unsafe { align_rt_builder_init_stack(storage.0.as_mut_ptr(), core::ptr::null_mut(), 0, 0) };
-        unsafe { align_rt_builder_write(b, b"drop me".as_ptr(), 7) };
+        unsafe { pushes_in_tests::builder_write(b, b"drop me".as_ptr(), 7) };
         unsafe { align_rt_builder_free_stack(b) };
     }
 
@@ -37529,7 +37432,7 @@ mod tests {
             let b = unsafe {
                 align_rt_json_builder_init(storage.0.as_mut_ptr(), 1, i64::from(max_bytes), 0)
             };
-            unsafe { align_rt_builder_write(b, b"{}".as_ptr(), 2) };
+            unsafe { pushes_in_tests::builder_write(b, b"{}".as_ptr(), 2) };
             let observed_cap = unsafe { (*b).buf.cap };
             assert!(observed_cap <= usize::from(max_bytes), "cap {max_bytes} allocated {observed_cap}");
 
@@ -37549,7 +37452,7 @@ mod tests {
 
         let mut storage = StackHeader([0; 64]);
         let b = unsafe { align_rt_json_builder_init(storage.0.as_mut_ptr(), 1, -1, 0) };
-        unsafe { align_rt_builder_write(b, b"{}".as_ptr(), 2) };
+        unsafe { pushes_in_tests::builder_write(b, b"{}".as_ptr(), 2) };
         assert_eq!(unsafe { (*b).buf.cap }, 0);
         let mut out = AlignStr { ptr: core::ptr::null(), len: -1 };
         assert_eq!(unsafe { align_rt_json_builder_finish(b, &mut out) }, AL_INVALID);
@@ -37578,7 +37481,7 @@ mod tests {
 
         let mut storage = StackHeader([0; 64]);
         let b = unsafe { align_rt_json_builder_init(storage.0.as_mut_ptr(), 1, 8, 0) };
-        unsafe { align_rt_builder_write(b, b"{}".as_ptr(), 2) };
+        unsafe { pushes_in_tests::builder_write(b, b"{}".as_ptr(), 2) };
         assert_eq!(
             unsafe { align_rt_json_builder_finish(b, core::ptr::null_mut()) },
             AL_INVALID
@@ -37610,66 +37513,43 @@ mod tests {
             (
                 "raw",
                 b"raw".to_vec(),
-                Box::new(|b| unsafe { align_rt_builder_write(b, b"raw".as_ptr(), 3) }),
+                Box::new(|b| unsafe { pushes_in_tests::builder_write(b, b"raw".as_ptr(), 3) }),
             ),
             (
                 "int",
                 b"-42".to_vec(),
-                Box::new(|b| unsafe { align_rt_builder_write_int(b, -42) }),
+                Box::new(|b| unsafe { pushes_in_tests::builder_write_int(b, -42) }),
             ),
             (
                 "wide-int",
                 b"-9223372036854775808".to_vec(),
-                Box::new(|b| unsafe { align_rt_builder_write_int(b, i64::MIN) }),
+                Box::new(|b| unsafe { pushes_in_tests::builder_write_int(b, i64::MIN) }),
             ),
             (
                 "wide-uint",
                 b"18446744073709551615".to_vec(),
-                Box::new(|b| unsafe { align_rt_builder_write_uint(b, u64::MAX) }),
+                Box::new(|b| unsafe { pushes_in_tests::builder_write_uint(b, u64::MAX) }),
             ),
             (
                 "bool",
                 b"true".to_vec(),
-                Box::new(|b| unsafe { align_rt_builder_write_bool(b, 1) }),
+                Box::new(|b| unsafe { pushes_in_tests::builder_write_bool(b, 1) }),
             ),
             (
                 "char",
                 "日".as_bytes().to_vec(),
-                Box::new(|b| unsafe { align_rt_builder_write_char(b, u32::from('日')) }),
+                Box::new(|b| unsafe { pushes_in_tests::builder_write_char(b, u32::from('日')) }),
             ),
             (
                 "float",
                 b"1.5".to_vec(),
-                Box::new(|b| unsafe { align_rt_builder_write_f64(b, 1.5) }),
+                Box::new(|b| unsafe { pushes_in_tests::builder_write_f64(b, 1.5) }),
             ),
             (
                 "json-str",
                 b"\"a\\n\"".to_vec(),
                 Box::new(|b| unsafe {
-                    align_rt_builder_write_json_str(b, b"a\n".as_ptr(), 2)
-                }),
-            ),
-            (
-                "batched",
-                b"x7y".to_vec(),
-                Box::new(|b| unsafe {
-                    align_rt_builder_write_str_int_str(
-                        b,
-                        b"x".as_ptr(),
-                        1,
-                        7,
-                        b"y".as_ptr(),
-                        1,
-                    )
-                }),
-            ),
-            (
-                "wide-batched",
-                b"x-9223372036854775808y".to_vec(),
-                Box::new(|b| unsafe {
-                    align_rt_builder_write_str_int_str(
-                        b, b"x".as_ptr(), 1, i64::MIN, b"y".as_ptr(), 1,
-                    )
+                    pushes_in_tests::builder_write_json_str(b, b"a\n".as_ptr(), 2)
                 }),
             ),
         ];
@@ -37702,7 +37582,7 @@ mod tests {
                     let b = unsafe {
                         align_rt_json_builder_init(storage.0.as_mut_ptr(), 1, max, 0)
                     };
-                    unsafe { align_rt_builder_write(b, b"{}".as_ptr(), 2) };
+                    unsafe { pushes_in_tests::builder_write(b, b"{}".as_ptr(), 2) };
                     let mut out = AlignStr {
                         ptr: core::ptr::null(),
                         len: 0,
@@ -37733,8 +37613,8 @@ mod tests {
             let b = align_rt_builder_new(core::ptr::null_mut(), capacity);
             // Split the writes so capacity 0/1 necessarily exercise geometric realloc growth.
             unsafe {
-                align_rt_builder_write(b, payload[..17].as_ptr(), 17);
-                align_rt_builder_write(b, payload[17..].as_ptr(), (payload.len() - 17) as i64);
+                pushes_in_tests::builder_write(b, payload[..17].as_ptr(), 17);
+                pushes_in_tests::builder_write(b, payload[17..].as_ptr(), (payload.len() - 17) as i64);
             }
             let grow_ptr = unsafe { (*b).buf.as_ptr() };
             let owned = unsafe { align_rt_builder_into_string(b) };
@@ -39442,7 +39322,7 @@ mod tests {
                     };
                     let text = b"must-abort";
                     unsafe {
-                        align_rt_builder_write_json_str(
+                        pushes_in_tests::builder_write_json_str(
                             &mut builder,
                             text.as_ptr(),
                             text.len() as i64,
@@ -46939,7 +46819,7 @@ mod tests {
             let b = black_box(align_rt_builder_new(core::ptr::null_mut(), 0));
             let byte = b'x';
             for _ in 0..n {
-                unsafe { align_rt_builder_write(b, &byte, 1) };
+                unsafe { pushes_in_tests::builder_write(b, &byte, 1) };
             }
             let out = unsafe { align_rt_builder_into_string(b) };
             let len = out.len;
@@ -46953,7 +46833,7 @@ mod tests {
             let ptr = black_box(&mut b as *mut Builder);
             let byte = b'x';
             for _ in 0..n {
-                unsafe { align_rt_builder_write(ptr, &byte, 1) };
+                unsafe { pushes_in_tests::builder_write(ptr, &byte, 1) };
             }
             let out = unsafe { builder_into_string_value(b) };
             let len = out.len;
@@ -59010,7 +58890,7 @@ mod r63_tests {
         assert!(unsafe { align_rt_json_builder_init(overflowing, 0, 0, 0) }.is_null());
         for mode in [0, 1] {
             let b = unsafe { align_rt_json_builder_init(header.0.as_mut_ptr(), mode, if mode == 0 { 0 } else { 64 }, 0) };
-            unsafe { align_rt_builder_write(b, b"{}".as_ptr(), 2) };
+            unsafe { pushes_in_tests::builder_write(b, b"{}".as_ptr(), 2) };
             let grow = unsafe { (*b).buf.ptr };
             // Builder padding and the inactive Option payload need not be initialized.
             // Compare every defined field without reading its raw object representation.
@@ -59059,7 +58939,7 @@ mod r63_tests {
         let mut header = Header([0; 64]);
         align_rt_requested_live_reset();
         let b = unsafe { align_rt_json_builder_init(header.0.as_mut_ptr(), 0, 0, 0) };
-        unsafe { align_rt_builder_write(b, b"{}".as_ptr(), 2) };
+        unsafe { pushes_in_tests::builder_write(b, b"{}".as_ptr(), 2) };
         let mut out = AlignStr { ptr: core::ptr::null(), len: 0 };
         assert_eq!(unsafe { align_rt_json_builder_finish(b, &mut out) }, 0);
         assert!(align_rt_requested_live_bytes() > 0, "omitting receiving-owner cleanup must be observable");

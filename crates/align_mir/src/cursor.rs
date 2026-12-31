@@ -1,9 +1,10 @@
-//! Loops which only extend a buffer or an array builder, and so may keep its address, length and room in registers.
+//! Loops which only extend a buffer or a builder, and so may keep its address, length and room in registers.
 //!
 //! The plan is derived from the actual MIR, like that of [`crate::byte_storage`], and changes nothing in it. A loop
-//! qualifies for an owner if its body names the slot for a put, a push or a read of the handle alone. Then the handle is
-//! live where the loop is entered, and only a put or push which grows the owner moves the address or the room: no other
-//! name of it is valid while the loop may write it. A statement which this module does not know keeps the plain form.
+//! qualifies for an owner if its body names the slot for a write behind the last byte or a read of the handle alone.
+//! Then the handle is live where the loop is entered, and only those writes move the address, the length or the room: no
+//! other name of it is valid while the loop may write it. After a write which the runtime does, the length is what it
+//! returned, and the others are loaded again. A statement which this module does not know keeps the plain form.
 use crate::loop_facts::{Cfg, direct_statement_slots, discover_loops};
 use crate::{BlockId, Function, Operand, Rvalue, Slot, Stmt, ValueId};
 use align_sema::Ty;
@@ -27,30 +28,52 @@ impl CursorPlan {
         &self.cursors
     }
 
-    /// The cursor of the put or push which defines `value`.
+    /// The cursor of the write which defines `value`.
     pub fn cursor(&self, value: ValueId) -> Option<usize> {
         self.writes.get(&value).copied()
     }
 }
 
-/// The handle which a put or push extends, and what it writes.
-fn write(rvalue: &Rvalue) -> Option<(&Operand, &Operand)> {
+/// A literal which a program writes into a builder by itself takes no more bytes than this.
+pub const SHORT_TEXT: usize = 32;
+
+/// The owner which a statement writes behind the last byte of, and whether the program does so by itself while there
+/// is room. `short` says it of a text.
+fn write(rvalue: &Rvalue, short: impl Fn(&Operand) -> bool) -> Option<(&Operand, bool)> {
     match rvalue {
-        Rvalue::BufferPut { buffer: owner, value, .. }
-        | Rvalue::ArrayBuilderPush { builder: owner, value, .. }
-        | Rvalue::ArrayBuilderPushStr { builder: owner, value } => Some((owner, value)),
+        Rvalue::BufferPut { buffer: owner, .. }
+        | Rvalue::ArrayBuilderPush { builder: owner, .. }
+        | Rvalue::ArrayBuilderPushStr { builder: owner, .. }
+        | Rvalue::BuilderWriteChar(owner, _) => Some((owner, true)),
+        Rvalue::BuilderWriteStr(owner, text) => Some((owner, short(text))),
+        Rvalue::BufferAppend { buffer: owner, .. }
+        | Rvalue::BufferAppendFilled { buffer: owner, .. }
+        | Rvalue::ArrayBuilderAppend { builder: owner, .. }
+        | Rvalue::BuilderWriteInt(owner, _)
+        | Rvalue::BuilderWriteBool(owner, _)
+        | Rvalue::BuilderWriteFloat(owner, _) => Some((owner, false)),
         _ => None,
     }
 }
 
 fn is_owner(ty: Ty) -> bool {
-    ty == Ty::Buffer || ty.array_builder_element().is_some()
+    matches!(ty, Ty::Buffer | Ty::Builder) || ty.array_builder_element().is_some()
 }
 
 pub fn plan(f: &Function) -> CursorPlan {
     let mut plan = CursorPlan::default();
-    let statements = || f.blocks.iter().flat_map(|block| &block.stmts);
-    if !statements().any(|stmt| matches!(stmt, Stmt::Let(_, rvalue) if write(rvalue).is_some())) {
+    let rvalues = || {
+        f.blocks.iter().flat_map(|block| &block.stmts).filter_map(|stmt| match stmt {
+            Stmt::Let(value, rvalue) => Some((*value, rvalue)),
+            _ => None,
+        })
+    };
+    let texts: BTreeSet<_> = rvalues()
+        .filter(|(_, rvalue)| matches!(rvalue, Rvalue::StrLit(text) if text.len() <= SHORT_TEXT))
+        .map(|(value, _)| value)
+        .collect();
+    let write = |rvalue| write(rvalue, |text| matches!(text, Operand::Value(value) if texts.contains(value)));
+    if !rvalues().any(|(_, rvalue)| matches!(write(rvalue), Some((_, true)))) {
         return plan;
     }
     let Some(cfg) = Cfg::build(f) else { return plan };
@@ -61,7 +84,7 @@ pub fn plan(f: &Function) -> CursorPlan {
         // The handles which the body defines, with the slot of a loaded one. Another one belongs to another owner:
         // to take it out of a slot the statement would have to name the slot.
         let mut handles = BTreeMap::new();
-        let mut writes: BTreeMap<Slot, Vec<ValueId>> = BTreeMap::new();
+        let mut writes: BTreeMap<Slot, Vec<(ValueId, bool)>> = BTreeMap::new();
         let body = || shape.body.iter().filter_map(|&block| f.blocks.get(block as usize));
         for stmt in body().flat_map(|block| &block.stmts) {
             if let Stmt::Let(value, rvalue) = stmt
@@ -99,17 +122,23 @@ pub fn plan(f: &Function) -> CursorPlan {
                         | Rvalue::BufferBytes(_)
                         | Rvalue::BufferCapacity(_)
                         | Rvalue::ArrayBuilderLen(_)
-                        | Rvalue::ArrayBuilderRead { .. },
+                        | Rvalue::ArrayBuilderRead { .. }
+                        | Rvalue::BuilderLen(_)
+                        | Rvalue::BuilderBytes(_),
                     ) => {}
-                    Stmt::Let(value, rvalue) if let Some((owner, written)) = write(rvalue) => {
-                        refuse(written);
+                    Stmt::Let(value, rvalue) if let Some((owner, by_itself)) = write(rvalue) => {
+                        stmt.visit_operands(|operand| {
+                            if !std::ptr::eq(operand, owner) {
+                                refuse(operand);
+                            }
+                        });
                         match owner {
                             Operand::Value(handle) if let Some(Some(slot)) = handles.get(handle) => {
                                 // Taken by the loop around this one.
                                 if plan.writes.contains_key(value) {
                                     named.push(*slot);
                                 } else {
-                                    writes.entry(*slot).or_default().push(*value);
+                                    writes.entry(*slot).or_default().push((*value, by_itself));
                                 }
                             }
                             _ => refuse(owner),
@@ -136,10 +165,13 @@ pub fn plan(f: &Function) -> CursorPlan {
             continue;
         }
         for (slot, values) in writes {
-            if refused.contains(&slot) || !f.slots.get(slot as usize).is_some_and(|ty| is_owner(*ty)) {
+            if refused.contains(&slot)
+                || !f.slots.get(slot as usize).is_some_and(|ty| is_owner(*ty))
+                || !values.iter().any(|(_, by_itself)| *by_itself)
+            {
                 continue;
             }
-            plan.writes.extend(values.into_iter().map(|value| (value, plan.cursors.len())));
+            plan.writes.extend(values.into_iter().map(|(value, _)| (value, plan.cursors.len())));
             plan.cursors.push(Cursor { slot, entries: entries.clone() });
         }
     }
@@ -177,8 +209,6 @@ fn named_slots(stmt: &Stmt) -> Option<Vec<Slot>> {
         | Rvalue::BuilderWriteBool(_, _)
         | Rvalue::BuilderWriteChar(_, _)
         | Rvalue::BuilderWriteFloat(_, _)
-        | Rvalue::BuilderWritePair(_, _, _)
-        | Rvalue::BuilderWriteStrIntStr(_, _, _, _)
         | Rvalue::BuilderLen(_)
         | Rvalue::BuilderBytes(_)
         | Rvalue::BuilderToString(_)

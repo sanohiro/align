@@ -522,6 +522,58 @@ case(BUILD, 'chars', 's:text', """{
   t := b.to_string()
   return t.len()
 }""", None, "let mut b = String::new(); for _ in 0..s.len() { b.push('x') } b.len() as i64", sizes=(100, 4000))
+case(BUILD, 'chars_of', 's:text', """{
+  c := s.bytes()
+  mut b := builder()
+  mut i := 0
+  loop {
+    if i >= c.len() { break }
+    b.write_char(c[i] as char)
+    i = i + 1
+  }
+  t := b.to_string()
+  return t.len()
+}""", None, "let mut b = String::new(); for c in s.bytes() { b.push(c as char) } b.len() as i64", sizes=(100, 4000))
+case(BUILD, 'escape', 's:text', """{
+  c := s.bytes()
+  mut b := builder()
+  mut i := 0
+  loop {
+    if i >= c.len() { break }
+    if c[i] == 111 { b.write("&#1;") } else { b.write_char(c[i] as char) }
+    i = i + 1
+  }
+  t := b.to_string()
+  return t.len()
+}""", None, "let mut b = String::new(); for c in s.bytes() { if c == 111 { b.push_str(\"&#1;\") } else { b.push(c as char) } } b.len() as i64", sizes=(100, 4000))
+case(BUILD, 'slices', 's:text', """{
+  mut b := builder()
+  mut i := 0
+  loop {
+    if i + 2 > s.len() { break }
+    b.write(s[i..i + 2])
+    i = i + 2
+  }
+  t := b.to_string()
+  return t.len()
+}""", None, "let mut b = String::new(); let mut i = 0; while i + 2 <= s.len() { b.push_str(&s[i..i + 2]); i += 2 } b.len() as i64", sizes=(100, 4000))
+case(BUILD, 'fields', 'xs:i64 ws:str', """{
+  if ws.len() != xs.len() { return 0 }
+  mut b := builder()
+  mut i := 0
+  loop {
+    if i >= xs.len() { break }
+    if i > 0 { b.write(",") }
+    b.write("{\\"id\\":")
+    b.write_int(xs[i])
+    b.write(",\\"on\\":")
+    if xs[i] > 0 { b.write("true") } else { b.write("false") }
+    b.write("}")
+    i = i + 1
+  }
+  t := b.to_string()
+  return t.len()
+}""", None, 'use std::fmt::Write; let mut b = String::new(); for i in 0..xs.len() { if i > 0 { b.push(\',\') } b.push_str("{\\"id\\":"); write!(b, "{}", xs[i]).unwrap(); b.push_str(",\\"on\\":"); b.push_str(if xs[i] > 0 { "true" } else { "false" }); b.push(\'}\') } b.len() as i64')
 
 # ---- Buffers and array builders --------------------------------------------------------------------
 

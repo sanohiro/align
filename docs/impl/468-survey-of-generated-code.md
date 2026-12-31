@@ -110,7 +110,7 @@ favor. "Measured" is a ceiling of 2026-12-31. After each trial the row gets its 
 | 4 | [Sorting](#4-sorting) | 3 to 8, texts 2 | **Whole numbers done, [plan 474](474-integers-sorted-by-the-runtime.md):** as Rust or up to 5 times faster, nearly ordered input up to 5 times faster than before. **Texts done, [plan 476](476-texts-sorted-by-the-runtime.md):** 1,000 words 366 to 39 cycles each, a quarter of Rust. **Floats and keys done, [plan 478](478-elements-sorted-by-keys.md):** 1,000 records by a number 80 to 17 cycles each, half of Rust; `f64` 94 to 27. Comparators keep their promised calls, 1.3 to 6 times Rust | | |
 | 5 | [Checked reads in nests of loops](#5-checked-reads-in-nests-of-loops) | 2.2 to 2.6 | As C | Large; ranges of indices | align-media 22 % of finishing |
 | 6 | [Records into an `array_builder`](#6-records-into-an-array_builder) | 3.7 | **Done, [plan 470](470-pushes-in-the-program.md), with texts, conditional pushes and arenas:** 0.7 to 1.0; machine code of align-llm +0.8 % | | |
-| 7 | [`write_char` in the program](#7-write_char-in-the-program) | 5.0 | 3 times faster | Small, after 1 | text writers |
+| 7 | [`write_char` in the program](#7-write_char-in-the-program) | 5.0 | **Done, [plan 483](483-short-texts-in-the-program.md), with literals of up to 32 bytes:** characters 7.5 to 1.3 cycles, rows of names and numbers 52 to 22; machine code of align-llm +2.7 % | | |
 | 8 | [`load` and `store` of vectors without a check](#8-load-and-store-of-vectors-without-a-check) | 1.5 to 2.4 | As intrinsics in C | Small after 2 | |
 | 9 | [Records and columns through `where`](#9-records-and-columns-through-where) | 1.9 to 2.9 | **Reductions done, [plan 477](477-where-before-other-stages.md):** two `where` over a `soa` 2.6 to 0.9 cycles; `max` and `min` behind a `where` 4 to 0.2 and 0.4, a tenth of C. `to_array` is left | Medium | |
 | 10 | [Short texts](#10-short-texts) | `contains` 2.1, `trim` 1.6, `<` 1.3, `starts_with` 1.3 | **`<` and `trim` done, [plan 479](479-first-bytes-and-ends-of-texts.md):** a third of Rust. `contains` with two bytes is left | Medium | `trim` is 25 % of `--index` before plan 459 |
@@ -127,7 +127,7 @@ Looked at again after plan 479. The next ones, with what the measurement and the
 | ---: | --- | --- | --- |
 | 1, done | [`sort_by` which compares one key](#17-sort_by-which-compares-one-key) | 6.2 with 100,000 | As `sort_by_key`: 99 to 13 cycles |
 | 2, done | [Narrow counters](#18-narrow-counters) | 3.3 to 3.9, `count` as C | `count` and `sum` of bytes 5 to 10 times faster |
-| 3 | [7](#7-write_char-in-the-program) | 5.0 | As Rust |
+| 3, done | [7](#7-write_char-in-the-program) | 5.0 | As Rust |
 | 4 | [9](#9-records-and-columns-through-where), `to_array` | 3.3 | As C |
 | 5 | [10](#10-short-texts), `contains` | 1.8 to 3.2 | Half |
 | 6 | [5](#5-checked-reads-in-nests-of-loops) | 1.8 to 2.6 | As C |
@@ -194,7 +194,7 @@ A push of a scalar is in the program, one of a record is a call with a copy.
 
 ### 7. `write_char` in the program
 
-The same as 1 for a builder. An ASCII character is one byte.
+The same as 1 for a builder. An ASCII character is one byte. [Plan 483](483-short-texts-in-the-program.md) does this, for literals too.
 
 ### 8. `load` and `store` of vectors without a check
 

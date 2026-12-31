@@ -34,7 +34,13 @@ enum RuntimeAbiShape {
     HttpTlsClient,
     CompressDictionary,
     CompressStream,
+    BufferAppend,
     BufferAppendFilled,
+    BuilderWriteText,
+    BuilderWriteI32,
+    BuilderWriteI64,
+    BuilderWriteF32,
+    BuilderWriteF64,
     BufferNew,
     BufferFilled,
     BufferTryFilled,
@@ -104,9 +110,6 @@ enum RuntimeAbiShape {
     A60,
     A61,
     A62,
-    A63,
-    A64,
-    A65,
     A66,
     A68,
     A69,
@@ -116,7 +119,6 @@ enum RuntimeAbiShape {
     A73,
     A74,
     A75,
-    A76,
     A77,
     A78,
     A79,
@@ -169,8 +171,6 @@ enum RuntimeAbiShape {
     A126,
     A127,
     A128,
-    A129,
-    A130,
     A131,
     A132,
     A133,
@@ -407,8 +407,6 @@ fn runtime_effects(id: RuntimeAbiId) -> RuntimeEffects {
         RuntimeAbiId::Keyed(RuntimeKey::BuilderWriteF64) => RuntimeEffects { class: EffectClass::IndirectStorage, argmem: ArgMem::Unstated, params: &[], escapes: &[0], releases: Release::None, returns_fresh: false, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::BuilderWriteInt) => RuntimeEffects { class: EffectClass::IndirectStorage, argmem: ArgMem::Unstated, params: &[], escapes: &[0], releases: Release::None, returns_fresh: false, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::BuilderWriteJsonStr) => RuntimeEffects { class: EffectClass::IndirectStorage, argmem: ArgMem::Unstated, params: &[], escapes: &[0, 1], releases: Release::None, returns_fresh: false, diverges: false },
-        RuntimeAbiId::Keyed(RuntimeKey::BuilderWritePair) => RuntimeEffects { class: EffectClass::IndirectStorage, argmem: ArgMem::Unstated, params: &[], escapes: &[0, 1, 3], releases: Release::None, returns_fresh: false, diverges: false },
-        RuntimeAbiId::Keyed(RuntimeKey::BuilderWriteStrIntStr) => RuntimeEffects { class: EffectClass::IndirectStorage, argmem: ArgMem::Unstated, params: &[], escapes: &[0, 1, 4], releases: Release::None, returns_fresh: false, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::BuilderWriteUint) => RuntimeEffects { class: EffectClass::IndirectStorage, argmem: ArgMem::Unstated, params: &[], escapes: &[0], releases: Release::None, returns_fresh: false, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::BytesAsStr) => RuntimeEffects { class: EffectClass::IndirectStorage, argmem: ArgMem::Unstated, params: &[], escapes: &[0, 2], releases: Release::None, returns_fresh: false, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::ChildFree) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0], releases: Release::HandleOnly, returns_fresh: false, diverges: false },
@@ -1207,7 +1205,7 @@ pub(super) fn runtime_abi(key: RuntimeKey) -> RuntimeAbi {
         RuntimeKey::ArrayBuilderAppend => RuntimeAbi {
             key,
             symbol: "align_rt_array_builder_append",
-            shape: RuntimeAbiShape::A73,
+            shape: RuntimeAbiShape::BufferAppend,
         },
         RuntimeKey::ArrayBuilderBuild => RuntimeAbi {
             key,
@@ -1297,7 +1295,7 @@ pub(super) fn runtime_abi(key: RuntimeKey) -> RuntimeAbi {
         RuntimeKey::BufferAppend => RuntimeAbi {
             key,
             symbol: "align_rt_buffer_append",
-            shape: RuntimeAbiShape::A73,
+            shape: RuntimeAbiShape::BufferAppend,
         },
         RuntimeKey::BufferAppendFilled => RuntimeAbi {
             key,
@@ -1377,12 +1375,12 @@ pub(super) fn runtime_abi(key: RuntimeKey) -> RuntimeAbi {
         RuntimeKey::JsonBuilderWriteF32 => RuntimeAbi {
             key,
             symbol: "align_rt_json_builder_write_f32",
-            shape: RuntimeAbiShape::A129,
+            shape: RuntimeAbiShape::BuilderWriteF32,
         },
         RuntimeKey::JsonBuilderWriteF64 => RuntimeAbi {
             key,
             symbol: "align_rt_json_builder_write_f64",
-            shape: RuntimeAbiShape::A130,
+            shape: RuntimeAbiShape::BuilderWriteF64,
         },
         RuntimeKey::JsonBuilderInit => RuntimeAbi {
             key,
@@ -1417,52 +1415,42 @@ pub(super) fn runtime_abi(key: RuntimeKey) -> RuntimeAbi {
         RuntimeKey::BuilderWrite => RuntimeAbi {
             key,
             symbol: "align_rt_builder_write",
-            shape: RuntimeAbiShape::A73,
+            shape: RuntimeAbiShape::BuilderWriteText,
         },
         RuntimeKey::BuilderWriteBool => RuntimeAbi {
             key,
             symbol: "align_rt_builder_write_bool",
-            shape: RuntimeAbiShape::A65,
+            shape: RuntimeAbiShape::BuilderWriteI32,
         },
         RuntimeKey::BuilderWriteChar => RuntimeAbi {
             key,
             symbol: "align_rt_builder_write_char",
-            shape: RuntimeAbiShape::A65,
+            shape: RuntimeAbiShape::BuilderWriteI32,
         },
         RuntimeKey::BuilderWriteF32 => RuntimeAbi {
             key,
             symbol: "align_rt_builder_write_f32",
-            shape: RuntimeAbiShape::A64,
+            shape: RuntimeAbiShape::BuilderWriteF32,
         },
         RuntimeKey::BuilderWriteF64 => RuntimeAbi {
             key,
             symbol: "align_rt_builder_write_f64",
-            shape: RuntimeAbiShape::A63,
+            shape: RuntimeAbiShape::BuilderWriteF64,
         },
         RuntimeKey::BuilderWriteInt => RuntimeAbi {
             key,
             symbol: "align_rt_builder_write_int",
-            shape: RuntimeAbiShape::A66,
+            shape: RuntimeAbiShape::BuilderWriteI64,
         },
         RuntimeKey::BuilderWriteUint => RuntimeAbi {
             key,
             symbol: "align_rt_builder_write_uint",
-            shape: RuntimeAbiShape::A66,
+            shape: RuntimeAbiShape::BuilderWriteI64,
         },
         RuntimeKey::BuilderWriteJsonStr => RuntimeAbi {
             key,
             symbol: "align_rt_builder_write_json_str",
-            shape: RuntimeAbiShape::A73,
-        },
-        RuntimeKey::BuilderWritePair => RuntimeAbi {
-            key,
-            symbol: "align_rt_builder_write_pair",
-            shape: RuntimeAbiShape::A77,
-        },
-        RuntimeKey::BuilderWriteStrIntStr => RuntimeAbi {
-            key,
-            symbol: "align_rt_builder_write_str_int_str",
-            shape: RuntimeAbiShape::A76,
+            shape: RuntimeAbiShape::BuilderWriteText,
         },
         RuntimeKey::BytesAsStr => RuntimeAbi {
             key,
@@ -3419,15 +3407,15 @@ fn validate_effects(abi: RuntimeAbi, effects: RuntimeEffects) -> Result<(), Stri
 }
 
 pub(super) fn validate_registry() -> Result<(), String> {
-    if RuntimeKey::ALL.len() != 543 || keyed_runtime_abis().len() != 543 {
+    if RuntimeKey::ALL.len() != 541 || keyed_runtime_abis().len() != 541 {
         return Err("runtime ABI registry invariant: key-count".to_string());
     }
-    if runtime_abis().count() != 563 {
+    if runtime_abis().count() != 561 {
         return Err("runtime ABI registry invariant: base-count".to_string());
     }
 
     let mut keys = HashSet::with_capacity_and_hasher(RuntimeKey::ALL.len(), Default::default());
-    let mut symbols = HashSet::with_capacity_and_hasher(563, Default::default());
+    let mut symbols = HashSet::with_capacity_and_hasher(561, Default::default());
     for abi in keyed_runtime_abis() {
         validate_effects(abi, runtime_effects(abi.key))?;
         let key = abi
@@ -4192,9 +4180,35 @@ fn shape_spec(shape: RuntimeAbiShape) -> RuntimeAbiShapeSpec {
             ret: NativeReturn::I32,
             params: &[NativeType::Ptr, NativeType::I64, NativeType::I64, NativeType::Ptr, NativeType::I64, NativeType::Ptr],
         },
+        // What writes behind the last byte or element returns their number after it. The writes of a builder take the
+        // number before it as well, last.
+        RuntimeAbiShape::BufferAppend => RuntimeAbiShapeSpec {
+            ret: NativeReturn::I64,
+            params: &[NativeType::Ptr, NativeType::Ptr, NativeType::I64],
+        },
         RuntimeAbiShape::BufferAppendFilled => RuntimeAbiShapeSpec {
-            ret: NativeReturn::Void,
+            ret: NativeReturn::I64,
             params: &[NativeType::Ptr, NativeType::I64, NativeType::U8],
+        },
+        RuntimeAbiShape::BuilderWriteText => RuntimeAbiShapeSpec {
+            ret: NativeReturn::I64,
+            params: &[NativeType::Ptr, NativeType::Ptr, NativeType::I64, NativeType::I64],
+        },
+        RuntimeAbiShape::BuilderWriteI32 => RuntimeAbiShapeSpec {
+            ret: NativeReturn::I64,
+            params: &[NativeType::Ptr, NativeType::I32, NativeType::I64],
+        },
+        RuntimeAbiShape::BuilderWriteI64 => RuntimeAbiShapeSpec {
+            ret: NativeReturn::I64,
+            params: &[NativeType::Ptr, NativeType::I64, NativeType::I64],
+        },
+        RuntimeAbiShape::BuilderWriteF32 => RuntimeAbiShapeSpec {
+            ret: NativeReturn::I64,
+            params: &[NativeType::Ptr, NativeType::F32, NativeType::I64],
+        },
+        RuntimeAbiShape::BuilderWriteF64 => RuntimeAbiShapeSpec {
+            ret: NativeReturn::I64,
+            params: &[NativeType::Ptr, NativeType::F64, NativeType::I64],
         },
         RuntimeAbiShape::BufferNew => RuntimeAbiShapeSpec {
             ret: NativeReturn::Ptr, params: &[NativeType::I64, NativeType::I64, NativeType::I32],
@@ -4271,18 +4285,6 @@ fn shape_spec(shape: RuntimeAbiShape) -> RuntimeAbiShapeSpec {
             ret: NativeReturn::Void,
             params: &[NativeType::Ptr],
         },
-        RuntimeAbiShape::A63 => RuntimeAbiShapeSpec {
-            ret: NativeReturn::Void,
-            params: &[NativeType::Ptr, NativeType::F64],
-        },
-        RuntimeAbiShape::A64 => RuntimeAbiShapeSpec {
-            ret: NativeReturn::Void,
-            params: &[NativeType::Ptr, NativeType::F32],
-        },
-        RuntimeAbiShape::A65 => RuntimeAbiShapeSpec {
-            ret: NativeReturn::Void,
-            params: &[NativeType::Ptr, NativeType::I32],
-        },
         RuntimeAbiShape::A66 => RuntimeAbiShapeSpec {
             ret: NativeReturn::Void,
             params: &[NativeType::Ptr, NativeType::I64],
@@ -4348,17 +4350,6 @@ fn shape_spec(shape: RuntimeAbiShape) -> RuntimeAbiShapeSpec {
                 NativeType::Ptr,
                 NativeType::Ptr,
                 NativeType::I64,
-                NativeType::I64,
-            ],
-        },
-        RuntimeAbiShape::A76 => RuntimeAbiShapeSpec {
-            ret: NativeReturn::Void,
-            params: &[
-                NativeType::Ptr,
-                NativeType::Ptr,
-                NativeType::I64,
-                NativeType::I64,
-                NativeType::Ptr,
                 NativeType::I64,
             ],
         },
@@ -4714,14 +4705,7 @@ fn shape_spec(shape: RuntimeAbiShape) -> RuntimeAbiShapeSpec {
         RuntimeAbiShape::A133 => RuntimeAbiShapeSpec {
             ret: NativeReturn::I64, params: &[NativeType::I32],
         },
-        RuntimeAbiShape::A128 | RuntimeAbiShape::A129 | RuntimeAbiShape::A130 => {
-            let base = match shape {
-                RuntimeAbiShape::A128 => RuntimeAbiShape::A19,
-                RuntimeAbiShape::A129 => RuntimeAbiShape::A64,
-                _ => RuntimeAbiShape::A63,
-            };
-            RuntimeAbiShapeSpec { ..shape_spec(base) }
-        },
+        RuntimeAbiShape::A128 => shape_spec(RuntimeAbiShape::A19),
         RuntimeAbiShape::A126 => RuntimeAbiShapeSpec {
             ret: NativeReturn::I32,
             params: &[NativeType::Ptr, NativeType::Ptr, NativeType::I64, NativeType::I32],
@@ -4790,17 +4774,17 @@ mod tests {
         );
         validate_registry().unwrap_or_else(|error| panic!("valid runtime registry: {error}"));
         let rows: Vec<_> = runtime_abis().collect();
-        assert_eq!(rows.len(), 563);
+        assert_eq!(rows.len(), 561);
         assert_eq!(
             rows.iter().map(|row| row.key).collect::<HashSet<_>>().len(),
-            563
+            561
         );
         assert_eq!(
             rows.iter()
                 .map(|row| row.symbol)
                 .collect::<HashSet<_>>()
                 .len(),
-            563
+            561
         );
         for (key, row) in RuntimeKey::ALL.into_iter().zip(keyed_runtime_abis()) {
             assert_eq!(row.key, RuntimeAbiId::Keyed(key));
@@ -4850,7 +4834,7 @@ mod tests {
     #[test]
     fn runtime_effects_registry_is_total_and_structurally_valid() {
         validate_registry().unwrap();
-        assert_eq!(runtime_abis().map(|abi| runtime_effects(abi.key)).count(), 563);
+        assert_eq!(runtime_abis().map(|abi| runtime_effects(abi.key)).count(), 561);
 
         let expect_rule = |abi, effects, rule: &str| {
             let error = validate_effects(abi, effects).unwrap_err();
@@ -4977,7 +4961,7 @@ mod tests {
     fn runtime_abi_extern_type_matrix_is_exact_for_every_row_and_ordinal() {
         let ctx = inkwell::context::Context::create();
         let rows: Vec<_> = runtime_abis().collect();
-        assert_eq!(rows.len(), 563);
+        assert_eq!(rows.len(), 561);
 
         for row in rows {
             let symbol = row.symbol;

@@ -23,7 +23,7 @@ and reads them again only where it grows.
 The outermost loop which qualifies for a buffer has the cursor. It qualifies if its body names the slot of the buffer
 only for `put_*`, `len()`, `bytes()` and `capacity()`. A call which borrows the buffer, `append`, a new buffer in the
 slot, a drop and every statement which the plan does not know keep the plain put of rule 1. The plan reads the MIR and
-does not change it.
+does not change it. Since [plan 483](483-short-texts-in-the-program.md) `append` returns the length and refuses no cursor.
 
 The cursor is sound because the handle in the slot is the only name of the buffer. While the loop may write it, no view
 and no other borrow of it is valid, and a call which gets it names the slot.

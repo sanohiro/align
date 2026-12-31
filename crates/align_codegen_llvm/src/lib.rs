@@ -70,10 +70,11 @@ pub mod thinlto_spike;
 
 pub use llvm_build_id::loaded_llvm_build_id;
 
-/// Offsets of the fields which a program uses of a native `Buffer` and `ArrayBuilder`: the address from which places
-/// are counted, how many are taken, and how many there are. The constants of the same names in `align_runtime` are the
-/// other exact pin.
-pub const BUFFER_LAYOUT: [u64; 3] = [0, 8, 16];
+/// Offsets of the fields which a program uses of a native `Buffer`, `Builder` and `ArrayBuilder`: the address from which
+/// places are counted, how many are taken, and how many there are. The constants of the same names in `align_runtime`
+/// are the other exact pin.
+pub const BUFFER_LAYOUT: [u64; 3] = [0, 24, 8];
+pub const BUILDER_LAYOUT: [u64; 3] = BUFFER_LAYOUT;
 /// The same three, and the total size of a header.
 pub const ARRAY_BUILDER_LAYOUT: [u64; 4] = [BUFFER_LAYOUT[0], BUFFER_LAYOUT[1], BUFFER_LAYOUT[2], 64];
 
@@ -10657,6 +10658,26 @@ struct Cursor<'c> {
     room: PointerValue<'c>,
 }
 
+/// Free places behind the taken ones of a buffer or builder, and the blocks around a write into them.
+struct FreePlace<'c> {
+    handle: PointerValue<'c>,
+    /// The number of taken places before the write and after it.
+    len: IntValue<'c>,
+    end: IntValue<'c>,
+    free: PointerValue<'c>,
+    fast: BasicBlock<'c>,
+    slow: BasicBlock<'c>,
+    done: BasicBlock<'c>,
+}
+
+/// What a program writes into a builder by itself.
+#[derive(Clone, Copy)]
+enum ShortText<'c> {
+    /// An address and a number of bytes, not zero and at most [`align_mir::cursor::SHORT_TEXT`].
+    Literal(PointerValue<'c>, u64),
+    Char(IntValue<'c>),
+}
+
 /// The `(header, content)` TBAA access tags of the fields of a handle and of what a put or push writes. The two are
 /// separate allocations, so what is written into one never changes the other. The tags have a root of their own: they
 /// say nothing about any other access, views of the same bytes among them.
@@ -10905,8 +10926,6 @@ fn stack_header_plan(f: &Function) -> StackHeaderPlan {
                         | Rvalue::BuilderWriteBool(builder, _)
                         | Rvalue::BuilderWriteChar(builder, _)
                         | Rvalue::BuilderWriteFloat(builder, _)
-                        | Rvalue::BuilderWritePair(builder, ..)
-                        | Rvalue::BuilderWriteStrIntStr(builder, ..)
                         | Rvalue::BuilderToString(builder)
                         | Rvalue::BuilderLen(builder)
                         | Rvalue::BuilderBytes(builder)
@@ -17234,17 +17253,21 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     .expect("builder_new returns a pointer")
             }
             Rvalue::BuilderWriteStr(bld, s) => {
-                let b = self.operand(bld)?.into();
+                let cursor = self.cursor_plan.cursor(result_id);
+                let b = self.operand(bld)?.into_pointer_value();
                 let agg = self.operand(s)?.into_struct_value();
                 let ptr = self.builder.build_extract_value(agg, 0, "wptr").map_err(|e| self.err(e))?;
                 let len = self.builder.build_extract_value(agg, 1, "wlen").map_err(|e| self.err(e))?;
-                self.builder
-                    .build_call(self.runtime(RuntimeKey::BuilderWrite), &[b, ptr.into(), len.into()], "")
-                    .map_err(|e| self.err(e))?;
+                let short = len.into_int_value().get_zero_extended_constant().filter(|&len| (1..=align_mir::cursor::SHORT_TEXT as u64).contains(&len));
+                if let Some(len) = short {
+                    self.gen_text_behind(cursor, b, ShortText::Literal(ptr.into_pointer_value(), len))?;
+                } else {
+                    self.write_behind(cursor, b, RuntimeKey::BuilderWrite, &[ptr.into(), len.into()])?;
+                }
                 return Ok(None);
             }
             Rvalue::BuilderWriteInt(bld, n) => {
-                let b = self.operand(bld)?.into();
+                let b = self.operand(bld)?.into_pointer_value();
                 // Widen the integer to `i64` (the runtime arg width), like `print`.
                 let ty = self.f.operand_ty(n);
                 let v = self.operand(n)?.into_int_value();
@@ -17258,73 +17281,26 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 } else {
                     v
                 };
-                self.builder
-                    .build_call(self.runtime(RuntimeKey::BuilderWriteInt), &[b, wide.into()], "")
-                    .map_err(|e| self.err(e))?;
-                return Ok(None);
-            }
-            Rvalue::BuilderWritePair(bld, s1, s2) => {
-                let b = self.operand(bld)?.into();
-                let (p1, l1) = self.split_str(s1)?;
-                let (p2, l2) = self.split_str(s2)?;
-                self.builder
-                    .build_call(self.runtime(RuntimeKey::BuilderWritePair), &[b, p1.into(), l1.into(), p2.into(), l2.into()], "")
-                    .map_err(|e| self.err(e))?;
-                return Ok(None);
-            }
-            Rvalue::BuilderWriteStrIntStr(bld, s1, n, s2) => {
-                // Fused `write(str1); write_int(n); write(str2)`: pass both `str`s as `ptr,len` (like
-                // BuilderWriteStr) and widen the int to i64 (like BuilderWriteInt).
-                let b = self.operand(bld)?.into();
-                let a1 = self.operand(s1)?.into_struct_value();
-                let p1 = self.builder.build_extract_value(a1, 0, "wptr1").map_err(|e| self.err(e))?;
-                let l1 = self.builder.build_extract_value(a1, 1, "wlen1").map_err(|e| self.err(e))?;
-                let ty = self.f.operand_ty(n);
-                let v = self.operand(n)?.into_int_value();
-                let i64t = self.ctx.i64_type();
-                let wide = if int_bits(ty) < 64 {
-                    if is_signed(ty) {
-                        self.builder.build_int_s_extend(v, i64t, "sext").map_err(|e| self.err(e))?
-                    } else {
-                        self.builder.build_int_z_extend(v, i64t, "zext").map_err(|e| self.err(e))?
-                    }
-                } else {
-                    v
-                };
-                let a2 = self.operand(s2)?.into_struct_value();
-                let p2 = self.builder.build_extract_value(a2, 0, "wptr2").map_err(|e| self.err(e))?;
-                let l2 = self.builder.build_extract_value(a2, 1, "wlen2").map_err(|e| self.err(e))?;
-                self.builder
-                    .build_call(
-                        self.runtime(RuntimeKey::BuilderWriteStrIntStr),
-                        &[b, p1.into(), l1.into(), wide.into(), p2.into(), l2.into()],
-                        "",
-                    )
-                    .map_err(|e| self.err(e))?;
+                self.write_behind(self.cursor_plan.cursor(result_id), b, RuntimeKey::BuilderWriteInt, &[wide.into()])?;
                 return Ok(None);
             }
             Rvalue::BuilderWriteBool(bld, v) => {
                 // Widen the i1 to i32 (the runtime arg width), like `print(bool)`.
-                let b = self.operand(bld)?.into();
+                let b = self.operand(bld)?.into_pointer_value();
                 let val = self.operand(v)?.into_int_value();
                 let wide = self.builder.build_int_z_extend(val, self.ctx.i32_type(), "bext").map_err(|e| self.err(e))?;
-                self.builder
-                    .build_call(self.runtime(RuntimeKey::BuilderWriteBool), &[b, wide.into()], "")
-                    .map_err(|e| self.err(e))?;
+                self.write_behind(self.cursor_plan.cursor(result_id), b, RuntimeKey::BuilderWriteBool, &[wide.into()])?;
                 return Ok(None);
             }
             Rvalue::BuilderWriteChar(bld, c) => {
-                // A `char` is a u32 scalar; the runtime emits its UTF-8.
-                let b = self.operand(bld)?.into();
-                let val = self.operand(c)?;
-                self.builder
-                    .build_call(self.runtime(RuntimeKey::BuilderWriteChar), &[b, val.into()], "")
-                    .map_err(|e| self.err(e))?;
+                let b = self.operand(bld)?.into_pointer_value();
+                let c = self.operand(c)?.into_int_value();
+                self.gen_text_behind(self.cursor_plan.cursor(result_id), b, ShortText::Char(c))?;
                 return Ok(None);
             }
             Rvalue::BuilderWriteFloat(bld, x) => {
                 // Pick the runtime fn by float width, like `print(float)`.
-                let b = self.operand(bld)?.into();
+                let b = self.operand(bld)?.into_pointer_value();
                 let ty = self.f.operand_ty(x);
                 let val = self.operand(x)?;
                 let key = if ty == Ty::Float(FloatTy { bits: 32 }) {
@@ -17332,9 +17308,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 } else {
                     RuntimeKey::BuilderWriteF64
                 };
-                self.builder
-                    .build_call(self.runtime(key), &[b, val.into()], "")
-                    .map_err(|e| self.err(e))?;
+                self.write_behind(self.cursor_plan.cursor(result_id), b, key, &[val.into()])?;
                 return Ok(None);
             }
             Rvalue::BuilderToString(bld) => {
@@ -17699,18 +17673,11 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     .map_err(|e| self.err(e))?;
                 self.builder.build_load(slice_struct_type(self.ctx), slot, "bytes").map_err(|e| self.err(e))?
             }
-            Rvalue::BufferLen(owner) => {
+            Rvalue::BufferLen(owner) | Rvalue::BuilderLen(owner) => {
                 self.gen_owner_len(self.operand(owner)?.into_pointer_value(), MAPPED_LEN_END)?
             }
             Rvalue::ArrayBuilderLen(owner) => {
                 self.gen_owner_len(self.operand(owner)?.into_pointer_value(), COUNT_END)?
-            }
-            Rvalue::BuilderLen(owner) => {
-                let pointer = self.operand(owner)?.into();
-                self.builder.build_call(self.runtime(RuntimeKey::BuilderLen), &[pointer], "builder_len")
-                    .map_err(|error| self.err(error))?
-                    .try_as_basic_value().basic()
-                    .ok_or_else(|| self.err("builder length returned no basic value"))?
             }
             Rvalue::ArrayBuilderRead { builder, index, elem } => {
                 let owner = self.operand(builder)?;
@@ -17898,23 +17865,18 @@ impl<'c, 'a> FnGen<'c, 'a> {
             }
             // `buf.append(data)` — copy the raw `slice<u8>` bytes onto the growable buffer.
             Rvalue::BufferAppend { buffer, data } => {
-                let bp = self.operand(buffer)?.into();
+                let bp = self.operand(buffer)?.into_pointer_value();
                 let (ptr, len) = self.split_str(data)?;
-                self.builder
-                    .build_call(self.runtime(RuntimeKey::BufferAppend), &[bp, ptr.into(), len.into()], "")
-                    .map_err(|e| self.err(e))?;
+                self.write_behind(self.cursor_plan.cursor(result_id), bp, RuntimeKey::BufferAppend, &[ptr.into(), len.into()])?;
                 return Ok(None);
             }
             // `buf.append_filled(length, value)` — one runtime call that grows the published window
             // by `length` repeated bytes (the append member of the bulk-write family).
             Rvalue::BufferAppendFilled { buffer, length, value } => {
-                let bp = self.operand(buffer)?.into();
+                let bp = self.operand(buffer)?.into_pointer_value();
                 let len = self.operand(length)?.into();
                 let byte = self.operand(value)?.into();
-                let call = self.builder
-                    .build_call(self.runtime(RuntimeKey::BufferAppendFilled), &[bp, len, byte], "")
-                    .map_err(|e| self.err(e))?;
-                self.apply_native_call_attributes(RuntimeKey::BufferAppendFilled, call);
+                self.write_behind(self.cursor_plan.cursor(result_id), bp, RuntimeKey::BufferAppendFilled, &[len, byte])?;
                 return Ok(None);
             }
             Rvalue::BytesSet { bytes, offset, value, scalar, be } => {
@@ -25390,7 +25352,8 @@ impl<'c, 'a> FnGen<'c, 'a> {
             .map_err(|e| self.err(e))?
             .try_as_basic_value()
             .basic()
-            .expect("builder_init_stack returns a pointer");
+            .expect("builder_init_stack returns a pointer")
+            .into_pointer_value();
         let i64t = self.ctx.i64_type();
         let json_finish = if let Some((_, _, out)) = json {
             let func = self.builder.get_insert_block().and_then(|block| block.get_parent())
@@ -25409,18 +25372,13 @@ impl<'c, 'a> FnGen<'c, 'a> {
         for piece in pieces {
             match piece {
                 align_mir::TemplatePiece::Static(s) => {
-                    let (ptr, len) = self.str_global(s);
-                    self.builder
-                        .build_call(self.runtime(RuntimeKey::BuilderWrite), &[bptr.into(), ptr.into(), len.into()], "")
-                        .map_err(|e| self.err(e))?;
+                    self.write_literal(bptr, s)?;
                 }
                 // A `str` hole — an owned `string` reaches here already borrowed to one (sema's
                 // `StrBorrow`), so both share this single byte-view path.
                 align_mir::TemplatePiece::StrHole(op) => {
                     let (ptr, len) = self.display_view(op, "a str template hole")?;
-                    self.builder
-                        .build_call(self.runtime(RuntimeKey::BuilderWrite), &[bptr.into(), ptr.into(), len.into()], "")
-                        .map_err(|e| self.err(e))?;
+                    self.write_behind(None, bptr, RuntimeKey::BuilderWrite, &[ptr.into(), len.into()])?;
                 }
                 align_mir::TemplatePiece::IntHole(op) => {
                     let ty = self.f.operand_ty(op);
@@ -25440,22 +25398,16 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     } else {
                         RuntimeKey::BuilderWriteUint
                     };
-                    self.builder
-                        .build_call(self.runtime(key), &[bptr.into(), wide.into()], "")
-                        .map_err(|e| self.err(e))?;
+                    self.write_behind(None, bptr, key, &[wide.into()])?;
                 }
                 align_mir::TemplatePiece::BoolHole(op) => {
                     let v = self.display_int(op, "a bool template hole")?;
                     let wide = self.builder.build_int_z_extend(v, self.ctx.i32_type(), "bext").map_err(|e| self.err(e))?;
-                    self.builder
-                        .build_call(self.runtime(RuntimeKey::BuilderWriteBool), &[bptr.into(), wide.into()], "")
-                        .map_err(|e| self.err(e))?;
+                    self.write_behind(None, bptr, RuntimeKey::BuilderWriteBool, &[wide.into()])?;
                 }
                 align_mir::TemplatePiece::CharHole(op) => {
                     let v = self.display_int(op, "a char template hole")?;
-                    self.builder
-                        .build_call(self.runtime(RuntimeKey::BuilderWriteChar), &[bptr.into(), v.into()], "")
-                        .map_err(|e| self.err(e))?;
+                    self.write_behind(None, bptr, RuntimeKey::BuilderWriteChar, &[v.into()])?;
                 }
                 align_mir::TemplatePiece::FloatHole(op) => {
                     let ty = self.f.operand_ty(op);
@@ -25465,15 +25417,11 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     } else {
                         if json.is_some() { RuntimeKey::JsonBuilderWriteF64 } else { RuntimeKey::BuilderWriteF64 }
                     };
-                    self.builder
-                        .build_call(self.runtime(key), &[bptr.into(), v.into()], "")
-                        .map_err(|e| self.err(e))?;
+                    self.write_behind(None, bptr, key, &[v.into()])?;
                 }
                 align_mir::TemplatePiece::JsonStrHole(op) => {
                     let (ptr, len) = self.display_view(op, "a json.encode str field")?;
-                    self.builder
-                        .build_call(self.runtime(RuntimeKey::BuilderWriteJsonStr), &[bptr.into(), ptr.into(), len.into()], "")
-                        .map_err(|e| self.err(e))?;
+                    self.write_behind(None, bptr, RuntimeKey::BuilderWriteJsonStr, &[ptr.into(), len.into()])?;
                 }
                 align_mir::TemplatePiece::JsonDoc(op) => {
                     if json.is_none() || self.f.operand_ty(op) != Ty::JsonDoc {
@@ -25539,10 +25487,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                         .union_payload_value(agg, agg.get_type(), shape.payload(1, 0)?, "opay")?
                         .ok_or_else(|| self.err("json.encode Option payload produced no value"))?;
                     // `"name":` prefix.
-                    let (pptr, plen) = self.str_global(&format!("\"{name}\":"));
-                    self.builder
-                        .build_call(self.runtime(RuntimeKey::BuilderWrite), &[bptr.into(), pptr.into(), plen.into()], "")
-                        .map_err(|e| self.err(e))?;
+                    self.write_literal(bptr, &format!("\"{name}\":"))?;
                     // Render the payload by its scalar kind (mirrors the holes above).
                     match scalar_to_ty(s) {
                         Ty::Str => {
@@ -25551,18 +25496,14 @@ impl<'c, 'a> FnGen<'c, 'a> {
                             };
                             let sptr = self.builder.build_extract_value(pa, 0, "osp").map_err(|e| self.err(e))?;
                             let slen = self.builder.build_extract_value(pa, 1, "osl").map_err(|e| self.err(e))?;
-                            self.builder
-                                .build_call(self.runtime(RuntimeKey::BuilderWriteJsonStr), &[bptr.into(), sptr.into(), slen.into()], "")
-                                .map_err(|e| self.err(e))?;
+                            self.write_behind(None, bptr, RuntimeKey::BuilderWriteJsonStr, &[sptr.into(), slen.into()])?;
                         }
                         Ty::Bool => {
                             let BasicValueEnum::IntValue(v) = payload else {
                                 return Err(self.err(format!("json.encode Option field '{name}' payload is not a bool")));
                             };
                             let wide = self.builder.build_int_z_extend(v, self.ctx.i32_type(), "bext").map_err(|e| self.err(e))?;
-                            self.builder
-                                .build_call(self.runtime(RuntimeKey::BuilderWriteBool), &[bptr.into(), wide.into()], "")
-                                .map_err(|e| self.err(e))?;
+                            self.write_behind(None, bptr, RuntimeKey::BuilderWriteBool, &[wide.into()])?;
                         }
                         fty @ Ty::Float(_) => {
                             let BasicValueEnum::FloatValue(v) = payload else {
@@ -25573,7 +25514,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                             } else {
                                 if json.is_some() { RuntimeKey::JsonBuilderWriteF64 } else { RuntimeKey::BuilderWriteF64 }
                             };
-                            self.builder.build_call(self.runtime(key), &[bptr.into(), v.into()], "").map_err(|e| self.err(e))?;
+                            self.write_behind(None, bptr, key, &[v.into()])?;
                         }
                         // Integers render through the int writer. Anything else is NOT an integer at
                         // the LLVM level, and blindly calling `into_int_value()` on it aborts the
@@ -25602,9 +25543,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                             } else {
                                 RuntimeKey::BuilderWriteUint
                             };
-                            self.builder
-                                .build_call(self.runtime(key), &[bptr.into(), wide.into()], "")
-                                .map_err(|e| self.err(e))?;
+                            self.write_behind(None, bptr, key, &[wide.into()])?;
                         }
                         other => {
                             return Err(self.err(format!(
@@ -25613,10 +25552,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                         }
                     }
                     // Trailing comma (stripped by `PopComma` if this is the last present field).
-                    let (cptr, clen) = self.str_global(",");
-                    self.builder
-                        .build_call(self.runtime(RuntimeKey::BuilderWrite), &[bptr.into(), cptr.into(), clen.into()], "")
-                        .map_err(|e| self.err(e))?;
+                    self.write_literal(bptr, ",")?;
                     self.builder.build_unconditional_branch(cont_bb).map_err(|e| self.err(e))?;
                     self.builder.position_at_end(cont_bb);
                 }
@@ -25650,10 +25586,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     let payload = self
                         .union_payload_value(agg, agg.get_type(), shape.payload(1, 0)?, "ospay")?
                         .ok_or_else(|| self.err("json.encode Option struct payload produced no value"))?;
-                    let (pptr, plen) = self.str_global(&format!("\"{name}\":"));
-                    self.builder
-                        .build_call(self.runtime(RuntimeKey::BuilderWrite), &[bptr.into(), pptr.into(), plen.into()], "")
-                        .map_err(|e| self.err(e))?;
+                    self.write_literal(bptr, &format!("\"{name}\":"))?;
                     // Store the payload struct to an entry alloca and hand its pointer + descriptor table
                     // to the runtime object encoder (a hoisted slot so an encode in a loop stays flat).
                     let sty = self.struct_types[*struct_id as usize];
@@ -25664,10 +25597,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     self.builder
                         .build_call(self.runtime(RuntimeKey::JsonEncodeObject), &[bptr.into(), slot.into(), t.descs.into(), n.into()], "")
                         .map_err(|e| self.err(e))?;
-                    let (cptr, clen) = self.str_global(",");
-                    self.builder
-                        .build_call(self.runtime(RuntimeKey::BuilderWrite), &[bptr.into(), cptr.into(), clen.into()], "")
-                        .map_err(|e| self.err(e))?;
+                    self.write_literal(bptr, ",")?;
                     self.builder.build_unconditional_branch(cont_bb).map_err(|e| self.err(e))?;
                     self.builder.position_at_end(cont_bb);
                 }
@@ -25810,17 +25740,18 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 .into_pointer_value();
             let cursor = self.cursors[index];
             self.builder.build_store(cursor.handle, handle).map_err(|e| self.err(e))?;
-            self.reload_cursor(cursor, handle)?;
+            self.move_cursor(cursor, handle, self.taken_places(handle)?)?;
         }
         Ok(())
     }
 
-    fn reload_cursor(&self, cursor: Cursor<'c>, handle: PointerValue<'c>) -> Result<(), CodegenError> {
+    /// The runtime may have moved what `handle` owns. `len` places of it are taken.
+    fn move_cursor(&self, cursor: Cursor<'c>, handle: PointerValue<'c>, len: IntValue<'c>) -> Result<(), CodegenError> {
+        self.builder.build_store(cursor.len, len).map_err(|e| self.err(e))?;
         let word = self.ctx.i64_type().into();
         let pointer = self.ctx.ptr_type(AddressSpace::default()).into();
         for (to, ty, offset, name) in [
             (cursor.base, pointer, BUFFER_LAYOUT[0], "cursor.base"),
-            (cursor.len, word, BUFFER_LAYOUT[1], "cursor.len"),
             (cursor.room, word, BUFFER_LAYOUT[2], "cursor.room"),
         ] {
             let field = self.array_builder_field_ptr(handle, offset, name)?;
@@ -25828,6 +25759,81 @@ impl<'c, 'a> FnGen<'c, 'a> {
             self.builder.build_store(to, value).map_err(|e| self.err(e))?;
         }
         Ok(())
+    }
+
+    /// A literal piece of a template.
+    fn write_literal(&mut self, builder: PointerValue<'c>, text: &str) -> Result<(), CodegenError> {
+        let (pointer, len) = self.str_global(text);
+        if (1..=align_mir::cursor::SHORT_TEXT).contains(&text.len()) {
+            return self.gen_text_behind(None, builder, ShortText::Literal(pointer, text.len() as u64));
+        }
+        self.write_behind(None, builder, RuntimeKey::BuilderWrite, &[pointer.into(), len.into()])
+    }
+
+    /// Let the runtime write behind the last place of `handle`.
+    fn write_behind(
+        &self,
+        cursor: Option<usize>,
+        handle: PointerValue<'c>,
+        key: RuntimeKey,
+        arguments: &[BasicMetadataValueEnum<'c>],
+    ) -> Result<(), CodegenError> {
+        let at = match cursor {
+            Some(cursor) => self
+                .builder
+                .build_load(self.ctx.i64_type(), self.cursor(cursor)?.len, "write.at")
+                .map_err(|e| self.err(e))?
+                .into_int_value(),
+            None => self.taken_places(handle)?,
+        };
+        self.write_at(cursor, handle, at, key, arguments)
+    }
+
+    /// The number of taken places which the handle says.
+    fn taken_places(&self, handle: PointerValue<'c>) -> Result<IntValue<'c>, CodegenError> {
+        let field = self.array_builder_field_ptr(handle, BUFFER_LAYOUT[1], "taken.ptr")?;
+        Ok(self.load_owner_field(self.ctx.i64_type().into(), field, "taken")?.into_int_value())
+    }
+
+    /// [`Self::write_behind`] where `at` places are taken. The runtime returns how many are taken now, and a builder
+    /// also gets `at`: read from the handle, the number would wait for the store of the write before. Without a cursor
+    /// it is stored into the handle, where it is already, so that LLVM knows it there.
+    fn write_at(
+        &self,
+        cursor: Option<usize>,
+        handle: PointerValue<'c>,
+        at: IntValue<'c>,
+        key: RuntimeKey,
+        arguments: &[BasicMetadataValueEnum<'c>],
+    ) -> Result<(), CodegenError> {
+        let mut arguments: Vec<_> = std::iter::once(handle.into()).chain(arguments.iter().copied()).collect();
+        if !matches!(key, RuntimeKey::BufferAppend | RuntimeKey::BufferAppendFilled | RuntimeKey::ArrayBuilderAppend) {
+            arguments.push(at.into());
+        }
+        let call = self.builder.build_call(self.runtime(key), &arguments, "write.end").map_err(|e| self.err(e))?;
+        self.apply_native_call_attributes(key, call);
+        let end = call
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| self.err("a write returned no length"))?
+            .into_int_value();
+        match cursor {
+            Some(cursor) => self.move_cursor(self.cursor(cursor)?, handle, end),
+            None => self.store_owner_len(handle, end),
+        }
+    }
+
+    fn store_owner_len(&self, handle: PointerValue<'c>, len: IntValue<'c>) -> Result<(), CodegenError> {
+        let field = self.array_builder_field_ptr(handle, BUFFER_LAYOUT[1], "len.ptr")?;
+        self.builder
+            .build_store(field, len)
+            .map_err(|e| self.err(e))?
+            .set_metadata(owner_tbaa_tags(self.ctx).0, self.ctx.get_kind_id("tbaa"))
+            .map_err(|_| self.err("set header tbaa"))
+    }
+
+    fn cursor(&self, index: usize) -> Result<Cursor<'c>, CodegenError> {
+        self.cursors.get(index).copied().ok_or_else(|| self.err("missing cursor"))
     }
 
     /// `buf.put_<scalar>_<le|be>(v)` — write the bytes of `v` behind the last byte. The runtime keeps the capacity which
@@ -25874,9 +25880,8 @@ impl<'c, 'a> FnGen<'c, 'a> {
         self.gen_store_behind(cursor, builder, (1, stride), (RuntimeKey::ArrayBuilderPush, &[]), stored, align)
     }
 
-    /// Store `value` into the next free place of a buffer or builder. If `count` more fit, that is `len * stride` bytes
-    /// behind the base, and `len` moves. Otherwise `grow` makes room, counts them, and returns the place. In a loop with
-    /// a cursor the fields are read from there, and `len` is written to both: the handle is right at every moment.
+    /// Store `value` into the next free place of a buffer or builder. If there is none, `grow` makes room, counts it, and
+    /// returns it.
     fn gen_store_behind(
         &mut self,
         cursor: Option<usize>,
@@ -25886,8 +25891,6 @@ impl<'c, 'a> FnGen<'c, 'a> {
         value: BasicValueEnum<'c>,
         place_align: u32,
     ) -> Result<(), CodegenError> {
-        let i64_type = self.ctx.i64_type();
-        let pointer_type = self.ctx.ptr_type(AddressSpace::default());
         // LLVM takes the store of an aggregate apart into one for each scalar. A large one waits in a slot and is
         // copied as a block. The store into the slot stays beside the load of the value, where
         // `return_transport.cpp`, whose limit this is, makes a copy of the two.
@@ -25898,10 +25901,125 @@ impl<'c, 'a> FnGen<'c, 'a> {
         } else {
             None
         };
-        let cursor = match cursor {
-            Some(index) => Some(*self.cursors.get(index).ok_or_else(|| self.err("missing cursor"))?),
-            None => None,
+        let place = self.free_place(cursor, handle, (count, stride), None)?;
+        let content = owner_tbaa_tags(self.ctx).1;
+        let tbaa = self.ctx.get_kind_id("tbaa");
+        // Each path stores by itself, because one store behind both needs one instruction more on the fast one. Only a
+        // large record is stored once, for the size of the code.
+        let shared = count * stride > 16;
+        let store = |place| {
+            if let Some(slot) = waiting {
+                let align = self.target_data.get_abi_alignment(&value.get_type());
+                return self
+                    .builder
+                    .build_memcpy(place, place_align, slot, align, self.ctx.i64_type().const_int(stride, false))
+                    .map(|_| ())
+                    .map_err(|e| self.err(e));
+            }
+            let store = self.builder.build_store(place, value).map_err(|e| self.err(e))?;
+            store.set_alignment(place_align).map_err(|_| self.err("set push alignment"))?;
+            store.set_metadata(content, tbaa).map_err(|_| self.err("set content tbaa"))
         };
+        if !shared {
+            store(place.free)?;
+        }
+        self.take_place(cursor, &place)?;
+        let arguments: Vec<_> = std::iter::once(place.handle.into()).chain(arguments.iter().copied()).collect();
+        let grown = self
+            .builder
+            .build_call(self.runtime(grow), &arguments, "push.grown")
+            .map_err(|e| self.err(e))?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| self.err("growth returned no place"))?;
+        if !shared {
+            store(grown.into_pointer_value())?;
+        }
+        if let Some(cursor) = cursor {
+            // Read again: LLVM would add up `place.end` once for both paths and jump there from the fast one.
+            self.move_cursor(self.cursor(cursor)?, place.handle, self.taken_places(place.handle)?)?;
+        }
+        self.leave_slow_path(&place)?;
+        if shared {
+            let phi = self.builder.build_phi(self.ctx.ptr_type(AddressSpace::default()), "push.place").map_err(|e| self.err(e))?;
+            phi.add_incoming(&[(&place.free, place.fast), (&grown, place.slow)]);
+            store(phi.as_basic_value().into_pointer_value())?;
+        }
+        Ok(())
+    }
+
+    /// Write a short text behind the last byte of a builder. What does not fit, and a character of more than one byte,
+    /// is written by the runtime.
+    fn gen_text_behind(
+        &mut self,
+        cursor: Option<usize>,
+        builder: PointerValue<'c>,
+        text: ShortText<'c>,
+    ) -> Result<(), CodegenError> {
+        let i8_type = self.ctx.i8_type();
+        let text = match text {
+            ShortText::Char(c) => match c.get_zero_extended_constant().and_then(|c| char::from_u32(c as u32)) {
+                Some(c) => {
+                    let (pointer, len) = self.str_global(c.encode_utf8(&mut [0; 4]));
+                    ShortText::Literal(pointer, len.get_zero_extended_constant().ok_or_else(|| self.err("length of a character"))?)
+                }
+                None => text,
+            },
+            ShortText::Literal(..) => text,
+        };
+        let content = owner_tbaa_tags(self.ctx).1;
+        let tbaa = self.ctx.get_kind_id("tbaa");
+        let place = match text {
+            ShortText::Literal(pointer, len) => {
+                let place = self.free_place(cursor, builder, (len, 1), None)?;
+                self.builder
+                    .build_memcpy(place.free, 1, pointer, 1, self.ctx.i64_type().const_int(len, false))
+                    .map_err(|e| self.err(e))?
+                    .as_instruction_value()
+                    .ok_or_else(|| self.err("expected a copy"))?
+                    .set_metadata(content, tbaa)
+                    .map_err(|_| self.err("set content tbaa"))?;
+                place
+            }
+            ShortText::Char(c) => {
+                let ascii = self
+                    .builder
+                    .build_int_compare(IntPredicate::ULT, c, c.get_type().const_int(0x80, false), "char.ascii")
+                    .map_err(|e| self.err(e))?;
+                let place = self.free_place(cursor, builder, (1, 1), Some(ascii))?;
+                let byte = self.builder.build_int_truncate(c, i8_type, "char.byte").map_err(|e| self.err(e))?;
+                self.builder
+                    .build_store(place.free, byte)
+                    .map_err(|e| self.err(e))?
+                    .set_metadata(content, tbaa)
+                    .map_err(|_| self.err("set content tbaa"))?;
+                place
+            }
+        };
+        self.take_place(cursor, &place)?;
+        match text {
+            ShortText::Literal(pointer, len) => {
+                let len = self.ctx.i64_type().const_int(len, false);
+                self.write_at(cursor, place.handle, place.len, RuntimeKey::BuilderWrite, &[pointer.into(), len.into()])?;
+            }
+            ShortText::Char(c) => self.write_at(cursor, place.handle, place.len, RuntimeKey::BuilderWriteChar, &[c.into()])?,
+        }
+        self.leave_slow_path(&place)
+    }
+
+    /// Begin a write of `count` places behind the taken ones of a buffer or builder. If that many are free and `also`
+    /// holds, they begin `len * stride` bytes behind the base, and the code which follows writes them. In a loop with a
+    /// cursor the fields are read from there.
+    fn free_place(
+        &mut self,
+        cursor: Option<usize>,
+        handle: PointerValue<'c>,
+        (count, stride): (u64, u64),
+        also: Option<IntValue<'c>>,
+    ) -> Result<FreePlace<'c>, CodegenError> {
+        let i64_type = self.ctx.i64_type();
+        let pointer_type = self.ctx.ptr_type(AddressSpace::default());
+        let cursor = cursor.map(|index| self.cursor(index)).transpose()?;
         let handle = match cursor {
             Some(cursor) => self
                 .builder
@@ -25921,18 +26039,19 @@ impl<'c, 'a> FnGen<'c, 'a> {
             .builder
             .build_int_nuw_add(len, i64_type.const_int(count, false), "push.end")
             .map_err(|e| self.err(e))?;
-        let fits = self
+        let mut fits = self
             .builder
             .build_int_compare(IntPredicate::ULE, end, room, "push.fits")
             .map_err(|e| self.err(e))?;
-        let fast_block = self.ctx.append_basic_block(self.func, "push.fast");
-        let slow_block = self.ctx.append_basic_block(self.func, "push.slow");
-        let done_block = self.ctx.append_basic_block(self.func, "push.done");
-        self.builder
-            .build_conditional_branch(fits, fast_block, slow_block)
-            .map_err(|e| self.err(e))?;
+        if let Some(also) = also {
+            fits = self.builder.build_and(fits, also, "push.fits").map_err(|e| self.err(e))?;
+        }
+        let fast = self.ctx.append_basic_block(self.func, "push.fast");
+        let slow = self.ctx.append_basic_block(self.func, "push.slow");
+        let done = self.ctx.append_basic_block(self.func, "push.done");
+        self.builder.build_conditional_branch(fits, fast, slow).map_err(|e| self.err(e))?;
 
-        self.builder.position_at_end(fast_block);
+        self.builder.position_at_end(fast);
         let base = field("push.base", BUFFER_LAYOUT[0], pointer_type.into(), cursor.map(|c| c.base))?.into_pointer_value();
         let offset = if stride == 1 {
             len
@@ -25947,65 +26066,25 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 .build_gep(self.ctx.i8_type(), base, &[offset], "push.free")
                 .map_err(|e| self.err(e))?
         };
-        let (header, content) = owner_tbaa_tags(self.ctx);
-        let tbaa = self.ctx.get_kind_id("tbaa");
-        // Each path stores by itself, because one store behind both needs one instruction more on the fast one. Only a
-        // large record is stored once, for the size of the code.
-        let shared = count * stride > 16;
-        let store = |place| {
-            if let Some(slot) = waiting {
-                let align = self.target_data.get_abi_alignment(&value.get_type());
-                return self
-                    .builder
-                    .build_memcpy(place, place_align, slot, align, i64_type.const_int(stride, false))
-                    .map(|_| ())
-                    .map_err(|e| self.err(e));
-            }
-            let store = self.builder.build_store(place, value).map_err(|e| self.err(e))?;
-            store.set_alignment(place_align).map_err(|_| self.err("set push alignment"))?;
-            store.set_metadata(content, tbaa).map_err(|_| self.err("set content tbaa"))
-        };
-        if !shared {
-            store(free)?;
-        }
-        let len_pointer = self.array_builder_field_ptr(handle, BUFFER_LAYOUT[1], "push.len.ptr")?;
-        self.builder
-            .build_store(len_pointer, end)
-            .map_err(|e| self.err(e))?
-            .set_metadata(header, tbaa)
-            .map_err(|_| self.err("set header tbaa"))?;
-        if let Some(cursor) = cursor {
-            self.builder.build_store(cursor.len, end).map_err(|e| self.err(e))?;
-        }
-        self.builder
-            .build_unconditional_branch(done_block)
-            .map_err(|e| self.err(e))?;
+        Ok(FreePlace { handle, len, end, free, fast, slow, done })
+    }
 
-        self.builder.position_at_end(slow_block);
-        let arguments: Vec<_> = std::iter::once(handle.into()).chain(arguments.iter().copied()).collect();
-        let grown = self
-            .builder
-            .build_call(self.runtime(grow), &arguments, "push.grown")
-            .map_err(|e| self.err(e))?
-            .try_as_basic_value()
-            .basic()
-            .ok_or_else(|| self.err("growth returned no place"))?;
-        if !shared {
-            store(grown.into_pointer_value())?;
-        }
+    /// Count the places which are written now, and go on where they were not free. `len` is written to the handle and to
+    /// the cursor: the handle is right at every moment.
+    fn take_place(&self, cursor: Option<usize>, place: &FreePlace<'c>) -> Result<(), CodegenError> {
+        self.store_owner_len(place.handle, place.end)?;
         if let Some(cursor) = cursor {
-            self.reload_cursor(cursor, handle)?;
+            self.builder.build_store(self.cursor(cursor)?.len, place.end).map_err(|e| self.err(e))?;
         }
-        self.builder
-            .build_unconditional_branch(done_block)
-            .map_err(|e| self.err(e))?;
+        self.builder.build_unconditional_branch(place.done).map_err(|e| self.err(e))?;
+        self.builder.position_at_end(place.slow);
+        Ok(())
+    }
 
-        self.builder.position_at_end(done_block);
-        if shared {
-            let place = self.builder.build_phi(pointer_type, "push.place").map_err(|e| self.err(e))?;
-            place.add_incoming(&[(&free, fast_block), (&grown, slow_block)]);
-            store(place.as_basic_value().into_pointer_value())?;
-        }
+    /// The runtime has written. Join the path on which the program did.
+    fn leave_slow_path(&self, place: &FreePlace<'c>) -> Result<(), CodegenError> {
+        self.builder.build_unconditional_branch(place.done).map_err(|e| self.err(e))?;
+        self.builder.position_at_end(place.done);
         Ok(())
     }
 
@@ -26122,11 +26201,9 @@ impl<'c, 'a> FnGen<'c, 'a> {
             // `b.append(xs)` — hand the `slice<T>` `{ptr, count}` to the runtime, which copies
             // `count` elements at the builder's stored, target-derived stride.
             Rvalue::ArrayBuilderAppend { builder, data } => {
-                let bp = self.operand(builder)?.into();
+                let bp = self.operand(builder)?.into_pointer_value();
                 let (ptr, count) = self.split_str(data)?;
-                self.builder
-                    .build_call(self.runtime(RuntimeKey::ArrayBuilderAppend), &[bp, ptr.into(), count.into()], "")
-                    .map_err(|e| self.err(e))?;
+                self.write_behind(self.cursor_plan.cursor(result_id), bp, RuntimeKey::ArrayBuilderAppend, &[ptr.into(), count.into()])?;
                 Ok(None)
             }
             // `b.build()` — freeze into an owned `array<T>` `{ptr,len}` (zero-copy); the runtime hands
@@ -29967,9 +30044,8 @@ fn main() -> i32 = 0
     #[test]
     fn borrowed_element_guard_identity_survives_post_lowering_rewrites() {
         // `value` is moved immediately before the loop break, so known-drop simplification removes
-        // and compacts at least one conditional destructor block before this call. The three builder
-        // writes fuse in the call's eventual predecessor and delete statements before the reservation
-        // marker. Both rewrites used to stale the descriptor's stored block/statement coordinates.
+        // and compacts at least one conditional destructor block before this call. The rewrite used to
+        // stale the descriptor's stored block/statement coordinates.
         let source = r#"Record { value: string }
 fn inspect(borrow record: Record) -> i64 = record.value.len()
 fn use(borrow records: array<Record>, n: i64) -> i64 {
@@ -29994,11 +30070,8 @@ fn main() -> i32 = 0
             .find(|function| function.name.as_str().ends_with("use"))
             .unwrap_or_else(|| panic!("rewrite fixture function"));
         assert!(function.blocks.iter().flat_map(|block| &block.stmts).any(|statement| {
-            matches!(statement, Stmt::Let(_, Rvalue::BuilderWriteStrIntStr(..)))
-        }), "builder statement fusion must run before validation");
-        assert!(function.blocks.iter().flat_map(|block| &block.stmts).any(|statement| {
             matches!(statement, Stmt::BorrowedElementReservation { .. })
-        }), "the stable reservation marker must survive both rewrites");
+        }), "the stable reservation marker must survive the rewrite");
         emit_llvm_ir(&program, &BuildTarget::Baseline, Profile::Release, false, &[], None)
             .unwrap_or_else(|error| panic!("rewritten borrowed element guard must lower: {error}"));
     }
@@ -34918,38 +34991,27 @@ fn main() -> i32 = 0
     }
 
     #[test]
-    fn builder_text_writes_require_exact_operands_and_result() -> Result<(), &'static str> {
-        for (tail, arity) in [("", 2), ("b.write(s);", 3), ("b.write_int(1); b.write(s);", 4)] {
-            let base = mir(&format!(
-                "pub fn append(borrow mut b: builder, s: str) {{ b.write(s); {tail} }}\nfn main() {{}}\n"
-            ));
-            assert!(validate_mir_producers(&base).is_ok());
-            assert!(emit_llvm_ir(&base, &BuildTarget::Baseline, Profile::Release, false, &[], None).is_ok());
-            for axis in 0..=arity {
-                let mut bad = base.clone();
-                let mut changed = false;
-                for f in &mut bad.fns {
-                    for stmt in f.blocks.iter_mut().flat_map(|block| &mut block.stmts) {
-                        let Stmt::Let(id, rv) = stmt else { continue; };
-                        let mut args = match rv {
-                            Rvalue::BuilderWriteStr(b, s) => vec![b, s],
-                            Rvalue::BuilderWritePair(b, s, t) => vec![b, s, t],
-                            Rvalue::BuilderWriteStrIntStr(b, s, n, t) => vec![b, s, n, t],
-                            _ => continue,
-                        };
-                        assert_eq!(args.len(), arity);
-                        if axis == arity {
-                            *f.value_tys.get_mut(usize::try_from(*id).map_err(|_| "value index")?).ok_or("value type")? = Ty::Bool;
-                        } else {
-                            *args[axis] = Operand::Const(Const::Bool(true));
-                        }
-                        changed = true;
+    fn a_text_write_requires_exact_operands_and_result() -> Result<(), &'static str> {
+        let base = mir("pub fn append(borrow mut b: builder, s: str) { b.write(s) }\nfn main() {}\n");
+        assert!(validate_mir_producers(&base).is_ok());
+        assert!(emit_llvm_ir(&base, &BuildTarget::Baseline, Profile::Release, false, &[], None).is_ok());
+        for axis in 0..=2 {
+            let mut bad = base.clone();
+            let mut changed = false;
+            for f in &mut bad.fns {
+                for stmt in f.blocks.iter_mut().flat_map(|block| &mut block.stmts) {
+                    let Stmt::Let(id, Rvalue::BuilderWriteStr(b, text)) = stmt else { continue; };
+                    match axis {
+                        0 => *b = Operand::Const(Const::Bool(true)),
+                        1 => *text = Operand::Const(Const::Bool(true)),
+                        _ => *f.value_tys.get_mut(usize::try_from(*id).map_err(|_| "value index")?).ok_or("value type")? = Ty::Bool,
                     }
+                    changed = true;
                 }
-                assert!(changed);
-                assert!(validate_mir_producers(&bad).is_err(), "publication {arity}/{axis}");
-                assert!(emit_llvm_ir(&bad, &BuildTarget::Baseline, Profile::Release, false, &[], None).is_err(), "emission {arity}/{axis}");
             }
+            assert!(changed);
+            assert!(validate_mir_producers(&bad).is_err(), "publication {axis}");
+            assert!(emit_llvm_ir(&bad, &BuildTarget::Baseline, Profile::Release, false, &[], None).is_err(), "emission {axis}");
         }
         Ok(())
     }
@@ -43652,8 +43714,6 @@ fn main() -> i32 = 0
                return (before + count + s.len() + xs.len()) as i32\n\
              }\n",
         );
-        assert!(out.contains("call void @align_rt_builder_write_pair("), "{out}");
-        assert!(out.contains("call void @align_rt_builder_write_str_int_str("), "{out}");
         assert!(out.contains("call ptr @align_rt_builder_init_stack("), "local builder should use stack init:\n{out}");
         assert!(
             out.contains("call { ptr, i64 } @align_rt_builder_into_string_stack("),
@@ -43816,7 +43876,6 @@ fn main() -> i32 = 0
                     (3, Rvalue::JsonEncode { pieces: vec![TemplatePiece::PopComma, TemplatePiece::StrHole(op(0))], max_bytes: Some(op(1)), options: Some(op(2)), out }),
                     (2, Rvalue::Template(vec![TemplatePiece::OptionField { opt: op(0), name: String::new() }], Some(op(1)))),
                     (1, Rvalue::BuilderWriteStr(Operand::Value(5), op(0))),
-                    (2, Rvalue::BuilderWritePair(Operand::Value(5), op(0), op(1))),
                     (1, Rvalue::WriterWriteBuilder(op(0), Operand::Value(5))),
                     (2, Rvalue::LogLineBuilder(op(0), op(1), Operand::Value(5))),
                     (1, Rvalue::ArrayBuilderPush { builder: Operand::Value(5), value: op(0), scalar }),
@@ -43858,8 +43917,6 @@ fn main() -> i32 = 0
             Rvalue::BuilderWriteBool(header(), none()),
             Rvalue::BuilderWriteChar(header(), none()),
             Rvalue::BuilderWriteFloat(header(), none()),
-            Rvalue::BuilderWritePair(header(), none(), none()),
-            Rvalue::BuilderWriteStrIntStr(header(), none(), none(), none()),
             Rvalue::BuilderToString(header()),
             Rvalue::BuilderLen(header()),
             Rvalue::BuilderBytes(header()),
@@ -44027,7 +44084,6 @@ fn main() -> i32 = 0
             nums.push(2)
             print(nums.build().len())
         }"#);
-        assert!(out.contains("call void @align_rt_builder_write_pair("), "{out}");
         for family in ["builder", "array_builder"] {
             assert_eq!(out.matches(&format!("call ptr @align_rt_{family}_new(")).count(), 2, "{out}");
             assert!(out.contains(&format!("call void @align_rt_{family}_free(")), "{out}");

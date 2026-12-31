@@ -1566,7 +1566,7 @@ fn counted_slice_append() {
 "#;
     let check_append = |src: &str, name| {
         let body = function_ir(&emit_llvm(src), name);
-        assert_eq!(body.matches("call void @align_rt_array_builder_append(").count(), 1, "{src}\n{body}");
+        assert_eq!(body.matches("call i64 @align_rt_array_builder_append(").count(), 1, "{src}\n{body}");
         assert!(!body.contains("@align_rt_array_builder_push("), "{src}\n{body}");
     };
     for ty in ["f32", "f64", "u8", "i16", "u32", "i64", "char"] {
@@ -1874,7 +1874,7 @@ fn counted_builder_array_prefix() {
     }
     let check = |src: &str, bulk: bool| {
         let body = function_ir(&emit_llvm(src), "prefix");
-        assert_eq!(body.matches("call void @align_rt_array_builder_append(").count(), usize::from(bulk), "{src}\n{body}");
+        assert_eq!(body.matches("call i64 @align_rt_array_builder_append(").count(), usize::from(bulk), "{src}\n{body}");
         // A short input must still take the indexed loop.
         assert!(body.contains("call ptr @align_rt_array_builder_push("), "{src}\n{body}");
     };

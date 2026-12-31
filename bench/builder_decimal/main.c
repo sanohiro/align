@@ -6,9 +6,10 @@
 #include <time.h>
 typedef struct { unsigned char *ptr; int64_t len; } AlignStr;
 extern void *align_rt_builder_new(void *, int64_t);
-extern void align_rt_builder_write_int(void *, int64_t);
-extern void align_rt_builder_write_uint(void *, uint64_t);
-extern void align_rt_builder_write_str_int_str(void *, const unsigned char *, int64_t, int64_t, const unsigned char *, int64_t);
+/* Each write takes the length before and returns the one after. */
+extern int64_t align_rt_builder_write(void *, const unsigned char *, int64_t, int64_t);
+extern int64_t align_rt_builder_write_int(void *, int64_t, int64_t);
+extern int64_t align_rt_builder_write_uint(void *, uint64_t, int64_t);
 extern AlignStr align_rt_builder_into_string(void *);
 extern void align_rt_free(unsigned char *);
 typedef struct { int group; int64_t signed_value; uint64_t unsigned_value; const char *expected; } Golden;
@@ -98,14 +99,17 @@ static uint64_t batch(int group, const Golden **cases, size_t count, const unsig
     void *builder = align_rt_builder_new(NULL, (int64_t)length);
     require(builder != NULL, "builder");
     uint64_t calls = 0;
+    int64_t at = 0;
     for (size_t repeat = 0; repeat < 128; ++repeat) {
         for (size_t i = 0; i < count; ++i) {
             const Golden *value = cases[i];
-            if (group == 3 || group == 4) align_rt_builder_write_uint(builder, value->unsigned_value);
-            else if (group >= 5) align_rt_builder_write_str_int_str(builder,
-                (const unsigned char *)"item-", 5, value->signed_value,
-                (const unsigned char *)"-status ", 8);
-            else align_rt_builder_write_int(builder, value->signed_value);
+            if (group == 3 || group == 4) at = align_rt_builder_write_uint(builder, value->unsigned_value, at);
+            else if (group >= 5) {
+                at = align_rt_builder_write(builder, (const unsigned char *)"item-", 5, at);
+                at = align_rt_builder_write_int(builder, value->signed_value, at);
+                at = align_rt_builder_write(builder, (const unsigned char *)"-status ", 8, at);
+            }
+            else at = align_rt_builder_write_int(builder, value->signed_value, at);
             calls++;
         }
     }

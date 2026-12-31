@@ -66,7 +66,7 @@ fn run(kind: Kind, len: usize, piece: usize, storage: usize) {
     let limit = if let Kind::Bounded(limit) = kind { limit } else { usize::MAX };
     let before = events();
     for part in expected.chunks(piece.max(1)) {
-        unsafe { align_rt_builder_write(b, part.as_ptr(), i64::try_from(part.len()).unwrap_or(0)) };
+        unsafe { pushes_in_tests::builder_write(b, part.as_ptr(), i64::try_from(part.len()).unwrap_or(0)) };
     }
     let buf = unsafe { &(*b).buf };
     // The bytes of the storage which the builder may use.
@@ -163,19 +163,18 @@ fn builder_storage_is_left_by_every_writer() {
     // Long enough for the block writers of either target, with an escape in a later block.
     const LONG: &[u8] = b"0123456789abcdef0123456789abcdef0123456789\tabcdef0123456789abcdef";
     type Write = unsafe fn(*mut Builder, *const u8, *const JsonField);
-    let writers: [(Write, &str); 13] = [
-        (|b, _, _| unsafe { align_rt_builder_write_json_str(b, b"key".as_ptr(), 3) }, "\"key\""),
-        (|b, _, _| unsafe { align_rt_builder_write_json_str(b, LONG.as_ptr(), LONG.len() as i64) }, "\"0123456789abcdef0123456789abcdef0123456789\\tabcdef0123456789abcdef\""),
-        (|b, _, _| unsafe { align_rt_builder_write_f32(b, 0.1) }, "0.1"),
-        (|b, _, _| unsafe { align_rt_json_builder_write_f64(b, 1.0e21) }, ""),
-        (|b, _, _| unsafe { align_rt_builder_write_str_int_str(b, b"<".as_ptr(), 1, -42, b">".as_ptr(), 1) }, "<-42>"),
-        (|b, _, _| unsafe { align_rt_builder_write_int(b, -1_234_567_890_123) }, "-1234567890123"),
-        (|b, _, _| unsafe { align_rt_builder_write_uint(b, u64::MAX) }, "18446744073709551615"),
-        (|b, _, _| unsafe { align_rt_builder_write_bool(b, 0) }, "false"),
-        (|b, _, _| unsafe { align_rt_builder_write_char(b, u32::from('界')) }, "界"),
-        (|b, _, _| unsafe { align_rt_builder_write_f64(b, -1.25e-7) }, "-0.000000125"),
-        (|b, _, _| unsafe { align_rt_builder_write_json_str(b, ESCAPED.as_ptr(), ESCAPED.len() as i64) }, "\"a\\\"\\n界 tail of some length\""),
-        (|b, _, _| unsafe { align_rt_builder_write_pair(b, b"left".as_ptr(), 4, b"right".as_ptr(), 5) }, "leftright"),
+    let writers: [(Write, &str); 12] = [
+        (|b, _, _| unsafe { pushes_in_tests::builder_write_json_str(b, b"key".as_ptr(), 3) }, "\"key\""),
+        (|b, _, _| unsafe { pushes_in_tests::builder_write_json_str(b, LONG.as_ptr(), LONG.len() as i64) }, "\"0123456789abcdef0123456789abcdef0123456789\\tabcdef0123456789abcdef\""),
+        (|b, _, _| unsafe { pushes_in_tests::builder_write_f32(b, 0.1) }, "0.1"),
+        (|b, _, _| unsafe { pushes_in_tests::json_builder_write_f64(b, 1.0e21) }, ""),
+        (|b, _, _| unsafe { pushes_in_tests::json_builder_write_f32(b, -2.5) }, "-2.5"),
+        (|b, _, _| unsafe { pushes_in_tests::builder_write_int(b, -1_234_567_890_123) }, "-1234567890123"),
+        (|b, _, _| unsafe { pushes_in_tests::builder_write_uint(b, u64::MAX) }, "18446744073709551615"),
+        (|b, _, _| unsafe { pushes_in_tests::builder_write_bool(b, 0) }, "false"),
+        (|b, _, _| unsafe { pushes_in_tests::builder_write_char(b, u32::from('界')) }, "界"),
+        (|b, _, _| unsafe { pushes_in_tests::builder_write_f64(b, -1.25e-7) }, "-0.000000125"),
+        (|b, _, _| unsafe { pushes_in_tests::builder_write_json_str(b, ESCAPED.as_ptr(), ESCAPED.len() as i64) }, "\"a\\\"\\n界 tail of some length\""),
         (|b, base, descs| unsafe { align_rt_json_encode_object(b, base, descs, 1) }, "{\"key\":-1234567890123}"),
     ];
     for (write, spelled) in writers {
@@ -192,7 +191,7 @@ fn builder_storage_is_left_by_every_writer() {
             let prefix = pattern(STORAGE - room.min(STORAGE));
             let mut block = Block([FILL; 64 + STORAGE + GUARD]);
             let b = unsafe { align_rt_builder_init_stack(block.0.as_mut_ptr(), core::ptr::null_mut(), 0, i64::try_from(STORAGE).unwrap_or(0)) };
-            unsafe { align_rt_builder_write(b, prefix.as_ptr(), i64::try_from(prefix.len()).unwrap_or(0)) };
+            unsafe { pushes_in_tests::builder_write(b, prefix.as_ptr(), i64::try_from(prefix.len()).unwrap_or(0)) };
             unsafe { write(b, (&raw const value).cast(), descs.as_ptr()) };
             assert_eq!(unsafe { (*b).buf.borrowed }, room >= text.len(), "{text} with room for {room}");
             let owned = unsafe { align_rt_builder_into_string_stack(b) };
@@ -249,7 +248,7 @@ fn builder_storage_refuses_an_output_inside_it() {
         let out = block.0.as_mut_ptr();
         let expected = pattern(len);
         let b = unsafe { align_rt_json_builder_init(out, 0, 0, i64::try_from(STORAGE).unwrap_or(0)) };
-        unsafe { align_rt_builder_write(b, expected.as_ptr(), i64::try_from(len).unwrap_or(0)) };
+        unsafe { pushes_in_tests::builder_write(b, expected.as_ptr(), i64::try_from(len).unwrap_or(0)) };
         let before = block.0;
         for at in [0, 48, 56, 64, 72, 64 + STORAGE - 16, 64 + STORAGE - 8] {
             assert_eq!(unsafe { align_rt_json_builder_finish(b, out.add(at).cast()) }, AL_INVALID, "{len} at {at}");
@@ -281,7 +280,7 @@ fn builder_storage_owned_text_is_exact() {
                 let b = if json { align_rt_json_builder_init(out, 0, 0, storage) } else { align_rt_builder_init_stack(out, core::ptr::null_mut(), 0, storage) };
                 // Pieces, so that a longer text grows more than once.
                 for piece in text.chunks(STORAGE) {
-                    align_rt_builder_write(b, piece.as_ptr(), i64::try_from(piece.len()).unwrap_or(0));
+                    pushes_in_tests::builder_write(b, piece.as_ptr(), i64::try_from(piece.len()).unwrap_or(0));
                 }
                 let live = if len <= STORAGE { 0 } else { (*b).buf.cap };
                 assert_eq!(align_rt_requested_live_bytes(), i64::try_from(live).unwrap_or(-1), "{len} {json}");
@@ -327,16 +326,16 @@ fn builder_decimal_words_match_format_in_any_room() {
             let storage = 3 + room;
             let b = unsafe { align_rt_builder_init_stack(block.0.as_mut_ptr(), core::ptr::null_mut(), 0, i64::try_from(storage).unwrap_or(0)) };
             unsafe {
-                align_rt_builder_write(b, b"ab:".as_ptr(), 3);
+                pushes_in_tests::builder_write(b, b"ab:".as_ptr(), 3);
                 match (i64::try_from(value), u64::try_from(value)) {
-                    (Ok(signed), _) => align_rt_builder_write_int(b, signed),
-                    (_, Ok(unsigned)) => align_rt_builder_write_uint(b, unsigned),
+                    (Ok(signed), _) => pushes_in_tests::builder_write_int(b, signed),
+                    (_, Ok(unsigned)) => pushes_in_tests::builder_write_uint(b, unsigned),
                     _ => unreachable!("{value}"),
                 }
                 // The number stays in the storage exactly when it fits there.
                 assert_eq!((*b).buf.borrowed, expected.len() - 1 <= storage, "{value} in {room}");
                 assert!(block.0[64 + storage..].iter().all(|&byte| byte == FILL), "{value} in {room}: wrote after its room");
-                align_rt_builder_write(b, b",".as_ptr(), 1);
+                pushes_in_tests::builder_write(b, b",".as_ptr(), 1);
                 assert_eq!((*b).buf.as_slice(), expected.as_bytes(), "{value} in {room}");
                 align_rt_builder_free_stack(b);
             }
@@ -353,10 +352,11 @@ fn builder_decimal_after_a_failure_writes_nothing() {
         let mut block = Block([FILL; 64 + STORAGE + GUARD]);
         let b = unsafe { align_rt_json_builder_init(block.0.as_mut_ptr(), 1, 40, i64::try_from(STORAGE).unwrap_or(0)) };
         unsafe {
-            align_rt_builder_write(b, text.as_ptr(), 10);
-            align_rt_builder_write_str_int_str(b, text.as_ptr(), 35, value, text.as_ptr(), 1);
+            pushes_in_tests::builder_write(b, text.as_ptr(), 10);
+            pushes_in_tests::builder_write(b, text.as_ptr(), 35);
+            pushes_in_tests::builder_write_int(b, value);
+            pushes_in_tests::builder_write(b, text.as_ptr(), 1);
             assert!((*b).buf.encode_failed && (*b).buf.cap - (*b).buf.len == 30, "{value}");
-            align_rt_builder_write_int(b, value);
             assert_eq!((*b).buf.as_slice(), &text[..10], "{value}");
             assert!(block.0[64 + 10..].iter().all(|&byte| byte == FILL), "{value}: wrote after the failure");
             align_rt_builder_free_stack(b);
@@ -365,7 +365,7 @@ fn builder_decimal_after_a_failure_writes_nothing() {
 }
 
 /// Plan 421: a piece of every length around the classes of the short copy arrives whole, after
-/// every small offset, alone and as either half of a pair, and nothing is written after it.
+/// every small offset, alone and between others, and nothing is written after it.
 #[test]
 fn builder_copies_a_piece_of_every_length() {
     let text: Vec<u8> = (0..200_u8).map(|i| b'0' + i % 75).collect();
@@ -379,9 +379,11 @@ fn builder_copies_a_piece_of_every_length() {
                 let b = unsafe { align_rt_builder_init_stack(block.0.as_mut_ptr(), core::ptr::null_mut(), 0, i64::try_from(storage).unwrap_or(0)) };
                 let size = |n: usize| i64::try_from(n).unwrap_or(0);
                 unsafe {
-                    align_rt_builder_write(b, text.as_ptr(), size(before));
-                    align_rt_builder_write_pair(b, text.as_ptr(), size(other), piece.as_ptr(), size(len));
-                    align_rt_builder_write_pair(b, text[7..].as_ptr(), size(other), piece.as_ptr(), 0);
+                    pushes_in_tests::builder_write(b, text.as_ptr(), size(before));
+                    pushes_in_tests::builder_write(b, text.as_ptr(), size(other));
+                    pushes_in_tests::builder_write(b, piece.as_ptr(), size(len));
+                    pushes_in_tests::builder_write(b, text[7..].as_ptr(), size(other));
+                    pushes_in_tests::builder_write(b, piece.as_ptr(), 0);
                     let expected = [&text[..before], &text[..other], piece, &text[7..7 + other]].concat();
                     assert_eq!((*b).buf.as_slice(), expected, "{before} {other} {len}");
                     assert!(block.0[64 + storage..].iter().all(|&byte| byte == FILL), "{before} {other} {len}: wrote after its room");
@@ -407,7 +409,7 @@ fn builder_frames_text_of_every_length() {
         let field = |offset| JsonField { name_ptr: text.as_ptr(), name_len: size(len), tag: 8 | 1 << 16, offset, sub: core::ptr::null(), opt_tag: -1 };
         let fields = [field(0), field(8)];
         for (expected, write) in [
-            (&string, Box::new(|b| unsafe { align_rt_builder_write_json_str(b, text.as_ptr(), size(len)) }) as Box<dyn Fn(*mut Builder)>),
+            (&string, Box::new(|b| unsafe { pushes_in_tests::builder_write_json_str(b, text.as_ptr(), size(len)) }) as Box<dyn Fn(*mut Builder)>),
             (&object, Box::new(|b| unsafe { align_rt_json_encode_object(b, value.as_ptr().cast(), fields.as_ptr(), 2) })),
         ] {
             for less in 0..=3 {
@@ -531,8 +533,8 @@ fn builder_writes_a_float_in_any_room() {
     type Write = Box<dyn Fn(*mut Builder)>;
     let cases = doubles
         .iter()
-        .map(|&value| (canonical(value.to_string()), Box::new(move |b| unsafe { align_rt_builder_write_f64(b, value) }) as Write))
-        .chain(singles.iter().map(|&value| (canonical(value.to_string()), Box::new(move |b| unsafe { align_rt_builder_write_f32(b, value) }) as Write)));
+        .map(|&value| (canonical(value.to_string()), Box::new(move |b| unsafe { pushes_in_tests::builder_write_f64(b, value) }) as Write))
+        .chain(singles.iter().map(|&value| (canonical(value.to_string()), Box::new(move |b| unsafe { pushes_in_tests::builder_write_f32(b, value) }) as Write)));
     for (expected, write) in cases {
         let name = String::from_utf8_lossy(&expected).into_owned();
         // After a first byte, so that the text does not begin the storage.
@@ -541,7 +543,7 @@ fn builder_writes_a_float_in_any_room() {
         for storage in (0..=whole.len() + FLOAT_TEXT_ROOM + 2).rev() {
             let mut block = Box::new(Long([FILL; 64 + LONG + GUARD]));
             let b = unsafe { align_rt_builder_init_stack(block.0.as_mut_ptr(), core::ptr::null_mut(), 0, size(storage)) };
-            unsafe { align_rt_builder_write_char(b, u32::from(b'<')) };
+            unsafe { pushes_in_tests::builder_write_char(b, u32::from(b'<')) };
             write(b);
             assert_eq!(unsafe { (*b).buf.as_slice() }, whole, "{name} in {storage}");
             assert_eq!(unsafe { (*b).buf.borrowed }, storage >= whole.len(), "{name} in {storage}");
@@ -552,7 +554,7 @@ fn builder_writes_a_float_in_any_room() {
         for limit in [whole.len() + FLOAT_TEXT_ROOM, whole.len() + 1, whole.len(), whole.len() - 1, 1] {
             let mut block = Box::new(Long([FILL; 64 + LONG + GUARD]));
             let b = unsafe { align_rt_json_builder_init(block.0.as_mut_ptr(), 1, size(limit), size(LONG)) };
-            unsafe { align_rt_builder_write_char(b, u32::from(b'<')) };
+            unsafe { pushes_in_tests::builder_write_char(b, u32::from(b'<')) };
             write(b);
             let fits = limit >= whole.len();
             assert_eq!(unsafe { (*b).buf.failed_limit() }, !fits, "{name} under {limit}");
@@ -831,8 +833,8 @@ fn json_scalar_array_is_a_loop_over_single_values() {
                 let expected = unsafe { align_rt_builder_init_stack(other.0.as_mut_ptr(), core::ptr::null_mut(), 0, size(storage)) };
                 let b = unsafe { align_rt_builder_init_stack(block.0.as_mut_ptr(), core::ptr::null_mut(), 0, size(storage)) };
                 unsafe {
-                    align_rt_builder_write_char(expected, u32::from(b'<'));
-                    align_rt_builder_write_char(b, u32::from(b'<'));
+                    pushes_in_tests::builder_write_char(expected, u32::from(b'<'));
+                    pushes_in_tests::builder_write_char(b, u32::from(b'<'));
                     let reads = one_at_a_time(&mut (*expected).buf, &array, count);
                     assert_eq!(encode(b, &array, count), reads, "{name} {count} in {storage}");
                     assert_eq!((*b).buf.as_slice(), (*expected).buf.as_slice(), "{name} {count} in {storage}");
@@ -851,8 +853,8 @@ fn json_scalar_array_is_a_loop_over_single_values() {
                     let expected = unsafe { align_rt_json_builder_init(other.0.as_mut_ptr(), 1, size(limit), size(storage)) };
                     let b = unsafe { align_rt_json_builder_init(block.0.as_mut_ptr(), 1, size(limit), size(storage)) };
                     unsafe {
-                        align_rt_builder_write_char(expected, u32::from(b'<'));
-                        align_rt_builder_write_char(b, u32::from(b'<'));
+                        pushes_in_tests::builder_write_char(expected, u32::from(b'<'));
+                        pushes_in_tests::builder_write_char(b, u32::from(b'<'));
                         let reads = one_at_a_time(&mut (*expected).buf, &array, count);
                         assert_eq!(encode(b, &array, count), reads, "{name} {count} under {limit} in {storage}");
                         if let (LONG, Some(in_place), Some(texts)) = (storage, &array.in_place, &texts) {
@@ -1020,16 +1022,16 @@ fn json_string_is_escaped_where_it_stays() {
         // A byte before the text and one after it, as in a document: the string, and its body
         // from the beginning and after its clean blocks.
         type Write<'a> = Box<dyn Fn(*mut Builder) + 'a>;
-        let string: Write = Box::new(|b| unsafe { align_rt_builder_write_json_str(b, text.as_ptr(), size(text.len())) });
+        let string: Write = Box::new(|b| unsafe { pushes_in_tests::builder_write_json_str(b, text.as_ptr(), size(text.len())) });
         let whole: Write = Box::new(|b| write_json_str_body(unsafe { &mut (*b).buf }, text, 0));
         let rest: Write = Box::new(|b| write_json_str_body(unsafe { &mut (*b).buf }, text, clean));
         for (form, quote, write) in [("string", &b"\""[..], string), ("body", &b""[..], whole), ("body after its clean blocks", &b""[..], rest)] {
             let full = [b"<", quote, &body, quote, b">"].concat();
             assert!(full.len() + 40 <= LONG, "{name}");
             let write = |b: *mut Builder| unsafe {
-                align_rt_builder_write_char(b, u32::from(b'<'));
+                pushes_in_tests::builder_write_char(b, u32::from(b'<'));
                 write(b);
-                align_rt_builder_write_char(b, u32::from(b'>'));
+                pushes_in_tests::builder_write_char(b, u32::from(b'>'));
             };
             // More than the block writers ask for besides the text.
             for storage in 0..=full.len() + 40 {
@@ -1081,13 +1083,13 @@ fn builder_writes_texts_and_integers_in_any_room() {
     for len in (0..=70).chain([100, 140]) {
         let piece = text[..len].to_vec();
         let source = piece.clone();
-        pieces.push((piece, Box::new(move |b| unsafe { align_rt_builder_write(b, source.as_ptr(), source.len() as i64) })));
+        pieces.push((piece, Box::new(move |b| unsafe { pushes_in_tests::builder_write(b, source.as_ptr(), source.len() as i64) })));
     }
     let powers = (0..20).map(|digits| 10_u64.pow(digits));
     for value in powers.flat_map(|power| [power - 1, power, power + 1]).chain([1 << 63, u64::MAX]) {
-        pieces.push((value.to_string().into(), Box::new(move |b| unsafe { align_rt_builder_write_uint(b, value) })));
+        pieces.push((value.to_string().into(), Box::new(move |b| unsafe { pushes_in_tests::builder_write_uint(b, value) })));
         for signed in [value.cast_signed(), value.cast_signed().wrapping_neg()] {
-            pieces.push((signed.to_string().into(), Box::new(move |b| unsafe { align_rt_builder_write_int(b, signed) })));
+            pieces.push((signed.to_string().into(), Box::new(move |b| unsafe { pushes_in_tests::builder_write_int(b, signed) })));
         }
     }
     for (piece, write) in &pieces {

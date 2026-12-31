@@ -199,13 +199,13 @@ fn control_and_cleanup(stage: &std::path::Path) {
 extern int32_t align_rt_buffer_try_new(int64_t, int64_t, int32_t, void **);
 extern int32_t align_rt_buffer_try_filled(int64_t, uint8_t, int64_t, int32_t, void **);
 extern void align_rt_buffer_free(void *);
-extern void align_rt_buffer_append(void *, const uint8_t *, int64_t);
+extern int64_t align_rt_buffer_append(void *, const uint8_t *, int64_t);
 extern void *align_rt_buffer_put(void *, int64_t);
 /* A put whose bytes fit is a part of the program. Every owner below reserved its room, so none may call. */
 static int64_t appends, puts_count;
-void probe_buffer_append(void *b, const uint8_t *src, int64_t len) {
+int64_t probe_buffer_append(void *b, const uint8_t *src, int64_t len) {
     ++appends;
-    align_rt_buffer_append(b, src, len);
+    return align_rt_buffer_append(b, src, len);
 }
 void *probe_buffer_put(void *b, int64_t width) {
     ++puts_count;

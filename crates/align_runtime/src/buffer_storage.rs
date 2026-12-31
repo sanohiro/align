@@ -3,13 +3,14 @@
 use core::ops::{Deref, DerefMut};
 use std::alloc::{Layout, alloc, alloc_zeroed, dealloc, realloc};
 
-// A program reads and moves the first three fields (`LAYOUT`).
+// A program reads the first two fields, and reads and moves `len` (`LAYOUT`). That one is not beside them, so that no
+// load of two words waits for the store of it.
 #[repr(C)]
 pub(super) struct BufferStorage {
     writable: *mut u8,
-    len: usize,
     capacity: usize,
     alignment_policy: usize,
+    len: usize,
     mapping: Option<super::buffer_pages::Mapping>,
 }
 

@@ -862,7 +862,7 @@ pub fn local(n: i64) -> Result<string, Error> {
   r.id = n + 1
   r.inner.name = "c".clone()
   second := json.encode_bounded(r, 100)?
-  return Ok(template "{first} {second} {r.id}")
+  return Ok((template "{first} {second} {r.id}").clone())
 }
 fn main() -> Result<(), Error> {
   r := Row { id: 1, name: "x".clone(), inner: Inner { a: 2, name: "y".clone() } }

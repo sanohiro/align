@@ -62,7 +62,7 @@ handle の引数渡し自体はアロケーションしない。aggregate への
 
 - `str` — Copy 可能なビュー `{ptr, len}` であり、region はそれが指し示すデータに依存する（リテラルの場合は region-0/static となる）。
 - `string` — 所有権を持つ Move 型のヒープバッファ。破棄時（drop）に解放され、再代入されると古いデータは drop される。必要に応じて `str` に自動借用される。
-- `builder` — 所有権を持つアキュムレータ。`to_string` の呼び出しによって終了する。隣接する `write` は MIR のピープホール（peephole）最適化によって融合（fuse）される（`fuse_builder_writes` において、`"lit" + int + "lit"` は 1 回のランタイム呼び出しに変換される） — 新しい形式の `write` を追加する場合は、このバッチ処理を迂回するのではなく拡張すること。
+- `builder` — 所有権を持つアキュムレータ。`to_string` の呼び出しによって終了する。文字と短いリテラルは、空きがある間はプログラム自身が書き込み、それ以外はランタイムが書き込む（[plan 483](../../483-short-texts-in-the-program.md)）。
 - `template` 式の結果は、arena 内では arena に region 付けされた `str` となる。arena 外で動的に生成された結果は、隠蔽されたスコープ付き `string` 所有者を参照する、フレーム境界（frame-bounded）ビューとなる。静的部分のみで構成されている場合は、プールされたリテラルに畳み込まれる（[audit 13](../../13-string-array-allocation-short-input-audit.md#33-fixed-2026-07-15--arena-free-template-and-jsonencode-have-scoped-owners)）。
 
 ## Effects
