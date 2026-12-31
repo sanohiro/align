@@ -76,7 +76,7 @@ trial the row gets its result, and the order is looked at again.
 | 5 | [The front end along the graph of units](#5-the-front-end-along-the-graph-of-units) | 90 % of the time of a build from nothing | **Kept**, [plan 461](461-front-end-along-the-graph.md): align-llm 22 % less time, align-pipeline 8 % | | |
 | 6 | [One answer for one question about a type](#6-one-answer-for-one-question-about-a-type) | About 14 % of the main thread | **Kept**, [plan 462](462-ask-about-effects-and-types-once.md): 9 and 14 % fewer instructions of the front end | | |
 | 7 | [Facts of headers for each parameter](#7-facts-of-headers-for-each-parameter) | Sampler, tokenizer | **Kept**, [plan 463](463-noalias-on-shared-borrows.md): sampler 15 % fewer instructions, tokenizer nothing | | |
-| 8 | [Traps cost the inliner nothing](#8-traps-cost-the-inliner-nothing) | 13 % of tokenizing | 1 to 3 % of tokenizing | Small, size of code | The attribute itself |
+| 8 | [Traps cost the inliner nothing](#8-traps-cost-the-inliner-nothing) | 13 % of tokenizing | **Kept**, [plan 464](464-traps-cost-the-inliner-nothing.md): tokenizing 5 % fewer instructions, text of tokens 3 % | | |
 | 9 | [A build after one changed body](#9-a-build-after-one-changed-body) | 2.0 s, half of it above an unchanged build | Unknown | Unknown | A profile |
 | 10 | [Short arrays of unknown length in the frame](#10-short-arrays-of-unknown-length-in-the-frame) | `malloc` and `free`, 12 to 14 % of tokenizing | 6 to 8 % of tokenizing | Large, ownership | The faster allocator below gave 7 % |
 | 11 | [Allocations of LLVM through mimalloc](#11-allocations-of-llvm-through-mimalloc) | 5.6 % of the code generator | 2 to 3 % of a build | Small, medium on macOS | The feature `override` |

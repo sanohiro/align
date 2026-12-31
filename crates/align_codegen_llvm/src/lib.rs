@@ -9811,6 +9811,9 @@ fn apply_profile_attrs<'c>(
         .filter(|_| matches!(profile, Profile::Release | Profile::Fast))
         .and_then(|cpu| cpu.to_str().ok())
         .map(|cpu| ctx.create_string_attribute("tune-cpu", cpu));
+    if mandatory_import_inline {
+        price_traps(ctx, module);
+    }
     for f in module.get_functions() {
         if f.count_basic_blocks() == 0 {
             continue; // a declaration (`align_rt_*`, an extern) — never a profile-attr target
@@ -9828,6 +9831,28 @@ fn apply_profile_attrs<'c>(
                 inkwell::attributes::AttributeLoc::Function,
                 "alwaysinline",
             );
+        }
+    }
+}
+
+/// A call which ends the program costs the inliner nothing (plan 464). Its price is for a call which
+/// runs, but this one is at the end of a bounds check which never fails, and a small function with
+/// a few checks would stay out of its caller for them.
+fn price_traps<'c>(ctx: &'c Context, module: &Module<'c>) {
+    let noreturn = enum_kind_id("noreturn");
+    let free = ctx.create_string_attribute("call-inline-cost", "0");
+    let function = inkwell::attributes::AttributeLoc::Function;
+    for trap in module.get_functions().filter(|f| f.get_enum_attribute(function, noreturn).is_some()) {
+        let mut next = trap.as_global_value().as_pointer_value().get_first_use();
+        while let Some(used) = next {
+            next = used.get_next_use();
+            // Its address may be an operand of something else.
+            if let inkwell::values::AnyValueEnum::InstructionValue(user) = used.get_user()
+                && let Ok(call) = CallSiteValue::try_from(user)
+                && call.get_called_fn_value() == Some(trap)
+            {
+                call.add_attribute(function, free);
+            }
         }
     }
 }
@@ -31570,6 +31595,50 @@ fn main() -> i32 = 0
                 (name, is_decl, has_optsize, has_minsize, has_alwaysinline)
             })
             .collect()
+    }
+
+    /// Plan 464: only calls which end the program are free for the inliner, and only where speed goes
+    /// before size.
+    #[test]
+    fn traps_cost_the_inliner_nothing_in_fast_profiles() {
+        let mut d = Diagnostics::new();
+        let source = "fn at(borrow xs: slice<i64>, i: i64) -> i64 = xs[i] / xs.len()\n\
+                      fn main() -> i32 { xs := [1, 2, 3]\n v: slice<i64> := xs[0..3]\n print(at(v, 1))\n return 0 }\n";
+        let hir = check_file(&parse_file(tokenize(0, source, &mut d), &mut d), &mut d);
+        assert!(!d.has_errors());
+        let program = lower_program(&hir);
+        let function = inkwell::attributes::AttributeLoc::Function;
+        for (profile, fast) in [
+            (Profile::Release, true),
+            (Profile::Fast, true),
+            (Profile::Dev, false),
+            (Profile::Small, false),
+            (Profile::Tiny, false),
+        ] {
+            let ctx = Context::create();
+            let module = ctx.create_module("align");
+            let tm = create_target_machine(&BuildTarget::Baseline, OptimizationLevel::Default).unwrap();
+            build_module(&ctx, &module, &program, &tm, None, &[], false, ModuleScope::Whole).unwrap();
+            apply_profile_attrs(&ctx, &module, profile, None);
+            assert!(module.verify().is_ok());
+            let (mut traps, mut others) = (0, 0);
+            for instruction in module
+                .get_functions()
+                .flat_map(|f| f.get_basic_blocks())
+                .flat_map(|block| block.get_instructions())
+            {
+                let Ok(call) = CallSiteValue::try_from(instruction) else { continue };
+                let ends = call
+                    .get_called_fn_value()
+                    .is_some_and(|f| f.get_enum_attribute(function, enum_kind_id("noreturn")).is_some());
+                let free = call
+                    .get_string_attribute(function, "call-inline-cost")
+                    .is_some_and(|cost| cost.get_string_value().to_bytes() == b"0");
+                assert_eq!(free, ends && fast, "{profile:?}: {instruction}");
+                if ends { traps += 1 } else { others += 1 }
+            }
+            assert!(traps >= 2 && others >= 2, "{traps} traps, {others} other calls");
+        }
     }
 
     #[test]
