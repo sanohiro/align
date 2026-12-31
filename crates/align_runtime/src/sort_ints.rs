@@ -8,7 +8,7 @@ use std::mem::MaybeUninit;
 pub(crate) const COUNTED: usize = 128;
 /// Up to here `sort_unstable` puts one element after the other in its place.
 const FEW: usize = 20;
-/// More runs than this are not merged. Three rounds of merging cost as much as the passes of `move_by_digits`.
+/// More runs than this are never merged.
 const RUNS: usize = 8;
 
 trait Integer: Copy + Ord {
@@ -76,11 +76,14 @@ fn sort<T: Integer>(values: &mut [T]) {
     if digits <= 1 && count >= COUNTED {
         return count_values(values, least);
     }
-    if nearly(values, falls as usize, sort) {
+    // Clearing and adding up the counters is work for each digit, and each digit is a pass.
+    let moved = count >= COUNTED.max(64 + 32 * digits * digits);
+    // A round of merging costs as much as four passes.
+    let rounds = if moved { digits / 4 } else { rounds_for_compared(count) };
+    if nearly(values, falls as usize, rounds, sort) {
         return;
     }
-    // Clearing and adding up the counters is work for each digit, and each digit is a pass.
-    if count < COUNTED.max(64 + 32 * digits * digits) || few_different(values, digits) || !move_by_digits(values, least, digits) {
+    if !moved || few_different(values, digits) || !move_by_digits(values, least, digits) {
         values.sort_unstable();
     }
 }
@@ -91,7 +94,7 @@ pub(crate) fn sort_unlike<T: Copy + Ord>(values: &mut [T]) {
         return sort_few(values);
     }
     let falls = values.windows(2).filter(|pair| pair[1] < pair[0]).count();
-    if !nearly(values, falls, sort_unlike) {
+    if !nearly(values, falls, rounds_for_compared(values.len()), sort_unlike) {
         values.sort_unstable();
     }
 }
@@ -105,9 +108,14 @@ fn sort_few<T: Copy + Ord>(values: &mut [T]) {
     }
 }
 
+/// So many rounds of merging cost as much as sorting `count` values by comparing them.
+fn rounds_for_compared(count: usize) -> usize {
+    count.ilog2() as usize / 6
+}
+
 /// Sorts values of which only `falls` are smaller than the one before, or almost all. Answers `false` if that is not
-/// so or needs much work, and has only changed the order then.
-fn nearly<T: Copy + Ord>(values: &mut [T], falls: usize, sort: impl Fn(&mut [T])) -> bool {
+/// so or needs more than `rounds` rounds of merging, and has only changed the order then.
+fn nearly<T: Copy + Ord>(values: &mut [T], falls: usize, rounds: usize, sort: impl Fn(&mut [T])) -> bool {
     let count = values.len();
     if falls == 0 {
         return true;
@@ -136,7 +144,7 @@ fn nearly<T: Copy + Ord>(values: &mut [T], falls: usize, sort: impl Fn(&mut [T])
         return true;
     }
     let falls = values.windows(2).filter(|pair| pair[1] < pair[0]).count();
-    if falls >= RUNS {
+    if falls >= RUNS.min(1 << rounds) {
         return false;
     }
     let mut starts = [0; RUNS + 1];

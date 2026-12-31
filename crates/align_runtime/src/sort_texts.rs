@@ -10,6 +10,9 @@ use std::mem::MaybeUninit;
 
 /// So few texts are compared directly.
 const FEW: usize = 8;
+/// So often most texts may turn out to be the same in eight more bytes, before the rest of them is compared. Where one
+/// text after the other ends, it would go on for as many times as there are texts.
+const MOST: u32 = 2;
 
 /// # Safety
 /// `data` holds `count` texts which nothing else reads or writes during the call, and their bytes can be read.
@@ -41,7 +44,7 @@ fn sort(texts: &mut [AlignStr]) {
         }
         let mut order = [0; 32];
         let mut spare = [AlignStr { ptr: std::ptr::null(), len: 0 }; 32];
-        return unsafe { by_heads(texts, &mut order[..count], &mut spare[..count], 0, false) };
+        return unsafe { by_heads(texts, &mut order[..count], &mut spare[..count], 0, 0) };
     }
     if u32::try_from(count).is_ok()
         && let Some(mut spare) = room(count)
@@ -52,7 +55,7 @@ fn sort(texts: &mut [AlignStr]) {
         if let Some(mut order) = room(count) {
             order.resize(count, 0);
             spare.extend_from_slice(texts);
-            return unsafe { by_heads(texts, &mut order, &mut spare, 0, false) };
+            return unsafe { by_heads(texts, &mut order, &mut spare, 0, 0) };
         }
     }
     by_rest(texts, 0);
@@ -70,12 +73,12 @@ unsafe fn bytes<'a>(text: &AlignStr) -> &'a [u8] {
     unsafe { safe_slice(text.ptr, text.len) }
 }
 
-/// Sorts texts which share their first `known` bytes. `order` and `spare` are room for as many entries. `same` says
-/// that the last eight bytes told only a few texts from these.
+/// Sorts texts which share their first `known` bytes. `order` and `spare` are room for as many entries. So many
+/// times before, eight bytes told less than half of the texts from these.
 ///
 /// # Safety
 /// The bytes of all texts can be read, and there are less than `2^32`.
-unsafe fn by_heads(texts: &mut [AlignStr], order: &mut [u128], spare: &mut [AlignStr], known: usize, same: bool) {
+unsafe fn by_heads(texts: &mut [AlignStr], order: &mut [u128], spare: &mut [AlignStr], known: usize, before: u32) {
     let from = shared(texts, known);
     // The next eight bytes, how many there are, and the place. All differ, and equal texts stay as they are.
     for (i, (order, text)) in order.iter_mut().zip(&*texts).enumerate() {
@@ -98,12 +101,11 @@ unsafe fn by_heads(texts: &mut [AlignStr], order: &mut [u128], spare: &mut [Alig
         // Texts which end within these eight bytes are the same.
         if end - start > 1 && alike as u32 == 9 {
             let (texts, next) = (&mut texts[start..end], from + 8);
-            // Where most are the same twice and share no more than that, it could go on for as long as they are.
-            let most = end - start > count / 2;
-            if end - start <= FEW || most && same && from < known + 8 {
+            let times = before + u32::from(end - start > count / 2);
+            if end - start <= FEW || times > MOST {
                 by_rest(texts, next);
             } else {
-                unsafe { by_heads(texts, &mut order[start..end], &mut spare[start..end], next, most) };
+                unsafe { by_heads(texts, &mut order[start..end], &mut spare[start..end], next, times) };
             }
         }
         start = end;
@@ -223,5 +225,18 @@ mod tests {
         // Nothing to sort, whatever the address.
         unsafe { align_rt_sort_str(std::ptr::null_mut(), 5) };
         unsafe { align_rt_sort_str(std::ptr::NonNull::dangling().as_ptr(), -1) };
+    }
+
+    /// Each text is the beginning of the next one, so eight more bytes tell one text from the others at a time.
+    #[test]
+    fn beginnings_of_one_text_need_no_deep_stack() {
+        let sort = || {
+            let text = vec![b'a'; 16 * 3000];
+            let view = |i: usize| AlignStr { ptr: text.as_ptr(), len: 16 * (i * 7 % 3000) as i64 };
+            let mut texts: Vec<AlignStr> = (0..3000).map(view).collect();
+            unsafe { align_rt_sort_str(texts.as_mut_ptr(), 3000) };
+            assert!(texts.iter().zip(0..).all(|(text, i)| text.len == 16 * i));
+        };
+        std::thread::Builder::new().stack_size(128 << 10).spawn(sort).unwrap().join().unwrap();
     }
 }
