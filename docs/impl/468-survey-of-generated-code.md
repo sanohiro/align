@@ -97,6 +97,33 @@ the same 16 numbers again and again 12.5 → 14.2 and 14.9 → 17.9 ([plan 478](
 
 Real programs, cycles: the index of align-llm 6 % fewer, 8 % since before 469; all others as after 473.
 
+### After plans 480 to 485
+
+2027-01-01, the same machine, in turns, least of six rounds. 1.0 is the faster of C and Rust, and new cases came in again:
+
+| Area | Before 469 | After 479 | After 485 |
+| --- | ---: | ---: | ---: |
+| Pipelines | 0.95 | 0.75 | 0.66 |
+| `to_array` and others which collect | 1.07 | 1.07 | 0.74 |
+| Records | 0.99 | 0.94 | 0.71 |
+| Columns | 0.88 | 0.74 | 0.74 |
+| `sort` | 2.10 | 0.79 | 0.68 |
+| Text | 0.63 | 0.48 | 0.36 |
+| Builder | 0.95 | 0.93 | 0.43 |
+| Loops | 1.15 | 1.15 | 1.14 |
+| `vec` | 1.16 | 1.06 | 1.09 |
+| `par_map` | 1.16 | 1.16 | 1.17 |
+| All 651 cases | 1.07 | 0.82 | 0.72 |
+
+Before plan 469, 178 cases took 10 % more than the faster of C and Rust, 104 after 479, and 89 do now. Nothing became slower but for
+the place in memory: `vec_helpers` took 0.26 and 0.51 cycles with the same machine code, by where the linker had put it.
+
+Real programs: the same within the spread. Their instructions changed by -1.9 to +0.3 %, and `normalize` of align-media, 23 % fewer
+cycles, has the same instructions as before.
+
+What is behind C or Rust by most: the checks in loops (`vec_by_block` 4.2, `matrix_rows` 2.6, `blur` 2.2, a table 1.8, all candidate 5),
+`contains` (2.0 to 3.2), `to_soa` (1.6), and `par_map` with 16 elements (1.8).
+
 ## Candidates in order
 
 The order is the effect on the small programs, times how sure it is, divided by work. A use in a real program counts in
@@ -111,7 +138,7 @@ favor. "Measured" is a ceiling of 2026-12-31. After each trial the row gets its 
 | 5 | [Checked reads in nests of loops](#5-checked-reads-in-nests-of-loops) | 2.2 to 2.6 | As C | Large; ranges of indices | align-media 22 % of finishing |
 | 6 | [Records into an `array_builder`](#6-records-into-an-array_builder) | 3.7 | **Done, [plan 470](470-pushes-in-the-program.md), with texts, conditional pushes and arenas:** 0.7 to 1.0; machine code of align-llm +0.8 % | | |
 | 7 | [`write_char` in the program](#7-write_char-in-the-program) | 5.0 | **Done, [plan 483](483-short-texts-in-the-program.md), with literals of up to 32 bytes:** characters 7.5 to 1.3 cycles, rows of names and numbers 52 to 22; machine code of align-llm +2.7 % | | |
-| 8 | [`load` and `store` of vectors without a check](#8-load-and-store-of-vectors-without-a-check) | 1.5 to 2.4 | **Done by [plan 472](472-lengths-of-views.md):** eleven more small programs take the time of intrinsics in C. Places counted in blocks are left, with 5 | | |
+| 8 | [`load` and `store` of vectors without a check](#8-load-and-store-of-vectors-without-a-check) | 1.5 to 2.4 | **Done by [plan 472](472-lengths-of-views.md):** ten more small programs take the time of intrinsics in C. The eleventh, `vec_by_block`, counts places in blocks and takes 4.2 times as long: left, with 5 | | |
 | 9 | [Records and columns through `where`](#9-records-and-columns-through-where) | 1.9 to 2.9 | **Reductions done, [plan 477](477-where-before-other-stages.md):** two `where` over a `soa` 2.6 to 0.9 cycles; `max` and `min` behind a `where` 4 to 0.2 and 0.4, a tenth of C. **Arrays done, [plan 484](484-filtered-arrays-without-branches.md):** `to_array`, `partition` and `scan` behind a `where` 9 to 13 cycles to 1 to 2, a sixth of C and Rust | | |
 | 10 | [Short texts](#10-short-texts) | `contains` 2.1, `trim` 1.6, `<` 1.3, `starts_with` 1.3 | **`<` and `trim` done, [plan 479](479-first-bytes-and-ends-of-texts.md):** a third of Rust. `contains` with two bytes is left | Medium | `trim` is 25 % of `--index` before plan 459 |
 | 11 | [`par_map` by the cost of its body](#11-par_map-by-the-cost-of-its-body) | One thread for 0.27 ms of work | Three to four times faster from about 50 µs on | Medium | |
@@ -129,12 +156,19 @@ Looked at again after plan 479. The next ones, with what the measurement and the
 | 2, done | [Narrow counters](#18-narrow-counters) | 3.3 to 3.9, `count` as C | `count` and `sum` of bytes 5 to 10 times faster |
 | 3, done | [7](#7-write_char-in-the-program) | 5.0 | As Rust |
 | 4, done | [9](#9-records-and-columns-through-where), `to_array` | 3.3 | As C |
-| 5 | [Filtered bytes and `i32` in vectors](#19-filtered-bytes-and-i32-in-vectors) | As C | `u8` 1.0 to 0.3 cycles, `i32` to 0.65; lists of characters 3 to about 0.5 |
-| 6 | [Records copied as a whole](#20-records-copied-as-a-whole) | Up to 2 | 11 fields in 40 bytes 4.7 to about 2 cycles |
-| 7, done | [Loops to unroll](#21-loops-to-unroll) | As C | `where` with `map` 2.1 to 1.2 |
-| 8 | [10](#10-short-texts), `contains` | 1.8 to 3.2 | Half |
-| 9 | [5](#5-checked-reads-in-nests-of-loops) | 1.8 to 2.6 | As C |
-| 10 | [11](#11-par_map-by-the-cost-of-its-body), [15](#15-to_soa-and-chunks), [16](#16-append-of-short-texts-to-a-buffer), [12](#12-noalias-and-capturesnone-on-borrow-mut), [14](#14-short-arrays-in-the-frame) | 1.3 to 1.9 | |
+| 5, done | [Loops to unroll](#21-loops-to-unroll) | As C | `where` with `map` 2.1 to 1.2 |
+
+And after plan 485:
+
+| | Candidate | Times slower now | Expected |
+| ---: | --- | --- | --- |
+| 1 | [11](#11-par_map-by-the-cost-of-its-body) | One thread for eight elements which take a second each | As many times faster as there are cores |
+| 2 | [10](#10-short-texts), `contains` | 2.0 to 3.2 | Half |
+| 3 | [5](#5-checked-reads-in-nests-of-loops) | 1.8 to 4.2 | As C |
+| 4 | [15](#15-to_soa-and-chunks) | 1.6 | As C |
+| 5 | [Records copied as a whole](#20-records-copied-as-a-whole) | Up to 2 | 11 fields in 40 bytes 4.7 to about 2 cycles |
+| 6 | [Filtered bytes and `i32` in vectors](#19-filtered-bytes-and-i32-in-vectors) | As C | `u8` 1.0 to 0.4 cycles, lists of characters 3 to about 0.5 |
+| 7 | [16](#16-append-of-short-texts-to-a-buffer), [12](#12-noalias-and-capturesnone-on-borrow-mut), [14](#14-short-arrays-in-the-frame) | 1.3 to 1.4 | |
 
 ### 1. `put_*` in the program
 
@@ -300,6 +334,7 @@ LLVM leaves a small loop as it is unless it finds a reason of its own. `where` w
 | `f64` to `u8` through the native width | On an M1 0.36 to 0.18 ms for a picture, but `f32` becomes slower, and Rust has the same code. Look at it again after 2 and 5 |
 | `pow` with a constant exponent | An exact answer needs the library. The approximate one is a decision of its own |
 | The upper half of a product from four small ones | LLVM 22 finds it |
+| Loops at multiples of 16, 32 or 64 bytes | The 651 small programs take 0.9, 1.4 and 2.5 % longer, 40 to 101 of them by 8 % or more and 6 to 10 less, and their code grows by 5 to 24 % |
 | The passes of LLVM for ranges in loops | Not in `default<O2>`, and the order of the passes is settled |
 
 ## For the owner

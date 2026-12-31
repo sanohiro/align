@@ -492,6 +492,8 @@ pub struct Function {
     /// Records name the branch block rather than an instruction so MIR rewrites can validate and
     /// remap them before codegen.
     pub exceptional_edges: Vec<ExceptionalEdge>,
+    /// The headers of loops in which counting takes as long as the work, so that several elements belong into each round.
+    pub unrolled: Vec<BlockId>,
     /// Whole-program proof that this definition only returns `Err` (or diverges) and is reached
     /// exclusively from exceptional regions. Per-unit exportable definitions fail closed.
     pub cold: bool,
@@ -5213,6 +5215,10 @@ fn remove_unreachable_blocks(f: &mut Function) {
         edge.block = mapped;
         true
     });
+    f.unrolled.retain_mut(|header| {
+        *header = remap.get(*header as usize).copied().unwrap_or(u32::MAX);
+        *header != u32::MAX
+    });
     f.blocks = blocks;
 }
 
@@ -5514,6 +5520,7 @@ struct Builder {
     value_drop_flags: Vec<Option<Operand>>,
     blocks: Vec<BBuild>,
     exceptional_edges: Vec<ExceptionalEdge>,
+    unrolled: Vec<BlockId>,
     cur: BlockId,
     /// The enclosing function's return type (so `?` can build the propagated Result).
     ret: Ty,
@@ -6303,6 +6310,7 @@ fn lower_fn(
         value_drop_flags: Vec::new(),
         blocks: Vec::new(),
         exceptional_edges: Vec::new(),
+        unrolled: Vec::new(),
         cur: 0,
         ret: f.ret,
         arenas: Vec::new(),
@@ -6483,6 +6491,7 @@ fn lower_fn(
         blocks,
         entry,
         exceptional_edges: b.exceptional_edges,
+        unrolled: b.unrolled,
         cold: false,
         // Set by `lower_program_impl` after this returns (needs the whole-program vs per-unit mode).
         exportable: false,
@@ -17046,6 +17055,7 @@ fn lower_array_collect(
     let last = if let CollectKind::Map { func, .. } | CollectKind::Scan { func, .. } = &kind { Some(*func) } else { None };
     let appends = !matches!(kind, CollectKind::AdditiveScanSum { .. })
         && computed::appends(&b.ctx.unobserved_callables, &b.structs, source.ty, stages, last, matches!(kind, CollectKind::Scan { .. }), elem);
+    let short = appends && !matches!(kind, CollectKind::Scan { .. }) && computed::is_short(&b.ctx.unobserved_callables, stages, last, elem);
     let straight = appends
         || !matches!(kind, CollectKind::Scan { .. })
             && computed::is_straight(&b.ctx.unobserved_callables, stages, last, false);
@@ -17200,6 +17210,9 @@ fn lower_array_collect(
     let body = b.new_block();
     let cont = b.new_block();
     let exit = b.new_block();
+    if short && !matches!(bound, Operand::Const(Const::Int(..=LEFT_TO_LLVM, _))) {
+        b.unrolled.push(header);
+    }
     b.terminate(Term::Goto(header));
 
     // header: while i < len
@@ -17456,6 +17469,9 @@ fn lower_array_collect(
     }
     (Operand::Value(arr), lowered_terminal_captures)
 }
+
+/// LLVM writes out all rounds of a loop with a known end if they are few.
+const LEFT_TO_LLVM: i128 = 32;
 
 /// The end `at` of what a loop has written moves by one, or stays if the last element is not `kept`. The next one is
 /// written over it then.
@@ -26007,6 +26023,7 @@ mod tests {
                 unlikely: Successor::Then,
                 kind: ExceptionalKind::BoundsCheck,
             }],
+            unrolled: vec![3, 5],
             cold: false,
             exportable: false,
             available_externally: false,
@@ -26016,6 +26033,7 @@ mod tests {
 
         assert_eq!(function.blocks.len(), 5);
         assert_eq!(function.exceptional_edges[0].block, 2);
+        assert_eq!(function.unrolled, [2, 4]);
         assert!(matches!(function.blocks[2].term, Term::Branch(..)));
     }
 
@@ -28495,6 +28513,7 @@ fn main() -> i32 {
             value_drop_flags: Vec::new(),
             blocks: Vec::new(),
             exceptional_edges: Vec::new(),
+            unrolled: Vec::new(),
             cur: 0,
             ret: Ty::Unit,
             arenas: Vec::new(),
@@ -29477,6 +29496,7 @@ fn main() -> i32 = 0
                 }],
                 entry: 0,
                 exceptional_edges: Vec::new(),
+                unrolled: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,

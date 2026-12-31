@@ -381,6 +381,7 @@ mod tests {
             blocks,
             entry: 0,
             exceptional_edges: Vec::new(),
+            unrolled: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,

@@ -9966,6 +9966,9 @@ fn apply_profile_attrs<'c>(
         for &name in size_names {
             add_enum_attr(ctx, f, inkwell::attributes::AttributeLoc::Function, name);
         }
+        if !size_names.is_empty() {
+            forget_unrolling(ctx, f);
+        }
         if mandatory_import_inline && f.get_linkage() == Linkage::AvailableExternally {
             add_enum_attr(
                 ctx,
@@ -10743,9 +10746,11 @@ fn len_range(ctx: &Context, end: u64) -> inkwell::values::MetadataValue<'_> {
     ctx.metadata_node(&[i64_ty.const_zero().into(), i64_ty.const_int(end, false).into()])
 }
 
+const UNROLL_COUNT: &str = "llvm.loop.unroll.count";
+
 /// `distinct !{itself, !{!"llvm.loop.unroll.count", i32 times}}`, the name of a loop which is to be unrolled.
 fn unrolled_loop(ctx: &Context, times: u64) -> inkwell::values::MetadataValue<'_> {
-    let count = ctx.metadata_node(&[ctx.metadata_string("llvm.loop.unroll.count").into(), ctx.i32_type().const_int(times, false).into()]);
+    let count = ctx.metadata_node(&[ctx.metadata_string(UNROLL_COUNT).into(), ctx.i32_type().const_int(times, false).into()]);
     let name = ctx.metadata_node(&[count.into(), count.into()]);
     // Inkwell cannot let a node hold itself. LLVM makes it a distinct one then, so that no two loops have the same name.
     unsafe {
@@ -10755,28 +10760,30 @@ fn unrolled_loop(ctx: &Context, times: u64) -> inkwell::values::MetadataValue<'_
     name
 }
 
-/// Whether the block which ends with a jump to `header` closes a loop which writes one number at the end of an array and
-/// moves the end if the number is to stay. Its counter takes as long as the work. LLVM unrolls such a loop only for
-/// processors of Apple, and only if it writes what it has loaded or the first operation on that.
-fn appends_numbers(f: &align_mir::Function, latch: align_mir::BlockId, header: align_mir::BlockId) -> bool {
-    let block = |id: align_mir::BlockId| f.blocks.get(id as usize);
-    let Some(Term::Branch(_, body, _)) = block(header).map(|header| &header.term) else { return false };
-    let Some(body) = block(*body).filter(|body| matches!(body.term, Term::Goto(next) if next == latch)) else { return false };
-    let defined = |value: &Operand| match value {
-        Operand::Value(id) => body.stmts.iter().find_map(|stmt| match stmt {
-            Stmt::Let(found, value) if found == id => Some(value),
-            _ => None,
-        }),
-        _ => None,
+/// Leave the loops of `f` as LLVM has them for programs which are to be small.
+fn forget_unrolling<'c>(ctx: &'c Context, f: FunctionValue<'c>) {
+    use llvm_sys::{core::*, prelude::LLVMValueRef};
+    let operands = |node: LLVMValueRef| unsafe {
+        let mut operands = vec![std::ptr::null_mut(); LLVMGetMDNodeNumOperands(node) as usize];
+        LLVMGetMDNodeOperands(node, operands.as_mut_ptr());
+        operands
     };
-    let mut writes = body.stmts.iter().filter(|stmt| !matches!(stmt, Stmt::Let(..)));
-    let (Some(Stmt::PtrStore(_, Operand::Value(at), Operand::Value(value))), Some(Stmt::Store(end, next)), None) = (writes.next(), writes.next(), writes.next())
-    else {
-        return false;
-    };
-    matches!(f.value_tys.get(*value as usize), Some(Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char))
-        && matches!(defined(&Operand::Value(*at)), Some(Rvalue::Load(slot)) if slot == end)
-        && matches!(defined(next), Some(Rvalue::Select { b: Operand::Value(stays), .. }) if stays == at)
+    let kind = ctx.get_kind_id("llvm.loop");
+    for jump in f.get_basic_block_iter().filter_map(|block| block.get_terminator()) {
+        let jump = jump.as_value_ref();
+        let name = unsafe { LLVMGetMetadata(jump, kind) };
+        if name.is_null() {
+            continue;
+        }
+        let counted = operands(name).iter().skip(1).any(|&fact| unsafe {
+            let mut length = 0;
+            let text = operands(fact).first().map_or(std::ptr::null(), |&text| LLVMGetMDString(text, &mut length));
+            !text.is_null() && std::slice::from_raw_parts(text.cast::<u8>(), length as usize) == UNROLL_COUNT.as_bytes()
+        });
+        if counted {
+            unsafe { LLVMSetMetadata(jump, kind, std::ptr::null_mut()) };
+        }
+    }
 }
 
 /// The bytes which the runtime needs for the header of a builder that does not escape.
@@ -14769,7 +14776,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     .builder
                     .build_unconditional_branch(self.blocks[*target as usize])
                     .map_err(|e| self.err(e))?;
-                if *target < block && appends_numbers(self.f, block, *target) {
+                if *target < block && self.f.unrolled.contains(target) {
                     jump.set_metadata(unrolled_loop(self.ctx, 4), self.ctx.get_kind_id("llvm.loop"))
                         .map_err(|_| self.err("name an unrolled loop"))?;
                 }
@@ -32274,6 +32281,20 @@ fn main() -> i32 = 0
         }
     }
 
+    /// Plan 485: several elements in each round of a loop are for programs which are to be fast, not small.
+    #[test]
+    fn small_profiles_unroll_no_loops() -> Result<(), CodegenError> {
+        let program = mir("fn main() -> i32 { xs := [1, 2, 3].to_array()\n print(xs.where(fn x { x > 1 }).to_array().len())\n return 0 }\n");
+        for (profile, unrolls) in [(Profile::Release, true), (Profile::Fast, true), (Profile::Small, false), (Profile::Tiny, false)] {
+            let ctx = Context::create();
+            let stage = CodegenStage::ThinPrelink(profile);
+            let (module, _) = build_program_module(&ctx, &program, &BuildTarget::Baseline, stage, &[], None, ModuleScope::Whole)?;
+            assert!(module.verify().is_ok());
+            assert_eq!(module.print_to_string().to_string().contains("llvm.loop"), unrolls, "{profile:?}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn portable_tuning_keeps_the_isa_and_prelink_independent() -> Result<(), CodegenError> {
         for triple in ["arm64-apple-macosx11.0", "aarch64-apple-macosx27.2"] {
@@ -32403,6 +32424,7 @@ fn main() -> i32 = 0
             }],
             entry: 0,
             exceptional_edges: Vec::new(),
+            unrolled: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,
@@ -32436,6 +32458,7 @@ fn main() -> i32 = 0
             }],
             entry: 0,
             exceptional_edges: Vec::new(),
+            unrolled: Vec::new(),
             cold: false,
             exportable: true,
             available_externally: false,
@@ -33443,6 +33466,7 @@ fn main() -> i32 = 0
             }],
             entry: 0,
             exceptional_edges: Vec::new(),
+            unrolled: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,
@@ -33492,6 +33516,7 @@ fn main() -> i32 = 0
             }],
             entry: 0,
             exceptional_edges: Vec::new(),
+            unrolled: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,
@@ -36330,6 +36355,7 @@ fn main() -> i32 = 0
                 }],
                 entry: 0,
                 exceptional_edges: Vec::new(),
+                unrolled: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -37691,6 +37717,7 @@ fn main() -> i32 = 0
             }],
             entry: 0,
             exceptional_edges: Vec::new(),
+            unrolled: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,
@@ -38069,6 +38096,7 @@ fn main() -> i32 = 0
                 }],
                 entry: 0,
                 exceptional_edges: Vec::new(),
+                unrolled: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -38334,6 +38362,7 @@ fn main() -> i32 = 0
             }],
             entry: 0,
             exceptional_edges: Vec::new(),
+            unrolled: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,
@@ -38392,6 +38421,7 @@ fn main() -> i32 = 0
                 }],
                 entry: 0,
                 exceptional_edges: Vec::new(),
+                unrolled: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -38698,6 +38728,7 @@ fn main() -> i32 = 0
                 }],
                 entry: 0,
                 exceptional_edges: Vec::new(),
+                unrolled: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -39644,6 +39675,7 @@ fn main() -> i32 = 0
                 }],
                 entry: 0,
                 exceptional_edges: Vec::new(),
+                unrolled: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -39693,6 +39725,7 @@ fn main() -> i32 = 0
                 }],
                 entry: 0,
                 exceptional_edges: Vec::new(),
+                unrolled: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -39737,6 +39770,7 @@ fn main() -> i32 = 0
                 }],
                 entry: 0,
                 exceptional_edges: Vec::new(),
+                unrolled: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -39774,6 +39808,7 @@ fn main() -> i32 = 0
                 }],
                 entry: 0,
                 exceptional_edges: Vec::new(),
+                unrolled: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -39825,6 +39860,7 @@ fn main() -> i32 = 0
                 }],
                 entry: 0,
                 exceptional_edges: Vec::new(),
+                unrolled: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -40044,6 +40080,7 @@ fn main() -> i32 = 0
                 }],
                 entry: 0,
                 exceptional_edges: Vec::new(),
+                unrolled: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -40323,6 +40360,7 @@ fn main() -> i32 = 0
                 }],
                 entry: 0,
                 exceptional_edges: Vec::new(),
+                unrolled: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -40360,6 +40398,7 @@ fn main() -> i32 = 0
                 }],
                 entry: 0,
                 exceptional_edges: Vec::new(),
+                unrolled: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -40395,6 +40434,7 @@ fn main() -> i32 = 0
                 }],
                 entry: 0,
                 exceptional_edges: Vec::new(),
+                unrolled: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -40450,6 +40490,7 @@ fn main() -> i32 = 0
                 }],
                 entry: 0,
                 exceptional_edges: Vec::new(),
+                unrolled: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -40564,6 +40605,7 @@ fn main() -> i32 = 0
             blocks: vec![Block { id: 0, stmts: vec![], stmt_lines: vec![], term: Term::Return(None) }],
             entry: 0,
             exceptional_edges: Vec::new(),
+            unrolled: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,
@@ -40911,6 +40953,7 @@ fn main() -> i32 = 0
             }],
             entry: 0,
             exceptional_edges: Vec::new(),
+            unrolled: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,
@@ -41067,6 +41110,7 @@ fn main() -> i32 = 0
             }],
             entry: 0,
             exceptional_edges: Vec::new(),
+            unrolled: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,
@@ -41121,6 +41165,7 @@ fn main() -> i32 = 0
             }],
             entry: 0,
             exceptional_edges: Vec::new(),
+            unrolled: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,
@@ -41180,6 +41225,7 @@ fn main() -> i32 = 0
             }],
             entry: 0,
             exceptional_edges: Vec::new(),
+            unrolled: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,
@@ -41231,6 +41277,7 @@ fn main() -> i32 = 0
             blocks: vec![Block { id: 0, stmts: vec![], stmt_lines: vec![], term: Term::Return(Some(Operand::Const(Const::Int(0, i64_ty)))) }],
             entry: 0,
             exceptional_edges: Vec::new(),
+            unrolled: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,
@@ -41281,6 +41328,7 @@ fn main() -> i32 = 0
             blocks: vec![Block { id: 0, stmts: vec![], stmt_lines: vec![], term: Term::Return(Some(Operand::Const(Const::Int(0, i64_ty)))) }],
             entry: 0,
             exceptional_edges: Vec::new(),
+            unrolled: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,
@@ -41333,6 +41381,7 @@ fn main() -> i32 = 0
             blocks: vec![Block { id: 0, stmts: vec![], stmt_lines: vec![], term: Term::Return(Some(Operand::Const(Const::Bool(true)))) }],
             entry: 0,
             exceptional_edges: Vec::new(),
+            unrolled: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,
@@ -41352,6 +41401,7 @@ fn main() -> i32 = 0
             blocks: vec![Block { id: 0, stmts: vec![], stmt_lines: vec![], term: Term::Return(Some(Operand::Const(Const::Int(0, i64_ty)))) }],
             entry: 0,
             exceptional_edges: Vec::new(),
+            unrolled: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,
@@ -41415,6 +41465,7 @@ fn main() -> i32 = 0
             }],
             entry: 0,
             exceptional_edges: Vec::new(),
+            unrolled: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,
@@ -41472,6 +41523,7 @@ fn main() -> i32 = 0
             blocks: vec![Block { id: 0, stmts: vec![], stmt_lines: vec![], term: Term::Return(Some(Operand::Const(Const::Int(0, i64_ty)))) }],
             entry: 0,
             exceptional_edges: Vec::new(),
+            unrolled: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,
@@ -41574,6 +41626,7 @@ fn main() -> i32 = 0
             blocks: vec![Block { id: 0, stmts: vec![], stmt_lines: vec![], term: Term::Return(Some(Operand::Const(Const::Int(0, i64_ty)))) }],
             entry: 0,
             exceptional_edges: Vec::new(),
+            unrolled: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,
@@ -41637,6 +41690,7 @@ fn main() -> i32 = 0
             blocks: vec![Block { id: 0, stmts: vec![], stmt_lines: vec![], term: Term::Return(Some(Operand::Const(Const::Int(0, i64_ty)))) }],
             entry: 0,
             exceptional_edges: Vec::new(),
+            unrolled: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,
@@ -41885,6 +41939,7 @@ fn main() -> i32 = 0
                 }],
                 entry: 0,
                 exceptional_edges: Vec::new(),
+                unrolled: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -41960,6 +42015,7 @@ fn main() -> i32 = 0
                 }],
                 entry: 0,
                 exceptional_edges: Vec::new(),
+                unrolled: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -42004,6 +42060,7 @@ fn main() -> i32 = 0
                 }],
                 entry: 0,
                 exceptional_edges: Vec::new(),
+                unrolled: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -43857,6 +43914,7 @@ fn main() -> i32 = 0
             }],
             entry: 0,
             exceptional_edges: Vec::new(),
+            unrolled: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,
@@ -44756,6 +44814,7 @@ fn main() -> i32 = 0
                 }],
                 entry: 0,
                 exceptional_edges: Vec::new(),
+                unrolled: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,

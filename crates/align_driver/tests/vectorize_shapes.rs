@@ -457,7 +457,7 @@ fn fn_body(ir: &str, name: &str) -> String {
     ir[start..end].to_string()
 }
 
-/// Plan 485. A loop which only appends numbers does several elements in each round, and each such loop has a name of its own.
+/// Plan 485. A short loop which only appends numbers does four elements in each round, and each such loop has a name of its own.
 #[test]
 fn a_loop_which_appends_numbers_is_unrolled() {
     if !backend_available() {
@@ -475,16 +475,38 @@ fn a_loop_which_appends_numbers_is_unrolled() {
         ("xs.map(fn x { x * 3 + 1 }).to_array().len()", 0),
         ("xs.where(fn x { x > 2 }).sum()", 0),
         ("xs.where(fn x { x > 2 }).map(fn x { 9 / x }).to_array().len()", 0),
+        // The program may end in the middle of a round, so each element would keep its count.
+        ("xs.map(fn x { 9 / x }).where(fn x { x > 2 }).to_array().len()", 0),
+        ("xs.map(fn x { xs[x] }).where(fn x { x > 2 }).to_array().len()", 0),
+        // Counting is little beside the work.
+        ("xs.map(rounds).where(fn x { x > 2 }).to_array().len()", 0),
+        ("xs.map(long).where(fn x { x > 2 }).to_array().len()", 0),
+        ("[\"ab\", \"b\"].where(fn s { s.contains(\"a\") }).map(fn s { s.len() }).to_array().len()", 0),
+        // LLVM writes out all the rounds.
+        ("[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].where(fn x { x > xs.len() }).to_array().len()", 0),
     ] {
-        let src = format!("Pair {{ a: i64, b: i64 }}\npub fn run(xs: slice<i64>) -> i64 = {value}\nfn main() -> i32 = 0\n");
+        let long = "x * 3 ^ x * 5 ^ x * 7 ^ x * 9 ^ x * 11 ^ x * 13 ^ x * 15 ^ x * 17";
+        let src = format!(
+            "Pair {{ a: i64, b: i64 }}\nfn long(x: i64) -> i64 = {long}\n\
+             fn rounds(n: i64) -> i64 {{\n  mut x := n\n  mut i := 0\n  loop {{\n    if i == 20 {{ break }}\n    x = x * 3 + i\n    i = i + 1\n  }}\n  return x\n}}\n\
+             pub fn run(xs: slice<i64>) -> i64 = {value}\nfn main() -> i32 = 0\n"
+        );
         let raw = compile_ir("unroll", &src, "generic", false, &["run"]);
         let mut names: Vec<_> = fn_body(&raw, "run").lines().filter_map(|line| line.split_once("!llvm.loop ")).map(|(_, name)| name.to_string()).collect();
         assert_eq!(names.len(), wanted, "{value}\n{raw}");
         names.dedup();
         assert_eq!(names.len(), wanted, "{value}");
-        for name in names {
-            let node = raw.lines().find(|line| line.starts_with(&format!("{name} = "))).expect("the name of the loop");
-            assert!(node.starts_with(&format!("{name} = distinct !{{{name}, ")), "{node}");
+        let node = |name: &str| raw.lines().find_map(|line| line.strip_prefix(&format!("{name} = "))).expect("a node").to_string();
+        for name in &names {
+            let named = node(name);
+            let count = named.strip_prefix(&format!("distinct !{{{name}, ")).and_then(|rest| rest.strip_suffix('}')).expect("a name of its own");
+            assert_eq!(node(count), "!{!\"llvm.loop.unroll.count\", i32 4}", "{value}");
+        }
+        if wanted == 1 {
+            let optimized = compile_ir("unroll", &src, "generic", true, &["run"]);
+            let stores = fn_body(&optimized, "run").lines().filter(|line| line.trim_start().starts_with("store ")).count();
+            // Four, and one for the rest.
+            assert!(stores >= 5, "{value}: {stores} stores\n{optimized}");
         }
     }
 }

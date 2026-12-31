@@ -13,6 +13,8 @@ const SKIPPED: u32 = 128;
 const WRITTEN: u32 = 64;
 /// The most numbers and pointers in such an element. Each is loaded and stored for itself.
 const PARTS: u32 = 8;
+/// The most work of a loop in which counting takes as long, in bytes of operands.
+const SHORT: u32 = 128;
 /// The most columns from which a row is put together although it may not be kept.
 const COLUMNS: usize = 6;
 
@@ -113,6 +115,19 @@ pub(super) fn appends(
         && columns <= COLUMNS
         && (!folds || terminal.is_some_and(|func| gathers(callables, func)))
         && is_cheap(callables, structs, stages, terminal, element, 1)
+}
+
+/// Whether counting takes as long as the work in a loop which appends numbers. LLVM unrolls it only if it stores what it
+/// has loaded or the first operation on that, or for some processors. A callable which nobody knows may be long, have a
+/// loop, or end the program: then the count stays in each round, and only the code grows.
+pub(super) fn is_short(callables: &Callables, stages: &[hir::Stage], terminal: Option<&str>, element: Ty) -> bool {
+    let work = |func: &str| callables.get(func).filter(|callable| callable.stop <= Stop::Blocks).map(|callable| callable.work);
+    let work = stages.iter().try_fold(0, |sum, stage| match &stage.kind {
+        hir::StageKind::Map { func, .. } | hir::StageKind::Where { func, .. } => Some(sum + work(func)?),
+        hir::StageKind::WhereStrContains { .. } => None,
+        hir::StageKind::WhereField { .. } | hir::StageKind::Project { .. } => Some(sum),
+    }).zip(terminal.map_or(Some(0), work));
+    work.is_some_and(|(stages, last)| stages + last <= SHORT) && matches!(element, Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char)
 }
 
 /// The same for `partition`, which writes every element into both arrays.

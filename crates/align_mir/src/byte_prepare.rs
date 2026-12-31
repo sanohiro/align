@@ -364,6 +364,9 @@ fn order_blocks(f: &mut Function) -> Vec<u32> {
     for edge in &mut f.exceptional_edges {
         edge.block = remap[edge.block as usize];
     }
+    for header in &mut f.unrolled {
+        *header = remap[*header as usize];
+    }
     f.blocks = blocks;
     remap
 }
