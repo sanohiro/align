@@ -83,15 +83,16 @@ pub(super) struct Use {
     reads: u32,
 }
 
-/// `f` as the callable of a `map` or a `where`.
+/// `f` as the callable of a `map` or a `where`. A `return` inside of the value may give something else.
 pub(super) fn stage(f: &hir::Fn) -> Use {
-    let value = f.body.value.as_deref().filter(|_| f.body.stmts.is_empty());
+    let value = f.body.value.as_deref().filter(|value| f.body.stmts.is_empty() && computed::only_value(value));
     Use { number: value.and_then(|value| number(value, f.params.first())), reads: reads(f, f.params.first()) }
 }
 
 /// `f` as the callable of a `reduce` which only adds up.
 pub(super) fn reducer(f: &hir::Fn) -> Option<Use> {
-    let E::Binary { op: BinOp::Add, lhs, rhs, .. } = &f.body.value.as_deref().filter(|_| early_exit::gathers(f))?.kind else {
+    let value = f.body.value.as_deref().filter(|_| early_exit::gathers(f))?;
+    let E::Binary { op: BinOp::Add, lhs, rhs, .. } = &value.kind else {
         return None;
     };
     let is_accumulator = matches!(&lhs.kind, E::Local(local) if Some(local) == f.params.first());
@@ -188,6 +189,9 @@ mod tests {
 
     #[test]
     fn a_block_fits_into_its_lanes() {
+        const RETURNS: &str = "fn capped(x: i8) -> i64 = (if x > 3 { return 1000000 } else { x }) as i64 + 1
+fn either(x: i8) -> i64 = if x > 3 && (if x > 5 { return 1000000 } else { true }) { 1 } else { 2 }
+fn add(a: i64, x: i8) -> i64 = a + (if x > 3 { return 1000000 } else { x }) as i64\n";
         let cases = [
             ("xs.where(fn x { x == 7 }).count()", "u8", Some(8)),
             ("xs.where(fn x { x > 7 }).count()", "i16", Some(16)),
@@ -215,6 +219,10 @@ mod tests {
             ("xs.map(fn x { x as i64 }).map(fn y { y * 3 - 1 }).sum()", "i8", Some(16)),
             ("xs.map(fn x { if x > 9 { x as i64 } else { 0 - 5000 } }).sum()", "u8", Some(32)),
             ("xs.map(fn x { (x as i64) / 2 }).sum()", "u8", None),
+            // What a `return` gives is no part of the value.
+            ("xs.map(capped).sum()", "i8", None),
+            ("xs.map(either).sum()", "i8", None),
+            ("xs.reduce(0, add)", "i8", None),
             ("xs.map(fn x { x as i64 }).where(fn y { y > 3 }).sum()", "u8", Some(16)),
             ("(zip(xs, xs).map(fn v { (v.0 as i32) - (v.1 as i32) }).sum()) as i64", "u8", Some(16)),
             // Someone sees the calls, or the program may stop in one.
@@ -228,7 +236,7 @@ mod tests {
             ("xs.reduce(1, fn a, x { a + a * x as i64 })", "u8", None),
         ];
         for (pipeline, ty, bits) in cases {
-            let source = format!("fn f(xs: slice<{ty}>) -> i64 = {pipeline}\nfn main() -> i32 = 0\n");
+            let source = format!("{RETURNS}fn f(xs: slice<{ty}>) -> i64 = {pipeline}\nfn main() -> i32 = 0\n");
             let mut diagnostics = align_diag::Diagnostics::new();
             let tokens = align_lexer::tokenize(0, &source, &mut diagnostics);
             let file = align_parser::parse_file(tokens, &mut diagnostics);

@@ -45,7 +45,7 @@ out of the first one and the last comparisons of the predicate, and the loop has
 `select` and not by `||`, since LLVM swaps the sides of that and tests the counter first.
 
 **Blocks are also for what is no vector everywhere:** `==` of texts, `starts_with`, `ends_with`, a division of 64 bits by a literal
-which is no power of two, `saturating_mul`, `fma`, and `pow(2.0)`, which LLVM makes a product of. The lengths of two texts differ as a rule, so one test
+which is no power of two, `saturating_mul` of `i64`, `fma`, and `pow(2.0)`, which LLVM makes a product of. The lengths of two texts differ as a rule, so one test
 for each element made `==` twice as slow.
 
 **Much work has a test for each element.** That is a predicate which orders texts or searches in them, takes `%` of floats, or calls a

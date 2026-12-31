@@ -21,7 +21,7 @@ and a `reduce` which [only gathers](475-lists-of-characters-in-pipelines.md#rule
   first `where`, also of the function of a `reduce`, `any` or `all`. A conversion of a float to an integer of another width counts
   eight times, and a number read from a record of more than 64 bytes 16 bytes for each further cache line of the record, 48 at most.
 
-All others branch behind each `where` as before, and so does what has no vectors, `saturating_mul` among it. `any` and `all` then
+All others branch behind each `where` as before, and so does what has no vectors, `saturating_mul` of `i64` among it. `any` and `all` then
 look at one element after the other.
 
 **The choice before `min` and `max` of floats is frozen.** LLVM would turn `maximum(select(kept, x, -inf), largest)` into
@@ -89,13 +89,20 @@ One inspection of the commits `9ba539e9` and `df8c950b`: seven findings, all val
 
 | Finding | Fix |
 | --- | --- |
-| `saturating_mul` counted as one operation of vectors, and has none: 0.33 → 1.38 ns with none kept | It branches: 0.33 |
+| `saturating_mul` counted as one operation of vectors, and has none: 0.33 → 1.38 ns with none kept | It branches for `i64`: 0.33 |
 | Six numbers of a record of 152 bytes were read for rejected ones too, 0.34 → 1.52 ns | They count by the size of the record: 0.35 |
 | A float converted to a narrower integer costs more than an addition: 0.33 → 0.89 ns with two | Eight times: 0.34 |
 | The limit did not hold for `any` and `all`: 0.34 → 1.67 ns with five roots | It does: 0.34 |
 | "One case pays for it" was wrong | Three are above |
 | No test failed when the first of two `where` was lost | An element which only that one rejects |
 | `draft.md` and [05](05-backend-llvm.md) said that no callable behind a `where` is called for a rejected element | "Unless nobody can tell" |
+
+A second one, of the corrections in `1ea7fc5e`: two findings, both valid.
+
+| Finding | Fix |
+| --- | --- |
+| Numbers of a record counted as if they cost nothing when a called function reads them: 1.66 ns in place of 0.77 | The record is looked up in the function which reads it |
+| Behind the branch `saturating_mul` got slower for most types, `max` of `u32` 0.92 → 1.54 ns | Only `i64` branches: 1.09 → 0.42 with none kept, 0.65 with half. For `i8`, `i16` and `u64` it depends on the reduction, and all others lose |
 
 ## Rejected
 

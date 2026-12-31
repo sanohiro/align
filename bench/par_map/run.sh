@@ -66,7 +66,7 @@ if [ "$mode" = source-consumer ]; then
     exit 1
   fi
 
-  export RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=$rust_tgt"
+  export RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=$rust_tgt -Cllvm-args=-unroll-add-parallel-reductions=false"
   # Timing must use the production runtime. Even an inactive alloc-count probe adds one-sided
   # atomic/mutex work to the baseline's deliberately retained chunk-header allocation.
   ( cd "$REPO" && scripts/cargo.sh build -q --release -p align_runtime )
@@ -94,7 +94,7 @@ trap 'rm -f "$KOBJ"' EXIT
   --export pwidth_materialize_i64_to_i8 --export swidth_materialize_i64_to_i8
 
 echo "target: $mode (Align=$align_tgt, Rust=$rust_tgt)"
-export RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=$rust_tgt"
+export RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=$rust_tgt -Cllvm-args=-unroll-add-parallel-reductions=false"
 if [ "$mode" = threshold ] || [ "$mode" = width ] || [ "$mode" = aggregate ] || [ "$mode" = chunks ]; then
   ( cd ../.. && cargo build -q --release -p align_runtime --features par-map-probe )
   [ -f "$RT_DIR/libalign_runtime.so" ] || [ -f "$RT_DIR/libalign_runtime.dylib" ] || { echo "missing libalign_runtime dynamic lib in $RT_DIR" >&2; exit 1; }

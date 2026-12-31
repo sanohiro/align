@@ -47,17 +47,19 @@ pub(super) fn callables(program: &hir::Program) -> align_hash::HashMap<String, C
 /// What a number costs which is read from a record. A small record is in a cache line which the loop reads anyway. Of
 /// a large one each number may be in another line, and rejected elements would be read for nothing.
 fn reading(f: &hir::Fn, record: hir::LocalId, program: &hir::Program) -> u32 {
-    fn size(ty: Ty, program: &hir::Program) -> u32 {
-        match ty {
-            Ty::Struct(id) => program.structs.get(id as usize).map_or(0, |record| {
-                record.fields.iter().fold(0, |sum, field| size(field.ty, program).saturating_add(sum))
-            }),
-            Ty::Array(element, count) => size(align_sema::scalar_to_ty(element), program).saturating_mul(count),
-            _ => bytes(ty),
-        }
-    }
-    let size = f.locals.iter().find(|local| local.id == record).map_or(0, |local| size(local.ty, program));
+    let size = f.locals.iter().find(|local| local.id == record).map_or(0, |local| size(local.ty, &program.structs));
     16 * (size.div_ceil(64).max(1) - 1).min(3)
+}
+
+/// About how many bytes a value has.
+pub(super) fn size(ty: Ty, structs: &[hir::StructDef]) -> u32 {
+    match ty {
+        Ty::Struct(id) => structs.get(id as usize).map_or(0, |record| {
+            record.fields.iter().fold(0, |sum, field| size(field.ty, structs).saturating_add(sum))
+        }),
+        Ty::Array(element, count) => size(align_sema::scalar_to_ty(element), structs).saturating_mul(count),
+        _ => bytes(ty),
+    }
 }
 
 /// No loop can be written with the forms which this accepts. Recursion runs into the limit.
@@ -67,11 +69,11 @@ fn check<'a>(f: &'a hir::Fn, bodies: &align_hash::HashMap<&'a str, &'a hir::Fn>,
         Block(&'a hir::Block),
         Call(&'a hir::Fn),
     }
-    // With each part, whether some input skips it.
-    let mut pending = vec![(Part::Call(f), false)];
+    // With each part, the function which it is in, and whether some input skips it.
+    let mut pending = vec![(f, Part::Call(f), false)];
     let mut cost = 0;
     let mut callable = Callable { stop: Stop::Vectors, work: 0, skipped: 0, chooses: false, gathers: gathers(f), stage: lanes::stage(f), reducer: lanes::reducer(f) };
-    while let Some((part, skipped)) = pending.pop() {
+    while let Some((f, part, skipped)) = pending.pop() {
         let mut works = |bytes: u32| {
             callable.work += bytes;
             callable.skipped += if skipped { bytes } else { 0 };
@@ -89,7 +91,7 @@ fn check<'a>(f: &'a hir::Fn, bodies: &align_hash::HashMap<&'a str, &'a hir::Fn>,
                 {
                     return None;
                 }
-                pending.push((Part::Block(&f.body), skipped));
+                pending.push((f, Part::Block(&f.body), skipped));
                 continue;
             }
             Part::Block(block) => {
@@ -98,11 +100,11 @@ fn check<'a>(f: &'a hir::Fn, bodies: &align_hash::HashMap<&'a str, &'a hir::Fn>,
                         hir::Stmt::Let { init: value, .. }
                         | hir::Stmt::Assign { value, .. }
                         | hir::Stmt::Return(Some(value))
-                        | hir::Stmt::Expr(value) => pending.push((Part::Expr(value), skipped)),
+                        | hir::Stmt::Expr(value) => pending.push((f, Part::Expr(value), skipped)),
                         _ => return None,
                     }
                 }
-                pending.extend(block.value.as_deref().map(|value| (Part::Expr(value), skipped)));
+                pending.extend(block.value.as_deref().map(|value| (f, Part::Expr(value), skipped)));
                 continue;
             }
             Part::Expr(expr) => expr,
@@ -111,11 +113,11 @@ fn check<'a>(f: &'a hir::Fn, bodies: &align_hash::HashMap<&'a str, &'a hir::Fn>,
             // An `if` which returns has no value.
             E::If { cond, then, els } if is_value(expr.ty) || expr.ty == Ty::Unit => {
                 callable.chooses = true;
-                pending.extend([(Part::Expr(cond), skipped), (Part::Block(then), true), (Part::Block(els), true)]);
+                pending.extend([(f, Part::Expr(cond), skipped), (f, Part::Block(then), true), (f, Part::Block(els), true)]);
                 continue;
             }
             E::Block(block) if is_value(expr.ty) || expr.ty == Ty::Unit => {
-                pending.push((Part::Block(block), skipped));
+                pending.push((f, Part::Block(block), skipped));
                 continue;
             }
             E::Unit => continue,
@@ -128,7 +130,7 @@ fn check<'a>(f: &'a hir::Fn, bodies: &align_hash::HashMap<&'a str, &'a hir::Fn>,
             E::Int(_) | E::Float(_) | E::Char(_) | E::Str(_) | E::Bool(_) => {}
             E::Field { root, .. } => works(reading(f, *root, program)),
             E::TupleIndex { recv, .. } if matches!(recv.kind, E::Local(_)) => {}
-            E::Unary { expr, .. } => pending.push((Part::Expr(expr), skipped)),
+            E::Unary { expr, .. } => pending.push((f, Part::Expr(expr), skipped)),
             // Not every number is a `char`.
             E::Cast(value) if expr.ty != Ty::Char && is_value(value.ty) => {
                 works(match (value.ty, expr.ty) {
@@ -137,7 +139,7 @@ fn check<'a>(f: &'a hir::Fn, bodies: &align_hash::HashMap<&'a str, &'a hir::Fn>,
                     (Ty::Float(from), Ty::Int(to)) if from.bits != to.bits => 8 * bytes(value.ty).max(bytes(expr.ty)),
                     (from, to) => bytes(from).max(bytes(to)),
                 });
-                pending.push((Part::Expr(value), skipped));
+                pending.push((f, Part::Expr(value), skipped));
             }
             E::Binary { op, lhs, rhs, .. } => {
                 let divides = matches!(op, BinOp::Div | BinOp::Rem) && matches!(expr.ty, Ty::Int(_));
@@ -163,15 +165,15 @@ fn check<'a>(f: &'a hir::Fn, bodies: &align_hash::HashMap<&'a str, &'a hir::Fn>,
                     (Ty::Int(IntTy { bits: 64, .. }), BinOp::Mul) | (_, BinOp::Div | BinOp::Rem) if !shifts => 4,
                     _ => 1,
                 });
-                pending.extend([(Part::Expr(lhs), skipped), (Part::Expr(rhs), skipped || chooses)]);
+                pending.extend([(f, Part::Expr(lhs), skipped), (f, Part::Expr(rhs), skipped || chooses)]);
             }
             E::IntArith { op, mode: hir::ArithMode::Saturating, lhs, rhs } => {
-                // No processor has a product which stops at the largest number, so it is computed one by one.
-                if *op == BinOp::Mul {
-                    callable.stop = callable.stop.max(Stop::Blocks);
-                }
-                works(bytes(expr.ty) * if *op == BinOp::Mul { 4 } else { 1 });
-                pending.extend([(Part::Expr(lhs), skipped), (Part::Expr(rhs), skipped)]);
+                // No processor has a product which stops at the largest number. The one of `i64` takes the most, and is
+                // the only one for which a branch in front of it is worth it in every reduction.
+                let long = *op == BinOp::Mul && matches!(expr.ty, Ty::Int(IntTy { bits: 64, signed: true }));
+                callable.stop = callable.stop.max(if long { Stop::Blocks } else { Stop::Vectors });
+                works(bytes(expr.ty) * if long { 4 } else { 1 });
+                pending.extend([(f, Part::Expr(lhs), skipped), (f, Part::Expr(rhs), skipped)]);
             }
             E::MathOp { fn_, operands } => {
                 works(operands.iter().map(|operand| bytes(operand.ty)).max()? * if *fn_ == M::Sqrt { 4 } else { 1 });
@@ -184,19 +186,19 @@ fn check<'a>(f: &'a hir::Fn, bodies: &align_hash::HashMap<&'a str, &'a hir::Fn>,
                     // A call.
                     _ => Stop::Elements,
                 });
-                pending.extend(operands.iter().map(|operand| (Part::Expr(operand), skipped)));
+                pending.extend(operands.iter().map(|operand| (f, Part::Expr(operand), skipped)));
             }
-            E::Len(text) if text.ty == Ty::Str => pending.push((Part::Expr(text), skipped)),
+            E::Len(text) if text.ty == Ty::Str => pending.push((f, Part::Expr(text), skipped)),
             E::StrPredicate { kind, haystack, needle } => {
                 callable.stop = callable.stop.max(match kind {
                     hir::StrPredKind::StartsWith | hir::StrPredKind::EndsWith => Stop::Blocks,
                     _ => Stop::Elements,
                 });
-                pending.extend([(Part::Expr(haystack), skipped), (Part::Expr(needle), skipped)]);
+                pending.extend([(f, Part::Expr(haystack), skipped), (f, Part::Expr(needle), skipped)]);
             }
             E::Call { func, args, .. } => {
-                pending.push((Part::Call(bodies.get(func.as_str())?), skipped));
-                pending.extend(args.iter().map(|arg| (Part::Expr(arg), skipped)));
+                pending.push((f, Part::Call(bodies.get(func.as_str())?), skipped));
+                pending.extend(args.iter().map(|arg| (f, Part::Expr(arg), skipped)));
             }
             _ => return None,
         }
@@ -204,9 +206,11 @@ fn check<'a>(f: &'a hir::Fn, bodies: &align_hash::HashMap<&'a str, &'a hir::Fn>,
     Some(callable)
 }
 
-/// `fn a, x { a + … }` and the like, where nothing else reads the accumulator.
+/// `fn a, x { a + … }` and the like, where nothing else reads the accumulator, and no `return` leaves it out.
 pub(super) fn gathers(f: &hir::Fn) -> bool {
-    let Some(value) = f.body.value.as_deref().filter(|_| f.body.stmts.is_empty()) else { return false };
+    let Some(value) = f.body.value.as_deref().filter(|value| f.body.stmts.is_empty() && computed::only_value(value)) else {
+        return false;
+    };
     let E::Binary { op, lhs, rhs, .. } = &value.kind else { return false };
     let is_accumulator = |expr: &hir::Expr| matches!(expr.kind, E::Local(local) if Some(&local) == f.params.first());
     let mut reads = 0;
@@ -286,7 +290,8 @@ mod tests {
             ("fn f(x: i32) -> bool = x / 10 == 3 || x % 7 == 1", Some(Stop::Vectors)),
             ("fn f(x: f64) -> bool = x.sqrt().floor() == 2.0 || x.is_nan()", Some(Stop::Vectors)),
             ("fn f(x: i32) -> bool = x.saturating_add(9) == 7", Some(Stop::Vectors)),
-            ("fn f(x: i32) -> bool = x.saturating_mul(9) == 7", Some(Stop::Blocks)),
+            ("fn f(x: i32) -> bool = x.saturating_mul(9) == 7", Some(Stop::Vectors)),
+            ("fn f(x: i64) -> bool = x.saturating_mul(9) == 7", Some(Stop::Blocks)),
             ("fn f(x: f64) -> bool = x % 2.0 == 1.0", Some(Stop::Elements)),
             ("fn f(x: f64) -> bool = x.exp() > 2.0", Some(Stop::Elements)),
             ("fn f(x: f64) -> bool = x.pow(3.0) > 2.0", Some(Stop::Elements)),

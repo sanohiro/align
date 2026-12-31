@@ -194,6 +194,7 @@ mod tests {
             "Small { a: i64, b: i64, c: i64, d: i64, e: i64, f: i64 }\nLarge { a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, rest: [i64; 20] }\n\
              fn keep(x: i64) -> bool = x > 9\nfn little(x: i64) -> i64 = x + 1\nfn much(x: i64) -> i64 = x*x*x*x*x*x\n\
              fn small(r: Small) -> i64 = r.a + r.b + r.c + r.d + r.e + r.f\nfn large(r: Large) -> i64 = r.a + r.b + r.c + r.d + r.e + r.f\n\
+             fn called(r: Large) -> i64 = weigh(1, r)\nfn weigh(k: i64, r: Large) -> i64 = r.a + r.b + r.c + r.d + r.e + r.f + k\n\
              fn once(x: i64) -> i64 = (x as f64 * 1.5) as i32 as i64\nfn twice(x: i64) -> i64 = ((x as f64 * 1.5) as i32 as f64 * 0.7) as i32 as i64\n\
              fn even(x: i64) -> bool = x % 2 == 0\nfn far(x: i64) -> bool = much(x) > 9\n\
              fn add(a: i64, x: i64) -> i64 = a + x\nfn add_much(a: i64, x: i64) -> i64 = a + much(x)\nfn main() -> i32 = 0\n",
@@ -215,6 +216,7 @@ mod tests {
             // Each number of a large record may be in another cache line.
             (&["keep", "small"], None, true),
             (&["keep", "large"], None, false),
+            (&["keep", "called"], None, false),
             (&["keep", "once"], None, true),
             (&["keep", "twice"], None, false),
             (&["keep"], Some("add_much"), false),

@@ -506,6 +506,7 @@ pub fn ensure_target_initialized() -> Result<(), CodegenError> {
     use std::sync::OnceLock;
     static INIT: OnceLock<Result<(), String>> = OnceLock::new();
     INIT.get_or_init(|| {
+        keep_one_total();
         Target::initialize_native(&InitializationConfig::default()).map_err(|e| format!("native target init: {e}"))
     })
     .clone()
@@ -1931,8 +1932,7 @@ impl Drop for DiagnosticHandlerGuard {
 
 /// Enable LLVM's optimization-remark emission once per process. `-pass-remarks*` are `cl::opt`
 /// globals that `OptimizationRemarkEmitter` reads; setting them makes the passes emit remarks
-/// through the context diagnostic handler. Behind a `Once` because each option may be given only
-/// once and the state is process-global.
+/// through the context diagnostic handler. The state is process-global.
 fn ensure_remark_cl_opts() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -1944,9 +1944,11 @@ fn ensure_remark_cl_opts() {
 /// LLVM 22 it takes the totals of a loop which subtracts from each other at the end, where their sum is wanted
 /// ([#201065](https://github.com/llvm/llvm-project/issues/201065), corrected in LLVM 23). The vectorizer, which
 /// has its own code for this, is not affected. `.cargo/config.toml` has the same option for the runtime.
+///
+/// [`ensure_target_initialized`] does it, so it holds for every pipeline which has a target machine, also for those of
+/// ThinLTO and of profiles.
 fn keep_one_total() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| give_llvm_options(&[c"alignc", c"-unroll-add-parallel-reductions=false"]));
+    give_llvm_options(&[c"alignc", c"-unroll-add-parallel-reductions=false"]);
 }
 
 /// The first is the name of the program.
@@ -27905,7 +27907,6 @@ fn pred(signed: bool, c: Cmp) -> IntPredicate {
 /// release `"default<O2>"` view — those are diagnostic lenses, not builds, so they stay at the one
 /// canonical "what release does" pipeline regardless of `--profile`; Slice 4).
 fn run_opt_pipeline(module: &Module, tm: &TargetMachine, pipeline: &str) -> Result<(), CodegenError> {
-    keep_one_total();
     module
         .run_passes(pipeline, tm, PassBuilderOptions::create())
         .map_err(|e| CodegenError::Target(format!("optimization pipeline: {e}")))

@@ -39,11 +39,12 @@ clang 22 makes the same mistake in C, and rustc 1.96, which has LLVM 22, in Rust
 
 | Where | How |
 | --- | --- |
-| Programs | `keep_one_total` in `align_codegen_llvm`, before the first pipeline of the process |
+| Programs | `keep_one_total` in `align_codegen_llvm`, with the first target machine of the process, which every pipeline needs |
 | `alignc` and the runtime | `.cargo/config.toml`; `RUSTFLAGS` of the release, since that variable replaces the list |
 | The bodies which are put into programs | `align_driver/build.rs` |
 
-Owner: `a_loop_which_subtracts_gives_the_difference`, with the loop above and a pipeline of plan 480.
+Owners: `a_loop_which_subtracts_gives_the_difference`, with the loop above and a pipeline of plan 480, and the same program with
+`--thin-lto`, `--pgo-instrument` and `--pgo-use` in `every_pipeline_keeps_one_total`.
 
 The random pipelines had been compared with an older `alignc`, which made the same mistake. 4,300 of them now give what the same
 compiler's code gives without any optimization, `llc -O0` over the output of `emit-llvm`. That is the comparison to use.
@@ -51,3 +52,13 @@ compiler's code gives without any optimization, `llc -O0` over the output of `em
 One of the 570 functions of `bench/areas` has other machine code now, and is as fast. In the runtime it is one of 5,607, which adds up
 512 numbers, so the runtime gave no wrong result for this reason; those of the releases were not looked at. The option can go when Align has LLVM 23 and a
 rustc with it.
+
+## Review
+
+One inspection of the commit `0c193e4b`: three findings, all valid.
+
+| Finding | Fix |
+| --- | --- |
+| `--thin-lto`, `--pgo-instrument` and `--pgo-use` have pipelines of their own, which did not get the option: still -69 | The first target machine gives it, not one of the pipelines |
+| `bench/par_map/run.sh` builds the runtime with `RUSTFLAGS` of its own | They have the option |
+| A comment said that an option can be given only once | It can be given again |

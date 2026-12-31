@@ -68,12 +68,22 @@ has an instruction for the sum of products of bytes. The programs are for every 
 
 - 300 random pipelines: with 100 elements 0.86 of the time in the mean, with 40 0.89, with 16 0.96, with 5 1.02.
 - A few elements pay up to 6 cycles for the second loop: five of `u8` 8 to 14.
-- A predicate which cannot be computed in fewer than 64 bits gains nothing and pays up to 14 %, as `(x as i64) * k > 1000` with a `k`
+- A predicate which cannot be computed in fewer than 64 bits gains nothing and pays up to 22 %, as `(x as i64) * k > 1000` with a `k`
   from outside. One with a product of two numbers of 64 bits, made from `u32`, had no vectors before and after, and pays 45 %.
 - An array of records with lanes was tried: a sum of one field 1.3 to 3.0 cycles with five elements, 0.42 to 0.43 with 2,000.
 
 No program of the consumers has such a loop on its way: outputs, sizes and cycles of the real programs are the same, and so is the
 time of a build. Not measured: x86-64 and Linux. The code for x86-64 was looked at: it adds up bytes with `psadbw`.
+
+## Review
+
+One inspection of the commit `517c150a`: two findings, both valid. About 10,000 random pipelines gave what loops over the same
+callables give without optimization.
+
+| Finding | Fix |
+| --- | --- |
+| A `return` inside of the value of a callable gives something else than the value, and was cut to the lane: `xs.map(fn x { (if x > 3 { return 1000000 } else { x }) as i64 + 1 }).sum()` was -31607 in place of 2000009 | Such a callable has no `Number`, and does not only add up |
+| "Pays up to 14 %" | 22 % |
 
 ## Sources
 
