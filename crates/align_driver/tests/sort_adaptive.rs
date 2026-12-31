@@ -123,17 +123,18 @@ fn size_matrix_boundaries() {
 
 /// A plain `sort()` (identity key) differential: sorted output is non-decreasing and preserves the
 /// multiset (its sum). For a scalar multiset the sorted sequence is unique, so this is also an
-/// identical-sequence check. Covers the same boundary sizes for the non-keyed path.
-fn plain_sort_program(n: usize, key_expr: &str) -> String {
+/// identical-sequence check. Covers the same boundary sizes for the non-keyed path: the runtime's
+/// for `i64`, the merge without shortcuts for `f64`.
+fn plain_sort_program(element: &str, n: usize, key_expr: &str) -> String {
     format!(
         "fn main() -> i32 {{\n\
-        \x20 mut b: array_builder<i64> := array_builder()\n\
+        \x20 mut b: array_builder<{element}> := array_builder()\n\
         \x20 mut i := 0\n\
-        \x20 mut before := 0\n\
-        \x20 loop {{ if i >= {n} {{ break 0 }}; v := {key_expr}; before = before + v; b.push(v); i = i + 1 }}\n\
+        \x20 mut before := 0 as {element}\n\
+        \x20 loop {{ if i >= {n} {{ break 0 }}; v := ({key_expr}) as {element}; before = before + v; b.push(v); i = i + 1 }}\n\
         \x20 ys := b.build().sort()\n\
         \x20 mut ok := 1\n\
-        \x20 mut after := 0\n\
+        \x20 mut after := 0 as {element}\n\
         \x20 mut j := 0\n\
         \x20 loop {{\n\
         \x20   if j >= {n} {{ break 0 }}\n\
@@ -160,14 +161,16 @@ fn plain_sort_size_matrix() {
             ("sorted", "i".to_string()),
             ("rev", format!("{n} - 1 - i")),
         ] {
-            let src = plain_sort_program(n, &expr);
-            let out = build_and_run(&format!("adap-plain-{tag}-{n}"), &src);
-            assert_eq!(
-                out.status.code(),
-                Some(1),
-                "plain sort failed for {tag} n={n}; stderr: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+            for element in ["i64", "f64"] {
+                let src = plain_sort_program(element, n, &expr);
+                let out = build_and_run(&format!("adap-plain-{element}-{tag}-{n}"), &src);
+                assert_eq!(
+                    out.status.code(),
+                    Some(1),
+                    "plain sort of {element} failed for {tag} n={n}; stderr: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
         }
     }
 }

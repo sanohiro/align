@@ -19114,7 +19114,6 @@ fn sort_key_order(s: &align_sema::Scalar) -> KeyOrder {
 /// clears all keyed negatives *and* keeps the wins. So a single threshold stays.
 const SORT_BOUNDARY_MIN_WIDTH: i64 = 2 * SORT_INSERTION_THRESHOLD as i64;
 
-/// `let v = x <op> y` on `i64`, returning `v` as an operand.
 /// What sorts whole numbers and characters in place. Nobody can tell equal ones apart, so the runtime
 /// may move them in any order.
 fn runtime_sort(element: align_sema::Scalar) -> Option<RuntimeKey> {
@@ -19132,6 +19131,7 @@ fn runtime_sort(element: align_sema::Scalar) -> Option<RuntimeKey> {
     })
 }
 
+/// `let v = x <op> y` on `i64`, returning `v` as an operand.
 fn sort_int(b: &mut Builder, op: BinOp, x: Operand, y: Operand) -> Operand {
     let v = b.fresh_value(i64_ty());
     b.push(Stmt::Let(v, Rvalue::Bin(op, x, y)));
@@ -19248,7 +19248,8 @@ fn sort_copy_step(
 /// `source.….sort()` / `.sort_by_key(f)` / `.sort_by(cmp)` — materialize the surviving elements into an owned
 /// `array<T>` (the `to_array` collect loop), then sort that buffer ascending and return it.
 ///
-/// The sort is a **stable, bottom-up merge sort** (O(n log n)) with an insertion-sort base case for
+/// `sort()` of whole numbers and characters is one call of the runtime ([`runtime_sort`]). Any other
+/// sort is a **stable, bottom-up merge sort** (O(n log n)) with an insertion-sort base case for
 /// short runs ([`SORT_INSERTION_THRESHOLD`]). It runs in place over the collected buffer `arr`,
 /// alternating merge passes between `arr` and a same-sized heap scratch buffer `tmp`. Only an odd
 /// pass count needs a final copy back into `arr`. Stability comes from taking the left run

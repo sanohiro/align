@@ -1,4 +1,5 @@
-//! `sort()` / `sort_by_key(f)` lower to a **stable, bottom-up merge sort** (O(n log n)) with an
+//! `sort()` of anything but whole numbers and characters (`sort_ints` in `align_runtime`) and
+//! `sort_by_key(f)` lower to a **stable, bottom-up merge sort** (O(n log n)) with an
 //! insertion-sort base case for short runs (`SORT_INSERTION_THRESHOLD` in `align_mir`). This file
 //! is the correctness net for that rewrite (Codex binary-optimization audit item 4): random /
 //! sorted / reverse / duplicate / all-equal / empty / single-element inputs, the base-case ⇄ merge
@@ -17,22 +18,23 @@ fn code(out: &std::process::Output) -> Option<i32> {
     out.status.code()
 }
 
-/// Build a program that fills an `array<i64>` of length `n` with `expr` (in terms of loop index
-/// `i`), sorts it ascending, and returns 1 iff the result is non-decreasing (adjacent order holds)
-/// AND the element sum is preserved (no element dropped or duplicated).
+/// Build a program that fills an `array<f64>` of length `n` with the whole number `expr` (in terms of
+/// loop index `i`), sorts it ascending, and returns 1 iff the result is non-decreasing (adjacent order
+/// holds) AND the element sum is preserved (no element dropped or duplicated). Floats have no shortcut
+/// for ordered input, so each input goes through every pass.
 fn sorted_and_multiset_preserved(n: usize, expr: &str) -> String {
     format!(
         "fn main() -> i32 {{\n\
-        \x20 mut b: array_builder<i64> := array_builder()\n\
+        \x20 mut b: array_builder<f64> := array_builder()\n\
         \x20 mut i := 0\n\
-        \x20 loop {{ if i >= {n} {{ break 0 }}; b.push({expr}); i = i + 1 }}\n\
+        \x20 loop {{ if i >= {n} {{ break 0 }}; b.push(({expr}) as f64); i = i + 1 }}\n\
         \x20 mut xs := b.build()\n\
-        \x20 mut before := 0\n\
+        \x20 mut before := 0.0\n\
         \x20 mut a := 0\n\
         \x20 loop {{ if a >= {n} {{ break 0 }}; before = before + xs[a]; a = a + 1 }}\n\
         \x20 ys := xs.sort()\n\
         \x20 mut ok := 1\n\
-        \x20 mut after := 0\n\
+        \x20 mut after := 0.0\n\
         \x20 mut j := 0\n\
         \x20 loop {{\n\
         \x20   if j >= {n} {{ break 0 }}\n\
@@ -98,8 +100,7 @@ fn heavy_duplicates_and_all_equal() {
 
 // --- base-case ⇄ merge threshold boundaries (N = 31 / 32 / 33 and the next octave) --------------
 
-/// N straddling the insertion/merge threshold (32). A trailing tie defeats the
-/// strict descending shortcut, so 33 still exercises the first merge pass.
+/// N straddling the insertion/merge threshold (32): 33 exercises the first merge pass.
 #[test]
 fn threshold_boundaries() {
     if !backend_available() {

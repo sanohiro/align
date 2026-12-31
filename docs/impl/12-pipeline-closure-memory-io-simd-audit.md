@@ -508,6 +508,8 @@ higher passes. Drift-immune, control-corrected `before/after` on `sort_u64` (bef
 | reverse | 0.99x | 0.99x |
 | 16-value cardinality | 1.00x | 1.00x |
 
+(Since [plan 474](474-integers-sorted-by-the-runtime.md) the runtime sorts whole numbers. Its table has these inputs too.)
+
 For **plain `sort_u64`** all three negative workloads are within ≈ 2 % of baseline (gate met) and
 already-sorted / tail-swap / 1 %-swap keep material wins. `sort_by_key` adds a large already-sorted
 win via the precheck (4.6-15.6x — the decorate cost dominates the tiny scan); `sort_str` (byte-lex
