@@ -1596,7 +1596,7 @@ production with `OwnedJsonGraphDescV2` and retaining A103 decode and A80 encode:
 | Existing ABI | V2 use |
 |---|---|
 | A103 `i32 @SYM(ptr, i64, ptr, i64, ptr, i64, ptr, i64, i64, ptr)` / `align_rt_json_decode` | root `JsonField` table, null arena, recursive kind-4/5/7 edges, and owned leaf kinds 8/9 |
-| A80 `void @SYM(ptr, ptr, ptr, i64)` / `align_rt_json_encode_object` | one root builder/base/table call; kind 8 reads owned string as the existing `{ptr,len}` string layout and kind 9 reads `array<string>`; nested tables use the same validated graph |
+| A80 `void @SYM(ptr, ptr, ptr, i64)` / `align_rt_json_encode_object` | one root builder/base/table call; base is the record of the program itself, only read and not kept; kind 8 reads owned string as the existing `{ptr,len}` string layout and kind 9 reads `array<string>`; nested tables use the same validated graph |
 
 Kinds 8/9 remain illegal for arbitrary borrowed/AoS/union tables. They enter A80
 only from a validated V2 owned graph. Options retain `opt_tag`; nested records

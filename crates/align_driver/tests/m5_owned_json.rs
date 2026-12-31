@@ -841,3 +841,58 @@ fn main() -> Result<(), Error> {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(String::from_utf8_lossy(&output.stdout), "{\"text\":\"escaped\\ntext\",\"value\":0.3}\n".repeat(3));
 }
+
+/// The encoder reads a record in its own place: a local, a field, a borrowed argument, and what a match has bound.
+#[test]
+fn owned_json_encoders_read_the_record_where_it_is() {
+    if !backend_available() {
+        return;
+    }
+    let source = r#"
+import core.json
+pub Inner { a: i64, name: string }
+pub Row { id: i64, name: string, inner: Inner }
+pub Kind { Full(Row), Empty }
+pub fn borrowed(borrow r: Row) -> Result<string, Error> = json.encode(r)
+pub fn field(borrow r: Row) -> Result<string, Error> = json.encode(r.inner)
+pub fn bound(borrow k: Kind) -> Result<string, Error> = match k { Full(r) => json.encode(r), Empty => Ok("-".clone()) }
+pub fn local(n: i64) -> Result<string, Error> {
+  mut r := Row { id: n, name: "a".clone(), inner: Inner { a: n, name: "b".clone() } }
+  first := json.encode(r)?
+  r.id = n + 1
+  r.inner.name = "c".clone()
+  second := json.encode_bounded(r, 100)?
+  return Ok(template "{first} {second} {r.id}")
+}
+fn main() -> Result<(), Error> {
+  r := Row { id: 1, name: "x".clone(), inner: Inner { a: 2, name: "y".clone() } }
+  print(borrowed(r)?)
+  print(field(r)?)
+  full := Kind.Full(r)
+  empty := Kind.Empty
+  print(bound(full)?)
+  print(bound(empty)?)
+  print(local(5)?)
+  return Ok(())
+}
+"#;
+    let ir = emit_llvm_with_exports(source, &["borrowed", "field", "bound", "local"]);
+    for name in ["borrowed", "field", "bound", "local"] {
+        let body = function_ir(&ir, name);
+        assert!(body.contains("call void @align_rt_json_encode_object("), "{name}:\n{body}");
+        assert!(!body.contains(" = load %Row") && !body.contains(" = load %Inner"), "{name} copies the record:\n{body}");
+    }
+    let out = build_and_run("owned-json-in-place", source);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        concat!(
+            "{\"id\":1,\"name\":\"x\",\"inner\":{\"a\":2,\"name\":\"y\"}}\n",
+            "{\"a\":2,\"name\":\"y\"}\n",
+            "{\"id\":1,\"name\":\"x\",\"inner\":{\"a\":2,\"name\":\"y\"}}\n",
+            "-\n",
+            "{\"id\":5,\"name\":\"a\",\"inner\":{\"a\":5,\"name\":\"b\"}} ",
+            "{\"id\":6,\"name\":\"a\",\"inner\":{\"a\":5,\"name\":\"c\"}} 6\n",
+        )
+    );
+}

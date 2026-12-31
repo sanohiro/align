@@ -285,6 +285,29 @@ pub fn emit_llvm(src: &str) -> String {
     emit_llvm_with_exports(src, &[])
 }
 
+/// The definition of one function of the program in its LLVM IR.
+pub fn function_ir(ir: &str, name: &str) -> String {
+    let hex = name
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let specialized = format!("@\"align_fn${}${hex}\"(", name.len());
+    let external = format!(" @{name}(");
+    let start = ir
+        .lines()
+        .position(|line| {
+            line.starts_with("define")
+                && (line.contains(&specialized) || line.contains(&external))
+        })
+        .unwrap_or_else(|| panic!("function `{name}` is not in the emitted IR:\n{ir}"));
+    ir.lines()
+        .skip(start)
+        .take_while(|line| *line != "}")
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// [`emit_llvm`] with explicit export roots (`--export`) — the names in `exports` keep external
 /// linkage instead of the default whole-program `internal` (M13 Slice 1 / the export-roots
 /// mechanism, `docs/impl/07-roadmap.md` M13 Codex-audit item 1).

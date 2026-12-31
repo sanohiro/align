@@ -3169,6 +3169,7 @@ pub enum TemplatePiece {
     /// A complete borrowed document subtree; only valid in `Rvalue::JsonEncode`.
     JsonDoc(Operand),
     /// One owned record or AoS record array rendered through the validated V4 element graph.
+    /// A record is a place, which the encoder reads where it is.
     OwnedJsonRecords {
         value: Operand,
         plan: hir::OwnedJsonGraphPlanV4,
@@ -8356,7 +8357,15 @@ fn owned_json_piece(
     );
     // Eager memoization keys only persistent HIR nodes. A synthesized Expr here would reuse
     // its stack address across sibling encodes and select the first source a second time.
-    let value = if source.path.is_empty() {
+    let value = if matches!(source_ty, Ty::Struct(_)) && !b.borrowed_bindings.contains_key(&source.root) {
+        // The encoder reads a record where it is: nothing is copied for it.
+        Operand::BorrowedPlace(Box::new(BorrowedPlace {
+            slot: source.root,
+            path: source.path.iter().copied().map(hir::BorrowedPathSegment::StructField).collect(),
+            ty: source_ty,
+            cleanup: None,
+        }))
+    } else if source.path.is_empty() {
         lower_local(b, source.root, source_ty)
     } else {
         lower_record_field(b, source.root, &source.path, source_ty)

@@ -343,7 +343,7 @@ fn rows(borrow mut b: array_builder<Row>, n: i64) {
   mut i := 0
   loop {
     if i == n { break }
-    if i % 3 != 1 { b.push(Row { a: i, name: \"row {i}\".clone(), flag: i % 2 == 0, x: i as f32 }) }
+    if i % 3 != 1 { b.push(Row { a: i, name: (template \"row {i}\").clone(), flag: i % 2 == 0, x: i as f32 }) }
     i = i + 1
   }
 }
@@ -361,7 +361,7 @@ fn main() -> i32 {
     loop {
       if i == n { break }
       if i % 3 != 1 {
-        if done[at].a != i || done[at].name != \"row {i}\" || done[at].flag != (i % 2 == 0) || done[at].x != i as f32 { return 2 }
+        if done[at].a != i || done[at].name != template \"row {i}\" || done[at].flag != (i % 2 == 0) || done[at].x != i as f32 { return 2 }
         at = at + 1
       }
       i = i + 1
@@ -376,7 +376,7 @@ fn main() -> i32 {
     mut k := 0
     loop {
       if k == n { break }
-      if k % 2 == 0 { texts.push(\"{k}\".clone()) } else { chars.push('é') }
+      if k % 2 == 0 { texts.push((template \"{k}\").clone()) } else { chars.push('é') }
       small.push(Small { a: k as u8, b: k % 5 == 0 })
       k = k + 1
     }
@@ -387,7 +387,7 @@ fn main() -> i32 {
     k = 0
     loop {
       if k == n { break }
-      if k % 2 == 0 { if strings[k / 2] != \"{k}\" { return 5 } } else { if letters[k / 2] != 'é' { return 6 } }
+      if k % 2 == 0 { if strings[k / 2] != template \"{k}\" { return 5 } } else { if letters[k / 2] != 'é' { return 6 } }
       if smalls[k].a as i64 != k || smalls[k].b != (k % 5 == 0) { return 7 }
       k = k + 1
     }

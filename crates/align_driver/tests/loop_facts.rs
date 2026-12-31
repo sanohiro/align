@@ -28,29 +28,6 @@
 mod common;
 use common::*;
 
-/// One function's emitted IR, from its `define` line through its closing brace.
-fn function_ir(ir: &str, name: &str) -> String {
-    let hex = name
-        .as_bytes()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    let specialized = format!("@\"align_fn${}${hex}\"(", name.len());
-    let external = format!(" @{name}(");
-    let start = ir
-        .lines()
-        .position(|line| {
-            line.starts_with("define")
-                && (line.contains(&specialized) || line.contains(&external))
-        })
-        .unwrap_or_else(|| panic!("function `{name}` is not in the emitted IR:\n{ir}"));
-    ir.lines()
-        .skip(start)
-        .take_while(|line| *line != "}")
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 /// The `define` line of one function (its signature, with every parameter attribute).
 fn signature(ir: &str, name: &str) -> String {
     function_ir(ir, name)

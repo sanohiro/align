@@ -17,28 +17,6 @@ fn code(out: &std::process::Output) -> Option<i32> {
     out.status.code()
 }
 
-fn function_ir(ir: &str, name: &str) -> String {
-    let hex = name
-        .as_bytes()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    let specialized = format!("@\"align_fn${}${hex}\"(", name.len());
-    let external = format!(" @{name}(");
-    let start = ir
-        .lines()
-        .position(|line| {
-            line.starts_with("define")
-                && (line.contains(&specialized) || line.contains(&external))
-        })
-        .unwrap_or_else(|| panic!("function `{name}` missing from IR:\n{ir}"));
-    ir.lines()
-        .skip(start)
-        .take_while(|line| *line != "}")
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 #[test]
 fn scalar_push_fast_path_layout_matches_the_runtime() {
     assert_eq!(

@@ -13578,7 +13578,11 @@ pub fn template_piece_is_type_safe(
         crate::TemplatePiece::JsonStrHole(operand) => operand_ty(operand) == Some(Ty::Str),
         crate::TemplatePiece::JsonDoc(operand) => operand_ty(operand) == Some(Ty::JsonDoc),
         crate::TemplatePiece::OwnedJsonRecords { value, plan } => {
-            matches!(operand_ty(value), Some(Ty::Struct(id) | Ty::DynStructArray(id, align_sema::Layout::Aos)) if id == plan.root)
+            (match operand_ty(value) {
+                Some(Ty::Struct(id)) => id == plan.root && matches!(value, Operand::BorrowedPlace(_)),
+                Some(Ty::DynStructArray(id, align_sema::Layout::Aos)) => id == plan.root,
+                _ => false,
+            })
                 && plan.owns_text()
                 && align_sema::owned_json_graph_plan_v4(&program.structs, plan.root)
                     .is_ok_and(|rebuilt| rebuilt == *plan)

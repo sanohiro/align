@@ -25351,11 +25351,10 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     }
                     let sty = self.struct_types.get(plan.root as usize).copied()
                         .ok_or_else(|| self.err("owned JSON V4 plan references an unknown root"))?;
-                    let root = self.operand(value)?;
                     let table = self.emit_owned_desc_graph(plan)?;
                     let count = i64t.const_int(table.n_fields, false);
                     if matches!(ty, Ty::DynStructArray(..)) {
-                        let array = root.into_struct_value();
+                        let array = self.operand(value)?.into_struct_value();
                         let ptr = self.builder.build_extract_value(array, 0, "owned_json_ptr").map_err(|e| self.err(e))?;
                         let len = self.builder.build_extract_value(array, 1, "owned_json_len").map_err(|e| self.err(e))?;
                         let stride = i64t.const_int(self.element_allocation_size(sty.into()), false);
@@ -25363,10 +25362,12 @@ impl<'c, 'a> FnGen<'c, 'a> {
                             &[bptr.into(), ptr.into(), len.into(), table.descs.into(), count.into(), stride.into()], "")
                             .map_err(|e| self.err(e))?;
                     } else {
-                        let slot = self.alloca_at_entry(sty.into(), "owned_json_v4_root")?;
-                        self.builder.build_store(slot, root).map_err(|e| self.err(e))?;
+                        let Operand::BorrowedPlace(place) = value else {
+                            return Err(self.err("owned JSON V4 root record is not a place"));
+                        };
+                        let record = self.borrowed_place_ptr(place)?;
                         self.builder.build_call(self.runtime(RuntimeKey::JsonEncodeObject),
-                            &[bptr.into(), slot.into(), table.descs.into(), count.into()], "")
+                            &[bptr.into(), record.into(), table.descs.into(), count.into()], "")
                             .map_err(|e| self.err(e))?;
                     }
                 }

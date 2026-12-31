@@ -70,7 +70,7 @@ favor. "Measured" is a ceiling of 2026-12-31. After each trial the row gets its 
 | 10 | [Short texts](#10-short-texts) | `contains` 2.1, `trim` 1.6, `<` 1.3, `starts_with` 1.3 | As Rust | Medium | `trim` is 25 % of `--index` before plan 459 |
 | 11 | [`par_map` by the cost of its body](#11-par_map-by-the-cost-of-its-body) | One thread for 0.27 ms of work | Three to four times faster from about 50 µs on | Medium | |
 | 12 | [`noalias` and `captures(none)` on `borrow mut`](#12-noalias-and-capturesnone-on-borrow-mut) | Measured: guides 9 % cycles, 31 % instructions; tokenizing 1.4 % | The same | Small, but memory safety | align-media, align-llm |
-| 13 | [`json.encode` copies its record as a block](#13-jsonencode-copies-its-record-as-a-block) | Measured: objects 5 to 23 % smaller, 14 % of the build of align-llm | Encoding of large records too | Small | align-llm |
+| 13 | [`json.encode` reads the record in place](#13-jsonencode-reads-the-record-in-place) | | **Done, [plan 471](471-json-reads-the-record-in-place.md):** a build of align-llm 14 % fewer instructions, its machine code 2.6 % less; encoding takes the same time | | |
 | 14 | [Short arrays in the frame](#14-short-arrays-in-the-frame) | `malloc` and `free` 40 cycles for an array of four | 9 % of tokenizing | Large | tokenizer |
 | 15 | [`to_soa` and `chunks`](#15-to_soa-and-chunks) | 1.7 and 1.2 to 1.7 | As C | Medium | |
 | 16 | [`append` of short texts to a buffer](#16-append-of-short-texts-to-a-buffer) | 1.4 | As Rust | Small, after 1 | |
@@ -145,7 +145,7 @@ Below 65,536 elements everything stays on the caller, whatever an element costs.
 and Swift to [`inout`](https://github.com/swiftlang/swift/blob/6228f6664b2322eb531f7f50b416650618600585/lib/IRGen/GenCall.cpp#L363-L377).
 [Plan 69](69-loop-facts-plan.md) says that `borrow mut` never carries `noalias`. The matrix has to say why it may.
 
-### 13. `json.encode` copies its record as a block
+### 13. `json.encode` reads the record in place
 
 Taken before the others: it pays for the code which plans 469 and 470 have added to a build of align-llm.
 
