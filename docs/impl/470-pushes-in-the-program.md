@@ -95,3 +95,15 @@ Not measured: x86-64 and Linux.
 
 - Sixteen elements in the heap are 1.2 times slower than Rust. Why was not looked into. The runtime initializes the
   header of a builder in a call, which Rust does not need.
+
+## Review
+
+An independent reader compared 594 generated programs and some written by hand in all profiles with the compiler before
+plan 469, under a checking `malloc` and `leaks`. No program differed. Four findings:
+
+| Finding | Fix |
+| --- | --- |
+| A record with a long inline array was stored as one value, which LLVM takes apart: with 256 numbers and a text the function had 2,340 bytes instead of 596 and took 2.3 times the instructions to compile, with 2,048 numbers seconds | A value above 64 bytes waits in a slot and is copied as a block, 640 bytes and 1 % more instructions. A push of 96 to 504 bytes takes the same time as with the stores, 23 % less than before this plan. `texts_and_records_are_pushed_like_scalars` and `pushes_keep_every_element_through_growth` have such a record now |
+| The ABI ledger gave old numbers of its rows in seven places | They stand in its head only |
+| Plan 469 described the call for growth as it was, and named a test which is gone | Corrected |
+| The comment of `Rvalue::ArrayBuilderPush` described the old call | Corrected |

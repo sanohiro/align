@@ -2231,9 +2231,8 @@ pub enum Rvalue {
         region: Option<Operand>,
         capacity: Operand,
     },
-    /// `b.push(v)` — append one primitive scalar or declared-record element. Primitive values use
-    /// raw bits in an `i64`; records are copied from their exact in-memory layout through the byte
-    /// entry point selected by codegen.
+    /// `b.push(v)` — append one primitive scalar or declared-record element. The program stores the
+    /// value into the next free place and calls the runtime only to make room.
     ArrayBuilderPush {
         builder: Operand,
         value: Operand,

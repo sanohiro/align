@@ -25847,10 +25847,20 @@ impl<'c, 'a> FnGen<'c, 'a> {
         (count, stride): (u64, u64),
         (grow, arguments): (RuntimeKey, &[BasicMetadataValueEnum<'c>]),
         value: BasicValueEnum<'c>,
-        align: u32,
+        place_align: u32,
     ) -> Result<(), CodegenError> {
         let i64_type = self.ctx.i64_type();
         let pointer_type = self.ctx.ptr_type(AddressSpace::default());
+        // LLVM takes the store of an aggregate apart into one for each scalar. A large one waits in a slot and is
+        // copied as a block. The store into the slot stays beside the load of the value, where
+        // `return_transport.cpp`, whose limit this is, makes a copy of the two.
+        let waiting = if value.is_struct_value() && self.target_data.get_store_size(&value.get_type()) > 64 {
+            let slot = self.alloca_at_entry(value.get_type(), "push.value")?;
+            self.builder.build_store(slot, value).map_err(|e| self.err(e))?;
+            Some(slot)
+        } else {
+            None
+        };
         let cursor = match cursor {
             Some(index) => Some(*self.cursors.get(index).ok_or_else(|| self.err("missing cursor"))?),
             None => None,
@@ -25906,8 +25916,16 @@ impl<'c, 'a> FnGen<'c, 'a> {
         // large record is stored once, for the size of the code.
         let shared = count * stride > 16;
         let store = |place| {
+            if let Some(slot) = waiting {
+                let align = self.target_data.get_abi_alignment(&value.get_type());
+                return self
+                    .builder
+                    .build_memcpy(place, place_align, slot, align, i64_type.const_int(stride, false))
+                    .map(|_| ())
+                    .map_err(|e| self.err(e));
+            }
             let store = self.builder.build_store(place, value).map_err(|e| self.err(e))?;
-            store.set_alignment(align).map_err(|_| self.err("set push alignment"))?;
+            store.set_alignment(place_align).map_err(|_| self.err("set push alignment"))?;
             store.set_metadata(content, tbaa).map_err(|_| self.err("set content tbaa"))
         };
         if !shared {

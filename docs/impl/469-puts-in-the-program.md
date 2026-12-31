@@ -14,7 +14,8 @@ and reads them again only where it grows.
 ## Rule
 
 1. **A put is in the program.** If the bytes fit, they are stored behind the last one and the length moves. Otherwise
-   `align_rt_buffer_put` is called as before; it grows the buffer and writes them. `len()` and `bytes()` are loads.
+   `align_rt_buffer_put` is called; it grows the buffer, counts them and returns their place
+   ([plan 470](470-pushes-in-the-program.md); it wrote them itself before). `len()` and `bytes()` are loads.
 2. **A loop which only puts has a cursor** (`align_mir::cursor`). Address, length and room are loaded where the loop is
    entered and again after a put which has grown the buffer. In between they are in registers. Each put still writes
    the length into the handle, so the handle is right at every moment and nothing is owed at an exit.
@@ -42,7 +43,7 @@ of the frame whose address nobody has. They save loads of the room between puts 
 | Layout of the handle in runtime and compiler | `the_layout_of_a_handle_matches_the_runtime` |
 | Which loops have a cursor: widths, conditions, exits, loops in loops, two buffers, `len()` | `a_loop_which_only_puts_has_a_cursor` |
 | Which have none: `append`, a borrow by a call, a new buffer, a buffer made in the loop | the same |
-| A statement which names the slot, alone | `a_statement_which_names_the_slot_refuses_it`, on the MIR |
+| A statement which names the slot, alone | the same |
 | No load and no call while there is room; one call for growth | `a_loop_reads_the_handle_before_it_and_after_growth_only` |
 | Bytes of all widths in both orders, without room, with some, with exactly enough, and with more | `puts_write_the_same_bytes_with_and_without_room` |
 | The window of a read after puts of the program | `a_read_after_puts_has_the_whole_window` |

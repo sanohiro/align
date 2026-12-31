@@ -339,6 +339,7 @@ fn pushes_keep_every_element_through_growth() {
 Small { a: u8, b: bool }
 Row { a: i64, name: string, flag: bool, x: f32 }
 View { text: str, n: i64 }
+Large { name: string, cells: [i64; 12], last: u8 }
 fn rows(borrow mut b: array_builder<Row>, n: i64) {
   mut i := 0
   loop {
@@ -373,22 +374,26 @@ fn main() -> i32 {
     mut texts: array_builder<string> := array_builder()
     mut small: array_builder<Small> := array_builder()
     mut chars: array_builder<char> := array_builder(3)
+    mut large: array_builder<Large> := array_builder()
     mut k := 0
     loop {
       if k == n { break }
       if k % 2 == 0 { texts.push((template \"{k}\").clone()) } else { chars.push('é') }
       small.push(Small { a: k as u8, b: k % 5 == 0 })
+      large.push(Large { name: (template \"{k}\").clone(), cells: [k, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, k + 1], last: k as u8 })
       k = k + 1
     }
     if texts.len() != (n + 1) / 2 || chars.len() != n / 2 { return 4 }
     strings := texts.build()
     smalls := small.build()
     letters := chars.build()
+    larges := large.build()
     k = 0
     loop {
       if k == n { break }
       if k % 2 == 0 { if strings[k / 2] != template \"{k}\" { return 5 } } else { if letters[k / 2] != 'é' { return 6 } }
       if smalls[k].a as i64 != k || smalls[k].b != (k % 5 == 0) { return 7 }
+      if larges[k].name != template \"{k}\" || larges[k].cells[0] != k || larges[k].cells[11] != k + 1 || larges[k].last as i64 != k { return 9 }
       k = k + 1
     }
     right := arena r {

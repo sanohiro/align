@@ -79,15 +79,19 @@ fn texts_and_records_are_pushed_like_scalars() {
     let source = "\
 Row { value: i64 }
 Wide { a: i64, b: string, c: bool }
+Large { a: string, b: [i64; 16] }
 fn record(value: i64) -> i64 { mut b: array_builder<Row> := array_builder(1)\n b.push(Row { value: value })\n return b.build()[0].value }
 fn text(value: string) -> i64 { mut b: array_builder<string> := array_builder(1)\n b.push(value)\n return b.build().len() }
 fn wide(value: string) -> i64 { mut b: array_builder<Wide> := array_builder(1)\n b.push(Wide { a: 1, b: value, c: true })\n return b.build().len() }
+fn large(value: Large) -> i64 { mut b: array_builder<Large> := array_builder(1)\n b.push(value)\n return b.build().len() }
 fn main() -> i32 = 0
 ";
-    let ir = emit_llvm_with_exports(source, &["record", "text", "wide"]);
-    for (name, stores) in [("record", 2), ("text", 2), ("wide", 1)] {
+    let ir = emit_llvm_with_exports(source, &["record", "text", "wide", "large"]);
+    for (name, stores, copies) in [("record", 2, 0), ("text", 2, 0), ("wide", 1, 0), ("large", 0, 1)] {
         let body = function_ir(&ir, name);
-        // Small elements are stored on each path, a large one once behind both.
+        // Small elements are stored on each path, a larger one once behind both. LLVM would take the store of a
+        // large one apart into its scalars, so that is a copy.
+        assert_eq!(body.matches("@llvm.memcpy.p0.p0.i64(ptr align 8 %push.place").count(), copies, "{name}:\n{body}");
         let content = body.lines().filter(|line| line.contains("store {") || line.contains("store %")).filter(|line| line.contains("ptr %push.")).count();
         assert_eq!(content, stores, "{name}:\n{body}");
         assert_eq!(body.matches("call ptr @align_rt_array_builder_push(").count(), 1, "{name}:\n{body}");
