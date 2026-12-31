@@ -81,7 +81,7 @@ trial the row gets its result, and the order is looked at again.
 | 9 | [A build after one changed body](#9-a-build-after-one-changed-body) | 2.0 s, half of it above an unchanged build | **Not built**: 7 % at most, and only with an answer of the owner about the replay | | |
 | 10 | [Short arrays of unknown length in the frame](#10-short-arrays-of-unknown-length-in-the-frame) | `malloc` and `free`, 12 to 14 % of tokenizing | **Waits** for the answer about mimalloc in the runtime, which gives the same 7 % to every program for less work | | |
 | 11 | [Allocations of LLVM through mimalloc](#11-allocations-of-llvm-through-mimalloc) | 5.6 % of the code generator | **Kept**, [plan 465](465-llvm-allocates-with-mimalloc.md): a build 2.3 % fewer instructions, cycles -1.3 % | | |
-| 12 | [The block of the last search kept](#12-the-block-of-the-last-search-kept) | 26 % of `--index` after plan 460 | 0 to 8 %, readings disagree | Large, medium | A memo for the thread, for the trial |
+| 12 | [The block of the last search kept](#12-the-block-of-the-last-search-kept) | 26 % of `--index` after plan 460 | **Not built**: 2.8 % of the cycles of `--index` at most, in a form which is not sound, with 4.5 % more instructions | | |
 | 13 | [Keys of objects without interfaces](#13-keys-of-objects-without-interfaces) | Builds after a changed interface | **Kept**, [plan 466](466-objects-by-what-they-use.md): a build after a new public function 23 to 62 % shorter | | |
 | 14 | [One verification less](#14-one-verification-less) | Every build | **Not built**: 0.5 % at most, and a broken module would no longer be told from a broken merge | | |
 | 15 | [Conditions of scalars without branches](#15-conditions-of-scalars-without-branches) | 23 % of tokenizing | **Not built**: 3 % more to 5 % less in a copy of the source, no sure gain | | |
@@ -198,6 +198,11 @@ memchr [begins again after each match](https://github.com/BurntSushi/memchr/blob
 Plan 409 keeps the mask for `split` and halved it. For loops with `find` one reading expected 15 to 20 % of `--index`
 before plan 460, which halved the share of these searches. The other expected nothing, because two lines of three need
 a new block.
+
+**Measured on 2026-12-31**: the runtime kept the address and the marks of the last block with an end of a line in two
+globals, for one thread, and believed them also after a write. `--index` took 4.5 % more instructions and 2.5 to 2.8 %
+fewer cycles, in two runs of seven and nine. A sound form also has to know that nobody wrote to the text, which costs
+more. Not built.
 
 ### 13. Keys of objects without interfaces
 
