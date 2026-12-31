@@ -38,7 +38,7 @@ between, so the encoder sees the same bytes.
 
 align-pipeline has 0.04 % less machine code.
 
-The time of an encode does not change: a record of eight or 720 fields takes 0.4 to 1.3 % fewer instructions, cycles are
+The time of an encode does not change: a record of 6, 240 or 540 fields takes 0.3 to 1.3 % fewer instructions, cycles are
 within noise. The copy was cheap beside the text which is written. Real programs: `--index` of align-llm 1.0 % fewer
 instructions, others the same. What they write is the same.
 
