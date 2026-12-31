@@ -8,8 +8,8 @@ ownership. Six native-observation rows and the lossy/SHA-1 rows are implemented.
 returning independently owned pointer/length results from borrowed bytes. Canonical leaf tags are unchanged. R88 adds the ordinary-path regular-reader row (plan 58). Plan 65's
 SIMD-surface consistency capability adds `BufferAppendFilled`. Unsigned integer display adds `PrintU64`, a non-retaining `u64` input with
 `void(i64)` native ABI and the same stdout/flush behavior as signed display.
-Current inventory: 537 keyed,
-557 base, 564 alloc-count, 561 par-map-probe and 568 maximum exports.
+Current inventory: 538 keyed,
+558 base, 565 alloc-count, 562 par-map-probe and 569 maximum exports.
 
 [Plan 301](301-loop-regex-validation.md) adds A140 for repeated searches.
 The trailing exclusive validation byte belongs to one generated search
@@ -102,7 +102,7 @@ owned JSON, exclusive filesystem publication, retained-root regular-file access,
 lifecycle, HTTP client
 raw/SSE receive streaming, asymmetric signatures, `std.log`, `core.codec`, `pkg.frame`, `pkg.kv`,
 `pkg.csv`, `pkg.ws`, `pkg.template`, named time/path wire formats, incremental SHA-256 host observation and ordinary directory operations, there
-are 537 `RuntimeKey` variants and a one-to-one native-symbol record. Relative to Am-c1, F-B added
+are 538 `RuntimeKey` variants and a one-to-one native-symbol record. Relative to Am-c1, F-B added
 `ArrayBuilderNewIn`; the four
 AEAD symbols that were previously selected from `AeadCipher × AeadDir` become
 ordinary typed keys; they may no longer bypass the registry. Twenty always-built
@@ -150,7 +150,7 @@ added six keyed rows, `core.codec` then added eight, `pkg.frame` added two, `pkg
 source-reachable unkeyed row, `pkg.csv` added one keyed row, `pkg.ws` added eleven keyed rows, and
 `pkg.template` added five keyed rows. Their runtime
 definitions and registry entries activated atomically at their respective capability boundaries: the current exact counts
-are 537 keyed records, 557 base records, and 568 records in the maximum optional-probe export table.
+are 538 keyed records, 558 base records, and 569 records in the maximum optional-probe export table.
 No new probe category was introduced. The implemented `pkg.kv` row reuses an existing ABI shape. Its two
 independently useful prerequisites first hardened the shared TCP timeout substrate and existing
 TCP-derived writers without changing a symbol, key, shape, attribute, or count.
@@ -637,6 +637,7 @@ declaration golden owns the emitted declaration and the class token together.
 | `SortI32` | `align_rt_sort_i32` | `IndirectStorage` |
 | `SortI64` | `align_rt_sort_i64` | `IndirectStorage` |
 | `SortI8` | `align_rt_sort_i8` | `IndirectStorage` |
+| `SortStr` | `align_rt_sort_str` | `IndirectStorage` |
 | `SortU16` | `align_rt_sort_u16` | `IndirectStorage` |
 | `SortU32` | `align_rt_sort_u32` | `IndirectStorage` |
 | `SortU64` | `align_rt_sort_u64` | `IndirectStorage` |
@@ -1730,7 +1731,7 @@ from the bodies. A merged body also carries no producer string attribute.
 | A63 | `void @SYM(ptr, double)` | `align_rt_builder_write_f64` |
 | A64 | `void @SYM(ptr, float)` | `align_rt_builder_write_f32` |
 | A65 | `void @SYM(ptr, i32)` | `align_rt_builder_write_bool`, `align_rt_builder_write_char` |
-| A66 | `void @SYM(ptr, i64)` | `align_rt_print_str`, `align_rt_builder_write_int`, `align_rt_tcp_read_timeout`, `align_rt_tcp_write_timeout`, `align_rt_command_timeout`, `align_rt_free_string_array`, `align_rt_rng_seed_with`, `align_rt_http_timeout`, `align_rt_http_client_timeout`, `align_rt_http_max_response_body_bytes`, `align_rt_http_client_max_response_body_bytes`, `align_rt_http_server_max_request_body_bytes`, `align_rt_free_response_array`, `align_rt_shm_finish`, `align_rt_sort_i16`, `align_rt_sort_i32`, `align_rt_sort_i64`, `align_rt_sort_i8`, `align_rt_sort_u16`, `align_rt_sort_u32`, `align_rt_sort_u64`, `align_rt_sort_u8` |
+| A66 | `void @SYM(ptr, i64)` | `align_rt_print_str`, `align_rt_builder_write_int`, `align_rt_tcp_read_timeout`, `align_rt_tcp_write_timeout`, `align_rt_command_timeout`, `align_rt_free_string_array`, `align_rt_rng_seed_with`, `align_rt_http_timeout`, `align_rt_http_client_timeout`, `align_rt_http_max_response_body_bytes`, `align_rt_http_client_max_response_body_bytes`, `align_rt_http_server_max_request_body_bytes`, `align_rt_free_response_array`, `align_rt_shm_finish`, `align_rt_sort_i16`, `align_rt_sort_i32`, `align_rt_sort_i64`, `align_rt_sort_i8`, `align_rt_sort_str`, `align_rt_sort_u16`, `align_rt_sort_u32`, `align_rt_sort_u64`, `align_rt_sort_u8` |
 | A68 | `void @SYM(ptr, i64, i64, i64, ptr)` | `align_rt_gather_i64` |
 | A69 | `void @SYM(ptr, i64, i64, ptr)` | `align_rt_json_doc_at` |
 | A70 | `void @SYM(ptr, i64, ptr, i64, ptr)` | `align_rt_json_doc_get`, `align_rt_dict_lookup` |
@@ -1885,7 +1886,7 @@ LLVM construction and receives no runtime-feature input.
 
 Tests compare:
 
-- all 537 keys, mapped symbols, LLVM declaration types, and derived effects
+- all 538 keys, mapped symbols, LLVM declaration types, and derived effects
   against this table through the checked-in
   `crates/align_codegen_llvm/tests/golden/runtime_abi_declarations.txt`;
 - the base native symbols against default-feature `align_runtime` exports,

@@ -3,7 +3,7 @@
 //! rest is compared.
 
 /// Shorter arrays are compared: a pass over 256 counters costs more.
-const COUNTED: usize = 128;
+pub(crate) const COUNTED: usize = 128;
 /// So many places from its own an element is still put there by moving its neighbours.
 const NEAR: usize = 16;
 /// More runs than this are not merged. Two rounds of merging cost as much as the passes of `move_by_digits`.
@@ -85,8 +85,24 @@ fn sort<T: Integer>(values: &mut [T]) {
     }
 }
 
+/// The same for whatever else can be copied, without the ways which need a number.
+pub(crate) fn sort_unlike<T: Copy + Ord>(values: &mut [T]) {
+    let count = values.len();
+    if count < COUNTED {
+        return values.sort_unstable();
+    }
+    let falls = values.windows(2).filter(|pair| pair[1] < pair[0]).count();
+    let falling = falls > count - count / 8;
+    if falling {
+        values.reverse();
+    }
+    if falls != 0 && !((falling || falls <= count / 8) && mend(values)) {
+        values.sort_unstable();
+    }
+}
+
 /// Memory for `count` values, if there is any.
-fn room<T>(count: usize) -> Option<Vec<T>> {
+pub(crate) fn room<T>(count: usize) -> Option<Vec<T>> {
     #[cfg(test)]
     if tests::NO_MEMORY.get() {
         return None;
@@ -96,12 +112,14 @@ fn room<T>(count: usize) -> Option<Vec<T>> {
 }
 
 /// Sorts what is nearly in order. An element which is `NEAR` its place is put there, any other begins a new
-/// run, and the runs are merged. Answers `false` if that is much work, and has only changed the order then.
+/// run, and the runs are merged. A last part in no order is sorted by itself. Answers `false` if all of that is
+/// much work, and has only changed the order then.
 #[inline(never)]
-fn mend<T: Integer>(values: &mut [T]) -> bool {
+fn mend<T: Copy + Ord>(values: &mut [T]) -> bool {
+    let count = values.len();
     let mut starts = [0; RUNS + 1];
     let (mut runs, mut moved) = (1, 0);
-    for i in 1..values.len() {
+    for i in 1..count {
         let value = values[i];
         if value >= values[i - 1] {
             continue;
@@ -114,29 +132,29 @@ fn mend<T: Integer>(values: &mut [T]) -> bool {
                 break;
             }
         }
-        if i - at > NEAR {
-            if runs == RUNS {
-                return false;
-            }
+        if i - at <= NEAR {
+            values.copy_within(at..i, at + 1);
+            values[at] = value;
+            moved += i - at;
+        } else if runs < RUNS {
             starts[runs] = i;
             runs += 1;
-            continue;
         }
-        values.copy_within(at..i, at + 1);
-        values[at] = value;
         // One element far before its place is moved by each one behind it.
-        moved += i - at;
-        if moved > 2 * i + 64 {
-            return false;
+        if i - at > NEAR && starts[runs - 1] != i || moved > 2 * i + 64 {
+            let Some(last) = (1..runs).find(|&run| count - starts[run] <= count / 8) else { return false };
+            values[starts[last]..].sort_unstable();
+            runs = last + 1;
+            break;
         }
     }
-    starts[runs] = values.len();
+    starts[runs] = count;
     merge(values, &starts[..=runs])
 }
 
 /// Merges the runs which begin at `starts`, whose last one is the end. Answers `false` if there is no memory for
 /// that, and has only changed the order then.
-fn merge<T: Integer>(values: &mut [T], starts: &[usize]) -> bool {
+fn merge<T: Copy + Ord>(values: &mut [T], starts: &[usize]) -> bool {
     let [first, .., end] = *starts else { return true };
     let half = starts.len() / 2;
     let middle = starts[half];
@@ -266,12 +284,12 @@ fn move_by_digits<T: Integer>(values: &mut [T], least: T, digits: usize) -> bool
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     thread_local! {
         /// Every request for memory fails.
-        pub(super) static NO_MEMORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        pub(crate) static NO_MEMORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     fn check<T: Integer + std::fmt::Debug>(sort: unsafe extern "C" fn(*mut T, i64), from: fn(u64) -> T) {
@@ -291,7 +309,7 @@ mod tests {
                 let rising: Vec<u64> = (0..count).map(|i| i * step).collect();
                 inputs.push(rising.iter().rev().copied().collect());
                 // Nearly in order: neighbours swapped, one element at the wrong end, runs behind each other,
-                // more runs than are merged, one element which all others pass.
+                // more runs than are merged, one element which all others pass, a last part in no order.
                 if count > 40 {
                     let count = count as usize;
                     let mut near = rising.clone();
@@ -303,6 +321,13 @@ mod tests {
                         let value = moved.remove(from);
                         moved.insert(to, value);
                         inputs.push(moved);
+                    }
+                    // New elements in no order behind those in order, once also behind a second run.
+                    for start in [count - count / 10, count / 2] {
+                        let mut added = rising.clone();
+                        added.rotate_left(count - start);
+                        (count - count / 10..count).for_each(|i| added[i] = random());
+                        inputs.push(added);
                     }
                     for runs in [2, 3, 4, 5] {
                         inputs.push((0..count).map(|i| rising[i * runs % count]).collect());

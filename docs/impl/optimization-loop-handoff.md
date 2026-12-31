@@ -20,7 +20,7 @@ gh pr list --state all --head perf/optimization-survey-1
 | --- | --- |
 | Baseline | Small programs beside C and Rust, and real programs: [2026-12-31](468-survey-of-generated-code.md#baseline). The older one of [real programs](456-survey-of-real-programs.md#baseline) |
 | List of candidates | [The second](468-survey-of-generated-code.md#candidates-in-order), 16 of them. [The first](456-survey-of-real-programs.md#candidates-in-order) is done |
-| Trials since the last measurement | 2. The last is [behind plan 473](468-survey-of-generated-code.md#after-plans-469-to-473) |
+| Trials since the last measurement | 3. The last is [behind plan 473](468-survey-of-generated-code.md#after-plans-469-to-473) |
 
 The [order of what counts](#what-counts) changed on 2026-12-31, after plan 467: the speed of the generated
 programs is the purpose now, no longer the time of a build.
@@ -643,3 +643,4 @@ The times of a row compare with the tree before it, in one session.
 | [473](473-any-and-all-stop-early.md) | `any` and `all` stop early where nobody can tell, in blocks of constant length | an early hit in 4,000 elements as C and Rust, 17 to 900 times faster than before; 16 numbers of eight bytes 0.62 of the time |
 | [474](474-integers-sorted-by-the-runtime.md) | The runtime sorts whole numbers and `char`: compared, counted or moved byte by byte | 100,000 `i64` 92 to 14 cycles each, `u8` 90 to 2.5, as Rust or faster |
 | [475](475-lists-of-characters-in-pipelines.md) | `&&` and `\|\|` without a branch in functions which a pipeline calls | lists of characters and short ranges 2 to 14 times faster, faster than C and Rust; machine code of the real programs unchanged |
+| [476](476-texts-sorted-by-the-runtime.md) | The runtime sorts texts by eight bytes at a time, as numbers | 1,000 words 366 to 39 cycles each, 100,000 from 676 to 91, a quarter of Rust; machine code of one sort 2,364 to 228 bytes |

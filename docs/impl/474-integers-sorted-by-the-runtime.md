@@ -1,7 +1,7 @@
 # Integers sorted by the runtime
 
 First part of candidate 4 of the [survey](468-survey-of-generated-code.md#4-sorting): `sort()` of whole numbers and `char`.
-Texts and `sort_by_key` keep the merge sort.
+Texts followed with [plan 476](476-texts-sorted-by-the-runtime.md). `sort_by_key` keeps the merge sort.
 
 `sort()` wrote a stable merge sort into each program. Every step of a merge is a branch which nobody can foresee: 90
 cycles for one element of 100,000, where Rust takes 12 to 34. Equal integers cannot be told apart, so nothing asks for a
@@ -17,7 +17,7 @@ function sorts in place. It chooses by what it finds:
 | In order | Nothing | None |
 | Up to 127 elements | `sort_unstable` of Rust | None |
 | All values less than 256 above the least | How often each value occurs is counted, and written back | 4 KiB of the stack |
-| Nearly in order, or turned round nearly so: at most one step in eight goes the wrong way | An element which is up to 16 places from its own is put there. Any other begins a run, and up to four runs are merged | One more array at most |
+| Nearly in order, or turned round nearly so: at most one step in eight goes the wrong way | An element which is up to 16 places from its own is put there. Any other begins a run, and up to four runs are merged. A last part in no order, up to an eighth, is sorted by itself ([plan 476](476-texts-sorted-by-the-runtime.md)) | One more array at most |
 | `64 + 32 * d * d` elements or more, for values which differ in `d` bytes | One pass for each byte, the lowest first, which moves every value to the place of its digit | One more array, and 8 KiB of the stack |
 | As above, but the same values again and again | `sort_unstable` | 4 KiB of the stack |
 | The rest, more than `2^32 - 1` elements, no memory for the array | `sort_unstable` | None |
@@ -116,6 +116,6 @@ One inspection of the commit `2f13e278`, five findings, all valid. It found noth
 
 ## Left
 
-- `sort_by_key` with keys of whole numbers, and texts: candidate 4.
+- `sort_by_key` with keys of whole numbers: candidate 4. Texts have [plan 476](476-texts-sorted-by-the-runtime.md).
 - Floats, until their order is specified.
 - Runs which fall between runs which rise. Rust turns them round.

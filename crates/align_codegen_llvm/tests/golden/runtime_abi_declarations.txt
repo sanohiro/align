@@ -467,6 +467,7 @@ key|SortI16|sort_i16|IndirectStorage|declare void @align_rt_sort_i16(ptr capture
 key|SortI32|sort_i32|IndirectStorage|declare void @align_rt_sort_i32(ptr captures(none), i64) #2
 key|SortI64|sort_i64|IndirectStorage|declare void @align_rt_sort_i64(ptr captures(none), i64) #2
 key|SortI8|sort_i8|IndirectStorage|declare void @align_rt_sort_i8(ptr captures(none), i64) #2
+key|SortStr|sort_str|IndirectStorage|declare void @align_rt_sort_str(ptr captures(none), i64) #2
 key|SortU16|sort_u16|IndirectStorage|declare void @align_rt_sort_u16(ptr captures(none), i64) #2
 key|SortU32|sort_u32|IndirectStorage|declare void @align_rt_sort_u32(ptr captures(none), i64) #2
 key|SortU64|sort_u64|IndirectStorage|declare void @align_rt_sort_u64(ptr captures(none), i64) #2

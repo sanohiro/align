@@ -19114,8 +19114,8 @@ fn sort_key_order(s: &align_sema::Scalar) -> KeyOrder {
 /// clears all keyed negatives *and* keeps the wins. So a single threshold stays.
 const SORT_BOUNDARY_MIN_WIDTH: i64 = 2 * SORT_INSERTION_THRESHOLD as i64;
 
-/// What sorts whole numbers and characters in place. Nobody can tell equal ones apart, so the runtime
-/// may move them in any order.
+/// What sorts whole numbers, characters and texts in place. Nobody can tell equal ones apart, so the
+/// runtime may move them in any order.
 fn runtime_sort(element: align_sema::Scalar) -> Option<RuntimeKey> {
     use align_sema::Scalar;
     Some(match element {
@@ -19127,6 +19127,7 @@ fn runtime_sort(element: align_sema::Scalar) -> Option<RuntimeKey> {
         Scalar::Int(IntTy { bits: 16, signed: false }) => RuntimeKey::SortU16,
         Scalar::Int(IntTy { bits: 32, signed: false }) | Scalar::Char => RuntimeKey::SortU32,
         Scalar::Int(IntTy { bits: 64, signed: false }) => RuntimeKey::SortU64,
+        Scalar::Str => RuntimeKey::SortStr,
         _ => return None,
     })
 }
@@ -19248,7 +19249,7 @@ fn sort_copy_step(
 /// `source.….sort()` / `.sort_by_key(f)` / `.sort_by(cmp)` — materialize the surviving elements into an owned
 /// `array<T>` (the `to_array` collect loop), then sort that buffer ascending and return it.
 ///
-/// `sort()` of whole numbers and characters is one call of the runtime ([`runtime_sort`]). Any other
+/// `sort()` of whole numbers, characters and texts is one call of the runtime ([`runtime_sort`]). Any other
 /// sort is a **stable, bottom-up merge sort** (O(n log n)) with an insertion-sort base case for
 /// short runs ([`SORT_INSERTION_THRESHOLD`]). It runs in place over the collected buffer `arr`,
 /// alternating merge passes between `arr` and a same-sized heap scratch buffer `tmp`. Only an odd
