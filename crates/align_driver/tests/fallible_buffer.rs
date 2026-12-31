@@ -201,25 +201,21 @@ extern int32_t align_rt_buffer_try_filled(int64_t, uint8_t, int64_t, int32_t, vo
 extern void align_rt_buffer_free(void *);
 extern void align_rt_buffer_append(void *, const uint8_t *, int64_t);
 extern void align_rt_buffer_put(void *, uint64_t, int64_t, int32_t);
-static int64_t appends, puts_count, word_puts, byte_puts;
+/* A put whose bytes fit is a part of the program. Every owner below reserved its room, so none may call. */
+static int64_t appends, puts_count;
 void probe_buffer_append(void *b, const uint8_t *src, int64_t len) {
     ++appends;
     align_rt_buffer_append(b, src, len);
 }
 void probe_buffer_put(void *b, uint64_t bits, int64_t width, int32_t be) {
     ++puts_count;
-    if (width == 8 && be == 1) ++word_puts;
-    if (width == 1) ++byte_puts;
     align_rt_buffer_put(b, bits, width, be);
 }
 int64_t align_buffer_calls(void) { return 100 * appends + puts_count; }
 static void *live[128];
 static int acquired, freed;
-int32_t align_packed_calls(int64_t words, int64_t tail, int64_t owners) {
-    int ok = !appends && word_puts == words && byte_puts == tail &&
-             puts_count == words + tail && acquired - freed == owners;
-    puts_count = word_puts = byte_puts = 0;
-    return ok;
+int32_t align_packed_owners(int64_t owners) {
+    return !appends && !puts_count && acquired - freed == owners;
 }
 static void verify_cleanup(void) {
     /* 51 existing owners plus 18 packed successes and two guarded failures. */
@@ -285,7 +281,7 @@ extern "C" {
   fn align_buffer_mark(value: i64) -> i64
   fn align_buffer_order() -> i64
   fn align_buffer_calls() -> i64
-  fn align_packed_calls(words: i64, tail: i64, owners: i64) -> i32
+  fn align_packed_owners(owners: i64) -> i32
 }
 fn aligned(borrow b: buffer, alignment: i64) -> bool = unsafe { align_buffer_probe(b.bytes(), alignment) == 1 }
 fn first() -> i32 { b := buffer.try_new({ return 11; 1 }, 0); return 0 }
@@ -333,19 +329,19 @@ fn words_match(borrow output: buffer, words: slice<i64>) -> bool {
 fn packed_control() -> Result<(), Error> {
   samples := "a_b_c_d_e_f_g_h_i_j_k_l_m_n_o_p_q_r_s_t_u_v_w_x_".bytes()
   refused := match pack(samples, 0, 4096) { Ok(b) => false, Err(e) => match e { Code(code) => code == 12, _ => false } }
-  if !refused || unsafe { align_packed_calls(0, 0, 0) } != 1 { return Err(Error.Invalid) }
+  if !refused || unsafe { align_packed_owners(0) } != 1 { return Err(Error.Invalid) }
   mut stop := 7
   loop {
     if stop > 9 { break }
     failed := match pack(samples, stop, 64) { Ok(b) => false, Err(e) => match e { Invalid => true, _ => false } }
-    if !failed || unsafe { align_packed_calls(stop / 8, 0, 0) } != 1 { return Err(Error.Invalid) }
+    if !failed || unsafe { align_packed_owners(0) } != 1 { return Err(Error.Invalid) }
     stop = stop + 2
   }
   mut n := 0
   loop {
     if n == 18 { break }
     result := pack(samples[..n * 2], -1, 64)?
-    if unsafe { align_packed_calls(n / 8, n % 8, 1) } != 1 { return Err(Error.Invalid) }
+    if unsafe { align_packed_owners(1) } != 1 { return Err(Error.Invalid) }
     if result.len() != n || result.capacity() != n { return Err(Error.Invalid) }
     mut j := 0
     loop {
@@ -372,16 +368,16 @@ fn main() -> Result<(), Error> {
   three := serialize(input[1..4], 64)?
   if !words_match(none, input[1..1]) || !words_match(one, input[1..2]) { return Err(Error.Invalid) }
   if !words_match(two, input[1..3]) || !words_match(three, input[1..4]) { return Err(Error.Invalid) }
-  if unsafe { align_buffer_calls() } != 103 { return Err(Error.Invalid) }
+  if unsafe { align_buffer_calls() } != 100 { return Err(Error.Invalid) }
   patterns := [0x3ff0000000000000, -9223372036854775808, 0x7ff8000000000123, 1].to_array()
   floats: slice<f64> := patterns[..].as_bytes().view_le() else { return Err(Error.Invalid) }
   raw := serialize_float(floats, 64)?
-  if !words_match(raw, patterns[..]) || unsafe { align_buffer_calls() } != 203 { return Err(Error.Invalid) }
+  if !words_match(raw, patterns[..]) || unsafe { align_buffer_calls() } != 200 { return Err(Error.Invalid) }
   curve := powers(2.0)?
   if curve.len() != 32 || curve.capacity() != 32 { return Err(Error.Invalid) }
   if curve.bytes().f64_le(0) != 1.0 || curve.bytes().f64_le(8) != 2.0 { return Err(Error.Invalid) }
   if curve.bytes().f64_le(16) != 4.0 || curve.bytes().f64_le(24) != 8.0 { return Err(Error.Invalid) }
-  if unsafe { align_buffer_calls() } != 203 { return Err(Error.Invalid) }
+  if unsafe { align_buffer_calls() } != 200 { return Err(Error.Invalid) }
   encoded := encode("abc".bytes(), true)?
   if encoded.len() != 42 || encoded.capacity() != 48 { return Err(Error.Invalid) }
   bytes := encoded.bytes()

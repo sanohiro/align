@@ -74,6 +74,10 @@ pub use llvm_build_id::loaded_llvm_build_id;
 /// elem_size, arena, and total size. `align_runtime::ARRAY_BUILDER_LAYOUT` is the other exact pin.
 pub const ARRAY_BUILDER_LAYOUT: [u64; 6] = [0, 8, 16, 24, 32, 64];
 
+/// Native `Buffer` offsets which a program uses: the address of the bytes, their number, and the room for them.
+/// `align_runtime::BUFFER_LAYOUT` is the other exact pin.
+pub const BUFFER_LAYOUT: [u64; 3] = [0, 8, 16];
+
 use align_ast::{BinOp, UnOp};
 use align_interface::Hash128;
 use align_mir::{
@@ -5015,6 +5019,8 @@ fn lower_prepared_module<'c>(
             integer_options: HashMap::default(),
             has_index_checks: None,
             byte_storage_plan: align_mir::byte_storage::plan(f, &byte_calls),
+            cursor_plan: align_mir::cursor::plan(f),
+            cursors: Vec::new(),
             byte_storage: HashMap::default(),
             stack_header_slots: stack_headers.slots,
             stack_header_storage: stack_headers.storage,
@@ -10164,6 +10170,9 @@ struct FnGen<'c, 'a> {
     has_index_checks: Option<bool>,
     /// Complete bounded byte objects selected by MIR; storage never reaches the native Buffer ABI.
     byte_storage_plan: align_mir::byte_storage::ByteStoragePlan,
+    /// The loops which keep the handle of a buffer in registers, and where each of them does.
+    cursor_plan: align_mir::cursor::CursorPlan,
+    cursors: Vec<BufferCursor<'c>>,
     byte_storage: HashMap<Slot, inkwell::values::PointerValue<'c>>,
     /// Conservative whole-MIR proof for builder headers whose pointer never leaves its defining
     /// function/local. Each selected local gets one reusable 64-byte entry alloca; new/load value
@@ -10517,6 +10526,29 @@ fn view_tbaa_tags(ctx: &Context) -> (inkwell::values::MetadataValue<'_>, inkwell
         ctx.metadata_node(&[header.into(), header.into(), zero.into()]),
         ctx.metadata_node(&[element.into(), element.into(), zero.into()]),
     )
+}
+
+/// Where a loop keeps what it knows of a buffer which it only puts into (`align_mir::cursor`). These slots of the frame
+/// become registers.
+#[derive(Clone, Copy)]
+struct BufferCursor<'c> {
+    handle: PointerValue<'c>,
+    bytes: PointerValue<'c>,
+    len: PointerValue<'c>,
+    room: PointerValue<'c>,
+}
+
+/// The `(header, content)` TBAA access tags of a `put_*`. A handle and the bytes which it owns are two allocations, so
+/// what is written into one never changes the other. The tags have a root of their own: to every access which is not
+/// a part of a `put_*` they say nothing, views of the same bytes among them.
+fn buffer_tbaa_tags(ctx: &Context) -> (inkwell::values::MetadataValue<'_>, inkwell::values::MetadataValue<'_>) {
+    let zero = ctx.i64_type().const_int(0, false);
+    let root = ctx.metadata_node(&[ctx.metadata_string("align.buffer.tbaa").into()]);
+    let tag = |name| {
+        let class = ctx.metadata_node(&[ctx.metadata_string(name).into(), root.into(), zero.into()]);
+        ctx.metadata_node(&[class.into(), class.into(), zero.into()])
+    };
+    (tag("align.buffer.header"), tag("align.buffer.content"))
 }
 
 /// `!range !{i64 0, i64 -9223372036854775808}` — the half-open wrapped range `[0, 2^63)`, i.e.
@@ -13792,6 +13824,17 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 .set_alignment(1).map_err(|e| self.err(e))?;
             self.byte_storage.insert(slot, ptr);
         }
+        for _ in self.cursor_plan.cursors() {
+            let word = self.ctx.i64_type();
+            let pointer = self.ctx.ptr_type(AddressSpace::default());
+            let cursor = BufferCursor {
+                handle: self.builder.build_alloca(pointer, "cursor.handle").map_err(|e| self.err(e))?,
+                bytes: self.builder.build_alloca(pointer, "cursor.bytes").map_err(|e| self.err(e))?,
+                len: self.builder.build_alloca(word, "cursor.len").map_err(|e| self.err(e))?,
+                room: self.builder.build_alloca(word, "cursor.room").map_err(|e| self.err(e))?,
+            };
+            self.cursors.push(cursor);
+        }
         // Runtime-owned payloads keep their existing representation. Only a proven-nonescaping
         // header uses caller storage: one conservative 64-byte/16-aligned buffer per local, reused
         // across reassignments after the previous header has been consumed or dropped. The first
@@ -14472,6 +14515,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
     }
 
     fn gen_term(&mut self, block: align_mir::BlockId, t: &Term) -> Result<(), CodegenError> {
+        self.enter_cursors(block)?;
         match t {
             Term::Goto(target) => {
                 self.builder
@@ -17449,23 +17493,31 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 self.apply_native_call_attributes(key, call);
                 call.try_as_basic_value().basic().ok_or_else(|| self.err("buffer constructor returned no status"))?
             }
-            Rvalue::BufferBytes(buf) | Rvalue::BuilderBytes(buf) => {
+            Rvalue::BufferBytes(buf) => {
+                let handle = self.operand(buf)?.into_pointer_value();
+                let bytes = self.array_builder_field_ptr(handle, BUFFER_LAYOUT[0], "bytes.ptr")?;
+                let bytes = self.load_buffer_field(self.ctx.ptr_type(AddressSpace::default()).into(), bytes, "bytes")?;
+                let len = self.gen_buffer_len(handle)?;
+                let view = self
+                    .builder
+                    .build_insert_value(slice_struct_type(self.ctx).get_poison(), bytes, 0, "bytes.view")
+                    .map_err(|e| self.err(e))?;
+                self.builder
+                    .build_insert_value(view, len, 1, "bytes.view")
+                    .map_err(|e| self.err(e))?
+                    .into_struct_value()
+                    .into()
+            }
+            Rvalue::BuilderBytes(buf) => {
                 // The runtime writes the `{ptr,len}` view into a stack slot; load it back.
                 let bp = self.operand(buf)?.into();
                 let slot = self.alloca_at_entry(slice_struct_type(self.ctx).into(), "bytesslot")?;
-                let key = if matches!(rv, Rvalue::BuilderBytes(_)) { RuntimeKey::BuilderBytes } else { RuntimeKey::BufferBytes };
                 self.builder
-                    .build_call(self.runtime(key), &[bp, slot.into()], "")
+                    .build_call(self.runtime(RuntimeKey::BuilderBytes), &[bp, slot.into()], "")
                     .map_err(|e| self.err(e))?;
                 self.builder.build_load(slice_struct_type(self.ctx), slot, "bytes").map_err(|e| self.err(e))?
             }
-            Rvalue::BufferLen(buf) => {
-                let bp = self.operand(buf)?.into();
-                self.builder
-                    .build_call(self.runtime(RuntimeKey::BufferLen), &[bp], "buflen")
-                    .map_err(|e| self.err(e))?
-                    .try_as_basic_value().basic().expect("buffer_len returns i64")
-            }
+            Rvalue::BufferLen(buf) => self.gen_buffer_len(self.operand(buf)?.into_pointer_value())?,
             Rvalue::BuilderLen(owner) | Rvalue::ArrayBuilderLen(owner) => {
                 let pointer = self.operand(owner)?.into();
                 let key = if matches!(rv, Rvalue::BuilderLen(_)) {
@@ -17656,30 +17708,10 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     bits.into()
                 }
             }
-            // `buf.put_<scalar>_<le|be>(v)` — reinterpret `v` to its raw i64 bits (a float bit-casts;
-            // a narrower int zero-extends, so its low `width` bytes are the two's-complement value),
-            // then hand (bits, width, be) to the runtime, which appends `width` bytes in order.
             Rvalue::BufferPut { buffer, value, scalar, be } => {
-                let bp = self.operand(buffer)?.into();
-                let width = match scalar {
-                    Ty::Int(IntTy { bits, .. }) | Ty::Float(FloatTy { bits }) => u64::from(*bits) / 8,
-                    _ => return Err(self.err("buffer put scalar must be a fixed-width int/float")),
-                };
-                let i64t = self.ctx.i64_type();
-                let bits = if matches!(scalar, Ty::Float(_)) {
-                    let fv = self.operand(value)?.into_float_value();
-                    let int_bits = match scalar { Ty::Float(FloatTy { bits: 32 }) => self.ctx.i32_type(), _ => i64t };
-                    let as_int = self.builder.build_bit_cast(fv, int_bits, "fbits").map_err(|e| self.err(e))?.into_int_value();
-                    self.builder.build_int_z_extend_or_bit_cast(as_int, i64t, "bits64").map_err(|e| self.err(e))?
-                } else {
-                    let iv = self.operand(value)?.into_int_value();
-                    self.builder.build_int_z_extend_or_bit_cast(iv, i64t, "bits64").map_err(|e| self.err(e))?
-                };
-                let width_c = i64t.const_int(width, false);
-                let be_c = self.ctx.i32_type().const_int(u64::from(*be), false);
-                self.builder
-                    .build_call(self.runtime(RuntimeKey::BufferPut), &[bp, bits.into(), width_c.into(), be_c.into()], "")
-                    .map_err(|e| self.err(e))?;
+                let buffer = self.operand(buffer)?.into_pointer_value();
+                let value = self.operand(value)?;
+                self.gen_buffer_put(self.cursor_plan.put(result_id), buffer, value, *scalar, *be)?;
                 return Ok(None);
             }
             // `buf.append(data)` — copy the raw `slice<u8>` bytes onto the growable buffer.
@@ -25624,6 +25656,178 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 .build_gep(self.ctx.i8_type(), builder, &[offset], name)
                 .map_err(|error| self.err(error))
         }
+    }
+
+    /// At the end of a block which enters loops with a cursor, load the handle and its fields.
+    fn enter_cursors(&mut self, block: align_mir::BlockId) -> Result<(), CodegenError> {
+        for index in 0..self.cursor_plan.cursors().len() {
+            let planned = &self.cursor_plan.cursors()[index];
+            if !planned.entries.contains(&block) || self.byte_storage_plan.contains(planned.slot) {
+                continue;
+            }
+            let slot = *self.slots.get(&planned.slot).ok_or_else(|| self.err("cursor slot is missing"))?;
+            let handle = self
+                .builder
+                .build_load(self.ctx.ptr_type(AddressSpace::default()), slot, "cursor.buffer")
+                .map_err(|e| self.err(e))?
+                .into_pointer_value();
+            let cursor = self.cursors[index];
+            self.builder.build_store(cursor.handle, handle).map_err(|e| self.err(e))?;
+            self.reload_cursor(cursor, handle)?;
+        }
+        Ok(())
+    }
+
+    fn reload_cursor(&self, cursor: BufferCursor<'c>, handle: PointerValue<'c>) -> Result<(), CodegenError> {
+        let word = self.ctx.i64_type().into();
+        let pointer = self.ctx.ptr_type(AddressSpace::default()).into();
+        for (to, ty, offset, name) in [
+            (cursor.bytes, pointer, BUFFER_LAYOUT[0], "cursor.bytes"),
+            (cursor.len, word, BUFFER_LAYOUT[1], "cursor.len"),
+            (cursor.room, word, BUFFER_LAYOUT[2], "cursor.room"),
+        ] {
+            let field = self.array_builder_field_ptr(handle, offset, name)?;
+            let value = self.load_buffer_field(ty, field, name)?;
+            self.builder.build_store(to, value).map_err(|e| self.err(e))?;
+        }
+        Ok(())
+    }
+
+    /// `buf.put_<scalar>_<le|be>(v)` — write the bytes of `v` behind the last byte and move the length, if they fit.
+    /// The runtime grows the buffer and writes them otherwise. Its handle keeps the capacity which a program sees by
+    /// itself, so the length is all that changes here. In a loop with a cursor the fields are read from there, and the
+    /// length is written to both: the handle is right at every moment.
+    fn gen_buffer_put(
+        &mut self,
+        cursor: Option<usize>,
+        buffer: PointerValue<'c>,
+        value: BasicValueEnum<'c>,
+        scalar: Ty,
+        be: bool,
+    ) -> Result<(), CodegenError> {
+        let i64_type = self.ctx.i64_type();
+        let pointer_type = self.ctx.ptr_type(AddressSpace::default());
+        let bits = match (scalar, value) {
+            (Ty::Int(IntTy { bits: 8 | 16 | 32 | 64, .. }), BasicValueEnum::IntValue(value)) => value,
+            (Ty::Float(FloatTy { bits }), BasicValueEnum::FloatValue(value)) => {
+                let raw = if bits == 32 { self.ctx.i32_type() } else { i64_type };
+                self.builder.build_bit_cast(value, raw, "put.bits").map_err(|e| self.err(e))?.into_int_value()
+            }
+            _ => return Err(self.err("buffer put scalar must be a fixed-width int/float")),
+        };
+        let width = u64::from(bits.get_type().get_bit_width() / 8);
+        let cursor = match cursor {
+            Some(index) => Some(*self.cursors.get(index).ok_or_else(|| self.err("missing buffer cursor"))?),
+            None => None,
+        };
+        let buffer = match cursor {
+            Some(cursor) => self
+                .builder
+                .build_load(pointer_type, cursor.handle, "put.buffer")
+                .map_err(|e| self.err(e))?
+                .into_pointer_value(),
+            None => buffer,
+        };
+        let field = |name, offset, ty: BasicTypeEnum<'c>, kept: Option<PointerValue<'c>>| match kept {
+            Some(kept) => self.builder.build_load(ty, kept, name).map_err(|e| self.err(e)),
+            None => self.load_buffer_field(ty, self.array_builder_field_ptr(buffer, offset, name)?, name),
+        };
+        let len = field("put.len", BUFFER_LAYOUT[1], i64_type.into(), cursor.map(|c| c.len))?.into_int_value();
+        let room = field("put.room", BUFFER_LAYOUT[2], i64_type.into(), cursor.map(|c| c.room))?.into_int_value();
+        // No allocation is longer than i64::MAX, so the end cannot wrap.
+        let end = self
+            .builder
+            .build_int_nuw_add(len, i64_type.const_int(width, false), "put.end")
+            .map_err(|e| self.err(e))?;
+        let fits = self
+            .builder
+            .build_int_compare(IntPredicate::ULE, end, room, "put.fits")
+            .map_err(|e| self.err(e))?;
+        let fast_block = self.ctx.append_basic_block(self.func, "put.fast");
+        let slow_block = self.ctx.append_basic_block(self.func, "put.slow");
+        let done_block = self.ctx.append_basic_block(self.func, "put.done");
+        self.builder
+            .build_conditional_branch(fits, fast_block, slow_block)
+            .map_err(|e| self.err(e))?;
+
+        self.builder.position_at_end(fast_block);
+        let bytes = field("put.bytes", BUFFER_LAYOUT[0], pointer_type.into(), cursor.map(|c| c.bytes))?.into_pointer_value();
+        let destination = unsafe {
+            self.builder
+                .build_gep(self.ctx.i8_type(), bytes, &[len], "put.destination")
+                .map_err(|e| self.err(e))?
+        };
+        let stored = if be && width > 1 {
+            self.call_intrinsic("llvm.bswap", &[bits.get_type().into()], &[bits.into()])?.into_int_value()
+        } else {
+            bits
+        };
+        let (header, content) = buffer_tbaa_tags(self.ctx);
+        let tbaa = self.ctx.get_kind_id("tbaa");
+        let store = self.builder.build_store(destination, stored).map_err(|e| self.err(e))?;
+        store.set_alignment(1).map_err(|_| self.err("set buffer put alignment"))?;
+        store.set_metadata(content, tbaa).map_err(|_| self.err("set buffer content tbaa"))?;
+        let len_pointer = self.array_builder_field_ptr(buffer, BUFFER_LAYOUT[1], "put.len.ptr")?;
+        self.builder
+            .build_store(len_pointer, end)
+            .map_err(|e| self.err(e))?
+            .set_metadata(header, tbaa)
+            .map_err(|_| self.err("set buffer header tbaa"))?;
+        if let Some(cursor) = cursor {
+            self.builder.build_store(cursor.len, end).map_err(|e| self.err(e))?;
+        }
+        self.builder
+            .build_unconditional_branch(done_block)
+            .map_err(|e| self.err(e))?;
+
+        self.builder.position_at_end(slow_block);
+        let wide = self
+            .builder
+            .build_int_z_extend_or_bit_cast(bits, i64_type, "put.wide")
+            .map_err(|e| self.err(e))?;
+        let width = i64_type.const_int(width, false);
+        let order = self.ctx.i32_type().const_int(u64::from(be), false);
+        self.builder
+            .build_call(
+                self.runtime(RuntimeKey::BufferPut),
+                &[buffer.into(), wide.into(), width.into(), order.into()],
+                "",
+            )
+            .map_err(|e| self.err(e))?;
+        if let Some(cursor) = cursor {
+            self.reload_cursor(cursor, buffer)?;
+        }
+        self.builder
+            .build_unconditional_branch(done_block)
+            .map_err(|e| self.err(e))?;
+        self.builder.position_at_end(done_block);
+        Ok(())
+    }
+
+    fn gen_buffer_len(&self, buffer: PointerValue<'c>) -> Result<BasicValueEnum<'c>, CodegenError> {
+        let pointer = self.array_builder_field_ptr(buffer, BUFFER_LAYOUT[1], "buflen.ptr")?;
+        let len = self.load_buffer_field(self.ctx.i64_type().into(), pointer, "buflen")?;
+        len.as_instruction_value()
+            .ok_or_else(|| self.err("expected a load of a buffer length"))?
+            .set_metadata(nonnegative_i64_range(self.ctx), self.ctx.get_kind_id("range"))
+            .map_err(|_| self.err("set buffer length range"))?;
+        Ok(len)
+    }
+
+    /// Load one field of the handle of a buffer, which no byte of a buffer is a part of.
+    fn load_buffer_field(
+        &self,
+        ty: BasicTypeEnum<'c>,
+        pointer: PointerValue<'c>,
+        name: &str,
+    ) -> Result<BasicValueEnum<'c>, CodegenError> {
+        let value = self.builder.build_load(ty, pointer, name).map_err(|e| self.err(e))?;
+        value
+            .as_instruction_value()
+            .ok_or_else(|| self.err("expected a load of a buffer field"))?
+            .set_metadata(buffer_tbaa_tags(self.ctx).0, self.ctx.get_kind_id("tbaa"))
+            .map_err(|_| self.err("set buffer header tbaa"))?;
+        Ok(value)
     }
 
     fn gen_array_builder_scalar_push(

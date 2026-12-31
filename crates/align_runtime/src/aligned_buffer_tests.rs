@@ -25,11 +25,11 @@ fn aligned_buffer_construction_growth_reads_and_matching_drop() {
                 let inspect = |owner: &BufferTestHandle| {
                     let buffer = unsafe { &*owner.0 };
                     assert_eq!(
-                        buffer.data.writable_ptr().addr() % usize::try_from(alignment).unwrap(),
+                        buffer.storage().writable_ptr().addr() % usize::try_from(alignment).unwrap(),
                         0
                     );
-                    assert!(buffer.len <= buffer.cap && buffer.cap <= buffer.data.capacity());
-                    buffer.data.writable_ptr()
+                    assert!(buffer.len() <= buffer.window() && buffer.window() <= buffer.storage().capacity());
+                    buffer.storage().writable_ptr()
                 };
                 inspect(&owner);
                 unsafe {
@@ -38,13 +38,13 @@ fn aligned_buffer_construction_growth_reads_and_matching_drop() {
                     align_rt_buffer_append_filled(owner.0, 9000, 0x5a);
                 }
                 inspect(&owner);
-                let before = unsafe { (*owner.0).data.to_vec() };
+                let before = unsafe { (*owner.0).storage().to_vec() };
                 let ptr = inspect(&owner);
                 unsafe {
                     align_rt_buffer_append(owner.0, ptr, i64::try_from(before.len()).unwrap())
                 };
                 inspect(&owner);
-                assert_eq!(unsafe { (*owner.0).data.as_slice() }, before.repeat(2));
+                assert_eq!(unsafe { (*owner.0).storage().as_slice() }, before.repeat(2));
                 let events_before_move = allocation_event_count();
                 // Moving the native owner moves only its handle, with no payload acquisition.
                 let moved = owner;
@@ -58,7 +58,7 @@ fn aligned_buffer_construction_growth_reads_and_matching_drop() {
                     7
                 );
                 assert_eq!(inspect(&moved), pointer);
-                assert_eq!(unsafe { &(*moved.0).data.as_slice()[2..9] }, b"xxxxxxx");
+                assert_eq!(unsafe { &(*moved.0).storage().as_slice()[2..9] }, b"xxxxxxx");
                 assert_eq!(
                     unsafe { align_rt_io_file_pread_into(&mut file, moved.0, 0, 1, 99999) },
                     0
@@ -88,7 +88,7 @@ fn aligned_buffer_construction_growth_reads_and_matching_drop() {
         let events = observe_allocations(|| {
             let empty = BufferTestHandle(align_rt_buffer_filled(0, 0, alignment, 0));
             assert_eq!(
-                unsafe { (*empty.0).data.writable_ptr().addr() }
+                unsafe { (*empty.0).storage().writable_ptr().addr() }
                     % usize::try_from(alignment).unwrap(),
                 0
             );
@@ -106,19 +106,19 @@ fn aligned_buffer_construction_growth_reads_and_matching_drop() {
             unsafe { align_rt_io_reader_read_line(reader.0, owner.0) },
             8195
         );
-        assert_eq!(unsafe { (*owner.0).data.as_slice() }, &input[..8193]);
-        let pointer = unsafe { (*owner.0).data.writable_ptr() };
+        assert_eq!(unsafe { (*owner.0).storage().as_slice() }, &input[..8193]);
+        let pointer = unsafe { (*owner.0).storage().writable_ptr() };
         assert_eq!(pointer.addr() % usize::try_from(alignment).unwrap(), 0);
         assert_eq!(
             unsafe { align_rt_io_reader_read_line(reader.0, owner.0) },
             4
         );
-        assert_eq!(unsafe { (*owner.0).data.as_slice() }, b"last");
+        assert_eq!(unsafe { (*owner.0).storage().as_slice() }, b"last");
         assert_eq!(
             unsafe { align_rt_io_reader_read_line(reader.0, owner.0) },
             0
         );
-        assert_eq!(unsafe { (*owner.0).data.writable_ptr() }, pointer);
+        assert_eq!(unsafe { (*owner.0).storage().writable_ptr() }, pointer);
     }
 }
 

@@ -14,6 +14,7 @@
 // `docs/impl/07-roadmap.md`). ONE source of truth: this same file is compiled into the staticlib
 // here. `pub use` re-exports `safe_slice` (used by `str_cmp`/`str_contains`/… below) and the four
 // `align_rt_str_*` symbols.
+mod buffer;
 mod buffer_storage;
 mod buffer_pages;
 #[cfg(all(test, feature = "alloc-count"))]
@@ -84,6 +85,7 @@ mod hex_group_tests;
 mod sample_permutation_tests;
 #[cfg(test)]
 mod regex_match_storage_tests;
+pub use buffer::{BUFFER_LAYOUT, Buffer};
 use buffer_storage::BufferStorage;
 use float_text::{FLOAT_TEXT_LONGEST, FLOAT_TEXT_ROOM, FloatText};
 mod json_doc_encode;
@@ -11661,8 +11663,8 @@ pub unsafe extern "C" fn align_rt_io_reader_read(r: *mut Reader, b: *mut Buffer)
     }
     let r = unsafe { &mut *r };
     let b = unsafe { &mut *b };
-    if b.cap == 0 {
-        b.len = 0;
+    if b.window() == 0 {
+        b.storage_mut().clear();
         return 0;
     }
     // Interleaving contract: on a buffered reader, drain any retained lookahead (bytes a prior
@@ -11671,10 +11673,10 @@ pub unsafe extern "C" fn align_rt_io_reader_read(r: *mut Reader, b: *mut Buffer)
     // loops for more, exactly as with a short `read`. The unbuffered path below is byte-identical
     // to before (an unbuffered reader has an empty lookahead, so this is skipped).
     if r.buffered && r.start < r.filled {
-        let n = (r.filled - r.start).min(b.cap);
-        b.data.with_mut(|data| data.clear());
-        b.data.with_mut(|data| data.extend_from_slice(&r.buf[r.start..r.start + n]));
-        b.len = n;
+        let n = (r.filled - r.start).min(b.window());
+        let storage = b.storage_mut();
+        storage.clear();
+        storage.extend_from_slice(&r.buf[r.start..r.start + n]);
         r.start += n;
         return n as i64;
     }
@@ -11682,22 +11684,21 @@ pub unsafe extern "C" fn align_rt_io_reader_read(r: *mut Reader, b: *mut Buffer)
     // into `MaybeUninit` spare capacity, so a short read never creates an initialized slice over
     // the untouched tail.
     let Some(dst) = b.prepare_uninit_window() else {
-        b.len = 0;
+        b.storage_mut().clear();
         return -(AL_INVALID as i64);
     };
     loop {
-        let n = unsafe { read(r.fd, dst as *mut core::ffi::c_void, b.cap) };
+        let n = unsafe { read(r.fd, dst as *mut core::ffi::c_void, b.window()) };
         if n >= 0 {
             // `read` initialized exactly `n <= cap <= capacity` bytes at `dst`.
-            b.data.with_mut(|data| unsafe { data.set_len(n as usize) });
-            b.len = n as usize;
+            unsafe { b.storage_mut().set_len(n as usize) };
             return n as i64;
         }
         let e = std::io::Error::last_os_error();
         if e.kind() == std::io::ErrorKind::Interrupted {
             continue;
         }
-        b.len = 0;
+        b.storage_mut().clear();
         // A blocking-fd `EAGAIN` here means an armed `SO_RCVTIMEO` (`c.read_timeout_ns`) fired →
         // `Error.Timeout`; any other errno maps as usual.
         return -(io_read_write_status(&e) as i64);
@@ -11752,16 +11753,14 @@ pub unsafe extern "C" fn align_rt_io_reader_read_line(r: *mut Reader, b: *mut Bu
 const _: unsafe extern "C" fn(*mut Reader, *mut Buffer) -> i64 = align_rt_io_reader_read_line;
 
 /// Admit the entire proven-body append before either copying or growing storage.
-fn append_line_body(b: &mut Buffer, pending_cr: bool, span: &[u8], cap: usize) -> bool {
-    let length = b.data.len().checked_add(usize::from(pending_cr))
+fn append_line_body(body: &mut BufferStorage, pending_cr: bool, span: &[u8], cap: usize) -> bool {
+    let length = body.len().checked_add(usize::from(pending_cr))
         .and_then(|length| length.checked_add(span.len()));
     if length.is_none_or(|length| length > cap) {
         return false;
     }
-    b.data.with_mut(|data| {
-        if pending_cr { data.push(b'\r'); }
-        data.extend_from_slice(span);
-    });
+    if pending_cr { body.push(b'\r'); }
+    body.extend_from_slice(span);
     true
 }
 
@@ -11779,8 +11778,9 @@ fn read_line_with_cap(r: &mut Reader, b: &mut Buffer, cap: usize) -> i64 {
             r.filled = 0;
         }
     }
-    b.data.with_mut(|data| data.clear());
-    b.len = 0;
+    // One loan for the whole line: what a line which fails had grown to never becomes the window.
+    let line = b.storage_mut();
+    line.clear();
     let mut consumed: i64 = 0;
     let mut pending_cr = false;
     loop {
@@ -11790,42 +11790,38 @@ fn read_line_with_cap(r: &mut Reader, b: &mut Buffer, cap: usize) -> i64 {
             let body = span.strip_suffix(b"\r").unwrap_or(span);
             // An empty span makes the held CR part of CRLF. Otherwise it is
             // ordinary body, even when this span itself ends in another CR.
-            let admitted = append_line_body(b, pending_cr && !span.is_empty(), body, cap);
+            let admitted = append_line_body(line, pending_cr && !span.is_empty(), body, cap);
             consumed += rel as i64 + 1;
             r.start += rel + 1;
             if !admitted {
-                b.data.with_mut(|data| data.clear());
+                line.clear();
                 return -(AL_INVALID as i64);
             }
-            b.len = b.data.len();
-            b.cap = b.cap.max(b.len);
             return consumed;
         }
         if !hay.is_empty() {
             let body = hay.strip_suffix(b"\r").unwrap_or(hay);
-            let admitted = append_line_body(b, pending_cr, body, cap);
+            let admitted = append_line_body(line, pending_cr, body, cap);
             pending_cr = hay.last() == Some(&b'\r');
             consumed += hay.len() as i64;
             r.start = r.filled;
             if !admitted {
-                b.data.with_mut(|data| data.clear());
+                line.clear();
                 return -(AL_INVALID as i64);
             }
         }
         match r.refill() {
             Ok(0) => {
                 // With no LF, a held CR is ordinary body, not a terminator.
-                if pending_cr && !append_line_body(b, true, &[], cap) {
-                    b.data.with_mut(|data| data.clear());
+                if pending_cr && !append_line_body(line, true, &[], cap) {
+                    line.clear();
                     return -(AL_INVALID as i64);
                 }
-                b.len = b.data.len();
-                if consumed != 0 { b.cap = b.cap.max(b.len); }
                 return consumed;
             }
             Ok(_) => {}
             Err(status) => {
-                b.data.with_mut(|data| data.clear());
+                line.clear();
                 return -(status as i64);
             }
         }
@@ -12441,7 +12437,7 @@ fn io_copy_scratch(reader: &Reader) -> Result<Option<Buffer>, i32> {
         if data.try_reserve_exact(BUF_WRITER_CAP).is_err() {
             return Err(AL_INVALID);
         }
-        Some(Buffer { data: data.into(), cap: BUF_WRITER_CAP, len: 0 })
+        Some(Buffer::new(data.into(), BUF_WRITER_CAP))
     })
 }
 
@@ -12453,13 +12449,13 @@ fn io_copy_window<'a>(
 ) -> Result<&'a [u8], i64> {
     let invalid = -i64::from(AL_INVALID);
     if let Some(buffer) = scratch {
-        buffer.len = 0;
+        buffer.storage_mut().clear();
         let n = unsafe { align_rt_io_reader_read(reader, buffer) };
         if n < 0 {
             return Err(n);
         }
         let count = usize::try_from(n).map_err(|_| invalid)?;
-        return buffer.data.get(..count).ok_or(invalid);
+        return buffer.storage().get(..count).ok_or(invalid);
     }
     if reader.start == reader.filled {
         reader.refill().map_err(|status| -i64::from(status))?;
@@ -12678,26 +12674,25 @@ pub unsafe extern "C" fn align_rt_io_file_pread(f: *mut RwFile, b: *mut Buffer, 
     }
     let fd = unsafe { (*f).fd };
     let b = unsafe { &mut *b };
-    if b.cap == 0 {
-        b.len = 0;
+    if b.window() == 0 {
+        b.storage_mut().clear();
         return 0;
     }
     let Some(dst) = b.prepare_uninit_window() else { return -(AL_INVALID as i64) };
     loop {
-        let n = unsafe { pread(fd, dst as *mut core::ffi::c_void, b.cap, off) };
+        let n = unsafe { pread(fd, dst as *mut core::ffi::c_void, b.window(), off) };
         if n >= 0 {
             // `pread` initialized exactly the returned prefix; EOF publishes an empty Vec.
             let n = n as usize;
-            assert!(n <= b.cap, "pread returned more bytes than its destination length");
-            b.data.with_mut(|data| unsafe { data.set_len(n) });
-            b.len = n;
+            assert!(n <= b.window(), "pread returned more bytes than its destination length");
+            unsafe { b.storage_mut().set_len(n) };
             return n as i64;
         }
         let e = std::io::Error::last_os_error();
         if e.kind() == std::io::ErrorKind::Interrupted {
             continue;
         }
-        b.len = 0;
+        b.storage_mut().clear();
         return -(io_error_to_status(&e) as i64);
     }
 }
@@ -12715,38 +12710,31 @@ unsafe fn file_pread_into_with(
     let invalid = -i64::from(AL_INVALID);
     let (Ok(start), Ok(requested)) = (safe_len(destination_offset), safe_len(length)) else { return invalid; };
     if offset < 0 || fd < 0
-        || buffer.data.len() != buffer.len
-        || buffer.len > buffer.cap || buffer.cap > buffer.data.capacity()
-        || i64::try_from(buffer.cap).is_err() || isize::try_from(buffer.cap).is_err()
-        || start > buffer.len || requested > buffer.cap - start {
+        || buffer.window() > buffer.storage().capacity()
+        || i64::try_from(buffer.window()).is_err() || isize::try_from(buffer.window()).is_err()
+        || start > buffer.len() || requested > buffer.window() - start {
         return invalid;
     }
     // All metadata and declared-window checks precede even this no-I/O fast path.
     if requested == 0 { return 0; }
-    let old_len = buffer.len;
-    let outcome = buffer.data.with_mut(|data| {
-        // start <= initialized length <= capacity; positive requested proves start < capacity.
-        let destination = unsafe { data.as_mut_ptr().add(start) };
-        loop {
-            match read(fd, destination, requested, offset) {
-                Ok(count) => {
-                    if count > requested { return Err(AL_INVALID); }
-                    let Ok(signed_count) = i64::try_from(count) else { return Err(AL_INVALID); };
-                    let Some(end) = start.checked_add(count) else { return Err(AL_INVALID); };
-                    let initialized = old_len.max(end);
-                    // The syscall initialized [start,end), contiguous with the old valid prefix.
-                    // declared-window validation proves initialized <= the existing allocation.
-                    unsafe { data.set_len(initialized) };
-                    return Ok((signed_count, initialized));
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(io_error_to_status(&error)),
+    let old_len = buffer.len();
+    let data = buffer.storage_mut();
+    // start <= initialized length <= capacity; positive requested proves start < capacity.
+    let destination = unsafe { data.as_mut_ptr().add(start) };
+    loop {
+        match read(fd, destination, requested, offset) {
+            Ok(count) => {
+                if count > requested { return invalid; }
+                let Ok(signed_count) = i64::try_from(count) else { return invalid; };
+                let Some(end) = start.checked_add(count) else { return invalid; };
+                // The syscall initialized [start,end), contiguous with the old valid prefix.
+                // declared-window validation proves the new length <= the existing allocation.
+                unsafe { data.set_len(old_len.max(end)) };
+                return signed_count;
             }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return -i64::from(io_error_to_status(&error)),
         }
-    });
-    match outcome {
-        Ok((count, initialized)) => { buffer.len = initialized; count }
-        Err(status) => -i64::from(status),
     }
 }
 
@@ -12910,38 +12898,6 @@ pub unsafe extern "C" fn align_rt_io_file_free(f: *mut RwFile) {
 
 // --- buffer -----------------------------------------------------------------------------------
 
-/// A `buffer` (`core.buffer`) — an owned, growable byte container (the byte analog of `Vec<u8>`),
-/// the caller-owned sink a `reader.read` fills. `cap` is the read window; `len` is how many bytes
-/// are initialized (`.bytes()` views `data[..len]`). Replacing reads reset this prefix;
-/// bounded `pread_into` can preserve or extend it. A Move type, `Drop`-freed.
-pub struct Buffer {
-    data: BufferStorage,
-    cap: usize,
-    len: usize,
-}
-
-const _: () = assert!(
-    core::mem::size_of::<Buffer>() <= 64 && core::mem::align_of::<Buffer>() <= 16
-);
-
-impl Buffer {
-    /// Prepare the caller-selected read window as raw spare capacity. No byte becomes part of the
-    /// initialized Vec until the syscall reports how many it wrote.
-    fn prepare_uninit_window(&mut self) -> Option<*mut u8> {
-        let output = self.data.with_mut(|data| {
-            data.clear();
-            if data.capacity() < self.cap && data.try_reserve_exact(self.cap).is_err() {
-                return None;
-            }
-            Some(data.as_mut_ptr())
-        });
-        if output.is_none() {
-            self.len = 0;
-        }
-        output
-    }
-}
-
 fn buffer_storage_with_alignment(alignment: i64, pages: i32) -> BufferStorage {
     let Ok(alignment) = usize::try_from(alignment) else {
         panic_abort("buffer alignment must be a power of two between 1 and 536870912");
@@ -12966,7 +12922,7 @@ pub extern "C" fn align_rt_buffer_new(cap: i64, alignment: i64, pages: i32) -> *
     };
     #[cfg(test)]
     if owned_allocator_failpoint() { panic_abort("buffer header allocation failed"); }
-    let buffer = Box::into_raw(Box::new(Buffer { data, cap, len: 0 }));
+    let buffer = Box::into_raw(Box::new(Buffer::new(data, cap)));
     #[cfg(feature = "alloc-count")]
     requested_live_insert(1, buffer.cast(), 64usize.saturating_add(cap));
     buffer
@@ -12985,7 +12941,7 @@ pub extern "C" fn align_rt_buffer_filled(length: i64, value: u8, alignment: i64,
     let cap = data.capacity();
     #[cfg(test)]
     if owned_allocator_failpoint() { panic_abort("buffer header allocation failed"); }
-    let buffer = Box::into_raw(Box::new(Buffer { data, cap, len: requested }));
+    let buffer = Box::into_raw(Box::new(Buffer::new(data, cap)));
     #[cfg(feature = "alloc-count")]
     requested_live_insert(1, buffer.cast(), 64usize.saturating_add(cap));
     buffer
@@ -13002,15 +12958,15 @@ unsafe fn buffer_try_new(length: i64, fill: Option<u8>, alignment: i64, pages: i
     if !matches!(pages, 0 | 1) { return AL_INVALID; }
     let Ok(requested) = usize::try_from(length) else { return AL_INVALID; };
     if std::alloc::Layout::from_size_align(requested, alignment).is_err() { return AL_INVALID; }
-    let (data, len) = if let Some(value) = fill {
+    let data = if let Some(value) = fill {
         let Ok(data) = BufferStorage::try_filled(requested, value, alignment, pages) else {
             return AL_CODE + libc::ENOMEM;
         };
-        (data, requested)
+        data
     } else {
         let mut data = BufferStorage::with_policy(alignment, pages);
         if data.try_reserve_exact(requested).is_err() { return AL_CODE + libc::ENOMEM; }
-        (data, 0)
+        data
     };
     #[cfg(test)]
     if buffer_constructor_probe::refuse_header() { return AL_CODE + libc::ENOMEM; }
@@ -13022,7 +12978,7 @@ unsafe fn buffer_try_new(length: i64, fill: Option<u8>, alignment: i64, pages: i
     // SAFETY: freshly allocated, correctly aligned storage holds one initialized Buffer.
     // Box uses the same global allocator/Layout and immediately guards test instrumentation.
     let buffer = unsafe {
-        pointer.write(Buffer { data, cap: requested, len });
+        pointer.write(Buffer::new(data, requested));
         Box::from_raw(pointer)
     };
     #[cfg(test)]
@@ -13072,7 +13028,7 @@ pub unsafe extern "C" fn align_rt_buffer_bytes(b: *mut Buffer, out: *mut AlignSt
     let b = unsafe { &*b };
     // Shared readers may call this concurrently. Copy the pointer established by the last
     // exclusive storage update; as_ptr forbids writes, and as_mut_ptr needs an exclusive borrow.
-    unsafe { *out = AlignStr { ptr: b.data.writable_ptr(), len: b.len as i64 } };
+    unsafe { *out = AlignStr { ptr: b.storage().writable_ptr(), len: b.len() as i64 } };
 }
 
 /// `b.len()` — the number of bytes the buffer currently holds (the last read's count).
@@ -13084,7 +13040,7 @@ pub unsafe extern "C" fn align_rt_buffer_len(b: *mut Buffer) -> i64 {
     if b.is_null() {
         return 0;
     }
-    unsafe { (*b).len as i64 }
+    unsafe { (*b).len() as i64 }
 }
 
 /// `b.capacity()` — the current usable read window, excluding hidden allocator spare. This differs
@@ -13099,7 +13055,7 @@ pub unsafe extern "C" fn align_rt_buffer_capacity(b: *mut Buffer) -> i64 {
     if b.is_null() {
         return 0;
     }
-    i64::try_from(unsafe { (*b).cap }).unwrap_or(i64::MAX)
+    i64::try_from(unsafe { (*b).window() }).unwrap_or(i64::MAX)
 }
 
 /// Free a `buffer` (its heap storage). Null-safe.
@@ -13120,10 +13076,9 @@ pub unsafe extern "C" fn align_rt_buffer_free(b: *mut Buffer) {
 /// `b.put_<scalar>_<le|be>(v)` — append `width` (1/2/4/8) bytes of the scalar `bits` to the buffer,
 /// growing it. `bits` holds the value's raw bits in its low `width` bytes (little-endian order — a
 /// float is bit-reinterpreted, a narrower int zero-extended, so the low bytes are its
-/// two's-complement value). `be != 0` writes them big-endian (reversed). The write cursor is `len`
-/// (the buffer is truncated to its logical length first), so encoding after a `reader.read` appends
-/// cleanly after the read content. Updates `len` to the new content length. Null-safe; an invalid
-/// `width` is a no-op.
+/// two's-complement value). `be != 0` writes them big-endian (reversed). A program writes into free
+/// room by itself ([`BUFFER_LAYOUT`]) and calls this where the bytes do not fit. Null-safe; an
+/// invalid `width` is a no-op.
 ///
 /// # Safety
 /// `b` must be null or a valid [`Buffer`] pointer.
@@ -13136,31 +13091,18 @@ pub unsafe extern "C" fn align_rt_buffer_put(b: *mut Buffer, bits: u64, width: i
         Ok(w) if (1..=8).contains(&w) => w,
         _ => return,
     };
-    let b = unsafe { &mut *b };
     // Put the requested low bytes at the start of the array in either order.
     let bytes = if be != 0 {
         (bits << ((8 - w) * 8)).to_be_bytes()
     } else {
         bits.to_le_bytes()
     };
-    b.data.with_mut(|data| {
-        data.truncate(b.len);
-        // Constant lengths let LLVM use unaligned stores at the logical cursor.
-        match w {
-            1 => data.extend_from_slice(&bytes[..1]),
-            2 => data.extend_from_slice(&bytes[..2]),
-            4 => data.extend_from_slice(&bytes[..4]),
-            8 => data.extend_from_slice(&bytes),
-            _ => data.extend_from_slice(&bytes[..w]),
-        }
-    });
-    b.len = b.data.len();
-    b.cap = b.cap.max(b.len);
+    unsafe { (*b).storage_mut() }.extend_from_slice(&bytes[..w]);
 }
 
 /// `b.append(data)` — copy a raw `slice<u8>` blob onto the growable buffer, growing it. Like
-/// [`align_rt_buffer_put`] the write cursor is `len` (truncate-to-logical-length first). A null
-/// pointer or non-positive length appends nothing. Updates `len`.
+/// [`align_rt_buffer_put`] it writes behind the last byte. A null pointer or non-positive length
+/// appends nothing.
 ///
 /// # Safety
 /// `b` must be null or a valid [`Buffer`]; `ptr`/`len` must describe a readable byte range (or be
@@ -13176,13 +13118,13 @@ pub unsafe extern "C" fn align_rt_buffer_append(b: *mut Buffer, ptr: *const u8, 
         && !ptr.is_null()
     {
         // A self-append from the published prefix can retain its offset through growth. All
-        // other allocation overlaps need a snapshot before truncate/growth; external inputs
+        // other allocation overlaps need a snapshot before growth; external inputs
         // retain the ordinary direct copy. Never dereference an old pointer after reallocation.
         let src_start = ptr.addr();
         let src_end = src_start.checked_add(n);
-        let buf_start = b.data.as_ptr().addr();
-        let buf_end = buf_start.checked_add(b.data.capacity());
-        let prefix_offset = match (src_end, buf_start.checked_add(b.len)) {
+        let buf_start = b.storage().as_ptr().addr();
+        let buf_end = buf_start.checked_add(b.storage().capacity());
+        let prefix_offset = match (src_end, buf_start.checked_add(b.len())) {
             (Some(end), Some(prefix_end)) if src_start >= buf_start && end <= prefix_end => {
                 Some(src_start - buf_start)
             }
@@ -13195,27 +13137,21 @@ pub unsafe extern "C" fn align_rt_buffer_append(b: *mut Buffer, ptr: *const u8, 
         let snapshot = (prefix_offset.is_none() && aliases_buffer)
             .then(|| unsafe { core::slice::from_raw_parts(ptr, n) }.to_vec());
 
-        b.data.with_mut(|data| data.truncate(b.len));
         if let Some(start) = prefix_offset {
-            b.data.with_mut(|data| data.extend_from_within(start, n));
+            b.storage_mut().extend_from_within(start, n);
         } else if let Some(src) = snapshot {
-            b.data.with_mut(|data| data.extend_from_slice(&src));
+            b.storage_mut().extend_from_slice(&src);
         } else {
             let src = unsafe { core::slice::from_raw_parts(ptr, n) };
-            b.data.with_mut(|data| data.extend_from_slice(src));
+            b.storage_mut().extend_from_slice(src);
         }
-    } else {
-        b.data.with_mut(|data| data.truncate(b.len));
     }
-    b.len = b.data.len();
-    b.cap = b.cap.max(b.len);
 }
 
 /// `b.append_filled(length, value)` — append exactly `length` bytes of `value` to the published
 /// window, the append member of the `buffer.filled` / `slice<u8>.fill` bulk-write family. Like
-/// [`align_rt_buffer_append`] the write cursor is `len` (truncate-to-logical-length first). Zero
-/// length is a no-op that still normalizes the window; a negative or unrepresentable length aborts
-/// before any write, exactly as [`align_rt_buffer_filled`] does before allocating. One growth
+/// [`align_rt_buffer_append`] it writes behind the last byte. Zero length is a no-op; a negative or
+/// unrepresentable length aborts before any write, exactly as [`align_rt_buffer_filled`] does before allocating. One growth
 /// (`Vec::resize` over one reserve), never a per-byte sequence.
 ///
 /// # Safety
@@ -13229,23 +13165,19 @@ pub unsafe extern "C" fn align_rt_buffer_append_filled(b: *mut Buffer, length: i
     // Validate the request completely before touching the payload, so an invalid or overflowing
     // length aborts with the buffer exactly as it was rather than after a partial growth.
     let n = safe_len(length).unwrap_or_else(|()| align_rt_alloc_size_fail());
-    let Some(total) = b.len.checked_add(n) else {
+    let Some(total) = b.len().checked_add(n) else {
         align_rt_alloc_size_fail()
     };
     if isize::try_from(total).is_err() {
         align_rt_alloc_size_fail()
     }
-    b.data.with_mut(|data| data.truncate(b.len));
     if n > 0 {
-        b.data.with_mut(|data| {
-            if data.try_reserve(n).is_err() {
-                panic_abort("buffer allocation failed");
-            }
-            data.resize(total, value);
-        });
+        let data = b.storage_mut();
+        if data.try_reserve(n).is_err() {
+            panic_abort("buffer allocation failed");
+        }
+        data.resize(total, value);
     }
-    b.len = b.data.len();
-    b.cap = b.cap.max(b.len);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -13318,7 +13250,7 @@ unsafe fn owned_str_exact(fill_len: usize, fill: impl FnOnce(&mut [core::mem::Ma
 /// views all of it and `.len()` is its length). Freed by `align_rt_buffer_free` like every `buffer`.
 fn buffer_from_vec(v: Vec<u8>) -> *mut Buffer {
     let n = v.len();
-    Box::into_raw(Box::new(Buffer { data: v.into(), cap: n, len: n }))
+    Box::into_raw(Box::new(Buffer::new(v.into(), n)))
 }
 
 // --- core.codec ------------------------------------------------------------------------------
@@ -21539,17 +21471,17 @@ pub unsafe extern "C" fn align_rt_crypto_random(b: *mut Buffer) {
         return;
     }
     let b = unsafe { &mut *b };
-    if b.cap == 0 {
-        b.len = 0;
+    if b.window() == 0 {
+        b.storage_mut().clear();
         return;
     }
     // Span the full capacity, exactly like `reader.read`. `buffer(cap)` already reserved `cap`, so
     // this `resize` never reallocates (and so never fails).
-    if b.data.len() != b.cap {
-        b.data.with_mut(|data| data.resize(b.cap, 0));
+    let window = b.window();
+    if b.len() != window {
+        b.storage_mut().resize(window, 0);
     }
-    b.data.with_mut(|data| fill_os_random(&mut data[..b.cap]));
-    b.len = b.cap;
+    fill_os_random(b.storage_mut());
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -27356,25 +27288,21 @@ pub unsafe extern "C" fn align_rt_http_read_stream_read(
     let Some(buffer) = (unsafe { buffer.as_mut() }) else {
         return AL_INVALID;
     };
-    buffer.len = 0;
+    buffer.storage_mut().clear();
     let Some(stream) = (unsafe { stream.as_mut() }) else {
         return AL_INVALID;
     };
-    if buffer.cap == 0 || buffer.data.capacity() < buffer.cap {
+    if buffer.window() == 0 || buffer.storage().capacity() < buffer.window() {
         return AL_INVALID;
     }
     if stream.sse.is_some() {
         return AL_INVALID;
     }
-    let result = buffer.data.with_mut(|data| {
-        data.clear();
-        let output = &mut data.spare_capacity_mut()[..buffer.cap];
-        stream.read_into(output)
-    });
+    let window = buffer.window();
+    let result = stream.read_into(&mut buffer.storage_mut().spare_capacity_mut()[..window]);
     match result {
         Ok(written) => {
-            buffer.data.with_mut(|data| unsafe { data.set_len(written) });
-            buffer.len = written;
+            unsafe { buffer.storage_mut().set_len(written) };
             unsafe { *count = written as i64 };
             0
         }
@@ -27498,8 +27426,8 @@ pub unsafe extern "C" fn align_rt_http_sse_stream_next(
     let Some(buffer) = (unsafe { buffer.as_mut() }) else {
         return AL_INVALID;
     };
-    buffer.len = 0;
-    if buffer.cap == 0 || buffer.data.capacity() < buffer.cap {
+    buffer.storage_mut().clear();
+    if buffer.window() == 0 || buffer.storage().capacity() < buffer.window() {
         return AL_INVALID;
     }
     let Some(stream) = (unsafe { stream.as_mut() }) else {
@@ -27508,17 +27436,13 @@ pub unsafe extern "C" fn align_rt_http_sse_stream_next(
     if stream.sse.is_none() {
         return AL_INVALID;
     }
-    let result = buffer.data.with_mut(|data| {
-        data.clear();
-        let output = &mut data.spare_capacity_mut()[..buffer.cap];
-        stream.next_sse(output, buffer.cap)
-    });
+    let window = buffer.window();
+    let result = stream.next_sse(&mut buffer.storage_mut().spare_capacity_mut()[..window], window);
     match result {
         Ok(None) => 0,
         Ok(Some(event)) => {
-            buffer.data.with_mut(|data| unsafe { data.set_len(event.total) });
-            buffer.len = event.total;
-            let base = buffer.data.as_ptr();
+            unsafe { buffer.storage_mut().set_len(event.total) };
+            let base = buffer.storage().as_ptr();
             unsafe {
                 *out = AlignHttpSseNext {
                     present: 1,
@@ -27542,8 +27466,7 @@ pub unsafe extern "C" fn align_rt_http_sse_stream_next(
             0
         }
         Err(status) => {
-            buffer.data.with_mut(|data| data.clear());
-            buffer.len = 0;
+            buffer.storage_mut().clear();
             status
         }
     }
@@ -30461,7 +30384,7 @@ pub unsafe extern "C" fn align_rt_http_upgrade_read_exact(
     let Ok(count) = safe_len(count) else {
         panic_abort("http_upgrade.read_exact: count must fit the buffer capacity")
     };
-    if count > buffer.cap {
+    if count > buffer.window() {
         panic_abort("http_upgrade.read_exact: count must fit the buffer capacity");
     }
     if !abi_ptr_is_aligned(u) {
@@ -30471,8 +30394,7 @@ pub unsafe extern "C" fn align_rt_http_upgrade_read_exact(
     if let Some(status) = upgrade.state_status() {
         return status;
     }
-    buffer.len = 0;
-    buffer.data.with_mut(|data| data.clear());
+    buffer.storage_mut().clear();
     if count == 0 {
         return 0;
     }
@@ -30494,7 +30416,7 @@ pub unsafe extern "C" fn align_rt_http_upgrade_read_exact(
             continue;
         }
         if n == 0 {
-            buffer.data.with_mut(|data| data.clear());
+            buffer.storage_mut().clear();
             return upgrade.fail(AL_NOT_FOUND);
         }
         let error = std::io::Error::last_os_error();
@@ -30509,8 +30431,7 @@ pub unsafe extern "C" fn align_rt_http_upgrade_read_exact(
         }
         return upgrade.fail(io_read_write_status(&error));
     }
-    buffer.data.with_mut(|data| unsafe { data.set_len(count) });
-    buffer.len = count;
+    unsafe { buffer.storage_mut().set_len(count) };
     0
 }
 
@@ -32936,10 +32857,10 @@ mod tests {
         assert_eq!(unsafe { safe_slice(view.ptr, view.len) }, b"hel");
         // Second read: "lo". Third: EOF.
         assert_eq!(unsafe { align_rt_io_reader_read(r, b) }, 2);
-        assert_eq!(unsafe { &*b }.data.len(), 2, "only the initialized short-read prefix is published");
+        assert_eq!(unsafe { &*b }.storage().len(), 2, "only the initialized short-read prefix is published");
         assert_eq!(unsafe { align_rt_io_reader_read(r, b) }, 0);
-        assert_eq!(unsafe { &*b }.data.len(), 0, "EOF publishes no initialized bytes");
-        assert_eq!(unsafe { &*b }.data.capacity(), 3, "the caller's read window is retained");
+        assert_eq!(unsafe { &*b }.storage().len(), 0, "EOF publishes no initialized bytes");
+        assert_eq!(unsafe { &*b }.storage().capacity(), 3, "the caller's read window is retained");
         assert_eq!(unsafe { align_rt_buffer_capacity(b) }, 3);
 
         unsafe { align_rt_buffer_free(b) };
@@ -32959,10 +32880,10 @@ mod tests {
         assert_eq!(unsafe { align_rt_io_reader_open(path_bytes.as_ptr(), path_bytes.len() as i64, &mut r) }, 0);
         // Constructors maintain `capacity >= cap`; deliberately violate that private invariant to
         // pin the release-build guard immediately before the raw syscall write.
-        let b = Box::into_raw(Box::new(Buffer { data: Vec::new().into(), cap: 5, len: 0 }));
+        let b = Box::into_raw(Box::new(Buffer::new(Vec::new().into(), 5)));
         assert_eq!(unsafe { align_rt_io_reader_read(r, b) }, 5);
-        assert_eq!(unsafe { &*b }.data.as_slice(), b"guard");
-        assert!(unsafe { &*b }.data.capacity() >= 5);
+        assert_eq!(unsafe { &*b }.storage().as_slice(), b"guard");
+        assert!(unsafe { &*b }.storage().capacity() >= 5);
 
         unsafe { align_rt_buffer_free(b) };
         unsafe { align_rt_io_reader_free(r) };
@@ -33077,7 +32998,7 @@ mod tests {
         unsafe { align_rt_io_reader_buffered(r.0); }
         let b = BufferTestHandle(align_rt_buffer_new(16, 1, 0));
         let n = unsafe { align_rt_io_reader_read_line(r.0, b.0) };
-        let backing_capacity = unsafe { (*b.0).data.with_mut(|data| data.capacity()) };
+        let backing_capacity = unsafe { (*b.0).storage_mut().capacity() };
         drop(b);
         drop(r);
         assert_eq!(n, -(AL_INVALID as i64), "a line past the 64 MiB cap → Error.Invalid");
@@ -33095,9 +33016,9 @@ mod tests {
         unsafe { align_rt_io_reader_buffered(r.0); }
         let b = BufferTestHandle(align_rt_buffer_new(16, 1, 0));
         let n = unsafe { align_rt_io_reader_read_line(r.0, b.0) };
-        let body_length = unsafe { &*b.0 }.data.len();
-        let body_matches = unsafe { &*b.0 }.data.iter().all(|byte| *byte == b'z');
-        let backing_capacity = unsafe { &*b.0 }.data.capacity();
+        let body_length = unsafe { &*b.0 }.storage().len();
+        let body_matches = unsafe { &*b.0 }.storage().iter().all(|byte| *byte == b'z');
+        let backing_capacity = unsafe { &*b.0 }.storage().capacity();
         let published_capacity = unsafe { align_rt_buffer_capacity(b.0) };
         drop(b);
         drop(r);
@@ -33138,24 +33059,24 @@ mod tests {
                     reader.filled = split;
                     let buffer = unsafe { &mut *b.0 };
                     let status = read_line_with_cap(reader, buffer, cap);
-                    assert_eq!(buffer.cap, 32, "retains existing larger window");
-                    assert_eq!(buffer.data.writable_ptr().cast_const(), buffer.data.as_ptr());
+                    assert_eq!(buffer.window(), 32, "retains existing larger window");
+                    assert_eq!(buffer.storage().writable_ptr().cast_const(), buffer.storage().as_ptr());
                     if body.len() > cap {
                         assert_eq!(status, -(AL_INVALID as i64), "{input:?}, cap {cap}, split {split}");
-                        assert_eq!(buffer.len, 0);
-                        assert!(buffer.data.is_empty());
+                        assert_eq!(buffer.len(), 0);
+                        assert!(buffer.storage().is_empty());
                         continue;
                     }
                     assert_eq!(status, consumed as i64, "{input:?}, cap {cap}, split {split}");
-                    assert_eq!(buffer.len, body.len());
-                    assert_eq!(buffer.data.as_slice(), body);
+                    assert_eq!(buffer.len(), body.len());
+                    assert_eq!(buffer.storage().as_slice(), body);
                     // Both retained lookahead and fd-fresh suffix are still observable.
                     let mut remaining = Vec::new();
                     loop {
                         let count = unsafe { align_rt_io_reader_read(r.0, b.0) };
                         assert!(count >= 0);
                         if count == 0 { break; }
-                        remaining.extend_from_slice(unsafe { &*b.0 }.data.as_slice());
+                        remaining.extend_from_slice(unsafe { &*b.0 }.storage().as_slice());
                     }
                     assert_eq!(remaining, &input[consumed..]);
                 }
@@ -33170,16 +33091,16 @@ mod tests {
         for input in [b"abcde".as_slice(), b"abcd\nTAIL".as_slice()] {
             let mut reader = Reader { fd: -1, owns_fd: false, buffered: true,
                 buf: input.to_vec(), start: 0, filled: input.len() };
-            let mut buffer = Buffer { data: vec![0xa5; 32].into(), cap: 32, len: 32 };
-            let before = buffer.data.as_ptr();
+            let mut buffer = Buffer::new(vec![0xa5; 32].into(), 32);
+            let before = buffer.storage().as_ptr();
             assert_eq!(read_line_with_cap(&mut reader, &mut buffer, 3), -(AL_INVALID as i64));
-            assert_eq!(buffer.len, 0);
-            assert!(buffer.data.is_empty());
-            assert_eq!(buffer.cap, 32);
-            assert_eq!(buffer.data.as_ptr(), before);
+            assert_eq!(buffer.len(), 0);
+            assert!(buffer.storage().is_empty());
+            assert_eq!(buffer.window(), 32);
+            assert_eq!(buffer.storage().as_ptr(), before);
             // All 32 bytes were initialized before the call. clear() drops u8
             // values without invalidating backing; obtain its current pointer.
-            let backing = unsafe { core::slice::from_raw_parts(buffer.data.as_ptr(), 32) };
+            let backing = unsafe { core::slice::from_raw_parts(buffer.storage().as_ptr(), 32) };
             assert!(backing.iter().all(|byte| *byte == 0xa5), "rejected span was copied");
             let consumed = input.iter().position(|byte| *byte == b'\n').map_or(input.len(), |index| index + 1);
             assert_eq!(reader.start, consumed);
@@ -33196,11 +33117,11 @@ mod tests {
         ] {
             let mut reader = Reader { fd: -1, owns_fd: false, buffered: true,
                 buf: input.to_vec(), start: 0, filled: input.len() };
-            let mut buffer = Buffer { data: Vec::new().into(), cap: 0, len: 0 };
+            let mut buffer = Buffer::new(Vec::new().into(), 0);
             assert_eq!(read_line_with_cap(&mut reader, &mut buffer, 3), expected);
-            assert_eq!(buffer.len, 0);
-            assert!(buffer.data.is_empty());
-            assert_eq!(buffer.cap, 0, "failure never publishes a grown window");
+            assert_eq!(buffer.len(), 0);
+            assert!(buffer.storage().is_empty());
+            assert_eq!(buffer.window(), 0, "failure never publishes a grown window");
             assert_eq!(reader.start, reader.filled);
         }
         // Successful growth publishes body capacity; a subsequent EOF retains it.
@@ -33211,7 +33132,7 @@ mod tests {
         unsafe { align_rt_io_reader_buffered(r.0); }
         let b = BufferTestHandle(align_rt_buffer_new(0, 1, 0));
         assert_eq!(read_line_with_cap(unsafe { &mut *r.0 }, unsafe { &mut *b.0 }, 3), 5);
-        assert_eq!(unsafe { &*b.0 }.data.as_slice(), b"abc");
+        assert_eq!(unsafe { &*b.0 }.storage().as_slice(), b"abc");
         assert_eq!(unsafe { align_rt_buffer_capacity(b.0) }, 3);
         assert_eq!(unsafe { align_rt_io_reader_read_line(r.0, b.0) }, 0);
         assert_eq!(unsafe { align_rt_buffer_capacity(b.0) }, 3);
@@ -33653,9 +33574,9 @@ mod tests {
         assert_eq!(unsafe { align_rt_io_file_len(file) }, 6);
         let buffer = align_rt_buffer_new(8, 1, 0);
         assert_eq!(unsafe { align_rt_io_file_pread(file, buffer, 4) }, 2);
-        assert_eq!(unsafe { &*buffer }.data.as_slice(), b"ef");
+        assert_eq!(unsafe { &*buffer }.storage().as_slice(), b"ef");
         assert_eq!(unsafe { align_rt_io_file_pread(file, buffer, 6) }, 0);
-        assert_eq!(unsafe { &*buffer }.len, 0);
+        assert_eq!(unsafe { &*buffer }.len(), 0);
         for (bytes, offset) in [(b"XYZ".as_slice(), 20), (b"".as_slice(), 0)] {
             assert_eq!(unsafe { align_rt_io_file_pwrite(file, bytes.as_ptr(), bytes.len() as i64, offset) }, -(AL_DENIED as i64));
         }
@@ -33664,7 +33585,7 @@ mod tests {
         writer.write_all_at(b"xy", 6).unwrap();
         assert_eq!(unsafe { align_rt_io_file_len(file) }, 8, "read-only len uses live metadata");
         assert_eq!(unsafe { align_rt_io_file_pread(file, buffer, 6) }, 2);
-        assert_eq!(unsafe { &*buffer }.data.as_slice(), b"xy");
+        assert_eq!(unsafe { &*buffer }.storage().as_slice(), b"xy");
         unsafe { align_rt_buffer_free(buffer); }
 
     }
@@ -33690,7 +33611,7 @@ mod tests {
     #[test]
     fn file_pread_into_window_preserves_storage_and_initialized_prefix() -> Result<(), Box<dyn std::error::Error>> {
         use std::os::fd::AsRawFd;
-        let snapshot = |ptr: *mut Buffer| unsafe { ((*ptr).data.as_slice().to_vec(), (*ptr).len, (*ptr).cap, (*ptr).data.writable_ptr()) };
+        let snapshot = |ptr: *mut Buffer| unsafe { ((*ptr).storage().as_slice().to_vec(), (*ptr).len(), (*ptr).window(), (*ptr).storage().writable_ptr()) };
         let fixture = FileFixtureDir::new("pread-into");
         let path = fixture.0.join("input");
         let source = b"0123456789ABCDEF";
@@ -33719,14 +33640,14 @@ mod tests {
         for filled in [false, true] {
             let ptr = if filled { align_rt_buffer_filled(16, b'-', 1, 0) } else { align_rt_buffer_new(16, 1, 0) };
             let _owner = BufferTestHandle(ptr);
-            let address = unsafe { (*ptr).data.writable_ptr() };
-            let capacity = unsafe { (*ptr).cap };
+            let address = unsafe { (*ptr).storage().writable_ptr() };
+            let capacity = unsafe { (*ptr).window() };
             assert_eq!(unsafe { align_rt_io_file_pread_into(&mut handle, ptr, 0, 4, 8) }, 4);
             assert_eq!(unsafe { align_rt_io_file_pread_into(&mut handle, ptr, 4, 4, 0) }, 4);
             let expected: &[u8] = if filled { b"89AB0123--------" } else { b"89AB0123" };
-            assert_eq!(unsafe { (*ptr).data.as_slice() }, expected);
-            assert_eq!(unsafe { (*ptr).cap }, capacity);
-            assert_eq!(unsafe { (*ptr).data.writable_ptr() }, address);
+            assert_eq!(unsafe { (*ptr).storage().as_slice() }, expected);
+            assert_eq!(unsafe { (*ptr).window() }, capacity);
+            assert_eq!(unsafe { (*ptr).storage().writable_ptr() }, address);
         }
         let ptr = align_rt_buffer_new(16, 1, 0);
         let _owner = BufferTestHandle(ptr);
@@ -33738,17 +33659,13 @@ mod tests {
         }
         let original_cap = original.2;
         for requested in [0, 1] {
-            for malformed in 0..4 {
-                unsafe { match malformed {
-                    0 => (*ptr).len = 5,
-                    1 => (*ptr).cap = 3,
-                    2 => (*ptr).cap = (*ptr).data.capacity().checked_add(1).ok_or("capacity overflow")?,
-                    _ => (*ptr).cap = usize::MAX,
-                } }
+            let beyond = unsafe { (*ptr).storage().capacity() } + 1;
+            for malformed in [beyond, usize::MAX] {
+                unsafe { (*ptr).set_window(malformed) };
                 let before = snapshot(ptr);
                 assert_eq!(unsafe { align_rt_io_file_pread_into(&mut handle, ptr, 0, requested, 0) }, -i64::from(AL_INVALID));
                 assert_eq!(snapshot(ptr), before);
-                unsafe { (*ptr).len = 4; (*ptr).cap = original_cap; }
+                unsafe { (*ptr).set_window(original_cap) };
             }
             let mut invalid_file = RwFile { fd: -1 };
             assert_eq!(unsafe { align_rt_io_file_pread_into(&mut invalid_file, ptr, 0, requested, 0) }, -i64::from(AL_INVALID));
@@ -33769,7 +33686,7 @@ mod tests {
         let _owner = BufferTestHandle(ptr);
         unsafe { align_rt_buffer_append(ptr, b"AB".as_ptr(), 2); }
         let buffer = unsafe { &mut *ptr };
-        let (capacity, address) = (buffer.cap, buffer.data.writable_ptr());
+        let (capacity, address) = (buffer.window(), buffer.storage().writable_ptr());
         let mut calls = 0;
         assert_eq!(unsafe { file_pread_into_with(7, buffer, 2, 4, 11, |fd, dst, requested, offset| {
             assert_eq!((fd, requested, offset), (7, 4, 11));
@@ -33779,9 +33696,9 @@ mod tests {
             Ok(2)
         }) }, 2);
         assert_eq!(calls, 2, "short count returns without an implicit fill loop");
-        assert_eq!(buffer.data.as_slice(), b"ABXY");
-        assert_eq!(buffer.len, 4);
-        assert_eq!((buffer.cap, buffer.data.writable_ptr()), (capacity, address));
+        assert_eq!(buffer.storage().as_slice(), b"ABXY");
+        assert_eq!(buffer.len(), 4);
+        assert_eq!((buffer.window(), buffer.storage().writable_ptr()), (capacity, address));
         for outcome in [Ok(0), Err(libc::EIO), Ok(5)] {
             let mut attempts = 0;
             let count = unsafe { file_pread_into_with(7, buffer, 1, 4, 9, |_, _, _, _| {
@@ -33795,9 +33712,9 @@ mod tests {
             };
             assert_eq!(count, expected);
             assert_eq!(attempts, 1);
-            assert_eq!(buffer.data.as_slice(), b"ABXY");
-            assert_eq!(buffer.len, 4);
-            assert_eq!((buffer.cap, buffer.data.writable_ptr()), (capacity, address));
+            assert_eq!(buffer.storage().as_slice(), b"ABXY");
+            assert_eq!(buffer.len(), 4);
+            assert_eq!((buffer.window(), buffer.storage().writable_ptr()), (capacity, address));
         }
         assert_eq!(unsafe { file_pread_into_with(7, buffer, 4, 0, 9, |_, _, _, _| panic!("zero read called native operation")) }, 0);
     }
@@ -33858,10 +33775,10 @@ mod tests {
         let mut view = AlignStr { ptr: std::ptr::null(), len: 0 };
         unsafe { align_rt_buffer_bytes(b, &mut view) };
         assert_eq!(unsafe { safe_slice(view.ptr, view.len) }, b"cde");
-        assert_eq!(unsafe { &*b }.data.len(), 3, "pread publishes only its initialized short prefix");
+        assert_eq!(unsafe { &*b }.storage().len(), 3, "pread publishes only its initialized short prefix");
         // At EOF (5) and well past it (100) the read is 0.
         assert_eq!(unsafe { align_rt_io_file_pread(f, b, 5) }, 0);
-        assert_eq!(unsafe { &*b }.data.len(), 0, "pread EOF publishes no initialized bytes");
+        assert_eq!(unsafe { &*b }.storage().len(), 0, "pread EOF publishes no initialized bytes");
         assert_eq!(unsafe { align_rt_io_file_pread(f, b, 100) }, 0);
 
         unsafe { align_rt_buffer_free(b) };
@@ -33993,9 +33910,9 @@ mod tests {
         unsafe {
             // A valid window may be smaller than its allocator's spare storage. Querying must
             // preserve that native-fill bound rather than reveal/reclassify the spare bytes.
-            (*b.0).data.with_mut(|data| data.reserve_exact(64));
-            assert!((*b.0).data.capacity() > 3);
-            let pointer = (*b.0).data.writable_ptr();
+            (*b.0).storage_mut().reserve_exact(64);
+            assert!((*b.0).storage().capacity() > 3);
+            let pointer = (*b.0).storage().writable_ptr();
             align_rt_buffer_put(b.0, 0x41, 1, 0);
             assert_eq!(align_rt_buffer_capacity(b.0), 3);
             assert_eq!(align_rt_buffer_len(b.0), 1);
@@ -34008,7 +33925,7 @@ mod tests {
             align_rt_buffer_append_filled(b.0, 2, 0x45);
             assert_eq!(align_rt_buffer_capacity(b.0), 9);
             assert_eq!(align_rt_buffer_len(b.0), 9);
-            assert_eq!((*b.0).data.writable_ptr(), pointer);
+            assert_eq!((*b.0).storage().writable_ptr(), pointer);
         }
         for length in [0, 1, 17] {
             let b = BufferTestHandle(align_rt_buffer_filled(length, 0xa5, 1, 0));
@@ -34020,7 +33937,7 @@ mod tests {
         let decoded = BufferTestHandle(buffer_from_vec(decoded));
         assert_eq!(unsafe { align_rt_buffer_capacity(decoded.0) }, 3);
         assert_eq!(unsafe { align_rt_buffer_len(decoded.0) }, 3);
-        assert!(unsafe { (*decoded.0).data.capacity() } > 3);
+        assert!(unsafe { (*decoded.0).storage().capacity() } > 3);
     }
 
     #[test]
@@ -34056,13 +33973,13 @@ mod tests {
         // on an infallible allocation. `read` into it then yields 0 (nothing to fill).
         let b = align_rt_buffer_new(i64::MAX, 1, 0);
         let bref = unsafe { &*b };
-        assert_eq!(bref.cap, 0, "an unreservable capacity degrades to a 0-byte window");
+        assert_eq!(bref.window(), 0, "an unreservable capacity degrades to a 0-byte window");
         assert_eq!(unsafe { align_rt_buffer_capacity(b) }, 0);
         assert_eq!(unsafe { align_rt_buffer_len(b) }, 0);
         unsafe { align_rt_buffer_free(b) };
         // A negative capacity is also an empty window (never a wrapping `as usize`).
         let b2 = align_rt_buffer_new(-5, 1, 0);
-        assert_eq!(unsafe { &*b2 }.cap, 0);
+        assert_eq!(unsafe { &*b2 }.window(), 0);
         unsafe { align_rt_buffer_free(b2) };
     }
 
@@ -34080,23 +33997,23 @@ mod tests {
         }
         let bref = unsafe { &*b };
         assert_eq!(
-            &bref.data[..bref.len],
+            &bref.storage()[..bref.len()],
             &[0x41, 0x34, 0x12, 0x12, 0x34, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0x21, 0x21]
         );
-        assert_eq!(unsafe { align_rt_buffer_len(b) } as usize, bref.len);
+        assert_eq!(unsafe { align_rt_buffer_len(b) } as usize, bref.len());
         unsafe { align_rt_buffer_free(b) };
     }
 
     #[test]
-    fn buffer_put_widths_at_logical_cursor() {
+    fn buffer_put_widths_at_the_cursor() {
         let bits = 0x9182_7364_5546_3728_u64;
         for cap in [1, 64] {
             for be in [0, -1] {
                 for w in 1..=8 {
                     let b = BufferTestHandle(align_rt_buffer_filled(cap, 0xaa, 64, 0));
                     unsafe {
-                        // Exercise a logical cursor behind the initialized end.
-                        (*b.0).len = 1;
+                        // Bytes of the longer buffer are behind the cursor.
+                        (*b.0).storage_mut().truncate(1);
                         align_rt_buffer_put(b.0, bits, w, be);
                         let actual = &*b.0;
                         let mut expected = vec![0xaa];
@@ -34104,8 +34021,8 @@ mod tests {
                             let byte = if be == 0 { i } else { w - i - 1 };
                             expected.push(u8::try_from((bits >> (byte * 8)) & 0xff).unwrap());
                         }
-                        assert_eq!(&actual.data[..actual.len], &expected);
-                        assert_eq!(actual.cap, usize::try_from(cap).unwrap().max(expected.len()));
+                        assert_eq!(&actual.storage()[..actual.len()], &expected);
+                        assert_eq!(actual.window(), usize::try_from(cap).unwrap().max(expected.len()));
                     }
                 }
             }
@@ -35515,13 +35432,13 @@ mod tests {
         if data.try_reserve_exact(BUF_WRITER_CAP).is_err() {
             return -i64::from(AL_INVALID);
         }
-        let mut buffer = Buffer { data: data.into(), cap: BUF_WRITER_CAP, len: 0 };
+        let mut buffer = Buffer::new(data.into(), BUF_WRITER_CAP);
         let mut total = 0_i64;
         loop {
-            buffer.len = 0;
+            buffer.storage_mut().clear();
             let n = unsafe { align_rt_io_reader_read(r, &mut buffer) };
             if n <= 0 { return if n < 0 { n } else { total }; }
-            let status = unsafe { align_rt_io_writer_write(w, buffer.data.as_ptr(), n) };
+            let status = unsafe { align_rt_io_writer_write(w, buffer.storage().as_ptr(), n) };
             if status != 0 { return -i64::from(status); }
             total = total.saturating_add(n);
         }
@@ -35559,7 +35476,7 @@ mod tests {
                     let line = BufferTestHandle(align_rt_buffer_new(16, 1, 0));
                     assert_eq!(unsafe { align_rt_io_reader_read_line(reader.0, line.0) }, 3);
                     let line = unsafe { &*line.0 };
-                    assert_eq!(&line.data[..line.len], b"AB");
+                    assert_eq!(&line.storage()[..line.len()], b"AB");
                 }
             }
             Self { reader, writer, source, _destination: destination, destination_path, _root: root }
@@ -35649,7 +35566,7 @@ mod tests {
                 let probe = BufferTestHandle(align_rt_buffer_new(32, 1, 0));
                 let next = unsafe { align_rt_io_reader_read(fixture.reader.0, probe.0) };
                 let probe_bytes = unsafe { &*probe.0 };
-                let next_bytes = probe_bytes.data[..probe_bytes.len].to_vec();
+                let next_bytes = probe_bytes.storage()[..probe_bytes.len()].to_vec();
                 let flush = unsafe { align_rt_io_writer_flush(fixture.writer.0) };
                 let after_flush = unsafe { (*fixture.writer.0).buf.clone() };
                 observations.push((status, cursor, before_flush, next, next_bytes, flush, after_flush,
@@ -37870,9 +37787,9 @@ mod tests {
         for capacity in [0usize, 1, 4, 40, 128] {
             let filled = align_rt_buffer_filled(i64::try_from(capacity).unwrap(), 0xa5, 1, 0);
             unsafe {
-                assert_eq!((*filled).len, capacity);
-                assert!((*filled).cap >= capacity);
-                let view = (*filled).data.with_mut(|data| data.to_vec());
+                assert_eq!((*filled).len(), capacity);
+                assert!((*filled).window() >= capacity);
+                let view = (*filled).storage_mut().to_vec();
                 assert_eq!(view, vec![0xa5; capacity]);
                 align_rt_buffer_free(filled);
             }
@@ -37916,11 +37833,11 @@ mod tests {
                 let appended = align_rt_buffer_new(0, 1, 0);
                 unsafe {
                     align_rt_buffer_append_filled(appended, i64::try_from(length).unwrap(), value);
-                    assert_eq!((*appended).len, length, "length {length} value {value:#x}");
-                    assert_eq!((*appended).len, (*constructed).len);
-                    assert!((*appended).cap >= length);
-                    let lhs = (*constructed).data.with_mut(|data| data.to_vec());
-                    let rhs = (*appended).data.with_mut(|data| data.to_vec());
+                    assert_eq!((*appended).len(), length, "length {length} value {value:#x}");
+                    assert_eq!((*appended).len(), (*constructed).len());
+                    assert!((*appended).window() >= length);
+                    let lhs = (*constructed).storage_mut().to_vec();
+                    let rhs = (*appended).storage_mut().to_vec();
                     assert_eq!(lhs, rhs, "length {length} value {value:#x} contents differ");
                     align_rt_buffer_free(constructed);
                     align_rt_buffer_free(appended);
@@ -37935,9 +37852,9 @@ mod tests {
             align_rt_buffer_append_filled(b, 3, 0xaa);
             align_rt_buffer_append_filled(b, 0, 0xbb);
             align_rt_buffer_append_filled(b, 2, 0xcc);
-            assert_eq!((*b).len, 6);
+            assert_eq!((*b).len(), 6);
             assert_eq!(
-                (*b).data.with_mut(|data| data.to_vec()),
+                (*b).storage_mut().to_vec(),
                 vec![0x11, 0xaa, 0xaa, 0xaa, 0xcc, 0xcc]
             );
             align_rt_buffer_free(b);
@@ -44970,7 +44887,7 @@ mod tests {
         let n = unsafe { align_rt_io_reader_read(r, b) };
         assert_eq!(n, 4, "the echo server returns the 4 bytes");
         let got = unsafe { &*b };
-        assert_eq!(&got.data[..got.len], b"ping", "the bytes round-trip byte-exact");
+        assert_eq!(&got.storage()[..got.len()], b"ping", "the bytes round-trip byte-exact");
 
         // Free the borrowed handles (`owns_fd:false` → they must NOT close the fd), then the conn
         // (closes the fd exactly once). No double-close: if the reader/writer closed the fd, this
@@ -45219,7 +45136,7 @@ mod tests {
         let buffer = align_rt_buffer_new(4, 1, 0);
         assert_eq!(unsafe { align_rt_io_reader_read(reader, buffer) }, 4);
         let buffer_ref = unsafe { &*buffer };
-        assert_eq!(&buffer_ref.data[..buffer_ref.len], b"pong");
+        assert_eq!(&buffer_ref.storage()[..buffer_ref.len()], b"pong");
 
         unsafe { align_rt_io_writer_free(writer) };
         unsafe { align_rt_io_reader_free(reader) };
@@ -45280,7 +45197,7 @@ mod tests {
         let n = unsafe { align_rt_io_reader_read(r, b) };
         assert_eq!(n, 5, "the accepted conn reads the client's 5 bytes");
         let got = unsafe { &*b };
-        assert_eq!(&got.data[..got.len], b"hello", "bytes round-trip byte-exact");
+        assert_eq!(&got.storage()[..got.len()], b"hello", "bytes round-trip byte-exact");
         // Echo them back so the client's read completes.
         assert_eq!(unsafe { align_rt_io_writer_write(w, b"hello".as_ptr(), 5) }, 0, "echo write reaches the client");
 
@@ -45390,7 +45307,7 @@ mod tests {
         unsafe { align_rt_free(message.peer.host.ptr.cast_mut()) };
         assert_eq!(n, 4, "recv_from returns the datagram's 4 bytes");
         let got = unsafe { &*b };
-        assert_eq!(&got.data[..got.len], b"ping", "the datagram round-trips byte-exact");
+        assert_eq!(&got.storage()[..got.len()], b"ping", "the datagram round-trips byte-exact");
 
         // The Align socket sends a reply datagram back to the peer.
         let (php, phl) = view_of("127.0.0.1");
@@ -45447,8 +45364,8 @@ mod tests {
         unsafe { align_rt_free(message.peer.host.ptr.cast_mut()) };
         assert_eq!(n, 4, "recv_from into a too-small buffer returns the capacity (truncated)");
         let got = unsafe { &*b };
-        assert_eq!(got.data.len(), 4, "recvfrom publishes exactly the initialized truncated prefix");
-        assert_eq!(&got.data[..got.len], b"0123", "the leading bytes are kept; the tail is discarded");
+        assert_eq!(got.storage().len(), 4, "recvfrom publishes exactly the initialized truncated prefix");
+        assert_eq!(&got.storage()[..got.len()], b"0123", "the leading bytes are kept; the tail is discarded");
 
         unsafe { align_rt_udp_socket_free(sock) };
         unsafe { align_rt_buffer_free(b) };
@@ -47698,12 +47615,12 @@ mod tests {
         let b = align_rt_buffer_new(4096, 1, 0);
         unsafe { align_rt_crypto_random(b) };
         let bref = unsafe { &*b };
-        assert_eq!(bref.len, 4096, "the whole capacity is filled (len == cap)");
-        assert_eq!(bref.data.len(), 4096, "the backing storage spans the capacity");
-        assert!(bref.data[..4096].iter().any(|&x| x != 0), "a CSPRNG fill is (almost surely) not all-zero");
+        assert_eq!(bref.len(), 4096, "the whole capacity is filled (len == cap)");
+        assert_eq!(bref.storage().len(), 4096, "the backing storage spans the capacity");
+        assert!(bref.storage()[..4096].iter().any(|&x| x != 0), "a CSPRNG fill is (almost surely) not all-zero");
         // No short fill: the loop drains getrandom's 256-byte cap over many chunks. Sanity-check the
         // tail bytes past the first chunk were written (extremely unlikely to be all zero by chance).
-        assert!(bref.data[256..4096].iter().any(|&x| x != 0), "bytes past the first 256-byte chunk are filled");
+        assert!(bref.storage()[256..4096].iter().any(|&x| x != 0), "bytes past the first 256-byte chunk are filled");
         unsafe { align_rt_buffer_free(b) };
     }
 
@@ -47715,9 +47632,9 @@ mod tests {
         unsafe { align_rt_crypto_random(a) };
         unsafe { align_rt_crypto_random(b) };
         let (ar, br) = unsafe { (&*a, &*b) };
-        assert_eq!(ar.len, 32);
-        assert_eq!(br.len, 32);
-        assert_ne!(ar.data[..32], br.data[..32], "two CSPRNG fills must (almost surely) differ");
+        assert_eq!(ar.len(), 32);
+        assert_eq!(br.len(), 32);
+        assert_ne!(ar.storage()[..32], br.storage()[..32], "two CSPRNG fills must (almost surely) differ");
         unsafe { align_rt_buffer_free(a) };
         unsafe { align_rt_buffer_free(b) };
     }
@@ -47727,7 +47644,7 @@ mod tests {
         // A zero-capacity buffer fills nothing (len stays 0, no panic).
         let z = align_rt_buffer_new(0, 1, 0);
         unsafe { align_rt_crypto_random(z) };
-        assert_eq!(unsafe { &*z }.len, 0, "a zero-capacity buffer fills nothing");
+        assert_eq!(unsafe { &*z }.len(), 0, "a zero-capacity buffer fills nothing");
         unsafe { align_rt_buffer_free(z) };
         // A null handle is a no-op (never dereferenced).
         unsafe { align_rt_crypto_random(std::ptr::null_mut()) };
@@ -47935,7 +47852,7 @@ mod tests {
         }
         assert!(!out.is_null());
         let b = unsafe { &*out };
-        let v = b.data[..b.len].to_vec();
+        let v = b.storage()[..b.len()].to_vec();
         unsafe { align_rt_buffer_free(out) };
         Ok(v)
     }
@@ -48021,7 +47938,7 @@ mod tests {
         }
         assert!(!out.is_null());
         let b = unsafe { &*out };
-        let v = b.data[..b.len].to_vec();
+        let v = b.storage()[..b.len()].to_vec();
         unsafe { align_rt_buffer_free(out) };
         Ok(v)
     }
@@ -48207,7 +48124,7 @@ mod tests {
         }
         assert!(!out.is_null());
         let b = unsafe { &*out };
-        let v = b.data[..b.len].to_vec();
+        let v = b.storage()[..b.len()].to_vec();
         unsafe { align_rt_buffer_free(out) };
         Ok(v)
     }
@@ -48444,7 +48361,7 @@ mod tests {
         let st = unsafe { align_rt_compress_gzip_compress(data.as_ptr(), data.len() as i64, level, &mut out) };
         assert_eq!(st, 0, "compress should succeed");
         assert!(!out.is_null());
-        let bytes = unsafe { let b = &*out; b.data[..b.len].to_vec() };
+        let bytes = unsafe { let b = &*out; b.storage()[..b.len()].to_vec() };
         unsafe { align_rt_buffer_free(out) };
         bytes
     }
@@ -48458,7 +48375,7 @@ mod tests {
             return Err(st);
         }
         assert!(!out.is_null());
-        let bytes = unsafe { let b = &*out; b.data[..b.len].to_vec() };
+        let bytes = unsafe { let b = &*out; b.storage()[..b.len()].to_vec() };
         unsafe { align_rt_buffer_free(out) };
         Ok(bytes)
     }
@@ -48611,7 +48528,7 @@ mod tests {
         let st = unsafe { align_rt_compress_zstd_compress(data.as_ptr(), data.len() as i64, level, &mut out) };
         assert_eq!(st, 0, "compress should succeed");
         assert!(!out.is_null());
-        let bytes = unsafe { let b = &*out; b.data[..b.len].to_vec() };
+        let bytes = unsafe { let b = &*out; b.storage()[..b.len()].to_vec() };
         unsafe { align_rt_buffer_free(out) };
         bytes
     }
@@ -48625,7 +48542,7 @@ mod tests {
             return Err(st);
         }
         assert!(!out.is_null());
-        let bytes = unsafe { let b = &*out; b.data[..b.len].to_vec() };
+        let bytes = unsafe { let b = &*out; b.storage()[..b.len()].to_vec() };
         unsafe { align_rt_buffer_free(out) };
         Ok(bytes)
     }
@@ -48767,7 +48684,7 @@ mod tests {
         assert_eq!(unsafe { align_rt_http_serialize(req, &mut out) }, 0);
         assert!(!out.is_null());
         let ob = unsafe { &*out };
-        let bytes = &ob.data[..ob.len];
+        let bytes = &ob.storage()[..ob.len()];
         let expected = b"POST /submit HTTP/1.1\r\nHost: example.com\r\nAccept: application/json\r\nX-Trace: abc\r\nContent-Length: 7\r\n\r\n{\"k\":1}";
         assert_eq!(bytes, &expected[..], "serialized bytes: {}", String::from_utf8_lossy(bytes));
         unsafe { align_rt_buffer_free(out) };
@@ -48784,7 +48701,7 @@ mod tests {
         let mut out: *mut Buffer = core::ptr::null_mut();
         assert_eq!(unsafe { align_rt_http_serialize(req, &mut out) }, 0);
         let ob = unsafe { &*out };
-        let bytes = &ob.data[..ob.len];
+        let bytes = &ob.storage()[..ob.len()];
         assert_eq!(bytes, &b"GET / HTTP/1.1\r\nHost: localhost:8080\r\n\r\n"[..]);
         assert!(!String::from_utf8_lossy(bytes).contains("Content-Length"));
         unsafe { align_rt_buffer_free(out) };
@@ -50801,7 +50718,7 @@ event: first\nevent:\ndata: x\n\n";
             unsafe { align_rt_http_client_timeout(client.0, 1_000_000_000) };
             let stream = guarded_read_window_stream(&client, &url);
             let output = BufferTestHandle(align_rt_buffer_filled(capacity as i64, 0xab, 1, 0));
-            let base = unsafe { (*output.0).data.as_ptr() };
+            let base = unsafe { (*output.0).storage().as_ptr() };
             peer.release_body();
             let mut pos = 0;
             while pos < length {
@@ -50821,11 +50738,11 @@ event: first\nevent:\ndata: x\n\n";
                 let live = unsafe { &*stream.0 };
                 assert_eq!(live.scratch[0], if direct { !body[pos] } else { body[pos] });
                 let out = unsafe { &*output.0 };
-                assert_eq!((out.cap, out.len, out.data.as_ptr()), (capacity, n, base));
-                assert_eq!(out.data.as_slice(), &body[pos..pos + n]);
+                assert_eq!((out.window(), out.len(), out.storage().as_ptr()), (capacity, n, base));
+                assert_eq!(out.storage().as_slice(), &body[pos..pos + n]);
                 if capacity > N {
                     // SAFETY: the filled buffer initialized this tail and still owns its allocation.
-                    let tail = unsafe { core::slice::from_raw_parts(out.data.as_ptr().add(N), capacity - N) };
+                    let tail = unsafe { core::slice::from_raw_parts(out.storage().as_ptr().add(N), capacity - N) };
                     assert!(tail.iter().all(|&byte| byte == 0xab));
                 }
                 pos += n;
@@ -50871,9 +50788,9 @@ event: first\nevent:\ndata: x\n\n";
                 assert_eq!(live.decoder.streamed_body_len, 1);
                 assert!(live.decoder.state == HttpDecodeState::Fixed { remaining: length as u64 - 1 });
                 let out = unsafe { &*output.0 };
-                assert_eq!(out.data.as_slice(), &[0x51]);
+                assert_eq!(out.storage().as_slice(), &[0x51]);
                 // SAFETY: all bytes were initialized before the short read.
-                let tail = unsafe { core::slice::from_raw_parts(out.data.as_ptr().add(1), length - 1) };
+                let tail = unsafe { core::slice::from_raw_parts(out.storage().as_ptr().add(1), length - 1) };
                 assert!(tail.iter().all(|&byte| byte == 0xab));
             }
             for _ in 0..2 {
@@ -53404,7 +53321,7 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
                         assert_eq!(unsafe { (&*stream.0).scratch[0] }, 0);
                         direct_bytes += n;
                     }
-                    assert_eq!(unsafe { (*output.0).data.as_slice() }, &body[pos..pos + n]);
+                    assert_eq!(unsafe { (*output.0).storage().as_slice() }, &body[pos..pos + n]);
                     pos += n;
                 }
                 assert!(direct_bytes > 0);
@@ -54337,8 +54254,8 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
         let buffer = align_rt_buffer_new(8, 1, 0);
         peer.write_all(b"hello").unwrap();
         assert_eq!(unsafe { align_rt_http_upgrade_read_exact(out, buffer, 5) }, 0);
-        assert_eq!(unsafe { (*buffer).data.as_slice() }, b"hello");
-        assert_eq!(unsafe { (*buffer).len }, 5);
+        assert_eq!(unsafe { (*buffer).storage().as_slice() }, b"hello");
+        assert_eq!(unsafe { (*buffer).len() }, 5);
 
         assert_eq!(unsafe { align_rt_http_upgrade_write(out, b"bye".as_ptr(), 3) }, 0);
         let mut written = [0u8; 3];
@@ -54348,11 +54265,10 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
         assert_eq!(unsafe { align_rt_http_upgrade_shutdown(out) }, 0);
         assert_eq!(unsafe { align_rt_http_upgrade_shutdown(out) }, 0, "clean shutdown is idempotent");
         unsafe {
-            (*buffer).data = b"old".to_vec().into();
-            (*buffer).len = 3;
+            *(*buffer).storage_mut() = b"old".to_vec().into();
         }
         assert_eq!(unsafe { align_rt_http_upgrade_read_exact(out, buffer, 1) }, AL_INVALID);
-        assert_eq!(unsafe { (*buffer).data.as_slice() }, b"old", "spent failure leaves the output untouched");
+        assert_eq!(unsafe { (*buffer).storage().as_slice() }, b"old", "spent failure leaves the output untouched");
         unsafe {
             align_rt_buffer_free(buffer);
             align_rt_http_upgrade_free(out);
@@ -57845,8 +57761,8 @@ mod regex_tests {
         let buffer = unsafe { align_rt_codec_encoder_finish_v1(encoder) };
         assert!(!buffer.is_null());
         let buffer = unsafe { Box::from_raw(buffer) };
-        assert_eq!(buffer.len, buffer.data.len());
-        buffer.data.to_vec()
+        assert_eq!(buffer.len(), buffer.storage().len());
+        buffer.storage().to_vec()
     }
 
     fn codec_golden(hex: &str) -> Vec<u8> {

@@ -121,17 +121,16 @@ pub unsafe extern "C" fn align_rt_udp_recv_datagram(socket: *const UdpSocket, bu
     if out.is_null() { return AL_INVALID; }
     unsafe { out.write(NetDatagram { n: 0, peer: EMPTY }) };
     let (Some(socket), Some(buf)) = (unsafe { socket.as_ref() }, unsafe { buffer.as_mut() }) else { return AL_INVALID };
-    buf.len = 0;
-    if buf.cap == 0 { return AL_INVALID; }
+    buf.storage_mut().clear();
+    if buf.window() == 0 { return AL_INVALID; }
     let Some(dst) = buf.prepare_uninit_window() else { return AL_INVALID };
     match observe(|addr, len| {
-        let n = unsafe { libc::recvfrom(socket.fd, dst.cast(), buf.cap, 0, addr, len) };
+        let n = unsafe { libc::recvfrom(socket.fd, dst.cast(), buf.window(), 0, addr, len) };
         usize::try_from(n).map_err(|_| io::Error::last_os_error())
     }) {
         Ok((n, peer)) => {
             // With flags zero, recvfrom returns exactly the initialized prefix, bounded by cap.
-            buf.data.with_mut(|data| unsafe { data.set_len(n) });
-            buf.len = n;
+            unsafe { buf.storage_mut().set_len(n) };
             unsafe { out.write(NetDatagram { n: n as i64, peer }) };
             0
         }

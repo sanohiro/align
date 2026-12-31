@@ -92,7 +92,7 @@ fn decoded(
         assert_eq!(status, 0, "codec={codec} cap={cap}");
         assert!(!output.0.is_null());
         let buffer = unsafe { &*output.0 };
-        assert_eq!(&buffer.data[..buffer.len], expected);
+        assert_eq!(&buffer.storage()[..buffer.len()], expected);
     } else {
         assert_eq!(status, AL_INVALID, "codec={codec} cap={cap}");
         assert!(output.0.is_null(), "partial output escaped");

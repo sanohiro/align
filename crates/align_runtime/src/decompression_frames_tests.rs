@@ -316,7 +316,7 @@ fn decompress_publishes_independent_complete_output_or_null() -> Result<(), Stri
                 assert_eq!(status, 0);
                 assert!(!output.0.is_null());
                 let buffer = unsafe { &*output.0 };
-                assert_eq!(&buffer.data[..buffer.len], expected);
+                assert_eq!(&buffer.storage()[..buffer.len()], expected);
             } else {
                 assert_eq!(status, AL_INVALID);
                 assert!(output.0.is_null(), "late error published partial output");
@@ -339,7 +339,7 @@ fn preset_call(op: PresetCodec, input: &[u8], number: i64, dictionary: &[u8]) ->
     assert!(!output.is_null() && output != sentinel);
     let owner = BufferOwner(output);
     let value = unsafe { &*owner.0 };
-    Ok(value.data[..value.len].to_vec())
+    Ok(value.storage()[..value.len()].to_vec())
 }
 
 // Reference frames from Python zlib.compressobj(zdict=...) and ZSTD_compress_usingDict.

@@ -58,7 +58,7 @@ favor. "Measured" is a ceiling of 2026-12-31. After each trial the row gets its 
 
 | | Candidate | Where, times slower than C or Rust | Expected | Work, danger | Real programs |
 | ---: | --- | --- | --- | --- | --- |
-| 1 | [`put_*` in the program](#1-put-in-the-program) | `buffer` 4.4 to 5.5 | 3 to 5 times faster; measured in align-media 22 to 34 % | Medium; the header of a buffer becomes an ABI between runtime and compiler | align-media, align-voice, records of files |
+| 1 | [`put_*` in the program](#1-put_-in-the-program) | `buffer` 4.4 to 5.5 | **Done, [plan 469](469-puts-in-the-program.md):** 0.85 to 0.98; align-media up to 72 %, WAV 37 % fewer cycles | | |
 | 2 | [Loops of wide reads](#2-loops-of-wide-reads) | `i32_le` and others in a loop, 14 to 15 | Vectors as in C | Medium; the version of a loop without checks exists | align-media, readers of models |
 | 3 | [`any` and `all` stop early](#3-any-and-all-stop-early) | 26 to 200 with an early hit | No loss without a hit | Small; only without traps and effects | |
 | 4 | [Sorting](#4-sorting) | 3 to 8, texts 2 | As Rust or better | Medium; stable and total orders | |

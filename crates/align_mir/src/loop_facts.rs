@@ -863,16 +863,16 @@ fn trap_call_count(function: &Function) -> usize {
 // CFG facts.
 // ---------------------------------------------------------------------------------------------
 
-struct Cfg {
+pub(crate) struct Cfg {
     blocks: usize,
-    preds: Vec<Vec<BlockId>>,
+    pub(crate) preds: Vec<Vec<BlockId>>,
     /// Row `b` is the set of blocks that dominate `b`, one bit for each, `words` long.
     dom: Vec<u64>,
     words: usize,
 }
 
 impl Cfg {
-    fn build(function: &Function) -> Option<Self> {
+    pub(crate) fn build(function: &Function) -> Option<Self> {
         let blocks = function.blocks.len();
         if blocks == 0 || blocks > MAX_ANALYSED_BLOCKS {
             return None;
@@ -956,15 +956,15 @@ impl Cfg {
 }
 
 /// One natural loop: its header, its body (including the trap blocks it dominates), and its latch.
-struct LoopShape {
-    header: BlockId,
-    body: BTreeSet<BlockId>,
+pub(crate) struct LoopShape {
+    pub(crate) header: BlockId,
+    pub(crate) body: BTreeSet<BlockId>,
     latch: BlockId,
 }
 
 /// Every natural loop of the function, innermost-first (smallest body first, then by header id, so
 /// the order is total and deterministic). Returns `None` when the CFG is not analysable.
-fn discover_loops(function: &Function, cfg: &Cfg) -> Option<Vec<LoopShape>> {
+pub(crate) fn discover_loops(function: &Function, cfg: &Cfg) -> Option<Vec<LoopShape>> {
     let mut back_edges: BTreeMap<BlockId, Vec<BlockId>> = BTreeMap::new();
     for block in &function.blocks {
         for target in successors(&block.term) {
@@ -2599,7 +2599,7 @@ fn admit(
 
 /// Direct slot fields omitted from the operand-use inventory. Keep this exhaustive: a new
 /// variant must classify its storage references before loop-local storage can be isolated.
-fn direct_statement_slots(statement: &Stmt) -> Option<Vec<Slot>> {
+pub(crate) fn direct_statement_slots(statement: &Stmt) -> Option<Vec<Slot>> {
     Some(match statement {
         Stmt::Let(_, rvalue) => match rvalue {
             Rvalue::Load(slot)

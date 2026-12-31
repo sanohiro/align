@@ -118,10 +118,10 @@ fn zero_filled_payloads_keep_layout_initialization_and_failure_ownership() -> Re
                         Owner(out)
                     } else { Owner(align_rt_buffer_filled(length, 0, alignment, 0)) };
                     let buffer = unsafe { &mut *owner.0 };
-                    assert_eq!((buffer.len, buffer.cap, buffer.data.len()), (expected_length, expected_length, expected_length));
-                    assert!(buffer.data.iter().all(|byte| *byte == 0));
-                    assert_eq!(buffer.data.writable_ptr().addr() % expected_alignment, 0);
-                    buffer.data.fill(0xa5);
+                    assert_eq!((buffer.len(), buffer.window(), buffer.storage().len()), (expected_length, expected_length, expected_length));
+                    assert!(buffer.storage().iter().all(|byte| *byte == 0));
+                    assert_eq!(buffer.storage().writable_ptr().addr() % expected_alignment, 0);
+                    buffer.storage_mut().fill(0xa5);
                 });
                 assert_eq!(payloads.len(), if length == 0 { 0 } else { 2 });
                 assert_retired(&payloads);
@@ -219,9 +219,9 @@ fn fallible_buffer_layout_and_window() {
                 let owner = Owner(out);
                 assert_eq!(status, 0);
                 let buffer = unsafe { &*owner.0 };
-                assert_eq!((buffer.len, buffer.cap), (0, 0));
+                assert_eq!((buffer.len(), buffer.window()), (0, 0));
                 assert_eq!(
-                    buffer.data.writable_ptr().addr() % usize::try_from(alignment).unwrap(),
+                    buffer.storage().writable_ptr().addr() % usize::try_from(alignment).unwrap(),
                     0
                 );
             });
@@ -235,9 +235,9 @@ fn fallible_buffer_layout_and_window() {
                 let owner = Owner(out);
                 assert_eq!(status, 0);
                 let buffer = unsafe { &mut *owner.0 };
-                assert_eq!((buffer.len, buffer.cap), (if filled { 32 } else { 0 }, 32));
-                assert!(buffer.data.iter().all(|byte| *byte == 0xa5));
-                let address = buffer.data.writable_ptr();
+                assert_eq!((buffer.len(), buffer.window()), (if filled { 32 } else { 0 }, 32));
+                assert!(buffer.storage().iter().all(|byte| *byte == 0xa5));
+                let address = buffer.storage().writable_ptr();
                 assert_eq!(address.addr() % usize::try_from(alignment).unwrap(), 0);
                 assert_eq!(
                     unsafe {
@@ -249,11 +249,11 @@ fn fallible_buffer_layout_and_window() {
                     },
                     3
                 );
-                assert_eq!(buffer.data.writable_ptr(), address);
-                assert_eq!(buffer.cap, 32);
-                assert_eq!(&buffer.data[..3], b"abc");
+                assert_eq!(buffer.storage().writable_ptr(), address);
+                assert_eq!(buffer.window(), 32);
+                assert_eq!(&buffer.storage()[..3], b"abc");
                 if filled {
-                    assert!(buffer.data[3..].iter().all(|byte| *byte == 0xa5));
+                    assert!(buffer.storage()[3..].iter().all(|byte| *byte == 0xa5));
                 }
                 assert_eq!(
                     buffer_storage::allocation_event_count(),
@@ -265,11 +265,11 @@ fn fallible_buffer_layout_and_window() {
                 }
                 let buffer = unsafe { &*owner.0 };
                 assert_eq!(
-                    buffer.data.writable_ptr().addr() % usize::try_from(alignment).unwrap(),
+                    buffer.storage().writable_ptr().addr() % usize::try_from(alignment).unwrap(),
                     0
                 );
-                assert_eq!(&buffer.data[..3], b"abc");
-                assert!(buffer.data[buffer.len - 80..].iter().all(|byte| *byte == 7));
+                assert_eq!(&buffer.storage()[..3], b"abc");
+                assert!(buffer.storage()[buffer.len() - 80..].iter().all(|byte| *byte == 7));
             });
             assert_eq!(
                 payloads.iter().filter(|event| event.0).count(),

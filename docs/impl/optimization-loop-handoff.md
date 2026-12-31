@@ -20,7 +20,7 @@ gh pr list --state all --head perf/optimization-survey-1
 | --- | --- |
 | Baseline | Small programs beside C and Rust, and real programs: [2026-12-31](468-survey-of-generated-code.md#baseline). The older one of [real programs](456-survey-of-real-programs.md#baseline) |
 | List of candidates | [The second](468-survey-of-generated-code.md#candidates-in-order), 16 of them. [The first](456-survey-of-real-programs.md#candidates-in-order) is done |
-| Trials since the last measurement | 0 |
+| Trials since the last measurement | 1 |
 
 The [order of what counts](#what-counts) changed on 2026-12-31, after plan 467: the speed of the generated
 programs is the purpose now, no longer the time of a build.
@@ -352,6 +352,10 @@ python3 bench/areas/run.py --only 'buffer|loop'
 python3 bench/areas/run.py --only 'buffer|loop' --alignc $ALIGN_BENCH/toolchains/base2/alignc
 ```
 
+That compiler was built in the worktree `$ALIGN_BENCH/base-tree`. Keep it: `alignc` refuses to link once the source of
+the runtime beside which it was built has changed, so a compiler of this tree cannot build a program after the next
+change of the runtime. `ALIGNC=FILE apps.py build VERSION` builds the real programs with another compiler.
+
 The real programs are measured with `apps.py`, as in the [baseline](456-survey-of-real-programs.md#baseline), and
 with `count.py ROUNDS VERSION,VERSION [NAMES]`, which counts instructions and cycles. Workloads `media_*` and `voice_*`
 are the CPU work of align-media and align-voice.
@@ -632,3 +636,4 @@ The times of a row compare with the tree before it, in one session.
 | [465](465-llvm-allocates-with-mimalloc.md) | LLVM takes its memory from the mimalloc of `alignc` | a build 2.3 % fewer instructions, cycles -1.3 % |
 | [466](466-objects-by-what-they-use.md) | The identity of an object holds what the unit uses of other units, not all that they offer | a build after a new public function: align-llm 23 to 50 % shorter, align-pipeline 62 % |
 | [467](467-interfaces-as-far-as-named.md) | A unit is checked against the items of the interfaces which it names, directly or through others | a build after a new public function: align-llm 14 to 88 % shorter, align-pipeline 41 %; after a new public type 58 to 93 % and 85 % |
+| [469](469-puts-in-the-program.md) | `put_*` writes into free room without a call, and a loop which only puts keeps the position in registers | 4,000 puts 8.5 to 11 cycles each to 1.3 to 2.4; align-media up to 72 % fewer cycles, WAV of align-voice 37 % |

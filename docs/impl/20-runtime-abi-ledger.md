@@ -2205,6 +2205,11 @@ uses one typed store and increments `len`; `bool` is zero-extended from LLVM `i1
 canonical `i8` byte before that store. Every other state calls the existing
 `align_rt_array_builder_push` exactly once.
 
+[Plan 469](469-puts-in-the-program.md) adds no export and changes no declaration either. A program consumes the first
+three fields of a `Buffer`: address of the bytes `= 0`, length `= 8`, room `= 16`. It reads all three and writes the
+length alone. `align_codegen_llvm::BUFFER_LAYOUT` and `align_runtime::BUFFER_LAYOUT` are compared by the driver owner
+`the_layout_of_a_handle_matches_the_runtime`.
+
 
 ## Checked decimal text conversion (plan 83)
 

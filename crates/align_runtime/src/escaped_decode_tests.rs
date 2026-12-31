@@ -154,9 +154,9 @@ fn native_publication_preserves_capacity_independence_and_failure_slots() {
                 assert_eq!(status, 0);
                 assert!(!output.0.is_null());
                 let buffer = unsafe { &*output.0 };
-                assert_eq!(buffer.cap, expected.len());
-                assert_eq!(buffer.len, expected.len());
-                assert_eq!(&buffer.data[..buffer.len], expected.as_slice());
+                assert_eq!(buffer.window(), expected.len());
+                assert_eq!(buffer.len(), expected.len());
+                assert_eq!(&buffer.storage()[..buffer.len()], expected.as_slice());
             } else {
                 assert_eq!(status, AL_INVALID);
                 assert!(output.0.is_null());

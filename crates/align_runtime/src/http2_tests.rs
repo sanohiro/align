@@ -618,7 +618,7 @@ impl Streams {
         unsafe {
             crate::align_rt_buffer_bytes(self.1, &mut bytes);
             let buffer = &*self.1;
-            assert_eq!(buffer.len, buffer.data.len());
+            assert_eq!(buffer.len(), buffer.storage().len());
             let status = align_rt_http2_status(self.0);
             let end = align_rt_http2_ended(self.0) == 1;
             if rc != 0 {

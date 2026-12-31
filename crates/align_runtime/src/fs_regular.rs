@@ -495,11 +495,11 @@ mod tests {
             unsafe {
                 assert_eq!(crate::align_rt_io_file_len(file), 5);
                 assert_eq!(crate::align_rt_io_file_pread_into(file, buffer, 0, 8, 2), 3);
-                assert_eq!((*buffer).data.as_slice(), b"llo");
+                assert_eq!((*buffer).storage().as_slice(), b"llo");
                 assert_eq!(crate::align_rt_io_file_pread_into(file, buffer, 0, 8, 5), 0);
-                assert_eq!((*buffer).data.as_slice(), b"llo");
+                assert_eq!((*buffer).storage().as_slice(), b"llo");
                 assert_eq!(crate::align_rt_io_file_pread(file, buffer, 0), 5);
-                assert_eq!((*buffer).data.as_slice(), b"hello");
+                assert_eq!((*buffer).storage().as_slice(), b"hello");
                 assert_eq!(
                     crate::align_rt_io_file_pwrite(file, b"x".as_ptr(), 1, 0),
                     -i64::from(crate::AL_DENIED)
