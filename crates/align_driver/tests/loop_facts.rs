@@ -2213,9 +2213,16 @@ fn main() -> i32 {
         String::from_utf8_lossy(&output.stderr)
     );
     let ir = String::from_utf8_lossy(&output.stdout);
-    // Bitcode holds no names of values, so find the exit by its form: the counter reaches the count.
-    let counted_exit = ir.lines().any(|line| {
-        line.trim().split_once(" = icmp eq i64 ").is_some_and(|(value, _)| ir.contains(&format!("br i1 {value},")))
+    // Bitcode holds no names of values, so find the exit by its form inside the function: a branch
+    // on the equality of two values, the counter and the count. The guard of an empty slice
+    // compares with the constant zero.
+    assert_eq!(ir.matches("\ndefine ").count(), 1, "the partition defines first_nonzero alone:\n{ir}");
+    let body = ir.split_once("\ndefine ").and_then(|(_, text)| text.split("\n}").next()).unwrap_or_default();
+    let counted_exit = body.lines().any(|line| {
+        line.trim().split_once(" = icmp eq i64 ").is_some_and(|(value, operands)| {
+            operands.split(", ").all(|operand| operand.starts_with('%'))
+                && body.contains(&format!("br i1 {value},"))
+        })
     });
     assert!(
         ir.contains("\"dereferenceable\"") && counted_exit,

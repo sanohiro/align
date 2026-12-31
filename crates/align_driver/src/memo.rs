@@ -38,7 +38,7 @@ const KEY_FORMAT_VERSION: u32 = 2;
 /// Default retention budget, in ESTIMATED retained bytes across all four maps
 /// ([`set_budget`] overrides it).
 ///
-/// A one-shot `alignc` run exits long before any bound matters, but an embedder — align-llm today,
+/// A one-shot `alignc` run uses no memo, and an embedder — align-llm today,
 /// a language server later — keeps one process alive across thousands of compilations, so the bound
 /// has to be denominated in memory rather than in entries. Insertion simply stops once the budget is
 /// spent: there is no eviction, which keeps a hit deterministic for the process's whole life and
@@ -71,7 +71,7 @@ static BUDGET_BYTES: AtomicU64 = AtomicU64::new(DEFAULT_BUDGET_BYTES);
 
 /// Whether the memo is active. On by default for the library, whose consumers compile the same input
 /// twice. A process that compiles once turns it off with [`set_enabled`], as `alignc` does: the keys
-/// render every unit's HIR and MIR, and the copies double the peak memory. Tests use the same switch
+/// render every unit's HIR and MIR, and the copies are more than a third of the peak memory. Tests use the same switch
 /// to prove that the memo is unobservable.
 static ENABLED: AtomicBool = AtomicBool::new(true);
 

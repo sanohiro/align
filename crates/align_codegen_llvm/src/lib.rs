@@ -698,13 +698,13 @@ fn build_program_module<'c>(
 
 /// The context of a module that becomes an object or bitcode. Nobody reads the names of its
 /// instructions, blocks and arguments, so LLVM keeps none of them; functions, globals and types
-/// keep theirs. `ALIGN_DUMP_IR` prints a module that fails verification, and wants the names.
+/// keep theirs. This depends on nothing: ThinLTO hashes the bitcode, names included, into the
+/// symbols it promotes, so a switch would have to be part of every cache key. A module that fails
+/// verification numbers its values; `emit-llvm` builds the same module with names.
 fn object_context() -> Context {
     let ctx = Context::create();
-    if std::env::var_os("ALIGN_DUMP_IR").is_none_or(|value| value.is_empty()) {
-        // SAFETY: the context is live and holds no value yet.
-        unsafe { llvm_sys::core::LLVMContextSetDiscardValueNames(ctx.raw(), 1) };
-    }
+    // SAFETY: the context is live and holds no value yet.
+    unsafe { llvm_sys::core::LLVMContextSetDiscardValueNames(ctx.raw(), 1) };
     ctx
 }
 

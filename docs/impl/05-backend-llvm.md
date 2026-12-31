@@ -164,6 +164,8 @@ steps already verify the same module — and simply never prints IR it knows is 
 A verification failure always reports LLVM's message, which names only the offending instruction.
 The **whole module** goes to stderr only under `ALIGN_DUMP_IR`: now that this runs in every profile,
 `apps/db` alone would otherwise spray ~7MB of IR at a release user's terminal and bury that line.
+Modules which become objects hold no names of values (plan 458), so both number them; `emit-llvm` builds
+the same module with names.
 
 Verification was `cfg(debug_assertions)`-only when #765 introduced it, blocked on one pre-existing
 MIR defect the debug gate exposed:

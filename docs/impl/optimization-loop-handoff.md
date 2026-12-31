@@ -566,4 +566,4 @@ The times of a row compare with the tree before it, in one session.
 | [454](454-builder-writes-without-a-frame.md) | The writers of a builder keep no registers | `write_int` 16 to 19 % less, a text of 100 bytes 13 %, short ones the same |
 | [455](455-short-literals-compared-in-place.md) | A text is compared with a literal of up to 16 bytes in place | 9 to 26 % less, another length or a longer literal the same; code of real programs 0.3 to 0.7 % less |
 | [457](457-no-memo-in-one-build.md) | `alignc` keeps no memo unless it watches | Build of align-llm from nothing: instructions -2.2 %, peak memory 544 to 336 MB |
-| [458](458-no-names-of-values.md) | LLVM keeps no names of values for objects and bitcode | The same build: instructions -1.7 %, peak memory 312 to 297 MB, same objects |
+| [458](458-no-names-of-values.md) | LLVM keeps no names of values for objects and bitcode | The same build: instructions -1.6 %, same objects |

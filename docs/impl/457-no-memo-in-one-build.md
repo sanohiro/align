@@ -10,7 +10,7 @@ text to hash it, wrote the MIR again for the key of the object, read the object 
 
 | Process | Memo | Reason |
 | --- | --- | --- |
-| `alignc` with any verb except `db` | off | One compilation. `memo::stats()` at the end showed no hit |
+| `alignc` with any verb except `db` | off | One compilation. `memo::stats()` at the end showed no hit. The retry after a damaged cache entry (`StaleCacheEntry`) is a second one, and compiles all units again |
 | `alignc build --watch` | on | Compiles again in one process |
 | `alignc db ..` | on, as before | Returns before the switch, and was not examined: it needs a database |
 | The library, the REPL, tests | on, as before | Repeated compilations |

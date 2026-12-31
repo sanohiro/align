@@ -559,8 +559,8 @@ load-bearing:
 Lifetime is the process, so there is no invalidation model: nothing a key does not already cover can
 change while the process runs.
 
-**Retention is bounded in bytes, not in entries.** A one-shot `alignc` run exits long before any
-bound matters, but an embedder — align-llm today, a language server later — keeps one process alive
+**Retention is bounded in bytes, not in entries.** A one-shot `alignc` run uses no memo, and
+an embedder — align-llm today, a language server later — keeps one process alive
 across thousands of compilations, so the bound has to be denominated in memory. Objects are charged
 their exact length; the three frontend maps are charged the length of a rendering the store site
 already holds — the HIR's own `Debug` for `program`, the HIR rendering the key already built for
@@ -582,9 +582,10 @@ against the uncached pipeline, and `set_budget` lets them drive the refusal path
 are a `hits` / `misses` pair where a MISS is a LOOKUP that found nothing; a stage the memo declines
 outright (off, located, non-canonical file ids) performs no lookup and is counted in neither.
 
-`alignc` turns the memo off unless it watches ([plan 457](457-no-memo-in-one-build.md)). No verb hits
-it otherwise, while the keys and the retained copies took 2.2 % of the instructions of a build of
-align-llm from nothing and nearly half of its peak memory. `alignc db` keeps the default. The REPL and
+`alignc` turns the memo off unless it watches ([plan 457](457-no-memo-in-one-build.md)). No verb
+hits it otherwise, except in the retry after a damaged cache entry, which now compiles all units again.
+The keys and the retained copies took 2.2 % of the instructions of a build of align-llm from nothing and
+38 % of its peak memory. `alignc db` keeps the default. The REPL and
 `--watch` compile again in one process and keep the memo. The on/off owner comparison holds both forms
 to the same output.
 
