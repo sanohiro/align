@@ -35,6 +35,42 @@ fn marks_by_bytes<const N: usize>(block: &[u8; 16], needles: [u8; N]) -> u64 {
     block.iter().rev().fold(0, |marks, byte| marks << 1 | u64::from(needles.contains(byte)))
 }
 
+/// One bit for each byte of a block of 64 which is `needle`.
+#[inline(always)]
+fn marks_of_64(block: &[u8; 64], needle: u8) -> u64 {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is always there, and the block has the four times sixteen bytes which are loaded.
+    unsafe {
+        use core::arch::aarch64::*;
+        static BITS: u128 = 0x8040_2010_0804_0201_8040_2010_0804_0201;
+        // LLVM would see that no two of these bits meet, and make three instructions of each addition
+        // of pairs. It cannot see what a volatile read gives.
+        let bits = core::ptr::read_volatile((&raw const BITS).cast::<uint8x16_t>());
+        let wanted = vdupq_n_u8(needle);
+        let at = |from: usize| vandq_u8(vceqq_u8(vld1q_u8(block.as_ptr().add(from)), wanted), bits);
+        let sums = vpaddq_u8(vpaddq_u8(at(0), at(16)), vpaddq_u8(at(32), at(48)));
+        vget_lane_u64::<0>(vreinterpret_u64_u8(vpadd_u8(vget_low_u8(sums), vget_high_u8(sums))))
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        // Where it is not NEON, `marks` has one bit for each byte.
+        block.as_chunks::<16>().0.iter().rev().fold(0, |all, part| all << 16 | marks(part, [needle]))
+    }
+}
+
+/// The place of the first `needle`, or -1, in a text which begins with `block`; `rest` gives what is
+/// behind that. One look at 64 bytes and one branch find what is near, as the end of a line is,
+/// wherever it is there. `memchr` decides on the first sixteen bytes and then on each block.
+#[inline(always)]
+pub(super) fn find_near<'a>(block: &[u8; 64], rest: impl FnOnce() -> &'a [u8], needle: u8) -> i64 {
+    #[inline(never)]
+    fn far(rest: &[u8], needle: u8) -> i64 {
+        memchr::memchr(needle, rest).map_or(-1, |at| at as i64 + 64)
+    }
+    let marks = marks_of_64(block, needle);
+    if marks == 0 { far(rest(), needle) } else { i64::from(marks.trailing_zeros()) }
+}
+
 /// The byte of the lowest set bit of [`marks`].
 #[inline(always)]
 pub(super) fn first_mark(marks: u64) -> usize {
@@ -142,6 +178,23 @@ mod tests {
             }
         }
         assert_eq!(marks(&[b'x'; 16], *b",\r\n\""), 0);
+    }
+
+    /// Every place of a block of 64, with every byte before it, and more needles behind it.
+    #[test]
+    fn a_look_at_64_bytes_marks_each_needle() {
+        for needle in [b'\n', 0, 0x7f, 0x80, 0xff] {
+            for before in (0..=255).filter(|&before| before != needle) {
+                assert_eq!(marks_of_64(&[before; 64], needle), 0, "{before} {needle}");
+                for place in 0..64 {
+                    let mut block = [before; 64];
+                    block[place] = needle;
+                    assert_eq!(marks_of_64(&block, needle), 1 << place, "{before} {needle} {place}");
+                    block[place..].fill(needle);
+                    assert_eq!(marks_of_64(&block, needle), u64::MAX << place, "{before} {needle} {place}");
+                }
+            }
+        }
     }
 
     #[test]

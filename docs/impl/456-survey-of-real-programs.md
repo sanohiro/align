@@ -71,7 +71,7 @@ trial the row gets its result, and the order is looked at again.
 | 1 | [No memo in one build of the command line](#1-no-memo-in-one-build-of-the-command-line) | Every build | **Kept**, [plan 457](457-no-memo-in-one-build.md): 2.2 % of all instructions, peak memory 544 to 336 MB | | |
 | 2 | [Trims in place and only where needed](#2-trims-in-place-and-only-where-needed) | 25 % of `--index` | **Kept**, [plan 459](459-trims-in-the-arm-that-reads-them.md): 12.3 % of `--index` | | |
 | 3 | [No names of values in LLVM](#3-no-names-of-values-in-llvm) | Every build | **Kept**, [plan 458](458-no-names-of-values.md): 1.6 % of all instructions, same objects | | |
-| 4 | [One look at 64 bytes in a search for one byte](#4-one-look-at-64-bytes-in-a-search-for-one-byte) | 48 % of `--index` | 10 to 15 % of `--index` | Small to medium, medium | First sketch: ends of lines 14 % less, short texts up to 16 % more |
+| 4 | [One look at 64 bytes in a search for one byte](#4-one-look-at-64-bytes-in-a-search-for-one-byte) | 48 % of `--index` | **Kept**, [plan 460](460-one-look-at-64-bytes.md): 18 to 26 % of `--index` | | |
 | 5 | [The front end along the graph of units](#5-the-front-end-along-the-graph-of-units) | 90 % of the time of a build from nothing | align-llm 25 to 35 % less time, align-pipeline 5 % | Large, medium | Times of each unit in a calculated schedule |
 | 6 | [One answer for one question about a type](#6-one-answer-for-one-question-about-a-type) | About 14 % of the main thread | 5 to 8 % of the front end | Medium, low to medium | Count questions and different questions |
 | 7 | [Facts of headers for each parameter](#7-facts-of-headers-for-each-parameter) | Sampler, tokenizer | Sampler 15 %, tokenizer up to 2 % | Medium, high if wrong | Attributes on all parameters, for the trial |
@@ -79,7 +79,7 @@ trial the row gets its result, and the order is looked at again.
 | 9 | [A build after one changed body](#9-a-build-after-one-changed-body) | 2.0 s, half of it above an unchanged build | Unknown | Unknown | A profile |
 | 10 | [Short arrays of unknown length in the frame](#10-short-arrays-of-unknown-length-in-the-frame) | `malloc` and `free`, 12 to 14 % of tokenizing | 6 to 8 % of tokenizing | Large, ownership | The faster allocator below gave 7 % |
 | 11 | [Allocations of LLVM through mimalloc](#11-allocations-of-llvm-through-mimalloc) | 5.6 % of the code generator | 2 to 3 % of a build | Small, medium on macOS | The feature `override` |
-| 12 | [The block of the last search kept](#12-the-block-of-the-last-search-kept) | 48 % of `--index` | 0 to 20 %, readings disagree | Large, medium | A memo for the thread, for the trial |
+| 12 | [The block of the last search kept](#12-the-block-of-the-last-search-kept) | 26 % of `--index` after plan 460 | 0 to 8 %, readings disagree | Large, medium | A memo for the thread, for the trial |
 | 13 | [Keys of objects without interfaces](#13-keys-of-objects-without-interfaces) | Builds after a changed interface | Unknown | Small, medium | Count units whose key alone changed |
 | 14 | [One verification less](#14-one-verification-less) | Every build | Measured: 1.0 % for two of four, so about 0.5 % | Small, low | done |
 | 15 | [Conditions of scalars without branches](#15-conditions-of-scalars-without-branches) | 23 % of tokenizing | 3 % more to 5 % less | Small, slower elsewhere | `heap_less` rewritten in a copy of the source |

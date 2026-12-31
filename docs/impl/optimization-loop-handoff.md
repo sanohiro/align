@@ -20,7 +20,7 @@ gh pr list --state all --head perf/optimization-survey-1
 | --- | --- |
 | Baseline of real programs | [2026-12-31](456-survey-of-real-programs.md#baseline) |
 | List of candidates | [2026-12-31](456-survey-of-real-programs.md#candidates-in-order), 15 of them |
-| Trials since the last measurement of real programs | 3 |
+| Trials since the last measurement of real programs | 4 |
 
 All plans were kept. [Their results](#results-since-plan-374) are at the end. Each has its
 rule, owner tests, measurements, sources and rejected trials in its own document.
@@ -288,7 +288,7 @@ sources with `consumers.sh` [below](#measure). This once found programs which `m
 
 ## Measure
 
-The programs and scripts of plans 405 to 459 are in
+The programs and scripts of plans 405 to 460 are in
 `.git/align-measurements-405-440/` of the main worktree, with a `README.md`. They are
 not part of the repository, so another clone has to write its own from the tables of
 the plans. They read `env.sh` themselves. They work on the main worktree, or on another
@@ -568,3 +568,4 @@ The times of a row compare with the tree before it, in one session.
 | [457](457-no-memo-in-one-build.md) | `alignc` keeps no memo unless it watches | Build of align-llm from nothing: instructions -2.2 %, peak memory 544 to 336 MB |
 | [458](458-no-names-of-values.md) | LLVM keeps no names of values for objects and bitcode | The same build: instructions -1.6 %, same objects |
 | [459](459-trims-in-the-arm-that-reads-them.md) | `trim` looks at eight bytes in one step, and is done only in the arm that reads it | `--index` of align-llm 12.3 % less |
+| [460](460-one-look-at-64-bytes.md) | A search for one byte looks at the first 64 bytes at once | `--index` of align-llm 18 to 26 % less |

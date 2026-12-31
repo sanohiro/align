@@ -16944,6 +16944,24 @@ fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     }
 }
 
+/// The place of a needle of one byte, or -1, in a text of at least 64 bytes; `None` for all others.
+///
+/// # Safety
+/// Both `ptr`/`len` pairs must describe valid byte ranges for the call.
+#[inline(always)]
+unsafe fn find_near_byte(hptr: *const u8, hlen: i64, nptr: *const u8, nlen: i64) -> Option<i64> {
+    if nlen != 1 || hlen < 64 || hptr.is_null() || nptr.is_null() {
+        return None;
+    }
+    // The next search of a loop over lines waits for this one, so the address goes into the load as
+    // it came: the choice of an empty text in `safe_slice` before it cost such a program a sixth.
+    // SAFETY: the text has at least 64 bytes, and the needle one.
+    let (block, needle) = unsafe { (&*hptr.cast::<[u8; 64]>(), *nptr) };
+    // SAFETY: the same text without them.
+    let rest = || unsafe { safe_slice(hptr.add(64), hlen - 64) };
+    Some(block_search::find_near(block, rest, needle))
+}
+
 #[cfg(target_arch = "aarch64")]
 #[inline(never)]
 fn ranked_search(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -16964,6 +16982,18 @@ fn ranked_search(hay: &[u8], needle: &[u8]) -> Option<usize> {
 /// Both `ptr`/`len` pairs must describe valid byte ranges for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_str_contains(hptr: *const u8, hlen: i64, nptr: *const u8, nlen: i64) -> i32 {
+    if let Some(found) = unsafe { find_near_byte(hptr, hlen, nptr, nlen) } {
+        return i32::from(found >= 0);
+    }
+    unsafe { str_contains(hptr, hlen, nptr, nlen) }
+}
+
+/// [`align_rt_str_contains`] for all else. Apart, so that the entry saves no registers for it.
+///
+/// # Safety
+/// As there.
+#[inline(never)]
+unsafe fn str_contains(hptr: *const u8, hlen: i64, nptr: *const u8, nlen: i64) -> i32 {
     if nlen <= 0 {
         return 1;
     }
@@ -17058,6 +17088,18 @@ fn parse_decimal_i64(bytes: &[u8]) -> Option<i64> {
 /// Both `ptr`/`len` pairs must describe valid byte ranges for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_str_find(hptr: *const u8, hlen: i64, nptr: *const u8, nlen: i64) -> i64 {
+    if let Some(found) = unsafe { find_near_byte(hptr, hlen, nptr, nlen) } {
+        return found;
+    }
+    unsafe { str_find(hptr, hlen, nptr, nlen) }
+}
+
+/// [`align_rt_str_find`] for all else. Apart, so that the entry saves no registers for it.
+///
+/// # Safety
+/// As there.
+#[inline(never)]
+unsafe fn str_find(hptr: *const u8, hlen: i64, nptr: *const u8, nlen: i64) -> i64 {
     if nlen <= 0 {
         return 0;
     }
@@ -40297,6 +40339,47 @@ mod tests {
             }
             assert_eq!(unsafe { predicate(null, 1, bytes.as_ptr(), 1) }, 0);
             assert_eq!(unsafe { predicate(bytes.as_ptr(), 1, null, 1) }, 0);
+        }
+    }
+
+    /// Texts around 64 bytes, where the search of one byte takes another way, in a buffer which holds
+    /// the needle directly before and behind them.
+    #[test]
+    fn a_byte_is_found_at_every_place_of_a_text() {
+        for len in [0usize, 1, 15, 16, 63, 64, 65, 80, 127, 128, 129, 200] {
+            for start in [1usize, 2, 8, 17] {
+                let mut buffer = vec![b'x'; start + len + 1];
+                buffer[start - 1] = b'\n';
+                buffer[start + len] = b'\n';
+                for place in 0..=len {
+                    // The last turn has no needle inside.
+                    let end = start + len;
+                    if place < len {
+                        buffer[start + place] = b'\n';
+                    }
+                    let text = &buffer[start..end];
+                    let expected = text.iter().position(|&byte| byte == b'\n').map_or(-1, |at| at as i64);
+                    assert_eq!(expected, if place < len { place as i64 } else { -1 });
+                    let needle = b'\n';
+                    // SAFETY: both pairs describe the slices.
+                    let (found, contained) = unsafe {
+                        (
+                            align_rt_str_find(text.as_ptr(), len as i64, &needle, 1),
+                            align_rt_str_contains(text.as_ptr(), len as i64, &needle, 1),
+                        )
+                    };
+                    assert_eq!((found, contained), (expected, i32::from(expected >= 0)), "{len} {start} {place}");
+                    if place < len {
+                        buffer[start + place] = b'x';
+                    }
+                }
+            }
+        }
+        // SAFETY: a null text or needle is the empty one.
+        unsafe {
+            assert_eq!(align_rt_str_find(core::ptr::null(), 0, b"\n".as_ptr(), 1), -1);
+            assert_eq!(align_rt_str_contains(core::ptr::null(), 0, b"\n".as_ptr(), 1), 0);
+            assert_eq!(align_rt_str_find([b'x'; 64].as_ptr(), 64, core::ptr::null(), 0), 0);
         }
     }
 
