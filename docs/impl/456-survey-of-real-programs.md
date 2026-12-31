@@ -60,6 +60,7 @@ Measured again after every five trials.
 | Date | Plans | `c455` and the new version in turn |
 | --- | --- | --- |
 | 2026-12-31 | 457 to 461 | `--index` 4,650 to 3,017 ms (-35 %). Tokenizing, text of tokens, sampler and selection of tests within 2 %. The server within 3 %, its spread. align-llm from nothing 11.4 to 8.7 s (-23 %), with 661 to 576 MB; align-pipeline 4.1 to 3.6 s (-12 %), with 439 to 376 MB, both without the link, which the older compiler refuses once the source of the runtime has changed |
+| 2026-12-31 | 457 to 465 | `--index` 4,510 to 2,953 ms (-35 %). Sampler 16.0 to 14.7 ms (-10 %). Tokenizing -3 % (instructions -5 %). Text of tokens +0.7 % of time, -3.3 % of instructions. Small commands and the server within 3 %, their spread. align-llm from nothing 12.0 to 8.8 s (-27 %), with 669 to 580 MB; align-pipeline 4.4 to 3.6 s (-17 %), with 446 to 372 MB, both without the link. Of this, plans 462 to 465 gave 1 % and 8 % |
 
 ## Candidates in order
 
