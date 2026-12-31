@@ -152,7 +152,9 @@ The correction is deliberately split by local legality:
 2. Field projection/predicates and builtin `sum`/`count`/`min`/`max` are locally safe for the loaded
    source element, so they keep the identity-select mask path and its vector shape.
 3. Future widening requires a stronger `CanExecuteOnInactiveLane` proof; it must not mechanically
-   map the broad Pure effect bit to LLVM `speculatable`.
+   map the broad Pure effect bit to LLVM `speculatable`. `align_mir::early_exit::callables` is that proof since
+   [plan 473](473-any-and-all-stop-early.md#rule): a value for every input, no effect, no owned value, an end. With it
+   `any` and `all`, and since [plan 477](477-where-before-other-stages.md) every reduction, take the mask path.
 
 Regression gate:
 

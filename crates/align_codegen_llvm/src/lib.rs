@@ -15207,7 +15207,14 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     let c = self.operand(cond)?.into_int_value();
                     let av = self.operand(a)?;
                     let bv = self.operand(b)?;
-                    self.builder.build_select(c, av, bv, "sel").map_err(|e| self.err(e))?
+                    let chosen = self.builder.build_select(c, av, bv, "sel").map_err(|e| self.err(e))?;
+                    // The seed of a minimum or maximum: LLVM would choose behind the operation instead, and knows no
+                    // reduction in that. It keeps the form by itself only for integers.
+                    if matches!(b, Operand::Const(Const::Float(seed, _)) if seed.0.is_infinite()) {
+                        freeze_basic_value(self.builder, chosen, "kept")?
+                    } else {
+                        chosen
+                    }
                 }
             }
             Rvalue::Field(slot, path) => {

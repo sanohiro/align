@@ -851,6 +851,35 @@ fn a_list_of_characters_is_computed_where_a_pipeline_calls_it() {
     }
 }
 
+/// The largest and smallest of what a `where` keeps. LLVM knows no reduction if a branch or a choice stands behind
+/// the operation, which it makes by itself out of a choice before `llvm.maximum`.
+const LARGEST_KEPT: &str = r#"
+Item { id: i64, score: f64, on: bool }
+fn plain(xs: slice<f64>, k: f64) -> f64 = xs.where(fn x { x < k }).max()
+fn small(xs: slice<f32>) -> f32 = xs.where(fn x { !x.is_nan() }).min()
+fn mapped(xs: slice<f64>, k: f64) -> f64 = xs.where(fn x { x < k }).map(fn x { x * 3.0 }).max()
+fn integers(xs: slice<i32>, k: i32) -> i32 = xs.where(fn x { x < k }).map(fn x { x * 3 }).max()
+fn twice(xs: slice<i64>, k: i64) -> i64 = xs.where(fn x { x < k }).where(fn x { x % 2 == 0 }).min()
+fn ranges(xs: slice<f64>) -> f64 = xs.where(fn x { x > 1.0 && x < 2.0 || x > 4.0 && x < 5.0 }).map(fn x { x + 1.0 }).min()
+fn column(rows: soa<Item>) -> f64 = rows.score.where(fn x { x > 0.0 }).max()
+"#;
+
+#[test]
+fn the_largest_of_what_is_kept_has_vectors() {
+    let roots = ["plain", "small", "mapped", "integers", "twice", "ranges", "column"];
+    let ir = if x86_backend() {
+        opt_ir_rooted("largest-kept", LARGEST_KEPT, V2, &roots)
+    } else if aarch64_backend() {
+        emit_llvm_optimized(LARGEST_KEPT, &roots)
+    } else {
+        return;
+    };
+    for root in roots {
+        let body = fn_body(&ir, root);
+        assert!(body.contains("vector.body"), "{root} is not vectorized:\n{body}");
+    }
+}
+
 /// Loops which take several bytes or elements at a time. A step past the end cannot wrap, because
 /// a view is shorter than `2^62` (plan 472), so the check of the loop covers those in its body.
 const WIDE_STEPS: &str = r#"

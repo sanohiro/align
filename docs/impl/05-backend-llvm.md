@@ -541,7 +541,8 @@ a scalable ISA is handled by predicated scalable codegen instead, which is why M
 > every stage after `where` on rejected elements. Pure does not imply total/non-trapping, so
 > `where(false).map(divide_by_zero).sum()` aborted. Identity `select` now stays branchless only for
 > field operations plus builtin `sum`/`count`/`min`/`max`; every general post-`where` callable is
-> guarded and never executes on a rejected element.
+> guarded and never executes on a rejected element, unless it is proved that nobody can tell
+> ([plan 473](473-any-and-all-stop-early.md#rule), [plan 477](477-where-before-other-stages.md)).
 > See [`12-pipeline-closure-memory-io-simd-audit.md` §3.1](12-pipeline-closure-memory-io-simd-audit.md#31-fixed-2026-07-13--where-guards-later-callables-and-callable-reducers).
 > `maskN<T>` remains the explicit hand-written value mask, and `dot` has no masked pipeline form.
 
@@ -550,7 +551,8 @@ a scalable ISA is handled by predicated scalable codegen instead, which is why M
 > `sum`/`count` → `0`) makes *every* reduction **predication-ready**: a masked-out lane contributes the
 > identity and cannot change the result. Generic `reduce` is the one exception — its user-supplied
 > function has no known identity (`init` is the starting accumulator, not an identity), so its
-> computation is guarded. `any`/`all` predicates are likewise guarded. That distinction is what
+> computation is guarded, or the old accumulator is selected where nobody can tell the difference.
+> `any`/`all` predicates are likewise guarded. That distinction is what
 > makes the form semantics-correct and still predication-ready for scalable tails (`04 §4`).
 
 ---

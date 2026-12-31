@@ -89,7 +89,7 @@ favor. "Measured" is a ceiling of 2026-12-31. After each trial the row gets its 
 | 6 | [Records into an `array_builder`](#6-records-into-an-array_builder) | 3.7 | **Done, [plan 470](470-pushes-in-the-program.md), with texts, conditional pushes and arenas:** 0.7 to 1.0; machine code of align-llm +0.8 % | | |
 | 7 | [`write_char` in the program](#7-write_char-in-the-program) | 5.0 | 3 times faster | Small, after 1 | text writers |
 | 8 | [`load` and `store` of vectors without a check](#8-load-and-store-of-vectors-without-a-check) | 1.5 to 2.4 | As intrinsics in C | Small after 2 | |
-| 9 | [Records and columns through `where`](#9-records-and-columns-through-where) | 1.9 to 2.9 | As C | Medium | |
+| 9 | [Records and columns through `where`](#9-records-and-columns-through-where) | 1.9 to 2.9 | **Reductions done, [plan 477](477-where-before-other-stages.md):** two `where` over a `soa` 2.6 to 0.9 cycles; `max` and `min` behind a `where` 4 to 0.2 and 0.4, a tenth of C. `to_array` is left | Medium | |
 | 10 | [Short texts](#10-short-texts) | `contains` 2.1, `trim` 1.6, `<` 1.3, `starts_with` 1.3 | As Rust | Medium | `trim` is 25 % of `--index` before plan 459 |
 | 11 | [`par_map` by the cost of its body](#11-par_map-by-the-cost-of-its-body) | One thread for 0.27 ms of work | Three to four times faster from about 50 µs on | Medium | |
 | 12 | [`noalias` and `captures(none)` on `borrow mut`](#12-noalias-and-capturesnone-on-borrow-mut) | Measured: guides 9 % cycles, 31 % instructions; tokenizing 1.4 % | The same | Small, but memory safety | align-media, align-llm |

@@ -326,6 +326,88 @@ fn main() -> i32 {
     assert_eq!(result.status.code(), Some(0), "{}", String::from_utf8_lossy(&result.stdout));
 }
 
+/// A `map`, a second `where` and a `reduce` behind a `where` are computed for rejected elements too. What they
+/// give there, NaN and infinity among it, changes nothing, for every length up to 70 and each kept element.
+#[test]
+fn what_is_computed_for_a_rejected_element_is_left_out() {
+    if !backend_available() {
+        return;
+    }
+    let source = r#"P { id: i64, score: f64, on: bool }
+fn check(xs: slice<f64>, ns: slice<i32>, borrow ps: array<P>, most: f64, k: i32) -> i64 {
+  mut large := 0.0
+  mut small := 1000000.0
+  mut sum := 0.0
+  mut count := 0
+  mut whole: i32 := 0
+  mut mixed: i32 := 0
+  mut i := 0
+  loop {
+    if i == xs.len() { break }
+    x := xs[i]
+    if x >= 0.0 {
+      r := x.sqrt()
+      if r < most {
+        large = large.max(1.0 / (r + 1.0))
+        small = small.min(r)
+        sum = sum + 1.0 / (x + 1.0)
+        count = count + 1
+      }
+    }
+    if ns[i] > k {
+      whole = whole + ns[i] * 3
+      mixed = mixed ^ ns[i]
+    }
+    i = i + 1
+  }
+  mut bad := 0
+  if xs.where(fn x { x >= 0.0 }).map(fn x { x.sqrt() }).where(fn r { r < most }).count() != count { bad = bad + 1 }
+  if count > 0 {
+    if xs.where(fn x { x >= 0.0 }).map(fn x { x.sqrt() }).where(fn r { r < most }).map(fn r { 1.0 / (r + 1.0) }).max() != large { bad = bad + 2 }
+    if xs.where(fn x { x >= 0.0 }).map(fn x { x.sqrt() }).where(fn r { r < most }).min() != small { bad = bad + 4 }
+    if ps.where(.on).where(fn p { p.score.sqrt() < most }).map(fn p { p.score.sqrt() }).min() != small { bad = bad + 8 }
+  }
+  if xs.where(fn x { x >= 0.0 }).where(fn x { x.sqrt() < most }).map(fn x { 1.0 / (x + 1.0) }).sum() != sum { bad = bad + 16 }
+  if ns.where(fn n { n > k }).map(fn n { n * 3 }).sum() != whole { bad = bad + 32 }
+  if ns.where(fn n { n > k }).reduce(0 as i32, fn a, n { a + n * 3 }) != whole { bad = bad + 64 }
+  if ns.where(fn n { n > k }).reduce(0 as i32, fn a, n { n ^ a }) != mixed { bad = bad + 128 }
+  if ps.where(.on).where(fn p { p.score.sqrt() < most }).reduce(0, fn a, p { a + p.id }) != ps.where(fn p { p.on && p.score.sqrt() < most }).map(fn p { p.id }).sum() { bad = bad + 256 }
+  return bad
+}
+fn main() -> i32 {
+  mut n := 0
+  mut bad := 0
+  loop {
+    if n > 70 { break }
+    mut at := -1
+    loop {
+      if at >= n { break }
+      mut b: array_builder<i64> := array_builder(n)
+      mut i := 0
+      loop {
+        if i == n { break }
+        b.push(if at < 0 { i * 7 % 11 - 5 } else { if i == at { i } else { -1 - i } })
+        i = i + 1
+      }
+      ids := b.build()
+      xs := ids.map(fn x { x as f64 }).to_array()
+      ns := ids.map(fn x { x as i32 }).to_array()
+      ps := ids.map(fn x { P { id: x, score: x as f64, on: x >= 0 } }).to_array()
+      c := check(xs, ns, ps, 7.5, -1)
+      if c != 0 { print(template "n {n} at {at}: {c}") }
+      if c != 0 { bad = bad + 1 }
+      if at < 0 && n > 0 && xs.where(fn x { x > 100.0 }).max() > -1000000.0 { bad = bad + 1 }
+      at = at + 1
+    }
+    n = n + 1
+  }
+  return if bad == 0 { 0 } else { 1 }
+}
+"#;
+    let result = build_and_run("rejected-left-out", source);
+    assert_eq!(result.status.code(), Some(0), "{}{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+}
+
 /// Whole records of columns and arrays inside of records reach a callable like those of an array.
 #[test]
 fn every_source_hands_its_elements_to_a_reduction() {

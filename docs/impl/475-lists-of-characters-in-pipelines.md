@@ -24,7 +24,8 @@ loop can have vectors only with the second, and a loop which has none is faster 
   `count`, `sum`, `min`, `max`, `any` and `all`, and before a `reduce` whose callable is one `+`, `&`, `|`, `^` or a product
   of up to 32 bits of the accumulator and something else. Behind it `to_array` needs to know where the next element goes.
 - **What is behind such a `where` is computed for every element** and a `select` leaves out the rejected ones, if that takes
-  no more than the limit below. A branch on several comparisons of one value would be a `switch` again.
+  no more than the limit below. A branch on several comparisons of one value would be a `switch` again. Since
+  [plan 477](477-where-before-other-stages.md) this holds for every predicate.
 - **Everybody else calls the form with branches:** a loop, an `if`, `scan`, `partition`, the key and the comparator of a
   sort, a function value with captures or without, another unit. If both are wanted, the function exists twice, the second one
   as `name$$computed` and only inside of the unit. `name$computed` is the function `computed` of a module `name`.
@@ -89,10 +90,9 @@ After the second review, 100,000 random elements, nanoseconds for one (3.2 cycle
 | `where(x > 250.0 && …)` with two, three, five divisions of `f64`, never true | 0.32 | 0.48; 0.66; 0.97 | 0.48; 0.66; 0.32 |
 | `x > 50.0 &&` the same, true for a half | 4.2; 4.3; 4.7 | 0.48; 0.64; 0.97 | 0.48; 0.64; 4.7 |
 | `map(x.floor()).any(three values)`, no hit | 0.40 | 0.40 | **0.60** |
-| `where`, three ranges of `f64`, `map(x * 3.0).max()` | 0.77 | **1.94** | **1.94** |
+| `where`, three ranges of `f64`, `map(x * 3.0).max()` | 0.77 | **1.94** | 0.57 |
 
-The `any` pays for the test behind each block. The maximum is a loss of the vectors which every `where` before `min` and `max`
-of floats has; see "Left".
+The `any` pays for the test behind each block. The last row is with plan 477.
 
 The machine code of align-llm, align-media, align-voice and align-pipeline is the same to the byte: their pipelines have no
 such predicate. A build of align-llm does the same work, 269.4 G instructions (269.7 before). Not measured: x86-64 and Linux.
@@ -130,9 +130,7 @@ the same results in both forms and in C.
 - `count` over bytes takes 0.5 to 0.9 cycles, because every lane is widened to 64 bits at once. Sums of one byte in blocks
   of 255 would take less than 0.1. The same holds for `sum` of `i8` and `u8` into a wide type.
 - A predicate of another module which is not inlined has only the form with branches.
-- **`where` before `min` and `max` of floats has no vectors,** 1.25 instead of 0.15 ns for `f64`, in every form. LLVM moves the
-  choice behind the maximum and does not know that as a reduction: a candidate of the [survey](468-survey-of-generated-code.md).
-- A division of `i64` by a literal keeps the branches: 1.7 ns, computed 0.6 without vectors.
+- A division of `i64` by a literal which is no power of two keeps the branches: 1.7 ns, computed 0.6 without vectors.
 - `emit-obj --export` of a function which a pipeline calls exports the computed form.
 - `where` before `to_array` has branches. Without vectors it could still write every element and move on only for those
   which are kept: a candidate of the [survey](468-survey-of-generated-code.md).

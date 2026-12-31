@@ -58,17 +58,22 @@ pub(super) fn is_straight(callables: &Callables, stages: &[hir::Stage], terminal
 }
 
 /// Whether the callables behind a `where` are called for rejected elements too, whose results are then left out.
-/// LLVM makes a `switch` out of a branch on several comparisons of one value, and gives such a loop no vectors.
+/// With a branch instead, LLVM knows no minimum or maximum, adds floats up one after another behind it, and makes a
+/// `switch` out of several comparisons of one value. None of these loops gets vectors.
 pub(super) fn is_masked(callables: &Callables, stages: &[hir::Stage]) -> bool {
-    let (mut chooses, mut skipped) = (false, 0);
+    let (mut rejects, mut skipped) = (false, 0);
     for stage in stages {
-        if let hir::StageKind::Map { func, .. } | hir::StageKind::Where { func, .. } = &stage.kind {
-            let Some(callable) = callables.get(func) else { return false };
-            skipped += if chooses { callable.work } else { 0 };
-            chooses |= callable.chooses && matches!(stage.kind, hir::StageKind::Where { .. });
+        match &stage.kind {
+            hir::StageKind::Map { func, .. } | hir::StageKind::Where { func, .. } => {
+                let Some(callable) = callables.get(func) else { return false };
+                skipped += if rejects { callable.work } else { 0 };
+                rejects |= matches!(stage.kind, hir::StageKind::Where { .. });
+            }
+            hir::StageKind::WhereField { .. } => rejects = true,
+            _ => {}
         }
     }
-    chooses && skipped <= SKIPPED
+    rejects && skipped <= SKIPPED
 }
 
 /// Who wants which form. A function which is not mentioned here has only the one with branches, which is right

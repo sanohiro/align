@@ -120,13 +120,14 @@ fn check<'a>(f: &'a hir::Fn, bodies: &align_hash::HashMap<&'a str, &'a hir::Fn>)
                 if divides && !matches!(rhs.kind, E::Int(n) if n > 0) {
                     return None;
                 }
+                let shifts = divides && matches!(rhs.kind, E::Int(n) if n & (n - 1) == 0);
                 // Texts are rarely equal in length, so `==` costs less than a branch for each. The order of
                 // two texts is a call.
                 callable.stop = callable.stop.max(match (lhs.ty, op) {
                     (Ty::Str, BinOp::Eq | BinOp::Ne) => Stop::Blocks,
                     (Ty::Str, _) => Stop::Elements,
-                    // Vectors divide by a literal with a product of twice the width.
-                    (Ty::Int(IntTy { bits: 64, .. }), _) if divides => Stop::Blocks,
+                    // Vectors divide by a literal with a shift, or with a product of twice the width.
+                    (Ty::Int(IntTy { bits: 64, .. }), _) if divides && !shifts => Stop::Blocks,
                     (Ty::Float(_), BinOp::Rem) => Stop::Elements,
                     _ => Stop::Vectors,
                 });
@@ -134,8 +135,8 @@ fn check<'a>(f: &'a hir::Fn, bodies: &align_hash::HashMap<&'a str, &'a hir::Fn>)
                 callable.chooses |= chooses;
                 works(bytes(lhs.ty) * match (lhs.ty, op) {
                     _ if chooses => 0,
-                                        // No common processor has vectors which multiply 64 bits.
-                    (Ty::Int(IntTy { bits: 64, .. }), BinOp::Mul) | (_, BinOp::Div | BinOp::Rem) => 4,
+                    // No common processor has vectors which multiply 64 bits.
+                    (Ty::Int(IntTy { bits: 64, .. }), BinOp::Mul) | (_, BinOp::Div | BinOp::Rem) if !shifts => 4,
                     _ => 1,
                 });
                 pending.extend([(Part::Expr(lhs), skipped), (Part::Expr(rhs), skipped || chooses)]);
@@ -245,6 +246,7 @@ mod tests {
     fn only_calls_which_nobody_can_miss_are_left_out() {
         let cases = [
             ("fn f(x: i64) -> bool = x > 3 && x % 7 != 1", Some(Stop::Blocks)),
+            ("fn f(x: i64) -> bool = x % 2 == 0 && x / 1024 != 1", Some(Stop::Vectors)),
             ("fn f(x: f64) -> bool = (x / 0.0).abs() >= 2.5 || !(x == x)", Some(Stop::Vectors)),
             ("fn f(x: u8) -> bool = (x as i64 + 1).saturating_add(5).min(9) == 7", Some(Stop::Vectors)),
             ("fn f(x: char) -> bool = x == 'a'", Some(Stop::Vectors)),
