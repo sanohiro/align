@@ -20,6 +20,26 @@ fn main() -> i32 {
 }
 "#;
 
+const UNKNOWN_EFFECT_CALLBACK_MAIN: &str = r#"module main
+import pkg.db
+import pkg.db.sqlite
+
+Holder { callback: fn(i64) -> i64 }
+
+fn inc(value: i64) -> i64 = value + 1
+fn apply(holder: Holder, value: i64) -> i64 = holder.callback(value)
+
+fn unknown(args: pkg.db.sqlite.function_args) -> Result<pkg.db.value, str> {
+  g := apply
+  return Ok(pkg.db.value.I64(g(Holder { callback: inc }, 1)))
+}
+
+fn main() -> i32 {
+  descriptor := pkg.db.sqlite.function(unknown)
+  return 0
+}
+"#;
+
 const PARALLEL_CALLBACK_MAIN: &str = r#"module main
 import pkg.db
 import pkg.db.sqlite
@@ -790,6 +810,23 @@ fn sqlite_callback_public_producer_accepts_only_one_exact_static_target() {
         "pkg-db-callback-private-access",
         &Layout::new().main(INTERNAL_DESCRIPTOR_ACCESS_MAIN),
     );
+}
+
+#[test]
+fn a_sqlite_callback_of_unknown_effect_is_rejected() {
+    let checked = common::diff_check_multi(
+        "pkg-db-callback-unknown-effect",
+        &Layout::new().main(UNKNOWN_EFFECT_CALLBACK_MAIN).files(),
+        "main.align",
+    );
+    for diagnostics in [&checked.whole_diags, &checked.per_unit_diags] {
+        assert_eq!(
+            diagnostics.matches("SQLite callback effect could not be proved Pure or Impure").count(),
+            1,
+            "{diagnostics}"
+        );
+        assert_eq!(diagnostics.matches("error:").count(), 1, "{diagnostics}");
+    }
 }
 
 #[test]

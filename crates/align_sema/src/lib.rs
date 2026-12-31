@@ -15183,7 +15183,9 @@ fn check_parallelism_impl(
     // callback-dispatching library (a middleware chain, a streaming pump) is built from. Keep the
     // conservative rejection the moment one `par_map` appears anywhere: an erased target may then
     // be the internal function that par_maps the laundered callback. Which sites there are does
-    // not depend on the solve, so without one the solves below have nothing to report.
+    // not depend on the solve, so without one the solves below have nothing to report. Nor do
+    // they leave a trace which a replay could miss: boundaries belong to one solve, locals begin
+    // each anew, and an open root adds only Unknown to cells which begin as Unknown.
     if closed.parmaps.is_empty() {
         return;
     }
