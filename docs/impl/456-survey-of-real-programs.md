@@ -77,7 +77,7 @@ trial the row gets its result, and the order is looked at again.
 | 6 | [One answer for one question about a type](#6-one-answer-for-one-question-about-a-type) | About 14 % of the main thread | **Kept**, [plan 462](462-ask-about-effects-and-types-once.md): 9 and 14 % fewer instructions of the front end | | |
 | 7 | [Facts of headers for each parameter](#7-facts-of-headers-for-each-parameter) | Sampler, tokenizer | **Kept**, [plan 463](463-noalias-on-shared-borrows.md): sampler 15 % fewer instructions, tokenizer nothing | | |
 | 8 | [Traps cost the inliner nothing](#8-traps-cost-the-inliner-nothing) | 13 % of tokenizing | **Kept**, [plan 464](464-traps-cost-the-inliner-nothing.md): tokenizing 5 % fewer instructions, text of tokens 3 % | | |
-| 9 | [A build after one changed body](#9-a-build-after-one-changed-body) | 2.0 s, half of it above an unchanged build | Unknown | Unknown | A profile |
+| 9 | [A build after one changed body](#9-a-build-after-one-changed-body) | 2.0 s, half of it above an unchanged build | **Not built**: 7 % at most, and only with an answer of the owner about the replay | | |
 | 10 | [Short arrays of unknown length in the frame](#10-short-arrays-of-unknown-length-in-the-frame) | `malloc` and `free`, 12 to 14 % of tokenizing | 6 to 8 % of tokenizing | Large, ownership | The faster allocator below gave 7 % |
 | 11 | [Allocations of LLVM through mimalloc](#11-allocations-of-llvm-through-mimalloc) | 5.6 % of the code generator | 2 to 3 % of a build | Small, medium on macOS | The feature `override` |
 | 12 | [The block of the last search kept](#12-the-block-of-the-last-search-kept) | 26 % of `--index` after plan 460 | 0 to 8 %, readings disagree | Large, medium | A memo for the thread, for the trial |
@@ -158,7 +158,23 @@ With zero, `heap_swap` and `scalar_code` go into their callers for 0.5 % more co
 
 ### 9. A build after one changed body
 
-The baseline has no profile of it. Take one first, and read a source for what it shows.
+Taken after plan 464. `tokenizer_qwen2.align` of align-llm changes, the compiler alone takes 1.16 s, and 0.31 s if
+nothing changed:
+
+| Part | Time |
+| --- | ---: |
+| LLVM: passes 266, machine code 218, the rest 50 | 534 ms |
+| Check and lowering of the unit, of which the replay is 84 | 136 ms |
+| Link | 109 ms |
+| Everything else | 40 ms |
+
+All of it runs one after the other. Two ways were calculated and not built:
+
+- The replay on a thread of its own. An object could begin 84 ms earlier (7 %) if LLVM takes MIR whose HIR is not yet
+  confirmed. That is a part of the question to the owner about the replay at the MIR boundary. A build from nothing gains
+  nothing for align-llm: after plan 461 its front end is no longer the longest way, all cores are busy until the end.
+- Machine code of one unit on two threads. Splitting the optimized module costs a copy for each part, so of 218 ms about
+  80 are gained (7 %), and the objects are others than today.
 
 ### 10. Short arrays of unknown length in the frame
 

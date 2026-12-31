@@ -20,7 +20,7 @@ gh pr list --state all --head perf/optimization-survey-1
 | --- | --- |
 | Baseline of real programs | [2026-12-31](456-survey-of-real-programs.md#baseline) |
 | List of candidates | [2026-12-31](456-survey-of-real-programs.md#candidates-in-order), 15 of them |
-| Trials since the last measurement of real programs | 3 |
+| Trials since the last measurement of real programs | 4 |
 
 All plans were kept. [Their results](#results-since-plan-374) are at the end. Each has its
 rule, owner tests, measurements, sources and rejected trials in its own document.
