@@ -1,7 +1,7 @@
 //! Plan 290. Cache logical warning locations only. File ids belong to one walk.
 
 use align_hash::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use align_diag::{Diagnostic, Diagnostics, Severity};
 use align_interface::{Hash128, InterfaceSummary};
@@ -30,7 +30,7 @@ pub(super) struct Interface {
     pub source: String,
     digest: OnceLock<Hash128>,
     fid: Option<FileId>,
-    pub ast: Option<align_ast::File>,
+    pub ast: Option<Arc<align_ast::File>>,
 }
 
 impl Interface {
@@ -51,7 +51,7 @@ impl Interface {
         self.ast.get_or_insert_with(|| {
             let mut sink = Diagnostics::new();
             let tokens = align_lexer::tokenize(fid, &self.source, &mut sink);
-            align_parser::parse_file(tokens, &mut sink)
+            Arc::new(align_parser::parse_file(tokens, &mut sink))
         });
     }
 

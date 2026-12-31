@@ -211,7 +211,7 @@ fn main() -> ExitCode {
     // Pull the boolean `--thin-lto` flag: opt-in cross-unit optimization. Its prelink and backend
     // phases are cached and parallel; release/fast only; composable with `--rt-lto`.
     let (thin_lto, args) = parse_thin_lto(&args);
-    // Pull `--cache-stats` (S3b, build/run/size only) and the `-j`/`--jobs` codegen-parallelism flag.
+    // Pull `--cache-stats` (S3b, build/run/size only) and the `-j`/`--jobs` parallelism flag.
     let (cache_stats, args) = parse_cache_stats(&args);
     let (jobs_flag, args) = match parse_jobs(&args) {
         Ok(v) => v,
@@ -436,7 +436,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    // Resolve the codegen worker count once (build verbs only); a bad `ALIGNC_JOBS` fails here.
+    // Resolve the worker count once (build verbs only); a bad `ALIGNC_JOBS` fails here.
     let jobs = if build_verb {
         match resolve_jobs(jobs_flag) {
             Ok(j) => j,
@@ -966,7 +966,7 @@ fn parse_cache_stats(args: &[String]) -> (bool, Vec<String>) {
     (stats, rest)
 }
 
-/// Pull the `-j <N>` / `-j<N>` / `--jobs <N>` codegen-parallelism flag (M15 S3b). Returns the explicit
+/// Pull the `-j <N>` / `-j<N>` / `--jobs <N>` parallelism flag (M15 S3b). Returns the explicit
 /// job count (if any) and the remaining args. A missing value or a non-`usize`/zero value is a hard
 /// error (never a silent fallback). The flag wins over `ALIGNC_JOBS`; the default (neither set) is
 /// [`std::thread::available_parallelism`].
@@ -1000,7 +1000,7 @@ fn parse_jobs(args: &[String]) -> Result<(Option<usize>, Vec<String>), String> {
     Ok((jobs, rest))
 }
 
-/// Resolve the codegen worker count: the `-j`/`--jobs` flag wins, else `ALIGNC_JOBS`, else
+/// Resolve the worker count: the `-j`/`--jobs` flag wins, else `ALIGNC_JOBS`, else
 /// [`std::thread::available_parallelism`] (1 if that is unavailable). A malformed `ALIGNC_JOBS` is a
 /// hard error (surfaced by the caller) — never a silent fallback.
 fn resolve_jobs(flag: Option<usize>) -> Result<usize, String> {
@@ -1811,7 +1811,7 @@ fn usage() {
          --cache-stats (build/run/size/test) print a codegen-cache hit/miss report\n  \
          --watch       (build only) rebuild on compiler-observed file changes; other toolchain/library\n  \
                        changes need another observed change or restart\n  \
-         -j, --jobs N  (build/run/size/test) codegen worker threads (default: available parallelism;\n  \
+         -j, --jobs N  (build/run/size/test) worker threads (default: available parallelism;\n  \
                        overrides ALIGNC_JOBS)\n  \
          --timeout-ns N       (test only) per-row launch/run/cleanup deadline; default 60000000000\n  \
          --max-output-bytes N (test only) independent stdout/stderr bound; default 1048576\n  \

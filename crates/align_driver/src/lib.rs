@@ -31,6 +31,7 @@ pub mod db_migrate;
 pub mod db_migrate_native;
 mod db_postgres_status;
 pub mod explain;
+mod front_end;
 mod frontend_diagnostics;
 pub mod memo;
 mod query_meta_codegen;
@@ -3065,6 +3066,65 @@ type ReadyUnitHook<'a> = dyn FnMut(
     &mut PendingPerUnitArtifact,
 ) + 'a;
 
+/// What the main thread knows of a unit before its check.
+#[derive(Default)]
+struct PreparedUnit {
+    diags: Diagnostics,
+    hset: Vec<(String, align_interface::Hash128)>,
+    all_deps_rendered: bool,
+    memo_keyed: Option<(Hash128, u64)>,
+}
+
+enum UnitStep {
+    Waiting,
+    Checking(PreparedUnit),
+    Checked(PreparedUnit, Box<front_end::CheckedUnit>),
+    /// Taken from the cache or the memo.
+    Ready(PreparedUnit, Box<PendingPerUnitArtifact>),
+}
+
+/// Which units can be prepared. An import counts for the indirect ones behind it, because it cannot
+/// be settled before they are.
+struct UnitGraph {
+    /// Units by their place in the walk, all of whose imports are settled.
+    ready: std::collections::BTreeSet<usize>,
+    waits_for: Vec<usize>,
+    importers: Vec<Vec<usize>>,
+}
+
+impl UnitGraph {
+    fn new(order: &[String], direct: &align_hash::HashMap<String, Vec<String>>) -> UnitGraph {
+        let places: align_hash::HashMap<&str, usize> =
+            order.iter().enumerate().map(|(place, unit)| (unit.as_str(), place)).collect();
+        let mut graph = UnitGraph {
+            ready: Default::default(),
+            waits_for: vec![0; order.len()],
+            importers: vec![Vec::new(); order.len()],
+        };
+        for (place, unit) in order.iter().enumerate() {
+            let imports: std::collections::BTreeSet<usize> =
+                direct.get(unit).into_iter().flatten().filter_map(|import| places.get(import.as_str()).copied()).collect();
+            graph.waits_for[place] = imports.len();
+            for import in &imports {
+                graph.importers[*import].push(place);
+            }
+            if imports.is_empty() {
+                graph.ready.insert(place);
+            }
+        }
+        graph
+    }
+
+    fn settle(&mut self, unit: usize) {
+        for importer in std::mem::take(&mut self.importers[unit]) {
+            self.waits_for[importer] -= 1;
+            if self.waits_for[importer] == 0 {
+                self.ready.insert(importer);
+            }
+        }
+    }
+}
+
 fn store_ready_unit(
     mirs: &mut align_hash::HashMap<String, PendingPerUnitArtifact>,
     ready_index: &mut usize,
@@ -3157,6 +3217,7 @@ fn walk_per_unit_at(
         None,
         entry_access_path,
         false,
+        None,
     );
     walk.into_per_unit()
 }
@@ -3178,6 +3239,7 @@ fn walk_inner(
     mut on_ready: Option<&mut ReadyUnitHook<'_>>,
     entry_access_path: Option<&std::path::Path>,
     test_mode: bool,
+    slots: Option<&front_end::Slots>,
 ) -> PackageWalk {
     use align_hash::HashMap;
     let mut diags = Diagnostics::new();
@@ -3258,17 +3320,329 @@ fn walk_inner(
     let mut replayed_diagnostics: HashMap<String, Vec<unit_cache::CachedDiagnostic>> = HashMap::default();
     let mut ready_index = 0usize;
 
-    for unit_path in &order {
-        let Some(u) = by_path.get(unit_path.as_str()).copied() else { continue };
+    // Plan 461. A unit is prepared here, checked on a thread of its own, and committed here. With
+    // one thread these steps follow one another for each unit. Located lowering and the test overlay
+    // read the `SourceMap`, and an import cycle has no order, so they have one.
+    let slots = slots.filter(|slots| slots.jobs > 1 && !located && !test_mode && !diags.has_errors());
+    let mut graph = UnitGraph::new(&order, &direct_deps);
+    if slots.is_some() {
+        // The ids of interfaces must not depend on which thread is done first.
+        for unit_path in &order {
+            for module in closure_of(unit_path, &direct_deps, &mut closures) {
+                source_map.reserve_file(format!("<interface:{module}>"));
+            }
+        }
+    }
+    let mut steps: Vec<UnitStep> = order.iter().map(|_| UnitStep::Waiting).collect();
+    let mut committed = 0;
+    let mut checking = 0;
+    let (sender, checked_units) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| while committed < order.len() {
+        let next = match slots {
+            Some(slots) if checking < slots.jobs => graph.ready.pop_first(),
+            Some(_) => None,
+            None => matches!(steps[committed], UnitStep::Waiting).then_some(committed),
+        };
+        let Some(index) = next else {
+            let (prepared, checked) = match std::mem::replace(&mut steps[committed], UnitStep::Waiting) {
+                UnitStep::Checked(prepared, checked) => (prepared, checked),
+                UnitStep::Ready(prepared, pending) => {
+                    let unit_path = &order[committed];
+                    committed += 1;
+                    diags.append(prepared.diags);
+                    store_ready_unit(&mut mirs, &mut ready_index, unit_path, &prepared.hset, *pending, &mut on_ready);
+                    dep_interface_hashes.push((unit_path.clone(), prepared.hset));
+                    continue;
+                }
+                step => {
+                    steps[committed] = step;
+                    // In an order without cycles, all that the next unit imports is before it.
+                    assert!(checking > 0, "no unit is being checked, and `{}` waits", order[committed]);
+                    let (index, checked): front_end::CheckResult =
+                        checked_units.recv().expect("this thread holds a sender");
+                    let checked = checked.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                    checking -= 1;
+                    let UnitStep::Checking(prepared) = std::mem::replace(&mut steps[index], UnitStep::Waiting) else {
+                        unreachable!("a result belongs to a unit which is being checked")
+                    };
+                    if checked.settled() {
+                        if let Some(Ok(lowered)) = &checked.lowered {
+                            summaries.insert(order[index].clone(), lowered.summary.clone());
+                        }
+                        graph.settle(index);
+                    }
+                    steps[index] = UnitStep::Checked(prepared, Box::new(checked));
+                    continue;
+                }
+            };
+            let unit_path = &order[committed];
+            let u = by_path[unit_path.as_str()];
+            let index = committed;
+            committed += 1;
+            let PreparedUnit { diags: prepared_diags, hset, all_deps_rendered, memo_keyed } = prepared;
+            dep_interface_hashes.push((unit_path.clone(), hset.clone()));
+            diags.append(prepared_diags);
+            let settled = checked.settled();
+            let front_end::CheckedUnit { diags: u_diags, static_descriptors, test_overlay, lowered } = *checked;
+            // An importer waits for the end of this commit where the summary depends on it.
+            if !settled {
+                graph.settle(index);
+            }
+            // The unit's diagnostics in replayable form, or `None` when one of them cannot be
+            // reattached in another walk (see `frontend_diagnostics::capture`). A clean unit routinely warns —
+            // `pkg.db` emits sixteen `lossy conversion` warnings — so warnings are replayed rather than
+            // used to disqualify the unit, which would exclude exactly the expensive modules.
+            let replayable_diags = frontend_diagnostics::capture(&u_diags, u, &hset, &rendered);
+            for d in u_diags.iter() {
+                let test_catalog_import = test_mode
+                    && d.severity == align_diag::Severity::Warning
+                    && d.message
+                        .strip_prefix("unused import `")
+                        .and_then(|message| message.strip_suffix('`'))
+                        .is_some_and(|dependency| {
+                            direct_deps
+                                .get(&u.path)
+                                .is_some_and(|imports| imports.iter().any(|path| path == dependency))
+                                && test_catalog_modules.contains(dependency)
+                        });
+                if test_catalog_import {
+                    continue;
+                }
+                diags.push(d.clone());
+            }
+
+            let Some(lowered) = lowered else { continue };
+            let lowered = match lowered {
+                Ok(lowered) => lowered,
+                Err((message, span)) => {
+                    diags.error(message, span);
+                    continue;
+                }
+            };
+            let front_end::LoweredUnit { mut mir, summary: mut s, mir_hash: resolution_digest } = lowered;
+            // Test mode has a package-wide validation boundary: catalog cardinality and every
+            // reachable process edge must be known before ANY producer resolves static input,
+            // acquires the publication lock, or forms an artifact. Retain the pure production
+            // and test MIR here; the package-level pass below installs descriptor data only
+            // after that boundary closes.
+            let test = if test_mode {
+                let (test_mir, tests) = match test_overlay {
+                    Some(overlay) => {
+                        let lowered = align_mir::lower_test_program_checked(
+                            &overlay.program,
+                            &overlay.tests,
+                            true,
+                            Some(source_map),
+                        );
+                        let test_mir = match lowered {
+                            Ok(mir) => mir,
+                            Err(rejected) => {
+                                diags.error(
+                                    vanished_lowering_message(&u.path, rejected),
+                                    align_span::Span::new(0, 0, 0),
+                                );
+                                continue;
+                            }
+                        };
+                        (test_mir, overlay.tests)
+                    }
+                    None => (mir.clone(), Vec::new()),
+                };
+                Some(PendingTestArtifact {
+                    mir: test_mir,
+                    tests,
+                })
+            } else {
+                None
+            };
+            if test_mode {
+                // `impl_hash` is not consumed by the private test projection. Keep the pure
+                // production MIR identity available while dependency interfaces use the
+                // already-final `interface_hash`; descriptor-dependent implementation identity
+                // remains owned by ordinary production walks.
+                if !settled {
+                    summaries.insert(u.path.clone(), s.clone());
+                }
+                let pending = PendingPerUnitArtifact {
+                    summary: s,
+                    body: UnitBody::Lowered(mir),
+                    is_entry: u.is_entry,
+                    static_descriptors,
+                    static_inputs: StaticInputManifest::empty(resolution_digest),
+                    static_artifacts: Vec::new(),
+                    test,
+                };
+                store_ready_unit(
+                    &mut mirs,
+                    &mut ready_index,
+                    &u.path,
+                    &hset,
+                    pending,
+                    &mut on_ready,
+                );
+                continue;
+            }
+            if !static_descriptors.is_empty() && !publication_lock_attempted {
+                publication_lock_attempted = true;
+                publication_lock_span = static_descriptors
+                    .first()
+                    .map(|descriptor| descriptor.constructor_span);
+                match lock_metadata_publication_shared(&project_root) {
+                    Ok(lock) => publication_lock = Some(lock),
+                    Err(error) => {
+                        let message = if entry_access_path.is_some() {
+                            error.watch_message()
+                        } else {
+                            error.to_string()
+                        };
+                        diags.error(
+                            message,
+                            publication_lock_span
+                                .unwrap_or_else(|| align_span::Span::new(0, 0, 0)),
+                        );
+                        continue;
+                    }
+                }
+            }
+            let resolved = match static_inputs::resolve_static_descriptors_at(
+                &project_root,
+                source_map,
+                &static_descriptors,
+                resolution_digest,
+                &defining_paths,
+            ) {
+                Ok(resolved) => resolved,
+                Err(error) => {
+                    let message = if entry_access_path.is_some() {
+                        error.watch_message()
+                    } else {
+                        error.to_string()
+                    };
+                    diags.error(message, error.span);
+                    continue;
+                }
+            };
+            let static_artifacts = match build_static_artifacts(&static_descriptors, &resolved)
+            {
+                Ok(artifacts) => artifacts,
+                Err(error) => {
+                    let span = static_descriptors
+                        .iter()
+                        .find(|descriptor| descriptor.descriptor_id == error.descriptor_id)
+                        .map_or_else(
+                            || align_span::Span::new(0, 0, 0),
+                            |descriptor| descriptor.constructor_span,
+                        );
+                    diags.error(error.to_string(), span);
+                    continue;
+                }
+            };
+            if let Err(reason) = install_static_descriptor_data(
+                &mut mir,
+                u.is_entry.then_some(u.path.as_str()),
+                &static_descriptors,
+                &static_artifacts,
+            ) {
+                diags.error(
+                    format!("cannot generate static descriptor runtime data: {reason}"),
+                    static_descriptors.first().map_or_else(
+                        || align_span::Span::new(0, 0, 0),
+                        |descriptor| descriptor.constructor_span,
+                    ),
+                );
+                continue;
+            }
+            // Cache soundness boundary: hash the exact structural MIR program that a miss hands
+            // to codegen, including generated descriptor bodies and producer-owned data.
+            if static_descriptors.is_empty() {
+                // Installation is a no-op on an empty set. No other step
+                // has mutated MIR since computing the resolution digest.
+                s.impl_hash = resolution_digest;
+            } else {
+                s.impl_hash = align_interface::codegen_impl_hash(&mir);
+                match static_implementation_hash(
+                    s.impl_hash,
+                    &static_descriptors,
+                    &resolved.manifest,
+                    &static_artifacts,
+                ) {
+                    Ok(hash) => s.impl_hash = hash,
+                    Err(reason) => {
+                        diags.error(
+                            format!("cannot form static descriptor implementation identity: {reason}"),
+                            static_descriptors
+                                .first()
+                                .map_or_else(|| align_span::Span::new(0, 0, 0), |descriptor| descriptor.constructor_span),
+                        );
+                        continue;
+                    }
+                }
+            }
+            // Retain the frontend result for the rest of the process. A descriptor-owning unit is
+            // excluded: its result depends on files under the project root and on a publication
+            // lock, neither of which a replay re-establishes.
+            if let Some((key, material_len)) = memo_keyed
+                && let Some(diagnostics) = replayable_diags.clone()
+                && static_descriptors.is_empty()
+            {
+                memo::unit_store(
+                    key,
+                    memo::CachedUnit {
+                        summary: s.clone(),
+                        mir: mir.clone(),
+                        static_inputs: resolved.manifest.clone(),
+                        diagnostics,
+                        static_descriptors_were_empty: true,
+                    },
+                    material_len,
+                );
+            }
+            // Persist the same result for the NEXT process. The exclusions mirror the memo's,
+            // for the same reasons, plus the render-completeness rule above.
+            if let (Some(root), Some(key)) = (reuse_root.as_ref(), unit_keys.get(&u.path))
+                && static_descriptors.is_empty()
+                && all_deps_rendered
+                && let Some(diagnostics) = replayable_diags
+            {
+                unit_cache::publish(
+                    root,
+                    key,
+                    &unit_cache::UnitEntry {
+                        summary_bytes: align_interface::serialize(&s),
+                        diagnostics,
+                        link_libs: mir.link_libs.clone(),
+                    },
+                );
+            }
+            if !settled {
+                summaries.insert(u.path.clone(), s.clone());
+            }
+            let pending = PendingPerUnitArtifact {
+                summary: s,
+                body: UnitBody::Lowered(mir),
+                is_entry: u.is_entry,
+                static_descriptors,
+                static_inputs: resolved.manifest,
+                static_artifacts,
+                test: None,
+            };
+            store_ready_unit(
+                &mut mirs,
+                &mut ready_index,
+                &u.path,
+                &hset,
+                pending,
+                &mut on_ready,
+            );
+                continue;
+        };
+        let unit_path = &order[index];
+        let u = by_path[unit_path.as_str()];
+        let mut diags = Diagnostics::new();
         let tdeps = closure_of(unit_path, &direct_deps, &mut closures);
 
         // The S3 cache key input: this unit's transitive dependency interface hashes.
         let hset = frontend_diagnostics::present(&tdeps, &summaries);
-        dep_interface_hashes.push((unit_path.clone(), hset));
-        let hset = &dep_interface_hashes
-            .last()
-            .expect("the dependency-hash record was just appended")
-            .1;
 
         // ---- DIGEST path -------------------------------------------------------------------
         // Build this unit's persistent key from digests alone: no interface is rendered and no
@@ -3303,7 +3677,7 @@ fn walk_inner(
         });
 
         let sources = frontend_diagnostics::Sources {
-            unit: u, deps: hset, summaries: &summaries, closures: &closures,
+            unit: u, deps: &hset, summaries: &summaries, closures: &closures,
         };
         // All locations are validated before final cache authorization. A corrupt
         // candidate cannot register files or emit a prefix of its diagnostics.
@@ -3337,14 +3711,8 @@ fn walk_inner(
                         static_artifacts: Vec::new(),
                         test: None,
                     };
-                    store_ready_unit(
-                        &mut mirs,
-                        &mut ready_index,
-                        &u.path,
-                        hset,
-                        pending,
-                        &mut on_ready,
-                    );
+                    steps[index] = UnitStep::Ready(PreparedUnit { diags, hset, ..Default::default() }, Box::new(pending));
+                    graph.settle(index);
                     continue;
                 }
                 unit_cache::UnitLookup::Hit(_) => frontend_reason = Some(FirstDiff::CorruptEntry),
@@ -3364,10 +3732,7 @@ fn walk_inner(
         // Reconstruct each transitive dependency as an interface-only module from its summary,
         // reusing (or populating) `rendered` so each dependency is rendered and parsed
         // exactly once across the whole bottom-up walk, not once per importer.
-        let mut external_effects: HashMap<String, align_sema::FnEffect> = HashMap::default();
-        let mut external_return_provenance = align_sema::ExternalReturnProvenance::default();
-        let mut external_resources = align_sema::ExternalResourceFacts::default();
-        let mut external_resource_hooks = align_sema::ExternalResourceHookFacts::default();
+        let mut input = front_end::UnitInput::default();
         for d in &tdeps {
             let Some(dep_summary) = summaries.get(d) else { continue };
             match frontend_diagnostics::render(&mut rendered, d, dep_summary, &closures) {
@@ -3393,13 +3758,13 @@ fn walk_inner(
                     continue;
                 }
             }
-            external_effects.extend(align_interface::summary_effects(dep_summary, false));
-            external_return_provenance.extend(align_interface::summary_return_provenance(
+            input.effects.extend(align_interface::summary_effects(dep_summary, false));
+            input.return_provenance.extend(align_interface::summary_return_provenance(
                 dep_summary,
                 false,
             ));
-            external_resources.extend(align_interface::summary_resource_facts(dep_summary));
-            external_resource_hooks.extend(align_interface::summary_resource_hook_facts(
+            input.resources.extend(align_interface::summary_resource_facts(dep_summary));
+            input.resource_hooks.extend(align_interface::summary_resource_hook_facts(
                 dep_summary,
                 false,
             ));
@@ -3431,10 +3796,10 @@ fn walk_inner(
                 &u.src,
                 &interfaces,
                 memo::ExternalFacts {
-                    effects: &external_effects,
-                    return_provenance: &external_return_provenance,
-                    resources: &external_resources,
-                    resource_hooks: &external_resource_hooks,
+                    effects: &input.effects,
+                    return_provenance: &input.return_provenance,
+                    resources: &input.resources,
+                    resource_hooks: &input.resource_hooks,
                 },
             )
         });
@@ -3483,390 +3848,30 @@ fn walk_inner(
                 static_artifacts: Vec::new(),
                 test: None,
             };
-            store_ready_unit(
-                &mut mirs,
-                &mut ready_index,
-                &u.path,
-                hset,
-                pending,
-                &mut on_ready,
-            );
+            steps[index] = UnitStep::Ready(PreparedUnit { diags, hset, ..Default::default() }, Box::new(pending));
+            graph.settle(index);
             continue;
         }
 
-        let mut modules: Vec<align_sema::Module> = tdeps
+        input.interfaces = tdeps
             .iter()
-            .filter_map(|d| {
-                rendered.get(d)?.ast.as_ref().map(|ast| align_sema::Module {
-                    path: d.clone(),
-                    file: ast,
-                    is_entry: false,
-                    interface_only: true,
-                })
-            })
+            .filter_map(|d| Some((d.clone(), rendered.get(d)?.ast.clone()?)))
             .collect();
-        modules.push(align_sema::Module {
-            path: u.path.clone(),
-            file: &u.ast,
-            is_entry: u.is_entry,
-            interface_only: false,
-        });
-
-        let mut u_diags = Diagnostics::new();
-        let checked = align_sema::check_program_with_all_interface_facts_and_static_descriptors(
-            &modules,
-            &external_effects,
-            &external_return_provenance,
-            &external_resources,
-            &external_resource_hooks,
-            &mut u_diags,
-        );
-        let align_sema::CheckedProgram {
-            program,
-            static_descriptors,
-            test_overlay,
-        } = checked;
-        let had_errors = u_diags.has_errors();
-        // The unit's diagnostics in replayable form, or `None` when one of them cannot be
-        // reattached in another walk (see `frontend_diagnostics::capture`). A clean unit routinely warns —
-        // `pkg.db` emits sixteen `lossy conversion` warnings — so warnings are replayed rather than
-        // used to disqualify the unit, which would exclude exactly the expensive modules.
-        let replayable_diags = frontend_diagnostics::capture(&u_diags, u, hset, &rendered);
-        for d in u_diags.iter() {
-            let test_catalog_import = test_mode
-                && d.severity == align_diag::Severity::Warning
-                && d.message
-                    .strip_prefix("unused import `")
-                    .and_then(|message| message.strip_suffix('`'))
-                    .is_some_and(|dependency| {
-                        direct_deps
-                            .get(&u.path)
-                            .is_some_and(|imports| imports.iter().any(|path| path == dependency))
-                            && test_catalog_modules.contains(dependency)
-                    });
-            if test_catalog_import {
-                continue;
-            }
-            diags.push(d.clone());
-        }
-
-        if !had_errors {
-            // Re-derive THIS unit's own summary from its per-unit check (bottom-up: dependencies are
-            // already summarized). Only the unit's real module is passed, so exactly one summary is
-            // built. Its `interface_hash` folds cross-unit effect bits (`external_effects`).
-            let unit_module = [align_sema::Module {
-                path: u.path.clone(),
-                file: &u.ast,
-                is_entry: u.is_entry,
-                interface_only: false,
-            }];
-            // Per-unit MIR (S2): the unit's own fns + in-consumer monomorphs, with the
-            // separate-compilation visibility bits set (`pub` fns external, public declarations from
-            // interface-only dependencies carried as external declares). The per-unit `impl_hash`
-            // below fingerprints this exact codegen input, including its type tables, declarations,
-            // linkage, and alignment. The legacy
-            // whole-program summary producer still partitions function MIR for its multi-unit
-            // inspection surface; only per-unit summaries feed the object cache.
-            // MIR lowering fails closed on validator-rejected HIR; for a CHECKED unit that still
-            // has functions this is a compiler defect, and shipping it silently produced an empty
-            // object (`_main` undefined at link) with exit 0. Surface the shared rejection as a
-            // loud internal error at the one walk every CLI verb shares.
-            let lowered = if located {
-                let (catalog, catalog_malformed) =
-                    located_plan_source_catalog(source_map, &loaded, &interface_fids);
-                try_lower_to_mir_per_unit_located_with_plan_catalog(
-                    &program,
-                    source_map,
-                    &catalog,
-                )
-                .map(|mut mir| {
-                    if catalog_malformed {
-                        mir.mark_current_plan_malformed();
-                    }
-                    mir
-                })
-            } else {
-                try_lower_to_mir_per_unit(&program)
-            };
-            let mut mir = match lowered {
-                Ok(mir) => mir,
-                Err(rejected) => {
-                    diags.error(
-                        vanished_lowering_message(&u.path, rejected),
-                        align_span::Span::new(0, 0, 0),
-                    );
-                    continue;
-                }
-            };
-            let sources: HashMap<String, String> = HashMap::from_iter([(u.path.clone(), u.src.clone())]);
-            let target = match current_owned_json_target() {
-                Ok(target) => target,
-                Err(reason) => {
-                    diags.error(reason, align_span::Span::new(0, 0, 0));
-                    continue;
-                }
-            };
-            let producer_certifications =
-                match align_mir::producer::validate_mir_producers(&mir) {
-                    Ok(certifications) => certifications,
-                    Err(reason) => {
-                        diags.error(
-                            format!("cannot certify MIR producers: {reason}"),
-                            align_span::Span::new(0, 0, 0),
-                        );
-                        continue;
-                    }
-                };
-            let mut built = match align_interface::build_summaries_with_effects(
-                &unit_module,
-                &program,
-                &mir,
-                &sources,
-                &external_effects,
-                &producer_certifications,
-                &target,
-            ) {
-                Ok(built) => built,
-                Err(reason) => {
-                    diags.error(
-                        format!("cannot form owned JSON interface descriptor: {reason}"),
-                        align_span::Span::new(0, 0, 0),
-                    );
-                    continue;
-                }
-            };
-            if let Some(mut s) = built.pop() {
-                // Static-input resolution is keyed by the producer before its descriptor bodies are
-                // replaced. The final implementation hash below fingerprints the exact generated
-                // MIR that codegen receives.
-                let resolution_digest = align_interface::codegen_impl_hash(&mir);
-                match static_interface_hash(s.interface_hash, &u.path, &static_descriptors) {
-                    Ok(hash) => s.interface_hash = hash,
-                    Err(reason) => {
-                        diags.error(
-                            format!("cannot form static descriptor interface identity: {reason}"),
-                            static_descriptors.first().map_or_else(
-                                || align_span::Span::new(0, 0, 0),
-                                |descriptor| descriptor.constructor_span,
-                            ),
-                        );
-                        continue;
-                    }
-                }
-                // Test mode has a package-wide validation boundary: catalog cardinality and every
-                // reachable process edge must be known before ANY producer resolves static input,
-                // acquires the publication lock, or forms an artifact. Retain the pure production
-                // and test MIR here; the package-level pass below installs descriptor data only
-                // after that boundary closes.
-                let test = if test_mode {
-                    let (test_mir, tests) = match test_overlay {
-                        Some(overlay) => {
-                            let lowered = align_mir::lower_test_program_checked(
-                                &overlay.program,
-                                &overlay.tests,
-                                true,
-                                Some(source_map),
-                            );
-                            let test_mir = match lowered {
-                                Ok(mir) => mir,
-                                Err(rejected) => {
-                                    diags.error(
-                                        vanished_lowering_message(&u.path, rejected),
-                                        align_span::Span::new(0, 0, 0),
-                                    );
-                                    continue;
-                                }
-                            };
-                            (test_mir, overlay.tests)
-                        }
-                        None => (mir.clone(), Vec::new()),
-                    };
-                    Some(PendingTestArtifact {
-                        mir: test_mir,
-                        tests,
-                    })
-                } else {
-                    None
-                };
-                if test_mode {
-                    // `impl_hash` is not consumed by the private test projection. Keep the pure
-                    // production MIR identity available while dependency interfaces use the
-                    // already-final `interface_hash`; descriptor-dependent implementation identity
-                    // remains owned by ordinary production walks.
-                    s.impl_hash = resolution_digest;
-                    summaries.insert(u.path.clone(), s.clone());
-                    let pending = PendingPerUnitArtifact {
-                        summary: s,
-                        body: UnitBody::Lowered(mir),
-                        is_entry: u.is_entry,
-                        static_descriptors,
-                        static_inputs: StaticInputManifest::empty(resolution_digest),
-                        static_artifacts: Vec::new(),
-                        test,
-                    };
-                    store_ready_unit(
-                        &mut mirs,
-                        &mut ready_index,
-                        &u.path,
-                        hset,
-                        pending,
-                        &mut on_ready,
-                    );
-                    continue;
-                }
-                if !static_descriptors.is_empty() && !publication_lock_attempted {
-                    publication_lock_attempted = true;
-                    publication_lock_span = static_descriptors
-                        .first()
-                        .map(|descriptor| descriptor.constructor_span);
-                    match lock_metadata_publication_shared(&project_root) {
-                        Ok(lock) => publication_lock = Some(lock),
-                        Err(error) => {
-                            let message = if entry_access_path.is_some() {
-                                error.watch_message()
-                            } else {
-                                error.to_string()
-                            };
-                            diags.error(
-                                message,
-                                publication_lock_span
-                                    .unwrap_or_else(|| align_span::Span::new(0, 0, 0)),
-                            );
-                            continue;
-                        }
-                    }
-                }
-                let resolved = match static_inputs::resolve_static_descriptors_at(
-                    &project_root,
-                    source_map,
-                    &static_descriptors,
-                    resolution_digest,
-                    &defining_paths,
-                ) {
-                    Ok(resolved) => resolved,
-                    Err(error) => {
-                        let message = if entry_access_path.is_some() {
-                            error.watch_message()
-                        } else {
-                            error.to_string()
-                        };
-                        diags.error(message, error.span);
-                        continue;
-                    }
-                };
-                let static_artifacts = match build_static_artifacts(&static_descriptors, &resolved)
-                {
-                    Ok(artifacts) => artifacts,
-                    Err(error) => {
-                        let span = static_descriptors
-                            .iter()
-                            .find(|descriptor| descriptor.descriptor_id == error.descriptor_id)
-                            .map_or_else(
-                                || align_span::Span::new(0, 0, 0),
-                                |descriptor| descriptor.constructor_span,
-                            );
-                        diags.error(error.to_string(), span);
-                        continue;
-                    }
-                };
-                if let Err(reason) = install_static_descriptor_data(
-                    &mut mir,
-                    u.is_entry.then_some(u.path.as_str()),
-                    &static_descriptors,
-                    &static_artifacts,
-                ) {
-                    diags.error(
-                        format!("cannot generate static descriptor runtime data: {reason}"),
-                        static_descriptors.first().map_or_else(
-                            || align_span::Span::new(0, 0, 0),
-                            |descriptor| descriptor.constructor_span,
-                        ),
-                    );
-                    continue;
-                }
-                // Cache soundness boundary: hash the exact structural MIR program that a miss hands
-                // to codegen, including generated descriptor bodies and producer-owned data.
-                if static_descriptors.is_empty() {
-                    // Installation is a no-op on an empty set. No other step
-                    // has mutated MIR since computing the resolution digest.
-                    s.impl_hash = resolution_digest;
-                } else {
-                    s.impl_hash = align_interface::codegen_impl_hash(&mir);
-                    match static_implementation_hash(
-                        s.impl_hash,
-                        &static_descriptors,
-                        &resolved.manifest,
-                        &static_artifacts,
-                    ) {
-                        Ok(hash) => s.impl_hash = hash,
-                        Err(reason) => {
-                            diags.error(
-                                format!("cannot form static descriptor implementation identity: {reason}"),
-                                static_descriptors
-                                    .first()
-                                    .map_or_else(|| align_span::Span::new(0, 0, 0), |descriptor| descriptor.constructor_span),
-                            );
-                            continue;
-                        }
-                    }
-                }
-                // Retain the frontend result for the rest of the process. A descriptor-owning unit is
-                // excluded: its result depends on files under the project root and on a publication
-                // lock, neither of which a replay re-establishes.
-                if let Some((key, material_len)) = memo_keyed
-                    && let Some(diagnostics) = replayable_diags.clone()
-                    && static_descriptors.is_empty()
-                {
-                    memo::unit_store(
-                        key,
-                        memo::CachedUnit {
-                            summary: s.clone(),
-                            mir: mir.clone(),
-                            static_inputs: resolved.manifest.clone(),
-                            diagnostics,
-                            static_descriptors_were_empty: true,
-                        },
-                        material_len,
-                    );
-                }
-                // Persist the same result for the NEXT process. The exclusions mirror the memo's,
-                // for the same reasons, plus the render-completeness rule above.
-                if let (Some(root), Some(key)) = (reuse_root.as_ref(), unit_key.as_ref())
-                    && static_descriptors.is_empty()
-                    && all_deps_rendered
-                    && let Some(diagnostics) = replayable_diags
-                {
-                    unit_cache::publish(
-                        root,
-                        key,
-                        &unit_cache::UnitEntry {
-                            summary_bytes: align_interface::serialize(&s),
-                            diagnostics,
-                            link_libs: mir.link_libs.clone(),
-                        },
-                    );
-                }
-                summaries.insert(u.path.clone(), s.clone());
-                let pending = PendingPerUnitArtifact {
-                    summary: s,
-                    body: UnitBody::Lowered(mir),
-                    is_entry: u.is_entry,
-                    static_descriptors,
-                    static_inputs: resolved.manifest,
-                    static_artifacts,
-                    test: None,
-                };
-                store_ready_unit(
-                    &mut mirs,
-                    &mut ready_index,
-                    &u.path,
-                    hset,
-                    pending,
-                    &mut on_ready,
-                );
+        steps[index] = UnitStep::Checking(PreparedUnit { diags, hset, all_deps_rendered, memo_keyed });
+        checking += 1;
+        match slots {
+            Some(slots) => front_end::spawn_check(scope, slots, &sender, index, u, input),
+            None => {
+                let located = located.then(|| {
+                    let (catalog, malformed) = located_plan_source_catalog(source_map, &loaded, &interface_fids);
+                    (&*source_map, catalog, malformed)
+                });
+                sender
+                    .send((index, Ok(front_end::check_unit(u, &input, located))))
+                    .expect("the receiver lives as long as the walk");
             }
         }
-    }
+    });
 
     if test_mode && !diags.has_errors() {
         let test_units = order
@@ -4819,6 +4824,7 @@ pub fn build_test_per_unit_at(
         None,
         Some(entry_access_path),
         true,
+        None,
     );
     walk.into_test()
 }
@@ -5073,7 +5079,7 @@ pub fn build_package(
     reuse: UnitReuse,
 ) -> PackageBuild {
     walk_inner(
-        source_map, name, src, false, cache, reuse, None, None, false,
+        source_map, name, src, false, cache, reuse, None, None, false, None,
     )
     .into_package()
 }
@@ -5980,6 +5986,7 @@ struct PipelineEmitConfig {
     profile: Profile,
     rt_lto: bool,
     pgo: PgoMode,
+    slots: std::sync::Arc<front_end::Slots>,
 }
 
 struct PipelineClaimGuard {
@@ -6124,6 +6131,7 @@ fn pipeline_worker(queue: std::sync::Arc<PipelineQueue>, config: &PipelineEmitCo
             }
         };
         let _claim = PipelineClaimGuard { queue: std::sync::Arc::clone(&queue) };
+        let _slot = config.slots.for_object();
         #[cfg(test)]
         if task.panic_before_emit {
             panic!("injected pipeline worker panic");
@@ -6186,6 +6194,7 @@ fn build_package_pipelined_at(
     entry_access_path: Option<&std::path::Path>,
 ) -> PipelinedPackageBuild {
     let jobs = jobs.max(1);
+    let slots = std::sync::Arc::new(front_end::Slots::new(jobs));
 
     // Setup may execute before the walk to enable overlap, but its failure is retained until the
     // complete frontend verdict is known. Each later setup phase is attempted only when the prior
@@ -6206,6 +6215,7 @@ fn build_package_pipelined_at(
             profile,
             rt_lto,
             pgo: staged.effective.clone(),
+            slots: std::sync::Arc::clone(&slots),
         });
 
     let mut keys: Vec<Option<CodegenKey>> = Vec::new();
@@ -6332,6 +6342,7 @@ fn build_package_pipelined_at(
             Some(&mut on_ready),
             entry_access_path,
             false,
+            Some(&slots),
         )
     };
     let mut build = walk.into_package();
@@ -6412,6 +6423,7 @@ fn build_package_pipelined_at(
                     profile,
                     rt_lto,
                     pgo: staged.effective.clone(),
+                    slots: std::sync::Arc::clone(&slots),
                 },
             ));
         }
@@ -6513,6 +6525,7 @@ mod pipeline_tests {
             profile: Profile::Dev,
             rt_lto: false,
             pgo: PgoMode::Off,
+            slots: std::sync::Arc::new(front_end::Slots::new(4)),
         }
     }
 
@@ -6663,6 +6676,7 @@ mod pipeline_tests {
             Some(&mut noop),
             None,
             false,
+            Some(&front_end::Slots::new(4)),
         )
         .into_per_unit();
         assert_eq!(
@@ -6731,6 +6745,7 @@ mod pipeline_tests {
             Some(&mut noop),
             None,
             false,
+            Some(&front_end::Slots::new(4)),
         )
         .into_package();
         assert_eq!(
@@ -10329,6 +10344,148 @@ mod tests {
         assert_eq!(llvm_tool_in(None, "llvm-definitely-not-a-tool"), None);
 
         std::fs::remove_dir_all(&root).ok();
+    }
+}
+
+/// Plan 461. A walk on many threads against one on this thread.
+#[cfg(test)]
+mod front_end_tests {
+    use super::*;
+
+    fn walk(entry: &std::path::Path, slots: Option<&front_end::Slots>) -> (SourceMap, PerUnitWalk, Vec<String>) {
+        let source = std::fs::read_to_string(entry).expect("entry");
+        let mut map = SourceMap::new();
+        let mut ready = Vec::new();
+        let mut on_ready = |index: usize, unit: &str, hashes: &[(String, Hash128)], _: &mut PendingPerUnitArtifact| {
+            ready.push(format!("{index} {unit} {hashes:?}"));
+        };
+        let name = entry.to_str().expect("utf-8 entry");
+        let walk = walk_inner(
+            &mut map, name, &source, false, &CacheContext::Disabled, UnitReuse::Forbidden, Some(&mut on_ready), None, false, slots,
+        )
+        .into_per_unit();
+        (map, walk, ready)
+    }
+
+    /// While the memo is off, so that each walk checks its units. For one test at a time.
+    struct NoMemo(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+    impl NoMemo {
+        fn new() -> NoMemo {
+            static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let guard = ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            memo::set_enabled(false);
+            NoMemo(guard)
+        }
+    }
+
+    impl Drop for NoMemo {
+        fn drop(&mut self) {
+            memo::set_enabled(true);
+        }
+    }
+
+    /// The messages of the walk, which are the same on any number of threads, as all else is.
+    pub(crate) fn walks_agree(entry: &std::path::Path) -> String {
+        let _no_memo = NoMemo::new();
+        let (one_map, one, one_ready) = walk(entry, None);
+        let names = |map: &SourceMap| map.files().iter().map(|file| (file.name.clone(), file.src.clone())).collect::<Vec<_>>();
+        // One thread adds an interface when it is first read: also between two files of descriptors, and
+        // not at all where an error is before it.
+        let mut files = Some(names(&one_map))
+            .filter(|files| !one.diags.has_errors() && files.iter().all(|(name, _)| !name.ends_with(".sql")));
+        for jobs in [2, 3, 8, 8, 8] {
+            let (map, many, ready) = walk(entry, Some(&front_end::Slots::new(jobs)));
+            assert_eq!(format_diagnostics(&one_map, &one.diags), format_diagnostics(&map, &many.diags));
+            assert_eq!(one_ready, ready);
+            assert_eq!(one.dep_interface_hashes, many.dep_interface_hashes);
+            assert_eq!(one.units.len(), many.units.len());
+            for (one, many) in one.units.iter().zip(&many.units) {
+                assert_eq!((&one.unit, one.is_entry, &one.file), (&many.unit, many.is_entry, &many.file));
+                assert_eq!(align_mir::print::program_to_string(&one.mir), align_mir::print::program_to_string(&many.mir));
+                assert_eq!(align_interface::serialize(&one.summary), align_interface::serialize(&many.summary));
+                assert_eq!(one.dep_interface_hashes, many.dep_interface_hashes);
+                assert_eq!(one.static_inputs, many.static_inputs);
+                assert_eq!(one.static_artifacts, many.static_artifacts);
+            }
+            assert!(*files.get_or_insert_with(|| names(&map)) == names(&map), "the ids of files depend on the threads");
+        }
+        format_diagnostics(&one_map, &one.diags)
+    }
+
+    struct Project(std::path::PathBuf);
+
+    impl Project {
+        /// Three layers of units. Each imports two of the layer below, and one of them two below. The
+        /// first unit takes longest, so others are done before it.
+        fn new(tag: &str) -> Project {
+            let root = std::env::temp_dir().join(format!("align-front-end-{tag}-{}", std::process::id()));
+            std::fs::create_dir(&root).expect("a directory of this test");
+            let project = Project(root);
+            for place in 0..4 {
+                let more: String =
+                    (0..if place == 0 { 300 } else { 0 }).map(|n| format!("fn g{n}(x: i64) -> i64 = x * {n} + {n}\n")).collect();
+                project.write(&format!("a{place}"), &format!("pub N{place} {{ n: i64 }}\npub fn f(x: N{place}) -> i64 = x.n + {place}\n{more}"));
+                let (one, two) = (place, (place + 1) % 4);
+                project.write(&format!("b{place}"), &format!(
+                    "import a{one}\nimport a{two}\npub fn f(n: i64) -> i64 = a{one}.f(a{one}.N{one} {{ n: n }}) + a{two}.f(a{two}.N{two} {{ n: 1 }})\n"
+                ));
+                project.write(&format!("c{place}"), &format!(
+                    "import b{one}\nimport b{two}\nimport a{one}\npub fn f(n: i64) -> i64 = b{one}.f(n) * b{two}.f(2)\n"
+                ));
+            }
+            std::fs::write(
+                project.entry(),
+                "import c0\nimport c1\nimport c2\nimport c3\nfn main() {\n  print(c0.f(1) + c1.f(2) + c2.f(3) + c3.f(4))\n}\n",
+            )
+            .expect("entry");
+            project
+        }
+
+        fn write(&self, unit: &str, body: &str) {
+            std::fs::write(self.0.join(format!("{unit}.align")), format!("module {unit}\n{body}")).expect("unit");
+        }
+
+        fn entry(&self) -> std::path::PathBuf {
+            self.0.join("main.align")
+        }
+    }
+
+    impl Drop for Project {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn threads_change_nothing_that_a_walk_gives() {
+        let project = Project::new("same");
+        // Each unit of the upper layer has an import which it does not use.
+        let clean = walks_agree(&project.entry());
+        assert_eq!(clean.matches("unused import").count(), 4, "{clean}");
+
+        // Importers of a unit with an error do not see it, and have errors too.
+        project.write("a1", "pub N1 { n: i64 }\npub fn f(x: N1) -> i64 = x.missing\n");
+        let broken = walks_agree(&project.entry());
+        assert!(broken.contains("missing") && broken.matches("error").count() > 1, "{broken}");
+
+        project.write("a1", "import c0\npub N1 { n: i64 }\npub fn f(x: N1) -> i64 = x.n + c0.f(1)\n");
+        let cycle = walks_agree(&project.entry());
+        assert!(cycle.contains("cycl"), "{cycle}");
+    }
+
+    #[test]
+    fn a_panic_in_a_check_reaches_the_caller() {
+        let _no_memo = NoMemo::new();
+        let project = Project::new("panic");
+        for unit in ["a0", "b2", "main"] {
+            let mut slots = front_end::Slots::new(3);
+            slots.panics_in = Some(unit);
+            let entry = project.entry();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| walk(&entry, Some(&slots)).2.len()));
+            let panic = result.expect_err("the walk goes on with the panic of its thread");
+            assert_eq!(panic.downcast_ref::<String>().map(String::as_str), Some(&*format!("a check of `{unit}` for a test")));
+        }
     }
 }
 

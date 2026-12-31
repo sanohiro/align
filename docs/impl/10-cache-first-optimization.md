@@ -781,8 +781,8 @@ reproduces the pre-cache walk exactly — no lookup, no publish, no key built.
 
 Both codegen entry points delegate to one private two-phase implementation; the package one adds a
 single step between the phases, materializing only those units that are both reused and a codegen
-MISS. Serially, on the calling thread: sema is not audited for concurrent use, and on the common
-all-hit build there is nothing to materialize at all.
+MISS. Serially, on the calling thread: on the common all-hit build there is nothing to materialize
+at all.
 
 The disk lookup precedes the memo on every fresh walk. Only validation of
 a referenced diagnostic origin needs a rendering on the hit path. It uses
