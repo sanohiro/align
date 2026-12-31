@@ -47,6 +47,7 @@
 
 mod codec;
 mod hash;
+mod offers;
 mod owned_json;
 pub mod static_artifact;
 
@@ -55,6 +56,7 @@ pub use codec::{
     FORMAT_VERSION,
 };
 pub use hash::{Hash128, Hash128Stream};
+pub use offers::{identifiers, offers, restrict, Offer};
 pub use owned_json::{
     OwnedJsonGraphInterfaceEntry, OwnedJsonObjectFormat, OwnedJsonTarget,
     encode_owned_json_graph_descriptor, encode_owned_json_graph_envelope,

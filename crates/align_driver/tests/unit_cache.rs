@@ -268,15 +268,65 @@ fn a_public_surface_edit_misses_the_reverse_dependent() {
     let _serial = serial();
     let proj = two_module("surface-edit");
     proj.build(UnitReuse::Allowed);
-    proj.write("lib.align", "module lib\n\npub fn twice(n: i64) -> i64 = n * 2\n\npub fn added() -> i64 = 3\n");
+    proj.write("lib.align", "module lib\n\npub fn twice(n: i64) -> i64 = n + n\n\nfn helper() -> i64 = 1\n");
     let warm = proj.build(UnitReuse::Allowed);
     assert!(!hit(&warm, "lib"));
-    assert!(!hit(&warm, "main"), "a changed public surface must invalidate the consumer");
+    assert!(!hit(&warm, "main"), "main reads the changed body");
     assert_eq!(
         miss_reason(&warm, "main"),
         Some(align_driver::FirstDiff::DepInterfaceHashes),
         "and it must be attributed to the dependency, not to main's own source"
     );
+}
+
+/// Plan 467. A unit reads the items which it names and all that these name in turn, through any
+/// module. `main` names nothing but `top.run` and `top.LIMIT`.
+#[test]
+fn a_unit_reads_what_it_names_and_nothing_else() {
+    let _serial = serial();
+    let deep = "module deep\npub Leaf { x: i64 }\npub Other { y: i64 }\npub fn leaf(x: i64) -> Leaf = Leaf { x: x }\n";
+    let middle = "module middle\nimport deep\npub Kind { One(deep.Leaf), Two }\npub Pair<T> { a: T, b: i64 }\npub FACTOR := 3\n\
+                  pub fn scaled(x: i64) -> i64 = x * 3\npub fn unrelated() -> i64 = 0\n";
+    let top = "module top\nimport deep\nimport middle\npub LIMIT := 7\n\
+               pub fn wrap<T>(x: T) -> middle.Pair<T> = middle.Pair { a: x, b: middle.scaled(2) + middle.FACTOR }\n\
+               pub fn kind(x: i64) -> middle.Kind = middle.Kind.One(deep.leaf(x))\n\
+               pub fn run<T>(x: T) -> i64 {\n  p := wrap(x)\n  return match kind(p.b) {\n    One(l) => l.x\n    Two => 0\n  }\n}\n";
+    let main = "import top\nfn main() {\n  print(top.run(1) + top.LIMIT)\n}\n";
+    let files = [("deep.align", deep), ("middle.align", middle), ("top.align", top), ("main.align", main)];
+    let proj = Proj::new("names", &files);
+    assert!(!hit(&proj.build(UnitReuse::Allowed), "main"));
+    for (file, old, new, read) in [
+        ("deep.align", "pub Leaf { x: i64 }", "pub Leaf { w: bool, x: i64 }", true),
+        ("deep.align", "pub Other { y: i64 }", "pub Other { y: i32, z: i64 }", false),
+        ("deep.align", "module deep\n", "module deep\npub Another { y: i64 }\npub fn another() -> (i64, bool) = (1, true)\n", false),
+        ("middle.align", "FACTOR := 3", "FACTOR := 4", true),
+        ("middle.align", "x * 3", "3 * x", true),
+        ("middle.align", "Two }", "Two, Three }", true),
+        ("middle.align", "a: T, b: i64", "b: i64, a: T", true),
+        ("middle.align", "-> i64 = 0", "-> i32 = 0", false),
+        ("top.align", "LIMIT := 7", "LIMIT := 8", true),
+        ("top.align", "LIMIT := 7", "LIMIT := 7\npub MORE := 1", false),
+    ] {
+        let before = files.iter().find(|(name, _)| *name == file).unwrap().1;
+        assert!(before.contains(old), "{old}");
+        let after = match file {
+            // The new variant and the new field have to be used.
+            "middle.align" if new.contains("Three") => {
+                proj.write("top.align", &top.replace("Two => 0", "Two => 0\n    Three => 1"));
+                before.replace(old, new)
+            }
+            "deep.align" if read => before.replace(old, new).replace("Leaf { x: x }", "Leaf { w: true, x: x }"),
+            _ => before.replace(old, new),
+        };
+        proj.write(file, &after);
+        let (changed, text) = proj.build_dirty(UnitReuse::Allowed);
+        assert!(!changed.diags.has_errors(), "{new}:\n{text}");
+        assert_eq!(hit(&changed, "main"), !read, "{new}");
+        for (name, source) in files {
+            proj.write(name, source);
+        }
+        assert!(proj.build(UnitReuse::Allowed).units.iter().all(|unit| unit.is_reused()), "{new}");
+    }
 }
 
 // ---- P2: the key is content-only -------------------------------------------------------------
@@ -310,8 +360,7 @@ fn the_same_package_in_a_different_directory_hits() {
 #[test]
 fn a_dependency_closure_change_misses_its_dependents() {
     let _serial = serial();
-    // `mid` re-exports nothing from `leaf`, so adding the import leaves `mid`'s summary shape the
-    // same size — but `mid`'s rendered interface depends on its own closure, so `main` must miss.
+    // `main` is checked against `mid` with the imports which `mid` needs for what `main` reads of it.
     let proj = Proj::new(
         "closure-change",
         &[
@@ -324,10 +373,10 @@ fn a_dependency_closure_change_misses_its_dependents() {
     proj.write("mid.align", "module mid\n\nimport leaf\n\npub fn two() -> i64 = 2\n");
     let warm = proj.build(UnitReuse::Allowed);
     assert!(!hit(&warm, "mid"), "mid's own source changed");
-    assert!(
-        !hit(&warm, "main"),
-        "mid's transitive closure grew, which changes the interface source main is checked against"
-    );
+    assert!(hit(&warm, "main"), "nothing which main reads needs the import");
+    proj.write("mid.align", "module mid\n\nimport leaf\n\npub fn two() -> i64 = leaf.one() + 1\n");
+    let warm = proj.build(UnitReuse::Allowed);
+    assert!(!hit(&warm, "main"), "main reads the body of `two`, and with it `leaf`");
 }
 
 // ---- P8 / P9: cross-process reuse is indistinguishable from a cold build ----------------------
@@ -740,7 +789,8 @@ fn rendered_interface_warnings_survive_every_cache_path() {
                 .iter()
                 .filter(|f| f.name == "<interface:leaf>")
                 .count(),
-            prefix + 1
+            prefix + 2,
+            "mid and main each have their own part of leaf"
         );
         let warnings: Vec<_> = build
             .diags
@@ -779,7 +829,6 @@ fn rendered_interface_warnings_survive_every_cache_path() {
             .iter()
             .all(|file| file.name != "<interface:mid>")
     );
-    // The leaf has a registered file, but mid gets a fresh private id here.
     for index in (0..warm.units.len()).rev() {
         warm.materialize(index)
             .expect("full rehydration, including warning identity");
@@ -794,8 +843,7 @@ fn rendered_interface_warnings_survive_every_cache_path() {
     assert_eq!(align_driver::memo::stats().unit_hits - before.unit_hits, 4);
 
     align_driver::memo::clear();
-    // The first importer is hot. A later cold importer must parse the same
-    // interface once without allocating another id for its warnings.
+    // The first importer is hot, the second is cold.
     proj.write(
         "main.align",
         "import mid\nfn main() { print(mid.result(9)) }\n",

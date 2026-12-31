@@ -85,7 +85,7 @@ trial the row gets its result, and the order is looked at again.
 | 13 | [Keys of objects without interfaces](#13-keys-of-objects-without-interfaces) | Builds after a changed interface | **Kept**, [plan 466](466-objects-by-what-they-use.md): a build after a new public function 23 to 62 % shorter | | |
 | 14 | [One verification less](#14-one-verification-less) | Every build | **Not built**: 0.5 % at most, and a broken module would no longer be told from a broken merge | | |
 | 15 | [Conditions of scalars without branches](#15-conditions-of-scalars-without-branches) | 23 % of tokenizing | **Not built**: 3 % more to 5 % less in a copy of the source, no sure gain | | |
-| 16 | [A public type more](#16-a-public-type-more) | Builds after a new public type | As plan 466: 23 to 62 % of such a build | Medium, medium | The objects of plan 466, which have no other bytes |
+| 16 | [Interfaces as far as a unit names them](#16-interfaces-as-far-as-a-unit-names-them) | Builds after a changed interface | **Kept**, [plan 467](467-interfaces-as-far-as-named.md): a build after a new public function 14 to 88 % shorter, after a new public type 58 to 93 % | | |
 
 ### 1. No memo in one build of the command line
 
@@ -219,12 +219,22 @@ The heap of Rust [chooses the child without one](https://github.com/rust-lang/ru
 Go avoids it where [the result is an address](https://github.com/golang/go/blob/6e676ab2b809d46623acb5988248d95d1eb7939c/src/cmd/compile/internal/ssa/branchelim.go#L75-L86),
 as here, and plans 432 and 440 rejected similar forms.
 
-### 16. A public type more
+### 16. Interfaces as far as a unit names them
 
-Found by plan 466. A type more in an interface moves the numbers of the types behind it, so every unit above has another
-MIR. The tables of function types and of nested options are already made canonical at the end of the lowering; those of
-records, sums and tuples are not. A unit would keep the types which it reaches, numbered in the order in which it
-reaches them.
+Found by plan 466. After it a public function more compiles one object, but every unit above is checked again, and a
+public type more still compiles all of them, because it moves the numbers of the types. Giving the types other numbers
+at the end of the lowering is dangerous: a number which is forgotten means another type, and no error.
+
+Instead a unit would read only those items of an interface whose names stand in its source, and what these name in
+turn. A name which is missing is then an error of the checker. The front end of a unit whose part is unchanged is found
+in the cache. Go [reads the export data of an object when it is first
+named](https://github.com/golang/go/blob/6e676ab2b809d46623acb5988248d95d1eb7939c/src/cmd/compile/internal/importer/ureader.go).
+The interfaces cost little when a program is built from nothing: imported bodies are 0.7 % of the MIR.
+
+### Looked at and not listed
+
+The move checker walks functions again whose callees changed their facts: 154 of 6,848 walks and 0.33 of 7.2 s of the
+front end of align-llm. Callees first would save less than 1 % of a build.
 
 ## For the owner
 

@@ -63,8 +63,6 @@ impl SourceFile {
 #[derive(Default)]
 pub struct SourceMap {
     files: Vec<SourceFile>,
-    /// Files which have an id but no text yet.
-    reserved: std::collections::BTreeMap<String, FileId>,
 }
 
 impl SourceMap {
@@ -72,29 +70,14 @@ impl SourceMap {
         SourceMap::default()
     }
 
-    /// Add a file. The first one of a reserved name gets the reserved id.
     pub fn add_file(&mut self, name: impl Into<String>, src: impl Into<String>) -> FileId {
-        let name = name.into();
-        if let Some(id) = self.reserved.remove(&name) {
-            self.files[id as usize].src = src.into();
-            return id;
-        }
         let id = self.files.len() as FileId;
         self.files.push(SourceFile {
             id,
-            name,
+            name: name.into(),
             src: src.into(),
         });
         id
-    }
-
-    /// Give `name` its id now, so that it does not depend on when the file is added. Until then the
-    /// file is empty.
-    pub fn reserve_file(&mut self, name: String) {
-        if !self.reserved.contains_key(&name) {
-            let id = self.add_file(name.clone(), "");
-            self.reserved.insert(name, id);
-        }
     }
 
     pub fn get(&self, id: FileId) -> &SourceFile {
@@ -111,19 +94,6 @@ impl SourceMap {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_reserved_file_keeps_its_id() {
-        let mut map = SourceMap::new();
-        map.reserve_file("b".to_string());
-        map.reserve_file("b".to_string());
-        assert_eq!(map.add_file("a", "1"), 1);
-        assert_eq!(map.add_file("b", "2"), 0);
-        // The name is taken once. After that it is a file like others.
-        assert_eq!(map.add_file("b", "3"), 2);
-        let texts: Vec<&str> = map.files().iter().map(|file| file.src.as_str()).collect();
-        assert_eq!(texts, ["2", "1", "3"]);
-    }
 
     #[test]
     fn test_line_col_utf8() {

@@ -699,18 +699,18 @@ K5  target triple + object format          defensive for the shipped target-inde
                                            interface descriptors once that plan ships
 K6  unit module path + entry flag
 K7  digest of the unit's exact source bytes
-K8  the TRANSITIVE import closure, DFS order, EVERY member tagged
-      Missing                              checked against an ABSENT dependency — a distinct input
+K8  the TRANSITIVE import closure, DFS order: every member of which the unit reads
+      something or which it names, and then every member without a summary
       Present{interface_hash, closure_digest}
+      Missing                              checked against an ABSENT dependency — a distinct input
 ```
 
-`interface_hash` — not a digest of the dependency's whole summary. The full encoding also carries
-`impl_hash`, so keying on it would make a private body edit in a dependency invalidate all of its
-consumers, discarding exactly the interface/implementation split M15 exists to provide. It is the
-same component `CodegenKey.dep_interface_hashes` used until [plan 466](466-objects-by-what-they-use.md), and it covers everything a consumer reads: `summary_to_source` renders the
-surface, and the four external fact maps are all derived from it. `closure_digest` covers the
-dependency's own closure names, which is the rendering's only other input — so the pair is
-equivalent to keying the rendered interface source without having to render anything on a hit.
+`interface_hash` — of the items of the interface which the unit reads, since
+[plan 467](467-interfaces-as-far-as-named.md). Neither a private body nor an item which the unit does not read makes it
+miss. It covers everything a consumer reads: `summary_to_source` renders these items, and the four external fact maps are
+all derived from them. `closure_digest` covers the names of the modules which that part imports, which is the
+rendering's only other input — so the pair is equivalent to keying the rendered interface source without having to
+render anything on a hit.
 
 The key is **structural over the complete reachable definition graph**: by the M15 S1b
 self-containment invariant a `pub` item may not name a non-`pub` type, so every type reachable from
@@ -907,8 +907,8 @@ would fail for the changed defect.
 |---|---|---|---|
 | P1 | key — source | a private body edit misses only its own unit | `a_private_body_edit_misses_only_its_own_unit` |
 | P2 | key — path independence | the same sources in another directory hit | `the_same_package_in_a_different_directory_hits` |
-| P3 | key — interfaces | a public surface change misses reverse dependents, attributed to the dependency | `a_public_surface_edit_misses_the_reverse_dependent` |
-| P4 | key — closure names | a dependency's own closure changing misses its dependents even when the loaded set, every dependency list, and every interface hash are unchanged | `a_closure_member_moving_within_the_loaded_set_misses_its_dependents` (dropping `closure_digest` from the key makes it fail), `a_dependency_closure_change_misses_its_dependents` |
+| P3 | key — interfaces | a change of what a unit reads of an interface makes it miss, attributed to the dependency; another change does not | `a_public_surface_edit_misses_the_reverse_dependent`, `a_unit_reads_what_it_names_and_nothing_else` |
+| P4 | key — closure names | another set of modules which the read part of a dependency can import misses its dependents even when the loaded set, every dependency list, and every interface hash are unchanged | `a_closure_member_moving_within_the_loaded_set_misses_its_dependents` (dropping `closure_digest` from the key makes it fail), `a_dependency_closure_change_misses_its_dependents` |
 | P4b | deps membership | `Missing` is keyed distinctly from `Present` | `a_missing_dependency_is_keyed_distinctly_from_a_present_one` |
 | P5 | key — toggles | a measurement toggle turns the whole cache off | `a_measurement_toggle_disables_the_cache` (subprocess), `absent_and_empty_toggles_are_distinct_keys` |
 | P6 | key — compiler | a foreign fingerprint is unaddressable | `a_foreign_compiler_fingerprint_never_hits` |
@@ -1045,8 +1045,8 @@ The cache implementation is incomplete until this matrix is automated:
 | cache hit vs cold build | byte-identical output and identical execution |
 | **no-op rebuild (frontend)** | every unit's frontend entry hits; no sema, no lowering, no LLVM |
 | **private body edit (frontend)** | the edited unit's frontend entry misses; every consumer's hits |
-| **public surface edit (frontend)** | reverse dependents' frontend entries miss, attributed to the dependency |
-| **a dependency's own import closure changes** | its dependents' frontend entries miss even when every interface hash is unchanged |
+| **public surface edit (frontend)** | the frontend entries of the units which read the edited item miss, attributed to the dependency |
+| **a dependency's own import closure changes** | its dependents' frontend entries miss if they read or name the module which came or went, even when every interface hash is unchanged |
 | **frontend hit + object miss** | the unit is rehydrated, verified against its entry, and compiled |
 | **a cached unit disagrees with recomputation** | its entry is unlinked and the package rebuilds once with reuse forbidden |
 | **corrupted frontend entry** | the value digest fails, the entry is unlinked, the unit rebuilds |
@@ -1411,7 +1411,7 @@ fail-closed behavior.
 - [x] Rebuild only reverse dependencies whose interface inputs changed — **M15 S3a** (opt-in codegen
   cache): the per-unit codegen key folds the unit's own `impl_hash`, which since
   [plan 466](466-objects-by-what-they-use.md) covers what the unit uses of the interfaces below it, so a
-  function which a dependent does not use can change without a miss there; a new type cannot
+  function or a type which a dependent does not use can change without a miss there
   (`crates/align_driver/src/cache.rs`; gates in `crates/align_driver/tests/cache_codegen.rs`).
 - [x] Compile independent misses in parallel using the C0 publication mechanism — **M15 S3b**
   (`align_driver::codegen_units_parallel`): serial lookups, then `std::thread::scope` workers produce

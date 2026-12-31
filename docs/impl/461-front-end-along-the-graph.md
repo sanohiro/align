@@ -44,7 +44,7 @@ checks nothing.
 | A unit with errors | It is settled when its check ends. Importers do not see it and report so, as before | `F` |
 | A cycle of imports | One thread | `F` |
 | Descriptors | Resolving their files can fail in the commit, and importers must not see the unit then. It is settled by its commit | `S`, which fails if importers do not wait |
-| Numbers of files | The interfaces of all units get their numbers before the first check. Files of descriptors follow behind them, where they stood between them before | `F`, which fails without this; `a_reserved_file_keeps_its_id` |
+| Numbers of files | An interface gets a file only when a diagnostic points into it, since [plan 467](467-interfaces-as-far-as-named.md). For a check this is at the commit of its unit, so in the order of the walk | `F` |
 | Order of units, objects and hashes | The queue of the code generator is filled by commits | `F`; `pipeline_is_byte_identical_to_two_phase_build` |
 | Cache and memo | Lookups in the preparation, publication in the commit, both on the main thread. A unit from the memo which the cache lacks is published in its preparation | `cache_product_selects_exact_work`, `unit_cache`, `inprocess_memo` |
 | Number of threads at work | At most `-j`, for checks and objects together | `checks_and_objects_share_the_jobs` |

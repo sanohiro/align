@@ -24,12 +24,12 @@ is taken of the `Debug` form. That form is derived but for two types, which the 
 - A partition of ThinLTO has a fingerprint of every table which it is built from, and for each function which it only
   declares, what the declaration states because of the body: `cold`, and `noalias` of a borrow.
 
-The front end still checks each unit above again, because it reads the whole interface.
+The front end still checked each unit above again, until [plan 467](467-interfaces-as-far-as-named.md).
 
 | Cell | Owner |
 | --- | --- |
 | Something more on offer, declared or with a body | `gate3_transitive_invalidation`: only the changed unit misses |
-| Another body for the inliner, a function used as a value or in a pipeline, another layout of a type | `gate3_a_used_part_of_an_interface_invalidates`: the units which use it miss, all units if it is a type, and the program has the new result |
+| Another body for the inliner, a function used as a value or in a pipeline, another layout of a type | `gate3_a_used_part_of_an_interface_invalidates`: the units which use it miss, and the program has the new result |
 | The value of a public constant | `gate3b_aggregate_const_element_edit_invalidates_dependents` |
 | Another NaN as a public constant | `gate3_the_sign_of_a_nan_invalidates` |
 | ThinLTO, both phases | `gate2_only_a_used_change_of_an_interface_invalidates_dependents` |
@@ -56,7 +56,8 @@ code and the constants of both programs are the same bytes.
 ## Not in it
 
 A public type more still compiles every unit above again, because it moves the numbers of the types, and so does a
-public function which brings a new tuple type or whose body for the inliner calls a new C function. That is candidate 16.
+public function which brings a new tuple type or whose body for the inliner calls a new C function.
+[Plan 467](467-interfaces-as-far-as-named.md) changes this.
 
 ## Review
 

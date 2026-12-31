@@ -111,25 +111,19 @@ pub enum DepState {
     /// explicitly rather than omitted so the encoding stays injective.
     Missing,
     Present {
-        /// The dependency's `interface_hash` — `Hash128` over its canonical interface SURFACE
-        /// (`align_interface::encode_interface_surface`: signatures, type defs, exported resources,
-        /// consts, effect bits, and generic template bodies).
+        /// Of the items of its interface which the unit reads (plan 467): signatures, definitions
+        /// of types, resources, constants, effect bits, and bodies which importers get. So neither
+        /// a private body nor an item which the unit does not read makes it miss. A module of which
+        /// the unit reads nothing is not in the key, unless the unit imports or names it.
         ///
-        /// Deliberately NOT a digest of the whole serialized summary: that encoding also carries
-        /// `impl_hash`, so keying on it would make every private body edit in a dependency
-        /// invalidate all of its consumers — exactly the interface/implementation split M15 exists
-        /// to provide.
-        ///
-        /// It covers everything the consumer actually reads: `summary_to_source` renders the
-        /// surface, and the four external fact maps (effects, return/parallel provenance, resource
-        /// facts, resource hooks) are all derived from it. Capabilities are excluded from the
+        /// It covers everything the consumer actually reads: `summary_to_source` renders these
+        /// items, and the four external fact maps (effects, return/parallel provenance, resource
+        /// facts, resource hooks) are all derived from them. Capabilities are excluded from the
         /// surface by design and never reach a consumer's check — they are its own MIR's concern.
         interface_hash: Hash128,
-        /// A digest over the dependency's OWN transitive closure module names, in its own walk
-        /// order. Together with `interface_hash` this covers the rendered interface source exactly:
-        /// `align_interface::summary_to_source(summary, dep_units)` is a pure function of those two
-        /// inputs, so keying them is equivalent to keying the rendering — without having to render
-        /// anything on a hit.
+        /// Of the names of the modules which that part imports: those of the dependency's own
+        /// closure which are in the key too, in its walk order. Together the two cover the rendered
+        /// interface source exactly, without having to render anything on a hit.
         closure_digest: Hash128,
     },
 }
@@ -172,20 +166,12 @@ pub struct UnitKey {
     pub is_entry: bool,
     /// K7 a digest of the unit's exact source bytes.
     pub source_digest: Hash128,
-    /// K8 the unit's TRANSITIVE import closure, in the walk's DFS order, every member present.
+    /// K8 what the unit reads of its TRANSITIVE import closure, in the walk's DFS order, and then
+    /// every member without a summary.
     pub deps: Vec<UnitDep>,
 }
 
 impl UnitKey {
-    /// Recover the exact interface order from when the importing unit
-    /// was resolved, even if a missing summary became available later.
-    pub(crate) fn present_dependencies(&self) -> Vec<(String, Hash128)> {
-        self.deps.iter().filter_map(|dep| match dep.state {
-            DepState::Missing => None,
-            DepState::Present { interface_hash, .. } => Some((dep.module.clone(), interface_hash)),
-        }).collect()
-    }
-
     /// The full-key digest → the `actions/unit/<digest>` path.
     pub fn full_digest(&self) -> Hash128 {
         let mut w = Writer::new();
@@ -1049,7 +1035,6 @@ mod tests {
                 closure_digest: Hash128 { lo: 30, hi: 31 },
             }
         );
-        assert_eq!(key.present_dependencies(), vec![("pkg.db.sqlite".to_string(), Hash128 { lo: 20, hi: 21 })]);
         assert_eq!(entry.summary_bytes, vec![1, 2, 3, 4]);
         assert_eq!(entry.diagnostics.len(), 2);
         assert_eq!(entry.diagnostics[0].origin, DiagnosticOrigin::Unit);

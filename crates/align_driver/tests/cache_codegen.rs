@@ -814,8 +814,7 @@ fn gate3_transitive_invalidation() {
 
 /// Plan 466. The key has no interface any more, so the MIR alone must tell that something changed
 /// which a unit uses: directly, through the body which another unit gives to the inliner, as a
-/// value, as a stage of a pipeline, and in the layout of a type. The other units hit, except after a
-/// change of a type: each unit has the table of all types.
+/// value, as a stage of a pipeline, and in the layout of a type. The other units hit.
 #[test]
 fn gate3_a_used_part_of_an_interface_invalidates() {
     if !backend() {
@@ -840,7 +839,7 @@ fn gate3_a_used_part_of_an_interface_invalidates() {
     for (tag, changed, output, missed) in [
         ("value", c("2", "x * 2", "x: i64", "x: 5"), "12\n6\n12\n5\n", &["b"][..]),
         ("scale", c("1", "x * 3", "x: i64", "x: 5"), "11\n9\n18\n5\n", &["value", "stage"][..]),
-        ("layout", c("1", "x * 2", "w: i64, x: i64", "w: 9, x: 5"), "11\n6\n12\n5\n", &["b", "value", "stage", "layout"][..]),
+        ("layout", c("1", "x * 2", "w: i64, x: i64", "w: 9, x: 5"), "11\n6\n12\n5\n", &["layout"][..]),
     ] {
         let proj = Project::new(tag, files, "main.align");
         let cache = proj.cache();

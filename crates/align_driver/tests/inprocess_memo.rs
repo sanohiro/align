@@ -394,27 +394,22 @@ fn private_body_edit_misses_only_its_own_unit() {
     );
 }
 
-/// M3. A PUBLIC surface edit changes the rendered interface every reverse dependent is checked
-/// against, so each of them misses; an unrelated sibling still replays.
+/// M3. An edit of what a unit reads of an interface makes it miss; the others still replay.
 #[test]
 fn public_surface_edit_misses_its_reverse_dependents() {
     let _guard = memo_guard(true);
 
     build("memo-surface-first", &dag(C_V1));
-    let before = memo::stats();
-    build("memo-surface-edited", &dag(C_PUB));
-    let after = memo::stats();
-
-    assert_eq!(
-        after.unit_misses - before.unit_misses,
-        3,
-        "`c` and its reverse dependents `b` and `main` must recompute: {after:?}"
-    );
-    assert_eq!(
-        after.unit_hits - before.unit_hits,
-        1,
-        "the independent unit `d` must still replay: {after:?}"
-    );
+    for (edited, misses, why) in [
+        (C_PUB, 1, "nobody uses what is new in `c`"),
+        ("module c\npub fn cval() -> i64 = 30\n", 3, "`b` reads `cval`, and `main` through `b`"),
+    ] {
+        let before = memo::stats();
+        build("memo-surface-edited", &dag(edited));
+        let after = memo::stats();
+        assert_eq!(after.unit_misses - before.unit_misses, misses, "{why}: {after:?}");
+        assert_eq!(after.unit_hits - before.unit_hits, 4 - misses, "{why}: {after:?}");
+    }
 }
 
 /// M4. A unit that WARNS is still retained, and its warnings are replayed verbatim — same

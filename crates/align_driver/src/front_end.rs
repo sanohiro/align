@@ -12,6 +12,8 @@ use align_sema::StaticDescriptor;
 use align_span::{SourceMap, Span};
 
 use crate::LoadedUnit;
+use crate::frontend_diagnostics::Interface;
+use crate::interface_use::Used;
 
 /// How many threads of one build may work at once. Checking a unit goes before writing an object,
 /// because other units wait for it.
@@ -120,12 +122,25 @@ impl Drop for Slot<'_> {
 /// All that the check of a unit reads beside the unit.
 #[derive(Default)]
 pub(super) struct UnitInput {
-    /// The interfaces of its imports, also the indirect ones, in the order of the closure.
-    pub interfaces: Vec<(String, Arc<align_ast::File>)>,
+    /// What it reads of its imports, also of the indirect ones, in the order of the closure.
+    pub interfaces: Vec<(String, align_ast::File)>,
     pub effects: HashMap<String, align_sema::FnEffect>,
     pub return_provenance: align_sema::ExternalReturnProvenance,
     pub resources: align_sema::ExternalResourceFacts,
     pub resource_hooks: align_sema::ExternalResourceHookFacts,
+}
+
+impl UnitInput {
+    /// Add all but the file of an interface.
+    pub fn add(&mut self, ordinal: usize, used: &Used, summary: &InterfaceSummary) -> Result<Interface, String> {
+        let part = used.part(summary);
+        let source = used.source(&part)?;
+        self.effects.extend(align_interface::summary_effects(&part, false));
+        self.return_provenance.extend(align_interface::summary_return_provenance(&part, false));
+        self.resources.extend(align_interface::summary_resource_facts(&part));
+        self.resource_hooks.extend(align_interface::summary_resource_hook_facts(&part, false));
+        Ok(Interface::new(ordinal, &used.module, source))
+    }
 }
 
 /// The source positions for a located lowering, and whether the catalog is malformed.
