@@ -438,8 +438,8 @@ owned `array<slice<T>>` header array.
 |---|---|---|---|
 | `Selected` | `virtual-count` | `direct-len` | Direct receiver of `len`: “the direct `len` consumer needs only the chunk count” |
 | `Selected` | `virtual-index` | `direct-index` | Direct receiver of one index: “the direct index consumer needs only one borrowed subview” |
-| `Selected` | `virtual-range-views` | `parallel-consumer` | Immediate source of `par_map`, with or without stages between them: “the direct explicit-parallel consumer derives borrowed chunk views in its range kernel” |
-| `Selected` | `virtual-range-views` | `pipeline-consumer` | Immediate source of any other synchronous pipeline stage or terminal: “the direct synchronous pipeline consumes the input without allocating chunk headers” |
+| `Selected` | `virtual-range-views` | `parallel-consumer` | Immediate source of a `par_map` which has a range kernel, with or without stages between them: “the direct explicit-parallel consumer derives borrowed chunk views in its range kernel” |
+| `Selected` | `virtual-range-views` | `pipeline-consumer` | Immediate source of any other synchronous pipeline stage or terminal, also of a `par_map` which runs in one thread: “the direct synchronous pipeline consumes the input without allocating chunk headers” |
 | `Selected` | `materialized-headers` | `stored-or-boundary` | Every remaining use, including binding, return, call argument, control-flow value, or aggregate storage: “the chunks value crosses a stored, returned, call, or control-flow boundary” |
 
 Consumer-reason precedence is the table order. `direct-len` and `direct-index`

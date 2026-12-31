@@ -36,8 +36,9 @@ pub(super) fn annotate(fns: &mut [Function]) {
 type Bodies<'a> = align_hash::HashMap<&'a ProgramCall, &'a Function>;
 
 /// An element costs what the pipeline calls. A kernel may have several loops, over blocks and over what is left, and
-/// they call the same functions. Its loops are those of the pipeline, except for the flat sum of `chunks`, whose elements
-/// are longer than one round.
+/// they call the same functions, so each function counts once. One which several stages call counts once too: then the
+/// runtime looks at its clock a little later. Its loops are those of the pipeline, except for the flat sum of `chunks`,
+/// whose elements are longer than one round.
 fn weight(bodies: &Bodies, kernel: &ProgramCall) -> u8 {
     let Some(f) = bodies.get(kernel) else { return PAR_MAP_UNKNOWN_WORK };
     let mut left = BOUNDED;

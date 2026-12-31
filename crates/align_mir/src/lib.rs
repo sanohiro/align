@@ -11335,7 +11335,7 @@ fn lower_expr_recursive(b: &mut Builder, e: &hir::Expr) -> Operand {
                     CollectPlanInputs {
                         terminal: e,
                         terminal_captures: &[],
-                        chunks_consumer: ChunksConsumer::Parallel,
+                        chunks_consumer: ChunksConsumer::Pipeline,
                     },
                 )
                 .0;
@@ -26172,6 +26172,11 @@ mod tests {
                 "fn size(xs: slice<i64>) -> i64 = xs.len()\nfn f(xs: slice<i64>) -> i64 = xs.chunks(2).par_map(size).sum()\n",
                 PlanStrategy::VirtualRangeViews,
                 PlanReason::ParallelConsumer,
+            ),
+            (
+                "fn f(xs: slice<i64>) -> array<i64> = xs.chunks(3).map(fn c { (c.len(), c.sum()) }).par_map(fn t { t.0 + t.1 })\n",
+                PlanStrategy::VirtualRangeViews,
+                PlanReason::PipelineConsumer,
             ),
             (
                 "fn f(xs: slice<i64>) -> i64 = xs.chunks(2).map(fn p { p.sum() }).sum()\n",

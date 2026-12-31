@@ -3748,15 +3748,6 @@ Unit/scalar/aggregate alternatives. A program callable whose bytes equal a Runti
 `Program`; an unregistered or wrong-class target rejects before MIR/codegen registry publication.
 Every applicable cell runs whole/per-unit; definition/import/external cells also run ThinLTO off/on.
 
-The parallel mode/stage/collection matrix is exact:
-
-| Ordered stage list | Materialize | Reduce | Filter |
-|---|---|---|---|
-| empty | valid | valid with an integer output | unavailable |
-| one or more `Map`/`Project`, no filter-kind stage | valid | valid with an integer output | unavailable |
-| contains `Filter`, `FilterStrContains`, or `FilterField`, optionally interleaved with `Map`/`Project` | unavailable | valid with an integer output | valid |
-| any unknown stage, invalid ordinal/type/signature, invalid work weight, or other mode/stage combination | reject | reject | reject |
-
 Canonical-type owners cross every current root tag `0..=59`, scalar tag `0..=35`, primitive tag `0..=5`,
 definition tag `0..=5`, parameter mode, summary state, equivalence/non-equivalence class, repeated and
 recursive reference, shallow/deep graph, and encode/decode direction. Malformed owners mutate one

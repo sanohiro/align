@@ -80,3 +80,15 @@ The compiler has 3,000 lines less. The machine code of the 15 pipelines grows by
 - `par_map(f)` followed by `map`, `where`, `count`, `min`, `max` still writes the array, and so does a sum of floats, whose order is fixed. With 12
   elements this array makes `count` and `max` six times slower than one thread. The first three need nothing but more stages in the kernel now.
 - `soa` sources run in one thread.
+
+## Review
+
+One independent reader compared about 6,000 generated pipelines with their form for one thread, and found no wrong result, no memory error and no
+crash.
+
+| Finding | Correction |
+| --- | --- |
+| `where` with `contains` before `par_map` was up to 1.9 times slower with 2 to 40 texts: each part prepared a searcher of its own | [Plan 488](488-search-without-preparation.md): nothing is prepared any more |
+| `explain-opt` said that `chunks` before a `par_map` without a kernel is read in one | Such a source has the reason `pipeline-consumer`; `current_plan_chunks_rows_follow_the_consumed_representation` has the case |
+| Documents 07, 11 and 17 described the kernel of the code generator as the present one | Corrected; the dated sections of 11 say that they are history |
+| The weight counts a function which several stages call once | Said in the comment. The runtime looks at its clock a little later, nothing else |

@@ -126,18 +126,15 @@ borrowing original stage and terminal captures
   captures;
 - callable primitive-scalar `where(...).par_map(...)` chains use the
   range path and preserve source order;
-- SoA projections, richer string-search expressions, and unsupported aggregate layouts are
-  sequential. A compiler-recognised invariant `str.contains` filter over a `str` element is an
-  admitted stable filter stage; its literal or single free-variable `str` needle is a read-only
-  context capture. A `chunks` source is admitted as an `array<slice<T>>` range source; its header
-  buffer remains an explicit producer allocation and is released after the synchronous consumer.
+- SoA sources, and element types which no worker may read or write, are sequential;
+- every other source and stage runs in a kernel, `chunks` too, which needs no header array directly
+  in front of such a pipeline.
 
-The parallel case is a single `Rvalue::ParMapParallel`, as recorded in `04-mir.md`
-([MIR node](../../crates/align_mir/src/lib.rs#L446-L449)). That node carries a source, terminal
-function, ordered prior map/filter records, flattened Copy capture operands/types, input/output
-element types, and a bounded post-lowering body-work hint (`1`, `2`, or `4`). The kernel of a filter
-chain keeps the survivors of its range together, and the runtime the ranges
-([plan 486](486-par-map-by-its-time.md)); unsupported aggregate forms remain sequential.
+The parallel case is a single `Rvalue::ParMap`, as recorded in `04-mir.md`. It names its kernel,
+which [plan 487](487-kernels-are-functions.md) made a function of the program over a part of the
+source, and has the captures, the number of elements, what the kernel makes of them, and a weight
+(`1`, `2`, or `4`). The kernel of a filter chain keeps the survivors of its range together, and the
+runtime the ranges ([plan 486](486-par-map-by-its-time.md)).
 
 ### 3.2 Whole-range kernel — SHIPPED 2026-07-25
 
@@ -386,6 +383,10 @@ progress, and measurement requirements concrete instead of claiming the ideas as
 ---
 
 ## 7. Generated-IR direction
+
+The dated sections below say how the kernel grew while the code generator wrote it. Since
+[plan 487](487-kernels-are-functions.md) the lowering of all pipelines makes it, so their limits on
+stages, sources, and string filters no longer hold; what holds is in section 3.1 and in `04-mir.md`.
 
 ### 7.1 Whole-range kernel — SHIPPED 2026-07-25
 
@@ -811,13 +812,9 @@ slice updated both descriptions on 2026-07-13; retain this invariant in later sc
 
 ### MIR and reduction
 
-MIR uses the dedicated `ParMapParallel` materializer; codegen now expands it into the explicit typed
-range loop instead of an element thunk. Copy captures use the call-scoped context described above;
-primitive-scalar and AoS map/filter/projection stages carry ordered records in that same node.
-Unsupported aggregate stages remain sequential.
-The node now also carries a bounded body-work hint; no complete
-source-visible associativity/floating-order rule exists, and this map-only kernel does not silently
-declare generic parallel reduction settled.
+MIR uses one node, `ParMap`, and the kernel is an ordinary function with an explicit typed range loop.
+Integer sums are reduced in the ranges, since their order cannot be seen. No complete source-visible
+associativity/floating-order rule exists, so no other reduction is parallel.
 
 ---
 

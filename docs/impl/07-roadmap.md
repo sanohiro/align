@@ -1191,11 +1191,11 @@ already lives in `docs/open-questions.md`.
   so `par_map(f)` with `f: (slice<T>) -> R` reduces each chunk; the per-chunk results materialize
   into `array<R>` (which a further reduction can fold). The Pure requirement still applies.
   Direct chunk sources lower through the typed range kernel; direct stage-free integer
-  `chunks(n).par_map(f).sum()` reuses the partial reducer and does not materialize `array<R>`, while
-  the chunk-header array remains an explicit producer allocation. (`examples/chunk_parallel.align`.)
+  `chunks(n).par_map(f).sum()` reuses the partial reducer and does not materialize `array<R>`, nor,
+  since [plan 487](487-kernels-are-functions.md), the chunk headers. (`examples/chunk_parallel.align`.)
 - [done] **thread-parallel execution of `par_map`** — the perf widening of the sequential
   skeleton. A direct (no prior stages) `{ptr,len}` / scalar-array / `chunks` source lowers to
-  `Rvalue::ParMapParallel`: codegen emits a per-function
+  `Rvalue::ParMapParallel` (since [plan 487](487-kernels-are-functions.md) `ParMap`, whose kernel is a function of the program): codegen emits a per-function
   `void(capture_ctx, in_base, out_base, start, end)` kernel whose typed counted loop directly calls
   `f` after loading Copy captures from the immutable call-scoped context, and the
   runtime `align_rt_par_map` schedules disjoint output ranges on a process-lifetime `ParPool`;
