@@ -1,0 +1,202 @@
+//! Plan 473. `any` and `all` call their predicate for every element. Nobody can tell that a call is
+//! missing if it has a result for every input, ends, and has no effect. Where this holds for all
+//! callables before the reduction, the loop ends soon after the element which decides.
+
+use super::*;
+use hir::ExprKind as E;
+
+/// How the loop stops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Stop {
+    /// Little work: looked at in blocks, which LLVM computes in vectors if it can, with one test for each.
+    Blocks,
+    /// The callable orders texts or is long. That is more work than the test of one element.
+    Elements,
+}
+
+const LONG: usize = 32;
+const LIMIT: usize = 256;
+
+/// The callables whose calls may be left out.
+pub(super) fn callables(program: &hir::Program) -> align_hash::HashMap<String, Stop> {
+    let bodies: align_hash::HashMap<&str, &hir::Fn> = program.fns.iter().map(|f| (f.name.as_str(), f)).collect();
+    program.fns.iter().filter_map(|f| check(f, &bodies).map(|stop| (f.name.clone(), stop))).collect()
+}
+
+/// No loop can be written with the forms which this accepts. Recursion runs into the limit.
+fn check<'a>(f: &'a hir::Fn, bodies: &align_hash::HashMap<&'a str, &'a hir::Fn>) -> Option<Stop> {
+    enum Part<'a> {
+        Expr(&'a hir::Expr),
+        Block(&'a hir::Block),
+        Call(&'a hir::Fn),
+    }
+    let mut pending = vec![Part::Call(f)];
+    let mut cost = 0;
+    let mut stop = Stop::Blocks;
+    while let Some(part) = pending.pop() {
+        cost += 1;
+        if cost > LIMIT {
+            return None;
+        }
+        let expr = match part {
+            Part::Call(f) => {
+                if !f.drop_locals.is_empty()
+                    || !f.locals.iter().all(|local| is_value(local.ty) || matches!(local.ty, Ty::Struct(_) | Ty::Tuple(_)))
+                {
+                    return None;
+                }
+                pending.push(Part::Block(&f.body));
+                continue;
+            }
+            Part::Block(block) => {
+                for statement in &block.stmts {
+                    match statement {
+                        hir::Stmt::Let { init: value, .. }
+                        | hir::Stmt::Assign { value, .. }
+                        | hir::Stmt::Return(Some(value))
+                        | hir::Stmt::Expr(value) => pending.push(Part::Expr(value)),
+                        _ => return None,
+                    }
+                }
+                pending.extend(block.value.as_deref().map(Part::Expr));
+                continue;
+            }
+            Part::Expr(expr) => expr,
+        };
+        match &expr.kind {
+            // An `if` which returns has no value.
+            E::If { cond, then, els } if is_value(expr.ty) || expr.ty == Ty::Unit => {
+                pending.extend([Part::Expr(cond), Part::Block(then), Part::Block(els)]);
+                continue;
+            }
+            E::Block(block) if is_value(expr.ty) || expr.ty == Ty::Unit => {
+                pending.push(Part::Block(block));
+                continue;
+            }
+            E::Unit => continue,
+            // A record or tuple may only be read or passed on.
+            E::Local(_) => continue,
+            _ if !is_value(expr.ty) => return None,
+            _ => {}
+        }
+        match &expr.kind {
+            E::Int(_) | E::Float(_) | E::Char(_) | E::Str(_) | E::Bool(_) | E::Field { .. } => {}
+            E::TupleIndex { recv, .. } if matches!(recv.kind, E::Local(_)) => {}
+            E::Unary { expr, .. } => pending.push(Part::Expr(expr)),
+            // Not every number is a `char`.
+            E::Cast(value) if expr.ty != Ty::Char && is_value(value.ty) => pending.push(Part::Expr(value)),
+            E::Binary { op, lhs, rhs, .. } => {
+                let divides = matches!(op, BinOp::Div | BinOp::Rem) && matches!(expr.ty, Ty::Int(_));
+                if divides && !matches!(rhs.kind, E::Int(n) if n > 0) {
+                    return None;
+                }
+                // Texts are rarely equal in length, so `==` costs less than a branch for each. The order of
+                // two texts is a call.
+                if lhs.ty == Ty::Str && !matches!(op, BinOp::Eq | BinOp::Ne) {
+                    stop = Stop::Elements;
+                }
+                pending.extend([Part::Expr(lhs), Part::Expr(rhs)]);
+            }
+            E::IntArith { mode: hir::ArithMode::Saturating, lhs, rhs, .. } => {
+                pending.extend([Part::Expr(lhs), Part::Expr(rhs)]);
+            }
+            E::MathOp { fn_: hir::MathFn::Abs | hir::MathFn::Min | hir::MathFn::Max, operands } => {
+                pending.extend(operands.iter().map(Part::Expr));
+            }
+            E::Len(text) if text.ty == Ty::Str => pending.push(Part::Expr(text)),
+            E::StrPredicate { kind, haystack, needle } => {
+                if !matches!(kind, hir::StrPredKind::StartsWith | hir::StrPredKind::EndsWith) {
+                    stop = Stop::Elements;
+                }
+                pending.extend([Part::Expr(haystack), Part::Expr(needle)]);
+            }
+            E::Call { func, args, .. } => {
+                pending.push(Part::Call(bodies.get(func.as_str())?));
+                pending.extend(args.iter().map(Part::Expr));
+            }
+            _ => return None,
+        }
+    }
+    Some(if cost > LONG { Stop::Elements } else { stop })
+}
+
+fn is_value(ty: Ty) -> bool {
+    matches!(ty, Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Str)
+}
+
+/// How the loop of `any` or `all` may stop, if it may.
+pub(super) fn stop(b: &Builder, stages: &[hir::Stage], reducer: &ReducerSpec<'_>) -> Option<Stop> {
+    let ReducerSpec::AnyAll { func, .. } = reducer else { return None };
+    let known = &b.ctx.unobserved_callables;
+    stages.iter().try_fold(*known.get(*func)?, |stop, stage| {
+        Some(stop.max(match &stage.kind {
+            hir::StageKind::Map { func, .. } | hir::StageKind::Where { func, .. } => *known.get(func)?,
+            hir::StageKind::WhereStrContains { .. } => Stop::Elements,
+            hir::StageKind::WhereField { .. } | hir::StageKind::Project { .. } => Stop::Blocks,
+        }))
+    })
+}
+
+/// Elements of a block. A large one has enough vectors that its test does not count, and few enough
+/// that what is computed behind the deciding element does not either. An input which is shorter than
+/// that is looked at in small ones.
+pub(super) fn blocks(element: Ty, stages: &[hir::Stage]) -> &'static [usize] {
+    let bytes = |ty: Ty| match ty {
+        Ty::Int(int) => u32::from(int.bits) / 8,
+        Ty::Float(float) => u32::from(float.bits) / 8,
+        Ty::Bool => 1,
+        Ty::Char => 4,
+        _ => 16,
+    };
+    match stages.iter().map(|stage| bytes(stage.out_ty)).fold(bytes(element), u32::max) {
+        1 => &[128, 32, 8],
+        2..=4 => &[64, 8],
+        8 => &[16, 4],
+        _ => &[16],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_calls_which_nobody_can_miss_are_left_out() {
+        let cases = [
+            ("fn f(x: i64) -> bool = x > 3 && x % 7 != 1", Some(Stop::Blocks)),
+            ("fn f(x: f64) -> bool = (x / 0.0).abs() >= 2.5 || !(x == x)", Some(Stop::Blocks)),
+            ("fn f(x: u8) -> bool = (x as i64 + 1).saturating_add(5).min(9) == 7", Some(Stop::Blocks)),
+            ("fn f(x: char) -> bool = x == 'a'", Some(Stop::Blocks)),
+            ("fn f(x: i64) -> bool {\n  if x < 0 { return false }\n  y := x * x\n  return if y > 10 { y < 100 } else { true }\n}", Some(Stop::Blocks)),
+            ("fn f(x: i64) -> bool {\n  mut y := x\n  if x < 0 { y = 0 - x }\n  return y > 4\n}", Some(Stop::Blocks)),
+            ("fn f(r: Row) -> bool = r.on && r.score > 1.0", Some(Stop::Blocks)),
+            ("fn f(x: i64) -> bool = double(x) > 3\nfn double(x: i64) -> i64 = x + x", Some(Stop::Blocks)),
+            ("fn f(x: str) -> bool = x == \"a\" || x < \"b\"", Some(Stop::Elements)),
+            ("fn f(r: Row) -> bool = r.name == \"a\"", Some(Stop::Blocks)),
+            ("fn f(x: str) -> bool = x.starts_with(\"a\") && x.len() > 4", Some(Stop::Blocks)),
+            ("fn f(x: str) -> bool = x.contains(\"a\")", Some(Stop::Elements)),
+            // Longer than the test of one element.
+            ("fn f(x: i64) -> bool = x+x*3+x*5+x*7+x*9+x*11+x*13+x*15+x*17+x*19+x*21 > 3", Some(Stop::Elements)),
+            // It may stop the program.
+            ("fn f(x: i64) -> bool = 10 / x > 1", None),
+            ("fn f(x: i64) -> bool = 10 % x > 1", None),
+            ("fn f(x: i64) -> bool = [1, 2, 3][x] > 1", None),
+            ("fn f(x: i64) -> bool { return half(x) > 1 }\nfn half(x: i64) -> i64 = 100 / x", None),
+            // It may not end.
+            ("fn f(x: i64) -> bool { loop { if x > 3 { break }\n }\n return true }", None),
+            ("fn f(x: i64) -> bool = if x > 3 { true } else { f(x) }", None),
+            // Somebody can see it.
+            ("fn f(x: i64) -> bool {\n  print(x)\n  return x > 1\n}", None),
+            ("fn f(x: i64) -> bool = said(x) > 1\nfn said(x: i64) -> i64 {\n  print(x)\n  return x\n}", None),
+        ];
+        for (source, wanted) in cases {
+            let source = format!("Row {{ on: bool, score: f64, name: str }}\n{source}\nfn main() -> i32 = 0\n");
+            let mut diagnostics = align_diag::Diagnostics::new();
+            let tokens = align_lexer::tokenize(0, &source, &mut diagnostics);
+            let file = align_parser::parse_file(tokens, &mut diagnostics);
+            let hir = align_sema::check_file(&file, &mut diagnostics);
+            assert!(!diagnostics.has_errors(), "{source}{:?}", diagnostics.iter().map(|d| &d.message).collect::<Vec<_>>());
+            assert_eq!(callables(&hir).get("f").copied(), wanted, "{source}");
+        }
+    }
+}

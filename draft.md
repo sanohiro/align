@@ -1659,7 +1659,8 @@ Ordinary sequential `map` / `where` / `reduce` / `scan` / `partition` / `any` / 
 be Impure. They execute in input-index order and stage order. A callable runs exactly once for each
 element that reaches it; when a `where` predicate is false, no later stage or reducer runs for that
 element. `any` and `all` evaluate their predicate for every surviving element rather than
-short-circuiting, so observable call counts stay deterministic.
+short-circuiting, so observable call counts stay deterministic. An implementation may stop at the
+deciding element only where no call can be observed.
 
 Fusion may preserve this order, but effect inference restricts transformations: a call may be
 reordered, erased, duplicated, speculated, or parallelized only when its inferred effect and the

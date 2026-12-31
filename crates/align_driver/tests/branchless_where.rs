@@ -226,3 +226,100 @@ fn where_min_max_extreme_int_values() {
     );
     assert_eq!(max.status.code(), Some(255)); // i64::MAX → (-1i32) as u8
 }
+
+/// Every length around the size of a block, with the deciding element at every place or nowhere, for elements which
+/// are looked at in blocks, one after another, and all.
+#[test]
+fn any_and_all_find_the_element_wherever_it_is() {
+    if !backend_available() {
+        return;
+    }
+    let source = r#"Row { id: i64, score: f64, name: str, on: bool }
+fn small(x: i64) -> bool { if x < 0 { return false }
+  y := x % 1000
+  return y == 999 }
+fn count_builder(n: i64, at: i64) -> array<i64> {
+  mut b: array_builder<i64> := array_builder(n)
+  mut i := 0
+  loop {
+    if i == n { break }
+    b.push(if i == at { 999 } else { i % 900 })
+    i = i + 1
+  }
+  return b.build()
+}
+fn rows(out: region, n: i64, at: i64) -> array<Row> {
+  mut b: array_builder<Row> := array_builder(out)
+  mut i := 0
+  loop {
+    if i == n { break }
+    b.push(Row { id: i, score: if i == at { 2.5 } else { 0.5 }, name: if i == at { "here" } else { "there" }, on: i == at })
+    i = i + 1
+  }
+  return b.build()
+}
+fn check(n: i64, at: i64) -> i64 {
+  hit := at >= 0 && at < n
+  xs := count_builder(n, at)
+  k := 999
+  mut bad := 0
+  if xs.any(fn x { x == k }) != hit { bad = bad + 1 }
+  if xs.any(small) != hit { bad = bad + 2 }
+  if xs.all(fn x { x != k }) == hit { bad = bad + 4 }
+  if xs.map(fn x { x as i32 }).any(fn x { x == 999 }) != hit { bad = bad + 8 }
+  if xs.map(fn x { x as u8 }).any(fn x { x == 231 }) != (hit || n > 231) { bad = bad + 16 }
+  if xs.where(fn x { x > 500 }).any(fn x { x == k }) != hit { bad = bad + 32 }
+  if xs.where(fn x { x > 500 }).all(fn x { x < 950 }) == hit { bad = bad + 64 }
+  if xs.map(fn x { x as f64 }).any(fn x { x > 950.0 }) != hit { bad = bad + 4096 }
+  bad = bad + (arena r {
+    rs := rows(r, n, at)
+    mut worse := 0
+    if rs.name.any(fn s { s == "here" }) != hit { worse = worse + 128 }
+    if rs.any(fn w { w.name == "here" && w.on }) != hit { worse = worse + 256 }
+    if rs.score.any(fn s { s > 1.0 }) != hit { worse = worse + 512 }
+    if rs.where(.on).score.any(fn s { s > 1.0 }) != hit { worse = worse + 1024 }
+    if rs.on.any(fn o { o }) != hit { worse = worse + 2048 }
+    if rs.all(fn w { w.score < 1.0 }) == hit { worse = worse + 8192 }
+    worse
+  })
+  return bad
+}
+fn main() -> i32 {
+  mut n := 0
+  mut bad := 0
+  mut runs := 0
+  loop {
+    if n > 300 { break }
+    mut at := -1
+    loop {
+      if at > n { break }
+      c := check(n, at)
+      if c != 0 { print(template "n {n} at {at}: {c}") }
+      if c != 0 { bad = bad + 1 }
+      runs = runs + 1
+      at = at + (if n < 40 { 1 } else { 7 })
+    }
+    n = n + 1
+  }
+  if runs < 1000 || bad > 0 { return 1 }
+  return 0
+}
+"#;
+    let result = build_and_run("any-all-places", source);
+    assert_eq!(result.status.code(), Some(0), "{}", String::from_utf8_lossy(&result.stdout));
+}
+
+/// The first two may stop the program or print, so every element is looked at.
+#[test]
+fn any_and_all_call_a_predicate_which_somebody_can_notice() {
+    if !backend_available() {
+        return;
+    }
+    let result = build_and_run(
+        "any-all-noticed",
+        "fn noisy(x: i64) -> bool {\n  print(x)\n  return x == 1\n}\nfn main() -> i32 {\n  xs := [1, 2, 3]\n  print(xs.any(noisy))\n  return 0\n}\n",
+    );
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "1\n2\n3\ntrue\n");
+    let result = build_and_run("any-all-trap", "fn main() -> i32 {\n  xs := [1, 0]\n  return if xs.any(fn x { 10 / x == 10 }) { 1 } else { 0 }\n}\n");
+    assert!(String::from_utf8_lossy(&result.stderr).contains("division by zero"), "{result:?}");
+}

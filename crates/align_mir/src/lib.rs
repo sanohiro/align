@@ -26,6 +26,7 @@ pub mod byte_prepare;
 mod cold;
 mod counted_buffer;
 mod counted_builder;
+mod early_exit;
 mod higher_order_choice;
 mod imports;
 pub mod regex_loop;
@@ -3919,6 +3920,7 @@ fn lower_program_unchecked_with_plans(
     let total_integer_callables = Rc::new(program.fns.iter()
         .filter_map(|f| total_integer_callable(f).map(|facts| (f.name.clone(), facts)))
         .collect());
+    let unobserved_callables = Rc::new(early_exit::callables(program));
     let slice_sums = Rc::new(program.fns.iter()
         .filter_map(|f| chunk_sum::direct_sum(f).map(|ty| (f.name.clone(), ty)))
         .collect());
@@ -4031,6 +4033,7 @@ fn lower_program_unchecked_with_plans(
             &slice_sums,
             &identity_keys,
             &total_integer_callables,
+            &unobserved_callables,
             &named_return_cleanup,
             &named_param_modes,
             &sqlite_callback_targets,
@@ -5787,6 +5790,8 @@ struct BuilderCtx {
     identity_keys: Rc<align_hash::HashSet<String>>,
     /// Checked bodies of total integer and Boolean callables (plans 302, 315).
     total_integer_callables: Rc<align_hash::HashMap<String, TotalIntegerCallable>>,
+    /// Callables whose calls may be left out (plan 473).
+    unobserved_callables: Rc<align_hash::HashMap<String, early_exit::Stop>>,
     /// Named, single-use heap buffers whose only consumer is a direct sort.
     sort_sources: align_hash::HashSet<Slot>,
     /// Producer-owned physical return facts for every named callable visible to this unit.
@@ -6440,6 +6445,7 @@ fn lower_fn(
     slice_sums: &Rc<align_hash::HashMap<String, Ty>>,
     identity_keys: &Rc<align_hash::HashSet<String>>,
     total_integer_callables: &Rc<align_hash::HashMap<String, TotalIntegerCallable>>,
+    unobserved_callables: &Rc<align_hash::HashMap<String, early_exit::Stop>>,
     named_return_cleanup: &Rc<align_hash::HashMap<String, hir::ReturnCleanupAbi>>,
     named_param_modes: &Rc<align_hash::HashMap<String, Vec<align_ast::ParamMode>>>,
     sqlite_callback_targets: &Rc<align_hash::HashMap<String, SqliteCallbackDescriptor>>,
@@ -6519,6 +6525,7 @@ fn lower_fn(
             slice_sums: Rc::clone(slice_sums),
             identity_keys: Rc::clone(identity_keys),
             total_integer_callables: Rc::clone(total_integer_callables),
+            unobserved_callables: Rc::clone(unobserved_callables),
             sort_sources: sort_reuse::single_use_sources(f),
             named_return_cleanup: Rc::clone(named_return_cleanup),
             named_param_modes: Rc::clone(named_param_modes),
@@ -16245,6 +16252,14 @@ fn lower_range_par_map(
     Operand::Value(v)
 }
 
+/// Leave the loop of `any` at the first `true`, that of `all` at the first `false`.
+fn decided(reducer: &Reducer, value: Operand, exit: BlockId, next: BlockId) -> Term {
+    match reducer {
+        Reducer::AnyAll { all: true, .. } => Term::Branch(value, next, exit),
+        _ => Term::Branch(value, exit, next),
+    }
+}
+
 fn lower_array_reduce(
     b: &mut Builder,
     source: &hir::Expr,
@@ -16292,20 +16307,15 @@ fn lower_array_reduce(
             _ => zero_of(acc_ty),
         },
     };
+    let stop = early_exit::stop(b, stages, &reducer);
     let Some(reducer) = prepare_reducer(b, reducer) else {
         return Operand::Const(Const::Unit);
     };
 
     let acc = b.new_slot(acc_ty);
-    b.push(Stmt::Store(acc, init));
+    b.push(Stmt::Store(acc, init.clone()));
     let iv = b.new_slot(i64_ty());
     b.push(Stmt::Store(iv, Operand::Const(Const::Int(0, i64_ty()))));
-
-    let header = b.new_block();
-    let body = b.new_block();
-    let cont = b.new_block();
-    let exit = b.new_block();
-    b.terminate(Term::Goto(header));
 
     // A callable after the first `where`, or a callable reducer, cannot be speculated on a rejected
     // element: Pure does not imply total/non-trapping. Guard those suffixes with control flow. A
@@ -16338,338 +16348,412 @@ fn lower_array_reduce(
     if seen_where && matches!(&reducer, Reducer::Fold { .. } | Reducer::AnyAll { .. }) {
         guard_rejected = true;
     }
+    // Every callable has a result for a rejected element too, and nobody can tell that it was called.
+    if stop == Some(early_exit::Stop::Blocks) {
+        guard_rejected = false;
+    }
 
-    // header: while i < len
-    b.cur = header;
-    let i_val = b.fresh_value(i64_ty());
-    b.push(Stmt::Let(i_val, Rvalue::Load(iv)));
-    let cond = b.fresh_value(Ty::Bool);
-    b.push(Stmt::Let(
-        cond,
-        Rvalue::Bin(BinOp::Lt, Operand::Value(i_val), bound),
-    ));
-    b.terminate(Term::Branch(Operand::Value(cond), body, exit));
-
-    // body: address element i, run the stages, accumulate.
-    b.cur = body;
-    let idx = b.fresh_value(i64_ty());
-    b.push(Stmt::Let(idx, Rvalue::Load(iv)));
-    let index = Operand::Value(idx);
-
-    // A scalar array or a slice loads the element up front; a struct array (stack slot or a
-    // `{ptr,len}` `array<Struct>` view) stays addressed by index until a `.field` projection.
-    let mut cur: Option<Operand> = if let Some(chunks) = &virtual_chunks {
-        Some(lower_virtual_chunk(b, chunks, &index))
-    } else if let Some(zip) = &zip {
-        Some(lower_zip_element(b, zip, &index, None))
-    } else if struct_view.is_some() {
-        None
-    } else if let Some(sv) = &slice_val {
-        let src_elem = match source.ty {
-            Ty::Slice(s) | Ty::DynArray(s) => align_sema::scalar_to_ty(s),
-            Ty::DynSliceArray(_) if consumer == ChunksConsumer::WrappingSum => acc_ty,
-            Ty::DynSliceArray(p) => Ty::Slice(align_sema::prim_to_scalar(p)),
-            _ => elem_ty,
-        };
-        let x = b.fresh_value(src_elem);
-        b.push(Stmt::Let(x, Rvalue::SliceIndex(sv.clone(), index.clone())));
-        Some(Operand::Value(x))
-    } else if scalar_slot_src {
-        let src_elem = match source.ty {
-            Ty::Array(s, _) => align_sema::scalar_to_ty(s),
-            _ => elem_ty,
-        };
-        let x = b.fresh_value(src_elem);
-        b.push(Stmt::Let(x, Rvalue::Index(slot, index.clone())));
-        Some(Operand::Value(x))
-    } else {
-        None
+    // `any` and `all` in blocks have the loop several times: over the elements of one block, inside a loop
+    // over the blocks, for each length of a block, and for an input which is shorter than all. The last block
+    // ends with the input and may begin inside the one before it, since nobody can tell that a predicate was
+    // called again.
+    let source_elem = match source.ty {
+        Ty::Slice(s) | Ty::DynArray(s) | Ty::Array(s, _) => align_sema::scalar_to_ty(s),
+        ty => ty,
     };
+    let known = if let Operand::Const(Const::Int(n, _)) = bound { Some(n) } else { None };
+    let mut blocks = Vec::new();
+    if stop == Some(early_exit::Stop::Blocks) {
+        blocks.extend(early_exit::blocks(source_elem, stages).iter().filter(|block| known.is_none_or(|n| n >= **block as i128)));
+    }
+    let compute = |b: &mut Builder, op, x: &Operand, y: &Operand| {
+        let result = b.fresh_value(if matches!(op, BinOp::Lt | BinOp::Eq) { Ty::Bool } else { i64_ty() });
+        b.push(Stmt::Let(result, Rvalue::Bin(op, x.clone(), y.clone())));
+        Operand::Value(result)
+    };
+    let plain = blocks.is_empty();
+    let mut exit = if plain { b.cur } else { b.new_block() };
+    for block in blocks.into_iter().map(Some).chain([None]) {
+        // Codegen reads the blocks in the order of their numbers, so what defines `first` comes first.
+        let early = block.map(|block| (block, b.new_block(), b.new_block()));
+        let header = b.new_block();
+        let body = b.new_block();
+        let cont = b.new_block();
+        if plain {
+            // `chunk_sum` knows the plain loop by its shape.
+            exit = b.new_block();
+        }
+        // For a loop over one block: its first element, the first one of the last block, and the length.
+        let mut after = None;
+        // Where this loop ends, the element at which it begins, its counter, and the end of that.
+        let (done, first, counter, end) = match early {
+            Some((block, short, blocks)) => {
+                let block = index_const(block);
+                let last = compute(b, BinOp::Sub, &bound, &block);
+                let less = compute(b, BinOp::Lt, &bound, &block);
+                b.terminate(Term::Branch(less, short, blocks));
 
-    // Safe builtin suffixes keep `where` branchless: AND predicates into a mask and let the reducer
-    // select each rejected lane to its identity. A general callable suffix instead branches at each
-    // predicate, so `mask` stays `None` and rejected elements jump directly to `cont`.
-    let mut mask: Option<Operand> = None;
+                b.cur = blocks;
+                let first = b.fresh_value(i64_ty());
+                b.push(Stmt::Let(first, Rvalue::Load(iv)));
+                let first = Operand::Value(first);
+                let counter = b.new_slot(i64_ty());
+                b.push(Stmt::Store(counter, index_const(0)));
+                // Known here, since the loop goes on: LLVM need not carry it from block to block.
+                b.push(Stmt::Store(acc, init.clone()));
+                b.terminate(Term::Goto(header));
 
-    for (stage_idx, stage) in stages.iter().enumerate() {
-        match &stage.kind {
-            hir::StageKind::Project { field } => {
-                let v = lower_current_pipeline_field(b, &cur, *field, stage.out_ty)
-                    .unwrap_or_else(|| lower_field_access(
-                    b,
-                    struct_view,
-                    &slice_val,
-                    slot,
-                    &index,
-                    *field,
-                    stage.out_ty,
-                ));
-                cur = Some(Operand::Value(v));
+                after = Some((blocks, first.clone(), last, block.clone()));
+                (b.new_block(), Some(first), counter, block)
             }
-            hir::StageKind::Map { func, .. } => {
-                // A scalar element is already loaded; a struct element consumed whole (a
-                // `map(f)` with no prior `.field`) is loaded here by index.
-                let arg = match cur.take() {
-                    Some(a) => a,
-                    None => {
-                        let sid = match source.ty {
-                            Ty::StructArray(id, _) | Ty::DynStructArray(id, _) => id,
-                            _ => unreachable!(
-                                "map with no loaded element must be over a struct array"
-                            ),
-                        };
-                        Operand::Value(lower_struct_elem(
-                            b,
-                            struct_view,
-                            &slice_val,
-                            slot,
-                            &index,
-                            sid,
-                        ))
-                    }
-                };
-                let call_args = stage_call_args(arg, &prepared_stages[stage_idx].captures);
-                cur = Some(emit_named_call(
-                    b,
-                    ProgramCall::from_validated(func),
-                    call_args,
-                    stage.out_ty,
-                ));
+            None => {
+                b.terminate(Term::Goto(header));
+                (exit, None, iv, bound.clone())
             }
-            hir::StageKind::Where { func, .. } => {
-                // A scalar element is already loaded; a whole struct element (a struct-consuming
-                // predicate, no prior projection) is loaded here by index. `where` keeps the
-                // element, so `cur` is left unchanged either way.
-                let arg = match &cur {
-                    Some(a) => a.clone(),
-                    None => {
-                        let sid = match source.ty {
-                            Ty::StructArray(id, _) | Ty::DynStructArray(id, _) => id,
-                            _ => unreachable!(
-                                "where with no loaded element must be over a struct array"
-                            ),
-                        };
-                        Operand::Value(lower_struct_elem(
-                            b,
-                            struct_view,
-                            &slice_val,
-                            slot,
-                            &index,
-                            sid,
-                        ))
-                    }
+        };
+
+        // header: while i < len
+        b.cur = header;
+        let i_val = b.fresh_value(i64_ty());
+        b.push(Stmt::Let(i_val, Rvalue::Load(counter)));
+        let cond = b.fresh_value(Ty::Bool);
+        b.push(Stmt::Let(
+            cond,
+            Rvalue::Bin(BinOp::Lt, Operand::Value(i_val), end),
+        ));
+        b.terminate(Term::Branch(Operand::Value(cond), body, done));
+
+        // body: address element i, run the stages, accumulate.
+        b.cur = body;
+        let idx = b.fresh_value(i64_ty());
+        b.push(Stmt::Let(idx, Rvalue::Load(counter)));
+        let index = match &first {
+            Some(first) => compute(b, BinOp::Add, first, &Operand::Value(idx)),
+            None => Operand::Value(idx),
+        };
+
+        // A scalar array or a slice loads the element up front; a struct array (stack slot or a
+        // `{ptr,len}` `array<Struct>` view) stays addressed by index until a `.field` projection.
+        let mut cur: Option<Operand> = if let Some(chunks) = &virtual_chunks {
+            Some(lower_virtual_chunk(b, chunks, &index))
+        } else if let Some(zip) = &zip {
+            Some(lower_zip_element(b, zip, &index, None))
+        } else if struct_view.is_some() {
+            None
+        } else if let Some(sv) = &slice_val {
+            let src_elem = match source.ty {
+                Ty::Slice(s) | Ty::DynArray(s) => align_sema::scalar_to_ty(s),
+                Ty::DynSliceArray(_) if consumer == ChunksConsumer::WrappingSum => acc_ty,
+                Ty::DynSliceArray(p) => Ty::Slice(align_sema::prim_to_scalar(p)),
+                _ => elem_ty,
+            };
+            let x = b.fresh_value(src_elem);
+            b.push(Stmt::Let(x, Rvalue::SliceIndex(sv.clone(), index.clone())));
+            Some(Operand::Value(x))
+        } else if scalar_slot_src {
+            let src_elem = match source.ty {
+                Ty::Array(s, _) => align_sema::scalar_to_ty(s),
+                _ => elem_ty,
+            };
+            let x = b.fresh_value(src_elem);
+            b.push(Stmt::Let(x, Rvalue::Index(slot, index.clone())));
+            Some(Operand::Value(x))
+        } else {
+            None
+        };
+
+        // The element for a callable. A record which no stage has projected is not loaded yet.
+        let element = |b: &mut Builder, loaded: Option<Operand>| {
+            loaded.unwrap_or_else(|| {
+                let (Ty::StructArray(id, _) | Ty::DynStructArray(id, _)) = source.ty else {
+                    unreachable!("only the elements of an array of records are loaded late")
                 };
-                let call_args = stage_call_args(arg, &prepared_stages[stage_idx].captures);
-                let pred = b.fresh_value(Ty::Bool);
-                b.push(Stmt::Let(
-                    pred,
-                    Rvalue::Call(
-                        DirectCall::Program(ProgramCall::from_validated(func)),
+                Operand::Value(lower_struct_elem(b, struct_view, &slice_val, slot, &index, id))
+            })
+        };
+
+        // Safe builtin suffixes keep `where` branchless: AND predicates into a mask and let the reducer
+        // select each rejected lane to its identity. A general callable suffix instead branches at each
+        // predicate, so `mask` stays `None` and rejected elements jump directly to `cont`.
+        let mut mask: Option<Operand> = None;
+
+        for (stage_idx, stage) in stages.iter().enumerate() {
+            match &stage.kind {
+                hir::StageKind::Project { field } => {
+                    let v = lower_current_pipeline_field(b, &cur, *field, stage.out_ty)
+                        .unwrap_or_else(|| lower_field_access(
+                        b,
+                        struct_view,
+                        &slice_val,
+                        slot,
+                        &index,
+                        *field,
+                        stage.out_ty,
+                    ));
+                    cur = Some(Operand::Value(v));
+                }
+                hir::StageKind::Map { func, .. } => {
+                    // A scalar element is already loaded; a struct element consumed whole (a
+                    // `map(f)` with no prior `.field`) is loaded here by index.
+                    let arg = element(b, cur.take());
+                    let call_args = stage_call_args(arg, &prepared_stages[stage_idx].captures);
+                    cur = Some(emit_named_call(
+                        b,
+                        ProgramCall::from_validated(func),
                         call_args,
-                    ),
+                        stage.out_ty,
+                    ));
+                }
+                hir::StageKind::Where { func, .. } => {
+                    // A scalar element is already loaded; a whole struct element (a struct-consuming
+                    // predicate, no prior projection) is loaded here by index. `where` keeps the
+                    // element, so `cur` is left unchanged either way.
+                    let arg = element(b, cur.clone());
+                    let call_args = stage_call_args(arg, &prepared_stages[stage_idx].captures);
+                    let pred = b.fresh_value(Ty::Bool);
+                    b.push(Stmt::Let(
+                        pred,
+                        Rvalue::Call(
+                            DirectCall::Program(ProgramCall::from_validated(func)),
+                            call_args,
+                        ),
+                    ));
+                    if guard_rejected {
+                        let accepted = b.new_block();
+                        b.terminate(Term::Branch(Operand::Value(pred), accepted, cont));
+                        b.cur = accepted;
+                    } else {
+                        mask = Some(accumulate_mask(b, mask, Operand::Value(pred)));
+                    }
+                }
+                hir::StageKind::WhereStrContains { .. } => {
+                    // Hoisted repeated-needle predicate (doc-13 §6.6): `finder_find(plan, s) >= 0` over
+                    // the current `str` element, reusing the plan built once before the loop. Total and
+                    // non-trapping, so it masks branchlessly like `WhereField` (or branches under a
+                    // guarded suffix). `where` keeps the element, so `cur` is unchanged.
+                    let elem = cur
+                        .clone()
+                        .expect("where(str.contains) requires a loaded str element");
+                    let nl = prepared_stages[stage_idx]
+                        .needle
+                        .as_ref()
+                        .expect("a WhereStrContains stage has a lowered needle");
+                    let pred = lower_where_str_contains_pred(b, nl, elem);
+                    if guard_rejected {
+                        let accepted = b.new_block();
+                        b.terminate(Term::Branch(Operand::Value(pred), accepted, cont));
+                        b.cur = accepted;
+                    } else {
+                        mask = Some(accumulate_mask(b, mask, Operand::Value(pred)));
+                    }
+                }
+                hir::StageKind::WhereField { field } => {
+                    // Predicate on a struct element's (bool) field; the element is unchanged.
+                    let pred =
+                        lower_current_pipeline_field(b, &cur, *field, Ty::Bool)
+                        .unwrap_or_else(|| lower_field_access(b, struct_view, &slice_val, slot, &index, *field, Ty::Bool));
+                    if guard_rejected {
+                        let accepted = b.new_block();
+                        b.terminate(Term::Branch(Operand::Value(pred), accepted, cont));
+                        b.cur = accepted;
+                    } else {
+                        mask = Some(accumulate_mask(b, mask, Operand::Value(pred)));
+                    }
+                }
+            }
+        }
+        let a = b.fresh_value(acc_ty);
+        b.push(Stmt::Let(a, Rvalue::Load(acc)));
+        // A safe builtin suffix is branchless. When there is a masked `where`, each rejected lane
+        // contributes the reducer's identity so it cannot change the result — additive `0` (`sum`/
+        // `count`) or `+∞`/`−∞` (`min`/`max`, exactly the fold seed).
+        //
+        // General callables never reach this masked path after a `where`; their predicates branch to
+        // `cont`, so later stages and the reducer run only for accepted elements.
+        let next: Operand = match &reducer {
+            // `count`: acc + (mask ? 1 : 0).
+            Reducer::Count => {
+                let one = index_const(1);
+                let inc = match &mask {
+                    Some(m) => {
+                        let s = b.fresh_value(acc_ty);
+                        b.push(Stmt::Let(
+                            s,
+                            Rvalue::Select {
+                                cond: m.clone(),
+                                a: one,
+                                b: index_const(0),
+                            },
+                        ));
+                        Operand::Value(s)
+                    }
+                    None => one,
+                };
+                let n = b.fresh_value(acc_ty);
+                b.push(Stmt::Let(
+                    n,
+                    Rvalue::Bin(BinOp::Add, Operand::Value(a), inc),
                 ));
-                if guard_rejected {
-                    let accepted = b.new_block();
-                    b.terminate(Term::Branch(Operand::Value(pred), accepted, cont));
-                    b.cur = accepted;
-                } else {
-                    mask = Some(accumulate_mask(b, mask, Operand::Value(pred)));
-                }
+                Operand::Value(n)
             }
-            hir::StageKind::WhereStrContains { .. } => {
-                // Hoisted repeated-needle predicate (doc-13 §6.6): `finder_find(plan, s) >= 0` over
-                // the current `str` element, reusing the plan built once before the loop. Total and
-                // non-trapping, so it masks branchlessly like `WhereField` (or branches under a
-                // guarded suffix). `where` keeps the element, so `cur` is unchanged.
-                let elem = cur
-                    .clone()
-                    .expect("where(str.contains) requires a loaded str element");
-                let nl = prepared_stages[stage_idx]
-                    .needle
-                    .as_ref()
-                    .expect("a WhereStrContains stage has a lowered needle");
-                let pred = lower_where_str_contains_pred(b, nl, elem);
-                if guard_rejected {
-                    let accepted = b.new_block();
-                    b.terminate(Term::Branch(Operand::Value(pred), accepted, cont));
-                    b.cur = accepted;
+            // `sum`: acc + (mask ? cur : 0).
+            Reducer::Sum(mode) => {
+                let cur = cur.expect("sum needs a scalar element");
+                let contribution = match &mask {
+                    Some(m) => {
+                        let s = b.fresh_value(acc_ty);
+                        b.push(Stmt::Let(
+                            s,
+                            Rvalue::Select {
+                                cond: m.clone(),
+                                a: cur,
+                                b: zero_of(acc_ty),
+                            },
+                        ));
+                        Operand::Value(s)
+                    }
+                    None => cur,
+                };
+                let n = b.fresh_value(acc_ty);
+                let value = if matches!(acc_ty, Ty::Float(_)) {
+                    Rvalue::FloatBin {
+                        op: BinOp::Add,
+                        a: Operand::Value(a),
+                        b: contribution,
+                        mode: *mode,
+                    }
                 } else {
-                    mask = Some(accumulate_mask(b, mask, Operand::Value(pred)));
-                }
+                    Rvalue::Bin(BinOp::Add, Operand::Value(a), contribution)
+                };
+                b.push(Stmt::Let(n, value));
+                Operand::Value(n)
             }
-            hir::StageKind::WhereField { field } => {
-                // Predicate on a struct element's (bool) field; the element is unchanged.
-                let pred =
-                    lower_current_pipeline_field(b, &cur, *field, Ty::Bool)
-                    .unwrap_or_else(|| lower_field_access(b, struct_view, &slice_val, slot, &index, *field, Ty::Bool));
-                if guard_rejected {
-                    let accepted = b.new_block();
-                    b.terminate(Term::Branch(Operand::Value(pred), accepted, cont));
-                    b.cur = accepted;
-                } else {
-                    mask = Some(accumulate_mask(b, mask, Operand::Value(pred)));
-                }
+            // A callable reducer is control-flow guarded after `where`, so only surviving elements call
+            // it. Without `where`, every element reaches it directly.
+            Reducer::Fold { func, captures } => {
+                debug_assert!(
+                    mask.is_none(),
+                    "a callable reducer after where must use control flow"
+                );
+                let cur = element(b, cur);
+                let mut args = vec![Operand::Value(a), cur];
+                args.extend(captures.iter().cloned());
+                emit_named_call(b, func.clone(), args, acc_ty)
             }
+            // `any`/`all` are likewise guarded after `where`. They deliberately remain a full fold (no
+            // early exit), preserving exactly-once predicate calls for every surviving element.
+            Reducer::AnyAll {
+                func,
+                captures,
+                all,
+            } => {
+                debug_assert!(
+                    mask.is_none() || stop == Some(early_exit::Stop::Blocks),
+                    "a callable predicate after where must use control flow"
+                );
+                let cur = element(b, cur);
+                let t = b.fresh_value(Ty::Bool);
+                let args = stage_call_args(cur, captures);
+                b.push(Stmt::Let(
+                    t,
+                    Rvalue::Call(DirectCall::Program(func.clone()), args),
+                ));
+                let mut t = Operand::Value(t);
+                if let Some(mask) = &mask {
+                    // A rejected element decides nothing.
+                    let accepted = b.fresh_value(Ty::Bool);
+                    b.push(Stmt::Let(accepted, Rvalue::Select { cond: mask.clone(), a: t, b: init.clone() }));
+                    t = Operand::Value(accepted);
+                }
+                let op = if *all { BinOp::And } else { BinOp::Or };
+                let n = b.fresh_value(Ty::Bool);
+                b.push(Stmt::Let(n, Rvalue::Bin(op, Operand::Value(a), t)));
+                Operand::Value(n)
+            }
+            // `min`/`max`: acc = min/max(cur, acc) — the SAME `MathFn::Min`/`MathFn::Max` operation the
+            // scalar method (`a.max(b)`) and the explicit vector lane reduction (`v.max()`) already use,
+            // so the language has exactly one lowering of "the minimum/maximum of these values":
+            // `llvm.{s,u}{min,max}` for integers and `llvm.minimum`/`llvm.maximum` (IEEE 754-2019) for
+            // floats. The previous `fcmp ogt` + `select` spelling was a *different* operation with no
+            // NaN semantics attached, which is why LLVM could not form a float reduction from it — and
+            // why a NaN element was silently skipped here while `a.max(b)` propagated it. Floats now
+            // propagate NaN and order ±0 deterministically in every spelling; the integer lowering is
+            // unchanged in meaning. A `where` still first selects each masked-out lane to the type
+            // extreme that can never win (`min` → type max / `+∞`, `max` → type min / `−∞`), which is
+            // exactly the fold seed (`extreme_of`), so an all-masked selection still returns that seed.
+            Reducer::MinMax { is_max } => {
+                let cur = cur.expect("min/max needs a scalar element");
+                let cur = match &mask {
+                    Some(m) => {
+                        let s = b.fresh_value(acc_ty);
+                        b.push(Stmt::Let(
+                            s,
+                            Rvalue::Select {
+                                cond: m.clone(),
+                                a: cur,
+                                b: extreme_of(acc_ty, *is_max),
+                            },
+                        ));
+                        Operand::Value(s)
+                    }
+                    None => cur,
+                };
+                let n = b.fresh_value(acc_ty);
+                b.push(Stmt::Let(
+                    n,
+                    Rvalue::MathOp {
+                        fn_: min_max_fn(*is_max),
+                        ty: acc_ty,
+                        operands: vec![cur, Operand::Value(a)],
+                    },
+                ));
+                Operand::Value(n)
+            }
+        };
+        b.push(Stmt::Store(acc, next.clone()));
+        b.terminate(if stop == Some(early_exit::Stop::Elements) {
+            decided(&reducer, next, exit, cont)
+        } else {
+            Term::Goto(cont)
+        });
+
+        // cont: i += 1; loop.
+        b.cur = cont;
+        let i2 = b.fresh_value(i64_ty());
+        b.push(Stmt::Let(i2, Rvalue::Load(counter)));
+        let inc = b.fresh_value(i64_ty());
+        b.push(Stmt::Let(
+            inc,
+            Rvalue::Bin(BinOp::Add, Operand::Value(i2), index_const(1)),
+        ));
+        b.push(Stmt::Store(counter, Operand::Value(inc)));
+        b.terminate(Term::Goto(header));
+
+        // Behind a block: stop if it has decided or was the last one.
+        if let Some((blocks, first, last, block)) = after {
+            let next = b.new_block();
+            let step = b.new_block();
+            b.cur = done;
+            let found = b.fresh_value(Ty::Bool);
+            b.push(Stmt::Let(found, Rvalue::Load(acc)));
+            b.terminate(decided(&reducer, Operand::Value(found), exit, next));
+
+            b.cur = next;
+            let end = compute(b, BinOp::Eq, &first, &last);
+            b.terminate(Term::Branch(end, exit, step));
+
+            b.cur = step;
+            let behind = compute(b, BinOp::Add, &first, &block);
+            let fits = compute(b, BinOp::Lt, &behind, &last);
+            let at = b.fresh_value(i64_ty());
+            b.push(Stmt::Let(at, Rvalue::Select { cond: fits, a: behind, b: last }));
+            b.push(Stmt::Store(iv, Operand::Value(at)));
+            b.terminate(Term::Goto(blocks));
+        }
+        if let Some((_, short, _)) = early {
+            b.cur = short;
         }
     }
-    let a = b.fresh_value(acc_ty);
-    b.push(Stmt::Let(a, Rvalue::Load(acc)));
-    // A safe builtin suffix is branchless. When there is a masked `where`, each rejected lane
-    // contributes the reducer's identity so it cannot change the result — additive `0` (`sum`/
-    // `count`) or `+∞`/`−∞` (`min`/`max`, exactly the fold seed).
-    //
-    // General callables never reach this masked path after a `where`; their predicates branch to
-    // `cont`, so later stages and the reducer run only for accepted elements.
-    let next: Operand = match &reducer {
-        // `count`: acc + (mask ? 1 : 0).
-        Reducer::Count => {
-            let one = index_const(1);
-            let inc = match &mask {
-                Some(m) => {
-                    let s = b.fresh_value(acc_ty);
-                    b.push(Stmt::Let(
-                        s,
-                        Rvalue::Select {
-                            cond: m.clone(),
-                            a: one,
-                            b: index_const(0),
-                        },
-                    ));
-                    Operand::Value(s)
-                }
-                None => one,
-            };
-            let n = b.fresh_value(acc_ty);
-            b.push(Stmt::Let(
-                n,
-                Rvalue::Bin(BinOp::Add, Operand::Value(a), inc),
-            ));
-            Operand::Value(n)
-        }
-        // `sum`: acc + (mask ? cur : 0).
-        Reducer::Sum(mode) => {
-            let cur = cur.expect("sum needs a scalar element");
-            let contribution = match &mask {
-                Some(m) => {
-                    let s = b.fresh_value(acc_ty);
-                    b.push(Stmt::Let(
-                        s,
-                        Rvalue::Select {
-                            cond: m.clone(),
-                            a: cur,
-                            b: zero_of(acc_ty),
-                        },
-                    ));
-                    Operand::Value(s)
-                }
-                None => cur,
-            };
-            let n = b.fresh_value(acc_ty);
-            let value = if matches!(acc_ty, Ty::Float(_)) {
-                Rvalue::FloatBin {
-                    op: BinOp::Add,
-                    a: Operand::Value(a),
-                    b: contribution,
-                    mode: *mode,
-                }
-            } else {
-                Rvalue::Bin(BinOp::Add, Operand::Value(a), contribution)
-            };
-            b.push(Stmt::Let(n, value));
-            Operand::Value(n)
-        }
-        // A callable reducer is control-flow guarded after `where`, so only surviving elements call
-        // it. Without `where`, every element reaches it directly.
-        Reducer::Fold { func, captures } => {
-            debug_assert!(
-                mask.is_none(),
-                "a callable reducer after where must use control flow"
-            );
-            let cur = cur.expect("reduce needs a scalar element");
-            let mut args = vec![Operand::Value(a), cur];
-            args.extend(captures.iter().cloned());
-            emit_named_call(b, func.clone(), args, acc_ty)
-        }
-        // `any`/`all` are likewise guarded after `where`. They deliberately remain a full fold (no
-        // early exit), preserving exactly-once predicate calls for every surviving element.
-        Reducer::AnyAll {
-            func,
-            captures,
-            all,
-        } => {
-            debug_assert!(
-                mask.is_none(),
-                "a callable predicate after where must use control flow"
-            );
-            let cur = cur.expect("any/all needs a scalar element");
-            let t = b.fresh_value(Ty::Bool);
-            let args = stage_call_args(cur, captures);
-            b.push(Stmt::Let(
-                t,
-                Rvalue::Call(DirectCall::Program(func.clone()), args),
-            ));
-            let op = if *all { BinOp::And } else { BinOp::Or };
-            let n = b.fresh_value(Ty::Bool);
-            b.push(Stmt::Let(
-                n,
-                Rvalue::Bin(op, Operand::Value(a), Operand::Value(t)),
-            ));
-            Operand::Value(n)
-        }
-        // `min`/`max`: acc = min/max(cur, acc) — the SAME `MathFn::Min`/`MathFn::Max` operation the
-        // scalar method (`a.max(b)`) and the explicit vector lane reduction (`v.max()`) already use,
-        // so the language has exactly one lowering of "the minimum/maximum of these values":
-        // `llvm.{s,u}{min,max}` for integers and `llvm.minimum`/`llvm.maximum` (IEEE 754-2019) for
-        // floats. The previous `fcmp ogt` + `select` spelling was a *different* operation with no
-        // NaN semantics attached, which is why LLVM could not form a float reduction from it — and
-        // why a NaN element was silently skipped here while `a.max(b)` propagated it. Floats now
-        // propagate NaN and order ±0 deterministically in every spelling; the integer lowering is
-        // unchanged in meaning. A `where` still first selects each masked-out lane to the type
-        // extreme that can never win (`min` → type max / `+∞`, `max` → type min / `−∞`), which is
-        // exactly the fold seed (`extreme_of`), so an all-masked selection still returns that seed.
-        Reducer::MinMax { is_max } => {
-            let cur = cur.expect("min/max needs a scalar element");
-            let cur = match &mask {
-                Some(m) => {
-                    let s = b.fresh_value(acc_ty);
-                    b.push(Stmt::Let(
-                        s,
-                        Rvalue::Select {
-                            cond: m.clone(),
-                            a: cur,
-                            b: extreme_of(acc_ty, *is_max),
-                        },
-                    ));
-                    Operand::Value(s)
-                }
-                None => cur,
-            };
-            let n = b.fresh_value(acc_ty);
-            b.push(Stmt::Let(
-                n,
-                Rvalue::MathOp {
-                    fn_: min_max_fn(*is_max),
-                    ty: acc_ty,
-                    operands: vec![cur, Operand::Value(a)],
-                },
-            ));
-            Operand::Value(n)
-        }
-    };
-    b.push(Stmt::Store(acc, next));
-    b.terminate(Term::Goto(cont));
-
-    // cont: i += 1; loop.
-    b.cur = cont;
-    let i2 = b.fresh_value(i64_ty());
-    b.push(Stmt::Let(i2, Rvalue::Load(iv)));
-    let inc = b.fresh_value(i64_ty());
-    b.push(Stmt::Let(
-        inc,
-        Rvalue::Bin(BinOp::Add, Operand::Value(i2), index_const(1)),
-    ));
-    b.push(Stmt::Store(iv, Operand::Value(inc)));
-    b.terminate(Term::Goto(header));
 
     b.cur = exit;
     let r = b.fresh_value(elem_ty);
@@ -28860,6 +28944,7 @@ fn main() -> i32 {
                 slice_sums: Rc::new(align_hash::HashMap::default()),
                 identity_keys: Rc::new(align_hash::HashSet::default()),
                 total_integer_callables: Rc::new(align_hash::HashMap::default()),
+                unobserved_callables: Rc::new(align_hash::HashMap::default()),
                 sort_sources: align_hash::HashSet::default(),
                 named_return_cleanup: Rc::new(align_hash::HashMap::default()),
                 named_param_modes: Rc::new(align_hash::HashMap::default()),
