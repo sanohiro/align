@@ -1895,7 +1895,7 @@ The mask *type* is unchanged — a comparison still produces `maskN<T>` for its 
 written annotation must name that `T`. The pipeline's `where` is the implicit
 form when its suffix is safe on rejected lanes: `xs.where(p).sum()` lowers **branchless** (mask +
 `select`, a masked reduction), not a per-element `if`. A general callable after `where` is guarded
-instead; rejected elements never execute it.
+instead: rejected elements never execute it, unless nobody can tell that they did.
 
 ### Memory Layout (`soa<T>`)
 

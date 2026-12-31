@@ -32,7 +32,8 @@ blocks and then to a plain loop. The same holds for inputs which are shorter tha
 LLVM unrolls a loop over eight elements before it looks for vectors and then keeps the branches of `&&` and `||`. A block of
 sixteen stays a loop until then.
 
-A `where` before it is part of the block: a rejected element decides nothing.
+A `where` before it is part of the block: a rejected element decides nothing. If more stands behind it than
+[plan 477](477-where-before-other-stages.md#rule) computes for nothing, each element has its test.
 
 **The last block of little work overlaps.** If all callables together take at most 16 bytes of operands, one register, the last
 block ends with the input and may begin inside the one before it. That needs less code and at 16 to 36 elements up to a third
@@ -44,7 +45,7 @@ out of the first one and the last comparisons of the predicate, and the loop has
 `select` and not by `||`, since LLVM swaps the sides of that and tests the counter first.
 
 **Blocks are also for what is no vector everywhere:** `==` of texts, `starts_with`, `ends_with`, a division of 64 bits by a literal
-which is no power of two, `fma`, and `pow(2.0)`, which LLVM makes a product of. The lengths of two texts differ as a rule, so one test
+which is no power of two, `saturating_mul`, `fma`, and `pow(2.0)`, which LLVM makes a product of. The lengths of two texts differ as a rule, so one test
 for each element made `==` twice as slow.
 
 **Much work has a test for each element.** That is a predicate which orders texts or searches in them, takes `%` of floats, or calls a

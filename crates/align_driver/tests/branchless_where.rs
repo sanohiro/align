@@ -341,6 +341,7 @@ fn check(xs: slice<f64>, ns: slice<i32>, borrow ps: array<P>, most: f64, k: i32)
   mut count := 0
   mut whole: i32 := 0
   mut mixed: i32 := 0
+  mut even: i32 := 0
   mut i := 0
   loop {
     if i == xs.len() { break }
@@ -357,6 +358,7 @@ fn check(xs: slice<f64>, ns: slice<i32>, borrow ps: array<P>, most: f64, k: i32)
     if ns[i] > k {
       whole = whole + ns[i] * 3
       mixed = mixed ^ ns[i]
+      if ns[i] % 2 == 0 { even = even + ns[i] * 3 }
     }
     i = i + 1
   }
@@ -368,6 +370,8 @@ fn check(xs: slice<f64>, ns: slice<i32>, borrow ps: array<P>, most: f64, k: i32)
     if ps.where(.on).where(fn p { p.score.sqrt() < most }).map(fn p { p.score.sqrt() }).min() != small { bad = bad + 8 }
   }
   if xs.where(fn x { x >= 0.0 }).where(fn x { x.sqrt() < most }).map(fn x { 1.0 / (x + 1.0) }).sum() != sum { bad = bad + 16 }
+  if ns.where(fn n { n > k }).where(fn n { n % 2 == 0 }).map(fn n { n * 3 }).sum() != even { bad = bad + 512 }
+  if ns.where(fn n { n > k }).where(fn n { n % 2 == 0 }).any(fn n { n != 0 }) != (even != 0) { bad = bad + 1024 }
   if ns.where(fn n { n > k }).map(fn n { n * 3 }).sum() != whole { bad = bad + 32 }
   if ns.where(fn n { n > k }).reduce(0 as i32, fn a, n { a + n * 3 }) != whole { bad = bad + 64 }
   if ns.where(fn n { n > k }).reduce(0 as i32, fn a, n { n ^ a }) != mixed { bad = bad + 128 }

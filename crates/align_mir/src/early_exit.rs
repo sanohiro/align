@@ -41,11 +41,27 @@ const LITTLE: u32 = 16;
 
 pub(super) fn callables(program: &hir::Program) -> align_hash::HashMap<String, Callable> {
     let bodies: align_hash::HashMap<&str, &hir::Fn> = program.fns.iter().map(|f| (f.name.as_str(), f)).collect();
-    program.fns.iter().filter_map(|f| check(f, &bodies).map(|callable| (f.name.clone(), callable))).collect()
+    program.fns.iter().filter_map(|f| check(f, &bodies, program).map(|callable| (f.name.clone(), callable))).collect()
+}
+
+/// What a number costs which is read from a record. A small record is in a cache line which the loop reads anyway. Of
+/// a large one each number may be in another line, and rejected elements would be read for nothing.
+fn reading(f: &hir::Fn, record: hir::LocalId, program: &hir::Program) -> u32 {
+    fn size(ty: Ty, program: &hir::Program) -> u32 {
+        match ty {
+            Ty::Struct(id) => program.structs.get(id as usize).map_or(0, |record| {
+                record.fields.iter().fold(0, |sum, field| size(field.ty, program).saturating_add(sum))
+            }),
+            Ty::Array(element, count) => size(align_sema::scalar_to_ty(element), program).saturating_mul(count),
+            _ => bytes(ty),
+        }
+    }
+    let size = f.locals.iter().find(|local| local.id == record).map_or(0, |local| size(local.ty, program));
+    16 * (size.div_ceil(64).max(1) - 1).min(3)
 }
 
 /// No loop can be written with the forms which this accepts. Recursion runs into the limit.
-fn check<'a>(f: &'a hir::Fn, bodies: &align_hash::HashMap<&'a str, &'a hir::Fn>) -> Option<Callable> {
+fn check<'a>(f: &'a hir::Fn, bodies: &align_hash::HashMap<&'a str, &'a hir::Fn>, program: &hir::Program) -> Option<Callable> {
     enum Part<'a> {
         Expr(&'a hir::Expr),
         Block(&'a hir::Block),
@@ -109,12 +125,18 @@ fn check<'a>(f: &'a hir::Fn, bodies: &align_hash::HashMap<&'a str, &'a hir::Fn>)
             _ => {}
         }
         match &expr.kind {
-            E::Int(_) | E::Float(_) | E::Char(_) | E::Str(_) | E::Bool(_) | E::Field { .. } => {}
+            E::Int(_) | E::Float(_) | E::Char(_) | E::Str(_) | E::Bool(_) => {}
+            E::Field { root, .. } => works(reading(f, *root, program)),
             E::TupleIndex { recv, .. } if matches!(recv.kind, E::Local(_)) => {}
             E::Unary { expr, .. } => pending.push((Part::Expr(expr), skipped)),
             // Not every number is a `char`.
             E::Cast(value) if expr.ty != Ty::Char && is_value(value.ty) => {
-                works(if matches!(value.kind, E::Int(_)) { 0 } else { bytes(value.ty).max(bytes(expr.ty)) });
+                works(match (value.ty, expr.ty) {
+                    _ if matches!(value.kind, E::Int(_)) => 0,
+                    // Elements of vectors change their width, with a test for what is too large.
+                    (Ty::Float(from), Ty::Int(to)) if from.bits != to.bits => 8 * bytes(value.ty).max(bytes(expr.ty)),
+                    (from, to) => bytes(from).max(bytes(to)),
+                });
                 pending.push((Part::Expr(value), skipped));
             }
             E::Binary { op, lhs, rhs, .. } => {
@@ -143,8 +165,12 @@ fn check<'a>(f: &'a hir::Fn, bodies: &align_hash::HashMap<&'a str, &'a hir::Fn>)
                 });
                 pending.extend([(Part::Expr(lhs), skipped), (Part::Expr(rhs), skipped || chooses)]);
             }
-            E::IntArith { mode: hir::ArithMode::Saturating, lhs, rhs, .. } => {
-                works(bytes(expr.ty));
+            E::IntArith { op, mode: hir::ArithMode::Saturating, lhs, rhs } => {
+                // No processor has a product which stops at the largest number, so it is computed one by one.
+                if *op == BinOp::Mul {
+                    callable.stop = callable.stop.max(Stop::Blocks);
+                }
+                works(bytes(expr.ty) * if *op == BinOp::Mul { 4 } else { 1 });
                 pending.extend([(Part::Expr(lhs), skipped), (Part::Expr(rhs), skipped)]);
             }
             E::MathOp { fn_, operands } => {
@@ -212,9 +238,8 @@ pub(super) fn bytes(ty: Ty) -> u32 {
 }
 
 /// How the loop of `any` or `all` may stop, if it may.
-pub(super) fn stop(b: &Builder, stages: &[hir::Stage], reducer: &ReducerSpec<'_>) -> Option<Stop> {
+pub(super) fn stop(known: &align_hash::HashMap<String, Callable>, stages: &[hir::Stage], reducer: &ReducerSpec<'_>) -> Option<Stop> {
     let ReducerSpec::AnyAll { func, .. } = reducer else { return None };
-    let known = &b.ctx.unobserved_callables;
     let &Callable { mut stop, mut work, .. } = known.get(*func)?;
     for stage in stages {
         match &stage.kind {
@@ -226,6 +251,9 @@ pub(super) fn stop(b: &Builder, stages: &[hir::Stage], reducer: &ReducerSpec<'_>
             hir::StageKind::WhereStrContains { .. } => stop = Stop::Elements,
             hir::StageKind::WhereField { .. } | hir::StageKind::Project { .. } => {}
         }
+    }
+    if computed::rejects(stages) && !computed::is_masked(known, stages, Some(func)) {
+        return Some(Stop::Elements);
     }
     Some(if stop == Stop::Vectors && work <= LITTLE { Stop::Again } else { stop })
 }
@@ -257,6 +285,8 @@ mod tests {
             ("fn f(x: char) -> bool = x == 'a'", Some(Stop::Vectors)),
             ("fn f(x: i32) -> bool = x / 10 == 3 || x % 7 == 1", Some(Stop::Vectors)),
             ("fn f(x: f64) -> bool = x.sqrt().floor() == 2.0 || x.is_nan()", Some(Stop::Vectors)),
+            ("fn f(x: i32) -> bool = x.saturating_add(9) == 7", Some(Stop::Vectors)),
+            ("fn f(x: i32) -> bool = x.saturating_mul(9) == 7", Some(Stop::Blocks)),
             ("fn f(x: f64) -> bool = x % 2.0 == 1.0", Some(Stop::Elements)),
             ("fn f(x: f64) -> bool = x.exp() > 2.0", Some(Stop::Elements)),
             ("fn f(x: f64) -> bool = x.pow(3.0) > 2.0", Some(Stop::Elements)),

@@ -18,9 +18,11 @@ and a `reduce` which [only gathers](475-lists-of-characters-in-pipelines.md#rule
 - all callables of the pipeline compute numbers for every input, and nobody can tell that they were called (the check of
   [plan 473](473-any-and-all-stop-early.md#rule)), and
 - what is computed for nothing takes at most 128 bytes of operands, the limit of plan 475. That is the work of everything behind the
-  first `where`, also of the function of a `reduce`.
+  first `where`, also of the function of a `reduce`, `any` or `all`. A conversion of a float to an integer of another width counts
+  eight times, and a number read from a record of more than 64 bytes 16 bytes for each further cache line of the record, 48 at most.
 
-All others branch behind each `where` as before.
+All others branch behind each `where` as before, and so does what has no vectors, `saturating_mul` among it. `any` and `all` then
+look at one element after the other.
 
 **The choice before `min` and `max` of floats is frozen.** LLVM would turn `maximum(select(kept, x, -inf), largest)` into
 `select(kept, maximum(x, largest), largest)`, which it does not know as a reduction. For integers it
@@ -35,6 +37,8 @@ number, and stops the fold.
 | `max` and `min` behind one `where`, a NaN test, `map`, two of them, ranges, over a column; `f64`, `f32`, `i32`, `i64` | `the_largest_of_what_is_kept_has_vectors` |
 | NaN and infinity which a `map` gives for a rejected element change no `count`, `sum`, `min`, `max` or `reduce`; each kept element alone, lengths up to 70, against a loop with branches | `what_is_computed_for_a_rejected_element_is_left_out` |
 | A `map`, a second `where` and a `reduce` which may stop the program run only for kept elements | `rejected_element_does_not_run_trapping_map`, `rejected_element_does_not_run_later_predicate_or_callable_reducer` |
+| An element which only the first of two `where` rejects | the same |
+| What counts how much, and `any` and `all` with too much behind a `where` | `little_is_computed_for_rejected_elements` |
 | Calls which print keep their number and order | `impure_sequential_stage_keeps_guarded_source_order` |
 | A kept NaN is the result, a rejected one is not; nothing kept gives the seed | `where_float_min_max_propagate_a_surviving_nan`, `where_min_empty_returns_the_seed` |
 
@@ -63,12 +67,35 @@ In a program of its own, 100,000 random elements, nanoseconds for one (3.2 cycle
 | `where(x > 50.0)`, true for a half, `map` with two divisions, `sum` | 4.39 | 1.06 |
 | The same, never true | 0.37 | **1.07** |
 
-One case pays for it: a `sum` of floats, which has to be added up in order, behind a `where` which rejects almost all. For
-integers there was no such case.
+A `where` which rejects almost all pays for it, if much stands behind it. Nanoseconds for one of 4,000 elements with none kept, and with
+a half:
+
+| Case | Before | Now |
+| --- | ---: | ---: |
+| `sum` of floats, which are added up in order, as above | 0.37; 4.39 | 1.07; 1.06 |
+| `map(x * x * x * x * x)`, `max`, `i64` | 0.33; 0.49 | 0.50; 0.52 |
+| `map((x as f64 * 1.5) as i32)`, `max`, `i32` | 0.34; 0.71 | 0.51; 0.51 |
+
+The limit pays on the other side: a `reduce` with four products of `i64` is above it, and 100,000 elements of which a random half is
+kept take 3.0 ns in place of 1.1.
 
 369 of the small programs were compared; no other changed. The machine code of align-llm, align-media, align-voice and
 align-pipeline is the same to the byte, and a build of align-llm does the same work, 269.4 G instructions. LLVM gives all
 seven loops of the first owner vectors for `x86-64-v2` and `x86-64-v3` too; their time was not measured.
+
+## Review
+
+One inspection of the commits `9ba539e9` and `df8c950b`: seven findings, all valid, no wrong result in 38,000 random pipelines.
+
+| Finding | Fix |
+| --- | --- |
+| `saturating_mul` counted as one operation of vectors, and has none: 0.33 → 1.38 ns with none kept | It branches: 0.33 |
+| Six numbers of a record of 152 bytes were read for rejected ones too, 0.34 → 1.52 ns | They count by the size of the record: 0.35 |
+| A float converted to a narrower integer costs more than an addition: 0.33 → 0.89 ns with two | Eight times: 0.34 |
+| The limit did not hold for `any` and `all`: 0.34 → 1.67 ns with five roots | It does: 0.34 |
+| "One case pays for it" was wrong | Three are above |
+| No test failed when the first of two `where` was lost | An element which only that one rejects |
+| `draft.md` and [05](05-backend-llvm.md) said that no callable behind a `where` is called for a rejected element | "Unless nobody can tell" |
 
 ## Rejected
 

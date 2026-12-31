@@ -61,6 +61,11 @@ pub(super) fn gathers(callables: &Callables, reducer: &str) -> bool {
     callables.get(reducer).is_some_and(|callable| callable.gathers)
 }
 
+/// Whether a `where` leaves elements out.
+pub(super) fn rejects(stages: &[hir::Stage]) -> bool {
+    stages.iter().any(|stage| !matches!(stage.kind, hir::StageKind::Map { .. } | hir::StageKind::Project { .. }))
+}
+
 /// Whether the callables behind a `where` are called for rejected elements too, whose results are then left out.
 /// With a branch instead, LLVM knows no minimum or maximum, adds floats up one after another behind it, and makes a
 /// `switch` out of several comparisons of one value. None of these loops gets vectors.
@@ -186,7 +191,11 @@ mod tests {
     #[test]
     fn little_is_computed_for_rejected_elements() {
         let hir = checked(
-            "fn keep(x: i64) -> bool = x > 9\nfn little(x: i64) -> i64 = x + 1\nfn much(x: i64) -> i64 = x*x*x*x*x*x\n\
+            "Small { a: i64, b: i64, c: i64, d: i64, e: i64, f: i64 }\nLarge { a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, rest: [i64; 20] }\n\
+             fn keep(x: i64) -> bool = x > 9\nfn little(x: i64) -> i64 = x + 1\nfn much(x: i64) -> i64 = x*x*x*x*x*x\n\
+             fn small(r: Small) -> i64 = r.a + r.b + r.c + r.d + r.e + r.f\nfn large(r: Large) -> i64 = r.a + r.b + r.c + r.d + r.e + r.f\n\
+             fn once(x: i64) -> i64 = (x as f64 * 1.5) as i32 as i64\nfn twice(x: i64) -> i64 = ((x as f64 * 1.5) as i32 as f64 * 0.7) as i32 as i64\n\
+             fn even(x: i64) -> bool = x % 2 == 0\nfn far(x: i64) -> bool = much(x) > 9\n\
              fn add(a: i64, x: i64) -> i64 = a + x\nfn add_much(a: i64, x: i64) -> i64 = a + much(x)\nfn main() -> i32 = 0\n",
         );
         let callables = early_exit::callables(&hir);
@@ -203,11 +212,28 @@ mod tests {
             (&["much", "keep"], Some("add"), true),
             (&["keep", "much"], None, false),
             (&["keep", "much", "keep"], None, false),
+            // Each number of a large record may be in another cache line.
+            (&["keep", "small"], None, true),
+            (&["keep", "large"], None, false),
+            (&["keep", "once"], None, true),
+            (&["keep", "twice"], None, false),
             (&["keep"], Some("add_much"), false),
             // Nothing is rejected, so there is nothing to leave out.
             (&["little"], Some("add_much"), false),
         ] {
             assert_eq!(is_masked(&callables, &stages(names), reducer), masked, "{names:?} {reducer:?}");
+        }
+        // `any` and `all` look at one element after the other then.
+        for (names, func, stop) in [
+            (&["keep"][..], "keep", Stop::Again),
+            (&["keep"], "even", Stop::Vectors),
+            (&["keep"], "far", Stop::Elements),
+            (&["keep", "much"], "even", Stop::Elements),
+            (&["much"], "even", Stop::Vectors),
+            (&[], "far", Stop::Vectors),
+        ] {
+            let reducer = ReducerSpec::AnyAll { func, captures: &[], all: false };
+            assert_eq!(early_exit::stop(&callables, &stages(names), &reducer), Some(stop), "{names:?} {func}");
         }
     }
 

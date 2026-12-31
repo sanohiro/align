@@ -16342,12 +16342,12 @@ fn lower_array_reduce(
         _ => (None, true),
     };
     let straight = computed::is_straight(&b.ctx.unobserved_callables, stages, terminal, folds);
-    let stop = early_exit::stop(b, stages, &reducer);
+    let stop = early_exit::stop(&b.ctx.unobserved_callables, stages, &reducer);
     // Every callable has a result for a rejected element too, and nobody can tell that it was called.
     let in_blocks = stop.is_some_and(|stop| stop != early_exit::Stop::Elements);
     let masked = in_blocks || straight && computed::is_masked(&b.ctx.unobserved_callables, stages, terminal);
     let source_elem = element_ty(source.ty, source.ty);
-    let rejects = stages.iter().any(|stage| !matches!(stage.kind, hir::StageKind::Map { .. } | hir::StageKind::Project { .. }));
+    let rejects = computed::rejects(stages);
     let lane = if straight && (masked || !rejects) {
         lanes::lane(&b.ctx.unobserved_callables, source.ty, stages, &reducer, rejects, acc_ty)
     } else {

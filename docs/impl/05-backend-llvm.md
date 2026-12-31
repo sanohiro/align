@@ -552,7 +552,7 @@ a scalable ISA is handled by predicated scalable codegen instead, which is why M
 > identity and cannot change the result. Generic `reduce` is the one exception — its user-supplied
 > function has no known identity (`init` is the starting accumulator, not an identity), so its
 > computation is guarded, or the old accumulator is selected where nobody can tell the difference.
-> `any`/`all` predicates are likewise guarded. That distinction is what
+> `any`/`all` predicates are guarded in the same way, with the same exception. That distinction is what
 > makes the form semantics-correct and still predication-ready for scalable tails (`04 §4`).
 
 ---
