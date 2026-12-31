@@ -1,0 +1,188 @@
+# Survey of the generated code beside C and Rust, and candidates in order
+
+The second survey of the [optimization loop](optimization-loop-handoff.md#how-the-loop-goes), and the first for
+[what counts since 2026-12-31](optimization-loop-handoff.md#what-counts): the speed of the generated programs, `core`
+and the code of the language before all else.
+
+## Baseline
+
+2026-12-31, Apple M1, macOS 27.2, `release` at the portable floor, compiler and runtime of `96f86aad`. 253 cases of
+[`bench/areas`](../../bench/areas/README.md) in cycles for one element, beside `clang -O2` 22.1.8 and `rustc -O` 1.96.1:
+
+```bash
+python3 bench/areas/run.py --alignc $ALIGN_BENCH/toolchains/base2/alignc    # the baseline, two minutes
+python3 bench/areas/run.py                                                 # the tree
+```
+
+The ratio is Align divided by the faster of the two controls, above 1 is slower. It is the mean over the long inputs
+of an area. Short inputs of 16 elements are within 25 % of C, but for the rows which are named here.
+
+| Area | Cases | Ratio | Where Align is slower | Where it is faster |
+| --- | ---: | ---: | --- | --- |
+| Pipelines over numbers | 92 | 0.91 | `any` with an early hit 26 to 200, sums of `i8` and `u8` as `i64` 3.3 to 3.9, `chunks` 1.2, a table by index 1.8 (as Rust) | `min` and `max` of floats, `where` and `sum` of floats 0.6, `any` without a hit 0.03 to 0.3 |
+| `map_into` | 48 | 0.98 | nothing | clamped floats 0.6 |
+| `to_array`, `scan`, `partition` | 13 | 0.99 | nothing | |
+| `sort` | 18 | 2.6 | 100,000 elements 3 to 8, 1,000 1.1 to 1.6, texts 2.0 to 2.3 | |
+| Arrays of records | 4 | 1.1 | `where` with `to_array` 2.7 | `where` and a field 0.4 |
+| Columns, `group_by` | 6 | 0.9 | two `where` 1.9 to 2.9, `to_soa` 1.7 | `where` and a field 0.4, `group_by` 0.2 |
+| Loops written by hand | 22 | 1.1 | rows of a matrix 2.6, clamped indices 2.2, a histogram 1.3 | |
+| `vec`, `mask` | 6 | 1.25 | `sum_where` 2.4, `load` and `store` in a loop 1.5 | |
+| Text | 19 | 0.6 | `contains` in short texts 2.1, `trim` 1.6, `<` of texts 1.3, `starts_with` 1.3 | searches 0.25 to 0.6, `split` 0.15 to 0.3, reading numbers 0.65, UTF-8 0.05 |
+| `builder`, `template` | 4 | 0.8 | `write_char` 5.0 | numbers 0.25, `template` 0.4 |
+| `buffer`, `bytes` | 8 | 4.5 | reads of four bytes in a loop 14 to 15, `put_*` 4.4 to 5.5, `append` 1.4 | |
+| `array_builder` | 5 | 0.3 | records 3.7 | scalars 0.05 to 0.3 |
+| Small arrays, arenas | 2 | 0.8 | | 0.7 to 0.9 |
+| `par_map` | 4 | | 4,000 costly elements stay on one thread | a million costly elements 4.6 times as fast as one thread, cheap ones 2.8 times |
+
+What was asked of the pipelines holds: a chain of stages is one loop without an array in between, each is as fast as the
+loop in C, and each is vectorized for every width where C is. A lambda with variables around it leaves no call. The
+exceptions are in the list below.
+
+### Real programs
+
+As in the [first survey](456-survey-of-real-programs.md#baseline), and the CPU work of align-media `3c5eeec` and
+align-voice `524f132`, whose programs `apps.py` of the tools builds as well. Millions of cycles, compiler of plan 467:
+
+| Workload | Cycles | Where they go |
+| --- | ---: | --- |
+| Finishing of a picture, 20 | 1,730 | `pow` 30 %, reads with checked and clamped indices 22 %, `put_*` 19 % |
+| Guides, 40 | 400 | loads of headers through `borrow mut` |
+| PNG, 100 and 100 small | 1,390, 1,200 | CRC of the program by a table of nibbles, compression |
+| Noise, normalizing, bytes, blending, 100 each | 510, 710, 810, 840 | `put_*` about half |
+| Sampling and WAV of align-voice | 270, 575 | one loop of floats; `put_*` |
+
+## Candidates in order
+
+The order is the effect on the small programs, times how sure it is, divided by work. A use in a real program counts in
+favor. "Measured" is a ceiling of 2026-12-31. After each trial the row gets its result, and the order is looked at again.
+
+| | Candidate | Where, times slower than C or Rust | Expected | Work, danger | Real programs |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | [`put_*` in the program](#1-put-in-the-program) | `buffer` 4.4 to 5.5 | 3 to 5 times faster; measured in align-media 22 to 34 % | Medium; the header of a buffer becomes an ABI between runtime and compiler | align-media, align-voice, records of files |
+| 2 | [Loops of wide reads](#2-loops-of-wide-reads) | `i32_le` and others in a loop, 14 to 15 | Vectors as in C | Medium; the version of a loop without checks exists | align-media, readers of models |
+| 3 | [`any` and `all` stop early](#3-any-and-all-stop-early) | 26 to 200 with an early hit | No loss without a hit | Small; only without traps and effects | |
+| 4 | [Sorting](#4-sorting) | 3 to 8, texts 2 | As Rust or better | Medium; stable and total orders | |
+| 5 | [Checked reads in nests of loops](#5-checked-reads-in-nests-of-loops) | 2.2 to 2.6 | As C | Large; ranges of indices | align-media 22 % of finishing |
+| 6 | [Records into an `array_builder`](#6-records-into-an-array_builder) | 3.7 | As Rust | Small | tokenizer, all lists of records |
+| 7 | [`write_char` in the program](#7-write_char-in-the-program) | 5.0 | 3 times faster | Small, after 1 | text writers |
+| 8 | [`load` and `store` of vectors without a check](#8-load-and-store-of-vectors-without-a-check) | 1.5 to 2.4 | As intrinsics in C | Small after 2 | |
+| 9 | [Records and columns through `where`](#9-records-and-columns-through-where) | 1.9 to 2.9 | As C | Medium | |
+| 10 | [Short texts](#10-short-texts) | `contains` 2.1, `trim` 1.6, `<` 1.3, `starts_with` 1.3 | As Rust | Medium | `trim` is 25 % of `--index` before plan 459 |
+| 11 | [`par_map` by the cost of its body](#11-par_map-by-the-cost-of-its-body) | One thread for 0.27 ms of work | Three to four times faster from about 50 µs on | Medium | |
+| 12 | [`noalias` and `captures(none)` on `borrow mut`](#12-noalias-and-capturesnone-on-borrow-mut) | Measured: guides 9 % cycles, 31 % instructions; tokenizing 1.4 % | The same | Small, but memory safety | align-media, align-llm |
+| 13 | [`json.encode` copies its record as a block](#13-jsonencode-copies-its-record-as-a-block) | Measured: objects 5 to 23 % smaller, 14 % of the build of align-llm | Encoding of large records too | Small | align-llm |
+| 14 | [Short arrays in the frame](#14-short-arrays-in-the-frame) | `malloc` and `free` 40 cycles for an array of four | 9 % of tokenizing | Large | tokenizer |
+| 15 | [`to_soa` and `chunks`](#15-to_soa-and-chunks) | 1.7 and 1.2 to 1.7 | As C | Medium | |
+| 16 | [`append` of short texts to a buffer](#16-append-of-short-texts-to-a-buffer) | 1.4 | As Rust | Small, after 1 | |
+
+### 1. `put_*` in the program
+
+Each `put_*` is a call of the runtime which reads and writes a header in memory. Written into the program by hand in the
+IR it takes 22 to 34 % of the cycles of the picture programs away. In a C model an element costs 2.6 ns through the
+header in memory, 0.63 ns with the cursor in registers, 0.12 ns if the room is looked at once before the loop.
+Rust [keeps the length out of memory for a loop whose length it
+knows](https://github.com/rust-lang/rust/blob/16c1e12ad7d2c99998ff054021b22fd862b4ec96/library/alloc/src/vec/mod.rs#L4323),
+and Go [keeps pointer, length and capacity in
+registers](https://github.com/golang/go/blob/371ba8d4f3f1af045923d00f53984f48568b7818/src/cmd/compile/internal/ssagen/ssa.go#L3920-L3995)
+and writes them back where it grows. `array_builder.push` of scalars is in the program already.
+
+### 2. Loops of wide reads
+
+`loop_facts.rs` makes a second form of a loop without checks, behind one test before it. It takes reads of one byte and of
+elements, and no `raw.i32_le(i)`, no `i * 4`, no `i + 4 > raw.len()` as the end. HotSpot
+[proves `scale * i + offset` for the whole range before the
+loop](https://github.com/openjdk/jdk/blob/5de451f7486616f60b82f122e299e2aebc1ffbdf/src/hotspot/share/opto/loopPredicate.cpp#L42-L52),
+and LLVM [cuts the range of the loop](https://github.com/llvm/llvm-project/blob/ca7933e47d3a3451d81e72ac174dcb5aa28b59d1/llvm/lib/Transforms/Scalar/InductiveRangeCheckElimination.cpp#L9-L43)
+in a pass which `default<O2>` does not have. A failing test must keep the first loop as it is: a check which fails
+earlier than today loses what was written before it.
+
+### 3. `any` and `all` stop early
+
+They look at all elements, because a predicate may have effects. A predicate without effects, traps and loops cannot
+tell the difference. In blocks, with one test for each, the vectors stay.
+
+### 4. Sorting
+
+`lower_array_sort` writes a merge sort from the bottom up into each program. Every merge has a branch which nobody can
+foresee. The order of equal integers cannot be seen, that of records and texts can.
+
+### 5. Checked reads in nests of loops
+
+`x[(i + k - 4).max(0).min(n - 1)]` is always inside and is checked, and `a[i * 32 + k]` cannot be proved by LLVM once the
+length is unknown. In a model of the filter of align-media the checks and the choice of the direction cost 4.1 to 5.5 ms
+of which 1.1 to 1.5 are left without both. A loop which ends with `i == n` in place of `i >= n` was looked at: 709 loops of
+align-media written the other way gain nothing.
+
+### 6. Records into an `array_builder`
+
+A push of a scalar is in the program, one of a record is a call with a copy.
+
+### 7. `write_char` in the program
+
+The same as 1 for a builder. An ASCII character is one byte.
+
+### 8. `load` and `store` of vectors without a check
+
+`xs.load(i)` behind `i + 4 > xs.len()` is checked again, and the check stands between the vectors.
+
+### 9. Records and columns through `where`
+
+`rows.where(p).to_array()` copies behind a branch which nobody can foresee, where `clang` copies always and moves the end.
+A second `where` on a column does the same.
+
+### 10. Short texts
+
+Calls of the runtime for words of one to twelve letters.
+
+### 11. `par_map` by the cost of its body
+
+Below 65,536 elements everything stays on the caller, whatever an element costs.
+
+### 12. `noalias` and `captures(none)` on `borrow mut`
+
+[Plan 463](463-noalias-on-shared-borrows.md) did it for shared borrows. rustc gives both to [`&mut T` which is
+`Unpin`](https://github.com/rust-lang/rust/blob/16c1e12ad7d2c99998ff054021b22fd862b4ec96/compiler/rustc_ty_utils/src/abi.rs#L350-L372),
+and Swift to [`inout`](https://github.com/swiftlang/swift/blob/6228f6664b2322eb531f7f50b416650618600585/lib/IRGen/GenCall.cpp#L363-L377).
+[Plan 69](69-loop-facts-plan.md) says that `borrow mut` never carries `noalias`. The matrix has to say why it may.
+
+### 13. `json.encode` copies its record as a block
+
+The record is loaded before the builder is made and stored behind it, so the pass which makes a block copy of the two does
+not see them side by side. 5,184 bytes become 650 loads and stores. clang and rustc
+[copy with `memcpy` from the start](https://github.com/rust-lang/rust/blob/16c1e12ad7d2c99998ff054021b22fd862b4ec96/compiler/rustc_codegen_ssa/src/traits/builder.rs#L517-L563).
+
+### 14. Short arrays in the frame
+
+[Candidate 10 of the first survey](456-survey-of-real-programs.md#10-short-arrays-of-unknown-length-in-the-frame).
+
+### 15. `to_soa` and `chunks`
+
+The transposition of two columns is not a vector loop, and `chunks` makes an array of slices before the pipeline.
+
+### 16. `append` of short texts to a buffer
+
+A call and a `memcpy` for each text.
+
+## Looked at and left
+
+| Idea | Why |
+| --- | --- |
+| `f64` to `u8` through the native width | On an M1 0.36 to 0.18 ms for a picture, but `f32` becomes slower, and Rust has the same code. Look at it again after 2 and 5 |
+| `pow` with a constant exponent | An exact answer needs the library. The approximate one is a decision of its own |
+| The upper half of a product from four small ones | LLVM 22 finds it |
+| The passes of LLVM for ranges in loops | Not in `default<O2>`, and the order of the passes is settled |
+
+## For the owner
+
+| Question | What it would bring | Why it needs a decision |
+| --- | --- | --- |
+| `apple-m1` as the floor on macOS | Every Mac which runs an ARM64 program has at least that. Sums of `i8` and `u8` as `i64` 3 to 4 times faster, because they need `sdot`. Sums of `i16` and `i32` as `i64` 1.3 to 1.9 times slower, the rest within the spread. Mixed, so not proposed today | The [settled floor](../open-questions.md) of ARM64 is `armv8-a` |
+| Lambdas over whole rows of an `soa` (`cols.where(fn p { p.active && p.id > 500 })`), and columns as a source of `map_into` | Both are refused today. LLVM would drop the columns which are not read | The language grows |
+| Pipelines in generic functions, and function values as stages | Refused as "not yet" | The same |
+
+## Seen in the consumers
+
+align-media computes the CRC of a PNG by a table of 16 entries, two steps for each byte. A table of 256 entries, or one of
+the functions of the platform behind `std`, would take most of the 14 million cycles of a picture away.
+
+Not read in this survey: Julia, Flang, x86-64 and Linux anywhere.

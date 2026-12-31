@@ -171,6 +171,7 @@ compiler code quality rather than the benefit of changing a data representation.
 
 | Question | Focused harnesses |
 | --- | --- |
+| Every area of the language and of `core` beside C and Rust, at a glance | [areas](areas/README.md) |
 | Fused loops, layout and stage depth | [base kernels](kernels.align), [deep pipelines](deep_pipeline/README.md) |
 | Parallel setup, grain size and task composition | [parallel map](par_map/README.md), [task groups](task_group/README.md) |
 | Decode, text conversion and output allocation | [JSON decode](json_decode/README.md), [JSON SoA](json_soa/README.md), [encoding writes](encoding_writes/README.md), [lossy UTF-8](utf8_lossy/README.md) |

@@ -18,9 +18,9 @@ gh pr list --state all --head perf/optimization-survey-1
 
 | Of the [present way of working](#how-the-loop-goes) | State |
 | --- | --- |
-| Baseline of real programs | [2026-12-31](456-survey-of-real-programs.md#baseline) |
-| List of candidates | [2026-12-31](456-survey-of-real-programs.md#candidates-in-order), 16 of them |
-| Trials since the last measurement of real programs | 3 |
+| Baseline | Small programs beside C and Rust, and real programs: [2026-12-31](468-survey-of-generated-code.md#baseline). The older one of [real programs](456-survey-of-real-programs.md#baseline) |
+| List of candidates | [The second](468-survey-of-generated-code.md#candidates-in-order), 16 of them. [The first](456-survey-of-real-programs.md#candidates-in-order) is done |
+| Trials since the last measurement | 0 |
 
 The [order of what counts](#what-counts) changed on 2026-12-31, after plan 467: the speed of the generated
 programs is the purpose now, no longer the time of a build.
@@ -329,7 +329,7 @@ sources with `consumers.sh` [below](#measure). This once found programs which `m
 
 ## Measure
 
-The programs and scripts of plans 405 to 467 are in
+The programs and scripts of plans 405 to 468 are in
 `.git/align-measurements-405-440/` of the main worktree, with a `README.md`. They are
 not part of the repository, so another clone has to write its own from the tables of
 the plans. They read `env.sh` themselves. They work on the main worktree, or on another
@@ -344,7 +344,17 @@ $T/bench.sh compare xml 5 before after           # once: ns of each case, best o
 $T/bench.sh profile xml w_svg                    # the hottest functions of one case
 ```
 
-The real programs are measured with `apps.py`, as in the [baseline](456-survey-of-real-programs.md#baseline).
+The small programs beside C and Rust are in the repository, [`bench/areas`](../../bench/areas/README.md).
+`$ALIGN_BENCH/toolchains/base2` holds the compiler and the runtime of their baseline:
+
+```bash
+python3 bench/areas/run.py --only 'buffer|loop'
+python3 bench/areas/run.py --only 'buffer|loop' --alignc $ALIGN_BENCH/toolchains/base2/alignc
+```
+
+The real programs are measured with `apps.py`, as in the [baseline](456-survey-of-real-programs.md#baseline), and
+with `count.py ROUNDS VERSION,VERSION [NAMES]`, which counts instructions and cycles. Workloads `media_*` and `voice_*`
+are the CPU work of align-media and align-voice.
 `trials/build_switches.py` builds align-llm from nothing with one compiler whose parts are switched off by
 `TRIAL`, and prints instructions, peak memory and whether the bytes are the same. Compare instructions: the time
 of a build varies by a second. Keep `align-bench/apps` and `align-bench/toolchains` between plans.
