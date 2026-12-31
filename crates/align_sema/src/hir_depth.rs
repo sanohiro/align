@@ -2718,6 +2718,7 @@ mod tests {
                         named_callback_contracts: crate::Tracked::untracked(&no_contracts),
                         task_groups: align_hash::HashMap::default(),
                         immediate_task_closures: Default::default(),
+                        types_needing_borrowed_snapshot: Default::default(),
                         named_param_modes: &named_param_modes,
                         named_borrow_mut_retention: crate::Tracked::untracked(&named_borrow_mut_retention),
                         named_view_effect: crate::Tracked::untracked(&named_view_effect),

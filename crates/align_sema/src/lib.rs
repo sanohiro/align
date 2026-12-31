@@ -12864,6 +12864,7 @@ fn run_body_analysis_passes(
                 named_callback_contracts: Tracked::untracked(&named_callback_contracts),
                 task_groups: align_hash::HashMap::default(),
                 immediate_task_closures: Default::default(),
+                types_needing_borrowed_snapshot: Default::default(),
                 named_param_modes: &named_param_modes,
                 named_borrow_mut_retention: Tracked::untracked(borrow_mut_retention),
                 named_view_effect: Tracked::untracked(&named_view_effect),
@@ -13023,6 +13024,25 @@ fn run_body_analysis_passes(
     finalize_sqlite_callback_descriptor_effects(program, external_effects, diags);
 }
 
+/// The SQLite callback descriptors in the bodies of `program`: target, effect cell and place.
+fn sqlite_callback_descriptors(
+    program: &hir::Program,
+) -> Vec<(&String, &std::cell::Cell<FnEffect>, Span)> {
+    program
+        .fns
+        .iter()
+        .flat_map(|function| hir_depth::body_events(&function.body))
+        .filter_map(|event| match event {
+            hir_depth::BodyEvent::ExprEnter(Expr {
+                kind: ExprKind::SqliteCallbackDescriptor { target, effect },
+                span,
+                ..
+            }) => Some((target, effect, *span)),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Bind each SQLite callback descriptor to the settled effect of its exact declaration. The
 /// descriptor is a compile-time value, so taking it adds no call edge; registration later uses the
 /// stored bit to gate `Deterministic` without rediscovering source or reflection metadata.
@@ -13031,6 +13051,10 @@ fn finalize_sqlite_callback_descriptor_effects(
     external_effects: &align_hash::HashMap<String, FnEffect>,
     diags: &mut Diagnostics,
 ) {
+    let descriptors = sqlite_callback_descriptors(program);
+    if descriptors.is_empty() {
+        return;
+    }
     let mut effects = fn_effects(program, external_effects);
     effects.extend(external_effects.iter().map(|(name, effect)| (name.clone(), *effect)));
     let transfers = program
@@ -13049,34 +13073,25 @@ fn finalize_sqlite_callback_descriptor_effects(
             (function.name.clone(), summary)
         }))
         .collect::<align_hash::HashMap<_, _>>();
-    for function in &program.fns {
-        for event in hir_depth::body_events(&function.body) {
-            if let hir_depth::BodyEvent::ExprEnter(Expr {
-                kind: ExprKind::SqliteCallbackDescriptor { target, effect },
+    for (target, effect, span) in descriptors {
+        if matches!(
+            transfers.get(target),
+            Some(hir::ReturnBorrowSummary::Roots { params, .. })
+                if params.binary_search(&0).is_ok()
+        ) {
+            diags.error(
+                "SQLite callback invocation views cannot be transferred to parallel workers"
+                    .to_string(),
                 span,
-                ..
-            }) = event
-            {
-                if matches!(
-                    transfers.get(target),
-                    Some(hir::ReturnBorrowSummary::Roots { params, .. })
-                        if params.binary_search(&0).is_ok()
-                ) {
-                    diags.error(
-                        "SQLite callback invocation views cannot be transferred to parallel workers"
-                            .to_string(),
-                        *span,
-                    );
-                }
-                let inferred = effects.get(target).copied().unwrap_or(FnEffect::Unknown);
-                effect.set(inferred);
-                if inferred == FnEffect::Unknown {
-                    diags.error(
-                        "SQLite callback effect could not be proved Pure or Impure".to_string(),
-                        *span,
-                    );
-                }
-            }
+            );
+        }
+        let inferred = effects.get(target).copied().unwrap_or(FnEffect::Unknown);
+        effect.set(inferred);
+        if inferred == FnEffect::Unknown {
+            diags.error(
+                "SQLite callback effect could not be proved Pure or Impure".to_string(),
+                span,
+            );
         }
     }
 }
@@ -13087,26 +13102,20 @@ fn finalize_sqlite_callback_descriptor_effects(
 pub fn sqlite_callback_target_effects(
     program: &hir::Program,
 ) -> align_hash::HashMap<String, FnEffect> {
+    let descriptors = sqlite_callback_descriptors(program);
+    if descriptors.is_empty() {
+        return align_hash::HashMap::default();
+    }
     let external_effects = program
         .imported_fns
         .iter()
         .map(|function| (function.name.clone(), function.effect))
         .collect::<align_hash::HashMap<_, _>>();
     let effects = fn_effects(program, &external_effects);
-    let mut targets = align_hash::HashMap::default();
-    for function in &program.fns {
-        for event in hir_depth::body_events(&function.body) {
-            if let hir_depth::BodyEvent::ExprEnter(Expr {
-                kind: ExprKind::SqliteCallbackDescriptor { target, .. },
-                ..
-            }) = event
-                && let Some(effect) = effects.get(target).copied()
-            {
-                targets.insert(target.clone(), effect);
-            }
-        }
-    }
-    targets
+    descriptors
+        .into_iter()
+        .filter_map(|(target, _, _)| Some((target.clone(), *effects.get(target)?)))
+        .collect()
 }
 
 /// Recompute all body-derived facts at the HIR/MIR boundary without trusting producer metadata.
@@ -14383,7 +14392,7 @@ fn infer_fn_value_return_provenance(
         tuples: &program.tuples,
         tagged_types: &program.tagged_types,
     };
-    let mut open_inputs = Vec::new();
+    let mut open_inputs = HashSet::default();
     for function in &program.fns {
         let captures = match function.origin {
             hir::FnOrigin::Lifted { capture_count } => capture_count as usize,
@@ -14395,7 +14404,7 @@ fn infer_fn_value_return_provenance(
             .take(function.params.len().saturating_sub(captures))
         {
             if let Some(local) = function.locals.get(*local as usize) {
-                open_inputs.push(local.ty);
+                open_inputs.insert(local.ty);
             }
         }
         // Return lifetime summaries do not identify callable targets inside aggregates.
@@ -14406,7 +14415,7 @@ fn infer_fn_value_return_provenance(
                     ExprKind::Call { .. } | ExprKind::CallFnValue { .. } | ExprKind::RawCall { .. }
                 )
             {
-                open_inputs.push(expression.ty);
+                open_inputs.insert(expression.ty);
             }
         }
     }
@@ -14909,6 +14918,7 @@ fn infer_return_provenance(program: &mut Program) -> InferredProvenance {
             named_callback_contracts: Tracked::new(&named_callback_contracts, &reads),
             task_groups: align_hash::HashMap::default(),
             immediate_task_closures: Default::default(),
+            types_needing_borrowed_snapshot: Default::default(),
             named_param_modes: &named_param_modes,
             named_borrow_mut_retention: Tracked::new(&named_borrow_mut_retention, &reads),
                 named_view_effect: Tracked::new(&named_view_effect, &reads),
@@ -15165,6 +15175,19 @@ fn check_parallelism_impl(
         }
     }
 
+    // The open-world dispatch restriction exists to keep an externally supplied Impure callback
+    // from reaching a `par_map`, whose callables must be Pure (draft.md §11). A `spawn`ed task
+    // deliberately may be Impure, so `task_group` imposes no such obligation. When the whole
+    // program contains no `par_map` site, no purity obligation exists for an erased target to
+    // launder, and rejecting the dispatch only refuses correct sequential code — the shape every
+    // callback-dispatching library (a middleware chain, a streaming pump) is built from. Keep the
+    // conservative rejection the moment one `par_map` appears anywhere: an erased target may then
+    // be the internal function that par_maps the laundered callback. Which sites there are does
+    // not depend on the solve, so without one the solves below have nothing to report.
+    if closed.parmaps.is_empty() {
+        return;
+    }
+
     // An exportable function body can run with callback-bearing arguments unseen by this unit.
     // Re-solve one public root at a time with only that root's parameters seeded Unknown, then
     // validate every parallel boundary in its same-program named-call closure. Per-root solves keep
@@ -15193,15 +15216,6 @@ fn check_parallelism_impl(
         })
         .map(|function| function.name.clone())
         .collect();
-    // The open-world dispatch restriction exists to keep an externally supplied Impure callback
-    // from reaching a `par_map`, whose callables must be Pure (draft.md §11). A `spawn`ed task
-    // deliberately may be Impure, so `task_group` imposes no such obligation. When the whole
-    // program contains no `par_map` site, no purity obligation exists for an erased target to
-    // launder, and rejecting the dispatch only refuses correct sequential code — the shape every
-    // callback-dispatching library (a middleware chain, a streaming pump) is built from. Keep the
-    // conservative rejection the moment one `par_map` appears anywhere: an erased target may then
-    // be the internal function that par_maps the laundered callback.
-    let program_has_parmap = !closed.parmaps.is_empty();
     let mut reported_open_indirect = Vec::new();
     for root in exports {
         let open = solve_fn_type_effects(
@@ -15214,8 +15228,7 @@ fn check_parallelism_impl(
         for (owner, span, callback_actual, internal_target) in
             &open.unresolved_dispatches
         {
-            if program_has_parmap
-                && reachable.contains(owner)
+            if reachable.contains(owner)
                 && (*callback_actual || *internal_target)
                 && !reported_open_indirect.contains(span)
             {
@@ -31262,6 +31275,7 @@ struct MoveCheck<'a> {
     named_callback_contracts: Tracked<'a, callback_access::ContractMap>,
     task_groups: align_hash::HashMap<usize, usize>,
     immediate_task_closures: align_hash::HashSet<usize>,
+    types_needing_borrowed_snapshot: std::cell::RefCell<align_hash::HashMap<Ty, bool>>,
     /// Checked parameter modes for direct callees. Borrowed arguments are read from caller
     /// storage and therefore neither transfer ownership nor contribute their value facts as if
     /// they were by-value copies.
@@ -40291,28 +40305,35 @@ impl<'a> MoveCheck<'a> {
     }
 
     fn borrowed_value_snapshot_needed(&self, e: &Expr) -> bool {
-        let has_storage = || {
-            let paths = storage_type_paths(e.ty, self.storage_type_context());
-            !paths.headers.is_empty() || !paths.carriers.is_empty()
-        };
         matches!(e.kind, ExprKind::BorrowedIndex { .. })
             || self.borrow_mut_place_snapshots.contains(&Self::expr_key(e))
-            // Append loads this opaque handle before its eager argument. Although it contains no
-            // view, the completed pointer still depends on its owner surviving until the write.
-            || e.ty == Ty::Builder
-            || e.ty.is_array_builder()
-            || matches!(
-                expand_tagged_ty(e.ty, self.tagged_types),
-                Ty::DynArray(..) | Ty::DynStructArray(..)
-            )
-            || ty_may_borrow(
-                e.ty,
-                self.structs,
-                self.tuples,
-                self.enums,
-                self.tagged_types,
-            )
-            || has_storage()
+            || self.type_needs_borrowed_snapshot(e.ty)
+    }
+
+    /// Whether every completed value of type `ty` needs a snapshot of what it borrows. Each
+    /// expression asks, so a type with parts is walked once for one function.
+    fn type_needs_borrowed_snapshot(&self, ty: Ty) -> bool {
+        // Append loads this opaque handle before its eager argument. Although it contains no
+        // view, the completed pointer still depends on its owner surviving until the write.
+        if ty == Ty::Builder || ty.is_array_builder() {
+            return true;
+        }
+        if ty_has_no_parts(ty) {
+            return ty_may_borrow(ty, self.structs, self.tuples, self.enums, self.tagged_types);
+        }
+        if let Some(&needed) = self.types_needing_borrowed_snapshot.borrow().get(&ty) {
+            return needed;
+        }
+        let needed = matches!(
+            expand_tagged_ty(ty, self.tagged_types),
+            Ty::DynArray(..) | Ty::DynStructArray(..)
+        ) || ty_may_borrow(ty, self.structs, self.tuples, self.enums, self.tagged_types)
+            || {
+                let paths = storage_type_paths(ty, self.storage_type_context());
+                !paths.headers.is_empty() || !paths.carriers.is_empty()
+            };
+        self.types_needing_borrowed_snapshot.borrow_mut().insert(ty, needed);
+        needed
     }
 
     fn completion_snapshot_needed(&self, e: &Expr) -> bool {
@@ -80298,6 +80319,7 @@ mod tests {
             named_callback_contracts: Tracked::untracked(&no_contracts),
             task_groups: align_hash::HashMap::default(),
             immediate_task_closures: Default::default(),
+            types_needing_borrowed_snapshot: Default::default(),
             named_param_modes: &named_modes,
             named_borrow_mut_retention: Tracked::untracked(&named_borrow_mut_retention),
             named_view_effect: Tracked::untracked(&named_view_effect),
@@ -84288,6 +84310,7 @@ fn main() -> i32 = 0
             named_callback_contracts: Tracked::untracked(&no_contracts),
             task_groups: align_hash::HashMap::default(),
             immediate_task_closures: Default::default(),
+            types_needing_borrowed_snapshot: Default::default(),
                     named_param_modes: &named_modes,
                     named_borrow_mut_retention: Tracked::untracked(&named_borrow_mut_retention),
                     named_view_effect: Tracked::untracked(&named_view_effect),
@@ -91222,6 +91245,7 @@ fn main() -> i32 = 0
             named_callback_contracts: Tracked::untracked(&no_contracts),
             task_groups: align_hash::HashMap::default(),
             immediate_task_closures: Default::default(),
+            types_needing_borrowed_snapshot: Default::default(),
             named_param_modes: &named_modes,
             named_borrow_mut_retention: Tracked::untracked(&named_borrow_mut_retention),
             named_view_effect: Tracked::untracked(&named_view_effect),
@@ -91691,6 +91715,7 @@ fn main() -> i32 = 0
             named_callback_contracts: Tracked::untracked(&no_contracts),
             task_groups: align_hash::HashMap::default(),
             immediate_task_closures: Default::default(),
+            types_needing_borrowed_snapshot: Default::default(),
             named_param_modes: &named_modes,
             named_borrow_mut_retention: Tracked::untracked(&named_borrow_mut_retention),
             named_view_effect: Tracked::untracked(&named_view_effect),

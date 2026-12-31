@@ -74,7 +74,7 @@ trial the row gets its result, and the order is looked at again.
 | 3 | [No names of values in LLVM](#3-no-names-of-values-in-llvm) | Every build | **Kept**, [plan 458](458-no-names-of-values.md): 1.6 % of all instructions, same objects | | |
 | 4 | [One look at 64 bytes in a search for one byte](#4-one-look-at-64-bytes-in-a-search-for-one-byte) | 48 % of `--index` | **Kept**, [plan 460](460-one-look-at-64-bytes.md): 18 to 29 % of `--index` | | |
 | 5 | [The front end along the graph of units](#5-the-front-end-along-the-graph-of-units) | 90 % of the time of a build from nothing | **Kept**, [plan 461](461-front-end-along-the-graph.md): align-llm 22 % less time, align-pipeline 8 % | | |
-| 6 | [One answer for one question about a type](#6-one-answer-for-one-question-about-a-type) | About 14 % of the main thread | 5 to 8 % of the front end | Medium, low to medium | Count questions and different questions |
+| 6 | [One answer for one question about a type](#6-one-answer-for-one-question-about-a-type) | About 14 % of the main thread | **Kept**, [plan 462](462-ask-about-effects-and-types-once.md): 9 and 14 % fewer instructions of the front end | | |
 | 7 | [Facts of headers for each parameter](#7-facts-of-headers-for-each-parameter) | Sampler, tokenizer | Sampler 15 %, tokenizer up to 2 % | Medium, high if wrong | Attributes on all parameters, for the trial |
 | 8 | [Traps cost the inliner nothing](#8-traps-cost-the-inliner-nothing) | 13 % of tokenizing | 1 to 3 % of tokenizing | Small, size of code | The attribute itself |
 | 9 | [A build after one changed body](#9-a-build-after-one-changed-body) | 2.0 s, half of it above an unchanged build | Unknown | Unknown | A profile |
