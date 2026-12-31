@@ -60,8 +60,8 @@ of Rust, which sorts pairs of both and swaps the elements afterwards. The number
 
 | Cell | Owner |
 | --- | --- |
-| Whole numbers: lengths around each threshold, ranges of 0 to 64 bits with and without room for the place, lowest bits which are the same, the ends of `i64`, elements of 1, 2, 4, 8, 12, 16, 24, 32, 40, 48, 64 and 72 bytes, input in no order, in order, falling, both nearly, given up half-way, of few different values, of two lists; null addresses and negative lengths | `sort_keys::tests::elements_are_sorted_by_whole_numbers` |
-| One or three keys far from all others, with equal ones among them, so that thousands of keys are the same in all bits which find room | `a_far_key_leaves_no_room_for_the_places` |
+| Whole numbers: lengths around each threshold, ranges of 0 to 64 bits with and without room for the place, lowest bits which are the same, the ends of `i64`, elements of 1, 2, 4, 8, 12, 16, 24, 32, 48, 64 and 72 bytes, input in no order, in order, falling, both nearly, given up half-way, of few different values, of two lists; null addresses and negative lengths | `sort_keys::tests::elements_are_sorted_by_whole_numbers` |
+| One or three keys far from all others, for elements of 40 bytes, with equal ones among them, so that thousands of keys are the same in all bits which find room | `a_far_key_leaves_no_room_for_the_places` |
 | 1 to 1,500 different keys, too many which a sample does not see, and keys which all want one slot | `keys_which_come_again_are_counted` |
 | Floats of both widths, with both zeros, as keys and alone | `elements_are_sorted_by_floats` |
 | Texts as keys which are equal, begin each other or are empty | `elements_are_sorted_by_texts` |
@@ -93,7 +93,7 @@ the keys. "Before" is the merge sort of a compiled program:
 | By `f32` | 14 / 21 / 35 / 65 | 14 / 14 / 17 / 25 | 12 / 9.7 / 11 / 11 |
 | Records of 24 bytes, by `i64` below a million | 13 / 19 / 32 / 59 | 12 / 13 / 17 / 26 | 13 / 9.0 / 6.2 / 7.1 |
 | Records of 64 bytes, by the same | 15 / 23 / 40 / 69 | 14 / 18 / 25 / 45 | 16 / 13 / 15 / 18 |
-| By numbers below a million, and one `i64::MAX` | - / 19 / 30 / 55 | - / 13 / 16 / 24 | - / 8.1 / 5.7 / 22 |
+| By numbers below a million, and one `i64::MAX` | 12 / 18 / 31 / 54 | 13 / 13 / 17 / 24 | 12 / 9.8 / 14 / 21 |
 | `f64` alone | 12 / 19 / 33 / 61 | 11 / 9.6 / 11 / 15 | 10 / 7.5 / 8.7 / 10 |
 | `f32` alone | 11 / 19 / 33 / 61 | 10 / 9.9 / 11 / 14 | 9.6 / 7.1 / 6.5 / 5.6 |
 
@@ -126,7 +126,7 @@ Short input which falls, without equal ones, for 4 / 8 / 16 / 20 elements:
 | --- | ---: | ---: | ---: |
 | Positions, by `i64` | 11 / 6.1 / 3.7 / 3.0 | 4.7 / 5.1 / 7.2 / 8.5 | 9.5 / 4.3 / 2.6 / 2.5 |
 | Records of 64 bytes, by `i64` | 14 / 7.9 / 5.4 / 4.6 | 13 / 9.8 / 12 / 13 | 16 / 9.8 / 6.3 / 5.0 |
-| Positions, by texts | 17 / 12 / 9.3 / 9.4 | 13 / 22 / 49 / 60 | 13 / 9.2 / 7.4 / 7.5 |
+| Positions, by texts | 21 / 12 / 8.8 / 8.8 | 12 / 18 / 37 / 47 | 16 / 10 / 7.3 / 7.2 |
 
 Slower than before are
 
@@ -135,6 +135,7 @@ Slower than before are
   written first;
 - 128 to 1,000 keys of 63 bits with a new last tenth, 5.5 to 7.5 ns;
 - 16 texts which eight bytes do not tell apart, by a tenth to a quarter;
+- up to 12 texts in order which share 24 bytes or more, 4.1 to 6.5 ns, and up to 12 which share 60, by a tenth;
 - floats in order with a NaN among them, 100,000 from 9 to 19 ns, and four floats with a `-0.0`, 13 to 20 ns.
 
 In programs (cycles for one element with the work which makes the input, some hundred different values, `bench/areas`): `f64` 1,000
@@ -166,3 +167,12 @@ the address sanitizer.
 | No unit test failed without the second sort of keys which find no room | `a_far_key_leaves_no_room_for_the_places` |
 | `sort()` of floats made a second exclusive reference and then used the first | One comes from the other |
 | Five statements in documents and tests about the merge sort, and the version of a manifest | Corrected |
+
+One inspection of the commit `062f83bc` with these fixes: no wrong order in 75,000 rounds, 15,000 of them under the address sanitizer.
+
+| Finding | Fix |
+| --- | --- |
+| Texts which share more than 32 bytes, and texts in order which share 24, were sorted slower than before the fix, up to 1.8 times: the comparison by words was in every loop of the sort and took its registers | Up to 32 bytes are compared behind a call, longer ones by `memcmp` as before. 12 keys which share 34 bytes 41 → 35 ns, 100 texts in order 7.8 → 6.3 |
+| More than `2^32` elements with one key far from the others would get a wrong order, since the last bits of the key find no room behind the place either | Those are compared. Not tested: it takes more than 64 GB |
+| A row for one far key held the numbers of keys without one | Measured again with exactly one |
+| Elements of 40 bytes were claimed for the wrong test | Corrected |

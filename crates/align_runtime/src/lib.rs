@@ -16779,31 +16779,12 @@ pub unsafe extern "C" fn align_rt_compress_zstd_decompress_dict(
 /// Both `ptr`/`len` pairs must describe valid byte ranges for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_str_cmp(a: *const u8, alen: i64, b: *const u8, blen: i64) -> i32 {
-    if alen.min(blen) <= 0 || a.is_null() || b.is_null() {
+    let both = match usize::try_from(alen.min(blen)) {
+        Ok(both) if both > 0 && !a.is_null() && !b.is_null() => both,
         // At least one is empty.
-        return i32::from(alen > 0 && !a.is_null()) - i32::from(blen > 0 && !b.is_null());
-    }
-    let (x, y) = unsafe { (safe_slice(a, alen), safe_slice(b, blen)) };
-    if alen.min(blen) > SHORT_TEXT as i64 { long_text_order(x, y) } else { text_order(x, y) as i32 }
-}
-
-/// Behind a call, so that short texts need no frame.
-#[inline(never)]
-fn long_text_order(x: &[u8], y: &[u8]) -> i32 {
-    x.cmp(y) as i32
-}
-
-/// So many bytes are compared in up to four words.
-const SHORT_TEXT: usize = 32;
-
-/// The order of two texts by their bytes. Most are short, and a call of `memcmp` takes longer than up to four words.
-#[inline(always)]
-pub(crate) fn text_order(x: &[u8], y: &[u8]) -> core::cmp::Ordering {
-    let both = x.len().min(y.len());
-    let (a, b, lengths) = (x.as_ptr(), y.as_ptr(), x.len().cmp(&y.len()));
-    if both > SHORT_TEXT {
-        return x.cmp(y);
-    }
+        _ => return i32::from(alen > 0 && !a.is_null()) - i32::from(blen > 0 && !b.is_null()),
+    };
+    // Most texts are short, and a call of `memcmp` takes longer than up to four words.
     // A last word ends with the shorter text. What it shares with the words before it is the same in both.
     // SAFETY: every caller reads inside of the first `both` bytes, which both texts have.
     let eight = |at: usize| unsafe { (a.add(at).cast::<u64>().read_unaligned(), b.add(at).cast::<u64>().read_unaligned()) };
@@ -16816,17 +16797,17 @@ pub(crate) fn text_order(x: &[u8], y: &[u8]) -> core::cmp::Ordering {
             u64::from(*text) << 16 | u64::from(*text.add(both / 2)) << 8 | u64::from(*text.add(both - 1))
         }
     };
-    if both == 0 {
-        return lengths;
-    }
     if both < 8 {
         let (x, y) = (few(a), few(b));
-        return if x != y { x.cmp(&y) } else { lengths };
+        return if x != y { word_order(x, y) } else { length_order(alen, blen) };
+    }
+    if both > SHORT_TEXT {
+        return unsafe { long_text_order(a, alen, b, blen, both) };
     }
     // The first byte is the highest, so numbers have the order of the bytes.
     let decide = |at: usize| {
         let (x, y) = eight(at);
-        (x != y).then(|| u64::from_be(x).cmp(&u64::from_be(y)))
+        (x != y).then(|| word_order(u64::from_be(x), u64::from_be(y)))
     };
     if let Some(order) = decide(0) {
         return order;
@@ -16836,7 +16817,44 @@ pub(crate) fn text_order(x: &[u8], y: &[u8]) -> core::cmp::Ordering {
     {
         return order;
     }
-    decide(both - 8).unwrap_or(lengths)
+    decide(both - 8).unwrap_or_else(|| length_order(alen, blen))
+}
+
+/// So many bytes are compared in up to four words.
+const SHORT_TEXT: usize = 32;
+
+/// The order of two words which differ.
+#[inline(always)]
+fn word_order(x: u64, y: u64) -> i32 {
+    if x < y { -1 } else { 1 }
+}
+
+#[inline(always)]
+fn length_order(alen: i64, blen: i64) -> i32 {
+    i32::from(alen > blen) - i32::from(alen < blen)
+}
+
+/// # Safety
+/// Both texts have `both` bytes which can be read.
+#[inline(never)]
+unsafe fn long_text_order(a: *const u8, alen: i64, b: *const u8, blen: i64, both: usize) -> i32 {
+    let (x, y) = unsafe { (core::slice::from_raw_parts(a, both), core::slice::from_raw_parts(b, both)) };
+    match x.cmp(y) {
+        core::cmp::Ordering::Equal => length_order(alen, blen),
+        order => order as i32,
+    }
+}
+
+/// The order of two texts by their bytes, for sorting. Long ones go to `memcmp` from here, and short ones to the
+/// comparison above, whose loads and branches would take the registers of the sort.
+#[inline(always)]
+pub(crate) fn text_order(x: &[u8], y: &[u8]) -> core::cmp::Ordering {
+    if x.len().min(y.len()) > SHORT_TEXT {
+        x.cmp(y)
+    } else {
+        // SAFETY: both are slices.
+        unsafe { align_rt_str_cmp(x.as_ptr(), x.len() as i64, y.as_ptr(), y.len() as i64) }.cmp(&0)
+    }
 }
 
 // The first pair is a filter for longer needles. Finder checks the

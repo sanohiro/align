@@ -91,6 +91,24 @@ fn only_a_longer_literal_calls_the_runtime() {
     }
 }
 
+/// `<` looks at the first bytes in the program, and `trim` at the ends, only where a literal is compared there too.
+#[test]
+fn first_bytes_and_ends_are_looked_at_with_the_bodies() {
+    if !backend_available() {
+        return;
+    }
+    let names = ["less", "trimmed", "front", "back"];
+    let mir = mir_of(
+        "pub fn less(a: str, b: str) -> bool = a < b\npub fn trimmed(s: str) -> i64 = s.trim().len()\npub fn front(s: str) -> i64 = s.trim_start().len()\npub fn back(s: str) -> i64 = s.trim_end().len()\nfn main() -> i32 = 0\n",
+    );
+    for (bodies, wanted) in [(true, [1, 3]), (false, [0, 0])] {
+        let ir = emit_llvm_ir(&mir, BuildTarget::Baseline, Profile::Release, false, &names.map(String::from), bodies).expect("IR");
+        assert_eq!(["\nord.bytes:", "\ntrim.ends:"].map(|label| ir.matches(label).count()), wanted, "bodies: {bodies}\n{ir}");
+        // What they do not decide, the runtime does.
+        assert_eq!(ir.matches("call i32 @align_rt_str_cmp(").count(), 1, "{ir}");
+    }
+}
+
 /// A literal of the language with this text.
 fn quoted(text: &str) -> String {
     format!("\"{}\"", text.chars().map(|c| format!("\\u{{{:x}}}", c as u32)).collect::<String>())

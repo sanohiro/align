@@ -21,6 +21,7 @@ runtime too, and returned most texts as they were.
 | Order for each two lengths up to 40, a lower and a higher byte at every place with the opposite behind it, no address, a negative length | `str_cmp_matches_byte_lexicographic_order` |
 | All four operators over empty texts, the lowest and the highest first bytes and shared beginnings, and a literal in a pipeline, with the bodies and without | `texts_have_the_order_of_their_bytes` |
 | White space, control characters which are none, and characters of several bytes at each end, with the bodies and without | `only_white_space_is_trimmed` |
+| Both forms are in a program with the bodies, and in no other | `first_bytes_and_ends_are_looked_at_with_the_bodies` |
 | The runtime trims behind every depth | `trims_find_the_first_byte_behind_every_depth_of_whitespace` |
 | The call of the comparison stays and has its attributes | `gate2_str_cmp_stays_opaque_with_curated_attrs` |
 
@@ -66,10 +67,21 @@ align-llm is 0.3 % larger (16 KB). The outputs of all real programs are the same
 - Rust [calls `memcmp`](https://github.com/rust-lang/rust/blob/31fca3adb283cc9dfd56b49cdee9a96eb9c96ffd/library/core/src/slice/cmp.rs#L356)
   for every pair, and [trims byte by byte](https://github.com/rust-lang/rust/blob/31fca3adb283cc9dfd56b49cdee9a96eb9c96ffd/library/core/src/slice/ascii.rs#L237-L249).
 
+## Review
+
+One inspection of the commit `783106e2`: no wrong result in three million compiled comparisons and trims at the ends of pages, and no input
+which became slower.
+
+| Finding | Fix |
+| --- | --- |
+| The next commit, `062f83bc`, shared the comparison with the sorts. That gave it a stack frame for short texts, and up to half of the gain was lost: neighbours which begin with a or b 2.0 → 4.3 ns | It is as it was here. The sorts call it |
+| No test failed when the program never looked at the first bytes or the ends | `first_bytes_and_ends_are_looked_at_with_the_bodies` |
+
 ## Rejected
 
 | Trial | Why |
 | --- | --- |
 | Words up to 64 bytes before `memcmp` | From 40 shared bytes on slower than `memcmp` at once: 5.4 to 4.5 ns with 60, 10.8 to 8.5 with 120 |
 | Two words before `memcmp` for texts over 32 bytes | Paths of one folder 4.3 to 4.9 ns |
+| Up to 32 bytes as one or two numbers of 16 bytes, without branches between them | A fifth to a third slower than up to four words, and slower in a sort too |
 | One result behind all lengths, chosen without branches | 2.7 instead of 2.0 ns with three bytes |

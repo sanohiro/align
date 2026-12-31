@@ -203,7 +203,11 @@ fn by_ints(elements: Elements, keys: &mut [i64]) {
     sort_joined(order, bits - missing, place_bits, falls);
     for alike in order.chunk_by_mut(|a, b| a >> place_bits == b >> place_bits) {
         if alike.len() > 1 && !alike.is_sorted_by_key(|&joined| keys[place(joined)]) {
-            // They are the same in all bits above these.
+            // They are the same in all bits above these. More than `2^32` places leave less room than there are.
+            if missing + place_bits > 64 {
+                alike.sort_unstable_by_key(|&joined| (keys[place(joined)], joined));
+                continue;
+            }
             for joined in alike.iter_mut() {
                 let place = place(*joined);
                 *joined = (above(keys[place]) & ((1 << missing) - 1)) << place_bits | place as u64;
