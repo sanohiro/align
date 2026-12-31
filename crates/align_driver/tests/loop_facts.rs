@@ -2213,10 +2213,12 @@ fn main() -> i32 {
         String::from_utf8_lossy(&output.stderr)
     );
     let ir = String::from_utf8_lossy(&output.stdout);
+    // Bitcode holds no names of values, so find the exit by its form: the counter reaches the count.
+    let counted_exit = ir.lines().any(|line| {
+        line.trim().split_once(" = icmp eq i64 ").is_some_and(|(value, _)| ir.contains(&format!("br i1 {value},")))
+    });
     assert!(
-        ir.contains("\"dereferenceable\"")
-            && ir.contains("%exitcond.not = icmp eq i64")
-            && ir.contains("br i1 %exitcond.not"),
+        ir.contains("\"dereferenceable\"") && counted_exit,
         "the prelink partition retains both G3 inputs for its ThinLTO optimization:\n{ir}"
     );
 

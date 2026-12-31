@@ -20,7 +20,7 @@ gh pr list --state all --head perf/optimization-survey-1
 | --- | --- |
 | Baseline of real programs | [2026-12-31](456-survey-of-real-programs.md#baseline) |
 | List of candidates | [2026-12-31](456-survey-of-real-programs.md#candidates-in-order), 15 of them |
-| Trials since the last measurement of real programs | 0 |
+| Trials since the last measurement of real programs | 2 |
 
 All plans were kept. [Their results](#results-since-plan-374) are at the end. Each has its
 rule, owner tests, measurements, sources and rejected trials in its own document.
@@ -288,7 +288,7 @@ sources with `consumers.sh` [below](#measure). This once found programs which `m
 
 ## Measure
 
-The programs and scripts of plans 405 to 455 are in
+The programs and scripts of plans 405 to 458 are in
 `.git/align-measurements-405-440/` of the main worktree, with a `README.md`. They are
 not part of the repository, so another clone has to write its own from the tables of
 the plans. They read `env.sh` themselves. They work on the main worktree, or on another
@@ -565,3 +565,5 @@ The times of a row compare with the tree before it, in one session.
 | [453](453-json-fields-in-one-step.md) | A JSON field is written in one step with its name | lists of records 5 to 27 % less, texts 20 %, single records 1 to 9 % |
 | [454](454-builder-writes-without-a-frame.md) | The writers of a builder keep no registers | `write_int` 16 to 19 % less, a text of 100 bytes 13 %, short ones the same |
 | [455](455-short-literals-compared-in-place.md) | A text is compared with a literal of up to 16 bytes in place | 9 to 26 % less, another length or a longer literal the same; code of real programs 0.3 to 0.7 % less |
+| [457](457-no-memo-in-one-build.md) | `alignc` keeps no memo unless it watches | Build of align-llm from nothing: instructions -2.2 %, peak memory 544 to 336 MB |
+| [458](458-no-names-of-values.md) | LLVM keeps no names of values for objects and bitcode | The same build: instructions -1.7 %, peak memory 312 to 297 MB, same objects |

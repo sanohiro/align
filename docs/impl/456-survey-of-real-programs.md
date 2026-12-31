@@ -70,7 +70,7 @@ trial the row gets its result, and the order is looked at again.
 | ---: | --- | --- | --- | --- | --- |
 | 1 | [No memo in one build of the command line](#1-no-memo-in-one-build-of-the-command-line) | Every build | **Kept**, [plan 457](457-no-memo-in-one-build.md): 2.2 % of all instructions, peak memory 544 to 336 MB | | |
 | 2 | [Trims in place and only where needed](#2-trims-in-place-and-only-where-needed) | 25 % of `--index` | 12 to 17 % of `--index` | Small, low | Bodies in `str_prims.rs`, then `--index` |
-| 3 | [No names of values in LLVM](#3-no-names-of-values-in-llvm) | Every build | Measured: 1.6 % of all instructions, same bytes | Small, low | done |
+| 3 | [No names of values in LLVM](#3-no-names-of-values-in-llvm) | Every build | **Kept**, [plan 458](458-no-names-of-values.md): 1.7 % of all instructions, same bytes | | |
 | 4 | [One look at 64 bytes in a search for one byte](#4-one-look-at-64-bytes-in-a-search-for-one-byte) | 48 % of `--index` | 10 to 15 % of `--index` | Small to medium, medium | First sketch: ends of lines 14 % less, short texts up to 16 % more |
 | 5 | [The front end along the graph of units](#5-the-front-end-along-the-graph-of-units) | 90 % of the time of a build from nothing | align-llm 25 to 35 % less time, align-pipeline 5 % | Large, medium | Times of each unit in a calculated schedule |
 | 6 | [One answer for one question about a type](#6-one-answer-for-one-question-about-a-type) | About 14 % of the main thread | 5 to 8 % of the front end | Medium, low to medium | Count questions and different questions |

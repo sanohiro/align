@@ -696,8 +696,20 @@ fn build_program_module<'c>(
     Ok((module, tm))
 }
 
-pub fn emit_object(program: &Program, out: &Path, target: &BuildTarget, profile: Profile, exports: &[String], rt_lto: Option<&[u8]>) -> Result<(), CodegenError> {
+/// The context of a module that becomes an object or bitcode. Nobody reads the names of its
+/// instructions, blocks and arguments, so LLVM keeps none of them; functions, globals and types
+/// keep theirs. `ALIGN_DUMP_IR` prints a module that fails verification, and wants the names.
+fn object_context() -> Context {
     let ctx = Context::create();
+    if std::env::var_os("ALIGN_DUMP_IR").is_none_or(|value| value.is_empty()) {
+        // SAFETY: the context is live and holds no value yet.
+        unsafe { llvm_sys::core::LLVMContextSetDiscardValueNames(ctx.raw(), 1) };
+    }
+    ctx
+}
+
+pub fn emit_object(program: &Program, out: &Path, target: &BuildTarget, profile: Profile, exports: &[String], rt_lto: Option<&[u8]>) -> Result<(), CodegenError> {
+    let ctx = object_context();
     let (module, tm) = build_program_module(
         &ctx,
         program,
@@ -786,7 +798,7 @@ pub fn emit_test_object(
         }
     }
 
-    let ctx = Context::create();
+    let ctx = object_context();
     let (module, tm) = build_program_module(
         &ctx,
         program,
@@ -820,7 +832,7 @@ pub fn emit_test_harness_object(
         }
     }
 
-    let ctx = Context::create();
+    let ctx = object_context();
     let module = ctx.create_module("align.test.harness");
     let (tm, tuning) = target_machine_and_tuning(target, profile.codegen_opt_level())?;
     let target_data = tm.get_target_data();
@@ -1171,7 +1183,7 @@ pub fn emit_object_pgo(
     rt_lto: Option<&[u8]>,
     action: pgo::PgoAction<'_>,
 ) -> Result<pgo::PgoRunReport, CodegenError> {
-    let ctx = Context::create();
+    let ctx = object_context();
     let (module, tm) = build_program_module(
         &ctx,
         program,
@@ -1211,7 +1223,7 @@ pub fn emit_prelink_bc(
     rt_lto: Option<&[u8]>,
     stable_id: &str,
 ) -> Result<(), CodegenError> {
-    let ctx = Context::create();
+    let ctx = object_context();
     // `_tm` is unused past construction (the ThinLTO prelink shim takes no TargetMachine) but is kept
     // named so it outlives the shim call alongside `ctx`/`module`.
     let (module, _tm) = build_program_module(
@@ -1450,7 +1462,7 @@ pub fn emit_function_prelink_bc(
             "function ThinLTO view has a disagreeing peer ABI".to_owned(),
         ));
     }
-    let ctx = Context::create();
+    let ctx = object_context();
     let (module, _tm) = build_program_module(
         &ctx,
         &program,
@@ -1495,7 +1507,7 @@ pub fn emit_support_prelink_bc(
     }
     validate_support_partition(thunks)?;
 
-    let ctx = Context::create();
+    let ctx = object_context();
     let module = ctx.create_module("align-support");
     let tm = create_target_machine(target, profile.codegen_opt_level())?;
     let target_data = tm.get_target_data();
