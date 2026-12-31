@@ -17221,6 +17221,26 @@ fn str_subview(s: &[u8]) -> AlignStr {
     AlignStr { ptr: s.as_ptr(), len: s.len() as i64 }
 }
 
+/// The count of ASCII whitespace at the beginning. Indentation is mostly spaces and its depth changes
+/// from line to line, so eight bytes are looked at in one step instead of a branch for each.
+#[inline(always)]
+fn ascii_space_before(bytes: &[u8]) -> usize {
+    let mut at = 0;
+    while let Some(head) = bytes[at..].first_chunk::<8>() {
+        // The first byte is the low byte on every host.
+        let diff = u64::from_le_bytes(*head) ^ u64::from_le_bytes([b' '; 8]);
+        if diff != 0 {
+            at += (diff.trailing_zeros() / 8) as usize;
+            if !bytes[at].is_ascii_whitespace() {
+                return at;
+            }
+            break;
+        }
+        at += 8;
+    }
+    at + bytes[at..].iter().take_while(|byte| byte.is_ascii_whitespace()).count()
+}
+
 /// `s.trim()` (M5, `core.string`) — return a borrowed sub-`str` `{ptr,len}` of `s` with leading
 /// and trailing ASCII whitespace removed. No allocation: the result points into the same buffer.
 /// The whitespace set is Rust's `[u8]::trim_ascii` (space, `\t`, `\n`, `\x0c`, `\r` — the WHATWG
@@ -17235,7 +17255,7 @@ pub unsafe extern "C" fn align_rt_str_trim(ptr: *const u8, len: i64) -> AlignStr
         return AlignStr { ptr, len: 0 };
     }
     let bytes = unsafe { safe_slice(ptr, len) };
-    str_subview(bytes.trim_ascii())
+    str_subview(bytes[ascii_space_before(bytes)..].trim_ascii_end())
 }
 
 /// `s.trim_start()` (M5, `core.string`) — borrowed sub-`str` with leading ASCII whitespace removed
@@ -17249,7 +17269,7 @@ pub unsafe extern "C" fn align_rt_str_trim_start(ptr: *const u8, len: i64) -> Al
         return AlignStr { ptr, len: 0 };
     }
     let bytes = unsafe { safe_slice(ptr, len) };
-    str_subview(bytes.trim_ascii_start())
+    str_subview(&bytes[ascii_space_before(bytes)..])
 }
 
 /// `s.trim_end()` (M5, `core.string`) — borrowed sub-`str` with trailing ASCII whitespace removed
@@ -40686,6 +40706,23 @@ mod tests {
         ];
         for (a, b) in cases {
             assert_eq!(eq(a, b), a.eq_ignore_ascii_case(b) as i32, "eq_ignore_case({a:?}, {b:?})");
+        }
+    }
+
+    #[test]
+    fn trims_find_the_first_byte_behind_every_depth_of_whitespace() {
+        // Each other byte at each depth behind spaces, before it and behind it, with short texts,
+        // whole words of eight, and what is left behind them.
+        for depth in 0..=26 {
+            for byte in 0..=255u8 {
+                for after in [&b""[..], b"x", b" ", b"\t  x \n", b"        ", b"         y  "] {
+                    let text = [&vec![b' '; depth], &[byte][..], after].concat();
+                    let view = |trimmed: AlignStr| unsafe { safe_slice(trimmed.ptr, trimmed.len) };
+                    let (ptr, len) = (text.as_ptr(), text.len() as i64);
+                    assert_eq!(view(unsafe { align_rt_str_trim_start(ptr, len) }), text.trim_ascii_start(), "{text:?}");
+                    assert_eq!(view(unsafe { align_rt_str_trim(ptr, len) }), text.trim_ascii(), "{text:?}");
+                }
+            }
         }
     }
 

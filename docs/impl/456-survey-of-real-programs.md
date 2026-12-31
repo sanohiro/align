@@ -69,7 +69,7 @@ trial the row gets its result, and the order is looked at again.
 | | Candidate | Where it acts, share | Expected gain | Work, danger | Ceiling |
 | ---: | --- | --- | --- | --- | --- |
 | 1 | [No memo in one build of the command line](#1-no-memo-in-one-build-of-the-command-line) | Every build | **Kept**, [plan 457](457-no-memo-in-one-build.md): 2.2 % of all instructions, peak memory 544 to 336 MB | | |
-| 2 | [Trims in place and only where needed](#2-trims-in-place-and-only-where-needed) | 25 % of `--index` | 12 to 17 % of `--index` | Small, low | Bodies in `str_prims.rs`, then `--index` |
+| 2 | [Trims in place and only where needed](#2-trims-in-place-and-only-where-needed) | 25 % of `--index` | **Kept**, [plan 459](459-trims-in-the-arm-that-reads-them.md): 12.3 % of `--index` | | |
 | 3 | [No names of values in LLVM](#3-no-names-of-values-in-llvm) | Every build | **Kept**, [plan 458](458-no-names-of-values.md): 1.6 % of all instructions, same objects | | |
 | 4 | [One look at 64 bytes in a search for one byte](#4-one-look-at-64-bytes-in-a-search-for-one-byte) | 48 % of `--index` | 10 to 15 % of `--index` | Small to medium, medium | First sketch: ends of lines 14 % less, short texts up to 16 % more |
 | 5 | [The front end along the graph of units](#5-the-front-end-along-the-graph-of-units) | 90 % of the time of a build from nothing | align-llm 25 to 35 % less time, align-pipeline 5 % | Large, medium | Times of each unit in a calculated schedule |
@@ -104,7 +104,7 @@ Three parts, each measured alone:
 - `trimmed := line.trim()` stands before a condition which most lines fail. LLVM has a pass which
   [moves such a call into the branch](https://github.com/llvm/llvm-project/blob/ca7933e47d3a3451d81e72ac174dcb5aa28b59d1/llvm/lib/Transforms/Scalar/Sink.cpp#L103-L253),
   but `default<O2>` does not run it. A pass of our own order is an [owner decision](#for-the-owner); moving the call in
-  MIR is not. In `opt` it moved in `has_public_symbol`.
+  MIR is not, and plan 459 does that. In `opt` it moved in `has_public_symbol`.
 
 ### 3. No names of values in LLVM
 
@@ -202,7 +202,7 @@ as here, and plans 432 and 440 rejected similar forms.
 | --- | --- | --- |
 | No link when nothing has changed | An unchanged build of align-pipeline from 0.7 to about 0.2 s, of align-llm from 0.9 to about 0.3 s | [Plan 21](21-build-perf-plan.md) says that a hit never suppresses the final link. Go [compares an identity in the output](https://github.com/golang/go/blob/6e676ab2b809d46623acb5988248d95d1eb7939c/src/cmd/go/internal/work/buildid.go#L464-L511). A changed library of the system which the key misses would leave an old program |
 | mimalloc in the runtime | Measured: tokenizing 7 % less, reading a vocabulary 7 % less, full states of the server 7 % more CPU, program 113 KB larger | A new dependency of every program. Plan 12 keeps the allocator of the system until evidence says otherwise |
-| A pass order of our own, here `sink` after `default<O2>` | A part of candidate 2 | The settled decision is the stock pipeline |
+| A pass order of our own, here `sink` after `default<O2>` | Measured: 2 % of `--index` more than plan 459 brings, nothing elsewhere | The settled decision is the stock pipeline |
 | Files sent by the kernel (`sendfile`) | A download 25 to 40 % less CPU, unsure | A new operation of a stream. nginx [does it on macOS](https://github.com/nginx/nginx/blob/bf52e2adfa3120b2fcc7dea2fdddd851103249f1/src/os/unix/ngx_darwin_sendfile_chain.c#L13-L28) |
 | A cache of prepared statements as a connect option | About 10 of 80 µs for a "not modified", a guess | A new public option, as in [rusqlite](https://github.com/rusqlite/rusqlite/blob/83673365bc753fd1228024c936ce22ada029aca5/src/cache.rs) |
 

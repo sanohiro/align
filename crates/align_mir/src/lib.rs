@@ -38,6 +38,7 @@ mod generated_id;
 mod group_source;
 mod group_backing;
 mod json_encode;
+mod late_trims;
 pub use json_encode::json_encode_sequence_is_valid;
 pub mod print;
 pub mod producer;
@@ -4017,6 +4018,9 @@ fn lower_program_unchecked_with_plans(
             lines.as_ref(),
             plan_resolver.as_ref(),
         );
+        late_trims::place(&mut mf, |slot| {
+            f.locals.get(slot as usize).is_some_and(|local| local.ty == Ty::Str && !local.is_mut && !local.is_param)
+        });
         plan_catalog_malformed |= malformed;
         normalize_plan_records(&mf.name, plans, &mut plan_records, &mut plan_catalog_malformed);
         // Separate-compilation visibility (per-unit lowering only); whole-program lowering keeps
@@ -26498,6 +26502,69 @@ mod tests {
             }
             let drops = function.blocks.iter().flat_map(|block| &block.stmts).filter(|statement| matches!(statement, Stmt::Drop(_))).count();
             assert_eq!([drops, function.blocks.len(), function.slots.len()], expected, "{case}");
+        }
+    }
+
+    /// Whether the first block of a function still holds its `trim`, and that one block does.
+    fn trims_at_once(function: &Function) -> bool {
+        let trims = |block: &Block| block.stmts.iter().filter(|stmt| matches!(stmt, Stmt::Let(_, Rvalue::StrTrim { kind: hir::StrTrimKind::Both, .. }))).count();
+        assert_eq!(function.blocks.iter().map(trims).sum::<usize>(), 1);
+        trims(&function.blocks[function.entry as usize]) == 1
+    }
+
+    #[test]
+    fn a_trim_waits_for_the_only_arm_that_reads_it() {
+        for (body, at_once) in [
+            ("if n > 0 { return t.len() }\n  return 0", false),
+            ("if s == s.trim_start() && t.starts_with(\"x\") { return t.len() }\n  return 0", false),
+            ("if n > 0 && n < 9 && t.len() > 1 { return t.len() }\n  return 0", false),
+            ("if n > 0 { if n > 5 { return t.len() } }\n  return 0", false),
+            ("if n > 0 { return 0 }\n  return t.len()", false),
+            ("if n > 0 { return t.len() }\n  return t.len() + 1", true),
+            ("if n > 0 || t.len() > 1 { return t.len() }\n  return 0", true),
+            ("mut k := 0\n  if n > 0 { k = 1 }\n  return t.len() + k", true),
+            ("k := t.len()\n  if n > 0 { return k + t.len() }\n  return 0", true),
+            ("k := other(s)\n  if k > 0 { return t.len() }\n  return 0", true),
+        ] {
+            let source = |binding: &str| {
+                format!("fn other(s: str) -> i64 = s.len()\nfn run(s: str, n: i64) -> i64 {{\n  {binding} := s.trim()\n  {body}\n}}\nfn main() -> i32 = 0\n")
+            };
+            let run = |source: String| lower(&source).fns.into_iter().find(|function| function.name.as_str() == "run");
+            assert_eq!(run(source("t")).as_ref().map(trims_at_once), Some(at_once), "{body}");
+            assert_eq!(run(source("mut t")).as_ref().map(trims_at_once), Some(true), "mut: {body}");
+        }
+    }
+
+    #[test]
+    fn a_trim_passes_no_write_to_memory() {
+        let source = "fn run(s: str, n: i64) -> i64 {\n  mut t := s.trim()\n  if n > 0 { return t.len() }\n  return 0\n}\nfn main() -> i32 = 0\n";
+        let function = lower(source).fns.remove(0);
+        let entry = function.entry as usize;
+        let slot = function.blocks[entry].stmts.windows(2).find_map(|pair| match pair {
+            [Stmt::Let(_, Rvalue::StrTrim { .. }), Stmt::Store(slot, _)] => Some(*slot),
+            _ => None,
+        }).expect("the binding of the trim");
+        let number = || Operand::Const(Const::Int(0, i64_ty()));
+        let array = function.slots.len() as Slot;
+        let named = Operand::BorrowedPlace(Box::new(BorrowedPlace { slot, path: Vec::new(), ty: Ty::Str, cleanup: None }));
+        for (case, between, at_once) in [
+            ("nothing", None, false),
+            ("another number", Some(Stmt::Store(1, number())), false),
+            ("bytes in the frame", Some(Stmt::StoreIndex(array, number(), number())), true),
+            ("all bytes in the frame", Some(Stmt::Store(array, number())), true),
+            ("bytes through a pointer", Some(Stmt::PtrStore(number(), number(), number())), true),
+            ("a release", Some(Stmt::Drop(array)), true),
+            ("a second write", Some(Stmt::Store(slot, number())), true),
+            ("its address", Some(Stmt::Let(0, Rvalue::Use(named))), true),
+        ] {
+            let mut function = function.clone();
+            function.slots.push(Ty::Array(Scalar::Int(align_sema::IntTy { bits: 8, signed: false }), 4));
+            function.blocks[entry].stmts.extend(between);
+            let lines = function.blocks[entry].stmts.len();
+            function.blocks[entry].stmt_lines = (0..lines).map(|line| (line as u32, 1)).collect();
+            late_trims::place(&mut function, |_| true);
+            assert_eq!(trims_at_once(&function), at_once, "{case}");
+            assert!(at_once || function.blocks[entry].stmt_lines.len() == lines - 2, "{case}");
         }
     }
 
