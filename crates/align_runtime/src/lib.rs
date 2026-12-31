@@ -3063,7 +3063,7 @@ struct BuilderBuf {
     borrowed: bool,
 }
 
-/// Copy `len` bytes. Up to 64 are copied as their first and last bytes, which may overlap, for
+/// Copy `len` bytes. Up to 256 are copied as their first and last bytes, which may overlap, for
 /// nearly every piece of a text is that short and a call costs more than the copy.
 ///
 /// # Safety
@@ -3089,6 +3089,12 @@ unsafe fn copy_text(from: *const u8, to: *mut u8, len: usize) {
             8..=16 => ends::<8>(from, to, len),
             17..=32 => ends::<16>(from, to, len),
             33..=64 => ends::<32>(from, to, len),
+            65..=128 => ends::<64>(from, to, len),
+            129..=256 => {
+                // Each half by itself: two blocks of 128 bytes would not fit into the registers.
+                ends::<64>(from, to, 128);
+                ends::<64>(from.add(len - 128), to.add(len - 128), 128);
+            }
             _ => core::ptr::copy_nonoverlapping(from, to, len),
         }
     }
@@ -3550,8 +3556,8 @@ unsafe fn write_behind(b: *mut Builder, at: i64, write: impl FnOnce(&mut Builder
     buf.len as i64
 }
 
-/// Append raw bytes (a static template part or a `str` value). As all functions which write into a
-/// builder, it takes the length before and returns the length after ([`write_behind`]).
+/// Append raw bytes (a static template part or a `str` value). As all `align_rt_builder_write*`, it
+/// takes the length before and returns the length after ([`write_behind`]).
 ///
 /// # Safety
 /// `b` must be a valid `Builder` pointer for the call and `at` its length. `ptr`/`len` must describe a valid byte

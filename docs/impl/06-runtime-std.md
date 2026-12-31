@@ -190,15 +190,15 @@ The foundation for string output and template desugaring (`04 §2.5`).
 
 ```text
 Builder* align_rt_builder_new(Arena* a, i64 capacity)  // optional arena destination
-void    align_rt_builder_write(Builder*, u8* ptr, i64 len)   // static part (memcpy)
-void    align_rt_builder_write_int(Builder*, i64)
-void    align_rt_builder_write_f64(Builder*, f64)
+i64     align_rt_builder_write(Builder*, u8* ptr, i64 len, i64 at)   // `at` is the length before,
+i64     align_rt_builder_write_int(Builder*, i64, i64 at)            // the result the length after
+i64     align_rt_builder_write_f64(Builder*, f64, i64 at)
 { ptr, len } align_rt_builder_finish(Builder*)       // consuming arena-view finish
 { ptr, len } align_rt_builder_into_string(Builder*)  // consuming independently owned finish
 ```
 
-`template "Hello {name}"` lowers its literal parts to `builder_write` and values
-to per-type writers. Known output bounds can supply initial capacity. Nonescaping
+`template "Hello {name}"` writes its short literal parts in the program, longer ones with
+`builder_write`, and values with per-type writers. Known output bounds can supply initial capacity. Nonescaping
 headers also have stack-storage entries; the growable byte storage remains explicit
 in the runtime. Plain language templates, JSON encoding and `pkg.template` HTML
 escaping retain their separate documented output policies.

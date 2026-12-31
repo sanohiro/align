@@ -176,7 +176,7 @@ Frame-regioned `str` (owned-structs work).
 
 ## Test anchors
 
-`m5.rs` (methods incl. find/rfind pairs, trim family, zero-copy bytes views, builder incl. fuse,
+`m5.rs` (methods incl. find/rfind pairs, trim family, zero-copy bytes views, builder,
 template, escapes, UTF-8 byte lengths, print type coverage); `lambda.rs`
 (escaping template/JSON views and string concatenation rejected);
 `template_ownership.rs::arena_free_template_can_be_consumed_inside_a_pipeline_lambda`

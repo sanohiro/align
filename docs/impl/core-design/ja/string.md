@@ -141,7 +141,7 @@ UTF-8 バイト位置を返す。いずれかが空の場合と、一致がな�
 
 ## Test anchors
 
-`m5.rs`（find / rfind のペア、trim ファミリ、ゼロコピーの bytes ビュー、fuse を含む builder、template、エスケープ、UTF-8 のバイト長、print 型の網羅性チェックを含むメソッド）。`lambda.rs`（template / JSON ビューの escape と文字列連結の拒否）。`template_ownership.rs::arena_free_template_can_be_consumed_inside_a_pipeline_lambda`（ローカルな消費と cleanup）。`hash.rs`（ビューの受け入れ）。`fuzz_fmt.rs`（文字列を多用するソースの formatter 往復テスト）。例として `strings.align`、`template.align`。文字列連結の拒否は reducer、名前付き関数、ラムダの各コンテキストで一貫してカバーされている。SIMD スキャンの固定: #310 differential oracle。
+`m5.rs`（find / rfind のペア、trim ファミリ、ゼロコピーの bytes ビュー、builder、template、エスケープ、UTF-8 のバイト長、print 型の網羅性チェックを含むメソッド）。`lambda.rs`（template / JSON ビューの escape と文字列連結の拒否）。`template_ownership.rs::arena_free_template_can_be_consumed_inside_a_pipeline_lambda`（ローカルな消費と cleanup）。`hash.rs`（ビューの受け入れ）。`fuzz_fmt.rs`（文字列を多用するソースの formatter 往復テスト）。例として `strings.align`、`template.align`。文字列連結の拒否は reducer、名前付き関数、ラムダの各コンテキストで一貫してカバーされている。SIMD スキャンの固定: #310 differential oracle。
 
 ## バイト列の上書きと型付きビュー
 

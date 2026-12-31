@@ -502,7 +502,8 @@ Encode adds exactly one keyed runtime ABI,
 `align_rt_builder_write_uint(builder: *mut Builder, value: u64) -> ()`, reusing
 the LLVM A66 shape `void @SYM(ptr, i64)`. Its wrapper checks the existing sticky
 limit and calls the existing internal `builder_push_u64`; allocation, failure,
-and builder ownership do not change. Signed integers keep
+and builder ownership do not change. (Since [plan 483](483-short-texts-in-the-program.md) it takes and
+returns the length of the builder, as all writers do.) Signed integers keep
 `align_rt_builder_write_int`; every unsigned width is zero-extended to `i64`
 bits and calls the new unsigned writer. Owned `string` is read as bytes, and
 `array<string>` uses the existing scalar-array writer shape with owned elements.

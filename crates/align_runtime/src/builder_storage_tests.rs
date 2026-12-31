@@ -1078,9 +1078,9 @@ fn json_string_is_escaped_where_it_stays() {
 /// text and after a failure.
 #[test]
 fn builder_writes_texts_and_integers_in_any_room() {
-    let text: Vec<u8> = (0..140_u8).map(|at| b'!' + at % 90).collect();
+    let text: Vec<u8> = (0..300).map(|at| b'!' + (at % 89) as u8).collect();
     let mut pieces: Vec<(Vec<u8>, Box<dyn Fn(*mut Builder)>)> = Vec::new();
-    for len in (0..=70).chain([100, 140]) {
+    for len in (0..=70).chain([100, 127, 128, 129, 130, 191, 192, 193, 255, 256, 257, 300]) {
         let piece = text[..len].to_vec();
         let source = piece.clone();
         pieces.push((piece, Box::new(move |b| unsafe { pushes_in_tests::builder_write(b, source.as_ptr(), source.len() as i64) })));

@@ -343,8 +343,8 @@ return, purity or memory attributes.
 | --- | --- | --- | --- |
 | `JsonBuilderInit` | `ptr align_rt_json_builder_init(ptr header, i32 mode, i64 max_bytes)` | new A127 | mode=0/max_bytes=0 is unbounded; mode=1 supplies the cap. Initialize a no-arena grow buffer with zero capacity. A negative bounded cap initializes sticky Invalid without payload allocation. Return header. |
 | `JsonBuilderFinish` | `i32 align_rt_json_builder_finish(ptr header, ptr out_string)` | A128 | Consume valid initialized header; 0 transfers buffer, 2 (AL_INVALID) frees failed payload and publishes null/0. |
-| `JsonBuilderWriteF32` | `void align_rt_json_builder_write_f32(ptr header, f32 value)` | A129 | On active builder, nonfinite marks sticky Invalid; finite uses source-width spelling. Already failed is a no-op. |
-| `JsonBuilderWriteF64` | `void align_rt_json_builder_write_f64(ptr header, f64 value)` | A130 | Same at binary64. |
+| `JsonBuilderWriteF32` | `i64 align_rt_json_builder_write_f32(ptr header, f32 value, i64 at)` | A129, `void` without `at`, until [plan 483](483-short-texts-in-the-program.md) | On active builder, nonfinite marks sticky Invalid; finite uses source-width spelling. Already failed is a no-op. |
+| `JsonBuilderWriteF64` | `i64 align_rt_json_builder_write_f64(ptr header, f64 value, i64 at)` | A130, the same | Same at binary64. |
 
 [Plan 417](417-template-text-on-the-stack.md) adds a fourth argument to
 `align_rt_json_builder_init`, the bytes of storage after the header, in which the text

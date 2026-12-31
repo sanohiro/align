@@ -24087,7 +24087,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
 
     /// [`Self::write_behind`] where `at` places are taken. The runtime returns how many are taken now, and a builder
     /// also gets `at`: read from the handle, the number would wait for the store of the write before. Without a cursor
-    /// it is stored into the handle, where it is already, so that LLVM knows it there.
+    /// it is stored into the handle, where it is already, so that LLVM knows it for the next write of a builder.
     fn write_at(
         &self,
         cursor: Option<usize>,
@@ -24097,7 +24097,9 @@ impl<'c, 'a> FnGen<'c, 'a> {
         arguments: &[BasicMetadataValueEnum<'c>],
     ) -> Result<(), CodegenError> {
         let mut arguments: Vec<_> = std::iter::once(handle.into()).chain(arguments.iter().copied()).collect();
-        if !matches!(key, RuntimeKey::BufferAppend | RuntimeKey::BufferAppendFilled | RuntimeKey::ArrayBuilderAppend) {
+        let takes_len =
+            !matches!(key, RuntimeKey::BufferAppend | RuntimeKey::BufferAppendFilled | RuntimeKey::ArrayBuilderAppend);
+        if takes_len {
             arguments.push(at.into());
         }
         let call = self.builder.build_call(self.runtime(key), &arguments, "write.end").map_err(|e| self.err(e))?;
@@ -24109,7 +24111,8 @@ impl<'c, 'a> FnGen<'c, 'a> {
             .into_int_value();
         match cursor {
             Some(cursor) => self.move_cursor(self.cursor(cursor)?, handle, end),
-            None => self.store_owner_len(handle, end),
+            None if takes_len => self.store_owner_len(handle, end),
+            None => Ok(()),
         }
     }
 

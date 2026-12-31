@@ -10,13 +10,14 @@ A buffer and an `array_builder` do so here since plans [469](469-puts-in-the-pro
 
 ## Rule
 
-1. `write_char` and `write` of a literal of 1 to 32 bytes check the room and store. A character of more than one byte, and what does not
-   fit, goes to the runtime. The literals of a template and of `json.encode` are written the same way. The room of a bounded encoder never
+1. `write_char` and `write` of a literal of 1 to 32 bytes check the room and store. A character of which only the program knows
+   when it runs that it has more than one byte, and what does not fit, goes to the runtime. The literals of a template and of `json.encode` are written the same way. The room of a bounded encoder never
    passes its limit, so the program need not know the limit.
 2. A loop has a [cursor](469-puts-in-the-program.md) for a builder under the same conditions as for a buffer. What the runtime writes does
    not refuse one any more, for all three owners: `write_int`, `write` of any other text, `append`, `append_filled`.
-3. **Where the runtime writes, the length goes in and out in registers.** The functions which write into a builder take the length as their
-   last argument, and return the length after the write. `append` returns it as well. The header is right at every moment, but nobody
+3. **Where the runtime writes, the length goes in and out in registers.** The functions `align_rt_builder_write*` and `align_rt_json_builder_write_*` take the length
+   as their last argument, and return the length after the write. `align_rt_json_encode_object` and `align_rt_builder_pop_comma` do not: the
+   length is read from the header after them. `append` returns it as well, for a cursor. The header is right at every moment, but nobody
    reads the length from it.
 4. The length of all three owners is not beside their address or their room.
 5. Two adjacent texts, and a text, a number and a text, are no longer one call.
@@ -89,3 +90,19 @@ Not measured: x86-64 and Linux.
 
 - The header of a template could begin in the program. Then LLVM knows that the first literal has room.
 - Pieces of one to three bytes which are no literals, with [candidate 16](468-survey-of-generated-code.md#16-append-of-short-texts-to-a-buffer).
+
+## Review
+
+One independent reader found no wrong text, no memory error and no error in the ABI.
+
+| Finding | Correction |
+| --- | --- |
+| `write` of other texts than literals from 65 bytes on took up to 1.4 times as long as before: the length is returned, so the copy is no jump at the end any more | Texts of up to 256 bytes are copied without a call. 100 bytes 14.6 cycles before this plan, 15.7 with it, now 10.6; 200 bytes 22.6, 23.6, 16.0. Behind a literal and before a character 100 bytes 35 to 19 |
+| A loop which only appends stored the length twice, once in the runtime and once in the program | The program stores it only behind the writes of a builder, whose next write needs it in a register. 400 bytes 39 to 35 cycles, shorter ones as before |
+| Documents 24, 47, 454, `string.md` and the open questions described the functions before this plan | Corrected or marked |
+| Rules 1 and 3 said more than holds | Corrected above |
+
+The real programs give the same output, with -0.4 to +0.2 % instructions: few of their texts are that long.
+
+`bench/string_builder/kernel.align` compiles with no version of this branch, because `reduce` takes no owned accumulator. That is older than this
+plan and left.

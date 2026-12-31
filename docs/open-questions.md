@@ -3156,7 +3156,10 @@ idea from scratch; do not vendor their code; keep compression/codec choices plug
     *and helps every `align_rt_*` call, not just the builder* — is link-time inlining of the runtime
     (ship `align_runtime` as LLVM bitcode / link the hot module under lld LTO). One mechanism, nothing
     hidden, reaches the LLVM ceiling. **Per "ideal form or defer", builder batching is deferred behind
-    the LTO infra slice**; the earlier "`write_many` is the lever" note is superseded by this.
+    the LTO infra slice**; the earlier "`write_many` is the lever" note is superseded by this. Since
+    [plan 483](impl/483-short-texts-in-the-program.md) the program itself writes characters and
+    literals, and only what finds no room, numbers, and other texts are calls; the two batched writes
+    which had come later are gone.
   - **`par_map` cost-threshold lint (P0 diagnostic).** `work/par_map_chunk_probe.rs` (verified):
     cheap `par_map` *lost* to sequential (**0.24–0.81× vs seq inline**; Rayon-style scheduling only
     won at ~1M+ elems / heavier bodies) on the pre-#642 per-element-thunk implementation. Whole-range
