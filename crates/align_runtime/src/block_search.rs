@@ -1,4 +1,4 @@
-//! Search a text for a few bytes, by blocks of sixteen.
+//! Search a text for a few bytes by blocks of sixteen, or for one byte in the first 64 at once.
 
 /// How many bits of the word of [`marks`] stand for a byte.
 const MARK_BITS: u32 = if cfg!(target_arch = "aarch64") { 4 } else { 1 };
@@ -63,12 +63,20 @@ fn marks_of_64(block: &[u8; 64], needle: u8) -> u64 {
 /// wherever it is there. `memchr` decides on the first sixteen bytes and then on each block.
 #[inline(always)]
 pub(super) fn find_near<'a>(block: &[u8; 64], rest: impl FnOnce() -> &'a [u8], needle: u8) -> i64 {
+    // The C convention lets the caller jump here: it needs no frame to stop an unwinding.
     #[inline(never)]
-    fn far(rest: &[u8], needle: u8) -> i64 {
+    unsafe extern "C" fn far(rest: *const u8, len: usize, needle: u8) -> i64 {
+        // SAFETY: the parts of the slice below.
+        let rest = unsafe { core::slice::from_raw_parts(rest, len) };
         memchr::memchr(needle, rest).map_or(-1, |at| at as i64 + 64)
     }
     let marks = marks_of_64(block, needle);
-    if marks == 0 { far(rest(), needle) } else { i64::from(marks.trailing_zeros()) }
+    if marks != 0 {
+        return i64::from(marks.trailing_zeros());
+    }
+    let rest = rest();
+    // SAFETY: the parts of a slice.
+    unsafe { far(rest.as_ptr(), rest.len(), needle) }
 }
 
 /// The byte of the lowest set bit of [`marks`].

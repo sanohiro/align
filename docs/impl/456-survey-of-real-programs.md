@@ -71,7 +71,7 @@ trial the row gets its result, and the order is looked at again.
 | 1 | [No memo in one build of the command line](#1-no-memo-in-one-build-of-the-command-line) | Every build | **Kept**, [plan 457](457-no-memo-in-one-build.md): 2.2 % of all instructions, peak memory 544 to 336 MB | | |
 | 2 | [Trims in place and only where needed](#2-trims-in-place-and-only-where-needed) | 25 % of `--index` | **Kept**, [plan 459](459-trims-in-the-arm-that-reads-them.md): 12.3 % of `--index` | | |
 | 3 | [No names of values in LLVM](#3-no-names-of-values-in-llvm) | Every build | **Kept**, [plan 458](458-no-names-of-values.md): 1.6 % of all instructions, same objects | | |
-| 4 | [One look at 64 bytes in a search for one byte](#4-one-look-at-64-bytes-in-a-search-for-one-byte) | 48 % of `--index` | **Kept**, [plan 460](460-one-look-at-64-bytes.md): 18 to 26 % of `--index` | | |
+| 4 | [One look at 64 bytes in a search for one byte](#4-one-look-at-64-bytes-in-a-search-for-one-byte) | 48 % of `--index` | **Kept**, [plan 460](460-one-look-at-64-bytes.md): 18 to 29 % of `--index` | | |
 | 5 | [The front end along the graph of units](#5-the-front-end-along-the-graph-of-units) | 90 % of the time of a build from nothing | align-llm 25 to 35 % less time, align-pipeline 5 % | Large, medium | Times of each unit in a calculated schedule |
 | 6 | [One answer for one question about a type](#6-one-answer-for-one-question-about-a-type) | About 14 % of the main thread | 5 to 8 % of the front end | Medium, low to medium | Count questions and different questions |
 | 7 | [Facts of headers for each parameter](#7-facts-of-headers-for-each-parameter) | Sampler, tokenizer | Sampler 15 %, tokenizer up to 2 % | Medium, high if wrong | Attributes on all parameters, for the trial |
@@ -173,8 +173,9 @@ A program with mimalloc 3 interposed did not start on macOS 27, so look at that 
 ### 12. The block of the last search kept
 
 memchr [begins again after each match](https://github.com/BurntSushi/memchr/blob/9ba486e4ba7e865c0510305c5dacba73988d9f31/src/arch/generic/memchr.rs#L1044-L1060).
-Plan 409 keeps the mask for `split` and halved it. For loops with `find` one reading expects 15 to 20 % of `--index`,
-the other nothing, because two lines of three need a new block. After 4.
+Plan 409 keeps the mask for `split` and halved it. For loops with `find` one reading expected 15 to 20 % of `--index`
+before plan 460, which halved the share of these searches. The other expected nothing, because two lines of three need
+a new block.
 
 ### 13. Keys of objects without interfaces
 

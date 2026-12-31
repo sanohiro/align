@@ -16950,7 +16950,7 @@ fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
 /// Both `ptr`/`len` pairs must describe valid byte ranges for the call.
 #[inline(always)]
 unsafe fn find_near_byte(hptr: *const u8, hlen: i64, nptr: *const u8, nlen: i64) -> Option<i64> {
-    if nlen != 1 || hlen < 64 || hptr.is_null() || nptr.is_null() {
+    if nlen != 1 || !isize::try_from(hlen).is_ok_and(|len| len >= 64) || hptr.is_null() || nptr.is_null() {
         return None;
     }
     // The next search of a loop over lines waits for this one, so the address goes into the load as
@@ -16988,12 +16988,13 @@ pub unsafe extern "C" fn align_rt_str_contains(hptr: *const u8, hlen: i64, nptr:
     unsafe { str_contains(hptr, hlen, nptr, nlen) }
 }
 
-/// [`align_rt_str_contains`] for all else. Apart, so that the entry saves no registers for it.
+/// [`align_rt_str_contains`] for all else. Apart and with the C convention, so that the entry
+/// needs no frame for it.
 ///
 /// # Safety
 /// As there.
 #[inline(never)]
-unsafe fn str_contains(hptr: *const u8, hlen: i64, nptr: *const u8, nlen: i64) -> i32 {
+unsafe extern "C" fn str_contains(hptr: *const u8, hlen: i64, nptr: *const u8, nlen: i64) -> i32 {
     if nlen <= 0 {
         return 1;
     }
@@ -17094,12 +17095,13 @@ pub unsafe extern "C" fn align_rt_str_find(hptr: *const u8, hlen: i64, nptr: *co
     unsafe { str_find(hptr, hlen, nptr, nlen) }
 }
 
-/// [`align_rt_str_find`] for all else. Apart, so that the entry saves no registers for it.
+/// [`align_rt_str_find`] for all else. Apart and with the C convention, so that the entry
+/// needs no frame for it.
 ///
 /// # Safety
 /// As there.
 #[inline(never)]
-unsafe fn str_find(hptr: *const u8, hlen: i64, nptr: *const u8, nlen: i64) -> i64 {
+unsafe extern "C" fn str_find(hptr: *const u8, hlen: i64, nptr: *const u8, nlen: i64) -> i64 {
     if nlen <= 0 {
         return 0;
     }
@@ -40375,11 +40377,21 @@ mod tests {
                 }
             }
         }
-        // SAFETY: a null text or needle is the empty one.
-        unsafe {
-            assert_eq!(align_rt_str_find(core::ptr::null(), 0, b"\n".as_ptr(), 1), -1);
-            assert_eq!(align_rt_str_contains(core::ptr::null(), 0, b"\n".as_ptr(), 1), 0);
-            assert_eq!(align_rt_str_find([b'x'; 64].as_ptr(), 64, core::ptr::null(), 0), 0);
+        // Null and a negative length are the empty text, and no byte is read for them.
+        let (text, needle, null) = ([b'\n'; 64], *b"\n", core::ptr::null());
+        for (text, len, needle, needle_len, expected) in [
+            (null, 0, needle.as_ptr(), 1, -1),
+            (null, 64, needle.as_ptr(), 1, -1),
+            (null, i64::MAX, needle.as_ptr(), 1, -1),
+            (text.as_ptr(), -1, needle.as_ptr(), 1, -1),
+            (text.as_ptr(), i64::MIN, needle.as_ptr(), 1, -1),
+            (text.as_ptr(), 64, null, 0, 0),
+            (text.as_ptr(), 64, null, 1, 0),
+            (text.as_ptr(), 64, needle.as_ptr(), -1, 0),
+        ] {
+            // SAFETY: only pairs which are no text have a null pointer or a negative length.
+            let (found, contained) = unsafe { (align_rt_str_find(text, len, needle, needle_len), align_rt_str_contains(text, len, needle, needle_len)) };
+            assert_eq!((found, contained), (expected, i32::from(expected >= 0)), "{text:?} {len} {needle:?} {needle_len}");
         }
     }
 

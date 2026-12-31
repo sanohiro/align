@@ -193,6 +193,7 @@ eight which the emulator cannot run. This is the code for one architecture:
 | --- | --- | --- | --- | --- | --- |
 | `equal_bytes` in `str_split.rs` | 409 | NEON | SSE2 | bytes | `block_masks_name_exactly_the_equal_bytes` |
 | `marks` in `block_search.rs` | 439, 440 | NEON | SSE2 | bytes | `block_looks_find_the_first_needle` |
+| `marks_of_64` in `block_search.rs` | 460 | NEON | four SSE2 masks | bytes | `a_look_at_64_bytes_marks_each_needle` |
 | `json_special_lanes` in `json_string.rs` | 431, 432, 441 | NEON | SSE2 | bytes | `json_short_run_ends_at_the_first_special`, `json_specials_follow_one_another` |
 | The digits of a float in `float_text.rs` | 425 | one block | the writer of plan 411 | as x86-64 | `float_text_agrees_with_the_standard_formatter` runs both |
 | JSON escapes, `json_body_in_place` in `lib.rs` | 429, 430 | in place | AVX2 or SSE2 after a look; a short text without escapes in place | bytes | `write_json_str_all_paths_match_byte_by_byte_oracle`, `json_string_is_escaped_where_it_stays`, `json_scalar_array_is_a_loop_over_single_values` |
@@ -568,4 +569,4 @@ The times of a row compare with the tree before it, in one session.
 | [457](457-no-memo-in-one-build.md) | `alignc` keeps no memo unless it watches | Build of align-llm from nothing: instructions -2.2 %, peak memory 544 to 336 MB |
 | [458](458-no-names-of-values.md) | LLVM keeps no names of values for objects and bitcode | The same build: instructions -1.6 %, same objects |
 | [459](459-trims-in-the-arm-that-reads-them.md) | `trim` looks at eight bytes in one step, and is done only in the arm that reads it | `--index` of align-llm 12.3 % less |
-| [460](460-one-look-at-64-bytes.md) | A search for one byte looks at the first 64 bytes at once | `--index` of align-llm 18 to 26 % less |
+| [460](460-one-look-at-64-bytes.md) | A search for one byte looks at the first 64 bytes at once | `--index` of align-llm 18 to 29 % less |
