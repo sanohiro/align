@@ -36,6 +36,11 @@ fn is_json(c: u8) -> bool = c == 123 as u8 || c == 125 as u8 || c == 91 as u8 ||
 Pair { a: i64, b: i64 }
 fn positive(x: i64) -> bool = x > 0
 fn square(x: i64) -> i64 = x * x
+fn vec_scale(v: vec4<f32>, k: f32) -> vec4<f32> = v * k
+fn vec_clamp(v: vec4<f32>, k: f32) -> vec4<f32> {
+  most: vec4<f32> := [k, k, k, k]
+  return v.min(most)
+}
 fn mix(x: i64) -> i64 = ((x ^ (x >> 17)) * 6364136223846793005) + 1442695040888963407
 fn rounds(x: i64) -> i64 {
   mut h := x
@@ -380,6 +385,26 @@ case(VEC, 'dot_f32_wide', 'xs:f32 ys:f32', '{\n  if ys.len() != xs.len() { retur
 case(VEC, 'mask_sum_f32', 'xs:f32 k=7:f32', '{\n  mut s: vec4<f32> := [0.0, 0.0, 0.0, 0.0]' + VLOOP + '    v: vec4<f32> := xs.load(i)\n    s = s + select(v > k, v, 0.0)\n    i = i + 4\n  }\n  return s[0] + s[1] + s[2] + s[3]\n}', V4 + 'typedef int i4 __attribute__((vector_size(16))); v4 s = {0}; for (int64_t i = 0; i + 4 <= xs_n; i += 4) { v4 v = *(const v4 *)(xs + i); s += (v4)((i4)v & (v > k)); } return s[0] + s[1] + s[2] + s[3];', ret='f32')
 case(VEC, 'sum_where', 'xs:i32 k=7:i32', '{\n  mut s: i32 := 0' + VLOOP + '    v: vec4<i32> := xs.load(i)\n    s = s + v.sum_where(v > k)\n    i = i + 4\n  }\n  return s as i64\n}', f'int32_t s = 0; {LOOP} if (xs[i] > k) s += xs[i]; return s;')
 case(VEC, 'axpy_f32', 'xs:f32 ys:f32 k=3:f32 out:f32', '{\n  if ys.len() != xs.len() || out.len() != xs.len() { return 0 }' + VLOOP + '    a: vec4<f32> := xs.load(i)\n    b: vec4<f32> := ys.load(i)\n    out.store(i, a * k + b)\n    i = i + 4\n  }\n  return 0\n}', V4 + 'for (int64_t i = 0; i + 4 <= xs_n; i += 4) *(v4 *)(out + i) = *(const v4 *)(xs + i) * k + *(const v4 *)(ys + i); return 0;')
+def vec_case(name, lanes, t, args, align, c, ret='i64', step=None, **more):
+    size = {'8': 1, '16': 2, '32': 4, '64': 8}[t[1:]] * lanes
+    ctype = {'f32': 'float', 'f64': 'double'}.get(t, f'{"u" if t[:1] == "u" else ""}int{t[1:]}_t')
+    def put(text):
+        return text.replace('$V', f'vec{lanes}<{t}>').replace('$N', str(lanes)).replace('$T', t).replace('$CT', ctype)
+    head = f'typedef {ctype} vt __attribute__((vector_size({size}), aligned({size // lanes}))); '
+    case(VEC, name, args, '{\n' + put(align) + '\n}', head + put(c), ret=ret, **more)
+NEXT = '  mut i := 0\n  loop {\n    if i + $N > xs.len() { break }\n'
+EVERY = 'for (int64_t i = 0; i + $N <= xs_n; i += $N)'
+vec_case('div_i32', 4, 'i32', 'xs:i32 ys:i32 out:i32', '  if ys.len() != xs.len() || out.len() != xs.len() { return 0 }\n' + NEXT + '    a: $V := xs.load(i)\n    b: $V := ys.load(i)\n    out.store(i, a / (b | 1))\n    i = i + $N\n  }\n  return 0', EVERY + ' { vt a = *(const vt *)(xs + i), b = *(const vt *)(ys + i) | 1; for (int j = 0; j < $N; j++) out[i + j] = a[j] / b[j]; } return 0;')
+vec_case('max_i32', 4, 'i32', 'xs:i32', '  mut best: $V := [-9, -9, -9, -9]\n' + NEXT + '    v: $V := xs.load(i)\n    best = best.max(v)\n    i = i + $N\n  }\n  return best.max() as i64', 'vt best = {-9, -9, -9, -9}; ' + EVERY + ' best = __builtin_elementwise_max(best, *(const vt *)(xs + i)); return __builtin_reduce_max(best);')
+vec_case('threshold_u8', 16, 'u8', 'xs:u8 k=7:u8 out:u8', '  if out.len() != xs.len() { return 0 }\n  white := 255 as u8\n' + NEXT + '    v: $V := xs.load(i)\n    out.store(i, select(v > k, v ^ white, 0 as u8))\n    i = i + $N\n  }\n  return 0', EVERY + ' { vt v = *(const vt *)(xs + i); *(vt *)(out + i) = (vt)(v > k) & ~v; } return 0;')
+vec_case('dot_each', 4, 'f32', 'xs:f32 ys:f32', '  if ys.len() != xs.len() { return 0.0 }\n  mut s: f32 := 0.0\n' + NEXT + '    a: $V := xs.load(i)\n    b: $V := ys.load(i)\n    s = s + dot(a, b)\n    i = i + $N\n  }\n  return s', 'float s = 0; ' + EVERY + ' { vt p = *(const vt *)(xs + i) * *(const vt *)(ys + i); s += ((p[0] + p[1]) + p[2]) + p[3]; } return s;', ret='f32')
+vec_case('rows', 4, 'f32', 'idx:i64 ys:f32 out:f32', '  mut r := 0\n  loop {\n    if r >= idx.len() || (r + 1) * 64 > ys.len() || r >= out.len() { break }\n    zero := 0.0 as f32\n    mut s: $V := [zero, zero, zero, zero]\n    mut c := 0\n    loop {\n      if c >= 64 { break }\n      v: $V := ys.load(r * 64 + c)\n      s = s + v * v\n      c = c + $N\n    }\n    out[r] = s[0] + s[1] + s[2] + s[3]\n    r = r + 1\n  }\n  return r', 'int64_t r = 0; for (; r < idx_n && (r + 1) * 64 <= ys_n && r < out_n; r++) { vt s = {0}; for (int c = 0; c < 64; c += $N) { vt v = *(const vt *)(ys + r * 64 + c), p = v * v; s += p; } out[r] = s[0] + s[1] + s[2] + s[3]; } return r;', counts={'ys': 6400, 'out': 100}, sizes=(100,), per=64)
+vec_case('by_block', 4, 'i32', 'xs:i32', '  mut s: $V := [0, 0, 0, 0]\n  mut b := 0\n  loop {\n    if b >= xs.len() / $N { break }\n    v: $V := xs.load(b * $N)\n    s = s + v * v\n    b = b + 1\n  }\n  return (s[0] + s[1] + s[2] + s[3]) as i64', 'vt s = {0}; for (int64_t b = 0; b < xs_n / $N; b++) { vt v = *(const vt *)(xs + b * $N); s += v * v; } return (int32_t)(s[0] + s[1] + s[2] + s[3]);')
+vec_case('sqrt_f64', 2, 'f64', 'xs:f64 ys:f64 out:f64', '  if ys.len() != xs.len() || out.len() != xs.len() { return 0 }\n' + NEXT + '    x: $V := xs.load(i)\n    y: $V := ys.load(i)\n    out.store(i, x / (x * x + y * y + 1.0).sqrt())\n    i = i + $N\n  }\n  return 0', EVERY + ' { vt x = *(const vt *)(xs + i), y = *(const vt *)(ys + i); *(vt *)(out + i) = x / __builtin_elementwise_sqrt(x * x + y * y + 1.0); } return 0;')
+vec_case('helpers', 4, 'f32', 'xs:f32 k=3:f32 out:f32', '  if out.len() != xs.len() { return 0 }\n' + NEXT + '    v: $V := xs.load(i)\n    out.store(i, vec_clamp(vec_scale(v, k), 90.0))\n    i = i + $N\n  }\n  return 0', EVERY + ' { vt v = *(const vt *)(xs + i) * k; vt m = (vt){90, 90, 90, 90}; *(vt *)(out + i) = __builtin_elementwise_min(v, m); } return 0;')
+vec_case('mix_u32', 4, 'u32', 'xs:u32 out:u32', '  if out.len() != xs.len() { return 0 }\n  five := 5 as u32\n  rest := 27 as u32\n' + NEXT + '    v: $V := xs.load(i)\n    out.store(i, ((v << five) | (v >> rest)) ^ (v * (2654435761 as u32)))\n    i = i + $N\n  }\n  return 0', EVERY + ' { vt v = *(const vt *)(xs + i); *(vt *)(out + i) = ((v << 5) | (v >> 27)) ^ (v * 2654435761u); } return 0;')
+vec_case('wide_blend', 16, 'f32', 'xs:f32 ys:f32 out:f32', '  if ys.len() != xs.len() || out.len() != xs.len() { return 0 }\n' + NEXT + '    a: $V := xs.load(i)\n    b: $V := ys.load(i)\n    out.store(i, select(a > b, a * 0.5, b * 0.25 + a))\n    i = i + $N\n  }\n  return 0', 'for (int64_t i = 0; i < xs_n / 16 * 16; i++) { float half = xs[i] * 0.5f, part = ys[i] * 0.25f; out[i] = xs[i] > ys[i] ? half : part + xs[i]; } return 0;')
+vec_case('with_tail', 4, 'f32', 'xs:f32 ys:f32', '  if ys.len() != xs.len() { return 0.0 }\n  zero := 0.0 as f32\n  mut s: $V := [zero, zero, zero, zero]\n' + NEXT + '    a: $V := xs.load(i)\n    b: $V := ys.load(i)\n    s = fma(a, b, s)\n    i = i + $N\n  }\n  mut t := s[0] + s[1] + s[2] + s[3]\n  loop {\n    if i >= xs.len() { break }\n    t = t + xs[i] * ys[i]\n    i = i + 1\n  }\n  return t', 'vt s = {0}; int64_t i = 0; for (; i + 4 <= xs_n; i += 4) s = __builtin_elementwise_fma(*(const vt *)(xs + i), *(const vt *)(ys + i), s); float t = s[0] + s[1] + s[2] + s[3]; for (; i < xs_n; i++) t += xs[i] * ys[i]; return t;', ret='f32', sizes=(19, 4003))
 
 # ---- Text ----------------------------------------------------------------------------------------
 

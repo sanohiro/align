@@ -10743,6 +10743,42 @@ fn len_range(ctx: &Context, end: u64) -> inkwell::values::MetadataValue<'_> {
     ctx.metadata_node(&[i64_ty.const_zero().into(), i64_ty.const_int(end, false).into()])
 }
 
+/// `distinct !{itself, !{!"llvm.loop.unroll.count", i32 times}}`, the name of a loop which is to be unrolled.
+fn unrolled_loop(ctx: &Context, times: u64) -> inkwell::values::MetadataValue<'_> {
+    let count = ctx.metadata_node(&[ctx.metadata_string("llvm.loop.unroll.count").into(), ctx.i32_type().const_int(times, false).into()]);
+    let name = ctx.metadata_node(&[count.into(), count.into()]);
+    // Inkwell cannot let a node hold itself. LLVM makes it a distinct one then, so that no two loops have the same name.
+    unsafe {
+        let node = name.as_value_ref();
+        llvm_sys::core::LLVMReplaceMDNodeOperandWith(node, 0, llvm_sys::core::LLVMValueAsMetadata(node));
+    }
+    name
+}
+
+/// Whether the block which ends with a jump to `header` closes a loop which writes one number at the end of an array and
+/// moves the end if the number is to stay. Its counter takes as long as the work. LLVM unrolls such a loop only for
+/// processors of Apple, and only if it writes what it has loaded or the first operation on that.
+fn appends_numbers(f: &align_mir::Function, latch: align_mir::BlockId, header: align_mir::BlockId) -> bool {
+    let block = |id: align_mir::BlockId| f.blocks.get(id as usize);
+    let Some(Term::Branch(_, body, _)) = block(header).map(|header| &header.term) else { return false };
+    let Some(body) = block(*body).filter(|body| matches!(body.term, Term::Goto(next) if next == latch)) else { return false };
+    let defined = |value: &Operand| match value {
+        Operand::Value(id) => body.stmts.iter().find_map(|stmt| match stmt {
+            Stmt::Let(found, value) if found == id => Some(value),
+            _ => None,
+        }),
+        _ => None,
+    };
+    let mut writes = body.stmts.iter().filter(|stmt| !matches!(stmt, Stmt::Let(..)));
+    let (Some(Stmt::PtrStore(_, Operand::Value(at), Operand::Value(value))), Some(Stmt::Store(end, next)), None) = (writes.next(), writes.next(), writes.next())
+    else {
+        return false;
+    };
+    matches!(f.value_tys.get(*value as usize), Some(Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char))
+        && matches!(defined(&Operand::Value(*at)), Some(Rvalue::Load(slot)) if slot == end)
+        && matches!(defined(next), Some(Rvalue::Select { b: Operand::Value(stays), .. }) if stays == at)
+}
+
 /// The bytes which the runtime needs for the header of a builder that does not escape.
 const BUILDER_HEADER_BYTES: u32 = 64;
 
@@ -14729,9 +14765,14 @@ impl<'c, 'a> FnGen<'c, 'a> {
         self.enter_cursors(block)?;
         match t {
             Term::Goto(target) => {
-                self.builder
+                let jump = self
+                    .builder
                     .build_unconditional_branch(self.blocks[*target as usize])
                     .map_err(|e| self.err(e))?;
+                if *target < block && appends_numbers(self.f, block, *target) {
+                    jump.set_metadata(unrolled_loop(self.ctx, 4), self.ctx.get_kind_id("llvm.loop"))
+                        .map_err(|_| self.err("name an unrolled loop"))?;
+                }
             }
             Term::Branch(cond, then_bb, else_bb) => {
                 let c = self.operand(cond)?.into_int_value();

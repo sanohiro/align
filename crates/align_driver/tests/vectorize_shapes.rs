@@ -457,6 +457,38 @@ fn fn_body(ir: &str, name: &str) -> String {
     ir[start..end].to_string()
 }
 
+/// Plan 485. A loop which only appends numbers does several elements in each round, and each such loop has a name of its own.
+#[test]
+fn a_loop_which_appends_numbers_is_unrolled() {
+    if !backend_available() {
+        return;
+    }
+    for (value, wanted) in [
+        ("xs.where(fn x { x > 2 }).map(fn x { x * 3 + 1 }).to_array().len()", 1),
+        ("xs.map(fn x { x as f64 * 0.5 }).where(fn x { x < 9.0 }).to_array().len()", 1),
+        ("xs.where(fn x { x > 2 }).to_array().len() + xs.where(fn x { x < 2 }).to_array().len()", 2),
+        // The total makes each element wait, and there are two ends or a record to write.
+        ("xs.where(fn x { x > 2 }).scan(0, fn a, x { a + x }).len()", 0),
+        ("{ (a, b) := xs.partition(fn x { x > 2 })\n  return a.len() - b.len() }", 0),
+        ("xs.map(fn x { Pair { a: x, b: x } }).where(fn p { p.a > 2 }).to_array().len()", 0),
+        // LLVM has vectors for those, or they wait for a guess.
+        ("xs.map(fn x { x * 3 + 1 }).to_array().len()", 0),
+        ("xs.where(fn x { x > 2 }).sum()", 0),
+        ("xs.where(fn x { x > 2 }).map(fn x { 9 / x }).to_array().len()", 0),
+    ] {
+        let src = format!("Pair {{ a: i64, b: i64 }}\npub fn run(xs: slice<i64>) -> i64 = {value}\nfn main() -> i32 = 0\n");
+        let raw = compile_ir("unroll", &src, "generic", false, &["run"]);
+        let mut names: Vec<_> = fn_body(&raw, "run").lines().filter_map(|line| line.split_once("!llvm.loop ")).map(|(_, name)| name.to_string()).collect();
+        assert_eq!(names.len(), wanted, "{value}\n{raw}");
+        names.dedup();
+        assert_eq!(names.len(), wanted, "{value}");
+        for name in names {
+            let node = raw.lines().find(|line| line.starts_with(&format!("{name} = "))).expect("the name of the loop");
+            assert!(node.starts_with(&format!("{name} = distinct !{{{name}, ")), "{node}");
+        }
+    }
+}
+
 /// The canonical indexed loop a pipeline lowers to (RAW IR, pre-opt) — the shape codegen owns. Pins:
 /// a single loop-governing bounds check (the `0..len` guard, NOT a per-element check), no per-element
 /// `bounds_fail`, and exactly one counted-loop back-edge (one induction variable).

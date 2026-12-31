@@ -111,7 +111,7 @@ favor. "Measured" is a ceiling of 2026-12-31. After each trial the row gets its 
 | 5 | [Checked reads in nests of loops](#5-checked-reads-in-nests-of-loops) | 2.2 to 2.6 | As C | Large; ranges of indices | align-media 22 % of finishing |
 | 6 | [Records into an `array_builder`](#6-records-into-an-array_builder) | 3.7 | **Done, [plan 470](470-pushes-in-the-program.md), with texts, conditional pushes and arenas:** 0.7 to 1.0; machine code of align-llm +0.8 % | | |
 | 7 | [`write_char` in the program](#7-write_char-in-the-program) | 5.0 | **Done, [plan 483](483-short-texts-in-the-program.md), with literals of up to 32 bytes:** characters 7.5 to 1.3 cycles, rows of names and numbers 52 to 22; machine code of align-llm +2.7 % | | |
-| 8 | [`load` and `store` of vectors without a check](#8-load-and-store-of-vectors-without-a-check) | 1.5 to 2.4 | As intrinsics in C | Small after 2 | |
+| 8 | [`load` and `store` of vectors without a check](#8-load-and-store-of-vectors-without-a-check) | 1.5 to 2.4 | **Done by [plan 472](472-lengths-of-views.md):** eleven more small programs take the time of intrinsics in C. Places counted in blocks are left, with 5 | | |
 | 9 | [Records and columns through `where`](#9-records-and-columns-through-where) | 1.9 to 2.9 | **Reductions done, [plan 477](477-where-before-other-stages.md):** two `where` over a `soa` 2.6 to 0.9 cycles; `max` and `min` behind a `where` 4 to 0.2 and 0.4, a tenth of C. **Arrays done, [plan 484](484-filtered-arrays-without-branches.md):** `to_array`, `partition` and `scan` behind a `where` 9 to 13 cycles to 1 to 2, a sixth of C and Rust | | |
 | 10 | [Short texts](#10-short-texts) | `contains` 2.1, `trim` 1.6, `<` 1.3, `starts_with` 1.3 | **`<` and `trim` done, [plan 479](479-first-bytes-and-ends-of-texts.md):** a third of Rust. `contains` with two bytes is left | Medium | `trim` is 25 % of `--index` before plan 459 |
 | 11 | [`par_map` by the cost of its body](#11-par_map-by-the-cost-of-its-body) | One thread for 0.27 ms of work | Three to four times faster from about 50 µs on | Medium | |
@@ -131,10 +131,10 @@ Looked at again after plan 479. The next ones, with what the measurement and the
 | 4, done | [9](#9-records-and-columns-through-where), `to_array` | 3.3 | As C |
 | 5 | [Filtered bytes and `i32` in vectors](#19-filtered-bytes-and-i32-in-vectors) | As C | `u8` 1.0 to 0.3 cycles, `i32` to 0.65; lists of characters 3 to about 0.5 |
 | 6 | [Records copied as a whole](#20-records-copied-as-a-whole) | Up to 2 | 11 fields in 40 bytes 4.7 to about 2 cycles |
-| 7 | [Loops to unroll](#21-loops-to-unroll) | As C | `where` with `map` 2.1 to 1.2 |
+| 7, done | [Loops to unroll](#21-loops-to-unroll) | As C | `where` with `map` 2.1 to 1.2 |
 | 8 | [10](#10-short-texts), `contains` | 1.8 to 3.2 | Half |
 | 9 | [5](#5-checked-reads-in-nests-of-loops) | 1.8 to 2.6 | As C |
-| 10 | [11](#11-par_map-by-the-cost-of-its-body), [8](#8-load-and-store-of-vectors-without-a-check), [15](#15-to_soa-and-chunks), [16](#16-append-of-short-texts-to-a-buffer), [12](#12-noalias-and-capturesnone-on-borrow-mut), [14](#14-short-arrays-in-the-frame) | 1.3 to 1.9 | |
+| 10 | [11](#11-par_map-by-the-cost-of-its-body), [15](#15-to_soa-and-chunks), [16](#16-append-of-short-texts-to-a-buffer), [12](#12-noalias-and-capturesnone-on-borrow-mut), [14](#14-short-arrays-in-the-frame) | 1.3 to 1.9 | |
 
 ### 1. `put_*` in the program
 
@@ -188,7 +188,23 @@ Sorted and reversed input must stay as cheap as it is, and short arrays must nee
 
 `x[(i + k - 4).max(0).min(n - 1)]` is always inside and is checked, and `a[i * 32 + k]` cannot be proved by LLVM once the
 length is unknown. In a model of the filter of align-media the checks and the choice of the direction cost 4.1 to 5.5 ms
-of which 1.1 to 1.5 are left without both. A loop which ends with `i == n` in place of `i >= n` was looked at: 709 loops of
+of which 1.1 to 1.5 are left without both. Cycles for one round without any check, 2027-01-01:
+
+| | With checks | Without | C |
+| --- | ---: | ---: | ---: |
+| The filter of align-media along a row, places by `max(0).min(63)` | 3.2 | 1.9 | 2.6 |
+| The same along a column | 2.9 | 2.1 | 2.6 |
+| A blur with places by `max(0).min(n - 1)` | 17.7 | 8.8 | 8.1 |
+| Counting `u8` into 256 places | 1.15 | 0.89 | 0.89 |
+| A table for each `u8` | 1.03 | 0.86 | 0.84 |
+| `xs[at[i]]`, which nothing can prove | 1.03 | 0.54 | 0.54 |
+| A sum of vectors at `b * 4` for `b` below `xs.len() / 4` | 0.72 | 0.65 | 0.17 |
+| Four neighbours in rows of 16 | 3.1 | 1.9 | 1.05 |
+| The transposition of 128 by 128 | 1.6 | 1.2 | 1.2 |
+
+`loop_facts` proves places of the form `a * i + b`. A place whose value has limits of its own would do as well: a clamp, a `u8`, `& 255`,
+`% k`. So would an end of the form `len / k`. The sum of vectors would be as fast as C with more than one total, which
+[plan 481](481-loops-which-subtract.md) had to switch off in LLVM 22. A loop which ends with `i == n` in place of `i >= n` was looked at: 709 loops of
 align-media written the other way gain nothing.
 
 ### 6. Records into an `array_builder`
@@ -264,6 +280,9 @@ it is full. The same holds for sums of `i8` and `u8` into a wide type. ClickHous
 Added by [plan 484](484-filtered-arrays-without-branches.md#left). `where` asks for 16 bytes at once, a table says how the kept ones move together.
 The predicate is in vectors then too, which matters more for lists of characters.
 
+Measured in C with 64 elements at a time, whose answers go to a small array, and a function which moves the kept ones together: `u8` 1.0
+to 0.4 cycles, `i32` 1.0 to 0.8. Elements of eight bytes take 2.1, twice as long as one by one.
+
 ### 20. Records copied as a whole
 
 LLVM takes the load of a record apart into its fields. Where a record is only moved, a copy of its bytes takes fewer and wider
@@ -272,6 +291,7 @@ registers. It concerns `to_array` and `partition` of records, `push`, sorting, a
 ### 21. Loops to unroll
 
 LLVM leaves a small loop as it is unless it finds a reason of its own. `where` with `map` is one which would gain.
+[Plan 485](485-loops-which-append-unrolled.md) does this.
 
 ## Looked at and left
 
@@ -286,6 +306,7 @@ LLVM leaves a small loop as it is unless it finds a reason of its own. `where` w
 
 | Question | What it would bring | Why it needs a decision |
 | --- | --- | --- |
+| LLVM 23 | Its 23.1.8, `llvm-sys` 231 and inkwell 0.11 are there. It has the correction for [loops which subtract](481-loops-which-subtract.md), so small loops could have several totals again: a sum of vectors 0.65 to 0.17 cycles. The rest is not measured | Everybody who builds Align needs it, and rustc 1.96 has LLVM 22 for the runtime |
 | `apple-m1` as the floor on macOS | Every Mac which runs an ARM64 program has at least that. Sums of `i8` and `u8` as `i64` 3 to 4 times faster, because they need `sdot`. Sums of `i16` and `i32` as `i64` 1.3 to 1.9 times slower, the rest within the spread. Mixed, so not proposed today | The [settled floor](../open-questions.md) of ARM64 is `armv8-a` |
 | Lambdas over whole rows of an `soa` (`cols.where(fn p { p.active && p.id > 500 })`), and columns as a source of `map_into` | Both are refused today. LLVM would drop the columns which are not read | The language grows |
 | Pipelines in generic functions, and function values as stages | Refused as "not yet" | The same |
