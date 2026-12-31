@@ -39,30 +39,58 @@ use std::process::ExitCode;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// `operator new` and `operator delete` of C++, so that LLVM allocates like the rest of `alignc`
-/// (plan 465). The loader binds a weak definition to the one of the executable, and the other forms
-/// of the C++ library without an alignment call these two. The forms with an alignment stay with
-/// the system, both of them.
+/// (plan 465). The loader binds a weak definition to the one of the executable. Every form without
+/// an alignment is here, because a library loaded before the others could answer for one which is
+/// missing, with another allocator. The forms with an alignment stay with the system, all of them.
+/// `build.rs` tells the linker of macOS to keep these: nothing in Rust refers to them.
 #[cfg(all(unix, target_pointer_width = "64"))]
 mod cxx_allocator {
     use std::ffi::c_void;
 
     unsafe extern "C" {
         fn mi_new(size: usize) -> *mut c_void;
+        fn mi_new_nothrow(size: usize) -> *mut c_void;
         fn mi_free(block: *mut c_void);
     }
 
-    #[unsafe(no_mangle)]
-    extern "C" fn _Znwm(size: usize) -> *mut c_void {
-        // SAFETY: it takes every size, and does not return without memory.
-        unsafe { mi_new(size) }
+    type Nothrow = *const c_void;
+
+    macro_rules! new {
+        ($($name:ident($($tag:ty)?) = $allocate:ident;)*) => {$(
+            #[unsafe(no_mangle)]
+            extern "C" fn $name(size: usize $(, _: $tag)?) -> *mut c_void {
+                // SAFETY: it takes every size.
+                unsafe { $allocate(size) }
+            }
+        )*};
     }
 
-    /// # Safety
-    /// `block` is null or comes from [`_Znwm`], and nobody uses it any more.
-    #[unsafe(no_mangle)]
-    unsafe extern "C" fn _ZdlPv(block: *mut c_void) {
-        // SAFETY: the obligation of the caller.
-        unsafe { mi_free(block) }
+    macro_rules! delete {
+        ($($name:ident($($extra:ty)?);)*) => {$(
+            /// # Safety
+            /// `block` is null or comes from one of the forms of `new` above, and nobody uses it any more.
+            #[unsafe(no_mangle)]
+            unsafe extern "C" fn $name(block: *mut c_void $(, _: $extra)?) {
+                // SAFETY: the obligation of the caller.
+                unsafe { mi_free(block) }
+            }
+        )*};
+    }
+
+    new! {
+        _Znwm() = mi_new;
+        _Znam() = mi_new;
+        _ZnwmRKSt9nothrow_t(Nothrow) = mi_new_nothrow;
+        _ZnamRKSt9nothrow_t(Nothrow) = mi_new_nothrow;
+    }
+
+    delete! {
+        _ZdlPv();
+        _ZdaPv();
+        _ZdlPvm(usize);
+        _ZdaPvm(usize);
+        _ZdlPvRKSt9nothrow_t(Nothrow);
+        _ZdaPvRKSt9nothrow_t(Nothrow);
     }
 }
 

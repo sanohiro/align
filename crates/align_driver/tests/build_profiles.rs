@@ -302,23 +302,32 @@ fn inspection_uses_complete_profile_configuration() {
 }
 
 /// Plan 465. LLVM finds the allocator of `alignc` only through the dynamic symbols of the
-/// executable. One of the two without the other would free memory of the wrong allocator.
+/// executable. With one form missing, memory could go back to the wrong allocator.
 #[cfg(all(unix, target_pointer_width = "64"))]
 #[test]
-fn the_executable_offers_both_operators_of_its_allocator() {
-    let Some(tool) = align_driver::llvm_tool("llvm-nm") else {
-        eprintln!("skipping: llvm-nm not found");
-        return;
-    };
-    let mut nm = std::process::Command::new(tool);
+fn the_executable_offers_every_operator_of_its_allocator() {
+    let mut nm = Command::new(align_driver::llvm_tool("llvm-nm").expect("llvm-nm"));
     if cfg!(target_os = "linux") {
         nm.arg("--dynamic");
     }
-    let out = nm.args(["--defined-only", "--extern-only", "--format=just-symbols"]).arg(env!("CARGO_BIN_EXE_alignc")).output().expect("run llvm-nm");
+    let out = nm
+        .args(["--defined-only", "--extern-only", "--format=just-symbols"])
+        .arg(env!("CARGO_BIN_EXE_alignc"))
+        .output()
+        .expect("run llvm-nm");
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let symbols = String::from_utf8_lossy(&out.stdout);
     let underscore = if cfg!(target_os = "macos") { "_" } else { "" };
-    for name in ["_Znwm", "_ZdlPv"] {
-        assert!(symbols.lines().any(|line| line == format!("{underscore}{name}")), "{name} is not offered");
+    let offered: Vec<_> = symbols
+        .lines()
+        .filter_map(|line| line.strip_prefix(underscore))
+        .filter(|name| ["_Znw", "_Zna", "_Zdl", "_Zda"].iter().any(|form| name.starts_with(form)))
+        .collect();
+    for name in [
+        "_Znwm", "_Znam", "_ZnwmRKSt9nothrow_t", "_ZnamRKSt9nothrow_t", "_ZdlPv", "_ZdaPv", "_ZdlPvm", "_ZdaPvm",
+        "_ZdlPvRKSt9nothrow_t", "_ZdaPvRKSt9nothrow_t",
+    ] {
+        assert!(offered.contains(&name), "{name} is not among {offered:?}");
     }
+    assert_eq!(offered.len(), 10, "a form with an alignment has another allocator: {offered:?}");
 }

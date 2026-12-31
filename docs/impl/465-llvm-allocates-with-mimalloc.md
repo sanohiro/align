@@ -8,14 +8,17 @@ for this. `operator new` is enough here, and a program may replace it by the rul
 
 ## Rule
 
-The executable `alignc` defines `operator new(size_t)` and `operator delete(void*)` with `mi_new` and `mi_free`, and
-offers both to the loader. The library `align_driver` does not, so its other users keep their allocator.
+The executable `alignc` defines `operator new` and `operator delete` with the functions of mimalloc, in every form
+without an alignment, and offers them to the loader. The library `align_driver` does not, so its other users keep their
+allocator.
 
 | Cell | Owner |
 | --- | --- |
-| Only one of the two is offered, so memory goes back to the wrong allocator | `the_executable_offers_both_operators_of_its_allocator` |
-| The forms for arrays, with a size and with `nothrow` | The C++ library calls the two for them. Counted: of 29.3 million blocks which came back in a build of align-llm, none was foreign |
-| The forms with an alignment | Not replaced, neither `new` nor `delete` |
+| One form is missing, so memory goes back to the wrong allocator | `the_executable_offers_every_operator_of_its_allocator` |
+| Another allocator is loaded before the C++ library, by `LD_PRELOAD` | The same test. Counted on Linux with a library which defines every form: with only `new(size_t)` and `delete(void*)` replaced it got 6,689 foreign blocks, now none |
+| The linker of macOS drops what nothing refers to | `build.rs` names each form to it, in every profile. The same test |
+| The forms with an alignment | Not replaced, neither `new` nor `delete`. The same test |
+| No memory is left | `new` ends the process, because mimalloc is compiled as C and cannot throw. LLVM is built without exceptions, so it ended before too. The `nothrow` forms return null |
 | `malloc` and `free` of LLVM and of C | Not replaced |
 | A second mimalloc in the process | Not supported, see below |
 | Windows, and 32 bits, where the names differ | Compiled out |
@@ -26,6 +29,9 @@ mimalloc 3 keeps the state of a thread on macOS in two fixed slots,
 [108 and 109](https://github.com/microsoft/mimalloc/blob/v3.3.2/include/mimalloc/prim.h#L373-L378). Two copies in one process use
 the same ones. A trial which inserted a library with its own copy into `alignc` broke memory: once a crash in the code
 generator, once a file name with a zero byte. So the operators must call the copy which Rust already has.
+
+`MIMALLOC_DESTROY_ON_EXIT=1` is not supported either. mimalloc then gives its memory back before LLVM is done, and
+`alignc` does not end.
 
 ## Measurements
 
