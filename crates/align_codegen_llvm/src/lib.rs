@@ -5026,7 +5026,7 @@ fn lower_prepared_module<'c>(
             byte_storage: HashMap::default(),
             stack_header_slots: stack_headers.slots,
             stack_header_storage: stack_headers.storage,
-            str_equal_inline: if rt_lto_skip_guarded { STR_EQUAL_INLINE } else { 0 },
+            texts_in_place: rt_lto_skip_guarded,
             stack_header_new_values: stack_headers.new_values,
             stack_header_load_values: stack_headers.load_values,
             stack_headers: HashMap::default(),
@@ -10295,8 +10295,9 @@ struct FnGen<'c, 'a> {
     /// maps choose the stack init and consuming runtime entry points.
     stack_header_slots: HashSet<Slot>,
     stack_header_storage: HashSet<Slot>,
-    /// The longest literal which `==` compares in place, 0 without the bodies of the runtime.
-    str_equal_inline: u64,
+    /// Whether the program has the bodies of the runtime, so `==` with a short literal, the first bytes of
+    /// `<` and the ends of `trim` are looked at in place.
+    texts_in_place: bool,
     stack_header_new_values: HashMap<ValueId, Slot>,
     stack_header_load_values: HashMap<ValueId, Slot>,
     stack_headers: HashMap<Slot, inkwell::values::PointerValue<'c>>,
@@ -17119,24 +17120,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 let handle = self.operand(handle)?.into_pointer_value();
                 self.clone_in_value(value, ty, handle)?
             }
-            Rvalue::StrTrim { kind, recv } => {
-                // Extract the receiver `{ptr,len}` and call the trim; the runtime returns a sub-view
-                // `{ptr,len}` aliasing the same bytes (no allocation).
-                let key = match kind {
-                    align_sema::hir::StrTrimKind::Both => RuntimeKey::StrTrim,
-                    align_sema::hir::StrTrimKind::Start => RuntimeKey::StrTrimStart,
-                    align_sema::hir::StrTrimKind::End => RuntimeKey::StrTrimEnd,
-                };
-                let agg = self.operand_by_value(recv)?.into_struct_value();
-                let ptr = self.builder.build_extract_value(agg, 0, "trimptr").map_err(|e| self.err(e))?;
-                let len = self.builder.build_extract_value(agg, 1, "trimlen").map_err(|e| self.err(e))?;
-                self.builder
-                    .build_call(self.runtime(key), &[ptr.into(), len.into()], "strtrim")
-                    .map_err(|e| self.err(e))?
-                    .try_as_basic_value()
-                    .basic()
-                    .expect("str trim returns a {ptr,len}")
-            }
+            Rvalue::StrTrim { kind, recv } => self.gen_str_trim(*kind, recv)?,
             Rvalue::StrParseI64 { input, out } => {
                 let out_ptr = self.slots.get(out).copied().ok_or_else(|| self.err("missing parse_i64 output slot"))?;
                 let (ptr, len) = self.split_str(input)?;
@@ -26172,7 +26156,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
         (pb, lb): (PointerValue<'c>, IntValue<'c>),
     ) -> Result<IntValue<'c>, CodegenError> {
         let known = |len: IntValue<'c>| len.get_zero_extended_constant();
-        let Some(len) = known(lb).or_else(|| known(la)).filter(|&len| len <= self.str_equal_inline) else {
+        let Some(len) = known(lb).or_else(|| known(la)).filter(|&len| len == 0 || self.texts_in_place && len <= STR_EQUAL_INLINE) else {
             let equal = self
                 .builder
                 .build_call(self.runtime(RuntimeKey::StrEq), &[pa.into(), la.into(), pb.into(), lb.into()], "streq")
@@ -26251,8 +26235,8 @@ impl<'c, 'a> FnGen<'c, 'a> {
 
     /// `str < str` / `<=` / `>` / `>=` (`Ord(str)`) via `align_rt_str_cmp`, which returns -1/0/1
     /// (byte-lexicographic). The operator becomes a signed compare of that result against 0 —
-    /// `a < b` ⇔ `cmp < 0`, `a <= b` ⇔ `cmp <= 0`, etc. Also backs `sort`'s `str`-key comparator
-    /// (the sort loop lowers a `BinOp::Gt` on `str` operands, routed here by `gen_bin`).
+    /// `a < b` ⇔ `cmp < 0`, `a <= b` ⇔ `cmp <= 0`, etc. Most texts differ in their first byte, so a
+    /// program with the bodies of the runtime looks at that itself.
     fn gen_str_cmp(&mut self, op: BinOp, a: &Operand, b: &Operand) -> Result<BasicValueEnum<'c>, CodegenError> {
         let sa = self.operand(a)?.into_struct_value();
         let sb = self.operand(b)?.into_struct_value();
@@ -26263,6 +26247,27 @@ impl<'c, 'a> FnGen<'c, 'a> {
         let la = ext(self.builder, sa, 1, "la").map_err(|e| self.err(e))?;
         let pb = ext(self.builder, sb, 0, "pb").map_err(|e| self.err(e))?;
         let lb = ext(self.builder, sb, 1, "lb").map_err(|e| self.err(e))?;
+        // The block behind the comparison, and what the first bytes say if they differ.
+        let mut first = None;
+        if self.texts_in_place {
+            let order = match op {
+                BinOp::Lt | BinOp::Le => IntPredicate::ULT,
+                _ => IntPredicate::UGT,
+            };
+            let [bytes, rest, done] = ["ord.bytes", "ord.rest", "ord.done"].map(|name| self.ctx.append_basic_block(self.func, name));
+            let filled = [la, lb].map(|len| self.not_empty(len.into_int_value()));
+            let [a, b] = filled;
+            let both = self.builder.build_and(a?, b?, "ord.filled").map_err(|e| self.err(e))?;
+            self.builder.build_conditional_branch(both, bytes, rest).map_err(|e| self.err(e))?;
+            self.builder.position_at_end(bytes);
+            let a = self.byte_of_text(pa.into_pointer_value(), None)?;
+            let b = self.byte_of_text(pb.into_pointer_value(), None)?;
+            let before = self.builder.build_int_compare(order, a, b, "ord.before").map_err(|e| self.err(e))?;
+            let same = self.builder.build_int_compare(IntPredicate::EQ, a, b, "ord.same").map_err(|e| self.err(e))?;
+            self.builder.build_conditional_branch(same, rest, done).map_err(|e| self.err(e))?;
+            self.builder.position_at_end(rest);
+            first = Some((done, before, bytes, rest));
+        }
         let cmp = self
             .builder
             .build_call(self.runtime(RuntimeKey::StrCmp), &[pa.into(), la.into(), pb.into(), lb.into()], "strcmp")
@@ -26280,7 +26285,74 @@ impl<'c, 'a> FnGen<'c, 'a> {
             _ => return Err(self.err("gen_str_cmp expects an ordering operator")),
         };
         let v = self.builder.build_int_compare(pred, cmp, zero, "strord").map_err(|e| self.err(e))?;
-        Ok(v.into())
+        let Some((done, before, bytes, rest)) = first else { return Ok(v.into()) };
+        self.builder.build_unconditional_branch(done).map_err(|e| self.err(e))?;
+        self.builder.position_at_end(done);
+        let ordered = self.builder.build_phi(self.ctx.bool_type(), "ord").map_err(|e| self.err(e))?;
+        ordered.add_incoming(&[(&before, bytes), (&v, rest)]);
+        Ok(ordered.as_basic_value())
+    }
+
+    fn not_empty(&self, len: IntValue<'c>) -> Result<IntValue<'c>, CodegenError> {
+        self.builder.build_int_compare(IntPredicate::SGT, len, len.get_type().const_zero(), "filled").map_err(|e| self.err(e))
+    }
+
+    /// The first byte of a text which is not empty, or the last one of a text with this length.
+    fn byte_of_text(&mut self, text: PointerValue<'c>, last_of: Option<IntValue<'c>>) -> Result<IntValue<'c>, CodegenError> {
+        let at = match last_of {
+            Some(len) => {
+                let last = self.builder.build_int_sub(len, len.get_type().const_int(1, false), "last").map_err(|e| self.err(e))?;
+                self.codec_byte_ptr(text, last, "last.at")?
+            }
+            None => text,
+        };
+        Ok(self.builder.build_load(self.ctx.i8_type(), at, "byte").map_err(|e| self.err(e))?.into_int_value())
+    }
+
+    /// `trim` and its halves: a part of the same bytes. Most texts have nothing to trim, and every ASCII white space is at
+    /// most a space, so a program with the bodies of the runtime looks at both ends itself.
+    fn gen_str_trim(&mut self, kind: hir::StrTrimKind, text: &Operand) -> Result<BasicValueEnum<'c>, CodegenError> {
+        let (key, start, end) = match kind {
+            hir::StrTrimKind::Both => (RuntimeKey::StrTrim, true, true),
+            hir::StrTrimKind::Start => (RuntimeKey::StrTrimStart, true, false),
+            hir::StrTrimKind::End => (RuntimeKey::StrTrimEnd, false, true),
+        };
+        let whole = self.operand_by_value(text)?;
+        let (ptr, len) = self.split_str(text)?;
+        let mut plain = None;
+        if self.texts_in_place {
+            let [ends, spaces, done] = ["trim.ends", "trim.spaces", "trim.done"].map(|name| self.ctx.append_basic_block(self.func, name));
+            let filled = self.not_empty(len.into_int_value())?;
+            self.builder.build_conditional_branch(filled, ends, spaces).map_err(|e| self.err(e))?;
+            self.builder.position_at_end(ends);
+            let space = self.ctx.i8_type().const_int(u64::from(b' '), false);
+            let mut keeps: Option<IntValue<'c>> = None;
+            for last_of in [start.then_some(None), end.then_some(Some(len.into_int_value()))].into_iter().flatten() {
+                let byte = self.byte_of_text(ptr.into_pointer_value(), last_of)?;
+                let kept = self.builder.build_int_compare(IntPredicate::UGT, byte, space, "kept").map_err(|e| self.err(e))?;
+                keeps = Some(match keeps {
+                    Some(other) => self.builder.build_and(other, kept, "keeps").map_err(|e| self.err(e))?,
+                    None => kept,
+                });
+            }
+            let keeps = keeps.ok_or_else(|| self.err("trim without an end"))?;
+            self.builder.build_conditional_branch(keeps, done, spaces).map_err(|e| self.err(e))?;
+            self.builder.position_at_end(spaces);
+            plain = Some((done, ends, spaces));
+        }
+        let trimmed = self
+            .builder
+            .build_call(self.runtime(key), &[ptr.into(), len.into()], "strtrim")
+            .map_err(|e| self.err(e))?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| self.err("trim returned no value"))?;
+        let Some((done, ends, spaces)) = plain else { return Ok(trimmed) };
+        self.builder.build_unconditional_branch(done).map_err(|e| self.err(e))?;
+        self.builder.position_at_end(done);
+        let result = self.builder.build_phi(trimmed.get_type(), "trimmed").map_err(|e| self.err(e))?;
+        result.add_incoming(&[(&whole, ends), (&trimmed, spaces)]);
+        Ok(result.as_basic_value())
     }
 
     /// Elementwise vector arithmetic for `vecN<T>` (M6). The element `Ty` selects the float or

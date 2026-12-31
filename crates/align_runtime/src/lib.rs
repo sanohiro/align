@@ -16779,13 +16779,66 @@ pub unsafe extern "C" fn align_rt_compress_zstd_decompress_dict(
 /// Both `ptr`/`len` pairs must describe valid byte ranges for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_str_cmp(a: *const u8, alen: i64, b: *const u8, blen: i64) -> i32 {
-    // `safe_slice` returns an empty slice for a null/zero/negative-length view, so an out-of-range
-    // FFI length degrades to an empty operand rather than UB (real lengths are >= 0).
-    let (x, y) = unsafe { (safe_slice(a, alen), safe_slice(b, blen)) };
+    let both = match usize::try_from(alen.min(blen)) {
+        Ok(both) if both > 0 && !a.is_null() && !b.is_null() => both,
+        // At least one is empty.
+        _ => return i32::from(alen > 0 && !a.is_null()) - i32::from(blen > 0 && !b.is_null()),
+    };
+    // Most texts are short, and a call of `memcmp` takes longer than up to four words.
+    // A last word ends with the shorter text. What it shares with the words before it is the same in both.
+    // SAFETY: every caller reads inside of the first `both` bytes, which both texts have.
+    let eight = |at: usize| unsafe { (a.add(at).cast::<u64>().read_unaligned(), b.add(at).cast::<u64>().read_unaligned()) };
+    // Up to seven bytes as one word: two times four which may overlap, or the first, the middle and the last.
+    let few = |text: *const u8| unsafe {
+        if both >= 4 {
+            let four = |at: usize| u64::from(u32::from_be(text.add(at).cast::<u32>().read_unaligned()));
+            four(0) << 32 | four(both - 4)
+        } else {
+            u64::from(*text) << 16 | u64::from(*text.add(both / 2)) << 8 | u64::from(*text.add(both - 1))
+        }
+    };
+    if both < 8 {
+        let (x, y) = (few(a), few(b));
+        return if x != y { word_order(x, y) } else { length_order(alen, blen) };
+    }
+    if both > 32 {
+        return unsafe { long_text_order(a, alen, b, blen, both) };
+    }
+    // The first byte is the highest, so numbers have the order of the bytes.
+    let decide = |at: usize| {
+        let (x, y) = eight(at);
+        (x != y).then(|| word_order(u64::from_be(x), u64::from_be(y)))
+    };
+    if let Some(order) = decide(0) {
+        return order;
+    }
+    if both > 16
+        && let Some(order) = decide(8).or_else(|| decide(both - 16))
+    {
+        return order;
+    }
+    decide(both - 8).unwrap_or_else(|| length_order(alen, blen))
+}
+
+/// The order of two words which differ.
+#[inline(always)]
+fn word_order(x: u64, y: u64) -> i32 {
+    if x < y { -1 } else { 1 }
+}
+
+#[inline(always)]
+fn length_order(alen: i64, blen: i64) -> i32 {
+    i32::from(alen > blen) - i32::from(alen < blen)
+}
+
+/// # Safety
+/// Both texts have `both` bytes which can be read.
+#[inline(never)]
+unsafe fn long_text_order(a: *const u8, alen: i64, b: *const u8, blen: i64, both: usize) -> i32 {
+    let (x, y) = unsafe { (core::slice::from_raw_parts(a, both), core::slice::from_raw_parts(b, both)) };
     match x.cmp(y) {
-        core::cmp::Ordering::Less => -1,
-        core::cmp::Ordering::Equal => 0,
-        core::cmp::Ordering::Greater => 1,
+        core::cmp::Ordering::Equal => length_order(alen, blen),
+        order => order as i32,
     }
 }
 
@@ -40538,8 +40591,29 @@ mod tests {
             assert_eq!(cmp(a, b), expect(a, b), "str_cmp({a:?}, {b:?})");
         }
         // A null / zero-length view degrades to an empty operand (no UB), so it orders as "".
-        assert_eq!(unsafe { align_rt_str_cmp(core::ptr::null(), 0, b"a".as_ptr(), 1) }, -1);
-        assert_eq!(unsafe { align_rt_str_cmp(b"a".as_ptr(), 1, core::ptr::null(), 0) }, 1);
+        for (null_len, order) in [(0, -1), (3, -1), (-1, -1)] {
+            assert_eq!(unsafe { align_rt_str_cmp(core::ptr::null(), null_len, b"a".as_ptr(), 1) }, order);
+            assert_eq!(unsafe { align_rt_str_cmp(b"a".as_ptr(), 1, core::ptr::null(), null_len) }, -order);
+        }
+        assert_eq!(unsafe { align_rt_str_cmp(core::ptr::null(), 0, b"a".as_ptr(), -1) }, 0);
+        // Every length around the words of a comparison, and every place where a byte is higher or lower.
+        let text: Vec<u8> = (0..48).map(|at| b'a' + at % 23).collect();
+        for x in 0..=40 {
+            for y in 0..=40 {
+                assert_eq!(cmp(&text[..x], &text[..y]), expect(&text[..x], &text[..y]), "{x} and {y} bytes");
+                for at in 0..x.min(y) {
+                    for changed in [0x00, text[at] - 1, text[at] + 1, 0xff] {
+                        let mut other = text[..y].to_vec();
+                        other[at] = changed;
+                        // What follows says the opposite.
+                        if let Some(next) = other.get_mut(at + 1) {
+                            *next = if changed < text[at] { 0xff } else { 0 };
+                        }
+                        assert_eq!(cmp(&text[..x], &other), expect(&text[..x], &other), "{x} and {y} bytes, {changed} at {at}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

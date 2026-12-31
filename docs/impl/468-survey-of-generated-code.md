@@ -90,7 +90,7 @@ favor. "Measured" is a ceiling of 2026-12-31. After each trial the row gets its 
 | 7 | [`write_char` in the program](#7-write_char-in-the-program) | 5.0 | 3 times faster | Small, after 1 | text writers |
 | 8 | [`load` and `store` of vectors without a check](#8-load-and-store-of-vectors-without-a-check) | 1.5 to 2.4 | As intrinsics in C | Small after 2 | |
 | 9 | [Records and columns through `where`](#9-records-and-columns-through-where) | 1.9 to 2.9 | **Reductions done, [plan 477](477-where-before-other-stages.md):** two `where` over a `soa` 2.6 to 0.9 cycles; `max` and `min` behind a `where` 4 to 0.2 and 0.4, a tenth of C. `to_array` is left | Medium | |
-| 10 | [Short texts](#10-short-texts) | `contains` 2.1, `trim` 1.6, `<` 1.3, `starts_with` 1.3 | As Rust | Medium | `trim` is 25 % of `--index` before plan 459 |
+| 10 | [Short texts](#10-short-texts) | `contains` 2.1, `trim` 1.6, `<` 1.3, `starts_with` 1.3 | **`<` and `trim` done, [plan 479](479-first-bytes-and-ends-of-texts.md):** a third of Rust. `contains` with two bytes is left | Medium | `trim` is 25 % of `--index` before plan 459 |
 | 11 | [`par_map` by the cost of its body](#11-par_map-by-the-cost-of-its-body) | One thread for 0.27 ms of work | Three to four times faster from about 50 µs on | Medium | |
 | 12 | [`noalias` and `captures(none)` on `borrow mut`](#12-noalias-and-capturesnone-on-borrow-mut) | Measured: guides 9 % cycles, 31 % instructions; tokenizing 1.4 % | The same | Small, but memory safety | align-media, align-llm |
 | 13 | [`json.encode` reads the record in place](#13-jsonencode-reads-the-record-in-place) | | **Done, [plan 471](471-json-reads-the-record-in-place.md):** a build of align-llm 14 % fewer instructions, its machine code 2.6 % less; encoding takes the same time | | |
@@ -172,7 +172,9 @@ A second `where` on a column does the same.
 
 ### 10. Short texts
 
-Calls of the runtime for words of one to twelve letters.
+Calls of the runtime for words of one to twelve letters. [Plan 479](479-first-bytes-and-ends-of-texts.md) looks at the first bytes and
+the ends in the program. `contains` with two bytes would take 14 instead of 28 cycles for a word with steps of eight bytes.
+`starts_with` is in the program already.
 
 ### 11. `par_map` by the cost of its body
 

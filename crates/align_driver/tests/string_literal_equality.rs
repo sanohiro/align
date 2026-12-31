@@ -1,4 +1,6 @@
-//! `==` and `!=` with a literal, compared in place up to 16 bytes (plan 455).
+//! What a program with the bodies of the runtime sees in a text without a call: `==` and `!=` with a literal of up to
+//! 16 bytes (plan 455), `<` and its kin where the first bytes differ, and `trim` of a text which has nothing to trim
+//! (plan 479).
 
 mod common;
 use common::*;
@@ -51,7 +53,11 @@ fn literals_of_every_length_see_every_byte() {
     src.push_str("  none := \"\".clone()\n  print(\"abc\" == \"abc\")\n  print(\"abc\" == \"abd\")\n  print(\"abc\" != \"ab\")\n");
     src.push_str("  print(none == \"\")\n  return 0\n}\n");
     want.push_str("true\nfalse\ntrue\ntrue\n");
-    let mir = mir_of(&src);
+    prints_with_and_without_the_bodies(&src, &want);
+}
+
+fn prints_with_and_without_the_bodies(src: &str, want: &str) {
+    let mir = mir_of(src);
     for bodies in [true, false] {
         let stage = align_driver::ArtifactStage::temp("literal-equality").expect("stage");
         let (obj, exe) = (stage.path().join("program.o"), stage.path().join("program"));
@@ -83,4 +89,83 @@ fn only_a_longer_literal_calls_the_runtime() {
         assert_eq!(calls_of(true), calls, "{len} bytes");
         assert_eq!(calls_of(false), if len == 0 { 0 } else { 2 }, "{len} bytes without the bodies");
     }
+}
+
+/// A literal of the language with this text.
+fn quoted(text: &str) -> String {
+    format!("\"{}\"", text.chars().map(|c| format!("\\u{{{:x}}}", c as u32)).collect::<String>())
+}
+
+/// Every pair of texts which are empty, begin with the lowest and the highest bytes, or share a beginning, with all
+/// four operators, and with a literal in a pipeline.
+#[test]
+fn texts_have_the_order_of_their_bytes() {
+    if !backend_available() {
+        return;
+    }
+    let texts = ["", "a", "b", "ab", "aa", "abcdefgh", "abcdefghi", "abcdefgi", "\u{e9}a", "\u{1f600}", " ", "\t", "\0", "~", "B"];
+    let list = texts.map(quoted).join(", ");
+    let src = format!(
+        "fn order(a: str, b: str) -> i64 {{
+  mut s := 0
+  if a < b {{ s = s + 1 }}
+  if a <= b {{ s = s + 2 }}
+  if a > b {{ s = s + 4 }}
+  if a >= b {{ s = s + 8 }}
+  return s
+}}
+fn main() -> i32 {{
+  xs := [{list}]
+  print(xs.where(fn x {{ x < \"abcdefgh\" }}).count())
+  print(xs.where(fn x {{ x >= \"\" }}).count())
+  mut i := 0
+  loop {{
+    if i >= xs.len() {{ break }}
+    mut j := 0
+    loop {{
+      if j >= xs.len() {{ break }}
+      print(order(xs[i], xs[j]))
+      j = j + 1
+    }}
+    i = i + 1
+  }}
+  return 0
+}}
+"
+    );
+    let below = texts.iter().filter(|text| text.as_bytes() < b"abcdefgh").count();
+    let mut want = format!("{below}\n{}\n", texts.len());
+    for a in texts.map(str::as_bytes) {
+        for b in texts.map(str::as_bytes) {
+            let order = u8::from(a < b) + 2 * u8::from(a <= b) + 4 * u8::from(a > b) + 8 * u8::from(a >= b);
+            want.push_str(&format!("{order}\n"));
+        }
+    }
+    prints_with_and_without_the_bodies(&src, &want);
+}
+
+/// White space, control characters which are none, and characters of several bytes at one end, at both and alone.
+#[test]
+fn only_white_space_is_trimmed() {
+    if !backend_available() {
+        return;
+    }
+    let ends = ["", " ", "\t", "\r\n ", "\u{c}", "\u{b}", "\0", "\u{1f}", "\u{a0}", "!"];
+    let mut src = String::from(
+        "fn ends(text: str, both: str, start: str, end: str) -> bool = text.trim() == both && text.trim_start() == start && text.trim_end() == end\nfn main() -> i32 {\n",
+    );
+    let mut want = String::new();
+    for middle in ["", "x", "a b"] {
+        for start in ends {
+            for end in ends {
+                let text = format!("{start}{middle}{end}");
+                let space = |c: char| c.is_ascii_whitespace();
+                let parts = [&text, text.trim_matches(space), text.trim_start_matches(space), text.trim_end_matches(space)];
+                src.push_str(&format!("  print(ends({}))\n", parts.map(quoted).join(", ")));
+                want.push_str("true\n");
+            }
+        }
+    }
+    src.push_str("  return 0\n}\n");
+    prints_with_and_without_the_bodies(&src, &want);
 }
