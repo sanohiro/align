@@ -844,11 +844,12 @@ fn a_list_of_characters_is_computed_where_a_pipeline_calls_it() {
         let vectors = body.contains("vector.body") || body.contains("= load <16 x i8>");
         assert!(!body.contains("switch i") && vectors, "{root} is not vectorized:\n{body}");
     }
-    // These branch on it, and there the `switch` is the faster form, also where a pipeline shares the function.
-    for root in &roots[7..] {
-        let body = fn_body(&ir, root);
-        assert!(body.contains("switch i8"), "{root} computes every comparison:\n{body}");
-    }
+    // The end of the new array asks for the answer, so nothing branches on it.
+    let body = fn_body(&ir, "by_array");
+    assert!(!body.contains("switch i"), "by_array branches:\n{body}");
+    // This one branches on it, and there the `switch` is the faster form, also where a pipeline shares the function.
+    let body = fn_body(&ir, "by_loop");
+    assert!(body.contains("switch i8"), "by_loop computes every comparison:\n{body}");
 }
 
 /// The largest and smallest of what a `where` keeps. LLVM knows no reduction if a branch or a choice stands behind

@@ -630,3 +630,162 @@ fn any_and_all_call_a_predicate_which_somebody_can_notice() {
     let result = build_and_run("any-all-trap", "fn main() -> i32 {\n  xs := [1, 0]\n  return if xs.any(fn x { 10 / x == 10 }) { 1 } else { 0 }\n}\n");
     assert!(String::from_utf8_lossy(&result.stderr).contains("division by zero"), "{result:?}");
 }
+
+/// Every element is written behind the kept ones, and only the end asks whether it stays. Against loops with a branch,
+/// for every length up to 70, elements of all widths, and none to all of them kept.
+#[test]
+fn a_filtered_array_has_the_kept_elements_in_their_order() {
+    if !backend_available() {
+        return;
+    }
+    let source = r#"Row { on: bool, id: i32, score: f64, name: str }
+Wide { on: bool, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64, i: i64 }
+fn at(i: i64) -> i64 = ((i + 11) * 6364136223846793005 >> 33) & 1023
+fn numbers(n: i64) -> array<i64> {
+  mut b: array_builder<i64> := array_builder(n)
+  mut i := 0
+  loop {
+    if i == n { break }
+    b.push(at(i))
+    i = i + 1
+  }
+  return b.build()
+}
+fn rows(out: region, xs: slice<i64>) -> array<Row> {
+  mut b: array_builder<Row> := array_builder(out)
+  mut i := 0
+  loop {
+    if i == xs.len() { break }
+    b.push(Row { on: xs[i] < 512, id: xs[i] as i32, score: xs[i] as f64 * 0.5, name: if xs[i] % 3 == 0 { "third" } else { "no" } })
+    i = i + 1
+  }
+  return b.build()
+}
+fn sum_to(hash: i64, x: i64) -> i64 = hash * 31 + x
+// What a loop with branches finds: the kept ones, twice them, the running sum, and the others.
+fn kept(xs: slice<i64>, k: i64) -> i64 = {
+  mut hash := 1
+  mut i := 0
+  loop {
+    if i == xs.len() { break }
+    if xs[i] < k { hash = sum_to(hash, xs[i]) }
+    i = i + 1
+  }
+  hash
+}
+fn sums(xs: slice<i64>, k: i64) -> i64 {
+  mut hash := 1
+  mut sum := 5
+  mut i := 0
+  loop {
+    if i == xs.len() { break }
+    if xs[i] < k {
+      sum = sum * 3 + xs[i]
+      hash = sum_to(hash, sum)
+    }
+    i = i + 1
+  }
+  return hash
+}
+fn check(n: i64, k: i64) -> i64 {
+  xs := numbers(n)
+  want := kept(xs, k)
+  others := kept(xs.map(fn x { 1023 - x }).to_array(), 1024 - k)
+  mut bad := 0
+  if xs.where(fn x { x < k }).to_array().reduce(1, sum_to) != want { bad = bad + 1 }
+  bytes := xs.map(fn x { (x / 4) as u8 }).to_array()
+  if bytes.where(fn x { x < (k / 4) as u8 }).map(fn x { x as i64 }).to_array().reduce(1, sum_to) != kept(bytes.map(fn x { x as i64 }).to_array(), k / 4) { bad = bad + 2 }
+  if xs.map(fn x { x as i32 }).where(fn x { x < k as i32 }).to_array().reduce(1, fn a, x { sum_to(a, x as i64) }) != want { bad = bad + 4 }
+  if xs.map(fn x { x as f64 }).to_array().where(fn x { x < k as f64 }).to_array().reduce(1, fn a, x { sum_to(a, x as i64) }) != want { bad = bad + 8 }
+  if xs.map(fn x { x as i16 }).where(fn x { x < k as i16 }).map(fn x { x as f32 }).to_array().reduce(1, fn a, x { sum_to(a, x as i64) }) != want { bad = bad + 16 }
+  if xs.where(fn x { x < 900 || x == 905 }).where(fn x { x < k }).where(fn x { x != 1024 }).to_array().reduce(1, sum_to) != kept(xs.where(fn x { x < 900 || x == 905 }).to_array(), k) { bad = bad + 32 }
+  if xs.where(fn x { x < k }).scan(5, fn a, x { a * 3 + x }).reduce(1, sum_to) != sums(xs, k) { bad = bad + 64 }
+  if xs.where(fn x { x < k }).par_map(fn x { x * 3 + 1 }).to_array().map(fn x { x / 3 }).reduce(1, sum_to) != want { bad = bad + 128 }
+  if xs.where(fn x { x < k }).sort().reduce(1, sum_to) != kept(xs.sort(), k) { bad = bad + 256 }
+  (a, b) := xs.partition(fn x { x < k })
+  if a.reduce(1, sum_to) != want || b.map(fn x { 1023 - x }).reduce(1, sum_to) != others { bad = bad + 512 }
+  (c, d) := xs.where(fn x { x % 2 == 0 }).map(fn x { x + 1 }).partition(fn x { x <= k })
+  even := xs.where(fn x { x % 2 == 0 }).to_array()
+  if c.map(fn x { x - 1 }).reduce(1, sum_to) != kept(even, k) || c.len() + d.len() != even.len() { bad = bad + 1024 }
+  if xs.where(fn x { x < k }).map(fn x { 1000000 / (x - k) }).to_array().len() != a.len() { bad = bad + 2048 }
+  bad = bad + (arena r {
+    rs := rows(r, xs)
+    mut worse := 0
+    left := rs.where(fn w { (w.id as i64) < k }).to_array()
+    if left.map(fn w { w.id as i64 }).reduce(1, sum_to) != want { worse = worse + 4096 }
+    if left.map(fn w { (w.score * 2.0) as i64 }).reduce(1, sum_to) != want || left.any(fn w { w.on != (w.id < 512) }) { worse = worse + 8192 }
+    if rs.name.where(fn s { s == "third" }).to_array().len() != xs.where(fn x { x % 3 == 0 }).count() { worse = worse + 16384 }
+    cols := rs.to_soa()
+    gathered := cols.where(.on).to_array()
+    if gathered.map(fn w { w.id as i64 }).reduce(1, sum_to) != kept(xs, 512) { worse = worse + 32768 }
+    if cols.where(.on).id.where(fn x { x < k as i32 }).to_array().reduce(1, fn h, x { sum_to(h, x as i64) }) != kept(xs, if k < 512 { k } else { 512 }) { worse = worse + 65536 }
+    ws := xs.map(fn x { Wide { on: x < k, a: x, b: 1, c: 2, d: 3, e: 4, f: 5, g: 6, h: 7, i: x * 2 } }).to_array()
+    wide := ws.where(fn w { w.on }).to_array()
+    if wide.map(fn w { w.i / 2 }).reduce(1, sum_to) != want { worse = worse + 131072 }
+    columns := ws.to_soa()
+    again := columns.where(.on).to_array()
+    if again.map(fn w { w.i / 2 }).reduce(1, sum_to) != want { worse = worse + 262144 }
+    worse
+  })
+  return bad
+}
+fn main() -> i32 {
+  mut n := 0
+  mut bad := 0
+  loop {
+    if n > 70 { break }
+    ks := [0, 10, 100, 512, 900, 1000]
+    mut j := 0
+    loop {
+      if j == ks.len() { break }
+      c := check(n, ks[j])
+      if c != 0 { print(template "n {n} k {ks[j]}: {c}") }
+      if c != 0 { bad = bad + 1 }
+      j = j + 1
+    }
+    n = n + 1
+  }
+  return if bad > 0 { 1 } else { 0 }
+}
+"#;
+    let result = build_and_run("filtered-arrays", source);
+    assert_eq!(result.status.code(), Some(0), "{}{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+}
+
+/// The loop asks nothing but whether it is at its end.
+#[test]
+fn a_filtered_array_has_no_branch_for_an_element() {
+    for (value, branches) in [
+        ("xs.to_array().len()", 1),
+        ("xs.where(fn x { x < k }).to_array().len()", 1),
+        ("xs.where(fn x { x < k }).where(fn x { x != 3 }).map(fn x { x * 3 }).to_array().len()", 1),
+        ("xs.where(fn x { x < k }).scan(0, fn a, x { a * 3 + x }).len()", 1),
+        ("{ (a, b) := xs.where(fn x { x < k }).partition(fn x { x > 0 })\n  return a.len() - b.len() }", 1),
+        // It divides by zero for an element which is not kept.
+        ("xs.where(fn x { x != 0 }).map(fn x { k / x }).to_array().len()", 2),
+    ] {
+        let source = format!("fn used(xs: slice<i64>, k: i64) -> i64 = {value}\nfn main() -> i32 = used([1, 2], 3) as i32\n");
+        let mut files = SourceMap::new();
+        let mir = lower_to_mir(&check(&mut files, "m", &source).hir);
+        let used = mir.fns.iter().find(|f| f.name.to_string().ends_with("used")).expect("the function");
+        let found = used.blocks.iter().filter(|block| matches!(block.term, align_mir::Term::Branch(..))).count();
+        assert_eq!(found, branches, "{value}\n{}", align_mir::print::program_to_string(&mir));
+    }
+}
+
+/// What prints or may stop the program is called for the same elements in the same order as with a branch.
+#[test]
+fn a_filtered_array_calls_what_somebody_can_notice() {
+    if !backend_available() {
+        return;
+    }
+    let result = build_and_run(
+        "filtered-noticed",
+        "fn first(x: i64) -> bool {\n  print(x)\n  return x > 1\n}\nfn second(x: i64) -> bool {\n  print(x * 10)\n  return x > 2\n}\n\
+         fn inverse(x: i64) -> i64 = 100 / x\nfn main() -> i32 {\n  xs := [1, 2, 3]\n  print(xs.where(first).to_array().len())\n\
+         print(xs.where(first).where(second).to_array().len())\n  (a, b) := xs.partition(second)\n  print(a.len() - b.len())\n\
+         print([0, 4, 5].where(fn x { x != 0 }).map(inverse).to_array().sum())\n  print([0, 4].where(fn x { x == 0 }).map(inverse).to_array().len())\n  return 0\n}\n",
+    );
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "1\n2\n3\n2\n1\n2\n20\n3\n30\n1\n10\n20\n30\n-1\n45\n");
+    assert!(String::from_utf8_lossy(&result.stderr).contains("division by zero"), "{result:?}");
+}

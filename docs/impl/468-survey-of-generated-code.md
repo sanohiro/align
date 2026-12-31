@@ -112,7 +112,7 @@ favor. "Measured" is a ceiling of 2026-12-31. After each trial the row gets its 
 | 6 | [Records into an `array_builder`](#6-records-into-an-array_builder) | 3.7 | **Done, [plan 470](470-pushes-in-the-program.md), with texts, conditional pushes and arenas:** 0.7 to 1.0; machine code of align-llm +0.8 % | | |
 | 7 | [`write_char` in the program](#7-write_char-in-the-program) | 5.0 | **Done, [plan 483](483-short-texts-in-the-program.md), with literals of up to 32 bytes:** characters 7.5 to 1.3 cycles, rows of names and numbers 52 to 22; machine code of align-llm +2.7 % | | |
 | 8 | [`load` and `store` of vectors without a check](#8-load-and-store-of-vectors-without-a-check) | 1.5 to 2.4 | As intrinsics in C | Small after 2 | |
-| 9 | [Records and columns through `where`](#9-records-and-columns-through-where) | 1.9 to 2.9 | **Reductions done, [plan 477](477-where-before-other-stages.md):** two `where` over a `soa` 2.6 to 0.9 cycles; `max` and `min` behind a `where` 4 to 0.2 and 0.4, a tenth of C. `to_array` is left | Medium | |
+| 9 | [Records and columns through `where`](#9-records-and-columns-through-where) | 1.9 to 2.9 | **Reductions done, [plan 477](477-where-before-other-stages.md):** two `where` over a `soa` 2.6 to 0.9 cycles; `max` and `min` behind a `where` 4 to 0.2 and 0.4, a tenth of C. **Arrays done, [plan 484](484-filtered-arrays-without-branches.md):** `to_array`, `partition` and `scan` behind a `where` 9 to 13 cycles to 1 to 2, a sixth of C and Rust | | |
 | 10 | [Short texts](#10-short-texts) | `contains` 2.1, `trim` 1.6, `<` 1.3, `starts_with` 1.3 | **`<` and `trim` done, [plan 479](479-first-bytes-and-ends-of-texts.md):** a third of Rust. `contains` with two bytes is left | Medium | `trim` is 25 % of `--index` before plan 459 |
 | 11 | [`par_map` by the cost of its body](#11-par_map-by-the-cost-of-its-body) | One thread for 0.27 ms of work | Three to four times faster from about 50 µs on | Medium | |
 | 12 | [`noalias` and `captures(none)` on `borrow mut`](#12-noalias-and-capturesnone-on-borrow-mut) | Measured: guides 9 % cycles, 31 % instructions; tokenizing 1.4 % | The same | Small, but memory safety | align-media, align-llm |
@@ -128,10 +128,13 @@ Looked at again after plan 479. The next ones, with what the measurement and the
 | 1, done | [`sort_by` which compares one key](#17-sort_by-which-compares-one-key) | 6.2 with 100,000 | As `sort_by_key`: 99 to 13 cycles |
 | 2, done | [Narrow counters](#18-narrow-counters) | 3.3 to 3.9, `count` as C | `count` and `sum` of bytes 5 to 10 times faster |
 | 3, done | [7](#7-write_char-in-the-program) | 5.0 | As Rust |
-| 4 | [9](#9-records-and-columns-through-where), `to_array` | 3.3 | As C |
-| 5 | [10](#10-short-texts), `contains` | 1.8 to 3.2 | Half |
-| 6 | [5](#5-checked-reads-in-nests-of-loops) | 1.8 to 2.6 | As C |
-| 7 | [11](#11-par_map-by-the-cost-of-its-body), [8](#8-load-and-store-of-vectors-without-a-check), [15](#15-to_soa-and-chunks), [16](#16-append-of-short-texts-to-a-buffer), [12](#12-noalias-and-capturesnone-on-borrow-mut), [14](#14-short-arrays-in-the-frame) | 1.3 to 1.9 | |
+| 4, done | [9](#9-records-and-columns-through-where), `to_array` | 3.3 | As C |
+| 5 | [Filtered bytes and `i32` in vectors](#19-filtered-bytes-and-i32-in-vectors) | As C | `u8` 1.0 to 0.3 cycles, `i32` to 0.65; lists of characters 3 to about 0.5 |
+| 6 | [Records copied as a whole](#20-records-copied-as-a-whole) | Up to 2 | 11 fields in 40 bytes 4.7 to about 2 cycles |
+| 7 | [Loops to unroll](#21-loops-to-unroll) | As C | `where` with `map` 2.1 to 1.2 |
+| 8 | [10](#10-short-texts), `contains` | 1.8 to 3.2 | Half |
+| 9 | [5](#5-checked-reads-in-nests-of-loops) | 1.8 to 2.6 | As C |
+| 10 | [11](#11-par_map-by-the-cost-of-its-body), [8](#8-load-and-store-of-vectors-without-a-check), [15](#15-to_soa-and-chunks), [16](#16-append-of-short-texts-to-a-buffer), [12](#12-noalias-and-capturesnone-on-borrow-mut), [14](#14-short-arrays-in-the-frame) | 1.3 to 1.9 | |
 
 ### 1. `put_*` in the program
 
@@ -255,6 +258,20 @@ the elements calls the runtime, and all other comparators whose calls nobody can
 it is full. The same holds for sums of `i8` and `u8` into a wide type. ClickHouse
 [counts the bytes which are not zero in blocks of 64](https://github.com/ClickHouse/ClickHouse/blob/d14c03aebdd69f692978c47073a612d0ec0b5baf/src/Columns/ColumnsCommon.cpp#L26-L51).
 [Plan 480](480-lanes-of-counts-and-sums.md) does this.
+
+### 19. Filtered bytes and `i32` in vectors
+
+Added by [plan 484](484-filtered-arrays-without-branches.md#left). `where` asks for 16 bytes at once, a table says how the kept ones move together.
+The predicate is in vectors then too, which matters more for lists of characters.
+
+### 20. Records copied as a whole
+
+LLVM takes the load of a record apart into its fields. Where a record is only moved, a copy of its bytes takes fewer and wider
+registers. It concerns `to_array` and `partition` of records, `push`, sorting, and `a[i] = b[j]`.
+
+### 21. Loops to unroll
+
+LLVM leaves a small loop as it is unless it finds a reason of its own. `where` with `map` is one which would gain.
 
 ## Looked at and left
 

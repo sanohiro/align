@@ -17043,9 +17043,12 @@ fn lower_array_collect(
     let Some(prepared_stages) = prepare_pipeline_stages(b, stages) else {
         return (Operand::Const(Const::Unit), Vec::new());
     };
-    let last = if let CollectKind::Map { func, .. } = &kind { Some(*func) } else { None };
-    let straight = !matches!(kind, CollectKind::Scan { .. })
-        && computed::is_straight(&b.ctx.unobserved_callables, stages, last, false);
+    let last = if let CollectKind::Map { func, .. } | CollectKind::Scan { func, .. } = &kind { Some(*func) } else { None };
+    let appends = !matches!(kind, CollectKind::AdditiveScanSum { .. })
+        && computed::appends(&b.ctx.unobserved_callables, &b.structs, source.ty, stages, last, elem);
+    let straight = appends
+        || !matches!(kind, CollectKind::Scan { .. })
+            && computed::is_straight(&b.ctx.unobserved_callables, stages, last, false);
     let kind = match kind {
         CollectKind::Collect => PreparedCollectKind::Collect,
         CollectKind::AdditiveScanSum { init } => {
@@ -17238,6 +17241,17 @@ fn lower_array_collect(
         None
     };
 
+    // Whether the element is left. `None` if a branch has asked, or if there is no `where`.
+    let mut kept: Option<Operand> = None;
+    let mut reject = |b: &mut Builder, pred: Operand| {
+        if appends {
+            kept = Some(accumulate_mask(b, kept.take(), pred));
+        } else {
+            let keep = b.new_block();
+            b.terminate(Term::Branch(pred, keep, cont));
+            b.cur = keep;
+        }
+    };
     for (stage_idx, stage) in stages.iter().enumerate() {
         match &stage.kind {
             hir::StageKind::Project { field } => {
@@ -17315,9 +17329,7 @@ fn lower_array_collect(
                         call_args,
                     ),
                 ));
-                let keep = b.new_block();
-                b.terminate(Term::Branch(Operand::Value(pred), keep, cont));
-                b.cur = keep;
+                reject(b, Operand::Value(pred));
             }
             hir::StageKind::WhereStrContains { .. } => {
                 // Hoisted repeated-needle predicate (doc-13 §6.6): keep the element iff
@@ -17330,17 +17342,13 @@ fn lower_array_collect(
                     .as_ref()
                     .expect("a WhereStrContains stage has a lowered needle");
                 let pred = lower_where_str_contains_pred(b, nl, elem_op);
-                let keep = b.new_block();
-                b.terminate(Term::Branch(Operand::Value(pred), keep, cont));
-                b.cur = keep;
+                reject(b, Operand::Value(pred));
             }
             hir::StageKind::WhereField { field } => {
                 let pred =
                     lower_current_pipeline_field(b, &cur, *field, Ty::Bool)
                     .unwrap_or_else(|| lower_field_access(b, struct_view, &slice_val, slot, &index, *field, Ty::Bool));
-                let keep = b.new_block();
-                b.terminate(Term::Branch(Operand::Value(pred), keep, cont));
-                b.cur = keep;
+                reject(b, Operand::Value(pred));
             }
         }
     }
@@ -17381,7 +17389,15 @@ fn lower_array_collect(
                 let mut args = vec![Operand::Value(prev), cur];
                 args.extend(captures.iter().cloned());
                 let folded = emit_named_call(b, func.clone(), args, elem);
-                b.push(Stmt::Store(acc_slot, folded.clone()));
+                let next = match &kept {
+                    Some(cond) => {
+                        let next = b.fresh_value(elem);
+                        b.push(Stmt::Let(next, Rvalue::Select { cond: cond.clone(), a: folded.clone(), b: Operand::Value(prev) }));
+                        Operand::Value(next)
+                    }
+                    None => folded.clone(),
+                };
+                b.push(Stmt::Store(acc_slot, next));
                 folded
             }
             _ => cur,
@@ -17393,12 +17409,7 @@ fn lower_array_collect(
             Operand::Value(out_idx),
             value,
         ));
-        let next = b.fresh_value(i64_ty());
-        b.push(Stmt::Let(
-            next,
-            Rvalue::Bin(BinOp::Add, Operand::Value(out_idx), index_const(1)),
-        ));
-        b.push(Stmt::Store(acc, Operand::Value(next)));
+        move_end(b, acc, Operand::Value(out_idx), kept);
     }
     b.terminate(Term::Goto(cont));
 
@@ -17444,6 +17455,21 @@ fn lower_array_collect(
         return (Operand::Value(sum), lowered_terminal_captures);
     }
     (Operand::Value(arr), lowered_terminal_captures)
+}
+
+/// The end `at` of what a loop has written moves by one, or stays if the last element is not `kept`. The next one is
+/// written over it then.
+fn move_end(b: &mut Builder, end: Slot, at: Operand, kept: Option<Operand>) {
+    let next = sort_int(b, BinOp::Add, at.clone(), index_const(1));
+    let next = match kept {
+        Some(cond) => {
+            let value = b.fresh_value(i64_ty());
+            b.push(Stmt::Let(value, Rvalue::Select { cond, a: next, b: at }));
+            Operand::Value(value)
+        }
+        None => next,
+    };
+    b.push(Stmt::Store(end, next));
 }
 
 /// Abort unless `have == want` — the cold-edge guard `map_into` emits so `dst.len() == source.len()`
@@ -18621,6 +18647,8 @@ fn lower_array_partition(
         }
     }
 
+    // Every element is written into both then.
+    let splits = computed::splits(&b.ctx.unobserved_callables, &b.structs, stages, pred_func, elem);
     // Two output buffers, each an upper-bound `bound` elements (a split never grows the count).
     let alloc_buf = |b: &mut Builder| {
         let p = b.fresh_value(Ty::Box(scalar_of(elem)));
@@ -18694,6 +18722,17 @@ fn lower_array_partition(
         None
     };
 
+    // Whether the element is left. `None` if a branch has asked, or if there is no `where`.
+    let mut kept: Option<Operand> = None;
+    let mut reject = |b: &mut Builder, pred: Operand| {
+        if splits {
+            kept = Some(accumulate_mask(b, kept.take(), pred));
+        } else {
+            let keep = b.new_block();
+            b.terminate(Term::Branch(pred, keep, cont));
+            b.cur = keep;
+        }
+    };
     for (stage_idx, stage) in stages.iter().enumerate() {
         match &stage.kind {
             hir::StageKind::Project { field } => {
@@ -18732,7 +18771,7 @@ fn lower_array_partition(
                 let call_args = stage_call_args(arg, &prepared_stages[stage_idx].captures);
                 cur = Some(emit_named_call(
                     b,
-                    ProgramCall::from_validated(func),
+                    computed::callable(b, func, splits),
                     call_args,
                     stage.out_ty,
                 ));
@@ -18762,13 +18801,11 @@ fn lower_array_partition(
                 b.push(Stmt::Let(
                     pred,
                     Rvalue::Call(
-                        DirectCall::Program(ProgramCall::from_validated(func)),
+                        DirectCall::Program(computed::callable(b, func, splits)),
                         call_args,
                     ),
                 ));
-                let keep = b.new_block();
-                b.terminate(Term::Branch(Operand::Value(pred), keep, cont));
-                b.cur = keep;
+                reject(b, Operand::Value(pred));
             }
             hir::StageKind::WhereStrContains { .. } => {
                 // Hoisted repeated-needle predicate (doc-13 §6.6): keep the element iff
@@ -18781,17 +18818,13 @@ fn lower_array_partition(
                     .as_ref()
                     .expect("a WhereStrContains stage has a lowered needle");
                 let pred = lower_where_str_contains_pred(b, nl, elem_op);
-                let keep = b.new_block();
-                b.terminate(Term::Branch(Operand::Value(pred), keep, cont));
-                b.cur = keep;
+                reject(b, Operand::Value(pred));
             }
             hir::StageKind::WhereField { field } => {
                 let pred =
                     lower_current_pipeline_field(b, &cur, *field, Ty::Bool)
                     .unwrap_or_else(|| lower_field_access(b, struct_view, &slice_val, slot, &index, *field, Ty::Bool));
-                let keep = b.new_block();
-                b.terminate(Term::Branch(Operand::Value(pred), keep, cont));
-                b.cur = keep;
+                reject(b, Operand::Value(pred));
             }
         }
     }
@@ -18803,34 +18836,34 @@ fn lower_array_partition(
     b.push(Stmt::Let(
         pred,
         Rvalue::Call(
-            DirectCall::Program(ProgramCall::from_validated(pred_func)),
+            DirectCall::Program(computed::callable(b, pred_func, splits)),
             pred_args,
         ),
     ));
-    let to_a = b.new_block();
-    let to_b = b.new_block();
-    b.terminate(Term::Branch(Operand::Value(pred), to_a, to_b));
-
-    let append = |b: &mut Builder, buf: ValueId, acc: Slot| {
-        let oi = b.fresh_value(i64_ty());
-        b.push(Stmt::Let(oi, Rvalue::Load(acc)));
-        b.push(Stmt::PtrStore(
-            Operand::Value(buf),
-            Operand::Value(oi),
-            cur.clone(),
-        ));
-        let n = b.fresh_value(i64_ty());
-        b.push(Stmt::Let(
-            n,
-            Rvalue::Bin(BinOp::Add, Operand::Value(oi), index_const(1)),
-        ));
-        b.push(Stmt::Store(acc, Operand::Value(n)));
-        b.terminate(Term::Goto(cont));
+    let append = |b: &mut Builder, buf: ValueId, acc: Slot, kept: Option<Operand>| {
+        let end = sort_load(b, acc);
+        b.push(Stmt::PtrStore(Operand::Value(buf), end.clone(), cur.clone()));
+        move_end(b, acc, end, kept);
     };
-    b.cur = to_a;
-    append(b, out_a, acc_a);
-    b.cur = to_b;
-    append(b, out_b, acc_b);
+    if splits {
+        let first = Operand::Value(pred);
+        let other = b.fresh_value(Ty::Bool);
+        b.push(Stmt::Let(other, Rvalue::Un(UnOp::Not, first.clone())));
+        for (buf, acc, side) in [(out_a, acc_a, first), (out_b, acc_b, Operand::Value(other))] {
+            let kept = accumulate_mask(b, kept.clone(), side);
+            append(b, buf, acc, Some(kept));
+        }
+        b.terminate(Term::Goto(cont));
+    } else {
+        let to_a = b.new_block();
+        let to_b = b.new_block();
+        b.terminate(Term::Branch(Operand::Value(pred), to_a, to_b));
+        for (block, buf, acc) in [(to_a, out_a, acc_a), (to_b, out_b, acc_b)] {
+            b.cur = block;
+            append(b, buf, acc, None);
+            b.terminate(Term::Goto(cont));
+        }
+    }
 
     // cont: i += 1; loop.
     b.cur = cont;

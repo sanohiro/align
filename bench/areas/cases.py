@@ -67,6 +67,7 @@ C_HEAD = r'''
 #include <string.h>
 typedef struct { const char *data; int64_t len; } str;
 typedef struct { double x, y; int32_t id; bool active; } P; // Align puts the widest field first
+static inline int64_t mix(int64_t x) { return (int64_t)((uint64_t)(x ^ (x >> 17)) * 6364136223846793005u + 1442695040888963407u); }
 '''
 RUST_HEAD = '''
 use std::collections::HashMap;
@@ -201,8 +202,13 @@ END = 'int64_t r = a[xs_n - 1]; free(a); return r;'
 case(TO, 'map', 'xs:$T k=3:$T', '{ a := xs.map(fn x { x * k + 1$D }).to_array()\n  return a[a.len() - 1] as i64 }', f'$CT *a = malloc(xs_n * sizeof *a); {LOOP} a[i] = xs[i] * k + 1; {END}', types='u8 i32 i64 f64')
 case(TO, 'where', 'xs:$T k=7:$T', '{ a := xs.where(fn x { x > k }).to_array()\n  return a.len() + (a[a.len() - 1] as i64) }', f'$CT *a = malloc(xs_n * sizeof *a); int64_t c = 0; {LOOP} if (xs[i] > k) a[c++] = xs[i]; int64_t r = c + (int64_t)a[c - 1]; free(a); return r;', 'let a: Vec<$T> = xs.iter().copied().filter(|x| *x > k).collect(); a.len() as i64 + a[a.len() - 1] as i64', types='u8 i32 i64 f64')
 case(TO, 'where_map', 'xs:i64 k=7:i64', '{ a := xs.where(fn x { x > k }).map(fn x { x * 2 }).to_array()\n  return a.len() + a[a.len() - 1] }', f'int64_t *a = malloc(xs_n * 8), c = 0; {LOOP} if (xs[i] > k) a[c++] = xs[i] * 2; int64_t r = c + a[c - 1]; free(a); return r;')
+# Every call sees other numbers, since a processor learns the way through a few thousand branches.
+case(TO, 'fresh_where', 'xs:$T k=fresh:i64', '{ a := xs.where(fn x { (mix((x as i64) ^ k) & 1023) < 512 }).to_array()\n  return a.len() }', f'$CT *a = malloc(xs_n * sizeof *a); int64_t c = 0; {LOOP} if ((mix((int64_t)xs[i] ^ k) & 1023) < 512) a[c++] = xs[i]; __asm__ volatile("" :: "r"(a) : "memory"); free(a); return c;', 'let a: Vec<$T> = xs.iter().copied().filter(|x| mix(*x as i64 ^ k) & 1023 < 512).collect(); a.len() as i64', types='i32 i64')
+case(TO, 'fresh_where_few', 'xs:i64 k=fresh:i64', '{ a := xs.where(fn x { (mix(x ^ k) & 1023) < 20 }).to_array()\n  return a.len() }', f'int64_t *a = malloc(xs_n * 8), c = 0; {LOOP} if ((mix(xs[i] ^ k) & 1023) < 20) a[c++] = xs[i]; __asm__ volatile("" :: "r"(a) : "memory"); free(a); return c;', 'let a: Vec<i64> = xs.iter().copied().filter(|x| mix(*x ^ k) & 1023 < 20).collect(); a.len() as i64')
+case(TO, 'fresh_where_map', 'xs:i64 k=fresh:i64', '{ a := xs.where(fn x { (mix(x ^ k) & 1023) < 512 }).map(fn x { x * 3 + 1 }).to_array()\n  return a.len() }', f'int64_t *a = malloc(xs_n * 8), c = 0; {LOOP} if ((mix(xs[i] ^ k) & 1023) < 512) a[c++] = xs[i] * 3 + 1; __asm__ volatile("" :: "r"(a) : "memory"); free(a); return c;', 'let a: Vec<i64> = xs.iter().copied().filter(|x| mix(*x ^ k) & 1023 < 512).map(|x| x * 3 + 1).collect(); a.len() as i64')
 case(TO, 'scan', 'xs:$T', '{ a := xs.scan(0$D, fn a, x { a + x }).to_array()\n  return a[a.len() - 1] as i64 }'.replace('.to_array()', ''), f'$CT *a = malloc(xs_n * sizeof *a), s = 0; {LOOP} a[i] = s += xs[i]; {END}', types='i64 f64')
 case(TO, 'partition', 'xs:i64', '{ (a, b) := xs.partition(positive)\n  return a.len() * 3 + b.len() + a[0] }', f'int64_t *a = malloc(xs_n * 8), *b = malloc(xs_n * 8), c = 0, d = 0; {LOOP} if (xs[i] > 0) a[c++] = xs[i]; else b[d++] = xs[i]; int64_t r = c * 3 + d + a[0]; free(a), free(b); return r;')
+case(TO, 'fresh_partition', 'xs:i64 k=fresh:i64', '{ (a, b) := xs.partition(fn x { (mix(x ^ k) & 1023) < 512 })\n  return a.len() * 3 + b.len() }', f'int64_t *a = malloc(xs_n * 8), *b = malloc(xs_n * 8), c = 0, d = 0; {LOOP} if ((mix(xs[i] ^ k) & 1023) < 512) a[c++] = xs[i]; else b[d++] = xs[i]; __asm__ volatile("" :: "r"(a), "r"(b) : "memory"); free(a), free(b); return c * 3 + d;', 'let (a, b): (Vec<i64>, Vec<i64>) = xs.iter().copied().partition(|x| mix(*x ^ k) & 1023 < 512); (a.len() * 3 + b.len()) as i64')
 case(TO, 'records', 'xs:i64', '{ a := xs.map(fn x { Pair { a: x, b: x * 2 } }).to_array()\n  return a[a.len() - 1].b }', f'struct pair {{ int64_t a, b; }} *a = malloc(xs_n * 16); {LOOP} a[i] = (struct pair){{xs[i], xs[i] * 2}}; int64_t r = a[xs_n - 1].b; free(a); return r;')
 
 SORT = 'sort'
@@ -233,6 +239,7 @@ case(ROWS, 'where_field', 'rows:P', '= rows.where(fn p { p.active }).map(fn p { 
 case(ROWS, 'where_ranges', 'rows:P', '= rows.where(fn p { (p.id > 100 && p.id < 200) || (p.id > 500 && p.id < 600) || (p.id > 900 && p.id < 950) }).count()', f'int64_t c = 0; {EACH} {{ int32_t id = rows[i].id; if ((id > 100 && id < 200) || (id > 500 && id < 600) || (id > 900 && id < 950)) c++; }} return c;')
 case(ROWS, 'lambda', 'rows:P k=2.5:f64', '= rows.where(fn p { p.active }).map(fn p { p.x * p.y + k }).sum()', f'double s = 0; {EACH} if (rows[i].active) s += rows[i].x * rows[i].y + k; return s;', ret='f64')
 case(ROWS, 'where_to_array', 'rows:P', '{ a := rows.where(fn p { p.active }).to_array()\n  return a.len() + (a[a.len() - 1].id as i64) }', f'P *a = malloc(rows_n * sizeof *a); int64_t c = 0; {EACH} if (rows[i].active) a[c++] = rows[i]; int64_t r = c + a[c - 1].id; free(a); return r;', 'let a: Vec<P> = rows.iter().copied().filter(|p| p.active).collect(); a.len() as i64 + a[a.len() - 1].id as i64')
+case(ROWS, 'fresh_where', 'rows:P k=fresh:i64', '{ a := rows.where(fn p { (mix((p.id as i64) ^ k) & 1023) < 512 }).to_array()\n  return a.len() }', f'P *a = malloc(rows_n * sizeof *a); int64_t c = 0; {EACH} if ((mix(rows[i].id ^ k) & 1023) < 512) a[c++] = rows[i]; __asm__ volatile("" :: "r"(a) : "memory"); free(a); return c;', 'let a: Vec<P> = rows.iter().copied().filter(|p| mix(p.id as i64 ^ k) & 1023 < 512).collect(); a.len() as i64')
 COLS = 'soa'
 C_COLS = 'const char *base = (const char *)cols; const int32_t *id = (const int32_t *)(base + (cols_n + 3) / 4 * 4); const double *x = (const double *)(base + ((const char *)(id + cols_n) - base + 7) / 8 * 8), *y = x + cols_n; (void)x, (void)y, (void)id;'
 OVER = 'for (int64_t i = 0; i < cols_n; i++)'
