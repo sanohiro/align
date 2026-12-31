@@ -4247,10 +4247,11 @@ fn lower_prepared_module<'c>(
         let params: Vec<BasicMetadataTypeEnum> = semantic_params
             .iter()
             .zip(&function.param_modes)
-            .flat_map(|(&ty, &mode)| {
-                abi_param_types(
+            .map(|(&ty, &mode)| {
+                // C passes a view as one structure, and has rules of its own where that does not fit
+                // into the registers which are left. Two scalars would break it in half there.
+                abi_param_type(
                     ctx,
-                    ty,
                     map(ty),
                     mode,
                     align_sema::needs_drop_flag(
@@ -4272,22 +4273,21 @@ fn lower_prepared_module<'c>(
         mark_nounwind(ctx, wrapper);
         mark_dynamic_cleanup(ctx, wrapper, function.return_cleanup);
         mark_program_transport(ctx, wrapper);
+        let ordinals: Vec<u32> = (0..=wrapper.count_params()).collect();
         mark_borrow_param_contracts_at(
             ctx,
             wrapper,
-            &semantic_params,
+            &ordinals,
             &function.param_modes,
             &function.return_borrow,
-            0,
         );
-        mark_length_params(ctx, wrapper, &semantic_params, &function.param_modes, program, 0);
         let entry = ctx.append_basic_block(wrapper, "entry");
         let builder = ctx.create_builder();
         builder.position_at_end(entry);
         let forwarded = forward_parameters(
             &builder,
             wrapper,
-            0,
+            &ordinals,
             &semantic_params,
             &function.param_modes,
             program.drop_state_effects.get(&function.name).map_or(&[], Vec::as_slice),
@@ -4491,10 +4491,9 @@ fn lower_prepared_module<'c>(
         mark_borrow_param_contracts_at(
             ctx,
             thunk,
-            &declaration.signature.params,
+            &physical_params(&declaration.signature.params, &declaration.signature.modes, 1),
             &declaration.signature.modes,
             &declaration.signature.borrow,
-            1,
         );
         mark_length_params(
             ctx,
@@ -4511,7 +4510,7 @@ fn lower_prepared_module<'c>(
         let fwd = forward_parameters(
             &tb,
             thunk,
-            1,
+            &physical_params(&declaration.signature.params, &declaration.signature.modes, 1),
             &declaration.signature.params,
             &declaration.signature.modes,
             &declaration.signature.drop_state_effects,
@@ -4654,10 +4653,9 @@ fn lower_prepared_module<'c>(
         mark_borrow_param_contracts_at(
             ctx,
             thunk,
-            explicit_params,
+            &physical_params(explicit_params, explicit_modes, 1),
             explicit_modes,
             &explicit_signature.borrow,
-            1,
         );
         mark_length_params(ctx, thunk, explicit_params, explicit_modes, program, 1);
         mark_private_helper(thunk);
@@ -4674,7 +4672,7 @@ fn lower_prepared_module<'c>(
         let mut call_args = forward_parameters(
             &tb,
             thunk,
-            1,
+            &physical_params(explicit_params, explicit_modes, 1),
             explicit_params,
             explicit_modes,
             &declaration.signature.drop_state_effects,
@@ -8899,10 +8897,26 @@ fn mark_program_transport(ctx: &Context, function: FunctionValue<'_>) {
 /// Whether a program function takes this parameter as two: the pointer, then the length.
 ///
 /// LLVM has no attribute for one field of an aggregate, so a view passed as `{ptr, i64}` cannot
-/// say that its length is a length. Both forms use the same registers.
+/// say that its length is a length. The wrapper of an exported function takes the aggregate, since
+/// the two differ for C where only one register is left.
 fn passes_in_parts(ty: Ty, mode: align_ast::ParamMode) -> bool {
     matches!(mode, align_ast::ParamMode::ByValue | align_ast::ParamMode::Out)
         && view_len_field_is_a_length(ty)
+}
+
+/// The LLVM parameter for a whole Align parameter, whose value has the type `value`.
+fn abi_param_type<'c>(
+    ctx: &'c Context,
+    value: BasicTypeEnum<'c>,
+    mode: align_ast::ParamMode,
+    move_pointee: bool,
+) -> BasicMetadataTypeEnum<'c> {
+    let ptr = ctx.ptr_type(AddressSpace::default());
+    match mode {
+        align_ast::ParamMode::BorrowMut if move_pointee => ctx.struct_type(&[ptr.into(), ptr.into()], false).into(),
+        align_ast::ParamMode::Borrow | align_ast::ParamMode::BorrowMut => ptr.into(),
+        align_ast::ParamMode::ByValue | align_ast::ParamMode::Out => value.into(),
+    }
 }
 
 /// The LLVM parameters of one Align parameter of type `ty`, whose value has the type `value`.
@@ -8913,17 +8927,10 @@ fn abi_param_types<'c>(
     mode: align_ast::ParamMode,
     move_pointee: bool,
 ) -> impl Iterator<Item = BasicMetadataTypeEnum<'c>> {
-    let ptr = ctx.ptr_type(AddressSpace::default());
-    let (first, second) = match mode {
-        align_ast::ParamMode::Borrow => (ptr.into(), None),
-        align_ast::ParamMode::BorrowMut if move_pointee => {
-            (ctx.struct_type(&[ptr.into(), ptr.into()], false).into(), None)
-        }
-        align_ast::ParamMode::BorrowMut => (ptr.into(), None),
-        align_ast::ParamMode::ByValue | align_ast::ParamMode::Out if passes_in_parts(ty, mode) => {
-            (ptr.into(), Some(ctx.i64_type().into()))
-        }
-        align_ast::ParamMode::ByValue | align_ast::ParamMode::Out => (value.into(), None),
+    let (first, second) = if passes_in_parts(ty, mode) {
+        (ctx.ptr_type(AddressSpace::default()).into(), Some(ctx.i64_type().into()))
+    } else {
+        (abi_param_type(ctx, value, mode, move_pointee), None)
     };
     std::iter::once(first).chain(second)
 }
@@ -8965,36 +8972,41 @@ fn push_argument<'c>(
     Ok(())
 }
 
-/// Forward the parameters of an adapter, which start at `offset`, to a function with the same
-/// Align parameters. The function takes the bare pointer of a `borrow mut` parameter whose drop
+/// Forward the parameters of an adapter to a function with the same Align parameters. `starts` has
+/// the first LLVM parameter of each in the adapter and the number of all. The function takes the bare pointer of a `borrow mut` parameter whose drop
 /// state it does not change.
 fn forward_parameters<'c>(
     builder: &Builder<'c>,
     adapter: FunctionValue<'c>,
-    offset: u32,
+    starts: &[u32],
     params: &[Ty],
     modes: &[align_ast::ParamMode],
     effects: &[hir::DropStateEffect],
 ) -> Result<Vec<BasicMetadataValueEnum<'c>>, CodegenError> {
-    let starts = physical_params(params, modes, offset);
-    if starts.last() != Some(&adapter.count_params()) {
+    if starts.last() != Some(&adapter.count_params()) || starts.len() != params.len() + 1 || modes.len() != params.len() {
         return Err(CodegenError::Lowering("an adapter does not have the parameters which it forwards".into()));
     }
     let mut arguments = Vec::with_capacity(adapter.count_params() as usize);
     for (index, range) in starts.windows(2).enumerate() {
-        let bare = modes.get(index) == Some(&align_ast::ParamMode::BorrowMut)
+        let bare = modes[index] == align_ast::ParamMode::BorrowMut
             && effects.get(index) == Some(&hir::DropStateEffect::Invariant);
         for ordinal in range[0]..range[1] {
             let parameter = adapter.get_nth_param(ordinal).ok_or_else(|| {
                 CodegenError::Lowering(format!("parameter {ordinal} of an adapter is missing"))
             })?;
-            arguments.push(match parameter {
-                BasicValueEnum::StructValue(pair) if bare => builder
-                    .build_extract_value(pair, 0, "adapter.borrow.ptr")
-                    .map_err(|error| CodegenError::Lowering(error.to_string()))?
-                    .into(),
-                parameter => parameter.into(),
-            });
+            match parameter {
+                BasicValueEnum::StructValue(pair) if bare => arguments.push(
+                    builder
+                        .build_extract_value(pair, 0, "adapter.borrow.ptr")
+                        .map_err(|error| CodegenError::Lowering(error.to_string()))?
+                        .into(),
+                ),
+                // Only the wrapper of an export has a view as one value.
+                BasicValueEnum::StructValue(_) => {
+                    push_argument(builder, &mut arguments, params[index], modes[index], parameter)?;
+                }
+                parameter => arguments.push(parameter.into()),
+            }
         }
     }
     Ok(arguments)
@@ -9232,7 +9244,7 @@ fn declare_fn<'c>(
         .iter()
         .map(|slot| f.slots.get(*slot as usize).copied().unwrap_or(Ty::Unit))
         .collect();
-    mark_borrow_param_contracts_at(ctx, fv, &param_tys, &f.param_modes, &f.return_borrow, 0);
+    mark_borrow_param_contracts_at(ctx, fv, &physical_params(&param_tys, &f.param_modes, 0), &f.param_modes, &f.return_borrow);
     mark_length_params(ctx, fv, &param_tys, &f.param_modes, program, 0);
     let direct_main = !test_mode
         && f.name.as_str() == "main"
@@ -9347,7 +9359,7 @@ fn declare_imported_fn<'c>(
     mark_nounwind(ctx, fv);
     mark_dynamic_cleanup(ctx, fv, imp.return_cleanup);
     mark_program_transport(ctx, fv);
-    mark_borrow_param_contracts_at(ctx, fv, &imp.params, &imp.param_modes, &imp.return_borrow, 0);
+    mark_borrow_param_contracts_at(ctx, fv, &physical_params(&imp.params, &imp.param_modes, 0), &imp.param_modes, &imp.return_borrow);
     mark_length_params(ctx, fv, &imp.params, &imp.param_modes, program, 0);
     // An imported declaration has no body, so it never carries `noalias` (plan 69 I3); the
     // structural header facts are unaffected by that.
@@ -9410,12 +9422,10 @@ fn range_attribute(ctx: &Context, end: u64) -> inkwell::attributes::Attribute {
 fn mark_borrow_param_contracts_at(
     ctx: &Context,
     function: FunctionValue<'_>,
-    params: &[Ty],
+    starts: &[u32],
     modes: &[align_ast::ParamMode],
     return_borrow: &hir::ReturnBorrowSummary,
-    offset: u32,
 ) {
-    let starts = physical_params(params, modes, offset);
     for (index, mode) in modes.iter().copied().enumerate() {
         if mode != align_ast::ParamMode::Borrow {
             continue;
@@ -23719,9 +23729,16 @@ impl<'c, 'a> FnGen<'c, 'a> {
             .map_err(|e| self.err(e))?.into_struct_value();
         let result = match action {
             WindowAction::Inspect => {
-                let sig = int_ty.fn_type(&[ptr_ty.into(), descriptor.into(), int_ty.into()], false);
+                let params = [Ty::Slice(Scalar::Int(IntTy { bits: 8, signed: false })), Ty::Int(IntTy { bits: 64, signed: true })];
+                let modes = [align_ast::ParamMode::ByValue; 2];
+                let types: Vec<_> = std::iter::once(ptr_ty.into()).chain(self.indirect_param_types(&params, &modes)).collect();
+                let sig = int_ty.fn_type(&types, false);
+                let mut arguments = vec![env.into()];
+                for (value, (&ty, &mode)) in [view.into(), generation].into_iter().zip(params.iter().zip(&modes)) {
+                    push_argument(self.builder, &mut arguments, ty, mode, value)?;
+                }
                 let call = return_transport::build_indirect_call(
-                    self.ctx, self.builder, sig, code, &[env.into(), view.into(), generation.into()],
+                    self.ctx, self.builder, sig, code, &arguments,
                     "shm.inspect", false,
                 ).map_err(|e| self.err(e))?;
                 call.try_as_basic_value().basic().ok_or_else(|| self.err("missing inspection result"))?
@@ -27382,10 +27399,6 @@ impl<'c, 'a> FnGen<'c, 'a> {
         Ok(ptr)
     }
 
-    /// Materialize a by-value read only at a consumer that explicitly requires an aggregate. A
-    /// borrowed match payload itself never uses this helper; tag tests, length/pointer reads, and
-    /// explicit string cloning use the projection pointer directly or load the selected leaf at
-    /// this seam.
     /// The value of each Align parameter of this function.
     fn join_parameters(&self) -> Result<Vec<BasicValueEnum<'c>>, CodegenError> {
         let mut ordinal = 0;
@@ -27474,6 +27487,10 @@ impl<'c, 'a> FnGen<'c, 'a> {
         Ok(())
     }
 
+    /// Materialize a by-value read only at a consumer that explicitly requires an aggregate. A
+    /// borrowed match payload itself never uses this helper; tag tests, length/pointer reads, and
+    /// explicit string cloning use the projection pointer directly or load the selected leaf at
+    /// this seam.
     fn operand_for_mode(
         &self,
         op: &Operand,
@@ -30046,8 +30063,9 @@ fn main() -> i32 = 0
             let found = head(&ir, "define ", &encoded(name));
             assert!(found.contains(&wanted), "{name}: want {wanted}, found {found}");
         }
+        // C passes one structure, so an exported function takes one.
         let exported = head(&ir, "define ", "text");
-        assert!(exported.contains(&format!("({VIEW})")), "{exported}");
+        assert!(exported.contains("({ ptr, i64 })"), "{exported}");
         let thunk = ir.lines().find(|line| line.starts_with("define ") && line.contains("align_gen$fnval$"));
         let thunk = thunk.unwrap_or_else(|| panic!("the thunk of `text` is missing:\n{ir}"));
         assert!(thunk.contains("(ptr %0, ptr %1, i64 range(i64 0, 4611686018427387904) %2)"), "{thunk}");
@@ -31119,13 +31137,12 @@ fn main() -> i32 = 0
         mark_borrow_param_contracts_at(
             &ctx,
             thunk,
-            &[Ty::Str],
+            &[1, 2],
             &[align_ast::ParamMode::Borrow],
             &hir::ReturnBorrowSummary::Roots {
                 params: vec![0],
                 captures: vec![],
             },
-            1,
         );
         assert!(has(thunk, 1, readonly));
         assert!(
@@ -31320,7 +31337,7 @@ fn main() -> i32 = 0
             "a surviving bounds-fail edge must not erase the caller's memory summary:\n{out}",
         );
         assert!(
-            attrs.contains("memory(argmem: read, inaccessiblemem: readwrite"),
+            attrs.contains("memory(read, inaccessiblemem: readwrite"),
             "the successful load path must remain visible in the caller summary:\n{attrs}",
         );
     }

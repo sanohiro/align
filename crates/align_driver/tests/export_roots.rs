@@ -150,6 +150,8 @@ fn c_harness_calls_conservative_borrow_mut_exports() {
     let source = "\
 pub fn inspect(prefix: i64, borrow mut value: string, suffix: i64) -> i64 = prefix + value.len() + suffix
 pub fn replace(tag: i64, borrow mut value: string) { if tag == 7 { value = \"abc\".clone() } }
+pub fn seven(a: str, b: str, c: str, n: i64, d: str) -> i64 = a.len() * 1000 + b.len() * 100 + c.len() * 10 + n * 10000 + d.len()
+pub fn five(a: slice<i64>, b: str, n: i64, d: slice<i64>) -> i64 = a.sum() * 100 + b.len() * 10 + n * 1000 + d.sum()
 ";
     let mut sources = SourceMap::new();
     let checked = check(&mut sources, "drop-state-export", source);
@@ -188,7 +190,7 @@ pub fn replace(tag: i64, borrow mut value: string) { if tag == 7 { value = \"abc
         &align_object,
         BuildTarget::Baseline,
         Profile::Release,
-        &["inspect".to_owned(), "replace".to_owned()],
+        &["inspect", "replace", "seven", "five"].map(str::to_owned),
         false,
     )
     .expect("emit exported Align object");
@@ -203,7 +205,15 @@ typedef struct { AlignString *value; bool *cleanup; } AlignBorrowMutString;
 extern int64_t inspect(int64_t prefix, AlignBorrowMutString value, int64_t suffix);
 extern void replace(int64_t tag, AlignBorrowMutString value);
 extern void align_rt_free(void *ptr);
+/* The last view meets one free register, on ARM64 behind seven words and on x86-64 behind five. */
+typedef struct { const void *ptr; int64_t len; } AlignView;
+extern int64_t seven(AlignView a, AlignView b, AlignView c, int64_t n, AlignView d);
+extern int64_t five(AlignView a, AlignView b, int64_t n, AlignView d);
 int main(void) {
+    int64_t numbers[] = { 1, 2, 3 };
+    AlignView one = { "a", 1 }, two = { "bb", 2 }, three = { "ccc", 3 }, sum = { numbers, 3 };
+    if (seven(one, two, three, 5, three) != 51233) return 5;
+    if (five(sum, two, 5, sum) != 5626) return 6;
     AlignString value = { NULL, 0 };
     bool cleanup = false;
     AlignBorrowMutString borrow = { &value, &cleanup };

@@ -29,16 +29,16 @@ on the lengths of `buffer`, and on parameters.
 | Memory of the program: literals, `array`, `string`, `buffer`, builders, arenas, decoders, mapped files, shared memory | It is mapped |
 | A part of a view, `as_bytes`, `as_slice` | It is not longer than the memory below it |
 | `resource.view_from_raw`, `resource.view_mut_from_raw` | They refuse a longer one with `None`, before they read the memory. They refused only those above `2^63` divided by the alignment |
-| A caller outside of Align, of a function of `--export` | It passes a view, which is the address and number of elements which exist |
+| A caller outside of Align, of a function of `--export` | It passes a view, which is the address and number of elements which exist. The wrapper passes it on |
 
 Elements without a size, as an empty record, have no memory which counts them. Their views keep `[0, 2^63)`, and so does the length
 of an `array_builder`, whose instruction does not name the element. The second field of `json.doc`, of a scanner and of
 the columns of a codec is no length and has no range, as [before](69-loop-facts-plan.md#22-the-ir-facts-named).
 
 **A view by value is two parameters**, the pointer and the length, and the length has the attribute `range`. That holds
-for by-value and `out` parameters of functions, lambdas, imports, exports and the adapters of function values. The entry
-block joins the two. The registers are the same as those of `{ptr, i64}` on both architectures, so a caller in C needs no
-change. LLVM also learns that a function which only reads through its views reads only the memory of its arguments.
+for by-value and `out` parameters of functions, lambdas, imports and the adapters of function values. The entry
+block joins the two. The wrapper of an exported function takes `{ptr, i64}` as before and splits it: C has rules of its
+own for a structure which does not fit into the registers which are left. LLVM also learns that a function which only reads through its views reads only the memory of its arguments.
 
 Rust passes a slice [the same way](https://github.com/rust-lang/rust/blob/31fca3adb283cc9dfd56b49cdee9a96eb9c96ffd/compiler/rustc_codegen_llvm/src/abi.rs#L453),
 with `isize::MAX` divided by the size of the element as the bound. That is enough there, because its indices have no sign and `i + 4`
@@ -93,3 +93,18 @@ Linux.
   none. LLVM does not conclude `i + 3 < len` from `i + 4 <= len`. `loop_facts.rs` could, for ends of the form `i + c`.
 - The place of a hot loop decides up to 31 % of its cycles. An alignment of loops is a candidate.
 - A view inside of a record, an `Option` or a result has no range until it is loaded from memory.
+- On ARM64 an exported function does not agree with C if an integer comes behind a view which no longer fits into the
+  registers, as `(str, str, str, i64, str, i64)`. C then leaves the last register empty, LLVM fills it. That was so before
+  this plan. A view as `[2 x i64]` would follow C there.
+
+## Review
+
+An independent reader compared old and new programs in four profiles, called exports from C, and read every place which
+calls a function. Four findings:
+
+| Finding | Fix |
+| --- | --- |
+| An exported function which C calls with a view behind seven words on ARM64, or five on x86-64, got its length from the wrong place: half of the view was in the last register and half on the stack. The text above said that nothing changes for C | The wrapper of an export takes the whole view again. `c_harness_calls_conservative_borrow_mut_exports` calls such functions from C |
+| `shm.region.inspect` called its callback with `{ptr, i64}`, three arguments for four parameters. It worked because the registers are the same | It uses the same parts as every indirect call; the test of the example with shared memory looks at the call |
+| Two documents gave the old form as the reason why a slice has no `noalias` | Corrected |
+| The comment of `operand_for_mode` stood above another function | Moved |

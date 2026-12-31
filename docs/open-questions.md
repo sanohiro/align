@@ -3783,8 +3783,8 @@ the same convention as the external audit: **CONFIRMED** = read against the code
 
 **Perf backlog (non-blocking; recorded so none of it is re-discovered from scratch):**
 - **Top lever: no-alias information never reaches LLVM**, even though the language guarantees it (see
-  "`out` parameters + `noalias`" above). The slice ABI passes `{ptr, i64}` **by value**, so there is
-  no standalone pointer parameter to attach a `noalias` *attribute* to; the workable form is **`!alias.
+  "`out` parameters + `noalias`" above). When this was looked into, the slice ABI passed `{ptr, i64}` **by value**, and there was
+  no standalone pointer parameter to attach a `noalias` *attribute* to (since plan 472 there is one); the workable form is **`!alias.
   scope`/`!noalias` metadata** on the fused loop's element loads/stores. **Investigated 2026-07-02 —
   DEFERRED (see the "`out` parameters + `noalias`" section for the full finding):** the metadata was
   proven to remove the runtime overlap guard on a two-slice-param loop, but **no source construct

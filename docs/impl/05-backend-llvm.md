@@ -499,9 +499,9 @@ loop:
   absorbing a strict producer. It also never emits `nnan`, `ninf`, `nsz`, `arcp`, `afn`, or bundled
   `fast`.
 - **no-alias** (`out`, `03 §6`) → scoped `!alias.scope`/`!noalias` metadata on the `map_into` fused
-  loop's source load and `dst` store (a slice is passed by value as `{ptr,len}`, so its buffer
-  pointer is not a standalone param to carry a `noalias` *attribute* — the scoped metadata is the
-  equivalent per-access form). One fresh domain + `in`/`out` scope pair per loop; gated on the
+  loop's source load and `dst` store. The buffer pointer of a slice is a parameter of its own
+  ([plan 472](472-lengths-of-views.md)), but a `noalias` *attribute* on it would speak of the whole
+  function, and the precondition holds for this loop only. One fresh domain + `in`/`out` scope pair per loop; gated on the
   sema-proven `dst`-disjoint-from-source precondition. Makes explicit to LLVM the basis for
   dependence-free vectorization — verified to drop the loop's runtime overlap guard at `-O2`.
 - aligned load/store when already aligned.
