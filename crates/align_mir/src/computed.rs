@@ -11,6 +11,8 @@ use hir::ExprKind as E;
 const SKIPPED: u32 = 128;
 /// The largest element which is written although it may not be kept, in bytes.
 const WRITTEN: u32 = 64;
+/// The most numbers and pointers in such an element. Each is loaded and stored for itself.
+const PARTS: u32 = 8;
 /// The most columns from which a row is put together although it may not be kept.
 const COLUMNS: usize = 6;
 
@@ -92,19 +94,25 @@ pub(super) fn is_masked(callables: &Callables, stages: &[hir::Stage], terminal: 
 
 /// Whether a loop writes every element behind the kept ones, and only the end asks whether it is one. A branch which
 /// nobody can foresee takes longer than that. Behind the first `where` nobody may tell that a callable was called.
+/// `folds` is for `scan`, where each element waits for the one before, also for a rejected one. With a branch it does not,
+/// so what makes it wait has to be quick: one operation on integers.
 pub(super) fn appends(
     callables: &Callables,
     structs: &[hir::StructDef],
     source: Ty,
     stages: &[hir::Stage],
     terminal: Option<&str>,
+    folds: bool,
     element: Ty,
 ) -> bool {
     let columns = match (source, element) {
         (Ty::Soa(id), Ty::Struct(_)) => structs.get(id as usize).map_or(usize::MAX, |row| row.fields.len()),
         _ => 0,
     };
-    rejects(stages) && columns <= COLUMNS && is_cheap(callables, structs, stages, terminal, element, WRITTEN)
+    rejects(stages)
+        && columns <= COLUMNS
+        && (!folds || terminal.is_some_and(|func| gathers(callables, func)))
+        && is_cheap(callables, structs, stages, terminal, element, 1)
 }
 
 /// The same for `partition`, which writes every element into both arrays.
@@ -115,18 +123,17 @@ pub(super) fn splits(
     predicate: &str,
     element: Ty,
 ) -> bool {
-    is_cheap(callables, structs, stages, Some(predicate), element, WRITTEN / 2)
+    is_cheap(callables, structs, stages, Some(predicate), element, 2)
 }
 
-/// Whether what is behind the first `where` is little work for a rejected element, and the element is not larger than
-/// `most` bytes.
+/// Whether what is behind the first `where` is little work for a rejected element, and so is writing it `times` times.
 fn is_cheap(
     callables: &Callables,
     structs: &[hir::StructDef],
     stages: &[hir::Stage],
     terminal: Option<&str>,
     element: Ty,
-    most: u32,
+    times: u32,
 ) -> bool {
     let work = |func: &str| callables.get(func).filter(|callable| callable.stop <= Stop::Blocks).map(|callable| callable.work);
     let mut behind = stages.iter().skip_while(|stage| !rejects(std::slice::from_ref(stage))).skip(1);
@@ -137,15 +144,18 @@ fn is_cheap(
     });
     let last = if rejects(stages) { terminal.map_or(Some(0), work) } else { Some(0) };
     skipped.zip(last).is_some_and(|(skipped, last)| skipped + last <= SKIPPED)
-        && copied(element, structs).is_some_and(|size| size <= most)
+        && parts(element, structs).is_some_and(|parts| {
+            parts <= PARTS / times && align_sema::ty_abi_layout(element, structs, &[], &[], &[]).0 <= u64::from(WRITTEN / times)
+        })
 }
 
-/// The size of a value which is only copied.
-fn copied(ty: Ty, structs: &[hir::StructDef]) -> Option<u32> {
+/// The numbers and pointers in a value which is only copied.
+fn parts(ty: Ty, structs: &[hir::StructDef]) -> Option<u32> {
     match ty {
-        Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Str => Some(early_exit::bytes(ty)),
-        Ty::Struct(id) => structs.get(id as usize)?.fields.iter().try_fold(0u32, |sum, field| sum.checked_add(copied(field.ty, structs)?)),
-        Ty::Array(element, count) => copied(align_sema::scalar_to_ty(element), structs)?.checked_mul(count),
+        Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char => Some(1),
+        Ty::Str => Some(2),
+        Ty::Struct(id) => structs.get(id as usize)?.fields.iter().try_fold(0u32, |sum, field| sum.checked_add(parts(field.ty, structs)?)),
+        Ty::Array(element, count) => parts(align_sema::scalar_to_ty(element), structs)?.checked_mul(count),
         _ => None,
     }
 }
@@ -159,6 +169,9 @@ pub(super) fn forms(program: &hir::Program, callables: &Callables, per_unit: boo
     if !program.fns.iter().any(|f| has_choice(&f.name)) {
         return Forms::default();
     }
+    let in_ranges = |source, stages: &[hir::Stage]| {
+        align_sema::par_map_parallelizable(source, stages, &program.structs, &program.tuples, &program.enums, &program.tagged_types)
+    };
     let mut calls: align_hash::HashMap<&str, Vec<&str>> = align_hash::HashMap::default();
     let (mut wants_computed, mut wants_branching) = (Vec::new(), Vec::new());
     for f in &program.fns {
@@ -199,9 +212,12 @@ pub(super) fn forms(program: &hir::Program, callables: &Callables, per_unit: boo
                 && (folds.is_some_and(|folds| is_straight(callables, stages, terminal, folds))
                     || match &expr.kind {
                         E::ArrayPartition { func, elem, .. } => splits(callables, &program.structs, stages, func, *elem),
+                        // The loops of several threads have their branches.
+                        E::ArrayParMap { .. } if in_ranges(source.ty, stages) => false,
                         E::ArrayToArray { .. } | E::ArrayParMap { .. } | E::ArrayScan { .. } | E::ArraySort { .. }
                         | E::ArraySortBy { .. } | E::ArraySortCmp { .. } => {
-                            appends(callables, &program.structs, source.ty, stages, terminal, element_ty(expr.ty, expr.ty))
+                            let folds = matches!(expr.kind, E::ArrayScan { .. });
+                            appends(callables, &program.structs, source.ty, stages, terminal, folds, element_ty(expr.ty, expr.ty))
                         }
                         _ => false,
                     });
@@ -320,8 +336,9 @@ mod tests {
     fn a_small_element_is_written_although_it_may_be_rejected() {
         let hir = checked(
             "Small { a: i64, b: str, c: i32, d: [i64; 4] }\nLarge { a: Small, b: i64 }\nOwned { a: i64, b: string }\n\
-             Six { a: i8, b: i8, c: i8, d: i8, e: i8, f: i8 }\nSeven { a: i8, b: i8, c: i8, d: i8, e: i8, f: i8, g: i8 }\n\
+             Six { a: i8, b: i8, c: i8, d: i8, e: i8, f: i8 }\nNine { a: Six, b: i8, c: i8, d: i8 }\nPadded { a: Pad, b: Pad, c: Pad, d: Pad }\nPad { a: i64, b: bool }\nLarger { a: Padded, b: Pad }\nSeven { a: i8, b: i8, c: i8, d: i8, e: i8, f: i8, g: i8 }\n\
              fn keep(x: i64) -> bool = x > 9\nfn little(x: i64) -> i64 = x + 1\nfn much(x: i64) -> i64 = x*x*x*x*x*x\nfn fails(x: i64) -> i64 = 9 / x\n\
+             fn add(a: i64, x: i64) -> i64 = a + x\nfn least(a: i64, x: i64) -> i64 = a.min(x)\nfn add_twice(a: i64, x: i64) -> i64 = a * 2 + x\nfn add_float(a: f64, x: f64) -> f64 = a + x\n\
              fn even(x: i64) -> bool = x % 2 == 0\nfn is_word(x: str) -> bool = x == \"word\"\nfn has_word(x: str) -> bool = x.contains(\"word\")\nfn main() -> i32 = 0\n",
         );
         let id = |name: &str| hir.structs.iter().position(|s| s.name.ends_with(name)).unwrap() as u32;
@@ -352,12 +369,24 @@ mod tests {
             (array, &["field"], None, record("Small"), true),
             (array, &["field"], None, record("Large"), false),
             (array, &["field"], None, record("Owned"), false),
+            (array, &["field"], None, record("Nine"), false),
+            (array, &["field"], None, record("Padded"), true),
+            (array, &["field"], None, record("Larger"), false),
             (Ty::Soa(id("Six")), &["field"], None, record("Six"), true),
             (Ty::Soa(id("Seven")), &["field"], None, record("Seven"), false),
             (Ty::Soa(id("Seven")), &["field"], None, i64_ty(), true),
         ] {
-            let appends = appends(&callables, &hir.structs, source, &stages(names), terminal, element);
+            let appends = appends(&callables, &hir.structs, source, &stages(names), terminal, false, element);
             assert_eq!(appends, wanted, "{names:?} {terminal:?} {element:?}");
+        }
+        for (reducer, element, wanted) in [
+            ("add", i64_ty(), true),
+            ("least", i64_ty(), false),
+            ("add_twice", i64_ty(), false),
+            ("add_float", Ty::Float(align_sema::FloatTy { bits: 64 }), false),
+        ] {
+            let appends = appends(&callables, &hir.structs, array, &stages(&["keep"]), Some(reducer), true, element);
+            assert_eq!(appends, wanted, "{reducer}");
         }
         for (names, predicate, element, wanted) in [
             (&[][..], "has_word", Ty::Str, true),
@@ -398,8 +427,11 @@ mod tests {
             // The end of the new array asks, and no branch.
             (F, "xs.where(f).to_array().len()", (true, false)),
             (F, "xs.where(f).sort()[0]", (true, false)),
-            (F, "xs.where(f).par_map(fn x { x + 3 }).len()", (true, false)),
-            (F, "xs.where(f).scan(0, fn a, x { a * 3 + x }).len()", (true, false)),
+            (F, "xs.where(f).scan(0, fn a, x { a + x * 3 }).len()", (true, false)),
+            (F, "xs.where(f).scan(0, fn a, x { a * 3 + x }).len()", (false, false)),
+            // Several threads run loops with branches, and one of them what has columns.
+            (F, "xs.where(f).par_map(fn x { x + 3 }).len()", (false, false)),
+            (F, "{ rows := xs.map(fn x { Row { id: x, on: x > 3 } }).to_array()\n  return arena {\n    columns := rows.to_soa()\n    columns.id.where(f).par_map(fn x { x + 3 }).len()\n  } }", (true, false)),
             (F, "xs.where(f).map(fn x { 100 / x }).to_array().len()", (false, false)),
             // What follows depends on how many elements are left, or on the one before.
             (F, "xs.where(f).reduce(0, fn a, x { a * 3 + x })", (false, false)),
@@ -419,7 +451,7 @@ mod tests {
             ),
         ];
         for (function, value, wanted) in cases {
-            let source = format!("{function}\nfn used(xs: slice<i64>) -> i64 = {value}\nfn taken(g: fn(i64) -> bool) -> i64 = if g(3) {{ 1 }} else {{ 0 }}\nfn main() -> i32 = 0\n");
+            let source = format!("Row {{ id: i64, on: bool }}\n{function}\nfn used(xs: slice<i64>) -> i64 = {value}\nfn taken(g: fn(i64) -> bool) -> i64 = if g(3) {{ 1 }} else {{ 0 }}\nfn main() -> i32 = 0\n");
             let hir = checked(&source);
             let forms = forms(&hir, &early_exit::callables(&hir), false);
             assert_eq!((forms.computed.contains("f"), forms.copy_of("f").is_some()), wanted, "{source}");

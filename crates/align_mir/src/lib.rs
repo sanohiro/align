@@ -17045,7 +17045,7 @@ fn lower_array_collect(
     };
     let last = if let CollectKind::Map { func, .. } | CollectKind::Scan { func, .. } = &kind { Some(*func) } else { None };
     let appends = !matches!(kind, CollectKind::AdditiveScanSum { .. })
-        && computed::appends(&b.ctx.unobserved_callables, &b.structs, source.ty, stages, last, elem);
+        && computed::appends(&b.ctx.unobserved_callables, &b.structs, source.ty, stages, last, matches!(kind, CollectKind::Scan { .. }), elem);
     let straight = appends
         || !matches!(kind, CollectKind::Scan { .. })
             && computed::is_straight(&b.ctx.unobserved_callables, stages, last, false);

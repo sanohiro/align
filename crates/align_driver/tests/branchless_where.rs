@@ -702,6 +702,12 @@ fn check(n: i64, k: i64) -> i64 {
   if xs.where(fn x { x < k }).scan(5, fn a, x { a * 3 + x }).reduce(1, sum_to) != sums(xs, k) { bad = bad + 64 }
   if xs.where(fn x { x < k }).par_map(fn x { x * 3 + 1 }).to_array().map(fn x { x / 3 }).reduce(1, sum_to) != want { bad = bad + 128 }
   if xs.where(fn x { x < k }).sort().reduce(1, sum_to) != kept(xs.sort(), k) { bad = bad + 256 }
+  if xs.where(fn x { x < k }).sort_by_key(fn x { 0 - x }).reduce(1, sum_to) != xs.where(fn x { x < k }).sort_by(fn a, b { b < a }).reduce(1, sum_to) { bad = bad + 256 }
+  if xs.where(fn x { x < k }).sort_by(fn a, b { a < b }).reduce(1, sum_to) != kept(xs.sort(), k) { bad = bad + 256 }
+  totals := xs.where(fn x { x < k }).scan(5, fn a, x { a + x }).to_array()
+  floats := xs.where(fn x { x < k }).scan(5.0, fn a, x { a + x as f64 }).to_array()
+  if totals.any(fn x { x < 5 }) || totals.reduce(1, sum_to) != floats.reduce(1, fn a, x { sum_to(a, x as i64) }) { bad = bad + 64 }
+  if totals.len() > 0 && totals[totals.len() - 1] != 5 + xs.where(fn x { x < k }).sum() { bad = bad + 64 }
   (a, b) := xs.partition(fn x { x < k })
   if a.reduce(1, sum_to) != want || b.map(fn x { 1023 - x }).reduce(1, sum_to) != others { bad = bad + 512 }
   (c, d) := xs.where(fn x { x % 2 == 0 }).map(fn x { x + 1 }).partition(fn x { x <= k })
@@ -719,6 +725,7 @@ fn check(n: i64, k: i64) -> i64 {
     gathered := cols.where(.on).to_array()
     if gathered.map(fn w { w.id as i64 }).reduce(1, sum_to) != kept(xs, 512) { worse = worse + 32768 }
     if cols.where(.on).id.where(fn x { x < k as i32 }).to_array().reduce(1, fn h, x { sum_to(h, x as i64) }) != kept(xs, if k < 512 { k } else { 512 }) { worse = worse + 65536 }
+    if cols.where(.on).id.par_map(fn x { x as i64 * 3 + 1 }).to_array().map(fn x { x / 3 }).reduce(1, sum_to) != kept(xs, 512) { worse = worse + 65536 }
     ws := xs.map(fn x { Wide { on: x < k, a: x, b: 1, c: 2, d: 3, e: 4, f: 5, g: 6, h: 7, i: x * 2 } }).to_array()
     wide := ws.where(fn w { w.on }).to_array()
     if wide.map(fn w { w.i / 2 }).reduce(1, sum_to) != want { worse = worse + 131072 }
@@ -759,7 +766,11 @@ fn a_filtered_array_has_no_branch_for_an_element() {
         ("xs.to_array().len()", 1),
         ("xs.where(fn x { x < k }).to_array().len()", 1),
         ("xs.where(fn x { x < k }).where(fn x { x != 3 }).map(fn x { x * 3 }).to_array().len()", 1),
-        ("xs.where(fn x { x < k }).scan(0, fn a, x { a * 3 + x }).len()", 1),
+        ("xs.where(fn x { x < k }).scan(0, fn a, x { x * 3 ^ a }).len()", 1),
+        // Whether there is one to sort, and the end of the loop which computes the keys.
+        ("xs.where(fn x { x < k }).sort_by_key(fn x { 0 - x }).len()", 3),
+        // Each element would wait for the one before, also for a rejected one.
+        ("xs.where(fn x { x < k }).scan(0, fn a, x { a * 3 + x }).len()", 2),
         ("{ (a, b) := xs.where(fn x { x < k }).partition(fn x { x > 0 })\n  return a.len() - b.len() }", 1),
         // It divides by zero for an element which is not kept.
         ("xs.where(fn x { x != 0 }).map(fn x { k / x }).to_array().len()", 2),
