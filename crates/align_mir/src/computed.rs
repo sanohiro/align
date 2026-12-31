@@ -60,7 +60,6 @@ pub(super) fn is_straight(callables: &Callables, stages: &[hir::Stage], terminal
             hir::StageKind::Where { func, .. } => folds && numbers(func),
             hir::StageKind::WhereField { .. } => folds,
             hir::StageKind::Project { .. } => true,
-            hir::StageKind::WhereStrContains { .. } => false,
         })
 }
 
@@ -124,7 +123,6 @@ pub(super) fn is_short(callables: &Callables, stages: &[hir::Stage], terminal: O
     let work = |func: &str| callables.get(func).filter(|callable| callable.stop <= Stop::Blocks).map(|callable| callable.work);
     let work = stages.iter().try_fold(0, |sum, stage| match &stage.kind {
         hir::StageKind::Map { func, .. } | hir::StageKind::Where { func, .. } => Some(sum + work(func)?),
-        hir::StageKind::WhereStrContains { .. } => None,
         hir::StageKind::WhereField { .. } | hir::StageKind::Project { .. } => Some(sum),
     }).zip(terminal.map_or(Some(0), work));
     work.is_some_and(|(stages, last)| stages + last <= SHORT) && matches!(element, Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char)
@@ -154,7 +152,6 @@ fn is_cheap(
     let mut behind = stages.iter().skip_while(|stage| !rejects(std::slice::from_ref(stage))).skip(1);
     let skipped = behind.try_fold(0, |sum, stage| match &stage.kind {
         hir::StageKind::Map { func, .. } | hir::StageKind::Where { func, .. } => Some(sum + work(func)?),
-        hir::StageKind::WhereStrContains { .. } => None,
         hir::StageKind::WhereField { .. } | hir::StageKind::Project { .. } => Some(sum),
     });
     let last = if rejects(stages) { terminal.map_or(Some(0), work) } else { Some(0) };

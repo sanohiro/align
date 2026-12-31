@@ -271,9 +271,6 @@ fn push_children<'a>(record: BodyRecord<'a>, child_depth: usize, work: &mut Vec<
                         .map(|capture| (BodyRecord::Expr(capture), child_depth)),
                 );
             }
-            StageKind::WhereStrContains { needle } => {
-                work.push((BodyRecord::Expr(needle), child_depth));
-            }
             StageKind::WhereField { .. } | StageKind::Project { .. } => {}
         },
         BodyRecord::TemplatePart(part) => match part {

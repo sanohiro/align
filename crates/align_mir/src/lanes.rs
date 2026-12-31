@@ -150,7 +150,6 @@ pub(super) fn lane(
             }
             hir::StageKind::WhereField { .. } => loaded = loaded.max(1),
             hir::StageKind::Project { .. } => value = range_of(stage.out_ty),
-            hir::StageKind::WhereStrContains { .. } => return None,
         }
         current = stage.out_ty;
     }

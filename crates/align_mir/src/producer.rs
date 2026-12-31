@@ -7364,8 +7364,6 @@ impl<'a> XmlAccessAnalyzer<'a> {
             | Rvalue::ParMap { .. }
             | Rvalue::SlicePtr(..)
             | Rvalue::StrPredicate { .. }
-            | Rvalue::StrFinderNew { .. }
-            | Rvalue::StrFinderFind { .. }
             | Rvalue::BuilderWriteStr(..)
             | Rvalue::BuilderWriteInt(..)
             | Rvalue::BuilderWriteBool(..)
@@ -12139,7 +12137,6 @@ fn validate_tagged_program_inner(
                         | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ShmRegion | Ty::ProcessImage | Ty::ProcessUserNamespace
                         | Ty::CodecEncoder
                         | Ty::SignatureKey(_)
-                        | Ty::StrFinder
                         | Ty::File
                         | Ty::Rng
                         | Ty::Regex

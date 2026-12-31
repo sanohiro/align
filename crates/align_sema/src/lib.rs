@@ -726,18 +726,6 @@ pub enum Ty {
     MaskArrayBuilder(Scalar, u32),
     FixedArrayBuilder(Scalar, u32),
     FixedStructArrayBuilder(u32, u32),
-    /// `str_finder` — a **compiler-internal** prepared substring-search plan (doc-13 §6.6 / §11 P3).
-    /// It has **no surface syntax**: it is emitted only by MIR when it recognises the loop-invariant
-    /// repeated-needle where-pipeline (`xs.where(fn(s) = s.contains(NEEDLE)).…`), where MIR builds the
-    /// plan once before the loop (`align_rt_str_finder_new`) and reuses it per element
-    /// (`align_rt_str_finder_find`). An opaque owned **Move** handle (a boxed `memchr::memmem::Finder`
-    /// owning a `'static` needle copy) laid out as a bare `ptr`, like [`Ty::Builder`] — owned, never
-    /// region-tracked (it borrows nothing; it copied the needle bytes). Bound to a synthetic
-    /// path-local owner slot and freed exactly once on every exit path by the drop-flag machinery
-    /// (`align_rt_str_finder_free`). Because it never appears on the surface, the flow analyses
-    /// (`MoveCheck`/`EscapeCheck`/`region_of`) never see it as an expression type; it exists only as
-    /// a MIR slot type and reaches codegen for `Drop`/zero-init.
-    StrFinder,
     /// A `file` (`std.fs`/`std.io`) — the random-access block read+write handle (align-LLM runway
     /// A4). An opaque owned **Move** handle to a heap object owning a read+write fd, produced by
     /// `fs.create_rw(path)` (`O_RDWR|O_CREAT|O_TRUNC`) / `fs.open_rw(path)` (`O_RDWR`, must exist).
@@ -1016,7 +1004,6 @@ const fn variant_sweep_tripwire(ty: &Ty, scalar: &Scalar) {
         | Ty::MaskArrayBuilder { .. }
         | Ty::FixedArrayBuilder { .. }
         | Ty::FixedStructArrayBuilder { .. }
-        | Ty::StrFinder
         | Ty::File
         | Ty::Rng
         | Ty::Regex
@@ -2009,14 +1996,6 @@ pub fn par_map_staged_parallelizable(
                     return false;
                 }
             }
-            hir::StageKind::WhereStrContains { .. } => {
-                // HIR recognition already restricts this to `str.contains` over a `str` element
-                // with a loop-invariant `str` needle. Keep the type/preservation check here too so
-                // malformed or future HIR cannot enter an unaudited string ABI.
-                if elem != Ty::Str || stage.out_ty != elem {
-                    return false;
-                }
-            }
         }
     }
     true
@@ -2579,7 +2558,6 @@ fn ty_owns_itself(ty: Ty) -> bool {
             | Ty::DynResponseArray
             | Ty::String
             | Ty::Builder
-            | Ty::StrFinder
             | Ty::Writer
             | Ty::Logger
             | Ty::XmlReader
@@ -3395,7 +3373,6 @@ pub fn ty_contains_leaf(
             | Ty::CodecEncoder
             | Ty::Reader
             | Ty::Buffer
-            | Ty::StrFinder
             | Ty::File
             | Ty::Rng
             | Ty::Regex
@@ -3782,7 +3759,6 @@ fn ty_contains_http_upgrade(
             | Ty::Reader
             | Ty::Buffer
             | Ty::SignatureKey(_)
-            | Ty::StrFinder
             | Ty::File
             | Ty::Rng
             | Ty::Regex
@@ -4048,7 +4024,6 @@ fn ty_contains_http_receive_stream(
             | Ty::Reader
             | Ty::Buffer
             | Ty::SignatureKey(_)
-            | Ty::StrFinder
             | Ty::File
             | Ty::Rng
             | Ty::Regex
@@ -4284,7 +4259,6 @@ pub fn http_stream_carrier_class(
             | Ty::MaskArrayBuilder(..)
             | Ty::FixedArrayBuilder(..)
             | Ty::FixedStructArrayBuilder(..)
-            | Ty::StrFinder
             | Ty::File
             | Ty::Rng
             | Ty::Regex
@@ -4800,29 +4774,10 @@ fn pipeline_stages(kind: &ExprKind) -> Option<&[Stage]> {
     }
 }
 
-/// Whether `e` is a **loop-invariant pure atom** usable as a hoisted needle (doc-13 §6.6): a bare
-/// free-variable name (a single-segment `Path` other than the lambda parameter `param`) or a string
-/// literal. Deliberately NARROW — a call, index, field chain, template, `?`, or arithmetic needle is
-/// rejected here, so it keeps the per-call `str.contains` path with its original per-element
-/// semantics (effect count/order, trapping, `?` legality). Recognising only atoms means hoisting can
-/// never move an impure/trapping/effect-ordered evaluation out of the loop or change what type-checks.
-/// (A field-of-path needle `cfg.prefix` is a possible future extension, deliberately not accepted.)
-fn needle_is_invariant_atom(e: &ast::Expr, param: &str) -> bool {
-    match &e.kind {
-        ast::ExprKind::Str(_) => true,
-        ast::ExprKind::Path(p) => p.segments.len() == 1 && p.segments[0].name != param,
-        _ => false,
-    }
-}
-
 /// The capture operands carried by a pipeline's stages (a lifted lambda's captured values).
 fn stage_capture_exprs(stages: &[Stage]) -> impl Iterator<Item = &Expr> {
     stages.iter().flat_map(|s| match &s.kind {
         StageKind::Map { captures, .. } | StageKind::Where { captures, .. } => captures.as_slice(),
-        // The hoisted needle is a free-variable read of the enclosing scope — the same role as a
-        // lifted lambda's capture — so `MoveCheck`/`EscapeCheck` must walk it (it may borrow or move
-        // an enclosing local). Exposed here as a one-element capture list.
-        StageKind::WhereStrContains { needle } => std::slice::from_ref(needle),
         StageKind::Project { .. } | StageKind::WhereField { .. } => &[][..],
     })
 }
@@ -7986,7 +7941,7 @@ fn is_aggregate_const_elem(s: Scalar) -> bool {
 const CONST_POOL_MIN_ELEMS: usize = 32;
 
 /// `ALIGN_CONST_POOL=off` disables local const-array pooling (doc-13 §8.4 measurement/regression
-/// toggle, mirroring `ALIGN_BUFFER_DONATE` / `ALIGN_NEEDLE_HOIST`; `CacheContext::from_env`
+/// toggle, mirroring `ALIGN_BUFFER_DONATE`; `CacheContext::from_env`
 /// force-disables the object cache whenever it is set, so an A/B build is never served a cached
 /// object lowered under the other setting). Default (unset) pools.
 fn const_pool_enabled() -> bool {
@@ -16589,7 +16544,6 @@ impl EffectScan<'_> {
                         };
                     }
                 }
-                StageKind::WhereStrContains { .. } => {}
                 StageKind::Project { field } => {
                     origin.project(FnEffectProjection::StructField(*field));
                 }
@@ -22093,7 +22047,6 @@ impl<'a> EscapeCheck<'a> {
             | Ty::Rng
             | Ty::Regex
             | Ty::Captures
-            | Ty::StrFinder
             | Ty::CliCommand
             | Ty::CliParsed
             | Ty::TcpConn
@@ -22740,8 +22693,7 @@ impl<'a> EscapeCheck<'a> {
                     });
                 }
                 StageKind::Where { .. }
-                | StageKind::WhereField { .. }
-                | StageKind::WhereStrContains { .. } => {}
+                | StageKind::WhereField { .. } => {}
             }
         }
         value
@@ -24331,9 +24283,6 @@ impl<'a> EscapeCheck<'a> {
             | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ShmRegion | Ty::ProcessImage | Ty::ProcessUserNamespace
             | Ty::CodecEncoder
             | Ty::SignatureKey(_)
-            // The compiler-internal `str_finder` plan owns a boxed searcher (it copied the needle
-            // bytes) — it borrows nothing, so it carries no inferred region.
-            | Ty::StrFinder
             | Ty::File
             | Ty::Rng
             | Ty::Regex
@@ -42149,7 +42098,7 @@ impl<'a> MoveCheck<'a> {
                         fact = BorrowFact::from_direct(fact.flatten());
                     }
                 }
-                StageKind::Where { .. } | StageKind::WhereStrContains { .. } => {}
+                StageKind::Where { .. } => {}
                 StageKind::Map { func, captures } => {
                     fact = self.pipeline_callback_return_fact(func, captures, &[fact], stage.out_ty);
                 }
@@ -63136,47 +63085,6 @@ impl<'a, 't> Checker<'a, 't> {
                     if self.reject_move_pipeline_call_arg(elem, "where", "element", span) {
                         return None;
                     }
-                    // doc-13 §6.6 / §11 P3 — repeated-needle plan hoisting. Recognise
-                    // `where(fn s { s.contains(NEEDLE) })` over a `str` element where NEEDLE is a
-                    // bare free variable or a string literal (a loop-invariant pure atom). MIR then
-                    // builds one hoisted `str_finder` plan before the loop instead of reconstructing
-                    // a `memchr` searcher per element. Anything richer than an atom — an
-                    // element-derived needle (`s.contains(s[0..3])`), an impure/trapping call
-                    // (`s.contains(get())` / `s.contains(xs[j])`), a `?` (`s.contains(f()?)`), a
-                    // field chain, or a template — is NOT recognised and keeps the per-call `Where`
-                    // path with its original semantics. Whole-struct/soa predicates never reach here
-                    // (element is not `str`).
-                    if elem == Ty::Str
-                        && let StageFn::Lambda { params, body, .. } = &sf
-                        && params.len() == 1
-                        && body.stmts.is_empty()
-                        && let Some(tail) = &body.tail
-                        && let ast::ExprKind::Call { callee, args } = &tail.kind
-                        && args.len() == 1
-                        && let ast::ExprKind::FieldAccess { recv, field } = &callee.kind
-                        && field.name == "contains"
-                        && let ast::ExprKind::Path(p) = &recv.kind
-                        && p.segments.len() == 1
-                        && p.segments[0].name == params[0].name.name
-                        && needle_is_invariant_atom(&args[0], &params[0].name.name)
-                    {
-                        // Type-check the invariant needle in the enclosing scope. NO type hint
-                        // (Gate 5 #244): a hinted `Some(Ty::Str)` check would speculatively unify —
-                        // and `truncate` rolls back diagnostics, NOT tyvar bindings, corrupting the
-                        // enclosing inference if we then fall through. A genuine `str` needle (a
-                        // captured `str` local or a literal) already resolves to `Ty::Str` from its
-                        // own constraints. Commit only then; otherwise (an owned `string` needle, or
-                        // a type error) drop the speculative diagnostics and fall through to the
-                        // per-call path, which re-checks in the lifted lambda's own fresh inference
-                        // context (so no binding leaks) and reports any error exactly once.
-                        let cp = self.diags.len();
-                        let needle = self.check_expr(&args[0], None);
-                        if needle.ty == Ty::Str {
-                            stages.push(Stage { kind: StageKind::WhereStrContains { needle }, out_ty: elem });
-                            continue;
-                        }
-                        self.diags.truncate(cp);
-                    }
                     let (func, _, captures) = self.resolve_stage_fn(&sf, elem, true)?;
                     stages.push(Stage { kind: StageKind::Where { func, captures }, out_ty: elem });
                 }
@@ -63836,7 +63744,7 @@ impl<'a, 't> Checker<'a, 't> {
         // A stageless inline literal source used the quiet declaration hint above; the checked
         // destination type is authoritative for the exact element equality below.
         // v1: length-preserving stages only — a filtering `where` (a dynamic survivor count) is deferred.
-        if stages.iter().any(|s| matches!(s.kind, StageKind::Where { .. } | StageKind::WhereField { .. } | StageKind::WhereStrContains { .. })) {
+        if stages.iter().any(|s| matches!(s.kind, StageKind::Where { .. } | StageKind::WhereField { .. })) {
             self.diags.error(
                 "'map_into' v1 supports only length-preserving stages (`map` / `.field`); a filtering `where` before `map_into` (which would write a variable prefix and return a count) is deferred".to_string(),
                 span,
@@ -74020,7 +73928,6 @@ impl<'a, 't> Checker<'a, 't> {
                         self.finalize_expr(capture);
                     }
                 }
-                StageKind::WhereStrContains { needle } => self.finalize_expr(needle),
                 StageKind::Project { .. } | StageKind::WhereField { .. } => {}
             }
             stage.out_ty = self.finalize(stage.out_ty);
@@ -76041,7 +75948,6 @@ fn ty_name(ty: Ty) -> String {
         Ty::ResourceRef(id) => format!("resource_ref<resource#{id}>"),
         Ty::Builder => "builder".to_string(),
         // Compiler-internal (no surface syntax); named only for diagnostics/debug completeness.
-        Ty::StrFinder => "str_finder".to_string(),
         // The surface type names (`fn f(w: writer)`), so diagnostics match what the user writes.
         Ty::Writer => "writer".to_string(),
         Ty::Logger => "log.logger".to_string(),
@@ -76525,7 +76431,6 @@ fn resolved_type_source_spelling(
                     next,
                 )
             ),
-            Ty::StrFinder => "str_finder".to_string(),
             Ty::File => "file".to_string(),
             Ty::Rng => "rng".to_string(),
             Ty::Regex => "regex".to_string(),
@@ -79333,7 +79238,7 @@ fn instantiate_resource(
 /// the **producer-owned set**: `align_codegen_llvm::handle_free_key` maps it to each runtime
 /// `*_free`, and `DropFlagInit` keys the one-pointer null initialisation off it, so a handle
 /// admitted here can neither leak nor be zeroed as a wider `{ptr,len}`. Excludes
-/// `Builder`/`StrFinder`/`ArrayBuilder` (distinct non-pointer drops) and the `{ptr,len}` owned
+/// `Builder`/`ArrayBuilder` (distinct non-pointer drops) and the `{ptr,len}` owned
 /// collections (`string`/`array` — their own field arms).
 pub fn is_move_handle(ty: Ty) -> bool {
     MOVE_HANDLE_TYPES.contains(&ty)

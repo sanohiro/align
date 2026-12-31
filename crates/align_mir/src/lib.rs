@@ -1498,25 +1498,6 @@ pub enum Rvalue {
         haystack: Operand,
         needle: Operand,
     },
-    /// Build a repeated-needle substring-search plan from an invariant `needle` `str` `{ptr,len}`
-    /// (doc-13 §6.6 / §11 P3). Emitted **once before** a recognised where-pipeline loop
-    /// (`xs.where(fn(s) = s.contains(NEEDLE)).…`); yields an owned [`Ty::StrFinder`] handle stored in a
-    /// synthetic path-local owner slot (freed once on every exit path via the drop-flag machinery).
-    /// Codegen splits the `{ptr,len}` and calls the allocator-class `align_rt_str_finder_new`. The
-    /// needle bytes are copied into the plan, so the plan outlives the needle view.
-    StrFinderNew {
-        needle: Operand,
-    },
-    /// Search `haystack` (a `str` `{ptr,len}` element) with a prepared [`Ty::StrFinder`] `plan`,
-    /// yielding an `i64` byte index or `-1` (doc-13 §6.6). The per-element counterpart of
-    /// [`Self::StrFinderNew`]; MIR compares the result `>= 0` to reproduce the `contains` predicate
-    /// bit-identically. Codegen calls `align_rt_str_finder_find` (declared `memory(argmem: read)` —
-    /// the search does no CPU-feature detection, which happened in `finder_new`). Pure read, no
-    /// allocation.
-    StrFinderFind {
-        plan: Operand,
-        haystack: Operand,
-    },
     /// `s.trim()` / `s.trim_start()` / `s.trim_end()` — yield a borrowed sub-`str` `{ptr,len}` of
     /// the receiver with ASCII whitespace stripped from one or both ends. Pure read, no allocation;
     /// the result aliases the receiver's bytes.
@@ -15068,10 +15049,6 @@ fn stage_call_args(arg: Operand, captures: &[Operand]) -> Vec<Operand> {
     args
 }
 
-struct PreparedStage {
-    captures: Vec<Operand>,
-    needle: Option<NeedleLower>,
-}
 
 fn lowering_continues(b: &mut Builder) -> bool {
     if b.is_terminated() {
@@ -15497,116 +15474,22 @@ fn lower_struct_elem(
     v
 }
 
-/// How a recognised `WhereStrContains` stage lowers its per-element predicate. Chosen once in the
-/// preheader by [`prepare_pipeline_stages`] from the `ALIGN_NEEDLE_HOIST` toggle (doc-13 §6.6). Both
-/// variants lower the needle **once** before the loop, so the two pipelines are byte-for-byte
-/// identical except for searcher reuse — the honest before/after the adoption probe compiles.
-enum NeedleLower {
-    /// Default (toggle on): a hoisted `str_finder` plan owner slot; the body reuses it via
-    /// `finder_find(plan, s) >= 0`.
-    Plan(Slot),
-    /// Toggle off (`ALIGN_NEEDLE_HOIST=off`): the invariant needle operand, lowered once; the body
-    /// reconstructs the searcher per element via `str_contains(s, needle)` — the unhoisted baseline.
-    PerCall(Operand),
-}
-
-/// doc-13 §6.6 / §11 P3 — repeated-needle plan hoisting. For each `WhereStrContains` stage, lower the
-/// loop-invariant needle **once** in the loop preheader and decide how the body evaluates the
-/// predicate (`None` for any other stage). Default: build a `str_finder` plan (the invariant needle's
-/// `memchr` searcher is constructed once and reused per element) into a synthetic path-local owner —
-/// its init is prepended to entry, the drop flag is set live here, and the drop-flag machinery frees
-/// it exactly once on every exit path (fall-through, `break`, `?`, early return). With
-/// `ALIGN_NEEDLE_HOIST=off` (the measurement/regression toggle;
-/// read HERE at MIR-lowering time so the per-unit `impl_hash` fingerprints the two shapes distinctly,
-/// and `CacheContext::from_env` force-disables the object cache when it is set) the plan is NOT built
-/// and the body reconstructs the searcher per element — same fused loop, differing only in reuse.
-/// Must be called after `setup_source` and before the loop header is emitted.
-fn prepare_pipeline_stages(b: &mut Builder, stages: &[hir::Stage]) -> Option<Vec<PreparedStage>> {
-    // Read the toggle at MIR lowering (never in codegen): the object cache key fingerprints the
-    // structural MIR program, so reading it here makes the two shapes cache-distinct, and
-    // `CacheContext::from_env` additionally forces the cache off whenever this var is set.
-    let hoist = std::env::var("ALIGN_NEEDLE_HOIST").ok().as_deref() != Some("off");
-    let mut prepared = Vec::with_capacity(stages.len());
+/// What each stage captures, evaluated once before the loop.
+fn stage_captures(b: &mut Builder, stages: &[hir::Stage]) -> Option<Vec<Vec<Operand>>> {
+    let mut all = Vec::with_capacity(stages.len());
     for stage in stages {
-        let mut captures = Vec::new();
-        let needle = match &stage.kind {
-            hir::StageKind::Map {
-                captures: expressions,
-                ..
-            }
-            | hir::StageKind::Where {
-                captures: expressions,
-                ..
-            } => {
-                for expression in expressions {
-                    captures.push(lower_expr(b, expression));
-                    if !lowering_continues(b) {
-                        return None;
-                    }
-                }
-                None
-            }
-            hir::StageKind::WhereStrContains { needle } => {
-                let needle_val = lower_expr(b, needle);
+        let mut values = Vec::new();
+        if let hir::StageKind::Map { captures, .. } | hir::StageKind::Where { captures, .. } = &stage.kind {
+            for capture in captures {
+                values.push(lower_expr(b, capture));
                 if !lowering_continues(b) {
                     return None;
                 }
-                if hoist {
-                    let owner = b.new_synthetic_owner(Ty::StrFinder);
-                    let plan = b.fresh_value(Ty::StrFinder);
-                    b.push(Stmt::Let(plan, Rvalue::StrFinderNew { needle: needle_val }));
-                    b.push(Stmt::Store(owner, Operand::Value(plan)));
-                    b.set_drop_flag(owner, true);
-                    Some(NeedleLower::Plan(owner))
-                } else {
-                    Some(NeedleLower::PerCall(needle_val))
-                }
             }
-            _ => None,
-        };
-        prepared.push(PreparedStage { captures, needle });
-    }
-    Some(prepared)
-}
-
-/// Lower a `WhereStrContains` predicate inside a pipeline loop body over the current `str` element
-/// `elem`, per the preheader decision `nl` (from [`prepare_pipeline_stages`]). Returns the `bool`
-/// predicate value — the branchless/maskable counterpart of a `str.contains`, reproducing `contains`
-/// (index `>= 0`) bit-identically. The hoisted form reuses the plan; the toggle-off form emits the
-/// same per-element `str_contains` the unhoisted pipeline would.
-fn lower_where_str_contains_pred(b: &mut Builder, nl: &NeedleLower, elem: Operand) -> ValueId {
-    match nl {
-        NeedleLower::Plan(plan_slot) => {
-            let plan = b.fresh_value(Ty::StrFinder);
-            b.push(Stmt::Let(plan, Rvalue::Load(*plan_slot)));
-            let idx = b.fresh_value(i64_ty());
-            b.push(Stmt::Let(
-                idx,
-                Rvalue::StrFinderFind {
-                    plan: Operand::Value(plan),
-                    haystack: elem,
-                },
-            ));
-            let pred = b.fresh_value(Ty::Bool);
-            b.push(Stmt::Let(
-                pred,
-                Rvalue::Bin(BinOp::Ge, Operand::Value(idx), index_const(0)),
-            ));
-            pred
         }
-        NeedleLower::PerCall(needle) => {
-            let pred = b.fresh_value(Ty::Bool);
-            b.push(Stmt::Let(
-                pred,
-                Rvalue::StrPredicate {
-                    kind: hir::StrPredKind::Contains,
-                    haystack: elem,
-                    needle: needle.clone(),
-                },
-            ));
-            pred
-        }
+        all.push(values);
     }
+    Some(all)
 }
 
 fn par_map_form_decision(b: &Builder, source: Ty, stages: &[hir::Stage]) -> PlanDecision {
@@ -15727,7 +15610,7 @@ fn lower_array_reduce(
     else {
         return Operand::Const(Const::Unit);
     };
-    let Some(prepared_stages) = prepare_pipeline_stages(b, stages) else {
+    let Some(stage_captures) = stage_captures(b, stages) else {
         return Operand::Const(Const::Unit);
     };
     let init = match init {
@@ -15795,14 +15678,10 @@ fn lower_array_reduce(
             guard_rejected = true;
             break;
         }
-        // `WhereStrContains` is a filtering `where` (it marks `seen_where`) but, like `WhereField`,
-        // its predicate is a total/non-trapping builtin, so it is NOT a guard trigger above — it
-        // stays maskable/branchless.
         if matches!(
             &stage.kind,
             hir::StageKind::Where { .. }
                 | hir::StageKind::WhereField { .. }
-                | hir::StageKind::WhereStrContains { .. }
         ) {
             seen_where = true;
         }
@@ -15980,7 +15859,7 @@ fn lower_array_reduce(
                     // A scalar element is already loaded; a struct element consumed whole (a
                     // `map(f)` with no prior `.field`) is loaded here by index.
                     let arg = element(b, cur.take());
-                    let call_args = stage_call_args(arg, &prepared_stages[stage_idx].captures);
+                    let call_args = stage_call_args(arg, &stage_captures[stage_idx]);
                     cur = Some(emit_named_call(
                         b,
                         computed::callable(b, func, straight),
@@ -15993,7 +15872,7 @@ fn lower_array_reduce(
                     // predicate, no prior projection) is loaded here by index. `where` keeps the
                     // element, so `cur` is left unchanged either way.
                     let arg = element(b, cur.clone());
-                    let call_args = stage_call_args(arg, &prepared_stages[stage_idx].captures);
+                    let call_args = stage_call_args(arg, &stage_captures[stage_idx]);
                     let pred = b.fresh_value(Ty::Bool);
                     b.push(Stmt::Let(
                         pred,
@@ -16002,27 +15881,6 @@ fn lower_array_reduce(
                             call_args,
                         ),
                     ));
-                    if guard_rejected {
-                        let accepted = b.new_block();
-                        b.terminate(Term::Branch(Operand::Value(pred), accepted, cont));
-                        b.cur = accepted;
-                    } else {
-                        mask = Some(accumulate_mask(b, mask, Operand::Value(pred)));
-                    }
-                }
-                hir::StageKind::WhereStrContains { .. } => {
-                    // Hoisted repeated-needle predicate (doc-13 §6.6): `finder_find(plan, s) >= 0` over
-                    // the current `str` element, reusing the plan built once before the loop. Total and
-                    // non-trapping, so it masks branchlessly like `WhereField` (or branches under a
-                    // guarded suffix). `where` keeps the element, so `cur` is unchanged.
-                    let elem = cur
-                        .clone()
-                        .expect("where(str.contains) requires a loaded str element");
-                    let nl = prepared_stages[stage_idx]
-                        .needle
-                        .as_ref()
-                        .expect("a WhereStrContains stage has a lowered needle");
-                    let pred = lower_where_str_contains_pred(b, nl, elem);
                     if guard_rejected {
                         let accepted = b.new_block();
                         b.terminate(Term::Branch(Operand::Value(pred), accepted, cont));
@@ -16317,7 +16175,7 @@ fn lower_json_scan_reduce(
     if !lowering_continues(b) {
         return Operand::Const(Const::Unit);
     }
-    let Some(prepared_stages) = prepare_pipeline_stages(b, stages) else {
+    let Some(stage_captures) = stage_captures(b, stages) else {
         return Operand::Const(Const::Unit);
     };
     let init = match init {
@@ -16410,7 +16268,7 @@ fn lower_json_scan_reduce(
                 let arg = cur.take().unwrap_or_else(|| {
                     Operand::Value(lower_struct_elem(b, None, &None, row, &index, struct_id))
                 });
-                let call_args = stage_call_args(arg, &prepared_stages[stage_idx].captures);
+                let call_args = stage_call_args(arg, &stage_captures[stage_idx]);
                 cur = Some(emit_named_call(
                     b,
                     ProgramCall::from_validated(func),
@@ -16425,7 +16283,7 @@ fn lower_json_scan_reduce(
                         Operand::Value(lower_struct_elem(b, None, &None, row, &index, struct_id))
                     }
                 };
-                let call_args = stage_call_args(arg, &prepared_stages[stage_idx].captures);
+                let call_args = stage_call_args(arg, &stage_captures[stage_idx]);
                 let pred = b.fresh_value(Ty::Bool);
                 b.push(Stmt::Let(
                     pred,
@@ -16441,19 +16299,6 @@ fn lower_json_scan_reduce(
             hir::StageKind::WhereField { field } => {
                 let pred = lower_current_pipeline_field(b, &cur, *field, Ty::Bool)
                     .unwrap_or_else(|| lower_field_access(b, None, &None, row, &index, *field, Ty::Bool));
-                let accepted = b.new_block();
-                b.terminate(Term::Branch(Operand::Value(pred), accepted, cont));
-                b.cur = accepted;
-            }
-            hir::StageKind::WhereStrContains { .. } => {
-                let elem = cur
-                    .clone()
-                    .expect("where(str.contains) requires a loaded str element");
-                let nl = prepared_stages[stage_idx]
-                    .needle
-                    .as_ref()
-                    .expect("a WhereStrContains stage has a lowered needle");
-                let pred = lower_where_str_contains_pred(b, nl, elem);
                 let accepted = b.new_block();
                 b.terminate(Term::Branch(Operand::Value(pred), accepted, cont));
                 b.cur = accepted;
@@ -16659,7 +16504,7 @@ fn lower_array_collect(
     else {
         return (Operand::Const(Const::Unit), Vec::new());
     };
-    let Some(prepared_stages) = prepare_pipeline_stages(b, stages) else {
+    let Some(stage_captures) = stage_captures(b, stages) else {
         return (Operand::Const(Const::Unit), Vec::new());
     };
     let last = if let CollectKind::Map { func, .. } | CollectKind::Scan { func, .. } = &kind { Some(*func) } else { None };
@@ -16910,7 +16755,7 @@ fn lower_array_collect(
                         ))
                     }
                 };
-                let call_args = stage_call_args(arg, &prepared_stages[stage_idx].captures);
+                let call_args = stage_call_args(arg, &stage_captures[stage_idx]);
                 cur = Some(emit_named_call(
                     b,
                     computed::callable(b, func, straight),
@@ -16936,7 +16781,7 @@ fn lower_array_collect(
                         ))
                     }
                 };
-                let call_args = stage_call_args(arg, &prepared_stages[stage_idx].captures);
+                let call_args = stage_call_args(arg, &stage_captures[stage_idx]);
                 let pred = b.fresh_value(Ty::Bool);
                 b.push(Stmt::Let(
                     pred,
@@ -16945,19 +16790,6 @@ fn lower_array_collect(
                         call_args,
                     ),
                 ));
-                reject(b, Operand::Value(pred));
-            }
-            hir::StageKind::WhereStrContains { .. } => {
-                // Hoisted repeated-needle predicate (doc-13 §6.6): keep the element iff
-                // `finder_find(plan, s) >= 0`, reusing the plan built once before the loop.
-                let elem_op = cur
-                    .clone()
-                    .expect("where(str.contains) requires a loaded str element");
-                let nl = prepared_stages[stage_idx]
-                    .needle
-                    .as_ref()
-                    .expect("a WhereStrContains stage has a lowered needle");
-                let pred = lower_where_str_contains_pred(b, nl, elem_op);
                 reject(b, Operand::Value(pred));
             }
             hir::StageKind::WhereField { field } => {
@@ -17150,7 +16982,7 @@ fn lower_array_map_into(
     else {
         return Operand::Const(Const::Unit);
     };
-    let Some(prepared_stages) = prepare_pipeline_stages(b, stages) else {
+    let Some(stage_captures) = stage_captures(b, stages) else {
         return Operand::Const(Const::Unit);
     };
     let straight = computed::is_straight(&b.ctx.unobserved_callables, stages, None, false);
@@ -17270,7 +17102,7 @@ fn lower_array_map_into(
                         ))
                     }
                 };
-                let call_args = stage_call_args(arg, &prepared_stages[stage_idx].captures);
+                let call_args = stage_call_args(arg, &stage_captures[stage_idx]);
                 cur = Some(emit_named_call(
                     b,
                     computed::callable(b, func, straight),
@@ -17279,8 +17111,7 @@ fn lower_array_map_into(
                 ));
             }
             hir::StageKind::Where { .. }
-            | hir::StageKind::WhereField { .. }
-            | hir::StageKind::WhereStrContains { .. } => {
+            | hir::StageKind::WhereField { .. } => {
                 unreachable!("map_into rejects filtering `where` stages in sema")
             }
         }
@@ -18250,7 +18081,7 @@ fn lower_array_partition(
     else {
         return Operand::Const(Const::Unit);
     };
-    let Some(prepared_stages) = prepare_pipeline_stages(b, stages) else {
+    let Some(stage_captures) = stage_captures(b, stages) else {
         return Operand::Const(Const::Unit);
     };
     let mut prepared_pred_captures = Vec::with_capacity(pred_captures.len());
@@ -18377,7 +18208,7 @@ fn lower_array_partition(
                         ))
                     }
                 };
-                let call_args = stage_call_args(arg, &prepared_stages[stage_idx].captures);
+                let call_args = stage_call_args(arg, &stage_captures[stage_idx]);
                 cur = Some(emit_named_call(
                     b,
                     computed::callable(b, func, splits),
@@ -18400,7 +18231,7 @@ fn lower_array_partition(
                         ))
                     }
                 };
-                let call_args = stage_call_args(arg, &prepared_stages[stage_idx].captures);
+                let call_args = stage_call_args(arg, &stage_captures[stage_idx]);
                 let pred = b.fresh_value(Ty::Bool);
                 b.push(Stmt::Let(
                     pred,
@@ -18409,19 +18240,6 @@ fn lower_array_partition(
                         call_args,
                     ),
                 ));
-                reject(b, Operand::Value(pred));
-            }
-            hir::StageKind::WhereStrContains { .. } => {
-                // Hoisted repeated-needle predicate (doc-13 §6.6): keep the element iff
-                // `finder_find(plan, s) >= 0`, reusing the plan built once before the loop.
-                let elem_op = cur
-                    .clone()
-                    .expect("where(str.contains) requires a loaded str element");
-                let nl = prepared_stages[stage_idx]
-                    .needle
-                    .as_ref()
-                    .expect("a WhereStrContains stage has a lowered needle");
-                let pred = lower_where_str_contains_pred(b, nl, elem_op);
                 reject(b, Operand::Value(pred));
             }
             hir::StageKind::WhereField { field } => {
@@ -19391,8 +19209,7 @@ fn donation_layouts_match(src: Ty, out_elem: Ty) -> bool {
 /// in-place buffer. `map` is `out[i] = f(src[i])` (out index == source index); `where` is stable
 /// compaction (`out_index <= source_index`, and the element is loaded before its slot can be
 /// overwritten). `scan` (an accumulator fold, out index == source index) is safe by the same rule.
-/// `WhereStrContains` (a `str` element) and `Project`/`WhereField` (a struct source) are excluded —
-/// the latter cannot even reach a scalar donated source, but the check fails closed regardless.
+/// `Project`/`WhereField` (a struct source) are excluded — they cannot even reach a scalar donated source, but the check fails closed regardless.
 fn donation_stages_ok(stages: &[hir::Stage]) -> bool {
     stages.iter().all(|s| {
         matches!(
@@ -25163,7 +24980,6 @@ pub fn ty_name(ty: Ty) -> String {
         Ty::String => "string".to_string(),
         Ty::ArenaHandle => "region".to_string(),
         Ty::Builder => "builder".to_string(),
-        Ty::StrFinder => "str_finder".to_string(),
         Ty::Writer => "writer".to_string(),
         Ty::Reader => "reader".to_string(),
         Ty::Logger => "log.logger".to_string(),

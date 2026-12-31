@@ -530,8 +530,8 @@ takes only the tail past the seed as its own output, and folds the seeded set in
 it is an input to the step. A memo that quietly gave sema an empty sink would change which
 descriptors a malformed program discovers, with or without a hit.
 
-Every key additionally folds the three process-global compiler toggles (`ALIGN_CONST_POOL`,
-`ALIGN_NEEDLE_HOIST`, `ALIGN_BUFFER_DONATE`). They are read at each lowering,
+Every key additionally folds the two process-global compiler toggles (`ALIGN_CONST_POOL` and
+`ALIGN_BUFFER_DONATE`). They are read at each lowering,
 not once per process, and the measurement suites flip them with `set_var` inside one test binary, so
 they are genuine key material and not ambient configuration the memo may ignore.
 
@@ -1119,7 +1119,7 @@ call, one `align_rt_free`, one element copy, and one buffer's peak RSS per donat
 other shape (borrowed source, arena value, `chunks`/struct/`str` element, mismatched layout, a value
 still used after the call — which keeps `temp_free` clear) allocates and frees as before.
 
-The `ALIGN_BUFFER_DONATE=off` measurement/regression toggle (mirrors `ALIGN_NEEDLE_HOIST`; `CacheContext::from_env` force-disables the object cache when it is set) reverts
+The `ALIGN_BUFFER_DONATE=off` measurement/regression toggle (`CacheContext::from_env` force-disables the object cache when it is set) reverts
 to allocate+free. Gates: `crates/align_driver/tests/buffer_donate.rs` (MIR shape: fires on the positive
 shape, not on the five negatives; toggle reverts; donation-on vs off byte-identical results for
 map/where/scan/chain, incl. escaping and bound results — catches double-free/use-after-donate),

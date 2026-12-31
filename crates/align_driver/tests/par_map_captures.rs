@@ -61,7 +61,6 @@ fn par_map_capture_identity() {
                 .env("ALIGNC_CACHE", project.cache_root())
                 // The whole-program run above also owns measurement-off variants; replay
                 // requires the ordinary cache-enabled compiler settings in these children.
-                .env_remove("ALIGN_NEEDLE_HOIST")
                 .env_remove("ALIGN_BUFFER_DONATE")
                 .output()
                 .unwrap();

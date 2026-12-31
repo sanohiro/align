@@ -149,9 +149,7 @@ audit_case() {
         align_rt_free_count \
         align_rt_requested_live_bytes \
         align_rt_requested_live_peak \
-        align_rt_requested_live_reset \
-        align_rt_str_finder_new_count \
-        align_rt_str_finder_free_count >> "$expected.raw"
+        align_rt_requested_live_reset >> "$expected.raw"
       ;;
     par)
       printf '%s\n' \
@@ -165,8 +163,6 @@ audit_case() {
         align_rt_requested_live_bytes \
         align_rt_requested_live_peak \
         align_rt_requested_live_reset \
-        align_rt_str_finder_new_count \
-        align_rt_str_finder_free_count \
         align_rt_test_par_map_force_caller \
         align_rt_test_par_map_workers >> "$expected.raw"
       ;;

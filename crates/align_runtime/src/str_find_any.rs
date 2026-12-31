@@ -1,4 +1,4 @@
-use super::safe_slice;
+use super::{find_bytes, safe_slice};
 
 const DELIMITER_PREFIX: usize = 3 * 4;
 
@@ -7,7 +7,7 @@ const DELIMITER_PREFIX: usize = 3 * 4;
 /// so a long run of near misses does not repeatedly enter the byte dispatcher.
 fn find_small_scalar_set(haystack: &[u8], members: &[&[u8]]) -> Option<usize> {
     let candidate = match members {
-        [a] => return memchr::memmem::find(haystack, a),
+        [a] => return find_bytes(haystack, a),
         [a, b] => memchr::memchr2(a[0], b[0], haystack)?,
         [a, b, c] => memchr::memchr3(a[0], b[0], c[0], haystack)?,
         _ => return None,

@@ -2704,11 +2704,13 @@ The current `root_type` tags `0..=59`, in exact order, are:
 ```text
 Int Float Bool Char Option Result Tagged Box Array Vec Mask StructArray DynStructArray Slice Soa
 DynSliceArray DynArray DynResponseArray Str String ArenaHandle Raw Builder Writer Reader Buffer
-ArrayBuilder StrFinder File Rng Regex Captures CliCommand CliParsed TcpConn TcpListener UdpSocket
+ArrayBuilder - File Rng Regex Captures CliCommand CliParsed TcpConn TcpListener UdpSocket
 Child Command RunOutput HttpRequest HttpResponse HttpClient HttpServer HttpRequestCtx
 ResponseBuilder HttpStream HttpHeaders JsonDoc JsonScanner Struct Tuple Fn Enum Task DictEncoded Unit
 Resource ResourceRef DynAggregateArray
 ```
+
+Tag 27, once `StrFinder`, is free since [plan 488](488-search-without-preparation.md).
 
 `Int` is `signed:bool || bits:u8`; `Float` is `bits:u8`. `Bool`, `Char`, the closed handles, `Str`,
 `String`, `Raw`, and `Unit` have no payload. `Option`, `Result`, `Box`, `Array`, `Vec`, `Mask`,
@@ -2929,8 +2931,7 @@ process_spawn range_fail regex_captures regex_captures_free regex_captures_group
 regex_find regex_find_all regex_free regex_group_count regex_group_index regex_is_match
 regex_replace regex_split rng_next rng_range rng_sample rng_seed_os rng_seed_with rng_shuffle
 run_output_code run_output_free run_output_stderr run_output_stdout str_clone str_cmp
-str_contains str_ends_with str_eq str_eq_ignore_case str_find str_finder_find str_finder_free
-str_finder_new str_rfind str_starts_with str_trim str_trim_end str_trim_start tcp_accept
+str_contains str_ends_with str_eq str_eq_ignore_case str_find str_rfind str_starts_with str_trim str_trim_end str_trim_start tcp_accept
 tcp_conn_free tcp_conn_reader tcp_conn_writer tcp_connect tcp_listen tcp_listener_free
 tcp_read_timeout tcp_write_timeout tg_alloc tg_begin tg_end tg_register tg_wait time_instant
 tcp_conn_local_addr tcp_listener_local_addr time_now time_sleep udp_bind udp_local_addr udp_recv_datagram udp_send_to udp_socket_free utf8_boundary_fail
@@ -3304,7 +3305,7 @@ silently depend on a later JSON or grouping contract.
 |---|---|---|
 | entry and shared state | Reuse the b2a body validator entry, function/lexical context, pointer-keyed flow tables, and child-first worklist. Add only source/stage context helpers; do not add a second validator or activate a public caller. | `hir_body_validator_pipeline_array_views` calls the same dormant helper; existing b1/b2a owners and four-entrypoint identity owners remain unchanged. |
 | source and universal order | Validate each pipeline envelope before source, stages, explicit terminal arguments, and captures in ledger order. Source element type is threaded through every stage; every stored `Stage.out_ty` is checked against the next input and terminal result. Retained children after a non-fallthrough child remain structurally checked. | Positive source/stage/terminal fixtures plus one envelope, child, stage, capture, and stored-result mutation; `hir_body_validator_pipeline_control_flow` covers retained malformed syntax and joins. |
-| stage records | Validate `Map`, `Where`, `WhereField`, `WhereStrContains`, and `Project`; resolve named signatures, capture arity/types, parameter modes, return types, field ordinals, bool predicates, and source-order needle children. Reject extern/borrow callback shapes and Move element/result/capture contracts where the producer forbids them. | `hir_body_validator_pipeline_stage_records` has one valid twin and one mutation per stage discriminator, callable field, capture, field ordinal, out type, and needle. |
+| stage records | Validate `Map`, `Where`, `WhereField`, and `Project`; resolve named signatures, capture arity/types, parameter modes, return types, field ordinals, and bool predicates. Reject extern/borrow callback shapes and Move element/result/capture contracts where the producer forbids them. | `hir_body_validator_pipeline_stage_records` has one valid twin and one mutation per stage discriminator, callable field, capture, field ordinal, out type, and needle. |
 | fused terminals | Validate `ArraySum`, `ArrayCount`, `ArrayAnyAll`, `ArrayMinMax`, `ArrayReduce`, `ArrayScan`, `ArrayDot`, `ArraySort`, `ArraySortBy`, `ArrayToArray`, `ArrayMapInto`, `ArrayPartition`, and `ArrayParMap` exact source/stage/callable/init/destination/result relations. Scanner sources remain deferred to b2b2 JSON ownership; b2b1 accepts only non-scanner supported sources. `ArrayParMap` callable signature/capture/result facts are structural here; complete reachable `Pure` is an am-b4 producer fact and is deliberately not consumed at b2b1. | `hir_body_validator_pipeline_terminals` covers positive reductions/materializers and one-field mutations for function names, captures, init/destination, element/key types, stages, and result tuple/dynamic-array types, including an explicit `JsonScanner` rejection twin and the deferred-Pure `ArrayParMap` positive. |
 | views and chunks | Validate `ArrayToSoa`, `ArrayChunks`, `ArrayToSlice`, `Len`, `Index`, `SliceRange`, and `ElemField` source type, index/range operands, fixed-length/source-place restrictions, struct field paths, exact result/view type, and writable/arena-independent structural relations. | `hir_body_validator_array_views` covers fixed/dynamic/slice/chunk/struct/SoA positives and malformed source, path, index, scalar, length, and result twins. |
 | deferred b2b2 boundary | Keep `Template` through `ArrayDictEncode`, all `TemplatePart`, `GroupSource`, `GroupAgg1`, and `GroupOp` records fail-closed. Do not read JSON descriptor, template ownership, grouping source, dictionary, or nested-record facts in b2b1. | `hir_body_validator_pipeline_deferred_b2b2` enumerates every deferred expression and varies each nested discriminator/field state one at a time while proving rejection; b2b2 owns all later positive and malformed matrices. |
@@ -4225,7 +4226,7 @@ terminal arguments and terminal-capture formation fall through and the operation
 an argument mutation cannot retroactively change a stage capture, while a later terminal capture
 observes that mutation; a terminating argument retains the earlier snapshot/use diagnostics but
 makes every callback action dead. A terminating source/stage/argument creates no later snapshot. No
-accumulator/destination store, finder plan, output allocation, loop state, callback call, source
+accumulator/destination store, output allocation, loop state, callback call, source
 cleanup transfer, or terminal result is formed after that boundary. JSON-scanner `scan` is not a
 supported surface and is not added by this correction.
 

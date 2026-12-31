@@ -42,19 +42,30 @@ fn marks_of_64(block: &[u8; 64], needle: u8) -> u64 {
     // SAFETY: NEON is always there, and the block has the four times sixteen bytes which are loaded.
     unsafe {
         use core::arch::aarch64::*;
-        static BITS: u128 = 0x8040_2010_0804_0201_8040_2010_0804_0201;
-        // LLVM would see that no two of these bits meet, and make three instructions of each addition
-        // of pairs. It cannot see what a volatile read gives.
-        let bits = core::ptr::read_volatile((&raw const BITS).cast::<uint8x16_t>());
         let wanted = vdupq_n_u8(needle);
-        let at = |from: usize| vandq_u8(vceqq_u8(vld1q_u8(block.as_ptr().add(from)), wanted), bits);
-        let sums = vpaddq_u8(vpaddq_u8(at(0), at(16)), vpaddq_u8(at(32), at(48)));
-        vget_lane_u64::<0>(vreinterpret_u64_u8(vpadd_u8(vget_low_u8(sums), vget_high_u8(sums))))
+        marks_of_blocks([0, 16, 32, 48].map(|from| vceqq_u8(vld1q_u8(block.as_ptr().add(from)), wanted)))
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
         // Where it is not NEON, `marks` has one bit for each byte.
         block.as_chunks::<16>().0.iter().rev().fold(0, |all, part| all << 16 | marks(part, [needle]))
+    }
+}
+
+/// One bit for each byte of four blocks which have all or no bits of a byte.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub(super) fn marks_of_blocks(found: [core::arch::aarch64::uint8x16_t; 4]) -> u64 {
+    use core::arch::aarch64::*;
+    static BITS: u128 = 0x8040_2010_0804_0201_8040_2010_0804_0201;
+    // SAFETY: NEON is always there.
+    unsafe {
+        // LLVM would see that no two of these bits meet, and make three instructions of each addition
+        // of pairs. It cannot see what a volatile read gives.
+        let bits = core::ptr::read_volatile((&raw const BITS).cast::<uint8x16_t>());
+        let [a, b, c, d] = found.map(|found| vandq_u8(found, bits));
+        let sums = vpaddq_u8(vpaddq_u8(a, b), vpaddq_u8(c, d));
+        vget_lane_u64::<0>(vreinterpret_u64_u8(vpadd_u8(vget_low_u8(sums), vget_high_u8(sums))))
     }
 }
 

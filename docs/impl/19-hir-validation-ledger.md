@@ -1269,7 +1269,6 @@ The `ArrayLit` producer and validator close the ownership boundary by element cl
 | `StageKind::Map` | `env[func,captures.len]`: exact callable. `child[captures]`; `post[callable params input element,captures; return == Stage.out_ty; capture types exact]`. |
 | `StageKind::Where` | `env[func,captures.len]`: exact callable. `child[captures]`; `post[callable params input element,captures→Bool; Stage.out_ty == input type]`. |
 | `StageKind::WhereField` | `env[field]`: input is Struct(id), field in range and Bool. `child[]; post[Stage.out_ty == input type]`. |
-| `StageKind::WhereStrContains` | `env[]`; `child[needle]`; `post[input Str, needle Str, Stage.out_ty == Str; needle is loop-invariant by producer evidence and snapshot once]`. |
 | `StageKind::Project` | `env[field]`: input is Struct(id), field in range. `child[]; post[Stage.out_ty == exact field type]`. |
 | `TemplatePart::Text` | `env[UTF-8 bytes]`; embedded NUL permitted; `child[]`; append exact bytes. |
 | `TemplatePart::Hole` | `env[]`; `child[expr]`; primitive printable Int/Float/Bool/Char/Str only; append using exact type. |

@@ -252,7 +252,6 @@ pub(super) fn stop(known: &align_hash::HashMap<String, Callable>, stages: &[hir:
                 stop = stop.max(callable.stop);
                 work += callable.work;
             }
-            hir::StageKind::WhereStrContains { .. } => stop = Stop::Elements,
             hir::StageKind::WhereField { .. } | hir::StageKind::Project { .. } => {}
         }
     }

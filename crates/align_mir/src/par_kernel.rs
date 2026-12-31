@@ -71,9 +71,6 @@ pub(super) fn lower(b: &mut Builder, e: &hir::Expr, plan: PlanDecision) -> Opera
             hir::StageKind::Where { func, captures } => captured
                 .evaluate_all(b, captures)
                 .map(|captures| hir::StageKind::Where { func: func.clone(), captures }),
-            hir::StageKind::WhereStrContains { needle } => {
-                captured.evaluate(b, needle).map(|needle| hir::StageKind::WhereStrContains { needle })
-            }
             kind @ (hir::StageKind::WhereField { .. } | hir::StageKind::Project { .. }) => Some(kind.clone()),
         };
         let Some(kind) = kind else { return Operand::Const(Const::Unit) };

@@ -541,7 +541,6 @@ impl<V: SourceShapeView + ?Sized, O: SourceShapeObserver + ?Sized> SourceShapeCo
             | Ty::CodecEncoder
             | Ty::Buffer
             | Ty::SignatureKey(_)
-            | Ty::StrFinder
             | Ty::File
             | Ty::Rng
             | Ty::Regex

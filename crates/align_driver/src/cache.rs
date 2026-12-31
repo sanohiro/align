@@ -427,17 +427,15 @@ impl CacheContext {
     /// keeps the probe off the disabled paths: the thunk is called at most once, and only after a
     /// root has actually been resolved.
     fn from_env_when(build_id_available: impl FnOnce() -> bool) -> CacheContext {
-        // Fail-closed measurement guard: the `ALIGN_NEEDLE_HOIST` (doc-13 §6.6),
-        // `ALIGN_BUFFER_DONATE` (doc-10 §8.1), and `ALIGN_CONST_POOL` (doc-13 §8.4) toggles
-        // change emitted codegen for `where(str.contains)`, donated materialization
-        // (`make().map(f).to_array()`), and pooled constant-array bindings respectively. Each effect
+        // Fail-closed measurement guard: the `ALIGN_BUFFER_DONATE` (doc-10 §8.1) and
+        // `ALIGN_CONST_POOL` (doc-13 §8.4) toggles change emitted codegen for donated materialization
+        // (`make().map(f).to_array()`) and pooled constant-array bindings respectively. Each effect
         // already flows into the per-unit `impl_hash` (the pooling decision changes the lowered MIR —
         // a `StoreConstArray` in place of the element stores — so the MIR fingerprint captures it and
         // the object-cache key differs), but force the cache **off** whenever any is set so a
         // probe/baseline build can never read or publish a cross-toggle object into the shared cache
         // under any future refactor. Zero effect on normal builds (toggles unset).
-        if std::env::var_os("ALIGN_NEEDLE_HOIST").is_some()
-            || std::env::var_os("ALIGN_BUFFER_DONATE").is_some()
+        if std::env::var_os("ALIGN_BUFFER_DONATE").is_some()
             || std::env::var_os("ALIGN_CONST_POOL").is_some()
         {
             return CacheContext::Disabled;

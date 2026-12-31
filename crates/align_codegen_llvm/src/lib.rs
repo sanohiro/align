@@ -7660,7 +7660,6 @@ fn abi_type<'c>(
         Ty::Box(_)
         | Ty::ArenaHandle
         | Ty::Builder
-        | Ty::StrFinder
         | Ty::Writer
         | Ty::Reader
         | Ty::Logger
@@ -8153,7 +8152,7 @@ fn is_signed(ty: Ty) -> bool {
 /// that set to each handle's runtime free symbol. Re-listing the set was the leak risk — a handle
 /// sema admitted but this list forgot returned `None`, and a missing drop is silent. A new handle
 /// without a symbol row now fails `move_handles_all_have_a_runtime_free_symbol` instead.
-/// `Builder`/`StrFinder`/`ArrayBuilder` are Move but not handles (distinct non-pointer drops); they
+/// `Builder`/`ArrayBuilder` are Move but not handles (distinct non-pointer drops); they
 /// are correspondingly rejected as fields.
 /// The constant `DropFlagInit` stores into a slot so a drop on a never-allocated / moved-out path
 /// is a no-op. Pure and separate from the emitter so the classification can be swept.
@@ -8181,7 +8180,7 @@ fn slot_zero_shape(ty: Ty, tagged_needs_drop: bool) -> SlotZeroShape {
         // Move values that are also a single pointer but deliberately not handles: they have
         // non-pointer drops (`builder_free` / boxed searcher / the resource drop thunk).
         || ty.is_array_builder()
-        || matches!(ty, Ty::Builder | Ty::StrFinder | Ty::Resource(_))
+        || matches!(ty, Ty::Builder | Ty::Resource(_))
     {
         return SlotZeroShape::HandlePointer;
     }
@@ -13064,17 +13063,6 @@ impl<'c, 'a> FnGen<'c, 'a> {
                         self.builder
                             .build_call(self.runtime(free), &[p.into()], "")
                             .map_err(|e| self.err(e))?;
-                    } else if ty == Ty::StrFinder {
-                        // A hoisted repeated-needle plan (doc-13 §6.6): free the boxed searcher
-                        // (null-safe — a never-initialised synthetic-owner slot reads null). The
-                        // drop-flag machinery guards this so it runs exactly once on every exit path.
-                        let p = self
-                            .builder
-                            .build_load(self.ctx.ptr_type(AddressSpace::default()), self.slots[slot], "dropf")
-                            .map_err(|e| self.err(e))?;
-                        self.builder
-                            .build_call(self.runtime(RuntimeKey::StrFinderFree), &[p.into()], "")
-                            .map_err(|e| self.err(e))?;
                     } else if let Some(elem) = ty.array_builder_element() {
                         // An unfrozen `array_builder<T>`: free its storage + header. A `string`
                         // builder uses the string-array helper, a Move-record builder reuses its
@@ -15526,35 +15514,6 @@ impl<'c, 'a> FnGen<'c, 'a> {
                         self.search_option(result_id, result_ty, key, [hp, hl, np, nl])?
                     }
                 }
-            }
-            Rvalue::StrFinderNew { needle } => {
-                // Split the needle `{ptr,len}` and build the hoisted plan (doc-13 §6.6). Allocator-
-                // class call (`align_rt_str_finder_new`); the returned handle is a bare `ptr`.
-                let ne = self.operand(needle)?.into_struct_value();
-                let np = self.builder.build_extract_value(ne, 0, "fnp").map_err(|e| self.err(e))?;
-                let nl = self.builder.build_extract_value(ne, 1, "fnl").map_err(|e| self.err(e))?;
-                self.builder
-                    .build_call(self.runtime(RuntimeKey::StrFinderNew), &[np.into(), nl.into()], "finder")
-                    .map_err(|e| self.err(e))?
-                    .try_as_basic_value()
-                    .basic()
-                    .expect("str_finder_new returns a pointer")
-            }
-            Rvalue::StrFinderFind { plan, haystack } => {
-                // Search `haystack` with a prepared plan: `align_rt_str_finder_find(plan, hptr, hlen)`
-                // returns an `i64` index or `-1` (MIR compares `>= 0`). The plan handle is a bare
-                // `ptr`; split the haystack `{ptr,len}` view. No CPU-feature detection here (it
-                // happened in `finder_new`), so the declaration carries `memory(argmem: read)`.
-                let plan_ptr = self.operand(plan)?;
-                let ha = self.operand(haystack)?.into_struct_value();
-                let hp = self.builder.build_extract_value(ha, 0, "fhp").map_err(|e| self.err(e))?;
-                let hl = self.builder.build_extract_value(ha, 1, "fhl").map_err(|e| self.err(e))?;
-                self.builder
-                    .build_call(self.runtime(RuntimeKey::StrFinderFind), &[plan_ptr.into(), hp.into(), hl.into()], "finderfind")
-                    .map_err(|e| self.err(e))?
-                    .try_as_basic_value()
-                    .basic()
-                    .expect("str_finder_find returns i64")
             }
             Rvalue::BuilderNew { capacity } => {
                 // Open a builder with a null arena: the finished `string` is heap-owned
@@ -19113,7 +19072,6 @@ impl<'c, 'a> FnGen<'c, 'a> {
             Ty::Box(_)
             | Ty::ArenaHandle
             | Ty::Builder
-            | Ty::StrFinder
             | Ty::Writer
             | Ty::Reader
             | Ty::Logger
@@ -27065,7 +27023,6 @@ fn main() -> i32 = 0
         for ty in [
             Ty::String,
             Ty::Builder,
-            Ty::StrFinder,
             Ty::ArrayBuilder(Scalar::Int(IntTy {
                 bits: 64,
                 signed: true,
@@ -27098,7 +27055,6 @@ fn main() -> i32 = 0
         // The pointer-shaped Move values that are deliberately not handles still init as pointers.
         for ty in [
             Ty::Builder,
-            Ty::StrFinder,
             Ty::Resource(0),
             Ty::ArrayBuilder(Scalar::Int(IntTy {
                 bits: 64,
@@ -29863,8 +29819,6 @@ fn main() -> i32 = 0
             "align_rt_requested_live_bytes",
             "align_rt_requested_live_peak",
             "align_rt_requested_live_reset",
-            "align_rt_str_finder_new_count",
-            "align_rt_str_finder_free_count",
             "align_rt_test_par_map_force_caller",
             "align_rt_test_par_map_workers",
         ];
@@ -29874,8 +29828,6 @@ fn main() -> i32 = 0
              extern \"C\" fn align_rt_requested_live_bytes() -> i64\n\
              extern \"C\" fn align_rt_requested_live_peak() -> i64\n\
              extern \"C\" fn align_rt_requested_live_reset()\n\
-             extern \"C\" fn align_rt_str_finder_new_count() -> i64\n\
-             extern \"C\" fn align_rt_str_finder_free_count() -> i64\n\
              extern \"C\" fn align_rt_test_par_map_force_caller(force: i32)\n\
              extern \"C\" fn align_rt_test_par_map_workers() -> i64\n\
              fn main() -> i32 = 0\n",
@@ -29896,8 +29848,6 @@ fn main() -> i32 = 0
              fn align_rt_requested_live_bytes() -> i64 = 0\n\
              fn align_rt_requested_live_peak() -> i64 = 0\n\
              fn align_rt_requested_live_reset() { }\n\
-             fn align_rt_str_finder_new_count() -> i64 = 0\n\
-             fn align_rt_str_finder_free_count() -> i64 = 0\n\
              fn align_rt_test_par_map_force_caller(force: i32) { }\n\
              fn align_rt_test_par_map_workers() -> i64 = 0\n\
              fn main() -> i32 = 0\n",
@@ -42019,41 +41969,6 @@ fn main() -> i32 = 0
                 "{sym} must retain readonly without captures(none) on its returned input:\n{out}"
             );
         }
-
-        // (3b) The hoisted repeated-needle plan (doc-13 §6.6). LIKE the one-shot `str_find`,
-        // `str_finder_find` keeps the pure-finite flags + `readonly captures(none)` on BOTH pointers
-        // (the plan at param 0, the haystack at param 1) but WITHHOLDS `memory(...)`: a one-byte
-        // needle routes `Finder::find` through `crate::memchr`'s `unsafe_ifunc!` global dispatch
-        // cache (non-argument memory), so an `argmem: read` claim would be a lie. A regression that
-        // re-adds a memory-effects attribute here fails loudly.
-        assert!(
-            out.contains(
-                "declare i64 @align_rt_str_finder_find(ptr readonly captures(none), ptr readonly captures(none), i64)"
-            ),
-            "want readonly + captures(none) on both str_finder_find pointers:\n{out}"
-        );
-        let ff = attr_group_of(&out, "align_rt_str_finder_find");
-        assert!(
-            !ff.contains("memory("),
-            "str_finder_find must NOT claim a memory effect (one-byte needle hits memchr's dispatch cache):\n{ff}"
-        );
-        for a in ["willreturn", "nofree", "nosync"] {
-            assert!(ff.contains(a), "str_finder_find must carry {a}:\n{ff}");
-        }
-        // `finder_new` is allocator-class: `noalias` return + `nounwind` + `nofree`, but NOT
-        // `willreturn` (a `Box` allocation aborts on OOM). Same treatment as `array_builder_new`.
-        assert!(
-            out.contains("declare noalias ptr @align_rt_str_finder_new("),
-            "finder_new must return noalias (allocator-class):\n{out}"
-        );
-        let fnew = attr_group_of(&out, "align_rt_str_finder_new");
-        assert!(fnew.contains("nofree") && fnew.contains("nounwind"), "finder_new must be nofree+nounwind:\n{fnew}");
-        assert!(!fnew.contains("willreturn"), "finder_new must NOT be willreturn (OOM aborts):\n{fnew}");
-        // `finder_free` is an indirect-storage deallocator: memory is withheld, while the universal
-        // C-ABI `nounwind` fact remains.
-        let ffree = attr_group_of(&out, "align_rt_str_finder_free");
-        assert!(ffree.contains("nounwind"), "finder_free must be nounwind:\n{ffree}");
-        assert!(!ffree.contains("memory("), "finder_free memory must stay withheld:\n{ffree}");
 
         // (4) The abort family: one cold model with an inaccessible-memory effect. Process exit
         // deliberately shares noreturn and the memory model but remains non-cold.

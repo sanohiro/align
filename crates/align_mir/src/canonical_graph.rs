@@ -1714,7 +1714,6 @@ fn decode_ty(cursor: &mut DecodeCursor<'_>) -> Result<Ty, CanonicalCodecError> {
         24 => Ok(Ty::Reader),
         25 => Ok(Ty::Buffer),
         26 => Ok(Ty::array_builder(decode_array_builder_elem(cursor)?)),
-        27 => Ok(Ty::StrFinder),
         28 => Ok(Ty::File),
         29 => Ok(Ty::Rng),
         30 => Ok(Ty::Regex),
@@ -2780,7 +2779,6 @@ fn ty(
                     ordinal,
                 )
             }
-            Ty::StrFinder => leaf!(27),
             Ty::File => leaf!(28),
             Ty::Rng => leaf!(29),
             Ty::Regex => leaf!(30),
@@ -3830,7 +3828,6 @@ mod tests {
             ))),
             Ty::dyn_aggregate_array(AggregateArrayElem::FixedArray(Scalar::Bool, 2)),
             Ty::dyn_aggregate_array(AggregateArrayElem::FixedStructArray(0, 2)),
-            Ty::StrFinder,
             Ty::File,
             Ty::Rng,
             Ty::Regex,
@@ -4521,7 +4518,6 @@ mod tests {
                 Scalar::Int(i(8)), 2,
             )))
                 => [26, 1, 0, 0, 1, 8, 2, 0, 0, 0],
-            Ty::StrFinder => [27],
             Ty::File => [28], Ty::Rng => [29], Ty::Regex => [30], Ty::Captures => [31],
             Ty::CliCommand => [32], Ty::CliParsed => [33], Ty::TcpConn => [34],
             Ty::TcpListener => [35], Ty::UdpSocket => [36], Ty::Child => [37],

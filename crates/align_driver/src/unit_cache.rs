@@ -61,7 +61,7 @@ pub const UNIT_KEY_FORMAT_VERSION: u32 = 1;
 
 /// The unit manifest wire-format version. Bump on ANY change to the encoded byte layout; an old
 /// manifest then fails closed on decode (a clean miss, its bytes unreferenced).
-const UNIT_MANIFEST_FORMAT_VERSION: u32 = 4;
+const UNIT_MANIFEST_FORMAT_VERSION: u32 = 5;
 
 /// The manifest phase discriminator, disjoint from `cache.rs`'s `PHASE_TAG_PRELINK` (1) and
 /// `PHASE_TAG_BACKEND` (2), so a unit manifest can never be mis-decoded as a ThinLTO one even under
@@ -70,14 +70,13 @@ const UNIT_PHASE_TAG: u8 = 3;
 
 /// The process-global compiler toggles folded into every unit key, in this exact order.
 ///
-/// They change what the frontend lowers (`ALIGN_CONST_POOL` in sema; the other two in MIR
+/// They change what the frontend lowers (`ALIGN_CONST_POOL` in sema; the other in MIR
 /// lowering) and the measurement suites flip them with `set_var` inside one process, so they are
 /// genuine key material. [`crate::cache::CacheContext::from_env`] additionally forces the whole
 /// cache off while any is set, which means two addressable entries can never actually disagree
 /// here — they are keyed anyway so that relaxing that guard later cannot silently unkey them.
-pub const KEYED_ENV_TOGGLES: [&str; 3] = [
+pub const KEYED_ENV_TOGGLES: [&str; 2] = [
     "ALIGN_CONST_POOL",
-    "ALIGN_NEEDLE_HOIST",
     "ALIGN_BUFFER_DONATE",
 ];
 
@@ -810,7 +809,6 @@ mod tests {
             env_toggles: vec![
                 EnvToggle::Absent,
                 EnvToggle::Present("off".to_string()),
-                EnvToggle::Absent,
             ],
             target_triple: "x86_64-unknown-linux-gnu".to_string(),
             object_format: 0,
@@ -874,16 +872,15 @@ mod tests {
     /// together. The 16-byte trailer is by definition `Hash128` OF the preceding value region, so it
     /// is checked as that rule rather than as a magic constant.
     const GOLDEN_PREFIX_HEX: &str = concat!(
-        "04000000",                         // manifest_format_version = 4 (u32 LE)
+        "05000000",                         // manifest_format_version = 5 (u32 LE)
         "03",                               // phase_tag = 3
         // -- key region --
         "01000000",                         // key_format_version = 1
         "01000000000000000200000000000000", // compiler_fingerprint = Hash128 { lo: 1, hi: 2 }
         "15000000", // frontend_schema = align_interface::FORMAT_VERSION = 21
-        "03000000",                         // env_toggles: exactly 3
+        "02000000",                         // env_toggles: exactly 2
         "10000000414c49474e5f434f4e53545f504f4f4c", "00",             // ALIGN_CONST_POOL   Absent
-        "12000000414c49474e5f4e4545444c455f484f495354", "01", "030000006f6666", // ..NEEDLE_HOIST Present("off")
-        "13000000414c49474e5f4255464645525f444f4e415445", "00",       // ALIGN_BUFFER_DONATE Absent
+        "13000000414c49474e5f4255464645525f444f4e415445", "01", "030000006f6666", // ..BUFFER_DONATE Present("off")
         "180000007838365f36342d756e6b6e6f776e2d6c696e75782d676e75",   // target_triple
         "00",                               // object_format = 0 (ELF)
         "06000000706b672e6462",             // unit = "pkg.db"
@@ -916,7 +913,6 @@ mod tests {
             env_toggles: vec![
                 EnvToggle::Absent,
                 EnvToggle::Present("off".to_string()),
-                EnvToggle::Absent,
             ],
             target_triple: "x86_64-unknown-linux-gnu".to_string(),
             object_format: 0,
@@ -1010,10 +1006,9 @@ mod tests {
         assert_eq!(key.key_format_version, 1);
         assert_eq!(key.compiler_fingerprint, Hash128 { lo: 1, hi: 2 });
         assert_eq!(key.frontend_schema, align_interface::FORMAT_VERSION);
-        assert_eq!(key.env_toggles.len(), 3);
+        assert_eq!(key.env_toggles.len(), 2);
         assert_eq!(key.env_toggles[0], EnvToggle::Absent);
         assert_eq!(key.env_toggles[1], EnvToggle::Present("off".to_string()));
-        assert_eq!(key.env_toggles[2], EnvToggle::Absent);
         assert_eq!(key.target_triple, "x86_64-unknown-linux-gnu");
         assert_eq!(key.object_format, 0);
         assert_eq!(key.unit, "pkg.db");

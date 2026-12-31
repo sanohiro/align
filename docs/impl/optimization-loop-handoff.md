@@ -19,8 +19,8 @@ gh pr list --state all --head perf/optimization-survey-1
 | Of the [present way of working](#how-the-loop-goes) | State |
 | --- | --- |
 | Baseline | Small programs beside C and Rust, and real programs: [2026-12-31](468-survey-of-generated-code.md#baseline). The older one of [real programs](456-survey-of-real-programs.md#baseline) |
-| List of candidates | [The second](468-survey-of-generated-code.md#candidates-in-order), 21 of them, 13 done. [The first](456-survey-of-real-programs.md#candidates-in-order) is done |
-| Trials since the last measurement | 2. The last is [behind plan 485](468-survey-of-generated-code.md#after-plans-480-to-485) |
+| List of candidates | [The second](468-survey-of-generated-code.md#candidates-in-order), 21 of them, 14 done. [The first](456-survey-of-real-programs.md#candidates-in-order) is done |
+| Trials since the last measurement | 3. The last is [behind plan 485](468-survey-of-generated-code.md#after-plans-480-to-485) |
 
 The [order of what counts](#what-counts) changed on 2026-12-31, after plan 467: the speed of the generated
 programs is the purpose now, no longer the time of a build.
@@ -234,6 +234,7 @@ eight which the emulator cannot run. This is the code for one architecture:
 | `equal_bytes` in `str_split.rs` | 409 | NEON | SSE2 | bytes | `block_masks_name_exactly_the_equal_bytes` |
 | `marks` in `block_search.rs` | 439, 440 | NEON | SSE2 | bytes | `block_looks_find_the_first_needle` |
 | `marks_of_64` in `block_search.rs` | 460 | NEON | four SSE2 masks | bytes | `a_look_at_64_bytes_marks_each_needle` |
+| `block` in `near_text.rs` | 488 | NEON | SSE2 | bytes | `blocks_agree_with_their_form_without_vectors` |
 | `json_special_lanes` in `json_string.rs` | 431, 432, 441 | NEON | SSE2 | bytes | `json_short_run_ends_at_the_first_special`, `json_specials_follow_one_another` |
 | The digits of a float in `float_text.rs` | 425 | one block | the writer of plan 411 | as x86-64 | `float_text_agrees_with_the_standard_formatter` runs both |
 | JSON escapes, `json_body_in_place` in `lib.rs` | 429, 430 | in place | AVX2 or SSE2 after a look; a short text without escapes in place | bytes | `write_json_str_all_paths_match_byte_by_byte_oracle`, `json_string_is_escaped_where_it_stays`, `json_scalar_array_is_a_loop_over_single_values` |
@@ -659,3 +660,4 @@ The times of a row compare with the tree before it, in one session.
 | [485](485-loops-which-append-unrolled.md) | A short loop which writes a number and moves the end of an array by a condition does four elements in each round, unless the program is to be small | `where` with `map` and `to_array` 2.05 to 1.15 cycles for each element, 160 to 250 bytes more for such a loop |
 | [486](486-par-map-by-its-time.md) | `par_map` measures its first elements, and shares the others if they take 50 µs or more; behind a `where` it runs each element once; every integer sum behind it needs no array | 4,000 elements of 42 ns 167 to 61 µs, eight of 0.3 s 2.4 to 0.66 s, a million short ones behind a `where` 1.6 to 1.1 ms; short inputs as before |
 | [487](487-kernels-are-functions.md) | The part of a `par_map` which a thread runs is a function of the program, made by the lowering of all pipelines | `where` and `x * 3 + 1` 10 to 1.4 cycles for each element, as one thread; 1,000,000 elements 1.07 to 0.30 ms, one thread 0.79; the compiler has 3,000 lines less |
+| [488](488-search-without-preparation.md) | `contains` and `find` look at all 64 places of a text at once, short ones with two aligned loads, longer ones step by step; the compiler prepares no searcher any more | Words 31 to 14 cycles, lines 61 to 20, 65 to 128 bytes 192 to 29, less than half of Rust; behind a `where` 27 to 14 and 34 to 20; 900 lines less |

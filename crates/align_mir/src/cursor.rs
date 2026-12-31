@@ -217,8 +217,6 @@ fn named_slots(stmt: &Stmt) -> Option<Vec<Slot>> {
         | Rvalue::CloneIn { value: _, handle: _ }
         | Rvalue::StrSplit { source: _, separator: _ }
         | Rvalue::StrPredicate { kind: _, haystack: _, needle: _ }
-        | Rvalue::StrFinderNew { needle: _ }
-        | Rvalue::StrFinderFind { plan: _, haystack: _ }
         | Rvalue::StrTrim { kind: _, recv: _ }
         | Rvalue::Utf8Valid { data: _ }
         | Rvalue::JsonDocKind { doc: _ }

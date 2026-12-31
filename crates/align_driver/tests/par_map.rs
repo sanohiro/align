@@ -1066,11 +1066,6 @@ fn par_map_after_string_contains_filter_uses_stable_compaction() {
     let mir = lower_to_mir(&check(&mut sm, "pm-string-contains", src).hir);
     let text = align_mir::print::program_to_string(&mir);
     assert_eq!(outputs(&text), ["kept"], "{text}");
-
-    // The needle is the same for all elements, so what is known about it is found out once in a part.
-    let ir = emit_llvm(src);
-    let kernel = parallel_kernel(&ir, "main$$range0");
-    assert!(kernel.contains("@align_rt_str_"), "string filter kernel should use the existing string ABI:\n{kernel}");
 }
 
 #[test]

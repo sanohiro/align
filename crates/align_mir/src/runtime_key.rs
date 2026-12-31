@@ -11,7 +11,7 @@ macro_rules! runtime_keys {
         }
 
         impl RuntimeKey {
-            pub const ALL: [Self; 541] = [$(Self::$variant,)*];
+            pub const ALL: [Self; 538] = [$(Self::$variant,)*];
 
             pub const fn logical_name(self) -> &'static str {
                 match self {
@@ -508,9 +508,6 @@ runtime_keys! {
     StrEqIgnoreCase => "str_eq_ignore_case",
     StrFind => "str_find",
     StrFindAny => "str_find_any",
-    StrFinderFind => "str_finder_find",
-    StrFinderFree => "str_finder_free",
-    StrFinderNew => "str_finder_new",
     StrParseI64 => "str_parse_i64",
     StrRfind => "str_rfind",
     StrSplit => "str_split",
@@ -566,7 +563,7 @@ runtime_keys! {
     XmlText => "xml_text",
 }
 
-const _: [(); 541] = [(); RuntimeKey::ALL.len()];
+const _: [(); 538] = [(); RuntimeKey::ALL.len()];
 
 #[cfg(test)]
 mod tests {
@@ -575,7 +572,7 @@ mod tests {
 
     #[test]
     fn runtime_keys_are_complete_unique_and_alphabetical() {
-        assert_eq!(RuntimeKey::ALL.len(), 541);
+        assert_eq!(RuntimeKey::ALL.len(), 538);
         let names: Vec<_> = RuntimeKey::ALL
             .iter()
             .map(|key| key.logical_name())

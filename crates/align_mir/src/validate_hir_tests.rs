@@ -1872,14 +1872,13 @@ fn raw_nominal_comparisons(source: &str) -> Vec<RawComparison> {
 
 /// Every such comparison that exists today, each one classified in
 /// `docs/impl/19-hir-validation-ledger.md`'s delegation matrix as same-derivation or split-free.
-const RAW_NOMINAL_COMPARISON_ALLOWLIST: [&str; 29] = [
+const RAW_NOMINAL_COMPARISON_ALLOWLIST: [&str; 28] = [
     r#"&& *elem == align_sema::scalar_to_ty(scalar)"#,
     r#"&& expression.ty == expected"#,
     r#"&& expression.ty == local.ty"#,
     r#"&& owner.ty == view.owner_ty(*resource)"#,
     r#"|| owner.ty != view.owner_ty(*resource)"#,
     r#"if !local(file, Ty::File) || offset.ty != i64 || destination.ty != bytes"#,
-    r#"(capture_flows[0].ty == needle.ty && needle.ty == Ty::Str).then_some(current)"#,
     r#"(stage.out_ty == field_ty).then_some(field_ty)"#,
     r#".is_some_and(|local| local.id == id && local.is_mut && self.body_ty_ok(local.ty))"#,
     r#".is_some_and(|local| local.id == id && self.body_ty_ok(local.ty))"#,
@@ -7116,7 +7115,6 @@ fn malformed_hir_global_type_metadata_fails_closed() {
         ("soa-param", Ty::SoaParam(0)),
         ("int-var", Ty::IntVar(0)),
         ("float-var", Ty::FloatVar(0)),
-        ("str-finder", Ty::StrFinder),
         ("error", Ty::Error),
         ("scalar-param", Ty::Option(Scalar::Param(0))),
         ("scalar-soa-param", Ty::Option(Scalar::SoaParam(0))),
@@ -10914,7 +10912,6 @@ fn hir_body_validator_pipeline_stage_records() {
     let integer = int(64);
     let scalar = scalar_int(64);
     let dyn_int = Ty::DynArray(scalar);
-    let dyn_str = Ty::DynArray(Scalar::Str);
     let dyn_flags = Ty::DynStructArray(1, Layout::Aos);
     let mut program = baseline_program();
     program.structs.push(StructDef {
@@ -10967,30 +10964,6 @@ fn hir_body_validator_pipeline_stage_records() {
                             out_ty: integer,
                         },
                     ],
-                },
-                integer,
-            ))),
-        },
-        integer,
-    ));
-
-    program.fns.push(body_test_parameter_function(
-        "pipeline_stage_string",
-        dyn_str,
-        hir::Block {
-            stmts: Vec::new(),
-            value: Some(Box::new(body_test_expr(
-                hir::ExprKind::ArrayCount {
-                    source: Box::new(body_test_expr(hir::ExprKind::Local(0), dyn_str)),
-                    stages: vec![hir::Stage {
-                        kind: hir::StageKind::WhereStrContains {
-                            needle: body_test_expr(
-                                hir::ExprKind::Str("needle".to_string()),
-                                Ty::Str,
-                            ),
-                        },
-                        out_ty: Ty::Str,
-                    }],
                 },
                 integer,
             ))),
@@ -11052,15 +11025,6 @@ fn hir_body_validator_pipeline_stage_records() {
     stages[0].kind = hir::StageKind::WhereField { field: 1 };
     assert!(!body_core_metadata_is_valid(&reject));
 
-    let mut reject = program.clone();
-    let expression = body_value_expression_mut(&mut reject, "pipeline_stage_string");
-    let hir::ExprKind::ArrayCount { stages, .. } = &mut expression.kind else {
-        panic!("string pipeline fixture lost its terminal")
-    };
-    stages[0].kind = hir::StageKind::WhereStrContains {
-        needle: body_test_expr(hir::ExprKind::Int(1), integer),
-    };
-    assert!(!body_core_metadata_is_valid(&reject));
 }
 
 #[test]
@@ -19587,7 +19551,6 @@ fn valid_hir_global_type_preflight_is_mir_identity() {
         Ty::Writer,
         Ty::Reader,
         Ty::Buffer,
-        Ty::StrFinder,
         Ty::File,
         Ty::Rng,
         Ty::Regex,
@@ -19616,9 +19579,7 @@ fn valid_hir_global_type_preflight_is_mir_identity() {
         Ty::Unit,
     ];
     for ty in valid_leaf_types {
-        if ty != Ty::StrFinder {
-            assert_graph_accepted("leaf-type", &with_return(ty));
-        }
+        assert_graph_accepted("leaf-type", &with_return(ty));
     }
 
     let valid_scalars = [
