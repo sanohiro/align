@@ -1931,32 +1931,32 @@ impl Drop for DiagnosticHandlerGuard {
 
 /// Enable LLVM's optimization-remark emission once per process. `-pass-remarks*` are `cl::opt`
 /// globals that `OptimizationRemarkEmitter` reads; setting them makes the passes emit remarks
-/// through the context diagnostic handler. Behind a `Once` because command-line options can only be
-/// parsed once and the state is process-global.
+/// through the context diagnostic handler. Behind a `Once` because each option may be given only
+/// once and the state is process-global.
 fn ensure_remark_cl_opts() {
-    use std::sync::Once;
-    static ONCE: Once = Once::new();
+    static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        // These outlive the synchronous `LLVMParseCommandLineOptions` call, which copies the option
-        // values into the `cl::opt` globals; freeing them afterward is fine.
-        let prog = std::ffi::CString::new("alignc").unwrap();
-        let opts = [
-            std::ffi::CString::new("-pass-remarks=.*").unwrap(),
-            std::ffi::CString::new("-pass-remarks-missed=.*").unwrap(),
-            std::ffi::CString::new("-pass-remarks-analysis=.*").unwrap(),
-        ];
-        let mut argv: Vec<*const std::ffi::c_char> = vec![prog.as_ptr()];
-        argv.extend(opts.iter().map(|o| o.as_ptr()));
-        let overview = std::ffi::CString::new("").unwrap();
-        // SAFETY: `argv` holds `argc` valid, NUL-terminated C strings that live across the call.
-        unsafe {
-            llvm_sys::support::LLVMParseCommandLineOptions(
-                argv.len() as std::ffi::c_int,
-                argv.as_ptr(),
-                overview.as_ptr(),
-            );
-        }
+        give_llvm_options(&[c"alignc", c"-pass-remarks=.*", c"-pass-remarks-missed=.*", c"-pass-remarks-analysis=.*"]);
     });
+}
+
+/// Keep LLVM from splitting the total of a loop which it unrolls. For processors of Apple it does so, and up to
+/// LLVM 22 it takes the totals of a loop which subtracts from each other at the end, where their sum is wanted
+/// ([#201065](https://github.com/llvm/llvm-project/issues/201065), corrected in LLVM 23). The vectorizer, which
+/// has its own code for this, is not affected. `.cargo/config.toml` has the same option for the runtime.
+fn keep_one_total() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| give_llvm_options(&[c"alignc", c"-unroll-add-parallel-reductions=false"]));
+}
+
+/// The first is the name of the program.
+fn give_llvm_options(options: &[&std::ffi::CStr]) {
+    let argv: Vec<*const std::ffi::c_char> = options.iter().map(|option| option.as_ptr()).collect();
+    // SAFETY: `argv` holds `argc` valid, NUL-terminated C strings that live across the call, which copies the
+    // values into the `cl::opt` globals.
+    unsafe {
+        llvm_sys::support::LLVMParseCommandLineOptions(argv.len() as std::ffi::c_int, argv.as_ptr(), c"".as_ptr());
+    }
 }
 
 /// Context diagnostic handler: collect each remark's flat `"<file>:<line>:<col>: <message>"`
@@ -27905,6 +27905,7 @@ fn pred(signed: bool, c: Cmp) -> IntPredicate {
 /// release `"default<O2>"` view — those are diagnostic lenses, not builds, so they stay at the one
 /// canonical "what release does" pipeline regardless of `--profile`; Slice 4).
 fn run_opt_pipeline(module: &Module, tm: &TargetMachine, pipeline: &str) -> Result<(), CodegenError> {
+    keep_one_total();
     module
         .run_passes(pipeline, tm, PassBuilderOptions::create())
         .map_err(|e| CodegenError::Target(format!("optimization pipeline: {e}")))

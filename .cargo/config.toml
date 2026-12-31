@@ -7,3 +7,10 @@
 # (llvm-config-22 --shared-mode still reports `shared`.)
 [env]
 LLVM_SYS_221_PREFER_DYNAMIC = "1"
+
+# LLVM 22, which is in rustc 1.96 too, unrolls loops for processors of Apple with several totals. Where a loop
+# subtracts from its total, it takes them from each other at the end, where their sum is wanted
+# (https://github.com/llvm/llvm-project/issues/201065, corrected in LLVM 23). `alignc` gives the same option to its own
+# LLVM (`keep_one_total`). RUSTFLAGS in the environment replaces this list, so it has to repeat the option.
+[target.aarch64-apple-darwin]
+rustflags = ["-Cllvm-args=-unroll-add-parallel-reductions=false"]

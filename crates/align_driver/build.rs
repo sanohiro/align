@@ -103,6 +103,8 @@ fn main() {
             "-O",
             "-Ccodegen-units=1",
             "-Cpanic=abort",
+            // As in `.cargo/config.toml`.
+            "-Cllvm-args=-unroll-add-parallel-reductions=false",
             "--target",
         ])
         .arg(&target)

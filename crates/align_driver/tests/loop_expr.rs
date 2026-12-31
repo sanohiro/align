@@ -196,3 +196,43 @@ fn continue_does_not_exist() {
     let out = check_diagnostics("kw-continue", src);
     assert!(out.contains("`continue` does not exist in Align"), "`continue` must be a clear error:\n{out}");
 }
+
+/// LLVM 22 unrolls a small loop for processors of Apple with several totals, and where it subtracts from the total, it
+/// subtracted these from each other at the end too.
+#[test]
+fn a_loop_which_subtracts_gives_the_difference() {
+    if !backend_available() {
+        return;
+    }
+    let source = "fn left(xs: slice<i64>) -> i64 {
+  mut total := 0
+  mut last := 0
+  mut i := 0
+  loop {
+    if i >= xs.len() { break }
+    last = (last ^ xs[i]) * 31
+    total = total - xs[i]
+    i = i + 1
+  }
+  return if last == 77 { 0 } else { total }
+}
+fn main() -> i32 {
+  xs := [5, 90, 17, 33, 2, 61, 48, 74, 29, 80, 11]
+  mut many: array_builder<u16> := array_builder(64)
+  mut same: array_builder<i64> := array_builder(64)
+  mut i := 0
+  loop {
+    if i == 64 { break }
+    many.push(xs[i % 11] as u16)
+    same.push(xs[i % 11])
+    i = i + 1
+  }
+  print(left(same.build()))
+  numbers := many.build()
+  print(numbers.map(fn x { 0 - ((x as u8 * 3) as i8 as i64) }).sum())
+  return 0
+}
+";
+    let output = build_and_run("loop-subtracts", source);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "-2609\n-403\n", "{}", String::from_utf8_lossy(&output.stderr));
+}
