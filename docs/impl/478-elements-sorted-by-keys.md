@@ -43,8 +43,9 @@ Only `u64` has its highest bit turned over. The elements stay where they are unt
   slots instead. How often each occurs tells where its elements begin, and one pass puts every place there: 5.7 ns. More than 32
   steps for one key, or more than 1,024 different ones, and the keys are put back and sorted as above.
 - `sort()` of floats turns the bits below the sign over for what is below zero, sorts whole numbers of that width and turns them
-  back. If there is a `-0.0`, the floats are sorted by keys: it is equal to `0.0`, and everybody can tell them apart.
-- Memory: the keys, 8 or 16 bytes for each element and the elements once more. With texts as keys it is 80 bytes for each element
+  back. The two zeros are equal, and everybody can tell them apart. If there are both, one bit for each zero says which one it was, and
+  they are written again in that order at the end.
+- Memory: the keys, 8 or 16 bytes for each element and the elements once more. With texts as keys it is 72 bytes for each element
   and with a NaN 40, where the merge sort took 40 and 24. The stack holds up to 2 KiB of that, and the table takes 50 KiB of it. The
   program ends if there is none, as it did.
 - The element is moved as bytes. For the sizes 1, 2, 4, 8, 16, 24, 32, 40, 48 and 64 no copy is a call.

@@ -583,8 +583,8 @@ fn comparator_sort_uses_shared_storage_and_calls() -> Result<(), String> {
     for (source, elem, cond, comparisons, buffers) in [
         (TEXT, Ty::Str, "1 / k > 0", 3, 2),
         (RECORD, Ty::Struct(0), "1 / k > 0", 3, 2),
-        (TEXT, Ty::Str, "k > 0", 12, 3),
-        (RECORD, Ty::Struct(0), "k > 0", 12, 3),
+        (TEXT, Ty::Str, "k > 0", 13, 3),
+        (RECORD, Ty::Struct(0), "k > 0", 13, 3),
     ] {
         let hir = checked_source_program(&source.replace("COND", cond));
         let target = hir.fns.iter().find(|f| matches!(f.origin, hir::FnOrigin::Lifted { .. })).ok_or("comparator")?.name.clone();

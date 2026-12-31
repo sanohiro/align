@@ -91,17 +91,6 @@ pub(crate) fn sort<T: Integer>(values: &mut [T]) {
     }
 }
 
-/// The same for whatever else can be copied, without the ways which need a number.
-pub(crate) fn sort_unlike<T: Copy + Ord>(values: &mut [T]) {
-    if values.len() <= FEW {
-        return sort_few(values);
-    }
-    let falls = values.windows(2).filter(|pair| pair[1] < pair[0]).count();
-    if !nearly(values, falls, rounds(values.len(), usize::MAX), sort_unlike) {
-        values.sort_unstable();
-    }
-}
-
 /// That is fast for what is nearly in order, and slow for what falls.
 fn sort_few<T: Copy + Ord>(values: &mut [T]) {
     if values.windows(2).all(|pair| pair[1] <= pair[0]) {

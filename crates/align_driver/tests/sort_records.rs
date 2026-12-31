@@ -604,7 +604,7 @@ fn comparator_record_mir_storage_contract() {
             ("Row", "a.key<b.key", Ty::Struct(0)),
             (
                 "i64",
-                "a<b",
+                "a/2<b/2",
                 Ty::Int(IntTy {
                     bits: 64,
                     signed: true,

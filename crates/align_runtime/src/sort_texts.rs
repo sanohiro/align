@@ -4,7 +4,7 @@
 //! each of 100,000 texts. Here eight bytes of each text are read once, and numbers are sorted. Only texts which are
 //! the same there are looked at again, eight bytes further.
 
-use crate::sort_ints::{mend, room, sort_unlike};
+use crate::sort_ints::{mend, room};
 use crate::{AlignStr, safe_slice, text_order};
 use std::mem::MaybeUninit;
 
@@ -32,6 +32,7 @@ pub unsafe extern "C" fn align_rt_sort_str(data: *mut AlignStr, count: i64) {
 /// What is sorted by a text.
 pub(crate) trait Text: Copy {
     fn view(&self) -> AlignStr;
+    fn view_mut(&mut self) -> &mut AlignStr;
     /// Decides between equal texts, if somebody can tell them apart.
     fn place(&self) -> usize;
 }
@@ -39,6 +40,9 @@ pub(crate) trait Text: Copy {
 impl Text for AlignStr {
     fn view(&self) -> AlignStr {
         *self
+    }
+    fn view_mut(&mut self) -> &mut AlignStr {
+        self
     }
     fn place(&self) -> usize {
         0
@@ -49,32 +53,36 @@ pub(crate) fn less<T: Text>(a: &T, b: &T) -> bool {
     unsafe { text_order(bytes(a), bytes(b)).then_with(|| a.place().cmp(&b.place())).is_lt() }
 }
 
+/// Room for a text, or for its place in the order.
+#[derive(Clone, Copy)]
+#[repr(C, align(16))]
+pub(crate) union Cell<T: Copy> {
+    order: u128,
+    text: T,
+}
+
 pub(crate) fn sort<T: Text>(texts: &mut [T]) {
     let count = texts.len();
     if count <= FEW {
         return by_rest(texts, 0);
     }
-    if count <= 32 {
-        if mend::<_, false>(texts, &mut [const { MaybeUninit::uninit() }; 32], less, sort) {
-            return;
-        }
-        let mut order = [0; 32];
-        let mut spare = [texts[0]; 32];
-        return unsafe { by_heads(texts, &mut order[..count], &mut spare[..count], 0, 0) };
-    }
-    if u32::try_from(count).is_ok()
-        && let Some(mut spare) = room(count)
+    let mut on_stack = [const { MaybeUninit::<Cell<T>>::uninit() }; 32];
+    let mut in_heap;
+    let cells = if count <= 32 {
+        &mut on_stack[..count]
+    } else if u32::try_from(count).is_ok()
+        && let Some(room) = room(count)
     {
-        if mend::<_, false>(texts, spare.spare_capacity_mut(), less, sort) {
-            return;
-        }
-        if let Some(mut order) = room(count) {
-            order.resize(count, 0);
-            spare.extend_from_slice(texts);
-            return unsafe { by_heads(texts, &mut order, &mut spare, 0, 0) };
-        }
+        in_heap = room;
+        &mut in_heap.spare_capacity_mut()[..count]
+    } else {
+        return by_rest(texts, 0);
+    };
+    // SAFETY: a cell is at least as large and as strictly aligned as a text.
+    let taken = unsafe { std::slice::from_raw_parts_mut(cells.as_mut_ptr().cast::<MaybeUninit<T>>(), count) };
+    if !mend::<_, false>(texts, taken, less, sort) {
+        unsafe { by_heads(texts, cells, 0, 0) };
     }
-    by_rest(texts, 0);
 }
 
 /// Compares the texts behind their first `from` bytes.
@@ -92,44 +100,61 @@ unsafe fn bytes<'a>(text: &impl Text) -> &'a [u8] {
     unsafe { safe_slice(text.ptr, text.len) }
 }
 
-/// Sorts texts which share their first `known` bytes. `order` and `spare` are room for as many entries. So many
-/// times before, eight bytes told less than half of the texts from these.
+/// Sorts texts which share their first `known` bytes. So many times `before`, eight bytes told less than half of the
+/// texts from these.
 ///
 /// # Safety
-/// The bytes of all texts can be read, and there are less than `2^32`.
-unsafe fn by_heads<T: Text>(texts: &mut [T], order: &mut [u128], spare: &mut [T], known: usize, before: u32) {
-    let from = shared(texts, known);
+/// The bytes of all texts can be read, there are less than `2^32`, and as many cells.
+unsafe fn by_heads<T: Text>(texts: &mut [T], cells: &mut [MaybeUninit<Cell<T>>], known: usize, before: u32) {
+    let (count, from) = (texts.len(), shared(texts, known));
+    let cell = cells.as_mut_ptr();
+    // SAFETY: a cell is at least as large as a number.
+    let order = cell.cast::<u128>();
     // The next eight bytes, how many there are, and where the text is now. All differ.
-    for (i, (order, text)) in order.iter_mut().zip(&*texts).enumerate() {
+    for (i, text) in texts.iter().enumerate() {
         let text = unsafe { bytes(text) };
-        *order = u128::from(head(text, from)) << 64 | ((text.len() - from).min(9) as u128) << 32 | i as u128;
+        let (head, left) = (head(text, from), (text.len() - from).min(9));
+        unsafe { order.add(i).write(u128::from(head) << 64 | (left as u128) << 32 | i as u128) };
     }
-    sort_unlike(order);
-    for (spare, &order) in spare.iter_mut().zip(&*order) {
-        *spare = texts[order as u32 as usize];
+    // SAFETY: each was written.
+    unsafe { std::slice::from_raw_parts_mut(order, count) }.sort_unstable();
+    // Each number makes room for its text. From behind, a cell is not larger than the numbers which are done. The sign
+    // of its length marks a text which is the same as the one before it, as far as the numbers tell.
+    let number = |i: usize| unsafe { order.add(i).read() };
+    let mut last = number(count - 1);
+    for i in (0..count).rev() {
+        let front = if i > 0 { number(i - 1) } else { !last };
+        let mut text = texts[last as u32 as usize];
+        text.view_mut().len |= i64::from(last >> 32 == front >> 32) << 63;
+        unsafe { cell.add(i).write(MaybeUninit::new(Cell { text })) };
+        last = front;
     }
-    texts.copy_from_slice(spare);
-    let count = texts.len();
+    // SAFETY: each holds a text now, until the ones before it are sorted.
+    let text = |cells: &[MaybeUninit<Cell<T>>], i: usize| unsafe { cells[i].assume_init().text };
     let mut start = 0;
-    while start < count {
-        let alike = order[start] >> 32;
-        let mut end = start + 1;
-        while end < count && order[end] >> 32 == alike {
-            end += 1;
+    for i in 1..=count {
+        texts[i - 1] = text(cells, i - 1);
+        texts[i - 1].view_mut().len &= i64::MAX;
+        if i < count && text(cells, i).view().len < 0 {
+            continue;
         }
-        if end - start > 1 && alike as u32 != 9 {
+        let first = std::mem::replace(&mut start, i);
+        let alike = &mut texts[first..i];
+        if alike.len() == 1 {
+            continue;
+        }
+        let next = from + 8;
+        if alike[0].view().len as usize <= next {
             // Texts which end within these eight bytes are the same.
-            texts[start..end].sort_unstable_by_key(T::place);
-        } else if end - start > 1 {
-            let (texts, next) = (&mut texts[start..end], from + 8);
-            let times = before + u32::from(end - start > count / 2);
-            if end - start <= FEW || times > MOST {
-                by_rest(texts, next);
-            } else {
-                unsafe { by_heads(texts, &mut order[start..end], &mut spare[start..end], next, times) };
-            }
+            alike.sort_unstable_by_key(T::place);
+            continue;
         }
-        start = end;
+        let times = before + u32::from(alike.len() > count / 2);
+        if alike.len() <= FEW || times > MOST {
+            by_rest(alike, next);
+        } else {
+            unsafe { by_heads(alike, &mut cells[first..i], next, times) };
+        }
     }
 }
 

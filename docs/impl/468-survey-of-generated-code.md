@@ -273,6 +273,7 @@ it is full. The same holds for sums of `i8` and `u8` into a wide type. ClickHous
 | Lambdas over whole rows of an `soa` (`cols.where(fn p { p.active && p.id > 500 })`), and columns as a source of `map_into` | Both are refused today. LLVM would drop the columns which are not read | The language grows |
 | Pipelines in generic functions, and function values as stages | Refused as "not yet" | The same |
 | A column of keys for `sort_by` with one key, where nobody can tell the calls | 100,000 records of 16 bytes by a number 23 ns to 5 to 8, as `sort_by_key` | The language says that it allocates none |
+| Taken with [plan 482](482-sort-by-without-merges.md), to confirm: `sort_by` with `<` or `>` of the elements is `sort()` with its working storage | Falling texts a fifth of the time, floats a quarter | The settled contract is one buffer of elements at a time. `sort()` keeps that but for input nearly in order, where it takes up to half as much more, and for floats with both zeros, where it takes one bit for each |
 
 ## Seen in the consumers
 

@@ -12,8 +12,12 @@ const MANY: usize = 256;
 /// If the direction changes less than once in so many elements, the merges foresee what they compare. Large elements are
 /// moved less often by them, so there half as many are few too.
 const ORDERED: usize = 4;
-/// So many bytes are a large element.
+/// So many bytes are a large element, and with more than so many a split takes longer than the merges.
 const LARGE: u32 = 33;
+const SPLIT: u32 = 128;
+/// Elements this far apart are in different runs of the insertion, and about so many pairs of them are looked at.
+const FAR: usize = FEW;
+const PAIRS: usize = 64;
 /// A side which waits is the larger one, so the other has at most half of the elements.
 const WAITING: u32 = 64;
 /// Each element is moved at most so often. Pivots of an input which was made for that are bad every time.
@@ -23,9 +27,7 @@ const MOVES: usize = 40;
 /// texts cannot be told apart, so `<=` and `>=` give the same for them. Zeros of two signs can be.
 pub(super) fn direct_order(f: &hir::Fn) -> Option<bool> {
     let [first, second] = f.params.as_slice() else { return None };
-    if !matches!(f.origin, hir::FnOrigin::Lifted { capture_count: 0 })
-        || f.param_modes != [align_ast::ParamMode::ByValue; 2]
-    {
+    if f.param_modes != [align_ast::ParamMode::ByValue; 2] {
         return None;
     }
     let value = match (f.body.stmts.as_slice(), f.body.value.as_deref()) {
@@ -51,6 +53,19 @@ fn choose(b: &mut Builder, cond: Operand, ty: Ty, x: Operand, y: Operand) -> Ope
     let value = b.fresh_value(ty);
     b.push(Stmt::Let(value, Rvalue::Select { cond, a: x, b: y }));
     Operand::Value(value)
+}
+
+/// Whether the element at `i` stands before the one `distance` in front of it.
+fn falls(
+    b: &mut Builder,
+    elements: &Elements,
+    i: Operand,
+    distance: usize,
+    before: &impl Fn(&mut Builder, Operand, Operand) -> Operand,
+) -> Operand {
+    let front = sort_int(b, BinOp::Sub, i.clone(), index_const(distance));
+    let (front, current) = (elements.read(b, front), elements.read(b, i));
+    before(b, current, front)
 }
 
 /// `body(b, i)` for each `i` from `from` below `to`.
@@ -104,7 +119,8 @@ impl Elements {
 }
 
 /// Sorts `elements` and jumps to `sorted`, or goes on if merges do it better: with at most [`FEW`] elements, with
-/// longer runs which rise or fall, and with a comparator which is no order. `before` is the comparator without
+/// longer runs which rise or fall, with elements which are near their places or very large, and with a comparator which
+/// is no order. `before` is the comparator without
 /// branches, and `chooses` the one for the insertion, which branches on it.
 pub(super) fn split(
     b: &mut Builder,
@@ -127,23 +143,18 @@ pub(super) fn split(
 
     // Which elements stand before the one in front of them, and how often does that change?
     b.cur = look;
-    let falls = |b: &mut Builder, i: Operand| {
-        let front = sort_int(b, BinOp::Sub, i.clone(), index_const(1));
-        let (front, current) = (elements.read(b, front), elements.read(b, i));
-        before(b, current, front)
-    };
     let (direction, changes) = (b.new_slot(Ty::Bool), b.new_slot(int));
-    let first = falls(b, index_const(1));
+    let first = falls(b, elements, index_const(1), 1, before);
     b.push(Stmt::Store(direction, first));
     b.push(Stmt::Store(changes, index_const(0)));
     each(b, 2, len, |b, i| {
-        let now = falls(b, i);
+        let now = falls(b, elements, i, 1, before);
         let former = load_slot(b, direction, Ty::Bool);
         b.push(Stmt::Store(direction, now.clone()));
         let other = sort_cmp(b, BinOp::Ne, now, former);
         count(b, changes, other);
     });
-    let (one, all, several, unordered) = (b.new_block(), b.new_block(), b.new_block(), b.new_block());
+    let [one, all, several] = [(); 3].map(|()| b.new_block());
     let changed = sort_load(b, changes);
     let never = sort_cmp(b, BinOp::Eq, changed.clone(), index_const(0));
     b.terminate(Term::Branch(never, one, several));
@@ -154,10 +165,39 @@ pub(super) fn split(
     turn(b, elements, len);
     b.terminate(Term::Goto(sorted));
     b.cur = several;
-    let share = if early_exit::size(elements.ty, &b.structs) >= LARGE { ORDERED / 2 } else { ORDERED };
+    let size = early_exit::size(elements.ty, &b.structs);
+    if size > SPLIT {
+        b.terminate(Term::Goto(merges));
+        b.cur = merges;
+        return;
+    }
+    let share = if size >= LARGE { ORDERED / 2 } else { ORDERED };
+    let (far, unordered) = (b.new_block(), b.new_block());
     let share = sort_int(b, BinOp::Div, len.clone(), index_const(share));
     let few = sort_cmp(b, BinOp::Lt, changed, share);
-    b.terminate(Term::Branch(few, merges, unordered));
+    b.terminate(Term::Branch(few, merges, far));
+
+    // Are only near ones in no order? The insertion puts these right, and the merges foresee the rest.
+    b.cur = far;
+    let step = sort_int(b, BinOp::Div, len.clone(), index_const(PAIRS));
+    let step = sort_int(b, BinOp::Add, step, index_const(1));
+    let pairs = sort_int(b, BinOp::Sub, len.clone(), index_const(FAR));
+    let pairs = sort_int(b, BinOp::Div, pairs, step.clone());
+    let found = b.new_slot(int);
+    b.push(Stmt::Store(found, index_const(0)));
+    each(b, 0, &pairs, |b, i| {
+        let at = sort_int(b, BinOp::Mul, i, step);
+        let at = sort_int(b, BinOp::Add, at, index_const(FAR));
+        let now = falls(b, elements, at, FAR, before);
+        count(b, found, now);
+    });
+    let found = sort_load(b, found);
+    let others = sort_int(b, BinOp::Sub, pairs.clone(), found.clone());
+    let rarer = sort_cmp(b, BinOp::Lt, found.clone(), others.clone());
+    let rarer = choose(b, rarer, int, found, others);
+    let eight = sort_int(b, BinOp::Mul, rarer, index_const(8));
+    let same = sort_cmp(b, BinOp::Lt, eight, pairs);
+    b.terminate(Term::Branch(same, merges, unordered));
 
     b.cur = unordered;
     let (data, view) = sort_alloc_buf(b, elements.ty, len);
@@ -382,15 +422,16 @@ mod tests {
             ("i64", "fn a, b { a + 1 < b }", None),
             ("i64", "fn a, b { a < b && n > 0 }", None),
             ("i64", "fn a, b { print(a); a < b }", None),
+            ("i64", "named", Some(true)),
         ];
         for (ty, comparator, order) in cases {
-            let source = format!("fn f(xs: slice<{ty}>, n: i64) -> array<{ty}> = xs.sort_by({comparator})\nfn main() -> i32 = 0\n");
+            let source = format!("fn named(a: i64, b: i64) -> bool = a > b\nfn f(xs: slice<{ty}>, n: i64) -> array<{ty}> = xs.sort_by({comparator})\nfn main() -> i32 = 0\n");
             let mut diagnostics = align_diag::Diagnostics::new();
             let tokens = align_lexer::tokenize(0, &source, &mut diagnostics);
             let file = align_parser::parse_file(tokens, &mut diagnostics);
             let hir = align_sema::check_file(&file, &mut diagnostics);
             assert!(!diagnostics.has_errors(), "{source}{:?}", diagnostics.iter().map(|d| &d.message).collect::<Vec<_>>());
-            let f = hir.fns.iter().find(|f| f.params.len() >= 2 && f.ret == Ty::Bool).unwrap();
+            let f = hir.fns.iter().rfind(|f| f.params.len() >= 2 && f.ret == Ty::Bool && (f.name.contains("named") == (comparator == "named"))).unwrap();
             assert_eq!(direct_order(f), order, "{source}");
         }
     }

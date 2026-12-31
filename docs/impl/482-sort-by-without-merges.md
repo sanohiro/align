@@ -14,7 +14,7 @@ weak order:
 
 | Comparator | Way |
 | --- | --- |
-| `a < b` or `a > b` of the elements, without captures | The runtime sorts, as [`sort()`](474-integers-sorted-by-the-runtime.md), and `>` turns the result over. `<=` and `>=` too for whole numbers, characters and texts, of which nobody can tell equal ones apart. Zeros of two signs are equal and keep their order: floats are turned over before and behind |
+| `a < b` or `a > b` of the elements, in a lambda without captures or in a function | The runtime sorts, as [`sort()`](474-integers-sorted-by-the-runtime.md), and `>` turns the result over. `<=` and `>=` too for whole numbers, characters and texts, of which nobody can tell equal ones apart. Zeros of two signs are equal and keep their order: floats are turned over before and behind |
 | All others, more than 32 elements | Below |
 | All others, up to 32 elements | Insertion as before |
 
@@ -22,13 +22,15 @@ weak order:
    stay.
 2. Which elements stand before the one in front of them, and how often does that change? Never: the elements are in order, or all fall
    and are turned over. Less than once in four elements, or in two if they have more than 32 bytes: the merges foresee what they
-   compare, and stay.
-3. Otherwise the elements are split by a pivot, the middle one of three, or from 256 elements on of three times three. Each element is
+   compare, and stay. So they do for elements of more than 128 bytes, which a split moves too often.
+3. Which elements stand before the one 32 in front of them? Up to 64 pairs are looked at. Less than one in eight, or more than seven:
+   only near ones are in no order, the insertion puts these right, and the merges foresee the rest.
+4. Otherwise the elements are split by a pivot, the middle one of three, or from 256 elements on of three times three. Each element is
    written once into a second buffer, those before the pivot from the front and all others from the end, and copied back. Where it goes
    is computed from the comparison, without a branch. The smaller part is next, and the larger one waits.
-4. If nothing stands before the pivot, the elements which equal it are split off, and they are done.
-5. Parts of up to 32 elements are sorted by insertion.
-6. If the splits have moved 40 times as many elements as there are, the merges take over. So the time stays below a multiple of
+5. If nothing stands before the pivot, the elements which equal it are split off, and they are done.
+6. Parts of up to 32 elements are sorted by insertion.
+7. If the splits have moved 40 times as many elements as there are, the merges take over. So the time stays below a multiple of
    `n log n`, whatever the input or the comparator is.
 
 The runtime turns over whole numbers which never rise, also if some are equal. It did so only if every one was smaller than the one
@@ -40,13 +42,15 @@ insertion keeps the branches: with a first key which decides nearly always they 
 A comparator which is no order still gives every element once: each step only moves elements, and each place is written once whatever the
 comparator says. What comes out then may be another order than before. The language leaves that open.
 
-There is one buffer at a time, as large as that of the merges. The parts which wait take 1 KiB of the stack.
+There is one buffer at a time, as large as that of the merges. The parts which wait take 1 KiB of the stack. A direct comparison of
+the elements has the storage of `sort()`: none up to 32 elements, and one buffer of elements for more. Nearly ordered input takes up to
+half as much again, and floats with both zeros one bit for each zero.
 
 ## Closure
 
 | Cell | Owner |
 | --- | --- |
-| The same as the fixed procedure, which a division in the comparator keeps: seven shapes of input of 0 to 3,000 elements, around 32 and 256; rising, falling, two keys, captures, records of 16 and 64 bytes, `<=`; comparators which are no order; both zeros; texts, characters, `u8` | `a_comparator_which_nobody_can_observe_gives_the_same_order` |
+| The same as the fixed procedure, which a division in the comparator keeps: nine shapes of input of 0 to 3,000 elements, around 32 and 256; rising, falling, two keys, captures, records of 16 and 64 bytes, `<=`; comparators which are no order; both zeros; texts, characters, `u8`; comparators which are functions | `a_comparator_which_nobody_can_observe_gives_the_same_order` |
 | Whole numbers which never rise, some of them equal | `sort_ints::tests::integers_are_sorted_in_every_way` |
 | Which comparators are the order of the elements | `a_comparison_of_the_two_elements_is_a_direct_order` |
 | Buffers: none in the program for `a < b`, one for the merges, one for the splits, one after the other if the splits give up; all freed | `comparator_sort_scratch_and_drop`, `named_sort_reuse` |
@@ -89,11 +93,14 @@ Inputs with some order, 16 and 64 bytes, up to 30,000 elements:
 - In order but for up to one of ten: up to 8 % slower for the look at the start, 0.1 to 0.6 ns.
 - One of seven to one of two moved: 16 bytes up to 40 % faster, 64 bytes between 5 % slower and 13 % faster.
 - Up and down again, teeth of 50: 0.3 ns slower.
+- In no order only among 16 neighbours, or all neighbours swapped: 16 and 64 bytes up to 17 % slower, at most 1 ns.
+- In no order among 64 or 200 neighbours: 64 bytes up to 9 % slower, 16 bytes as fast or up to 24 % faster.
+- 100 elements of 128 bytes in no order 30 → 33 ns, 1,000 53 → 47, 100,000 the same. Larger ones as before.
 - **Slower:** `i * 7919 % n`, which the merges foresee, with 64 bytes 35 → 41 ns. A falling list in which three are always equal 11 → 14 ns
   for 16 bytes, 40 → 45 for 64. 32 numbers of 8 bytes nearly in order, by `a > b`: 1.5 → 2.1. 100 records by two keys, the first one of
-  16: above.
+  16: above. 8 texts in no order, by `a > b`: 14 → 19, as `sort()`.
 
-One such sort has 3.4 KB of machine code in place of 1.3, and `a > b` 0.4 in place of 0.8. The consumers sort nothing this way, so
+One such sort has 3.8 KB of machine code in place of 1.3, and `a > b` 0.4 in place of 0.8. The consumers sort nothing this way, so
 their programs are the same. Not measured: x86-64 and Linux.
 
 ## Sources
@@ -103,6 +110,18 @@ their programs are the same. Not measured: x86-64 and Linux.
   and merges them, where this looks once and takes one way or the other. Its smallest parts are sorted by networks, which is where the
   rest of the difference comes from.
 
+## Review
+
+One inspection of the commit: five findings, all valid, no wrong result.
+
+| Finding | Fix |
+| --- | --- |
+| Input in no order only among up to 32 neighbours was 1.3 to 1.9 times slower than before, and nothing said so | Step 3 of the rule |
+| The language promises one buffer at a time and none up to 32 elements. A direct comparison of texts took two, and of floats with a `-0.0` a column of keys even for two of them | `sort()` of texts needs [half the memory](476-texts-sorted-by-the-runtime.md#rule) now, and floats with both zeros [one bit for each](478-elements-sorted-by-keys.md#rule). The language says that a direct comparison is `sort()`, which the owner has [to confirm](468-survey-of-generated-code.md#for-the-owner) |
+| 256 and 512 bytes in no order were up to 17 % slower | More than 128 bytes are left to the merges |
+| `xs.sort_by(desc)` with a function was not a direct comparison: 12.6 ns in place of 4.5 | It is |
+| A row of a table stood alone; the guide told only of the fixed procedure | Corrected |
+
 ## Rejected
 
 | Trial | Why |
@@ -111,7 +130,6 @@ their programs are the same. Not measured: x86-64 and Linux.
 | One insertion over all parts at the end | With `>=` and few different keys each element moved over all which equal it, 24 ns → 3,800 |
 | `<=` through the splits too | Another order of equal elements than before, which somebody may rely on |
 | The insertion without branches | Two keys, above |
-
 | A flag in the loop of the runtime which looks at all pairs, for "never rises" | 0.25 cycles for each element of every `sort()`. A look of its own ends at the first which rises |
 
 ## Left

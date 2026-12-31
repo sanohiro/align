@@ -14,16 +14,16 @@ Every comparison of two texts read both headers, called `memcmp` and branched on
 | --- | --- | --- |
 | Every text smaller than the one before it | Turned round | None |
 | Up to 12 texts | Compared (`sort_by` of Rust, an insertion sort here) | None |
-| Nearly in order | Texts out of order are taken out, sorted and put back, as [whole numbers](474-integers-sorted-by-the-runtime.md) are, but only a text next to its place is put there at once. It gives up behind one text in eight, or if half is taken out | 16 bytes for each text; of the stack up to 32 texts |
-| The rest | By the next eight bytes, below | 32 bytes for each text, up to 61 if the numbers are nearly in order; of the stack up to 32 texts |
+| Nearly in order | Texts out of order are taken out, sorted and put back, as [whole numbers](474-integers-sorted-by-the-runtime.md) are, but only a text next to its place is put there at once. It gives up behind one text in eight, or if half is taken out | 16 bytes for each text, and up to 8 more for those taken out; of the stack up to 32 texts |
+| The rest | By the next eight bytes, below | 16 bytes for each text; of the stack up to 32 texts |
 | `2^32` texts or more, no memory | Compared | What `sort_by` of Rust takes |
 
 1. The bytes which all texts share are skipped.
 2. The next eight bytes of each text are read once, as a number whose highest byte is the first, with zeros behind the end of
    the text. With it go the number of bytes which are left, 9 for more than eight, and the place of the text: 16 bytes in all.
-3. These numbers are sorted: nearly ordered ones are mended as [whole numbers](474-integers-sorted-by-the-runtime.md) are,
-   others go to `sort_unstable`. No text is read.
-4. The views are put in that order.
+3. These numbers are sorted by `sort_unstable`. No text is read.
+4. The views are put in that order. Each one takes the memory of a number, from behind, and then goes to its place. A bit of its length
+   says meanwhile whether it was the same as the one before it.
 5. Texts with the same eight bytes and more behind them begin again at 1, eight bytes further. Up to 12 of them are compared
    instead. So are more than half of the texts when that happens the third time. Where each text is the beginning of the next,
    eight more bytes tell one text from the others, and it would go on for as many times as there are texts.
@@ -96,6 +96,10 @@ Input in some order, for 32 / 1,000 / 100,000 texts:
 
 Slower than before are 9 to 100 texts of the same letter, by up to 1.5 times, and URLs in four lists: 1,000 by 1.2 times and
 100,000 by 1.4, 1.1 in another run.
+
+With [plan 482](482-sort-by-without-merges.md#review) the views and the numbers share their memory, 16 bytes for each text where it was
+32 to 61. Nearly ordered numbers are not mended any more. Everything takes the same time or up to 6 % less, but four lists take longer
+from 100,000 texts on, 17 → 21 ns, and 23 → 30 with a million.
 
 The code of one sort shrinks from 2,364 to 228 bytes. align-llm is 1.9 KB larger and align-pipeline 0.2 KB. A build of align-llm
 takes the same number of instructions. The outputs of the real programs are the same. None of the timed ones spends a

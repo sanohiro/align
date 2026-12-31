@@ -247,14 +247,15 @@ const _: extern "C" fn() -> i64 = align_runtime::align_rt_free_count;
 
 fn comparator_sort_scratch_and_drop_body() {
     if !backend_available() { return; }
-    let values: Vec<_> = (0..129).map(|i| i * 37 % 129).collect();
+    let values: Vec<_> = (0..401).map(|i| i * 37 % 401).collect();
     // Beside the result: nothing for the runtime, one buffer for merges and for splitting (plan 482), and one after the
-    // other for a comparator which is no order, with which each split takes one element away.
+    // other for a comparator which is no order, with which each split takes one element away. Elements which are 1 and 32
+    // apart, at which it looks first, differ by 37 and 19.
     for (comparator, buffers) in [
         ("a < b", [0, 0, 0, 0]),
         ("a < b && 1 / one == 1", [0, 0, 1, 1]),
         ("a % 1000 < b % 1000", [0, 0, 1, 1]),
-        ("if (a - b) * (a - b) == 37 * 37 { a % 3 == 0 } else { a != b }", [0, 0, 1, 2]),
+        ("if (a - b) * (a - b) == 37 * 37 || (a - b) * (a - b) == 19 * 19 { a % 3 == 0 } else { a != b }", [0, 0, 1, 2]),
     ] {
         let source = format!(r#"extern "C" fn align_rt_alloc_count()->i64
 extern "C" fn align_rt_free_count()->i64
@@ -332,6 +333,8 @@ fn key(shape: i64, i: i64, n: i64, seed: i64) -> i64 {
   if shape == 3 { return -i }
   if shape == 4 { return if i * 2 < n { i } else { n - i } }
   if shape == 5 { return if seed / 8 % 6 == 0 { seed % 64 } else { i } }
+  if shape == 6 { return i * 4 + seed / 8 % 16 }
+  if shape == 7 { return seed / 8 % 16 - i * 4 }
   return 7
 }
 fn rows(shape: i64, n: i64) -> array<Row> {
@@ -386,9 +389,14 @@ fn check(shape: i64, n: i64, one: i64) {
   if !same(up, wide.map(fn r { Row { k: r.rest[5], id: r.rest[0] } }).to_array()) { wrong("wide", shape, n) }
   // No orders.
   if !is_permutation(xs.sort_by(fn a, b { (a.k + a.id) % 3 == b.k % 2 })) { wrong("odd", shape, n) }
-  // Nearly every element stands before every other, so each pivot takes only itself away.
-  if !is_permutation(xs.sort_by(fn a, b { if (a.id - b.id) * (a.id - b.id) == 1 { a.id % 3 == 0 } else { a.id != b.id } })) { wrong("bad", shape, n) }
+  // Nearly every element stands before every other, so each pivot takes only itself away. The look at the start sees
+  // elements which are 1 and 32 apart.
+  if !is_permutation(xs.sort_by(fn a, b {
+    if (a.id - b.id) * (a.id - b.id) == 1 || (a.id - b.id) * (a.id - b.id) == 1024 { a.id % 3 == 0 } else { a.id != b.id }
+  })) { wrong("bad", shape, n) }
 }
+fn longest_first(a: str, b: str) -> bool = a.len() > b.len()
+fn highest_first(a: i64, b: i64) -> bool = a > b
 fn floats(n: i64, one: i64) {
   source := rows(1, n)
   xs := source.map(fn r { if r.k == 2 { 0.0 } else { if r.k == 3 { -0.0 } else { r.k as f64 } } }).to_array()
@@ -410,7 +418,7 @@ fn main() -> i32 {
     if at == lengths.len() { break }
     mut shape := 0
     loop {
-      if shape == 7 { break }
+      if shape == 9 { break }
       check(shape, lengths[at], 1)
       shape = shape + 1
     }
@@ -423,6 +431,8 @@ fn main() -> i32 {
   print(letters[0])
   small := [3 as u8, 200, 7].sort_by(fn a, b { a >= b })
   print(small[0])
+  print(["a", "abc", "ab"].sort_by(longest_first)[0])
+  print([3, 200, 7].sort_by(highest_first)[1])
   return 0
 }
 "#;
@@ -431,7 +441,7 @@ fn main() -> i32 {
 fn a_comparator_which_nobody_can_observe_gives_the_same_order() {
     if !backend_available() { return; }
     let output = build_and_run("comparator-unobserved", UNOBSERVED);
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "b,b,ab,a,\né\n200\n", "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "b,b,ab,a,\né\n200\nabc\n7\n", "{}", String::from_utf8_lossy(&output.stderr));
 }
 
 #[test]

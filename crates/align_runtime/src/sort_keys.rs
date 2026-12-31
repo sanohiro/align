@@ -78,6 +78,9 @@ impl Text for (AlignStr, usize) {
     fn view(&self) -> AlignStr {
         self.0
     }
+    fn view_mut(&mut self) -> &mut AlignStr {
+        &mut self.0
+    }
     fn place(&self) -> usize {
         self.1
     }
@@ -93,11 +96,22 @@ macro_rules! sorts {
             if floats.iter().any(|float| float.is_nan()) {
                 return merge_sort(floats, |a, b| a < b);
             }
-            // The two zeros are the same for the sort, but not for everybody.
-            if floats.iter().any(|float| float.to_bits() == 1 << ($integer::BITS - 1)) {
-                let mut keys = room(floats.len());
-                keys.extend(floats.iter().map(|&float| number(float.into())));
-                return by_ints(Elements { data: data.cast(), size: size_of::<$float>() }, &mut keys);
+            // The two zeros are the same for the sort, but not for everybody. Which one is where goes back at the end.
+            let below = floats.iter().filter(|float| float.to_bits() == 1 << ($integer::BITS - 1)).count();
+            let zeros = if below > 0 { floats.iter().filter(|&&float| float == 0.0).count() } else { 0 };
+            let mut on_stack = [0u64; 8];
+            let mut in_heap;
+            let signs = if zeros <= 512 {
+                &mut on_stack[..]
+            } else {
+                in_heap = room(zeros.div_ceil(64));
+                in_heap.resize(zeros.div_ceil(64), 0);
+                &mut in_heap[..]
+            };
+            if below < zeros {
+                for (i, zero) in floats.iter().filter(|&&float| float == 0.0).enumerate() {
+                    signs[i / 64] |= u64::from(zero.is_sign_negative()) << (i % 64);
+                }
             }
             // The bits below the sign are turned over for what is below zero, and back again.
             let turn = |float: &mut $float| {
@@ -108,6 +122,12 @@ macro_rules! sorts {
             // SAFETY: both are as large, and all bits are allowed in both.
             sort_ints::sort(unsafe { std::slice::from_raw_parts_mut(floats.as_mut_ptr().cast::<$integer>(), floats.len()) });
             floats.iter_mut().for_each(turn);
+            if below < zeros {
+                let first = floats.partition_point(|&float| float < 0.0);
+                for (i, zero) in floats[first..first + zeros].iter_mut().enumerate() {
+                    *zero = if signs[i / 64] >> (i % 64) & 1 == 1 { -0.0 } else { 0.0 };
+                }
+            }
         }
     )*};
 }
@@ -530,12 +550,15 @@ mod tests {
                 let mut expected = keys.clone();
                 expected.sort_by(|a, b| a.partial_cmp(b).unwrap());
                 let mut sorted = keys.clone();
+                // Without memory the program ends, so few floats ask for none.
+                MEMORY.set(if keys.len() <= 32 { 0 } else { usize::MAX });
                 unsafe { align_rt_sort_f64(sorted.as_mut_ptr(), sorted.len() as i64) };
                 assert!(sorted.iter().zip(&expected).all(|(a, b)| a.to_bits() == b.to_bits()), "{} floats", keys.len());
                 let mut expected: Vec<f32> = keys.iter().map(|&key| key as f32).collect();
                 let mut sorted = expected.clone();
                 expected.sort_by(|a, b| a.partial_cmp(b).unwrap());
                 unsafe { align_rt_sort_f32(sorted.as_mut_ptr(), sorted.len() as i64) };
+                MEMORY.set(usize::MAX);
                 assert!(sorted.iter().zip(&expected).all(|(a, b)| a.to_bits() == b.to_bits()), "{} floats", keys.len());
             }
         });
