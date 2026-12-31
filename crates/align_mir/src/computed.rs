@@ -43,10 +43,9 @@ type Callables = align_hash::HashMap<String, Callable>;
 
 /// Whether LLVM could give a loop over the elements vectors: all callables compute numbers, and nothing after a
 /// `where` depends on which elements are left. `folds` is for reductions which can take any element without
-/// changing the result, and `reduce` is one if its callable only gathers.
+/// changing the result.
 pub(super) fn is_straight(callables: &Callables, stages: &[hir::Stage], terminal: Option<&str>, folds: bool) -> bool {
     let numbers = |func: &str| callables.get(func).is_some_and(|callable| callable.stop == Stop::Vectors);
-    let folds = folds || terminal.is_some_and(|func| callables.get(func).is_some_and(|callable| callable.gathers));
     terminal.is_none_or(numbers)
         && stages.iter().all(|stage| match &stage.kind {
             hir::StageKind::Map { func, .. } => numbers(func),
@@ -57,23 +56,29 @@ pub(super) fn is_straight(callables: &Callables, stages: &[hir::Stage], terminal
         })
 }
 
+/// Whether `reduce` with this callable can take any element without changing the result.
+pub(super) fn gathers(callables: &Callables, reducer: &str) -> bool {
+    callables.get(reducer).is_some_and(|callable| callable.gathers)
+}
+
 /// Whether the callables behind a `where` are called for rejected elements too, whose results are then left out.
 /// With a branch instead, LLVM knows no minimum or maximum, adds floats up one after another behind it, and makes a
 /// `switch` out of several comparisons of one value. None of these loops gets vectors.
-pub(super) fn is_masked(callables: &Callables, stages: &[hir::Stage]) -> bool {
+pub(super) fn is_masked(callables: &Callables, stages: &[hir::Stage], terminal: Option<&str>) -> bool {
+    let work = |func: &str| callables.get(func).map(|callable| callable.work);
     let (mut rejects, mut skipped) = (false, 0);
     for stage in stages {
         match &stage.kind {
             hir::StageKind::Map { func, .. } | hir::StageKind::Where { func, .. } => {
-                let Some(callable) = callables.get(func) else { return false };
-                skipped += if rejects { callable.work } else { 0 };
+                let Some(work) = work(func) else { return false };
+                skipped += if rejects { work } else { 0 };
                 rejects |= matches!(stage.kind, hir::StageKind::Where { .. });
             }
             hir::StageKind::WhereField { .. } => rejects = true,
             _ => {}
         }
     }
-    rejects && skipped <= SKIPPED
+    rejects && skipped + terminal.and_then(work).unwrap_or(0) <= SKIPPED
 }
 
 /// Who wants which form. A function which is not mentioned here has only the one with branches, which is right
@@ -102,9 +107,8 @@ pub(super) fn forms(program: &hir::Program, callables: &Callables, per_unit: boo
                     (source, stages, None, Some(true))
                 }
                 E::ArrayAnyAll { source, stages, func, .. } => (source, stages, Some(func), Some(true)),
-                E::ArrayReduce { source, stages, func, .. } | E::ArrayParMap { source, stages, func, .. } => {
-                    (source, stages, Some(func), Some(false))
-                }
+                E::ArrayReduce { source, stages, func, .. } => (source, stages, Some(func), Some(gathers(callables, func))),
+                E::ArrayParMap { source, stages, func, .. } => (source, stages, Some(func), Some(false)),
                 E::ArrayScan { source, stages, func, .. } | E::ArrayPartition { source, stages, func, .. } => {
                     (source, stages, Some(func), None)
                 }
@@ -170,6 +174,43 @@ pub(super) fn only_value(expr: &hir::Expr) -> bool {
 mod tests {
     use super::*;
 
+    fn checked(source: &str) -> hir::Program {
+        let mut diagnostics = align_diag::Diagnostics::new();
+        let tokens = align_lexer::tokenize(0, source, &mut diagnostics);
+        let file = align_parser::parse_file(tokens, &mut diagnostics);
+        let hir = align_sema::check_file(&file, &mut diagnostics);
+        assert!(!diagnostics.has_errors(), "{source}{:?}", diagnostics.iter().map(|d| &d.message).collect::<Vec<_>>());
+        hir
+    }
+
+    #[test]
+    fn little_is_computed_for_rejected_elements() {
+        let hir = checked(
+            "fn keep(x: i64) -> bool = x > 9\nfn little(x: i64) -> i64 = x + 1\nfn much(x: i64) -> i64 = x*x*x*x*x*x\n\
+             fn add(a: i64, x: i64) -> i64 = a + x\nfn add_much(a: i64, x: i64) -> i64 = a + much(x)\nfn main() -> i32 = 0\n",
+        );
+        let callables = early_exit::callables(&hir);
+        let stages = |names: &[&str]| -> Vec<hir::Stage> {
+            let stage = |name: &&str| match *name {
+                "keep" => hir::Stage { kind: hir::StageKind::Where { func: "keep".to_string(), captures: Vec::new() }, out_ty: i64_ty() },
+                name => hir::Stage { kind: hir::StageKind::Map { func: name.to_string(), captures: Vec::new() }, out_ty: i64_ty() },
+            };
+            names.iter().map(stage).collect()
+        };
+        for (names, reducer, masked) in [
+            (&["keep"][..], None, true),
+            (&["keep", "little"], Some("add"), true),
+            (&["much", "keep"], Some("add"), true),
+            (&["keep", "much"], None, false),
+            (&["keep", "much", "keep"], None, false),
+            (&["keep"], Some("add_much"), false),
+            // Nothing is rejected, so there is nothing to leave out.
+            (&["little"], Some("add_much"), false),
+        ] {
+            assert_eq!(is_masked(&callables, &stages(names), reducer), masked, "{names:?} {reducer:?}");
+        }
+    }
+
     #[test]
     fn a_loop_which_could_have_vectors_gets_the_computed_form() {
         const F: &str = "fn f(x: i64) -> bool = x == 1 || x == 5 || x == 9";
@@ -201,6 +242,7 @@ mod tests {
             (F, "xs.where(f).to_array().len()", (false, false)),
             (F, "xs.where(f).reduce(0, fn a, x { a * 3 + x })", (false, false)),
             (F, "xs.where(f).reduce(0, fn a, x { a + (x & a) })", (false, false)),
+            (F, "xs.where(f).par_map(fn x { x + 3 }).len()", (false, false)),
             (F, "xs.scan(0, fn a, x { if f(x) { a } else { a + x } }).sum()", (false, false)),
             // Something else in the loop has no vectors.
             (F, "xs.where(f).where(fn x { xs[x] == 3 }).count()", (false, false)),
@@ -217,11 +259,7 @@ mod tests {
         ];
         for (function, value, wanted) in cases {
             let source = format!("{function}\nfn used(xs: slice<i64>) -> i64 = {value}\nfn taken(g: fn(i64) -> bool) -> i64 = if g(3) {{ 1 }} else {{ 0 }}\nfn main() -> i32 = 0\n");
-            let mut diagnostics = align_diag::Diagnostics::new();
-            let tokens = align_lexer::tokenize(0, &source, &mut diagnostics);
-            let file = align_parser::parse_file(tokens, &mut diagnostics);
-            let hir = align_sema::check_file(&file, &mut diagnostics);
-            assert!(!diagnostics.has_errors(), "{source}{:?}", diagnostics.iter().map(|d| &d.message).collect::<Vec<_>>());
+            let hir = checked(&source);
             let forms = forms(&hir, &early_exit::callables(&hir), false);
             assert_eq!((forms.computed.contains("f"), forms.copy_of("f").is_some()), wanted, "{source}");
         }

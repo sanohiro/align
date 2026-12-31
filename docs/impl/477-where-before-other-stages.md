@@ -17,7 +17,8 @@ and a `reduce` which [only gathers](475-lists-of-characters-in-pipelines.md#rule
 
 - all callables of the pipeline compute numbers for every input, and nobody can tell that they were called (the check of
   [plan 473](473-any-and-all-stop-early.md#rule)), and
-- what is computed for nothing takes at most 128 bytes of operands, the limit of plan 475.
+- what is computed for nothing takes at most 128 bytes of operands, the limit of plan 475. That is the work of everything behind the
+  first `where`, also of the function of a `reduce`.
 
 All others branch behind each `where` as before.
 

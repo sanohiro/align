@@ -150,7 +150,10 @@ fn check<'a>(f: &'a hir::Fn, bodies: &align_hash::HashMap<&'a str, &'a hir::Fn>)
                 callable.stop = callable.stop.max(match fn_ {
                     M::Abs | M::Min | M::Max | M::Sqrt | M::Floor | M::Ceil | M::Round | M::RoundEven | M::Trunc
                     | M::ToBits | M::IsFinite | M::IsNan | M::IsInfinite => Stop::Vectors,
-                    // A call, `fma` only on some processors.
+                    // A vector only on some processors, and a product.
+                    M::Fma => Stop::Blocks,
+                    M::Pow if matches!(operands[1].kind, E::Float(two) if two == 2.0) => Stop::Blocks,
+                    // A call.
                     _ => Stop::Elements,
                 });
                 pending.extend(operands.iter().map(|operand| (Part::Expr(operand), skipped)));
@@ -254,6 +257,8 @@ mod tests {
             ("fn f(x: f64) -> bool = x.sqrt().floor() == 2.0 || x.is_nan()", Some(Stop::Vectors)),
             ("fn f(x: f64) -> bool = x % 2.0 == 1.0", Some(Stop::Elements)),
             ("fn f(x: f64) -> bool = x.exp() > 2.0", Some(Stop::Elements)),
+            ("fn f(x: f64) -> bool = x.pow(3.0) > 2.0", Some(Stop::Elements)),
+            ("fn f(x: f64) -> bool = x.pow(2.0) > 2.0 && fma(x, x, 1.0) < 9.0", Some(Stop::Blocks)),
             ("fn f(x: i64) -> bool {\n  mut y := x\n  return bump(y) && y > 4\n}\nfn bump(borrow mut y: i64) -> bool {\n  y = y + 1\n  return true\n}", None),
             ("fn f(x: i64) -> bool {\n  if x < 0 { return false }\n  y := x * x\n  return if y > 10 { y < 100 } else { true }\n}", Some(Stop::Vectors)),
             ("fn f(x: i64) -> bool {\n  mut y := x\n  if x < 0 { y = 0 - x }\n  return y > 4\n}", Some(Stop::Vectors)),

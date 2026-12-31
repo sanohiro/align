@@ -22,15 +22,17 @@ loop can have vectors only with the second, and a loop which has none is faster 
 - **The computed form is for loops which could have vectors.** All callables of the pipeline compute numbers, and nobody can
   tell that a call is missing (the check of [plan 473](473-any-and-all-stop-early.md#rule)). A `where` stands only before
   `count`, `sum`, `min`, `max`, `any` and `all`, and before a `reduce` whose callable is one `+`, `&`, `|`, `^` or a product
-  of up to 32 bits of the accumulator and something else. Behind it `to_array` needs to know where the next element goes.
+  of up to 32 bits of the accumulator and something else. Behind it `to_array` and `par_map` need to know where the next element
+  goes.
 - **What is behind such a `where` is computed for every element** and a `select` leaves out the rejected ones, if that takes
   no more than the limit below. A branch on several comparisons of one value would be a `switch` again. Since
   [plan 477](477-where-before-other-stages.md) this holds for every predicate.
 - **Everybody else calls the form with branches:** a loop, an `if`, `scan`, `partition`, the key and the comparator of a
   sort, a function value with captures or without, another unit. If both are wanted, the function exists twice, the second one
   as `name$$computed` and only inside of the unit. `name$computed` is the function `computed` of a module `name`.
-- **What is skipped may take 128 bytes of operands,** eight registers. A division, a square root and a multiplication of 64
-  bits count four times. Functions which are called count with what they compute.
+- **What is computed without need may take 128 bytes of operands,** eight registers: once within a function, behind its `&&`, `||`
+  and `if`, and once for all functions behind the first `where` of a pipeline together with that of a `reduce`. A division, a
+  square root and a multiplication of 64 bits count four times. Functions which are called count with what they compute.
 - **Vectors have** the operators, a division of up to 32 bits by a literal, `abs`, `min`, `max`, `sqrt`, the five ways to
   round, the tests for NaN and infinity, and conversions. They have no `exp` or `%` of floats.
 - **Only values are computed without need.** An arm or a right side with a binding or a `return` stays behind its branch.
@@ -69,8 +71,8 @@ Apple M1 with other work beside it, cycles for one element, least of 18 runs in 
 | `map` with `if` over seven characters | 4,000 | 0.18 | 0.18 | 0.18 | 3.48 |
 | The same | 16 | 0.58 | 0.58 | 0.77 | 3.41 |
 
-Three cases pay for it: a predicate over 32 bits which is almost always decided by its first comparison, two or three divisions
-of floats behind one (below), and `map` with `if` over 16 bytes, where LLVM now takes 64 bytes in a turn and enters the loop
+Three cases pay for it: a predicate over 32 bits which is almost always decided by its first comparison; divisions and square roots
+of floats, and divisions of 8 and 16 bits by a literal, behind such a one, up to 3 times (below); and `map` with `if` over 16 bytes, where LLVM now takes 64 bytes in a turn and enters the loop
 for the rest 3 cycles later.
 
 After the second review, 100,000 random elements, nanoseconds for one (3.2 cycles). "Before" is plan 473, "first" the commit
@@ -124,6 +126,18 @@ the same results in both forms and in C.
 | `reduce` does not need to know how many elements are left: up to 5 times slower than it could be | The first two points of the rule |
 | Blocks of 128, 64 and 8 without an overlap had no test | [Plan 473](473-any-and-all-stop-early.md#review) |
 | The text said that all function values call the form with branches, and that every kind of loop has a test | Closures do now too; the cell names the kinds |
+
+One inspection of the commit `b3588bd8`: six findings, all valid, no wrong result in 740 random programs with 24 pipelines each.
+[Plan 477](477-where-before-other-stages.md), which came in between, closed the third and the half of the second.
+
+| Finding | Fix |
+| --- | --- |
+| The function of a `reduce` behind a `where` was computed for every element, however much it does: 0.32 → 1.7 ns where all are rejected | It counts against the limit |
+| So was a `map` between two `where`: 0.34 → 1.4 ns | All that stands behind the first `where` counts |
+| `where`, three ranges of floats, `map(x / 3.0)` or `map(x.sqrt())`, `max` or `min` lost its vectors, 0.67 → 2.4 ns | The `freeze` of plan 477 |
+| `any` and `all` with `fma` or `pow(2.0)` lost their vectors, 0.18 → 0.37 and 0.14 → 0.40 ns: they had a test for each element | They are looked at in blocks |
+| `par_map(fn x { x + 3 })` behind a `where` was taken for a `reduce` which adds | Only `reduce` is asked |
+| The limit, more cases which pay for it, and what has a test for each element in plan 473 were not described | Described |
 
 ## Left
 

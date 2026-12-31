@@ -16336,7 +16336,7 @@ fn lower_array_reduce(
         },
     };
     let (terminal, folds) = match &reducer {
-        ReducerSpec::Fold { func, .. } => (Some(*func), false),
+        ReducerSpec::Fold { func, .. } => (Some(*func), computed::gathers(&b.ctx.unobserved_callables, func)),
         ReducerSpec::AnyAll { func, .. } => (Some(*func), true),
         _ => (None, true),
     };
@@ -16384,7 +16384,7 @@ fn lower_array_reduce(
     }
     // Every callable has a result for a rejected element too, and nobody can tell that it was called.
     let in_blocks = stop.is_some_and(|stop| stop != early_exit::Stop::Elements);
-    let masked = in_blocks || straight && computed::is_masked(&b.ctx.unobserved_callables, stages);
+    let masked = in_blocks || straight && computed::is_masked(&b.ctx.unobserved_callables, stages, terminal);
     if masked {
         guard_rejected = false;
     }
