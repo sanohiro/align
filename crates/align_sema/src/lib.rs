@@ -26,7 +26,7 @@ mod shared;
 mod task_wait;
 mod known_bits;
 pub use hir_depth::{
-    BodyEvent, MAX_CHECKED_HIR_DEPTH, body_events, checked_hir_body_depth_is_valid, direct_expr_children, pipeline_functions,
+    BodyEvent, MAX_CHECKED_HIR_DEPTH, body_events, checked_hir_body_depth_is_valid, direct_expr_children, for_each_expr,
 };
 use shared::Shared;
 mod type_layout;

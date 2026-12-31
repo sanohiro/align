@@ -1537,31 +1537,15 @@ pub(crate) fn expr_postorder(root: &Expr) -> Vec<&Expr> {
         .collect()
 }
 
-/// The functions which a pipeline calls for each element.
-pub fn pipeline_functions(program: &hir::Program) -> align_hash::HashSet<&str> {
-    let mut functions = align_hash::HashSet::default();
-    let mut work: Vec<_> = program.fns.iter().map(|f| (BodyRecord::Block(&f.body), 0)).collect();
+/// Calls `visit` for every expression below a block, in no certain order.
+pub fn for_each_expr<'a>(root: &'a Block, mut visit: impl FnMut(&'a Expr)) {
+    let mut work = vec![(BodyRecord::Block(root), 0)];
     while let Some((record, _)) = work.pop() {
-        match &record {
-            BodyRecord::Stage(Stage { kind: StageKind::Map { func, .. } | StageKind::Where { func, .. }, .. }) => {
-                functions.insert(func.as_str());
-            }
-            BodyRecord::Expr(Expr {
-                kind:
-                    ExprKind::ArrayAnyAll { func, .. }
-                    | ExprKind::ArrayReduce { func, .. }
-                    | ExprKind::ArrayScan { func, .. }
-                    | ExprKind::ArrayPartition { func, .. }
-                    | ExprKind::ArrayParMap { func, .. },
-                ..
-            }) => {
-                functions.insert(func.as_str());
-            }
-            _ => {}
+        if let BodyRecord::Expr(expression) = record {
+            visit(expression);
         }
         push_children(record, 0, &mut work);
     }
-    functions
 }
 
 /// Direct expression children in producer order.

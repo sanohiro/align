@@ -8,34 +8,53 @@ use hir::ExprKind as E;
 /// How the loop stops.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Stop {
-    /// Numbers: looked at in blocks, which LLVM computes in vectors, with one test for each. The last block
-    /// may look at elements again.
+    /// Little work on numbers: like `Vectors`, but the last block ends with the input, and may look at elements
+    /// again. That needs less code, and less time than single elements.
+    Again,
+    /// Numbers: looked at in blocks, which LLVM computes in vectors, with one test for each.
     Vectors,
-    /// Texts are compared or integers divided, one after another. Also in blocks, but no element twice.
+    /// Texts are compared or integers divided, one after another. Also in blocks.
     Blocks,
     /// Texts are ordered or searched. That is more work than the test of one element.
     Elements,
 }
 
-const LIMIT: usize = 256;
+/// A callable whose calls may be left out.
+#[derive(Clone, Copy)]
+pub(super) struct Callable {
+    pub(super) stop: Stop,
+    /// What it computes, in bytes of operands, and how much of that only for some input.
+    pub(super) work: u32,
+    pub(super) skipped: u32,
+    /// It has `&&`, `||` or `if`.
+    pub(super) chooses: bool,
+}
 
-/// The callables whose calls may be left out.
-pub(super) fn callables(program: &hir::Program) -> align_hash::HashMap<String, Stop> {
+const LIMIT: usize = 256;
+/// So many bytes of operands are little work. A register holds as many.
+const LITTLE: u32 = 16;
+
+pub(super) fn callables(program: &hir::Program) -> align_hash::HashMap<String, Callable> {
     let bodies: align_hash::HashMap<&str, &hir::Fn> = program.fns.iter().map(|f| (f.name.as_str(), f)).collect();
-    program.fns.iter().filter_map(|f| check(f, &bodies).map(|stop| (f.name.clone(), stop))).collect()
+    program.fns.iter().filter_map(|f| check(f, &bodies).map(|callable| (f.name.clone(), callable))).collect()
 }
 
 /// No loop can be written with the forms which this accepts. Recursion runs into the limit.
-fn check<'a>(f: &'a hir::Fn, bodies: &align_hash::HashMap<&'a str, &'a hir::Fn>) -> Option<Stop> {
+fn check<'a>(f: &'a hir::Fn, bodies: &align_hash::HashMap<&'a str, &'a hir::Fn>) -> Option<Callable> {
     enum Part<'a> {
         Expr(&'a hir::Expr),
         Block(&'a hir::Block),
         Call(&'a hir::Fn),
     }
-    let mut pending = vec![Part::Call(f)];
+    // With each part, whether some input skips it.
+    let mut pending = vec![(Part::Call(f), false)];
     let mut cost = 0;
-    let mut stop = Stop::Vectors;
-    while let Some(part) = pending.pop() {
+    let mut callable = Callable { stop: Stop::Vectors, work: 0, skipped: 0, chooses: false };
+    while let Some((part, skipped)) = pending.pop() {
+        let mut works = |bytes: u32| {
+            callable.work += bytes;
+            callable.skipped += if skipped { bytes } else { 0 };
+        };
         cost += 1;
         if cost > LIMIT {
             return None;
@@ -47,7 +66,7 @@ fn check<'a>(f: &'a hir::Fn, bodies: &align_hash::HashMap<&'a str, &'a hir::Fn>)
                 {
                     return None;
                 }
-                pending.push(Part::Block(&f.body));
+                pending.push((Part::Block(&f.body), skipped));
                 continue;
             }
             Part::Block(block) => {
@@ -56,11 +75,11 @@ fn check<'a>(f: &'a hir::Fn, bodies: &align_hash::HashMap<&'a str, &'a hir::Fn>)
                         hir::Stmt::Let { init: value, .. }
                         | hir::Stmt::Assign { value, .. }
                         | hir::Stmt::Return(Some(value))
-                        | hir::Stmt::Expr(value) => pending.push(Part::Expr(value)),
+                        | hir::Stmt::Expr(value) => pending.push((Part::Expr(value), skipped)),
                         _ => return None,
                     }
                 }
-                pending.extend(block.value.as_deref().map(Part::Expr));
+                pending.extend(block.value.as_deref().map(|value| (Part::Expr(value), skipped)));
                 continue;
             }
             Part::Expr(expr) => expr,
@@ -68,11 +87,12 @@ fn check<'a>(f: &'a hir::Fn, bodies: &align_hash::HashMap<&'a str, &'a hir::Fn>)
         match &expr.kind {
             // An `if` which returns has no value.
             E::If { cond, then, els } if is_value(expr.ty) || expr.ty == Ty::Unit => {
-                pending.extend([Part::Expr(cond), Part::Block(then), Part::Block(els)]);
+                callable.chooses = true;
+                pending.extend([(Part::Expr(cond), skipped), (Part::Block(then), true), (Part::Block(els), true)]);
                 continue;
             }
             E::Block(block) if is_value(expr.ty) || expr.ty == Ty::Unit => {
-                pending.push(Part::Block(block));
+                pending.push((Part::Block(block), skipped));
                 continue;
             }
             E::Unit => continue,
@@ -84,9 +104,12 @@ fn check<'a>(f: &'a hir::Fn, bodies: &align_hash::HashMap<&'a str, &'a hir::Fn>)
         match &expr.kind {
             E::Int(_) | E::Float(_) | E::Char(_) | E::Str(_) | E::Bool(_) | E::Field { .. } => {}
             E::TupleIndex { recv, .. } if matches!(recv.kind, E::Local(_)) => {}
-            E::Unary { expr, .. } => pending.push(Part::Expr(expr)),
+            E::Unary { expr, .. } => pending.push((Part::Expr(expr), skipped)),
             // Not every number is a `char`.
-            E::Cast(value) if expr.ty != Ty::Char && is_value(value.ty) => pending.push(Part::Expr(value)),
+            E::Cast(value) if expr.ty != Ty::Char && is_value(value.ty) => {
+                works(if matches!(value.kind, E::Int(_)) { 0 } else { bytes(value.ty).max(bytes(expr.ty)) });
+                pending.push((Part::Expr(value), skipped));
+            }
             E::Binary { op, lhs, rhs, .. } => {
                 let divides = matches!(op, BinOp::Div | BinOp::Rem) && matches!(expr.ty, Ty::Int(_));
                 if divides && !matches!(rhs.kind, E::Int(n) if n > 0) {
@@ -94,53 +117,76 @@ fn check<'a>(f: &'a hir::Fn, bodies: &align_hash::HashMap<&'a str, &'a hir::Fn>)
                 }
                 // Texts are rarely equal in length, so `==` costs less than a branch for each. The order of
                 // two texts is a call.
-                stop = stop.max(match (lhs.ty, op) {
+                callable.stop = callable.stop.max(match (lhs.ty, op) {
                     (Ty::Str, BinOp::Eq | BinOp::Ne) => Stop::Blocks,
                     (Ty::Str, _) => Stop::Elements,
                     _ if divides => Stop::Blocks,
                     _ => Stop::Vectors,
                 });
-                pending.extend([Part::Expr(lhs), Part::Expr(rhs)]);
+                let chooses = matches!(op, BinOp::And | BinOp::Or);
+                callable.chooses |= chooses;
+                // No common processor has vectors which multiply 64 bits.
+                let slow = matches!((lhs.ty, op), (Ty::Int(IntTy { bits: 64, .. }), BinOp::Mul));
+                works(if chooses { 0 } else { bytes(lhs.ty) * if slow { 4 } else { 1 } });
+                pending.extend([(Part::Expr(lhs), skipped), (Part::Expr(rhs), skipped || chooses)]);
             }
             E::IntArith { mode: hir::ArithMode::Saturating, lhs, rhs, .. } => {
-                pending.extend([Part::Expr(lhs), Part::Expr(rhs)]);
+                works(bytes(expr.ty));
+                pending.extend([(Part::Expr(lhs), skipped), (Part::Expr(rhs), skipped)]);
             }
             E::MathOp { fn_: hir::MathFn::Abs | hir::MathFn::Min | hir::MathFn::Max, operands } => {
-                pending.extend(operands.iter().map(Part::Expr));
+                works(bytes(expr.ty));
+                pending.extend(operands.iter().map(|operand| (Part::Expr(operand), skipped)));
             }
-            E::Len(text) if text.ty == Ty::Str => pending.push(Part::Expr(text)),
+            E::Len(text) if text.ty == Ty::Str => pending.push((Part::Expr(text), skipped)),
             E::StrPredicate { kind, haystack, needle } => {
-                stop = stop.max(match kind {
+                callable.stop = callable.stop.max(match kind {
                     hir::StrPredKind::StartsWith | hir::StrPredKind::EndsWith => Stop::Blocks,
                     _ => Stop::Elements,
                 });
-                pending.extend([Part::Expr(haystack), Part::Expr(needle)]);
+                pending.extend([(Part::Expr(haystack), skipped), (Part::Expr(needle), skipped)]);
             }
             E::Call { func, args, .. } => {
-                pending.push(Part::Call(bodies.get(func.as_str())?));
-                pending.extend(args.iter().map(Part::Expr));
+                pending.push((Part::Call(bodies.get(func.as_str())?), skipped));
+                pending.extend(args.iter().map(|arg| (Part::Expr(arg), skipped)));
             }
             _ => return None,
         }
     }
-    Some(stop)
+    Some(callable)
 }
 
 fn is_value(ty: Ty) -> bool {
     matches!(ty, Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Str)
 }
 
+fn bytes(ty: Ty) -> u32 {
+    match ty {
+        Ty::Int(int) => u32::from(int.bits) / 8,
+        Ty::Float(float) => u32::from(float.bits) / 8,
+        Ty::Bool => 1,
+        Ty::Char => 4,
+        _ => 16,
+    }
+}
+
 /// How the loop of `any` or `all` may stop, if it may.
 pub(super) fn stop(b: &Builder, stages: &[hir::Stage], reducer: &ReducerSpec<'_>) -> Option<Stop> {
     let ReducerSpec::AnyAll { func, .. } = reducer else { return None };
     let known = &b.ctx.unobserved_callables;
-    stages.iter().try_fold(*known.get(*func)?, |stop, stage| {
-        Some(stop.max(match &stage.kind {
-            hir::StageKind::Map { func, .. } | hir::StageKind::Where { func, .. } => *known.get(func)?,
-            hir::StageKind::WhereStrContains { .. } => Stop::Elements,
-            hir::StageKind::WhereField { .. } | hir::StageKind::Project { .. } => Stop::Vectors,
-        }))
-    })
+    let Callable { mut stop, mut work, .. } = *known.get(*func)?;
+    for stage in stages {
+        match &stage.kind {
+            hir::StageKind::Map { func, .. } | hir::StageKind::Where { func, .. } => {
+                let callable = known.get(func)?;
+                stop = stop.max(callable.stop);
+                work += callable.work;
+            }
+            hir::StageKind::WhereStrContains { .. } => stop = Stop::Elements,
+            hir::StageKind::WhereField { .. } | hir::StageKind::Project { .. } => {}
+        }
+    }
+    Some(if stop == Stop::Vectors && work <= LITTLE { Stop::Again } else { stop })
 }
 
 /// Elements of a block. A large one has enough vectors that its test does not count, and few enough
@@ -148,13 +194,6 @@ pub(super) fn stop(b: &Builder, stages: &[hir::Stage], reducer: &ReducerSpec<'_>
 /// that is looked at in small ones. LLVM unrolls a loop over eight elements before it looks for vectors,
 /// and then keeps the branches of a predicate with `&&` or `||`, hence the sixteen before it.
 pub(super) fn blocks(element: Ty, stages: &[hir::Stage]) -> &'static [usize] {
-    let bytes = |ty: Ty| match ty {
-        Ty::Int(int) => u32::from(int.bits) / 8,
-        Ty::Float(float) => u32::from(float.bits) / 8,
-        Ty::Bool => 1,
-        Ty::Char => 4,
-        _ => 16,
-    };
     match stages.iter().map(|stage| bytes(stage.out_ty)).fold(bytes(element), u32::max) {
         1 => &[128, 16, 8],
         2..=4 => &[64, 16, 8],
@@ -203,7 +242,7 @@ mod tests {
             let file = align_parser::parse_file(tokens, &mut diagnostics);
             let hir = align_sema::check_file(&file, &mut diagnostics);
             assert!(!diagnostics.has_errors(), "{source}{:?}", diagnostics.iter().map(|d| &d.message).collect::<Vec<_>>());
-            assert_eq!(callables(&hir).get("f").copied(), wanted, "{source}");
+            assert_eq!(callables(&hir).get("f").map(|callable| callable.stop), wanted, "{source}");
         }
     }
 }

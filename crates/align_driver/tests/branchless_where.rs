@@ -227,9 +227,9 @@ fn where_min_max_extreme_int_values() {
     assert_eq!(max.status.code(), Some(255)); // i64::MAX → (-1i32) as u8
 }
 
-/// Every length up to 300, with the deciding element at every place or nowhere up to 40, then at every seventh and
-/// around the ends of all blocks. The forms are looked at in blocks which overlap (numbers), in blocks which do not
-/// (`small`, equal texts), and one after another (ordered and searched texts).
+/// Every length up to 300, with the deciding element at every place or nowhere up to 40, then first, second or last of
+/// each eight, which are the ends of all blocks. The elements have one to eight bytes and more, which decides about the
+/// lengths of the blocks. Ordered and searched texts are looked at one after another.
 #[test]
 fn any_and_all_find_the_element_wherever_it_is() {
     if !backend_available() {
@@ -264,6 +264,13 @@ fn check(n: i64, at: i64) -> i64 {
   xs := count_builder(n, at)
   k := 999
   mut bad := 0
+  bytes := xs.map(fn x { if x == 999 { 231 as u8 } else { (x & 127) as u8 } }).to_array()
+  if bytes.any(fn x { x == 231 as u8 }) != hit { bad = bad + 262144 }
+  if bytes.all(fn x { x < 200 as u8 || x > 240 as u8 && x < 250 as u8 || x == 255 as u8 || x == 253 as u8 }) == hit { bad = bad + 524288 }
+  if xs.map(fn x { x as i16 }).to_array().any(fn x { x == 999 as i16 }) != hit { bad = bad + 1048576 }
+  ints := xs.map(fn x { x as i32 }).to_array()
+  if ints.any(fn x { x * 7 - 3 == 6990 as i32 }) != hit { bad = bad + 2097152 }
+  if ints.all(fn x { x as f32 < 950.5 as f32 }) == hit { bad = bad + 4194304 }
   if xs.any(fn x { x == k }) != hit { bad = bad + 1 }
   if xs.any(small) != hit { bad = bad + 2 }
   if xs.all(fn x { x != k }) == hit { bad = bad + 4 }
@@ -302,7 +309,7 @@ fn main() -> i32 {
       if c != 0 { print(template "n {n} at {at}: {c}") }
       if c != 0 { bad = bad + 1 }
       runs = runs + 1
-      at = at + (if n < 40 || at % 8 == 7 || at % 8 == 0 { 1 } else { 7 })
+      at = at + (if n < 40 || at % 8 != 1 { 1 } else { 6 })
     }
     n = n + 1
   }
@@ -370,6 +377,8 @@ fn by_branch(x: i64, on: bool) -> bool {
   if x > 6 { if x < 9 { return !on } }
   return x == 12
 }
+fn small(x: i64) -> bool = x > 1 && x < 4
+fn by_calls(x: i64, on: bool) -> bool = small(x) || (if on { x == 0 - 1 } else { x > 6 && x < 9 }) || x == 12
 fn main() -> i32 {
   xs := [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
   ys := [5, 6, 7]
@@ -385,7 +394,20 @@ fn main() -> i32 {
     a := xs.where(fn x { (x > 1 && x < 4) || (x > 6 && x < 9 && !on) || x == 12 }).sum()
     b := xs.map(fn x { P { id: x, on: on } }).where(fn p { !((p.id <= 1 || p.id >= 4) && (p.id <= 6 || p.id >= 9 || p.on) && p.id != 12) }).map(fn p { p.id }).sum()
     c := xs.where(fn x { by_branch(x, on) }).sum()
-    if a != c || b != c { bad = bad + 1 }
+    d := xs.where(fn x { by_calls(x, on) }).sum()
+    e := xs.map(fn x {
+      hit := by_calls(x, on)
+      if hit { if x > 3 { x } else { x + 100 } } else { 0 }
+    }).map(fn x { if x > 100 { x - 100 } else { x } }).to_array().sum()
+    h := xs.par_map(fn x { if by_calls(x, on) { x } else { 0 } }).sum()
+    mut g := 0
+    mut i := 0
+    loop {
+      if i == 14 { break }
+      if by_calls(i, on) { g = g + i }
+      i = i + 1
+    }
+    if a != c || b != c || d != c || e != c || g != c || h != c { bad = bad + 1 }
     turn = turn + 1
   }
   print(bad)
@@ -394,6 +416,40 @@ fn main() -> i32 {
 "#;
     let result = build_and_run("noticed-right-side", source);
     assert_eq!(String::from_utf8_lossy(&result.stdout), "3\n3\n28\n5\n1\n0\n", "{}", String::from_utf8_lossy(&result.stderr));
+}
+
+/// The unit which owns the function, one which imports it, and one which has both calls hold both forms.
+#[test]
+fn a_function_in_both_forms_is_one_function_to_other_units() {
+    if !backend_available() {
+        return;
+    }
+    let signs = r#"module signs
+pub fn sign(c: u8) -> bool = c == 123 as u8 || c == 125 as u8 || c == 91 as u8 || c == 44 as u8
+pub fn count(text: slice<u8>) -> i64 = text.where(sign).count()
+"#;
+    let main = r#"module main
+import signs
+fn main() {
+  text := "a{b},[c]{d}"
+  xs := text.bytes()
+  mut n := 0
+  mut i := 0
+  loop {
+    if i >= xs.len() { break }
+    if signs.sign(xs[i]) { n = n + 1 }
+    i = i + 1
+  }
+  print(n); print(signs.count(xs)); print(xs.where(signs.sign).count()); print(xs.where(signs.sign).to_array().len())
+}
+"#;
+    let files = [("main.align", main), ("signs.align", signs)];
+    for output in [
+        build_and_run_multi("forms-whole", &files, "main.align"),
+        build_per_unit_multi("forms-unit", &files, "main.align").link_and_run(),
+    ] {
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "6\n6\n6\n6\n", "{}", String::from_utf8_lossy(&output.stderr));
+    }
 }
 
 /// The first two may stop the program or print, so every element is looked at.

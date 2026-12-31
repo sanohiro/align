@@ -801,16 +801,26 @@ fn g3_width_one_byte_accessor_reaches_counted_loop() {
 const LISTS_OF_CHARACTERS: &str = r#"
 Item { id: i64, on: bool }
 fn mark(c: u8) -> bool = c == 123 as u8 || c == 125 as u8 || c == 91 as u8 || c == 44 as u8 || c == 58 as u8
-fn sign(c: u8) -> bool = c == 123 as u8 || c == 125 as u8 || c == 91 as u8 || c == 44 as u8 || c == 58 as u8
+fn letter(c: u8) -> bool = c >= 97 as u8 && c <= 122 as u8 || c >= 65 as u8 && c <= 90 as u8
+fn digit(c: u8) -> bool = c >= 48 as u8 && c <= 57 as u8
 fn by_lambda(text: slice<u8>) -> i64 = text.where(fn c { c == 32 as u8 || c == 9 as u8 || c == 10 as u8 || c == 13 as u8 }).count()
 fn by_name(text: slice<u8>) -> i64 = text.where(mark).count()
 fn by_field(items: slice<Item>) -> i64 = items.where(fn r { (r.id > 1 && r.id < 5) || (r.id > 7 && r.id < 9) || (r.id > 20 && r.id < 30) }).count()
+fn by_calls(text: slice<u8>) -> i64 = text.where(fn c { letter(c) || digit(c) || c == 95 as u8 }).map(fn c { c as i64 }).sum()
+fn by_local(text: slice<u8>, out o: slice<u8>) {
+  text.map(fn c {
+    hit := mark(c)
+    if hit { 1 as u8 } else { 0 as u8 }
+  }).map_into(o)
+}
+fn by_any(text: slice<u8>) -> bool = text.any(fn c { mark(c) || c == 34 as u8 })
+fn by_array(text: slice<u8>) -> array<u8> = text.where(mark).to_array()
 fn by_loop(text: slice<u8>) -> i64 {
   mut n := 0
   mut i := 0
   loop {
     if i >= text.len() { break }
-    if sign(text[i]) { n = n * 3 + i }
+    if mark(text[i]) { n = n * 3 + i }
     i = i + 1
   }
   return n
@@ -819,7 +829,7 @@ fn by_loop(text: slice<u8>) -> i64 {
 
 #[test]
 fn a_list_of_characters_is_computed_where_a_pipeline_calls_it() {
-    let roots = ["by_lambda", "by_name", "by_field", "by_loop"];
+    let roots = ["by_lambda", "by_name", "by_field", "by_calls", "by_local", "by_any", "by_array", "by_loop"];
     let ir = if x86_backend() {
         opt_ir_rooted("lists-of-characters", LISTS_OF_CHARACTERS, V2, &roots)
     } else if aarch64_backend() {
@@ -827,13 +837,17 @@ fn a_list_of_characters_is_computed_where_a_pipeline_calls_it() {
     } else {
         return;
     };
-    for root in &roots[..3] {
+    for root in &roots[..6] {
         let body = fn_body(&ir, root);
-        assert!(!body.contains("switch i") && body.contains("vector.body"), "{root} is not vectorized:\n{body}");
+        // A block of known length needs no loop.
+        let vectors = body.contains("vector.body") || body.contains("= load <16 x i8>");
+        assert!(!body.contains("switch i") && vectors, "{root} is not vectorized:\n{body}");
     }
-    // A loop branches on it, and there the `switch` is the faster form.
-    let body = fn_body(&ir, "by_loop");
-    assert!(body.contains("switch i8"), "by_loop computes every comparison:\n{body}");
+    // These branch on it, and there the `switch` is the faster form, also where a pipeline shares the function.
+    for root in &roots[6..] {
+        let body = fn_body(&ir, root);
+        assert!(body.contains("switch i8"), "{root} computes every comparison:\n{body}");
+    }
 }
 
 /// Loops which take several bytes or elements at a time. A step past the end cannot wrap, because

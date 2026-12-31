@@ -24,6 +24,7 @@ pub mod cursor;
 pub mod byte_ranges;
 pub mod byte_prepare;
 mod cold;
+mod computed;
 mod counted_buffer;
 mod counted_builder;
 mod early_exit;
@@ -3921,7 +3922,7 @@ fn lower_program_unchecked_with_plans(
         .filter_map(|f| total_integer_callable(f).map(|facts| (f.name.clone(), facts)))
         .collect());
     let unobserved_callables = Rc::new(early_exit::callables(program));
-    let pipeline_functions = align_sema::pipeline_functions(program);
+    let computed_forms = Rc::new(computed::forms(program, &unobserved_callables, per_unit));
     let slice_sums = Rc::new(program.fns.iter()
         .filter_map(|f| chunk_sum::direct_sum(f).map(|ty| (f.name.clone(), ty)))
         .collect());
@@ -3946,6 +3947,7 @@ fn lower_program_unchecked_with_plans(
                     .iter()
                     .map(|function| (function.name.clone(), function.return_cleanup)),
             )
+            .chain(computed_forms.copies(program).map(|(copy, f)| (copy, f.return_cleanup)))
             .collect::<align_hash::HashMap<_, _>>(),
     );
     let named_param_modes = Rc::new(
@@ -3965,6 +3967,7 @@ fn lower_program_unchecked_with_plans(
                     .iter()
                     .map(|function| (function.name.clone(), function.param_modes.clone())),
             )
+            .chain(computed_forms.copies(program).map(|(copy, f)| (copy, f.param_modes.clone())))
             .collect::<align_hash::HashMap<_, _>>(),
     );
     let sqlite_callback_targets = Rc::new(
@@ -4023,7 +4026,7 @@ fn lower_program_unchecked_with_plans(
                 Err(()) => plan_catalog_malformed = true,
             }
         }
-        let (mut mf, plans, malformed) = lower_fn(
+        let lower = |computes| lower_fn(
             f,
             &program.tuples,
             &program.structs,
@@ -4035,13 +4038,15 @@ fn lower_program_unchecked_with_plans(
             &identity_keys,
             &total_integer_callables,
             &unobserved_callables,
-            pipeline_functions.contains(f.name.as_str()),
+            &computed_forms,
+            computes,
             &named_return_cleanup,
             &named_param_modes,
             &sqlite_callback_targets,
             lines.as_ref(),
             plan_resolver.as_ref(),
         );
+        let (mut mf, plans, malformed) = lower(computed_forms.is_computed(&f.name));
         late_trims::place(&mut mf, |slot| {
             f.locals.get(slot as usize).is_some_and(|local| local.ty == Ty::Str && !local.is_mut && !local.is_param)
         });
@@ -4052,6 +4057,10 @@ fn lower_program_unchecked_with_plans(
         mf.exportable = per_unit && f.origin.is_exportable();
         mf.available_externally = per_unit && f.origin == hir::FnOrigin::ImportedInline;
         fns.push(mf);
+        if let Some(name) = computed_forms.copy_of(&f.name) {
+            let (copy, ..) = lower(true);
+            fns.push(Function { name, ..copy });
+        }
     }
     let drop_state_effects = derive_drop_state_effects(&mut fns, &program.imported_fns);
     let mut call_effects = drop_state_effects.clone();
@@ -5793,9 +5802,10 @@ struct BuilderCtx {
     /// Checked bodies of total integer and Boolean callables (plans 302, 315).
     total_integer_callables: Rc<align_hash::HashMap<String, TotalIntegerCallable>>,
     /// Callables whose calls may be left out (plan 473).
-    unobserved_callables: Rc<align_hash::HashMap<String, early_exit::Stop>>,
-    /// A pipeline calls the function for each element.
-    in_pipeline: bool,
+    unobserved_callables: Rc<align_hash::HashMap<String, early_exit::Callable>>,
+    /// Functions in a form which computes what it could skip (plan 475), and whether this is one.
+    computed_forms: Rc<computed::Forms>,
+    computes: bool,
     /// Named, single-use heap buffers whose only consumer is a direct sort.
     sort_sources: align_hash::HashSet<Slot>,
     /// Producer-owned physical return facts for every named callable visible to this unit.
@@ -6449,8 +6459,9 @@ fn lower_fn(
     slice_sums: &Rc<align_hash::HashMap<String, Ty>>,
     identity_keys: &Rc<align_hash::HashSet<String>>,
     total_integer_callables: &Rc<align_hash::HashMap<String, TotalIntegerCallable>>,
-    unobserved_callables: &Rc<align_hash::HashMap<String, early_exit::Stop>>,
-    in_pipeline: bool,
+    unobserved_callables: &Rc<align_hash::HashMap<String, early_exit::Callable>>,
+    computed_forms: &Rc<computed::Forms>,
+    computes: bool,
     named_return_cleanup: &Rc<align_hash::HashMap<String, hir::ReturnCleanupAbi>>,
     named_param_modes: &Rc<align_hash::HashMap<String, Vec<align_ast::ParamMode>>>,
     sqlite_callback_targets: &Rc<align_hash::HashMap<String, SqliteCallbackDescriptor>>,
@@ -6531,7 +6542,8 @@ fn lower_fn(
             identity_keys: Rc::clone(identity_keys),
             total_integer_callables: Rc::clone(total_integer_callables),
             unobserved_callables: Rc::clone(unobserved_callables),
-            in_pipeline,
+            computed_forms: Rc::clone(computed_forms),
+            computes,
             sort_sources: sort_reuse::single_use_sources(f),
             named_return_cleanup: Rc::clone(named_return_cleanup),
             named_param_modes: Rc::clone(named_param_modes),
@@ -8925,7 +8937,7 @@ fn eager_worklist_children<'e>(b: &Builder, parent: &'e hir::Expr) -> Vec<&'e hi
 fn lower_out_of_line_expr(b: &mut Builder, e: &hir::Expr) -> Operand {
     match &e.kind {
         hir::ExprKind::Binary { op, lhs, rhs, .. } if matches!(op, BinOp::And | BinOp::Or) => {
-            lower_short_circuit(b, *op, lhs, rhs, false)
+            lower_short_circuit(b, *op, lhs, rhs)
         }
         hir::ExprKind::Unary { .. } => lower_unary_spine(b, e),
         hir::ExprKind::Call { .. } => lower_direct_call(b, e),
@@ -10551,7 +10563,7 @@ fn lower_expr_recursive(b: &mut Builder, e: &hir::Expr) -> Operand {
                 // already decide the result. Lower to a branch (not a strict `Rvalue::Bin`), so a guard
                 // like `i < len && arr[i] > 0` doesn't evaluate `arr[i]` (and trap) when `i >= len`.
                 if matches!(op, BinOp::And | BinOp::Or) {
-                    return lower_short_circuit(b, *op, lhs, rhs, false);
+                    return lower_short_circuit(b, *op, lhs, rhs);
                 }
                 if let Some(contracted) = lower_contracted_binary(b, e, *op, lhs, rhs, *float_mode)
                 {
@@ -13125,7 +13137,7 @@ fn lower_direct_call(b: &mut Builder, e: &hir::Expr) -> Operand {
         }
     }
     let result = match direct_call_target(func, args) {
-        DirectCall::Program(target) => emit_named_call(b, target, ops.clone(), e.ty),
+        DirectCall::Program(_) => emit_named_call(b, computed::callable(b, func, b.ctx.computes), ops.clone(), e.ty),
         target @ DirectCall::Runtime(_) => {
             let v = b.fresh_value(e.ty);
             b.push(Stmt::Let(v, Rvalue::Call(target, ops.clone())));
@@ -15412,7 +15424,7 @@ enum ReduceInit<'a> {
     Expr(&'a hir::Expr),
 }
 
-fn prepare_reducer(b: &mut Builder, spec: ReducerSpec<'_>) -> Option<Reducer> {
+fn prepare_reducer(b: &mut Builder, spec: ReducerSpec<'_>, straight: bool) -> Option<Reducer> {
     let lower_captures = |b: &mut Builder, expressions: &[hir::Expr]| {
         let mut captures = Vec::with_capacity(expressions.len());
         for expression in expressions {
@@ -15427,7 +15439,7 @@ fn prepare_reducer(b: &mut Builder, spec: ReducerSpec<'_>) -> Option<Reducer> {
         ReducerSpec::Sum(mode) => Reducer::Sum(mode),
         ReducerSpec::Count => Reducer::Count,
         ReducerSpec::Fold { func, captures } => Reducer::Fold {
-            func: ProgramCall::from_validated(func),
+            func: computed::callable(b, func, straight),
             captures: lower_captures(b, captures)?,
         },
         ReducerSpec::AnyAll {
@@ -15435,7 +15447,7 @@ fn prepare_reducer(b: &mut Builder, spec: ReducerSpec<'_>) -> Option<Reducer> {
             captures,
             all,
         } => Reducer::AnyAll {
-            func: ProgramCall::from_validated(func),
+            func: computed::callable(b, func, straight),
             captures: lower_captures(b, captures)?,
             all,
         },
@@ -16170,18 +16182,19 @@ fn lower_range_par_map(
     else {
         return Operand::Const(Const::Unit);
     };
+    let straight = computed::is_straight(&b.ctx.unobserved_callables, stages, Some(func), false);
     let mut stage_records = Vec::with_capacity(stages.len());
     let mut stage_elem_in = elem_in;
     for stage in stages {
         let (kind, func, captures) = match &stage.kind {
             hir::StageKind::Map { func, captures } => (
                 ParMapStageKind::Map,
-                Some(ProgramCall::from_validated(func)),
+                Some(computed::callable(b, func, straight)),
                 captures.as_slice(),
             ),
             hir::StageKind::Where { func, captures } => (
                 ParMapStageKind::Filter,
-                Some(ProgramCall::from_validated(func)),
+                Some(computed::callable(b, func, straight)),
                 captures.as_slice(),
             ),
             hir::StageKind::Project { field } => {
@@ -16227,7 +16240,7 @@ fn lower_range_par_map(
     let reduce = form.strategy == PlanStrategy::RangeReduce;
     b.record_plan(e, form);
     let v = b.fresh_value(if reduce { *elem } else { e.ty });
-    let func = ProgramCall::from_validated(func);
+    let func = computed::callable(b, func, straight);
     let value = if reduce {
         Rvalue::ParMapReduce {
             src: src.clone(),
@@ -16322,8 +16335,14 @@ fn lower_array_reduce(
             _ => zero_of(acc_ty),
         },
     };
+    let (terminal, folds) = match &reducer {
+        ReducerSpec::Fold { func, .. } => (Some(*func), false),
+        ReducerSpec::AnyAll { func, .. } => (Some(*func), true),
+        _ => (None, true),
+    };
+    let straight = computed::is_straight(&b.ctx.unobserved_callables, stages, terminal, folds);
     let stop = early_exit::stop(b, stages, &reducer);
-    let Some(reducer) = prepare_reducer(b, reducer) else {
+    let Some(reducer) = prepare_reducer(b, reducer, straight) else {
         return Operand::Const(Const::Unit);
     };
 
@@ -16364,16 +16383,16 @@ fn lower_array_reduce(
         guard_rejected = true;
     }
     // Every callable has a result for a rejected element too, and nobody can tell that it was called.
-    let in_blocks = matches!(stop, Some(early_exit::Stop::Vectors | early_exit::Stop::Blocks));
+    let in_blocks = stop.is_some_and(|stop| stop != early_exit::Stop::Elements);
     if in_blocks {
         guard_rejected = false;
     }
 
     // `any` and `all` in blocks have the loop several times: over the elements of one block, inside a loop
-    // over the blocks, for each length of a block, and for what is shorter than all. The last block of
-    // little work ends with the input and may begin inside the one before it, since nobody can tell that a
-    // predicate was called again. Other work goes on in the next smaller blocks.
-    let again = stop == Some(early_exit::Stop::Vectors);
+    // over the blocks, for each length of a block, and for what is shorter than all. The last block of little
+    // work ends with the input and may begin inside the one before it, since nobody can tell that a predicate
+    // was called again. Other work goes on in the next smaller blocks.
+    let again = stop == Some(early_exit::Stop::Again);
     let source_elem = element_ty(source.ty, source.ty);
     let known = if let Operand::Const(Const::Int(n, _)) = bound { Some(n) } else { None };
     let mut blocks = Vec::new();
@@ -16381,7 +16400,7 @@ fn lower_array_reduce(
         blocks.extend(early_exit::blocks(source_elem, stages).iter().filter(|block| known.is_none_or(|n| n >= **block as i128)));
     }
     let compute = |b: &mut Builder, op, x: &Operand, y: &Operand| {
-        let result = b.fresh_value(if matches!(op, BinOp::Lt | BinOp::Eq) { Ty::Bool } else { i64_ty() });
+        let result = b.fresh_value(if matches!(op, BinOp::Add | BinOp::Sub) { i64_ty() } else { Ty::Bool });
         b.push(Stmt::Let(result, Rvalue::Bin(op, x.clone(), y.clone())));
         Operand::Value(result)
     };
@@ -16397,7 +16416,8 @@ fn lower_array_reduce(
             // `chunk_sum` knows the plain loop by its shape.
             exit = b.new_block();
         }
-        // For a loop over one block: its first element, the first one of the last block, and the length.
+        // For a loop over one block: its first element, the last one of the input at which a block begins,
+        // and the length.
         let mut after = None;
         // Where this loop ends, the element at which it begins, its counter, and the end of that.
         let (done, first, counter, end) = match early {
@@ -16418,8 +16438,6 @@ fn lower_array_reduce(
                 let first = Operand::Value(first);
                 let counter = b.new_slot(i64_ty());
                 b.push(Stmt::Store(counter, index_const(0)));
-                // Known here, since the loop goes on: LLVM need not carry it from block to block.
-                b.push(Stmt::Store(acc, init.clone()));
                 b.terminate(Term::Goto(header));
 
                 after = Some((blocks, short, first.clone(), last, block.clone()));
@@ -16513,7 +16531,7 @@ fn lower_array_reduce(
                     let call_args = stage_call_args(arg, &prepared_stages[stage_idx].captures);
                     cur = Some(emit_named_call(
                         b,
-                        ProgramCall::from_validated(func),
+                        computed::callable(b, func, straight),
                         call_args,
                         stage.out_ty,
                     ));
@@ -16528,7 +16546,7 @@ fn lower_array_reduce(
                     b.push(Stmt::Let(
                         pred,
                         Rvalue::Call(
-                            DirectCall::Program(ProgramCall::from_validated(func)),
+                            DirectCall::Program(computed::callable(b, func, straight)),
                             call_args,
                         ),
                     ));
@@ -16742,36 +16760,52 @@ fn lower_array_reduce(
         b.push(Stmt::Store(counter, Operand::Value(inc)));
         b.terminate(Term::Goto(header));
 
-        // Behind a block: stop if it has decided or was the last one.
+        // Behind a block: stop if it has decided or was the last one. That is one branch, on both: LLVM would
+        // make a `switch` out of one on the last comparisons of the loop, and take its vectors away. It is a
+        // `select` and no `or`, so that what the vectors say comes first.
         if let Some((blocks, short, first, last, block)) = after {
-            let next = b.new_block();
-            let step = b.new_block();
+            let all = matches!(&reducer, Reducer::AnyAll { all: true, .. });
+            let choose = |b: &mut Builder, ty, cond, x, y| {
+                let result = b.fresh_value(ty);
+                b.push(Stmt::Let(result, Rvalue::Select { cond, a: x, b: y }));
+                Operand::Value(result)
+            };
             b.cur = done;
-            let found = b.fresh_value(Ty::Bool);
-            b.push(Stmt::Let(found, Rvalue::Load(acc)));
-            b.terminate(decided(&reducer, Operand::Value(found), exit, next));
-
-            b.cur = next;
-            if again {
-                let end = compute(b, BinOp::Eq, &first, &last);
-                b.terminate(Term::Branch(end, exit, step));
-
-                b.cur = step;
-                let behind = compute(b, BinOp::Add, &first, &block);
-                let fits = compute(b, BinOp::Lt, &behind, &last);
-                let at = b.fresh_value(i64_ty());
-                b.push(Stmt::Let(at, Rvalue::Select { cond: fits, a: behind, b: last }));
-                b.push(Stmt::Store(iv, Operand::Value(at)));
-                b.terminate(Term::Goto(blocks));
+            let value = sort_load(b, acc);
+            let decided = if all { sort_not(b, value) } else { value };
+            let behind = compute(b, BinOp::Add, &first, &block);
+            let was_last = if again {
+                compute(b, BinOp::Eq, &first, &last)
             } else {
-                b.terminate(Term::Goto(step));
-
-                b.cur = step;
-                let behind = compute(b, BinOp::Add, &first, &block);
                 b.push(Stmt::Store(iv, behind.clone()));
-                let less = compute(b, BinOp::Lt, &last, &behind);
-                b.terminate(Term::Branch(less, short, blocks));
+                compute(b, BinOp::Lt, &last, &behind)
+            };
+            let stops = choose(b, Ty::Bool, decided, Operand::Const(Const::Bool(true)), was_last.clone());
+            let step = b.new_block();
+            if again {
+                b.terminate(Term::Branch(stops, exit, step));
+            } else {
+                // What was found in the last block is carried through the shorter ones.
+                let (stopped, rest, found) = (b.new_block(), b.new_block(), b.new_block());
+                b.terminate(Term::Branch(stops, stopped, step));
+                b.cur = stopped;
+                b.terminate(Term::Branch(was_last, rest, found));
+                b.cur = rest;
+                let end = compute(b, BinOp::Eq, &behind, &bound);
+                b.terminate(Term::Branch(end, exit, short));
+                b.cur = found;
+                b.push(Stmt::Store(acc, Operand::Const(Const::Bool(!all))));
+                b.terminate(Term::Goto(exit));
             }
+            b.cur = step;
+            if again {
+                let fits = compute(b, BinOp::Lt, &behind, &last);
+                let next = choose(b, i64_ty(), fits, behind, last);
+                b.push(Stmt::Store(iv, next));
+            }
+            // Known here, so LLVM need not carry it.
+            b.push(Stmt::Store(acc, init.clone()));
+            b.terminate(Term::Goto(blocks));
         }
         if let Some((_, short, _)) = early {
             b.cur = short;
@@ -16834,7 +16868,7 @@ fn lower_json_scan_reduce(
             _ => zero_of(acc_ty),
         },
     };
-    let Some(reducer) = prepare_reducer(b, reducer) else {
+    let Some(reducer) = prepare_reducer(b, reducer, false) else {
         return Operand::Const(Const::Unit);
     };
     let cursor = b.new_slot(i64_ty());
@@ -17160,6 +17194,9 @@ fn lower_array_collect(
     let Some(prepared_stages) = prepare_pipeline_stages(b, stages) else {
         return (Operand::Const(Const::Unit), Vec::new());
     };
+    let last = if let CollectKind::Map { func, .. } = &kind { Some(*func) } else { None };
+    let straight = !matches!(kind, CollectKind::Scan { .. })
+        && computed::is_straight(&b.ctx.unobserved_callables, stages, last, false);
     let kind = match kind {
         CollectKind::Collect => PreparedCollectKind::Collect,
         CollectKind::AdditiveScanSum { init } => {
@@ -17178,7 +17215,7 @@ fn lower_array_collect(
                 }
             }
             PreparedCollectKind::Map {
-                func: ProgramCall::from_validated(func),
+                func: computed::callable(b, func, straight),
                 captures: lowered,
             }
         }
@@ -17199,7 +17236,7 @@ fn lower_array_collect(
                 }
             }
             PreparedCollectKind::Scan {
-                func: ProgramCall::from_validated(func),
+                func: computed::callable(b, func, straight),
                 init,
                 captures: lowered,
             }
@@ -17392,7 +17429,7 @@ fn lower_array_collect(
                 let call_args = stage_call_args(arg, &prepared_stages[stage_idx].captures);
                 cur = Some(emit_named_call(
                     b,
-                    ProgramCall::from_validated(func),
+                    computed::callable(b, func, straight),
                     call_args,
                     stage.out_ty,
                 ));
@@ -17425,7 +17462,7 @@ fn lower_array_collect(
                 b.push(Stmt::Let(
                     pred,
                     Rvalue::Call(
-                        DirectCall::Program(ProgramCall::from_validated(func)),
+                        DirectCall::Program(computed::callable(b, func, straight)),
                         call_args,
                     ),
                 ));
@@ -17622,6 +17659,7 @@ fn lower_array_map_into(
     let Some(prepared_stages) = prepare_pipeline_stages(b, stages) else {
         return Operand::Const(Const::Unit);
     };
+    let straight = computed::is_straight(&b.ctx.unobserved_callables, stages, None, false);
     // `map_into` reads its source (never consumes it), so there is never a fresh owned source
     // buffer to free here. Sema's alias gate restricts the source to a named array/slice, a
     // sub-slice of one, or a fixed array literal — never a fn-returned owned `array<T>` or a nested
@@ -17746,7 +17784,7 @@ fn lower_array_map_into(
                 let call_args = stage_call_args(arg, &prepared_stages[stage_idx].captures);
                 cur = Some(emit_named_call(
                     b,
-                    ProgramCall::from_validated(func),
+                    computed::callable(b, func, straight),
                     call_args,
                     stage.out_ty,
                 ));
@@ -25774,69 +25812,22 @@ fn lower_map_err(b: &mut Builder, result: &hir::Expr, f: &hir::Expr, out_ty: Ty)
     load_control_result(b, out_ty, result_slot, result_flag, result_temp_flag)
 }
 
-/// A `bool` which is only used to branch.
-fn lower_condition(b: &mut Builder, condition: &hir::Expr) -> Operand {
-    let (mut inner, mut negated) = (condition, false);
-    while let hir::ExprKind::Unary { op: UnOp::Not, expr } = &inner.kind {
-        (inner, negated) = (expr, !negated);
-    }
-    let hir::ExprKind::Binary { op: op @ (BinOp::And | BinOp::Or), lhs, rhs, .. } = &inner.kind else {
-        return lower_expr(b, condition);
-    };
-    let value = lower_short_circuit(b, *op, lhs, rhs, true);
-    if !negated || !lowering_continues(b) {
-        return value;
-    }
-    let v = b.fresh_value(Ty::Bool);
-    b.push(Stmt::Let(v, Rvalue::Un(UnOp::Not, value)));
-    Operand::Value(v)
-}
-
-/// Whether an expression of at most `nodes` nodes only computes numbers out of literals and locals. It has
-/// a value for every input: a division is left out, since it may stop the program.
-fn computes_numbers(expr: &hir::Expr, nodes: &mut usize) -> bool {
-    if *nodes == 0 || !matches!(expr.ty, Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char) {
-        return false;
-    }
-    *nodes -= 1;
-    match &expr.kind {
-        hir::ExprKind::Int(_)
-        | hir::ExprKind::Float(_)
-        | hir::ExprKind::Char(_)
-        | hir::ExprKind::Bool(_)
-        | hir::ExprKind::Local(_)
-        | hir::ExprKind::Field { .. } => true,
-        hir::ExprKind::Unary { expr, .. } => computes_numbers(expr, nodes),
-        hir::ExprKind::Cast(value) => expr.ty != Ty::Char && computes_numbers(value, nodes),
-        hir::ExprKind::Binary { op, lhs, rhs, .. } => {
-            !matches!(op, BinOp::Div | BinOp::Rem)
-                && computes_numbers(lhs, nodes)
-                && computes_numbers(rhs, nodes)
-        }
-        _ => false,
-    }
-}
-
 /// Lower a short-circuiting `&&` / `||`. The left operand is always evaluated; the right operand is
 /// evaluated only in the branch where it can still change the result — `a && b` skips `b` when `a`
 /// is false (result `false`), `a || b` skips `b` when `a` is true (result `true`). Structurally an
 /// `if` over `a` that yields either the constant short-circuit value or `b`.
 ///
-/// Nobody can tell whether a `b` was evaluated that only computes numbers out of locals. If it is
-/// short, a function which a pipeline calls evaluates both sides without a branch, which LLVM can
-/// then compute in vectors. Out of branches it makes a `switch` if they compare with several literals.
-/// Out of a computed `condition` it makes one too, so there the branches stay.
-fn lower_short_circuit(b: &mut Builder, op: BinOp, lhs: &hir::Expr, rhs: &hir::Expr, condition: bool) -> Operand {
-    if b.ctx.in_pipeline && !condition && computes_numbers(rhs, &mut 16) {
+/// A function in its computed form ([`computed`]) evaluates both.
+fn lower_short_circuit(b: &mut Builder, op: BinOp, lhs: &hir::Expr, rhs: &hir::Expr) -> Operand {
+    if b.ctx.computes && computed::only_value(rhs) {
         let l = lower_required!(b, lower_expr(b, lhs), Operand::Const(Const::Unit));
         let r = lower_expr(b, rhs);
         let v = b.fresh_value(Ty::Bool);
         b.push(Stmt::Let(v, Rvalue::Bin(op, l, r)));
         return Operand::Value(v);
     }
-    let lower = if condition { lower_condition } else { lower_expr };
     let slot = b.new_slot(Ty::Bool);
-    let l = lower_required!(b, lower(b, lhs), Operand::Const(Const::Unit));
+    let l = lower_required!(b, lower_expr(b, lhs), Operand::Const(Const::Unit));
     let rhs_bb = b.new_block();
     let short_bb = b.new_block();
     let join_bb = b.new_block();
@@ -25852,7 +25843,7 @@ fn lower_short_circuit(b: &mut Builder, op: BinOp, lhs: &hir::Expr, rhs: &hir::E
     // The right-operand branch: the result is `b`. If `b` itself diverges (a `return` inside a
     // block operand), it already terminated `rhs_bb` — don't push a dead store / second terminator.
     b.cur = rhs_bb;
-    let r = lower(b, rhs);
+    let r = lower_expr(b, rhs);
     if lowering_continues(b) {
         b.push(Stmt::Store(slot, r));
         b.terminate(Term::Goto(join_bb));
@@ -25966,9 +25957,19 @@ fn lower_if(
     ty: Ty,
     result_mode: ControlResultMode,
 ) -> Operand {
+    if b.ctx.computes
+        && let Some((then, els)) = computed::values(ty, then, els)
+    {
+        let cond = lower_required!(b, lower_expr(b, cond), Operand::Const(Const::Unit));
+        let then = lower_expr(b, then);
+        let els = lower_expr(b, els);
+        let v = b.fresh_value(ty);
+        b.push(Stmt::Let(v, Rvalue::Select { cond, a: then, b: els }));
+        return Operand::Value(v);
+    }
     let (result_slot, result_flag, result_temp_flag) = control_result_slots(b, ty);
 
-    let c = lower_required!(b, lower_condition(b, cond), Operand::Const(Const::Unit));
+    let c = lower_required!(b, lower_expr(b, cond), Operand::Const(Const::Unit));
     let result_mode = match result_mode {
         ControlResultMode::Deferred(_) => ControlResultMode::Deferred(b.cur),
         mode => mode,
@@ -29037,7 +29038,8 @@ fn main() -> i32 {
                 identity_keys: Rc::new(align_hash::HashSet::default()),
                 total_integer_callables: Rc::new(align_hash::HashMap::default()),
                 unobserved_callables: Rc::new(align_hash::HashMap::default()),
-                in_pipeline: false,
+                computed_forms: Rc::default(),
+                computes: false,
                 sort_sources: align_hash::HashSet::default(),
                 named_return_cleanup: Rc::new(align_hash::HashMap::default()),
                 named_param_modes: Rc::new(align_hash::HashMap::default()),

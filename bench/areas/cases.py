@@ -156,6 +156,8 @@ case(PIPE, 'where_count', 'xs:$T k=7:$T', '= xs.where(fn x { x > k }).count()', 
 case(PIPE, 'any_none', 'xs:$T k=126:$T', '{ return if xs.any(fn x { x == k }) { 1 } else { 0 } }', f'{LOOP} if (xs[i] == k) return 1; return 0;', 'xs.iter().any(|x| *x == k) as i64', types='i8 u16 i32 i64 f32 f64')
 case(PIPE, 'any_early', 'xs:$T k=5:$T', '{ return if xs.any(fn x { x > k }) { 1 } else { 0 } }', f'{LOOP} if (xs[i] > k) return 1; return 0;', 'xs.iter().any(|x| *x > k) as i64', types='u8 i64')
 case(PIPE, 'any_long', 'xs:u8', '= xs.any(fn x { (x > 201 as u8 && x < 210 as u8) || (x > 211 as u8 && x < 220 as u8) || (x > 221 as u8 && x < 230 as u8) || x == 240 as u8 || x == 250 as u8 })', None, 'xs.iter().any(|&x| (x > 201 && x < 210) || (x > 211 && x < 220) || (x > 221 && x < 230) || x == 240 || x == 250)', ret='bool', sizes=(16, 36, 4000))
+case(PIPE, 'any_product', 'xs:i64', '= xs.any(fn x { x*x*x*5 + x*x*7 + x*x*x*x*3 + x*11 - x*x*13 == 78 })', f'{LOOP} {{ int64_t x = xs[i]; if (x*x*x*5 + x*x*7 + x*x*x*x*3 + x*11 - x*x*13 == 78) return 1; }} return 0;', ret='bool', sizes=(17, 100, 4000))
+case(PIPE, 'where_product_rare', 'xs:i64', '= xs.where(fn x { x > 1000 && x*x*x*5 + x*x*7 != 78 && x*x*x*11 + x*x*3 != 99 }).count()', f'int64_t c = 0; {LOOP} {{ int64_t x = xs[i]; c += x > 1000 && x*x*x*5 + x*x*7 != 78 && x*x*x*11 + x*x*3 != 99; }} return c;')
 case(PIPE, 'any_text', 'ws:str', '{ return if ws.any(fn w { w == "cat!" }) { 1 } else { 0 } }', None, 'ws.iter().any(|w| *w == "cat!") as i64')
 case(PIPE, 'any_text_early', 'ws:str', '{ return if ws.any(fn w { w < "m" }) { 1 } else { 0 } }', None, 'ws.iter().any(|w| *w < "m") as i64')
 case(PIPE, 'any_record', 'rows:P', '{ return if rows.any(fn p { p.id < 0 }) { 1 } else { 0 } }', 'for (int64_t i = 0; i < rows_n; i++) if (rows[i].id < 0) return 1; return 0;', 'rows.iter().any(|p| p.id < 0) as i64')
@@ -385,6 +387,12 @@ case(TEXT, 'bytes_count', 's:text', '= s.bytes().where(fn b { b == 32 }).count()
 case(TEXT, 'count_space', 's:text', '= s.bytes().where(fn c { c == 32 as u8 || c == 9 as u8 || c == 10 as u8 || c == 13 as u8 }).count()', 'int64_t c = 0; for (int64_t i = 0; i < s_n; i++) c += s[i] == 32 || s[i] == 9 || s[i] == 10 || s[i] == 13; return c;', "s.bytes().filter(|&c| c == 32 || c == 9 || c == 10 || c == 13).count() as i64", sizes=BIG)
 case(TEXT, 'count_json', 's:text', '= s.bytes().where(fn c { c == 123 as u8 || c == 125 as u8 || c == 91 as u8 || c == 93 as u8 || c == 44 as u8 || c == 58 as u8 || c == 34 as u8 }).count()', 'int64_t c = 0; for (int64_t i = 0; i < s_n; i++) c += s[i] == 123 || s[i] == 125 || s[i] == 91 || s[i] == 93 || s[i] == 44 || s[i] == 58 || s[i] == 34; return c;', "s.bytes().filter(|&c| c == 123 || c == 125 || c == 91 || c == 93 || c == 44 || c == 58 || c == 34).count() as i64", sizes=BIG)
 case(INTO, 'mark_json', 'xs:u8 out:u8', '{ xs.map(fn c { if c == 123 as u8 || c == 125 as u8 || c == 91 as u8 || c == 93 as u8 || c == 44 as u8 || c == 58 as u8 || c == 34 as u8 { 1 as u8 } else { 0 as u8 } }).map_into(out)\n  return 0 }', None, 'for i in 0..xs.len() { let c = xs[i]; out[i] = (c == 123 || c == 125 || c == 91 || c == 93 || c == 44 || c == 58 || c == 34) as u8; } 0')
+case(INTO, 'mark_json_local', 'xs:u8 out:u8', '''{ xs.map(fn c {
+    hit := is_json(c)
+    if hit { 1 as u8 } else { 0 as u8 }
+  }).map_into(out)
+  return 0 }''', None, 'for i in 0..xs.len() { let c = xs[i]; out[i] = (c == 123 || c == 125 || c == 91 || c == 93 || c == 44 || c == 58 || c == 34) as u8; } 0')
+case(TEXT, 'words_to_array', 's:text', '{ a := s.bytes().where(in_word).to_array()\n  return a.len() + a[a.len() - 1] as i64 }', None, "let a: Vec<u8> = s.bytes().filter(|&c| c.is_ascii_alphabetic() || c == b'_').collect(); a.len() as i64 + a[a.len() - 1] as i64", sizes=BIG)
 case(TEXT, 'loop_json', 's:text', """{
   b := s.bytes()
   mut n := 0

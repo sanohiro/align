@@ -18,8 +18,9 @@ a call through a value, a function of another module. Those loops are as before,
 Evaluation Order](../../draft.md) hold as they are written.
 
 **Work on numbers is done in blocks.** The predicate is computed for all elements of a block, and one test follows. The
-length of a block is a constant, so LLVM can compute it in vectors, however long the predicate is. The last block ends with
-the input and may begin inside the one before it. Smaller blocks take inputs which are shorter than the first:
+length of a block is a constant, so LLVM can compute it in vectors if the predicate has no branches, which
+[plan 475](475-lists-of-characters-in-pipelines.md) is about. What is left behind the last whole block goes to the smaller
+blocks and then to a plain loop. The same holds for inputs which are shorter than the first block:
 
 | Bytes of the widest element | Lengths of a block |
 | --- | --- |
@@ -33,16 +34,24 @@ sixteen stays a loop until then.
 
 A `where` before it is part of the block: a rejected element decides nothing.
 
-**What cannot be a vector is done in blocks without an overlap.** That is `==` of texts, `starts_with`, `ends_with` and a
-division. Each element is looked at once: what is left behind the last whole block goes to the smaller blocks and then to
-a plain loop. The lengths of two texts differ as a rule, so one test for each element made `==` twice as slow.
+**The last block of little work overlaps.** If all callables together take at most 16 bytes of operands, one register, the last
+block ends with the input and may begin inside the one before it. That needs less code and at 16 to 36 elements up to a third
+less time. A longer predicate looks at each element once.
+
+**Behind a block there is one branch,** on "decided or the last block". With two, LLVM makes a
+[`switch`](https://github.com/llvm/llvm-project/blob/1ab49a973e210e97d61e5db6557180dcb92c3e98/llvm/lib/Transforms/Utils/SimplifyCFG.cpp#L5227-L5355)
+out of the first one and the last comparisons of the predicate, and the loop has no vectors any more. The two are joined by a
+`select` and not by `||`, since LLVM swaps the sides of that and tests the counter first.
+
+**Blocks are also for what cannot be a vector:** `==` of texts, `starts_with`, `ends_with` and a division. The lengths of two
+texts differ as a rule, so one test for each element made `==` twice as slow.
 
 **Much work has a test for each element.** That is a predicate which orders texts or searches in them.
 
 Rust looks at [four vectors at a time](https://github.com/rust-lang/rust/blob/31fca3adb283cc9dfd56b49cdee9a96eb9c96ffd/library/core/src/slice/cmp.rs#L431-L455),
 but only in `contains`; its `any` is a branch for each element. Highway does the same with
 [`AnyOf`](https://github.com/google/highway/blob/09c104a2c48e2e7f60ddb7c76b1b608b7a288254/hwy/contrib/algo/find-inl.h#L172).
-Both go on with single vectors and single elements behind the last block. The overlapping block replaces that.
+Both go on with single vectors and single elements behind the last block.
 
 `any`, `all` and `reduce` with a callable which takes a whole record of an array or of a `soa` ended in an internal error of
 the compiler. They load the record as `map`, `where` and `scan` do. `reduce` and `scan` over an array inside of a record
@@ -51,7 +60,7 @@ took the type of the accumulator for that of the element and were refused; `elem
 | Cell | Owner |
 | --- | --- |
 | Which callables may be left out | `only_calls_which_nobody_can_miss_are_left_out` |
-| 17 forms of `any` and `all` over numbers, texts, records, columns, with `map` and `where`, in blocks of both kinds and one after another, and `reduce` over records, for each length up to 300. The deciding element is nowhere, at every place up to length 40, and then at every seventh and around each multiple of eight | `any_and_all_find_the_element_wherever_it_is` |
+| 22 forms of `any` and `all` over numbers of one to eight bytes, texts, records, columns, with `map` and `where`, in blocks of every length, with and without an overlap, and one after another, and `reduce` over records, for each length up to 300. The deciding element is nowhere, at every place up to length 40, and then first, second and last of each eight | `any_and_all_find_the_element_wherever_it_is` |
 | Whole records of a `soa`, and numbers and records of an array inside of a record, reach `any`, `all`, `reduce` and `scan` | `every_source_hands_its_elements_to_a_reduction` |
 | A predicate which prints or divides by zero is called for every element | `any_and_all_call_a_predicate_which_somebody_can_notice` |
 | The loop of every other reduction has the shape which `chunk_sum` knows | `chunk_sum_proof_requires_the_complete_wrapping_loop` |
@@ -82,16 +91,23 @@ Predicates which are not one comparison, nanoseconds for one call without a hit,
 
 | Predicate | 5 | 17 | 36 | 100 | 1,000 | 4,000 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `u8`, letters, digits and two signs, as in `base64url` | 4.8 / 3.9 | 4.8 / 3.2 | 8.4 / 4.6 | 13.2 / 8.5 | 66 / 66 | 250 / 250 |
-| `i32`, five ranges | 4.5 / 4.8 | 7.8 / **12.6** | 14.5 / 17.1 | 34 / 42 | 305 / 328 | 1,260 / 1,240 |
-| `i64`, `x % 1000 == 999` | 4.3 / 4.5 | 8.8 / 8.3 | 16.9 / 16.3 | 44 / 39 | 388 / 373 | 1,460 / 1,480 |
-| `str`, `==` with a text of the same length | 4.8 / 5.0 | 9.9 / 9.1 | 17.1 / 16.2 | 40 / 42 | 380 / 408 | 1,520 / 1,610 |
-| Record, two texts `==` | 6.0 / 6.3 | 13.6 / 14.9 | 27 / 30 | 81 / 87 | 743 / 778 | 3,640 / 3,570 |
-| `str`, `<` | 21 / 21 | 76 / 72 | 152 / 146 | 406 / 393 | 3,990 / 3,879 | 15,950 / 15,500 |
+| `u8`, letters, digits and two signs, as in `base64url` | 4.8 / 4.5 | 4.7 / 2.8 | 8.2 / 4.0 | 12.9 / 8.0 | 63 / 58 | 240 / 230 |
+| `i32`, five ranges | 4.4 / 5.1 | 7.6 / 8.6 | 14.3 / 15.2 | 33 / 35 | 300 / 307 | 1,200 / 1,210 |
+| `i64`, `x % 1000 == 999` | 4.3 / 4.6 | 8.7 / 8.4 | 16.6 / 17.0 | 42 / 41 | 370 / 370 | 1,430 / 1,500 |
+| `str`, `==` with a text of the same length | 4.8 / **7.1** | 9.9 / 8.6 | 17.1 / 16.4 | 40 / 40 | 380 / 385 | 1,500 / 1,510 |
+| Record, two texts `==` | 6.0 / 6.0 | 13.6 / 15.5 | 27 / 30 | 81 / 86 | 730 / 753 | 3,500 / 3,610 |
+| `str`, `<` | 21 / 21 | 76 / 72 | 152 / 146 | 406 / 393 | 3,987 / 3,879 | 15,920 / 15,490 |
 
-Several ranges beside each other stay branches in every block, because LLVM does not make a choice out of a right side
-which chooses itself. `any_long` over `u8` takes 2.76 cycles before and 4.05 after at 36 elements. That is a matter of how
-`&&` and `||` are lowered: [plan 475](475-lists-of-characters-in-pipelines.md) brings it to 0.45.
+The loop for the five texts of the fourth row has the same instructions as before, at another place in the machine code.
+
+Long predicates over `i64`, cycles for one element without a hit, last block with an overlap / without:
+
+| Predicate | 5 | 17 | 36 | 100 | 4,000 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Sum of eleven products with a literal | 2.25 / 2.44 | 1.31 / 0.90 | 0.89 / 0.76 | 0.73 / 0.67 | 0.64 / 0.55 |
+| Polynomial of the fourth degree | 3.78 / 3.20 | 4.03 / 2.31 | 2.84 / 2.13 | 2.32 / 2.09 | 2.01 / 2.01 |
+| Five ranges | 5.24 / 3.84 | 3.48 / 2.25 | 2.40 / 2.01 | 1.93 / 1.79 | 1.68 / 1.68 |
+| Record, three fields | 3.25 / 3.64 | 3.13 / 2.13 | 2.09 / 1.78 | 1.65 / 1.52 | 1.41 / 1.39 |
 
 The machine code of `any` over `i8` grows from 328 to 440 bytes, over `i32` from 456 to 564, over `i64` it shrinks from 436
 to 344.
@@ -110,6 +126,13 @@ One inspection of the commit `a71a2e6b`, five findings, all valid.
 | "Up to 9 % slower" was wrong for work which cannot be a vector: 17 texts of the same length `==` +79 %, `x % 1000` +74 % | Blocks without an overlap for such work, the table above |
 | No form with a test for each element was run; places around 64 and 128 were not tried; `reduce` over records had no owner | Four more forms, more places |
 | Statements that every element is looked at were left in a comment, the language digest, the settled questions and the Little Aligner | Corrected |
+
+Two more came with the inspection of `3d0488b0`, both valid:
+
+| Finding | Fix |
+| --- | --- |
+| "However long the predicate is" contradicted the text below the table, and the overlap computed a long predicate twice: 17 numbers with a polynomial 5.6 → 10.6 ns | An overlap only for little work; the text above |
+| `any_and_all_find_the_element_wherever_it_is` had only elements of eight bytes and more, so blocks of 128, 64 and 8 never ran, and it never tried the last element of a block | Elements of one, two and four bytes; the last of each eight |
 
 Found beside it, older than this plan: `reduce` and `scan` over an array inside of a record were refused. Fixed with
 `element_ty`.
