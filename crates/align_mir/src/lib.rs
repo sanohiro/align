@@ -3921,6 +3921,7 @@ fn lower_program_unchecked_with_plans(
         .filter_map(|f| total_integer_callable(f).map(|facts| (f.name.clone(), facts)))
         .collect());
     let unobserved_callables = Rc::new(early_exit::callables(program));
+    let pipeline_functions = align_sema::pipeline_functions(program);
     let slice_sums = Rc::new(program.fns.iter()
         .filter_map(|f| chunk_sum::direct_sum(f).map(|ty| (f.name.clone(), ty)))
         .collect());
@@ -4034,6 +4035,7 @@ fn lower_program_unchecked_with_plans(
             &identity_keys,
             &total_integer_callables,
             &unobserved_callables,
+            pipeline_functions.contains(f.name.as_str()),
             &named_return_cleanup,
             &named_param_modes,
             &sqlite_callback_targets,
@@ -5792,6 +5794,8 @@ struct BuilderCtx {
     total_integer_callables: Rc<align_hash::HashMap<String, TotalIntegerCallable>>,
     /// Callables whose calls may be left out (plan 473).
     unobserved_callables: Rc<align_hash::HashMap<String, early_exit::Stop>>,
+    /// A pipeline calls the function for each element.
+    in_pipeline: bool,
     /// Named, single-use heap buffers whose only consumer is a direct sort.
     sort_sources: align_hash::HashSet<Slot>,
     /// Producer-owned physical return facts for every named callable visible to this unit.
@@ -6446,6 +6450,7 @@ fn lower_fn(
     identity_keys: &Rc<align_hash::HashSet<String>>,
     total_integer_callables: &Rc<align_hash::HashMap<String, TotalIntegerCallable>>,
     unobserved_callables: &Rc<align_hash::HashMap<String, early_exit::Stop>>,
+    in_pipeline: bool,
     named_return_cleanup: &Rc<align_hash::HashMap<String, hir::ReturnCleanupAbi>>,
     named_param_modes: &Rc<align_hash::HashMap<String, Vec<align_ast::ParamMode>>>,
     sqlite_callback_targets: &Rc<align_hash::HashMap<String, SqliteCallbackDescriptor>>,
@@ -6526,6 +6531,7 @@ fn lower_fn(
             identity_keys: Rc::clone(identity_keys),
             total_integer_callables: Rc::clone(total_integer_callables),
             unobserved_callables: Rc::clone(unobserved_callables),
+            in_pipeline,
             sort_sources: sort_reuse::single_use_sources(f),
             named_return_cleanup: Rc::clone(named_return_cleanup),
             named_param_modes: Rc::clone(named_param_modes),
@@ -8919,7 +8925,7 @@ fn eager_worklist_children<'e>(b: &Builder, parent: &'e hir::Expr) -> Vec<&'e hi
 fn lower_out_of_line_expr(b: &mut Builder, e: &hir::Expr) -> Operand {
     match &e.kind {
         hir::ExprKind::Binary { op, lhs, rhs, .. } if matches!(op, BinOp::And | BinOp::Or) => {
-            lower_short_circuit(b, *op, lhs, rhs)
+            lower_short_circuit(b, *op, lhs, rhs, false)
         }
         hir::ExprKind::Unary { .. } => lower_unary_spine(b, e),
         hir::ExprKind::Call { .. } => lower_direct_call(b, e),
@@ -10545,7 +10551,7 @@ fn lower_expr_recursive(b: &mut Builder, e: &hir::Expr) -> Operand {
                 // already decide the result. Lower to a branch (not a strict `Rvalue::Bin`), so a guard
                 // like `i < len && arr[i] > 0` doesn't evaluate `arr[i]` (and trap) when `i >= len`.
                 if matches!(op, BinOp::And | BinOp::Or) {
-                    return lower_short_circuit(b, *op, lhs, rhs);
+                    return lower_short_circuit(b, *op, lhs, rhs, false);
                 }
                 if let Some(contracted) = lower_contracted_binary(b, e, *op, lhs, rhs, *float_mode)
                 {
@@ -25766,13 +25772,69 @@ fn lower_map_err(b: &mut Builder, result: &hir::Expr, f: &hir::Expr, out_ty: Ty)
     load_control_result(b, out_ty, result_slot, result_flag, result_temp_flag)
 }
 
+/// A `bool` which is only used to branch.
+fn lower_condition(b: &mut Builder, condition: &hir::Expr) -> Operand {
+    let (mut inner, mut negated) = (condition, false);
+    while let hir::ExprKind::Unary { op: UnOp::Not, expr } = &inner.kind {
+        (inner, negated) = (expr, !negated);
+    }
+    let hir::ExprKind::Binary { op: op @ (BinOp::And | BinOp::Or), lhs, rhs, .. } = &inner.kind else {
+        return lower_expr(b, condition);
+    };
+    let value = lower_short_circuit(b, *op, lhs, rhs, true);
+    if !negated || !lowering_continues(b) {
+        return value;
+    }
+    let v = b.fresh_value(Ty::Bool);
+    b.push(Stmt::Let(v, Rvalue::Un(UnOp::Not, value)));
+    Operand::Value(v)
+}
+
+/// Whether an expression of at most `nodes` nodes only computes numbers out of literals and locals. It has
+/// a value for every input: a division is left out, since it may stop the program.
+fn computes_numbers(expr: &hir::Expr, nodes: &mut usize) -> bool {
+    if *nodes == 0 || !matches!(expr.ty, Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char) {
+        return false;
+    }
+    *nodes -= 1;
+    match &expr.kind {
+        hir::ExprKind::Int(_)
+        | hir::ExprKind::Float(_)
+        | hir::ExprKind::Char(_)
+        | hir::ExprKind::Bool(_)
+        | hir::ExprKind::Local(_)
+        | hir::ExprKind::Field { .. } => true,
+        hir::ExprKind::Unary { expr, .. } => computes_numbers(expr, nodes),
+        hir::ExprKind::Cast(value) => expr.ty != Ty::Char && computes_numbers(value, nodes),
+        hir::ExprKind::Binary { op, lhs, rhs, .. } => {
+            !matches!(op, BinOp::Div | BinOp::Rem)
+                && computes_numbers(lhs, nodes)
+                && computes_numbers(rhs, nodes)
+        }
+        _ => false,
+    }
+}
+
 /// Lower a short-circuiting `&&` / `||`. The left operand is always evaluated; the right operand is
 /// evaluated only in the branch where it can still change the result — `a && b` skips `b` when `a`
 /// is false (result `false`), `a || b` skips `b` when `a` is true (result `true`). Structurally an
 /// `if` over `a` that yields either the constant short-circuit value or `b`.
-fn lower_short_circuit(b: &mut Builder, op: BinOp, lhs: &hir::Expr, rhs: &hir::Expr) -> Operand {
+///
+/// Nobody can tell whether a `b` was evaluated that only computes numbers out of locals. If it is
+/// short, a function which a pipeline calls evaluates both sides without a branch, which LLVM can
+/// then compute in vectors. Out of branches it makes a `switch` if they compare with several literals.
+/// Out of a computed `condition` it makes one too, so there the branches stay.
+fn lower_short_circuit(b: &mut Builder, op: BinOp, lhs: &hir::Expr, rhs: &hir::Expr, condition: bool) -> Operand {
+    if b.ctx.in_pipeline && !condition && computes_numbers(rhs, &mut 16) {
+        let l = lower_required!(b, lower_expr(b, lhs), Operand::Const(Const::Unit));
+        let r = lower_expr(b, rhs);
+        let v = b.fresh_value(Ty::Bool);
+        b.push(Stmt::Let(v, Rvalue::Bin(op, l, r)));
+        return Operand::Value(v);
+    }
+    let lower = if condition { lower_condition } else { lower_expr };
     let slot = b.new_slot(Ty::Bool);
-    let l = lower_required!(b, lower_expr(b, lhs), Operand::Const(Const::Unit));
+    let l = lower_required!(b, lower(b, lhs), Operand::Const(Const::Unit));
     let rhs_bb = b.new_block();
     let short_bb = b.new_block();
     let join_bb = b.new_block();
@@ -25788,7 +25850,7 @@ fn lower_short_circuit(b: &mut Builder, op: BinOp, lhs: &hir::Expr, rhs: &hir::E
     // The right-operand branch: the result is `b`. If `b` itself diverges (a `return` inside a
     // block operand), it already terminated `rhs_bb` — don't push a dead store / second terminator.
     b.cur = rhs_bb;
-    let r = lower_expr(b, rhs);
+    let r = lower(b, rhs);
     if lowering_continues(b) {
         b.push(Stmt::Store(slot, r));
         b.terminate(Term::Goto(join_bb));
@@ -25904,7 +25966,7 @@ fn lower_if(
 ) -> Operand {
     let (result_slot, result_flag, result_temp_flag) = control_result_slots(b, ty);
 
-    let c = lower_required!(b, lower_expr(b, cond), Operand::Const(Const::Unit));
+    let c = lower_required!(b, lower_condition(b, cond), Operand::Const(Const::Unit));
     let result_mode = match result_mode {
         ControlResultMode::Deferred(_) => ControlResultMode::Deferred(b.cur),
         mode => mode,
@@ -28973,6 +29035,7 @@ fn main() -> i32 {
                 identity_keys: Rc::new(align_hash::HashSet::default()),
                 total_integer_callables: Rc::new(align_hash::HashMap::default()),
                 unobserved_callables: Rc::new(align_hash::HashMap::default()),
+                in_pipeline: false,
                 sort_sources: align_hash::HashSet::default(),
                 named_return_cleanup: Rc::new(align_hash::HashMap::default()),
                 named_param_modes: Rc::new(align_hash::HashMap::default()),

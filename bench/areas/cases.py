@@ -31,6 +31,8 @@ LOOP = 'for (int64_t i = 0; i < xs_n; i++)'
 
 ALIGN_HEAD = '''
 pub P { active: bool, id: i32, x: f64, y: f64 }
+fn in_word(c: u8) -> bool = (c >= 97 as u8 && c <= 122 as u8) || (c >= 65 as u8 && c <= 90 as u8) || c == 95 as u8
+fn is_json(c: u8) -> bool = c == 123 as u8 || c == 125 as u8 || c == 91 as u8 || c == 93 as u8 || c == 44 as u8 || c == 58 as u8 || c == 34 as u8
 Pair { a: i64, b: i64 }
 fn positive(x: i64) -> bool = x > 0
 fn square(x: i64) -> i64 = x * x
@@ -215,6 +217,7 @@ ROWS = 'records'
 EACH = 'for (int64_t i = 0; i < rows_n; i++)'
 case(ROWS, 'field_sum', 'rows:P', '= rows.map(fn p { p.id }).sum() as i64', f'int32_t s = 0; {EACH} s += rows[i].id; return s;')
 case(ROWS, 'where_field', 'rows:P', '= rows.where(fn p { p.active }).map(fn p { p.id }).sum() as i64', f'int32_t s = 0; {EACH} if (rows[i].active) s += rows[i].id; return s;')
+case(ROWS, 'where_ranges', 'rows:P', '= rows.where(fn p { (p.id > 100 && p.id < 200) || (p.id > 500 && p.id < 600) || (p.id > 900 && p.id < 950) }).count()', f'int64_t c = 0; {EACH} {{ int32_t id = rows[i].id; if ((id > 100 && id < 200) || (id > 500 && id < 600) || (id > 900 && id < 950)) c++; }} return c;')
 case(ROWS, 'lambda', 'rows:P k=2.5:f64', '= rows.where(fn p { p.active }).map(fn p { p.x * p.y + k }).sum()', f'double s = 0; {EACH} if (rows[i].active) s += rows[i].x * rows[i].y + k; return s;', ret='f64')
 case(ROWS, 'where_to_array', 'rows:P', '{ a := rows.where(fn p { p.active }).to_array()\n  return a.len() + (a[a.len() - 1].id as i64) }', f'P *a = malloc(rows_n * sizeof *a); int64_t c = 0; {EACH} if (rows[i].active) a[c++] = rows[i]; int64_t r = c + a[c - 1].id; free(a); return r;', 'let a: Vec<P> = rows.iter().copied().filter(|p| p.active).collect(); a.len() as i64 + a[a.len() - 1].id as i64')
 COLS = 'soa'
@@ -378,6 +381,36 @@ case(TEXT, 'lines_by_find', 's:text', """{
   return count
 }""", None, "s.split('\\n').filter(|l| l.starts_with(\"ab\")).count() as i64", sizes=BIG)
 case(TEXT, 'bytes_count', 's:text', '= s.bytes().where(fn b { b == 32 }).count()', 'int64_t c = 0; for (int64_t i = 0; i < s_n; i++) if (s[i] == 32) c++; return c;', "s.bytes().filter(|b| *b == b' ').count() as i64", sizes=BIG)
+case(TEXT, 'count_space', 's:text', '= s.bytes().where(fn c { c == 32 as u8 || c == 9 as u8 || c == 10 as u8 || c == 13 as u8 }).count()', 'int64_t c = 0; for (int64_t i = 0; i < s_n; i++) c += s[i] == 32 || s[i] == 9 || s[i] == 10 || s[i] == 13; return c;', "s.bytes().filter(|&c| c == 32 || c == 9 || c == 10 || c == 13).count() as i64", sizes=BIG)
+case(TEXT, 'count_json', 's:text', '= s.bytes().where(fn c { c == 123 as u8 || c == 125 as u8 || c == 91 as u8 || c == 93 as u8 || c == 44 as u8 || c == 58 as u8 || c == 34 as u8 }).count()', 'int64_t c = 0; for (int64_t i = 0; i < s_n; i++) c += s[i] == 123 || s[i] == 125 || s[i] == 91 || s[i] == 93 || s[i] == 44 || s[i] == 58 || s[i] == 34; return c;', "s.bytes().filter(|&c| c == 123 || c == 125 || c == 91 || c == 93 || c == 44 || c == 58 || c == 34).count() as i64", sizes=BIG)
+case(INTO, 'mark_json', 'xs:u8 out:u8', '{ xs.map(fn c { if c == 123 as u8 || c == 125 as u8 || c == 91 as u8 || c == 93 as u8 || c == 44 as u8 || c == 58 as u8 || c == 34 as u8 { 1 as u8 } else { 0 as u8 } }).map_into(out)\n  return 0 }', None, 'for i in 0..xs.len() { let c = xs[i]; out[i] = (c == 123 || c == 125 || c == 91 || c == 93 || c == 44 || c == 58 || c == 34) as u8; } 0')
+case(TEXT, 'loop_json', 's:text', """{
+  b := s.bytes()
+  mut n := 0
+  mut i := 0
+  loop {
+    if i >= b.len() { break }
+    if is_json(b[i]) { n = n * 3 + i }
+    i = i + 1
+  }
+  return n
+}""", 'int64_t n = 0; for (int64_t i = 0; i < s_n; i++) if (s[i] == 123 || s[i] == 125 || s[i] == 91 || s[i] == 93 || s[i] == 44 || s[i] == 58 || s[i] == 34) n = (int64_t)((uint64_t)n * 3 + i); return n;', None, sizes=BIG)
+case(TEXT, 'words_by_call', 's:text', """{
+  b := s.bytes()
+  mut words := 0
+  mut i := 0
+  loop {
+    if i >= b.len() { break }
+    start := i
+    loop {
+      if i >= b.len() { break }
+      if !in_word(b[i]) { break }
+      i = i + 1
+    }
+    if i > start { words = words + 1 } else { i = i + 1 }
+  }
+  return words
+}""", 'int64_t words = 0; for (int64_t i = 0; i < s_n;) { int64_t start = i; for (; i < s_n; i++) { uint8_t c = s[i]; if (!((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95)) break; } if (i > start) words++; else i++; } return words;', None, sizes=BIG)
 case(TEXT, 'upper', 's:text', """{
   b := s.bytes().map(fn c { if c >= 97 && c <= 122 { c - 32 } else { c } }).to_array()
   return b[b.len() - 1] as i64

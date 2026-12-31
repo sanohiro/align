@@ -1537,6 +1537,33 @@ pub(crate) fn expr_postorder(root: &Expr) -> Vec<&Expr> {
         .collect()
 }
 
+/// The functions which a pipeline calls for each element.
+pub fn pipeline_functions(program: &hir::Program) -> align_hash::HashSet<&str> {
+    let mut functions = align_hash::HashSet::default();
+    let mut work: Vec<_> = program.fns.iter().map(|f| (BodyRecord::Block(&f.body), 0)).collect();
+    while let Some((record, _)) = work.pop() {
+        match &record {
+            BodyRecord::Stage(Stage { kind: StageKind::Map { func, .. } | StageKind::Where { func, .. }, .. }) => {
+                functions.insert(func.as_str());
+            }
+            BodyRecord::Expr(Expr {
+                kind:
+                    ExprKind::ArrayAnyAll { func, .. }
+                    | ExprKind::ArrayReduce { func, .. }
+                    | ExprKind::ArrayScan { func, .. }
+                    | ExprKind::ArrayPartition { func, .. }
+                    | ExprKind::ArrayParMap { func, .. },
+                ..
+            }) => {
+                functions.insert(func.as_str());
+            }
+            _ => {}
+        }
+        push_children(record, 0, &mut work);
+    }
+    functions
+}
+
 /// Direct expression children in producer order.
 ///
 /// Non-expression body records (blocks, statements, stages, and template parts) are transparent

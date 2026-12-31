@@ -91,7 +91,7 @@ Predicates which are not one comparison, nanoseconds for one call without a hit,
 
 Several ranges beside each other stay branches in every block, because LLVM does not make a choice out of a right side
 which chooses itself. `any_long` over `u8` takes 2.76 cycles before and 4.05 after at 36 elements. That is a matter of how
-`&&` and `||` are lowered and is left to the next plan.
+`&&` and `||` are lowered: [plan 475](475-lists-of-characters-in-pipelines.md) brings it to 0.45.
 
 The machine code of `any` over `i8` grows from 328 to 440 bytes, over `i32` from 456 to 564, over `i64` it shrinks from 436
 to 344.

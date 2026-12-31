@@ -797,6 +797,45 @@ fn g3_width_one_byte_accessor_reaches_counted_loop() {
     }
 }
 
+/// Plan 475. LLVM makes a `switch` out of a list of characters, which has no vector.
+const LISTS_OF_CHARACTERS: &str = r#"
+Item { id: i64, on: bool }
+fn mark(c: u8) -> bool = c == 123 as u8 || c == 125 as u8 || c == 91 as u8 || c == 44 as u8 || c == 58 as u8
+fn sign(c: u8) -> bool = c == 123 as u8 || c == 125 as u8 || c == 91 as u8 || c == 44 as u8 || c == 58 as u8
+fn by_lambda(text: slice<u8>) -> i64 = text.where(fn c { c == 32 as u8 || c == 9 as u8 || c == 10 as u8 || c == 13 as u8 }).count()
+fn by_name(text: slice<u8>) -> i64 = text.where(mark).count()
+fn by_field(items: slice<Item>) -> i64 = items.where(fn r { (r.id > 1 && r.id < 5) || (r.id > 7 && r.id < 9) || (r.id > 20 && r.id < 30) }).count()
+fn by_loop(text: slice<u8>) -> i64 {
+  mut n := 0
+  mut i := 0
+  loop {
+    if i >= text.len() { break }
+    if sign(text[i]) { n = n * 3 + i }
+    i = i + 1
+  }
+  return n
+}
+"#;
+
+#[test]
+fn a_list_of_characters_is_computed_where_a_pipeline_calls_it() {
+    let roots = ["by_lambda", "by_name", "by_field", "by_loop"];
+    let ir = if x86_backend() {
+        opt_ir_rooted("lists-of-characters", LISTS_OF_CHARACTERS, V2, &roots)
+    } else if aarch64_backend() {
+        emit_llvm_optimized(LISTS_OF_CHARACTERS, &roots)
+    } else {
+        return;
+    };
+    for root in &roots[..3] {
+        let body = fn_body(&ir, root);
+        assert!(!body.contains("switch i") && body.contains("vector.body"), "{root} is not vectorized:\n{body}");
+    }
+    // A loop branches on it, and there the `switch` is the faster form.
+    let body = fn_body(&ir, "by_loop");
+    assert!(body.contains("switch i8"), "by_loop computes every comparison:\n{body}");
+}
+
 /// Loops which take several bytes or elements at a time. A step past the end cannot wrap, because
 /// a view is shorter than `2^62` (plan 472), so the check of the loop covers those in its body.
 const WIDE_STEPS: &str = r#"

@@ -354,6 +354,48 @@ fn main() -> i32 {
     assert_eq!(String::from_utf8_lossy(&result.stdout), "0\n", "{}", String::from_utf8_lossy(&result.stderr));
 }
 
+/// The right side of `&&` and `||` is evaluated without need only where nobody can tell.
+#[test]
+fn a_right_side_which_somebody_can_notice_is_left_out() {
+    if !backend_available() {
+        return;
+    }
+    let source = r#"P { id: i64, on: bool }
+fn said(x: i64) -> bool {
+  print(x)
+  return x > 2
+}
+fn by_branch(x: i64, on: bool) -> bool {
+  if x > 1 { if x < 4 { return true } }
+  if x > 6 { if x < 9 { return !on } }
+  return x == 12
+}
+fn main() -> i32 {
+  xs := [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+  ys := [5, 6, 7]
+  print(xs.where(fn i { i < 3 && ys[i] > 5 }).sum())
+  print(xs.where(fn x { x == 0 || 12 / x > 4 }).count())
+  print(xs.where(fn x { x != 0 && 12 % x == 0 }).sum())
+  print([1, 5].where(fn x { x > 4 && said(x) }).count())
+  mut bad := 0
+  mut turn := 0
+  loop {
+    if turn == 2 { break }
+    on := turn == 1
+    a := xs.where(fn x { (x > 1 && x < 4) || (x > 6 && x < 9 && !on) || x == 12 }).sum()
+    b := xs.map(fn x { P { id: x, on: on } }).where(fn p { !((p.id <= 1 || p.id >= 4) && (p.id <= 6 || p.id >= 9 || p.on) && p.id != 12) }).map(fn p { p.id }).sum()
+    c := xs.where(fn x { by_branch(x, on) }).sum()
+    if a != c || b != c { bad = bad + 1 }
+    turn = turn + 1
+  }
+  print(bad)
+  return 0
+}
+"#;
+    let result = build_and_run("noticed-right-side", source);
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "3\n3\n28\n5\n1\n0\n", "{}", String::from_utf8_lossy(&result.stderr));
+}
+
 /// The first two may stop the program or print, so every element is looked at.
 #[test]
 fn any_and_all_call_a_predicate_which_somebody_can_notice() {
