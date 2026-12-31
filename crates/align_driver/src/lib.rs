@@ -10917,14 +10917,14 @@ fn main() -> i32 = 0\n";
     }
 
     #[test]
-    fn current_plan_imported_parallel_body_keeps_the_conservative_work_hint() {
+    fn current_plan_imported_parallel_body_is_short_only_if_its_end_is_known() {
         let scratch = PlanScratch::new("imported-work");
         std::fs::write(
             scratch.path().join("dep.align"),
-            "module dep\npub fn dbl(value: i64) -> i64 = value * 2\n",
+            "module dep\npub fn dbl(value: i64) -> i64 = value * 2\npub fn log(value: i64) -> i64 {\n  mut left := value\n  mut bits := 0\n  loop {\n    if left < 1 { break }\n    left = left / 2\n    bits = bits + 1\n  }\n  return bits\n}\n",
         )
         .unwrap();
-        let entry_source = "module main\nimport dep\nfn run() -> array<i64> = [1, 2].par_map(dep.dbl)\nfn main() -> i32 = 0\n";
+        let entry_source = "module main\nimport dep\nfn run() -> array<i64> = [1, 2].par_map(dep.dbl)\nfn unknown() -> array<i64> = [1, 2].par_map(dep.log)\nfn main() -> i32 = 0\n";
         let entry = scratch.path().join("main.align");
         std::fs::write(&entry, entry_source).unwrap();
 
@@ -10944,23 +10944,24 @@ fn main() -> i32 = 0\n";
             .iter()
             .find(|unit| unit.unit == "main")
             .expect("main artifact");
-        let hint = main
+        let mut hints: Vec<_> = main
             .mir
             .fns
             .iter()
             .flat_map(|function| &function.blocks)
             .flat_map(|block| &block.stmts)
-            .find_map(|statement| match statement {
+            .filter_map(|statement| match statement {
                 align_mir::Stmt::Let(
                     _,
                     align_mir::Rvalue::ParMapParallel {
                         func, work_weight, ..
                     },
-                ) if func.as_str() == "dep$dbl" => Some(*work_weight),
+                ) => Some((func.as_str(), *work_weight)),
                 _ => None,
             })
-            .expect("imported par-map range kernel");
-        assert_eq!(hint, align_mir::PAR_MAP_DEFAULT_WORK_WEIGHT);
+            .collect();
+        hints.sort_unstable();
+        assert_eq!(hints, [("dep$dbl", 1), ("dep$log", align_mir::PAR_MAP_UNKNOWN_WORK)]);
     }
 
     #[test]

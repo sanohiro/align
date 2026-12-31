@@ -739,8 +739,7 @@ are compiler-known builtins, monomorphic per element type.
   and `reduce`/`scan`/`partition`/`any`/`all`/`par_map` (a `captures` field on each node, threaded
   to the per-element call). A direct-source `par_map` with Copy captures uses the generated range
   kernel through an immutable call-scoped context; primitive-scalar length-preserving `map` stages
-  use the same kernel, and callable primitive-scalar `where` stages use stable count/prefix/scatter
-  compaction. AoS projection, field filters, chunks, and the recognised invariant `str.contains`
+  use the same kernel, and callable primitive-scalar `where` stages keep the order of the source. AoS projection, field filters, chunks, and the recognised invariant `str.contains`
   filter use the range path; richer string-search, unsupported aggregate, and other unsupported forms
   remain sequential, and Move captures are rejected. All three flow analyses (`MoveCheck`/`EscapeCheck`/
   `EffectScan`) walk stage and node captures. First-class function values remain a follow-up.
@@ -1208,7 +1207,7 @@ already lives in `docs/open-questions.md`.
   into `FnTy` and removed address-taking call edges. The saturated `task_group -> par_map`
   forward-progress P0 is also fixed by the shared caller-draining cursor and a watchdog gate. A
   primitive-scalar length-preserving `map` chains before `par_map` now use the same range kernel;
-  callable primitive-scalar `where(p).par_map(f)` uses stable count/prefix/scatter compaction, while
+  callable primitive-scalar `where(p).par_map(f)` keeps the order of the source, while
   AoS projection, field filters, and recognised invariant `str.contains` use that same range path;
   richer string-search, unsupported aggregate, and other unsupported filters retain the sequential
   collect loop;

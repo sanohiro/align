@@ -2661,8 +2661,7 @@ The parallel record is closed:
 pub enum ParallelKernelMode {
     Materialize = 0,
     Reduce = 1,
-    FilterCount = 2,
-    FilterScatter = 3,
+    Filter = 2,
 }
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -2717,10 +2716,9 @@ stored stage types; their canonical reachable nominal definitions supply field l
 `Project.field` and `FilterField.field` are logical field ordinals. A string-filter needle is
 runtime data, so identity carries its type but not its bytes. Capture values likewise do not affect
 generated code; their ordered types do. `work_weight` is exactly `1`, `2`, or `4`.
-`Materialize` requires no filtering stage. `Reduce` accepts the stage-free integer reduction or
-the total integer Map/Filter chains in [Plan302](302-staged-parallel-sums.md).
-A materialized chain containing any Filter/FilterStrContains/FilterField produces one `FilterCount` and one
-`FilterScatter` identity with otherwise identical fields. No raw nominal, tuple, tagged, or
+`Materialize` requires no filtering stage, and `Filter` at least one of
+Filter/FilterStrContains/FilterField. `Reduce` accepts all stages and requires an integer output
+([plan 486](486-par-map-by-its-time.md)). No raw nominal, tuple, tagged, or
 function-table id is present.
 
 Canonical bytes use this closed codec. Every integer is unsigned little-endian. Every count and
@@ -2867,10 +2865,7 @@ in declaration order. `ParallelKernelMode` is its explicit `repr(u8)` value.
 `4=FilterField`, followed by that variant's fields in declaration order. Decoding repeats the
 semantic validity relations above and rejects a mode/stage combination that no producer emits.
 All tags in these records are `u8`; all vector and text lengths are `u32`. Individual
-`GeneratedId::decode` validates one record only. Collection validation separately requires every
-`FilterCount` record to have exactly one otherwise-byte-identical `FilterScatter` record and vice
-versa after equal-record deduplication; a missing or non-identical twin is `InvalidGraph` before
-name reservation. No individual decoder claims that its collection twin exists.
+`GeneratedId::decode` validates one record, and no record depends on another.
 Semantic-to-byte and independent byte-to-semantic goldens are:
 
 | Semantic value | Canonical hex |
@@ -3061,7 +3056,7 @@ maximum/occupied case without iterating through earlier values.
 | named function-value thunk | stem `align_gen$fnval$<target ProgramCall hex>`; one per exact target used by `FnAddr`. Signature is target ABI prefixed by the environment pointer. | same runtime-key/generated-stem spelling as a user function remains a distinct positive; duplicate uses dedupe; unknown target and signature mismatch reject |
 | lifted closure thunk | stem `align_gen$clos$<lifted ProgramCall hex>`; capture count/types, explicit signature, and lifted target must agree at every body occurrence before the single thunk is registered. | zero/many captures, repeated equal metadata, conflicting metadata, and target collision/probe twins |
 | task trampoline | stem `align_gen$tramp$<fallibility>$<complete structural result-type hex>`; the type key includes widths, signs, nominal structural fingerprints, tagged payloads, and no raw table id. | every supported result/fallibility pair, formerly colliding unsupported `x` types, whole/per-unit identity |
-| parallel kernel | stem `align_gen$par$<mode>$<complete structural-key hex>`. The key contains MIR/LLVM input and output types, terminal callable and exact signature, terminal capture types, every ordered stage kind/callable/signature/input/output/capture/path, field layout identity, and count/scatter mode. Cache lookup uses `GeneratedId`, never readable LLVM name. | existing structural-key matrix plus callable-name separator collisions, field-layout twins, count/scatter, generated-stem probe, and malformed-before-cache-reuse tests |
+| parallel kernel | stem `align_gen$par$<mode>$<complete structural-key hex>`. The key contains MIR/LLVM input and output types, terminal callable and exact signature, terminal capture types, every ordered stage kind/callable/signature/input/output/capture/path, field layout identity, and mode. Cache lookup uses `GeneratedId`, never readable LLVM name. | existing structural-key matrix plus callable-name separator collisions, field-layout twins, generated-stem probe, and malformed-before-cache-reuse tests |
 
 Generated symbols are private and do not enter interface or ABI fingerprints. Their deterministic
 names affect only LLVM/object bytes and debug output. Program/native/generated registry construction,
@@ -3806,7 +3801,7 @@ The am-c author-side construction/consumption inventory is exact for the current
 |---|---|---|
 | program | validated stored functions, per-unit imports, extern declarations, HIR `Call`, `FnValue`, lifted `Closure`, every scalar/AoS pipeline stage, `reduce`/`any`/`all`, `scan`, `partition`, `sort_by_key`, and parallel terminal/stage callables | MIR print/debug, work-weight scan, tagged-type remap/embedded-type scan, LLVM definition/import/extern declaration registry, direct-call lowering, extern coercion, function-value and closure thunk discovery/lowering, parallel signature checks, whole/per-unit symbol/linkage, explicit exports, and main wrapping |
 | runtime | the 15 compiler-produced direct semantic keys split into eight specialized choices (`Print`, `PrintStr`, `PrintBool`, `PrintChar`, `PrintF32`, `PrintF64`, `Hash64`, `Hash128`) and seven generic legacy-map calls (`ProcessExit`, `ProcessAbort`, `DivFail`, `BoundsFail`, `RangeFail`, `Utf8BoundaryFail`, `LenMismatchFail`); every other dedicated MIR native node remains an exact `RuntimeKey` consumer in LLVM lowering | the fixed 285 keyed declarations and their typed dedicated consumers; the legacy alias seam populated from those declarations for unchanged seven-key generic direct calls and deferred program/generated consumers; two typed unkeyed wrapper handles; contract attributes, ThinLTO guarded rows, runtime export verification, compatible-extern reuse, and allocation/cleanup calls; `AllocSizeFail` is dedicated, while `error(code)` is not a RuntimeKey and lowers to the existing MIR identity value instead of surviving as a call |
-| generated | every distinct `FnAddr`, capturing `Closure`, `SpawnTask` result/fallibility pair, `ParMapParallel` materialize/filter count/filter scatter request, and `ParMapReduce` request | pre-body collection/validation, canonical byte sorting/deduplication, global-name reservation/probing, helper declaration/body emission, call-site pointer selection, debug names, and malformed-before-publication rejection |
+| generated | every distinct `FnAddr`, capturing `Closure`, `SpawnTask` result/fallibility pair, `ParMapParallel` materialize/filter request, and `ParMapReduce` request | pre-body collection/validation, canonical byte sorting/deduplication, global-name reservation/probing, helper declaration/body emission, call-site pointer selection, debug names, and malformed-before-publication rejection |
 | symbol/cache | stored and imported Align definitions, extern C declarations, explicit exports, direct/wrapped main, 298 fixed native base rows, and generated requests | encoded `align_fn$<length>$<hex>` definition/import lookup, exact extern/native reuse, external-identity collision rejection, deterministic generated probing, ThinLTO internalization roots, structural MIR `impl_hash`, compiler-build cache identity, and unchanged interface/source-ABI hashes |
 
 The callable applicability matrix is exhaustive; “unavailable” is an invalid hand-built MIR cell,
@@ -3830,12 +3825,12 @@ Every applicable cell runs whole/per-unit; definition/import/external cells also
 
 The parallel mode/stage/collection matrix is exact:
 
-| Ordered stage list | Materialize | Reduce | FilterCount | FilterScatter | Collection rule |
-|---|---|---|---|---|---|
-| empty | valid one record | valid only for the stage-free integer reduction form | unavailable | unavailable | no pair |
-| one or more `Map`/`Project`, no filter-kind stage | valid one record | only Plan302 integer `Map` chains | unavailable | unavailable | no pair |
-| contains `Filter`, `FilterStrContains`, or `FilterField`, optionally interleaved with `Map`/`Project` | unavailable | only Plan302 integer `Map`/`Filter` chains | valid individual record | valid individual record | one Reduce record for a fused sum, otherwise exactly one otherwise-identical count/scatter pair after dedupe |
-| any unknown stage, invalid ordinal/type/signature, invalid work weight, or other mode/stage combination | reject | reject | reject | reject | reject before reservation |
+| Ordered stage list | Materialize | Reduce | Filter |
+|---|---|---|---|
+| empty | valid | valid with an integer output | unavailable |
+| one or more `Map`/`Project`, no filter-kind stage | valid | valid with an integer output | unavailable |
+| contains `Filter`, `FilterStrContains`, or `FilterField`, optionally interleaved with `Map`/`Project` | unavailable | valid with an integer output | valid |
+| any unknown stage, invalid ordinal/type/signature, invalid work weight, or other mode/stage combination | reject | reject | reject |
 
 Canonical-type owners cross every current root tag `0..=59`, scalar tag `0..=35`, primitive tag `0..=5`,
 definition tag `0..=5`, parameter mode, summary state, equivalence/non-equivalence class, repeated and
@@ -3864,9 +3859,7 @@ encoded/exact external-identity reservation for stored definitions,
 imports, externs, explicit exports in CLI order (an identical same-function/same-identity repeat is
 idempotent at its first occurrence; any different claimant at that identity fails at the later
 occurrence), then direct/wrapped main; (7) generated requests in function/block/statement encounter
-order: equal records dedupe while retaining the first ordinal, then collection closure scans the
-retained records in encounter order and reports the first count/scatter record without its
-otherwise-identical twin;
+order: equal records dedupe while retaining the first ordinal;
 (8) canonical
 byte sort/equal dedupe and deterministic name probing. The first failing phase wins; within a phase
 the stated order wins. Malformed canonical metadata therefore precedes duplicate/conflicting
@@ -3892,7 +3885,6 @@ is:
 | stored/imported/extern class relation conflicts for one logical program name | `callable declaration conflict:<ProgramCall raw UTF-8 hex>` |
 | a typed program target is absent or has a mismatched signature/class | `callable target invalid:<ProgramCall raw UTF-8 hex>` |
 | two different claimants reserve one exact external identity | `callable external identity collision:<identity raw-byte hex>` |
-| one count/scatter record lacks its otherwise-identical twin | `generated count-scatter pair mismatch:<GeneratedId canonical hex>` |
 | the occupied `$18446744073709551615` candidate exhausts probing | `generated name exhausted:<complete occupied candidate ASCII hex>` |
 
 `CanonicalCodecError variant name` is exactly the Rust identifier declared above. Registry

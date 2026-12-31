@@ -13,7 +13,7 @@
 //! re-derive from the rewritten function, and discard the whole rewrite when the re-derived facts
 //! disagree. A versioned fast copy with a body-derived exit is also rotated: its zero-trip test is
 //! peeled, its stepped trip test is placed at the latch, and a named record carries its recurrence
-//! and owned-view extents to codegen. It runs after `annotate_par_map_work` in every lowering entry
+//! and owned-view extents to codegen. It runs after `par_work::annotate` in every lowering entry
 //! point (invariant I8), so
 //! a `par_map` work weight is derived from the unversioned body and is byte-identical with and
 //! without versioning.

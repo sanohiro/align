@@ -377,9 +377,9 @@ key|OsAvailableMemory|os_available_memory|HostState|declare i32 @align_rt_os_ava
 key|OsHost|os_host|HostState|declare i32 @align_rt_os_host(ptr) #2
 key|OsIdentity|os_identity|HostState|declare i32 @align_rt_os_identity(ptr) #2
 key|OsPhysicalMemory|os_physical_memory|HostState|declare i32 @align_rt_os_physical_memory(ptr captures(none)) #2
-key|ParMap|par_map|Callback|declare noalias ptr @align_rt_par_map(ptr, ptr, i64, i64, i64, i64, ptr) #2
-key|ParMapFilter|par_map_filter|Callback|declare { ptr, i64 } @align_rt_par_map_filter(ptr, ptr, i64, i64, i64, i64, ptr, ptr) #2
-key|ParMapReduce|par_map_reduce|Callback|declare i64 @align_rt_par_map_reduce(ptr, ptr, i64, i64, i64, i64, ptr) #2
+key|ParMap|par_map|Callback|declare noalias ptr @align_rt_par_map(ptr, ptr, i64, i64, i64, ptr) #2
+key|ParMapFilter|par_map_filter|Callback|declare { ptr, i64 } @align_rt_par_map_filter(ptr, ptr, i64, i64, i64, ptr) #2
+key|ParMapReduce|par_map_reduce|Callback|declare i64 @align_rt_par_map_reduce(ptr, ptr, i64, i64, ptr) #2
 key|PathBase|path_base|PureArgRead|declare { ptr, i64 } @align_rt_path_base(ptr readonly, i64) #6
 key|PathDir|path_dir|PureArgRead|declare { ptr, i64 } @align_rt_path_dir(ptr readonly, i64) #6
 key|PathExt|path_ext|DispatchCache|declare { ptr, i64 } @align_rt_path_ext(ptr readonly, i64) #7

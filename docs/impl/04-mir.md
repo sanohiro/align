@@ -472,11 +472,11 @@ parallel-map API with a generated whole-range kernel. Direct-source worker-Send 
 into a call-scoped immutable context; the kernel loads them and passes them as direct trailing
 arguments. The kernel contains the typed counted loop and direct calls for primitive scalar, `str`,
 or Copy-struct map/filter values plus the terminal body. AoS projection stages extract the logical
-field after the backend layout permutation; `where(.field)` stages use the same count/prefix/
-scatter pair as callable filters, so output order stays source order. The recognised invariant
+field after the backend layout permutation; `where(.field)` stages are filters like the callable
+ones, whose survivors keep the order of the source. The recognised invariant
 `where(fn s { s.contains(NEEDLE) })` form over `str` elements is represented by a
 compiler-generated `FilterStrContains` stage with one literal/free-variable `str` capture; codegen
-calls the existing `str_contains` ABI in both stable-filter passes. The runtime schedules
+calls the existing `str_contains` ABI. The runtime schedules
 disjoint `[start,end)` ranges. A chunk source loads each borrowed `slice<T>` header as one range
 element; the owned chunk-header buffer remains materialized by `Rvalue::Chunks` and is dropped after
 the synchronous consumer. The specialized `ParMapReduce` node covers direct integer

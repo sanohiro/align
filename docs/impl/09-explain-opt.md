@@ -511,14 +511,14 @@ range executed.
 
 | State | Strategy | Reason | Exact condition and rendered explanation |
 |---|---|---|---|
-| `RuntimeSelected` | `range-reduce` | `direct-integer-sum` | The directly consumed integer `par_map(...).sum()` specialization fires: “the runtime chooses caller-only or shared-pool range reduction from the input length, element layouts, conservative work hint, and process-lifetime worker availability” |
-| `RuntimeSelected` | `range-materialize` | `supported-range-kernel` | The existing `par_map_parallelizable` predicate and input-element formation accept the source/stages: “the runtime chooses caller-only or shared-pool range materialization from the input length, element layouts, conservative work hint, and process-lifetime worker availability” |
+| `RuntimeSelected` | `range-reduce` | `direct-integer-sum` | The directly consumed integer `par_map(...).sum()` specialization fires: “the runtime chooses caller-only or shared-pool range reduction from the time the first elements take, and process-lifetime worker availability” |
+| `RuntimeSelected` | `range-materialize` | `supported-range-kernel` | The existing `par_map_parallelizable` predicate and input-element formation accept the source/stages: “the runtime chooses caller-only or shared-pool range materialization from the time the first elements take, and process-lifetime worker availability” |
 | `Rejected` | `sequential-collect` | `unsupported-source-representation` | The source cannot form the range-kernel input element: “the source representation has no current range-kernel form, so the explicit operation uses the sequential collector” |
 | `Rejected` | `sequential-collect` | `unsupported-stage-or-value-shape` | Input formation succeeds but the shared parallelizable predicate rejects a stage/value shape: “a stage or value shape has no current range-kernel form, so the explicit operation uses the sequential collector” |
 
 The direct-reduction condition is evaluated first. It requires an outer empty-stage
-`sum`, integer result, supported direct input, and either an empty-stage `par_map`
-or the [Plan302](302-staged-parallel-sums.md) total integer stages.
+`sum`, integer result, supported direct input, and a `par_map` whose source and
+stages have a range kernel ([plan 486](486-par-map-by-its-time.md)).
 The ordinary materializing path then tests input formation
 before the shared `par_map_parallelizable` predicate solely to select one of the
 two rejection explanations; either refusal uses the existing sequential
@@ -529,11 +529,9 @@ The compiler-generated work hint remains the shipped `1 | 2 | 4` value and is
 not printed as a runtime outcome. Process-lifetime worker availability is the
 runtime's cached `available_parallelism()` result (or the existing test-only
 override in runtime owner tests); reporting neither initializes that cache nor
-reads or prints its value. A missing imported callable body continues to
-contribute the conservative value `1`; S0B adds no interface field or cross-unit
-summary. Whole/per-unit parity compares the selected form. A separate owner
-asserts that the per-unit MIR keeps the conservative imported-body hint and
-that no report field claims otherwise.
+reads or prints its value. A missing imported callable body has the value `4`,
+which is the one for work without a known end; S0B adds no interface field or
+cross-unit summary. Whole/per-unit parity compares the selected form.
 
 Curly quotation marks in the three selector tables delimit the exact
 explanation text; the quotation marks themselves are not emitted.
@@ -609,7 +607,7 @@ kind, state, strategy, and reason. Source agrees on walk-owned name and span whe
 both routes authenticate it. When either route has only a synthetic or absent
 catalog entry, parity compares the decision with source normalized to
 unavailable and separately requires `None` on the unauthenticated route. An
-imported body is not a visible input to its dependent unit: its existing
+imported body is not a visible input to its dependent unit: its
 conservative parallel work hint is tested as an explicit per-unit unavailable
 fact, not replaced with the body visible only to whole-program lowering.
 
@@ -666,7 +664,7 @@ risk and leaves distinct LLVM-remark behavior unchanged.
 | `if`, `match`, `else`, `?`, `map_err`, loops, early exits | A selector whose decision point is reached on any supported control path receives one row; termination during source/stage/terminal formation receives none, and path structure does not duplicate a reached decision or change cleanup | Parameterized located fixture spanning branch/loop/result forms, pre-decision termination at every formation phase, and matching generated MIR. |
 | Malformed/future input | Unknown representation/stage/value shapes select the exact fail-closed rejection/not-applicable row; incompatible internal records fail before stdout | Hand-constructed HIR/MIR boundary owners and invalid-record renderer tests. |
 | Generic monomorphization | Each concrete body has independent canonical function identity and stable ordinal; imported interface monomorphs have unavailable source rather than a synthetic anchor; no template-only phantom row | Imported/local generic formation fixture, whole/per-unit decision comparison, and explicit source-presence difference. |
-| Interface serialization | No plan/source field enters format-9 interfaces; missing imported bodies retain work hint 1 without a new summary | Interface byte identity, synthetic-interface no-anchor owner, and per-unit imported-callback owner. |
+| Interface serialization | No plan/source field enters format-9 interfaces; missing imported bodies have work hint 4 without a new summary | Interface byte identity, synthetic-interface no-anchor owner, and per-unit imported-callback owner. |
 | Whole-program/per-unit | Same-visible-input decisions agree; authenticated anchors agree only where both routes own real source; per-unit section order remains dependency-first; single-unit header remains absent | Extended `per_unit_surface` owner and direct normalized decision/source-presence comparison. |
 | Checked-HIR replay | Plans are reconstructed from checked HIR; anchors additionally require the original private located-source catalog, a mismatch fails before output, and absence produces source-less rows | Replay decision parity, catalog-present anchor parity, catalog-absent unavailability, and mismatched-source rejection owners. |
 | Cache and ThinLTO | Located mode remains ephemeral, bypasses lowering memoization and persistent caches, and changes no action identity or counters | Empty-cache explain-then-build sequence plus existing cache namespace owners. |

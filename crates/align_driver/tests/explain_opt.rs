@@ -218,7 +218,7 @@ fn current_plan_rows_precede_llvm_and_do_not_change_under_verbose() {
         "current plan `run` #1 chunks: selected `virtual-range-views` — the direct explicit-parallel consumer derives borrowed chunk views in its range kernel"
     ));
     assert!(default_plan[1].contains(
-        "current plan `run` #2 par-map: runtime-selected `range-reduce` — the runtime chooses caller-only or shared-pool range reduction from the input length, element layouts, conservative work hint, and process-lifetime worker availability"
+        "current plan `run` #2 par-map: runtime-selected `range-reduce` — the runtime chooses caller-only or shared-pool range reduction from the time the first elements take, and process-lifetime worker availability"
     ));
     let stdout = String::from_utf8_lossy(&default.stdout);
     assert!(

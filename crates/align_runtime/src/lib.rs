@@ -2511,10 +2511,35 @@ impl ParPool {
         for _ in start..count {
             self.available.notify_one();
         }
-        for _ in 0..start {
-            // A failed start cannot leave a reserved worker and unserved jobs.
-            std::thread::Builder::new().spawn(move || self.work())
-                .unwrap_or_else(|_| panic_abort("could not start parallel worker"));
+        self.start_workers(start);
+    }
+
+    /// To start a thread takes the starting one longer than to wake one, so the new ones start the others.
+    fn start_workers(&'static self, count: usize) {
+        let Some(others) = count.checked_sub(1) else { return };
+        // A failed start cannot leave a reserved worker and unserved jobs.
+        std::thread::Builder::new()
+            .spawn(move || {
+                self.start_workers(others / 2);
+                self.start_workers(others - others / 2);
+                self.work();
+            })
+            .unwrap_or_else(|_| panic_abort("could not start parallel worker"));
+    }
+
+    /// Take back the helpers of finished work which no worker has begun. Otherwise loops of nested work fill the queue
+    /// while all workers are busy.
+    fn withdraw<T: ParWork>(&self, work: &std::sync::Arc<T>) {
+        if std::sync::Arc::strong_count(work) == 1 {
+            return;
+        }
+        let mut queue = self.queue.lock().unwrap();
+        #[cfg(feature = "task-group-probe")]
+        let queued = queue.jobs.len();
+        queue.jobs.retain(|job| !std::ptr::addr_eq(std::sync::Arc::as_ptr(job), std::sync::Arc::as_ptr(work)));
+        #[cfg(feature = "task-group-probe")]
+        for _ in queue.jobs.len()..queued {
+            self.job_finished();
         }
     }
 
@@ -2580,12 +2605,16 @@ static PAR_POOL: std::sync::OnceLock<(&'static ParPool, usize)> = std::sync::Onc
 // instead of paying for `available_parallelism()` on every pooled `par_map` call.
 static PAR_WORKER_COUNT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 
-const PAR_MIN_CHUNK: usize = 65_536;
-// The baseline floor is the measured i64 map shape: 65,536 elements × (8-byte input + 8-byte
-// output). Narrow elements need more elements to amortize the same scheduler work; wider elements
-// need fewer. The compiler's small body-cost hint divides this byte budget for heavier bodies.
-const PAR_MIN_WORK_BYTES: usize = PAR_MIN_CHUNK * 16;
-const PAR_MAX_WORK_WEIGHT: usize = 4;
+/// Plan 486. The caller has run elements for so long before their time says something about the others.
+const PAR_SURE: u64 = 5_000;
+/// Elements which take less than this, in nanoseconds, stay with the caller: a sleeping worker needs 10,000 to 30,000
+/// until it runs.
+const PAR_WORTH: u64 = 50_000;
+/// The caller looks at the clock about as often as this, in nanoseconds.
+const PAR_LOOK: u64 = 10_000;
+/// The least work for which a further thread is asked, and for which one goes back to the common place, in nanoseconds.
+const PAR_THREAD: u64 = 10_000;
+const PAR_GRAIN: u64 = 5_000;
 
 #[cfg(feature = "par-map-probe")]
 static PAR_MAP_FORCE_CALLER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2598,25 +2627,6 @@ static PAR_MAP_FORCE_CALLER: std::sync::atomic::AtomicBool = std::sync::atomic::
 #[unsafe(no_mangle)]
 pub extern "C" fn align_rt_test_par_map_force_caller(force: i32) {
     PAR_MAP_FORCE_CALLER.store(force != 0, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Benchmark-only threshold getter for keeping `bench/par_map`'s probe synchronized with the
-/// runtime constant. It is present only in the opt-in `par-map-probe` build.
-#[cfg(feature = "par-map-probe")]
-#[unsafe(no_mangle)]
-pub extern "C" fn align_rt_test_par_map_min_chunk() -> i64 {
-    i64::try_from(par_map_min_chunk(8, 8, 1)).expect("par_map threshold fits in i64")
-}
-
-/// Benchmark-only threshold getter for a concrete element width and compiler work hint. It is
-/// present only in the opt-in `par-map-probe` build so the benchmark can report per-body floors
-/// without duplicating the runtime cost model.
-#[cfg(feature = "par-map-probe")]
-#[unsafe(no_mangle)]
-pub extern "C" fn align_rt_test_par_map_min_chunk_for(in_stride: i64, out_stride: i64, work_weight: i64) -> i64 {
-    let in_stride = usize::try_from(in_stride).unwrap_or(0);
-    let out_stride = usize::try_from(out_stride).unwrap_or(0);
-    i64::try_from(par_map_min_chunk(in_stride, out_stride, work_weight)).expect("par_map threshold fits in i64")
 }
 
 fn par_worker_count() -> usize {
@@ -2680,464 +2690,271 @@ pub fn align_rt_test_par_pool_wait_idle() -> bool {
     }
 }
 
-type ParPanic = Box<dyn std::any::Any + Send + 'static>;
+/// The loop over the elements from `start` to `end`, which the compiler has written: `(context, input, output, start,
+/// end)`. Its result is the sum of `par_map(f).sum()`, or how many elements a `where` has kept. It cannot unwind.
+type ParKernel = extern "C" fn(*const u8, *const u8, *mut u8, i64, i64) -> i64;
 
-struct ParMapBarrier {
-    remaining: usize,
-    waiting: bool,
-    panic: Option<(usize, ParPanic)>,
+/// One `par_map`: which loop, over what, and where its results go.
+#[derive(Clone, Copy)]
+struct ParLoop {
+    kernel: ParKernel,
+    context: *const u8,
+    input: *const u8,
+    output: *mut u8,
+    /// Without a `where` the loop finds the place of each element by itself, and this is 0. Otherwise it writes the kept
+    /// ones one after another, and this is the size of one.
+    kept_stride: usize,
 }
 
-/// Call-scoped scheduler state for one `par_map`. Raw buffer addresses are inert after the range
-/// cursor is exhausted, so late pool helpers may safely retain this descriptor without extending
-/// the input, output, or capture-context lifetimes.
+// SAFETY: the language lets only values cross which threads may share, each element is run once, and nobody touches the
+// addresses after the caller has gone on (`ParMapWork::claim`).
+unsafe impl Send for ParLoop {}
+unsafe impl Sync for ParLoop {}
+
+impl ParLoop {
+    /// Run the elements from `start` to `end`, and write kept ones behind `place` others.
+    fn run(&self, start: usize, end: usize, place: usize) -> usize {
+        let output = self.output.wrapping_add(place * self.kept_stride);
+        (self.kernel)(self.context, self.input, output, start as i64, end as i64) as usize
+    }
+
+    /// Run all elements. The result is the wrapping sum of what the kernel says; kept elements are at the start of `output`.
+    ///
+    /// Nobody knows how long an element takes. The caller runs some, looks at the clock, and gives the others to the pool if
+    /// they are worth it. `weight` says how many it runs before: a clock takes as long as some short elements.
+    fn run_all(&self, count: usize, weight: i64) -> usize {
+        let mut size = match weight {
+            1 => 4096,
+            2 => 256,
+            _ => 1,
+        };
+        let threads = par_threads();
+        if count <= size || threads <= 1 {
+            return self.run(0, count, 0);
+        }
+        let (mut start, mut total) = (0usize, 0usize);
+        let begin = std::time::Instant::now();
+        let mut before = 0;
+        loop {
+            let end = start.saturating_add(size).min(count);
+            total = total.wrapping_add(self.run(start, end, total));
+            if end == count {
+                return total;
+            }
+            let now = u64::try_from(begin.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            let took = now - before;
+            let each = took as f64 / (end - start) as f64;
+            let left = each * (count - end) as f64;
+            if now >= PAR_SURE && left >= PAR_WORTH as f64 {
+                let threads = threads.min((left / PAR_THREAD as f64) as usize);
+                let grain = (PAR_GRAIN as f64 / each.max(1e-3)) as usize;
+                return self.share(end, count, total, threads, grain);
+            }
+            // Elements need not be alike, so the next ones are not many more than those which are known.
+            if took < PAR_LOOK {
+                size = size.saturating_mul(2);
+            }
+            (start, before) = (end, now);
+        }
+    }
+
+    /// Run the elements from `start` on with other threads. `total` is what the kernel has said about those before.
+    fn share(&self, start: usize, count: usize, total: usize, threads: usize, grain: usize) -> usize {
+        let work = std::sync::Arc::new(ParMapWork {
+            run: *self,
+            next: std::sync::atomic::AtomicUsize::new(start),
+            count,
+            threads,
+            // However wrong the time was, there are some ranges for each thread.
+            grain: grain.min((count - start) / (8 * threads)).max(1),
+            open: std::sync::atomic::AtomicUsize::new(count - start),
+            results: std::sync::Mutex::new(ParMapResults { total, kept: Vec::new(), waiting: false }),
+            complete: std::sync::Condvar::new(),
+        });
+        let (pool, _) = par_pool();
+        pool.submit_helpers(&work, threads - 1);
+        drain_par_map(&work);
+        let mut results = work.join();
+        pool.withdraw(&work);
+        if self.kept_stride == 0 {
+            return results.total;
+        }
+        // Each range has written behind the place of its first element, and those before it fill less.
+        results.kept.sort_unstable();
+        let mut end = total;
+        for &(start, kept) in &results.kept {
+            let place = |index: usize| self.output.wrapping_add(index * self.kept_stride);
+            // SAFETY: both places are in `output`, which has room for `count` elements, and the range has written these.
+            unsafe { core::ptr::copy(place(start), place(end), kept * self.kept_stride) };
+            end += kept;
+        }
+        end
+    }
+}
+
+/// The elements of one `par_map` which several threads share. The caller waits for each claimed element, so a helper which
+/// comes late finds nothing to claim, and must not touch an address of `run`.
 struct ParMapWork {
-    next_range: std::sync::atomic::AtomicUsize,
-    ranges: usize,
-    per: usize,
+    run: ParLoop,
+    /// The first element which nobody has claimed.
+    next: std::sync::atomic::AtomicUsize,
     count: usize,
-    context_addr: usize,
-    in_addr: usize,
-    out_addr: usize,
-    /// Zero means the kernel receives the global output base and indexes it by the global element
-    /// index. A non-zero value means each claimed range receives a distinct output slot at
-    /// `out_addr + range * range_output_stride`; this is the partial-result shape used by the
-    /// fused integer reduction. `range_output_offsets_addr` is an alternative for stable
-    /// compaction: it points to one prefix-computed u64 byte offset per range and is used when
-    /// nonzero. The offsets are call-scoped and the caller joins every range before returning.
-    range_output_stride: usize,
-    range_output_offsets_addr: usize,
-    kernel: extern "C" fn(*const u8, *const u8, *mut u8, i64, i64),
-    barrier: std::sync::Mutex<ParMapBarrier>,
+    threads: usize,
+    /// The fewest elements which are claimed at once.
+    grain: usize,
+    /// How many elements have not been run. It changes only under the lock of `results`.
+    open: std::sync::atomic::AtomicUsize,
+    results: std::sync::Mutex<ParMapResults>,
     complete: std::sync::Condvar,
 }
 
-/// Claim and execute ranges until this `par_map` is drained. The exhausted-cursor check precedes
-/// every access to call-scoped buffer addresses, which is required because a queued helper may
-/// start after the external caller has joined all ranges and returned.
+struct ParMapResults {
+    total: usize,
+    /// The first element of a range, and how many of the range are kept.
+    kept: Vec<(usize, usize)>,
+    waiting: bool,
+}
+
+impl ParMapWork {
+    /// Many elements while there are many, fewer to the end, so that all threads end at about the same time.
+    fn claim(&self) -> Option<(usize, usize)> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut start = self.next.load(Relaxed);
+        while start < self.count {
+            let left = self.count - start;
+            let end = start + (left / (4 * self.threads)).max(self.grain).min(left);
+            match self.next.compare_exchange_weak(start, end, Relaxed, Relaxed) {
+                Ok(_) => return Some((start, end)),
+                Err(now) => start = now,
+            }
+        }
+        None
+    }
+
+    /// Wait for the elements which others have claimed. They were the last ones, so this is short: look again and again
+    /// for about as long as one range takes, and sleep only then.
+    fn join(&self) -> std::sync::MutexGuard<'_, ParMapResults> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let begin = std::time::Instant::now();
+        while self.open.load(Relaxed) != 0 && begin.elapsed().as_nanos() < u128::from(2 * PAR_GRAIN) {
+            for _ in 0..32 {
+                std::hint::spin_loop();
+            }
+        }
+        let mut results = self.results.lock().unwrap();
+        while self.open.load(Relaxed) != 0 {
+            results.waiting = true;
+            results = self.complete.wait(results).unwrap();
+        }
+        results
+    }
+}
+
+/// Claim and run elements until none is left.
 fn drain_par_map(work: &ParMapWork) {
-    use std::sync::atomic::Ordering;
-
-    loop {
-        let range = work.next_range.fetch_add(1, Ordering::Relaxed);
-        if range >= work.ranges {
-            break;
+    use std::sync::atomic::Ordering::Relaxed;
+    let (mut ran, mut total, mut kept) = (0, 0usize, Vec::new());
+    while let Some((start, end)) = work.claim() {
+        let result = work.run.run(start, end, start);
+        total = total.wrapping_add(result);
+        if work.run.kept_stride != 0 {
+            kept.push((start, result));
         }
-        let start = range * work.per;
-        let end = start.saturating_add(work.per).min(work.count);
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let start = i64::try_from(start).expect("par_map range start came from an i64 count");
-            let end = i64::try_from(end).expect("par_map range end came from an i64 count");
-            let out_addr = if work.range_output_offsets_addr != 0 {
-                // The count buffer now holds checked byte offsets, one u64 per range.
-                let raw = unsafe { *(work.range_output_offsets_addr as *const u64).add(range) };
-                let offset = usize::try_from(raw).expect("par_map output offset overflow");
-                work.out_addr
-                    .checked_add(offset)
-                    .expect("par_map range output address overflow")
-            } else if work.range_output_stride == 0 {
-                work.out_addr
-            } else {
-                let offset = range
-                    .checked_mul(work.range_output_stride)
-                    .expect("par_map range output offset overflow");
-                work.out_addr
-                    .checked_add(offset)
-                    .expect("par_map range output address overflow")
-            };
-            (work.kernel)(
-                work.context_addr as *const u8,
-                work.in_addr as *const u8,
-                out_addr as *mut u8,
-                start,
-                end,
-            );
-        }));
-
-        let mut state = work.barrier.lock().unwrap();
-        state.remaining -= 1;
-        if let Err(panic) = result
-            && state.panic.as_ref().is_none_or(|(first, _)| range < *first)
-        {
-            state.panic = Some((range, panic));
-        }
-        // Wake the caller as soon as a range completes, but only once per wait.
-        // The same lock protects its registration and the remaining count.
-        if std::mem::take(&mut state.waiting) {
-            drop(state);
-            work.complete.notify_one();
-        }
+        ran += end - start;
+    }
+    if ran == 0 {
+        return;
+    }
+    let mut results = work.results.lock().unwrap();
+    results.total = results.total.wrapping_add(total);
+    results.kept.append(&mut kept);
+    let open = work.open.load(Relaxed) - ran;
+    work.open.store(open, Relaxed);
+    if open == 0 && results.waiting {
+        drop(results);
+        work.complete.notify_one();
     }
 }
 
-/// Plan a balanced range layout after the threshold has decided that pool work is eligible.
-/// `target_per` retains the conservative grain heuristic, while the final `per` redistributes the
-/// selected number of ranges evenly. Without the second step, `PAR_MIN_CHUNK + 1` would create one
-/// full range and a one-element tail on a multi-worker host.
-fn par_map_plan(count: usize, workers: usize, min_chunk: usize) -> Option<(usize, usize)> {
-    let target_per = count.div_ceil(workers).max(min_chunk);
-    let ranges = count.div_ceil(target_per);
-    (ranges > 1).then(|| (ranges, count.div_ceil(ranges)))
-}
-
-/// Decide whether this call uses one caller-owned range or the worker pool. The threshold check is
-/// deliberately first: tiny maps must not initialize the process-lifetime pool. The returned plan
-/// is reused by both materializing `par_map` and fused integer reduction so the two paths have the
-/// same range/caller behavior.
-fn par_map_min_chunk(in_stride: usize, out_stride: usize, work_weight: i64) -> usize {
-    let weight = usize::try_from(work_weight)
-        .ok()
-        .filter(|&weight| weight > 0)
-        .unwrap_or(1)
-        .min(PAR_MAX_WORK_WEIGHT);
-    let bytes_per_element = in_stride.saturating_add(out_stride).max(1);
-    // The threshold probe established 65,536 elements as the safe scheduler floor for the common
-    // <=16-byte scalar shapes (i64 input + i64 output is exactly 16 bytes). Do not let a body hint
-    // turn that shape into extra short ranges; for wider records, byte volume dominates and the
-    // byte floor naturally permits fewer elements.
-    let element_floor = if bytes_per_element <= 16 {
-        PAR_MIN_CHUNK
-    } else {
-        PAR_MIN_CHUNK.div_ceil(bytes_per_element)
-    };
-    (PAR_MIN_WORK_BYTES / weight).div_ceil(bytes_per_element).max(element_floor).max(1)
-}
-
-fn par_map_execution_plan(count: usize, in_stride: usize, out_stride: usize, work_weight: i64) -> Option<(usize, usize)> {
-    let min_chunk = par_map_min_chunk(in_stride, out_stride, work_weight);
-    if count <= min_chunk {
-        return None;
-    }
+/// How many threads may run the elements of one `par_map`, the caller included.
+fn par_threads() -> usize {
     #[cfg(feature = "par-map-probe")]
     if PAR_MAP_FORCE_CALLER.load(std::sync::atomic::Ordering::Relaxed) {
-        return None;
-    }
-    let workers = par_worker_count();
-    if workers <= 1 {
-        return None;
-    }
-    par_map_plan(count, workers, min_chunk)
-}
-
-/// Output routing for one generated range-kernel call. `range_output_stride == 0` preserves the
-/// materializing `par_map` ABI (the kernel indexes one global output array); a non-zero stride gives
-/// each range a separate output slot, allowing a reduction kernel to publish one partial without an
-/// element-sized output buffer. `range_output_offsets` is the stable-compaction prefix form.
-struct ParMapOutput<'a> {
-    base: *mut u8,
-    range_output_stride: usize,
-    range_output_offsets: Option<&'a [u64]>,
-}
-
-/// Run one generated range kernel over the caller-only or pooled plan.
-fn run_par_map_ranges(
-    context: *const u8,
-    in_buf: *const u8,
-    out_buf: *mut u8,
-    count: usize,
-    kernel: extern "C" fn(*const u8, *const u8, *mut u8, i64, i64),
-    range_output_stride: usize,
-    plan: Option<(usize, usize)>,
-) -> usize {
-    run_par_map_ranges_with_output(
-        context,
-        in_buf,
-        count,
-        kernel,
-        ParMapOutput { base: out_buf, range_output_stride, range_output_offsets: None },
-        plan,
-    )
-}
-
-/// Run a generated range kernel with optional per-range output offsets. A nonempty offset slice is
-/// used by pooled stable filtering after its prefix sum; each offset is a byte displacement from the
-/// final output base. The slice stays alive until the caller has joined every range.
-fn run_par_map_ranges_with_output(
-    context: *const u8,
-    in_buf: *const u8,
-    count: usize,
-    kernel: extern "C" fn(*const u8, *const u8, *mut u8, i64, i64),
-    output: ParMapOutput<'_>,
-    plan: Option<(usize, usize)>,
-) -> usize {
-    let end = i64::try_from(count).expect("par_map count was validated from i64");
-    let Some((nchunks, per)) = plan else {
-        debug_assert!(output.range_output_offsets.is_none());
-        kernel(context, in_buf, output.base, 0, end);
         return 1;
-    };
-    if let Some(offsets) = output.range_output_offsets {
-        debug_assert_eq!(offsets.len(), nchunks, "one output offset per planned range");
     }
-    let (pool, _) = par_pool();
-    // Helpers and the caller share one claim loop. The caller therefore drains all of its own
-    // ranges even when every pool worker is blocked in another nested structured operation.
-    let work = std::sync::Arc::new(ParMapWork {
-        next_range: std::sync::atomic::AtomicUsize::new(0),
-        ranges: nchunks,
-        per,
-        count,
-        context_addr: context as usize,
-        in_addr: in_buf as usize,
-        out_addr: output.base as usize,
-        range_output_stride: output.range_output_stride,
-        range_output_offsets_addr: output.range_output_offsets.map_or(0, |offsets| offsets.as_ptr() as usize),
-        kernel,
-        barrier: std::sync::Mutex::new(ParMapBarrier { remaining: nchunks, waiting: false, panic: None }),
-        complete: std::sync::Condvar::new(),
-    });
-    pool.submit_helpers(&work, nchunks - 1);
-    drain_par_map(&work);
-
-    let mut state = work.barrier.lock().unwrap();
-    while state.remaining > 0 {
-        state.waiting = true;
-        state = work.complete.wait(state).unwrap();
-    }
-    if let Some((_, panic)) = state.panic.take() {
-        drop(state);
-        std::panic::resume_unwind(panic);
-    }
-    nchunks
+    par_worker_count()
 }
 
-/// `par_map`: allocate an output buffer of `count` elements (`out_stride` bytes each) and invoke
-/// `kernel(context, in_buf, out, start, end)` once per contiguous, **disjoint** output range across
-/// the available threads. The generated kernel owns the typed element loop and directly calls the
-/// user's Pure function. `work_weight` is a compiler-generated 1/2/4 body-cost hint; the runtime
-/// combines it with `in_stride + out_stride` to choose a conservative caller-only floor. Invalid
-/// hints fall back to 1. `context` is a synchronous, immutable capture record and is never retained
-/// by the runtime. No synchronization is needed: the language guarantees the kernel shares no mutable
-/// state and the ranges never overlap
-/// (`draft.md` §11). Returns the owned output buffer (freed by the generated `Drop`). `count <= 0`
-/// → null. The buffer size uses `checked_mul` (a huge `count` would otherwise under-allocate and
-/// then heap-overflow the write loop).
+/// The bytes for the results of `count` elements, one behind another.
+fn par_map_output(count: usize, out_stride: i64) -> *mut u8 {
+    let bytes = safe_len(out_stride)
+        .ok()
+        .and_then(|stride| count.checked_mul(stride))
+        .and_then(|bytes| i64::try_from(bytes).ok())
+        .unwrap_or_else(|| panic_abort("par_map output size overflow"));
+    align_rt_alloc(bytes)
+}
+
+/// `par_map(f)`: write one result of `out_stride` bytes for each of `count` elements into a new buffer, which the
+/// generated `Drop` frees. `count <= 0` gives null. One thread or several run `kernel`, each element once
+/// ([`ParLoop::run_all`]); the language guarantees that `f` is Pure (`draft.md` §11). `work_weight` is 1 for a body of
+/// a few operations, 2 for one with some more, and 4 for one of which the compiler knows no end.
 ///
 /// # Safety
-/// `in_buf` names an immutable compiler-certified source that remains live through the synchronous
-/// join. It may be physically smaller than `count * in_stride`: `in_stride` is the logical
-/// scheduling width, and the generated `kernel` owns every bounds check and source-byte derivation.
-/// The runtime never dereferences or retains `in_buf`; `kernel` must read and write only indices in
-/// the supplied half-open range. Ordinary callers certify the stronger physical-span form.
-/// `work_weight` is an internal compiler hint.
+/// `kernel` must read only what is immutable until this returns, and write only the results of the elements between `start`
+/// and `end`, at their places in the buffer. The runtime never reads `context` or `in_buf`, and keeps neither.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_par_map(
     context: *const u8,
     in_buf: *const u8,
     count: i64,
-    in_stride: i64,
     out_stride: i64,
     work_weight: i64,
-    kernel: extern "C" fn(*const u8, *const u8, *mut u8, i64, i64),
+    kernel: ParKernel,
 ) -> *mut u8 {
-    if count <= 0 {
-        return core::ptr::null_mut();
-    }
-    let count = safe_len(count).unwrap_or_else(|_| panic_abort("par_map count overflow"));
-    let Ok(in_stride) = safe_len(in_stride) else { return core::ptr::null_mut() };
-    let Ok(out_stride) = safe_len(out_stride) else { return core::ptr::null_mut() };
-    let bytes = count
-        .checked_mul(out_stride)
-        .filter(|&b| isize::try_from(b).is_ok())
-        .and_then(|b| i64::try_from(b).ok())
-        .unwrap_or_else(|| panic_abort("par_map output size overflow"));
-
-    // The scheduler consumes this logical work span; it is not a physical-extent proof for the
-    // compiler-certified opaque source.
-    let _logical_work_span = count
-        .checked_mul(in_stride)
-        .and_then(|b| isize::try_from(b).ok())
-        .unwrap_or_else(|| panic_abort("par_map logical work span overflow"));
-
-    let out_buf = align_rt_alloc(bytes);
-    let plan = par_map_execution_plan(count, in_stride, out_stride, work_weight);
-    run_par_map_ranges(context, in_buf, out_buf, count, kernel, 0, plan);
-    out_buf
+    let Some(count) = safe_len(count).ok().filter(|&count| count != 0) else { return core::ptr::null_mut() };
+    let output = par_map_output(count, out_stride);
+    ParLoop { kernel, context, input: in_buf, output, kept_stride: 0 }.run_all(count, work_weight);
+    output
 }
 
-/// `par_map` with callable `where` stages: count stable survivors per range, prefix-sum those
-/// counts in input order, then rerun the Pure map/filter chain to scatter into an exact output
-/// buffer. The two kernels have the ordinary range-kernel ABI. The count kernel receives one
-/// distinct eight-byte count slot per range; the scatter kernel receives the final output base plus
-/// one prefix-computed byte offset per range. Re-running the admitted chain is intentional: the
-/// language's `par_map` boundary already requires every callable to be Pure, and this keeps the
-/// runtime scratch-free and the final output allocation exact.
-///
-/// `count <= 0` or zero survivors returns `{null, 0}`. The output is ordered by source index, and
-/// the result buffer is freed by the generated owned-array drop.
+/// `par_map(f)` behind a `where`: the results of the kept elements in their order. There is room for all elements, as
+/// there is in the array which one thread fills. `count <= 0` gives `{null, 0}`.
 ///
 /// # Safety
-/// `in_buf` must point to `count` elements of `in_stride` bytes for both kernel passes. The count
-/// kernel must store one nonnegative survivor count into its supplied output pointer; the scatter
-/// kernel must write only its range's survivors at local offsets from the supplied output pointer.
-/// Both kernels must agree on the Pure stage chain. `work_weight` is an internal compiler hint.
+/// As for [`align_rt_par_map`], but `kernel` writes the results of the kept elements one behind another from the place it
+/// is given, returns their number, and writes nothing behind the place for `end - start` of them.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_par_map_filter(
     context: *const u8,
     in_buf: *const u8,
     count: i64,
-    in_stride: i64,
     out_stride: i64,
     work_weight: i64,
-    count_kernel: extern "C" fn(*const u8, *const u8, *mut u8, i64, i64),
-    scatter_kernel: extern "C" fn(*const u8, *const u8, *mut u8, i64, i64),
+    kernel: ParKernel,
 ) -> AlignStr {
-    if count <= 0 {
-        return AlignStr { ptr: core::ptr::null(), len: 0 };
-    }
-    let count = safe_len(count).unwrap_or_else(|_| panic_abort("par_map filter count overflow"));
-    let Ok(in_stride) = safe_len(in_stride) else {
-        return AlignStr { ptr: core::ptr::null(), len: 0 };
-    };
-    let Ok(out_stride) = safe_len(out_stride) else {
-        return AlignStr { ptr: core::ptr::null(), len: 0 };
-    };
-    if out_stride == 0 {
-        panic_abort("par_map filter output stride invalid");
-    }
-    let _in_bytes = count
-        .checked_mul(in_stride)
-        .and_then(|bytes| isize::try_from(bytes).ok())
-        .unwrap_or_else(|| panic_abort("par_map filter input size overflow"));
-    // Every survivor is at most one source element, so this upper bound validates all later
-    // prefix-byte arithmetic before the count kernel runs. It also keeps a malformed stride from
-    // wrapping the scheduler's output offsets.
-    let _max_out_bytes = count
-        .checked_mul(out_stride)
-        .and_then(|bytes| isize::try_from(bytes).ok())
-        .unwrap_or_else(|| panic_abort("par_map filter output size overflow"));
-
-    let plan = par_map_execution_plan(count, in_stride, out_stride, work_weight);
-    // A single range finishes synchronously on the caller. Its prefix is zero.
-    let mut local = [0_u64];
-    let mut pooled = plan.map(|(ranges, _)| vec![0_u64; ranges]);
-    let survivor_counts = pooled.as_deref_mut().unwrap_or(&mut local);
-    run_par_map_ranges(
-        context,
-        in_buf,
-        survivor_counts.as_mut_ptr().cast::<u8>(),
-        count,
-        count_kernel,
-        core::mem::size_of::<u64>(),
-        plan,
-    );
-
-    // All count writers have joined. Reuse their slots for the exclusive prefix
-    // sum so pooled scatter needs no second allocation.
-    let mut total = 0usize;
-    for slot in survivor_counts {
-        let survivors = usize::try_from(*slot).unwrap_or_else(|_| panic_abort("par_map filter survivor count overflow"));
-        if survivors > count {
-            panic_abort("par_map filter survivor count invalid");
-        }
-        if plan.is_some() {
-            *slot = total
-                .checked_mul(out_stride)
-                .and_then(|bytes| isize::try_from(bytes).ok())
-                .and_then(|bytes| u64::try_from(bytes).ok())
-                .unwrap_or_else(|| panic_abort("par_map filter output offset overflow"));
-        }
-        total = total
-            .checked_add(survivors)
-            .filter(|&n| n <= count)
-            .unwrap_or_else(|| panic_abort("par_map filter survivor total overflow"));
-    }
-    if total == 0 {
-        return AlignStr { ptr: core::ptr::null(), len: 0 };
-    }
-    let bytes = total
-        .checked_mul(out_stride)
-        .and_then(|bytes| isize::try_from(bytes).ok())
-        .and_then(|bytes| i64::try_from(bytes).ok())
-        .unwrap_or_else(|| panic_abort("par_map filter output size overflow"));
-    let out_buf = align_rt_alloc(bytes);
-    run_par_map_ranges_with_output(
-        context,
-        in_buf,
-        count,
-        scatter_kernel,
-        ParMapOutput { base: out_buf, range_output_stride: 0, range_output_offsets: pooled.as_deref() },
-        plan,
-    );
-    let output_len = i64::try_from(total).unwrap_or_else(|_| panic_abort("par_map filter survivor count overflow"));
-    AlignStr { ptr: out_buf as *const u8, len: output_len }
+    let Some(count) = safe_len(count).ok().filter(|&count| count != 0) else { return AlignStr { ptr: core::ptr::null(), len: 0 } };
+    let output = par_map_output(count, out_stride);
+    // `par_map_output` has seen that this is a length.
+    let len = ParLoop { kernel, context, input: in_buf, output, kept_stride: out_stride as usize }.run_all(count, work_weight);
+    AlignStr { ptr: output, len: len as i64 }
 }
 
-/// `par_map(...).sum()`: run a generated integer-reduction range kernel and combine one wrapping
-/// partial per range. `result_stride` is the native byte width of the integer result (1, 2, 4, or
-/// 8); `work_weight` is the compiler-generated 1/2/4 body-cost hint used with the input/result byte
-/// width. The returned i64 carries the exact result bits, and codegen narrows it back to the language
-/// integer type. No `count * result_stride` output buffer is allocated.
+/// `par_map(f).sum()`: the wrapping sum of what `kernel` returns for its elements. The caller cuts it to the width of the
+/// integers. `count <= 0` gives 0.
 ///
 /// # Safety
-/// `in_buf` names an immutable compiler-certified source that remains live through the synchronous
-/// join. It may be physically smaller than `count * in_stride`: `in_stride` is the logical
-/// scheduling width, and the generated `kernel` owns every bounds check and source-byte derivation.
-/// The runtime never dereferences or retains `in_buf`; `kernel` must read only the supplied logical
-/// range and store one `result_stride`-wide integer at its output pointer. Ordinary callers certify
-/// the stronger physical-span form. The runtime passes each range a distinct output slot.
-/// `work_weight` is an internal compiler hint.
+/// As for [`align_rt_par_map`], but `kernel` writes nothing.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_par_map_reduce(
     context: *const u8,
     in_buf: *const u8,
     count: i64,
-    in_stride: i64,
-    result_stride: i64,
     work_weight: i64,
-    kernel: extern "C" fn(*const u8, *const u8, *mut u8, i64, i64),
+    kernel: ParKernel,
 ) -> i64 {
-    if count <= 0 {
-        return 0;
-    }
-    let count = safe_len(count).unwrap_or_else(|_| panic_abort("par_map reduction count overflow"));
-    let Ok(in_stride) = safe_len(in_stride) else {
-        panic_abort("par_map reduction input stride invalid")
-    };
-    let Ok(result_stride) = safe_len(result_stride) else {
-        panic_abort("par_map reduction result stride invalid")
-    };
-    if !matches!(result_stride, 1 | 2 | 4 | 8) {
-        panic_abort("par_map reduction result stride unsupported");
-    }
-    let _logical_work_span = count
-        .checked_mul(in_stride)
-        .and_then(|b| isize::try_from(b).ok())
-        .unwrap_or_else(|| panic_abort("par_map reduction logical work span overflow"));
-
-    let plan = par_map_execution_plan(count, in_stride, result_stride, work_weight);
-    // A u64 slot for every range keeps the range output address naturally aligned even when the
-    // kernel stores only an i8/i16 prefix. The caller-only slot needs no heap storage.
-    let mut local = [0_u64];
-    let mut pooled = plan.map(|(ranges, _)| vec![0_u64; ranges]);
-    let partials = pooled.as_deref_mut().unwrap_or(&mut local);
-    let actual_ranges = run_par_map_ranges(
-        context,
-        in_buf,
-        partials.as_mut_ptr().cast::<u8>(),
-        count,
-        kernel,
-        core::mem::size_of::<u64>(),
-        plan,
-    );
-    debug_assert_eq!(actual_ranges, partials.len());
-
-    let base = partials.as_ptr().cast::<u8>();
-    let mut total = 0_u64;
-    for range in 0..actual_ranges {
-        let slot = unsafe { base.add(range * core::mem::size_of::<u64>()) };
-        let value = unsafe {
-            match result_stride {
-                1 => slot.cast::<u8>().read_unaligned() as u64,
-                2 => slot.cast::<u16>().read_unaligned() as u64,
-                4 => slot.cast::<u32>().read_unaligned() as u64,
-                8 => slot.cast::<u64>().read_unaligned(),
-                _ => unreachable!("validated par_map reduction result stride"),
-            }
-        };
-        total = total.wrapping_add(value);
-    }
-    total as i64
+    let Some(count) = safe_len(count).ok().filter(|&count| count != 0) else { return 0 };
+    ParLoop { kernel, context, input: in_buf, output: core::ptr::null_mut(), kept_stride: 0 }.run_all(count, work_weight) as i64
 }
 
 /// A growable byte buffer allocated by the same C malloc/realloc/free family as Align owned
@@ -19478,7 +19295,7 @@ struct TgGenerationState {
     /// Error pointers are stored as addresses so no late helper owns a dereferenceable region
     /// reference. The join alone converts the selected address back to a pointer.
     error: Option<(usize, usize)>,
-    panic: Option<(usize, ParPanic)>,
+    panic: Option<(usize, Box<dyn std::any::Any + Send>)>,
 }
 
 #[derive(Default)]
@@ -31060,10 +30877,6 @@ const _: extern "C" fn() -> i64 = align_rt_str_finder_free_count;
 #[cfg(feature = "par-map-probe")]
 const _: extern "C" fn(i32) = align_rt_test_par_map_force_caller;
 #[cfg(feature = "par-map-probe")]
-const _: extern "C" fn() -> i64 = align_rt_test_par_map_min_chunk;
-#[cfg(feature = "par-map-probe")]
-const _: extern "C" fn(i64, i64, i64) -> i64 = align_rt_test_par_map_min_chunk_for;
-#[cfg(feature = "par-map-probe")]
 const _: extern "C" fn() -> i64 = align_rt_test_par_map_workers;
 
 const _: unsafe extern "C" fn(*mut AlignStr, *const u8, i64) -> i32 = align_rt_unicode_nfc;
@@ -31268,8 +31081,6 @@ mod tests {
             "align_rt_str_finder_new_count",
             "align_rt_str_finder_free_count",
             "align_rt_test_par_map_force_caller",
-            "align_rt_test_par_map_min_chunk",
-            "align_rt_test_par_map_min_chunk_for",
             "align_rt_test_par_map_workers",
             "align_rt_test_par_pool_initialized",
             "align_rt_test_par_pool_wait_idle",
@@ -40657,17 +40468,19 @@ mod tests {
         let input = 21_i64;
         let mut mapped = 0_i64;
         let work = Arc::new(ParMapWork {
-            next_range: std::sync::atomic::AtomicUsize::new(0),
-            ranges: 1,
-            per: 1,
+            run: ParLoop {
+                kernel: par_map_double,
+                context: std::ptr::null(),
+                input: (&raw const input).cast(),
+                output: (&raw mut mapped).cast(),
+                kept_stride: 0,
+            },
+            next: std::sync::atomic::AtomicUsize::new(0),
             count: 1,
-            context_addr: 0,
-            in_addr: (&raw const input).expose_provenance(),
-            out_addr: (&raw mut mapped).expose_provenance(),
-            range_output_stride: 0,
-            range_output_offsets_addr: 0,
-            kernel: par_map_double,
-            barrier: std::sync::Mutex::new(ParMapBarrier { remaining: 1, waiting: false, panic: None }),
+            threads: 2,
+            grain: 1,
+            open: std::sync::atomic::AtomicUsize::new(1),
+            results: std::sync::Mutex::new(ParMapResults { total: 0, kept: Vec::new(), waiting: false }),
             complete: std::sync::Condvar::new(),
         });
         let generation = Arc::new(TgGeneration::default());
@@ -40696,11 +40509,14 @@ mod tests {
         };
         run(); // First range helper does the work without caller assistance.
         assert_eq!(mapped, 42);
-        assert_eq!(work.barrier.lock().unwrap().remaining, 0);
+        assert_eq!(work.open.load(std::sync::atomic::Ordering::Relaxed), 0);
         mapped = -1;
         run(); // The exhausted helper must never touch output again.
         assert_eq!(mapped, -1);
         assert_eq!(Arc::strong_count(&work), 1);
+        pool.submit_helpers(&work, 2);
+        pool.withdraw(&work); // Only its own ones, and the helper of the tasks stays.
+        assert_eq!((Arc::strong_count(&work), pool.queue.lock().unwrap().jobs.len()), (1, 1));
         assert!(generation.join(1).is_null());
         assert_eq!(output, 18);
         output = -1;
@@ -41215,14 +41031,35 @@ mod tests {
         unsafe { align_rt_tg_end(tg) };
     }
 
-    extern "C" fn par_map_double(_context: *const u8, input: *const u8, output: *mut u8, start: i64, end: i64) {
-        let start = usize::try_from(start).unwrap();
-        let end = usize::try_from(end).unwrap();
-        for i in start..end {
-            unsafe {
-                *output.cast::<i64>().add(i) = *input.cast::<i64>().add(i) * 2;
-            }
+    /// The elements from `start` to `end` of a kernel under test.
+    unsafe fn par_map_elements<'a>(input: *const u8, start: i64, end: i64) -> &'a [i64] {
+        unsafe { std::slice::from_raw_parts(input.cast::<i64>().add(start as usize), (end - start) as usize) }
+    }
+
+    /// So long that an element is worth another thread, and all of them together are over soon.
+    fn par_map_slowly() {
+        let begin = std::time::Instant::now();
+        while begin.elapsed() < std::time::Duration::from_micros(20) {
+            std::hint::spin_loop();
         }
+    }
+
+    extern "C" fn par_map_double(_context: *const u8, input: *const u8, output: *mut u8, start: i64, end: i64) -> i64 {
+        for (i, x) in (start..).zip(unsafe { par_map_elements(input, start, end) }) {
+            unsafe { output.cast::<i64>().add(i as usize).write(x * 2) };
+        }
+        0
+    }
+
+    extern "C" fn par_map_double_slowly(
+        context: *const u8,
+        input: *const u8,
+        output: *mut u8,
+        start: i64,
+        end: i64,
+    ) -> i64 {
+        (start..end).for_each(|_| par_map_slowly());
+        par_map_double(context, input, output, start, end)
     }
 
     extern "C" fn par_map_add_context(
@@ -41231,376 +41068,161 @@ mod tests {
         output: *mut u8,
         start: i64,
         end: i64,
-    ) {
+    ) -> i64 {
         let context_value = unsafe { *(context.cast::<i64>()) };
-        let start = usize::try_from(start).unwrap();
-        let end = usize::try_from(end).unwrap();
-        for i in start..end {
-            unsafe {
-                *output.cast::<i64>().add(i) = *input.cast::<i64>().add(i) + context_value;
-            }
+        for (i, x) in (start..).zip(unsafe { par_map_elements(input, start, end) }) {
+            par_map_slowly();
+            unsafe { output.cast::<i64>().add(i as usize).write(x + context_value) };
         }
+        0
     }
 
-    extern "C" fn par_map_reduce_sum(
-        _context: *const u8,
+    extern "C" fn par_map_sum_slowly(_context: *const u8, input: *const u8, _output: *mut u8, start: i64, end: i64) -> i64 {
+        (start..end).for_each(|_| par_map_slowly());
+        unsafe { par_map_elements(input, start, end) }.iter().copied().fold(0, i64::wrapping_add)
+    }
+
+    /// Keeps the multiples of three, and is slow if there is a context.
+    extern "C" fn par_map_filter_thirds(
+        context: *const u8,
         input: *const u8,
         output: *mut u8,
         start: i64,
         end: i64,
-    ) {
-        let start = usize::try_from(start).unwrap();
-        let end = usize::try_from(end).unwrap();
-        let mut total = 0_i64;
-        for i in start..end {
-            unsafe {
-                total = total.wrapping_add(*input.cast::<i64>().add(i));
+    ) -> i64 {
+        let mut kept = 0;
+        for x in unsafe { par_map_elements(input, start, end) } {
+            if !context.is_null() {
+                par_map_slowly();
+            }
+            if x % 3 == 0 {
+                unsafe { output.cast::<i64>().add(kept).write(x.wrapping_mul(2)) };
+                kept += 1;
             }
         }
-        unsafe { output.cast::<i64>().write(total) };
+        kept as i64
     }
 
-    /// Compiler-certified opaque-source stand-in: the one-byte physical source is deliberately
-    /// unrelated to the logical i64 slice-header stride used by the scheduler.
-    extern "C" fn par_map_opaque_source(
-        _context: *const u8,
-        input: *const u8,
-        output: *mut u8,
-        start: i64,
-        end: i64,
-    ) {
-        let seed = i64::from(unsafe { input.read() });
-        for index in start..end {
-            let index_usize = usize::try_from(index)
-                .unwrap_or_else(|_| panic!("test range index must be nonnegative and representable"));
-            unsafe {
-                output
-                    .cast::<i64>()
-                    .add(index_usize)
-                    .write(seed.wrapping_add(index))
+    /// Counts its calls in the context.
+    extern "C" fn par_map_count_calls(context: *const u8, _: *const u8, _: *mut u8, start: i64, end: i64) -> i64 {
+        unsafe { &*context.cast::<std::sync::atomic::AtomicI64>() }.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        end - start
+    }
+
+    #[test]
+    fn par_map_runs_a_short_input_with_one_call_and_without_a_clock() {
+        for (weight, most) in [(1, 4096), (2, 256), (4, 1), (0, 1), (99, 1)] {
+            let calls = std::sync::atomic::AtomicI64::new(0);
+            let run = |count| unsafe {
+                align_rt_par_map_reduce((&raw const calls).cast(), core::ptr::null(), count, weight, par_map_count_calls)
             };
+            assert_eq!(run(0), 0, "weight={weight}");
+            assert_eq!(calls.swap(0, std::sync::atomic::Ordering::Relaxed), 0, "weight={weight}");
+            assert_eq!(run(most), most, "weight={weight}");
+            assert_eq!(calls.swap(0, std::sync::atomic::Ordering::Relaxed), 1, "weight={weight}");
+            assert_eq!(run(10 * most), 10 * most, "weight={weight}");
         }
     }
 
-    extern "C" fn par_map_reduce_opaque_source(
-        _context: *const u8,
-        input: *const u8,
-        output: *mut u8,
-        start: i64,
-        end: i64,
-    ) {
-        let seed = i64::from(unsafe { input.read() });
-        let width = end.wrapping_sub(start);
-        unsafe { output.cast::<i64>().write(seed.wrapping_mul(width)) };
-    }
-
-    extern "C" fn par_map_noop(
-        _context: *const u8,
-        _input: *const u8,
-        _output: *mut u8,
-        _start: i64,
-        _end: i64,
-    ) {
-    }
-
-    extern "C" fn par_map_filter_count(
-        _context: *const u8,
-        input: *const u8,
-        output: *mut u8,
-        start: i64,
-        end: i64,
-    ) {
-        let start = usize::try_from(start).unwrap();
-        let end = usize::try_from(end).unwrap();
-        let input = unsafe { std::slice::from_raw_parts(input.cast::<i64>(), end) };
-        let count = input[start..end].iter().filter(|&&value| value % 3 == 0).count();
-        unsafe { output.cast::<u64>().write(count as u64) };
-    }
-
-    extern "C" fn par_map_filter_scatter(
-        _context: *const u8,
-        input: *const u8,
-        output: *mut u8,
-        start: i64,
-        end: i64,
-    ) {
-        let start = usize::try_from(start).unwrap();
-        let end = usize::try_from(end).unwrap();
-        let input = unsafe { std::slice::from_raw_parts(input.cast::<i64>(), end) };
-        let output = output.cast::<i64>();
-        let mut out = 0usize;
-        for &value in &input[start..end] {
-            if value % 3 == 0 {
-                unsafe { output.add(out).write(value.wrapping_mul(2)) };
-                out += 1;
-            }
-        }
-    }
-
+    /// Elements which wait for another thread. Nobody comes if the caller keeps them, however many threads there are.
     #[test]
-    fn par_map_plan_balances_threshold_adjacent_ranges() {
-        const MIN: usize = 65_536;
-        assert_eq!(super::par_map_plan(MIN, 8, MIN), None);
-        assert_eq!(super::par_map_plan(MIN + 1, 8, MIN), Some((2, 32_769)));
-        assert_eq!(super::par_map_plan(2 * MIN + 1, 8, MIN), Some((3, 43_691)));
-    }
-
-    #[test]
-    fn par_map_min_chunk_accounts_for_bytes_and_body_weight() {
-        // The baseline is the existing i64 shape: 1 MiB of input+output bytes at weight 1.
-        assert_eq!(super::par_map_min_chunk(8, 8, 1), 65_536);
-        // Narrow elements need more elements to reach the same scheduler-amortizing byte budget.
-        assert_eq!(super::par_map_min_chunk(1, 1, 1), 524_288);
-        // A wider element reaches the budget sooner, and a heavier body halves that byte floor.
-        assert_eq!(super::par_map_min_chunk(64, 64, 1), 8_192);
-        assert_eq!(super::par_map_min_chunk(64, 64, 2), 4_096);
-        assert_eq!(super::par_map_min_chunk(8, 8, 2), 65_536);
-        // Invalid compiler hints fail closed to the light-body floor; oversized hints are capped.
-        assert_eq!(super::par_map_min_chunk(8, 8, 0), 65_536);
-        assert_eq!(super::par_map_min_chunk(8, 8, -1), 65_536);
-        assert_eq!(super::par_map_min_chunk(64, 64, 99), 2_048);
-        // Stride addition saturates before the byte calculation; malformed oversized metadata
-        // must not wrap into a zero-sized scheduler floor.
-        assert_eq!(super::par_map_min_chunk(usize::MAX, usize::MAX, 1), 1);
-    }
-
-    #[test]
-    fn par_map_correct_across_threshold_boundary() {
-        // Codex audit item 5: `PAR_MIN_CHUNK` (65_536) is the caller-only/pool-split boundary. A
-        // count at or below it must run the tiny-map fast path added above `par_pool()`; one above
-        // it crosses into the pool-backed path. Both must produce identical, correct output --
-        // this only checks correctness (see the `par_map_cold_start` integration test for the
-        // pool-untouched pin, which needs a fresh process to observe reliably).
-        for &count in &[1i64, 7, 65_535, 65_536, 65_537, 131_073] {
-            let input: Vec<i64> = (0..count).collect();
-            let output = unsafe {
-                align_rt_par_map(
-                    core::ptr::null(),
-                    input.as_ptr() as *const u8,
-                    count,
-                    size_of::<i64>() as i64,
-                    size_of::<i64>() as i64,
-                    1,
-                    par_map_double,
-                )
-            };
-            let values = unsafe { std::slice::from_raw_parts(output as *const i64, count as usize) };
-            for (i, &v) in values.iter().enumerate() {
-                assert_eq!(v, (i as i64) * 2, "count={count} index={i}");
-            }
-            unsafe { align_rt_free(output) };
-        }
-    }
-
-    #[test]
-    fn par_map_caller_reduces_native_width_and_handles_no_survivors() {
-        extern "C" fn write_partial(
-            _: *const u8, input: *const u8, output: *mut u8, _: i64, end: i64,
-        ) {
-            // One range with exactly the result width in bytes.
-            unsafe { core::ptr::copy_nonoverlapping(input, output, usize::try_from(end).unwrap()) };
-        }
-        let bytes = [0xff_u8; 8];
-        for (width, expected) in [(1, 255), (2, 65535), (4, 4294967295), (8, -1)] {
-            let result = unsafe {
-                align_rt_par_map_reduce(
-                    core::ptr::null(), bytes.as_ptr(), width, 1, width, 1, write_partial,
-                )
-            };
-            assert_eq!(result, expected, "width={width}");
-        }
-
-        let input = [1_i64, 2];
-        let result = unsafe {
-            align_rt_par_map_filter(
-                core::ptr::null(), input.as_ptr().cast(), 2, 8, 8, 1,
-                par_map_filter_count, par_map_filter_scatter,
-            )
-        };
-        assert!(result.ptr.is_null());
-        assert_eq!(result.len, 0);
-    }
-
-    #[test]
-    fn par_map_reduce_correct_across_threshold_boundary() {
-        // The reduction kernel receives a distinct 8-byte output slot for each claimed range.
-        // Counts around the pool threshold exercise both the caller-only and pooled scheduler
-        // shapes; the modulo-i64 result must match a serial wrapping fold in either case.
-        for &count in &[1_i64, 65_536, 65_537, 131_073] {
-            let input: Vec<i64> = (0..count).collect();
-            let got = unsafe {
-                align_rt_par_map_reduce(
-                    core::ptr::null(),
-                    input.as_ptr() as *const u8,
-                    count,
-                    size_of::<i64>() as i64,
-                    size_of::<i64>() as i64,
-                    1,
-                    par_map_reduce_sum,
-                )
-            };
-            let want = input.iter().copied().fold(0_i64, i64::wrapping_add);
-            assert_eq!(got, want, "count={count}");
-        }
-    }
-
-    #[test]
-    fn par_map_and_reduce_treat_certified_input_as_opaque() {
-        const COUNT: i64 = 65_537;
-        const LOGICAL_SLICE_HEADER_STRIDE: i64 = 16;
-        let physical_source = [7_u8];
-        let output = unsafe {
-            align_rt_par_map(
-                core::ptr::null(),
-                physical_source.as_ptr(),
-                COUNT,
-                LOGICAL_SLICE_HEADER_STRIDE,
-                size_of::<i64>() as i64,
-                1,
-                par_map_opaque_source,
-            )
-        };
-        let count = usize::try_from(COUNT)
-            .unwrap_or_else(|_| panic!("test count must be positive and representable"));
-        let values = unsafe { std::slice::from_raw_parts(output.cast::<i64>(), count) };
-        assert_eq!(values.first(), Some(&7));
-        assert_eq!(values.last(), Some(&(7 + COUNT - 1)));
-        unsafe { align_rt_free(output) };
-
-        let reduced = unsafe {
-            align_rt_par_map_reduce(
-                core::ptr::null(),
-                physical_source.as_ptr(),
-                COUNT,
-                LOGICAL_SLICE_HEADER_STRIDE,
-                size_of::<i64>() as i64,
-                1,
-                par_map_reduce_opaque_source,
-            )
-        };
-        assert_eq!(reduced, 7 * COUNT);
-    }
-
-    #[test]
-    fn par_map_and_reduce_reject_unrepresentable_logical_work_spans() {
-        const MODE: &str = "ALIGN_PAR_MAP_LOGICAL_SPAN_CHILD";
-        if let Some(mode) = std::env::var_os(MODE) {
-            let source = [0_u8];
-            match mode.to_str() {
-                Some("map") => {
-                    let output = unsafe {
-                        align_rt_par_map(
-                            core::ptr::null(),
-                            source.as_ptr(),
-                            2,
-                            i64::MAX,
-                            1,
-                            1,
-                            par_map_noop,
-                        )
-                    };
-                    unsafe { align_rt_free(output) };
-                }
-                Some("reduce") => {
-                    let _ = unsafe {
-                        align_rt_par_map_reduce(
-                            core::ptr::null(),
-                            source.as_ptr(),
-                            2,
-                            i64::MAX,
-                            8,
-                            1,
-                            par_map_noop,
-                        )
-                    };
-                }
-                _ => panic!("unknown logical-span child mode"),
-            }
-            return;
-        }
-
-        for mode in ["map", "reduce"] {
-            let mut child = std::process::Command::new(
-                std::env::current_exe().expect("runtime test executable"),
-            )
-            .args([
-                "--exact",
-                "tests::par_map_and_reduce_reject_unrepresentable_logical_work_spans",
-                "--nocapture",
-            ])
-            .env(MODE, mode)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("spawn logical-span child");
+    fn par_map_shares_slow_elements() {
+        type Threads = std::sync::Mutex<std::collections::HashSet<std::thread::ThreadId>>;
+        extern "C" fn meet(context: *const u8, _: *const u8, _: *mut u8, start: i64, end: i64) -> i64 {
+            let threads = unsafe { &*context.cast::<Threads>() };
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             loop {
-                if let Some(status) = child.try_wait().expect("poll logical-span child") {
-                    assert!(!status.success(), "{mode} must reject the overflowing logical span");
+                let mut seen = threads.lock().unwrap();
+                seen.insert(std::thread::current().id());
+                // The caller runs the first one alone.
+                if start == 0 || seen.len() > 1 || std::time::Instant::now() > deadline {
                     break;
                 }
-                if std::time::Instant::now() >= deadline {
-                    child.kill().expect("kill stalled logical-span child");
-                    child.wait().expect("reap stalled logical-span child");
-                    panic!("{mode} logical-span child exceeded watchdog");
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                drop(seen);
+                std::thread::sleep(std::time::Duration::from_micros(100));
             }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            end - start
+        }
+        let threads = Threads::default();
+        let count = unsafe { align_rt_par_map_reduce((&raw const threads).cast(), core::ptr::null(), 8, 4, meet) };
+        assert_eq!(count, 8);
+        assert_eq!(threads.lock().unwrap().len() > 1, par_worker_count() > 1);
+    }
+
+    #[test]
+    fn par_map_writes_each_result_at_its_place() {
+        for (count, weight, kernel) in [
+            (1_i64, 1, par_map_double as ParKernel),
+            (4096, 1, par_map_double),
+            (4097, 1, par_map_double),
+            (1_000_003, 1, par_map_double),
+            (2, 4, par_map_double_slowly),
+            (1000, 2, par_map_double_slowly),
+            (1001, 4, par_map_double_slowly),
+        ] {
+            let input: Vec<i64> = (0..count).collect();
+            let output = unsafe { align_rt_par_map(core::ptr::null(), input.as_ptr().cast(), count, 8, weight, kernel) };
+            let values = unsafe { std::slice::from_raw_parts(output as *const i64, count as usize) };
+            assert!(values.iter().zip(&input).all(|(value, x)| *value == x * 2), "count={count} weight={weight}");
+            unsafe { align_rt_free(output) };
+        }
+        let nothing = unsafe { align_rt_par_map(core::ptr::null(), core::ptr::null(), 0, 8, 1, par_map_double) };
+        assert!(nothing.is_null());
+    }
+
+    #[test]
+    fn par_map_adds_the_sums_of_all_ranges() {
+        for count in [1_i64, 2, 999, 1000] {
+            let input: Vec<i64> = (0..count).map(|x| x.wrapping_mul(6_364_136_223_846_793_005)).collect();
+            let got = unsafe {
+                align_rt_par_map_reduce(core::ptr::null(), input.as_ptr().cast(), count, 4, par_map_sum_slowly)
+            };
+            assert_eq!(got, input.iter().copied().fold(0, i64::wrapping_add), "count={count}");
         }
     }
 
     #[test]
-    fn par_map_filter_stably_compacts_across_threshold_boundary() {
-        for count in [1_i64, 65_536, 65_537, 131_073, 524_288] {
-            let mut input: Vec<i64> = (0..count).collect();
-            if count == 524_288 {
-                // Empty interior ranges share offsets. Keep both outer ranges productive.
-                input[8..524_280].fill(1);
+    fn par_map_filter_keeps_the_order_across_ranges() {
+        let slow = [0_u8];
+        for (count, weight, context) in
+            [(1_i64, 1, core::ptr::null()), (4097, 1, core::ptr::null()), (100_000, 1, core::ptr::null()), (1000, 4, slow.as_ptr())]
+        {
+            // All kept, all rejected, one of three, and only at both ends.
+            for case in 0..4 {
+                let keeps = |x: i64| if (8..count - 8).contains(&x) { 1 } else { x };
+                let element = |x| [3 * x, 3 * x + 1, x, keeps(x)][case];
+                let input: Vec<i64> = (0..count).map(element).collect();
+                let result = unsafe {
+                    align_rt_par_map_filter(context, input.as_ptr().cast(), count, 8, weight, par_map_filter_thirds)
+                };
+                let expected: Vec<i64> = input.iter().filter(|x| *x % 3 == 0).map(|x| x * 2).collect();
+                let kept = unsafe { std::slice::from_raw_parts(result.ptr.cast::<i64>(), result.len as usize) };
+                assert!(kept == expected, "count={count} weight={weight} case={case}");
+                unsafe { align_rt_free(result.ptr as *mut u8) };
             }
-            let result = unsafe {
-                align_rt_par_map_filter(
-                    core::ptr::null(),
-                    input.as_ptr().cast::<u8>(),
-                    count,
-                    size_of::<i64>() as i64,
-                    size_of::<i64>() as i64,
-                    1,
-                    par_map_filter_count,
-                    par_map_filter_scatter,
-                )
-            };
-            let expected: Vec<i64> = input
-                .iter()
-                .copied()
-                .filter(|value| value % 3 == 0)
-                .map(|value| value.wrapping_mul(2))
-                .collect();
-            assert_eq!(result.len, i64::try_from(expected.len()).unwrap(), "count={count}");
-            let actual_len = usize::try_from(result.len).unwrap();
-            let actual = unsafe { std::slice::from_raw_parts(result.ptr.cast::<i64>(), actual_len) };
-            assert_eq!(actual, expected.as_slice(), "count={count}");
-            unsafe { align_rt_free(result.ptr as *mut u8) };
         }
+        let nothing = unsafe {
+            align_rt_par_map_filter(core::ptr::null(), core::ptr::null(), 0, 8, 1, par_map_filter_thirds)
+        };
+        assert!(nothing.ptr.is_null() && nothing.len == 0);
     }
 
     #[test]
-    fn par_map_filter_rejects_invalid_lengths_before_kernel() {
-        for &(count, in_stride, out_stride) in &[(0_i64, -1_i64, -1_i64), (1, -1, 8), (1, 8, -1)] {
-            let result = unsafe {
-                align_rt_par_map_filter(
-                    core::ptr::null(),
-                    core::ptr::null(),
-                    count,
-                    in_stride,
-                    out_stride,
-                    1,
-                    par_map_filter_count,
-                    par_map_filter_scatter,
-                )
-            };
-            assert!(result.ptr.is_null(), "invalid lengths must not enter the kernels");
-            assert_eq!(result.len, 0, "invalid lengths must return an empty view");
+    fn par_map_aborts_if_its_results_have_no_size() {
+        const CHILD: &str = "ALIGN_PAR_MAP_SIZE_CHILD";
+        const TEST: &str = "tests::par_map_aborts_if_its_results_have_no_size";
+        if std::env::var_os(CHILD).is_some() {
+            unsafe { align_rt_par_map(core::ptr::null(), core::ptr::null(), 2, i64::MAX, 1, par_map_double) };
+            return;
         }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("par_map output size overflow"));
     }
 
     #[test]
@@ -41608,19 +41230,11 @@ mod tests {
         const CHILD: &str = "ALIGN_ONE_WORKER_PAR_MAP_CHILD";
         const WORKERS: &str = "ALIGN_TEST_PAR_WORKERS";
         if std::env::var_os(CHILD).is_some() {
-            const COUNT: i64 = 65_537;
+            const COUNT: i64 = 1000;
             assert!(!align_rt_test_par_pool_initialized());
             let input: Vec<i64> = (0..COUNT).collect();
             let output = unsafe {
-                align_rt_par_map(
-                    core::ptr::null(),
-                    input.as_ptr() as *const u8,
-                    COUNT,
-                    size_of::<i64>() as i64,
-                    size_of::<i64>() as i64,
-                    1,
-                    par_map_double,
-                )
+                align_rt_par_map(core::ptr::null(), input.as_ptr().cast(), COUNT, 8, 4, par_map_double_slowly)
             };
             let values = unsafe { std::slice::from_raw_parts(output as *const i64, COUNT as usize) };
             assert_eq!(values.first(), Some(&0));
@@ -41656,15 +41270,14 @@ mod tests {
         }
     }
 
-    /// Run a two-range `par_map` from a task-group task. This is deliberately large enough to cross
-    /// `PAR_MIN_CHUNK` on every pool with at least two workers.
+    /// Run a `par_map` from a task-group task, which shares its elements on every pool with at least two workers.
     extern "C" fn nested_par_map_tramp(
         _thunk: *const u8,
         env: *mut u8,
         slot: *mut u8,
         _err: *mut u8,
     ) -> i32 {
-        const COUNT: i64 = 65_537;
+        const COUNT: i64 = 100;
         let base = unsafe { *(env as *const i64) };
         let input: Vec<i64> = (0..COUNT).map(|i| base + i).collect();
         let output = unsafe {
@@ -41673,8 +41286,7 @@ mod tests {
                 input.as_ptr() as *const u8,
                 COUNT,
                 size_of::<i64>() as i64,
-                size_of::<i64>() as i64,
-                1,
+                4,
                 par_map_add_context,
             )
         };
@@ -41688,7 +41300,7 @@ mod tests {
     }
 
     fn run_saturated_nested_par_map() {
-        const COUNT: i64 = 65_537;
+        const COUNT: i64 = 100;
         let (_, workers) = par_pool();
         let tasks = workers + 1;
         let tg = align_rt_tg_begin();

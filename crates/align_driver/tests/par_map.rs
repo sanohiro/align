@@ -60,8 +60,7 @@ fn main() -> Result<(), Error> {
 }
 "#;
     let ir = emit_llvm(src);
-    // The count kernel tests the predicate but produces no mapped element.
-    for mode in [0, 2, 3] {
+    for mode in [0, 2] {
         let kernel = parallel_kernel(&ir, mode).expect("missing bool range kernel");
         let kernel = kernel.split_once("\n}\n").unwrap().0;
         let result = |part: &str| {
@@ -79,12 +78,10 @@ fn main() -> Result<(), Error> {
             let predicate = call("keep");
             assert!(kernel.contains(&format!("br i1 {predicate},")), "{kernel}");
         }
-        if mode != 2 {
-            let value = call("flip");
-            let output = result(&format!(" = zext i1 {value} to i8"));
-            let store = format!("store i8 {output}, ptr %out.elem, align 1");
-            assert!(kernel.contains(&store), "{kernel}");
-        }
+        let value = call("flip");
+        let output = result(&format!(" = zext i1 {value} to i8"));
+        let store = format!("store i8 {output}, ptr %out.elem, align 1");
+        assert!(kernel.contains(&store), "{kernel}");
     }
     #[cfg(unix)]
     if backend_available() {
@@ -124,11 +121,8 @@ fn par_map_capturing_lambda_uses_parallel_range_kernel() {
         "the direct body call must receive the capture value:\n{kernel}"
     );
 
-    // Cross the runtime's range threshold too: the context must remain valid when the runtime
-    // takes the pool-eligible path, not only on the caller-only small-input path. The IR
-    // assertions above pin the generated range kernel; this run pins context correctness for
-    // both paths. A one-worker host legitimately executes the single range on the caller; the
-    // runtime's forced-multi-worker nested-par_map test covers helper-worker scheduling.
+    // More elements than one call of the kernel takes: the context must remain valid for the others,
+    // also if other threads run them.
     let large_src = "fn main() -> Result<(), Error> {\n  mut b: array_builder<i64> := array_builder()\n  mut i := 0\n  loop {\n    b.push(i)\n    i = i + 1\n    if i >= 65537 { break }\n  }\n  xs := b.build()\n  k := 10\n  ys := xs.par_map(fn x { x + k })\n  print(ys[0])\n  print(ys[65536])\n  return Ok(())\n}\n";
     let large = build_and_run("pm-capture-large", large_src);
     assert_eq!(large.status.code(), Some(0));
@@ -255,11 +249,8 @@ fn par_map_over_padded_aos_uses_abi_stride() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "3\n7\n");
 
     let ir = emit_llvm(src);
-    let call = ir
-        .lines()
-        .find(|line| line.contains("call ") && line.contains("@align_rt_par_map("))
-        .unwrap_or_else(|| panic!("no par_map runtime call in IR:\n{ir}"));
-    assert!(call.contains(", i64 16, i64 8,"), "the padded AoS input must use its ABI stride:\n{call}");
+    let kernel = parallel_kernel(&ir, 0).unwrap_or_else(|| panic!("no par_map kernel in IR:\n{ir}"));
+    assert!(kernel.contains("%in.elem = getelementptr inbounds %Row, ptr"), "the padded AoS input must use its ABI stride:\n{kernel}");
     assert!(
         ir.contains("call ptr @align_rt_alloc(i64 32)"),
         "the padded AoS source buffer must multiply its count by the 16-byte ABI row size:\n{ir}"
@@ -388,11 +379,7 @@ fn par_map_after_struct_field_filter_uses_stable_compaction() {
     let ir = emit_llvm(src);
     assert!(
         parallel_kernel(&ir, 2).is_some(),
-        "the field-filter count kernel must be generated:\n{ir}"
-    );
-    assert!(
-        parallel_kernel(&ir, 3).is_some(),
-        "the field-filter scatter kernel must be generated:\n{ir}"
+        "the field-filter kernel must be generated:\n{ir}"
     );
 }
 
@@ -461,7 +448,7 @@ fn main() -> i32 = 0
 "#;
     let mir = lower_to_mir(&check(&mut SourceMap::new(), "pm-staged-sum", src).hir);
     let text = align_mir::print::program_to_string(&mir);
-    assert!(text.lines().any(|line| line.contains("par_map_reduce[inc -> square]") && line.contains("work=2")), "{text}");
+    assert!(text.lines().any(|line| line.contains("par_map_reduce[inc -> square]") && line.contains("work=1")), "{text}");
     assert!(text.contains("par_map_reduce[where even -> square]"), "{text}");
     if !backend_available() {
         return;
@@ -483,7 +470,7 @@ fn main() -> i32 = 0
         } else {
             assert!(kernel[..call].contains(&align_symbol("inc")), "{kernel}");
         }
-        assert_eq!(kernel.matches("store i64").count(), 1, "{kernel}");
+        assert!(!kernel.contains("store") && kernel.contains("ret i64 %acc"), "{kernel}");
         assert!(kernel.contains("acc.next = add i64") && !kernel.contains("out.elem"), "{kernel}");
     }
 }
@@ -534,7 +521,7 @@ fn main() {
 }
 
 #[test]
-fn staged_integer_sum_exclusions() {
+fn staged_integer_sums_need_no_array() {
     let src = r#"fn inc(x:i64) -> i64 = x+1
 fn inv(x:i64) -> i64 = 10/x
 fn nz(x:i64) -> bool = x!=0
@@ -551,20 +538,32 @@ fn f(xs:slice<i64>) -> i64 {
   return ys.sum()+ys.len()
 }
 fn g(xs:slice<i64>) -> i64 = xs.map(fn x { xs[x] }).par_map(inc).sum()
-fn main() { print(a([0,2])) }
+Row { live: bool, name: str, value: i64 }
+fn h() -> i64 =
+  [Row{live:true,name:"x",value:1}, Row{live:false,name:"y",value:10}, Row{live:true,name:"z",value:100}]
+    .where(.live).value.par_map(inc).sum()
+fn k(names:slice<str>) -> i64 = names.where(fn s { s.contains("a") }).par_map(fn s { s.len() }).sum()
+fn main() {
+  print(a([0,2]))
+  print(b([1,3,5,10]))
+  print(g([2,1,0]))
+  print(h())
+  print(k(["ab","b","cab"]))
+}
 "#;
     let mut sm = SourceMap::new();
     let checked = check(&mut sm, "pm-staged-exclusions", src);
     assert!(!checked.diags.has_errors(), "{}", align_driver::format_diagnostics(&sm, &checked.diags));
     let text = align_mir::print::program_to_string(&lower_to_mir(&checked.hir));
-    assert_eq!(text.matches("par_map[").count(), 7, "{text}");
-    assert!(!text.contains("par_map_reduce["), "{text}");
+    // A sum of floats keeps its order, and the array of the others has another use.
+    assert_eq!(text.matches("par_map[").count(), 3, "{text}");
+    assert_eq!(text.matches("par_map_reduce[").count(), 6, "{text}");
     #[cfg(unix)]
     if backend_available() {
-        owned_fixture::run("staged_integer_sum_exclusions", |_| {
+        owned_fixture::run("staged_integer_sums_need_no_array", |_| {
             let out = build_and_run("pm-staged-exclusions", src);
             assert!(out.status.success(), "{out:?}");
-            assert_eq!(String::from_utf8_lossy(&out.stdout), "5\n");
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "5\n19\n6\n103\n5\n");
         });
     }
 }
@@ -588,9 +587,8 @@ fn main() {
         let entry = &per_unit.unit("main").mir;
         let per = align_mir::print::program_to_string(entry);
         assert_eq!(whole.matches("par_map_reduce[").count(), 2, "{whole}");
-        // Interface-only purity proves neither termination nor absence of integer traps.
-        let body_available = entry.fns.iter().any(|f| f.name.as_str() == "ops$inc");
-        assert_eq!(per.matches("par_map_reduce[").count(), 1 + usize::from(body_available), "{per}");
+        // The interface says that the imported function is Pure, which is enough.
+        assert_eq!(per.matches("par_map_reduce[").count(), 2, "{per}");
         #[cfg(unix)]
         if backend_available() {
             let a = build_and_run_multi("pm-sum-whole", files, "main.align");
@@ -641,7 +639,7 @@ fn par_map_reduction_empty_input_returns_zero() {
 }
 
 #[test]
-fn par_map_reduction_range_kernel_writes_partials() {
+fn par_map_reduction_range_kernel_returns_partials() {
     if !backend_available() {
         return;
     }
@@ -656,7 +654,7 @@ fn par_map_reduction_range_kernel_writes_partials() {
         "the reduction kernel must call the body directly:\n{kernel}"
     );
     assert!(kernel.contains("add i64"), "the reduction kernel must use plain wrapping integer addition:\n{kernel}");
-    assert!(kernel.contains("store i64"), "the reduction kernel must publish one partial:\n{kernel}");
+    assert!(!kernel.contains("store") && kernel.contains("ret i64 %acc"), "the reduction kernel must return its partial:\n{kernel}");
 }
 
 #[test]
@@ -670,8 +668,24 @@ fn heavy(x: i64) -> i64 {
   a = a * 2654435761
   a = a * a + 7
   a = a * 40503 - 99
+  a = a * a + a
+  return a ^ (a * 31 + 5)
+}
+fn unknown(x: i64) -> i64 {
+  mut a := x
+  loop {
+    if a < 100 { break }
+    a = a / 2
+  }
   return a
 }
+fn endless(x: i64) -> i64 = if x < 1 { 0 } else { endless(x - 1) }
+fn calls(x: i64) -> i64 = cheap(x) + unknown(x)
+pub fn unknown_sum(xs: slice<i64>) -> i64 = xs.par_map(unknown).sum()
+pub fn endless_sum(xs: slice<i64>) -> i64 = xs.par_map(endless).sum()
+pub fn calls_sum(xs: slice<i64>) -> i64 = xs.par_map(calls).sum()
+pub fn stages_sum(xs: slice<i64>) -> i64 = xs.map(heavy).par_map(cheap).sum()
+pub fn stages_unknown(xs: slice<i64>) -> i64 = xs.map(unknown).par_map(cheap).sum()
 pub fn cheap_sum(xs: slice<i64>) -> i64 = xs.par_map(cheap).sum()
 pub fn heavy_sum(xs: slice<i64>) -> i64 = xs.par_map(heavy).sum()
 fn main() -> i32 = 0
@@ -679,8 +693,19 @@ fn main() -> i32 = 0
     let mut sm = SourceMap::new();
     let mir = lower_to_mir(&check(&mut sm, "pm-work-weight", src).hir);
     let text = align_mir::print::program_to_string(&mir);
-    assert!(text.contains("par_map_reduce[cheap](") && text.contains("work=1"), "cheap map should carry weight 1:\n{text}");
-    assert!(text.contains("par_map_reduce[heavy](") && text.contains("work=2"), "heavier map should carry weight 2:\n{text}");
+    for (chain, weight) in [
+        ("cheap", 1),
+        ("heavy", 2),
+        ("heavy -> cheap", 2),
+        // A loop, a recursion, and what calls or follows one have no known end.
+        ("unknown", 4),
+        ("endless", 4),
+        ("calls", 4),
+        ("unknown -> cheap", 4),
+    ] {
+        let node = text.lines().find(|line| line.contains(&format!("par_map_reduce[{chain}]("))).expect(chain);
+        assert!(node.contains(&format!("work={weight}")), "{chain} should carry weight {weight}:\n{node}");
+    }
 
     let ir = emit_llvm(src);
     let calls: Vec<&str> = ir.lines().filter(|line| line.contains("@align_rt_par_map_reduce(")).collect();
@@ -803,7 +828,7 @@ fn virtual_chunks_imported_generic_callable_matches_whole_and_per_unit() {
 #[test]
 fn chunks_par_map_materialization_crosses_runtime_floor() {
     // Keep the output-materializing path separate from the reduction test: 65,537 one-element
-    // virtual chunks force worker ranges while deriving borrowed views and writing an owned result.
+    // virtual chunks take several ranges while deriving borrowed views and writing an owned result.
     let src = "fn chunk_sum(c: slice<i64>) -> i64 = c.sum()\nfn main() -> Result<(), Error> {\n  mut b: array_builder<i64> := array_builder()\n  mut i := 0\n  loop {\n    b.push(i)\n    i = i + 1\n    if i >= 65537 { break }\n  }\n  xs := b.build()\n  sums := xs.chunks(1).par_map(chunk_sum)\n  print(sums.len())\n  print(sums[0])\n  print(sums[65536])\n  return Ok(())\n}\n";
     let mut sm = SourceMap::new();
     let mir = lower_to_mir(&check(&mut sm, "pm-chunks-large", src).hir);
@@ -1120,11 +1145,7 @@ fn par_map_after_multiple_filters_uses_one_stable_parallel_node() {
     let ir = emit_llvm(src);
     assert!(
         parallel_kernel(&ir, 2).is_some(),
-        "filter count kernel should be emitted:\n{ir}"
-    );
-    assert!(
-        parallel_kernel(&ir, 3).is_some(),
-        "filter scatter kernel should be emitted:\n{ir}"
+        "filter kernel should be emitted:\n{ir}"
     );
 }
 
@@ -1146,11 +1167,7 @@ fn par_map_after_string_contains_filter_uses_stable_compaction() {
     let ir = emit_llvm(src);
     assert!(
         parallel_kernel(&ir, 2).is_some(),
-        "string filter count kernel should be emitted:\n{ir}"
-    );
-    assert!(
-        parallel_kernel(&ir, 3).is_some(),
-        "string filter scatter kernel should be emitted:\n{ir}"
+        "string filter kernel should be emitted:\n{ir}"
     );
     assert!(ir.contains("call i32 @align_rt_str_contains"), "string filter kernel should use the existing str_contains ABI:\n{ir}");
 }

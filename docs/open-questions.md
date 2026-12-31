@@ -4592,7 +4592,7 @@ Direct wrapping-integer
 `par_map(...).sum()` fusion (remove the full intermediate write/read) shipped in #647, helper-job
 publication batching shipped in #648, and low-lock task-group claim/completion shipped in #650.
 The shipped slices add stable callable primitive-scalar `where` compaction and the recognised
-invariant `str.contains` filter via count/prefix/scatter.
+invariant `str.contains` filter.
 The task-group record probe now compares split, packed-tight, and cache-line-separated padded layouts on the
 shipped registration ABI; because the split control uses the same bump arena, packed-tight is
 primarily allocation-call/record-shape evidence rather than an isolated locality measurement. The

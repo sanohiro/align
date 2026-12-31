@@ -19,8 +19,8 @@ gh pr list --state all --head perf/optimization-survey-1
 | Of the [present way of working](#how-the-loop-goes) | State |
 | --- | --- |
 | Baseline | Small programs beside C and Rust, and real programs: [2026-12-31](468-survey-of-generated-code.md#baseline). The older one of [real programs](456-survey-of-real-programs.md#baseline) |
-| List of candidates | [The second](468-survey-of-generated-code.md#candidates-in-order), 21 of them, 12 done. [The first](456-survey-of-real-programs.md#candidates-in-order) is done |
-| Trials since the last measurement | None. The last is [behind plan 485](468-survey-of-generated-code.md#after-plans-480-to-485) |
+| List of candidates | [The second](468-survey-of-generated-code.md#candidates-in-order), 21 of them, 13 done. [The first](456-survey-of-real-programs.md#candidates-in-order) is done |
+| Trials since the last measurement | 1. The last is [behind plan 485](468-survey-of-generated-code.md#after-plans-480-to-485) |
 
 The [order of what counts](#what-counts) changed on 2026-12-31, after plan 467: the speed of the generated
 programs is the purpose now, no longer the time of a build.
@@ -657,3 +657,4 @@ The times of a row compare with the tree before it, in one session.
 | [483](483-short-texts-in-the-program.md) | `write_char` and literals of up to 32 bytes in the program, also those of templates and `json.encode`; the writers of the runtime get the length and return it; no batches of writes any more | Characters 7.5 to 1.3 cycles, rows of names and numbers 52 to 22, words with a separator 24 to 13, `template` 98 to 78; all but pieces of one to three bytes faster than Rust; machine code of align-llm +2.7 %, its build 1.7 % more instructions |
 | [484](484-filtered-arrays-without-branches.md) | `to_array`, `sort`, `par_map` and `scan` behind a `where`, and `partition`, write every element, and only the end asks whether it stays | Half of new random numbers kept: 9 to 13 cycles for each element to 1, `partition` 10 to 1.3, records 9 to 1.2 to 4.6, a sixth of C and Rust; 1 to 4 cycles slower where hardly anything is kept; machine code of these loops a quarter smaller |
 | [485](485-loops-which-append-unrolled.md) | A short loop which writes a number and moves the end of an array by a condition does four elements in each round, unless the program is to be small | `where` with `map` and `to_array` 2.05 to 1.15 cycles for each element, 160 to 250 bytes more for such a loop |
+| [486](486-par-map-by-its-time.md) | `par_map` measures its first elements, and shares the others if they take 50 µs or more; behind a `where` it runs each element once; every integer sum behind it needs no array | 4,000 elements of 42 ns 167 to 75 µs, eight of 0.3 s 2.4 to 0.66 s, a million short ones behind a `where` 1.6 to 1.1 ms; short inputs as before |

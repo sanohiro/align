@@ -1,6 +1,6 @@
 use std::fmt;
 
-use align_sema::{Scalar, Ty};
+use align_sema::Ty;
 use crate::{CanonicalCodecError, CanonicalFnAbi, CanonicalTy, ProgramCall, RuntimeKey};
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -23,8 +23,7 @@ impl fmt::Display for DirectCall {
 pub enum ParallelKernelMode {
     Materialize = 0,
     Reduce = 1,
-    FilterCount = 2,
-    FilterScatter = 3,
+    Filter = 2,
 }
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -385,36 +384,6 @@ fn validate_call(value: &ProgramCall) -> Result<(), CanonicalCodecError> {
 /// Check the record-local element chain in both codec directions. The declaration registry
 /// owns callable signatures. Only staged reductions require an integer source and each
 /// filter preserves its input type, while maps may change integer width or signedness.
-fn valid_reduction_chain(value: &ParallelGeneratedId) -> bool {
-    if !matches!(value.terminal_output.definition_free_root(), Some(Ty::Int(_))) {
-        return false;
-    }
-    if value.stages.is_empty() {
-        return true;
-    }
-    let Some(Ty::Slice(Scalar::Int(elem)) | Ty::DynArray(Scalar::Int(elem))) =
-        value.source.definition_free_root()
-    else {
-        return false;
-    };
-    let mut current = Ty::Int(elem);
-    for stage in &value.stages {
-        let (input, output) = match stage {
-            ParallelStageId::Map { input, output, .. } => (input, output),
-            ParallelStageId::Filter { input, output, .. } if input == output => (input, output),
-            _ => return false,
-        };
-        if input.definition_free_root() != Some(current) {
-            return false;
-        }
-        let Some(next @ Ty::Int(_)) = output.definition_free_root() else {
-            return false;
-        };
-        current = next;
-    }
-    value.terminal_input.definition_free_root() == Some(current)
-}
-
 fn validate_parallel_prefix(value: &ParallelGeneratedId) -> Result<(), CanonicalCodecError> {
     validate_call(&value.terminal)?;
     checked_count(value.terminal_captures.len())?;
@@ -429,8 +398,8 @@ fn validate_parallel_prefix(value: &ParallelGeneratedId) -> Result<(), Canonical
     });
     let mode_valid = match value.mode {
         ParallelKernelMode::Materialize => !has_filter,
-        ParallelKernelMode::Reduce => valid_reduction_chain(value),
-        ParallelKernelMode::FilterCount | ParallelKernelMode::FilterScatter => has_filter,
+        ParallelKernelMode::Reduce => matches!(value.terminal_output.definition_free_root(), Some(Ty::Int(_))),
+        ParallelKernelMode::Filter => has_filter,
     };
     if !mode_valid {
         return Err(CanonicalCodecError::InvalidGraph);
@@ -603,8 +572,7 @@ impl<'a> IdentityCursor<'a> {
         let mode = match self.byte()? {
             0 => ParallelKernelMode::Materialize,
             1 => ParallelKernelMode::Reduce,
-            2 => ParallelKernelMode::FilterCount,
-            3 => ParallelKernelMode::FilterScatter,
+            2 => ParallelKernelMode::Filter,
             _ => return Err(CanonicalCodecError::UnknownTag),
         };
         let source = self.ty()?;
@@ -874,43 +842,13 @@ mod tests {
                 field: 4,
             },
         ];
-        // Non-integer Map and Filter are just as invalid for Reduce as field/string stages.
-        for excluded in &stages {
-            reject_reduction(ParallelGeneratedId {
-                stages: vec![excluded.clone()],
-                ..sum.clone()
-            });
-        }
-        let u8_ty = ty("0300000000000008");
-        for invalid in [bool_ty.clone(), u8_ty.clone()] {
-            reject_reduction(ParallelGeneratedId {
-                terminal_input: invalid.clone(),
-                ..sum.clone()
-            });
-            // Keep all adjacent types consistent while breaking only filter preservation.
-            let mut changed = sum.clone();
-            let Some(ParallelStageId::Filter { output, .. }) = changed.stages.last_mut() else {
-                panic!("missing filter fixture")
-            };
-            *output = invalid.clone();
-            changed.terminal_input = invalid.clone();
-            reject_reduction(changed);
-            // Keep the filter consistent but disconnect its input from the map.
-            let mut disconnected = sum.clone();
-            let Some(ParallelStageId::Map { output, .. }) = disconnected.stages.first_mut() else {
-                panic!("missing map fixture")
-            };
-            *output = invalid;
-            reject_reduction(disconnected);
-        }
-        reject_reduction(ParallelGeneratedId {
-            source: ty("03000000000d02"),
-            ..sum.clone()
-        });
+        // Whatever the stages are, the sum is one of integers.
+        roundtrip(GeneratedId::Parallel(ParallelGeneratedId { stages: stages.clone(), ..sum.clone() }));
         reject_reduction(ParallelGeneratedId {
             terminal_output: bool_ty.clone(),
             ..sum.clone()
         });
+        let u8_ty = ty("0300000000000008");
         let mut bool_input = ParallelGeneratedId {
             source: ty("03000000000d02"),
             terminal_input: bool_ty.clone(),
@@ -934,22 +872,17 @@ mod tests {
         narrow.terminal_input = u8_ty;
         narrow.terminal_abi = abi("01010000000003000000000000080300000000000140000000");
         roundtrip(GeneratedId::Parallel(narrow));
-        for mode in [
-            ParallelKernelMode::FilterCount,
-            ParallelKernelMode::FilterScatter,
-        ] {
-            roundtrip(GeneratedId::Parallel(ParallelGeneratedId {
-                mode,
-                source: unit.clone(),
-                terminal_input: i64_ty.clone(),
-                terminal_output: i64_ty.clone(),
-                terminal: call("terminal"),
-                terminal_abi: abi("0100000000030000000038000000"),
-                terminal_captures: vec![bool_ty.clone()],
-                stages: stages.clone(),
-                work_weight: 4,
-            }));
-        }
+        roundtrip(GeneratedId::Parallel(ParallelGeneratedId {
+            mode: ParallelKernelMode::Filter,
+            source: unit.clone(),
+            terminal_input: i64_ty.clone(),
+            terminal_output: i64_ty.clone(),
+            terminal: call("terminal"),
+            terminal_abi: abi("0100000000030000000038000000"),
+            terminal_captures: vec![bool_ty.clone()],
+            stages: stages.clone(),
+            work_weight: 4,
+        }));
     }
 
     #[test]
@@ -1025,7 +958,7 @@ mod tests {
         );
 
         let invalid_parallel = GeneratedId::Parallel(ParallelGeneratedId {
-            mode: ParallelKernelMode::FilterCount,
+            mode: ParallelKernelMode::Filter,
             source: ty("030000000038"),
             terminal_input: ty("030000000038"),
             terminal_output: ty("030000000038"),

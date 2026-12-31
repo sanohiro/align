@@ -38,7 +38,9 @@ mod operand_inputs;
 pub mod loop_facts;
 mod canonical_graph;
 mod chunk_sum;
+mod par_work;
 pub use chunk_sum::is_wrapping_slice_sum;
+pub use par_work::PAR_MAP_UNKNOWN_WORK;
 mod generated_id;
 mod group_source;
 mod group_backing;
@@ -530,118 +532,6 @@ pub struct ExceptionalEdge {
     pub kind: ExceptionalKind,
 }
 
-/// Static work hint attached to an explicit parallel map. The value is deliberately a small
-/// multiplier, not a nanosecond estimate: `1` is a trivial body, `2` is a body with several scalar
-/// operations or a direct Pure call, and `4` is a larger/branchier body. Unknown imported bodies
-/// use `1` so the runtime stays conservative. The runtime combines this hint with the input/output
-/// byte width when choosing its caller-only floor and range grain.
-pub const PAR_MAP_DEFAULT_WORK_WEIGHT: u8 = 1;
-const PAR_MAP_MAX_WORK_WEIGHT: u8 = 4;
-const PAR_MAP_STRING_CONTAINS_WORK_WEIGHT: u8 = 2;
-
-fn par_map_function_work_units(f: &Function) -> u16 {
-    let mut units = 0u16;
-    for block in &f.blocks {
-        units = units.saturating_add(block.stmts.len().min(u16::MAX as usize) as u16);
-        if matches!(block.term, Term::Branch(..)) {
-            units = units.saturating_add(4);
-        }
-        for stmt in &block.stmts {
-            if matches!(
-                stmt,
-                Stmt::Let(
-                    _,
-                    Rvalue::Call(..)
-                        | Rvalue::CallWithCleanup(_)
-                        | Rvalue::CallIndirect { .. }
-                        | Rvalue::CallIndirectWithCleanup(_)
-                )
-            ) {
-                // A call is opaque at this stage; give it more weight than a local arithmetic
-                // instruction without trying to recursively model a separately compiled callee.
-                units = units.saturating_add(4);
-            }
-        }
-    }
-    units
-}
-
-fn par_map_function_work_weight(f: &Function) -> u8 {
-    match par_map_function_work_units(f) {
-        0..=4 => PAR_MAP_DEFAULT_WORK_WEIGHT,
-        5..=20 => 2,
-        _ => PAR_MAP_MAX_WORK_WEIGHT,
-    }
-}
-
-fn combined_par_map_stage_work_weight(
-    stages: &[ParMapStage],
-    terminal: &ProgramCall,
-    weights: &align_hash::HashMap<ProgramCall, u8>,
-) -> u8 {
-    let stage_weights = stages.iter().map(|stage| match stage.kind {
-        ParMapStageKind::FilterStrContains => PAR_MAP_STRING_CONTAINS_WORK_WEIGHT,
-        _ => stage
-            .func
-            .as_ref()
-            .map(|name| {
-                weights
-                    .get(name)
-                    .copied()
-                    .unwrap_or(PAR_MAP_DEFAULT_WORK_WEIGHT)
-            })
-            .unwrap_or(0),
-    });
-    let total = stage_weights
-        .chain(std::iter::once(
-            weights
-                .get(terminal)
-                .copied()
-                .unwrap_or(PAR_MAP_DEFAULT_WORK_WEIGHT),
-        ))
-        .map(u16::from)
-        .fold(0u16, u16::saturating_add);
-    match total {
-        0..=1 => PAR_MAP_DEFAULT_WORK_WEIGHT,
-        2 => 2,
-        _ => PAR_MAP_MAX_WORK_WEIGHT,
-    }
-}
-
-/// Fill the runtime scheduling hint after all functions have been lowered. Keeping this as a
-/// post-pass means a staged node can sum the local cost of every source-first stage and terminal,
-/// while a separate-compilation import with no body remains the fail-closed default.
-fn annotate_par_map_work(fns: &mut [Function]) {
-    let weights: align_hash::HashMap<ProgramCall, u8> = fns
-        .iter()
-        .map(|f| (f.name.clone(), par_map_function_work_weight(f)))
-        .collect();
-    for f in fns {
-        for block in &mut f.blocks {
-            for stmt in &mut block.stmts {
-                let Stmt::Let(_, rv) = stmt else { continue };
-                match rv {
-                    Rvalue::ParMapParallel {
-                        func,
-                        stages,
-                        work_weight,
-                        ..
-                    }
-                    | Rvalue::ParMapReduce {
-                        func,
-                        stages,
-                        work_weight,
-                        ..
-                    } => {
-                        *work_weight = combined_par_map_stage_work_weight(stages, func, &weights);
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-}
-
 impl Function {
     /// The type produced by an operand.
     pub fn operand_ty(&self, op: &Operand) -> Ty {
@@ -860,15 +750,15 @@ pub enum Stmt {
 }
 
 /// A stage in a fused `par_map` range kernel. Captures are flattened into the call context
-/// in stage order. Filters gate every later stage and the terminal. Materialization uses stable
-/// two-pass compaction, while integer reduction skips rejected elements. `Project` extracts one logical field
+/// in stage order. Filters gate every later stage and the terminal. Materialization keeps the
+/// survivors together and in order, while integer reduction skips rejected elements. `Project` extracts one logical field
 /// from the current AoS struct value using the backend's logical-to-physical layout map.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ParMapStageKind {
     Map,
     Filter,
     /// Compiler-generated pure `str.contains` filter. It carries one `str` needle capture and
-    /// preserves the current `str` element for the stable count/prefix/scatter path.
+    /// preserves the current `str` element.
     FilterStrContains,
     Project {
         field: u32,
@@ -1576,13 +1466,13 @@ pub enum Rvalue {
     /// prior admitted scalar/AoS
     /// map, filter, projection, field-filter, and invariant string-filter stages that are fused
     /// into the same kernel; it is empty for a direct source. `Filter`, `FilterField`, and
-    /// `FilterStrContains` stages preserve the current element and use a stable two-pass
-    /// compaction in the runtime. `Project` extracts an AoS field. `elem_in` is the source element
+    /// `FilterStrContains` stages preserve the current element; the kernel keeps the survivors of its
+    /// range together, and the runtime the ranges. `Project` extracts an AoS field. `elem_in` is the source element
     /// type and `elem_out` is `func`'s return. All callable
     /// captures are Copy values passed through one call-scoped immutable context record; compiler-
     /// generated field stages carry no captures. The runtime never retains that record; the
-    /// generated kernel loads and forwards each stage and terminal value. `work_weight` is a
-    /// small post-lowering cost hint (1/2/4) combined with element byte width by the runtime.
+    /// generated kernel loads and forwards each stage and terminal value. `work_weight` is 1 or
+    /// 2 for an element of a few or some operations, and 4 if nobody knows (`par_work`).
     ParMapParallel {
         src: Box<ParallelSource>,
         func: ProgramCall,
@@ -1600,7 +1490,7 @@ pub enum Rvalue {
     /// owned header array through the synchronous reduction; an immediate virtual chunk source
     /// derives borrowed slice headers inside the kernel and constructs no collection. `elem_in` is
     /// the source element type and `elem_out` is the integer result/fold type. The generated
-    /// range kernel writes one partial value to the per-range output slot supplied by the runtime.
+    /// range kernel returns the sum of its range.
     ParMapReduce {
         src: Box<ParallelSource>,
         func: ProgramCall,
@@ -1609,7 +1499,7 @@ pub enum Rvalue {
         capture_tys: Vec<Ty>,
         elem_in: Ty,
         elem_out: Ty,
-        /// Small post-lowering body-cost hint (1/2/4); unknown imported bodies use 1.
+        /// As in [`Rvalue::ParMapParallel`].
         work_weight: u8,
     },
     /// The `len` of a slice operand.
@@ -3755,7 +3645,7 @@ fn lower_program_checked_with_catalog(
         // Plan 69 §3.1(b): registered immediately after the byte-range proof, in the same loop and
         // the same fail-closed shape. `loop_facts` derives from the simplified function and never
         // consumes `byte_ranges`' facts, so a rolled-back byte-range proof cannot leave it holding
-        // a stale one. It runs after `annotate_par_map_work` (invariant I8), which
+        // a stale one. It runs after `par_work::annotate` (invariant I8), which
         // `lower_program_unchecked_with_plans` already completed above.
         let (decisions, counted) =
             loop_facts::version_loops(function, &eliminated_byte_guards);
@@ -4077,7 +3967,7 @@ fn lower_program_unchecked_with_plans(
             bytes <= shared_exits::SMALL_RESULT
         });
     }
-    annotate_par_map_work(&mut fns);
+    par_work::annotate(&mut fns);
     // User-declared `extern "C" link("name")` libraries come first (validated in sema); then the
     // libraries the lowered builtins require. Keep the two BLAKE3 origins distinct.
     let mut link_libs: Vec<_> = program.link_libs.iter().cloned().map(NativeLibrary::System).collect();
@@ -11229,19 +11119,15 @@ fn lower_expr_recursive(b: &mut Builder, e: &hir::Expr) -> Operand {
                 // An explicitly parallel, directly-consumed integer map can fold its result in the
                 // range kernel. This removes the full transformed array and the serial reread while
                 // preserving the existing `par_map` Pure boundary and wrapping integer semantics.
-                // A staged filter otherwise completes a count pass before any terminal call.
-                // Interleave only proven total bodies, with no other consumer of the array.
                 if stages.is_empty()
                     && let hir::ExprKind::ArrayParMap {
                         source: map_source,
                         stages: map_stages,
-                        func,
                         elem: Ty::Int(_),
                         ..
                     } = &source.kind
-                    && let Some(elem_in) = direct_par_map_elem_in(map_source.ty)
-                    && (map_stages.is_empty()
-                        || staged_integer_sum(b, map_source.ty, elem_in, map_stages, func))
+                    && let (form, elem_in) = par_map_form_decision(b, map_source.ty, map_stages)
+                    && form.strategy == PlanStrategy::RangeMaterialize
                 {
                     return lower_range_par_map(b, source, elem_in, PlanDecision {
                         kind: PlanKind::ParMap,
@@ -11578,7 +11464,7 @@ fn lower_expr_recursive(b: &mut Builder, e: &hir::Expr) -> Operand {
                 // With a direct scalar/AoS source, a chunk source, or a length-preserving scalar/AoS
                 // map/filter/projection chain, including a recognised invariant string filter, run in
                 // parallel via one range kernel. Copy captures are lowered once into the call-scoped
-                // context record; callable, field, and string filters use stable two-pass compaction.
+                // context record; callable, field, and string filters keep the survivors in order.
                 // SoA and unsupported aggregate layouts retain the sequential collect loop.
                 let (form, elem_in) = par_map_form_decision(b, source.ty, stages);
                 if form.strategy == PlanStrategy::RangeMaterialize {
@@ -15838,17 +15724,6 @@ fn lower_where_str_contains_pred(b: &mut Builder, nl: &NeedleLower, elem: Operan
     }
 }
 
-/// Return the function parameter type for the direct range-kernel `par_map` shapes. A
-/// `DynSliceArray` source is the owned header array produced by `chunks`; each range element is a
-/// borrowed `slice<T>` value.
-fn direct_par_map_elem_in(ty: Ty) -> Option<Ty> {
-    match ty {
-        Ty::Array(s, _) | Ty::Slice(s) | Ty::DynArray(s) => Some(align_sema::scalar_to_ty(s)),
-        Ty::DynSliceArray(p) => Some(Ty::Slice(align_sema::prim_to_scalar(p))),
-        _ => None,
-    }
-}
-
 fn par_map_form_decision(
     b: &Builder,
     source: Ty,
@@ -15947,25 +15822,6 @@ fn total_integer_callable(f: &hir::Fn) -> Option<TotalIntegerCallable> {
     })
 }
 
-fn staged_integer_sum(
-    b: &Builder,
-    source: Ty,
-    elem_in: Ty,
-    stages: &[hir::Stage],
-    terminal: &str,
-) -> bool {
-    let total = &b.ctx.total_integer_callables;
-    matches!(elem_in, Ty::Int(_))
-        && total.contains_key(terminal)
-        && stages.iter().all(|stage| match &stage.kind {
-            hir::StageKind::Map { func, .. } | hir::StageKind::Where { func, .. } => {
-                matches!(stage.out_ty, Ty::Int(_)) && total.contains_key(func)
-            }
-            _ => false,
-        })
-        && par_map_form_decision(b, source, stages).0.strategy == PlanStrategy::RangeMaterialize
-}
-
 /// The source owner and capture evaluation order are identical for a materialized map and a
 /// directly consumed sum. Keep the source alive through the synchronous range operation.
 fn lower_range_par_map(
@@ -16051,7 +15907,7 @@ fn lower_range_par_map(
             capture_tys,
             elem_in,
             elem_out: *elem,
-            work_weight: PAR_MAP_DEFAULT_WORK_WEIGHT,
+            work_weight: PAR_MAP_UNKNOWN_WORK,
         }
     } else {
         Rvalue::ParMapParallel {
@@ -16062,7 +15918,7 @@ fn lower_range_par_map(
             capture_tys,
             elem_in,
             elem_out: *elem,
-            work_weight: PAR_MAP_DEFAULT_WORK_WEIGHT,
+            work_weight: PAR_MAP_UNKNOWN_WORK,
         }
     };
     b.push(Stmt::Let(v, value));
@@ -27117,8 +26973,14 @@ mod tests {
             (
                 "fn inv(x: i64) -> i64 = 10/x\nfn f(xs:slice<i64>) -> i64 = xs.where(fn x { x!=0 }).par_map(inv).sum()\n",
                 PlanState::RuntimeSelected,
-                PlanStrategy::RangeMaterialize,
-                PlanReason::SupportedRangeKernel,
+                PlanStrategy::RangeReduce,
+                PlanReason::DirectIntegerSum,
+            ),
+            (
+                "Row { live: bool, value: i64 }\nfn dbl(value: i64) -> i64 = value * 2\nfn f() -> i64 = [Row { live: true, value: 1 }].where(.live).value.par_map(dbl).sum()\n",
+                PlanState::RuntimeSelected,
+                PlanStrategy::RangeReduce,
+                PlanReason::DirectIntegerSum,
             ),
             (
                 "fn dbl(x: i64) -> i64 = x * 2\nfn f() -> i64 = [1, 2].par_map(dbl).sum()\n",

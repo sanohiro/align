@@ -505,10 +505,10 @@ fn plan_explanation(strategy: PlanStrategy, reason: PlanReason) -> &'static str 
             "a unique dead heap source with an identical layout is reused as the result buffer"
         }
         (_, PlanReason::DirectIntegerSum) => {
-            "the runtime chooses caller-only or shared-pool range reduction from the input length, element layouts, conservative work hint, and process-lifetime worker availability"
+            "the runtime chooses caller-only or shared-pool range reduction from the time the first elements take, and process-lifetime worker availability"
         }
         (_, PlanReason::SupportedRangeKernel) => {
-            "the runtime chooses caller-only or shared-pool range materialization from the input length, element layouts, conservative work hint, and process-lifetime worker availability"
+            "the runtime chooses caller-only or shared-pool range materialization from the time the first elements take, and process-lifetime worker availability"
         }
         (_, PlanReason::UnsupportedSourceRepresentation) => {
             "the source representation has no current range-kernel form, so the explicit operation uses the sequential collector"
@@ -976,8 +976,8 @@ mod tests {
             (PlanKind::BufferDonation, PlanState::Rejected, PlanStrategy::FreshOutput, PlanReason::LayoutMismatch, "buffer-donation", "rejected", "fresh-output", "source and result element layouts are not identical"),
             (PlanKind::BufferDonation, PlanState::Unavailable, PlanStrategy::FreshOutput, PlanReason::MeasurementDisabled, "buffer-donation", "unavailable", "fresh-output", "the measurement override disabled an otherwise eligible reuse; this is not the default plan"),
             (PlanKind::BufferDonation, PlanState::Selected, PlanStrategy::ReuseSourceBuffer, PlanReason::EligibleUniqueSource, "buffer-donation", "selected", "reuse-source-buffer", "a unique dead heap source with an identical layout is reused as the result buffer"),
-            (PlanKind::ParMap, PlanState::RuntimeSelected, PlanStrategy::RangeReduce, PlanReason::DirectIntegerSum, "par-map", "runtime-selected", "range-reduce", "the runtime chooses caller-only or shared-pool range reduction from the input length, element layouts, conservative work hint, and process-lifetime worker availability"),
-            (PlanKind::ParMap, PlanState::RuntimeSelected, PlanStrategy::RangeMaterialize, PlanReason::SupportedRangeKernel, "par-map", "runtime-selected", "range-materialize", "the runtime chooses caller-only or shared-pool range materialization from the input length, element layouts, conservative work hint, and process-lifetime worker availability"),
+            (PlanKind::ParMap, PlanState::RuntimeSelected, PlanStrategy::RangeReduce, PlanReason::DirectIntegerSum, "par-map", "runtime-selected", "range-reduce", "the runtime chooses caller-only or shared-pool range reduction from the time the first elements take, and process-lifetime worker availability"),
+            (PlanKind::ParMap, PlanState::RuntimeSelected, PlanStrategy::RangeMaterialize, PlanReason::SupportedRangeKernel, "par-map", "runtime-selected", "range-materialize", "the runtime chooses caller-only or shared-pool range materialization from the time the first elements take, and process-lifetime worker availability"),
             (PlanKind::ParMap, PlanState::Rejected, PlanStrategy::SequentialCollect, PlanReason::UnsupportedSourceRepresentation, "par-map", "rejected", "sequential-collect", "the source representation has no current range-kernel form, so the explicit operation uses the sequential collector"),
             (PlanKind::ParMap, PlanState::Rejected, PlanStrategy::SequentialCollect, PlanReason::UnsupportedStageOrValueShape, "par-map", "rejected", "sequential-collect", "a stage or value shape has no current range-kernel form, so the explicit operation uses the sequential collector"),
         ];

@@ -135,10 +135,8 @@ runtime records have no `RuntimeKey` and instead use the twenty-variant
 The explicit `alloc-count` runtime feature may expose seven
 test/benchmark-only definitions: the allocation/free and finder counters plus
 `align_rt_requested_live_reset`, `align_rt_requested_live_bytes`, and
-`align_rt_requested_live_peak`. `par-map-probe` may expose four more:
-`void @align_rt_test_par_map_force_caller(i32)`,
-`i64 @align_rt_test_par_map_min_chunk()`,
-`i64 @align_rt_test_par_map_min_chunk_for(i64, i64, i64)`, and
+`align_rt_requested_live_peak`. `par-map-probe` may expose two more:
+`void @align_rt_test_par_map_force_caller(i32)` and
 `i64 @align_rt_test_par_map_workers()`. `task-group-probe` and
 `crypto-asymmetric-probe` change internal Rust state only and add no unmangled native export.
 
@@ -770,27 +768,12 @@ from `escapes` gets `captures(none)`. The shape inventory below fixes types only
 can span several effect classes, so the per-symbol records and declaration
 golden, rather than an A-shape, own attributes.
 
-## O0 parallel range-source safety contract (design accepted)
+## Parallel range kernels
 
-O0 changes no symbol, `RuntimeKey`, declaration shape, attribute, count, or
-fingerprint row. It revises only the compiler-private safety interpretation of
-A39 `align_rt_par_map_reduce` and A46 `align_rt_par_map`. For those two rows,
-`in_buf` may name a compiler-certified immutable source whose physical extent
-is not `count * in_stride`; the pointer and every byte the generated kernel can
-derive from it remain valid until the synchronous call joins. `in_stride` is a
-logical scheduling width; O0 supplies the positive 16-byte slice-header width,
-and the runtime validates that `count * in_stride` fits `isize` as a work-span
-bound without dereferencing the source. The generated kernel must bounds-check
-its source-specific derivation, read only immutable source regions assigned by
-the supplied logical range, write only its disjoint output range, and retain
-neither source nor context.
-
-Ordinary A39/A46 callers continue to satisfy the stronger physical
-`count * in_stride` input-array form. A89 `align_rt_par_map_filter` is outside
-O0 and retains that physical-span requirement. The implementation activates
-this contract by updating both Rust `# Safety` clauses and the input-product
-validation name, with direct ABI owners for opaque A39/A46 sources. Until that
-implementation lands, the shipped Rust safety clauses remain authoritative.
+The three `par_map` entries take an `in_buf` which only the generated kernel reads. It names an immutable source, and
+every byte the kernel can derive from it remains valid until the synchronous call joins. The kernel bounds-checks its
+derivation, writes only the results of the elements it is given, and retains neither source nor context. The runtime
+passes both addresses on ([plan 486](486-par-map-by-its-time.md)).
 
 ## core.test child-control extension
 
@@ -1719,14 +1702,14 @@ from the bodies. A merged body also carries no producer string attribute.
 | A36 | `i64 @SYM(ptr, ptr)` | `align_rt_io_reader_read`, `align_rt_io_reader_read_line`, `align_rt_io_copy` |
 | A37 | `i64 @SYM(ptr, ptr, i64)` | `align_rt_io_file_pread`, `align_rt_cli_get_i64`, `align_rt_cli_occurrences`, `align_rt_regex_group_index` |
 | A38 | `i64 @SYM(ptr, ptr, i64, i64)` | `align_rt_io_file_pwrite` |
-| A39 | `i64 @SYM(ptr, ptr, i64, i64, i64, i64, ptr)` | `align_rt_par_map_reduce` |
+| A39 | `i64 @SYM(ptr, ptr, i64, i64, ptr)` | `align_rt_par_map_reduce` |
 | A40 | `i64 @SYM(ptr, ptr, i64, ptr, i64, i64)` | `align_rt_udp_send_to`, `align_rt_group_multi_cols` |
 | A41 | `i64 @SYM(ptr, ptr, i64, ptr, ptr, i64)` | `align_rt_group_sum_i64`, `align_rt_group_min_i64`, `align_rt_group_max_i64`, `align_rt_group_sum_str_cols`, `align_rt_group_min_str_cols`, `align_rt_group_max_str_cols`, `align_rt_group_count_str_cols` |
 | A42 | `ptr @SYM()` | `align_rt_arena_begin`, `align_rt_tg_begin` |
 | A43 | `ptr @SYM(i64)` | `align_rt_alloc` |
 | A44 | `ptr @SYM(ptr, i64)` | `align_rt_str_finder_new`, `align_rt_builder_new`, `align_rt_array_builder_at`, `align_rt_arena_begin_frame` |
 | A45 | `ptr @SYM(ptr, i64, i64)` | `align_rt_arena_alloc`, `align_rt_tg_alloc` |
-| A46 | `ptr @SYM(ptr, ptr, i64, i64, i64, i64, ptr)` | `align_rt_par_map` |
+| A46 | `ptr @SYM(ptr, ptr, i64, i64, i64, ptr)` | `align_rt_par_map` |
 | A47 | `ptr @SYM()` | `align_rt_io_reader_stdin`, `align_rt_http_client_new`, `align_rt_crypto_digest_new` |
 | A48 | `ptr @SYM(i32, i32)` | `align_rt_io_writer_std` |
 | A49 | `ptr @SYM(i64)` | `align_rt_http_response_new` |
@@ -1764,7 +1747,7 @@ from the bodies. A merged body also carries no producer string attribute.
 | A86 | `{ ptr, i64 } @SYM(ptr, i64, ptr, i64)` | `align_rt_crypto_hmac_sha256`, `align_rt_path_join`, `align_rt_str_split` |
 | A87 | `{ ptr, i64 } @SYM(ptr, ptr, i64)` | `align_rt_cli_get_str` |
 | A88 | `{ ptr, i64 } @SYM(ptr, ptr, i64, i64, i64)` | `align_rt_rng_sample` |
-| A89 | `{ ptr, i64 } @SYM(ptr, ptr, i64, i64, i64, i64, ptr, ptr)` | `align_rt_par_map_filter` |
+| A89 | `{ ptr, i64 } @SYM(ptr, ptr, i64, i64, i64, ptr)` | `align_rt_par_map_filter` |
 | A90 | `{ ptr, i64 } @SYM(ptr, ptr, i64, ptr, i64, i32)` | `align_rt_regex_replace` |
 
 Request 11 keyed delta:
@@ -1828,8 +1811,6 @@ Unkeyed native records:
 | finder probe | `i64 @align_rt_str_finder_new_count()` | only with the explicit `align_runtime/alloc-count` feature; no curated declaration attributes |
 | finder probe | `i64 @align_rt_str_finder_free_count()` | only with the explicit `align_runtime/alloc-count` feature; no curated declaration attributes |
 | parallel probe | `void @align_rt_test_par_map_force_caller(i32)` | only with the explicit `align_runtime/par-map-probe` feature; no curated declaration attributes |
-| parallel probe | `i64 @align_rt_test_par_map_min_chunk()` | only with the explicit `align_runtime/par-map-probe` feature; no curated declaration attributes |
-| parallel probe | `i64 @align_rt_test_par_map_min_chunk_for(i64, i64, i64)` | only with the explicit `align_runtime/par-map-probe` feature; no curated declaration attributes |
 | parallel probe | `i64 @align_rt_test_par_map_workers()` | only with the explicit `align_runtime/par-map-probe` feature; no curated declaration attributes |
 
 ## Machine gates

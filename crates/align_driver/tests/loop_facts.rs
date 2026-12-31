@@ -1460,14 +1460,10 @@ fn g2_admitted_loops_compute_the_same_values() {
 
 // ── Composition (§3.4) ──────────────────────────────────────────────────────────────────────────
 
-/// Invariant I8. `annotate_par_map_work` derives a `par_map` work weight from `block.stmts.len()`
+/// Invariant I8. `par_work::annotate` derives a `par_map` work weight from the callables
 /// and runs in `lower_program_unchecked_with_plans`, *before* `loop_facts`. Versioning a kernel
-/// must therefore leave the annotated weight byte-identical — otherwise the `ParMapReduce`
-/// partition, and with it float reduction order, would change as a side effect of a bounds-check
-/// transform. The weight is printed in MIR text, so the pin is exact; §3.7 records that the bucket
-/// boundaries already put every *versionable* body above the top bucket, so this owner pins the
-/// ordering's observable consequence — a versioned kernel whose weight and reduction are unchanged
-/// — rather than a value versioning could otherwise move.
+/// must therefore leave the annotated weight as it is. A body which can be versioned has a loop, so its
+/// weight is the one for work without a known end, with and without a second copy.
 #[test]
 fn g2_par_map_work_weight_is_derived_before_versioning() {
     let src = "\

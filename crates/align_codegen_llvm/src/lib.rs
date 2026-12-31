@@ -5554,10 +5554,6 @@ fn validate_parallel_request(
     let mut stage_input = elem_in;
     for stage in stages {
         if stage.elem_in != stage_input
-            || (reduce
-                && (!matches!(stage.kind, ParMapStageKind::Map | ParMapStageKind::Filter)
-                    || !matches!(stage.elem_in, Ty::Int(_))
-                    || !matches!(stage.elem_out, Ty::Int(_))))
             || stage.captures.len() != stage.capture_tys.len()
             || stage
                 .captures
@@ -5643,7 +5639,7 @@ fn validate_parallel_request(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn parallel_generated_ids(
+fn parallel_generated_id(
     program: &Program,
     declarations: &HashMap<ProgramCall, ProgramDeclaration>,
     function: &Function,
@@ -5655,7 +5651,7 @@ fn parallel_generated_ids(
     elem_out: Ty,
     work_weight: u8,
     reduce: bool,
-) -> Result<Vec<GeneratedId>, CodegenError> {
+) -> Result<GeneratedId, CodegenError> {
     let Some(terminal_declaration) = declarations.get(terminal) else {
         return Err(callable_target_error(terminal).into());
     };
@@ -5751,7 +5747,7 @@ fn parallel_generated_ids(
         work_weight,
     };
     if reduce {
-        return Ok(vec![GeneratedId::Parallel(base)]);
+        return Ok(GeneratedId::Parallel(base));
     }
     let has_filter = stages.iter().any(|stage| {
         matches!(
@@ -5761,14 +5757,8 @@ fn parallel_generated_ids(
                 | ParMapStageKind::FilterField { .. }
         )
     });
-    if !has_filter {
-        return Ok(vec![GeneratedId::Parallel(base)]);
-    }
-    let mut count = base.clone();
-    count.mode = ParallelKernelMode::FilterCount;
-    let mut scatter = base;
-    scatter.mode = ParallelKernelMode::FilterScatter;
-    Ok(vec![GeneratedId::Parallel(count), GeneratedId::Parallel(scatter)])
+    let mode = if has_filter { ParallelKernelMode::Filter } else { base.mode };
+    Ok(GeneratedId::Parallel(ParallelGeneratedId { mode, ..base }))
 }
 
 fn generated_stem(id: &GeneratedId) -> Result<String, CodegenError> {
@@ -5817,30 +5807,6 @@ fn reserve_external_identity(
         )));
     }
     reserved.insert(identity, claimant);
-    Ok(())
-}
-
-fn validate_generated_pairs(generated: &[GeneratedId]) -> Result<(), CodegenError> {
-    let set = generated.iter().cloned().collect::<HashSet<_>>();
-    for id in generated {
-        let GeneratedId::Parallel(parallel) = id else {
-            continue;
-        };
-        let partner_mode = match parallel.mode {
-            ParallelKernelMode::FilterCount => ParallelKernelMode::FilterScatter,
-            ParallelKernelMode::FilterScatter => ParallelKernelMode::FilterCount,
-            ParallelKernelMode::Materialize | ParallelKernelMode::Reduce => continue,
-        };
-        let mut partner = parallel.clone();
-        partner.mode = partner_mode;
-        if !set.contains(&GeneratedId::Parallel(partner)) {
-            let bytes = canonical_metadata(id.to_canonical_bytes())?;
-            return Err(CodegenError::Lowering(format!(
-                "generated count-scatter pair mismatch:{}",
-                lowercase_hex(&bytes)
-            )));
-        }
-    }
     Ok(())
 }
 
@@ -6428,7 +6394,7 @@ fn callable_preflight(
                             *work_weight,
                             reduce,
                         )?;
-                        let ids = parallel_generated_ids(
+                        let id = parallel_generated_id(
                             program,
                             &declarations,
                             function,
@@ -6453,10 +6419,10 @@ fn callable_preflight(
                                     .collect::<HashSet<_>>()
                             });
                             if sums.contains(func) {
-                                chunk_sums.extend(ids.iter().cloned());
+                                chunk_sums.insert(id.clone());
                             }
                         }
-                        generated.extend(ids);
+                        generated.push(id);
                     }
                     Rvalue::StaticData(data) => {
                         validate_static_data_record(
@@ -6530,7 +6496,6 @@ fn callable_preflight(
 
     let mut encountered = HashSet::default();
     generated.retain(|id| encountered.insert(id.clone()));
-    validate_generated_pairs(&generated)?;
     let mut unique = HashMap::<GeneratedId, Box<[u8]>>::default();
     for id in generated {
         let bytes = canonical_metadata(id.to_canonical_bytes())?;
@@ -9546,8 +9511,7 @@ fn mark_private_helper<'c>(f: FunctionValue<'c>) {
 enum ParMapKernelMode {
     Materialize,
     Reduce,
-    FilterCount,
-    FilterScatter,
+    Filter,
 }
 
 /// `private unnamed_addr`: a codegen-emitted constant global (string bytes, JSON field-descriptor
@@ -13325,14 +13289,13 @@ impl<'c, 'a> FnGen<'c, 'a> {
             .ok_or_else(|| self.err(format!("intrinsic {name} returned no value")))
     }
 
-    /// Get (building it once) the `void(context, in_base, out_base, start, end)` range kernel for
+    /// Get (building it once) the `i64(context, in_base, out_base, start, end)` range kernel for
     /// `func`. The kernel owns the counted element loop: typed GEP → load → staged transforms →
     /// direct call → store. The runtime calls it once per claimed range, so the hot element loop
     /// contains no indirect callback. Copy captures are loaded once from the immutable call-scoped
-    /// context. Filter kernels use the same ABI: the count pass stores one survivor count to
-    /// `out_base`, while the scatter pass writes survivors at local offsets from the range's
-    /// prefix-adjusted `out_base`. Field stages extract logical AoS fields through the backend
-    /// layout map.
+    /// context. A reduction returns the zero-extended sum of the range. A filter writes its survivors one
+    /// behind another from `out_base` and returns their number; other kernels write each result at its global
+    /// index and return 0. Field stages extract logical AoS fields through the backend layout map.
     /// Building it temporarily repositions the shared builder, then restores it.
     #[allow(clippy::too_many_arguments)] // The kernel ABI and staged pipeline are separate dimensions.
     fn par_map_range_kernel(
@@ -13349,9 +13312,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
         stages: &[ParMapStage],
     ) -> Result<inkwell::values::PointerValue<'c>, CodegenError> {
         let reduce = mode == ParMapKernelMode::Reduce;
-        let filter = matches!(mode, ParMapKernelMode::FilterCount | ParMapKernelMode::FilterScatter);
-        let filter_count = mode == ParMapKernelMode::FilterCount;
-        let filter_scatter = mode == ParMapKernelMode::FilterScatter;
+        let filter = mode == ParMapKernelMode::Filter;
         let has_filter = stages.iter().any(|stage| matches!(
             stage.kind,
             ParMapStageKind::Filter | ParMapStageKind::FilterStrContains | ParMapStageKind::FilterField { .. }
@@ -13475,9 +13436,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
         let context_struct = self.ctx.struct_type(&context_fields, false);
         let kernel = self.module.add_function(
             name,
-            self.ctx
-                .void_type()
-                .fn_type(&[ptr_t.into(), ptr_t.into(), ptr_t.into(), i64t.into(), i64t.into()], false),
+            i64t.fn_type(&[ptr_t.into(), ptr_t.into(), ptr_t.into(), i64t.into(), i64t.into()], false),
             None,
         );
         mark_nounwind(self.ctx, kernel);
@@ -13562,7 +13521,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
         self.builder.build_unconditional_branch(head).map_err(|e| self.err(e))?;
 
         // Enter while i < end. Advance to end for a certified sum, i+1 otherwise. Filter kernels
-        // also carry a stable survivor/output index for the current range.
+        // also carry the number of survivors, which is the place of the next one.
         self.builder.position_at_end(head);
         let phi = self.builder.build_phi(i64t, "i").map_err(|e| self.err(e))?;
         phi.add_incoming(&[(&start, entry)]);
@@ -13572,14 +13531,6 @@ impl<'c, 'a> FnGen<'c, 'a> {
             let zero = i64t.const_zero();
             survivor.add_incoming(&[(&zero, entry)]);
             Some(survivor)
-        } else {
-            None
-        };
-        let output_index_phi = if filter_scatter {
-            let output_index = self.builder.build_phi(i64t, "out.index").map_err(|e| self.err(e))?;
-            let zero = i64t.const_zero();
-            output_index.add_incoming(&[(&zero, entry)]);
-            Some(output_index)
         } else {
             None
         };
@@ -13807,43 +13758,41 @@ impl<'c, 'a> FnGen<'c, 'a> {
         }
         let survivor_block = self.builder.get_insert_block().expect("par_map survivor predecessor");
         if filter {
-            if filter_scatter {
-                let mut call_args: Vec<BasicMetadataValueEnum<'c>> =
-                    Vec::with_capacity(1 + capture_values.len().saturating_sub(capture_start));
-                let terminal_declaration = self
-                    .callable_preflight
-                    .declarations
-                    .get(func)
-                    .ok_or_else(|| callable_target_error(func))?;
-                self.push_kernel_arguments(
-                    &mut call_args,
-                    &terminal_declaration.signature.params,
-                    current,
-                    &capture_values[capture_start..],
-                )?;
-                let terminal_call = self
-                    .builder
-                    .build_call(target, &call_args, "r")
-                    .map_err(|e| self.err(e))?;
-                add_scalar_call_facts(
-                    self.ctx,
-                    terminal_call,
-                    &terminal_declaration.signature.params,
-                    &terminal_declaration.signature.modes,
-                    terminal_declaration.signature.ret,
-                    terminal_declaration.signature.cleanup,
-                    0,
-                )?;
-                let r = terminal_call
-                    .try_as_basic_value()
-                    .basic()
-                    .ok_or_else(|| self.err("par_map function must return a value"))?;
-                let out_index = output_index_phi.expect("filter scatter output index").as_basic_value().into_int_value();
-                let out_p = unsafe {
-                    self.builder.build_in_bounds_gep(element_storage_type(self.ctx, out_ty), out_base, &[out_index], "out.elem").map_err(|e| self.err(e))?
-                };
-                self.builder.build_store(out_p, self.stored_element(r)?).map_err(|e| self.err(e))?;
-            }
+            let mut call_args: Vec<BasicMetadataValueEnum<'c>> =
+                Vec::with_capacity(1 + capture_values.len().saturating_sub(capture_start));
+            let terminal_declaration = self
+                .callable_preflight
+                .declarations
+                .get(func)
+                .ok_or_else(|| callable_target_error(func))?;
+            self.push_kernel_arguments(
+                &mut call_args,
+                &terminal_declaration.signature.params,
+                current,
+                &capture_values[capture_start..],
+            )?;
+            let terminal_call = self
+                .builder
+                .build_call(target, &call_args, "r")
+                .map_err(|e| self.err(e))?;
+            add_scalar_call_facts(
+                self.ctx,
+                terminal_call,
+                &terminal_declaration.signature.params,
+                &terminal_declaration.signature.modes,
+                terminal_declaration.signature.ret,
+                terminal_declaration.signature.cleanup,
+                0,
+            )?;
+            let r = terminal_call
+                .try_as_basic_value()
+                .basic()
+                .ok_or_else(|| self.err("par_map function must return a value"))?;
+            let out_index = survivor_phi.expect("filter survivor count").as_basic_value().into_int_value();
+            let out_p = unsafe {
+                self.builder.build_in_bounds_gep(element_storage_type(self.ctx, out_ty), out_base, &[out_index], "out.elem").map_err(|e| self.err(e))?
+            };
+            self.builder.build_store(out_p, self.stored_element(r)?).map_err(|e| self.err(e))?;
             self.builder
                 .build_unconditional_branch(cont.expect("filter continuation block"))
                 .map_err(|e| self.err(e))?;
@@ -13865,13 +13814,6 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 .build_int_add(survivor_phi.expect("filter survivor count").as_basic_value().into_int_value(), accepted_i64, "survivors.next")
                 .map_err(|e| self.err(e))?;
             survivor_phi.expect("filter survivor count").add_incoming(&[(&survivor_next, cont.expect("filter continuation block"))]);
-            if let Some(output_index_phi) = &output_index_phi {
-                let output_next = self
-                    .builder
-                    .build_int_add(output_index_phi.as_basic_value().into_int_value(), accepted_i64, "out.next")
-                    .map_err(|e| self.err(e))?;
-                output_index_phi.add_incoming(&[(&output_next, cont.expect("filter continuation block"))]);
-            }
             let next = self.builder.build_int_add(i, i64t.const_int(1, false), "next").map_err(|e| self.err(e))?;
             phi.add_incoming(&[(&next, cont.expect("filter continuation block"))]);
             self.builder.build_unconditional_branch(head).map_err(|e| self.err(e))?;
@@ -13945,17 +13887,12 @@ impl<'c, 'a> FnGen<'c, 'a> {
         }
 
         self.builder.position_at_end(done);
-        if let Some(acc_phi) = &acc_phi {
-            self.builder
-                .build_store(out_base, acc_phi.as_basic_value())
-                .map_err(|e| self.err(e))?;
-        }
-        if filter_count {
-            self.builder
-                .build_store(out_base, survivor_phi.expect("filter count survivor count").as_basic_value())
-                .map_err(|e| self.err(e))?;
-        }
-        self.builder.build_return(None).map_err(|e| self.err(e))?;
+        let result = match (&acc_phi, &survivor_phi) {
+            (Some(acc), _) => self.builder.build_int_z_extend(acc.as_basic_value().into_int_value(), i64t, "sum").map_err(|e| self.err(e))?,
+            (_, Some(survivors)) => survivors.as_basic_value().into_int_value(),
+            _ => i64t.const_zero(),
+        };
+        self.builder.build_return(Some(&result)).map_err(|e| self.err(e))?;
         match saved {
             Some(s) => self.builder.position_at_end(s),
             // No prior block: clear the position so later codegen doesn't append into the kernel.
@@ -16929,7 +16866,6 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 let in_ty = self.llvm_type(*elem_in);
                 let out_ty = self.llvm_type(*elem_out);
                 let i64t = self.ctx.i64_type();
-                let in_stride = i64t.const_int(self.element_allocation_size(in_ty), false);
                 let out_stride = i64t.const_int(self.element_allocation_size(out_ty), false);
                 let work_weight_value = i64t.const_int(u64::from(*work_weight), false);
                 let context = if all_capture_tys.is_empty() && virtual_width.is_none() {
@@ -16970,7 +16906,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     .iter()
                     .any(|stage| matches!(stage.kind, ParMapStageKind::Filter | ParMapStageKind::FilterStrContains | ParMapStageKind::FilterField { .. }));
                 let sty = slice_struct_type(self.ctx);
-                let generated_ids = parallel_generated_ids(
+                let kernel_id = parallel_generated_id(
                     self.program,
                     &self.callable_preflight.declarations,
                     self.f,
@@ -16988,11 +16924,8 @@ impl<'c, 'a> FnGen<'c, 'a> {
                         BasicTypeEnum::IntType(ty) => ty,
                         _ => return Err(self.err("par_map reduction result must be an integer")),
                     };
-                    let reduce_id = generated_ids
-                        .first()
-                        .ok_or_else(|| self.err("parallel reduce identity was not collected"))?;
                     let kernel = self.par_map_range_kernel(
-                        reduce_id,
+                        &kernel_id,
                         func,
                         src,
                         in_ty,
@@ -17003,12 +16936,12 @@ impl<'c, 'a> FnGen<'c, 'a> {
                         ParMapKernelMode::Reduce,
                         stages,
                     )?;
-                    // A39 returns the wrapping sum bits in i64. Restore the source width.
+                    // The wrapping sum bits come in an i64. Restore the source width.
                     let raw = self
                         .builder
                         .build_call(
                             self.runtime(RuntimeKey::ParMapReduce),
-                            &[context.into(), in_ptr.into(), count.into(), in_stride.into(), out_stride.into(), work_weight_value.into(), kernel.into()],
+                            &[context.into(), in_ptr.into(), count.into(), work_weight_value.into(), kernel.into()],
                             "parsum",
                         )
                         .map_err(|e| self.err(e))?
@@ -17027,28 +16960,8 @@ impl<'c, 'a> FnGen<'c, 'a> {
                             .into()
                     }
                 } else if has_filter {
-                    let count_id = generated_ids
-                        .iter()
-                        .find(|id| {
-                            matches!(
-                                id,
-                                GeneratedId::Parallel(parallel)
-                                    if parallel.mode == ParallelKernelMode::FilterCount
-                            )
-                        })
-                        .ok_or_else(|| self.err("parallel count identity was not collected"))?;
-                    let scatter_id = generated_ids
-                        .iter()
-                        .find(|id| {
-                            matches!(
-                                id,
-                                GeneratedId::Parallel(parallel)
-                                    if parallel.mode == ParallelKernelMode::FilterScatter
-                            )
-                        })
-                        .ok_or_else(|| self.err("parallel scatter identity was not collected"))?;
-                    let count_kernel = self.par_map_range_kernel(
-                        count_id,
+                    let kernel = self.par_map_range_kernel(
+                        &kernel_id,
                         func,
                         src,
                         in_ty,
@@ -17056,36 +16969,14 @@ impl<'c, 'a> FnGen<'c, 'a> {
                         *elem_in,
                         *elem_out,
                         &all_capture_tys,
-                        ParMapKernelMode::FilterCount,
+                        ParMapKernelMode::Filter,
                         stages,
                     )?;
-                    let scatter_kernel = self.par_map_range_kernel(
-                        scatter_id,
-                        func,
-                        src,
-                        in_ty,
-                        out_ty,
-                        *elem_in,
-                        *elem_out,
-                        &all_capture_tys,
-                        ParMapKernelMode::FilterScatter,
-                        stages,
-                    )?;
-                    // The runtime counts each stable range, computes prefix offsets, then reruns
-                    // the Pure chain to scatter survivors in source order into the exact buffer.
+                    // Each range compacts its survivors; the runtime puts the ranges together in source order.
                     self.builder
                         .build_call(
                             self.runtime(RuntimeKey::ParMapFilter),
-                            &[
-                                context.into(),
-                                in_ptr.into(),
-                                count.into(),
-                                in_stride.into(),
-                                out_stride.into(),
-                                work_weight_value.into(),
-                                count_kernel.into(),
-                                scatter_kernel.into(),
-                            ],
+                            &[context.into(), in_ptr.into(), count.into(), out_stride.into(), work_weight_value.into(), kernel.into()],
                             "pfilter",
                         )
                         .map_err(|e| self.err(e))?
@@ -17093,11 +16984,8 @@ impl<'c, 'a> FnGen<'c, 'a> {
                         .basic()
                         .expect("align_rt_par_map_filter returns a slice")
                 } else {
-                    let materialize_id = generated_ids
-                        .first()
-                        .ok_or_else(|| self.err("parallel materialize identity was not collected"))?;
                     let kernel = self.par_map_range_kernel(
-                        materialize_id,
+                        &kernel_id,
                         func,
                         src,
                         in_ty,
@@ -17114,7 +17002,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                         .builder
                         .build_call(
                             self.runtime(RuntimeKey::ParMap),
-                            &[context.into(), in_ptr.into(), count.into(), in_stride.into(), out_stride.into(), work_weight_value.into(), kernel.into()],
+                            &[context.into(), in_ptr.into(), count.into(), out_stride.into(), work_weight_value.into(), kernel.into()],
                             "obuf",
                         )
                         .map_err(|e| self.err(e))?
@@ -31582,8 +31470,6 @@ fn main() -> i32 = 0
             "align_rt_str_finder_new_count",
             "align_rt_str_finder_free_count",
             "align_rt_test_par_map_force_caller",
-            "align_rt_test_par_map_min_chunk",
-            "align_rt_test_par_map_min_chunk_for",
             "align_rt_test_par_map_workers",
         ];
         let extern_ir = ir(
@@ -31595,8 +31481,6 @@ fn main() -> i32 = 0
              extern \"C\" fn align_rt_str_finder_new_count() -> i64\n\
              extern \"C\" fn align_rt_str_finder_free_count() -> i64\n\
              extern \"C\" fn align_rt_test_par_map_force_caller(force: i32)\n\
-             extern \"C\" fn align_rt_test_par_map_min_chunk() -> i64\n\
-             extern \"C\" fn align_rt_test_par_map_min_chunk_for(len: i64, workers: i64, grain: i64) -> i64\n\
              extern \"C\" fn align_rt_test_par_map_workers() -> i64\n\
              fn main() -> i32 = 0\n",
         );
@@ -31619,8 +31503,6 @@ fn main() -> i32 = 0
              fn align_rt_str_finder_new_count() -> i64 = 0\n\
              fn align_rt_str_finder_free_count() -> i64 = 0\n\
              fn align_rt_test_par_map_force_caller(force: i32) { }\n\
-             fn align_rt_test_par_map_min_chunk() -> i64 = 0\n\
-             fn align_rt_test_par_map_min_chunk_for(len: i64, workers: i64, grain: i64) -> i64 = len + workers + grain\n\
              fn align_rt_test_par_map_workers() -> i64 = 0\n\
              fn main() -> i32 = 0\n",
         );
@@ -40870,7 +40752,7 @@ fn main() -> i32 = 0
                      return a + b\n}\n";
         let p = mir(src);
         let text = emit_llvm_ir(&p, &BuildTarget::Baseline, Profile::Release, false, &[], None)?;
-        assert_eq!(text.matches("define private void @\"align_gen$par$1$").count(), 1);
+        assert_eq!(text.matches("define private i64 @\"align_gen$par$1$").count(), 1);
         let (before, _) = text.split_once("%chunks.ptr = getelementptr i8")
             .unwrap_or_else(|| panic!("missing range pointer: {text}"));
         assert_eq!(before.matches("br i1 %chunks.byte.invalid").count(), 2);
@@ -45021,28 +44903,15 @@ fn main() -> i32 = 0
         );
         let declarations = callable_declarations(&filtered_program).unwrap();
         let preflight = callable_preflight(&filtered_program, &[], declarations, ModuleScope::Whole).unwrap();
-        let mut filter_ids = preflight
+        let modes: Vec<_> = preflight
             .generated_names
             .keys()
-            .filter(|id| {
-                matches!(id, GeneratedId::Parallel(parallel)
-                    if matches!(parallel.mode, ParallelKernelMode::FilterCount | ParallelKernelMode::FilterScatter))
+            .filter_map(|id| match id {
+                GeneratedId::Parallel(parallel) => Some(parallel.mode),
+                _ => None,
             })
-            .cloned()
-            .collect::<Vec<_>>();
-        filter_ids.sort();
-        assert_eq!(filter_ids.len(), 2, "filter collection must retain one count/scatter pair");
-        let missing_partner = vec![filter_ids[0].clone()];
-        let missing_bytes = missing_partner[0].to_canonical_bytes().unwrap();
-        let error = validate_generated_pairs(&missing_partner)
-            .expect_err("one retained filter identity cannot omit its partner");
-        assert_lowering(
-            error,
-            &format!(
-                "generated count-scatter pair mismatch:{}",
-                lowercase_hex(&missing_bytes)
-            ),
-        );
+            .collect();
+        assert_eq!(modes, [ParallelKernelMode::Filter], "one kernel filters and maps");
 
         let stem = "align_gen$probe";
         let maximum = format!("{stem}${}", u64::MAX);
