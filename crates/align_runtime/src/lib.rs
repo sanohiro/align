@@ -17230,8 +17230,9 @@ fn ascii_space_before(bytes: &[u8]) -> usize {
         // The first byte is the low byte on every host.
         let diff = u64::from_le_bytes(*head) ^ u64::from_le_bytes([b' '; 8]);
         if diff != 0 {
-            at += (diff.trailing_zeros() / 8) as usize;
-            if !bytes[at].is_ascii_whitespace() {
+            let spaces = (diff.trailing_zeros() / 8) as usize;
+            at += spaces;
+            if !head[spaces].is_ascii_whitespace() {
                 return at;
             }
             break;

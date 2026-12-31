@@ -28,6 +28,7 @@ which `default<O2>` does not run, and instruction combining moves only what a si
 | --- | --- | --- |
 | The result is stored in an immutable `str` which is no parameter | Its `let` is the only write | Stays |
 | Only loads name the binding, and only the store reads the trim | No address of it leaves | Stays |
+| A load exists which can be reached | A trim which nobody reads would fit any arm. That of a failed bounds check must hold the failure alone, and codegen refuses anything else there | Stays |
 | The block ends with a branch, and one arm leads to every load. An arm has one predecessor | Each load sees the trim of the same turn of a loop | Stays |
 | `a && b` stores `false` and meets the other way in a block which only branches on it: that way goes on to the other arm | Lowering of `&&` and <code>&#124;&#124;</code> | Counted as reaching both arms |
 | Between the trim and the end of the block only the listed values are made, and only whole scalars and views are stored | The bytes of the text do not change and are not released | Stays |
@@ -61,6 +62,7 @@ part, and every call would grow.
 | Rule | Owner |
 | --- | --- |
 | Every byte at every depth from 0 to 26, with what may follow | `trims_find_the_first_byte_behind_every_depth_of_whitespace` in the runtime |
-| Where a trim goes and where it stays | `a_trim_waits_for_the_only_arm_that_reads_it` in `align_mir` |
-| Writes, releases, a second store and an address keep it | `a_trim_passes_no_write_to_memory`. It fails without the condition on writes, and without the one on addresses |
+| Where a trim goes and where it stays, also when nobody reads it | `a_trim_waits_for_the_only_arm_that_reads_it` in `align_mir` |
+| Writes, releases, a second store and an address keep it | `a_trim_passes_no_write_to_memory`. It fails without the condition on writes, and without the one on addresses. It also holds the rule of one predecessor |
+| Bounds checks around a trim | `str_trim_around_bounds_checks` in `m5`, with and without the pass (a `mut` binding) |
 | Results | `m5`, and the output of `--index` |

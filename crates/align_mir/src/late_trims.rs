@@ -5,7 +5,7 @@
 //! the beginning of the arm, and on through the next branches, while three things hold:
 //!
 //! - The binding is an immutable `str`, so its `let` is its only write, and everything else which
-//!   names it is a load in a block that only the arm leads to.
+//!   names it is a load in a block that only the arm leads to. There is one that can be reached.
 //! - The arm has no other predecessor, so it runs right after the block, with the same receiver.
 //! - What the trim passes over writes no memory but whole local values, so the text and its bytes
 //!   are the same. A trim itself writes nothing and cannot fail.
@@ -23,18 +23,20 @@ pub(super) fn place(f: &mut Function, immutable: impl Fn(Slot) -> bool) {
         })
         .filter(|&(_, slot)| immutable(slot))
         .collect();
-    // The last first, so that a trim does not stop at one which leaves the block too.
-    for (value, slot) in trims.into_iter().rev() {
-        let Some(readers) = readers(f, value, slot) else { continue };
+    for (value, slot) in trims {
+        // One that nobody reads has no arm of its own. Any arm would do, and that of a failed check
+        // must hold nothing else.
+        let Some(readers) = readers(f, value, slot).filter(|readers| reaches(f, None, readers)) else { continue };
         let is_trim = |stmt: &Stmt| matches!(stmt, Stmt::Let(defined, _) if *defined == value);
         let Some(mut place) = f.blocks.iter().find_map(|block| Some((block.id, block.stmts.iter().position(is_trim)?))) else { continue };
         while let Some(arm) = arm(f, place, &readers) {
             let (from, at) = (&mut f.blocks[place.0 as usize], place.1);
             let located = from.stmt_lines.len() == from.stmts.len();
             let stmts: Vec<_> = from.stmts.drain(at..at + 2).collect();
-            let lines: Vec<_> = if located { from.stmt_lines.drain(at..at + 2).collect() } else { vec![(0, 0); 2] };
+            let lines: Vec<_> = if located { from.stmt_lines.drain(at..at + 2).collect() } else { Vec::new() };
             let to = &mut f.blocks[arm as usize];
-            if to.stmt_lines.len() == to.stmts.len() {
+            // A build without lines has none anywhere, and a block may have fewer than statements.
+            if located && to.stmt_lines.len() == to.stmts.len() {
                 to.stmt_lines.splice(0..0, lines);
             }
             to.stmts.splice(0..0, stmts);
@@ -81,14 +83,16 @@ fn arm(f: &Function, (block, at): (BlockId, usize), readers: &[BlockId]) -> Opti
     };
     arms.into_iter().flatten().find(|&arm| {
         let entries = f.blocks.iter().flat_map(|block| byte_ranges::successors(&block.term)).filter(|&to| to == arm).count();
-        arm != f.entry && entries == 1 && !reaches(f, arm, readers)
+        arm != f.entry && entries == 1 && !reaches(f, Some(arm), readers)
     })
 }
 
-/// Whether the entry reaches one of `targets` on a way around `avoided`.
-fn reaches(f: &Function, avoided: BlockId, targets: &[BlockId]) -> bool {
+/// Whether the entry reaches one of `targets`, on a way around `avoided` if there is one.
+fn reaches(f: &Function, avoided: Option<BlockId>, targets: &[BlockId]) -> bool {
     let mut seen = vec![false; f.blocks.len()];
-    seen[avoided as usize] = true;
+    if let Some(avoided) = avoided {
+        seen[avoided as usize] = true;
+    }
     let mut pending = vec![f.entry];
     while let Some(block) = pending.pop() {
         if std::mem::replace(&mut seen[block as usize], true) {

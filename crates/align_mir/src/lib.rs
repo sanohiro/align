@@ -26525,12 +26525,16 @@ mod tests {
             ("mut k := 0\n  if n > 0 { k = 1 }\n  return t.len() + k", true),
             ("k := t.len()\n  if n > 0 { return k + t.len() }\n  return 0", true),
             ("k := other(s)\n  if k > 0 { return t.len() }\n  return 0", true),
+            ("if n > 0 { return n }\n  return 0", true),
+            ("if n > 0 { return n }\n  return 0\n  return t.len()", true),
         ] {
             let source = |binding: &str| {
                 format!("fn other(s: str) -> i64 = s.len()\nfn run(s: str, n: i64) -> i64 {{\n  {binding} := s.trim()\n  {body}\n}}\nfn main() -> i32 = 0\n")
             };
             let run = |source: String| lower(&source).fns.into_iter().find(|function| function.name.as_str() == "run");
-            assert_eq!(run(source("t")).as_ref().map(trims_at_once), Some(at_once), "{body}");
+            let function = run(source("t"));
+            assert_eq!(function.as_ref().map(trims_at_once), Some(at_once), "{body}");
+            assert!(function.iter().flat_map(|function| &function.blocks).all(|block| block.stmt_lines.is_empty()), "{body}");
             assert_eq!(run(source("mut t")).as_ref().map(trims_at_once), Some(true), "mut: {body}");
         }
     }
@@ -26557,13 +26561,22 @@ mod tests {
             ("a second write", Some(Stmt::Store(slot, number())), true),
             ("its address", Some(Stmt::Let(0, Rvalue::Use(named))), true),
         ] {
+            let original = &function;
             let mut function = function.clone();
             function.slots.push(Ty::Array(Scalar::Int(align_sema::IntTy { bits: 8, signed: false }), 4));
-            function.blocks[entry].stmts.extend(between);
+            function.blocks[entry].stmts.extend(between.clone());
             let lines = function.blocks[entry].stmts.len();
             function.blocks[entry].stmt_lines = (0..lines).map(|line| (line as u32, 1)).collect();
             late_trims::place(&mut function, |_| true);
             assert_eq!(trims_at_once(&function), at_once, "{case}");
+            // Another way into the arm which holds the text already keeps the trim before the branch.
+            if let (None, Term::Branch(_, yes, _)) = (&between, function.blocks[entry].term.clone()) {
+                let mut joined = original.clone();
+                let id = joined.blocks.len() as BlockId;
+                joined.blocks.push(Block { id, stmts: Vec::new(), stmt_lines: Vec::new(), term: Term::Goto(yes) });
+                late_trims::place(&mut joined, |_| true);
+                assert!(trims_at_once(&joined), "a second way in");
+            }
             assert!(at_once || function.blocks[entry].stmt_lines.len() == lines - 2, "{case}");
         }
     }
