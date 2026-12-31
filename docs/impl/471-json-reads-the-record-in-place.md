@@ -47,3 +47,12 @@ Not measured: x86-64 and Linux.
 ## Left
 
 A union and an optional record of `json.encode` are still stored into a slot of their own. No real program has a large one.
+
+## Review
+
+An independent reader compared the output of about 220 programs, 202 of them generated, with the compiler before, 71 under
+a checking `malloc`. None differed. One finding:
+
+| Finding | Fix |
+| --- | --- |
+| No test owned the check which refuses the copy of a record in the MIR, and none looked at a record which is a parameter | `producer_json_borrowed_root_requires_initialized_exact_place` has both. It fails without the check |

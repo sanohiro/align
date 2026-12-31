@@ -15378,7 +15378,11 @@ fn main() {}
     #[test]
     fn producer_json_borrowed_root_requires_initialized_exact_place() -> Result<(), &'static str> {
         for array in [false, true] {
-        for field in [false, true] {
+        for (field, direct) in [(false, false), (true, false), (false, true)] {
+        // The header of an array is passed as a value.
+        if array && direct {
+            continue;
+        }
         let source = r#"import core.json
 Record { text: string }
 Carrier { record: Option<Record> }
@@ -15388,7 +15392,9 @@ fn encode(borrow input: Carrier) -> Result<string, Error> {
 fn main() {}
 "#;
         let source = if array { source.replace("Option<Record>", "Option<array<Record>>") } else { source.to_owned() };
-        let source = if field {
+        let source = if direct {
+            "import core.json\nRecord { text: string }\nfn encode(borrow input: Record) -> Result<string, Error> = json.encode(input)\nfn main() {}\n".to_owned()
+        } else if field {
             let ty = if array { "array<Record>" } else { "Record" };
             source.replace(&format!("Option<{ty}>"), "Option<Selected>")
                 .replace("Carrier { record:", &format!("Selected {{ selected:{ty} }}\nCarrier {{ record:"))
@@ -15402,7 +15408,7 @@ fn main() {}
         let program = crate::lower_program(&hir);
         assert!(!program.fns.is_empty());
         validate_mir_producers(&program).map_err(|_| "valid projected JSON input")?;
-        for mutation in 0..3 {
+        for mutation in 0..3 + usize::from(direct) {
             let mut malformed = program.clone();
             let function = malformed.fns.iter_mut().find(|f| f.name.as_str() == "encode")
                 .ok_or("encode function")?;
@@ -15411,22 +15417,33 @@ fn main() {}
             function.slots.push(root_ty);
             function.slot_align.push(None);
             let mut changed = false;
+            let copy = function.value_tys.len() as crate::ValueId;
             for block in &mut function.blocks {
-                for statement in &mut block.stmts {
+                let mut loaded = None;
+                for (index, statement) in block.stmts.iter_mut().enumerate() {
                     if let Stmt::Let(_, Rvalue::JsonEncode { pieces, .. }) = statement {
                         for piece in pieces {
-                            if let crate::TemplatePiece::OwnedJsonRecords {
-                                value: Operand::BorrowedPlace(place), ..
-                            } = piece {
+                            if let crate::TemplatePiece::OwnedJsonRecords { value, .. } = piece
+                                && let Operand::BorrowedPlace(place) = value
+                            {
                                 match mutation {
                                     0 => place.slot = empty_slot,
                                     1 => place.ty = Ty::Bool,
-                                    _ => place.path.push(align_sema::hir::BorrowedPathSegment::StructField(u32::MAX)),
+                                    2 => place.path.push(align_sema::hir::BorrowedPathSegment::StructField(u32::MAX)),
+                                    // The record itself, copied out of its place.
+                                    _ => {
+                                        loaded = Some((index, place.clone()));
+                                        *value = Operand::Value(copy);
+                                    }
                                 }
                                 changed = true;
                             }
                         }
                     }
+                }
+                if let Some((index, place)) = loaded {
+                    function.value_tys.push(place.ty);
+                    block.stmts.insert(index, Stmt::Let(copy, Rvalue::Load(place.slot)));
                 }
             }
             assert!(changed, "owner must mutate the actual JSON projection");
