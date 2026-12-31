@@ -5851,8 +5851,7 @@ pub fn codegen_units_parallel(
 /// codegen MISS is rehydrated and verified, serially on this thread, so the parallel phase still
 /// receives a plain slice of already-lowered MIR.
 ///
-/// Serial by design: sema is not audited for concurrent use, and on the common all-hit build there
-/// is nothing to materialize at all. `-j 1` byte-identity, DAG ordering, immediate CAS publish, PGO
+/// Serial: on the common all-hit build there is nothing to materialize at all. `-j 1` byte-identity, DAG ordering, immediate CAS publish, PGO
 /// staging, and the lowest-index error rule are inherited unchanged.
 #[allow(clippy::too_many_arguments)]
 pub fn codegen_package_parallel(
@@ -6133,6 +6132,8 @@ fn pipeline_worker(queue: std::sync::Arc<PipelineQueue>, config: &PipelineEmitCo
         let _claim = PipelineClaimGuard { queue: std::sync::Arc::clone(&queue) };
         let _slot = config.slots.for_object();
         #[cfg(test)]
+        let _work = config.slots.at_work();
+        #[cfg(test)]
         if task.panic_before_emit {
             panic!("injected pipeline worker panic");
         }
@@ -6158,8 +6159,8 @@ fn pipeline_worker(queue: std::sync::Arc<PipelineQueue>, config: &PipelineEmitCo
     }
 }
 
-/// Build one ordinary non-ThinLTO package while ready-unit codegen overlaps the remaining serial
-/// frontend work. The CLI owns the one stale-entry retry so each attempt's diagnostics stay paired
+/// Build one ordinary non-ThinLTO package while ready-unit codegen overlaps the remaining
+/// frontend work, whose checks overlap one another (plan 461). The CLI owns the one stale-entry retry so each attempt's diagnostics stay paired
 /// with the exact `SourceMap` that allocated their file ids.
 #[allow(clippy::too_many_arguments)]
 pub fn build_package_pipelined(
@@ -10394,8 +10395,10 @@ mod front_end_tests {
         // not at all where an error is before it.
         let mut files = Some(names(&one_map))
             .filter(|files| !one.diags.has_errors() && files.iter().all(|(name, _)| !name.ends_with(".sql")));
-        for jobs in [2, 3, 8, 8, 8] {
-            let (map, many, ready) = walk(entry, Some(&front_end::Slots::new(jobs)));
+        for (jobs, no_threads) in [(2, false), (3, false), (8, false), (8, false), (8, true)] {
+            let mut slots = front_end::Slots::new(jobs);
+            slots.no_threads = no_threads;
+            let (map, many, ready) = walk(entry, Some(&slots));
             assert_eq!(format_diagnostics(&one_map, &one.diags), format_diagnostics(&map, &many.diags));
             assert_eq!(one_ready, ready);
             assert_eq!(one.dep_interface_hashes, many.dep_interface_hashes);
@@ -10472,6 +10475,33 @@ mod front_end_tests {
         project.write("a1", "import c0\npub N1 { n: i64 }\npub fn f(x: N1) -> i64 = x.n + c0.f(1)\n");
         let cycle = walks_agree(&project.entry());
         assert!(cycle.contains("cycl"), "{cycle}");
+    }
+
+    #[test]
+    fn checks_and_objects_share_the_jobs() {
+        if !backend_available() {
+            return;
+        }
+        let _no_memo = NoMemo::new();
+        let project = Project::new("jobs");
+        let source = std::fs::read_to_string(project.entry()).expect("entry");
+        for jobs in [2, 4] {
+            let build = build_package_pipelined(
+                &mut SourceMap::new(),
+                project.entry().to_str().expect("utf-8 entry"),
+                &source,
+                CacheContext::Disabled,
+                UnitReuse::Forbidden,
+                &BuildTarget::Baseline,
+                Profile::Dev,
+                false,
+                jobs,
+                &PgoMode::Off,
+            );
+            assert!(matches!(build, PipelinedPackageBuild::Complete(_)));
+            let most = front_end::MOST_AT_WORK.get();
+            assert!((2..=jobs).contains(&most), "{most} threads at work with -j {jobs}");
+        }
     }
 
     #[test]

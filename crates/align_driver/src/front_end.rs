@@ -21,6 +21,10 @@ pub(super) struct Slots {
     freed: Condvar,
     #[cfg(test)]
     pub panics_in: Option<&'static str>,
+    #[cfg(test)]
+    pub no_threads: bool,
+    #[cfg(test)]
+    at_work: Mutex<(usize, usize)>,
 }
 
 struct SlotState {
@@ -40,6 +44,10 @@ impl Slots {
             freed: Condvar::new(),
             #[cfg(test)]
             panics_in: None,
+            #[cfg(test)]
+            no_threads: false,
+            #[cfg(test)]
+            at_work: Mutex::new((0, 0)),
         }
     }
 
@@ -49,6 +57,10 @@ impl Slots {
         state = self.freed.wait_while(state, |state| state.free == 0).unwrap_or_else(PoisonError::into_inner);
         state.checks_waiting -= 1;
         state.free -= 1;
+        if state.checks_waiting == 0 && state.free > 0 {
+            // An object which woke before this, when that slot was freed, went back to sleep.
+            self.freed.notify_all();
+        }
         Slot(self)
     }
 
@@ -60,6 +72,40 @@ impl Slots {
             .unwrap_or_else(PoisonError::into_inner);
         state.free -= 1;
         Slot(self)
+    }
+}
+
+/// Counts the threads at work, whether or not they have a slot.
+#[cfg(test)]
+pub(super) struct AtWork<'a>(&'a Slots);
+
+#[cfg(test)]
+impl Slots {
+    pub fn at_work(&self) -> AtWork<'_> {
+        let mut at_work = self.at_work.lock().unwrap();
+        at_work.0 += 1;
+        at_work.1 = at_work.1.max(at_work.0);
+        AtWork(self)
+    }
+}
+
+#[cfg(test)]
+impl Drop for AtWork<'_> {
+    fn drop(&mut self) {
+        self.0.at_work.lock().unwrap_or_else(PoisonError::into_inner).0 -= 1;
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// The most threads at work in the last build of this thread.
+    pub(super) static MOST_AT_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+impl Drop for Slots {
+    fn drop(&mut self) {
+        MOST_AT_WORK.set(self.at_work.lock().unwrap_or_else(PoisonError::into_inner).1);
     }
 }
 
@@ -159,6 +205,8 @@ pub(super) fn spawn_check<'scope>(
         let _slot = slots.for_check();
         let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             #[cfg(test)]
+            let _work = slots.at_work();
+            #[cfg(test)]
             if slots.panics_in == Some(unit.path.as_str()) {
                 panic!("a check of `{}` for a test", unit.path);
             }
@@ -167,8 +215,12 @@ pub(super) fn spawn_check<'scope>(
         // The receiver is gone only when the walk ends by another panic.
         let _ = sender.send((index, checked));
     };
+    #[cfg(test)]
+    let check = (!slots.no_threads).then_some(check);
+    #[cfg(not(test))]
+    let check = Some(check);
     let thread = std::thread::Builder::new().name(format!("align-check-{index}")).stack_size(STACK);
-    if thread.spawn_scoped(scope, check).is_err() {
+    if check.and_then(|check| thread.spawn_scoped(scope, check).ok()).is_none() {
         let _ = results.send((index, Ok(check_unit(unit, &input, None))));
     }
 }
@@ -259,6 +311,31 @@ mod tests {
             });
             assert_eq!(*order.lock().unwrap(), ["check", "object"]);
             assert_eq!(slots.state.lock().unwrap().free, 1);
+        }
+    }
+
+    #[test]
+    fn an_object_takes_the_slot_beside_a_check() {
+        for _ in 0..50 {
+            let slots = Slots::new(2);
+            let (started, object) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                let both = (slots.for_object(), slots.for_object());
+                let slots = &slots;
+                scope.spawn(move || {
+                    let _slot = slots.for_object();
+                    started.send(()).unwrap();
+                });
+                let check = scope.spawn(move || {
+                    let _slot = slots.for_check();
+                    object.recv_timeout(std::time::Duration::from_secs(5))
+                });
+                while slots.state.lock().unwrap().checks_waiting == 0 {
+                    std::thread::yield_now();
+                }
+                drop(both);
+                assert!(check.join().unwrap().is_ok(), "the object waits for the end of the check");
+            });
         }
     }
 }

@@ -3588,7 +3588,8 @@ source of truth).**
   256-bit digest (one-type swap behind `Hash128` + a cache schema-ver bump). Digest-verify does
   NOT protect against key collision (a collision is a "valid" entry) — width is the protection;
   that is why the trigger is firm.
-- **Parallel compilation:** sema stays serial (bottom-up DAG order, mutates shared walk state);
+- **Parallel compilation:** sema stays serial (bottom-up DAG order, mutates shared walk state;
+  since then [plan 461](461-front-end-along-the-graph.md) checks independent units together);
   unit CODEGEN parallelizes over cache MISSES only via `std::thread::scope` (no rayon — first
   compiler-side threading; fresh LLVM `Context` per entry verified). Required serializations:
   LLVM target-init once on the main thread before the scope; `explain-opt` stays serial

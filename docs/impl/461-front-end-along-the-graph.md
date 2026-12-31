@@ -46,10 +46,11 @@ checks nothing.
 | Descriptors | Resolving their files can fail in the commit, and importers must not see the unit then. It is settled by its commit | `S`, which fails if importers do not wait |
 | Numbers of files | The interfaces of all units get their numbers before the first check. Files of descriptors follow behind them, where they stood between them before | `F`, which fails without this; `a_reserved_file_keeps_its_id` |
 | Order of units, objects and hashes | The queue of the code generator is filled by commits | `F`; `pipeline_is_byte_identical_to_two_phase_build` |
-| Cache and memo | Lookups in the preparation, publication in the commit, both on the main thread | `cache_product_selects_exact_work`, `unit_cache`, `inprocess_memo` |
-| Number of threads at work | At most `-j`, for checks and objects together | `job_budget_is_global`, `a_check_goes_before_an_object` |
+| Cache and memo | Lookups in the preparation, publication in the commit, both on the main thread. A unit from the memo which the cache lacks is published in its preparation | `cache_product_selects_exact_work`, `unit_cache`, `inprocess_memo` |
+| Number of threads at work | At most `-j`, for checks and objects together | `checks_and_objects_share_the_jobs` |
+| Order of the slots | A waiting check goes first, and an object takes what is left | `a_check_goes_before_an_object`, `an_object_takes_the_slot_beside_a_check` |
 | Panic of a check | It goes on in the main thread after the other checks have ended. The slot is given back | `a_panic_in_a_check_reaches_the_caller` |
-| No thread to be had | The main thread checks the unit | Reading |
+| No thread to be had | The main thread checks the unit, without a slot | `F` with threads refused |
 | Stack | 8 MiB, what the main thread has | Reading |
 
 ## Measurements

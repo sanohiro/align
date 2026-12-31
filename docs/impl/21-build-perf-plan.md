@@ -126,7 +126,7 @@ The ordinary non-ThinLTO `build`/`run`/`size` path currently performs two
 barriers: every unit completes frontend work, then every object-cache lookup
 completes, then the codegen misses run. The first barrier is unnecessary. A
 unit's dependents consume its finalized interface summary, not its object, so
-the driver may continue the serial bottom-up frontend while an owned MIR from a
+the driver may continue the bottom-up frontend while an owned MIR from a
 ready unit runs through LLVM on another worker.
 
 This item changes scheduling only. It adds no language syntax, CLI flag,
@@ -209,7 +209,8 @@ Every other owned value lives until the returned record or the worker consuming
 it is dropped. MIR moves into a work item; it is never cloned to cross the stage
 boundary. Allocation is the unique stage, work queue, result slots, and at most
 `jobs - 1` background thread stacks, replacing the existing post-frontend
-stage/pool allocation rather than adding a second one.
+stage/pool allocation rather than adding a second one, and since plan 461 up to
+`jobs` stacks of 8 MiB for checks, of which only the used part takes memory.
 
 The persisted frontend and object caches keep their formats and structural
 keys. A cache hit still materializes the exact CAS bytes into its private object
@@ -247,8 +248,9 @@ at most `jobs - 1` codegen workers run beside it. After serial work
 finishes, the coordinator drains the same queue as the final worker, allowing
 up to `jobs` codegen operations without creating another thread. `jobs == 0`
 normalizes to one as today; `-j 1` performs no stage overlap. This makes `-j`
-the maximum simultaneous compiler work, not `jobs` codegen workers plus a
-hidden frontend worker.
+the maximum of checks and codegen at one time, beside the short work of the
+coordinator above. If the system refuses a thread for a check, the coordinator
+does it without a slot.
 
 The pool starts lazily at the first lowered object miss. An all-object-hit
 build creates no queue thread and performs no rehydration. The target is
@@ -407,7 +409,7 @@ several rows when it discriminates every listed state.
 |------|------|-------------------|-------|
 | PL1 | dependency readiness | a dependent frontend starts after every direct dependency summary is final, without waiting for their objects | `pipeline_tests::dependent_frontend_does_not_wait_for_dependency_codegen` over a chain and diamond |
 | PL2 | frontend order | checks of units overlap (plan 461); rehydration, static resolution, and summary mutation never overlap each other and keep the DAG order | `front_end_tests::threads_change_nothing_that_a_walk_gives` |
-| PL3 | job budget | `frontend_active + codegen_active <= max(jobs, 1)` for `0`, `1`, `2`, and `N`; `-j 1` has no overlap | `pipeline_tests::job_budget_is_global`, `front_end::tests::a_check_goes_before_an_object` |
+| PL3 | job budget | checks and codegen at one time `<= max(jobs, 1)` for `0`, `1`, `2`, and `N`; `-j 1` has no overlap | `pipeline_tests::job_budget_is_global`, `front_end_tests::checks_and_objects_share_the_jobs` |
 | PL4 | move boundary | a lowered MIR has one owner and is moved, not cloned or retained in a second package body | `pipeline_tests::queue_accepts_a_non_clone_payload` plus the producer's destructive `UnitBody::Lowered` extraction |
 | PL5 | cache-state product | frontend hit/miss × object hit/miss selects no-rehydrate, enqueue-lowered, or deferred-rehydrate exactly once | `pipelined_compilation::cache_product_selects_exact_work` |
 | PL6 | rehydration | deferred misses rehydrate serially in DAG order; every existing identity component is checked; the first mismatch unlinks and returns stale for the CLI's one reuse-forbidden whole-package retry | `pipelined_compilation::stale_entries_retry_once_after_speculative_work`, reusing the `unit_cache` tamper fixtures |
