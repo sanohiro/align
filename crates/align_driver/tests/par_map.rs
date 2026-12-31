@@ -1,13 +1,9 @@
 //! `par_map(f)` — apply a Pure function to each element, materializing an owned `array<R>`
-//! (`draft.md` §11). The Pure requirement is enforced by effect/purity inference. A direct source
-//! lowers to a generated whole-range kernel scheduled across the process-resident worker pool;
-//! Copy-capturing forms use the same range kernel through an immutable call-scoped context;
-//! primitive-scalar/AoS length-preserving map/filter/projection stages are fused into that range
-//! kernel; `chunks` supplies borrowed `slice` range values to the same kernel; recognised invariant
-//! `str.contains` filters use the same path, which keeps the order, while unsupported layouts such
-//! as SoA retain the sequential fallback. Move captures are rejected by
-//! ownership checks.
-
+//! (`draft.md` §11). The Pure requirement is enforced by effect/purity inference. Everything in front
+//! of the terminal and the terminal itself is one function beside its caller, the kernel, which does a
+//! part of the elements. The runtime calls it for one part after the other, on several threads if that
+//! pays, and keeps the order. What a kernel cannot read in parts, such as `soa`, runs on one thread.
+//! Move captures are rejected by ownership checks.
 
 mod common;
 #[cfg(unix)]
@@ -27,10 +23,33 @@ fn align_symbol(value: &str) -> String {
     format!("align_fn${}${}", value.len(), lowercase_hex(value))
 }
 
-fn parallel_kernel<'a>(ir: &'a str, mode: u8) -> Option<&'a str> {
-    let prefix = format!("align_gen$par${mode}$");
-    ir.split("define ")
-        .find(|part| part.lines().next().is_some_and(|line| line.contains(&prefix)))
+/// The body of the kernel `name`, which is the loop over a part of the elements. When optimized it is
+/// in the only function which calls it, the one which loads the captures.
+fn parallel_kernel<'a>(ir: &'a str, name: &str) -> &'a str {
+    let names = [format!("@\"{}\"(", align_symbol(name)), format!("@\"align_gen$clos${}$0\"(", lowercase_hex(name))];
+    names.iter()
+        .find_map(|name| ir.split("\ndefine ").find(|part| part.lines().next().is_some_and(|line| line.contains(name))))
+        .and_then(|part| part.split_once("\n}\n"))
+        .unwrap_or_else(|| panic!("no kernel {name}:\n{ir}"))
+        .0
+}
+
+/// What each `par_map` of a printed program makes of its elements: `sum`, `all` or `kept`.
+fn outputs(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter_map(|line| line.split_once(" = par_map ")?.1.split_once(") -> ")?.1.split([' ', ',']).next())
+        .collect()
+}
+
+/// The callables which the kernel `name` has for an element, in order.
+fn stages<'a>(text: &'a str, name: &str) -> Vec<&'a str> {
+    text.split_once(&format!("\nfn {name}("))
+        .and_then(|(_, rest)| rest.split_once("\n}\n"))
+        .unwrap_or_else(|| panic!("no kernel {name}:\n{text}"))
+        .0
+        .lines()
+        .filter_map(|line| line.split_once(" = call program ")?.1.split('(').next())
+        .collect()
 }
 
 #[test]
@@ -60,28 +79,20 @@ fn main() -> Result<(), Error> {
 }
 "#;
     let ir = emit_llvm(src);
-    for mode in [0, 2] {
-        let kernel = parallel_kernel(&ir, mode).expect("missing bool range kernel");
-        let kernel = kernel.split_once("\n}\n").unwrap().0;
+    for (name, filters) in [("main$$range0", false), ("main$$range1", true)] {
+        let kernel = parallel_kernel(&ir, name);
         let result = |part: &str| {
             kernel.lines()
                 .find_map(|line| line.trim().split_once(part).map(|(name, _)| name))
                 .unwrap_or_else(|| panic!("missing {part} in:\n{kernel}"))
         };
-        let byte = result(" = load i8, ptr %in.elem, align 1");
-        let flag = result(&format!(" = trunc i8 {byte} to i1"));
-        let call = |name: &str| {
-            let symbol = align_symbol(name);
-            result(&format!(" = call zeroext i1 @\"{symbol}\"(i1 zeroext {flag})"))
-        };
-        if mode != 0 {
-            let predicate = call("keep");
-            assert!(kernel.contains(&format!("br i1 {predicate},")), "{kernel}");
-        }
-        let value = call("flip");
-        let output = result(&format!(" = zext i1 {value} to i8"));
-        let store = format!("store i8 {output}, ptr %out.elem, align 1");
-        assert!(kernel.contains(&store), "{kernel}");
+        let flag = result(&format!(" = trunc i8 {} to i1", result(" = load i8, ptr %slcidx, align 1")));
+        let call = |name: &str| result(&format!(" = call zeroext i1 @\"{}\"(i1 zeroext {flag})", align_symbol(name)));
+        let output = result(&format!(" = zext i1 {} to i8", call("flip")));
+        assert!(kernel.contains(&format!("store i8 {output}, ptr %ptrstore, align 1")), "{kernel}");
+        // A rejected element is written too, and the next one takes its place.
+        assert_eq!(kernel.contains("= select i1 "), filters, "{kernel}");
+        assert!(!filters || kernel.contains(&format!("= select i1 {}, i64 ", call("keep"))), "{kernel}");
     }
     #[cfg(unix)]
     if backend_available() {
@@ -104,20 +115,10 @@ fn par_map_capturing_lambda_uses_parallel_range_kernel() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "36\n");
 
     let ir = emit_llvm(src);
-    let kernel = parallel_kernel(&ir, 0)
-        .unwrap_or_else(|| panic!("no capturing par_map range kernel in IR:\n{ir}"));
-    let kernel = kernel.split_once("\n}\n").map_or(kernel, |(body, _)| body);
+    let kernel = parallel_kernel(&ir, "main$$range0");
+    assert!(kernel.contains("(ptr noalias writeonly captures(none) %0, i64 %1, i64 %2, ptr %3,"), "{kernel}");
     assert!(
-        kernel.lines().next().is_some_and(|line| {
-            line.matches("ptr readonly captures(none)").count() >= 2
-                && line.contains("ptr noalias writeonly captures(none)")
-        }),
-        "capture, input, and output pointer contracts must be present:\n{kernel}"
-    );
-    assert!(kernel.contains("load i64"), "the kernel must load the captured value from its context:\n{kernel}");
-    assert!(
-        kernel.contains(&format!("call i64 @\"{}", align_symbol("main$lambda0")))
-            && kernel.contains(", i64 %parcapv"),
+        kernel.contains(&format!("call i64 @\"{}\"(i64 %slcload, i64 %load", align_symbol("main$lambda0"))),
         "the direct body call must receive the capture value:\n{kernel}"
     );
 
@@ -141,10 +142,7 @@ fn par_map_copy_array_capture_uses_the_context_abi() {
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(String::from_utf8_lossy(&out.stdout), "18\n");
     let ir = emit_llvm(src);
-    assert!(
-        parallel_kernel(&ir, 0).is_some(),
-        "a Copy array capture should stay on the range-kernel path"
-    );
+    assert!(parallel_kernel(&ir, "main$$range0").lines().next().is_some_and(|line| line.contains("[2 x i64]")), "{ir}");
 }
 
 #[test]
@@ -213,10 +211,9 @@ fn par_map_over_struct_field() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "42\n");
 
     let ir = emit_llvm(src);
-    let kernel = parallel_kernel(&ir, 0)
-        .unwrap_or_else(|| panic!("an AoS struct source should use the parallel range kernel:\n{ir}"));
+    let kernel = parallel_kernel(&ir, "main$$range0");
     assert!(
-        kernel.lines().any(|line| line.contains("call ") && line.contains(&format!("@\"{}\"(%Emp %x)", align_symbol("net")))),
+        kernel.lines().any(|line| line.contains("call ") && line.contains(&format!("@\"{}\"(%Emp %", align_symbol("net")))),
         "the kernel must call the struct-consuming body directly:\n{kernel}"
     );
 }
@@ -232,10 +229,8 @@ fn par_map_over_dynamic_struct_array_uses_aos_stride_kernel() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "2\n15\n27\n");
 
     let ir = emit_llvm(src);
-    assert!(
-        parallel_kernel(&ir, 0).is_some(),
-        "a dynamic AoS struct source should use the parallel range kernel:\n{ir}"
-    );
+    let kernel = parallel_kernel(&ir, "main$$range0");
+    assert!(kernel.contains("getelementptr inbounds %Emp, ptr"), "{kernel}");
 }
 
 #[test]
@@ -249,8 +244,8 @@ fn par_map_over_padded_aos_uses_abi_stride() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "3\n7\n");
 
     let ir = emit_llvm(src);
-    let kernel = parallel_kernel(&ir, 0).unwrap_or_else(|| panic!("no par_map kernel in IR:\n{ir}"));
-    assert!(kernel.contains("%in.elem = getelementptr inbounds %Row, ptr"), "the padded AoS input must use its ABI stride:\n{kernel}");
+    let kernel = parallel_kernel(&ir, "main$$range0");
+    assert!(kernel.contains("getelementptr inbounds %Row, ptr"), "the padded AoS input must use its ABI stride:\n{kernel}");
     assert!(
         ir.contains("call ptr @align_rt_alloc(i64 32)"),
         "the padded AoS source buffer must multiply its count by the 16-byte ABI row size:\n{ir}"
@@ -327,11 +322,11 @@ fn par_map_after_struct_map_keeps_struct_abi_in_the_range_kernel() {
     let mut sm = SourceMap::new();
     let mir = lower_to_mir(&check(&mut sm, "pm-struct-map", src).hir);
     let text = align_mir::print::program_to_string(&mir);
-    assert!(text.contains("par_map[net -> twice]"), "a struct map stage should stay in the parallel node:\n{text}");
+    assert_eq!(stages(&text, "main$$range0"), ["net", "twice"], "a struct map stage should stay in the kernel:\n{text}");
 
     let ir = emit_llvm(src);
     assert!(
-        ir.lines().any(|line| line.contains("call ") && line.contains(&format!("@\"{}\"(%Emp %x)", align_symbol("net")))),
+        parallel_kernel(&ir, "main$$range0").contains(&format!("@\"{}\"(%Emp %", align_symbol("net"))),
         "the range kernel must call the aggregate map body directly:\n{ir}"
     );
 }
@@ -349,16 +344,13 @@ fn par_map_after_struct_projection_uses_range_kernel() {
     let mut sm = SourceMap::new();
     let mir = lower_to_mir(&check(&mut sm, "pm-struct-project", src).hir);
     let text = align_mir::print::program_to_string(&mir);
-    assert!(text.contains("par_map[field#1 -> twice]"), "the projection and terminal should share one parallel MIR node:\n{text}");
+    assert_eq!((outputs(&text), stages(&text, "main$$range0")), (vec!["all"], vec!["twice"]), "{text}");
 
     let ir = emit_llvm(src);
-    let kernel = parallel_kernel(&ir, 0)
-        .unwrap_or_else(|| panic!("no projected par_map range kernel in IR:\n{ir}"));
-    assert!(kernel.contains("extractvalue"), "the projected kernel must extract the AoS field in the range loop:\n{kernel}");
-    assert!(
-        kernel.lines().any(|line| line.contains("call ") && line.contains(&format!("@\"{}\"(i32 signext %project)", align_symbol("twice")))),
-        "the projected kernel must call the terminal body directly:\n{kernel}"
-    );
+    let kernel = parallel_kernel(&ir, "main$$range0");
+    assert!(!kernel.contains("load %Emp"), "only the projected field must be read:\n{kernel}");
+    assert!(kernel.contains(&format!("call i32 @\"{}\"(i32 ", align_symbol("twice"))) || kernel.contains(&format!("@\"{}\"(i32 signext %", align_symbol("twice"))),
+        "the projected kernel must call the terminal body directly:\n{kernel}");
 }
 
 #[test]
@@ -374,13 +366,10 @@ fn par_map_after_struct_field_filter_uses_stable_compaction() {
     let mut sm = SourceMap::new();
     let mir = lower_to_mir(&check(&mut sm, "pm-struct-filter-project", src).hir);
     let text = align_mir::print::program_to_string(&mir);
-    assert!(text.contains("par_map[where field#0 -> field#1 -> twice]"), "field filtering and projection should remain one ordered parallel node:\n{text}");
+    assert_eq!((outputs(&text), stages(&text, "main$$range0")), (vec!["kept"], vec!["twice"]), "{text}");
 
     let ir = emit_llvm(src);
-    assert!(
-        parallel_kernel(&ir, 2).is_some(),
-        "the field-filter kernel must be generated:\n{ir}"
-    );
+    assert!(ir.contains("call { ptr, i64 } @align_rt_par_map_filter("), "{ir}");
 }
 
 #[test]
@@ -397,44 +386,7 @@ fn par_map_chained_into_reduction_fuses_intermediate() {
     let mut sm = SourceMap::new();
     let mir = lower_to_mir(&check(&mut sm, "m", src).hir);
     let text = align_mir::print::program_to_string(&mir);
-    assert!(text.contains("par_map_reduce[dbl]"), "the direct chain must use the fused reduction:\n{text}");
-    assert!(!text.contains("par_map[dbl]"), "the fused chain must not materialize the map result:\n{text}");
-}
-
-#[test]
-fn staged_integer_sum_rejects_borrowed_workers_before_codegen() {
-    use align_codegen_llvm::validate_thin_partition_program;
-    use align_mir::{Rvalue, Stmt};
-    if !backend_available() {
-        return;
-    }
-    let src = "fn square(x:i64) -> i64 = x*x
-fn inc(x:i64) -> i64 = x+1
-pub fn borrowed(borrow x:i64) -> i64 = x
-pub fn mapped(xs:slice<i64>) -> i64 = xs.map(inc).par_map(square).sum()
-fn main() -> i32 = 0
-";
-    let checked = check(&mut SourceMap::new(), "pm-worker-modes", src);
-    assert!(!checked.diags.has_errors());
-    let valid = lower_to_mir(&checked.hir);
-    validate_thin_partition_program(&valid, &[]).unwrap();
-    let borrowed = valid.fns.iter().find(|f| f.name.as_str() == "borrowed").unwrap();
-    for stage in [true, false] {
-        let mut mir = valid.clone();
-        let (stages, terminal) = mir.fns.iter_mut().flat_map(|f| &mut f.blocks)
-            .flat_map(|b| &mut b.stmts).find_map(|stmt| match stmt {
-                Stmt::Let(_, Rvalue::ParMapReduce { stages, func, .. }) => Some((stages, func)),
-                _ => None,
-            }).unwrap();
-        assert_eq!(stages.len(), 1);
-        if stage {
-            stages[0].func = Some(borrowed.name.clone());
-        } else {
-            *terminal = borrowed.name.clone();
-        }
-        let error = validate_thin_partition_program(&mir, &[]).unwrap_err();
-        assert!(error.to_string().contains("callable target invalid"), "{error}");
-    }
+    assert_eq!(outputs(&text), ["sum"], "the fused chain must not materialize the map result:\n{text}");
 }
 
 #[test]
@@ -448,8 +400,10 @@ fn main() -> i32 = 0
 "#;
     let mir = lower_to_mir(&check(&mut SourceMap::new(), "pm-staged-sum", src).hir);
     let text = align_mir::print::program_to_string(&mir);
-    assert!(text.lines().any(|line| line.contains("par_map_reduce[inc -> square]") && line.contains("work=1")), "{text}");
-    assert!(text.contains("par_map_reduce[where even -> square]"), "{text}");
+    assert_eq!(outputs(&text), ["sum", "sum"], "{text}");
+    assert_eq!(text.matches(") -> sum, work=1").count(), 2, "{text}");
+    assert_eq!(stages(&text, "mapped$$range0"), ["inc", "square"], "{text}");
+    assert_eq!(stages(&text, "filtered$$range0"), ["even", "square"], "{text}");
     if !backend_available() {
         return;
     }
@@ -457,21 +411,10 @@ fn main() -> i32 = 0
     assert_eq!(ir.matches("call i64 @align_rt_par_map_reduce(").count(), 2, "{ir}");
     assert!(!ir.lines().any(|line| line.contains("call ")
         && (line.contains("@align_rt_par_map(") || line.contains("@align_rt_par_map_filter("))), "{ir}");
-    let kernels: Vec<_> = ir.split("define ")
-        .filter(|part| part.lines().next().is_some_and(|line| line.contains("align_gen$par$1$")))
-        .map(|part| part.split_once("\n}\n").unwrap().0)
-        .collect();
-    assert_eq!(kernels.len(), 2, "same terminal, distinct stages:\n{ir}");
-    for kernel in kernels {
-        let call = kernel.find(&align_symbol("square")).unwrap();
-        if let Some(predicate) = kernel.find(&align_symbol("even")) {
-            assert!(predicate < call && kernel[predicate..call].contains("br i1"), "{kernel}");
-            assert!(kernel.contains("[ 0, %filter.reject ]") && kernel[..call].contains("filter.pass.0:"), "{kernel}");
-        } else {
-            assert!(kernel[..call].contains(&align_symbol("inc")), "{kernel}");
-        }
-        assert!(!kernel.contains("store") && kernel.contains("ret i64 %acc"), "{kernel}");
-        assert!(kernel.contains("acc.next = add i64") && !kernel.contains("out.elem"), "{kernel}");
+    let optimized = emit_llvm_optimized(src, &["mapped", "filtered"]);
+    for name in ["mapped$$range0", "filtered$$range0"] {
+        let kernel = parallel_kernel(&optimized, name);
+        assert!(kernel.contains("vector.body") && !kernel.contains(" store ") && !kernel.contains(" call i64 @\"align"), "{kernel}");
     }
 }
 
@@ -506,7 +449,7 @@ fn main() {
     assert!(!checked.diags.has_errors(), "{}", align_driver::format_diagnostics(&sm, &checked.diags));
     let mir = lower_to_mir(&checked.hir);
     let text = align_mir::print::program_to_string(&mir);
-    assert_eq!(text.matches("par_map_reduce[").count(), 4, "{text}");
+    assert_eq!(outputs(&text), ["sum"; 4], "{text}");
     let sum = mir.fns.iter().find(|f| f.name.as_str() == "sum").unwrap();
     let drops = sum.blocks.iter().flat_map(|b| &b.stmts).filter(|s| matches!(s, align_mir::Stmt::Drop(_)));
     assert_eq!(drops.count(), 2, "fresh source has a guarded exit and synchronous release:\n{text}");
@@ -556,8 +499,7 @@ fn main() {
     assert!(!checked.diags.has_errors(), "{}", align_driver::format_diagnostics(&sm, &checked.diags));
     let text = align_mir::print::program_to_string(&lower_to_mir(&checked.hir));
     // A sum of floats keeps its order, and the array of the others has another use.
-    assert_eq!(text.matches("par_map[").count(), 3, "{text}");
-    assert_eq!(text.matches("par_map_reduce[").count(), 6, "{text}");
+    assert_eq!(outputs(&text), ["sum", "sum", "sum", "all", "all", "kept", "sum", "sum", "sum"], "{text}");
     #[cfg(unix)]
     if backend_available() {
         owned_fixture::run("staged_integer_sums_need_no_array", |_| {
@@ -586,9 +528,9 @@ fn main() {
         let per_unit = build_per_unit_multi("pm-sum-unit", files, "main.align");
         let entry = &per_unit.unit("main").mir;
         let per = align_mir::print::program_to_string(entry);
-        assert_eq!(whole.matches("par_map_reduce[").count(), 2, "{whole}");
+        assert_eq!(outputs(&whole), ["sum"; 2], "{whole}");
         // The interface says that the imported function is Pure, which is enough.
-        assert_eq!(per.matches("par_map_reduce[").count(), 2, "{per}");
+        assert_eq!(outputs(&per), ["sum"; 2], "{per}");
         #[cfg(unix)]
         if backend_available() {
             let a = build_and_run_multi("pm-sum-whole", files, "main.align");
@@ -645,16 +587,12 @@ fn par_map_reduction_range_kernel_returns_partials() {
     }
     let src = "fn dbl(x: i64) -> i64 = x * 2\npub fn run(xs: slice<i64>) -> i64 = xs.par_map(dbl).sum()\nfn main() -> i32 = 0\n";
     let ir = emit_llvm(src);
-    let kernel = parallel_kernel(&ir, 1)
-        .unwrap_or_else(|| panic!("no par_map reduction range kernel in IR:\n{ir}"));
-    let kernel = kernel.split_once("\n}\n").map_or(kernel, |(body, _)| body);
-    assert!(kernel.contains("phi i64"), "the reduction kernel needs a counted loop and an accumulator:\n{kernel}");
+    let kernel = parallel_kernel(&ir, "run$$range0");
     assert!(
         kernel.contains(&format!("call i64 @\"{}\"(i64", align_symbol("dbl"))),
         "the reduction kernel must call the body directly:\n{kernel}"
     );
-    assert!(kernel.contains("add i64"), "the reduction kernel must use plain wrapping integer addition:\n{kernel}");
-    assert!(!kernel.contains("store") && kernel.contains("ret i64 %acc"), "the reduction kernel must return its partial:\n{kernel}");
+    assert!(kernel.contains(" = add i64") && kernel.contains("ret i64 %"), "the reduction kernel must return its partial:\n{kernel}");
 }
 
 #[test]
@@ -700,21 +638,21 @@ fn main() -> i32 = 0
     let mut sm = SourceMap::new();
     let mir = lower_to_mir(&check(&mut sm, "pm-work-weight", src).hir);
     let text = align_mir::print::program_to_string(&mir);
-    for (chain, weight) in [
-        ("cheap", 1),
-        ("heavy", 2),
-        ("heavy -> cheap", 2),
+    for (caller, weight) in [
+        ("cheap_sum", 1),
+        ("heavy_sum", 2),
+        ("stages_sum", 2),
         // A loop, a recursion, and what calls or follows one have no known end.
-        ("unknown", 4),
-        ("endless", 4),
-        ("calls", 4),
-        ("unknown -> cheap", 4),
+        ("unknown_sum", 4),
+        ("endless_sum", 4),
+        ("calls_sum", 4),
+        ("stages_unknown", 4),
         // A comparison takes as long as the texts are, and an array as many operations as it has elements.
-        ("same", 4),
-        ("listed", 2),
+        ("same_sum", 4),
+        ("listed_sum", 2),
     ] {
-        let node = text.lines().find(|line| line.contains(&format!("par_map_reduce[{chain}]("))).expect(chain);
-        assert!(node.contains(&format!("work={weight}")), "{chain} should carry weight {weight}:\n{node}");
+        let node = text.lines().find(|line| line.contains(&format!(" = par_map {caller}$$range0("))).expect(caller);
+        assert!(node.ends_with(&format!("work={weight}")), "{caller} should carry weight {weight}:\n{node}");
     }
 
     let ir = emit_llvm(src);
@@ -731,8 +669,7 @@ fn chunks_par_map_chunk_function() {
     let mut sm = SourceMap::new();
     let mir = lower_to_mir(&check(&mut sm, "pm-chunks", src).hir);
     let text = align_mir::print::program_to_string(&mir);
-    assert!(text.contains("par_map[chunk_sum]("), "chunks should use the range-kernel path:\n{text}");
-    assert!(text.contains("virtual_chunks("), "the immediate stage-free source must be virtual:\n{text}");
+    assert_eq!((outputs(&text), stages(&text, "main$$range0")), (vec!["all"], vec!["chunk_sum"]), "{text}");
     assert!(!text.contains(" = chunks("), "the selected path must not construct chunk headers:\n{text}");
     if !backend_available() {
         return;
@@ -743,17 +680,6 @@ fn chunks_par_map_chunk_function() {
 
     let ir = emit_llvm_optimized(src, &[]);
     assert!(!ir.contains("@align_rt_chunks("), "the selected path must not retain the runtime materializer:\n{ir}");
-    let kernel = parallel_kernel(&ir, 0)
-        .unwrap_or_else(|| panic!("the virtual chunks range kernel is missing:\n{ir}"));
-    assert!(
-        kernel.matches("@llvm.umul.with.overflow.i64").count() >= 2,
-        "chunk start and byte offset must both use checked multiplication:\n{kernel}"
-    );
-    let chunk_gep = kernel
-        .lines()
-        .find(|line| line.contains("chunks.ptr") && line.contains("getelementptr"))
-        .unwrap_or_else(|| panic!("the checked chunk byte GEP is missing:\n{kernel}"));
-    assert!(!chunk_gep.contains("inbounds"), "the base extent is not an LLVM inbounds proof:\n{chunk_gep}");
 }
 
 #[test]
@@ -762,7 +688,8 @@ fn virtual_chunks_empty_and_nonpositive_width_schedule_no_work() {
     let mut sm = SourceMap::new();
     let mir = lower_to_mir(&check(&mut sm, "pm-chunks-empty", src).hir);
     let text = align_mir::print::program_to_string(&mir);
-    assert_eq!(text.matches("virtual_chunks(").count(), 4, "all direct sources must select the same virtual form:\n{text}");
+    assert_eq!(outputs(&text), ["all", "sum", "all", "all"], "{text}");
+    assert!(!text.contains(" = chunks("), "no source may construct chunk headers:\n{text}");
     if !backend_available() {
         return;
     }
@@ -804,7 +731,7 @@ fn virtual_chunks_preserve_fresh_and_returned_base_ownership() {
             .count();
         assert_eq!(drops, expected_drop_sites, "{name} guarded owner/drop topology:\n{text}");
     }
-    assert_eq!(text.matches("virtual_chunks(").count(), 6, "every direct base form must stay virtual:\n{text}");
+    assert_eq!(outputs(&text).len(), 6, "every direct base form must run on several threads:\n{text}");
     assert!(!text.contains(" = chunks("), "no ownership class may reintroduce the header materializer:\n{text}");
     if !backend_available() {
         return;
@@ -820,10 +747,11 @@ fn virtual_chunks_imported_generic_callable_matches_whole_and_per_unit() {
     let main = "module main\nimport chunks\nfn main() -> Result<(), Error> {\n  print([1, 2, 3, 4, 5].chunks(2).par_map(chunks.size_i64).sum())\n  return Ok(())\n}\n";
     let files = &[("chunks.align", library), ("main.align", main)];
     let whole_mir = whole_mir_multi("pm-chunks-generic-whole", files, "main.align");
-    assert!(whole_mir.contains("virtual_chunks("), "whole-program lowering must select the virtual source:\n{whole_mir}");
+    assert_eq!(outputs(&whole_mir), ["sum"], "{whole_mir}");
     let per_unit = build_per_unit_multi("pm-chunks-generic-per-unit", files, "main.align");
     let per_unit_mir = align_mir::print::program_to_string(&per_unit.unit("main").mir);
-    assert!(per_unit_mir.contains("virtual_chunks("), "per-unit lowering must reconstruct the virtual source:\n{per_unit_mir}");
+    assert_eq!(outputs(&per_unit_mir), ["sum"], "{per_unit_mir}");
+    assert!(!whole_mir.contains(" = chunks(") && !per_unit_mir.contains(" = chunks("), "{whole_mir}\n{per_unit_mir}");
     if !backend_available() {
         return;
     }
@@ -843,8 +771,7 @@ fn chunks_par_map_materialization_crosses_runtime_floor() {
     let mut sm = SourceMap::new();
     let mir = lower_to_mir(&check(&mut sm, "pm-chunks-large", src).hir);
     let text = align_mir::print::program_to_string(&mir);
-    assert!(text.contains("par_map[chunk_sum]("), "large chunks map should use the output-materializing range kernel:\n{text}");
-    assert!(text.contains("virtual_chunks("), "large chunks map should derive its input views in the kernel:\n{text}");
+    assert_eq!(outputs(&text), ["all"], "{text}");
     assert!(!text.contains(" = chunks("), "large chunks map must not materialize input headers:\n{text}");
     if !backend_available() {
         return;
@@ -861,8 +788,7 @@ fn chunks_par_map_then_reduce() {
     let mut sm = SourceMap::new();
     let mir = lower_to_mir(&check(&mut sm, "pm-chunks-reduce", src).hir);
     let text = align_mir::print::program_to_string(&mir);
-    assert!(text.contains("par_map_reduce[chunk_sum]("), "direct chunk sum should use the partial reducer:\n{text}");
-    assert!(!text.contains("par_map[chunk_sum]("), "direct chunk sum must not materialize per-chunk results:\n{text}");
+    assert_eq!(outputs(&text), ["sum"], "direct chunk sum must not materialize per-chunk results:\n{text}");
     if !backend_available() {
         return;
     }
@@ -915,8 +841,7 @@ fn chunks_par_map_reduction_crosses_runtime_floor() {
     let mut sm = SourceMap::new();
     let mir = lower_to_mir(&check(&mut sm, "pm-chunks-reduce-large", src).hir);
     let text = align_mir::print::program_to_string(&mir);
-    assert!(text.contains("par_map_reduce[chunk_sum]("), "large chunk reduction should use the partial reducer:\n{text}");
-    assert!(text.contains("virtual_chunks("), "large chunk reduction should derive its input views in the kernel:\n{text}");
+    assert_eq!(outputs(&text), ["sum"], "{text}");
     assert!(!text.contains(" = chunks("), "large chunk reduction must not materialize input headers:\n{text}");
     if !backend_available() {
         return;
@@ -932,8 +857,8 @@ fn chunks_par_map_filter_preserves_slice_inputs() {
     let mut sm = SourceMap::new();
     let mir = lower_to_mir(&check(&mut sm, "pm-chunks-filter", src).hir);
     let text = align_mir::print::program_to_string(&mir);
-    assert!(text.contains("par_map[where keep -> chunk_sum]("), "chunk filter should stay in one range kernel:\n{text}");
-    assert!(text.contains(" = chunks("), "a prior chunk filter must retain materialized headers:\n{text}");
+    assert_eq!((outputs(&text), stages(&text, "main$$range0")), (vec!["kept"], vec!["keep", "chunk_sum"]), "{text}");
+    assert!(!text.contains(" = chunks("), "a filter must not construct chunk headers:\n{text}");
     if !backend_available() {
         return;
     }
@@ -960,7 +885,7 @@ fn chunks_par_map_reduction_preserves_integer_wrap_across_workers() {
     assert!(!checked.diags.has_errors(), "unexpected errors:\n{}", align_driver::format_diagnostics(&sm, &checked.diags));
     let mir = lower_to_mir(&checked.hir);
     let text = align_mir::print::program_to_string(&mir);
-    assert!(text.contains("par_map_reduce[keep]("), "chunk wrap test should use the partial reducer:\n{text}");
+    assert_eq!(outputs(&text), ["sum"], "{text}");
     if !backend_available() {
         return;
     }
@@ -983,7 +908,7 @@ fn chunks_par_map_inside_arena_uses_no_chunk_buffer() {
     let mut sm = SourceMap::new();
     let mir = lower_to_mir(&check(&mut sm, "m", src).hir);
     let text = align_mir::print::program_to_string(&mir);
-    assert!(text.contains("virtual_chunks("), "the direct chunks source must be virtual:\n{text}");
+    assert_eq!(outputs(&text), ["sum"], "{text}");
     assert!(!text.contains(" = chunks("), "the virtual source must not construct chunk headers:\n{text}");
     let ir = emit_llvm(src);
     assert!(
@@ -1040,7 +965,7 @@ fn par_map_takes_parallel_path_and_is_correct() {
     let mut sm = SourceMap::new();
     let mir = lower_to_mir(&check(&mut sm, "m", src).hir);
     let text = align_mir::print::program_to_string(&mir);
-    assert!(text.contains("par_map["), "a direct par_map should take the parallel path:\n{text}");
+    assert_eq!(outputs(&text), ["all"], "a direct par_map should take the parallel path:\n{text}");
 }
 
 #[test]
@@ -1050,28 +975,14 @@ fn par_map_range_kernel_owns_the_direct_element_loop() {
     }
     let src = "fn dbl(x: i64) -> i64 = x * 2\nfn main() -> i32 {\n  ys := [1, 2, 3].par_map(dbl)\n  return ys[0] as i32\n}\n";
     let ir = emit_llvm(src);
-    let kernel = parallel_kernel(&ir, 0)
-        .unwrap_or_else(|| panic!("no par_map range kernel in IR:\n{ir}"));
-    let kernel = kernel.split_once("\n}\n").map_or(kernel, |(body, _)| body);
-
-    assert!(
-        kernel.lines().next().is_some_and(|line| {
-            line.contains("ptr readonly captures(none)")
-                && line.contains("ptr noalias writeonly captures(none)")
-                && line.contains("i64")
-        }),
-        "range kernel must pin its read/write pointer contracts:\n{kernel}"
-    );
-    assert!(kernel.contains("phi i64"), "range kernel needs one counted induction variable:\n{kernel}");
+    let kernel = parallel_kernel(&ir, "main$$range0");
+    assert!(kernel.contains("(ptr noalias writeonly captures(none) %0, i64 %1, i64 %2, ptr %3,"), "{kernel}");
     assert!(kernel.contains("getelementptr inbounds i64"), "range kernel needs typed element GEPs:\n{kernel}");
     assert!(
         kernel.contains(&format!("call i64 @\"{}\"(i64", align_symbol("dbl"))),
         "the element loop must call its known body directly:\n{kernel}"
     );
-    assert!(
-        !kernel.lines().any(|line| line.trim_start().starts_with("call ") && line.contains(" %")),
-        "the element loop must not retain an indirect per-element callback:\n{kernel}"
-    );
+    assert!(!kernel.contains("call i64 %"), "the element loop must not retain an indirect per-element callback:\n{kernel}");
 }
 
 #[test]
@@ -1081,9 +992,7 @@ fn cheap_par_map_range_kernel_vectorizes_after_specialization() {
     }
     let src = "fn dbl(x: i64) -> i64 = x * 2\npub fn run(xs: slice<i64>) -> array<i64> = xs.par_map(dbl)\nfn main() -> i32 = 0\n";
     let ir = emit_llvm_optimized(src, &["run"]);
-    let kernel = parallel_kernel(&ir, 0)
-        .unwrap_or_else(|| panic!("no optimized par_map range kernel in IR:\n{ir}"));
-    let kernel = kernel.split_once("\n}\n").map_or(kernel, |(body, _)| body);
+    let kernel = parallel_kernel(&ir, "run$$range0");
 
     assert!(
         kernel.contains("vector.body") && kernel.contains("load <") && kernel.contains("store <"),
@@ -1111,19 +1020,8 @@ fn par_map_after_length_preserving_maps_uses_one_range_kernel() {
     let mut sm = SourceMap::new();
     let mir = lower_to_mir(&check(&mut sm, "pm-staged-map", src).hir);
     let text = align_mir::print::program_to_string(&mir);
-    assert!(text.contains("par_map[add_one -> triple -> finish]"), "the map chain should be one parallel MIR node:\n{text}");
-
-    let ir = emit_llvm(src);
-    let kernel = parallel_kernel(&ir, 0)
-        .unwrap_or_else(|| panic!("no staged par_map range kernel in IR:\n{ir}"));
-    let kernel = kernel.split_once("\n}\n").map_or(kernel, |(body, _)| body);
-    for func in ["add_one", "triple", "finish"] {
-        let symbol = align_symbol(func);
-        assert!(
-            kernel.contains(&format!("call i64 @\"{symbol}\"")),
-            "staged kernel must call {func} directly:\n{kernel}"
-        );
-    }
+    assert_eq!(outputs(&text), ["all"], "{text}");
+    assert_eq!(stages(&text, "main$$range0"), ["add_one", "triple", "finish"], "the map chain should be one kernel:\n{text}");
 }
 
 #[test]
@@ -1150,13 +1048,8 @@ fn par_map_after_multiple_filters_uses_one_stable_parallel_node() {
     let mut sm = SourceMap::new();
     let mir = lower_to_mir(&check(&mut sm, "m", src).hir);
     let text = align_mir::print::program_to_string(&mir);
-    assert!(text.contains("par_map[where positive -> where even -> dec]"), "filters should use one parallel MIR node:\n{text}");
-
-    let ir = emit_llvm(src);
-    assert!(
-        parallel_kernel(&ir, 2).is_some(),
-        "filter kernel should be emitted:\n{ir}"
-    );
+    assert_eq!(outputs(&text), ["kept"], "{text}");
+    assert_eq!(stages(&text, "main$$range0"), ["positive", "even", "dec"], "filters should be in one kernel:\n{text}");
 }
 
 #[test]
@@ -1172,14 +1065,12 @@ fn par_map_after_string_contains_filter_uses_stable_compaction() {
     let mut sm = SourceMap::new();
     let mir = lower_to_mir(&check(&mut sm, "pm-string-contains", src).hir);
     let text = align_mir::print::program_to_string(&mir);
-    assert!(text.contains("par_map[where str.contains -> main$lambda"), "string filter should be a generated staged parallel node:\n{text}");
+    assert_eq!(outputs(&text), ["kept"], "{text}");
 
+    // The needle is the same for all elements, so what is known about it is found out once in a part.
     let ir = emit_llvm(src);
-    assert!(
-        parallel_kernel(&ir, 2).is_some(),
-        "string filter kernel should be emitted:\n{ir}"
-    );
-    assert!(ir.contains("call i32 @align_rt_str_contains"), "string filter kernel should use the existing str_contains ABI:\n{ir}");
+    let kernel = parallel_kernel(&ir, "main$$range0");
+    assert!(kernel.contains("@align_rt_str_"), "string filter kernel should use the existing string ABI:\n{kernel}");
 }
 
 #[test]
@@ -1218,6 +1109,89 @@ fn par_map_filter_captures_share_the_context_record() {
     let out = build_and_run("pm-where-capture", src);
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(String::from_utf8_lossy(&out.stdout), "2\n12\n13\n");
+}
+
+/// Several threads give what one gives: for no elements, for fewer than one part has, and for many parts. The sizes make the
+/// last part and the last chunk short.
+#[cfg(unix)]
+#[test]
+fn par_map_gives_what_one_thread_gives() {
+    let pipelines = [
+        ("xs", "f"),
+        ("xs.where(fn x { x % 3 != k })", "fn x { x * k - 7 }"),
+        ("xs.where(fn x { x > k })", "fn x { x as i32 }"),
+        ("xs.where(fn x { x < 0 })", "f"),
+        ("xs.map(fn x { x + k }).where(fn x { x % 5 == 1 || x % 7 == 2 }).map(f)", "fn x { x as u8 }"),
+        ("xs.where(fn x { x % 2 == 0 })", "fn x { x > k }"),
+        ("xs", "fn x { x as f64 / 3.0 }"),
+        ("rows.where(.on).where(fn r { r.id > k })", "fn r { r.id * r.weight }"),
+        ("rows.weight.where(fn w { w != 2 })", "fn w { w + k }"),
+        ("rows.where(fn r { r.name.contains(needle) })", "fn r { r.name.len() + r.id }"),
+        ("xs.chunks(7)", "fn c { c.sum() + c.len() }"),
+        ("xs.chunks(k)", "fn c { c[0] * 3 + c.len() }"),
+        ("xs.chunks(1024)", "fn c { c.max() }"),
+        ("xs.chunks(5).where(fn c { c[0] % 2 == 0 })", "fn c { c[c.len() - 1] }"),
+        ("xs.chunks(9).map(fn c { c.sum() }).where(fn s { s % 4 != 0 })", "f"),
+        ("xs.map(fn x { x * 2 }).to_array().chunks(k + 6)", "fn c { c.sum() }"),
+    ];
+    let mut source = String::from(
+        "Row { on: bool, id: i64, name: str, weight: i64 }\nfn f(x: i64) -> i64 = x * 31 + 5\n",
+    );
+    let mut calls = String::new();
+    for (n, (from, f)) in pipelines.iter().enumerate() {
+        source.push_str(&format!(
+            "fn p{n}(xs: slice<i64>, borrow rows: array<Row>, k: i64, needle: str) -> bool {{\n  \
+             one := {from}.map({f}).to_array()\n  all := {from}.par_map({f})\n  \
+             if one.len() != all.len() {{ return false }}\n  mut i := 0\n  loop {{\n    \
+             if i >= one.len() {{ break true }}\n    if one[i] != all[i] {{ break false }}\n    i = i + 1\n  }}\n}}\n"
+        ));
+        // A sum of floats has the order of the source on one thread only.
+        if !f.contains("f64") && !f.contains("x > k") {
+            source.push_str(&format!(
+                "fn s{n}(xs: slice<i64>, borrow rows: array<Row>, k: i64, needle: str) -> bool = {from}.map({f}).sum() == {from}.par_map({f}).sum()\n"
+            ));
+            calls.push_str(&format!("  if !s{n}(xs, rows, k, \"b\") {{ print(\"sum {n}\") }}\n"));
+        }
+        calls.push_str(&format!("  if !p{n}(xs, rows, k, \"b\") {{ print(\"array {n}\") }}\n"));
+    }
+    source.push_str(&format!(
+        "fn check(size: i64, k: i64) {{\n  mut numbers: array_builder<i64> := array_builder()\n  \
+         mut i := 0\n  loop {{\n    if i >= size {{ break }}\n    numbers.push(i * 7919 % 1009)\n    i = i + 1\n  }}\n  \
+         owned := numbers.build()\n  xs: slice<i64> := owned\n  \
+         rows := xs.map(fn n {{ Row {{ on: n % 3 != 0, id: n, name: if n % 4 == 0 {{ \"abc\" }} else {{ \"xyzw\" }}, weight: n % 5 }} }}).to_array()\n{calls}}}\n\
+         fn main() {{\n  check(0, 3)\n  check(1, 1)\n  check(2, 3)\n  check(1023, 4)\n  check(70001, 3)\n  check(262147, 11)\n  print(\"done\")\n}}\n"
+    ));
+    let checked = check(&mut SourceMap::new(), "pm-same", &source);
+    assert!(!checked.diags.has_errors(), "{}\n{source}", check_diagnostics("pm-same", &source));
+    let text = align_mir::print::program_to_string(&lower_to_mir(&checked.hir));
+    // Every one of them runs on several threads, and none builds the headers of its chunks.
+    assert_eq!(outputs(&text).len(), 2 * pipelines.len() - 2, "{text}");
+    assert!(!text.contains(" = chunks("), "{text}");
+    if !backend_available() {
+        return;
+    }
+    owned_fixture::run("par_map_gives_what_one_thread_gives", |_| {
+        let out = build_and_run("pm-same", &source);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "done\n");
+    });
+}
+
+/// The kernel is lowered as the loop of one thread is, so what is behind a `where` has vectors there too.
+#[test]
+fn par_map_behind_a_filter_has_vectors() {
+    if !backend_available() {
+        return;
+    }
+    let src = "pub fn vowels(xs: slice<u8>) -> i64 = xs.where(fn c { c == 97 || c == 101 || c == 105 || c == 111 || c == 117 }).par_map(fn c { 1 as i64 }).sum()\n\
+        pub fn chunked(xs: slice<i64>) -> i64 = xs.chunks(16).par_map(fn c { c.sum() * 3 }).sum()\n\
+        pub fn weighed(xs: slice<i32>, k: i32) -> i32 = xs.where(fn x { x > k }).par_map(fn x { x + k }).sum()\nfn main() -> i32 = 0\n";
+    let ir = emit_llvm_optimized(src, &["vowels", "chunked", "weighed"]);
+    for name in ["vowels$$range0", "chunked$$range0", "weighed$$range0"] {
+        let kernel = parallel_kernel(&ir, name);
+        assert!(kernel.contains(" = load <"), "{kernel}");
+        assert!(!kernel.contains(" call i64 @\"align") && !kernel.contains(" call zeroext i1 @\"align"), "{kernel}");
+    }
 }
 
 // --- purity (Pure requirement) ---

@@ -299,10 +299,8 @@ input-vs-output scope; sources are allowed to alias one another and are never de
   don't "fix" a failing expression-receiver case by copying the array silently.
 - P5 — unbound owned temporaries have path-local synthetic owners, including view retention and
   per-iteration loop cleanup. Direct `chunks(n).len()` and indexing compute only the count or one
-  borrowed view. Direct synchronous pipelines derive views in their loop; an immediate, stage-free
-  chunk source of a selected range-kernel `par_map`, including direct integer `par_map(...).sum()`,
-  derives them in the range kernel. Stored/boundary values and parallel fallback paths still
-  materialize the header array. Source lifetime and evaluation order remain unchanged.
+  borrowed view. Direct pipelines, also those which end in `par_map`, derive views in their loop.
+  Stored/boundary values still materialize the header array. Source lifetime and evaluation order remain unchanged.
   [The current plan records](../09-explain-opt.md) distinguish `virtual-count`, `virtual-index`,
   `virtual-range-views` and `materialized-headers`; [audit 13](../13-string-array-allocation-short-input-audit.md)
   records the original direct-count/index implementation.

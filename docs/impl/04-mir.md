@@ -48,7 +48,7 @@ term =
 ```
 
 Calls, arena/heap allocation, enum inspection, collection operations, vector operations,
-`ParMapParallel`, and task creation are concrete `Rvalue` variants. A source `match`, `?`, or loop
+`ParMap`, and task creation are concrete `Rvalue` variants. A source `match`, `?`, or loop
 therefore becomes ordinary blocks and `Branch`/`Goto`; there is no separate `Switch`, `TryEdge`,
 `Loop`, or `ParLoop` terminator in the current representation. This keeps control flow uniform
 while preserving allocations, drops, task boundaries, and parallel materialization as explicit
@@ -441,22 +441,13 @@ cost.
 
 ## 6. Parallel nodes (`par_map` / `task_group`)
 
-The implemented data-parallel operation is a dedicated materializer:
+The implemented data-parallel operation is one node, which names a function of the same program:
 
 ```text
-direct scalar/AoS source.par_map(f)
-                                → Rvalue::ParMapParallel { src, func, stages: [], captures, capture_tys, elem_in, elem_out, work_weight }
-direct chunk source.chunks(n).par_map(f)
-                                → Rvalue::ParMapParallel { src: array<slice<T>>, func, stages: [], captures, capture_tys, elem_in: slice<T>, elem_out, work_weight }
-staged scalar/AoS map/filter/project chain
-                                → Rvalue::ParMapParallel { src, func, stages, captures, capture_tys, elem_in, elem_out, work_weight }
-recognised invariant `str.contains` filter chain
-                                → Rvalue::ParMapParallel { stages: [..., FilterStrContains], captures, ... }
-direct or admitted staged integer par_map(f).sum()
-                                → Rvalue::ParMapReduce { src, func, stages, captures, capture_tys, elem_in, elem_out, work_weight }
-direct stage-free integer chunks(n).par_map(f).sum()
-                                → Rvalue::ParMapReduce { src: array<slice<T>>, func, stages: [], captures, capture_tys, elem_in: slice<T>, elem_out, work_weight }
-unsupported filtered par_map    → sequential pipeline fallback, preserving capture semantics
+source.….par_map(f)              → Rvalue::ParMap { kernel, captures, capture_tys, count, output: All(R), work_weight }
+source.….where(…).….par_map(f)   → Rvalue::ParMap { …, output: Kept(R), … }
+integer source.….par_map(f).sum() → Rvalue::ParMap { …, output: Sum, … }
+a source or stage without a kernel → the sequential pipeline, with the same captures
 source.chunks(n)                 → Rvalue::Chunks (a collection/view operation, not a loop hint)
 task_group                       → TgBegin; SpawnTask…; TgWait/TgWaitResult; TgEnd
 ```
@@ -467,32 +458,23 @@ target/environment provenance reaches `ArenaHandle` before any MIR node is forme
 nested closures, moves, joins, and direct/imported/indirect helper transfer summaries; unavailable
 provenance fails closed and a noncapturing function's empty environment passes. It
 applies to the explicit `par_map` surface even when an unsupported shape currently selects the
-sequential fallback, and shares the same non-Send authority as `spawn`. The dedicated node lets codegen call the runtime's
-parallel-map API with a generated whole-range kernel. Direct-source worker-Send Copy captures are lowered once
-into a call-scoped immutable context; the kernel loads them and passes them as direct trailing
-arguments. The kernel contains the typed counted loop and direct calls for primitive scalar, `str`,
-or Copy-struct map/filter values plus the terminal body. AoS projection stages extract the logical
-field after the backend layout permutation; `where(.field)` stages are filters like the callable
-ones, whose survivors keep the order of the source. The recognised invariant
-`where(fn s { s.contains(NEEDLE) })` form over `str` elements is represented by a
-compiler-generated `FilterStrContains` stage with one literal/free-variable `str` capture; codegen
-calls the existing `str_contains` ABI. The runtime schedules
-disjoint `[start,end)` ranges. A chunk source loads each borrowed `slice<T>` header as one range
-element; the owned chunk-header buffer remains materialized by `Rvalue::Chunks` and is dropped after
-the synchronous consumer. The specialized `ParMapReduce` node covers direct integer
-`par_map(f).sum()` for scalar and chunk sources and the total integer `map`/`where` chains
-in [Plan302](302-staged-parallel-sums.md). Its generated kernel folds each range with plain
-wrapping integer addition and publishes one partial result per range, so no transformed result
-array is materialized. SoA projections, richer string-search expressions, floating-point sums, and
-arbitrary reducers remain on their existing paths. This does not add a generic `ParLoop(reduce=…)` node or silently
-parallelize ordinary reductions.
+sequential fallback, and shares the same non-Send authority as `spawn`.
 
-Each parallel node also carries a compiler-generated `work_weight` in `{1, 2, 4}`. The post-lowering
-MIR pass classifies the callable from its local statement count, branches, and opaque calls; staged
-chains add their stage weights and cap the result at `4`. An unavailable imported body defaults to
-`1`, so separate compilation fails closed toward the conservative scheduler floor. This is a coarse
+The kernel is an ordinary MIR function beside its caller ([plan 487](487-kernels-are-functions.md)). It takes the place for
+its results, `start` and `end`, the view of the source and the captures. Lowering makes it from the same pipeline as one
+thread runs, over the elements `[start, end)` of the view, so it has every form which the loops of one thread have. The
+caller evaluates the source, the width of `chunks` and each capture once, in the order of the source text. A literal stays
+a literal in the kernel. An immediate `chunks(n)` source has no array of headers: the kernel gets the view and the width.
+A sum returns the wrapping sum of its elements, `Kept` returns how many results it has written, and `All` writes one for
+each. SoA sources remain on the sequential path, and floating-point sums and other reducers read the array of results. There
+is no generic `ParLoop(reduce=…)` node, and ordinary reductions never run in parallel.
+
+Each `ParMap` also carries a compiler-generated `work_weight` in `{1, 2, 4}`. The post-lowering
+MIR pass classifies the kernel with everything it calls: how many operations an element takes, and whether there is a loop,
+a recursion, or a call whose cost nobody knows, such as a function of another unit without its body
+([plan 486](486-par-map-by-its-time.md#rule)). This is a coarse
 runtime scheduling hint, not a source annotation or a nanosecond estimate; codegen passes it with
-the input/output byte widths to the runtime.
+the width of a result to the runtime.
 
 ---
 
@@ -566,8 +548,8 @@ They are Pure, allocation-free and do not introduce a runtime ABI call.
 ```
 
 Monomorphization is already settled: it happens before MIR construction (`03 §9`). The implemented
-`ParMapReduce` path in §6 handles directly consumed integer `par_map(...).sum()`,
-including admitted chunk sources. A general parallel-reduction surface remains future work.
+`ParMap` node in §6 handles directly consumed integer `par_map(...).sum()` with `output: Sum`,
+also over chunks. A general parallel-reduction surface remains future work.
 Borrow/resource/region/static-Query lowering is implemented; its ownership boundaries and
 exhaustive-pass verification are recorded in `17-library-boundary-prerequisites.md` §§8–10.
 

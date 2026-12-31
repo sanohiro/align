@@ -1492,7 +1492,7 @@ fn main() -> i32 {
     let mir = mir_text("g2-par-map-weight", src);
     let nodes: Vec<&str> = mir
         .lines()
-        .filter(|line| line.contains("par_map_reduce"))
+        .filter(|line| line.contains(" = par_map run$$range0("))
         .collect();
     assert_eq!(nodes.len(), 1, "one parallel reduction node:\n{mir}");
     assert!(

@@ -270,8 +270,7 @@ macro_rules! unmodelled_rvalues {
         Rvalue::MakeDynArray { .. } | Rvalue::GroupAgg { .. } | Rvalue::GroupAggStrCols { .. } |
         Rvalue::GroupAggStr { .. } | Rvalue::GroupAggMultiStr { .. } | Rvalue::GroupAggMultiCols { .. } | Rvalue::DictEncode { .. } |
         Rvalue::MakeDictEncoded { .. } | Rvalue::DictField { .. } | Rvalue::GatherColumnI64 { .. } |
-        Rvalue::DictLookup { .. } | Rvalue::Chunks { .. } | Rvalue::ParMapParallel { .. } |
-        Rvalue::ParMapReduce { .. } | Rvalue::StaticData { .. } | Rvalue::StrClone { .. } |
+        Rvalue::DictLookup { .. } | Rvalue::Chunks { .. } | Rvalue::ParMap { .. } | Rvalue::StaticData { .. } | Rvalue::StrClone { .. } |
         Rvalue::CloneIn { .. } | Rvalue::StrSplit { .. } | Rvalue::StrPredicate { .. } | Rvalue::StrFinderNew { .. } |
         Rvalue::StrFinderFind { .. } | Rvalue::StrTrim { .. } | Rvalue::BuilderNew { .. } |
         Rvalue::BuilderWriteStr { .. } | Rvalue::BuilderWriteInt { .. } | Rvalue::BuilderWriteBool { .. } |

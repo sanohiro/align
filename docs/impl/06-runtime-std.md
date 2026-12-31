@@ -126,24 +126,24 @@ fixes its status and size rules.
 
 ## 5. Data parallelism (par)
 
-The target that MIR's `ParMapParallel` (`04 §6`) lowers to (`05 §7`).
+The target that MIR's `ParMap` (`04 §6`) lowers to (`05 §7`).
 
 ```text
 void* align_rt_par_map(
-  void* capture_ctx, void* in_buf, i64 count, i64 out_stride, i64 work_weight, kernel)
+  void* context, i64 count, i64 out_stride, i64 work_weight, kernel)
 
 { void* ptr, i64 len } align_rt_par_map_filter(
-  void* capture_ctx, void* in_buf, i64 count, i64 out_stride, i64 work_weight, kernel)
+  void* context, i64 count, i64 out_stride, i64 work_weight, kernel)
 
 i64 align_rt_par_map_reduce(
-  void* capture_ctx, void* in_buf, i64 count, i64 work_weight, kernel)
+  void* context, i64 count, i64 work_weight, kernel)
 
-i64 (*kernel)(void* capture_ctx, void* in_buf, void* out, i64 start, i64 end)
+i64 (*kernel)(void* context, void* out, i64 start, i64 end)
 ```
 
-- The kernel is a generated typed loop around Pure functions (`03 §8`) over the elements `[start,end)`. It receives a
-  call-scoped immutable capture context, loads captures once and calls the known bodies directly. The runtime passes
-  `capture_ctx` and `in_buf` on and never reads them: the kernel alone knows what the source is.
+- The kernel runs the elements `[start,end)` of a pipeline of Pure functions (`03 §8`). The compiler makes it a function
+  of the program ([plan 487](487-kernels-are-functions.md)), and a thunk loads the source and the captures from `context`
+  once for each call. The runtime passes `context` on and never reads it.
 - `align_rt_par_map` allocates one owned output buffer for `count` results. The kernel writes each at its index and
   returns 0.
 - `align_rt_par_map_filter` serves the chains with a `where`. The kernel writes the results it keeps one behind another
@@ -155,10 +155,8 @@ i64 (*kernel)(void* capture_ctx, void* in_buf, void* out, i64 start, i64 end)
 - The caller runs elements until it knows how long they take, and shares the others with the process-resident `ParPool` if
   they are worth it. `work_weight` is a compiler-generated hint (`1`, `2`, or `4`), not a source-level tuning knob: it says
   how many elements the caller may run before it looks at the clock ([plan 486](486-par-map-by-its-time.md)).
-- Immediate stage-free `chunks` sources derive each `slice<T>` in the kernel without a header array
-  ([Plan32 §11](32-post-xml-consolidation-plan.md#11-o0--virtual-chunks-for-direct-explicit-parallelism)). Materialized
-  `chunks` use the ordinary kernel. SoA projections, richer string-search expressions and unsupported aggregate layouts
-  remain on the sequential path.
+- An immediate `chunks` source has no header array: the kernel cuts its part of the view into chunks. SoA sources and
+  unsupported aggregate layouts remain on the sequential path.
 
 ---
 

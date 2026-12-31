@@ -2,24 +2,22 @@
 //! publish work at registration, including singleton groups. This isolated process owns the
 //! pool initialization observations; keep the tiny parallel-map checks first.
 
-/// Doubles each element, and takes 20 µs for one if there is a context.
-extern "C" fn double(context: *const u8, input: *const u8, output: *mut u8, start: i64, end: i64) -> i64 {
-    for i in start as usize..end as usize {
+/// Doubles the number of each element, and takes 20 µs for one if there is an environment.
+extern "C" fn double(environment: *const u8, output: *mut u8, start: i64, end: i64) -> i64 {
+    for (place, element) in (start..end).enumerate() {
         let begin = std::time::Instant::now();
-        while !context.is_null() && begin.elapsed() < std::time::Duration::from_micros(20) {
+        while !environment.is_null() && begin.elapsed() < std::time::Duration::from_micros(20) {
             std::hint::spin_loop();
         }
-        unsafe { *output.cast::<i64>().add(i) = *input.cast::<i64>().add(i) * 2 };
+        unsafe { output.cast::<i64>().add(place).write(element * 2) };
     }
     0
 }
 
-fn run(context: *const u8, count: i64, work_weight: i64) {
-    let input: Vec<i64> = (0..count).collect();
-    let output =
-        unsafe { align_runtime::align_rt_par_map(context, input.as_ptr().cast(), count, 8, work_weight, double) };
+fn run(environment: *const u8, count: i64, work_weight: i64) {
+    let output = unsafe { align_runtime::align_rt_par_map(environment, count, 8, work_weight, double) };
     let values = unsafe { std::slice::from_raw_parts(output as *const i64, count as usize) };
-    assert!(values.iter().zip(&input).all(|(value, x)| *value == x * 2), "count={count}");
+    assert!(values.iter().zip(0..).all(|(value, x)| *value == x * 2), "count={count}");
     unsafe { align_runtime::align_rt_free(output) };
 }
 

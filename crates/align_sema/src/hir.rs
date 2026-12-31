@@ -1539,10 +1539,9 @@ pub enum ExprKind {
     ArrayPartition { source: Box<Expr>, stages: Vec<Stage>, func: String, captures: Vec<Expr>, elem: crate::Ty },
     /// `source.….par_map(f)` — apply the **Pure** function `func` to each (post-stage) element
     /// and materialize the results into an owned `array<R>` (`elem` = `R`). Semantically a
-    /// data-parallel map. A direct scalar/slice/chunks source with Copy captures lowers to the
-    /// parallel range kernel through its immutable call-scoped context; a primitive-scalar
-    /// length-preserving `map` chain uses the same kernel, while filters and unsupported aggregate
-    /// sources retain the sequential collect loop. Move captures are rejected by the ownership
+    /// data-parallel map. The threads run the whole pipeline, each over a range of the elements
+    /// (`par_kernel.rs` of `align_mir`), if `par_map_parallelizable` admits its source and stages;
+    /// one thread runs it otherwise. Move captures are rejected by the ownership
     /// checks. Every callable that enters the parallel chain is required to be Pure (checked in the
     /// parallelism pass over the full call graph).
     ArrayParMap { source: Box<Expr>, stages: Vec<Stage>, func: String, captures: Vec<Expr>, elem: crate::Ty },

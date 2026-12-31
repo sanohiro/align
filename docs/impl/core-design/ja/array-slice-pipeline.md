@@ -247,10 +247,8 @@ Move 値を含んではならない。レコード結果は標準の AoS 配列�
 - P4 — fixed-array のインデックスアクセスは、レシーバがリテラルまたは変数であることを要求する（MIR がスロットをアドレス指定するため）。失敗する式レシーバのケースに対して、配列を暗黙にコピーして「修正」するようなことはしてはならない。
 - P5 — 束縛されていない owned な一時値にはパスローカルな synthetic owner が存在し、view の寿命と
   反復ごとの cleanup を追跡する。直接の `chunks(n).len()` と添字アクセスは件数または一つの
-  借用 view だけを計算する。直接の同期 pipeline はループ内で view を導出する。
-  選択された range-kernel `par_map` の直前にある stage-free な chunk source も、直接の整数
-  `par_map(...).sum()` を含め、range kernel 内で view を導出する。保持する値・境界を越える値・
-  並列の fallback 経路では header 配列を実体化する。元データの寿命と評価順序は変わらない。
+  借用 view だけを計算する。直接の pipeline は、`par_map` で終わるものも含め、ループ内で view を
+  導出する。保持する値・境界を越える値では header 配列を実体化する。元データの寿命と評価順序は変わらない。
   [現在の plan record](../../09-explain-opt.md) は `virtual-count`、`virtual-index`、
   `virtual-range-views`、`materialized-headers` を区別し、
   [audit 13](../../13-string-array-allocation-short-input-audit.md) は最初の直接 count/index の実装を記録する。

@@ -321,7 +321,7 @@ Unreachable  unreachable
 ```
 
 Source `match`, `?`, and loops have already become `Branch`/`Goto` CFG in MIR. Calls,
-`ParMapParallel`, and allocation are rvalues rather than terminators.
+`ParMap`, and allocation are rvalues rather than terminators.
 
 ### cold path (error)
 The failure edge of `?` (`04 §2.1`) is cold. In LLVM:
@@ -565,55 +565,29 @@ a scalable ISA is handled by predicated scalable codegen instead, which is why M
 
 ---
 
-## 7. Parallelism (`ParMapParallel` / `ParMapReduce` → runtime)
-
-MIR's dedicated direct-source `ParMapParallel` materializer (`04 §6`) goes to the runtime's
-parallel-map API.
+## 7. Parallelism (`ParMap` → runtime)
 
 ```text
-ParMapParallel { src, func, stages, captures, capture_tys, elem_in, elem_out, work_weight }
-  → synthesize one typed range kernel (context, start..<end)
-  → align_rt_par_map(...) for map-only stages
-  → align_rt_par_map_filter(...) if a stage is a `where`
-  → owned array<elem_out>
+ParMap { kernel, captures, capture_tys, count, output, work_weight }
+  → store the captures into one record in the frame
+  → output All(R):  align_rt_par_map(context, count, stride of R, work_weight, thunk)         → owned array<R>
+    output Kept(R): align_rt_par_map_filter(context, count, stride of R, work_weight, thunk)  → owned array<R>
+    output Sum:     align_rt_par_map_reduce(context, count, work_weight, thunk)               → i64
 
 task_group → align_rt_tg_begin / tg_alloc / tg_register / tg_wait / tg_end
-
-ParMapReduce { src, func, stages, captures, capture_tys, elem_in, elem_out, work_weight }
-  → synthesize one typed reducing range kernel (context, start..<end)
-  → align_rt_par_map_reduce(capture_ctx, in_buf, count, work_weight, kernel)
-  → integer result bits, narrowed to elem_out
 ```
 
-The range kernel loops over typed input/output GEPs, loads Copy captures once from the immutable
-call-scoped context, calls the Pure Align function directly, and stores each output. LLVM can inline
-and vectorize that loop; the runtime invokes the function pointer once per coarse range, not once per
-element. The worker-sendability gate requires every capture value to be transitively worker-Send.
+The kernel is a function of the program (`04 §6`), so nothing about its loop is written here. The runtime calls it like a
+closure whose environment is that record: the thunk loads the captures and calls the kernel, which LLVM inlines. The runtime invokes the function pointer once per range, not once per element.
+The worker-sendability gate requires every capture value to be transitively worker-Send.
 Checked HIR follows concrete callable targets and their capture environments and rejects every
 reachable `ArenaHandle` before MIR. MIR intentionally strips that analysis-local provenance, so
-codegen adds a defensive rejection for a
-direct `ArenaHandle` in handcrafted `ParMapParallel` and `ParMapReduce` MIR before context layout,
-kernel/global publication or a runtime declaration/call; malformed nested function environments
-belong to the earlier checked-HIR gate rather than an opaque MIR guess.
-A materialized chunk source is an owned array of borrowed `{ptr,len}` slice headers;
-the caller drops that header buffer after the synchronous runtime call. An immediate,
-stage-free `chunks(...).par_map(...)` source selected for range materialization or
-direct integer reduction instead derives each slice header inside the kernel and
-allocates no header array. Named or escaping chunk values and unsupported staged
-forms retain materialized headers. [Plan32 §11](32-post-xml-consolidation-plan.md#11-o0--virtual-chunks-for-direct-explicit-parallelism)
-owns this boundary. For `ParMapReduce`, the typed loop keeps an integer accumulator, uses
-plain wrapping addition, and returns the sum of its range; the runtime adds these.
-Primitive-scalar length-preserving `map` stages are emitted in
-the same ordered range kernel. When materializing, a kernel with a `where` stage writes what it keeps
-together and returns the number, and the runtime moves the ranges together. AoS projection and
-field-filter stages, plus the compiler-recognised invariant `str.contains`
-filter, use the stable range path. Richer string-search expressions, unsupported aggregate layouts,
-and other unsupported staged forms use the sequential pipeline fallback.
+codegen adds a defensive rejection for a direct `ArenaHandle` in handcrafted `ParMap` MIR before a
+thunk or a runtime call; malformed nested function environments belong to the earlier checked-HIR gate.
+Signature, captures, count, output and weight are checked at the same place.
 `work_weight` is a bounded MIR hint (`1`, `2`, or `4`) materialized as an `i64` argument: how many
 elements the runtime may run before it looks at the clock ([plan 486](486-par-map-by-its-time.md)).
-The fused node covers every source and stage which the materializing one does. A rejected element skips subsequent calls and contributes zero to the partial.
-Floating-point sums and arbitrary reducers remain excluded. There is
-no generic parallel-reduce lowering in the current surface. The ABI is in `06`.
+The ABI is in `06`.
 
 ---
 

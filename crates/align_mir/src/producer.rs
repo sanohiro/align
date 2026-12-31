@@ -4844,7 +4844,11 @@ impl<'a> XmlAccessAnalyzer<'a> {
                 index,
                 struct_id,
             } => {
-                let base_ty = Ty::DynStructArray(struct_id, Layout::Aos);
+                let base_ty = match xml_operand_base_ty(self.graph.function, &base) {
+                    Some(ty @ Ty::DynStructArray(id, Layout::Aos))
+                    | Some(ty @ Ty::Slice(Scalar::Struct(id))) if id == struct_id => ty,
+                    _ => { equation.invalid = true; return equation; }
+                };
                 let mut source_path = vec![XmlAccessPathSegment::Element];
                 source_path.extend(path);
                 let i64_ty = Ty::Int(IntTy {
@@ -4858,7 +4862,6 @@ impl<'a> XmlAccessAnalyzer<'a> {
                     .get(struct_id as usize)
                     .is_none()
                     || result_ty != Ty::Struct(struct_id)
-                    || xml_operand_base_ty(self.graph.function, &base) != Some(base_ty)
                     || xml_selected_ty(self.graph.program, base_ty, &source_path)
                         != Some(selected_ty)
                     || xml_operand_base_ty(self.graph.function, &index) != Some(i64_ty)
@@ -6436,6 +6439,11 @@ impl<'a> XmlAccessAnalyzer<'a> {
                     Some(Ty::DynStructArray(id, Layout::Aos)) => {
                         result_ty == Ty::Slice(Scalar::Struct(id)) && elem == Ty::Struct(id)
                     }
+                    // Some of the headers which `chunks` stored.
+                    Some(Ty::DynSliceArray(element)) => {
+                        result_ty == Ty::DynSliceArray(element)
+                            && elem == Ty::Slice(align_sema::prim_to_scalar(element))
+                    }
                     _ => false,
                 };
                 let source_path = if path.is_empty() {
@@ -7353,8 +7361,7 @@ impl<'a> XmlAccessAnalyzer<'a> {
             | Rvalue::VecMinMax { .. }
             | Rvalue::MaskAny { .. }
             | Rvalue::VecLoad { .. }
-            | Rvalue::ParMapParallel { .. }
-            | Rvalue::ParMapReduce { .. }
+            | Rvalue::ParMap { .. }
             | Rvalue::SlicePtr(..)
             | Rvalue::StrPredicate { .. }
             | Rvalue::StrFinderNew { .. }

@@ -1061,16 +1061,6 @@ impl CanonicalTy {
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }
-
-    /// A validated type without definitions has no table-local references. Read its root
-    /// directly with the canonical decoder, without rebuilding a program or allocating.
-    pub(super) fn definition_free_root(&self) -> Option<Ty> {
-        let mut cursor = DecodeCursor::new(self.as_bytes());
-        if cursor.type_node_count().ok()? != 0 {
-            return None;
-        }
-        decode_ty(&mut cursor).ok()
-    }
 }
 
 impl CanonicalFnAbi {

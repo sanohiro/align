@@ -97,7 +97,7 @@ metadata!(
     StaticData,
     SqliteCallbackDescriptor,
     FsTreeOutput,
-    ParMapStageKind,
+    ParMapOutput,
     align_sema::ArithMode,
     align_sema::MathFn,
     align_sema::SignatureAlgorithm,

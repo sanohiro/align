@@ -268,9 +268,8 @@ fn lambda_captures_in_par_map_uses_parallel_context() {
     let mir = lower_to_mir(&check(&mut sm, "m", src).hir);
     let text = align_mir::print::program_to_string(&mir);
     assert!(
-        (text.contains("par_map[") || text.contains("par_map_reduce["))
-            && text.contains("captures=[%"),
-        "a capturing par_map (including the directly consumed reduction form) must carry its context:\n{text}"
+        text.contains(" = par_map main$$range0(0..%2; %1, %3) -> sum"),
+        "a capturing par_map must give its kernel the source and the capture:\n{text}"
     );
 }
 

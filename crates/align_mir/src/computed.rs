@@ -194,12 +194,23 @@ pub(super) fn forms(program: &hir::Program, callables: &Callables, per_unit: boo
             wants_branching.push(f.name.as_str());
         }
         let chooses = has_choice(&f.name);
+        let mut summed: Option<*const hir::Expr> = None;
         align_sema::for_each_expr(&f.body, |expr| {
             // The last callable, and whether the order of the elements does not count. A loop which is not
             // mentioned has branches.
             let (source, stages, terminal, folds) = match &expr.kind {
                 E::Call { func, .. } if chooses => return calls.entry(&f.name).or_default().push(func),
                 E::Call { func, .. } | E::FnValue(func) | E::Closure { lifted: func, .. } => return wants_branching.push(func),
+                // The threads add up without the array, and the callable is the last stage (`par_kernel`).
+                E::ArraySum { source: mapped, stages: none, .. }
+                    if none.is_empty()
+                        && let E::ArrayParMap { source, stages, func, elem: Ty::Int(_), .. } = &mapped.kind
+                        && in_ranges(source.ty, stages) =>
+                {
+                    summed = Some(&raw const **mapped);
+                    (source, stages, Some(func), Some(true))
+                }
+                E::ArrayParMap { .. } if summed == Some(&raw const *expr) => return,
                 E::ArraySum { source, stages, .. } | E::ArrayCount { source, stages } | E::ArrayMinMax { source, stages, .. } => {
                     (source, stages, None, Some(true))
                 }
@@ -227,8 +238,6 @@ pub(super) fn forms(program: &hir::Program, callables: &Callables, per_unit: boo
                 && (folds.is_some_and(|folds| is_straight(callables, stages, terminal, folds))
                     || match &expr.kind {
                         E::ArrayPartition { func, elem, .. } => splits(callables, &program.structs, stages, func, *elem),
-                        // The loops of several threads have their branches.
-                        E::ArrayParMap { .. } if in_ranges(source.ty, stages) => false,
                         E::ArrayToArray { .. } | E::ArrayParMap { .. } | E::ArrayScan { .. } | E::ArraySort { .. }
                         | E::ArraySortBy { .. } | E::ArraySortCmp { .. } => {
                             let folds = matches!(expr.kind, E::ArrayScan { .. });
@@ -444,8 +453,12 @@ mod tests {
             (F, "xs.where(f).sort()[0]", (true, false)),
             (F, "xs.where(f).scan(0, fn a, x { a + x * 3 }).len()", (true, false)),
             (F, "xs.where(f).scan(0, fn a, x { a * 3 + x }).len()", (false, false)),
-            // Several threads run loops with branches, and one of them what has columns.
-            (F, "xs.where(f).par_map(fn x { x + 3 }).len()", (false, false)),
+            // Several threads run the loops which one of them would. Their sum is a fold with one more stage.
+            (F, "xs.where(f).par_map(fn x { x + 3 }).len()", (true, false)),
+            (F, "xs.where(f).par_map(fn x { 100 / x }).len()", (false, false)),
+            (F, "xs.where(f).par_map(fn x { x + 3 }).sum()", (true, false)),
+            (F, "xs.where(f).par_map(fn x { 100 / x }).sum()", (false, false)),
+            (F, "xs.par_map(fn x { if f(x) { x } else { 1 } }).sum()", (true, false)),
             (F, "{ rows := xs.map(fn x { Row { id: x, on: x > 3 } }).to_array()\n  return arena {\n    columns := rows.to_soa()\n    columns.id.where(f).par_map(fn x { x + 3 }).len()\n  } }", (true, false)),
             (F, "xs.where(f).map(fn x { 100 / x }).to_array().len()", (false, false)),
             // What follows depends on how many elements are left, or on the one before.

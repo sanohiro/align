@@ -733,9 +733,9 @@ fn runtime_effects(id: RuntimeAbiId) -> RuntimeEffects {
         RuntimeAbiId::Keyed(RuntimeKey::OsIdentity) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[0], releases: Release::None, returns_fresh: false, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::OsPhysicalMemory) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[], releases: Release::None, returns_fresh: false, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::OsAvailableMemory) => RuntimeEffects { class: EffectClass::HostState, argmem: ArgMem::Unstated, params: &[], escapes: &[], releases: Release::None, returns_fresh: false, diverges: false },
-        RuntimeAbiId::Keyed(RuntimeKey::ParMap) => RuntimeEffects { class: EffectClass::Callback, argmem: ArgMem::Unstated, params: &[], escapes: &[0, 1, 5], releases: Release::None, returns_fresh: true, diverges: false },
-        RuntimeAbiId::Keyed(RuntimeKey::ParMapFilter) => RuntimeEffects { class: EffectClass::Callback, argmem: ArgMem::Unstated, params: &[], escapes: &[0, 1, 5], releases: Release::None, returns_fresh: false, diverges: false },
-        RuntimeAbiId::Keyed(RuntimeKey::ParMapReduce) => RuntimeEffects { class: EffectClass::Callback, argmem: ArgMem::Unstated, params: &[], escapes: &[0, 1, 4], releases: Release::None, returns_fresh: false, diverges: false },
+        RuntimeAbiId::Keyed(RuntimeKey::ParMap) => RuntimeEffects { class: EffectClass::Callback, argmem: ArgMem::Unstated, params: &[], escapes: &[0, 4], releases: Release::None, returns_fresh: true, diverges: false },
+        RuntimeAbiId::Keyed(RuntimeKey::ParMapFilter) => RuntimeEffects { class: EffectClass::Callback, argmem: ArgMem::Unstated, params: &[], escapes: &[0, 4], releases: Release::None, returns_fresh: false, diverges: false },
+        RuntimeAbiId::Keyed(RuntimeKey::ParMapReduce) => RuntimeEffects { class: EffectClass::Callback, argmem: ArgMem::Unstated, params: &[], escapes: &[0, 3], releases: Release::None, returns_fresh: false, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::PathBase) => RuntimeEffects { class: EffectClass::PureArgRead, argmem: ArgMem::Read, params: &[ParamEffect { ordinal: 0, mode: ParamMode::Read }], escapes: &[0], releases: Release::None, returns_fresh: false, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::PathDir) => RuntimeEffects { class: EffectClass::PureArgRead, argmem: ArgMem::Read, params: &[ParamEffect { ordinal: 0, mode: ParamMode::Read }], escapes: &[0], releases: Release::None, returns_fresh: false, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::PathExt) => RuntimeEffects { class: EffectClass::DispatchCache, argmem: ArgMem::Unstated, params: &[ParamEffect { ordinal: 0, mode: ParamMode::Read }], escapes: &[0], releases: Release::None, returns_fresh: false, diverges: false },
@@ -4089,7 +4089,6 @@ fn shape_spec(shape: RuntimeAbiShape) -> RuntimeAbiShapeSpec {
             ret: NativeReturn::I64,
             params: &[
                 NativeType::Ptr,
-                NativeType::Ptr,
                 NativeType::I64,
                 NativeType::I64,
                 NativeType::Ptr,
@@ -4136,7 +4135,6 @@ fn shape_spec(shape: RuntimeAbiShape) -> RuntimeAbiShapeSpec {
         RuntimeAbiShape::A46 => RuntimeAbiShapeSpec {
             ret: NativeReturn::Ptr,
             params: &[
-                NativeType::Ptr,
                 NativeType::Ptr,
                 NativeType::I64,
                 NativeType::I64,
@@ -4443,7 +4441,6 @@ fn shape_spec(shape: RuntimeAbiShape) -> RuntimeAbiShapeSpec {
         RuntimeAbiShape::A89 => RuntimeAbiShapeSpec {
             ret: NativeReturn::PtrLen,
             params: &[
-                NativeType::Ptr,
                 NativeType::Ptr,
                 NativeType::I64,
                 NativeType::I64,

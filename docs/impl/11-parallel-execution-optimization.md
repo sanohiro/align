@@ -597,6 +597,7 @@ element buffer directly and derive each logical chunk view in the generated rang
 The exact sum in §7.4 can instead use one combined view per nonempty range. No
 source-level collection value escapes, and all other consumers retain the shipped header array.
 
+(Since [plan 487](487-kernels-are-functions.md) there is no `in_buf`: the view of the source is a capture.)
 The runtime does not dereference `in_buf`, which names an immutable source that remains live until the
 synchronous join. The certified kernel alone interprets it and may read only bounds-checked immutable
 regions derived from its assigned logical range. Its disjoint-output obligation and the capture-

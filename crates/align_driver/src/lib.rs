@@ -7460,13 +7460,8 @@ fn referenced_program_calls(
                 Rvalue::FnAddr { target, .. } => {
                     targets.insert(target.clone());
                 }
-                Rvalue::Closure { lifted, .. } | Rvalue::SpawnTask { lifted, .. } => {
+                Rvalue::Closure { lifted, .. } | Rvalue::SpawnTask { lifted, .. } | Rvalue::ParMap { kernel: lifted, .. } => {
                     targets.insert(lifted.clone());
-                }
-                Rvalue::ParMapParallel { func, stages, .. }
-                | Rvalue::ParMapReduce { func, stages, .. } => {
-                    targets.insert(func.clone());
-                    targets.extend(stages.iter().filter_map(|stage| stage.func.clone()));
                 }
                 Rvalue::StaticData(data) => collect_static_function_targets(data, &mut targets),
                 _ => {}
@@ -10779,7 +10774,6 @@ fn main() -> i32 = 0\n";
             (align_mir::PlanKind::Chunks, align_mir::PlanState::Selected, align_mir::PlanStrategy::VirtualCount, align_mir::PlanReason::DirectLen),
             (align_mir::PlanKind::Chunks, align_mir::PlanState::Selected, align_mir::PlanStrategy::VirtualIndex, align_mir::PlanReason::DirectIndex),
             (align_mir::PlanKind::Chunks, align_mir::PlanState::Selected, align_mir::PlanStrategy::VirtualRangeViews, align_mir::PlanReason::ParallelConsumer),
-            (align_mir::PlanKind::Chunks, align_mir::PlanState::Selected, align_mir::PlanStrategy::MaterializedHeaders, align_mir::PlanReason::ParallelConsumer),
             (align_mir::PlanKind::Chunks, align_mir::PlanState::Selected, align_mir::PlanStrategy::VirtualRangeViews, align_mir::PlanReason::PipelineConsumer),
             (align_mir::PlanKind::Chunks, align_mir::PlanState::Selected, align_mir::PlanStrategy::MaterializedHeaders, align_mir::PlanReason::StoredOrBoundary),
             (align_mir::PlanKind::BufferDonation, align_mir::PlanState::NotApplicable, align_mir::PlanStrategy::ArenaOutput, align_mir::PlanReason::ArenaOwnedOutput),
@@ -10953,15 +10947,15 @@ fn main() -> i32 = 0\n";
             .filter_map(|statement| match statement {
                 align_mir::Stmt::Let(
                     _,
-                    align_mir::Rvalue::ParMapParallel {
-                        func, work_weight, ..
+                    align_mir::Rvalue::ParMap {
+                        kernel, work_weight, ..
                     },
-                ) => Some((func.as_str(), *work_weight)),
+                ) => Some((kernel.as_str(), *work_weight)),
                 _ => None,
             })
             .collect();
         hints.sort_unstable();
-        assert_eq!(hints, [("dep$dbl", 1), ("dep$log", align_mir::PAR_MAP_UNKNOWN_WORK)]);
+        assert_eq!(hints, [("run$$range0", 1), ("unknown$$range0", align_mir::PAR_MAP_UNKNOWN_WORK)]);
     }
 
     #[test]

@@ -2693,20 +2693,21 @@ pub fn align_rt_test_par_pool_wait_idle() -> bool {
     }
 }
 
-/// The loop over the elements from `start` to `end`, which the compiler has written: `(context, input, output, start,
-/// end)`. Its result is the sum of `par_map(f).sum()`, or how many elements a `where` has kept. It cannot unwind.
-type ParKernel = extern "C" fn(*const u8, *const u8, *mut u8, i64, i64) -> i64;
+/// The loop over the elements from `start` to `end`, of which there is at least one, as the compiler has made it of the
+/// pipeline: `(context, output, start, end)`. It writes its results one behind another from `output` on. It returns the sum
+/// of `par_map(f).sum()`, or how many elements a `where` has kept. It cannot unwind.
+type ParKernel = extern "C" fn(*const u8, *mut u8, i64, i64) -> i64;
 
 /// One `par_map`: which loop, over what, and where its results go.
 #[derive(Clone, Copy)]
 struct ParLoop {
     kernel: ParKernel,
     context: *const u8,
-    input: *const u8,
+    /// The place of the first result, if there are any, and the size of one.
     output: *mut u8,
-    /// Without a `where` the loop finds the place of each element by itself, and this is 0. Otherwise it writes the kept
-    /// ones one after another, and this is the size of one.
-    kept_stride: usize,
+    stride: usize,
+    /// Whether a `where` keeps some elements only, so that the place of a result depends on those before.
+    keeps: bool,
 }
 
 // SAFETY: the language lets only values cross which threads may share, each element is run once, and nobody touches the
@@ -2716,12 +2717,12 @@ unsafe impl Sync for ParLoop {}
 
 impl ParLoop {
     fn run(&self, start: usize, end: usize, output: *mut u8) -> i64 {
-        (self.kernel)(self.context, self.input, output, start as i64, end as i64)
+        (self.kernel)(self.context, output, start as i64, end as i64)
     }
 
     /// Where a result goes which has `before` others before it.
     fn place(&self, before: i64) -> *mut u8 {
-        self.output.wrapping_add(before as usize * self.kept_stride)
+        self.output.wrapping_add(before as usize * self.stride)
     }
 
     /// Run all elements. The result is the wrapping sum of what the kernel says; kept elements are at the start of `output`.
@@ -2743,7 +2744,8 @@ impl ParLoop {
         let mut before = 0;
         loop {
             let end = start.saturating_add(size).min(count);
-            total = total.wrapping_add(self.run(start, end, self.place(total)));
+            let place = self.place(if self.keeps { total } else { start as i64 });
+            total = total.wrapping_add(self.run(start, end, place));
             if end == count {
                 return total;
             }
@@ -2773,7 +2775,7 @@ impl ParLoop {
             threads,
             // However wrong the time was, there are some ranges for each thread.
             grain: grain.min((count - start) / (8 * threads)).max(1),
-            most: PAR_BUFFER.checked_div(self.kept_stride).unwrap_or(usize::MAX),
+            most: PAR_BUFFER.checked_div(self.stride).unwrap_or(usize::MAX),
             rejected: std::sync::atomic::AtomicBool::new(total != start as i64),
             open: std::sync::atomic::AtomicUsize::new(count - start),
             results: std::sync::Mutex::new(ParMapResults { total, waiting: false, next: start, early: Default::default(), buffers: Vec::new() }),
@@ -2847,7 +2849,7 @@ impl ParMapWork {
     fn run_ranges(&self) -> (usize, i64) {
         let (mut done, mut total) = (0, 0i64);
         while let Some((start, end)) = self.claim(usize::MAX) {
-            total = total.wrapping_add(self.run.run(start, end, self.run.output));
+            total = total.wrapping_add(self.run.run(start, end, self.run.place(start as i64)));
             done += end - start;
         }
         (done, total)
@@ -2858,7 +2860,7 @@ impl ParMapWork {
     /// all wait for gives the ones behind it their places too.
     fn keep_ranges(&self) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
-        let (run, stride) = (&self.run, self.run.kept_stride);
+        let (run, stride) = (&self.run, self.run.stride);
         let mut done = 0;
         let mut spare: Vec<u128> = Vec::new();
         loop {
@@ -2945,7 +2947,7 @@ impl ParMapWork {
 /// Claim and run elements until none is left.
 fn drain_par_map(work: &ParMapWork) {
     use std::sync::atomic::Ordering::Relaxed;
-    let (done, total) = if work.run.kept_stride == 0 { work.run_ranges() } else { (work.keep_ranges(), 0) };
+    let (done, total) = if work.run.keeps { (work.keep_ranges(), 0) } else { work.run_ranges() };
     if done == 0 {
         return;
     }
@@ -2984,12 +2986,11 @@ fn par_map_output(count: usize, out_stride: i64) -> *mut u8 {
 /// a few operations, 2 for one with some more, and 4 for one of which the compiler knows no end.
 ///
 /// # Safety
-/// `kernel` must read only what is immutable until this returns, and write only the results of the elements between `start`
-/// and `end`, at their places in the buffer. The runtime never reads `context` or `in_buf`, and keeps neither.
+/// `kernel` must read only what is immutable until this returns, and write only the results of its elements, from the
+/// place which it is given. The runtime never reads `context` and does not keep it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_par_map(
     context: *const u8,
-    in_buf: *const u8,
     count: i64,
     out_stride: i64,
     work_weight: i64,
@@ -2997,7 +2998,8 @@ pub unsafe extern "C" fn align_rt_par_map(
 ) -> *mut u8 {
     let Some(count) = safe_len(count).ok().filter(|&count| count != 0) else { return core::ptr::null_mut() };
     let output = par_map_output(count, out_stride);
-    ParLoop { kernel, context, input: in_buf, output, kept_stride: 0 }.run_all(count, work_weight);
+    // `par_map_output` has seen that the stride is a length.
+    ParLoop { kernel, context, output, stride: out_stride as usize, keeps: false }.run_all(count, work_weight);
     output
 }
 
@@ -3005,12 +3007,11 @@ pub unsafe extern "C" fn align_rt_par_map(
 /// there is in the array which one thread fills. `count <= 0` gives `{null, 0}`.
 ///
 /// # Safety
-/// As for [`align_rt_par_map`], but `kernel` writes the results of the kept elements one behind another from the place it
-/// is given, returns their number, and writes nothing behind the place for `end - start` of them.
+/// As for [`align_rt_par_map`], but `kernel` returns how many results it has written, and it may write anything into the
+/// place for `end - start` of them.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_par_map_filter(
     context: *const u8,
-    in_buf: *const u8,
     count: i64,
     out_stride: i64,
     work_weight: i64,
@@ -3018,8 +3019,7 @@ pub unsafe extern "C" fn align_rt_par_map_filter(
 ) -> AlignStr {
     let Some(count) = safe_len(count).ok().filter(|&count| count != 0) else { return AlignStr { ptr: core::ptr::null(), len: 0 } };
     let output = par_map_output(count, out_stride);
-    // `par_map_output` has seen that this is a length.
-    let len = ParLoop { kernel, context, input: in_buf, output, kept_stride: out_stride as usize }.run_all(count, work_weight);
+    let len = ParLoop { kernel, context, output, stride: out_stride as usize, keeps: true }.run_all(count, work_weight);
     AlignStr { ptr: output, len }
 }
 
@@ -3031,13 +3031,12 @@ pub unsafe extern "C" fn align_rt_par_map_filter(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_par_map_reduce(
     context: *const u8,
-    in_buf: *const u8,
     count: i64,
     work_weight: i64,
     kernel: ParKernel,
 ) -> i64 {
     let Some(count) = safe_len(count).ok().filter(|&count| count != 0) else { return 0 };
-    ParLoop { kernel, context, input: in_buf, output: core::ptr::null_mut(), kept_stride: 0 }.run_all(count, work_weight)
+    ParLoop { kernel, context, output: core::ptr::null_mut(), stride: 0, keeps: false }.run_all(count, work_weight)
 }
 
 /// A growable byte buffer allocated by the same C malloc/realloc/free family as Align owned
@@ -40548,15 +40547,15 @@ mod tests {
         pool.queue.lock().unwrap().jobs.reserve(3);
         // The first notification can allocate the platform condvar (macOS).
         pool.available.notify_one();
-        let input = 21_i64;
+        let environment = ParMapEnvironment::new(&[21], false);
         let mut mapped = 0_i64;
         let work = Arc::new(ParMapWork {
             run: ParLoop {
                 kernel: par_map_double,
-                context: std::ptr::null(),
-                input: (&raw const input).cast(),
+                context: environment.address(),
                 output: (&raw mut mapped).cast(),
-                kept_stride: 0,
+                stride: 8,
+                keeps: false,
             },
             next: std::sync::atomic::AtomicUsize::new(0),
             count: 1,
@@ -41122,80 +41121,61 @@ mod tests {
         unsafe { align_rt_tg_end(tg) };
     }
 
-    /// The elements from `start` to `end` of a kernel under test.
-    unsafe fn par_map_elements<'a>(input: *const u8, start: i64, end: i64) -> &'a [i64] {
-        unsafe { std::slice::from_raw_parts(input.cast::<i64>().add(start as usize), (end - start) as usize) }
+    /// The environment of the kernels under test.
+    #[derive(Clone, Copy)]
+    struct ParMapEnvironment<'a> {
+        input: &'a [i64],
+        added: i64,
+        /// So long that an element is worth another thread, and all of them together are over soon.
+        slow: bool,
     }
 
-    /// So long that an element is worth another thread, and all of them together are over soon.
-    fn par_map_slowly() {
-        let begin = std::time::Instant::now();
-        while begin.elapsed() < std::time::Duration::from_micros(20) {
-            std::hint::spin_loop();
+    impl<'a> ParMapEnvironment<'a> {
+        fn new(input: &'a [i64], slow: bool) -> Self {
+            Self { input, added: 0, slow }
+        }
+
+        fn address(&self) -> *const u8 {
+            (&raw const *self).cast()
         }
     }
 
-    extern "C" fn par_map_double(_context: *const u8, input: *const u8, output: *mut u8, start: i64, end: i64) -> i64 {
-        for (i, x) in (start..).zip(unsafe { par_map_elements(input, start, end) }) {
-            unsafe { output.cast::<i64>().add(i as usize).write(x * 2) };
-        }
-        0
+    /// The elements from `start` to `end` of a kernel under test, with what is added to them.
+    fn par_map_elements(environment: *const u8, start: i64, end: i64) -> impl Iterator<Item = i64> {
+        assert!(start < end, "nobody asks for no elements");
+        let environment = unsafe { *environment.cast::<ParMapEnvironment>() };
+        environment.input[start as usize..end as usize].iter().map(move |x| {
+            let begin = std::time::Instant::now();
+            while environment.slow && begin.elapsed() < std::time::Duration::from_micros(20) {
+                std::hint::spin_loop();
+            }
+            x.wrapping_add(environment.added)
+        })
     }
 
-    extern "C" fn par_map_double_slowly(
-        context: *const u8,
-        input: *const u8,
-        output: *mut u8,
-        start: i64,
-        end: i64,
-    ) -> i64 {
-        (start..end).for_each(|_| par_map_slowly());
-        par_map_double(context, input, output, start, end)
-    }
-
-    extern "C" fn par_map_add_context(
-        context: *const u8,
-        input: *const u8,
-        output: *mut u8,
-        start: i64,
-        end: i64,
-    ) -> i64 {
-        let context_value = unsafe { *(context.cast::<i64>()) };
-        for (i, x) in (start..).zip(unsafe { par_map_elements(input, start, end) }) {
-            par_map_slowly();
-            unsafe { output.cast::<i64>().add(i as usize).write(x + context_value) };
+    extern "C" fn par_map_double(environment: *const u8, output: *mut u8, start: i64, end: i64) -> i64 {
+        for (i, x) in par_map_elements(environment, start, end).enumerate() {
+            unsafe { output.cast::<i64>().add(i).write(x * 2) };
         }
         0
     }
 
-    extern "C" fn par_map_sum_slowly(_context: *const u8, input: *const u8, _output: *mut u8, start: i64, end: i64) -> i64 {
-        (start..end).for_each(|_| par_map_slowly());
-        unsafe { par_map_elements(input, start, end) }.iter().copied().fold(0, i64::wrapping_add)
+    extern "C" fn par_map_sum(environment: *const u8, _: *mut u8, start: i64, end: i64) -> i64 {
+        par_map_elements(environment, start, end).fold(0, i64::wrapping_add)
     }
 
-    /// Keeps the multiples of three, and is slow if there is a context.
-    extern "C" fn par_map_filter_thirds(
-        context: *const u8,
-        input: *const u8,
-        output: *mut u8,
-        start: i64,
-        end: i64,
-    ) -> i64 {
+    /// Keeps the multiples of three. It writes every element, as the loops without a branch do.
+    extern "C" fn par_map_filter_thirds(environment: *const u8, output: *mut u8, start: i64, end: i64) -> i64 {
         let mut kept = 0;
-        for x in unsafe { par_map_elements(input, start, end) } {
-            if !context.is_null() {
-                par_map_slowly();
-            }
-            if x % 3 == 0 {
-                unsafe { output.cast::<i64>().add(kept).write(x.wrapping_mul(2)) };
-                kept += 1;
-            }
+        for x in par_map_elements(environment, start, end) {
+            unsafe { output.cast::<i64>().add(kept).write(x.wrapping_mul(2)) };
+            kept += usize::from(x % 3 == 0);
         }
         kept as i64
     }
 
     /// Counts its calls in the context.
-    extern "C" fn par_map_count_calls(context: *const u8, _: *const u8, _: *mut u8, start: i64, end: i64) -> i64 {
+    extern "C" fn par_map_count_calls(context: *const u8, _: *mut u8, start: i64, end: i64) -> i64 {
         unsafe { &*context.cast::<std::sync::atomic::AtomicI64>() }.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         end - start
     }
@@ -41205,7 +41185,7 @@ mod tests {
         for (weight, most) in [(1, 4096), (2, 256), (4, 1), (0, 1), (99, 1)] {
             let calls = std::sync::atomic::AtomicI64::new(0);
             let run = |count| unsafe {
-                align_rt_par_map_reduce((&raw const calls).cast(), core::ptr::null(), count, weight, par_map_count_calls)
+                align_rt_par_map_reduce((&raw const calls).cast(), count, weight, par_map_count_calls)
             };
             assert_eq!(run(0), 0, "weight={weight}");
             assert_eq!(calls.swap(0, std::sync::atomic::Ordering::Relaxed), 0, "weight={weight}");
@@ -41219,7 +41199,7 @@ mod tests {
     #[test]
     fn par_map_shares_slow_elements() {
         type Threads = std::sync::Mutex<std::collections::HashSet<std::thread::ThreadId>>;
-        extern "C" fn meet(context: *const u8, _: *const u8, _: *mut u8, start: i64, end: i64) -> i64 {
+        extern "C" fn meet(context: *const u8, _: *mut u8, start: i64, end: i64) -> i64 {
             let threads = unsafe { &*context.cast::<Threads>() };
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             loop {
@@ -41236,66 +41216,53 @@ mod tests {
             end - start
         }
         let threads = Threads::default();
-        let count = unsafe { align_rt_par_map_reduce((&raw const threads).cast(), core::ptr::null(), 8, 4, meet) };
+        let count = unsafe { align_rt_par_map_reduce((&raw const threads).cast(), 8, 4, meet) };
         assert_eq!(count, 8);
         assert_eq!(threads.lock().unwrap().len() > 1, par_worker_count() > 1);
     }
 
     #[test]
     fn par_map_writes_each_result_at_its_place() {
-        for (count, weight, kernel) in [
-            (1_i64, 1, par_map_double as ParKernel),
-            (4096, 1, par_map_double),
-            (4097, 1, par_map_double),
-            (1_000_003, 1, par_map_double),
-            (2, 4, par_map_double_slowly),
-            (1000, 2, par_map_double_slowly),
-            (1001, 4, par_map_double_slowly),
-        ] {
+        for (count, weight, slow) in
+            [(1, 1, false), (4096, 1, false), (4097, 1, false), (1_000_003, 1, false), (2, 4, true), (1000, 2, true), (1001, 4, true)]
+        {
             let input: Vec<i64> = (0..count).collect();
-            let output = unsafe { align_rt_par_map(core::ptr::null(), input.as_ptr().cast(), count, 8, weight, kernel) };
+            let environment = ParMapEnvironment { added: 7, ..ParMapEnvironment::new(&input, slow) };
+            let output = unsafe { align_rt_par_map(environment.address(), count, 8, weight, par_map_double) };
             let values = unsafe { std::slice::from_raw_parts(output as *const i64, count as usize) };
-            assert!(values.iter().zip(&input).all(|(value, x)| *value == x * 2), "count={count} weight={weight}");
+            assert!(values.iter().zip(&input).all(|(value, x)| *value == (x + 7) * 2), "count={count} weight={weight}");
             unsafe { align_rt_free(output) };
         }
-        let nothing = unsafe { align_rt_par_map(core::ptr::null(), core::ptr::null(), 0, 8, 1, par_map_double) };
-        assert!(nothing.is_null());
+        assert!(unsafe { align_rt_par_map(core::ptr::null(), 0, 8, 1, par_map_double) }.is_null());
     }
 
     #[test]
     fn par_map_adds_the_sums_of_all_ranges() {
         for count in [1_i64, 2, 999, 1000] {
             let input: Vec<i64> = (0..count).map(|x| x.wrapping_mul(6_364_136_223_846_793_005)).collect();
-            let got = unsafe {
-                align_rt_par_map_reduce(core::ptr::null(), input.as_ptr().cast(), count, 4, par_map_sum_slowly)
-            };
+            let environment = ParMapEnvironment::new(&input, true);
+            let got = unsafe { align_rt_par_map_reduce(environment.address(), count, 4, par_map_sum) };
             assert_eq!(got, input.iter().copied().fold(0, i64::wrapping_add), "count={count}");
         }
     }
 
     #[test]
     fn par_map_filter_keeps_the_order_across_ranges() {
-        let slow = [0_u8];
-        for (count, weight, context) in
-            [(1_i64, 1, core::ptr::null()), (4097, 1, core::ptr::null()), (100_000, 1, core::ptr::null()), (1000, 4, slow.as_ptr())]
-        {
+        for (count, weight, slow) in [(1_i64, 1, false), (4097, 1, false), (100_000, 1, false), (1000, 4, true)] {
             // All kept, all rejected, one of three, only at both ends, and all but one in the middle.
             for case in 0..5 {
                 let ends = |x: i64| if (8..count - 8).contains(&x) { 1 } else { x };
                 let element = |x| [3 * x, 3 * x + 1, x, ends(x), 3 * x + i64::from(x == count / 2)][case];
                 let input: Vec<i64> = (0..count).map(element).collect();
-                let result = unsafe {
-                    align_rt_par_map_filter(context, input.as_ptr().cast(), count, 8, weight, par_map_filter_thirds)
-                };
+                let environment = ParMapEnvironment::new(&input, slow);
+                let result = unsafe { align_rt_par_map_filter(environment.address(), count, 8, weight, par_map_filter_thirds) };
                 let expected: Vec<i64> = input.iter().filter(|x| *x % 3 == 0).map(|x| x * 2).collect();
                 let kept = unsafe { std::slice::from_raw_parts(result.ptr.cast::<i64>(), result.len as usize) };
                 assert!(kept == expected, "count={count} weight={weight} case={case}");
                 unsafe { align_rt_free(result.ptr as *mut u8) };
             }
         }
-        let nothing = unsafe {
-            align_rt_par_map_filter(core::ptr::null(), core::ptr::null(), 0, 8, 1, par_map_filter_thirds)
-        };
+        let nothing = unsafe { align_rt_par_map_filter(core::ptr::null(), 0, 8, 1, par_map_filter_thirds) };
         assert!(nothing.ptr.is_null() && nothing.len == 0);
     }
 
@@ -41304,7 +41271,7 @@ mod tests {
         const CHILD: &str = "ALIGN_PAR_MAP_SIZE_CHILD";
         const TEST: &str = "tests::par_map_aborts_if_its_results_have_no_size";
         if std::env::var_os(CHILD).is_some() {
-            unsafe { align_rt_par_map(core::ptr::null(), core::ptr::null(), 2, i64::MAX, 1, par_map_double) };
+            unsafe { align_rt_par_map(core::ptr::null(), 2, i64::MAX, 1, par_map_double) };
             return;
         }
         let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -41325,7 +41292,7 @@ mod tests {
             assert!(!align_rt_test_par_pool_initialized());
             let input: Vec<i64> = (0..COUNT).collect();
             let output = unsafe {
-                align_rt_par_map(core::ptr::null(), input.as_ptr().cast(), COUNT, 8, 4, par_map_double_slowly)
+                align_rt_par_map(ParMapEnvironment::new(&input, true).address(), COUNT, 8, 4, par_map_double)
             };
             let values = unsafe { std::slice::from_raw_parts(output as *const i64, COUNT as usize) };
             assert_eq!(values.first(), Some(&0));
@@ -41370,17 +41337,9 @@ mod tests {
     ) -> i32 {
         const COUNT: i64 = 100;
         let base = unsafe { *(env as *const i64) };
-        let input: Vec<i64> = (0..COUNT).map(|i| base + i).collect();
-        let output = unsafe {
-            align_rt_par_map(
-                (&base as *const i64).cast::<u8>(),
-                input.as_ptr() as *const u8,
-                COUNT,
-                size_of::<i64>() as i64,
-                4,
-                par_map_add_context,
-            )
-        };
+        let input: Vec<i64> = (0..COUNT).collect();
+        let environment = ParMapEnvironment { added: base, ..ParMapEnvironment::new(&input, true) };
+        let output = unsafe { align_rt_par_map(environment.address(), COUNT, 8, 4, par_map_double) };
         let values = unsafe { std::slice::from_raw_parts(output as *const i64, COUNT as usize) };
         let sum: i64 = values.iter().sum();
         unsafe {
@@ -41416,7 +41375,7 @@ mod tests {
         assert!(unsafe { align_rt_tg_wait(tg) }.is_null());
         let base_sum = COUNT * (COUNT - 1) / 2;
         for (base, slot) in slots.into_iter().enumerate() {
-            assert_eq!(unsafe { *(slot as *const i64) }, base_sum + 2 * base as i64 * COUNT);
+            assert_eq!(unsafe { *(slot as *const i64) }, 2 * (base_sum + base as i64 * COUNT));
         }
         unsafe { align_rt_tg_end(tg) };
     }

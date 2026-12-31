@@ -82,8 +82,8 @@ use align_ast::{BinOp, UnOp};
 use align_interface::Hash128;
 use align_mir::{
     Block, CanonicalFnAbi, CanonicalTy, ColumnBatchInput, Const, ConstElem, DirectCall, Function, GeneratedId,
-    Operand, ParMapStage, ParMapStageKind, ParallelGeneratedId, ParallelKernelMode, ParallelSource,
-    ParallelStageId, Program, ProgramCall, RuntimeKey, Rvalue, Slot, StaticData, StaticDataTarget,
+    Operand, ParMapOutput,
+    Program, ProgramCall, RuntimeKey, Rvalue, Slot, StaticData, StaticDataTarget,
     Stmt, Successor, Term, ValueId,
 };
 use align_sema::{
@@ -2035,7 +2035,6 @@ struct ProgramDeclaration {
 struct CallablePreflight {
     declarations: HashMap<ProgramCall, ProgramDeclaration>,
     generated_names: HashMap<GeneratedId, String>,
-    chunk_sums: HashSet<GeneratedId>,
 }
 
 fn sqlite_callback_bytes_global<'c>(
@@ -4335,23 +4334,6 @@ fn lower_prepared_module<'c>(
         )?;
         program_funcs.insert(imp.name.clone(), fv);
     }
-    // Keep the semantic signatures alongside the LLVM declarations. The latter intentionally
-    // erase integer signedness, while a fused range kernel must reject a malformed MIR call whose
-    // physical `i64` happens to be compatible with the wrong declared `Ty`.
-    let mut fn_sigs: HashMap<ProgramCall, ParMapFunctionSignature> = program
-        .fns
-        .iter()
-        .map(|f| {
-            let params = f.params.iter().map(|slot| f.slots[*slot as usize]).collect();
-            (f.name.clone(), ParMapFunctionSignature { params, ret: f.ret })
-        })
-        .collect();
-    for imp in &program.imported_fns {
-        fn_sigs.entry(imp.name.clone()).or_insert_with(|| ParMapFunctionSignature {
-            params: imp.params.clone(),
-            ret: imp.ret,
-        });
-    }
     // Declare foreign (`extern "C"`) functions under their C symbol, so a `Rvalue::Call` keyed by
     // that name resolves. FFI-safe params/returns are scalars/`raw`/views/`layout(C)` structs.
     // The signature and attributes come from the target's physical record plan above.
@@ -4536,17 +4518,23 @@ fn lower_prepared_module<'c>(
         generated_funcs.insert(id, thunk);
     }
 
-    // Pass 1c: an environment thunk per lifted function used as a closure or direct task. The env-ABI
+    // Pass 1c: an environment thunk per lifted function used as a closure or direct task, and per kernel of a `par_map`,
+    // which the runtime calls with this ABI. The env-ABI
     // helper loads the captured values out of `env` and forwards them
     // as the lifted function's trailing capture parameters: `lifted(explicit…, env.0, env.1, …)`.
     let mut closure_thunks: std::collections::BTreeMap<ProgramCall, Vec<Ty>> =
         std::collections::BTreeMap::new();
+    let mut kernels = HashSet::default();
     for f in program.fns.iter().filter(|function| scope.defines(function)) {
         for b in &f.blocks {
             for s in &b.stmts {
                 if let Stmt::Let(_, Rvalue::Closure { lifted, capture_tys, .. }
-                    | Rvalue::SpawnTask { lifted, capture_tys, .. }) = s {
+                    | Rvalue::SpawnTask { lifted, capture_tys, .. }
+                    | Rvalue::ParMap { kernel: lifted, capture_tys, .. }) = s {
                     closure_thunks.entry(lifted.clone()).or_insert_with(|| capture_tys.clone());
+                }
+                if let Stmt::Let(_, Rvalue::ParMap { kernel, .. }) = s {
+                    kernels.insert(kernel);
                 }
             }
         }
@@ -4556,54 +4544,8 @@ fn lower_prepared_module<'c>(
             .declarations
             .get(lifted)
             .ok_or_else(|| callable_target_error(lifted))?;
-        let explicit = declaration
-            .signature
-            .params
-            .len()
-            .checked_sub(capture_tys.len())
-            .ok_or_else(|| callable_target_error(lifted))?;
-        let explicit_params = declaration
-            .signature
-            .params
-            .get(..explicit)
-            .ok_or_else(|| callable_target_error(lifted))?;
-        let explicit_modes = declaration
-            .signature
-            .modes
-            .get(..explicit)
-            .ok_or_else(|| callable_target_error(lifted))?;
-        let explicit_u32 =
-            u32::try_from(explicit).map_err(|_| callable_target_error(lifted))?;
-        let capture_count = u32::try_from(capture_tys.len())
-            .map_err(|_| callable_target_error(lifted))?;
-        let explicit_signature = ProgramSignature {
-            params: explicit_params.to_vec(),
-            modes: explicit_modes.to_vec(),
-            ret: declaration.signature.ret,
-            borrow: xml_closure_borrow_summary(
-                &declaration.signature.borrow,
-                explicit_u32,
-                capture_count,
-            )
-            .ok_or_else(|| callable_target_error(lifted))?,
-            region: xml_closure_region_summary(
-                &declaration.signature.region,
-                explicit_u32,
-                capture_count,
-            )
-            .ok_or_else(|| callable_target_error(lifted))?,
-            cleanup: declaration.signature.cleanup,
-            drop_state_effects: conservative_drop_state_effects(explicit_params, explicit_modes, program),
-        };
-        let id = GeneratedId::Closure {
-            lifted: lifted.clone(),
-            explicit_signature: canonical_signature(&explicit_signature, program)?,
-            drop_state_effects: drop_state_effect_tags(&declaration.signature.drop_state_effects),
-            captures: capture_tys
-                .iter()
-                .map(|ty| canonical_ty(*ty, program))
-                .collect::<Result<Vec<_>, _>>()?,
-        };
+        let (explicit_signature, id) = environment_identity(program, declaration, lifted, capture_tys)?;
+        let (explicit_params, explicit_modes) = (&explicit_signature.params, &explicit_signature.modes);
         let emitted_name = callable_preflight
             .generated_names
             .get(&id)
@@ -4662,6 +4604,18 @@ fn lower_prepared_module<'c>(
         );
         mark_length_params(ctx, thunk, explicit_params, explicit_modes, program, 1);
         mark_private_helper(thunk);
+        if kernels.contains(lifted) {
+            // The runtime waits for all threads and keeps none of the addresses. Nobody writes the environment, and each
+            // range has a part of the output for itself. The input is not `noalias`: a capture may be a view of it.
+            use inkwell::attributes::AttributeLoc::Param;
+            add_enum_attr(ctx, thunk, Param(0), "readonly");
+            add_valued_enum_attr(ctx, thunk, Param(0), "captures", CAPTURES_NONE);
+            for (function, output) in [(thunk, Param(1)), (orig, Param(0))] {
+                add_enum_attr(ctx, function, output, "noalias");
+                add_enum_attr(ctx, function, output, "writeonly");
+                add_valued_enum_attr(ctx, function, output, "captures", CAPTURES_NONE);
+            }
+        }
         let bb = ctx.append_basic_block(thunk, "entry");
         let tb = ctx.create_builder();
         tb.position_at_end(bb);
@@ -5002,7 +4956,6 @@ fn lower_prepared_module<'c>(
             program,
             runtime_funcs: &runtime_funcs,
             drop_helpers: &drop_helpers,
-            fn_sigs: &fn_sigs,
             extern_abi: &extern_abi,
             structs: &program.structs,
             struct_types: &struct_types,
@@ -5389,37 +5342,6 @@ fn drop_state_effect_tags(effects: &[hir::DropStateEffect]) -> Vec<u8> {
         .collect()
 }
 
-fn validate_parallel_callable(
-    declarations: &HashMap<ProgramCall, ProgramDeclaration>,
-    name: &ProgramCall,
-    params: &[Ty],
-    ret: Ty,
-) -> Result<(), CodegenError> {
-    let declaration = declarations
-        .get(name)
-        .ok_or_else(|| callable_target_error(name))?;
-    if declaration.classes.contains(&ProgramDeclarationClass::Extern)
-        || declaration.signature.params != params
-        || declaration.signature.modes.len() != params.len()
-        || declaration.signature.modes.iter().any(|mode| *mode != align_ast::ParamMode::ByValue)
-        || declaration.signature.ret != ret
-    {
-        return Err(callable_target_error(name).into());
-    }
-    Ok(())
-}
-
-fn parallel_kernel_ty_is_valid(ty: Ty, program: &Program) -> bool {
-    matches!(ty, Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Str)
-        || matches!(ty, Ty::Struct(id)
-            if program.structs.get(id as usize).is_some()
-                && !struct_is_move(id, &program.structs, &program.tuples, &program.enums, &program.tagged_types))
-}
-
-fn parallel_input_ty_is_valid(ty: Ty, program: &Program) -> bool {
-    matches!(ty, Ty::Slice(_)) || parallel_kernel_ty_is_valid(ty, program)
-}
-
 fn parallel_capture_ty_is_valid(ty: Ty, program: &Program) -> bool {
     if align_sema::ty_capture_is_move(
         ty,
@@ -5460,305 +5382,38 @@ fn parallel_capture_ty_is_valid(ty: Ty, program: &Program) -> bool {
     )
 }
 
-/// Return the physical source type used for generated identity and the logical element delivered
-/// to the terminal. A virtual chunks source is well formed only when its base/width/element record
-/// is internally exact; callers separately reject stages on that variant.
-fn preflight_parallel_source(
-    function: &Function,
-    source: &ParallelSource,
-) -> Option<(Ty, Ty)> {
-    match source {
-        ParallelSource::Materialized(source) => {
-            let physical = preflight_operand_ty(function, source)?;
-            let logical = match physical {
-                Ty::Slice(scalar) | Ty::DynArray(scalar) => align_sema::scalar_to_ty(scalar),
-                Ty::DynSliceArray(primitive) => {
-                    Ty::Slice(align_sema::prim_to_scalar(primitive))
-                }
-                Ty::DynStructArray(id, Layout::Aos) => Ty::Struct(id),
-                _ => return None,
-            };
-            Some((physical, logical))
-        }
-        ParallelSource::VirtualChunks { base, width, elem } => {
-            let scalar = ty_to_scalar(*elem)
-                .filter(|scalar| align_sema::scalar_to_prim(*scalar).is_some())?;
-            let physical = Ty::Slice(scalar);
-            if preflight_operand_ty(function, base) != Some(physical)
-                || preflight_operand_ty(function, width) != Some(Ty::Int(IntTy {
-                    bits: 64,
-                    signed: true,
-                }))
-            {
-                return None;
-            }
-            Some((physical, Ty::Slice(scalar)))
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn validate_parallel_request(
+/// Whether a `par_map` fits its kernel, `fn(out, start, end, captures…) -> i64`. The first capture is the source.
+fn par_map_is_valid(
     program: &Program,
-    declarations: &HashMap<ProgramCall, ProgramDeclaration>,
+    declaration: &ProgramDeclaration,
     function: &Function,
-    result: Ty,
-    src: &ParallelSource,
-    terminal: &ProgramCall,
-    stages: &[ParMapStage],
-    terminal_captures: &[Operand],
-    terminal_capture_tys: &[Ty],
-    elem_in: Ty,
-    elem_out: Ty,
-    work_weight: u8,
-    reduce: bool,
-) -> Result<(), CodegenError> {
-    if !matches!(work_weight, 1 | 2 | 4)
-        || !parallel_input_ty_is_valid(elem_in, program)
-        || !parallel_kernel_ty_is_valid(elem_out, program)
-        || terminal_captures.len() != terminal_capture_tys.len()
-        || terminal_captures
-            .iter()
-            .zip(terminal_capture_tys)
-            .any(|(operand, ty)| {
-                preflight_operand_ty(function, operand) != Some(*ty)
-                    || !parallel_capture_ty_is_valid(*ty, program)
-            })
-    {
-        return Err(callable_metadata_error().into());
-    }
-    let Some((_physical_source, source_elem)) = preflight_parallel_source(function, src) else {
-        return Err(callable_metadata_error().into());
+    result: ValueId,
+    request: &Rvalue,
+) -> bool {
+    let Rvalue::ParMap { captures, capture_tys, count, output, work_weight, .. } = request else { return false };
+    let count_ty = Ty::Int(IntTy { bits: 64, signed: true });
+    let number = |ty| ty_to_scalar(ty).filter(|scalar| matches!(scalar, Scalar::Int(_) | Scalar::Float(_) | Scalar::Bool | Scalar::Char));
+    let (out, expected) = match output {
+        ParMapOutput::Sum => (Ty::Raw, count_ty),
+        ParMapOutput::All(elem) | ParMapOutput::Kept(elem) => {
+            let Some(elem) = number(*elem) else { return false };
+            (Ty::Box(elem), Ty::DynArray(elem))
+        }
     };
-    if source_elem != elem_in
-        || matches!(src, ParallelSource::VirtualChunks { .. }) && !stages.is_empty()
-    {
-        return Err(callable_metadata_error().into());
-    }
-
-    if reduce {
-        if !matches!(elem_out, Ty::Int(_)) || result != elem_out {
-            return Err(callable_metadata_error().into());
-        }
-    } else {
-        let Some(output) = ty_to_scalar(elem_out)
-            .filter(|scalar| matches!(scalar, Scalar::Int(_) | Scalar::Float(_) | Scalar::Bool | Scalar::Char))
-        else {
-            return Err(callable_metadata_error().into());
-        };
-        if result != Ty::DynArray(output) {
-            return Err(callable_metadata_error().into());
-        }
-    }
-
-    let mut stage_input = elem_in;
-    for stage in stages {
-        if stage.elem_in != stage_input
-            || stage.captures.len() != stage.capture_tys.len()
-            || stage
-                .captures
-                .iter()
-                .zip(&stage.capture_tys)
-                .any(|(operand, ty)| {
-                    preflight_operand_ty(function, operand) != Some(*ty)
-                        || !parallel_capture_ty_is_valid(*ty, program)
-                })
-        {
-            return Err(callable_metadata_error().into());
-        }
-        match stage.kind {
-            ParMapStageKind::Map | ParMapStageKind::Filter => {
-                let Some(target) = stage.func.as_ref() else {
-                    return Err(callable_metadata_error().into());
-                };
-                if !parallel_input_ty_is_valid(stage.elem_in, program)
-                    || (stage.kind == ParMapStageKind::Map
-                        && !parallel_kernel_ty_is_valid(stage.elem_out, program))
-                    || (stage.kind == ParMapStageKind::Filter && stage.elem_out != stage.elem_in)
-                {
-                    return Err(callable_metadata_error().into());
-                }
-                let mut params = Vec::with_capacity(stage.capture_tys.len() + 1);
-                params.push(stage.elem_in);
-                params.extend(stage.capture_tys.iter().copied());
-                let ret = if stage.kind == ParMapStageKind::Map {
-                    stage.elem_out
-                } else {
-                    Ty::Bool
-                };
-                validate_parallel_callable(declarations, target, &params, ret)?;
-            }
-            ParMapStageKind::FilterStrContains => {
-                if stage.func.is_some()
-                    || stage.elem_in != Ty::Str
-                    || stage.elem_out != Ty::Str
-                    || stage.capture_tys.as_slice() != [Ty::Str]
-                {
-                    return Err(callable_metadata_error().into());
-                }
-            }
-            ParMapStageKind::Project { field } | ParMapStageKind::FilterField { field } => {
-                if stage.func.is_some() || !stage.captures.is_empty() {
-                    return Err(callable_metadata_error().into());
-                }
-                let Ty::Struct(id) = stage.elem_in else {
-                    return Err(callable_metadata_error().into());
-                };
-                let Some(field_ty) = program
-                    .structs
-                    .get(id as usize)
-                    .and_then(|definition| definition.fields.get(field as usize))
-                    .map(|field| field.ty)
-                else {
-                    return Err(callable_metadata_error().into());
-                };
-                let valid = match stage.kind {
-                    ParMapStageKind::Project { .. } => field_ty == stage.elem_out,
-                    ParMapStageKind::FilterField { .. } => {
-                        field_ty == Ty::Bool && stage.elem_out == stage.elem_in
-                    }
-                    _ => unreachable!(),
-                };
-                if !valid {
-                    return Err(callable_metadata_error().into());
-                }
-            }
-        }
-        stage_input = match stage.kind {
-            ParMapStageKind::Map | ParMapStageKind::Project { .. } => stage.elem_out,
-            ParMapStageKind::Filter
-            | ParMapStageKind::FilterStrContains
-            | ParMapStageKind::FilterField { .. } => stage.elem_in,
-        };
-    }
-
-    let mut terminal_params = Vec::with_capacity(terminal_capture_tys.len() + 1);
-    terminal_params.push(stage_input);
-    terminal_params.extend(terminal_capture_tys.iter().copied());
-    validate_parallel_callable(declarations, terminal, &terminal_params, elem_out)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn parallel_generated_id(
-    program: &Program,
-    declarations: &HashMap<ProgramCall, ProgramDeclaration>,
-    function: &Function,
-    src: &ParallelSource,
-    terminal: &ProgramCall,
-    stages: &[ParMapStage],
-    terminal_capture_tys: &[Ty],
-    elem_in: Ty,
-    elem_out: Ty,
-    work_weight: u8,
-    reduce: bool,
-) -> Result<GeneratedId, CodegenError> {
-    let Some(terminal_declaration) = declarations.get(terminal) else {
-        return Err(callable_target_error(terminal).into());
-    };
-    if terminal_declaration
-        .classes
-        .contains(&ProgramDeclarationClass::Extern)
-    {
-        return Err(callable_target_error(terminal).into());
-    }
-    let (source, _) = preflight_parallel_source(function, src)
-        .ok_or_else(|| callable_target_error(terminal))?;
-    let mut stage_ids = Vec::with_capacity(stages.len());
-    for stage in stages {
-        let input = canonical_ty(stage.elem_in, program)?;
-        let output = canonical_ty(stage.elem_out, program)?;
-        let captures = stage
-            .capture_tys
-            .iter()
-            .map(|ty| canonical_ty(*ty, program))
-            .collect::<Result<Vec<_>, _>>()?;
-        stage_ids.push(match stage.kind {
-            ParMapStageKind::Map | ParMapStageKind::Filter => {
-                let target = stage
-                    .func
-                    .as_ref()
-                    .ok_or_else(|| callable_target_error(terminal))?;
-                let declaration = declarations
-                    .get(target)
-                    .ok_or_else(|| callable_target_error(target))?;
-                if declaration
-                    .classes
-                    .contains(&ProgramDeclarationClass::Extern)
-                {
-                    return Err(callable_target_error(target).into());
-                }
-                let abi = canonical_signature(&declaration.signature, program)?;
-                if stage.kind == ParMapStageKind::Map {
-                    ParallelStageId::Map {
-                        target: target.clone(),
-                        abi,
-                        input,
-                        output,
-                        captures,
-                    }
-                } else {
-                    ParallelStageId::Filter {
-                        target: target.clone(),
-                        abi,
-                        input,
-                        output,
-                        captures,
-                    }
-                }
-            }
-            ParMapStageKind::FilterStrContains => ParallelStageId::FilterStrContains {
-                input,
-                output,
-                needle: captures
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| callable_target_error(terminal))?,
-            },
-            ParMapStageKind::Project { field } => ParallelStageId::Project {
-                input,
-                output,
-                field,
-            },
-            ParMapStageKind::FilterField { field } => ParallelStageId::FilterField {
-                input,
-                output,
-                field,
-            },
-        });
-    }
-    let terminal_input = stages.last().map_or(elem_in, |stage| stage.elem_out);
-    let terminal_captures = terminal_capture_tys
-        .iter()
-        .map(|ty| canonical_ty(*ty, program))
-        .collect::<Result<Vec<_>, _>>()?;
-    let base = ParallelGeneratedId {
-        mode: if reduce {
-            ParallelKernelMode::Reduce
-        } else {
-            ParallelKernelMode::Materialize
-        },
-        source: canonical_ty(source, program)?,
-        terminal_input: canonical_ty(terminal_input, program)?,
-        terminal_output: canonical_ty(elem_out, program)?,
-        terminal: terminal.clone(),
-        terminal_abi: canonical_signature(&terminal_declaration.signature, program)?,
-        terminal_captures,
-        stages: stage_ids,
-        work_weight,
-    };
-    if reduce {
-        return Ok(GeneratedId::Parallel(base));
-    }
-    let has_filter = stages.iter().any(|stage| {
-        matches!(
-            stage.kind,
-            ParMapStageKind::Filter
-                | ParMapStageKind::FilterStrContains
-                | ParMapStageKind::FilterField { .. }
-        )
-    });
-    let mode = if has_filter { ParallelKernelMode::Filter } else { base.mode };
-    Ok(GeneratedId::Parallel(ParallelGeneratedId { mode, ..base }))
+    let signature = &declaration.signature;
+    matches!(work_weight, 1 | 2 | 4)
+        && function.value_tys.get(result as usize) == Some(&expected)
+        && preflight_operand_ty(function, count) == Some(count_ty)
+        && captures.len() == capture_tys.len()
+        && captures.iter().zip(capture_tys).all(|(operand, ty)| preflight_operand_ty(function, operand) == Some(*ty))
+        && matches!(capture_tys.first(), Some(Ty::Slice(_) | Ty::DynSliceArray(_)))
+        && capture_tys.iter().skip(1).all(|ty| parallel_capture_ty_is_valid(*ty, program))
+        && declaration.classes.as_slice() == [ProgramDeclarationClass::Stored]
+        && signature.params.iter().eq([out, count_ty, count_ty].iter().chain(capture_tys))
+        && signature.modes.len() == signature.params.len()
+        && signature.modes.iter().all(|mode| *mode == align_ast::ParamMode::ByValue)
+        && signature.ret == count_ty
+        && signature.cleanup == hir::ReturnCleanupAbi::None
 }
 
 fn generated_stem(id: &GeneratedId) -> Result<String, CodegenError> {
@@ -5782,12 +5437,6 @@ fn generated_stem(id: &GeneratedId) -> Result<String, CodegenError> {
                 callable_hex(target),
                 lowercase_hex(&bytes)
             )
-        }
-        GeneratedId::Parallel(parallel) => {
-            let bytes = canonical_metadata(id.to_canonical_bytes())?;
-            let mode = parallel.mode as u8;
-            let bytes_hex = lowercase_hex(&bytes);
-            format!("align_gen$par${mode}${bytes_hex}")
         }
     })
 }
@@ -5950,30 +5599,36 @@ fn task_request_is_valid(
         && source_ty_matches(declaration.signature.ret, expected, program)?)
 }
 
-fn task_environment_identity(
+/// What a function has besides its captures, which are its last parameters, and the identity of the thunk which loads those.
+fn environment_identity(
     program: &Program,
     declaration: &ProgramDeclaration,
     lifted: &ProgramCall,
     capture_tys: &[Ty],
-) -> Result<GeneratedId, CodegenError> {
-    let count = u32::try_from(capture_tys.len()).map_err(|_| callable_target_error(lifted))?;
-    let signature = ProgramSignature {
-        params: Vec::new(),
-        modes: Vec::new(),
-        ret: declaration.signature.ret,
-        borrow: xml_closure_borrow_summary(&declaration.signature.borrow, 0, count)
-            .ok_or_else(|| callable_target_error(lifted))?,
-        region: xml_closure_region_summary(&declaration.signature.region, 0, count)
-            .ok_or_else(|| callable_target_error(lifted))?,
-        cleanup: declaration.signature.cleanup,
-        drop_state_effects: Vec::new(),
+) -> Result<(ProgramSignature, GeneratedId), CodegenError> {
+    let signature = &declaration.signature;
+    let error = || callable_target_error(lifted);
+    let explicit = signature.params.len().checked_sub(capture_tys.len()).ok_or_else(error)?;
+    let params = signature.params[..explicit].to_vec();
+    let modes = signature.modes.get(..explicit).ok_or_else(error)?.to_vec();
+    let explicit = u32::try_from(explicit).map_err(|_| error())?;
+    let captures = u32::try_from(capture_tys.len()).map_err(|_| error())?;
+    let explicit_signature = ProgramSignature {
+        ret: signature.ret,
+        borrow: xml_closure_borrow_summary(&signature.borrow, explicit, captures).ok_or_else(error)?,
+        region: xml_closure_region_summary(&signature.region, explicit, captures).ok_or_else(error)?,
+        cleanup: signature.cleanup,
+        drop_state_effects: conservative_drop_state_effects(&params, &modes, program),
+        params,
+        modes,
     };
-    Ok(GeneratedId::Closure {
+    let id = GeneratedId::Closure {
         lifted: lifted.clone(),
-        explicit_signature: canonical_signature(&signature, program)?,
-        drop_state_effects: drop_state_effect_tags(&declaration.signature.drop_state_effects),
+        explicit_signature: canonical_signature(&explicit_signature, program)?,
+        drop_state_effects: drop_state_effect_tags(&signature.drop_state_effects),
         captures: capture_tys.iter().map(|ty| canonical_ty(*ty, program)).collect::<Result<Vec<_>, _>>()?,
-    })
+    };
+    Ok((explicit_signature, id))
 }
 
 fn callable_preflight(
@@ -5983,8 +5638,6 @@ fn callable_preflight(
     scope: ModuleScope<'_>,
 ) -> Result<CallablePreflight, CodegenError> {
     let mut generated = Vec::new();
-    let sum_bodies = std::cell::OnceCell::new();
-    let mut chunk_sums = HashSet::default();
     for function in program.fns.iter().filter(|function| scope.defines(function)) {
         for block in &function.blocks {
             for statement in &block.stmts {
@@ -6222,56 +5875,15 @@ fn callable_preflight(
                         {
                             return Err(callable_target_error(lifted).into());
                         }
-                        let explicit = declaration
-                            .signature
-                            .params
-                            .len()
-                            .checked_sub(capture_tys.len())
-                            .ok_or_else(|| callable_target_error(lifted))?;
-                        let explicit_params = declaration
-                            .signature
-                            .params
-                            .get(..explicit)
-                            .ok_or_else(|| callable_target_error(lifted))?;
-                        let captured_params = declaration
-                            .signature
-                            .params
-                            .get(explicit..)
-                            .ok_or_else(|| callable_target_error(lifted))?;
-                        let explicit_modes = declaration
-                            .signature
-                            .modes
-                            .get(..explicit)
-                            .ok_or_else(|| callable_target_error(lifted))?;
-                        let captured_modes = declaration
-                            .signature
-                            .modes
-                            .get(explicit..)
-                            .ok_or_else(|| callable_target_error(lifted))?;
-                        let explicit_u32 = u32::try_from(explicit)
-                            .map_err(|_| callable_target_error(lifted))?;
-                        let capture_count = u32::try_from(capture_tys.len())
-                            .map_err(|_| callable_target_error(lifted))?;
-                        let closure_borrow = xml_closure_borrow_summary(
-                            &declaration.signature.borrow,
-                            explicit_u32,
-                            capture_count,
-                        )
-                        .ok_or_else(|| callable_target_error(lifted))?;
-                        let closure_region = xml_closure_region_summary(
-                            &declaration.signature.region,
-                            explicit_u32,
-                            capture_count,
-                        )
-                        .ok_or_else(|| callable_target_error(lifted))?;
+                        let (explicit, id) = environment_identity(program, declaration, lifted, capture_tys)?;
+                        let (_, captured_params) = declaration.signature.params.split_at(explicit.params.len());
+                        let (_, captured_modes) = declaration.signature.modes.split_at(explicit.modes.len());
                         if captured_params != capture_tys
-                            || captured_modes
-                                .iter()
-                                .any(|mode| *mode != align_ast::ParamMode::ByValue)
-                            || signature.param_modes != explicit_modes
-                            || signature.return_borrow != closure_borrow
-                            || signature.return_region != closure_region
-                            || signature.return_cleanup != declaration.signature.cleanup
+                            || captured_modes.iter().any(|mode| *mode != align_ast::ParamMode::ByValue)
+                            || signature.param_modes != explicit.modes
+                            || signature.return_borrow != explicit.borrow
+                            || signature.return_region != explicit.region
+                            || signature.return_cleanup != explicit.cleanup
                             || captures
                                 .iter()
                                 .zip(capture_tys)
@@ -6279,24 +5891,7 @@ fn callable_preflight(
                         {
                             return Err(callable_target_error(lifted).into());
                         }
-                        let explicit_signature = ProgramSignature {
-                            params: explicit_params.to_vec(),
-                            modes: explicit_modes.to_vec(),
-                            ret: declaration.signature.ret,
-                            borrow: closure_borrow,
-                            region: closure_region,
-                            cleanup: declaration.signature.cleanup,
-                            drop_state_effects: conservative_drop_state_effects(explicit_params, explicit_modes, program),
-                        };
-                        generated.push(GeneratedId::Closure {
-                            lifted: lifted.clone(),
-                            explicit_signature: canonical_signature(&explicit_signature, program)?,
-                            drop_state_effects: drop_state_effect_tags(&declaration.signature.drop_state_effects),
-                            captures: capture_tys
-                                .iter()
-                                .map(|ty| canonical_metadata(CanonicalTy::from_program(*ty, program)))
-                                .collect::<Result<Vec<_>, _>>()?,
-                        });
+                        generated.push(id);
                     }
                     Rvalue::SpawnTask {
                         lifted,
@@ -6318,7 +5913,7 @@ fn callable_preflight(
                         }
                         let declaration = declarations.get(lifted)
                             .ok_or_else(|| callable_target_error(lifted))?;
-                        generated.push(task_environment_identity(program, declaration, lifted, capture_tys)?);
+                        generated.push(environment_identity(program, declaration, lifted, capture_tys)?.1);
                         if task_result_owned(*r, program) {
                             generated.push(GeneratedId::TaskDrop { result: canonical_ty(*r, program)? });
                         }
@@ -6353,76 +5948,12 @@ fn callable_preflight(
                             _ => return Err(CodegenError::Lowering("box/task get operand metadata invalid".into())),
                         }
                     }
-                    Rvalue::ParMapParallel {
-                        src,
-                        func,
-                        stages,
-                        captures,
-                        capture_tys,
-                        elem_in,
-                        elem_out,
-                        work_weight,
-                    }
-                    | Rvalue::ParMapReduce {
-                        src,
-                        func,
-                        stages,
-                        captures,
-                        capture_tys,
-                        elem_in,
-                        elem_out,
-                        work_weight,
-                    } => {
-                        let reduce = matches!(rvalue, Rvalue::ParMapReduce { .. });
-                        let result = function
-                            .value_tys
-                            .get(*value as usize)
-                            .copied()
-                            .ok_or_else(callable_metadata_error)?;
-                        validate_parallel_request(
-                            program,
-                            &declarations,
-                            function,
-                            result,
-                            src,
-                            func,
-                            stages,
-                            captures,
-                            capture_tys,
-                            *elem_in,
-                            *elem_out,
-                            *work_weight,
-                            reduce,
-                        )?;
-                        let id = parallel_generated_id(
-                            program,
-                            &declarations,
-                            function,
-                            src,
-                            func,
-                            stages,
-                            capture_tys,
-                            *elem_in,
-                            *elem_out,
-                            *work_weight,
-                            reduce,
-                        )?;
-                        if reduce && matches!(src.as_ref(), ParallelSource::VirtualChunks { .. })
-                            && stages.is_empty() && captures.is_empty() && capture_tys.is_empty()
-                        {
-                            // A thin partition can see peer MIR whose body is absent from its
-                            // cache key. Only consult definitions owned by this emission scope.
-                            let sums = sum_bodies.get_or_init(|| {
-                                program.fns.iter()
-                                    .filter(|f| scope.defines(f) && align_mir::is_wrapping_slice_sum(f))
-                                    .map(|f| &f.name)
-                                    .collect::<HashSet<_>>()
-                            });
-                            if sums.contains(func) {
-                                chunk_sums.insert(id.clone());
-                            }
+                    Rvalue::ParMap { kernel, capture_tys, .. } => {
+                        let declaration = declarations.get(kernel).ok_or_else(|| callable_target_error(kernel))?;
+                        if !par_map_is_valid(program, declaration, function, *value, rvalue) {
+                            return Err(callable_metadata_error().into());
                         }
-                        generated.push(id);
+                        generated.push(environment_identity(program, declaration, kernel, capture_tys)?.1);
                     }
                     Rvalue::StaticData(data) => {
                         validate_static_data_record(
@@ -6512,7 +6043,6 @@ fn callable_preflight(
     Ok(CallablePreflight {
         declarations,
         generated_names,
-        chunk_sums,
     })
 }
 
@@ -9507,13 +9037,6 @@ fn mark_private_helper<'c>(f: FunctionValue<'c>) {
     f.set_linkage(Linkage::Private);
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ParMapKernelMode {
-    Materialize,
-    Reduce,
-    Filter,
-}
-
 /// `private unnamed_addr`: a codegen-emitted constant global (string bytes, JSON field-descriptor
 /// table, perfect-hash table). `private` hides the symbol — nothing references these by name, only
 /// by the pointer we return. `unnamed_addr` declares the *address* is not significant (only the
@@ -10217,10 +9740,6 @@ struct FnGen<'c, 'a> {
     /// than a symbol-name lookup, is authoritative so an extern with the same spelling cannot be
     /// mistaken for a compiler helper.
     drop_helpers: &'a std::cell::RefCell<HashMap<u32, FunctionValue<'c>>>,
-    /// Semantic signatures for every direct callable. LLVM's physical integer types do not retain
-    /// signedness, so the range-kernel boundary checks these `Ty`s as well as the generated LLVM
-    /// function type before emitting a direct call.
-    fn_sigs: &'a HashMap<ProgramCall, ParMapFunctionSignature>,
     /// The target ABI plan for each `extern "C"` symbol — to coerce call arguments (view→data
     /// pointer, C record→register/aggregate/caller-copy) and reconstruct a record return.
     extern_abi: &'a HashMap<ProgramCall, ExternAbi>,
@@ -10320,16 +9839,6 @@ struct FnGen<'c, 'a> {
     /// body instruction so a statement with no recorded line still carries a `DILocation` (LLVM's
     /// verifier requires one on inlinable calls in a function that has debug info).
     fn_line: u32,
-}
-
-/// The semantic signature needed to validate a callable used by a fused `par_map` range kernel.
-/// The ordinary function declarations already carry the matching LLVM ABI, but that ABI cannot
-/// distinguish (for example) `i64` from `u64`; keeping the `Ty` signature beside the declaration
-/// lets malformed MIR fail before LLVM accepts a physically compatible but semantically wrong call.
-#[derive(Clone, Debug)]
-struct ParMapFunctionSignature {
-    params: Vec<Ty>,
-    ret: Ty,
 }
 
 fn is_builder_header_ty(ty: Ty) -> bool {
@@ -11291,7 +10800,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
 
     /// LLVM's store size omits an aggregate's tail padding, while typed GEP and the runtime's
     /// element buffer contract advance by the ABI allocation size. Use the latter for every
-    /// dynamically allocated element buffer and for range-kernel strides so padded AoS structs
+    /// dynamically allocated element buffer and for the results of `par_map` so padded AoS structs
     /// cannot overlap or under-allocate their rows.
     fn element_allocation_size(&self, ty: BasicTypeEnum<'c>) -> u64 {
         self.target_data.get_abi_size(&ty)
@@ -11521,215 +11030,6 @@ impl<'c, 'a> FnGen<'c, 'a> {
             .ok_or_else(|| self.err("borrowed place has no physical field mapping"))
     }
 
-    /// Validate and resolve a compiler-generated AoS field stage. MIR stores field indices in the
-    /// language's logical order; the LLVM aggregate may reorder non-`layout(C)` fields, so every
-    /// range-kernel projection/filter must pass through the same permutation as ordinary field
-    /// access. Return the physical field index and its semantic type. This is a codegen error
-    /// rather than an indexing panic because malformed MIR must fail closed at the ABI boundary.
-    fn par_map_stage_field_info(&self, stage: &ParMapStage) -> Result<(u32, Ty), CodegenError> {
-        let field = match stage.kind {
-            ParMapStageKind::Project { field } | ParMapStageKind::FilterField { field } => field,
-            _ => return Err(self.err("non-field par_map stage passed to field-info validation")),
-        };
-        let Ty::Struct(struct_id) = stage.elem_in else {
-            return Err(self.err(format!("par_map field stage needs a struct input, got {:?}", stage.elem_in)));
-        };
-        let Some(def) = self.structs.get(struct_id as usize) else {
-            return Err(self.err(format!("par_map field stage references missing struct {struct_id}")));
-        };
-        let Some(field_ty) = def.fields.get(field as usize).map(|f| f.ty) else {
-            return Err(self.err(format!("par_map field stage references missing field {field} of struct {struct_id}")));
-        };
-        match stage.kind {
-            ParMapStageKind::Project { .. } if field_ty != stage.elem_out => {
-                return Err(self.err(format!("par_map projection type mismatch: field is {:?}, stage output is {:?}", field_ty, stage.elem_out)));
-            }
-            ParMapStageKind::FilterField { .. } if field_ty != Ty::Bool || stage.elem_out != stage.elem_in => {
-                return Err(self.err("par_map field filter must read a bool and preserve its struct element"));
-            }
-            _ => {}
-        }
-        let Some(physical) = self.field_perm.get(struct_id as usize).and_then(|perm| perm.get(field as usize)).copied() else {
-            return Err(self.err(format!("par_map field stage has no physical mapping for struct {struct_id} field {field}")));
-        };
-        Ok((physical, field_ty))
-    }
-
-    /// Check every type-table id that the range-kernel path may hand to `llvm_type`. Normal MIR
-    /// has already passed sema, but codegen also accepts compiler-generated MIR in tests and in
-    /// future tooling; a bad id must be a lowering error rather than an index panic.
-    fn validate_par_map_type(&self, ty: Ty) -> Result<(), CodegenError> {
-        let valid = match ty {
-            Ty::Struct(id) | Ty::StructArray(id, _) | Ty::DynStructArray(id, _) | Ty::Soa(id) => {
-                self.struct_types.get(id as usize).is_some()
-            }
-            Ty::Tuple(id) => self.tuple_types.get(id as usize).is_some(),
-            Ty::Enum(id) => self.enum_types.get(id as usize).is_some(),
-            Ty::Tagged(id) => self.tagged_defs.get(id as usize).is_some(),
-            Ty::Option(s) => self.validate_par_map_scalar(s),
-            Ty::Result(ok, err) => self.validate_par_map_scalar(ok) && self.validate_par_map_scalar(err),
-            Ty::Array(s, _) | Ty::Slice(s) | Ty::DynArray(s) => self.validate_par_map_scalar(s),
-            _ => true,
-        };
-        valid.then_some(()).ok_or_else(|| self.err(format!("par_map type table does not contain {ty:?}")))
-    }
-
-    /// Range kernels load values by value on every iteration and may run the same source slot on
-    /// multiple workers. Primitive scalars, borrowed `str`, and non-Move Copy structs have a safe
-    /// by-value ABI here. Keep this codegen-side ownership gate beside the table-id validator:
-    /// hand-built/future MIR must not turn an unchecked `{ptr,len}` Move value into a repeated
-    /// load-and-drop or a copied owning capture.
-    fn validate_par_map_kernel_type(&self, ty: Ty) -> Result<(), CodegenError> {
-        self.validate_par_map_type(ty)?;
-        let valid = matches!(
-            ty,
-            Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Str
-        ) || matches!(ty, Ty::Struct(id) if !struct_is_move(id, self.structs, self.tuples, self.enums, self.tagged_defs));
-        valid.then_some(()).ok_or_else(|| {
-            self.err(format!(
-                "par_map range kernel values must be primitive, str, or a Copy struct, got {ty:?}"
-            ))
-        })
-    }
-
-    /// A range input may additionally be a borrowed `slice<T>` header. This is the element value
-    /// loaded from the owned `array<slice<T>>` header produced by `chunks`; it is safe to copy into
-    /// a worker call, but it must not silently widen the output side of a staged map.
-    fn validate_par_map_input_type(&self, ty: Ty) -> Result<(), CodegenError> {
-        if matches!(ty, Ty::Bitset | Ty::Slice(_)) {
-            self.validate_par_map_type(ty)
-        } else {
-            self.validate_par_map_kernel_type(ty)
-        }
-    }
-
-    /// Captures are loaded once from the immutable context record and passed by value to the
-    /// callable; unlike range elements they need not be limited to the element-kernel scalar/AoS
-    /// domain. Match sema's Copy/Move classification, then keep a fail-closed list of value shapes
-    /// for which `llvm_type`/the Align ABI actually has a by-value representation. In particular,
-    /// fixed arrays, slices, and tuples are valid Copy captures even though they are not valid range
-    /// element layouts.
-    fn validate_par_map_capture_type(&self, ty: Ty) -> Result<(), CodegenError> {
-        self.validate_par_map_type(ty)?;
-        if align_sema::ty_capture_is_move(
-            ty,
-            self.structs,
-            self.tuples,
-            self.enums,
-            self.tagged_defs,
-        ) {
-            return Err(self.err(format!(
-                "par_map captures must be Copy values, got owning {ty:?}"
-            )));
-        }
-        let supported = matches!(
-            ty,
-            Ty::Int(_)
-                | Ty::Float(_)
-                | Ty::Bool
-                | Ty::Char
-                | Ty::Unit
-                | Ty::Struct(_)
-                | Ty::Tuple(_)
-                | Ty::Array(_, _)
-                | Ty::StructArray(_, _)
-                | Ty::Bitset
-                | Ty::Slice(_)
-                | Ty::Soa(_)
-                | Ty::Str
-                | Ty::Raw
-                | Ty::HttpRequestView
-                | Ty::HttpHeaders
-                | Ty::JsonDoc
-                | Ty::JsonScanner(_)
-                | Ty::Option(_)
-                | Ty::Result(_, _)
-                | Ty::Tagged(_)
-                | Ty::Enum(_)
-                | Ty::Rng
-                | Ty::Fn(_)
-                | Ty::Vec(_, _)
-                | Ty::Mask(_, _)
-                | Ty::ArenaHandle
-        );
-        supported
-            .then_some(())
-            .ok_or_else(|| self.err(format!("par_map capture type has no supported Copy ABI, got {ty:?}")))
-    }
-
-    /// The arguments of one call in a range kernel: the element, then the captures.
-    fn push_kernel_arguments(
-        &self,
-        arguments: &mut Vec<BasicMetadataValueEnum<'c>>,
-        params: &[Ty],
-        element: BasicValueEnum<'c>,
-        captures: &[BasicValueEnum<'c>],
-    ) -> Result<(), CodegenError> {
-        if params.len() != captures.len() + 1 {
-            return Err(self.err("par_map call does not match the parameters of its function"));
-        }
-        for (&ty, &value) in params.iter().zip(std::iter::once(&element).chain(captures)) {
-            push_argument(self.builder, arguments, ty, align_ast::ParamMode::ByValue, value)?;
-        }
-        Ok(())
-    }
-
-    /// Validate one direct callable at the range-kernel boundary. Comparing only LLVM types is not
-    /// enough: `i64` carries no signedness, so a malformed MIR node could call a `u64` function as
-    /// though it were `i64` and still produce verifier-clean IR. The semantic signature map catches
-    /// that mismatch; the physical function-type comparison then protects the ABI side of the same
-    /// contract before a cached/generated kernel is reused.
-    fn validate_par_map_callable(
-        &self,
-        name: &ProgramCall,
-        params: &[Ty],
-        ret: Ty,
-        role: &str,
-    ) -> Result<FunctionValue<'c>, CodegenError> {
-        let signature = self
-            .fn_sigs
-            .get(name)
-            .ok_or_else(|| self.err(format!("{role} function `{name}` has no semantic signature")))?;
-        if signature.params != params || signature.ret != ret {
-            return Err(self.err(format!(
-                "{role} function `{name}` semantic signature {:?} -> {:?} does not match declared {:?} -> {:?}",
-                signature.params, signature.ret, params, ret
-            )));
-        }
-        let target = self
-            .program_funcs
-            .get(name)
-            .copied()
-            .ok_or_else(|| self.err(format!("{role} function `{name}` is missing from codegen")))?;
-        let llvm_params: Vec<BasicMetadataTypeEnum<'c>> = params
-            .iter()
-            .flat_map(|&ty| abi_param_types(self.ctx, ty, self.llvm_type(ty), align_ast::ParamMode::ByValue, false))
-            .collect();
-        let expected = if ret == Ty::Unit {
-            self.ctx.void_type().fn_type(&llvm_params, false)
-        } else {
-            self.llvm_type(ret).fn_type(&llvm_params, false)
-        };
-        let actual_text = target.get_type().print_to_string().to_string();
-        let expected_text = expected.print_to_string().to_string();
-        if actual_text != expected_text {
-            return Err(self.err(format!(
-                "{role} function `{name}` LLVM signature {actual_text} does not match expected {expected_text}"
-            )));
-        }
-        Ok(target)
-    }
-
-    fn validate_par_map_scalar(&self, scalar: Scalar) -> bool {
-        match scalar {
-            Scalar::Tuple(id) => self.tuple_types.get(id as usize).is_some(),
-            Scalar::Struct(id) | Scalar::DynStructArray(id) | Scalar::Soa(id) => self.struct_types.get(id as usize).is_some(),
-            Scalar::Enum(id) => self.enum_types.get(id as usize).is_some(),
-            Scalar::Tagged(id) => self.tagged_defs.get(id as usize).is_some(),
-            _ => true,
-        }
-    }
-
     /// The byte offset of logical field `logical` within struct `struct_id`, read from the built
     /// LLVM struct type at the field's *physical* position — so it is correct under reordering.
     fn field_byte_offset(&self, struct_id: u32, logical: u32) -> u64 {
@@ -11794,40 +11094,6 @@ impl<'c, 'a> FnGen<'c, 'a> {
         self.builder.build_unreachable().map_err(|e| self.err(e))?;
         self.builder.position_at_end(ok);
         Ok(())
-    }
-
-    /// Derive the logical chunk count without division by zero or signed overflow. A null base,
-    /// non-positive element count, or non-positive width is the canonical empty source. Positive
-    /// inputs use `((len - 1) / width) + 1`, which cannot overflow signed i64.
-    fn virtual_chunks_count(
-        &self,
-        base: inkwell::values::PointerValue<'c>,
-        len: inkwell::values::IntValue<'c>,
-        width: inkwell::values::IntValue<'c>,
-    ) -> Result<inkwell::values::IntValue<'c>, CodegenError> {
-        let i64t = self.ctx.i64_type();
-        let zero = i64t.const_zero();
-        let one = i64t.const_int(1, false);
-        let base_live = self.builder.build_is_not_null(base, "chunks.base.live").map_err(|e| self.err(e))?;
-        let len_positive = self
-            .builder
-            .build_int_compare(IntPredicate::SGT, len, zero, "chunks.len.positive")
-            .map_err(|e| self.err(e))?;
-        let width_positive = self
-            .builder
-            .build_int_compare(IntPredicate::SGT, width, zero, "chunks.width.positive")
-            .map_err(|e| self.err(e))?;
-        let valid = self.builder.build_and(base_live, len_positive, "chunks.source.valid").map_err(|e| self.err(e))?;
-        let valid = self.builder.build_and(valid, width_positive, "chunks.source.valid").map_err(|e| self.err(e))?;
-        let numerator = self.builder.build_int_sub(len, one, "chunks.count.numerator").map_err(|e| self.err(e))?;
-        let denominator = self
-            .builder
-            .build_select(width_positive, width, one, "chunks.count.denominator")
-            .map_err(|e| self.err(e))?
-            .into_int_value();
-        let quotient = self.builder.build_int_unsigned_div(numerator, denominator, "chunks.count.quotient").map_err(|e| self.err(e))?;
-        let count = self.builder.build_int_add(quotient, one, "chunks.count").map_err(|e| self.err(e))?;
-        Ok(self.builder.build_select(valid, count, zero, "chunks.count.selected").map_err(|e| self.err(e))?.into_int_value())
     }
 
     /// Only a nonnegative count up to the signed byte limit divided by the target
@@ -13287,620 +12553,6 @@ impl<'c, 'a> FnGen<'c, 'a> {
             .try_as_basic_value()
             .basic()
             .ok_or_else(|| self.err(format!("intrinsic {name} returned no value")))
-    }
-
-    /// Get (building it once) the `i64(context, in_base, out_base, start, end)` range kernel for
-    /// `func`. The kernel owns the counted element loop: typed GEP → load → staged transforms →
-    /// direct call → store. The runtime calls it once per claimed range, so the hot element loop
-    /// contains no indirect callback. Copy captures are loaded once from the immutable call-scoped
-    /// context. A reduction returns the zero-extended sum of the range. A filter writes its survivors one
-    /// behind another from `out_base` and returns their number; other kernels write each result at its global
-    /// index and return 0. Field stages extract logical AoS fields through the backend layout map.
-    /// Building it temporarily repositions the shared builder, then restores it.
-    #[allow(clippy::too_many_arguments)] // The kernel ABI and staged pipeline are separate dimensions.
-    fn par_map_range_kernel(
-        &self,
-        generated_id: &GeneratedId,
-        func: &ProgramCall,
-        source: &ParallelSource,
-        in_ty: BasicTypeEnum<'c>,
-        out_ty: BasicTypeEnum<'c>,
-        elem_in: Ty,
-        elem_out: Ty,
-        capture_tys: &[Ty],
-        mode: ParMapKernelMode,
-        stages: &[ParMapStage],
-    ) -> Result<inkwell::values::PointerValue<'c>, CodegenError> {
-        let reduce = mode == ParMapKernelMode::Reduce;
-        let filter = mode == ParMapKernelMode::Filter;
-        let has_filter = stages.iter().any(|stage| matches!(
-            stage.kind,
-            ParMapStageKind::Filter | ParMapStageKind::FilterStrContains | ParMapStageKind::FilterField { .. }
-        ));
-        if filter && !has_filter {
-            return Err(self.err("par_map filter kernels require a filter stage"));
-        }
-        if mode == ParMapKernelMode::Materialize && has_filter {
-            return Err(self.err("par_map materialize kernels cannot contain filter stages"));
-        }
-        self.validate_par_map_input_type(elem_in)?;
-        self.validate_par_map_kernel_type(elem_out)?;
-        let reduce_ty = if reduce {
-            Some(match out_ty {
-                BasicTypeEnum::IntType(ty) => ty,
-                _ => return Err(self.err(format!("par_map reduction function `{func}` must return an integer"))),
-            })
-        } else {
-            None
-        };
-        let mut terminal_capture_start = 0usize;
-        for stage in stages {
-            self.validate_par_map_input_type(stage.elem_in)?;
-            if matches!(stage.kind, ParMapStageKind::Filter | ParMapStageKind::FilterStrContains | ParMapStageKind::FilterField { .. }) {
-                if stage.elem_out != stage.elem_in {
-                    return Err(self.err("par_map filter stage must preserve its element type"));
-                }
-                self.validate_par_map_input_type(stage.elem_out)?;
-            } else {
-                self.validate_par_map_kernel_type(stage.elem_out)?;
-            }
-            for ty in &stage.capture_tys {
-                self.validate_par_map_capture_type(*ty)?;
-            }
-            if stage.captures.len() != stage.capture_tys.len() {
-                return Err(self.err(format!(
-                    "par_map stage `{}` capture operand/type count mismatch: {} operands, {} types",
-                    stage
-                        .func
-                        .as_ref()
-                        .map(ProgramCall::as_str)
-                        .unwrap_or("<field>"),
-                    stage.captures.len(),
-                    stage.capture_tys.len()
-                )));
-            }
-            match stage.kind {
-                ParMapStageKind::Project { .. } | ParMapStageKind::FilterField { .. } => {
-                    if stage.func.is_some() || !stage.captures.is_empty() {
-                        return Err(self.err("par_map field stages cannot carry callable captures"));
-                    }
-                    self.par_map_stage_field_info(stage)?;
-                }
-                ParMapStageKind::FilterStrContains => {
-                    if stage.func.is_some() || stage.elem_in != Ty::Str || stage.elem_out != Ty::Str || stage.capture_tys != [Ty::Str] {
-                        return Err(self.err("par_map string filter must preserve str and carry one str needle capture"));
-                    }
-                }
-                ParMapStageKind::Map | ParMapStageKind::Filter => {
-                    let Some(stage_func) = stage.func.as_ref() else {
-                        return Err(self.err("par_map callable stage is missing its function"));
-                    };
-                    let expected_ret = match stage.kind {
-                        ParMapStageKind::Map => stage.elem_out,
-                        ParMapStageKind::Filter => Ty::Bool,
-                        _ => unreachable!("field stages are handled above"),
-                    };
-                    let expected_param_count = stage
-                        .capture_tys
-                        .len()
-                        .checked_add(1)
-                        .ok_or_else(|| self.err(format!("par_map stage `{stage_func}` capture count overflows")))?;
-                    let mut expected_params = Vec::with_capacity(expected_param_count);
-                    expected_params.push(stage.elem_in);
-                    expected_params.extend(stage.capture_tys.iter().copied());
-                    self.validate_par_map_callable(stage_func, &expected_params, expected_ret, "par_map stage")?;
-                }
-            }
-            terminal_capture_start = terminal_capture_start
-                .checked_add(stage.capture_tys.len())
-                .ok_or_else(|| self.err("par_map staged capture count overflows"))?;
-        }
-        if terminal_capture_start > capture_tys.len() {
-            return Err(self.err("par_map staged capture layout is shorter than its stage records"));
-        }
-        let terminal_capture_tys = capture_tys
-            .get(terminal_capture_start..)
-            .ok_or_else(|| self.err("par_map terminal capture layout is shorter than its stages"))?;
-        let terminal_input = stages.last().map_or(elem_in, |stage| stage.elem_out);
-        let terminal_param_count = terminal_capture_tys
-            .len()
-            .checked_add(1)
-            .ok_or_else(|| self.err(format!("par_map function `{func}` capture count overflows")))?;
-        let mut terminal_params = Vec::with_capacity(terminal_param_count);
-        terminal_params.push(terminal_input);
-        terminal_params.extend(terminal_capture_tys.iter().copied());
-        let target = self.validate_par_map_callable(func, &terminal_params, elem_out, "par_map terminal")?;
-        for ty in capture_tys {
-            self.validate_par_map_capture_type(*ty)?;
-        }
-        let name = self
-            .callable_preflight
-            .generated_names
-            .get(generated_id)
-            .ok_or_else(|| self.err("parallel generated identity was not collected"))?;
-        // Validate the complete staged shape before consulting the module cache. A malformed MIR
-        // node must not silently reuse an earlier kernel merely because its readable name collides.
-        if let Some(f) = self.module.get_function(name) {
-            return Ok(f.as_global_value().as_pointer_value());
-        }
-        let ptr_t = self.ctx.ptr_type(AddressSpace::default());
-        let i64t = self.ctx.i64_type();
-        let combine_chunks = self.callable_preflight.chunk_sums.contains(generated_id);
-        let virtual_source = matches!(source, ParallelSource::VirtualChunks { .. });
-        let mut context_fields: Vec<BasicTypeEnum<'c>> = Vec::with_capacity(capture_tys.len() + usize::from(virtual_source) * 2);
-        if virtual_source {
-            context_fields.push(i64t.into());
-            context_fields.push(i64t.into());
-        }
-        context_fields.extend(capture_tys.iter().map(|ty| self.llvm_type(*ty)));
-        let context_struct = self.ctx.struct_type(&context_fields, false);
-        let kernel = self.module.add_function(
-            name,
-            i64t.fn_type(&[ptr_t.into(), ptr_t.into(), ptr_t.into(), i64t.into(), i64t.into()], false),
-            None,
-        );
-        mark_nounwind(self.ctx, kernel);
-        mark_private_helper(kernel);
-        // The synchronous runtime never retains the context or either base pointer. Input and the
-        // context are read-only; output is the runtime's fresh allocation and is written only
-        // through this disjoint range kernel. Input/context are not noalias: a Copy capture may
-        // contain a view into the input storage.
-        add_enum_attr(self.ctx, kernel, inkwell::attributes::AttributeLoc::Param(0), "readonly");
-        add_valued_enum_attr(
-            self.ctx,
-            kernel,
-            inkwell::attributes::AttributeLoc::Param(0),
-            "captures",
-            CAPTURES_NONE,
-        );
-        add_enum_attr(self.ctx, kernel, inkwell::attributes::AttributeLoc::Param(1), "readonly");
-        add_valued_enum_attr(
-            self.ctx,
-            kernel,
-            inkwell::attributes::AttributeLoc::Param(1),
-            "captures",
-            CAPTURES_NONE,
-        );
-        add_enum_attr(self.ctx, kernel, inkwell::attributes::AttributeLoc::Param(2), "noalias");
-        add_enum_attr(self.ctx, kernel, inkwell::attributes::AttributeLoc::Param(2), "writeonly");
-        add_valued_enum_attr(
-            self.ctx,
-            kernel,
-            inkwell::attributes::AttributeLoc::Param(2),
-            "captures",
-            CAPTURES_NONE,
-        );
-        let saved = self.builder.get_insert_block();
-        // This kernel has no DISubprogram; emitting into it while the outer function's debug location
-        // is active would attach a wrong-scope `!dbg` (a verifier error). Clear it while building
-        // the kernel, then restore the outer function's fallback location afterward (a no-op
-        // without debug info). The kernel needs no locations — the verifier's rule applies only to
-        // functions that carry debug info.
-        if self.dibuilder.is_some() {
-            self.builder.unset_current_debug_location();
-        }
-        let entry = self.ctx.append_basic_block(kernel, "entry");
-        let head = self.ctx.append_basic_block(kernel, "head");
-        let body = self.ctx.append_basic_block(kernel, "body");
-        let done = self.ctx.append_basic_block(kernel, "done");
-        let reject = has_filter.then(|| self.ctx.append_basic_block(kernel, "filter.reject"));
-        let cont = has_filter.then(|| self.ctx.append_basic_block(kernel, "filter.cont"));
-        self.builder.position_at_end(entry);
-        let context = kernel.get_nth_param(0).unwrap().into_pointer_value();
-        let in_base = kernel.get_nth_param(1).unwrap().into_pointer_value();
-        let out_base = kernel.get_nth_param(2).unwrap().into_pointer_value();
-        let start = kernel.get_nth_param(3).unwrap().into_int_value();
-        let end = kernel.get_nth_param(4).unwrap().into_int_value();
-        let (virtual_width, virtual_element_count) = if virtual_source {
-            let width_field = self.builder.build_struct_gep(context_struct, context, 0, "chunks.width.ptr").map_err(|e| self.err(e))?;
-            let count_field = self.builder.build_struct_gep(context_struct, context, 1, "chunks.elem.count.ptr").map_err(|e| self.err(e))?;
-            let width = self.builder.build_load(i64t, width_field, "chunks.width").map_err(|e| self.err(e))?.into_int_value();
-            let count = self.builder.build_load(i64t, count_field, "chunks.elem.count").map_err(|e| self.err(e))?.into_int_value();
-            (Some(width), Some(count))
-        } else {
-            (None, None)
-        };
-        let capture_offset = if virtual_source { 2 } else { 0 };
-        let capture_values = if capture_tys.is_empty() {
-            Vec::new()
-        } else {
-            capture_tys
-                .iter()
-                .enumerate()
-                .map(|(i, ty)| {
-                    let field = self
-                        .builder
-                        .build_struct_gep(context_struct, context, (i + capture_offset) as u32, "parcap")
-                        .map_err(|e| self.err(e))?;
-                    self.builder
-                        .build_load(self.llvm_type(*ty), field, "parcapv")
-                        .map_err(|e| self.err(e))
-                })
-                .collect::<Result<Vec<_>, CodegenError>>()?
-        };
-        self.builder.build_unconditional_branch(head).map_err(|e| self.err(e))?;
-
-        // Enter while i < end. Advance to end for a certified sum, i+1 otherwise. Filter kernels
-        // also carry the number of survivors, which is the place of the next one.
-        self.builder.position_at_end(head);
-        let phi = self.builder.build_phi(i64t, "i").map_err(|e| self.err(e))?;
-        phi.add_incoming(&[(&start, entry)]);
-        let i = phi.as_basic_value().into_int_value();
-        let survivor_phi = if filter {
-            let survivor = self.builder.build_phi(i64t, "survivors").map_err(|e| self.err(e))?;
-            let zero = i64t.const_zero();
-            survivor.add_incoming(&[(&zero, entry)]);
-            Some(survivor)
-        } else {
-            None
-        };
-        let acc_phi = if let Some(reduce_ty) = reduce_ty {
-            let acc = self.builder.build_phi(reduce_ty, "acc").map_err(|e| self.err(e))?;
-            let zero = reduce_ty.const_zero();
-            acc.add_incoming(&[(&zero, entry)]);
-            Some(acc)
-        } else {
-            None
-        };
-        let more = self
-            .builder
-            .build_int_compare(inkwell::IntPredicate::ULT, i, end, "more")
-            .map_err(|e| self.err(e))?;
-        self.builder.build_conditional_branch(more, body, done).map_err(|e| self.err(e))?;
-
-        self.builder.position_at_end(body);
-        let x = match source {
-            // A positive logical count may have a null payload when its record stride is zero.
-            // The unique value needs no load; keep this inside the outlined kernel rather than
-            // allocating addressable storage in the enclosing source function.
-            ParallelSource::Materialized(_) if self.element_allocation_size(in_ty) == 0 => {
-                in_ty.const_zero()
-            }
-            ParallelSource::Materialized(_) => {
-                let in_p = unsafe {
-                    self.builder.build_in_bounds_gep(element_storage_type(self.ctx, in_ty), in_base, &[i], "in.elem").map_err(|e| self.err(e))?
-                };
-                self.load_element(in_ty, in_p, "x")?.0
-            }
-            ParallelSource::VirtualChunks { elem, .. } => {
-                let width = virtual_width.ok_or_else(|| self.err("virtual chunks kernel is missing its width"))?;
-                let element_count = virtual_element_count.ok_or_else(|| self.err("virtual chunks kernel is missing its element count"))?;
-                let physical_ty = self.llvm_type(*elem);
-                let elem_size = i64t.const_int(self.element_allocation_size(physical_ty), false);
-                let checked_start = |index| -> Result<_, CodegenError> {
-                    let product = self
-                        .call_overflow_intrinsic("llvm.umul.with.overflow", i64t, index, width)?
-                        .into_struct_value();
-                    let chunk_start = self.builder.build_extract_value(product, 0, "chunks.start").map_err(|e| self.err(e))?.into_int_value();
-                    let start_overflow = self.builder.build_extract_value(product, 1, "chunks.start.overflow").map_err(|e| self.err(e))?.into_int_value();
-                    let start_negative = self.builder.build_int_compare(IntPredicate::SLT, chunk_start, i64t.const_zero(), "chunks.start.negative").map_err(|e| self.err(e))?;
-                    let start_past_end = self.builder.build_int_compare(IntPredicate::UGT, chunk_start, element_count, "chunks.start.past.end").map_err(|e| self.err(e))?;
-                    let invalid = self.builder.build_or(start_overflow, start_negative, "chunks.start.invalid").map_err(|e| self.err(e))?;
-                    let invalid = self.builder.build_or(invalid, start_past_end, "chunks.start.invalid").map_err(|e| self.err(e))?;
-                    self.guard_allocation_size_in(kernel, invalid)?;
-
-                    let byte_product = self
-                        .call_overflow_intrinsic("llvm.umul.with.overflow", i64t, chunk_start, elem_size)?
-                        .into_struct_value();
-                    let byte_offset = self.builder.build_extract_value(byte_product, 0, "chunks.byte.offset").map_err(|e| self.err(e))?.into_int_value();
-                    let byte_overflow = self.builder.build_extract_value(byte_product, 1, "chunks.byte.overflow").map_err(|e| self.err(e))?.into_int_value();
-                    let byte_negative = self.builder.build_int_compare(IntPredicate::SLT, byte_offset, i64t.const_zero(), "chunks.byte.negative").map_err(|e| self.err(e))?;
-                    let invalid = self.builder.build_or(byte_overflow, byte_negative, "chunks.byte.invalid").map_err(|e| self.err(e))?;
-                    self.guard_allocation_size_in(kernel, invalid)?;
-                    Ok((chunk_start, byte_offset))
-                };
-                let (chunk_start, byte_offset) = checked_start(i)?;
-                // The range is nonempty here. Check both endpoint offsets before forming
-                // any pointer. Even for a valid short tail, end * width may exceed i64.
-                let last = if combine_chunks {
-                    let index = self.builder.build_int_sub(end, i64t.const_int(1, false), "chunks.last").map_err(|e| self.err(e))?;
-                    checked_start(index)?.0
-                } else {
-                    chunk_start
-                };
-                let remaining = self.builder.build_int_sub(element_count, last, "chunks.remaining").map_err(|e| self.err(e))?;
-                let short = self.builder.build_int_compare(IntPredicate::ULT, remaining, width, "chunks.short").map_err(|e| self.err(e))?;
-                let chunk_len = self.builder.build_select(short, remaining, width, "chunks.len").map_err(|e| self.err(e))?.into_int_value();
-                let chunk_len = if combine_chunks {
-                    // Positive width gives start <= last. Adding at most count - last
-                    // keeps the combined length within count - start.
-                    let prefix = self.builder.build_int_sub(last, chunk_start, "chunks.prefix").map_err(|e| self.err(e))?;
-                    self.builder.build_int_add(prefix, chunk_len, "chunks.range.len").map_err(|e| self.err(e))?
-                } else {
-                    chunk_len
-                };
-                let chunk_ptr = unsafe {
-                    self.builder.build_gep(self.ctx.i8_type(), in_base, &[byte_offset], "chunks.ptr").map_err(|e| self.err(e))?
-                };
-                let slice_ty = match in_ty {
-                    BasicTypeEnum::StructType(ty) => ty,
-                    _ => return Err(self.err("virtual chunks logical input is not a slice aggregate")),
-                };
-                let slice = self.builder.build_insert_value(slice_ty.get_poison(), chunk_ptr, 0, "chunk.ptr").map_err(|e| self.err(e))?.into_struct_value();
-                self.builder.build_insert_value(slice, chunk_len, 1, "chunk.len").map_err(|e| self.err(e))?.into_struct_value().into()
-            }
-        };
-        let mut current = x;
-        let mut capture_start = 0usize;
-        for (stage_idx, stage) in stages.iter().enumerate() {
-            let capture_end = capture_start
-                .checked_add(stage.capture_tys.len())
-                .ok_or_else(|| self.err("par_map staged capture count overflows"))?;
-            match stage.kind {
-                ParMapStageKind::Map | ParMapStageKind::Filter => {
-                    let Some(stage_func) = stage.func.as_ref() else {
-                        return Err(self.err("par_map callable stage is missing its function"));
-                    };
-                    let target = self
-                        .program_funcs
-                        .get(stage_func)
-                        .copied()
-                        .ok_or_else(|| self.err(format!("par_map stage function `{stage_func}` is missing from codegen")))?;
-                    let mut call_args: Vec<BasicMetadataValueEnum<'c>> = Vec::with_capacity(1 + stage.capture_tys.len());
-                    let stage_declaration = self
-                        .callable_preflight
-                        .declarations
-                        .get(stage_func)
-                        .ok_or_else(|| callable_target_error(stage_func))?;
-                    self.push_kernel_arguments(
-                        &mut call_args,
-                        &stage_declaration.signature.params,
-                        current,
-                        &capture_values[capture_start..capture_end],
-                    )?;
-                    let stage_call = self
-                        .builder
-                        .build_call(target, &call_args, "stage")
-                        .map_err(|e| self.err(e))?;
-                    add_scalar_call_facts(
-                        self.ctx,
-                        stage_call,
-                        &stage_declaration.signature.params,
-                        &stage_declaration.signature.modes,
-                        stage_declaration.signature.ret,
-                        stage_declaration.signature.cleanup,
-                        0,
-                    )?;
-                    let stage_value = stage_call
-                        .try_as_basic_value()
-                        .basic()
-                        .ok_or_else(|| self.err(format!("par_map stage function `{stage_func}` must return a value")))?;
-                    if stage.kind == ParMapStageKind::Map {
-                        current = stage_value;
-                    } else {
-                        let predicate = match stage_value {
-                            BasicValueEnum::IntValue(value) if value.get_type().get_bit_width() == 1 => value,
-                            _ => return Err(self.err(format!("par_map filter `{stage_func}` must return bool"))),
-                        };
-                        let pass = self.ctx.append_basic_block(kernel, &format!("filter.pass.{stage_idx}"));
-                        self.builder
-                            .build_conditional_branch(predicate, pass, reject.expect("filter reject block"))
-                            .map_err(|e| self.err(e))?;
-                        self.builder.position_at_end(pass);
-                    }
-                }
-                ParMapStageKind::Project { .. } => {
-                    let (physical, _) = self.par_map_stage_field_info(stage)?;
-                    let current_struct = match current {
-                        BasicValueEnum::StructValue(value) => value,
-                        _ => return Err(self.err("par_map projection stage needs an aggregate current value")),
-                    };
-                    current = self
-                        .builder
-                        .build_extract_value(current_struct, physical, "project")
-                        .map_err(|e| self.err(e))?;
-                }
-                ParMapStageKind::FilterField { .. } => {
-                    let (physical, field_ty) = self.par_map_stage_field_info(stage)?;
-                    let current_struct = match current {
-                        BasicValueEnum::StructValue(value) => value,
-                        _ => return Err(self.err("par_map field filter needs an aggregate current value")),
-                    };
-                    let field_value = self
-                        .builder
-                        .build_extract_value(current_struct, physical, "wherefield")
-                        .map_err(|e| self.err(e))?;
-                    if field_ty != Ty::Bool {
-                        return Err(self.err("par_map field filter extracted a non-bool value"));
-                    }
-                    let predicate = match field_value {
-                        BasicValueEnum::IntValue(value) if value.get_type().get_bit_width() == 1 => value,
-                        _ => return Err(self.err("par_map field filter extracted a non-bool LLVM value")),
-                    };
-                    let pass = self.ctx.append_basic_block(kernel, &format!("filter.pass.{stage_idx}"));
-                    self.builder
-                        .build_conditional_branch(predicate, pass, reject.expect("filter reject block"))
-                        .map_err(|e| self.err(e))?;
-                    self.builder.position_at_end(pass);
-                    current = current_struct.into();
-                }
-                ParMapStageKind::FilterStrContains => {
-                    let current_str = match current {
-                        BasicValueEnum::StructValue(value) => value,
-                        _ => return Err(self.err("par_map string filter needs a str current value")),
-                    };
-                    let needle = capture_values
-                        .get(capture_start)
-                        .copied()
-                        .ok_or_else(|| self.err("par_map string filter is missing its needle capture"))?;
-                    let needle_str = match needle {
-                        BasicValueEnum::StructValue(value) => value,
-                        _ => return Err(self.err("par_map string filter needle is not a str value")),
-                    };
-                    let hp = self.builder.build_extract_value(current_str, 0, "contains.hay.ptr").map_err(|e| self.err(e))?;
-                    let hl = self.builder.build_extract_value(current_str, 1, "contains.hay.len").map_err(|e| self.err(e))?;
-                    let np = self.builder.build_extract_value(needle_str, 0, "contains.needle.ptr").map_err(|e| self.err(e))?;
-                    let nl = self.builder.build_extract_value(needle_str, 1, "contains.needle.len").map_err(|e| self.err(e))?;
-                    let contains_fn = self.runtime(RuntimeKey::StrContains);
-                    let contains_value = self
-                        .builder
-                        .build_call(contains_fn, &[hp.into(), hl.into(), np.into(), nl.into()], "contains")
-                        .map_err(|e| self.err(e))?
-                        .try_as_basic_value()
-                        .basic()
-                        .ok_or_else(|| self.err("str_contains returned no value"))?;
-                    let BasicValueEnum::IntValue(contains) = contains_value else {
-                        return Err(self.err("str_contains returned a non-integer predicate"));
-                    };
-                    let predicate = self
-                        .builder
-                        .build_int_compare(IntPredicate::NE, contains, self.ctx.i32_type().const_zero(), "contains.pred")
-                        .map_err(|e| self.err(e))?;
-                    let pass = self.ctx.append_basic_block(kernel, &format!("filter.pass.{stage_idx}"));
-                    self.builder
-                        .build_conditional_branch(predicate, pass, reject.expect("filter reject block"))
-                        .map_err(|e| self.err(e))?;
-                    self.builder.position_at_end(pass);
-                    current = current_str.into();
-                }
-            }
-            capture_start = capture_end;
-        }
-        let survivor_block = self.builder.get_insert_block().expect("par_map survivor predecessor");
-        if filter {
-            let mut call_args: Vec<BasicMetadataValueEnum<'c>> =
-                Vec::with_capacity(1 + capture_values.len().saturating_sub(capture_start));
-            let terminal_declaration = self
-                .callable_preflight
-                .declarations
-                .get(func)
-                .ok_or_else(|| callable_target_error(func))?;
-            self.push_kernel_arguments(
-                &mut call_args,
-                &terminal_declaration.signature.params,
-                current,
-                &capture_values[capture_start..],
-            )?;
-            let terminal_call = self
-                .builder
-                .build_call(target, &call_args, "r")
-                .map_err(|e| self.err(e))?;
-            add_scalar_call_facts(
-                self.ctx,
-                terminal_call,
-                &terminal_declaration.signature.params,
-                &terminal_declaration.signature.modes,
-                terminal_declaration.signature.ret,
-                terminal_declaration.signature.cleanup,
-                0,
-            )?;
-            let r = terminal_call
-                .try_as_basic_value()
-                .basic()
-                .ok_or_else(|| self.err("par_map function must return a value"))?;
-            let out_index = survivor_phi.expect("filter survivor count").as_basic_value().into_int_value();
-            let out_p = unsafe {
-                self.builder.build_in_bounds_gep(element_storage_type(self.ctx, out_ty), out_base, &[out_index], "out.elem").map_err(|e| self.err(e))?
-            };
-            self.builder.build_store(out_p, self.stored_element(r)?).map_err(|e| self.err(e))?;
-            self.builder
-                .build_unconditional_branch(cont.expect("filter continuation block"))
-                .map_err(|e| self.err(e))?;
-            self.builder.position_at_end(reject.expect("filter reject block"));
-            self.builder
-                .build_unconditional_branch(cont.expect("filter continuation block"))
-                .map_err(|e| self.err(e))?;
-            self.builder.position_at_end(cont.expect("filter continuation block"));
-            let accepted = self.builder.build_phi(self.ctx.bool_type(), "accepted").map_err(|e| self.err(e))?;
-            let true_value = self.ctx.bool_type().const_int(1, false);
-            let false_value = self.ctx.bool_type().const_zero();
-            accepted.add_incoming(&[(&true_value, survivor_block), (&false_value, reject.expect("filter reject block"))]);
-            let accepted_i64 = self
-                .builder
-                .build_int_z_extend(accepted.as_basic_value().into_int_value(), i64t, "accepted.i64")
-                .map_err(|e| self.err(e))?;
-            let survivor_next = self
-                .builder
-                .build_int_add(survivor_phi.expect("filter survivor count").as_basic_value().into_int_value(), accepted_i64, "survivors.next")
-                .map_err(|e| self.err(e))?;
-            survivor_phi.expect("filter survivor count").add_incoming(&[(&survivor_next, cont.expect("filter continuation block"))]);
-            let next = self.builder.build_int_add(i, i64t.const_int(1, false), "next").map_err(|e| self.err(e))?;
-            phi.add_incoming(&[(&next, cont.expect("filter continuation block"))]);
-            self.builder.build_unconditional_branch(head).map_err(|e| self.err(e))?;
-        } else {
-            let mut call_args: Vec<BasicMetadataValueEnum<'c>> =
-                Vec::with_capacity(1 + capture_values.len().saturating_sub(capture_start));
-            let terminal_declaration = self
-                .callable_preflight
-                .declarations
-                .get(func)
-                .ok_or_else(|| callable_target_error(func))?;
-            self.push_kernel_arguments(
-                &mut call_args,
-                &terminal_declaration.signature.params,
-                current,
-                &capture_values[capture_start..],
-            )?;
-            let terminal_call = self
-                .builder
-                .build_call(target, &call_args, "r")
-                .map_err(|e| self.err(e))?;
-            add_scalar_call_facts(
-                self.ctx,
-                terminal_call,
-                &terminal_declaration.signature.params,
-                &terminal_declaration.signature.modes,
-                terminal_declaration.signature.ret,
-                terminal_declaration.signature.cleanup,
-                0,
-            )?;
-            let r = terminal_call
-                .try_as_basic_value()
-                .basic()
-                .ok_or_else(|| self.err("par_map function must return a value"))?;
-            // A rejected element bypasses every later call. Join only the integer contribution
-            // here, without any survivor count, scatter cursor or output element address.
-            let (body_end, r) = if let (Some(reject), Some(cont)) = (reject, cont) {
-                self.builder.build_unconditional_branch(cont).map_err(|e| self.err(e))?;
-                self.builder.position_at_end(reject);
-                self.builder.build_unconditional_branch(cont).map_err(|e| self.err(e))?;
-                self.builder.position_at_end(cont);
-                let contribution = self.builder.build_phi(out_ty, "contribution").map_err(|e| self.err(e))?;
-                contribution.add_incoming(&[(&r, survivor_block), (&out_ty.const_zero(), reject)]);
-                (cont, contribution.as_basic_value())
-            } else {
-                (survivor_block, r)
-            };
-            if let Some(acc_phi) = &acc_phi {
-                let r = match r {
-                    BasicValueEnum::IntValue(v) => v,
-                    _ => return Err(self.err("par_map reduction function must return an integer")),
-                };
-                let next_acc = self
-                    .builder
-                    .build_int_add(acc_phi.as_basic_value().into_int_value(), r, "acc.next")
-                    .map_err(|e| self.err(e))?;
-                acc_phi.add_incoming(&[(&next_acc, body_end)]);
-            } else {
-                let out_p = unsafe {
-                    self.builder.build_in_bounds_gep(element_storage_type(self.ctx, out_ty), out_base, &[i], "out.elem").map_err(|e| self.err(e))?
-                };
-                self.builder.build_store(out_p, self.stored_element(r)?).map_err(|e| self.err(e))?;
-            }
-            let next = if combine_chunks {
-                end
-            } else {
-                self.builder.build_int_add(i, i64t.const_int(1, false), "next").map_err(|e| self.err(e))?
-            };
-            phi.add_incoming(&[(&next, body_end)]);
-            self.builder.build_unconditional_branch(head).map_err(|e| self.err(e))?;
-        }
-
-        self.builder.position_at_end(done);
-        let result = match (&acc_phi, &survivor_phi) {
-            (Some(acc), _) => self.builder.build_int_z_extend(acc.as_basic_value().into_int_value(), i64t, "sum").map_err(|e| self.err(e))?,
-            (_, Some(survivors)) => survivors.as_basic_value().into_int_value(),
-            _ => i64t.const_zero(),
-        };
-        self.builder.build_return(Some(&result)).map_err(|e| self.err(e))?;
-        match saved {
-            Some(s) => self.builder.position_at_end(s),
-            // No prior block: clear the position so later codegen doesn't append into the kernel.
-            None => self.builder.clear_insertion_position(),
-        }
-        // Restore an active debug location for the outer function's subsequent instructions.
-        self.set_line(self.fn_line, 0);
-        Ok(kernel.as_global_value().as_pointer_value())
     }
 
     /// Set the builder's current debug location (opt-in). A no-op without debug info. `line == 0`
@@ -15492,7 +14144,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 let tgv = self.operand(tg)?.into_pointer_value();
                 let declaration = self.callable_preflight.declarations.get(lifted)
                     .ok_or_else(|| callable_target_error(lifted))?;
-                let identity = task_environment_identity(self.program, declaration, lifted, capture_tys)?;
+                let (_, identity) = environment_identity(self.program, declaration, lifted, capture_tys)?;
                 let thunk = self.generated_funcs.get(&identity)
                     .ok_or_else(|| self.err("task environment thunk was not collected"))?
                     .as_global_value().as_pointer_value();
@@ -16731,296 +15383,40 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     .basic()
                     .expect("align_rt_chunks returns a {ptr,len}")
             }
-            Rvalue::ParMapParallel { src, func, stages, captures, capture_tys, elem_in, elem_out, work_weight }
-            | Rvalue::ParMapReduce { src, func, stages, captures, capture_tys, elem_in, elem_out, work_weight } => {
-                let reduce = matches!(rv, Rvalue::ParMapReduce { .. });
-                // Build one call-scoped immutable context for all prior map and terminal captures,
-                // then run the complete scalar chain in one range kernel. The runtime call is
-                // synchronous, so the entry alloca remains live until every worker has stopped
-                // reading it.
-                let Some((_physical_source_ty, source_elem_ty)) = preflight_parallel_source(self.f, src) else {
-                    return Err(self.err("par_map source shape could not be resolved"));
-                };
-                if source_elem_ty != *elem_in {
-                    return Err(self.err(format!(
-                        "par_map source element type {source_elem_ty:?} does not match declared input {elem_in:?}"
-                    )));
+            Rvalue::ParMap { kernel, captures, capture_tys, count, output, work_weight } => {
+                let declaration = self.callable_preflight.declarations.get(kernel).ok_or_else(|| callable_target_error(kernel))?;
+                let (_, identity) = environment_identity(self.program, declaration, kernel, capture_tys)?;
+                let thunk = self.generated_funcs.get(&identity)
+                    .ok_or_else(|| self.err("par_map kernel thunk was not collected"))?
+                    .as_global_value().as_pointer_value();
+                // The runtime waits for all threads, so what they read may stand in this frame.
+                let fields: Vec<BasicTypeEnum> = capture_tys.iter()
+                    .map(|ty| abi_type(self.ctx, *ty, self.struct_types, self.enum_types, self.tagged_types)).collect();
+                let environment_ty = self.ctx.struct_type(&fields, false);
+                let environment = self.alloca_at_entry(environment_ty.into(), "par.environment")?;
+                for (index, capture) in (0..).zip(captures) {
+                    let value = self.operand(capture)?;
+                    let field = self.builder.build_struct_gep(environment_ty, environment, index, "par.capture").map_err(|e| self.err(e))?;
+                    self.builder.build_store(field, value).map_err(|e| self.err(e))?;
                 }
-                self.validate_par_map_input_type(*elem_in)?;
-                self.validate_par_map_kernel_type(*elem_out)?;
-                let Some(output_scalar) = ty_to_scalar(*elem_out).filter(|scalar| matches!(scalar, Scalar::Int(_) | Scalar::Float(_) | Scalar::Bool | Scalar::Char)) else {
-                    return Err(self.err("par_map range output must be a non-owning primitive scalar"));
-                };
-                let expected_result_ty = if reduce { *elem_out } else { Ty::DynArray(output_scalar) };
-                if result_ty != expected_result_ty {
-                    return Err(self.err(format!(
-                        "par_map result container {result_ty:?} does not match declared output {expected_result_ty:?}"
-                    )));
-                }
-                let mut stage_input = *elem_in;
-                for stage in stages {
-                    if stage.elem_in != stage_input {
-                        return Err(self.err(format!(
-                            "par_map stage input {:?} does not follow previous output {:?}",
-                            stage.elem_in, stage_input
-                        )));
-                    }
-                    match stage.kind {
-                        ParMapStageKind::Map | ParMapStageKind::Project { .. } => stage_input = stage.elem_out,
-                        ParMapStageKind::Filter | ParMapStageKind::FilterStrContains | ParMapStageKind::FilterField { .. }
-                            if stage.elem_out == stage.elem_in => {}
-                        ParMapStageKind::Filter | ParMapStageKind::FilterStrContains | ParMapStageKind::FilterField { .. } => {
-                            return Err(self.err("par_map filter stage must preserve its element type"));
-                        }
-                    }
-                }
-                if captures.len() != capture_tys.len() {
-                    return Err(self.err(format!(
-                        "par_map capture operand/type count mismatch: {} operands, {} types",
-                        captures.len(),
-                        capture_tys.len()
-                    )));
-                }
-                let mut all_captures = Vec::new();
-                let mut all_capture_tys = Vec::new();
-                for stage in stages {
-                    if stage.captures.len() != stage.capture_tys.len() {
-                        return Err(self.err(format!(
-                            "par_map stage `{}` capture operand/type count mismatch: {} operands, {} types",
-                            stage
-                                .func
-                                .as_ref()
-                                .map(ProgramCall::as_str)
-                                .unwrap_or("<field>"),
-                            stage.captures.len(),
-                            stage.capture_tys.len()
-                        )));
-                    }
-                    self.validate_par_map_input_type(stage.elem_in)?;
-                    if matches!(stage.kind, ParMapStageKind::Filter | ParMapStageKind::FilterStrContains | ParMapStageKind::FilterField { .. }) {
-                        if stage.elem_out != stage.elem_in {
-                            return Err(self.err("par_map filter stage must preserve its element type"));
-                        }
-                        self.validate_par_map_input_type(stage.elem_out)?;
-                    } else {
-                        self.validate_par_map_kernel_type(stage.elem_out)?;
-                    }
-                    for (op, ty) in stage.captures.iter().zip(&stage.capture_tys) {
-                        let actual = self.checked_operand_ty(op)?;
-                        if actual != *ty {
-                            return Err(self.err(format!(
-                                "par_map stage capture has type {actual:?}, declared {ty:?}"
-                            )));
-                        }
-                        self.validate_par_map_capture_type(*ty)?;
-                        all_captures.push(self.operand(op)?);
-                        all_capture_tys.push(*ty);
-                    }
-                }
-                for (op, ty) in captures.iter().zip(capture_tys) {
-                    let actual = self.checked_operand_ty(op)?;
-                    if actual != *ty {
-                        return Err(self.err(format!("par_map capture has type {actual:?}, declared {ty:?}")));
-                    }
-                    self.validate_par_map_capture_type(*ty)?;
-                    all_captures.push(self.operand(op)?);
-                    all_capture_tys.push(*ty);
-                }
-                let (agg, virtual_width) = match src.as_ref() {
-                    ParallelSource::Materialized(source) => {
-                        let agg = match self.operand(source)? {
-                            BasicValueEnum::StructValue(value) => value,
-                            _ => return Err(self.err("par_map source view is not an LLVM aggregate")),
-                        };
-                        (agg, None)
-                    }
-                    ParallelSource::VirtualChunks { base, width, .. } => {
-                        if !stages.is_empty() {
-                            return Err(self.err("virtual chunks par_map source cannot contain prior stages"));
-                        }
-                        let agg = match self.operand(base)? {
-                            BasicValueEnum::StructValue(value) => value,
-                            _ => return Err(self.err("virtual chunks base view is not an LLVM aggregate")),
-                        };
-                        let width = match self.operand(width)? {
-                            BasicValueEnum::IntValue(value) if value.get_type().get_bit_width() == 64 => value,
-                            _ => return Err(self.err("virtual chunks width is not i64")),
-                        };
-                        (agg, Some(width))
-                    }
-                };
-                let in_ptr = self.builder.build_extract_value(agg, 0, "inptr").map_err(|e| self.err(e))?;
-                let source_count = match self.builder.build_extract_value(agg, 1, "incnt").map_err(|e| self.err(e))? {
-                    BasicValueEnum::IntValue(value) => value,
-                    _ => return Err(self.err("par_map source view length is not an integer")),
-                };
-                let in_ptr = match in_ptr {
-                    BasicValueEnum::PointerValue(value) => value,
-                    _ => return Err(self.err("par_map source view pointer is not a pointer")),
-                };
-                let count = if let Some(width) = virtual_width {
-                    self.virtual_chunks_count(in_ptr, source_count, width)?
-                } else {
-                    source_count
-                };
-                let in_ty = self.llvm_type(*elem_in);
-                let out_ty = self.llvm_type(*elem_out);
+                let count = self.operand(count)?;
                 let i64t = self.ctx.i64_type();
-                let out_stride = i64t.const_int(self.element_allocation_size(out_ty), false);
-                let work_weight_value = i64t.const_int(u64::from(*work_weight), false);
-                let context = if all_capture_tys.is_empty() && virtual_width.is_none() {
-                    self.ctx.ptr_type(AddressSpace::default()).const_null()
-                } else {
-                    let mut fields: Vec<BasicTypeEnum<'c>> = Vec::with_capacity(all_capture_tys.len() + usize::from(virtual_width.is_some()) * 2);
-                    if virtual_width.is_some() {
-                        fields.push(i64t.into());
-                        fields.push(i64t.into());
+                let mut arguments: Vec<BasicMetadataValueEnum> = vec![environment.into(), count.into()];
+                let runtime = match output {
+                    ParMapOutput::Sum => RuntimeKey::ParMapReduce,
+                    ParMapOutput::All(elem) | ParMapOutput::Kept(elem) => {
+                        arguments.push(i64t.const_int(self.element_allocation_size(self.llvm_type(*elem)), false).into());
+                        if matches!(output, ParMapOutput::All(_)) { RuntimeKey::ParMap } else { RuntimeKey::ParMapFilter }
                     }
-                    fields.extend(all_capture_tys.iter().map(|ty| self.llvm_type(*ty)));
-                    let context_ty = self.ctx.struct_type(&fields, false);
-                    let context = self.alloca_at_entry(context_ty.into(), "par_map_context")?;
-                    let mut context_index = 0usize;
-                    if let Some(width) = virtual_width {
-                        for value in [
-                            BasicValueEnum::IntValue(width),
-                            BasicValueEnum::IntValue(source_count),
-                        ] {
-                            let field = self
-                                .builder
-                                .build_struct_gep(context_ty, context, context_index as u32, "chunks.context")
-                                .map_err(|e| self.err(e))?;
-                            self.builder.build_store(field, value).map_err(|e| self.err(e))?;
-                            context_index += 1;
-                        }
-                    }
-                    for (i, value) in all_captures.iter().enumerate() {
-                        let field = self
-                            .builder
-                            .build_struct_gep(context_ty, context, (i + context_index) as u32, "parcap")
-                            .map_err(|e| self.err(e))?;
-                        self.builder.build_store(field, *value).map_err(|e| self.err(e))?;
-                    }
-                    context
                 };
-                let has_filter = stages
-                    .iter()
-                    .any(|stage| matches!(stage.kind, ParMapStageKind::Filter | ParMapStageKind::FilterStrContains | ParMapStageKind::FilterField { .. }));
-                let sty = slice_struct_type(self.ctx);
-                let kernel_id = parallel_generated_id(
-                    self.program,
-                    &self.callable_preflight.declarations,
-                    self.f,
-                    src,
-                    func,
-                    stages,
-                    capture_tys,
-                    *elem_in,
-                    *elem_out,
-                    *work_weight,
-                    reduce,
-                )?;
-                if reduce {
-                    let out_int = match out_ty {
-                        BasicTypeEnum::IntType(ty) => ty,
-                        _ => return Err(self.err("par_map reduction result must be an integer")),
-                    };
-                    let kernel = self.par_map_range_kernel(
-                        &kernel_id,
-                        func,
-                        src,
-                        in_ty,
-                        out_ty,
-                        *elem_in,
-                        *elem_out,
-                        &all_capture_tys,
-                        ParMapKernelMode::Reduce,
-                        stages,
-                    )?;
-                    // The wrapping sum bits come in an i64. Restore the source width.
-                    let raw = self
-                        .builder
-                        .build_call(
-                            self.runtime(RuntimeKey::ParMapReduce),
-                            &[context.into(), in_ptr.into(), count.into(), work_weight_value.into(), kernel.into()],
-                            "parsum",
-                        )
-                        .map_err(|e| self.err(e))?
-                        .try_as_basic_value()
-                        .basic()
-                        .ok_or_else(|| self.err("align_rt_par_map_reduce returned no value"))?;
-                    let BasicValueEnum::IntValue(raw) = raw else {
-                        return Err(self.err("align_rt_par_map_reduce returned a non-integer value"));
-                    };
-                    if out_int.get_bit_width() == 64 {
-                        raw.into()
-                    } else {
-                        self.builder
-                            .build_int_truncate(raw, out_int, "parsum_narrow")
-                            .map_err(|e| self.err(e))?
-                            .into()
-                    }
-                } else if has_filter {
-                    let kernel = self.par_map_range_kernel(
-                        &kernel_id,
-                        func,
-                        src,
-                        in_ty,
-                        out_ty,
-                        *elem_in,
-                        *elem_out,
-                        &all_capture_tys,
-                        ParMapKernelMode::Filter,
-                        stages,
-                    )?;
-                    // Each range compacts its survivors; the runtime puts the ranges together in source order.
-                    self.builder
-                        .build_call(
-                            self.runtime(RuntimeKey::ParMapFilter),
-                            &[context.into(), in_ptr.into(), count.into(), out_stride.into(), work_weight_value.into(), kernel.into()],
-                            "pfilter",
-                        )
-                        .map_err(|e| self.err(e))?
-                        .try_as_basic_value()
-                        .basic()
-                        .expect("align_rt_par_map_filter returns a slice")
+                arguments.extend::<[BasicMetadataValueEnum; 2]>([i64t.const_int(u64::from(*work_weight), false).into(), thunk.into()]);
+                let made = self.builder.build_call(self.runtime(runtime), &arguments, "par").map_err(|e| self.err(e))?
+                    .try_as_basic_value().basic().ok_or_else(|| self.err("the par_map runtime returned no value"))?;
+                if matches!(output, ParMapOutput::All(_)) {
+                    let array = self.builder.build_insert_value(slice_struct_type(self.ctx).get_poison(), made, 0, "par.ptr").map_err(|e| self.err(e))?;
+                    self.builder.build_insert_value(array, count, 1, "par.array").map_err(|e| self.err(e))?.into_struct_value().into()
                 } else {
-                    let kernel = self.par_map_range_kernel(
-                        &kernel_id,
-                        func,
-                        src,
-                        in_ty,
-                        out_ty,
-                        *elem_in,
-                        *elem_out,
-                        &all_capture_tys,
-                        ParMapKernelMode::Materialize,
-                        stages,
-                    )?;
-                    // The runtime allocates the output (overflow-guarded), runs the kernel across
-                    // threads, and returns the owned buffer.
-                    let out_buf = self
-                        .builder
-                        .build_call(
-                            self.runtime(RuntimeKey::ParMap),
-                            &[context.into(), in_ptr.into(), count.into(), out_stride.into(), work_weight_value.into(), kernel.into()],
-                            "obuf",
-                        )
-                        .map_err(|e| self.err(e))?
-                        .try_as_basic_value()
-                        .basic()
-                        .expect("align_rt_par_map returns a pointer")
-                        .into_pointer_value();
-                    // Result owned array `{ out_buf, count }`.
-                    let r = self
-                        .builder
-                        .build_insert_value(sty.get_poison(), out_buf, 0, "pmptr")
-                        .map_err(|e| self.err(e))?
-                        .into_struct_value();
-                    self.builder
-                        .build_insert_value(r, count, 1, "pmlen")
-                        .map_err(|e| self.err(e))?
-                        .into_struct_value()
-                        .into()
+                    made
                 }
             }
             Rvalue::StrLit(s) => {
@@ -34911,7 +33307,9 @@ fn main() -> i32 = 0
                 assert!(ir.lines().any(|line| line.contains("call") && line.contains(&format!("@align_rt_{entry}("))),
                     "missing outlined {entry} positive control");
             }
-            let addresses = ir.lines().filter(|line| line.contains("getelementptr inbounds %Row,")).collect::<Vec<_>>();
+            // The part of a view is an address too, but no access. It is the same one here.
+            let addresses = ir.lines().filter(|line| line.contains("getelementptr inbounds %Row,") && !line.contains("%subgep"))
+                .collect::<Vec<_>>();
             assert!(!addresses.is_empty(), "element address positive control");
             if length == 0 {
                 assert!(ir.contains("alloca %Row"));
@@ -40712,726 +39110,91 @@ fn main() -> i32 = 0
             spawn_error,
             "spawn worker metadata contains a non-Send region capability",
         );
-
-        let i64_ty = Ty::Int(IntTy { bits: 64, signed: true });
-        let source_ty = Ty::Slice(Scalar::Int(IntTy { bits: 64, signed: true }));
-        let par_error = codegen_program(
-            vec![
-                Stmt::Let(0, Rvalue::Load(0)),
-                Stmt::Let(1, Rvalue::Load(1)),
-                Stmt::Let(
-                    2,
-                    Rvalue::ParMapReduce {
-                        stages: vec![],
-                        src: Box::new(ParallelSource::Materialized(Operand::Value(0))),
-                        func: program_call("unreachable_worker"),
-                        captures: vec![Operand::Value(1)],
-                        capture_tys: vec![Ty::ArenaHandle],
-                        elem_in: i64_ty,
-                        elem_out: i64_ty,
-                        work_weight: 1,
-                    },
-                ),
-            ],
-            vec![source_ty, Ty::ArenaHandle, i64_ty],
-            vec![source_ty, Ty::ArenaHandle],
-            vec![],
-            vec![],
-            vec![],
-        )
-        .expect_err("par_map metadata must reject a direct region capability before publication");
-        assert_lowering(par_error, "callable metadata invalid:InvalidGraph");
     }
 
+    /// A record which does not fit its kernel ends in an error before LLVM sees it. Each case changes one thing.
     #[test]
-    fn chunk_sum_kernel_only_combines_proved_local_definitions() -> Result<(), CodegenError> {
-        let src = "fn total(xs: slice<i64>) -> i64 = xs.sum()\n\
-                   fn run(xs: slice<i64>, w: i64) -> i64 {\n\
-                     a := xs.chunks(w).par_map(total).sum()\n\
-                     b := xs.chunks(3).par_map(total).sum()\n\
-                     return a + b\n}\n";
-        let p = mir(src);
-        let text = emit_llvm_ir(&p, &BuildTarget::Baseline, Profile::Release, false, &[], None)?;
-        assert_eq!(text.matches("define private i64 @\"align_gen$par$1$").count(), 1);
-        let (before, _) = text.split_once("%chunks.ptr = getelementptr i8")
-            .unwrap_or_else(|| panic!("missing range pointer: {text}"));
-        assert_eq!(before.matches("br i1 %chunks.byte.invalid").count(), 2);
-        assert_eq!(before.matches("br i1 %chunks.start.invalid").count(), 2);
-        assert!(text.contains("%chunks.range.len = add i64") && text.contains("%chunks.last = sub i64 %4, 1"));
-        assert!(text.contains("%i = phi i64 [ %3, %entry ], [ %4,"));
-        let ordinary = ir(&src.replace("xs.sum()", "xs.sum() + 1"));
-        assert!(!ordinary.contains("chunks.range.len") && ordinary.contains("%next = add i64 %i, 1"));
+    fn a_malformed_par_map_is_an_error_not_a_panic() {
+        let valid = mir(
+            "fn all(xs: slice<i64>, k: i64) -> i64 = xs.par_map(fn x { x + k }).len()\n\
+             fn kept(xs: slice<i64>, k: i64) -> i64 = xs.where(fn x { x > k }).par_map(fn x { x * 2 }).len()\n\
+             fn sum(xs: slice<i64>, k: i64) -> i64 = xs.chunks(k).par_map(fn c { c.len() }).sum()\n\
+             fn main() -> i32 = 0\n",
+        );
+        let emit = |program: &Program| emit_llvm_ir(program, &BuildTarget::Baseline, Profile::Release, false, &[], None);
+        emit(&valid).unwrap_or_else(|error| panic!("the control must reach LLVM: {error}"));
 
-        // Declaration-only and transported callbacks must not affect the caller's cache key.
-        let plan = |program: &Program, scope: ModuleScope<'_>| {
-            callable_preflight(program, &[], callable_declarations(program)?, scope)
-        };
-        let mut unit = p.clone();
-        unit.fns[0].exportable = true;
-        assert_eq!(plan(&unit, ModuleScope::Whole)?.chunk_sums.len(), 1);
-        unit.fns[0].available_externally = true;
-        assert!(plan(&unit, ModuleScope::Whole)?.chunk_sums.is_empty());
-        let total = unit.fns.remove(0);
-        unit.imported_fns.push(align_mir::ImportedFn {
-            name: total.name.clone(), params: vec![total.slots[0]], param_modes: total.param_modes,
-            ret: total.ret, return_borrow: total.return_borrow, return_region: total.return_region,
-            return_cleanup: total.return_cleanup,
-            drop_state_effects: vec![hir::DropStateEffect::NotApplicable],
-            mutable_view_effect: None, producer_certified: true,
-        });
-        assert!(plan(&unit, ModuleScope::Whole)?.chunk_sums.is_empty());
-        let descriptor = |f: &Function| -> Result<_, CodegenError> {
-            Ok(ThinPeerDeclaration {
-                logical: f.name.clone(), abi: partition_function_abi(f, &p)?,
-                symbol: format!("__align_unit${}", f.name), linkage: ThinFunctionLinkage::UnitLocal,
-            })
-        };
-        let thin = plan(&p, ModuleScope::Function {
-            selected: &p.fns[1].name, definition: &descriptor(&p.fns[1])?, peers: &[descriptor(&p.fns[0])?],
-        })?;
-        assert_eq!(thin.generated_names.len(), 1);
-        assert!(thin.chunk_sums.is_empty());
-
-        // The first site must not authorize reuse for a malformed second site.
-        let mut bad = p;
-        let mut sites = bad.fns[1].blocks.iter_mut().flat_map(|b| &mut b.stmts)
-            .filter_map(|s| match s {
-                Stmt::Let(_, Rvalue::ParMapReduce { src, .. }) => Some(src),
-                _ => None,
-            });
-        let Some(ParallelSource::VirtualChunks { width, .. }) = sites.nth(1).map(Box::as_mut) else {
-            panic!("expected two virtual reductions");
-        };
-        *width = Operand::Const(Const::Bool(true));
-        assert!(plan(&bad, ModuleScope::Whole).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn malformed_virtual_chunks_matrix_fails_before_llvm() {
-        let i64_ty = Ty::Int(IntTy { bits: 64, signed: true });
-        let i32_ty = Ty::Int(IntTy { bits: 32, signed: true });
-        let f64_ty = Ty::Float(FloatTy { bits: 64 });
-        let slice_i64 = Ty::Slice(Scalar::Int(IntTy { bits: 64, signed: true }));
-        let slice_i32 = Ty::Slice(Scalar::Int(IntTy { bits: 32, signed: true }));
-        let output_i64 = Ty::DynArray(Scalar::Int(IntTy { bits: 64, signed: true }));
-        let worker = Function {
-            name: program_call("chunk_sum"),
-            params: vec![0],
-            param_modes: vec![align_ast::ParamMode::ByValue],
-            borrow_mut_cleanup_slots: vec![],
-            return_borrow: hir::ReturnBorrowSummary::None,
-            return_region: hir::ReturnRegionSummary::None,
-            ret: i64_ty,
-            return_cleanup: hir::ReturnCleanupAbi::None,
-            slots: vec![slice_i64],
-            slot_align: vec![None],
-            value_tys: vec![],
-            blocks: vec![Block {
-                id: 0,
-                stmts: vec![],
-                stmt_lines: vec![],
-                term: Term::Return(Some(Operand::Const(Const::Int(0, i64_ty)))),
-            }],
-            entry: 0,
-            exceptional_edges: Vec::new(),
-            unrolled: Vec::new(),
-            cold: false,
-            exportable: false,
-            available_externally: false,
-        };
-        let valid_source = ParallelSource::VirtualChunks {
-            base: Operand::Value(0),
-            width: Operand::Const(Const::Int(2, i64_ty)),
-            elem: i64_ty,
-        };
-        let rvalue = |src, func: &str, stages, captures, capture_tys, elem_in| {
-            Rvalue::ParMapParallel {
-                src: Box::new(src),
-                func: program_call(func),
-                stages,
-                captures,
-                capture_tys,
-                elem_in,
-                elem_out: i64_ty,
-                work_weight: 1,
-            }
-        };
-        let valid = rvalue(valid_source.clone(), "chunk_sum", vec![], vec![], vec![], slice_i64);
-        codegen_program(
-            vec![Stmt::Let(0, Rvalue::Load(0)), Stmt::Let(1, valid.clone())],
-            vec![slice_i64, output_i64],
-            vec![slice_i64],
-            vec![],
-            vec![],
-            vec![worker.clone()],
-        )
-        .unwrap_or_else(|error| panic!("the valid virtual source control must reach LLVM: {error}"));
-
-        let cases = [
-            (
-                "base",
-                rvalue(
-                    ParallelSource::VirtualChunks {
-                        base: Operand::Const(Const::Int(0, i64_ty)),
-                        width: Operand::Const(Const::Int(2, i64_ty)),
-                        elem: i64_ty,
-                    },
-                    "chunk_sum", vec![], vec![], vec![], slice_i64,
-                ),
-                output_i64,
-            ),
-            (
-                "width",
-                rvalue(
-                    ParallelSource::VirtualChunks {
-                        base: Operand::Value(0),
-                        width: Operand::Const(Const::Float(align_mir::FloatValue(2.0), f64_ty)),
-                        elem: i64_ty,
-                    },
-                    "chunk_sum", vec![], vec![], vec![], slice_i64,
-                ),
-                output_i64,
-            ),
-            (
-                "element",
-                rvalue(
-                    ParallelSource::VirtualChunks {
-                        base: Operand::Value(0),
-                        width: Operand::Const(Const::Int(2, i64_ty)),
-                        elem: i32_ty,
-                    },
-                    "chunk_sum", vec![], vec![], vec![], slice_i64,
-                ),
-                output_i64,
-            ),
-            (
-                "logical-input",
-                rvalue(valid_source.clone(), "chunk_sum", vec![], vec![], vec![], slice_i32),
-                output_i64,
-            ),
-            (
-                "stage",
-                rvalue(
-                    valid_source.clone(),
-                    "chunk_sum",
-                    vec![ParMapStage {
-                        kind: ParMapStageKind::Project { field: 0 },
-                        func: None,
-                        captures: vec![],
-                        capture_tys: vec![],
-                        elem_in: slice_i64,
-                        elem_out: slice_i64,
-                    }],
-                    vec![], vec![], slice_i64,
-                ),
-                output_i64,
-            ),
-            (
-                "result",
-                valid.clone(),
-                Ty::DynArray(Scalar::Bool),
-            ),
-            (
-                "callable",
-                rvalue(valid_source.clone(), "missing", vec![], vec![], vec![], slice_i64),
-                output_i64,
-            ),
-            (
-                "capture",
-                rvalue(
-                    valid_source,
-                    "chunk_sum",
-                    vec![],
-                    vec![Operand::Const(Const::Float(align_mir::FloatValue(1.0), f64_ty))],
-                    vec![i64_ty],
-                    slice_i64,
-                ),
-                output_i64,
-            ),
+        type Change = fn(&mut Rvalue, &mut Function);
+        let changes: [(&str, Change); 14] = [
+            ("weight", |request, _| if let Rvalue::ParMap { work_weight, .. } = request { *work_weight = 3 }),
+            ("target", |request, _| if let Rvalue::ParMap { kernel, .. } = request { *kernel = program_call("missing") }),
+            ("count", |request, _| if let Rvalue::ParMap { count, .. } = request { *count = Operand::Const(Const::Bool(true)) }),
+            ("output", |request, _| if let Rvalue::ParMap { output, .. } = request {
+                *output = if *output == ParMapOutput::Sum { ParMapOutput::All(Ty::Bool) } else { ParMapOutput::Sum };
+            }),
+            ("text output", |request, _| if let Rvalue::ParMap { output, .. } = request { *output = ParMapOutput::Kept(Ty::Str) }),
+            ("fewer captures", |request, _| if let Rvalue::ParMap { captures, .. } = request { captures.pop(); }),
+            ("fewer capture types", |request, _| if let Rvalue::ParMap { capture_tys, .. } = request { capture_tys.pop(); }),
+            ("no source", |request, kernel| if let Rvalue::ParMap { captures, capture_tys, .. } = request {
+                captures.remove(0);
+                capture_tys.remove(0);
+                let source = kernel.params.remove(3);
+                kernel.param_modes.remove(3);
+                kernel.borrow_mut_cleanup_slots.remove(3);
+                assert_eq!(kernel.slots[source as usize], Ty::Slice(Scalar::Int(IntTy { bits: 64, signed: true })));
+            }),
+            ("capture", |request, _| if let Rvalue::ParMap { captures, .. } = request { captures[1] = Operand::Const(Const::Bool(true)) }),
+            ("region", |request, kernel| if let Rvalue::ParMap { capture_tys, .. } = request {
+                capture_tys[1] = Ty::ArenaHandle;
+                kernel.slots[4] = Ty::ArenaHandle;
+            }),
+            ("signedness", |_, kernel| kernel.slots[4] = Ty::Int(IntTy { bits: 64, signed: false })),
+            ("range", |_, kernel| kernel.slots[1] = Ty::Int(IntTy { bits: 64, signed: false })),
+            ("result", |_, kernel| kernel.ret = Ty::Int(IntTy { bits: 64, signed: false })),
+            ("mode", |_, kernel| kernel.param_modes[4] = align_ast::ParamMode::Borrow),
         ];
-        for (name, rvalue, result_ty) in cases {
-            let error = codegen_program(
-                vec![Stmt::Let(0, Rvalue::Load(0)), Stmt::Let(1, rvalue)],
-                vec![slice_i64, result_ty],
-                vec![slice_i64],
-                vec![],
-                vec![],
-                vec![worker.clone()],
-            )
-            .expect_err("malformed virtual chunks MIR must fail before LLVM publication");
-            let expected = if name == "callable" {
-                "callable target invalid:6d697373696e67"
-            } else {
-                "callable metadata invalid:InvalidGraph"
-            };
-            assert_lowering(error, expected);
+        for caller in ["all", "kept", "sum"] {
+            let position = |program: &Program, name: &str| program.fns.iter().position(|f| f.name.as_str() == name)
+                .unwrap_or_else(|| panic!("fixture lacks {name}"));
+            for (name, change) in changes {
+                let mut program = valid.clone();
+                let at = position(&program, &format!("{caller}$$range0"));
+                let mut kernel = program.fns[at].clone();
+                let owner = position(&program, caller);
+                let request = program.fns[owner].blocks.iter_mut().flat_map(|block| &mut block.stmts)
+                    .find_map(|stmt| match stmt {
+                        Stmt::Let(_, request @ Rvalue::ParMap { .. }) => Some(request),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("fixture lacks its par_map"));
+                change(request, &mut kernel);
+                program.fns[at] = kernel;
+                let error = emit(&program).err().unwrap_or_else(|| panic!("{caller}: {name} was accepted"));
+                let expected = if name == "target" { ["callable target invalid:6d697373696e67"; 2] } else { ["callable", "is malformed"] };
+                assert!(expected.iter().any(|part| error.to_string().contains(part)), "{caller}: {name}: {error}");
+            }
         }
     }
 
+    /// The runtime calls the thunk, which may assume that nothing else is written or read where the results go.
     #[test]
-    fn a_malformed_par_map_region_result_is_an_error_not_a_panic() {
-        let i64_ty = Ty::Int(IntTy { bits: 64, signed: true });
-        let return_str = Function {
-            name: program_call("return_str"),
-            params: vec![0],
-            param_modes: vec![align_ast::ParamMode::ByValue],
-            borrow_mut_cleanup_slots: vec![],
-            return_borrow: hir::ReturnBorrowSummary::None,
-            return_region: hir::ReturnRegionSummary::None,
-            ret: Ty::Str,
-            return_cleanup: hir::ReturnCleanupAbi::None,
-            slots: vec![i64_ty],
-            slot_align: vec![None],
-            value_tys: vec![Ty::Str],
-            blocks: vec![Block {
-                id: 0,
-                stmts: vec![Stmt::Let(0, Rvalue::StrLit("x".to_string()))],
-                stmt_lines: vec![(0, 0)],
-                term: Term::Return(Some(Operand::Value(0))),
-            }],
-            entry: 0,
-            exceptional_edges: Vec::new(),
-            unrolled: Vec::new(),
-            cold: false,
-            exportable: false,
-            available_externally: false,
-        };
-        let err = codegen_program(
-            vec![
-                Stmt::Let(0, Rvalue::Load(0)),
-                Stmt::Let(
-                    1,
-                    Rvalue::ParMapParallel {
-                        src: Box::new(ParallelSource::Materialized(Operand::Value(0))),
-                        func: program_call("return_str"),
-                        stages: vec![],
-                        captures: vec![],
-                        capture_tys: vec![],
-                        elem_in: i64_ty,
-                        elem_out: Ty::Str,
-                        work_weight: 1,
-                    },
-                ),
-            ],
-            vec![Ty::Slice(Scalar::Int(IntTy { bits: 64, signed: true })), Ty::DynArray(Scalar::Str)],
-            vec![Ty::Slice(Scalar::Int(IntTy { bits: 64, signed: true }))],
-            vec![],
-            vec![],
-            vec![return_str],
-        )
-        .expect_err("a range par_map must reject a region-bearing result before LLVM lowering");
-        assert_lowering(err, "callable metadata invalid:InvalidGraph");
-    }
-
-    #[test]
-    fn malformed_par_map_result_container_is_checked_against_element_output() {
-        let i64_ty = Ty::Int(IntTy { bits: 64, signed: true });
-        let return_i64 = Function {
-            name: program_call("return_i64"),
-            params: vec![0],
-            param_modes: vec![align_ast::ParamMode::ByValue],
-            borrow_mut_cleanup_slots: vec![],
-            return_borrow: hir::ReturnBorrowSummary::None,
-            return_region: hir::ReturnRegionSummary::None,
-            ret: i64_ty,
-            return_cleanup: hir::ReturnCleanupAbi::None,
-            slots: vec![i64_ty],
-            slot_align: vec![None],
-            value_tys: vec![i64_ty],
-            blocks: vec![Block {
-                id: 0,
-                stmts: vec![Stmt::Let(0, Rvalue::Load(0))],
-                stmt_lines: vec![(0, 0)],
-                term: Term::Return(Some(Operand::Value(0))),
-            }],
-            entry: 0,
-            exceptional_edges: Vec::new(),
-            unrolled: Vec::new(),
-            cold: false,
-            exportable: false,
-            available_externally: false,
-        };
-        let source_ty = Ty::Slice(Scalar::Int(IntTy { bits: 64, signed: true }));
-        for result_scalar in [Scalar::Str, Scalar::String] {
-            let result_ty = Ty::DynArray(result_scalar);
-            let err = codegen_program(
-                vec![
-                    Stmt::Let(0, Rvalue::Load(0)),
-                    Stmt::Let(
-                        1,
-                        Rvalue::ParMapParallel {
-                            src: Box::new(ParallelSource::Materialized(Operand::Value(0))),
-                            func: program_call("return_i64"),
-                            stages: vec![],
-                            captures: vec![],
-                            capture_tys: vec![],
-                            elem_in: i64_ty,
-                            elem_out: i64_ty,
-                            work_weight: 1,
-                        },
-                    ),
-                ],
-                vec![source_ty, result_ty],
-                vec![source_ty],
-                vec![],
-                vec![],
-                vec![return_i64.clone()],
-            )
-            .expect_err("a range par_map result container must match its primitive element output");
-            assert_lowering(err, "callable metadata invalid:InvalidGraph");
-        }
-    }
-
-    #[test]
-    fn malformed_par_map_move_kernel_value_is_an_error_not_a_copy() {
-        let i64_ty = Ty::Int(IntTy { bits: 64, signed: true });
-        let string_ty = Ty::String;
-        let return_i64 = Function {
-            name: program_call("return_i64"),
-            params: vec![0],
-            param_modes: vec![align_ast::ParamMode::ByValue],
-            borrow_mut_cleanup_slots: vec![],
-            return_borrow: hir::ReturnBorrowSummary::None,
-            return_region: hir::ReturnRegionSummary::None,
-            ret: i64_ty,
-            return_cleanup: hir::ReturnCleanupAbi::None,
-            slots: vec![string_ty],
-            slot_align: vec![None],
-            value_tys: vec![],
-            blocks: vec![Block {
-                id: 0,
-                stmts: vec![],
-                stmt_lines: vec![],
-                term: Term::Return(Some(Operand::Const(Const::Int(0, i64_ty)))),
-            }],
-            entry: 0,
-            exceptional_edges: Vec::new(),
-            unrolled: Vec::new(),
-            cold: false,
-            exportable: false,
-            available_externally: false,
-        };
-        let source_ty = Ty::Slice(Scalar::String);
-        let err = codegen_program(
-            vec![
-                Stmt::Let(0, Rvalue::Load(0)),
-                Stmt::Let(
-                    1,
-                    Rvalue::ParMapParallel {
-                        src: Box::new(ParallelSource::Materialized(Operand::Value(0))),
-                        func: program_call("return_i64"),
-                        stages: vec![],
-                        captures: vec![],
-                        capture_tys: vec![],
-                        elem_in: string_ty,
-                        elem_out: i64_ty,
-                        work_weight: 1,
-                    },
-                ),
-            ],
-            vec![source_ty, Ty::DynArray(Scalar::Int(IntTy { bits: 64, signed: true }))],
-            vec![source_ty],
-            vec![],
-            vec![],
-            vec![return_i64],
-        )
-        .expect_err("a range kernel must reject an owning source element before loading it");
-        assert_lowering(err, "callable metadata invalid:InvalidGraph");
-    }
-
-    #[test]
-    fn malformed_chunk_par_map_element_type_is_an_error_not_a_panic() {
-        let i64_ty = Ty::Int(IntTy { bits: 64, signed: true });
-        let chunk_ty = Ty::DynSliceArray(align_sema::PrimScalar::Int(IntTy { bits: 64, signed: true }));
-        let return_i64 = Function {
-            name: program_call("return_i64"),
-            params: vec![0],
-            param_modes: vec![align_ast::ParamMode::ByValue],
-            borrow_mut_cleanup_slots: vec![],
-            return_borrow: hir::ReturnBorrowSummary::None,
-            return_region: hir::ReturnRegionSummary::None,
-            ret: i64_ty,
-            return_cleanup: hir::ReturnCleanupAbi::None,
-            slots: vec![i64_ty],
-            slot_align: vec![None],
-            value_tys: vec![],
-            blocks: vec![Block { id: 0, stmts: vec![], stmt_lines: vec![], term: Term::Return(Some(Operand::Const(Const::Int(0, i64_ty)))) }],
-            entry: 0,
-            exceptional_edges: Vec::new(),
-            unrolled: Vec::new(),
-            cold: false,
-            exportable: false,
-            available_externally: false,
-        };
-        let err = codegen_program(
-            vec![
-                Stmt::Let(0, Rvalue::Load(0)),
-                Stmt::Let(
-                    1,
-                    Rvalue::ParMapParallel {
-                        src: Box::new(ParallelSource::Materialized(Operand::Value(0))),
-                        func: program_call("return_i64"),
-                        stages: vec![],
-                        captures: vec![],
-                        capture_tys: vec![],
-                        elem_in: i64_ty,
-                        elem_out: i64_ty,
-                        work_weight: 1,
-                    },
-                ),
-            ],
-            vec![chunk_ty, Ty::DynArray(Scalar::Int(IntTy { bits: 64, signed: true }))],
-            vec![chunk_ty],
-            vec![],
-            vec![],
-            vec![return_i64],
-        )
-        .expect_err("a chunk par_map with a scalar element declaration must fail before kernel lowering");
-        assert_lowering(err, "callable metadata invalid:InvalidGraph");
-    }
-
-    #[test]
-    fn malformed_chunk_par_map_reduce_element_type_is_an_error_not_a_panic() {
-        let i64_ty = Ty::Int(IntTy { bits: 64, signed: true });
-        let chunk_ty = Ty::DynSliceArray(align_sema::PrimScalar::Int(IntTy { bits: 64, signed: true }));
-        let return_i64 = Function {
-            name: program_call("return_i64"),
-            params: vec![0],
-            param_modes: vec![align_ast::ParamMode::ByValue],
-            borrow_mut_cleanup_slots: vec![],
-            return_borrow: hir::ReturnBorrowSummary::None,
-            return_region: hir::ReturnRegionSummary::None,
-            ret: i64_ty,
-            return_cleanup: hir::ReturnCleanupAbi::None,
-            slots: vec![i64_ty],
-            slot_align: vec![None],
-            value_tys: vec![],
-            blocks: vec![Block { id: 0, stmts: vec![], stmt_lines: vec![], term: Term::Return(Some(Operand::Const(Const::Int(0, i64_ty)))) }],
-            entry: 0,
-            exceptional_edges: Vec::new(),
-            unrolled: Vec::new(),
-            cold: false,
-            exportable: false,
-            available_externally: false,
-        };
-        let err = codegen_program(
-            vec![
-                Stmt::Let(0, Rvalue::Load(0)),
-                Stmt::Let(
-                    1,
-                    Rvalue::ParMapReduce {
-                        stages: vec![],
-                        src: Box::new(ParallelSource::Materialized(Operand::Value(0))),
-                        func: program_call("return_i64"),
-                        captures: vec![],
-                        capture_tys: vec![],
-                        elem_in: i64_ty,
-                        elem_out: i64_ty,
-                        work_weight: 1,
-                    },
-                ),
-            ],
-            vec![chunk_ty, i64_ty],
-            vec![chunk_ty],
-            vec![],
-            vec![],
-            vec![return_i64],
-        )
-        .expect_err("a chunk reduction with a scalar element declaration must fail before kernel lowering");
-        assert_lowering(err, "callable metadata invalid:InvalidGraph");
-    }
-
-    #[test]
-    fn malformed_chunk_filter_element_type_is_an_error_not_a_panic() {
-        let i64_ty = Ty::Int(IntTy { bits: 64, signed: true });
-        let chunk_ty = Ty::DynSliceArray(align_sema::PrimScalar::Int(IntTy { bits: 64, signed: true }));
-        let input_ty = Ty::Slice(Scalar::Int(IntTy { bits: 64, signed: true }));
-        let wrong_output_ty = Ty::Slice(Scalar::Int(IntTy { bits: 32, signed: true }));
-        let keep = Function {
-            name: program_call("keep"),
-            params: vec![0],
-            param_modes: vec![align_ast::ParamMode::ByValue],
-            borrow_mut_cleanup_slots: vec![],
-            return_borrow: hir::ReturnBorrowSummary::None,
-            return_region: hir::ReturnRegionSummary::None,
-            ret: Ty::Bool,
-            return_cleanup: hir::ReturnCleanupAbi::None,
-            slots: vec![input_ty],
-            slot_align: vec![None],
-            value_tys: vec![],
-            blocks: vec![Block { id: 0, stmts: vec![], stmt_lines: vec![], term: Term::Return(Some(Operand::Const(Const::Bool(true)))) }],
-            entry: 0,
-            exceptional_edges: Vec::new(),
-            unrolled: Vec::new(),
-            cold: false,
-            exportable: false,
-            available_externally: false,
-        };
-        let finish = Function {
-            name: program_call("finish"),
-            params: vec![0],
-            param_modes: vec![align_ast::ParamMode::ByValue],
-            borrow_mut_cleanup_slots: vec![],
-            return_borrow: hir::ReturnBorrowSummary::None,
-            return_region: hir::ReturnRegionSummary::None,
-            ret: i64_ty,
-            return_cleanup: hir::ReturnCleanupAbi::None,
-            slots: vec![wrong_output_ty],
-            slot_align: vec![None],
-            value_tys: vec![],
-            blocks: vec![Block { id: 0, stmts: vec![], stmt_lines: vec![], term: Term::Return(Some(Operand::Const(Const::Int(0, i64_ty)))) }],
-            entry: 0,
-            exceptional_edges: Vec::new(),
-            unrolled: Vec::new(),
-            cold: false,
-            exportable: false,
-            available_externally: false,
-        };
-        let err = codegen_program(
-            vec![
-                Stmt::Let(0, Rvalue::Load(0)),
-                Stmt::Let(
-                    1,
-                    Rvalue::ParMapParallel {
-                        src: Box::new(ParallelSource::Materialized(Operand::Value(0))),
-                        func: program_call("finish"),
-                        stages: vec![ParMapStage {
-                            kind: ParMapStageKind::Filter,
-                            func: Some(program_call("keep")),
-                            captures: vec![],
-                            capture_tys: vec![],
-                            elem_in: input_ty,
-                            elem_out: wrong_output_ty,
-                        }],
-                        captures: vec![],
-                        capture_tys: vec![],
-                        elem_in: input_ty,
-                        elem_out: i64_ty,
-                        work_weight: 1,
-                    },
-                ),
-            ],
-            vec![chunk_ty, Ty::DynArray(Scalar::Int(IntTy { bits: 64, signed: true }))],
-            vec![chunk_ty],
-            vec![],
-            vec![],
-            vec![keep, finish],
-        )
-        .expect_err("a chunk filter that changes its slice type must fail before kernel lowering");
-        assert_lowering(err, "callable metadata invalid:InvalidGraph");
-    }
-
-    #[test]
-    fn malformed_string_filter_callable_is_an_error_not_a_panic() {
-        let i64_ty = Ty::Int(IntTy { bits: 64, signed: true });
-        let str_ty = Ty::Str;
-        let source_ty = Ty::Slice(Scalar::Str);
-        let finish = Function {
-            name: program_call("finish"),
-            params: vec![0],
-            param_modes: vec![align_ast::ParamMode::ByValue],
-            borrow_mut_cleanup_slots: vec![],
-            return_borrow: hir::ReturnBorrowSummary::None,
-            return_region: hir::ReturnRegionSummary::None,
-            ret: i64_ty,
-            return_cleanup: hir::ReturnCleanupAbi::None,
-            slots: vec![str_ty],
-            slot_align: vec![None],
-            value_tys: vec![],
-            blocks: vec![Block {
-                id: 0,
-                stmts: vec![],
-                stmt_lines: vec![],
-                term: Term::Return(Some(Operand::Const(Const::Int(0, i64_ty)))),
-            }],
-            entry: 0,
-            exceptional_edges: Vec::new(),
-            unrolled: Vec::new(),
-            cold: false,
-            exportable: false,
-            available_externally: false,
-        };
-        let err = codegen_program(
-            vec![
-                Stmt::Let(0, Rvalue::Load(0)),
-                Stmt::Let(1, Rvalue::StrLit("needle".to_string())),
-                Stmt::Let(
-                    2,
-                    Rvalue::ParMapParallel {
-                        src: Box::new(ParallelSource::Materialized(Operand::Value(0))),
-                        func: program_call("finish"),
-                        stages: vec![ParMapStage {
-                            kind: ParMapStageKind::FilterStrContains,
-                            func: Some(program_call("not-compiler-generated")),
-                            captures: vec![Operand::Value(1)],
-                            capture_tys: vec![str_ty],
-                            elem_in: str_ty,
-                            elem_out: str_ty,
-                        }],
-                        captures: vec![],
-                        capture_tys: vec![],
-                        elem_in: str_ty,
-                        elem_out: i64_ty,
-                        work_weight: 1,
-                    },
-                ),
-            ],
-            vec![source_ty, str_ty, Ty::DynArray(Scalar::Int(IntTy { bits: 64, signed: true }))],
-            vec![source_ty],
-            vec![],
-            vec![],
-            vec![finish],
-        )
-        .expect_err("a compiler-generated string filter must not accept a callable name");
-        assert_lowering(err, "callable metadata invalid:InvalidGraph");
-    }
-
-    #[test]
-    fn malformed_par_map_reduce_source_is_an_error_not_a_panic() {
-        let i64_ty = Ty::Int(IntTy { bits: 64, signed: true });
-        let return_i64 = Function {
-            name: program_call("return_i64"),
-            params: vec![0],
-            param_modes: vec![align_ast::ParamMode::ByValue],
-            borrow_mut_cleanup_slots: vec![],
-            return_borrow: hir::ReturnBorrowSummary::None,
-            return_region: hir::ReturnRegionSummary::None,
-            ret: i64_ty,
-            return_cleanup: hir::ReturnCleanupAbi::None,
-            slots: vec![i64_ty],
-            slot_align: vec![None],
-            value_tys: vec![],
-            blocks: vec![Block { id: 0, stmts: vec![], stmt_lines: vec![], term: Term::Return(Some(Operand::Const(Const::Int(0, i64_ty)))) }],
-            entry: 0,
-            exceptional_edges: Vec::new(),
-            unrolled: Vec::new(),
-            cold: false,
-            exportable: false,
-            available_externally: false,
-        };
-        let err = codegen_program(
-            vec![Stmt::Let(
-                0,
-                Rvalue::ParMapReduce {
-                    stages: vec![],
-                    src: Box::new(ParallelSource::Materialized(Operand::Const(Const::Int(0, i64_ty)))),
-                    func: program_call("return_i64"),
-                    captures: vec![],
-                    capture_tys: vec![],
-                    elem_in: i64_ty,
-                    elem_out: i64_ty,
-                    work_weight: 1,
-                },
-            )],
-            vec![i64_ty],
-            vec![],
-            vec![],
-            vec![],
-            vec![return_i64],
-        )
-        .expect_err("a reduction source that is not a slice must fail before aggregate extraction");
-        assert_lowering(err, "callable metadata invalid:InvalidGraph");
+    fn a_par_map_thunk_loads_the_captures_once() {
+        let text = ir(
+            "fn all(xs: slice<i64>, k: i64) -> i64 = xs.par_map(fn x { x + k }).len()\nfn main() -> i32 = 0\n",
+        );
+        let name = format!("align_gen$clos${}$0", callable_hex(&program_call("all$$range0")));
+        let head = text.lines().find(|line| line.starts_with("define") && line.contains(&name))
+            .unwrap_or_else(|| panic!("{text}"));
+        assert!(
+            head.starts_with("define private i64 @")
+                && head.contains("(ptr readonly captures(none) %0, ptr noalias writeonly captures(none) %1, i64 %2, i64 %3)"),
+            "{head}"
+        );
+        let body = text.split_once(head).and_then(|(_, rest)| rest.split_once("\n}\n")).map(|(body, _)| body)
+            .unwrap_or_else(|| panic!("{text}"));
+        assert_eq!((body.matches(" load ").count(), body.matches(" call ").count()), (2, 1), "{body}");
+        let call = text.lines().find(|line| line.contains("call ptr @align_rt_par_map(")).unwrap_or_else(|| panic!("{text}"));
+        assert!(call.contains("i64 8, i64 1, ptr @\"") && call.contains(&name), "{call}");
     }
 
     #[test]
@@ -41487,122 +39250,6 @@ fn main() -> i32 = 0
                 "unexpected {axis} result: {message}"
             );
         }
-    }
-
-    #[test]
-    fn malformed_par_map_reduce_capture_operand_type_is_an_error_not_a_panic() {
-        let i64_ty = Ty::Int(IntTy { bits: 64, signed: true });
-        let f64_ty = Ty::Float(FloatTy { bits: 64 });
-        let return_i64 = Function {
-            name: program_call("return_i64"),
-            params: vec![0, 1],
-            param_modes: vec![align_ast::ParamMode::ByValue, align_ast::ParamMode::ByValue],
-            borrow_mut_cleanup_slots: vec![],
-            return_borrow: hir::ReturnBorrowSummary::None,
-            return_region: hir::ReturnRegionSummary::None,
-            ret: i64_ty,
-            return_cleanup: hir::ReturnCleanupAbi::None,
-            slots: vec![i64_ty, i64_ty],
-            slot_align: vec![None, None],
-            value_tys: vec![],
-            blocks: vec![Block { id: 0, stmts: vec![], stmt_lines: vec![], term: Term::Return(Some(Operand::Const(Const::Int(0, i64_ty)))) }],
-            entry: 0,
-            exceptional_edges: Vec::new(),
-            unrolled: Vec::new(),
-            cold: false,
-            exportable: false,
-            available_externally: false,
-        };
-        let source_ty = Ty::Slice(Scalar::Int(IntTy { bits: 64, signed: true }));
-        let bad = Operand::Const(Const::Float(align_mir::FloatValue(0.0), f64_ty));
-        let good = Operand::Const(Const::Int(1, i64_ty));
-        let stage = ParMapStage {
-            kind: ParMapStageKind::Map,
-            func: Some(program_call("return_i64")),
-            captures: vec![bad.clone()],
-            capture_tys: vec![i64_ty],
-            elem_in: i64_ty,
-            elem_out: i64_ty,
-        };
-        for (stages, capture) in [(vec![], bad), (vec![stage], good)] {
-            let err = codegen_program(
-                vec![
-                    Stmt::Let(0, Rvalue::Load(0)),
-                    Stmt::Let(
-                        1,
-                        Rvalue::ParMapReduce {
-                            stages,
-                            src: Box::new(ParallelSource::Materialized(Operand::Value(0))),
-                            func: program_call("return_i64"),
-                            captures: vec![capture],
-                            capture_tys: vec![i64_ty],
-                            elem_in: i64_ty,
-                            elem_out: i64_ty,
-                            work_weight: 1,
-                        },
-                    ),
-                ],
-                vec![source_ty, i64_ty],
-                vec![source_ty],
-                vec![],
-                vec![],
-                vec![return_i64.clone()],
-            )
-            .expect_err("a reduction capture operand/type mismatch must fail before context lowering");
-            assert_lowering(err, "callable metadata invalid:InvalidGraph");
-        }
-    }
-
-    #[test]
-    fn malformed_par_map_reduce_callable_semantic_signature_is_an_error() {
-        let i64_ty = Ty::Int(IntTy { bits: 64, signed: true });
-        let u64_ty = Ty::Int(IntTy { bits: 64, signed: false });
-        let return_i64 = Function {
-            name: program_call("return_u64"),
-            params: vec![0],
-            param_modes: vec![align_ast::ParamMode::ByValue],
-            borrow_mut_cleanup_slots: vec![],
-            return_borrow: hir::ReturnBorrowSummary::None,
-            return_region: hir::ReturnRegionSummary::None,
-            ret: i64_ty,
-            return_cleanup: hir::ReturnCleanupAbi::None,
-            slots: vec![u64_ty],
-            slot_align: vec![None],
-            value_tys: vec![],
-            blocks: vec![Block { id: 0, stmts: vec![], stmt_lines: vec![], term: Term::Return(Some(Operand::Const(Const::Int(0, i64_ty)))) }],
-            entry: 0,
-            exceptional_edges: Vec::new(),
-            unrolled: Vec::new(),
-            cold: false,
-            exportable: false,
-            available_externally: false,
-        };
-        let source_ty = Ty::Slice(Scalar::Int(IntTy { bits: 64, signed: true }));
-        let err = codegen_program(
-            vec![
-                Stmt::Let(0, Rvalue::Load(0)),
-                Stmt::Let(
-                    1,
-                    Rvalue::ParMapReduce {
-                        stages: vec![],
-                        src: Box::new(ParallelSource::Materialized(Operand::Value(0))),
-                        func: program_call("return_u64"),
-                        captures: vec![],
-                        capture_tys: vec![],
-                        elem_in: i64_ty,
-                        elem_out: i64_ty,
-                        work_weight: 1,
-                    },
-                ),
-            ],
-            vec![source_ty, i64_ty],
-            vec![source_ty],
-            vec![],
-            vec![],
-            vec![return_i64],
-        )
-        .expect_err("signed and unsigned integer callable types must not share a range kernel");
-        assert_lowering(err, "callable target invalid:72657475726e5f753634");
     }
 
     /// The sibling lookup in the same accessor: an argument index past the LLVM parameter list (a
@@ -44834,84 +42481,6 @@ fn main() -> i32 = 0
             "fn main() -> Result<(), Error> {\n  task_group {\n    task := spawn(fn { 1 })\n    wait()\n    print(task.get())\n  }\n  return Ok(())\n}\n",
         );
         assert!(task.contains("align_gen$tramp$"), "{task}");
-
-        let materialize = ir(
-            "fn twice(value: i64) -> i64 = value * 2\n\
-             fn main() -> i32 {\n  values := [1, 2].par_map(twice)\n  return values[0] as i32\n}\n",
-        );
-        assert!(materialize.contains("align_gen$par$0$"), "{materialize}");
-
-        let chunks_program = mir(
-            "fn sum64(value: slice<i64>) -> i64 = value.sum()\n\
-             fn sum32(value: slice<i32>) -> i32 = value.sum()\n\
-             fn twice(value: i64) -> i64 = value * 2\n\
-             fn main() -> i32 {\n  \
-               a := [1, 2].chunks(1).par_map(sum64)\n  \
-               b := [1 as i32, 2 as i32].chunks(1).par_map(sum32)\n  \
-               c := [1, 2].chunks(1).map(sum64).par_map(twice)\n  \
-               return (a.len() + (b.len() as i64) + c.len()) as i32\n\
-             }\n",
-        );
-        // These are test-constructed, semantically checked controls. Panicking keeps a malformed
-        // fixture distinguishable from a production diagnostic path without adding Gate-3
-        // unwrap/expect sites.
-        let declarations = callable_declarations(&chunks_program)
-            .unwrap_or_else(|error| panic!("chunks declarations must be valid: {error}"));
-        let chunks_preflight = callable_preflight(
-            &chunks_program,
-            &[],
-            declarations,
-            ModuleScope::Whole,
-        )
-        .unwrap_or_else(|error| panic!("chunks callable preflight must succeed: {error}"));
-        let chunk_ids = chunks_preflight
-            .generated_names
-            .iter()
-            .filter_map(|(id, name)| match id {
-                GeneratedId::Parallel(parallel) => Some((parallel, name)),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(chunk_ids.len(), 3, "two virtual element types and one materialized fallback need distinct kernels");
-        let slice_i64 = canonical_ty(
-            Ty::Slice(Scalar::Int(IntTy { bits: 64, signed: true })),
-            &chunks_program,
-        )
-        .unwrap_or_else(|error| panic!("slice<i64> must canonicalize: {error}"));
-        let slice_i32 = canonical_ty(
-            Ty::Slice(Scalar::Int(IntTy { bits: 32, signed: true })),
-            &chunks_program,
-        )
-        .unwrap_or_else(|error| panic!("slice<i32> must canonicalize: {error}"));
-        let i64_ty = canonical_ty(Ty::Int(IntTy { bits: 64, signed: true }), &chunks_program)
-            .unwrap_or_else(|error| panic!("i64 must canonicalize: {error}"));
-        let materialized_chunks = canonical_ty(
-            Ty::DynSliceArray(align_sema::PrimScalar::Int(IntTy { bits: 64, signed: true })),
-            &chunks_program,
-        )
-        .unwrap_or_else(|error| panic!("materialized chunks must canonicalize: {error}"));
-        assert!(chunk_ids.iter().any(|(id, _)| id.source == slice_i64 && id.terminal_input == slice_i64));
-        assert!(chunk_ids.iter().any(|(id, _)| id.source == slice_i32 && id.terminal_input == slice_i32));
-        assert!(chunk_ids.iter().any(|(id, _)| id.source == materialized_chunks && id.terminal_input == i64_ty));
-        let names = chunk_ids.iter().map(|(_, name)| name.as_str()).collect::<HashSet<_>>();
-        assert_eq!(names.len(), 3, "virtual/materialized generated identities must not collide");
-
-        let filtered_program = mir(
-            "fn keep(value: i64) -> bool = value > 0\n\
-             fn twice(value: i64) -> i64 = value * 2\n\
-             fn main() -> i32 {\n  values := [1, 2].where(keep).par_map(twice)\n  return values[0] as i32\n}\n",
-        );
-        let declarations = callable_declarations(&filtered_program).unwrap();
-        let preflight = callable_preflight(&filtered_program, &[], declarations, ModuleScope::Whole).unwrap();
-        let modes: Vec<_> = preflight
-            .generated_names
-            .keys()
-            .filter_map(|id| match id {
-                GeneratedId::Parallel(parallel) => Some(parallel.mode),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(modes, [ParallelKernelMode::Filter], "one kernel filters and maps");
 
         let stem = "align_gen$probe";
         let maximum = format!("{stem}${}", u64::MAX);

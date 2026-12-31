@@ -141,7 +141,7 @@ favor. "Measured" is a ceiling of 2026-12-31. After each trial the row gets its 
 | 8 | [`load` and `store` of vectors without a check](#8-load-and-store-of-vectors-without-a-check) | 1.5 to 2.4 | **Done by [plan 472](472-lengths-of-views.md):** ten more small programs take the time of intrinsics in C. The eleventh, `vec_by_block`, counts places in blocks and takes 4.2 times as long: left, with 5 | | |
 | 9 | [Records and columns through `where`](#9-records-and-columns-through-where) | 1.9 to 2.9 | **Reductions done, [plan 477](477-where-before-other-stages.md):** two `where` over a `soa` 2.6 to 0.9 cycles; `max` and `min` behind a `where` 4 to 0.2 and 0.4, a tenth of C. **Arrays done, [plan 484](484-filtered-arrays-without-branches.md):** `to_array`, `partition` and `scan` behind a `where` 9 to 13 cycles to 1 to 2, a sixth of C and Rust | | |
 | 10 | [Short texts](#10-short-texts) | `contains` 2.1, `trim` 1.6, `<` 1.3, `starts_with` 1.3 | **`<` and `trim` done, [plan 479](479-first-bytes-and-ends-of-texts.md):** a third of Rust. `contains` with two bytes is left | Medium | `trim` is 25 % of `--index` before plan 459 |
-| 11 | [`par_map` by the cost of its body](#11-par_map-by-the-cost-of-its-body) | One thread for 0.27 ms of work | **Done, [plan 486](486-par-map-by-its-time.md):** from 50 µs of work on, 4,000 costly elements 167 to 61 µs, eight very slow ones 2.4 s to 0.66; behind a `where` one pass instead of two. With a `where` before a short body still slower than one thread: next | | |
+| 11 | [`par_map` by the cost of its body](#11-par_map-by-the-cost-of-its-body) | One thread for 0.27 ms of work | **Done, [plan 486](486-par-map-by-its-time.md):** from 50 µs of work on, 4,000 costly elements 167 to 61 µs, eight very slow ones 2.4 s to 0.66; behind a `where` one pass instead of two. **[Plan 487](487-kernels-are-functions.md):** its loops are those of one thread, 10 to 1.4 cycles behind a `where`, a million elements 1.07 to 0.30 ms | | |
 | 12 | [`noalias` and `captures(none)` on `borrow mut`](#12-noalias-and-capturesnone-on-borrow-mut) | Measured: guides 9 % cycles, 31 % instructions; tokenizing 1.4 % | The same | Small, but memory safety | align-media, align-llm |
 | 13 | [`json.encode` reads the record in place](#13-jsonencode-reads-the-record-in-place) | | **Done, [plan 471](471-json-reads-the-record-in-place.md):** a build of align-llm 14 % fewer instructions, its machine code 2.6 % less; encoding takes the same time | | |
 | 14 | [Short arrays in the frame](#14-short-arrays-in-the-frame) | `malloc` and `free` 40 cycles for an array of four | 9 % of tokenizing | Large | tokenizer |
@@ -163,7 +163,7 @@ And after plan 485:
 | | Candidate | Times slower now | Expected |
 | ---: | --- | --- | --- |
 | 1, done | [11](#11-par_map-by-the-cost-of-its-body) | One thread for eight elements which take a second each | As many times faster as there are cores |
-| Now | [11](#11-par_map-by-the-cost-of-its-body), `where` before `par_map` | 4 to 5 times one thread for 4,000 to 16,000 elements | Like one thread, and faster with more |
+| 1, done | [11](#11-par_map-by-the-cost-of-its-body), `where` before `par_map` | 4 to 5 times one thread for 4,000 to 16,000 elements | Like one thread, and 2.7 times faster with 1,000,000 |
 | 2 | [10](#10-short-texts), `contains` | 2.0 to 3.2 | Half |
 | 3 | [5](#5-checked-reads-in-nests-of-loops) | 1.8 to 4.2 | As C |
 | 4 | [15](#15-to_soa-and-chunks) | 1.6 | As C |
@@ -273,9 +273,9 @@ elements decide.
 The small programs count the cycles of all threads, so their rows for `par_map` say what the work costs and not when it is ready. The plan has
 measurements by the clock.
 
-The kernel of `par_map` is written in the code generator, apart from the loops of one thread. So it has no form
-[without branches](484-filtered-arrays-without-branches.md) and [no unrolling](485-loops-which-append-unrolled.md), and takes no columns of a
-`soa`.
+The kernel of `par_map` was written in the code generator, apart from the loops of one thread, without what these had got since. With
+[plan 487](487-kernels-are-functions.md) it is a function which the same lowering makes. It takes no columns of a `soa` yet, and stages behind the
+`par_map` read an array.
 
 ### 12. `noalias` and `captures(none)` on `borrow mut`
 

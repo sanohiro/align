@@ -1936,16 +1936,7 @@ fn intern_tagged_type(tagged_types: &mut Vec<hir::TaggedType>, tagged: hir::Tagg
         }) as u32
 }
 
-/// Whether a staged `par_map` can enter the range-kernel path. The source and every intermediate
-/// value must be a Copy value whose range-kernel ABI is already defined (primitive scalar, `str`,
-/// a borrowed `slice`, or a Copy struct). A borrowed `slice` is an input-only range value for
-/// `array<slice<T>>` (`chunks`); it may be passed to the terminal or a callable `where`, but a
-/// map still has to produce a plain range-kernel output. AoS struct fields may be projected in the
-/// kernel, and `where(.field)` uses the same extracted value for stable compaction. A recognised
-/// invariant `str.contains` stage also preserves its `str` element for stable compaction. `SoA`
-/// and other layouts stay sequential. Keep this predicate shared by effect
-/// checking and MIR lowering so a stage is never admitted to the parallel kernel without the
-/// matching Pure and ownership boundaries.
+/// Whether several threads may run a pipeline up to a value of this type: a primitive, a `str`, or a Copy struct.
 fn par_map_kernel_value(
     ty: Ty,
     structs: &[StructDef],
@@ -1959,6 +1950,8 @@ fn par_map_kernel_value(
     ) || matches!(ty, Ty::Struct(id) if structs.get(id as usize).is_some_and(|_| !struct_is_move(id, structs, tuples, enums, tagged_types)))
 }
 
+/// Whether it may be the element of the source. The chunks of `chunks` go into a stage or into the last function; what a
+/// `map` gives is a [`par_map_kernel_value`].
 fn par_map_kernel_input_value(
     ty: Ty,
     structs: &[StructDef],
@@ -1969,6 +1962,8 @@ fn par_map_kernel_input_value(
     par_map_kernel_value(ty, structs, tuples, enums, tagged_types) || matches!(ty, Ty::Bitset | Ty::Slice(_))
 }
 
+/// Whether several threads may run these stages. The check of effects and the lowering share it, so no stage runs in a
+/// thread without the matching Pure and ownership boundaries. The columns of a `soa` stay on one thread.
 pub fn par_map_staged_parallelizable(
     source: Ty,
     stages: &[hir::Stage],
@@ -2004,9 +1999,6 @@ pub fn par_map_staged_parallelizable(
                 }
             }
             hir::StageKind::Project { .. } => {
-                // Keep the first projection slice scalar-shaped. A nested struct projection can
-                // be added when its field-path ABI is carried explicitly in MIR; falling back is
-                // preferable to guessing a physical offset here.
                 if !matches!(elem, Ty::Struct(_)) || !matches!(stage.out_ty, Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Str) {
                     return false;
                 }
@@ -2030,14 +2022,8 @@ pub fn par_map_staged_parallelizable(
     true
 }
 
-/// Whether a `par_map` result is produced by the malloc-backed range-kernel path. The parallel
-/// materializer accepts direct primitive/AoS sources, `array<slice<T>>` chunk sources, and the
-/// admitted length-preserving staged forms; SoA and other layouts deliberately stay on the
-/// arena-aware sequential collector. Compiler-recognised invariant string-search filters are an
-/// admitted staged form, while richer string-search expressions continue through the normal
-/// callable path. Keep this predicate shared with MIR and
-/// ownership analysis so the runtime's individually allocated output is never mistaken for arena
-/// storage (or vice versa).
+/// Whether several threads may run a `par_map`. The runtime allocates its results then, and one thread puts them into the
+/// arena otherwise, so lowering and the analysis of ownership share this too.
 pub fn par_map_parallelizable(
     source: Ty,
     stages: &[hir::Stage],
@@ -2058,7 +2044,7 @@ pub fn par_map_parallelizable(
     stages.is_empty() || par_map_staged_parallelizable(source, stages, structs, tuples, enums, tagged_types)
 }
 
-/// Whether the owned array produced by the range-kernel `par_map` path contains only values that
+/// Whether the owned array of a parallel `par_map` contains only values that
 /// carry no source region. The semantic result gate below admits exactly this set; keeping the
 /// predicate beside the ownership/region consumers also makes malformed HIR fail closed instead
 /// of turning a future region-bearing result into a freely returnable value.
@@ -15581,9 +15567,8 @@ struct EffectSets {
     impure: align_hash::HashSet<String>,
     /// Functions that (transitively) call a function value of statically-unknown effect.
     unknown: align_hash::HashSet<String>,
-    /// Every `par_map` callee, plus every callable stage that will execute inside a widened
-    /// length-preserving staged range kernel, to verify Pure, with the enclosing function and call
-    /// site's span.
+    /// Every `par_map` callee, plus every callable stage which several threads run, to verify Pure, with the enclosing
+    /// function and call site's span.
     parmaps: Vec<(String, String, Span)>,
     /// Same-program named call graph used to find every parallel boundary reachable from one
     /// exportable open-world root.
@@ -18681,12 +18666,7 @@ impl EffectScan<'_> {
                     );
                 }
                 self.parmaps.push((func.clone(), e.span));
-                // A staged chain is only a parallel candidate when MIR/codegen can keep the whole
-                // length-preserving scalar/AoS chain inside one range kernel. Its prior callables
-                // then cross the same Pure boundary as the terminal function. Compiler-generated
-                // AoS projection, field-filter, and recognised invariant string-filter stages add
-                // no callable effect; filtered forms use stable compaction. SoA and aggregate
-                // layouts remain sequential, while `chunks` is a borrowed-slice source shape.
+                // The threads run the stages too, so their functions cross the same Pure boundary.
                 if par_map_staged_parallelizable(source.ty, stages, self.structs, self.tuples, self.enums, self.tagged_types) {
                     for stage in stages {
                         if let StageKind::Map { func, .. } | StageKind::Where { func, .. } = &stage.kind {
@@ -25557,7 +25537,7 @@ impl<'a> EscapeCheck<'a> {
             | ExprKind::ArraySortCmp { .. } => {
                 values.push(self.allocation_region(expression));
             }
-            // The range-kernel runtime always returns a fresh malloc-backed primitive array, even
+            // The runtime always returns a fresh malloc-backed primitive array, even
             // when the source expression is nested inside an arena. It carries no source views (the
             // checked `par_map` result is primitive), so it is freely returnable and individually
             // dropped. Unsupported shapes use the arena-aware sequential collector below.
@@ -64167,11 +64147,8 @@ impl<'a, 't> Checker<'a, 't> {
 
     /// `source.….par_map(f)` — apply the Pure function `f` to each surviving element and
     /// materialize the results into an owned `array<R>`. `f` must be Pure (checked later, over the
-    /// whole call graph) and return a primitive scalar. Lowering selects the parallel range kernel
-    /// for direct scalar/slice/AoS/chunk sources and admitted length-preserving scalar/AoS stages
-    /// with Copy captures; filtered field and recognised invariant string stages use stable
-    /// compaction. SoA and unsupported aggregate forms retain their sequential paths, while Move
-    /// values are rejected by ownership checks.
+    /// whole call graph) and return a primitive scalar. Several threads run the pipeline if
+    /// [`par_map_parallelizable`] admits it. Ownership checks reject Move values.
     fn check_array_par_map(&mut self, recv: &ast::Expr, args: &[ast::Expr], span: Span) -> Expr {
         let err = Expr { kind: ExprKind::Bool(false), ty: Ty::Error, span };
         let [fn_arg] = args else {

@@ -45,14 +45,11 @@ fn named_functions<'a>(function: &'a Function, names: &mut Vec<&'a str>) {
             Rvalue::Call(DirectCall::Program(target), _)
             | Rvalue::FnAddr { target, .. }
             | Rvalue::Closure { lifted: target, .. }
-            | Rvalue::SpawnTask { lifted: target, .. } => names.push(target.as_str()),
+            | Rvalue::SpawnTask { lifted: target, .. }
+            | Rvalue::ParMap { kernel: target, .. } => names.push(target.as_str()),
             Rvalue::CallWithCleanup(call) => names.push(call.target.as_str()),
             Rvalue::SqliteCallbackDescriptor(descriptor) => names.push(descriptor.target.as_str()),
             Rvalue::StaticData(data) => static_targets(data, names),
-            Rvalue::ParMapParallel { func, stages, .. } | Rvalue::ParMapReduce { func, stages, .. } => {
-                names.push(func.as_str());
-                names.extend(stages.iter().filter_map(|stage| stage.func.as_ref().map(ProgramCall::as_str)));
-            }
             _ => {}
         }
     }

@@ -38,8 +38,8 @@ mod operand_inputs;
 pub mod loop_facts;
 mod canonical_graph;
 mod chunk_sum;
+mod par_kernel;
 mod par_work;
-pub use chunk_sum::is_wrapping_slice_sum;
 pub use par_work::PAR_MAP_UNKNOWN_WORK;
 mod generated_id;
 mod group_source;
@@ -65,7 +65,7 @@ pub use canonical_graph::{
     ProgramCallError, ProgramExtern, function_types_are_canonical,
 };
 pub use generated_id::{
-    DirectCall, GeneratedId, ParallelGeneratedId, ParallelKernelMode, ParallelStageId,
+    DirectCall, GeneratedId,
 };
 pub use runtime_key::RuntimeKey;
 
@@ -749,54 +749,15 @@ pub enum Stmt {
 }
 }
 
-/// A stage in a fused `par_map` range kernel. Captures are flattened into the call context
-/// in stage order. Filters gate every later stage and the terminal. Materialization keeps the
-/// survivors together and in order, while integer reduction skips rejected elements. `Project` extracts one logical field
-/// from the current AoS struct value using the backend's logical-to-physical layout map.
+/// What the kernel of a [`Rvalue::ParMap`] makes of its elements.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ParMapStageKind {
-    Map,
-    Filter,
-    /// Compiler-generated pure `str.contains` filter. It carries one `str` needle capture and
-    /// preserves the current `str` element.
-    FilterStrContains,
-    Project {
-        field: u32,
-    },
-    FilterField {
-        field: u32,
-    },
-}
-
-mir_inputs_struct! {
-#[derive(Clone, Debug)]
-pub struct ParMapStage {
-    pub kind: ParMapStageKind,
-    /// A callable name for `Map`/`Filter`; `None` for compiler-generated field and string stages.
-    pub func: Option<ProgramCall>,
-    pub captures: Vec<Operand>,
-    pub capture_tys: Vec<Ty>,
-    pub elem_in: Ty,
-    pub elem_out: Ty,
-}
-}
-
-mir_inputs_enum! {
-/// Physical input retained by one synchronous parallel range operation. A materialized source is
-/// the ordinary `{ptr,len}` collection whose elements are loaded by index. A virtual chunks source
-/// carries the borrowed base slice and evaluated chunk width; codegen derives the logical count and
-/// each ephemeral `slice<T>` inside the generated kernel without publishing a collection value.
-/// Parallel rvalues box this record so its larger virtual arm does not enlarge every recursive
-/// lowering frame through the containing `Rvalue` enum.
-#[derive(Clone, Debug)]
-pub enum ParallelSource {
-    Materialized(Operand),
-    VirtualChunks {
-        base: Operand,
-        width: Operand,
-        elem: Ty,
-    },
-}
+pub enum ParMapOutput {
+    /// It returns their sum, and the others wrap.
+    Sum,
+    /// It writes a value of this type for each element.
+    All(Ty),
+    /// It writes a value of this type for each element which a `where` keeps, and returns their number.
+    Kept(Ty),
 }
 
 /// Non-type signature facts attached to function values and indirect calls. The parameter and
@@ -1458,48 +1419,17 @@ pub enum Rvalue {
         n: Operand,
         elem: Ty,
     },
-    /// `par_map(f)` over a classified parallel source — apply the Pure `func` to each logical
-    /// element in parallel (runtime `align_rt_par_map` + a generated whole-range kernel),
-    /// materializing an owned `array<elem_out>` `{ out_buf, count }`. A materialized chunk source
-    /// loads owned slice headers as range elements. An immediate stage-free virtual chunk source
-    /// instead derives each borrowed slice header from its base inside the kernel. `stages` holds
-    /// prior admitted scalar/AoS
-    /// map, filter, projection, field-filter, and invariant string-filter stages that are fused
-    /// into the same kernel; it is empty for a direct source. `Filter`, `FilterField`, and
-    /// `FilterStrContains` stages preserve the current element; the kernel keeps the survivors of its
-    /// range together, and the runtime the ranges. `Project` extracts an AoS field. `elem_in` is the source element
-    /// type and `elem_out` is `func`'s return. All callable
-    /// captures are Copy values passed through one call-scoped immutable context record; compiler-
-    /// generated field stages carry no captures. The runtime never retains that record; the
-    /// generated kernel loads and forwards each stage and terminal value. `work_weight` is 1 or
-    /// 2 for an element of a few or some operations, and 4 if nobody knows (`par_work`).
-    ParMapParallel {
-        src: Box<ParallelSource>,
-        func: ProgramCall,
-        /// Prior admitted length-preserving scalar/AoS stages. Empty for a direct `par_map`.
-        stages: Vec<ParMapStage>,
+    /// Run the elements from 0 to `count`, on several threads if that is worth it. `kernel` is a function of this unit,
+    /// `fn(out, start, end, captures…) -> i64`, which runs those from `start` to `end` and writes from `out` on
+    /// (`par_kernel`). All threads read the same `captures`, of which the source is the first. The result is an array, or
+    /// the sum as an `i64`. `work_weight` is 1 or 2 for an element of a few or some operations, and 4 if nobody knows
+    /// (`par_work`).
+    ParMap {
+        kernel: ProgramCall,
         captures: Vec<Operand>,
         capture_tys: Vec<Ty>,
-        elem_in: Ty,
-        elem_out: Ty,
-        work_weight: u8,
-    },
-    /// `par_map(f).sum()` over a scalar or chunk source, optionally preceded by
-    /// map/filter stages. Apply the Pure `func` and combine one wrapping partial sum per claimed
-    /// range, without materializing the transformed array. A materialized chunk source retains its
-    /// owned header array through the synchronous reduction; an immediate virtual chunk source
-    /// derives borrowed slice headers inside the kernel and constructs no collection. `elem_in` is
-    /// the source element type and `elem_out` is the integer result/fold type. The generated
-    /// range kernel returns the sum of its range.
-    ParMapReduce {
-        src: Box<ParallelSource>,
-        func: ProgramCall,
-        stages: Vec<ParMapStage>,
-        captures: Vec<Operand>,
-        capture_tys: Vec<Ty>,
-        elem_in: Ty,
-        elem_out: Ty,
-        /// As in [`Rvalue::ParMapParallel`].
+        count: Operand,
+        output: ParMapOutput,
         work_weight: u8,
     },
     /// The `len` of a slice operand.
@@ -3916,8 +3846,9 @@ fn lower_program_unchecked_with_plans(
                 Err(()) => plan_catalog_malformed = true,
             }
         }
-        let lower = |computes| lower_fn(
+        let lower = |name: &ProgramCall, computes| lower_fn(
             f,
+            name,
             &program.tuples,
             &program.structs,
             &program.enums,
@@ -3937,7 +3868,7 @@ fn lower_program_unchecked_with_plans(
             lines.as_ref(),
             plan_resolver.as_ref(),
         );
-        let (mut mf, plans, malformed) = lower(computed_forms.is_computed(&f.name));
+        let (mut mf, kernels, plans, malformed) = lower(&ProgramCall::from_validated(&f.name), computed_forms.is_computed(&f.name));
         late_trims::place(&mut mf, |slot| {
             f.locals.get(slot as usize).is_some_and(|local| local.ty == Ty::Str && !local.is_mut && !local.is_param)
         });
@@ -3948,9 +3879,11 @@ fn lower_program_unchecked_with_plans(
         mf.exportable = per_unit && f.origin.is_exportable();
         mf.available_externally = per_unit && f.origin == hir::FnOrigin::ImportedInline;
         fns.push(mf);
+        fns.extend(kernels);
         if let Some(name) = computed_forms.copy_of(&f.name) {
-            let (copy, ..) = lower(true);
-            fns.push(Function { name, ..copy });
+            let (copy, kernels, ..) = lower(&name, true);
+            fns.push(copy);
+            fns.extend(kernels);
         }
     }
     let drop_state_effects = derive_drop_state_effects(&mut fns, &program.imported_fns);
@@ -4147,7 +4080,7 @@ fn plan_tuple_is_valid(record: &PlanRecord) -> bool {
             PlanKind::Chunks,
             PlanState::Selected,
             PlanStrategy::MaterializedHeaders,
-            PlanReason::ParallelConsumer | PlanReason::StoredOrBoundary
+            PlanReason::StoredOrBoundary
         ) | (
             PlanKind::BufferDonation,
             PlanState::NotApplicable,
@@ -4288,12 +4221,6 @@ pub fn current_plan_records_are_valid(program: &Program, source_map: &SourceMap)
 /// table. Canonical tagged-type closure and the codegen malformed-MIR validator share this list so
 /// a closure, indirect call, task, or parallel-stage ABI cannot retain an unchecked raw tagged id.
 pub fn function_embedded_types(f: &Function) -> Vec<Ty> {
-    fn push_stage(types: &mut Vec<Ty>, stage: &ParMapStage) {
-        types.extend(stage.capture_tys.iter().copied());
-        types.push(stage.elem_in);
-        types.push(stage.elem_out);
-    }
-
     let mut types = Vec::new();
     for block in &f.blocks {
         for stmt in &block.stmts {
@@ -4360,31 +4287,11 @@ pub fn function_embedded_types(f: &Function) -> Vec<Ty> {
                     | Rvalue::BufferPut { scalar: elem, .. }
                     | Rvalue::ArrayBuilderPush { scalar: elem, .. } => types.push(*elem),
                     Rvalue::ArrayBuilderNew { elem, .. } | Rvalue::ArrayBuilderRead { elem, .. } => types.push(*elem),
-                    Rvalue::ParMapParallel {
-                        src,
-                        stages,
-                        capture_tys,
-                        elem_in,
-                        elem_out,
-                        ..
-                    }
-                    | Rvalue::ParMapReduce {
-                        src,
-                        stages,
-                        capture_tys,
-                        elem_in,
-                        elem_out,
-                        ..
-                    } => {
-                        if let ParallelSource::VirtualChunks { elem, .. } = src.as_ref() {
+                    Rvalue::ParMap { capture_tys, output, .. } => {
+                        types.extend(capture_tys.iter().copied());
+                        if let ParMapOutput::All(elem) | ParMapOutput::Kept(elem) = output {
                             types.push(*elem);
                         }
-                        for stage in stages {
-                            push_stage(&mut types, stage);
-                        }
-                        types.extend(capture_tys.iter().copied());
-                        types.push(*elem_in);
-                        types.push(*elem_out);
                     }
                     _ => {}
                 },
@@ -4722,14 +4629,6 @@ fn remap_function_embedded_types(
             remap_ty(ty, remap);
         }
     };
-    let remap_stage = |stage: &mut ParMapStage| {
-        for ty in &mut stage.capture_tys {
-            remap_ty(ty, remap);
-        }
-        remap_ty(&mut stage.elem_in, remap);
-        remap_ty(&mut stage.elem_out, remap);
-    };
-
     for block in &mut f.blocks {
         for stmt in &mut block.stmts {
             match stmt {
@@ -4799,31 +4698,11 @@ fn remap_function_embedded_types(
                     | Rvalue::BufferPut { scalar, .. }
                     | Rvalue::ArrayBuilderPush { scalar, .. } => remap_ty(scalar, remap),
                     Rvalue::ArrayBuilderNew { elem, .. } | Rvalue::ArrayBuilderRead { elem, .. } => remap_ty(elem, remap),
-                    Rvalue::ParMapParallel {
-                        src,
-                        stages,
-                        capture_tys,
-                        elem_in,
-                        elem_out,
-                        ..
-                    }
-                    | Rvalue::ParMapReduce {
-                        src,
-                        stages,
-                        capture_tys,
-                        elem_in,
-                        elem_out,
-                        ..
-                    } => {
-                        if let ParallelSource::VirtualChunks { elem, .. } = src.as_mut() {
+                    Rvalue::ParMap { capture_tys, output, .. } => {
+                        remap_vec(capture_tys);
+                        if let ParMapOutput::All(elem) | ParMapOutput::Kept(elem) = output {
                             remap_ty(elem, remap);
                         }
-                        for stage in stages {
-                            remap_stage(stage);
-                        }
-                        remap_vec(capture_tys);
-                        remap_ty(elem_in, remap);
-                        remap_ty(elem_out, remap);
                     }
                     _ => {}
                 },
@@ -5461,6 +5340,9 @@ struct Builder {
 /// `Builder::dbg`. `lower_expr` is deeply recursive, so growing `Builder` itself by even a few words
 /// multiplies across the accepted expression-depth limit and can overflow the test thread stack.
 struct BuilderCtx {
+    /// The function being lowered, and the kernels of its `par_map`s so far.
+    name: String,
+    kernels: Vec<Function>,
     put_cursor: Option<counted_buffer::Cursor>,
     regex_owners: align_hash::HashSet<Slot>,
     /// Values this function has proved non-negative at their definition: every `Rvalue::SliceLen`
@@ -5605,7 +5487,6 @@ enum ChunksConsumer {
     Pipeline,
     WrappingSum,
     Parallel,
-    ParallelVirtual,
     StoredOrBoundary,
 }
 
@@ -5649,11 +5530,7 @@ fn chunks_plan(consumer: ChunksConsumer) -> ChunksPlan {
             PlanStrategy::VirtualRangeViews,
             PlanReason::PipelineConsumer,
         )),
-        ChunksConsumer::Parallel => ChunksPlan::MaterializedHeaders(decision(
-            PlanStrategy::MaterializedHeaders,
-            PlanReason::ParallelConsumer,
-        )),
-        ChunksConsumer::ParallelVirtual => ChunksPlan::VirtualRangeViews(decision(
+        ChunksConsumer::Parallel => ChunksPlan::VirtualRangeViews(decision(
             PlanStrategy::VirtualRangeViews,
             PlanReason::ParallelConsumer,
         )),
@@ -6150,6 +6027,7 @@ fn lower_lifted_region_summary(
 #[allow(clippy::too_many_arguments)]
 fn lower_fn(
     f: &hir::Fn,
+    name: &ProgramCall,
     tuples: &[hir::TupleDef],
     structs: &[hir::StructDef],
     enums: &[hir::EnumDef],
@@ -6168,7 +6046,7 @@ fn lower_fn(
     sqlite_callback_targets: &Rc<align_hash::HashMap<String, SqliteCallbackDescriptor>>,
     lines: Option<&Rc<SourceLines>>,
     plan_resolver: Option<&Rc<PlanSourceResolver>>,
-) -> (Function, Vec<PendingPlanRecord>, bool) {
+) -> (Function, Vec<Function>, Vec<PendingPlanRecord>, bool) {
     let mut slots: Vec<Ty> = f.locals.iter().map(|l| l.ty).collect();
     let mut slot_align: Vec<Option<u32>> = f.locals.iter().map(|l| l.align).collect();
     let mut drop_flags = vec![None; slots.len()];
@@ -6217,6 +6095,8 @@ fn lower_fn(
         alias_scope: 0,
         loops: Vec::new(),
         ctx: Box::new(BuilderCtx {
+            name: name.to_string(),
+            kernels: Vec::new(),
             put_cursor: None,
             regex_owners: regex_loop::owners(f),
             non_negative_lengths: align_hash::HashSet::default(),
@@ -6312,41 +6192,6 @@ fn lower_fn(
         b.terminate_return(tail, cleanup, f.ret);
     }
 
-    // Synthetic owners are discovered while recursively lowering expressions, but every cleanup
-    // edge — including one in a sibling branch that never evaluated the producer — may inspect
-    // their flags. Prepend zero-storage + clear-flag initialisation to entry once the complete set
-    // is known. Located builds keep the statement/source arrays parallel with synthetic `(0, 0)`
-    // locations; ordinary builds leave `stmt_lines` empty as usual.
-    if !b.ctx.synthetic_drop_slots.is_empty() {
-        let mut init = Vec::with_capacity(b.ctx.synthetic_drop_slots.len() * 2);
-        for &owner in &b.ctx.synthetic_drop_slots {
-            let flag = b.drop_flags[owner as usize].expect("synthetic owner has a drop flag");
-            init.push(Stmt::DropFlagInit(owner));
-            init.push(Stmt::Store(flag, Operand::Const(Const::Bool(false))));
-        }
-        let entry_block = &mut b.blocks[entry as usize];
-        let init_len = init.len();
-        init.append(&mut entry_block.stmts);
-        entry_block.stmts = init;
-        if !entry_block.stmt_lines.is_empty() {
-            let mut lines = vec![(0, 0); init_len];
-            lines.append(&mut entry_block.stmt_lines);
-            entry_block.stmt_lines = lines;
-        }
-    }
-
-    let blocks = b
-        .blocks
-        .into_iter()
-        .enumerate()
-        .map(|(id, bb)| Block {
-            id: id as BlockId,
-            stmts: bb.stmts,
-            stmt_lines: bb.stmt_lines,
-            term: bb.term.unwrap_or(Term::Unreachable),
-        })
-        .collect();
-
     let (return_borrow, return_region) = match f.origin {
         hir::FnOrigin::Lifted { capture_count } => {
             let explicit = usize::try_from(capture_count)
@@ -6366,28 +6211,146 @@ fn lower_fn(
         || (Vec::new(), false),
         |plans| (plans.records, plans.malformed),
     );
+    let kernels = std::mem::take(&mut b.ctx.kernels);
     let function = Function {
-        name: ProgramCall::from_validated(&f.name),
-        params,
-        param_modes: f.param_modes.clone(),
         borrow_mut_cleanup_slots,
-        ret: f.ret,
         return_borrow,
         return_region,
         return_cleanup: f.return_cleanup,
-        slots: b.slots,
-        slot_align: b.slot_align,
-        value_tys: b.value_tys,
-        blocks,
-        entry,
-        exceptional_edges: b.exceptional_edges,
-        unrolled: b.unrolled,
-        cold: false,
-        // Set by `lower_program_impl` after this returns (needs the whole-program vs per-unit mode).
-        exportable: false,
-        available_externally: false,
+        ..b.into_function(name.clone(), params, f.param_modes.clone())
     };
-    (function, plans, plan_malformed)
+    (function, kernels, plans, plan_malformed)
+}
+
+impl Builder {
+    /// A function beside this one, which knows what this one knows about the unit. Its parameters stand in its first slots.
+    fn beside(&self, params: &[Ty], ret: Ty) -> Builder {
+        let ctx = &self.ctx;
+        let mut b = Builder {
+            slots: params.to_vec(),
+            slot_align: vec![None; params.len()],
+            value_tys: Vec::new(),
+            value_drop_flags: Vec::new(),
+            blocks: Vec::new(),
+            exceptional_edges: Vec::new(),
+            unrolled: Vec::new(),
+            cur: 0,
+            ret,
+            arenas: Vec::new(),
+            task_groups: Vec::new(),
+            drop_locals: Vec::new(),
+            drop_flags: vec![None; params.len()],
+            drop_individual_locals: Vec::new(),
+            drop_individual_exprs: align_hash::HashMap::default(),
+            borrowed_bindings: align_hash::HashMap::default(),
+            tuples: self.tuples.clone(),
+            structs: self.structs.clone(),
+            enums: self.enums.clone(),
+            tagged_types: self.tagged_types.clone(),
+            alias_scope: 0,
+            loops: Vec::new(),
+            ctx: Box::new(BuilderCtx {
+                name: String::new(),
+                kernels: Vec::new(),
+                put_cursor: None,
+                regex_owners: align_hash::HashSet::default(),
+                non_negative_lengths: align_hash::HashSet::default(),
+                reachable_blocks: Vec::new(),
+                value_temp_drop_flags: Vec::new(),
+                synthetic_drop_slots: Vec::new(),
+                value_borrow_owners: Vec::new(),
+                slot_borrow_owners: align_hash::HashMap::default(),
+                slot_pending_moves: Default::default(),
+                value_pending_moves: Default::default(),
+                dbg: ctx.dbg.as_ref().map(|dbg| Box::new(LineCtx { lines: Rc::clone(&dbg.lines), cur_span: dbg.cur_span })),
+                plans: None,
+                fn_types: Rc::clone(&ctx.fn_types),
+                slice_sums: Rc::clone(&ctx.slice_sums),
+                identity_keys: Rc::clone(&ctx.identity_keys),
+                direct_orders: Rc::clone(&ctx.direct_orders),
+                total_integer_callables: Rc::clone(&ctx.total_integer_callables),
+                unobserved_callables: Rc::clone(&ctx.unobserved_callables),
+                computed_forms: Rc::clone(&ctx.computed_forms),
+                computes: false,
+                sort_sources: align_hash::HashSet::default(),
+                named_return_cleanup: Rc::clone(&ctx.named_return_cleanup),
+                named_param_modes: Rc::clone(&ctx.named_param_modes),
+                sqlite_callback_targets: Rc::clone(&ctx.sqlite_callback_targets),
+                return_cleanup: hir::ReturnCleanupAbi::None,
+                eager_expr_results: align_hash::HashMap::default(),
+                eager_expr_active: false,
+                element_field_places: align_hash::HashMap::default(),
+                next_borrow_reservation: 0,
+            }),
+        };
+        let entry = b.new_block();
+        b.cur = entry;
+        b.ctx.reachable_blocks[entry as usize] = true;
+        for slot in 0..params.len() as Slot {
+            b.push(Stmt::Store(slot, Operand::Arg(slot)));
+        }
+        b
+    }
+
+    /// What has been lowered. Its first block is the entry.
+    fn into_function(mut self, name: ProgramCall, params: Vec<Slot>, param_modes: Vec<align_ast::ParamMode>) -> Function {
+        let entry: BlockId = 0;
+        // Synthetic owners are discovered while recursively lowering expressions, but every cleanup
+        // edge — including one in a sibling branch that never evaluated the producer — may inspect
+        // their flags. Prepend zero-storage + clear-flag initialisation to entry once the complete set
+        // is known. Located builds keep the statement/source arrays parallel with synthetic `(0, 0)`
+        // locations; ordinary builds leave `stmt_lines` empty as usual.
+        if !self.ctx.synthetic_drop_slots.is_empty() {
+            let mut init = Vec::with_capacity(self.ctx.synthetic_drop_slots.len() * 2);
+            for &owner in &self.ctx.synthetic_drop_slots {
+                let flag = self.drop_flags[owner as usize].expect("synthetic owner has a drop flag");
+                init.push(Stmt::DropFlagInit(owner));
+                init.push(Stmt::Store(flag, Operand::Const(Const::Bool(false))));
+            }
+            let entry_block = &mut self.blocks[entry as usize];
+            let init_len = init.len();
+            init.append(&mut entry_block.stmts);
+            entry_block.stmts = init;
+            if !entry_block.stmt_lines.is_empty() {
+                let mut lines = vec![(0, 0); init_len];
+                lines.append(&mut entry_block.stmt_lines);
+                entry_block.stmt_lines = lines;
+            }
+        }
+
+        let blocks = self
+            .blocks
+            .into_iter()
+            .enumerate()
+            .map(|(id, bb)| Block {
+                id: id as BlockId,
+                stmts: bb.stmts,
+                stmt_lines: bb.stmt_lines,
+                term: bb.term.unwrap_or(Term::Unreachable),
+            })
+            .collect();
+        Function {
+            name,
+            borrow_mut_cleanup_slots: vec![None; params.len()],
+            params,
+            param_modes,
+            ret: self.ret,
+            return_borrow: hir::ReturnBorrowSummary::None,
+            return_region: hir::ReturnRegionSummary::None,
+            return_cleanup: hir::ReturnCleanupAbi::None,
+            slots: self.slots,
+            slot_align: self.slot_align,
+            value_tys: self.value_tys,
+            blocks,
+            entry,
+            exceptional_edges: self.exceptional_edges,
+            unrolled: self.unrolled,
+            cold: false,
+            // Set by `lower_program_impl` after this returns (needs the whole-program vs per-unit mode).
+            exportable: false,
+            available_externally: false,
+        }
+    }
 }
 
 /// The type of the leaf field reached by a logical field `path` (length ≥ 1) through a chain of
@@ -6876,92 +6839,6 @@ fn lower_chunks_pipeline_source(
         )
     } else {
         lower_borrowed_owned(b, source)
-    }
-}
-
-/// Lower the physical source of a selected range-kernel operation. The one admitted virtual form
-/// consumes a direct chunks expression without constructing its owned header array; every other
-/// form retains the existing materialized source and cleanup decision.
-fn lower_parallel_source(
-    b: &mut Builder,
-    source: &hir::Expr,
-    elem_in: Ty,
-    allow_virtual_chunks: bool,
-) -> Option<(Box<ParallelSource>, bool)> {
-    if let hir::ExprKind::ArrayChunks {
-        source: base,
-        n,
-        elem,
-    } = &source.kind
-    {
-        let consumer = if allow_virtual_chunks {
-            ChunksConsumer::ParallelVirtual
-        } else {
-            ChunksConsumer::Parallel
-        };
-        match chunks_plan(consumer) {
-            ChunksPlan::VirtualRangeViews(decision) => {
-                let base = lower_chunks_source(b, base, *elem);
-                if !lowering_continues(b) {
-                    return None;
-                }
-                let width = lower_expr(b, n);
-                if !lowering_continues(b) {
-                    return None;
-                }
-                b.record_plan(source, decision);
-                return Some((
-                    Box::new(ParallelSource::VirtualChunks {
-                        base,
-                        width,
-                        elem: *elem,
-                    }),
-                    true,
-                ));
-            }
-            plan @ ChunksPlan::MaterializedHeaders(_) => {
-                let release_after =
-                    pipeline_source_needs_drop(b, source, b.arenas.is_empty());
-                let materialized = lower_borrowed_owned_with_chunks_plan(
-                    b,
-                    source,
-                    Some((base, n, *elem, plan)),
-                );
-                return lowering_continues(b).then_some((
-                    Box::new(ParallelSource::Materialized(materialized)),
-                    release_after,
-                ));
-            }
-            ChunksPlan::VirtualCount(_) | ChunksPlan::VirtualIndex(_) => return None,
-        }
-    }
-
-    let release_after = pipeline_source_needs_drop(b, source, b.arenas.is_empty());
-    let source = match source.ty {
-        Ty::Slice(_)
-        | Ty::DynArray(_)
-        | Ty::DynSliceArray(_)
-        | Ty::DynStructArray(_, align_sema::Layout::Aos) => {
-            lower_chunks_pipeline_source(b, source, ChunksConsumer::Parallel)
-        }
-        _ => {
-            let (slot, path, n) = array_source_slot(b, source);
-            if !lowering_continues(b) {
-                return None;
-            }
-            let value = b.fresh_value(Ty::Slice(scalar_of(elem_in)));
-            b.push(Stmt::Let(value, fixed_slice_rvalue(slot, path, n)));
-            Operand::Value(value)
-        }
-    };
-    lowering_continues(b)
-        .then_some((Box::new(ParallelSource::Materialized(source)), release_after))
-}
-
-fn parallel_source_borrowed_operand(source: &ParallelSource) -> &Operand {
-    match source {
-        ParallelSource::Materialized(source) => source,
-        ParallelSource::VirtualChunks { base, .. } => base,
     }
 }
 
@@ -11116,9 +10993,7 @@ fn lower_expr_recursive(b: &mut Builder, e: &hir::Expr) -> Operand {
                 if stages.is_empty() && let Some(sum) = weighted_scan::lower(b, source, e.ty) {
                     break 'lower_expr sum;
                 }
-                // An explicitly parallel, directly-consumed integer map can fold its result in the
-                // range kernel. This removes the full transformed array and the serial reread while
-                // preserving the existing `par_map` Pure boundary and wrapping integer semantics.
+                // The kernel of a `par_map` whose results are only added up adds them itself.
                 if stages.is_empty()
                     && let hir::ExprKind::ArrayParMap {
                         source: map_source,
@@ -11126,10 +11001,10 @@ fn lower_expr_recursive(b: &mut Builder, e: &hir::Expr) -> Operand {
                         elem: Ty::Int(_),
                         ..
                     } = &source.kind
-                    && let (form, elem_in) = par_map_form_decision(b, map_source.ty, map_stages)
+                    && let form = par_map_form_decision(b, map_source.ty, map_stages)
                     && form.strategy == PlanStrategy::RangeMaterialize
                 {
-                    return lower_range_par_map(b, source, elem_in, PlanDecision {
+                    return par_kernel::lower(b, source, PlanDecision {
                         kind: PlanKind::ParMap,
                         state: PlanState::RuntimeSelected,
                         strategy: PlanStrategy::RangeReduce,
@@ -11461,14 +11336,11 @@ fn lower_expr_recursive(b: &mut Builder, e: &hir::Expr) -> Operand {
                 captures,
                 elem,
             } => {
-                // With a direct scalar/AoS source, a chunk source, or a length-preserving scalar/AoS
-                // map/filter/projection chain, including a recognised invariant string filter, run in
-                // parallel via one range kernel. Copy captures are lowered once into the call-scoped
-                // context record; callable, field, and string filters keep the survivors in order.
-                // SoA and unsupported aggregate layouts retain the sequential collect loop.
-                let (form, elem_in) = par_map_form_decision(b, source.ty, stages);
+                // One kernel does the stages and the terminal for a part of the elements. What it
+                // cannot read in parts, such as SoA, retains the sequential collect loop.
+                let form = par_map_form_decision(b, source.ty, stages);
                 if form.strategy == PlanStrategy::RangeMaterialize {
-                    return lower_range_par_map(b, e, elem_in, form);
+                    return par_kernel::lower(b, e, form);
                 }
                 // Keep original HIR identities: the eager-expression cache outlives this
                 // terminal while sibling branches lower. Temporary cloned captures could reuse
@@ -11478,7 +11350,7 @@ fn lower_expr_recursive(b: &mut Builder, e: &hir::Expr) -> Operand {
                     source,
                     stages,
                     *elem,
-                    CollectKind::Map { func, captures },
+                    CollectKind::Map { func, captures, out: None },
                     CollectPlanInputs {
                         terminal: e,
                         terminal_captures: &[],
@@ -15355,12 +15227,17 @@ fn setup_source(
             // freed here. Materializing terminals instead arena-allocate inside an arena, so the loop
             // frees those only outside one.
             let temp_free = needs_drop.then(|| sv.clone());
+            // Records are read when a stage needs them, and then only what it needs.
+            let struct_view = match source.ty {
+                Ty::Slice(Scalar::Struct(id)) => Some((id, Layout::Aos)),
+                _ => None,
+            };
             Some(SrcSetup {
                 slot: 0,
                 slice_val: Some(sv),
                 bound: Operand::Value(len),
                 scalar_slot: false,
-                struct_view: None,
+                struct_view,
                 temp_free,
                 zip: None,
                 virtual_chunks: None,
@@ -15568,6 +15445,14 @@ fn lower_field_access(
     v
 }
 
+/// The record of a source whose elements are loaded when a stage or the terminal needs them.
+fn late_record(source: Ty) -> u32 {
+    let (Ty::StructArray(id, _) | Ty::DynStructArray(id, _) | Ty::Slice(Scalar::Struct(id)) | Ty::Soa(id)) = source else {
+        unreachable!("only the elements of an array of records are loaded late")
+    };
+    id
+}
+
 /// Load a **whole** struct element `src[index]` for a consumer that needs it by value (the
 /// whole-element companion of [`lower_field_access`]). A fixed stack `array<Struct>`
 /// (`struct_view == None`) loads the aggregate straight from its slot ([`Rvalue::Index`]); an owned
@@ -15724,45 +15609,19 @@ fn lower_where_str_contains_pred(b: &mut Builder, nl: &NeedleLower, elem: Operan
     }
 }
 
-fn par_map_form_decision(
-    b: &Builder,
-    source: Ty,
-    stages: &[hir::Stage],
-) -> (PlanDecision, Ty) {
-    let elem_in = match source {
-        Ty::Slice(s) | Ty::DynArray(s) | Ty::Array(s, _) => align_sema::scalar_to_ty(s),
-        Ty::DynSliceArray(p) => Ty::Slice(align_sema::prim_to_scalar(p)),
-        Ty::StructArray(id, _) | Ty::DynStructArray(id, align_sema::Layout::Aos) => {
-            Ty::Struct(id)
-        }
-        _ => {
-            return (
-                PlanDecision {
-                    kind: PlanKind::ParMap,
-                    state: PlanState::Rejected,
-                    strategy: PlanStrategy::SequentialCollect,
-                    reason: PlanReason::UnsupportedSourceRepresentation,
-                },
-                // Sequential fallback never consumes this value. Returning a concrete sentinel
-                // keeps the selected RangeMaterialize state structurally inseparable from a real
-                // input element without a user-input-reachable unwrap.
-                Ty::Unit,
-            );
-        }
+fn par_map_form_decision(b: &Builder, source: Ty, stages: &[hir::Stage]) -> PlanDecision {
+    let rejected = |reason| PlanDecision {
+        kind: PlanKind::ParMap,
+        state: PlanState::Rejected,
+        strategy: PlanStrategy::SequentialCollect,
+        reason,
     };
-    let decision = if !align_sema::par_map_parallelizable(
-        source,
-        stages,
-        &b.structs, &b.tuples,
-        &b.enums,
-        &b.tagged_types,
-    ) {
-        PlanDecision {
-            kind: PlanKind::ParMap,
-            state: PlanState::Rejected,
-            strategy: PlanStrategy::SequentialCollect,
-            reason: PlanReason::UnsupportedStageOrValueShape,
-        }
+    if !matches!(source, Ty::Slice(_) | Ty::DynArray(_) | Ty::Array(..) | Ty::DynSliceArray(_) | Ty::StructArray(..)
+        | Ty::DynStructArray(_, align_sema::Layout::Aos))
+    {
+        rejected(PlanReason::UnsupportedSourceRepresentation)
+    } else if !align_sema::par_map_parallelizable(source, stages, &b.structs, &b.tuples, &b.enums, &b.tagged_types) {
+        rejected(PlanReason::UnsupportedStageOrValueShape)
     } else {
         PlanDecision {
             kind: PlanKind::ParMap,
@@ -15770,8 +15629,7 @@ fn par_map_form_decision(
             strategy: PlanStrategy::RangeMaterialize,
             reason: PlanReason::SupportedRangeKernel,
         }
-    };
-    (decision, elem_in)
+    }
 }
 
 struct TotalIntegerCallable {
@@ -15820,112 +15678,6 @@ fn total_integer_callable(f: &hir::Fn) -> Option<TotalIntegerCallable> {
         cost,
         adds_pair: weighted_scan::addition_type(f, result),
     })
-}
-
-/// The source owner and capture evaluation order are identical for a materialized map and a
-/// directly consumed sum. Keep the source alive through the synchronous range operation.
-fn lower_range_par_map(
-    b: &mut Builder,
-    e: &hir::Expr,
-    elem_in: Ty,
-    form: PlanDecision,
-) -> Operand {
-    let hir::ExprKind::ArrayParMap { source, stages, func, captures, elem } = &e.kind else {
-        b.terminate(Term::Unreachable);
-        return terminated_operand();
-    };
-    let Some((src, release_src)) =
-        lower_parallel_source(b, source, elem_in, stages.is_empty())
-    else {
-        return Operand::Const(Const::Unit);
-    };
-    let straight = computed::is_straight(&b.ctx.unobserved_callables, stages, Some(func), false);
-    let mut stage_records = Vec::with_capacity(stages.len());
-    let mut stage_elem_in = elem_in;
-    for stage in stages {
-        let (kind, func, captures) = match &stage.kind {
-            hir::StageKind::Map { func, captures } => (
-                ParMapStageKind::Map,
-                Some(computed::callable(b, func, straight)),
-                captures.as_slice(),
-            ),
-            hir::StageKind::Where { func, captures } => (
-                ParMapStageKind::Filter,
-                Some(computed::callable(b, func, straight)),
-                captures.as_slice(),
-            ),
-            hir::StageKind::Project { field } => {
-                (ParMapStageKind::Project { field: *field }, None, &[][..])
-            }
-            hir::StageKind::WhereField { field } => (
-                ParMapStageKind::FilterField { field: *field },
-                None,
-                &[][..],
-            ),
-            hir::StageKind::WhereStrContains { needle } => (
-                ParMapStageKind::FilterStrContains,
-                None,
-                std::slice::from_ref(needle),
-            ),
-        };
-        let capture_tys: Vec<Ty> = captures.iter().map(|c| c.ty).collect();
-        let mut capture_ops = Vec::with_capacity(captures.len());
-        for capture in captures {
-            capture_ops.push(lower_expr(b, capture));
-            if !lowering_continues(b) {
-                return Operand::Const(Const::Unit);
-            }
-        }
-        stage_records.push(ParMapStage {
-            kind,
-            func,
-            captures: capture_ops,
-            capture_tys,
-            elem_in: stage_elem_in,
-            elem_out: stage.out_ty,
-        });
-        stage_elem_in = stage.out_ty;
-    }
-    let capture_tys: Vec<Ty> = captures.iter().map(|c| c.ty).collect();
-    let mut capture_ops = Vec::with_capacity(captures.len());
-    for capture in captures {
-        capture_ops.push(lower_expr(b, capture));
-        if !lowering_continues(b) {
-            return Operand::Const(Const::Unit);
-        }
-    }
-    let reduce = form.strategy == PlanStrategy::RangeReduce;
-    b.record_plan(e, form);
-    let v = b.fresh_value(if reduce { *elem } else { e.ty });
-    let func = computed::callable(b, func, straight);
-    let value = if reduce {
-        Rvalue::ParMapReduce {
-            src: src.clone(),
-            func,
-            stages: stage_records,
-            captures: capture_ops,
-            capture_tys,
-            elem_in,
-            elem_out: *elem,
-            work_weight: PAR_MAP_UNKNOWN_WORK,
-        }
-    } else {
-        Rvalue::ParMapParallel {
-            src: src.clone(),
-            func,
-            stages: stage_records,
-            captures: capture_ops,
-            capture_tys,
-            elem_in,
-            elem_out: *elem,
-            work_weight: PAR_MAP_UNKNOWN_WORK,
-        }
-    };
-    b.push(Stmt::Let(v, value));
-    if release_src {
-        drop_borrow_owners(b, parallel_source_borrowed_operand(&src));
-    }
-    Operand::Value(v)
 }
 
 /// Leave the loop of `any` at the first `true`, that of `all` at the first `false`.
@@ -16832,11 +16584,13 @@ fn lower_json_scan_reduce(
 enum CollectKind<'a> {
     /// `to_array`: append the element itself.
     Collect,
-    /// Sequential `par_map`: apply the terminal callback after the original stages.
+    /// `par_map`: apply the terminal callback after the original stages.
     /// Borrow its original captures just like scan; never synthesize short-lived HIR stages.
+    /// A kernel writes from `out` on, where there is room, and yields the count.
     Map {
         func: &'a str,
         captures: &'a [hir::Expr],
+        out: Option<Operand>,
     },
     /// `scan(init, f)`: thread an accumulator (`acc = f(acc, element)`, seeded with `init`) and
     /// append the running accumulator. `captures` are a lifted lambda's captured values, passed
@@ -16915,6 +16669,7 @@ fn lower_array_collect(
     let straight = appends
         || !matches!(kind, CollectKind::Scan { .. })
             && computed::is_straight(&b.ctx.unobserved_callables, stages, last, false);
+    let given = if let CollectKind::Map { out, .. } = &kind { out.clone() } else { None };
     let kind = match kind {
         CollectKind::Collect => PreparedCollectKind::Collect,
         CollectKind::AdditiveScanSum { init } => {
@@ -16924,7 +16679,7 @@ fn lower_array_collect(
             }
             PreparedCollectKind::AdditiveScanSum(weighted_scan::ScanSum::new(b, elem, bound.clone(), init))
         }
-        CollectKind::Map { func, captures } => {
+        CollectKind::Map { func, captures, .. } => {
             let mut lowered = Vec::with_capacity(captures.len());
             for capture in captures {
                 lowered.push(lower_expr(b, capture));
@@ -17004,7 +16759,9 @@ fn lower_array_collect(
     // Output buffer: `bound` (upper-bound = source length) elements. map/where never grow
     // the count, so the buffer never needs to be resized.
     let out_ptr = b.fresh_value(Ty::Box(scalar_of(elem)));
-    let alloc = if donate {
+    let alloc = if let Some(given) = given.clone() {
+        Rvalue::Use(given)
+    } else if donate {
         // Reuse the donated source buffer's base pointer as the output storage. Reads
         // (`SliceIndex(sv, i)`) and writes (`PtrStore(out_ptr, out_idx, ...)`) share this memory;
         // both stay plain (non-`noalias`) so the vectorizer keeps its in-place read-before-write
@@ -17142,12 +16899,7 @@ fn lower_array_collect(
                 let arg = match cur.take() {
                     Some(a) => a,
                     None => {
-                        let sid = match source.ty {
-                            Ty::StructArray(id, _) | Ty::DynStructArray(id, _) => id,
-                            _ => unreachable!(
-                                "map with no loaded element must be over a struct array"
-                            ),
-                        };
+                        let sid = late_record(source.ty);
                         Operand::Value(lower_struct_elem(
                             b,
                             struct_view,
@@ -17173,12 +16925,7 @@ fn lower_array_collect(
                 let arg = match &cur {
                     Some(a) => a.clone(),
                     None => {
-                        let sid = match source.ty {
-                            Ty::StructArray(id, _) | Ty::DynStructArray(id, _) => id,
-                            _ => unreachable!(
-                                "where with no loaded element must be over a struct array"
-                            ),
-                        };
+                        let sid = late_record(source.ty);
                         Operand::Value(lower_struct_elem(
                             b,
                             struct_view,
@@ -17231,10 +16978,7 @@ fn lower_array_collect(
     let cur = match cur {
         Some(cur) => cur,
         None => {
-            let sid = match source.ty {
-                Ty::StructArray(id, _) | Ty::DynStructArray(id, _) | Ty::Soa(id) => id,
-                _ => unreachable!("a collect without a loaded element must be over a struct array"),
-            };
+            let sid = late_record(source.ty);
             Operand::Value(lower_struct_elem(
                 b,
                 struct_view,
@@ -17298,6 +17042,9 @@ fn lower_array_collect(
     b.cur = exit;
     let len = b.fresh_value(i64_ty());
     b.push(Stmt::Let(len, Rvalue::Load(acc)));
+    if given.is_some() {
+        return (Operand::Value(len), lowered_terminal_captures);
+    }
     let arr = b.fresh_value(collected_array_type(elem));
     b.push(Stmt::Let(
         arr,
@@ -17512,12 +17259,7 @@ fn lower_array_map_into(
                 let arg = match cur.take() {
                     Some(a) => a,
                     None => {
-                        let sid = match source.ty {
-                            Ty::StructArray(id, _) | Ty::DynStructArray(id, _) => id,
-                            _ => unreachable!(
-                                "map with no loaded element must be over a struct array"
-                            ),
-                        };
+                        let sid = late_record(source.ty);
                         Operand::Value(lower_struct_elem(
                             b,
                             struct_view,
@@ -18624,12 +18366,7 @@ fn lower_array_partition(
                 let arg = match cur.take() {
                     Some(a) => a,
                     None => {
-                        let sid = match source.ty {
-                            Ty::StructArray(id, _) | Ty::DynStructArray(id, _) => id,
-                            _ => unreachable!(
-                                "map with no loaded element must be over a struct array"
-                            ),
-                        };
+                        let sid = late_record(source.ty);
                         Operand::Value(lower_struct_elem(
                             b,
                             struct_view,
@@ -18652,12 +18389,7 @@ fn lower_array_partition(
                 let arg = match &cur {
                     Some(a) => a.clone(),
                     None => {
-                        let sid = match source.ty {
-                            Ty::StructArray(id, _) | Ty::DynStructArray(id, _) => id,
-                            _ => unreachable!(
-                                "where with no loaded element must be over a struct array"
-                            ),
-                        };
+                        let sid = late_record(source.ty);
                         Operand::Value(lower_struct_elem(
                             b,
                             struct_view,
@@ -25668,35 +25400,6 @@ mod tests {
     }
 
     #[test]
-    fn chunk_sum_proof_requires_the_complete_wrapping_loop() {
-        for ty in ["i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64"] {
-            let program = lower(&format!("fn total(xs:slice<{ty}>) -> {ty} = xs.sum()\n"));
-            let f = &program.fns[0];
-            assert!(is_wrapping_slice_sum(f), "{ty}: {f:?}");
-            let reject = |change: fn(&mut Function)| {
-                let mut bad = f.clone();
-                change(&mut bad);
-                assert!(!is_wrapping_slice_sum(&bad), "{bad:?}");
-            };
-            reject(|f| f.entry = 1);
-            reject(|f| f.available_externally = true);
-            reject(|f| f.blocks[1].id = 3);
-            reject(|f| f.blocks[0].stmts[3] = Stmt::Store(1, Operand::Const(Const::Int(1, f.ret))));
-            reject(|f| f.blocks[1].term = Term::Branch(Operand::Value(3), 4, 2));
-            reject(|f| f.blocks[2].stmts[0] = Stmt::Let(4, Rvalue::Load(1)));
-            reject(|f| f.blocks[2].stmts[3] = Stmt::Let(7, Rvalue::Bin(
-                BinOp::Sub, Operand::Value(6), Operand::Value(5),
-            )));
-            reject(|f| f.blocks[3].stmts[1] = Stmt::Let(9, Rvalue::Bin(
-                BinOp::Add, Operand::Value(8), Operand::Const(Const::Int(2, i64_ty())),
-            )));
-            reject(|f| f.blocks[4].stmts.push(Stmt::Store(1, Operand::Value(10))));
-            reject(|f| f.blocks[4].term = Term::Return(Some(Operand::Value(1))));
-            reject(|f| f.value_tys[6] = Ty::Bool);
-        }
-    }
-
-    #[test]
     fn malformed_checked_hir_string_matches_fail_closed() {
         let mut diagnostics = Diagnostics::new();
         let tokens = tokenize(
@@ -26614,11 +26317,6 @@ mod tests {
             ),
             (
                 ChunksConsumer::Parallel,
-                PlanStrategy::MaterializedHeaders,
-                PlanReason::ParallelConsumer,
-            ),
-            (
-                ChunksConsumer::ParallelVirtual,
                 PlanStrategy::VirtualRangeViews,
                 PlanReason::ParallelConsumer,
             ),
@@ -27016,12 +26714,14 @@ mod tests {
                 "{source}"
             );
             assert_eq!(
-                any_rvalue(&program, |rvalue| matches!(rvalue, Rvalue::ParMapReduce { .. })),
+                any_rvalue(&program, |rvalue| matches!(rvalue, Rvalue::ParMap { output: ParMapOutput::Sum, .. })),
                 strategy == PlanStrategy::RangeReduce,
                 "the published par-map strategy must select the same MIR form: {source}"
             );
             assert_eq!(
-                any_rvalue(&program, |rvalue| matches!(rvalue, Rvalue::ParMapParallel { .. })),
+                any_rvalue(&program, |rvalue| {
+                    matches!(rvalue, Rvalue::ParMap { output: ParMapOutput::All(_) | ParMapOutput::Kept(_), .. })
+                }),
                 strategy == PlanStrategy::RangeMaterialize,
                 "the published par-map strategy must select the same MIR form: {source}"
             );
@@ -27164,7 +26864,7 @@ mod tests {
                 assert!(stopped.plan_records.is_empty());
                 assert!(!any_rvalue(&stopped, |rvalue| matches!(rvalue,
                     Rvalue::HeapAllocBuf { .. } | Rvalue::ArenaAlloc { .. }
-                        | Rvalue::ParMapParallel { .. } | Rvalue::ParMapReduce { .. }
+                        | Rvalue::ParMap { .. }
                 )));
             }
         }
@@ -27228,7 +26928,7 @@ mod tests {
             assert!(
                 !any_rvalue(&program, |rvalue| matches!(
                     rvalue,
-                    Rvalue::ParMapParallel { .. } | Rvalue::ParMapReduce { .. }
+                    Rvalue::ParMap { .. }
                 )),
                 "{name} must not publish a parallel call after capture termination"
             );
@@ -27292,7 +26992,7 @@ mod tests {
             assert!(
                 !any_rvalue(&program, |rvalue| matches!(
                     rvalue,
-                    Rvalue::ParMapParallel { .. } | Rvalue::ParMapReduce { .. }
+                    Rvalue::ParMap { .. }
                 )),
                 "{name} must not publish a parallel call after width termination"
             );
@@ -28392,6 +28092,8 @@ fn main() -> i32 {
             alias_scope: 0,
             loops: Vec::new(),
             ctx: Box::new(BuilderCtx {
+                name: String::new(),
+                kernels: Vec::new(),
                 put_cursor: None,
                 regex_owners: Default::default(),
                 non_negative_lengths: align_hash::HashSet::default(),

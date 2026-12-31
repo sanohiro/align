@@ -476,13 +476,10 @@ fn plan_strategy(strategy: PlanStrategy) -> &'static str {
 
 fn plan_explanation(strategy: PlanStrategy, reason: PlanReason) -> &'static str {
     match (strategy, reason) {
-        (PlanStrategy::VirtualRangeViews, PlanReason::ParallelConsumer) => {
-            "the direct explicit-parallel consumer derives borrowed chunk views in its range kernel"
-        }
         (_, PlanReason::DirectLen) => "the direct `len` consumer needs only the chunk count",
         (_, PlanReason::DirectIndex) => "the direct index consumer needs only one borrowed subview",
         (_, PlanReason::ParallelConsumer) => {
-            "the current explicit-parallel consumer reads an owned header array"
+            "the direct explicit-parallel consumer derives borrowed chunk views in its range kernel"
         }
         (_, PlanReason::PipelineConsumer) => {
             "the direct synchronous pipeline consumes the input without allocating chunk headers"
@@ -967,7 +964,6 @@ mod tests {
             (PlanKind::Chunks, PlanState::Selected, PlanStrategy::VirtualCount, PlanReason::DirectLen, "chunks", "selected", "virtual-count", "the direct `len` consumer needs only the chunk count"),
             (PlanKind::Chunks, PlanState::Selected, PlanStrategy::VirtualIndex, PlanReason::DirectIndex, "chunks", "selected", "virtual-index", "the direct index consumer needs only one borrowed subview"),
             (PlanKind::Chunks, PlanState::Selected, PlanStrategy::VirtualRangeViews, PlanReason::ParallelConsumer, "chunks", "selected", "virtual-range-views", "the direct explicit-parallel consumer derives borrowed chunk views in its range kernel"),
-            (PlanKind::Chunks, PlanState::Selected, PlanStrategy::MaterializedHeaders, PlanReason::ParallelConsumer, "chunks", "selected", "materialized-headers", "the current explicit-parallel consumer reads an owned header array"),
             (PlanKind::Chunks, PlanState::Selected, PlanStrategy::VirtualRangeViews, PlanReason::PipelineConsumer, "chunks", "selected", "virtual-range-views", "the direct synchronous pipeline consumes the input without allocating chunk headers"),
             (PlanKind::Chunks, PlanState::Selected, PlanStrategy::MaterializedHeaders, PlanReason::StoredOrBoundary, "chunks", "selected", "materialized-headers", "the chunks value crosses a stored, returned, call, or control-flow boundary"),
             (PlanKind::BufferDonation, PlanState::NotApplicable, PlanStrategy::ArenaOutput, PlanReason::ArenaOwnedOutput, "buffer-donation", "not-applicable", "arena-output", "the output is arena-owned, so source-buffer reuse does not apply"),

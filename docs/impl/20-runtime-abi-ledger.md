@@ -770,10 +770,10 @@ golden, rather than an A-shape, own attributes.
 
 ## Parallel range kernels
 
-The three `par_map` entries take an `in_buf` which only the generated kernel reads. It names an immutable source, and
-every byte the kernel can derive from it remains valid until the synchronous call joins. The kernel bounds-checks its
-derivation, writes only the results of the elements it is given, and retains neither source nor context. The runtime
-passes both addresses on ([plan 486](486-par-map-by-its-time.md)).
+The three `par_map` entries take a `context` which only the kernel reads. It is a record in the frame of the caller with
+the view of the source and the captures. It and everything behind its views stay immutable and valid until the synchronous
+call joins. The kernel writes only the results of the elements it is given and retains nothing. The runtime passes the
+address on ([plan 487](487-kernels-are-functions.md)).
 
 ## core.test child-control extension
 
@@ -1702,14 +1702,14 @@ from the bodies. A merged body also carries no producer string attribute.
 | A36 | `i64 @SYM(ptr, ptr)` | `align_rt_io_reader_read`, `align_rt_io_reader_read_line`, `align_rt_io_copy` |
 | A37 | `i64 @SYM(ptr, ptr, i64)` | `align_rt_io_file_pread`, `align_rt_cli_get_i64`, `align_rt_cli_occurrences`, `align_rt_regex_group_index` |
 | A38 | `i64 @SYM(ptr, ptr, i64, i64)` | `align_rt_io_file_pwrite` |
-| A39 | `i64 @SYM(ptr, ptr, i64, i64, ptr)` | `align_rt_par_map_reduce` |
+| A39 | `i64 @SYM(ptr, i64, i64, ptr)` | `align_rt_par_map_reduce` |
 | A40 | `i64 @SYM(ptr, ptr, i64, ptr, i64, i64)` | `align_rt_udp_send_to`, `align_rt_group_multi_cols` |
 | A41 | `i64 @SYM(ptr, ptr, i64, ptr, ptr, i64)` | `align_rt_group_sum_i64`, `align_rt_group_min_i64`, `align_rt_group_max_i64`, `align_rt_group_sum_str_cols`, `align_rt_group_min_str_cols`, `align_rt_group_max_str_cols`, `align_rt_group_count_str_cols` |
 | A42 | `ptr @SYM()` | `align_rt_arena_begin`, `align_rt_tg_begin` |
 | A43 | `ptr @SYM(i64)` | `align_rt_alloc` |
 | A44 | `ptr @SYM(ptr, i64)` | `align_rt_str_finder_new`, `align_rt_builder_new`, `align_rt_array_builder_at`, `align_rt_arena_begin_frame` |
 | A45 | `ptr @SYM(ptr, i64, i64)` | `align_rt_arena_alloc`, `align_rt_tg_alloc` |
-| A46 | `ptr @SYM(ptr, ptr, i64, i64, i64, ptr)` | `align_rt_par_map` |
+| A46 | `ptr @SYM(ptr, i64, i64, i64, ptr)` | `align_rt_par_map` |
 | A47 | `ptr @SYM()` | `align_rt_io_reader_stdin`, `align_rt_http_client_new`, `align_rt_crypto_digest_new` |
 | A48 | `ptr @SYM(i32, i32)` | `align_rt_io_writer_std` |
 | A49 | `ptr @SYM(i64)` | `align_rt_http_response_new` |
@@ -1747,7 +1747,7 @@ from the bodies. A merged body also carries no producer string attribute.
 | A86 | `{ ptr, i64 } @SYM(ptr, i64, ptr, i64)` | `align_rt_crypto_hmac_sha256`, `align_rt_path_join`, `align_rt_str_split` |
 | A87 | `{ ptr, i64 } @SYM(ptr, ptr, i64)` | `align_rt_cli_get_str` |
 | A88 | `{ ptr, i64 } @SYM(ptr, ptr, i64, i64, i64)` | `align_rt_rng_sample` |
-| A89 | `{ ptr, i64 } @SYM(ptr, ptr, i64, i64, i64, ptr)` | `align_rt_par_map_filter` |
+| A89 | `{ ptr, i64 } @SYM(ptr, i64, i64, i64, ptr)` | `align_rt_par_map_filter` |
 | A90 | `{ ptr, i64 } @SYM(ptr, ptr, i64, ptr, i64, i32)` | `align_rt_regex_replace` |
 
 Request 11 keyed delta:
