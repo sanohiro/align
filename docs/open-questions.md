@@ -3793,7 +3793,7 @@ the same convention as the external audit: **CONFIRMED** = read against the code
   `arena_alloc_rejects_negative_or_oversized_size_and_align` in `align_runtime/src/lib.rs` tests.
 
 **Perf backlog (non-blocking; recorded so none of it is re-discovered from scratch):**
-- **Done by [plan 493](impl/493-noalias-on-parameters.md) for parameters. As found then:** no-alias information never reaches LLVM, even though the language guarantees it (see
+- **Top lever: no-alias information never reaches LLVM** (since [plan 493](impl/493-noalias-on-parameters.md) the headers of parameters say it), even though the language guarantees it (see
   "`out` parameters + `noalias`" above). When this was looked into, the slice ABI passed `{ptr, i64}` **by value**, and there was
   no standalone pointer parameter to attach a `noalias` *attribute* to (since plan 472 there is one); the workable form is **`!alias.
   scope`/`!noalias` metadata** on the fused loop's element loads/stores. **Investigated 2026-07-02 —
@@ -5785,9 +5785,6 @@ A type/allocation alignment attribute (`align(256) Node { … }`, `align(4096) d
 **Groundwork landed (pre-M6):** `StructDef` carries `align: Option<u32>` (always `None` today — no surface syntax), and codegen routes all allocation alignment through one seam, `type_align(ty)` (natural ABI alignment today; a struct's custom `align` if set). M6 work is then "parse `align(N)` → set `StructDef.align`" + the seam returns it — the stack-slot alloca already calls the seam; the arena bump allocator already takes an explicit `align` argument. (Retrofit risk was low — a custom alignment is largely *additive* at the alloca/global/alloc sites — so this groundwork is a light reservation, unlike the SoA field-access seam.)
 
 ### `out` parameters + `noalias` — DONE (write mechanism + no-alias check + `map_into` + scoped `!noalias` emission)
-**Since 2027-01-01** an `out` among plain parameters also carries the attribute `noalias`, for the whole function
-([plan 493](impl/493-noalias-on-parameters.md)).
-
 `out` params (`draft.md` §7) are a no-alias optimization. **All three layers landed:**
 1. **Write mechanism** — `out dst: slice<T>` is a writable output buffer and `place[i] = v`
    (bounds-checked) writes a `mut` array local or `out` slice for Copy scalar and borrowed `str`

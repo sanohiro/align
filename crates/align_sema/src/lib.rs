@@ -39223,6 +39223,38 @@ impl<'a> MoveCheck<'a> {
         roots
     }
 
+    /// The storage which the callee reaches through an argument, whichever of its values is chosen.
+    /// The arguments have not run yet, so this knows nothing of what a block in one of them binds.
+    /// A view which is read out of a place reaches what it views, and not the place.
+    fn reached_storage_roots(&self, argument: &Expr) -> BorrowRoots {
+        let mut roots = BorrowRoots::new();
+        let mut work = vec![argument];
+        while let Some(value) = work.pop() {
+            match &value.kind {
+                ExprKind::Block(block) | ExprKind::FloatScope { block, .. }
+                | ExprKind::Arena(block) | ExprKind::NamedArena { block, .. }
+                | ExprKind::TaskGroup(block) | ExprKind::Unsafe(block) => work.extend(block.value.as_deref()),
+                ExprKind::If { then, els, .. } => work.extend(then.value.as_deref().into_iter().chain(els.value.as_deref())),
+                ExprKind::Match { arms, .. } => work.extend(arms.iter().map(|arm| &arm.body)),
+                ExprKind::ElseUnwrap { fallback, .. } => {
+                    roots.extend(self.borrow_sources(value));
+                    work.push(fallback);
+                }
+                // No element views the array which holds it.
+                ExprKind::Index { recv, .. } if !self.is_move_ty(value.ty)
+                    && matches!(recv.ty, Ty::Array(Scalar::Str | Scalar::Slice(_), _) | Ty::DynArray(Scalar::Str | Scalar::Slice(_))
+                        | Ty::Slice(Scalar::Str | Scalar::Slice(_)) | Ty::DynSliceArray(_)) => {
+                    let array = self.own_storage_roots(recv);
+                    roots.extend(self.borrow_sources(value).into_iter().filter(|root| !array.contains(root)));
+                }
+                ExprKind::Field { .. } | ExprKind::TupleIndex { .. }
+                    if matches!(value.ty, Ty::Str | Ty::Slice(_)) => roots.extend(self.borrow_sources(value)),
+                _ => roots.extend(self.storage_roots(value)),
+            }
+        }
+        roots
+    }
+
     fn expr_origin_place(&self, expression: &Expr) -> Option<(LocalId, StoragePath)> {
         if let Some(inner) = borrow_transparent_value(expression) {
             return self.expr_origin_place(inner);
@@ -39446,8 +39478,10 @@ impl<'a> MoveCheck<'a> {
                     };
                     let has_conflicting_roots = roots.iter().any(|root| {
                         *root != BorrowRoot::ReadOnly && peer_roots.contains(root) && !parent_roots.contains(root)
-                    }) || (ty_may_borrow(peer.ty, self.structs, self.tuples, self.enums, self.tagged_types)
-                        && own_roots.iter().any(|root| peer_roots.contains(root) && !parent_roots.contains(root)));
+                    }) || (!own_roots.is_empty()
+                        && ty_may_borrow(peer.ty, self.structs, self.tuples, self.enums, self.tagged_types)
+                        && self.reached_storage_roots(peer).iter()
+                            .any(|root| own_roots.contains(root) && !parent_roots.contains(root)));
                     if direct_overlap || has_conflicting_roots {
                         let (moved, other) = (index + 1, peer_index + 1);
                         let message = if moves {

@@ -8972,30 +8972,21 @@ fn takes_pointer(function: FunctionValue<'_>, parameter: u32) -> bool {
     function.get_nth_param(parameter).is_some_and(|value| value.is_pointer_value())
 }
 
-/// State `noalias` on pointers which the parameters of a function with a body bring (plan 493).
+/// State `noalias` on the headers which a function with a body borrows (plans 463 and 493).
 ///
 /// The place of a header is reached by its parameter alone: a view addresses elements and never the header of their
-/// owner. For elements it takes the checker, which rejects a call whose `out` reaches another argument. It sees that
-/// for plain views and arrays. It does not for a view inside of another value, nor for every owner behind a
-/// `borrow mut`, so elements say nothing beside either.
+/// owner. Elements say nothing. The checker overlooks calls in which two arguments reach the same ones, and a function
+/// between the two hides such a call from any rule about the signature.
 fn mark_params_without_alias<'c>(
     ctx: &'c Context,
     function: FunctionValue<'c>,
     modes: &[align_ast::ParamMode],
     param_tys: &[Ty],
 ) {
-    use align_ast::ParamMode::{Borrow, BorrowMut, ByValue, Out};
-    let plain = param_tys.iter().zip(modes).all(|(ty, &mode)| {
-        mode != BorrowMut && matches!(ty, Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Slice(_) | Ty::Str)
-    });
+    use align_ast::ParamMode::{Borrow, BorrowMut};
     let starts = physical_params(param_tys, modes, 0);
     for ((&ty, &mode), &start) in param_tys.iter().zip(modes).zip(&starts) {
-        let alone = match mode {
-            Borrow | BorrowMut => is_view_header_ty(ty) && takes_pointer(function, start),
-            Out => plain && passes_in_parts(ty, mode),
-            ByValue => plain && matches!(ty, Ty::Slice(_) | Ty::Str),
-        };
-        if alone {
+        if matches!(mode, Borrow | BorrowMut) && is_view_header_ty(ty) && takes_pointer(function, start) {
             add_enum_attr(ctx, function, inkwell::attributes::AttributeLoc::Param(start), "noalias");
         }
     }
@@ -9846,7 +9837,7 @@ fn is_builder_header_ty(ty: Ty) -> bool {
 //
 // The first two are only sound while nothing in the body can write header memory a parameter
 // pointer may reach, so they are gated on [`view_facts_plan`], a whitelist proof that fails closed.
-// Each pointer of a parameter also carries `noalias`, by the rule of the language in
+// Each of these headers also carries `noalias`, by the rule of the language in
 // [`memory_follows_the_rules`], so LLVM keeps a header in a loop where that proof fails.
 
 /// The byte size of the `{ptr,len}` view header (`slice_struct_type`) — the extent claimed by

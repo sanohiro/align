@@ -340,7 +340,7 @@ And after plan 490. Rows 1, 2, 5 and 6 come from [the measurement](#after-plans-
 
 | | Candidate | Times slower now | Expected |
 | ---: | --- | --- | --- |
-| 1 | Sums of the rows of a matrix, and a total under a mask in `vec` | 2.4, 1.9 | **The matrix done, [plan 493](493-noalias-on-parameters.md):** 0.46 to 0.26 cycles, and loops which write through a `borrow mut` two to three times faster. The mask is left: no real program has it |
+| 1 | Sums of the rows of a matrix, and a total under a mask in `vec` | 2.4, 1.9 | 0.46 to 0.26 cycles for the matrix, if the checker overlooked no overlap ([plan 493](493-noalias-on-parameters.md)). No real program has the mask |
 | 2 | [15](#15-to_soa-and-chunks) | 1.6, 1.4 | **`to_soa` done, [plan 494](494-arena-storage-without-zeros.md):** as C. LLVM 23 has the transposition in vectors, and zeros before it were the rest. `chunks` makes no array of slices, and is left at 1.4 |
 | 3 | [Records copied as a whole](#20-records-copied-as-a-whole) | Up to 2 | 11 fields in 40 bytes 4.7 to about 2 cycles |
 | 4 | [Filtered bytes and `i32` in vectors](#19-filtered-bytes-and-i32-in-vectors) | As C | `u8` 1.0 to 0.4 cycles, lists of characters 3 to about 0.5 |

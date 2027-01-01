@@ -498,8 +498,7 @@ loop:
   contraction with the existing explicit FMA operation. This prevents a permitted consumer from
   absorbing a strict producer. It also never emits `nnan`, `ninf`, `nsz`, `arcp`, `afn`, or bundled
   `fast`.
-- **no-alias** of parameters → the attribute `noalias` on borrowed headers, and on the elements of
-  `out`, `slice` and `str` if all parameters are scalars and plain views, unless the body has a raw pointer
+- **no-alias** of parameters → the attribute `noalias` on borrowed headers, unless the body has a raw pointer
   ([plan 493](493-noalias-on-parameters.md)).
 - **no-alias** of `map_into` (`03 §6`) → scoped `!alias.scope`/`!noalias` metadata on the fused
   loop's source load and `dst` store, which also holds where both are locals. One fresh domain + `in`/`out` scope pair per loop; gated on the

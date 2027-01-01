@@ -556,10 +556,13 @@ fn total(rows: slice<P>) -> i64 {
   program, and the build ends in an internal error.
 - `emit-obj --export` of a function which returns `i8` or `i16` does not extend the sign as C on ARM64 for macOS expects.
 - `where(.field)` refuses a `slice<Struct>` as its source.
-- **Calls which the checker should reject.** `draft.md` lets no argument reach what a `borrow mut` or an `out` may write. These pass beside the
-  owner: a view chosen by `if` (`g(xs, if c { v } else { v })`), any view of an array which an arena holds, a view inside of a record, an option, a
-  result or a closure beside an `out` array in an arena, and a column or a copy of a `soa`. Generated code is right, since
-  [plan 493](493-noalias-on-parameters.md) does not rely on it, but the callee sees a view change.
+- **Calls which the checker should reject.** `draft.md` lets no argument reach what a `borrow mut` or an `out` may write. In an arena these pass: any
+  view of an array beside its `borrow mut`, and beside an `out` array a view which a record, an option, a result or a closure holds, one which was assigned
+  later, and a `str` of it. So does a column or a copy of a `soa` everywhere. The callee sees a view change. **`map_into` gives wrong answers then**, because
+  its loop says `noalias`: `sh(h.v, xs[1..65])` with `h := H { v: xs[0..64], n: 1 }` and `a.map(fn x { x + 1 }).map_into(d)` in `sh`. This is older than
+  the loop. An owner still moves in beside a block which binds a view of it, `eat(xs, { w := v` and then `w })`, and the callee can read freed memory. The
+  check, `check_call_borrow_aliases`, runs before the arguments do and so judges them by their form. It has to run behind them, with the facts which they leave,
+  and arrays in an arena need a root of their own. [Plan 493](493-noalias-on-parameters.md) has to wait for it with elements.
 - `to_soa()` of a `slice<Struct>` passes `check`, and the build ends in an internal error.
 - `fill(xs)` with `fn fill(out s: slice<i64>)` and an array `xs` which is not `mut` passes `alignc check` and then fails in `alignc build`, as the first
   one of this list. Through `mut s: slice<i64> := xs` the same write is accepted by both.
@@ -695,5 +698,5 @@ The times of a row compare with the tree before it, in one session.
 | [490](490-llvm-23.md) | LLVM 23 in place of 22, as the minimum toolchain; what worked around 22 is gone | A sum of vectors 0.65 to 0.17 cycles for each number; 651 small programs and the real ones the same together; align-llm built in a quarter less time |
 | [491](491-one-table-for-texts.md) | One table numbers texts for `group_by`, `agg` and `dict_encode`; short ones are in the table themselves, and the search needs no branch on which one it is | Four texts of 8 bytes in random order: `sum` 39 to 11 cycles for each row, `agg` 29 to 20, `dict_encode` 17 to 10; 50,000 texts a third less; above 96 bytes up to 20 % slower, 1.6 times if all are different |
 | [492](492-constant-arrays-of-every-length.md) | Constant arrays of every length are read in place, no longer from 32 elements on | Two reads of 16 numbers of eight bytes 1.9 to 0.7 ns; a pipeline over 20 elements 4.3 to 3.5 |
-| [493](493-noalias-on-parameters.md) | Borrowed headers carry `noalias`, and so do the elements of `out` and of views among plain parameters. The checker rejects an owner which moves in beside its view | Loops which write through a `borrow mut` array 1.5 to 0.5 and 1.2 to 0.56 cycles, a product of matrices 0.46 to 0.26 |
+| [493](493-noalias-on-parameters.md) | The header of a `borrow mut` carries `noalias`. The checker rejects an owner which moves in beside its view | Loops which write through a `borrow mut` array 1.5 to 0.5 and 1.2 to 0.56 cycles. Elements had it at first, which was wrong |
 | [494](494-arena-storage-without-zeros.md) | Arena storage is no longer filled with zeros before generated code writes it | Arrays in an arena 34 to 21 cycles for each element, `to_soa` 4.4 to 2.6, C 2.7 |
