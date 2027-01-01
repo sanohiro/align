@@ -704,6 +704,31 @@ case(BUF, 'put_sized', 'xs:f32', """{
   }
   return b.len()
 }""", None, 'let mut b: Vec<u8> = Vec::with_capacity(xs.len() * 4); for x in xs { b.extend_from_slice(&(x * 0.5).to_le_bytes()) } std::hint::black_box(&b); b.len() as i64')
+case(BUF, 'append_parts', 'xs:u8', """{
+  mut b := buffer(xs.len())
+  mut i := 0
+  loop {
+    if i + 4 > xs.len() { break }
+    b.append(xs[i..i + 3])
+    i = i + 4
+  }
+  return b.len()
+}""", None, 'let mut b: Vec<u8> = Vec::with_capacity(xs.len()); let mut i = 0; while i + 4 <= xs.len() { b.extend_from_slice(&xs[i..i + 3]); i += 4 } std::hint::black_box(&b); b.len() as i64', sizes=(100, 4000))
+case(BUILD, 'hex', 'xs:u8', """{
+  digits := "0123456789abcdef"
+  mut b := builder()
+  mut i := 0
+  loop {
+    if i >= xs.len() { break }
+    high := xs[i] as i64 / 16
+    low := xs[i] as i64 % 16
+    b.write(digits[high..high + 1])
+    b.write(digits[low..low + 1])
+    i = i + 1
+  }
+  t := b.to_string()
+  return t.len()
+}""", None, 'let digits = "0123456789abcdef"; let mut b = String::new(); for x in xs { let (h, l) = ((x / 16) as usize, (x % 16) as usize); b.push_str(&digits[h..h + 1]); b.push_str(&digits[l..l + 1]) } b.len() as i64', sizes=(32, 4000))
 case(BUF, 'append', 'ws:str', """{
   mut b := buffer(0)
   mut i := 0

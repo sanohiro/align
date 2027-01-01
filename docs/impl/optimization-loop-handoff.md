@@ -8,7 +8,7 @@ the evidence. They are not a backlog of approved changes.
 
 Everything is merged. Plans 374 to 440 came with pull request 1492, the reference list with 1493, plans 441 to
 455 with 1494, plans 456 to 489 with 1495 on 2027-01-01, and [plan 490](490-llvm-23.md) with 1496. 1497, from another session, has
-faster paths of the runtime for x86-64. Plans 491 to 503 are on the local branch `perf/optimization-survey-2`, which has 1497 in it, and are not
+faster paths of the runtime for x86-64. Plans 491 to 504 are on the local branch `perf/optimization-survey-2`, which has 1497 in it, and are not
 pushed. Only the [tools](#measure) of the loop are not in the repository. The next trial goes on there:
 
 ```bash
@@ -721,3 +721,4 @@ The times of a row compare with the tree before it, in one session.
 | [501](501-a-text-and-its-own-trim.md) | `s == s.trim()` looks at the ends of the text, and the trims of the runtime at one word | `--index` of align-llm 22 % fewer instructions, 9 % fewer cycles |
 | [502](502-searches-ahead-of-a-loop.md) | A loop over the lines of a text finds the ends of the next lines ahead, in blocks of 64 bytes | `--index` of align-llm 27 % fewer cycles. Lines of a long text 0.53 to 0.37 cycles for each byte, of 100 bytes 0.62 to 0.81 |
 | [503](503-buffer-headers-in-the-frame.md) | The header of a buffer which stays in its function is in the frame | 40 to 60 cycles for each buffer: 16 puts of `f32` 7.3 to 4.8 cycles each. Real programs as before |
+| [504](504-parts-of-a-known-length.md) | A part `x[at..at + 3]` is written behind a buffer or builder by the program | 1.3 to 3.9 times faster, hexadecimal digits 10.0 to 2.7 cycles/byte. Real programs as before |

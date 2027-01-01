@@ -10177,8 +10177,9 @@ struct FreePlace<'c> {
 /// What a program writes into a builder by itself.
 #[derive(Clone, Copy)]
 enum ShortText<'c> {
-    /// An address and a number of bytes, not zero and at most [`align_mir::cursor::SHORT_TEXT`].
-    Literal(PointerValue<'c>, u64),
+    /// An address and a number of bytes, not zero and at most [`align_mir::cursor::SHORT_TEXT`]: a literal, or a part
+    /// whose length is known.
+    Bytes(PointerValue<'c>, u64),
     Char(IntValue<'c>),
 }
 
@@ -10333,10 +10334,6 @@ struct StackHeaderPlan {
     template_values: HashSet<ValueId>,
 }
 
-/// Select only directly-bound builder locals whose header cannot escape. This deliberately rejects
-/// aliases, user-call arguments/returns, lifted-lambda threading, and any derived builder-typed SSA
-/// value. False negatives retain the boxed ABI; a false positive would return a stack pointer, so
-/// the proof stays intentionally small and auditable.
 impl StackHeaderPlan {
     fn without(mut self, other: impl Fn(Slot) -> bool) -> Self {
         self.slots.retain(|&slot| !other(slot));
@@ -10347,6 +10344,10 @@ impl StackHeaderPlan {
     }
 }
 
+/// Select only directly-bound locals with a builder or buffer whose header cannot escape. This deliberately rejects
+/// aliases, user-call arguments/returns, lifted-lambda threading, and any derived builder-typed SSA
+/// value. False negatives retain the boxed ABI; a false positive would return a stack pointer, so
+/// the proof stays intentionally small and auditable.
 fn stack_header_plan(f: &Function) -> StackHeaderPlan {
     let mut new_defs = HashMap::<ValueId, Ty>::default();
     let mut load_defs = HashMap::<ValueId, Slot>::default();
@@ -15661,9 +15662,9 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 let agg = self.operand(s)?.into_struct_value();
                 let ptr = self.builder.build_extract_value(agg, 0, "wptr").map_err(|e| self.err(e))?;
                 let len = self.builder.build_extract_value(agg, 1, "wlen").map_err(|e| self.err(e))?;
-                let short = len.into_int_value().get_zero_extended_constant().filter(|&len| (1..=align_mir::cursor::SHORT_TEXT as u64).contains(&len));
-                if let Some(len) = short {
-                    self.gen_text_behind(cursor, b, ShortText::Literal(ptr.into_pointer_value(), len))?;
+                let literal = len.into_int_value().get_zero_extended_constant().filter(|&len| (1..=align_mir::cursor::SHORT_TEXT as u64).contains(&len));
+                if let Some(len) = literal.or_else(|| self.cursor_plan.part(s)) {
+                    self.gen_text_behind(cursor, b, ShortText::Bytes(ptr.into_pointer_value(), len), RuntimeKey::BuilderWrite)?;
                 } else {
                     self.write_behind(cursor, b, RuntimeKey::BuilderWrite, &[ptr.into(), len.into()])?;
                 }
@@ -15698,7 +15699,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
             Rvalue::BuilderWriteChar(bld, c) => {
                 let b = self.operand(bld)?.into_pointer_value();
                 let c = self.operand(c)?.into_int_value();
-                self.gen_text_behind(self.cursor_plan.cursor(result_id), b, ShortText::Char(c))?;
+                self.gen_text_behind(self.cursor_plan.cursor(result_id), b, ShortText::Char(c), RuntimeKey::BuilderWrite)?;
                 return Ok(None);
             }
             Rvalue::BuilderWriteFloat(bld, x) => {
@@ -16297,7 +16298,12 @@ impl<'c, 'a> FnGen<'c, 'a> {
             Rvalue::BufferAppend { buffer, data } => {
                 let bp = self.operand(buffer)?.into_pointer_value();
                 let (ptr, len) = self.split_str(data)?;
-                self.write_behind(self.cursor_plan.cursor(result_id), bp, RuntimeKey::BufferAppend, &[ptr.into(), len.into()])?;
+                let cursor = self.cursor_plan.cursor(result_id);
+                if let Some(len) = self.cursor_plan.part(data) {
+                    self.gen_text_behind(cursor, bp, ShortText::Bytes(ptr.into_pointer_value(), len), RuntimeKey::BufferAppend)?;
+                } else {
+                    self.write_behind(cursor, bp, RuntimeKey::BufferAppend, &[ptr.into(), len.into()])?;
+                }
                 return Ok(None);
             }
             // `buf.append_filled(length, value)` — one runtime call that grows the published window
@@ -24293,7 +24299,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
     fn write_literal(&mut self, builder: PointerValue<'c>, text: &str) -> Result<(), CodegenError> {
         let (pointer, len) = self.str_global(text);
         if (1..=align_mir::cursor::SHORT_TEXT).contains(&text.len()) {
-            return self.gen_text_behind(None, builder, ShortText::Literal(pointer, text.len() as u64));
+            return self.gen_text_behind(None, builder, ShortText::Bytes(pointer, text.len() as u64), RuntimeKey::BuilderWrite);
         }
         self.write_behind(None, builder, RuntimeKey::BuilderWrite, &[pointer.into(), len.into()])
     }
@@ -24479,29 +24485,30 @@ impl<'c, 'a> FnGen<'c, 'a> {
         Ok(())
     }
 
-    /// Write a short text behind the last byte of a builder. What does not fit, and a character of more than one byte,
-    /// is written by the runtime.
+    /// Write a short text behind the last byte of a builder, or of a buffer. What does not fit, and a character of more
+    /// than one byte, is written by the runtime: bytes by `write`.
     fn gen_text_behind(
         &mut self,
         cursor: Option<usize>,
         builder: PointerValue<'c>,
         text: ShortText<'c>,
+        write: RuntimeKey,
     ) -> Result<(), CodegenError> {
         let i8_type = self.ctx.i8_type();
         let text = match text {
             ShortText::Char(c) => match c.get_zero_extended_constant().and_then(|c| char::from_u32(c as u32)) {
                 Some(c) => {
                     let (pointer, len) = self.str_global(c.encode_utf8(&mut [0; 4]));
-                    ShortText::Literal(pointer, len.get_zero_extended_constant().ok_or_else(|| self.err("length of a character"))?)
+                    ShortText::Bytes(pointer, len.get_zero_extended_constant().ok_or_else(|| self.err("length of a character"))?)
                 }
                 None => text,
             },
-            ShortText::Literal(..) => text,
+            ShortText::Bytes(..) => text,
         };
         let content = owner_tbaa_tags(self.ctx).1;
         let tbaa = self.ctx.get_kind_id("tbaa");
         let place = match text {
-            ShortText::Literal(pointer, len) => {
+            ShortText::Bytes(pointer, len) => {
                 let place = self.free_place(cursor, builder, (len, 1), None)?;
                 self.builder
                     .build_memcpy(place.free, 1, pointer, 1, self.ctx.i64_type().const_int(len, false))
@@ -24529,9 +24536,9 @@ impl<'c, 'a> FnGen<'c, 'a> {
         };
         self.take_place(cursor, &place)?;
         match text {
-            ShortText::Literal(pointer, len) => {
+            ShortText::Bytes(pointer, len) => {
                 let len = self.ctx.i64_type().const_int(len, false);
-                self.write_at(cursor, place.handle, place.len, RuntimeKey::BuilderWrite, &[pointer.into(), len.into()])?;
+                self.write_at(cursor, place.handle, place.len, write, &[pointer.into(), len.into()])?;
             }
             ShortText::Char(c) => self.write_at(cursor, place.handle, place.len, RuntimeKey::BuilderWriteChar, &[c.into()])?,
         }
