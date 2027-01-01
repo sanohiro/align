@@ -135,7 +135,7 @@ favor. "Measured" is a ceiling of 2026-12-31. After each trial the row gets its 
 | 2 | [Loops of wide reads](#2-loops-of-wide-reads) | `i32_le` and others in a loop, 14 to 15 | **Done, [plan 472](472-lengths-of-views.md):** 1.0 | | |
 | 3 | [`any` and `all` stop early](#3-any-and-all-stop-early) | 26 to 200 with an early hit | **Done, [plan 473](473-any-and-all-stop-early.md), also after `where`, over texts and records:** as C and Rust; without a hit up to 9 % slower. Lists and ranges in every pipeline have vectors with [plan 475](475-lists-of-characters-in-pipelines.md): 2 to 14 times faster | | |
 | 4 | [Sorting](#4-sorting) | 3 to 8, texts 2 | **Whole numbers done, [plan 474](474-integers-sorted-by-the-runtime.md):** as Rust or up to 5 times faster, nearly ordered input up to 5 times faster than before. **Texts done, [plan 476](476-texts-sorted-by-the-runtime.md):** 1,000 words 366 to 39 cycles each, a quarter of Rust. **Floats and keys done, [plan 478](478-elements-sorted-by-keys.md):** 1,000 records by a number 80 to 17 cycles each, half of Rust; `f64` 94 to 27. Comparators keep their promised calls, 1.3 to 6 times Rust | | |
-| 5 | [Checked reads in nests of loops](#5-checked-reads-in-nests-of-loops) | 2.2 to 2.6 | As C | Large; ranges of indices | align-media 22 % of finishing |
+| 5 | [Checked reads in nests of loops](#5-checked-reads-in-nests-of-loops) | 2.2 to 2.6 | **Done, [plan 489](489-one-check-for-a-nest.md):** a blur 17.7 to 8.8 cycles, a matrix by a vector 2.1 to 1.1, both as C; align-media up to 16 %, the sampler of align-llm 11 % fewer cycles | | |
 | 6 | [Records into an `array_builder`](#6-records-into-an-array_builder) | 3.7 | **Done, [plan 470](470-pushes-in-the-program.md), with texts, conditional pushes and arenas:** 0.7 to 1.0; machine code of align-llm +0.8 % | | |
 | 7 | [`write_char` in the program](#7-write_char-in-the-program) | 5.0 | **Done, [plan 483](483-short-texts-in-the-program.md), with literals of up to 32 bytes:** characters 7.5 to 1.3 cycles, rows of names and numbers 52 to 22; machine code of align-llm +2.7 % | | |
 | 8 | [`load` and `store` of vectors without a check](#8-load-and-store-of-vectors-without-a-check) | 1.5 to 2.4 | **Done by [plan 472](472-lengths-of-views.md):** ten more small programs take the time of intrinsics in C. The eleventh, `vec_by_block`, counts places in blocks and takes 4.2 times as long: left, with 5 | | |
@@ -165,7 +165,7 @@ And after plan 485:
 | 1, done | [11](#11-par_map-by-the-cost-of-its-body) | One thread for eight elements which take a second each | As many times faster as there are cores |
 | 1, done | [11](#11-par_map-by-the-cost-of-its-body), `where` before `par_map` | 4 to 5 times one thread for 4,000 to 16,000 elements | Like one thread, and 2.7 times faster with 1,000,000 |
 | 2, done | [10](#10-short-texts), `contains` | 2.0 to 3.2 | Half |
-| 3 | [5](#5-checked-reads-in-nests-of-loops) | 1.8 to 4.2 | As C |
+| 3, done | [5](#5-checked-reads-in-nests-of-loops) | 1.8 to 4.2 | As C |
 | 4 | [15](#15-to_soa-and-chunks) | 1.6 | As C |
 | 5 | [Records copied as a whole](#20-records-copied-as-a-whole) | Up to 2 | 11 fields in 40 bytes 4.7 to about 2 cycles |
 | 6 | [Filtered bytes and `i32` in vectors](#19-filtered-bytes-and-i32-in-vectors) | As C | `u8` 1.0 to 0.4 cycles, lists of characters 3 to about 0.5 |
@@ -237,8 +237,8 @@ of which 1.1 to 1.5 are left without both. Cycles for one round without any chec
 | Four neighbours in rows of 16 | 3.1 | 1.9 | 1.05 |
 | The transposition of 128 by 128 | 1.6 | 1.2 | 1.2 |
 
-`loop_facts` proves places of the form `a * i + b`. A place whose value has limits of its own would do as well: a clamp, a `u8`, `& 255`,
-`% k`. So would an end of the form `len / k`. The sum of vectors would be as fast as C with more than one total, which
+`loop_facts` proves places of the form `a * i + b`. A place whose value has limits of its own does as well: a clamp, a `u8`, `& 255`,
+`% k`. So does an end of the form `len / k`. [Plan 489](489-one-check-for-a-nest.md) asks for them in front of a whole nest. The sum of vectors would be as fast as C with more than one total, which
 [plan 481](481-loops-which-subtract.md) had to switch off in LLVM 22. A loop which ends with `i == n` in place of `i >= n` was looked at: 709 loops of
 align-media written the other way gain nothing.
 

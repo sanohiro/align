@@ -711,6 +711,9 @@ beside the LLVM remarks:
 
 ```text
 loop versioned            budget used / LOOP_FACTS_VERSION_BUDGET
+loop versioned as a whole budget used / LOOP_FACTS_VERSION_BUDGET (plan 489)
+loop versioned with the one around it
+loop needs no checks
 loop kept checks: <why>   borrowed-element | multiple-index-writes |
                           step-precedes-access | entry-unproved | bound-killed |
                           access-not-affine | root-killed:<Stmt kind> |

@@ -4,6 +4,8 @@ use super::*;
 
 pub(crate) trait OperandInputs {
     fn operands_satisfy(&self, check: &mut impl FnMut(&Operand) -> bool) -> bool;
+    /// Change every operand, those nested in one after it.
+    fn change_operands(&mut self, change: &mut dyn FnMut(&mut Operand));
 }
 
 impl Stmt {
@@ -42,25 +44,58 @@ impl OperandInputs for Operand {
                 | Operand::BorrowedFixedElementPlace(_) => true,
             }
     }
+
+    fn change_operands(&mut self, change: &mut dyn FnMut(&mut Operand)) {
+        change(self);
+        match self {
+            Operand::BorrowedElementPlace(place) => {
+                place.index.change_operands(change);
+                place.guard.len.change_operands(change);
+            }
+            Operand::Value(_)
+            | Operand::Arg(_)
+            | Operand::Const(_)
+            | Operand::BorrowedPlace(_)
+            | Operand::BorrowedCleanupArg(_)
+            | Operand::BorrowedFixedElementPlace(_) => {}
+        }
+    }
 }
 impl<T: OperandInputs> OperandInputs for Vec<T> {
     fn operands_satisfy(&self, check: &mut impl FnMut(&Operand) -> bool) -> bool {
         self.iter().all(|v| v.operands_satisfy(check))
+    }
+
+    fn change_operands(&mut self, change: &mut dyn FnMut(&mut Operand)) {
+        self.iter_mut().for_each(|v| v.change_operands(change));
     }
 }
 impl<T: OperandInputs> OperandInputs for Option<T> {
     fn operands_satisfy(&self, check: &mut impl FnMut(&Operand) -> bool) -> bool {
         self.as_ref().is_none_or(|v| v.operands_satisfy(check))
     }
+
+    fn change_operands(&mut self, change: &mut dyn FnMut(&mut Operand)) {
+        self.iter_mut().for_each(|v| v.change_operands(change));
+    }
 }
 impl<T: OperandInputs> OperandInputs for Box<T> {
     fn operands_satisfy(&self, check: &mut impl FnMut(&Operand) -> bool) -> bool {
         self.as_ref().operands_satisfy(check)
     }
+
+    fn change_operands(&mut self, change: &mut dyn FnMut(&mut Operand)) {
+        self.as_mut().change_operands(change);
+    }
 }
 impl<A: OperandInputs, B: OperandInputs> OperandInputs for (A, B) {
     fn operands_satisfy(&self, check: &mut impl FnMut(&Operand) -> bool) -> bool {
         self.0.operands_satisfy(check) && self.1.operands_satisfy(check)
+    }
+
+    fn change_operands(&mut self, change: &mut dyn FnMut(&mut Operand)) {
+        self.0.change_operands(change);
+        self.1.change_operands(change);
     }
 }
 
@@ -71,6 +106,9 @@ macro_rules! metadata {
         impl OperandInputs for $ty {
             #[inline]
             fn operands_satisfy(&self, _: &mut impl FnMut(&Operand) -> bool) -> bool { true }
+
+            #[inline]
+            fn change_operands(&mut self, _: &mut dyn FnMut(&mut Operand)) {}
         }
     )+ }
 }
@@ -136,6 +174,10 @@ macro_rules! mir_inputs_struct {
             fn operands_satisfy(&self, check: &mut impl FnMut(&Operand) -> bool) -> bool {
                 true $(&& self.$field.operands_satisfy(check))*
             }
+
+            fn change_operands(&mut self, change: &mut dyn FnMut(&mut Operand)) {
+                $(self.$field.change_operands(change);)*
+            }
         }
     };
 }
@@ -158,9 +200,29 @@ macro_rules! mir_inputs_enum {
                     }),*
                 }
             }
+
+            #[allow(unused_variables)]
+            fn change_operands(&mut self, change: &mut dyn FnMut(&mut Operand)) {
+                match self {
+                    $(Self::$variant $( ( $(mir_inputs_enum!(@ignore $pos)),* ) )? $( { $($field),* } )? => {
+                        $( mir_inputs_enum!(@change self, Self::$variant, change; $($pos),*) )?
+                        $( $($field.change_operands(change);)* )?
+                    }),*
+                }
+            }
         }
     };
     (@ignore $ty:ty) => { _ };
+    (@change $s:ident, $v:path, $c:ident; $a:ty) => { if let $v(a) = $s { a.change_operands($c) } };
+    (@change $s:ident, $v:path, $c:ident; $a:ty, $b:ty) => {
+        if let $v(a, b) = $s { a.change_operands($c); b.change_operands($c) }
+    };
+    (@change $s:ident, $v:path, $c:ident; $a:ty, $b:ty, $d:ty) => {
+        if let $v(a, b, d) = $s { a.change_operands($c); b.change_operands($c); d.change_operands($c) }
+    };
+    (@change $s:ident, $v:path, $c:ident; $a:ty, $b:ty, $d:ty, $e:ty) => {
+        if let $v(a, b, d, e) = $s { a.change_operands($c); b.change_operands($c); d.change_operands($c); e.change_operands($c) }
+    };
     (@tuple $s:ident, $v:path, $c:ident; $a:ty) => { matches!($s, $v(a) if a.operands_satisfy($c)) };
     (@tuple $s:ident, $v:path, $c:ident; $a:ty, $b:ty) => {
         matches!($s, $v(a,b) if a.operands_satisfy($c) && b.operands_satisfy($c))

@@ -180,7 +180,7 @@ pub fn plan(f: &Function) -> CursorPlan {
 
 /// The slots which a statement names besides those in its operands, or `None` for a statement which this module does
 /// not know. The fields are written out, so that a new one has to be looked at here.
-fn named_slots(stmt: &Stmt) -> Option<Vec<Slot>> {
+pub(crate) fn named_slots(stmt: &Stmt) -> Option<Vec<Slot>> {
     let Stmt::Let(_, rvalue) = stmt else { return direct_statement_slots(stmt) };
     Some(match rvalue {
         Rvalue::StrParseI64 { input: _, out }

@@ -36,6 +36,9 @@ mod text_batch;
 #[macro_use]
 mod operand_inputs;
 pub mod loop_facts;
+mod nests;
+#[cfg(test)]
+mod nest_tests;
 mod canonical_graph;
 mod chunk_sum;
 mod par_kernel;
@@ -54,6 +57,7 @@ mod query_meta_layout;
 pub use query_meta_layout::{QUERY_META_FIELDS, QueryMetaTypes};
 mod runtime_key;
 mod shared_exits;
+mod short_circuit;
 mod sort_by;
 mod sort_reuse;
 mod source_shape;
@@ -3551,6 +3555,7 @@ fn lower_program_checked_with_catalog(
         return Err(rejected(ValidationPass::LoweringProducedNothing, None));
     }
     let mut loop_decisions: Vec<loop_facts::FunctionDecisions> = Vec::new();
+    let quick = loop_facts::quick_functions(&mir.fns);
     for function in &mut mir.fns {
         let eliminated_byte_guards = byte_ranges::simplify(function);
         // Plan 69 §3.1(b): registered immediately after the byte-range proof, in the same loop and
@@ -3559,7 +3564,7 @@ fn lower_program_checked_with_catalog(
         // a stale one. It runs after `par_work::annotate` (invariant I8), which
         // `lower_program_unchecked_with_plans` already completed above.
         let (decisions, counted) =
-            loop_facts::version_loops(function, &eliminated_byte_guards);
+            loop_facts::version_loops(function, &eliminated_byte_guards, &quick);
         if !decisions.is_empty() {
             loop_decisions.push(loop_facts::FunctionDecisions {
                 function: function.name.to_string(),
@@ -3880,6 +3885,7 @@ fn lower_program_unchecked_with_plans(
             let (bytes, _) = align_sema::ty_abi_layout(ty, &program.structs, &program.tuples, &program.enums, &program.tagged_types);
             bytes <= shared_exits::SMALL_RESULT
         });
+        short_circuit::thread(function);
     }
     par_work::annotate(&mut fns);
     // User-declared `extern "C" link("name")` libraries come first (validated in sema); then the

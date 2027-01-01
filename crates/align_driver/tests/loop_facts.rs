@@ -814,6 +814,20 @@ fn sum(borrow xs: slice<i64>) -> i64 {
 }
 ";
 
+/// The same with a limit of its own, so that the places have to be checked.
+const SUM_UP_TO: &str = "\
+fn sum_up_to(borrow xs: slice<i64>, n: i64) -> i64 {
+  mut total := 0
+  mut i := 0
+  loop {
+    if i >= n { break }
+    total = total + xs[i]
+    i = i + 1
+  }
+  return total
+}
+";
+
 const SCAN_REPORT: &str = "\
 fn scan_report(borrow xs: slice<i64>, off: i64) -> i64 {
   mut total := 0
@@ -977,7 +991,7 @@ fn build(n: i64) -> array<i64> {
 /// original **signed** operands, so the reported index is still `-1` and not `2^64 - 1`.
 #[test]
 fn g2_element_guard_is_one_unsigned_compare() {
-    let body = mir_fn(&mir_text("g2-fuse-element", SUM), "sum");
+    let body = mir_fn(&mir_text("g2-fuse-element", SUM_UP_TO), "sum_up_to");
     let guards = guard_blocks(&body);
     assert_eq!(guards.len(), 1, "the slow copy holds the one live guard:\n{body}");
     let guard = &guards[0];
@@ -1080,10 +1094,10 @@ fn read_at(borrow b: slice<u8>, off: i64) -> u32 = b.u32_le(off)
 /// the trap. The count of trap actions in the whole function is what proves nothing was deleted.
 #[test]
 fn g2_versioned_loop_has_a_preheader_and_two_copies() {
-    let body = mir_fn(&mir_text("g2-versioned-shape", SUM), "sum");
+    let body = mir_fn(&mir_text("g2-versioned-shape", SUM_UP_TO), "sum_up_to");
     let reported = decision(
-        &loop_facts_report("versioned-shape", &format!("{SUM}fn main() {{ }}\n")),
-        "sum",
+        &loop_facts_report("versioned-shape", &format!("{SUM_UP_TO}fn main() {{ }}\n")),
+        "sum_up_to",
     );
     let used: usize = reported
         .strip_prefix("versioned ")
@@ -1140,14 +1154,16 @@ fn g2_version_budget_is_pinned() {
 #[test]
 fn g2_index_forms_get_their_stated_decision() {
     let program = format!(
-        "{SUM}{SCAN_REPORT}{SHIFTED_SUM}{STRIDE_SUM}{MATVEC}{WINDOW_FIRST}{SKIP_ZEROS}{DRAIN}\
+        "{SUM}{SUM_UP_TO}{SCAN_REPORT}{SHIFTED_SUM}{STRIDE_SUM}{MATVEC}{WINDOW_FIRST}{SKIP_ZEROS}{DRAIN}\
 {TWO_ENTRY_WRITES}{PARAM_ENTRY}\
 fn main() {{ }}\n"
     );
     let report = loop_facts_report("index-forms", &program);
     for (function, expected) in [
+        // `i` below the length, in which nothing can be wrong.
+        ("sum", "needs no checks"),
         // `i`: the base case.
-        ("sum", "versioned"),
+        ("sum_up_to", "versioned"),
         // `i + off`, `off` an unknown possibly-negative parameter: both ends of the range proved.
         ("scan_report", "versioned"),
         // `i * 2`: `a = 2`, and the bound is `a*imax + b`, not `imax`.
@@ -1159,8 +1175,8 @@ fn main() {{ }}\n"
         ("window_first", "versioned"),
         // The step precedes the access, so the value reaching it is not the header's.
         ("shifted_sum", "kept checks: step-precedes-access"),
-        // The step is data-dependent, so there is no single monotone recurrence.
-        ("skip_zeros", "kept checks: multiple-index-writes"),
+        // The step is data-dependent, so there is no single monotone recurrence. Each place is still below the length.
+        ("skip_zeros", "needs no checks"),
         // `truncate` changes the published length inside the body.
         ("drain", "kept checks: root-killed:ArrayTruncate"),
         // Branch stores and a parameter-derived store are definitely initialized. Both still
@@ -1301,7 +1317,7 @@ fn main() { }
     );
 }
 
-/// A body this pass does not model, and a body whose enclosing loop holds a nested one, are both
+/// A body this pass does not model, and a loop around one which keeps its checks, are both
 /// fail-closed refusals with their own codes rather than silent non-decisions. Every source loop
 /// gets exactly one line.
 #[test]
@@ -1315,7 +1331,7 @@ fn grid(borrow xs: slice<i64>, rows: i64) -> i64 {
     mut c := 0
     loop {
       if c >= xs.len() { break }
-      acc = acc + xs[c]
+      acc = acc + xs[xs[c]]
       c = c + 1
     }
     r = r + 1
@@ -1325,14 +1341,13 @@ fn grid(borrow xs: slice<i64>, rows: i64) -> i64 {
 ";
     let program = format!("{nested}{BUILD_ARRAY}fn main() {{ }}\n");
     let report = loop_facts_report("nested-and-unmodelled", &program);
-    // Innermost-first: the inner loop is decided first and is versioned; the outer one then holds
-    // both of its copies and is refused for containing a nested loop.
+    // Innermost-first. A place which comes from the memory is known in its round only.
     let grid: Vec<&String> = report
         .iter()
         .filter(|line| line.contains("`grid`"))
         .collect();
     assert_eq!(grid.len(), 2, "one line per source loop:\n{report:#?}");
-    assert!(grid[0].contains("versioned"), "the inner loop is versioned first:\n{grid:#?}");
+    assert!(grid[0].contains("kept checks: access-not-affine"), "the inner loop is decided first:\n{grid:#?}");
     assert!(
         grid[1].contains("kept checks: nested-loop"),
         "the enclosing loop is refused by name:\n{grid:#?}"
@@ -1469,10 +1484,11 @@ fn g2_par_map_work_weight_is_derived_before_versioning() {
     let src = "\
 fn scale(x: i64) -> i64 {
   w := [1, 2]
+  count := (x ^ x) + 2
   mut acc := x
   mut i := 0
   loop {
-    if i >= 2 { break }
+    if i >= count { break }
     acc = acc + w[i]
     i = i + 1
   }
@@ -1542,10 +1558,9 @@ fn main() -> i32 {
 }
 ";
     let report = loop_facts_report("byte-prepare-straddle", src);
-    assert_eq!(
-        decision(&report, "leaf"),
-        "kept checks: unmodelled-statement",
-        "a wider byte read keeps its checks even after predicate fusion"
+    assert!(
+        decision(&report, "leaf").starts_with("versioned as a whole "),
+        "one check in front stands for both ends of each read: {report:#?}"
     );
     let out = build_and_run("loop-facts-byte-prepare", src);
     assert_eq!(
@@ -1567,11 +1582,11 @@ fn main() -> i32 {
 #[test]
 fn g2_a_loop_with_an_owned_per_iteration_value_is_never_versioned() {
     let src = "\
-fn tag(borrow xs: slice<i64>) -> i64 {
+fn tag(borrow xs: slice<i64>, count: i64) -> i64 {
   mut n := 0
   mut i := 0
   loop {
-    if i >= xs.len() { break }
+    if i >= count { break }
     label := \"row\".clone()
     n = n + label.len() + xs[i]
     i = i + 1
@@ -1580,7 +1595,7 @@ fn tag(borrow xs: slice<i64>) -> i64 {
 }
 fn main() -> i32 {
   data := [1, 2, 3]
-  print(tag(data))
+  print(tag(data, 3))
   return 0
 }
 ";
@@ -1717,12 +1732,12 @@ fn main() -> i32 {
 }
 
 /// The MIR-text shape: the preheader loads the index slot live, and checks it against `0` — the
-/// same treatment `N`, every guard length, and the affine offset `b` already had. `SUM`'s header
+/// same treatment `N`, every guard length, and the affine offset `b` already had. The header
 /// block (`bb1`) is the whole-suite convention for "load the index slot, compare it": its first
 /// statement's slot is the index slot everywhere in this file.
 #[test]
 fn g2_the_preheader_loads_the_live_entry() {
-    let body = mir_fn(&mir_text("g2-preheader-live-entry", SUM), "sum");
+    let body = mir_fn(&mir_text("g2-preheader-live-entry", SUM_UP_TO), "sum_up_to");
     let header = body
         .split("\n  bb1:\n")
         .nth(1)
@@ -2063,11 +2078,11 @@ fn first_marker(borrow xs: slice<u8>, borrow encoded: slice<u8>) -> i64 {
 #[test]
 fn g3_versioning_clones_unproved_exceptional_edges() {
     let source = "\
-fn divide_sum(borrow xs: slice<i64>, divisor: i64) -> i64 {
+fn divide_sum(borrow xs: slice<i64>, n: i64, divisor: i64) -> i64 {
   mut i := 0
   mut total := 0
   loop {
-    if i >= xs.len() { break }
+    if i >= n { break }
     total = total + xs[i] / divisor
     i = i + 1
   }
@@ -2151,8 +2166,8 @@ fn main() -> i32 {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "1\n");
 }
 
-/// Recognition is closed over exactly `>=` and `>`, with one trip-count exit. Other relations and
-/// a second induction-shaped exit retain their original CFG under the stable `loop-shape` refusal.
+/// Recognition is closed over exactly `>=` and `>`, with one trip-count exit. Loops with other relations and with
+/// a second induction-shaped exit are not counted, whether they need checks or not.
 #[test]
 fn g3_noncanonical_exit_relations_are_refused() {
     let source = "\
@@ -2186,10 +2201,13 @@ fn trip_test_after_effect(borrow xs: slice<u8>) -> i64 {
 fn main() { }
 ";
     let report = loop_facts_report("g3-refused-relations", source);
-    for function in ["equal_exit", "two_trip_exits", "trip_test_after_effect"] {
-        assert_eq!(
-            decision(&report, function),
-            "kept checks: loop-shape",
+    for (function, expected) in [
+        ("equal_exit", "versioned as a whole "),
+        ("two_trip_exits", "needs no checks"),
+        ("trip_test_after_effect", "needs no checks"),
+    ] {
+        assert!(
+            decision(&report, function).starts_with(expected),
             "{function} must not produce a counted fact: {report:#?}"
         );
     }

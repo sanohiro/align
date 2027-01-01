@@ -19,8 +19,8 @@ gh pr list --state all --head perf/optimization-survey-1
 | Of the [present way of working](#how-the-loop-goes) | State |
 | --- | --- |
 | Baseline | Small programs beside C and Rust, and real programs: [2026-12-31](468-survey-of-generated-code.md#baseline). The older one of [real programs](456-survey-of-real-programs.md#baseline) |
-| List of candidates | [The second](468-survey-of-generated-code.md#candidates-in-order), 21 of them, 14 done. [The first](456-survey-of-real-programs.md#candidates-in-order) is done |
-| Trials since the last measurement | 3. The last is [behind plan 485](468-survey-of-generated-code.md#after-plans-480-to-485) |
+| List of candidates | [The second](468-survey-of-generated-code.md#candidates-in-order), 21 of them, 15 done. [The first](456-survey-of-real-programs.md#candidates-in-order) is done |
+| Trials since the last measurement | 4. The last is [behind plan 485](468-survey-of-generated-code.md#after-plans-480-to-485) |
 
 The [order of what counts](#what-counts) changed on 2026-12-31, after plan 467: the speed of the generated
 programs is the purpose now, no longer the time of a build.
@@ -661,3 +661,4 @@ The times of a row compare with the tree before it, in one session.
 | [486](486-par-map-by-its-time.md) | `par_map` measures its first elements, and shares the others if they take 50 µs or more; behind a `where` it runs each element once; every integer sum behind it needs no array | 4,000 elements of 42 ns 167 to 61 µs, eight of 0.3 s 2.4 to 0.66 s, a million short ones behind a `where` 1.6 to 1.1 ms; short inputs as before |
 | [487](487-kernels-are-functions.md) | The part of a `par_map` which a thread runs is a function of the program, made by the lowering of all pipelines | `where` and `x * 3 + 1` 10 to 1.4 cycles for each element, as one thread; 1,000,000 elements 1.07 to 0.30 ms, one thread 0.79; the compiler has 3,000 lines less |
 | [488](488-search-without-preparation.md) | `contains` and `find` look at all 64 places of a text at once, short ones with two aligned loads, longer ones step by step; the compiler prepares no searcher any more | Words 31 to 14 cycles, lines 61 to 20, 65 to 128 bytes 192 to 29, less than half of Rust; behind a `where` 27 to 14 and 34 to 20; 900 lines less |
+| [489](489-one-check-for-a-nest.md) | One test in front of a loop, or of a nest of loops, asks for every place in it, also for clamped ones; what can never be wrong is not checked | A blur 17.7 to 8.8 cycles for each element, a matrix by a vector 2.1 to 1.1, as C; align-media 2 to 16 %, the sampler of align-llm 11 % fewer cycles; its build 1.8 % more instructions |

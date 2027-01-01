@@ -24,10 +24,13 @@
 
 use crate::{
     byte_ranges::EliminatedReadGuard,
-    BlockId, Const, DirectCall, Function, Operand, RuntimeKey, Rvalue, Slot, Stmt, Term, ValueId,
+    nests,
+    operand_inputs::OperandInputs,
+    BlockId, Const, DirectCall, Function, Operand, ProgramCall, RuntimeKey, Rvalue, Slot, Stmt, Term, ValueId,
 };
 use align_ast::{BinOp, ParamMode};
 use align_sema::{IntTy, Ty};
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The node budget one source loop may spend on versioning, counted in body statements **including
@@ -55,7 +58,7 @@ fn take_init_proof_work(remaining: &mut usize) -> bool {
     true
 }
 
-fn i64_ty() -> Ty {
+pub(crate) fn i64_ty() -> Ty {
     Ty::Int(IntTy {
         bits: 64,
         signed: true,
@@ -69,7 +72,7 @@ fn u64_ty() -> Ty {
     })
 }
 
-fn int(value: i128) -> Operand {
+pub(crate) fn int(value: i128) -> Operand {
     Operand::Const(Const::Int(value, i64_ty()))
 }
 
@@ -82,6 +85,13 @@ fn width_one_byte_scalar(ty: Ty) -> bool {
 pub enum LoopDecision {
     /// Versioned: the fast copy bypasses every proved guard, the slow copy keeps all of them.
     Versioned { budget_used: usize },
+    /// The same for a loop with loops in it, or for one with places which are not `a * i + b`: one check in front proves
+    /// every guard ([`crate::nests`]).
+    VersionedAsAWhole { budget_used: usize },
+    /// In a loop which is versioned as a whole, and not versioned by itself in the slow copy.
+    InVersionedLoop,
+    /// Nothing that the loop checks can be wrong, so it has no check any more, and no second copy.
+    NeedsNoChecks,
     /// Not versioned; the loop keeps its in-loop (fused) guards exactly as lowering emitted them.
     KeptChecks(KeptReason),
 }
@@ -234,6 +244,23 @@ impl FunctionDecisions {
                         "loop facts `{}` #{ordinal}: loop versioned {budget_used}/{LOOP_FACTS_VERSION_BUDGET}",
                         self.function
                     );
+                }
+                LoopDecision::VersionedAsAWhole { budget_used } => {
+                    let _ = writeln!(
+                        out,
+                        "loop facts `{}` #{ordinal}: loop versioned as a whole {budget_used}/{LOOP_FACTS_VERSION_BUDGET}",
+                        self.function
+                    );
+                }
+                LoopDecision::InVersionedLoop => {
+                    let _ = writeln!(
+                        out,
+                        "loop facts `{}` #{ordinal}: loop versioned with the one around it",
+                        self.function
+                    );
+                }
+                LoopDecision::NeedsNoChecks => {
+                    let _ = writeln!(out, "loop facts `{}` #{ordinal}: loop needs no checks", self.function);
                 }
                 LoopDecision::KeptChecks(reason) => {
                     let _ = writeln!(
@@ -510,79 +537,6 @@ pub(crate) fn drop_state_call(rv: &Rvalue) -> DropStateCall<'_> {
     }
 }
 
-/// The mutable twin of [`rvalue_facts`]'s use list, used only by the cloning step to renumber a
-/// fast copy's values. **Exhaustive, no wildcard arm**, and it covers exactly the variants
-/// [`rvalue_facts`] whitelists — the shared `unmodelled_rvalues!` pattern is what guarantees that.
-fn rvalue_operands_mut(rv: &mut Rvalue) -> Option<Vec<&mut Operand>> {
-    Some(match rv {
-        Rvalue::Use(a) => vec![a],
-        Rvalue::Load(_) => Vec::new(),
-        Rvalue::Un(_, a) => vec![a],
-        Rvalue::Cast { operand, from: _, to: _ } => vec![operand],
-        Rvalue::Bin(_, a, b) => vec![a, b],
-        Rvalue::FloatBin { op: _, a, b, mode: _ } => vec![a, b],
-        Rvalue::FloatFma { ty: _, a, b, c, mode: _ } => vec![a, b, c],
-        Rvalue::IntArith { op: _, mode: _, int_ty: _, a, b } => vec![a, b],
-        Rvalue::MathOp { fn_: _, ty: _, operands } => operands.iter_mut().collect(),
-        Rvalue::Select { cond, a, b } => vec![cond, a, b],
-        Rvalue::Field(_, _) => Vec::new(),
-        Rvalue::SliceLen(a) => vec![a],
-        Rvalue::IndexedFieldView(a) => vec![a],
-        Rvalue::SlicePtr(a) => vec![a],
-        Rvalue::SliceIndex(a, b) => vec![a, b],
-        Rvalue::SliceIndexNoalias { slice, index, scope: _ } => vec![slice, index],
-        Rvalue::SubSlice { base, start, len, elem: _ } => vec![base, start, len],
-        Rvalue::Index(_, index) => vec![index],
-        Rvalue::IndexField(_, index, _) => vec![index],
-        Rvalue::IndexFieldPtr { base, index, path: _, struct_id: _ } => vec![base, index],
-        Rvalue::MakeSlice(_, _) => Vec::new(),
-        Rvalue::MakeFieldSlice(_, _, _) => Vec::new(),
-        Rvalue::MakeTuple { tuple_id: _, elems } => elems.iter_mut().collect(),
-        Rvalue::TupleIndex { tuple, index: _ } => vec![tuple],
-        Rvalue::OptionSome(a) => vec![a],
-        Rvalue::OptionNone => Vec::new(),
-        Rvalue::OptionIsSome(a) => vec![a],
-        Rvalue::OptionUnwrap(a) => vec![a],
-        Rvalue::ResultOk(a) => vec![a],
-        Rvalue::ResultErr(a) => vec![a],
-        Rvalue::ResultIsOk(a) => vec![a],
-        Rvalue::ResultUnwrapOk(a) => vec![a],
-        Rvalue::ResultUnwrapErr(a) => vec![a],
-        Rvalue::MakeEnum { enum_id: _, variant: _, payload } => payload.iter_mut().collect(),
-        Rvalue::EnumTagEq { enum_id: _, scrutinee, variant: _ } => vec![scrutinee],
-        Rvalue::EnumPayload { enum_id: _, variant: _, slot: _, operand } => vec![operand],
-        Rvalue::StrLit(_) => Vec::new(),
-        Rvalue::ConstArray { elems: _, elem: _ } => Vec::new(),
-        Rvalue::MakeVec { elems, elem: _, n: _ } => elems.iter_mut().collect(),
-        Rvalue::VecExtract { vec, lane: _, elem: _ } => vec![vec],
-        Rvalue::VecInsert { vec, value, lane: _ } => vec![vec, value],
-        Rvalue::VecLoad { slice, index, elem: _, n: _, align: _ } => vec![slice, index],
-        Rvalue::VecSum { vec, elem: _, n: _, mode: _ } => vec![vec],
-        Rvalue::VecDot { a, b, elem: _, n: _, mode: _ } => vec![a, b],
-        Rvalue::VecMinMax { vec, elem: _, n: _, max: _ } => vec![vec],
-        Rvalue::VecSumWhere { vec, mask, elem: _, n: _, mode: _ } => vec![vec, mask],
-        Rvalue::MaskAny { mask, n: _ } => vec![mask],
-        Rvalue::FnAddr { target: _, signature: _ } => Vec::new(),
-        Rvalue::RawNull => Vec::new(),
-        Rvalue::RawIsNull(a) => vec![a],
-        Rvalue::RawOffset { ptr, offset } => vec![ptr, offset],
-        Rvalue::RawLoad { ptr, offset, scalar: _ } => vec![ptr, offset],
-        Rvalue::RawPointerLoad { ptr, offset } => vec![ptr, offset],
-        Rvalue::BoxGet(a) => vec![a],
-        Rvalue::BytesView { bytes, elem: _ } => vec![bytes],
-        Rvalue::SliceAsBytes { slice, elem: _ } => vec![slice],
-        Rvalue::BytesRead { bytes, offset, scalar: _, be: _ } => vec![bytes, offset],
-        Rvalue::SoaColumn { base: _, struct_id: _, field: _ } => Vec::new(),
-        Rvalue::SoaGather { base, index, struct_id: _ } => vec![base, index],
-        Rvalue::IndexColumn { base, index, field: _, struct_id: _ } => vec![base, index],
-        Rvalue::Call(_, args) => args.iter_mut().collect(),
-        Rvalue::CallIndirect { callee, args, param_tys: _, ret_ty: _, signature: _ } => {
-            std::iter::once(callee).chain(args.iter_mut()).collect()
-        }
-        unmodelled_rvalues!() => return None,
-    })
-}
-
 /// What one [`Stmt`] writes, and the operands it uses. **Exhaustive, no wildcard arm** — see
 /// [`variant_sweep_tripwire`].
 enum StmtFacts<'a> {
@@ -734,46 +688,6 @@ fn statement_facts<'a>(function: &Function, stmt: &'a Stmt) -> StmtFacts<'a> {
     }
 }
 
-/// The mutable operand list of one statement, for the cloning step. `None` is the same fail-closed
-/// answer as [`StmtFacts::KillsEverything`]; admission has already refused such a body.
-fn stmt_operands_mut(stmt: &mut Stmt) -> Option<Vec<&mut Operand>> {
-    Some(match stmt {
-        Stmt::Let(_, rv) => return rvalue_operands_mut(rv),
-        Stmt::Store(_, value) => vec![value],
-        Stmt::StoreField(_, _, value) => vec![value],
-        Stmt::StoreIndex(_, index, value) => vec![index, value],
-        Stmt::StoreConstArray { slot: _, elems: _, elem: _ } => Vec::new(),
-        Stmt::PtrStore(ptr, index, value) => vec![ptr, index, value],
-        Stmt::PtrStoreNoalias { ptr, index, value, scope: _ } => vec![ptr, index, value],
-        Stmt::VecStore { slice, index, value, elem: _, n: _ } => vec![slice, index, value],
-        Stmt::StoreElemField(_, index, _, value) => vec![index, value],
-        Stmt::StoreElemFieldPtr { base, index, path: _, struct_id: _, value } => {
-            vec![base, index, value]
-        }
-        Stmt::StoreColumn { base, len, index, field: _, struct_id: _, value } => {
-            vec![base, len, index, value]
-        }
-        Stmt::ArenaEnd(handle) => vec![handle],
-        Stmt::RawFree(ptr) => vec![ptr],
-        Stmt::ColumnBatchFinish { payload, struct_id: _ } => vec![payload],
-        Stmt::ColumnBatchDrop { payload, struct_id: _ } => vec![payload],
-        Stmt::RawStore { ptr, offset, value } => vec![ptr, offset, value],
-        Stmt::TgWait(handle) => vec![handle],
-        Stmt::TgEnd(handle) => vec![handle],
-        Stmt::DropFlagInit(_) | Stmt::DropFlagMoveOut { .. } => Vec::new(),
-        Stmt::NullTupleField(_, _) => Vec::new(),
-        Stmt::NullStructField(_, _) => Vec::new(),
-        Stmt::NullElemField(_, index, _) => vec![index],
-        Stmt::Drop(_) => Vec::new(),
-        Stmt::DropField(_, _) => Vec::new(),
-        Stmt::DropElem(_, index, _) => vec![index],
-        Stmt::DropElemField(_, index, _) => vec![index],
-        Stmt::BorrowedElementReservation { token: _, root: _ } => Vec::new(),
-        Stmt::DropValue(value) => vec![value],
-        Stmt::ArrayTruncate { root: _, path: _, new_len } => vec![new_len],
-    })
-}
-
 fn term_operands(term: &Term) -> Vec<&Operand> {
     match term {
         Term::Goto(_) | Term::Unreachable => Vec::new(),
@@ -784,21 +698,11 @@ fn term_operands(term: &Term) -> Vec<&Operand> {
     }
 }
 
-fn term_operands_mut(term: &mut Term) -> Vec<&mut Operand> {
-    match term {
-        Term::Goto(_) | Term::Unreachable => Vec::new(),
-        Term::Branch(cond, _, _) => vec![cond],
-        Term::StrMatch { scrutinee, .. } => vec![scrutinee],
-        Term::Return(value) => value.iter_mut().collect(),
-        Term::ReturnWithCleanup(pair) => vec![&mut pair.0, &mut pair.1],
-    }
-}
-
 /// Structural operand identity. [`Operand`] has no `PartialEq`, and the guard matcher needs to
 /// know that the operand a cast was built from is the *same* operand the trap reports. Anything
 /// this does not model compares unequal, which refuses the guard rather than fusing two operands
 /// that only look alike.
-fn same_operand(a: &Operand, b: &Operand) -> bool {
+pub(crate) fn same_operand(a: &Operand, b: &Operand) -> bool {
     match (a, b) {
         (Operand::Value(left), Operand::Value(right)) => left == right,
         (Operand::Arg(left), Operand::Arg(right)) => left == right,
@@ -809,7 +713,7 @@ fn same_operand(a: &Operand, b: &Operand) -> bool {
     }
 }
 
-fn successors(term: &Term) -> Vec<BlockId> {
+pub(crate) fn successors(term: &Term) -> Vec<BlockId> {
     match term {
         Term::Goto(target) => vec![*target],
         Term::Branch(_, yes, no) => vec![*yes, *no],
@@ -929,12 +833,12 @@ impl Cfg {
         Some(Self { blocks, preds, dom, words })
     }
 
-    fn dominates(&self, before: BlockId, after: BlockId) -> bool {
+    pub(crate) fn dominates(&self, before: BlockId, after: BlockId) -> bool {
         self.dom[after as usize * self.words + before as usize / 64] >> (before % 64) & 1 != 0
     }
 
     /// Blocks reachable from `from` without entering any block in `barrier`.
-    fn reachable_from(
+    pub(crate) fn reachable_from(
         &self,
         function: &Function,
         from: BlockId,
@@ -958,7 +862,7 @@ impl Cfg {
 pub(crate) struct LoopShape {
     pub(crate) header: BlockId,
     pub(crate) body: BTreeSet<BlockId>,
-    latch: BlockId,
+    pub(crate) latch: BlockId,
 }
 
 /// Every natural loop of the function, innermost-first (smallest body first, then by header id, so
@@ -972,6 +876,12 @@ pub(crate) fn discover_loops(function: &Function, cfg: &Cfg) -> Option<Vec<LoopS
             }
         }
     }
+    let traps: Vec<_> = function
+        .blocks
+        .iter()
+        .map(|block| block.id)
+        .filter(|&block| matches!(function.blocks[block as usize].term, Term::Unreachable) && !cfg.preds[block as usize].is_empty())
+        .collect();
     let mut loops = Vec::new();
     for (header, latches) in back_edges {
         // One latch only: a multi-latch loop has no single place to read the step from.
@@ -997,26 +907,9 @@ pub(crate) fn discover_loops(function: &Function, cfg: &Cfg) -> Option<Vec<LoopS
         // Absorb the dead-end blocks the header dominates — the guards' `Unreachable` trap blocks,
         // which never reach the latch and so are not in the natural loop, but are part of the body
         // that must be copied.
-        loop {
-            let mut grew = false;
-            for block in &function.blocks {
-                if body.contains(&block.id)
-                    || !matches!(block.term, Term::Unreachable)
-                    || !cfg.dominates(header, block.id)
-                {
-                    continue;
-                }
-                if cfg.preds[block.id as usize]
-                    .iter()
-                    .all(|pred| body.contains(pred))
-                    && !cfg.preds[block.id as usize].is_empty()
-                {
-                    body.insert(block.id);
-                    grew = true;
-                }
-            }
-            if !grew {
-                break;
+        for &trap in &traps {
+            if cfg.dominates(header, trap) && cfg.preds[trap as usize].iter().all(|pred| body.contains(pred)) {
+                body.insert(trap);
             }
         }
         loops.push(LoopShape {
@@ -1035,19 +928,20 @@ pub(crate) fn discover_loops(function: &Function, cfg: &Cfg) -> Option<Vec<LoopS
 // ---------------------------------------------------------------------------------------------
 
 /// A fused guard recognized inside a loop body.
-struct Guard {
+#[derive(Debug)]
+pub(crate) struct Guard {
     /// The block whose terminator branches on the fused predicate.
-    block: BlockId,
+    pub(crate) block: BlockId,
     /// Its failure block, which holds exactly one trap action and is `Unreachable`.
-    fail: BlockId,
+    pub(crate) fail: BlockId,
     /// Its success block.
-    ok: BlockId,
+    pub(crate) ok: BlockId,
     /// The index (element guard) or the range start.
-    start: Operand,
+    pub(crate) start: Operand,
     /// The range end; `None` for an element guard, whose single index must be `< len`.
-    end: Option<Operand>,
+    pub(crate) end: Option<Operand>,
     /// The length operand the guard compares against.
-    len: Operand,
+    pub(crate) len: Operand,
     /// Width-one byte reads authenticated by this byte-accessor guard. Empty for ordinary
     /// fused element/range guards.
     byte_reads: Vec<ValueId>,
@@ -1057,15 +951,18 @@ struct Guard {
 // The analysis.
 // ---------------------------------------------------------------------------------------------
 
-struct Analysis<'a> {
+pub(crate) struct Analysis<'a> {
     function: &'a Function,
     cfg: &'a Cfg,
     /// Unique definition of every SSA value: `(block, position, rvalue)`.
     defs: BTreeMap<ValueId, (BlockId, usize, &'a Rvalue)>,
+    lent: OnceCell<BTreeSet<Slot>>,
+    uses: OnceCell<Vec<(BlockId, BlockId)>>,
+    writes: OnceCell<nests::AllWrites>,
 }
 
 impl<'a> Analysis<'a> {
-    fn new(function: &'a Function, cfg: &'a Cfg) -> Option<Self> {
+    pub(crate) fn new(function: &'a Function, cfg: &'a Cfg) -> Option<Self> {
         let mut defs = BTreeMap::new();
         for block in &function.blocks {
             for (position, stmt) in block.stmts.iter().enumerate() {
@@ -1081,17 +978,47 @@ impl<'a> Analysis<'a> {
             function,
             cfg,
             defs,
+            lent: OnceCell::new(),
+            uses: OnceCell::new(),
+            writes: OnceCell::new(),
         })
     }
 
-    fn def(&self, op: &Operand) -> Option<(BlockId, usize, &'a Rvalue)> {
+    /// What the function writes to its slots.
+    pub(crate) fn writes(&self) -> &nests::AllWrites {
+        self.writes.get_or_init(|| nests::all_writes(self.function))
+    }
+
+    /// [`lent_slots`] of the function.
+    pub(crate) fn lent(&self) -> &BTreeSet<Slot> {
+        self.lent.get_or_init(|| lent_slots(self.function))
+    }
+
+    /// Each block which uses a value of another one, with that one.
+    pub(crate) fn uses(&self) -> &[(BlockId, BlockId)] {
+        self.uses.get_or_init(|| {
+            let mut uses = Vec::new();
+            let mut used = Vec::new();
+            for block in &self.function.blocks {
+                block.stmts.iter().for_each(|stmt| stmt.visit_operands(|operand| operand_values(operand, &mut used)));
+                block.term.visit_operands(|operand| operand_values(operand, &mut used));
+                let made = used.drain(..).filter_map(|value| self.defs.get(&value)).map(|(made, ..)| (block.id, *made));
+                uses.extend(made.filter(|(user, made)| user != made));
+            }
+            uses.sort_unstable();
+            uses.dedup();
+            uses
+        })
+    }
+
+    pub(crate) fn def(&self, op: &Operand) -> Option<(BlockId, usize, &'a Rvalue)> {
         let Operand::Value(value) = op else {
             return None;
         };
         self.defs.get(value).copied()
     }
 
-    fn value_ty(&self, op: &Operand) -> Option<Ty> {
+    pub(crate) fn value_ty(&self, op: &Operand) -> Option<Ty> {
         match op {
             Operand::Const(Const::Int(_, ty)) => Some(*ty),
             Operand::Value(value) => self.function.value_tys.get(*value as usize).copied(),
@@ -1100,7 +1027,7 @@ impl<'a> Analysis<'a> {
     }
 
     /// The operand a `u64` cast was built from, when `op` is exactly such a cast.
-    fn unsigned_cast_source(&self, op: &Operand) -> Option<&'a Operand> {
+    pub(crate) fn unsigned_cast_source(&self, op: &Operand) -> Option<&'a Operand> {
         match self.def(op)? {
             (
                 _,
@@ -1116,7 +1043,7 @@ impl<'a> Analysis<'a> {
         }
     }
 
-    fn binary(&self, op: &Operand, want: BinOp) -> Option<(&'a Operand, &'a Operand)> {
+    pub(crate) fn binary(&self, op: &Operand, want: BinOp) -> Option<(&'a Operand, &'a Operand)> {
         match self.def(op)? {
             (_, _, Rvalue::Bin(found, a, b)) if *found == want => Some((a, b)),
             _ => None,
@@ -1186,6 +1113,52 @@ impl<'a> Analysis<'a> {
             len: len.clone(),
             byte_reads,
         })
+    }
+
+    /// Every guard of a block, those which [`Self::guard`] refuses as well: the signed forms, and the byte guard in
+    /// front of something else than a read. `Err(())` is a trap edge of another form.
+    pub(crate) fn any_guard(&self, block: BlockId) -> Result<Option<Guard>, ()> {
+        self.guard(block).or_else(|()| self.signed_or_byte_guard(block).map(Some).ok_or(()))
+    }
+
+    fn signed_or_byte_guard(&self, block: BlockId) -> Option<Guard> {
+        let Term::Branch(condition, fail, ok) = &self.function.blocks[block as usize].term else { return None };
+        let fail_block = &self.function.blocks[*fail as usize];
+        let ([Stmt::Let(_, Rvalue::Call(DirectCall::Runtime(key), args))], Term::Unreachable) = (fail_block.stmts.as_slice(), &fail_block.term)
+        else {
+            return None;
+        };
+        let guard = |start: &Operand, end: Option<&Operand>, len: &Operand| Guard {
+            block,
+            fail: *fail,
+            ok: *ok,
+            start: start.clone(),
+            end: end.cloned(),
+            len: len.clone(),
+            byte_reads: Vec::new(),
+        };
+        let is = |found: (&Operand, &Operand), a: &Operand, b: &Operand| same_operand(found.0, a) && same_operand(found.1, b);
+        match (key, args.as_slice()) {
+            (RuntimeKey::BoundsFail, [index, len]) => {
+                let (negative, over) = self.binary(condition, BinOp::Or)?;
+                (is(self.binary(negative, BinOp::Lt)?, index, &int(0)) && is(self.binary(over, BinOp::Ge)?, index, len))
+                    .then(|| guard(index, None, len))
+            }
+            (RuntimeKey::RangeFail, [start, end, len]) => {
+                if let Some((index, length)) = self.binary(condition, BinOp::Ge) {
+                    let one = is(self.binary(end, BinOp::Add)?, start, &int(1));
+                    return (one && is((self.unsigned_cast_source(index)?, self.unsigned_cast_source(length)?), start, len))
+                        .then(|| guard(start, Some(end), len));
+                }
+                let (first, over) = self.binary(condition, BinOp::Or)?;
+                let (negative, inverted) = self.binary(first, BinOp::Or)?;
+                (is(self.binary(negative, BinOp::Lt)?, start, &int(0))
+                    && is(self.binary(inverted, BinOp::Gt)?, start, end)
+                    && is(self.binary(over, BinOp::Gt)?, end, len))
+                .then(|| guard(start, Some(end), len))
+            }
+            _ => None,
+        }
     }
 
     /// Recognize the guard a block branches on, if any. Returns `Err(())` when the block holds a
@@ -1283,7 +1256,7 @@ impl<'a> Analysis<'a> {
 /// Every SSA value an operand names, including the ones nested inside a borrowed element place.
 /// Exhaustive over [`Operand`], because an unexamined nesting would hide a use from the escape
 /// check; `hir::BorrowedPathSegment` carries no MIR operand, so a plain borrowed place names none.
-fn operand_values(op: &Operand, out: &mut Vec<ValueId>) {
+pub(crate) fn operand_values(op: &Operand, out: &mut Vec<ValueId>) {
     match op {
         Operand::Const(_) | Operand::Arg(_) | Operand::BorrowedCleanupArg(_) => {}
         Operand::Value(value) => out.push(*value),
@@ -1302,8 +1275,8 @@ fn operand_values(op: &Operand, out: &mut Vec<ValueId>) {
 /// Statements staged for the new preheader, with the fresh SSA values they define. Values are
 /// allocated from a counter rather than by mutating the function, so the whole admission can be
 /// computed and then thrown away without touching the IR.
-struct Preheader {
-    stmts: Vec<Stmt>,
+pub(crate) struct Preheader {
+    pub(crate) stmts: Vec<Stmt>,
     next_value: ValueId,
     new_tys: Vec<Ty>,
 }
@@ -1311,7 +1284,7 @@ struct Preheader {
 impl Preheader {
     /// `None` when the function's value inventory will not fit the ids the plan would mint. Every
     /// id this pass creates is a `u32`, and nothing downstream may see a wrapped one.
-    fn new(function: &Function) -> Option<Self> {
+    pub(crate) fn new(function: &Function) -> Option<Self> {
         Some(Self {
             stmts: Vec::new(),
             next_value: ValueId::try_from(function.value_tys.len()).ok()?,
@@ -1319,7 +1292,7 @@ impl Preheader {
         })
     }
 
-    fn emit(&mut self, ty: Ty, rv: Rvalue) -> Operand {
+    pub(crate) fn emit(&mut self, ty: Ty, rv: Rvalue) -> Operand {
         let value = self.next_value;
         self.next_value = self.next_value.saturating_add(1);
         self.new_tys.push(ty);
@@ -1327,11 +1300,11 @@ impl Preheader {
         Operand::Value(value)
     }
 
-    fn bin(&mut self, op: BinOp, ty: Ty, a: Operand, b: Operand) -> Operand {
+    pub(crate) fn bin(&mut self, op: BinOp, ty: Ty, a: Operand, b: Operand) -> Operand {
         self.emit(ty, Rvalue::Bin(op, a, b))
     }
 
-    fn all(&mut self, conjuncts: Vec<Operand>) -> Operand {
+    pub(crate) fn all(&mut self, conjuncts: Vec<Operand>) -> Operand {
         let mut iter = conjuncts.into_iter();
         let mut acc = iter.next().unwrap_or(Operand::Const(Const::Bool(true)));
         for next in iter {
@@ -1346,18 +1319,49 @@ impl Preheader {
 // ---------------------------------------------------------------------------------------------
 
 /// The rewrite one admitted loop will receive.
-struct Plan {
-    body: Vec<BlockId>,
-    preheader: Preheader,
-    admit: Operand,
+pub(crate) struct Plan {
+    pub(crate) body: Vec<BlockId>,
+    pub(crate) preheader: Preheader,
+    pub(crate) admit: Operand,
     /// `(guard block, failure block, success block)` for each proved guard.
-    proved: Vec<(BlockId, BlockId, BlockId)>,
-    budget_used: usize,
-    counted: Option<CountedPlan>,
-    extents: Vec<DataExtent>,
+    pub(crate) proved: Vec<(BlockId, BlockId, BlockId)>,
+    pub(crate) budget_used: usize,
+    pub(crate) counted: Option<CountedPlan>,
+    pub(crate) extents: Vec<DataExtent>,
 }
 
-struct CountedPlan {
+impl Plan {
+    /// Whether the new block uses such a value.
+    fn in_front(&self, is_such: impl Fn(&Operand) -> bool) -> bool {
+        let mut found = is_such(&self.admit);
+        self.preheader.stmts.iter().for_each(|stmt| stmt.visit_operands(&mut |operand: &Operand| found |= is_such(operand)));
+        found
+    }
+
+    /// Give the values of the new block other numbers, after other plans have taken the ones it had.
+    fn move_values(&mut self, from: usize, to: usize) -> Option<()> {
+        let from = ValueId::try_from(from).ok()?;
+        let by = ValueId::try_from(to).ok()?.checked_sub(from)?;
+        self.preheader.next_value = self.preheader.next_value.checked_add(by)?;
+        let mut change = |operand: &mut Operand| {
+            if let Operand::Value(value) = operand
+                && *value >= from
+            {
+                *value += by;
+            }
+        };
+        change(&mut self.admit);
+        for stmt in &mut self.preheader.stmts {
+            stmt.change_operands(&mut change);
+            if let Stmt::Let(value, _) = stmt {
+                *value += by;
+            }
+        }
+        Some(())
+    }
+}
+
+pub(crate) struct CountedPlan {
     entry: Operand,
     trip_count: Operand,
     index: Slot,
@@ -1447,52 +1451,28 @@ fn body_facts(function: &Function, body: &BTreeSet<BlockId>) -> BodyFacts {
 /// MIR hands out a slot address only through the borrowed-place operand family. `None` means some
 /// statement is not modelled, in which case the caller must treat every slot as escaping.
 fn slots_with_escaping_address(function: &Function) -> Option<BTreeSet<Slot>> {
-    fn collect(op: &Operand, out: &mut BTreeSet<Slot>) {
-        match op {
-            Operand::Const(_) | Operand::Value(_) | Operand::Arg(_) => {}
-            Operand::BorrowedCleanupArg(_) => {}
-            Operand::BorrowedPlace(place) => {
-                out.insert(place.slot);
-                if let Some(cleanup) = place.cleanup {
-                    out.insert(cleanup);
-                }
-            }
-            Operand::BorrowedFixedElementPlace(place) => {
-                out.insert(place.base);
-                if let Some(cleanup) = place.cleanup {
-                    out.insert(cleanup);
-                }
-            }
-            Operand::BorrowedElementPlace(place) => {
-                out.insert(place.base.slot);
-                if let Some(cleanup) = place.base.cleanup {
-                    out.insert(cleanup);
-                }
-                collect(&place.index, out);
-                collect(&place.guard.len, out);
-            }
+    let modelled = |stmt| !matches!(statement_facts(function, stmt), StmtFacts::KillsEverything);
+    function.blocks.iter().flat_map(|block| &block.stmts).all(modelled).then(|| lent_slots(function))
+}
+
+/// The slots whose address some operand of the function holds.
+pub(crate) fn lent_slots(function: &Function) -> BTreeSet<Slot> {
+    let mut lent = BTreeSet::new();
+    let mut lend = |operand: &Operand| match operand {
+        Operand::Const(_) | Operand::Value(_) | Operand::Arg(_) | Operand::BorrowedCleanupArg(_) => {}
+        Operand::BorrowedPlace(place) => lent.extend([Some(place.slot), place.cleanup].into_iter().flatten()),
+        Operand::BorrowedElementPlace(place) => {
+            lent.extend([Some(place.base.slot), place.base.cleanup].into_iter().flatten());
         }
-    }
-    let mut escaping = BTreeSet::new();
+        Operand::BorrowedFixedElementPlace(place) => {
+            lent.extend([Some(place.base), place.cleanup].into_iter().flatten());
+        }
+    };
     for block in &function.blocks {
-        for stmt in &block.stmts {
-            let operands = match statement_facts(function, stmt) {
-                StmtFacts::Pure(uses)
-                | StmtFacts::Call(uses)
-                | StmtFacts::WritesElements(uses)
-                | StmtFacts::WritesSlot(_, _, uses)
-                | StmtFacts::WritesThrough(_, uses) => uses,
-                StmtFacts::KillsEverything => return None,
-            };
-            for operand in operands {
-                collect(operand, &mut escaping);
-            }
-        }
-        for operand in term_operands(&block.term) {
-            collect(operand, &mut escaping);
-        }
+        block.stmts.iter().for_each(|stmt| stmt.visit_operands(&mut lend));
+        block.term.visit_operands(&mut lend);
     }
-    Some(escaping)
+    lent
 }
 
 /// Whether `slot` holds a value that cannot change across the loop: it is written by no statement
@@ -2701,18 +2681,26 @@ pub(crate) fn direct_statement_slots(statement: &Stmt) -> Option<Vec<Slot>> {
 /// Immutable inline constructors cannot share a slot between fast and slow copies: the
 /// producer's strict complete-writer proof must still see exactly one construction. Isolate
 /// only a complete nonescaping constructor whose entire lifetime lies inside the cloned body.
-fn isolated_array_constructors(
+pub(crate) fn isolated_array_constructors(
     function: &Function,
     body: &[BlockId],
     preheader: &[Stmt],
 ) -> Option<Vec<Slot>> {
+    let constructs = |stmt: &Stmt| matches!(stmt, Stmt::StoreIndex(..));
+    if !body.iter().any(|block| function.blocks[*block as usize].stmts.iter().any(constructs)) {
+        return Some(Vec::new());
+    }
     let cfg = Cfg::build(function)?;
-    let escaping = slots_with_escaping_address(function)?;
+    let escaping = lent_slots(function);
     let reachable = cfg.reachable_from(function, function.entry, &BTreeSet::new());
     let mut references = BTreeMap::<Slot, Vec<(BlockId, usize)>>::new();
+    // A statement which is not known could name any slot.
+    let mut all_known = true;
     for block in &function.blocks {
         for (position, statement) in block.stmts.iter().enumerate() {
-            for slot in direct_statement_slots(statement)? {
+            let slots = crate::cursor::named_slots(statement);
+            all_known &= slots.is_some();
+            for slot in slots.into_iter().flatten() {
                 references
                     .entry(slot)
                     .or_default()
@@ -2722,7 +2710,7 @@ fn isolated_array_constructors(
     }
     let mut preheader_slots = BTreeSet::new();
     for statement in preheader {
-        preheader_slots.extend(direct_statement_slots(statement)?);
+        preheader_slots.extend(crate::cursor::named_slots(statement)?);
     }
     let mut isolated = Vec::new();
     for (slot, sites) in references {
@@ -2779,6 +2767,9 @@ fn isolated_array_constructors(
                 }
             })
         {
+            if !all_known {
+                return None;
+            }
             isolated.push(slot);
         }
     }
@@ -2789,6 +2780,7 @@ fn isolated_array_constructors(
 /// that entered the loop from outside. Returns the blocks the clone created.
 struct AppliedPlan {
     blocks: BTreeSet<BlockId>,
+    preheader: BlockId,
     counted: Option<CountedLoopFact>,
 }
 
@@ -2834,6 +2826,13 @@ fn apply(function: &mut Function, header: BlockId, plan: Plan) -> Option<Applied
         cloned_alignments.push(*function.slot_align.get(slot as usize)?);
     }
 
+    let mut renumber = |operand: &mut Operand| {
+        if let Operand::Value(value) = operand
+            && let Some(mapped) = value_map.get(value)
+        {
+            *value = *mapped;
+        }
+    };
     let mut clones = Vec::new();
     for block in &plan.body {
         let mut cloned = function.blocks[*block as usize].clone();
@@ -2847,13 +2846,9 @@ fn apply(function: &mut Function, header: BlockId, plan: Plan) -> Option<Applied
             if let Stmt::Let(value, _) = stmt {
                 *value = *value_map.get(value)?;
             }
-            for operand in stmt_operands_mut(stmt)? {
-                remap_operand(operand, &value_map);
-            }
+            stmt.change_operands(&mut renumber);
         }
-        for operand in term_operands_mut(&mut cloned.term) {
-            remap_operand(operand, &value_map);
-        }
+        cloned.term.change_operands(&mut renumber);
         for target in term_targets_mut(&mut cloned.term) {
             if let Some(mapped) = block_map.get(target) {
                 *target = *mapped;
@@ -2884,9 +2879,9 @@ fn apply(function: &mut Function, header: BlockId, plan: Plan) -> Option<Applied
         header_clone.term = Term::Branch(zero_trip, found_exit, rotate_entry_id);
 
         let mut stepped = counted.stepped.clone();
-        remap_operand(&mut stepped, &value_map);
+        renumber(&mut stepped);
         let mut latch_bound = counted.bound.clone();
-        remap_operand(&mut latch_bound, &value_map);
+        renumber(&mut latch_bound);
         let latch_clone = clones.get_mut(latch_index)?;
         if !matches!(latch_clone.term, Term::Goto(target) if target == *block_map.get(&header)?)
         {
@@ -2962,6 +2957,8 @@ fn apply(function: &mut Function, header: BlockId, plan: Plan) -> Option<Applied
     function.value_tys.extend(cloned_tys);
     function.blocks.extend(clones);
     function.exceptional_edges.extend(cloned_exceptional_edges);
+    let unrolled: Vec<_> = function.unrolled.iter().filter_map(|header| block_map.get(header).copied()).collect();
+    function.unrolled.extend(unrolled);
     function.blocks.push(preheader);
     if let (Some(rotate_entry_id), Some(expected_body)) = (rotate_entry_id, rotated_body) {
         function.blocks.push(crate::Block {
@@ -3000,27 +2997,9 @@ fn apply(function: &mut Function, header: BlockId, plan: Plan) -> Option<Applied
     blocks.extend(rotate_entry_id);
     Some(AppliedPlan {
         blocks,
+        preheader: preheader_id,
         counted,
     })
-}
-
-fn remap_operand(operand: &mut Operand, value_map: &BTreeMap<ValueId, ValueId>) {
-    match operand {
-        Operand::Value(value) => {
-            if let Some(mapped) = value_map.get(value) {
-                *value = *mapped;
-            }
-        }
-        Operand::BorrowedElementPlace(place) => {
-            remap_operand(&mut place.index, value_map);
-            remap_operand(&mut place.guard.len, value_map);
-        }
-        Operand::Const(_)
-        | Operand::Arg(_)
-        | Operand::BorrowedCleanupArg(_)
-        | Operand::BorrowedPlace(_)
-        | Operand::BorrowedFixedElementPlace(_) => {}
-    }
 }
 
 /// One versioned loop's record: its header, the slow copy's blocks, and the `(guard, failure,
@@ -3061,91 +3040,352 @@ fn structurally_valid(function: &Function) -> bool {
 pub(crate) fn version_loops(
     function: &mut Function,
     eliminated_byte_guards: &[EliminatedReadGuard],
+    quick: &BTreeSet<ProgramCall>,
 ) -> (Vec<LoopDecision>, Vec<CountedLoopFact>) {
-    let original = function.clone();
-    let original_traps = trap_call_count(&original);
     let mut decided: BTreeSet<BlockId> = BTreeSet::new();
     let mut cloned: BTreeSet<BlockId> = BTreeSet::new();
+    let mut current = LoopsOf::new(function);
+    let known = known_checks(function, &current, eliminated_byte_guards);
+    let whole = version_nests(function, &mut current, &mut cloned, eliminated_byte_guards, &known, quick);
+    let copies_of_nests = cloned.clone();
+    // The loops which this module refuses, with the place of the decision.
+    let mut refused = BTreeMap::new();
+    let original = function.clone();
+    let original_traps = trap_call_count(&original);
     let mut versioned: Vec<VersionedLoop> = Vec::new();
     let mut decisions: Vec<LoopDecision> = Vec::new();
     let mut counted: Vec<CountedLoopFact> = Vec::new();
 
-    let facts = |function: &Function| {
-        let cfg = Cfg::build(function)?;
-        let loops = discover_loops(function, &cfg)?;
-        Some((cfg, loops))
-    };
-    let mut current = facts(function);
-    while let Some((cfg, loops)) = &current {
-        let Some(shape) = loops
-            .iter()
-            .find(|shape| !decided.contains(&shape.header) && !cloned.contains(&shape.header))
-        else {
+    while let Some(LoopsOf { cfg, loops }) = &current {
+        let Some(analysis) = Analysis::new(function, cfg) else {
             break;
         };
-        decided.insert(shape.header);
-        let Some(analysis) = Analysis::new(function, cfg) else {
-            decisions.push(LoopDecision::KeptChecks(KeptReason::LoopShape));
-            continue;
-        };
-        match admit(
-            function,
-            cfg,
-            &analysis,
-            shape,
-            &cloned,
-            eliminated_byte_guards,
-        ) {
-            Err(reason) => decisions.push(LoopDecision::KeptChecks(reason)),
-            Ok(plan) => {
-                let budget_used = plan.budget_used;
-                let proved = plan.proved.clone();
-                let body = shape.body.clone();
-                drop(analysis);
-                match apply(function, shape.header, plan) {
-                    Some(applied) => {
-                        cloned.extend(applied.blocks);
-                        counted.extend(applied.counted);
-                        versioned.push((shape.header, body, proved));
-                        decisions.push(LoopDecision::Versioned { budget_used });
-                    }
-                    None => {
-                        decisions.push(LoopDecision::KeptChecks(KeptReason::ArithmeticUnproved))
-                    }
+        let mut admitted = None;
+        for shape in loops {
+            if cloned.contains(&shape.header) || !decided.insert(shape.header) {
+                continue;
+            }
+            if let Some(budget_used) = whole.outer.get(&shape.header) {
+                decisions.push(LoopDecision::VersionedAsAWhole { budget_used: *budget_used });
+                continue;
+            }
+            if shape.body.iter().any(|block| known.contains_key(block)) && !has_unknown_checks(&analysis, shape, &known) {
+                decisions.push(LoopDecision::NeedsNoChecks);
+                continue;
+            }
+            match admit(function, cfg, &analysis, shape, &cloned, eliminated_byte_guards) {
+                Err(_) if whole.inner.contains(&shape.header) => decisions.push(LoopDecision::InVersionedLoop),
+                Err(reason) => {
+                    refused.insert(shape.header, decisions.len());
+                    decisions.push(LoopDecision::KeptChecks(reason));
                 }
-                // Only this changes the function.
-                current = facts(function);
+                Ok(plan) => {
+                    admitted = Some((shape.header, shape.body.clone(), plan));
+                    break;
+                }
+            }
+        }
+        let Some((header, body, plan)) = admitted else {
+            break;
+        };
+        let budget_used = plan.budget_used;
+        let proved = plan.proved.clone();
+        match apply(function, header, plan) {
+            Some(applied) => {
+                cloned.extend(applied.blocks);
+                counted.extend(applied.counted);
+                versioned.push((header, body, proved));
+                decisions.push(LoopDecision::Versioned { budget_used });
+            }
+            None => decisions.push(LoopDecision::KeptChecks(KeptReason::ArithmeticUnproved)),
+        }
+        // Only this changes the function.
+        current = LoopsOf::new(function);
+    }
+
+    if !versioned.is_empty()
+        && !rederives(
+            function,
+            &original,
+            original_traps,
+            &versioned,
+            &cloned,
+            &counted,
+            eliminated_byte_guards,
+        )
+    {
+        *function = original;
+        current = LoopsOf::new(function);
+        cloned = copies_of_nests;
+        counted.clear();
+        for decision in &mut decisions {
+            if matches!(decision, LoopDecision::Versioned { .. }) {
+                *decision = LoopDecision::KeptChecks(KeptReason::RederivationFailed);
             }
         }
     }
-
-    if versioned.is_empty() {
-        return (decisions, counted);
+    version_refused_loops(function, &mut current, &mut cloned, &refused, &mut decisions, &known, quick);
+    // The checks say what is so behind them, and so they go last.
+    for (block, ok) in &known {
+        function.blocks[*block as usize].term = Term::Goto(*ok);
     }
-    if !rederives(
-        function,
-        &original,
-        original_traps,
-        &versioned,
-        &cloned,
-        &counted,
-        eliminated_byte_guards,
-    ) {
-        *function = original;
-        return (
-            decisions
-            .into_iter()
-            .map(|decision| match decision {
-                LoopDecision::Versioned { .. } => {
-                    LoopDecision::KeptChecks(KeptReason::RederivationFailed)
-                }
-                other => other,
-            })
-            .collect(),
-            Vec::new(),
-        );
-    }
+    function.exceptional_edges.retain(|edge| !known.contains_key(&edge.block));
     (decisions, counted)
+}
+
+/// The checks which are right whatever is in front of their loops ([`nests::known_guards`]), with where they lead. A loop
+/// which counts and has a second way out keeps its checks: [`admit`] makes more of them, because LLVM learns from it how
+/// much the loop may read.
+fn known_checks(
+    function: &Function,
+    current: &Option<LoopsOf>,
+    eliminated_byte_guards: &[EliminatedReadGuard],
+) -> BTreeMap<BlockId, BlockId> {
+    let mut known = BTreeMap::new();
+    let Some(LoopsOf { cfg, loops }) = current else { return known };
+    let Some(analysis) = Analysis::new(function, cfg) else { return known };
+    let is_counted = |shape: &LoopShape| {
+        admit(function, cfg, &analysis, shape, &BTreeSet::new(), eliminated_byte_guards).is_ok_and(|plan| plan.counted.is_some())
+    };
+    let mut counted = BTreeMap::new();
+    for shape in loops {
+        for guard in nests::known_guards(function, cfg, &analysis, loops, shape, &known) {
+            let around = loops.iter().filter(|shape| shape.body.contains(&guard.block)).min_by_key(|shape| shape.body.len());
+            if !around.is_some_and(|around| *counted.entry(around.header).or_insert_with(|| is_counted(around))) {
+                known.insert(guard.block, guard.ok);
+            }
+        }
+    }
+    known
+}
+
+fn has_unknown_checks(analysis: &Analysis<'_>, shape: &LoopShape, known: &BTreeMap<BlockId, BlockId>) -> bool {
+    shape.body.iter().any(|block| !known.contains_key(block) && !matches!(analysis.any_guard(*block), Ok(None)))
+}
+
+/// Whether a loop has a check which is not next to a call of a function in each round. What such a check takes does not
+/// matter, and a second copy of the loop is not free.
+fn checks_matter(
+    function: &Function,
+    cfg: &Cfg,
+    analysis: &Analysis<'_>,
+    loops: &[LoopShape],
+    shape: &LoopShape,
+    known: &BTreeMap<BlockId, BlockId>,
+    quick: &BTreeSet<ProgramCall>,
+) -> bool {
+    let is_quick = |stmt: &Stmt| matches!(stmt, Stmt::Let(_, Rvalue::Call(DirectCall::Program(called), _)) if quick.contains(called));
+    let calls = |shape: &LoopShape| {
+        let mut always = shape.body.iter().filter(|block| cfg.dominates(**block, shape.latch));
+        always.any(|block| function.blocks[*block as usize].stmts.iter().any(|stmt| is_call(stmt) && !is_quick(stmt)))
+    };
+    let around = |block: &BlockId| loops.iter().filter(|shape| shape.body.contains(block)).min_by_key(|shape| shape.body.len());
+    let mut checked = shape
+        .body
+        .iter()
+        .filter(|block| !known.contains_key(block) && analysis.any_guard(**block).is_ok_and(|guard| guard.is_some()));
+    checked.any(|block| around(block).is_some_and(|shape| !calls(shape)))
+}
+
+/// The functions which take a few steps, in no loop, and call nothing. LLVM puts them where they are called.
+pub(crate) fn quick_functions(functions: &[Function]) -> BTreeSet<ProgramCall> {
+    const STEPS: usize = 48;
+    let is_quick = |function: &&Function| {
+        let blocks = &function.blocks;
+        if blocks.iter().map(|block| block.stmts.len() + 1).sum::<usize>() > STEPS
+            || blocks.iter().any(|block| !matches!(block.term, Term::Unreachable) && block.stmts.iter().any(is_call))
+        {
+            return false;
+        }
+        // The blocks from which every way ends.
+        let mut ending = BTreeSet::new();
+        while let Some(block) = blocks
+            .iter()
+            .find(|block| !ending.contains(&block.id) && successors(&block.term).iter().all(|target| ending.contains(target)))
+        {
+            ending.insert(block.id);
+        }
+        ending.len() == blocks.len()
+    };
+    functions.iter().filter(is_quick).map(|function| function.name.clone()).collect()
+}
+
+pub(crate) fn is_call(stmt: &Stmt) -> bool {
+    matches!(stmt, Stmt::Let(_, Rvalue::Call(..) | Rvalue::CallWithCleanup(_) | Rvalue::CallIndirect { .. }))
+}
+
+/// The loops of a function as it is.
+struct LoopsOf {
+    cfg: Cfg,
+    loops: Vec<LoopShape>,
+}
+
+impl LoopsOf {
+    fn new(function: &Function) -> Option<Self> {
+        let cfg = Cfg::build(function)?;
+        let loops = discover_loops(function, &cfg)?;
+        Some(Self { cfg, loops })
+    }
+}
+
+/// The loops which [`version_nests`] has versioned, by their headers.
+#[derive(Default)]
+struct Nests {
+    /// With the statements which each has.
+    outer: BTreeMap<BlockId, usize>,
+    /// Those within another one.
+    inner: BTreeSet<BlockId>,
+}
+
+/// Version loops which have loops in them, the outermost ones first.
+fn version_nests(
+    function: &mut Function,
+    current: &mut Option<LoopsOf>,
+    cloned: &mut BTreeSet<BlockId>,
+    eliminated_byte_guards: &[EliminatedReadGuard],
+    known: &BTreeMap<BlockId, BlockId>,
+    quick: &BTreeSet<ProgramCall>,
+) -> Nests {
+    let mut nests = Nests::default();
+    let has_nest = |LoopsOf { loops, .. }: &LoopsOf| loops.iter().any(|shape| loops.iter().any(|inner| is_within(inner, shape)));
+    if !current.as_ref().is_some_and(has_nest) {
+        return nests;
+    }
+    let versioned = version_as_a_whole(function, current, cloned, |function, cfg, analysis, loops, shape| {
+        let mut within = loops.iter().filter(|inner| is_within(inner, shape)).peekable();
+        // A loop which counts and has a second way out is worth more by itself: LLVM learns how much it may read.
+        within.peek().is_some()
+            && checks_matter(function, cfg, analysis, loops, shape, known, quick)
+            && !within.any(|inner| {
+                admit(function, cfg, analysis, inner, &BTreeSet::new(), eliminated_byte_guards).is_ok_and(|plan| plan.counted.is_some())
+            })
+    });
+    for (header, budget_used, inner) in versioned {
+        nests.outer.insert(header, budget_used);
+        nests.inner.extend(inner);
+    }
+    nests
+}
+
+fn is_within(inner: &LoopShape, shape: &LoopShape) -> bool {
+    inner.header != shape.header && shape.body.contains(&inner.header)
+}
+
+/// Give the loops which [`admit`] has refused the check in front of them which [`nests`] finds. Those with loops in them
+/// were tried before.
+fn version_refused_loops(
+    function: &mut Function,
+    current: &mut Option<LoopsOf>,
+    cloned: &mut BTreeSet<BlockId>,
+    refused: &BTreeMap<BlockId, usize>,
+    decisions: &mut [LoopDecision],
+    known: &BTreeMap<BlockId, BlockId>,
+    quick: &BTreeSet<ProgramCall>,
+) {
+    if refused.is_empty() {
+        return;
+    }
+    let versioned = version_as_a_whole(function, current, cloned, |function, cfg, analysis, loops, shape| {
+        refused.contains_key(&shape.header)
+            && !loops.iter().any(|inner| is_within(inner, shape))
+            && checks_matter(function, cfg, analysis, loops, shape, known, quick)
+    });
+    for (header, budget_used, _) in versioned {
+        decisions[refused[&header]] = LoopDecision::VersionedAsAWhole { budget_used };
+    }
+}
+
+/// Copy the loops which are wanted and for which [`nests`] has a plan, and find each plan again in the result, or leave the
+/// function as it was. Gives the headers of the loops, their sizes, and the headers of the loops in them.
+fn version_as_a_whole(
+    function: &mut Function,
+    current: &mut Option<LoopsOf>,
+    cloned: &mut BTreeSet<BlockId>,
+    mut is_wanted: impl FnMut(&Function, &Cfg, &Analysis<'_>, &[LoopShape], &LoopShape) -> bool,
+) -> Vec<(BlockId, usize, Vec<BlockId>)> {
+    let mut plans: Vec<(BlockId, Plan, Vec<BlockId>)> = Vec::new();
+    {
+        let Some(LoopsOf { cfg, loops }) = current else { return Vec::new() };
+        let Some(analysis) = Analysis::new(function, cfg) else { return Vec::new() };
+        for shape in loops.iter().rev() {
+            if !plans.iter().any(|(_, plan, _)| plan.body.contains(&shape.header))
+                && is_wanted(function, cfg, &analysis, loops, shape)
+                && let Some(plan) = nests::plan(function, cfg, &analysis, loops, shape, cloned)
+            {
+                let inner = loops.iter().filter(|inner| is_within(inner, shape)).map(|inner| inner.header).collect();
+                plans.push((shape.header, plan, inner));
+            }
+        }
+        // With a copy of a loop there are two of each value which it or its end makes, and a front behind it can use neither.
+        let is_of_a_copy = |operand: &Operand| {
+            analysis.def(operand).is_some_and(|(block, ..)| plans.iter().any(|(_, plan, _)| plan.body.contains(&block)))
+        };
+        let stands: Vec<_> = plans.iter().map(|(_, plan, _)| !plan.in_front(is_of_a_copy)).collect();
+        let mut stands = stands.into_iter();
+        plans.retain(|_| stands.next() == Some(true));
+    }
+    if plans.is_empty() {
+        return Vec::new();
+    }
+    let before = function.clone();
+    let mut copies = cloned.clone();
+    let mut versioned = Vec::new();
+    let mut whole = Vec::new();
+    for (header, mut plan, inner) in plans {
+        whole.push((header, plan.budget_used, inner));
+        let (body, proved) = (plan.body.clone(), plan.proved.clone());
+        let applied = plan.move_values(before.value_tys.len(), function.value_tys.len()).and_then(|()| apply(function, header, plan));
+        let Some(applied) = applied else {
+            *function = before;
+            return Vec::new();
+        };
+        copies.extend(applied.blocks);
+        versioned.push((header, applied.preheader, body, proved));
+    }
+    let now = LoopsOf::new(function);
+    if !now.as_ref().is_some_and(|now| nests_rederive(function, now, &before, &versioned, &copies)) {
+        *function = before;
+        return Vec::new();
+    }
+    *current = now;
+    *cloned = copies;
+    whole
+}
+
+/// The header, the new block in front, the slow copy, and the checks which the fast copy does not have.
+type NestVersion = (BlockId, BlockId, Vec<BlockId>, Vec<(BlockId, BlockId, BlockId)>);
+
+fn nests_rederive(
+    function: &Function,
+    LoopsOf { cfg, loops }: &LoopsOf,
+    before: &Function,
+    versioned: &[NestVersion],
+    cloned: &BTreeSet<BlockId>,
+) -> bool {
+    if !structurally_valid(function) || trap_call_count(function) != trap_call_count(before) {
+        return false;
+    }
+    // The slow copies are what the loops were, but for the way to a loop which has a check in front of it now.
+    let is_kept = |block: BlockId| {
+        let mut now = function.blocks[block as usize].clone();
+        for target in term_targets_mut(&mut now.term) {
+            if let Some((header, ..)) = versioned.iter().find(|(_, preheader, ..)| preheader == target) {
+                *target = *header;
+            }
+        }
+        crate::print::block_text(&now) == crate::print::block_text(&before.blocks[block as usize])
+    };
+    if !versioned.iter().flat_map(|(_, _, body, _)| body).all(|block| is_kept(*block)) {
+        return false;
+    }
+    let Some(analysis) = Analysis::new(function, cfg) else { return false };
+    versioned.iter().all(|(header, _, _, proved)| {
+        loops
+            .iter()
+            .find(|shape| shape.header == *header)
+            .and_then(|shape| nests::plan(function, cfg, &analysis, loops, shape, cloned))
+            .is_some_and(|plan| plan.proved == *proved)
+    })
 }
 
 /// Re-derive the facts the rewrite was built from, **from the rewritten function**, and check them.
@@ -3342,7 +3582,7 @@ mod tests {
     #[test]
     fn versioned_array_construction_preserves_private_alignment() -> Result<(), String> {
         let mut function = unchecked_source(
-            "fn run() -> i64 { mut at := 0; mut sum := 0; loop { if at >= 4 { break }; values := [0, 1, 2, 3]; sum = sum + values[at]; at = at + 1 }; return sum }",
+            "fn run(n: i64) -> i64 { mut at := 0; mut sum := 0; loop { if at >= n { break }; values := [0, 1, 2, 3]; sum = sum + values[at]; at = at + 1 }; return sum }",
         );
         let original_slots = function.slots.len();
         let source = function
@@ -3355,7 +3595,7 @@ mod tests {
             })
             .ok_or("expected valid construction fixture")?;
         function.slot_align[source as usize] = Some(64);
-        let (decisions, _) = version_loops(&mut function, &[]);
+        let (decisions, _) = version_loops(&mut function, &[], &BTreeSet::new());
         assert!(
             decisions
                 .iter()
@@ -3381,10 +3621,10 @@ mod tests {
     #[test]
     fn a_loop_is_decided_from_the_function_as_it_is() {
         let original = unchecked_source(
-            "fn run(xs: slice<i64>, ys: slice<i64>) -> i64 {\n  mut sum := 0\n  mut i := 0\n  loop {\n    if i >= xs.len() { break }\n    sum = sum + xs[i]\n    i = i + 1\n  }\n  mut k := 0\n  loop {\n    if k >= ys.len() { break }\n    sum = sum * 3 + ys[k]\n    k = k + 1\n  }\n  return sum\n}",
+            "fn run(xs: slice<i64>, ys: slice<i64>, n: i64) -> i64 {\n  mut sum := 0\n  mut i := 0\n  loop {\n    if i >= n { break }\n    sum = sum + xs[i]\n    i = i + 1\n  }\n  mut k := 0\n  loop {\n    if k >= n { break }\n    sum = sum * 3 + ys[k]\n    k = k + 1\n  }\n  return sum\n}",
         );
         let mut small = original.clone();
-        let (decisions, _) = version_loops(&mut small, &[]);
+        let (decisions, _) = version_loops(&mut small, &[], &BTreeSet::new());
         assert!(
             matches!(decisions[..], [LoopDecision::Versioned { .. }, LoopDecision::Versioned { .. }]),
             "{decisions:?}"
@@ -3398,7 +3638,7 @@ mod tests {
                 term: Term::Unreachable,
             });
         }
-        let (decisions, _) = version_loops(&mut full, &[]);
+        let (decisions, _) = version_loops(&mut full, &[], &BTreeSet::new());
         assert!(
             matches!(decisions[..], [LoopDecision::KeptChecks(KeptReason::RederivationFailed)]),
             "{decisions:?}"
@@ -3540,7 +3780,7 @@ mod tests {
         assert_eq!(proofs.len(), 1, "Plan 64 supplies one committed proof");
 
         let mut missing = simplified.clone();
-        let (decisions, _) = version_loops(&mut missing, &[]);
+        let (decisions, _) = version_loops(&mut missing, &[], &BTreeSet::new());
         assert!(
             decisions.iter().any(|decision| matches!(
                 decision,
@@ -3550,7 +3790,7 @@ mod tests {
         );
 
         let mut accepted = simplified.clone();
-        let (decisions, _) = version_loops(&mut accepted, &proofs);
+        let (decisions, _) = version_loops(&mut accepted, &proofs, &BTreeSet::new());
         assert!(
             decisions
                 .iter()
@@ -3570,7 +3810,7 @@ mod tests {
                 _ => forged.scalar = i64_ty(),
             }
             let mut rejected = simplified.clone();
-            let (decisions, _) = version_loops(&mut rejected, &[forged]);
+            let (decisions, _) = version_loops(&mut rejected, &[forged], &BTreeSet::new());
             assert!(
                 decisions.iter().any(|decision| matches!(
                     decision,
@@ -3584,7 +3824,7 @@ mod tests {
         let mut wider = unchecked_source(wider_source);
         let wider_proofs = crate::byte_ranges::simplify(&mut wider);
         assert_eq!(wider_proofs.len(), 1, "Plan 64 may prove a wider byte read");
-        let (decisions, _) = version_loops(&mut wider, &wider_proofs);
+        let (decisions, _) = version_loops(&mut wider, &wider_proofs, &BTreeSet::new());
         assert!(
             decisions.iter().any(|decision| matches!(
                 decision,
@@ -3602,7 +3842,7 @@ mod tests {
             );
             let original = unchecked_source(&source);
             let mut function = original.clone();
-            let (decisions, counted) = version_loops(&mut function, &[]);
+            let (decisions, counted) = version_loops(&mut function, &[], &BTreeSet::new());
             assert!(
                 decisions
                     .iter()
@@ -3671,7 +3911,7 @@ mod tests {
                     _ => {}
                 }
                 assert!(changed, "mutation {mutation}");
-                let (decisions, counted) = version_loops(&mut bad, &[]);
+                let (decisions, counted) = version_loops(&mut bad, &[], &BTreeSet::new());
                 assert!(!decisions.iter().any(|d| matches!(d, LoopDecision::Versioned { .. })),
                     "{accessor} malformed live guard {mutation}: {decisions:?}");
                 assert!(counted.is_empty(), "malformed live guard must publish no extent: {mutation}");

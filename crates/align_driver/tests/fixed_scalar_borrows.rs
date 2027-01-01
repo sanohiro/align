@@ -187,10 +187,10 @@ const MAIN: &str = r#"module main
 import model
 fn computed() -> i64 = 1
 Owned { label: string, values: [i64; 4] }
-fn affine() -> i64 {
+fn affine(count: i64) -> i64 {
   mut values := [0, 0, 0, 0]
   mut at := 0
-  loop { if at >= 4 { break }; values[at] = at; at = at + 1 }
+  loop { if at >= count { break }; values[at] = at; at = at + 1 }
   copied := model.copied(values)
   return model.inspect(values) + copied[1] + values[2] + values[3]
 }
@@ -234,7 +234,7 @@ fn exercise(iterations: i64, early: bool) -> i64 {
 }
 fn main() -> i32 {
   if choice(true) != 2 || choice(false) != 6 { return 10 }
-  if owned_sibling() != 7 || affine() != 6 || terminating(true) != 17 || terminating(false) != 2 { return 11 }
+  if owned_sibling() != 7 || affine(4) != 6 || terminating(true) != 17 || terminating(false) != 2 { return 11 }
   if exercise(0, true) != 4 || exercise(1, false) != 6 || exercise(3, true) != 7 { return 1 }
   mut values := [computed(), 2, 3, 4]
   match model.fallible(values, true) { Err(error) => { if error != 7 { return 2 } } Ok(value) => { return 3 } }
@@ -988,7 +988,7 @@ fn fixed_scalar_construction_inside_versioned_loop() {
                 .collect::<Vec<_>>()
                 .join(", ");
             let source = format!(
-                "fn inspect(borrow values: [i64; {length}]) -> i64 = values[0]\nfn run() -> i64 {{ mut at := 0; mut sum := 0; loop {{ if at >= {length} {{ break }}; values := [{elems}]; sum = sum + values[at] + inspect(values); at = at + 1 }}; return sum }}\nfn main() -> i32 {{ if run() != {} {{ return 1 }}; return 0 }}",
+                "fn inspect(borrow values: [i64; {length}]) -> i64 = values[0]\nfn run(count: i64) -> i64 {{ mut at := 0; mut sum := 0; loop {{ if at >= count {{ break }}; values := [{elems}]; sum = sum + values[at] + inspect(values); at = at + 1 }}; return sum }}\nfn main() -> i32 {{ if run({length}) != {} {{ return 1 }}; return 0 }}",
                 length * (length - 1) / 2
             );
             let program = checked(&source);
@@ -1527,7 +1527,7 @@ fn fixed_text_construction_in_loops() {
         for (length, literal) in [(4, false), (37, true)] {
             let elements = vec![if literal { "\"abc\"" } else { "text" }; length].join(",");
             let source = format!(
-                "fn inspect(borrow values:[str;{length}])->i64=values[0].len()\nfn run(text:str)->i64{{mut at:=0;mut total:=0;loop{{if at>={length}{{break}};values:=[{elements}];total=total+values[at].len()+inspect(values);at=at+1}};return total}}\nfn main()->i32{{if run(\"abc\")!={}{{return 1}};return 0}}",
+                "fn inspect(borrow values:[str;{length}])->i64=values[0].len()\nfn run(text:str,count:i64)->i64{{mut at:=0;mut total:=0;loop{{if at>=count{{break}};values:=[{elements}];total=total+values[at].len()+inspect(values);at=at+1}};return total}}\nfn main()->i32{{if run(\"abc\",{length})!={}{{return 1}};return 0}}",
                 length * 6
             );
             let program = checked(&source);
