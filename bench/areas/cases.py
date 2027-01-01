@@ -72,6 +72,7 @@ C_HEAD = r'''
 #include <stdlib.h>
 #include <string.h>
 typedef struct { const char *data; int64_t len; } str;
+struct view { void *data; int64_t len; };
 typedef struct { double x, y; int32_t id; bool active; } P; // Align puts the widest field first
 static inline int64_t mix(int64_t x) { return (int64_t)((uint64_t)(x ^ (x >> 17)) * 6364136223846793005u + 1442695040888963407u); }
 '''
@@ -353,6 +354,21 @@ case(LOOPS, 'matrix_rows', 'xs:f64 ys:f64 out:f64', """{
   }
   return 0
 }""", 'for (int i = 0; i < 32; i++) { for (int j = 0; j < 32; j++) out[i * 32 + j] = 0; for (int k = 0; k < 32; k++) for (int j = 0; j < 32; j++) out[i * 32 + j] += xs[i * 32 + k] * ys[k * 32 + j]; } return 0;', sizes=(1024,), per=32)
+case(LOOPS, 'rows_of_caller', 'xs:f64 ys:f64 mut_out:f64', """{
+  mut k := 0
+  loop {
+    if k >= 32 { break }
+    x := xs[k]
+    mut m := 0
+    loop {
+      if m >= 32 { break }
+      mut_out[m] = mut_out[m] * 0.5 + x * ys[k * 32 + m]
+      m = m + 1
+    }
+    k = k + 1
+  }
+  return 0
+}""", 'for (int k = 0; k < 32; k++) for (int j = 0; j < 32; j++) mut_out[j] = mut_out[j] * 0.5 + xs[k] * ys[k * 32 + j]; return 0;', sizes=(1024,))
 case(LOOPS, 'find_first', 'xs:i32 k=126:i32', '{' + WALK + '    if xs[i] == k { return i }\n    i = i + 1\n  }\n  return 0 - 1\n}', f'{LOOP} if (xs[i] == k) return i; return -1;')
 case(LOOPS, 'binary_search', 'idx:i64 xs:i64', """{
   mut found := 0

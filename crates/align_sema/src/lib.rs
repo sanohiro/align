@@ -54910,10 +54910,8 @@ impl<'a, 't> Checker<'a, 't> {
     /// now **rejects** any call it cannot prove disjoint (an unresolvable or unknown-origin
     /// argument), not just same-named locals; (2) a function with an `out` parameter **cannot become
     /// a first-class `fn` value** (rejected — see `resolve_local_fn`), so there is no unchecked
-    /// indirect call; and (3) `extern "C"` is **import-only** (bodyless declarations) — Align has no
-    /// C-ABI *export* of a function body, so no external, unchecked caller exists. If a
-    /// separate-compilation / C-export path is ever added, param-derived `map_into` `noalias`
-    /// emission must be re-gated (its callers would no longer be provably checked).
+    /// indirect call; and (3) no Align source exports a body to C. Only `--export` keeps a function
+    /// visible, and its C callers have to keep the rule themselves (`docs/guide/16-toolchain.md`).
     fn slice_root_is_known(&self, root: LocalId) -> bool {
         let l = &self.locals[root as usize];
         l.is_param || !matches!(self.resolve(l.ty), Ty::Bitset | Ty::Slice(_))

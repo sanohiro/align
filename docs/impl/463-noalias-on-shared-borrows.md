@@ -1,5 +1,7 @@
 # `noalias` on every shared borrow of a header
 
+**Current rule:** [plan 493](493-noalias-on-parameters.md), for `borrow mut`, `out` and views by value too.
+
 Candidate 7 of the [survey](456-survey-of-real-programs.md). [Plan 69](69-loop-facts-plan.md) states `noalias` on the
 header of a `borrow` parameter only if the whole body writes no header, allocates nothing and calls nothing but checks.
 Of the 430 functions of align-llm with such a parameter 374 are not of this kind, and the loop of the sampler is in one.

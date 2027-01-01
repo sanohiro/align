@@ -175,7 +175,9 @@ captures(none)            already emitted for Borrow when the borrow is not
                           — carries every other header fact and not this one
 ```
 
-`noalias` stays on `Borrow` exactly as plan 68 G1 states it, and this plan does
+**Superseded by [plan 493](493-noalias-on-parameters.md):** every pointer which a parameter brings
+carries `noalias`, `BorrowMut` and `Out` among them, because the checker rejects each call which
+could break it. As planned here, `noalias` stays on `Borrow` exactly as plan 68 G1 states it, and this plan does
 not widen it to `BorrowMut`. The reason is that `Borrow` also carries `readonly`,
 so a `Borrow` header is never written through; a writable header has no such
 companion claim, and `noalias` on it would turn an aliasing pair of arguments
@@ -207,8 +209,8 @@ I1  a materialized header dominates every use it replaces, and is materialized
 I2  the cache is killed by any write to the place, by any call that could write
     it, and at a loop back-edge when the place is assignable in the loop.
     The fail-closed default is no caching
-I3  (superseded by plan 463: a shared borrow is stable for the whole call, so
-    a body without a raw pointer states noalias whatever else it writes)
+I3  (superseded by plans 463 and 493: a body without a raw pointer states
+    noalias on every pointer of a parameter, whatever else it writes)
     noalias is emitted on a Borrow header parameter of a function only when
     that function's body is available and writes no view header at all —
     neither directly nor through a call it hands a header pointer to, with an
@@ -268,8 +270,8 @@ restriction later cannot silently invalidate it.
 | Cell | Required behavior | Owner |
 | --- | --- | --- |
 | Header load versus element store that can alias | `align.elem` disjoint from `align.view.header` only for a `T` with no reachable header (I4); otherwise untagged | new `loop_facts` owner asserting the tagged and untagged forms for `slice<f32>` and `slice<str>`; `struct_slice_fields` |
-| Mutable view | `BorrowMut` header gets `nonnull dereferenceable(16) align 8`, never `readonly` and never `noalias`; element stores tagged `align.elem` | new `loop_facts` owner asserting `noalias`'s absence on a `borrow mut` header; `out_params`, `borrowed_params` |
-| Header written anywhere in the body | no entry-block materialization and no TBAA; `noalias` stays on a shared borrow ([plan 463](463-noalias-on-shared-borrows.md)) | `borrowed_replacement`, `owned_field_replacement`, `g1_header_cache_absent_when_header_written` |
+| Mutable view | `BorrowMut` header gets `nonnull dereferenceable(16) align 8`, never `readonly`; `noalias` since [plan 493](493-noalias-on-parameters.md); element stores tagged `align.elem` | `g1_mutable_header_attributes`; `out_params`, `borrowed_params` |
+| Header written anywhere in the body | no entry-block materialization and no TBAA; `noalias` stays ([plan 493](493-noalias-on-parameters.md)) | `borrowed_replacement`, `owned_field_replacement`, `g1_header_cache_absent_when_header_written` |
 | Imported declaration | no body, so no `noalias`; the other header attributes are unaffected | new negative owner over `declare_imported_fn`'s output; `imports`, `interface_param_modes` |
 | Two views of the same buffer | unchanged: the existing sema gate rejects the aliasing `out` shapes, and `noalias` is never the thing that makes them sound. Because `noalias` lands only on headers which nothing writes during the call, two shared borrows of one place cannot be made unsound by it | `out_params::out_arg_aliasing_another_arg_rejected`, `out_arg_two_slices_of_same_array_rejected`, `map_into::map_into_dst_aliasing_source_rejected`, plus a new owner passing one place as two `borrow` arguments and as a `borrow`/`borrow mut` pair |
 | Interprocedural laundering | a view whose pointer came from FFI, `unsafe raw` or a `resource` payload carries no TBAA (I5), and no `noalias` where the body itself holds a `raw` ([plan 463](463-noalias-on-shared-borrows.md)) | `ffi_views`, `unsafe_raw`, new negative owner |
@@ -407,8 +409,8 @@ inline byte reads           the shipped whitelist initially omitted
                             rejected by the wildcard
 owner names                 `g1_noalias_absent_on_mutable_and_imported_headers`
                             ships as two owners: the mutable half is
-                            `g1_noalias_absent_on_mutable_headers` in
-                            `loop_facts.rs`, and the imported half is a codegen
+                            `g1_mutable_header_attributes` in
+                            `loop_facts.rs` (renamed by plan 493), and the imported half is a codegen
                             unit owner over the shared attribute helper, since
                             an interface-only dependency's `declare` is not
                             reachable from whole-program IR. Two owners are

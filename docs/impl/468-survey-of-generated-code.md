@@ -326,6 +326,7 @@ The kernel of `par_map` was written in the code generator, apart from the loops 
 `Unpin`](https://github.com/rust-lang/rust/blob/16c1e12ad7d2c99998ff054021b22fd862b4ec96/compiler/rustc_ty_utils/src/abi.rs#L350-L372),
 and Swift to [`inout`](https://github.com/swiftlang/swift/blob/6228f6664b2322eb531f7f50b416650618600585/lib/IRGen/GenCall.cpp#L363-L377).
 [Plan 69](69-loop-facts-plan.md) says that `borrow mut` never carries `noalias`. The matrix has to say why it may.
+[Plan 493](493-noalias-on-parameters.md) does.
 
 ### 13. `json.encode` reads the record in place
 
@@ -339,13 +340,13 @@ And after plan 490. Rows 1, 2, 5 and 6 come from [the measurement](#after-plans-
 
 | | Candidate | Times slower now | Expected |
 | ---: | --- | --- | --- |
-| 1 | Sums of the rows of a matrix, and a total under a mask in `vec` | 2.4, 1.9 | As C |
+| 1 | Sums of the rows of a matrix, and a total under a mask in `vec` | 2.4, 1.9 | **The matrix done, [plan 493](493-noalias-on-parameters.md):** 0.46 to 0.26 cycles, and loops which write through a `borrow mut` up to 4.6 times faster. The mask is left: no real program has it |
 | 2 | [15](#15-to_soa-and-chunks) | 1.6, 1.4 | As C |
 | 3 | [Records copied as a whole](#20-records-copied-as-a-whole) | Up to 2 | 11 fields in 40 bytes 4.7 to about 2 cycles |
 | 4 | [Filtered bytes and `i32` in vectors](#19-filtered-bytes-and-i32-in-vectors) | As C | `u8` 1.0 to 0.4 cycles, lists of characters 3 to about 0.5 |
 | 5 | Lookups in a table whose index is bounded | 1.8 | As C |
 | 6 | Wide products of `i8`, and wide sums of 16 bits in short arrays. More totals for products of `i32`, which have as few as C | 1.5 to 1.6, `i32` 1.0 | As C, `i32` half |
-| 7 | [16](#16-append-of-short-texts-to-a-buffer), [12](#12-noalias-and-capturesnone-on-borrow-mut), [14](#14-short-arrays-in-the-frame) | 1.3 to 1.7 | |
+| 7 | [16](#16-append-of-short-texts-to-a-buffer), [14](#14-short-arrays-in-the-frame). [12](#12-noalias-and-capturesnone-on-borrow-mut) is done, [plan 493](493-noalias-on-parameters.md) | 1.3 to 1.7 | |
 | 8 | `par_map` with `map`, `where`, `count`, `min` or `max` behind it without the array, and over a `soa` | Not measured | No array |
 
 Plans 491 and 492 came from places which had been tuned on x86-64 alone, not from this list:

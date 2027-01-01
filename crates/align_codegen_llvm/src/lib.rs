@@ -3504,12 +3504,12 @@ pub enum PartitionCodegenView<'a> {
 #[derive(Debug)]
 struct BodyFacts {
     cold: bool,
-    shared_borrows_are_stable: bool,
+    memory_follows_the_rules: bool,
 }
 
 impl BodyFacts {
     fn of(function: &Function) -> BodyFacts {
-        BodyFacts { cold: function.cold, shared_borrows_are_stable: shared_borrows_are_stable(function) }
+        BodyFacts { cold: function.cold, memory_follows_the_rules: memory_follows_the_rules(function) }
     }
 }
 
@@ -8756,9 +8756,10 @@ fn declare_fn<'c>(
         &f.param_modes,
         &param_tys,
         &param_values,
-        program,
-        body.shared_borrows_are_stable,
     );
+    if body.memory_follows_the_rules {
+        mark_params_without_alias(ctx, fv, &f.param_modes, &param_tys, program);
+    }
     // Every Align program function is module-private (internal) EXCEPT:
     //  - the C entry: an `-> i32` `main` keeps the symbol name `main` and IS the C entry (`crt0`
     //    resolves it by name), so it must stay external. A `Result`- or `Unit`-returning main body
@@ -8867,8 +8868,6 @@ fn declare_imported_fn<'c>(
         &imp.param_modes,
         &imp.params,
         &param_values,
-        program,
-        false,
     );
     Ok(fv)
 }
@@ -8935,20 +8934,13 @@ fn mark_borrow_param_contracts_at(
 /// State the borrowed **view header** parameter facts (plan 69 §2.2, plan 68 G1).
 ///
 /// A `borrow`/`borrow mut` view parameter is a pointer to the function's own `{ptr,len}` header, so
-/// `nonnull dereferenceable(16) align 8` is structural and unconditional. `noalias` is not: it is
-/// emitted only on a read-only `borrow` header, and only when `body_states_noalias` says this
-/// function's body is available and has no raw pointer. A writable header has no
-/// `readonly` companion claim, so `noalias` on it would turn an aliasing pair of arguments into
-/// undefined behaviour rather than into a diagnostic — `borrow mut` therefore gains only the
-/// non-aliasing facts, and an imported declaration (no body) gains no `noalias` either.
+/// `nonnull dereferenceable(16) align 8` is structural and unconditional.
 fn mark_view_header_param_facts<'c>(
     ctx: &'c Context,
     function: FunctionValue<'c>,
     modes: &[align_ast::ParamMode],
     param_tys: &[Ty],
     param_values: &[BasicTypeEnum<'c>],
-    program: &Program,
-    body_states_noalias: bool,
 ) {
     let header_ty: BasicTypeEnum<'c> = slice_struct_type(ctx).into();
     let starts = physical_params(param_tys, modes, 0);
@@ -8962,21 +8954,7 @@ fn mark_view_header_param_facts<'c>(
         if !is_view_header_ty(ty) || param_values.get(index) != Some(&header_ty) {
             continue;
         }
-        // The `borrow mut` drop-flag ABI passes `{value_ptr, cleanup_ptr}` *by value*, which is not
-        // a pointer parameter: a pointer attribute on it would be invalid IR.
-        let drop_flag = align_sema::needs_drop_flag(
-            ty,
-            &program.structs,
-            &program.tuples,
-            &program.enums,
-            &program.tagged_types,
-        );
-        let pointer_param = match mode {
-            align_ast::ParamMode::Borrow => true,
-            align_ast::ParamMode::BorrowMut => !drop_flag,
-            align_ast::ParamMode::ByValue | align_ast::ParamMode::Out => false,
-        };
-        if !pointer_param {
+        if !matches!(mode, align_ast::ParamMode::Borrow | align_ast::ParamMode::BorrowMut) || !takes_pointer(function, starts[index]) {
             continue;
         }
         let location = inkwell::attributes::AttributeLoc::Param(starts[index]);
@@ -8985,8 +8963,42 @@ fn mark_view_header_param_facts<'c>(
         add_enum_attr(ctx, function, location, "nonnull");
         add_valued_enum_attr(ctx, function, location, "dereferenceable", VIEW_HEADER_SIZE);
         add_valued_enum_attr(ctx, function, location, "align", VIEW_HEADER_ALIGN);
-        if body_states_noalias && mode == align_ast::ParamMode::Borrow {
-            add_enum_attr(ctx, function, location, "noalias");
+    }
+}
+
+/// Whether this LLVM parameter is a bare pointer. A `borrow mut` whose drop state may change is the pair
+/// `{value_ptr, cleanup_ptr}`, which takes no attribute of a pointer.
+fn takes_pointer(function: FunctionValue<'_>, parameter: u32) -> bool {
+    function.get_nth_param(parameter).is_some_and(|value| value.is_pointer_value())
+}
+
+/// State `noalias` on each pointer which a parameter of a function with a body brings (plan 493).
+///
+/// What the caller can see is written only through `borrow mut`, `out` and an owner which moves in, and no other argument
+/// may reach what these do. So nobody else touches what a `borrow mut` or an `out` addresses, and nobody writes what a
+/// shared borrow or a view addresses. There is one gap: a view may be passed beside its own owner, which moves in.
+/// So a function which takes an owner says nothing of its views.
+fn mark_params_without_alias<'c>(
+    ctx: &'c Context,
+    function: FunctionValue<'c>,
+    modes: &[align_ast::ParamMode],
+    param_tys: &[Ty],
+    program: &Program,
+) {
+    use align_ast::ParamMode::{Borrow, BorrowMut, ByValue, Out};
+    let owner = |(&ty, &mode): (&Ty, &align_ast::ParamMode)| {
+        mode == ByValue && align_sema::ty_capture_is_move(ty, &program.structs, &program.tuples, &program.enums, &program.tagged_types)
+    };
+    let takes_owner = param_tys.iter().zip(modes).any(owner);
+    let starts = physical_params(param_tys, modes, 0);
+    for ((&ty, &mode), &start) in param_tys.iter().zip(modes).zip(&starts) {
+        let alone = match mode {
+            Borrow | BorrowMut => takes_pointer(function, start),
+            Out => passes_in_parts(ty, mode),
+            ByValue => matches!(ty, Ty::Slice(_) | Ty::Str) && !takes_owner,
+        };
+        if alone {
+            add_enum_attr(ctx, function, inkwell::attributes::AttributeLoc::Param(start), "noalias");
         }
     }
 }
@@ -9836,8 +9848,8 @@ fn is_builder_header_ty(ty: Ty) -> bool {
 //
 // The first two are only sound while nothing in the body can write header memory a parameter
 // pointer may reach, so they are gated on [`view_facts_plan`], a whitelist proof that fails closed.
-// A shared `borrow` also carries `noalias`, by the rule of the language in
-// [`shared_borrows_are_stable`], so LLVM keeps its header in a loop where that proof fails.
+// Each pointer of a parameter also carries `noalias`, by the rule of the language in
+// [`memory_follows_the_rules`], so LLVM keeps a header in a loop where that proof fails.
 
 /// The byte size of the `{ptr,len}` view header (`slice_struct_type`) — the extent claimed by
 /// `dereferenceable` on a borrowed header parameter. Asserted against the real data layout in
@@ -10036,12 +10048,11 @@ fn stmt_keeps_view_facts(f: &Function, stmt: &Stmt) -> bool {
     }
 }
 
-/// Whether what a shared `borrow` parameter of `f` points to stays as it is until `f` returns, which
-/// is what `noalias` states beside `readonly` (plan 463). The checker sees to it: no argument of a
-/// call may write what another one borrows, a closure captures no exclusive borrow, a view passed or
-/// captured by value is read-only, and a task writes nothing which it captured. Only a raw pointer
-/// could get past these rules.
-fn shared_borrows_are_stable(f: &Function) -> bool {
+/// Whether `f` reaches memory only as the rules of the language let it, which is what `noalias` on its
+/// parameters needs (plans 463 and 493). The checker sees to it: no argument of a call may write what
+/// another one borrows, a closure captures no exclusive borrow, a view passed or captured by value is
+/// read-only, and a task writes nothing which it captured. Only a raw pointer could get past these rules.
+fn memory_follows_the_rules(f: &Function) -> bool {
     !f.slots.iter().chain(&f.value_tys).any(|ty| *ty == Ty::Raw)
 }
 
@@ -28470,7 +28481,7 @@ fn main() -> i32 = 0
             emit_llvm_ir(program, &BuildTarget::Baseline, Profile::Release, false, exports, None)
                 .expect("the fixture is valid")
         };
-        // The head of a function, without the numbers of its parameters.
+        // The head of a function, without the numbers of its parameters and what plan 493 says of a view.
         let head = |ir: &str, start: &str, symbol: &str| -> String {
             let line = ir
                 .lines()
@@ -28479,7 +28490,7 @@ fn main() -> i32 = 0
                         && (line.contains(&format!("@\"{symbol}\"(")) || line.contains(&format!("@{symbol}(")))
                 })
                 .unwrap_or_else(|| panic!("{start}{symbol} is missing:\n{ir}"));
-            (0..10).fold(line.to_string(), |line, number| line.replace(&format!(" %{number}"), ""))
+            (0..10).fold(line.to_string(), |line, number| line.replace(&format!(" %{number}"), "")).replace("ptr noalias,", "ptr,")
         };
         let encoded = |name: &str| encoded_program_symbol(&program_call(name));
         let ir = emit(&program, &["text".to_string()]);
@@ -42025,12 +42036,11 @@ fn main() -> i32 = 0
     }
 
     /// Plan 69 PR 1, the "imported declaration" cell: a declaration has no body, so the shared
-    /// header-facts helper is called with no `noalias` authority and must state only the structural
-    /// facts. The same call shape covers `borrow mut`, which never carries `noalias` even when the
-    /// body *is* available. This is a direct owner for the helper, because an interface-only
+    /// header-facts helper must state only the structural facts; `noalias` is stated beside a body, by
+    /// [`mark_params_without_alias`]. This is a direct owner for the helper, because an interface-only
     /// dependency's `declare` is not reachable from whole-program IR.
     #[test]
-    fn imported_and_mutable_view_headers_state_no_noalias() {
+    fn imported_view_headers_state_no_noalias() {
         let ctx = Context::create();
         let module = ctx.create_module("imported");
         let pointer = ctx.ptr_type(AddressSpace::default());
@@ -42048,8 +42058,6 @@ fn main() -> i32 = 0
             ],
             &[Ty::Slice(element), Ty::Slice(element)],
             &[slice_struct_type(&ctx).into(), slice_struct_type(&ctx).into()],
-            &Program::default(),
-            /* body_states_noalias */ false,
         );
         use inkwell::values::AnyValue;
         let text = function.print_to_string().to_string();

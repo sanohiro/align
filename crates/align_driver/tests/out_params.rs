@@ -1,6 +1,6 @@
 //! Mutable element writes `place[i] = v` (a `mut` array local or an `out` slice parameter) and
-//! `out` parameters — a writable output buffer the callee fills (the write mechanism; the
-//! no-alias / `noalias` optimization is a follow-up). Stores are bounds-checked.
+//! `out` parameters — a writable output buffer the callee fills. Stores are bounds-checked.
+//! `loop_facts.rs` owns the `noalias` of the parameter.
 
 
 mod common;

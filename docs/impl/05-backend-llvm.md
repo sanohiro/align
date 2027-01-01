@@ -498,10 +498,11 @@ loop:
   contraction with the existing explicit FMA operation. This prevents a permitted consumer from
   absorbing a strict producer. It also never emits `nnan`, `ninf`, `nsz`, `arcp`, `afn`, or bundled
   `fast`.
-- **no-alias** (`out`, `03 §6`) → scoped `!alias.scope`/`!noalias` metadata on the `map_into` fused
-  loop's source load and `dst` store. The buffer pointer of a slice is a parameter of its own
-  ([plan 472](472-lengths-of-views.md)), but a `noalias` *attribute* on it would speak of the whole
-  function, and the precondition holds for this loop only. One fresh domain + `in`/`out` scope pair per loop; gated on the
+- **no-alias** of parameters → the attribute `noalias` on each pointer which a `borrow`, `borrow mut`,
+  `out`, `slice` or `str` parameter brings, unless the body has a raw pointer
+  ([plan 493](493-noalias-on-parameters.md)).
+- **no-alias** of `map_into` (`03 §6`) → scoped `!alias.scope`/`!noalias` metadata on the fused
+  loop's source load and `dst` store, which also holds where both are locals. One fresh domain + `in`/`out` scope pair per loop; gated on the
   sema-proven `dst`-disjoint-from-source precondition. Makes explicit to LLVM the basis for
   dependence-free vectorization — verified to drop the loop's runtime overlap guard at `-O2`.
 - aligned load/store when already aligned.

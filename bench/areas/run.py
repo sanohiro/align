@@ -24,27 +24,28 @@ def rust_type(t):
 
 
 def parameters(case):
-    """`xs:i32 out:f64 k=5:i64 s:text` as (name, kind, type, value)."""
+    """`xs:i32 out:f64 k=5:i64 s:text` as (name, kind, type, value). `mut_out:f64` is a `borrow mut` of a slice."""
     for word in case.args.split():
         name, type_ = word.split(':')
         name, _, value = name.partition('=')
-        kind = 'scalar' if value else 'out' if name.startswith('out') else 'text' if type_ == 'text' else 'in'
+        kind = 'scalar' if value else 'out' if name.startswith('out') else 'mut' if name.startswith('mut_') else 'text' if type_ == 'text' else 'in'
         yield name, kind, type_, value
 
 
 def align_function(case):
     parts = []
     for name, kind, type_, _ in parameters(case):
-        parts.append({'scalar': f'{name}: {type_}', 'out': f'out {name}: slice<{type_}>', 'text': f'{name}: str',
+        parts.append({'scalar': f'{name}: {type_}', 'out': f'out {name}: slice<{type_}>', 'mut': f'borrow mut {name}: slice<{type_}>', 'text': f'{name}: str',
                       'in': f'{name}: {case.view}<{type_}>'}[kind])
     return f'pub fn a_{case.name}({", ".join(parts)}) -> {case.ret} {case.align}\n'
 
 
-def c_parameters(case, plain):
+def c_parameters(case, plain, arm='c'):
     parts = []
     for name, kind, type_, _ in parameters(case):
         c = C_TYPES.get(type_, type_)
-        parts.append({'scalar': f'{c} {name}', 'out': f'{c} *{"restrict " if plain else ""}{name}, int64_t {name}_n',
+        written = f'{c} *{"restrict " if plain else ""}{name}, int64_t {name}_n'
+        parts.append({'scalar': f'{c} {name}', 'out': written, 'mut': f'struct view *{name}' if arm == 'a' else written,
                       'text': f'const char *{name}, int64_t {name}_n', 'in': f'const {c} *{name}, int64_t {name}_n'}[kind])
     return ', '.join(parts)
 
@@ -67,7 +68,7 @@ def rust_function(case):
         elif kind == 'text':
             parts.append(f'{name}: *const u8, {name}_n: usize')
             heads.append(f'let {name}: &str = unsafe {{ std::str::from_utf8_unchecked(std::slice::from_raw_parts({name}, {name}_n)) }};')
-        elif kind == 'out':
+        elif kind in ('out', 'mut'):
             parts.append(f'{name}: *mut {t}, {name}_n: usize')
             heads.append(f'let {name} = unsafe {{ std::slice::from_raw_parts_mut({name}, {name}_n) }};')
         else:
@@ -83,12 +84,14 @@ def harness(chosen):
         ret = C_TYPES[case.ret]
         arms = [('a', True)] + ([('c', case.c)] if case.c else []) + ([('r', case.rust)] if case.rust else [])
         for arm, _ in arms:
-            out.append(f'extern {ret} {arm}_{case.name}({c_parameters(case, False)});')
+            out.append(f'extern {ret} {arm}_{case.name}({c_parameters(case, False, arm)});')
             values = []
             for name, kind, type_, value in parameters(case):
                 c = C_TYPES.get(type_, type_)
                 count = str(case.counts.get(name, 'n'))
-                values.append({'scalar': f'({c}){value}', 'text': f'texts_{name}, n', 'out': f'({c} *)out_area_{name}, {count}',
+                written = f'({c} *)out_area_{name.removeprefix("mut_")}, {count}'
+                values.append({'scalar': f'({c}){value}', 'text': f'texts_{name}, n', 'out': written,
+                               'mut': f'&(struct view){{{written}}}' if arm == 'a' else written,
                                'in': f'in_{name}_{type_}({count}), {count}'}[kind])
             pack = {'float': 'bits_f((double)', 'double': 'bits_f('}.get(ret, '(uint64_t)(')
             out.append(f'static uint64_t call_{arm}_{case.name}(int64_t n) {{ return {pack}{arm}_{case.name}({", ".join(values)})); }}')

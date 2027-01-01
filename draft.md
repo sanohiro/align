@@ -1523,6 +1523,7 @@ constraint** and a **no-alias optimization**: an `out` argument must not alias a
 (the compiler rejects a call that passes the same backing buffer twice — compared by root buffer,
 so a slice and the array it borrows, or two sub-slices of one array, are all caught), which lets the
 compiler emit `noalias` on the output and vectorize the fill without a runtime overlap check.
+A `borrow mut` argument follows the same rule and gives the same.
 
 The pipeline terminal `map_into` writes a pipeline's results straight into an `out` (or `mut`)
 slice, the caller-storage counterpart of `to_array` (which allocates a fresh owned array):
@@ -1551,7 +1552,7 @@ It accepts two or more arrays/slices of Copy primitive scalars. Every runtime le
 equal before the loop; fixed unequal lengths are a compile error. The per-index tuple exists only
 as an SSA value, never as an allocated tuple array. `map`/`where`/reducers retain their ordinary
 increasing-index effect and trap rules. For `map_into`, `dst` must be disjoint from every source,
-while the sources may alias each other (the compiler does not emit source-vs-source `noalias`).
+while the sources may alias each other, which is no conflict because they are only read.
 
 ---
 

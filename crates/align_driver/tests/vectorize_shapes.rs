@@ -321,10 +321,8 @@ fn k6_float_sum_does_not_vectorize_without_fast_math() {
 // `map_into_emits_scoped_noalias_metadata`), and that metadata is present in the raw IR and
 // plausibly contributes — but the mechanism isn't isolated: at O2 `scale` fully inlines into
 // `main`, where `s`/`d` trace back to distinct local allocas (`a`/`b`), and BasicAA can prove
-// non-alias from that provenance alone, independent of the scoped metadata. The non-inlined case
-// (metadata's contribution without the inlined-alloca shortcut) is untested. Either way, Slice 5's
-// function-level `noalias` is not the unlock for this pattern — this loop already vectorizes
-// cleanly without it.
+// non-alias from that provenance alone, independent of the scoped metadata. Function-level `noalias`
+// (plan 493) is not the unlock for this pattern. `loop_facts.rs` has the loops which need it.
 
 #[test]
 fn k7_map_into_vectorizes_without_memcheck() {
