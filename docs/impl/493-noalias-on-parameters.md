@@ -43,6 +43,22 @@ without interior mutation, slices among them, and Swift to [`inout`](https://git
 | Two reads of one array | `g1_two_views_of_one_buffer_stay_correct` |
 | A loop which writes through a `borrow mut` or an `out` has vectors | `loops_which_write_through_parameters_keep_what_they_read` |
 
+### An owner beside its view
+
+Five reviews in a row found one more way in which a view gets past this check, or one more call which it refuses wrongly. Each was corrected by itself. So the
+ways are written down here as a table, and `no_argument_views_what_another_one_ends` in `argument_views.rs` tries each combination, 950 calls, twice: with a
+view of the owner, which has to be refused, and with a view of something else, which has to be accepted. It found none which was wrong.
+
+| Axis | Values |
+| --- | --- |
+| What the call does to the owner | takes a text, an array, a buffer, a record, a field of a record; writes an array, a fixed array, a buffer, a record |
+| How the view comes to be | by name; chosen by `if`, `match` or `else`, from either side; bound, cut or assigned in a block, behind a branch or in a loop; given back by a function; out of a field, an element, a tuple, an `Option`, a `Result` or a sum type; written by a call which has it as `borrow mut` |
+| What the argument is | the view, a record with it, an `Option` with it |
+| Order | owner first, view first |
+| Callee | a function, a function value |
+
+A new kind of expression which can give a view gets a row in `WAYS` there, and a new kind of owner one in `OWNERS`.
+
 ## Measured
 
 Apple M1, cycles for an element. The first four are functions which C calls:
