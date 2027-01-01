@@ -14,6 +14,11 @@ fn headers_which_stay_are_in_the_frame() {
         ("a view", true, "b.append(data)\n  return b.bytes()[0] as i64"),
         ("a view for another function", true, "b.append(data)\n  return read(b.bytes())"),
         ("dropped as it is", true, "return 0"),
+        ("a read", true, "r := io.stdin\n  return r.read(b) else { -1 }"),
+        ("a read of a line", true, "raw := fs.open(\"x\") else { return 0 }\n  r := raw.buffered()\n  return r.read_line(b) else { -1 }"),
+        ("a read at a place", true, "f := fs.open_ro(\"x\") else { return 0 }\n  return f.pread(b, 0) else { -1 }"),
+        ("a read into the middle", true, "f := fs.open_ro(\"x\") else { return 0 }\n  return f.pread_into(b, 0, 1, 0) else { -1 }"),
+        ("returned in an option", false, "h := Some(b)\n  return match h { Some(x) => x.len(), None => 0 }"),
         ("lent to be read", false, "return look(b)"),
         ("lent to be written", false, "fill(b)\n  return b.len()"),
         ("given away", false, "return take(b)"),
@@ -22,7 +27,7 @@ fn headers_which_stay_are_in_the_frame() {
         ("a new value", false, "b = buffer(size)\n  return b.len()"),
     ] {
         let source = format!(
-            "Holder {{ b: buffer }}\nfn read(s: slice<u8>) -> i64 = s.len()\nfn look(borrow b: buffer) -> i64 = b.len()\n\
+            "import std.fs\nimport std.io\nHolder {{ b: buffer }}\nfn read(s: slice<u8>) -> i64 = s.len()\nfn look(borrow b: buffer) -> i64 = b.len()\n\
              fn fill(borrow mut b: buffer) {{ b.put_u8(1) }}\nfn take(b: buffer) -> i64 = b.len()\n\
              fn run(data: slice<u8>, size: i64) -> i64 {{\n  mut b := buffer(size)\n  {body}\n}}\n"
         );
@@ -31,10 +36,12 @@ fn headers_which_stay_are_in_the_frame() {
         assert_eq!(ir.contains("call void @align_rt_buffer_free_stack"), in_frame, "{name}: {ir}");
         assert_eq!(ir.contains("call ptr @align_rt_buffer_new"), !in_frame, "{name}: {ir}");
     }
+    let ir = emit_llvm_with_exports("fn run(size: i64) -> buffer {\n  b := buffer(size)\n  return b\n}\n", &["run"]);
+    assert!(!ir.contains("call ptr @align_rt_buffer_init_stack"), "{ir}");
 }
 
 /// Each turn of a loop has a new buffer in the same place, and every way out frees the bytes: the count of bytes which
-/// live is the same before and after.
+/// live is the same before and after, and the runtime which counts them ends a program that makes a buffer over a live one.
 #[test]
 fn bytes_are_freed_on_every_way_out() {
     if !backend_available() {

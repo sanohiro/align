@@ -364,7 +364,7 @@ fn aligned_buffer_stack_promotion_requires_default_alignment() {
         );
         let ir = emit_llvm(&source);
         assert_eq!(
-            !ir.contains("call ptr @align_rt_buffer_init_stack"),
+            !ir.contains("call ptr @align_rt_buffer_init_stack") && !ir.contains("call ptr @align_rt_buffer_new"),
             promoted,
             "{argument}: {ir}"
         );

@@ -1261,7 +1261,7 @@ the stored status without I/O.
 
 The feature-gated requested-live probe resets one explicit measurement window and tracks only the
 allocation families attributed to it. `buffer` charges its fixed 64-byte shell budget plus reserved
-payload, `array_builder` charges its 64-byte shell budget and C-owned growth (including old+new
+payload, or the payload alone where its header is in the frame, `array_builder` charges its 64-byte shell budget and C-owned growth (including old+new
 overlap at realloc), and a frozen builder transfers that shell charge to its payload through Text
 conversion. Ordinary string clone allocation then records the simultaneous staging/result peak.
 The owner exercises Binary and Text at a bounded concrete size and separately pins the exact

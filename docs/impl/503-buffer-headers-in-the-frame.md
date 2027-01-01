@@ -45,7 +45,7 @@ bytes are in the frame, as here in one function, and follows calls too.
 
 | Rule | Owner |
 | --- | --- |
-| Each way in which a header leaves, and the operations after which it stays | `headers_which_stay_are_in_the_frame` in `buffer_headers` of the driver |
+| A header which is lent, given away, returned, put into a record or an option, bound to a second name or replaced, and all operations after which it stays | `headers_which_stay_are_in_the_frame` in `buffer_headers` of the driver |
 | A new buffer in each turn, growth, both constructors, an early return and `?`, and no byte alive after them | `bytes_are_freed_on_every_way_out` |
 | Alignment, order of the operands, a constructor which is left half-way, each acquired once and freed once | `aligned_buffer` |
 | Fixed small buffers have no header | `runway_a2_binary_codec` |
@@ -54,3 +54,8 @@ bytes are in the frame, as here in one function, and follows calls too.
 ## Left
 
 A buffer which is lent with `borrow` to another function is boxed, although a shared borrow cannot replace it. Builders have the same rule.
+
+## Review
+
+One independent reading of the whole change found no defect in the code. The owners did not cover the four reads, and the count of bytes could not see a
+buffer which a loop forgets, because each turn has the same header: now the runtime of the tests ends a program which makes one over a live one.

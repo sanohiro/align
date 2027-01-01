@@ -12678,7 +12678,11 @@ pub unsafe extern "C" fn align_rt_buffer_init_stack(out: *mut u8, cap: i64, fill
         Err(_) => buffer_value(cap, alignment, pages),
     };
     #[cfg(feature = "alloc-count")]
-    requested_live_insert(1, out, value.window());
+    {
+        // Each turn of a loop has the same header, so a buffer which was not freed would disappear from the count.
+        if requested_live_remove(1, out) != 0 { panic_abort("a buffer in the frame was not freed"); }
+        requested_live_insert(1, out, value.window());
+    }
     let buffer = out.cast::<Buffer>();
     unsafe { buffer.write(value) };
     buffer
@@ -20051,7 +20055,8 @@ fn global_zeroed_alloc_bytes() -> usize {
 
 /// Opt-in requested-live-byte probe used by the `pkg.ws` resource owner. It tracks only allocation
 /// families explicitly attributed to the measured operation; the map itself is probe machinery and
-/// therefore outside the measurement. Kind 0 is C-owned payload, 1 a `buffer` shell+payload, and 2
+/// therefore outside the measurement. Kind 0 is C-owned payload, 1 a `buffer` shell+payload
+/// (the payload alone where the header is in the frame), and 2
 /// an `array_builder` shell budget. The builder budget transfers to its frozen payload so the
 /// package's fixed 128-byte shell allowance remains charged through Text conversion.
 #[cfg(feature = "alloc-count")]
