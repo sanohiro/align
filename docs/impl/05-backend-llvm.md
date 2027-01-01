@@ -501,6 +501,8 @@ loop:
   `fast`.
 - **no-alias** of parameters → the attribute `noalias` on borrowed headers, unless the body has a raw pointer
   ([plan 493](493-noalias-on-parameters.md)).
+- **no-alias** of views which a nest has asked about → scoped metadata in the copy of the nest, declared in front of it
+  ([plan 498](498-views-apart-in-nests.md)).
 - **no-alias** of `map_into` (`03 §6`) → scoped `!alias.scope`/`!noalias` metadata on the fused
   loop's source load and `dst` store, which also holds where both are locals. One fresh domain + `in`/`out` scope pair per loop; gated on the
   sema-proven `dst`-disjoint-from-source precondition. Makes explicit to LLVM the basis for

@@ -570,6 +570,7 @@ fn rvalue_str(rv: &Rvalue) -> String {
             format!("par_map {kernel}(0..{}; {captures}) -> {output}, work={work_weight}", operand_str(count))
         }
         Rvalue::SliceLen(op) => format!("slice_len({})", operand_str(op)),
+        Rvalue::ViewsApart(a, b) => format!("apart({}, {})", operand_str(a), operand_str(b)),
         Rvalue::IndexedFieldView(op) => format!("indexed_field_view({})", operand_str(op)),
         Rvalue::SlicePtr(op) => format!("slice_ptr({})", operand_str(op)),
         Rvalue::SliceIndex(s, idx) => format!("{}[{}]", operand_str(s), operand_str(idx)),

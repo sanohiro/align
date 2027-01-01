@@ -8,7 +8,7 @@ the evidence. They are not a backlog of approved changes.
 
 Everything is merged. Plans 374 to 440 came with pull request 1492, the reference list with 1493, plans 441 to
 455 with 1494, plans 456 to 489 with 1495 on 2027-01-01, and [plan 490](490-llvm-23.md) with 1496. 1497, from another session, has
-faster paths of the runtime for x86-64. Plans 491 to 497 are on the local branch `perf/optimization-survey-2`, which has 1497 in it, and are not
+faster paths of the runtime for x86-64. Plans 491 to 498 are on the local branch `perf/optimization-survey-2`, which has 1497 in it, and are not
 pushed. Only the [tools](#measure) of the loop are not in the repository. The next trial goes on there:
 
 ```bash
@@ -29,7 +29,7 @@ at generated code or at the cache most have run since, the other 208 of 343 have
 | --- | --- |
 | Baseline | Small programs beside C and Rust, and real programs: [2026-12-31](468-survey-of-generated-code.md#baseline). The older one of [real programs](456-survey-of-real-programs.md#baseline) |
 | List of candidates | [The second](468-survey-of-generated-code.md#candidates-in-order), 21 of them, 18 done. [The first](456-survey-of-real-programs.md#candidates-in-order) is done |
-| Trials since the last measurement | Two, 496 and 497. [Measured after 495](468-survey-of-generated-code.md#after-plans-491-to-495) |
+| Trials since the last measurement | Three, 496 to 498. [Measured after 495](468-survey-of-generated-code.md#after-plans-491-to-495) |
 | Next | The list "after plan 490", the last one of [the candidates](468-survey-of-generated-code.md#candidates-in-order), from its top |
 
 The [order of what counts](#what-counts) changed on 2026-12-31, after plan 467: the speed of the generated
@@ -700,3 +700,4 @@ The times of a row compare with the tree before it, in one session.
 | [495](495-records-copied-as-a-whole.md) | A small record with many fields is copied as bytes, not field by field | Filtered records of 11 fields 3.3 to 2.2 cycles, as C |
 | [496](496-short-appends-to-buffers.md) | `buffer.append` and a buffered `writer.write` copy short pieces without a call | 38 to 10 cycles and 5.0 to 3.3 ns for each. align-llm tokens to text 3.5 %, tokenizing 1.5 % fewer instructions |
 | [497](497-filtered-bytes-in-blocks.md) | `where` which makes an array of bytes asks for 64 elements in vectors, and the runtime moves the kept ones together | 1.0 to 0.43 cycles for a byte (Rust 2.8), one of five characters 1.3 to 0.54 |
+| [498](498-views-apart-in-nests.md) | A nest which gets a copy without checks also asks whether its views are apart, and LLVM knows it in the copy | Sums of the rows of a matrix 0.46 to 0.26 cycles, a blur 8.8 to 7.8. Real programs the same |

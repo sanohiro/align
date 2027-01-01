@@ -4986,6 +4986,7 @@ fn lower_prepared_module<'c>(
             current_mir_statement: None,
             math_visibility_ordinal: 0,
             alias_scopes: HashMap::default(),
+            apart: apart_views(f),
             view_header_slots: view_facts.headers,
             view_facts: view_facts.enabled,
             view_parts: HashMap::default(),
@@ -7631,6 +7632,29 @@ fn closure_struct_type<'c>(ctx: &'c Context) -> StructType<'c> {
 // Array elements are addressable through both typed views and native byte
 // readers. LLVM requires a non-byte load to match the original store type.
 // Keep scalar SSA and standalone slots as i1, and use i8 in element storage.
+/// The slot of each view which a loop with views that are apart reads or writes, by the value of the view or of its pointer.
+fn apart_views(f: &Function) -> HashMap<align_mir::ValueId, Slot> {
+    let mut views = HashMap::default();
+    if f.apart.is_empty() {
+        return views;
+    }
+    let lets = || f.blocks.iter().flat_map(|block| &block.stmts).filter_map(|stmt| if let Stmt::Let(value, rvalue) = stmt { Some((*value, rvalue)) } else { None });
+    for (value, rvalue) in lets() {
+        if let Rvalue::Load(slot) = rvalue {
+            views.insert(value, *slot);
+        }
+    }
+    for (value, rvalue) in lets() {
+        let slot = match rvalue {
+            Rvalue::SlicePtr(Operand::Value(view)) => views.get(view).copied(),
+            Rvalue::SlicePtr(Operand::BorrowedPlace(place)) if place.path.is_empty() => Some(place.slot),
+            _ => None,
+        };
+        views.extend(slot.map(|slot| (value, slot)));
+    }
+    views
+}
+
 fn element_storage_type<'c>(ctx: &'c Context, ty: BasicTypeEnum<'c>) -> BasicTypeEnum<'c> {
     if ty == ctx.bool_type().into() { ctx.i8_type().into() } else { ty }
 }
@@ -9793,6 +9817,8 @@ struct FnGen<'c, 'a> {
     /// `in`/`out` scopes share a fresh disjoint domain per id, so the loop's source load
     /// (`!alias.scope in`, `!noalias out`) and `dst` store (`!alias.scope out`, `!noalias in`) are
     /// proven not to overlap. Globally unique per (function, id) so distinct loops never collide.
+    /// For each view value of a loop whose views are apart, the slot of the view (`align_mir::Apart`).
+    apart: HashMap<align_mir::ValueId, Slot>,
     alias_scopes: HashMap<u32, (inkwell::values::MetadataValue<'c>, inkwell::values::MetadataValue<'c>)>,
     /// Plan 69 PR 1: the borrowed header parameters materialized once in the entry block, and
     /// whether this body may state the header/element alias facts at all ([`view_facts_plan`]).
@@ -9971,6 +9997,7 @@ fn rvalue_keeps_view_facts(f: &Function, rv: &Rvalue) -> bool {
         | Rvalue::SoaColumn { .. }
         | Rvalue::SoaGather { .. }
         | Rvalue::SliceLen(_)
+        | Rvalue::ViewsApart(..)
         | Rvalue::IndexedFieldView(_)
         | Rvalue::SlicePtr(_)
         | Rvalue::SliceIndex(..)
@@ -10819,6 +10846,54 @@ impl<'c, 'a> FnGen<'c, 'a> {
         let out_list = self.ctx.metadata_node(&[out_scope.into()]);
         self.alias_scopes.insert(scope, (in_list, out_list));
         (in_list, out_list)
+    }
+
+    /// The scope of the elements of a view in the loop with this number. The names make it its own, also where the function is inlined
+    /// beside another one.
+    fn apart_scope(&self, number: usize, slot: Slot) -> inkwell::values::MetadataValue<'c> {
+        let tag = format!("{}.apart.{number}", self.f.name);
+        let domain = self.ctx.metadata_node(&[self.ctx.metadata_string(&format!("align.domain.{tag}")).into()]);
+        self.ctx.metadata_node(&[self.ctx.metadata_string(&format!("align.view.{tag}.{slot}")).into(), domain.into()])
+    }
+
+    /// Say where views are found apart. Without it LLVM may take views of two calls for apart, if a loop around the calls has
+    /// this function inlined: each call has asked for its own views alone.
+    fn declare_apart(&self, block: align_mir::BlockId) -> Result<(), CodegenError> {
+        for (number, apart) in self.f.apart.iter().enumerate().filter(|(_, apart)| apart.front == block) {
+            let name = "llvm.experimental.noalias.scope.decl";
+            let declare = Intrinsic::find(name).and_then(|intrinsic| intrinsic.get_declaration(self.module, &[]))
+                .ok_or_else(|| self.err(format!("intrinsic {name} not found")))?;
+            for slot in apart.written.iter().chain(&apart.read) {
+                let list = self.ctx.metadata_node(&[self.apart_scope(number, *slot).into()]);
+                self.builder.build_call(declare, &[list.into()], "").map_err(|e| self.err(e))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Say of an element of a view that it is none of those which are apart from it (`align_mir::Apart`).
+    fn tag_apart(&self, instruction: inkwell::values::InstructionValue<'c>, view: &Operand) -> Result<(), CodegenError> {
+        let Some(block) = self.current_mir_block else { return Ok(()) };
+        let slot = match view {
+            Operand::Value(value) => self.apart.get(value).copied(),
+            Operand::BorrowedPlace(place) if place.path.is_empty() => Some(place.slot),
+            _ => None,
+        };
+        let Some(slot) = slot else { return Ok(()) };
+        for (number, apart) in self.f.apart.iter().enumerate() {
+            let is_written = apart.written.contains(&slot);
+            if !apart.blocks.contains(&block) || !is_written && !apart.read.contains(&slot) {
+                continue;
+            }
+            let scope = |slot| self.apart_scope(number, slot);
+            let others: Vec<_> = apart.written.iter().chain(apart.read.iter().filter(|_| is_written))
+                .filter(|other| **other != slot).map(|other| scope(*other).into()).collect();
+            for (kind, list) in [("alias.scope", self.ctx.metadata_node(&[scope(slot).into()])), ("noalias", self.ctx.metadata_node(&others))] {
+                instruction.set_metadata(list, self.ctx.get_kind_id(kind)).map_err(|_| self.err("set the scope of a view"))?;
+            }
+            break;
+        }
+        Ok(())
     }
 
     /// Tag an access to view-**header** memory (`align.view.header`). A no-op in a function whose
@@ -12710,6 +12785,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
         if b.stmt_lines.first().is_some_and(|&(line, _)| line == 0) {
             self.set_line(self.fn_line, 0);
         }
+        self.declare_apart(b.id)?;
         for (i, s) in b.stmts.iter().enumerate() {
             self.current_mir_statement = Some(i);
             // Anchor this statement's instructions to its source line (opt-in debug info). Keep the
@@ -12831,6 +12907,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     };
                     let store = self.builder.build_store(ep, val).map_err(|e| self.err(e))?;
                     self.tag_view_element_access(store, self.checked_operand_ty(op)?)?;
+                    self.tag_apart(store, ptr)?;
                 }
                 Stmt::PtrStoreNoalias { ptr, index, value, scope } => {
                     // `dst[i] <- val` for a `map_into` loop: like `PtrStore`, plus the loop's `out`
@@ -18365,6 +18442,30 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     self.builder.build_extract_value(agg, 1, "len").map_err(|e| self.err(e))?
                 }
             }
+            Rvalue::ViewsApart(a, b) => {
+                let mut ends = Vec::new();
+                for view in [a, b] {
+                    let (ptr, len) = if let Operand::BorrowedPlace(place) = view {
+                        (self.borrowed_view_part(place, 0, "borrow.view.ptr")?, self.borrowed_view_part(place, 1, "borrow.view.len")?)
+                    } else {
+                        let view = self.operand(view)?.into_struct_value();
+                        let part = |index, name| self.builder.build_extract_value(view, index, name).map_err(|e| self.err(e));
+                        (part(0, "ptr")?, part(1, "len")?)
+                    };
+                    let element = match self.checked_operand_ty(view)? {
+                        Ty::Slice(element) | Ty::DynArray(element) => element_storage_type(self.ctx, self.llvm_type(align_sema::scalar_to_ty(element))),
+                        _ => return Err(self.err("only slices and arrays of numbers can be apart")),
+                    };
+                    let (ptr, len) = (ptr.into_pointer_value(), len.into_int_value());
+                    let end = unsafe { self.builder.build_in_bounds_gep(element, ptr, &[len], "end") }.map_err(|e| self.err(e))?;
+                    ends.push((ptr, end));
+                }
+                let before = |end, start| {
+                    self.builder.build_int_compare(inkwell::IntPredicate::ULE, end, start, "before").map_err(|e| self.err(e))
+                };
+                let (first, second) = (before(ends[0].1, ends[1].0)?, before(ends[1].1, ends[0].0)?);
+                self.builder.build_or(first, second, "apart").map_err(|e| self.err(e))?.into()
+            }
             Rvalue::SlicePtr(op) => {
                 if let Operand::BorrowedPlace(place) = op {
                     self.borrowed_view_part(place, 0, "borrow.view.ptr")?
@@ -18411,6 +18512,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 };
                 let (load, inst) = self.load_element(ty, ep, "slcload")?;
                 self.tag_view_element_access(inst, physical_ty)?;
+                self.tag_apart(inst, s)?;
                 load
             }
             Rvalue::SliceIndexNoalias { slice, index, scope } => {
@@ -30623,6 +30725,7 @@ fn main() -> i32 = 0
             entry: 0,
             exceptional_edges: Vec::new(),
             unrolled: Vec::new(),
+            apart: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,
@@ -30657,6 +30760,7 @@ fn main() -> i32 = 0
             entry: 0,
             exceptional_edges: Vec::new(),
             unrolled: Vec::new(),
+            apart: Vec::new(),
             cold: false,
             exportable: true,
             available_externally: false,
@@ -31665,6 +31769,7 @@ fn main() -> i32 = 0
             entry: 0,
             exceptional_edges: Vec::new(),
             unrolled: Vec::new(),
+            apart: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,
@@ -31715,6 +31820,7 @@ fn main() -> i32 = 0
             entry: 0,
             exceptional_edges: Vec::new(),
             unrolled: Vec::new(),
+            apart: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,
@@ -34556,6 +34662,7 @@ fn main() -> i32 = 0
                 entry: 0,
                 exceptional_edges: Vec::new(),
                 unrolled: Vec::new(),
+                apart: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -35918,6 +36025,7 @@ fn main() -> i32 = 0
             entry: 0,
             exceptional_edges: Vec::new(),
             unrolled: Vec::new(),
+            apart: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,
@@ -36297,6 +36405,7 @@ fn main() -> i32 = 0
                 entry: 0,
                 exceptional_edges: Vec::new(),
                 unrolled: Vec::new(),
+                apart: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -36563,6 +36672,7 @@ fn main() -> i32 = 0
             entry: 0,
             exceptional_edges: Vec::new(),
             unrolled: Vec::new(),
+            apart: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,
@@ -36622,6 +36732,7 @@ fn main() -> i32 = 0
                 entry: 0,
                 exceptional_edges: Vec::new(),
                 unrolled: Vec::new(),
+                apart: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -36929,6 +37040,7 @@ fn main() -> i32 = 0
                 entry: 0,
                 exceptional_edges: Vec::new(),
                 unrolled: Vec::new(),
+                apart: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -37876,6 +37988,7 @@ fn main() -> i32 = 0
                 entry: 0,
                 exceptional_edges: Vec::new(),
                 unrolled: Vec::new(),
+                apart: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -37926,6 +38039,7 @@ fn main() -> i32 = 0
                 entry: 0,
                 exceptional_edges: Vec::new(),
                 unrolled: Vec::new(),
+                apart: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -37971,6 +38085,7 @@ fn main() -> i32 = 0
                 entry: 0,
                 exceptional_edges: Vec::new(),
                 unrolled: Vec::new(),
+                apart: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -38009,6 +38124,7 @@ fn main() -> i32 = 0
                 entry: 0,
                 exceptional_edges: Vec::new(),
                 unrolled: Vec::new(),
+                apart: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -38061,6 +38177,7 @@ fn main() -> i32 = 0
                 entry: 0,
                 exceptional_edges: Vec::new(),
                 unrolled: Vec::new(),
+                apart: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -38281,6 +38398,7 @@ fn main() -> i32 = 0
                 entry: 0,
                 exceptional_edges: Vec::new(),
                 unrolled: Vec::new(),
+                apart: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -38561,6 +38679,7 @@ fn main() -> i32 = 0
                 entry: 0,
                 exceptional_edges: Vec::new(),
                 unrolled: Vec::new(),
+                apart: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -38599,6 +38718,7 @@ fn main() -> i32 = 0
                 entry: 0,
                 exceptional_edges: Vec::new(),
                 unrolled: Vec::new(),
+                apart: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -38635,6 +38755,7 @@ fn main() -> i32 = 0
                 entry: 0,
                 exceptional_edges: Vec::new(),
                 unrolled: Vec::new(),
+                apart: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -38691,6 +38812,7 @@ fn main() -> i32 = 0
                 entry: 0,
                 exceptional_edges: Vec::new(),
                 unrolled: Vec::new(),
+                apart: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -38806,6 +38928,7 @@ fn main() -> i32 = 0
             entry: 0,
             exceptional_edges: Vec::new(),
             unrolled: Vec::new(),
+            apart: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,
@@ -39389,6 +39512,7 @@ fn main() -> i32 = 0
                 entry: 0,
                 exceptional_edges: Vec::new(),
                 unrolled: Vec::new(),
+                apart: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -39465,6 +39589,7 @@ fn main() -> i32 = 0
                 entry: 0,
                 exceptional_edges: Vec::new(),
                 unrolled: Vec::new(),
+                apart: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -39510,6 +39635,7 @@ fn main() -> i32 = 0
                 entry: 0,
                 exceptional_edges: Vec::new(),
                 unrolled: Vec::new(),
+                apart: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -41364,6 +41490,7 @@ fn main() -> i32 = 0
             entry: 0,
             exceptional_edges: Vec::new(),
             unrolled: Vec::new(),
+            apart: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,
@@ -42226,6 +42353,7 @@ fn main() -> i32 = 0
                 entry: 0,
                 exceptional_edges: Vec::new(),
                 unrolled: Vec::new(),
+                apart: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,

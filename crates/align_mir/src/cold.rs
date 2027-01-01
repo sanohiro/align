@@ -380,6 +380,7 @@ mod tests {
             entry: 0,
             exceptional_edges: Vec::new(),
             unrolled: Vec::new(),
+            apart: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,

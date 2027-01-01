@@ -116,3 +116,35 @@ fn decisions_of_loops() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// Plan 498. Which views a copied nest has asked to be apart: the written ones, and then those which are only read.
+#[test]
+fn views_which_are_set_apart() {
+    let nest = |body: &str| up_to("h", &format!("j = 0; loop {{ if j >= w {{ break }}; {body}; j = j + 1 }}"));
+    for (name, body, expected) in [
+        ("one is written", nest("ys[i * w + j] = ys[i * w + j] + xs[j] * zs[i]"), "[5] of [0, 1]"),
+        ("two are written", nest("ys[i * w + j] = xs[j]; us[j] = xs[i]"), "[4, 5] of [0]"),
+        // It is allocated here, which tells LLVM the same.
+        ("an array of the function", format!("mine := xs.to_array(); {}", nest("ys[i * w + j] = mine[j]")), ""),
+        ("none is written", nest("sum = sum + xs[i * w + j] * zs[j]"), ""),
+        ("there is no other one", nest("ys[i * w + j] = ys[j] + 1"), ""),
+        // LLVM asks by itself.
+        ("one loop", up_to("h", "ys[i] = ys[i] + xs[i] * zs[i]"), ""),
+        // It is another place in the next round of the loop around them.
+        ("a view for each round", up_to("n", &format!("mut row := ys[i * w .. i * w + w]; {}", "j = 0; loop { if j >= w { break }; k = 0; loop { if k >= h { break }; row[j] = row[j] + xs[k]; k = k + 1 }; j = j + 1 }")), ""),
+        ("one which changes", format!("mut view := xs; {}; view = zs; i = 0; {}", nest("ys[j] = view[i]"), nest("ys[j] = view[i]")), ""),
+        ("texts", nest("ys[i * w + j] = if names[j] == \"a\" { 1 } else { xs[j] }"), "[5] of [0]"),
+    ] {
+        let program = lowered(&format!(
+            "fn run(xs: slice<i64>, zs: slice<i64>, names: slice<str>, n: i64, borrow mut us: slice<i64>, borrow mut ys: slice<i64>, w: i64, h: i64) -> i64 {{\n\
+             mut k := 0; mut sum := 0; mut i := 0; mut j := 0; {body}; return sum + j + k }}"
+        ));
+        program.fns.iter().for_each(assert_made_before_use);
+        let function = program.fns.iter().find(|function| function.name.to_string().contains("run")).expect("run");
+        let found: Vec<_> = function.apart.iter().map(|apart| {
+            let sorted = |slots: &[crate::Slot]| { let mut slots = slots.to_vec(); slots.sort_unstable(); slots };
+            format!("{:?} of {:?}", sorted(&apart.written), sorted(&apart.read))
+        }).collect();
+        assert_eq!(found.join("; "), expected, "{name}\n{}", crate::print::function_to_string(function));
+    }
+}

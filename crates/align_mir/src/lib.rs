@@ -469,6 +469,17 @@ impl Program {
     }
 }
 
+/// Views of which each is fixed for as long as the function runs. In the blocks no element of a written one is an element
+/// of another one of them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Apart {
+    /// The block which asks. What is known holds from there until it asks again.
+    pub front: BlockId,
+    pub blocks: Vec<BlockId>,
+    pub written: Vec<Slot>,
+    pub read: Vec<Slot>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Function {
     pub name: ProgramCall,
@@ -503,6 +514,8 @@ pub struct Function {
     pub exceptional_edges: Vec<ExceptionalEdge>,
     /// The headers of loops in which counting takes as long as the work, so that several elements belong into each round.
     pub unrolled: Vec<BlockId>,
+    /// Views whose elements are known to be apart in some blocks, because a test in front of them has asked.
+    pub apart: Vec<Apart>,
     /// Whole-program proof that this definition only returns `Err` (or diverges) and is reached
     /// exclusively from exceptional regions. Per-unit exportable definitions fail closed.
     pub cold: bool,
@@ -1440,6 +1453,8 @@ pub enum Rvalue {
     },
     /// The `len` of a slice operand.
     SliceLen(Operand),
+    /// Whether the elements of one slice or array share no byte with those of another one, or one of both has none.
+    ViewsApart(Operand, Operand),
     /// Read-only view of a checked indexed fixed/dynamic independent array field.
     /// The operand must be BorrowedElementPlace; no owning header is published.
     IndexedFieldView(Operand),
@@ -4980,6 +4995,14 @@ fn remove_unreachable_blocks(f: &mut Function) {
         edge.block = mapped;
         true
     });
+    f.apart.retain_mut(|apart| {
+        apart.front = remap.get(apart.front as usize).copied().unwrap_or(u32::MAX);
+        apart.blocks.retain_mut(|block| {
+            *block = remap.get(*block as usize).copied().unwrap_or(u32::MAX);
+            *block != u32::MAX
+        });
+        apart.front != u32::MAX
+    });
     f.unrolled.retain_mut(|header| {
         *header = remap.get(*header as usize).copied().unwrap_or(u32::MAX);
         *header != u32::MAX
@@ -6341,6 +6364,7 @@ impl Builder {
             entry,
             exceptional_edges: self.exceptional_edges,
             unrolled: self.unrolled,
+            apart: Vec::new(),
             cold: false,
             // Set by `lower_program_impl` after this returns (needs the whole-program vs per-unit mode).
             exportable: false,
@@ -25431,6 +25455,7 @@ mod tests {
                 kind: ExceptionalKind::BoundsCheck,
             }],
             unrolled: vec![3, 5],
+            apart: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,
@@ -28914,6 +28939,7 @@ fn main() -> i32 = 0
                 entry: 0,
                 exceptional_edges: Vec::new(),
                 unrolled: Vec::new(),
+                apart: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,

@@ -7363,6 +7363,7 @@ impl<'a> XmlAccessAnalyzer<'a> {
             | Rvalue::VecLoad { .. }
             | Rvalue::ParMap { .. }
             | Rvalue::SlicePtr(..)
+            | Rvalue::ViewsApart(..)
             | Rvalue::StrPredicate { .. }
             | Rvalue::BuilderWriteStr(..)
             | Rvalue::BuilderWriteInt(..)
