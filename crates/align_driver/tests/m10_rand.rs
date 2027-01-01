@@ -39,6 +39,38 @@ pub fn main() -> i32 {
     );
 }
 
+/// `next` is a step which the compiler writes, `range` one of the runtime. Both advance one state, beside a model of it.
+#[test]
+fn next_and_range_take_turns() {
+    if !backend_available() {
+        return;
+    }
+    let source = "import std.rand\nfn main() {\n  mut r := rand.seed_with(42)\n  mut i := 0\n  loop {\n    if i == 100 { break }\n    print(r.next())\n    print(r.range(0, 4294967296))\n    i = i + 1\n  }\n}\n";
+    assert!(!emit_llvm(source).contains("align_rt_rng_next"));
+    let mut seed = 42u64;
+    let mut state = [0u64; 4].map(|_| {
+        seed = seed.wrapping_add(0x9e3779b97f4a7c15);
+        let z = (seed ^ (seed >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        let z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+        z ^ (z >> 31)
+    });
+    let mut next = || {
+        let [a, b, c, d] = state;
+        let (c, d) = (c ^ a, d ^ b);
+        let out = a.wrapping_add(state[3]).rotate_left(23).wrapping_add(a);
+        state = [a ^ d, b ^ c, c ^ (b << 17), d.rotate_left(45)];
+        out
+    };
+    let mut wanted = String::new();
+    for _ in 0..100 {
+        wanted.push_str(&format!("{}\n", next() as i64));
+        // A range of 2^32 takes the upper half of one output.
+        wanted.push_str(&format!("{}\n", next() >> 32));
+    }
+    let out = build_and_run("m10-rand-turns", source);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), wanted);
+}
+
 /// `seed()` draws OS entropy (`getrandom`): two independently seeded generators produce different
 /// first outputs (a `1/2^64` collision would be a runtime fluke, not a correctness failure).
 #[test]

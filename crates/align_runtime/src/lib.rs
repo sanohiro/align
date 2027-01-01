@@ -20848,7 +20848,8 @@ pub unsafe extern "C" fn align_rt_array_builder_free_strings_stack(b: *mut Array
 // SplitMix64 (deterministic) or `getrandom` (OS). `range`/`shuffle`/`sample` draw bias-free indices
 // via Lemire's nearly-divisionless bounded generator.
 
-/// One Xoshiro256++ step: advance `s` and return the next 64-bit output.
+/// One Xoshiro256++ step: advance `s` and return the next 64-bit output. `r.next()` is the same step, written by the
+/// compiler (`gen_random_next`).
 #[inline]
 fn xoshiro_next(s: &mut [u64; 4]) -> u64 {
     let result = (s[0].wrapping_add(s[3])).rotate_left(23).wrapping_add(s[0]);
@@ -20947,16 +20948,6 @@ pub unsafe extern "C" fn align_rt_rng_seed_os(state: *mut u64) {
         s[0] = 1;
     }
     unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), state, 4) };
-}
-
-/// `r.next()` — advance the rng and return the next `i64`.
-///
-/// # Safety
-/// `state` must point to a valid, seeded `[u64; 4]` (the caller's `rng` slot).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn align_rt_rng_next(state: *mut u64) -> i64 {
-    let s = unsafe { &mut *(state as *mut [u64; 4]) };
-    xoshiro_next(s) as i64
 }
 
 /// `r.range(lo, hi)` — a uniform `i64` in `[lo, hi)` (bias-free). `lo >= hi` is a programmer error
@@ -46622,11 +46613,11 @@ mod tests {
 
     // --- std.rand ------------------------------------------------------------------------------
 
-    /// Advance a fresh `[u64;4]` state through the FFI `next` entry, returning `count` outputs.
+    /// The first `count` outputs of a fresh state.
     fn seq_with(seed: i64, count: usize) -> Vec<i64> {
         let mut s = [0u64; 4];
         unsafe { align_rt_rng_seed_with(s.as_mut_ptr(), seed) };
-        (0..count).map(|_| unsafe { align_rt_rng_next(s.as_mut_ptr()) }).collect()
+        (0..count).map(|_| xoshiro_next(&mut s) as i64).collect()
     }
 
     #[test]

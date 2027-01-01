@@ -8,8 +8,8 @@ ownership. Six native-observation rows and the lossy/SHA-1 rows are implemented.
 returning independently owned pointer/length results from borrowed bytes. Canonical leaf tags are unchanged. R88 adds the ordinary-path regular-reader row (plan 58). Plan 65's
 SIMD-surface consistency capability adds `BufferAppendFilled`. Unsigned integer display adds `PrintU64`, a non-retaining `u64` input with
 `void(i64)` native ABI and the same stdout/flush behavior as signed display.
-Current inventory: 542 keyed,
-562 base, 567 alloc-count, 564 par-map-probe and 569 maximum exports.
+Current inventory: 541 keyed,
+561 base, 566 alloc-count, 563 par-map-probe and 568 maximum exports.
 
 [Plan 301](301-loop-regex-validation.md) adds A140 for repeated searches.
 The trailing exclusive validation byte belongs to one generated search
@@ -119,7 +119,7 @@ owned JSON, exclusive filesystem publication, retained-root regular-file access,
 lifecycle, HTTP client
 raw/SSE receive streaming, asymmetric signatures, `std.log`, `core.codec`, `pkg.frame`, `pkg.kv`,
 `pkg.csv`, `pkg.ws`, `pkg.template`, named time/path wire formats, incremental SHA-256 host observation and ordinary directory operations, there
-are 542 `RuntimeKey` variants and a one-to-one native-symbol record. Relative to Am-c1, F-B added
+are 541 `RuntimeKey` variants and a one-to-one native-symbol record. Relative to Am-c1, F-B added
 `ArrayBuilderNewIn`; the four
 AEAD symbols that were previously selected from `AeadCipher × AeadDir` become
 ordinary typed keys; they may no longer bypass the registry. Twenty always-built
@@ -165,7 +165,7 @@ added six keyed rows, `core.codec` then added eight, `pkg.frame` added two, `pkg
 source-reachable unkeyed row, `pkg.csv` added one keyed row, `pkg.ws` added eleven keyed rows, and
 `pkg.template` added five keyed rows. Their runtime
 definitions and registry entries activated atomically at their respective capability boundaries: the current exact counts
-are 542 keyed records, 562 base records, and 569 records in the maximum optional-probe export table.
+are 541 keyed records, 561 base records, and 568 records in the maximum optional-probe export table.
 No new probe category was introduced. The implemented `pkg.kv` row reuses an existing ABI shape. Its two
 independently useful prerequisites first hardened the shared TCP timeout substrate and existing
 TCP-derived writers without changing a symbol, key, shape, attribute, or count.
@@ -619,7 +619,6 @@ declaration golden owns the emitted declaration and the class token together.
 | `RegexIsMatch` | `align_rt_regex_is_match` | `IndirectStorage` |
 | `RegexReplace` | `align_rt_regex_replace` | `IndirectStorage` |
 | `RegexSplit` | `align_rt_regex_split` | `IndirectStorage` |
-| `RngNext` | `align_rt_rng_next` | `IndirectStorage` |
 | `RngRange` | `align_rt_rng_range` | `IndirectStorage` |
 | `RngSample` | `align_rt_rng_sample` | `IndirectStorage` |
 | `RngSeedOs` | `align_rt_rng_seed_os` | `HostState` |
@@ -1695,7 +1694,7 @@ from the bodies. A merged body also carries no producer string attribute.
 | A25 | `i64 @SYM()` | `align_rt_time_now`, `align_rt_time_instant`, `align_rt_process_cpu_count` |
 | A26 | `i64 @SYM(ptr, i64)` | `align_rt_hash64` |
 | A27 | `i64 @SYM(ptr, i64, ptr, i64)` | `align_rt_str_find`, `align_rt_str_find_any`, `align_rt_str_find_next`, `align_rt_str_rfind` |
-| A29 | `i64 @SYM(ptr)` | `align_rt_http2_status`, `align_rt_builder_len`, `align_rt_array_builder_len`, `align_rt_io_file_len`, `align_rt_buffer_len`, `align_rt_buffer_capacity`, `align_rt_rng_next`, `align_rt_http_resp_status`, `align_rt_http_read_stream_status`, `align_rt_regex_group_count`, `align_rt_shm_len` |
+| A29 | `i64 @SYM(ptr)` | `align_rt_http2_status`, `align_rt_builder_len`, `align_rt_array_builder_len`, `align_rt_io_file_len`, `align_rt_buffer_len`, `align_rt_buffer_capacity`, `align_rt_http_resp_status`, `align_rt_http_read_stream_status`, `align_rt_regex_group_count`, `align_rt_shm_len` |
 | A30 | `i64 @SYM(ptr, i64)` | `align_rt_json_doc_len` |
 | A31 | `i64 @SYM(ptr, i64, i64)` | `align_rt_rng_range` |
 | A32 | `i64 @SYM(ptr, i64, i64, i64, i64, ptr, ptr, i64)` | `align_rt_group_sum_str`, `align_rt_group_min_str`, `align_rt_group_max_str`, `align_rt_group_count_str` |
@@ -1879,7 +1878,7 @@ LLVM construction and receives no runtime-feature input.
 
 Tests compare:
 
-- all 542 keys, mapped symbols, LLVM declaration types, and derived effects
+- all 541 keys, mapped symbols, LLVM declaration types, and derived effects
   against this table through the checked-in
   `crates/align_codegen_llvm/tests/golden/runtime_abi_declarations.txt`;
 - the base native symbols against default-feature `align_runtime` exports,

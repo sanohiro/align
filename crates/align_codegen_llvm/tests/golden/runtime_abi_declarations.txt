@@ -434,7 +434,6 @@ key|RegexGroupIndex|regex_group_index|IndirectStorage|declare i64 @align_rt_rege
 key|RegexIsMatch|regex_is_match|IndirectStorage|declare i32 @align_rt_regex_is_match(ptr, ptr, i64) #2
 key|RegexReplace|regex_replace|IndirectStorage|declare { ptr, i64 } @align_rt_regex_replace(ptr, ptr, i64, ptr, i64, i32) #2
 key|RegexSplit|regex_split|IndirectStorage|declare i32 @align_rt_regex_split(ptr, ptr, i64, ptr) #2
-key|RngNext|rng_next|IndirectStorage|declare i64 @align_rt_rng_next(ptr) #2
 key|RngRange|rng_range|IndirectStorage|declare i64 @align_rt_rng_range(ptr, i64, i64) #2
 key|RngSample|rng_sample|IndirectStorage|declare { ptr, i64 } @align_rt_rng_sample(ptr, ptr, i64, i64, i64) #2
 key|RngSeedOs|rng_seed_os|HostState|declare void @align_rt_rng_seed_os(ptr) #2

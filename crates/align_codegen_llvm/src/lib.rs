@@ -17356,10 +17356,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
             }
             Rvalue::RandNext { rng } => {
                 let rng_ptr = self.slots[rng];
-                self.builder
-                    .build_call(self.runtime(RuntimeKey::RngNext), &[rng_ptr.into()], "rnext")
-                    .map_err(|e| self.err(e))?
-                    .try_as_basic_value().basic().expect("rng_next returns i64")
+                self.gen_random_next(rng_ptr)?.into()
             }
             Rvalue::RandRange { rng, lo, hi } => {
                 let rng_ptr = self.slots[rng];
@@ -24293,6 +24290,32 @@ impl<'c, 'a> FnGen<'c, 'a> {
             self.builder.build_store(to, value).map_err(|e| self.err(e))?;
         }
         Ok(())
+    }
+
+    /// `r.next()`: one step of xoshiro256++, as `xoshiro_next` of the runtime.
+    fn gen_random_next(&self, state: PointerValue<'c>) -> Result<IntValue<'c>, CodegenError> {
+        let word = self.ctx.i64_type();
+        let b = &self.builder;
+        let place = |i: u64| unsafe { b.build_in_bounds_gep(word, state, &[word.const_int(i, false)], "rng.word") };
+        let load = |i| b.build_load(word, place(i)?, "rng").map(BasicValueEnum::into_int_value);
+        let turn = |value: IntValue<'c>, by: u64| {
+            let up = b.build_left_shift(value, word.const_int(by, false), "rng.up")?;
+            let down = b.build_right_shift(value, word.const_int(64 - by, false), false, "rng.down")?;
+            b.build_or(up, down, "rng.turn")
+        };
+        let step = || -> Result<IntValue<'c>, inkwell::builder::BuilderError> {
+            let [s0, s1, s2, s3] = [load(0)?, load(1)?, load(2)?, load(3)?];
+            let result = b.build_int_add(turn(b.build_int_add(s0, s3, "rng.sum")?, 23)?, s0, "rng.next")?;
+            let t = b.build_left_shift(s1, word.const_int(17, false), "rng.t")?;
+            let s2 = b.build_xor(s2, s0, "rng.2")?;
+            let s3 = b.build_xor(s3, s1, "rng.3")?;
+            let next = [b.build_xor(s0, s3, "rng.0")?, b.build_xor(s1, s2, "rng.1")?, b.build_xor(s2, t, "rng.2")?, turn(s3, 45)?];
+            for (i, value) in next.into_iter().enumerate() {
+                b.build_store(place(i as u64)?, value)?;
+            }
+            Ok(result)
+        };
+        step().map_err(|e| self.err(e))
     }
 
     /// A literal piece of a template.

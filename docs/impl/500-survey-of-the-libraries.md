@@ -50,13 +50,12 @@ None of these has a new candidate. `json.doc` had its plans, the last ones [433]
 | 4 | `pow` with a constant exponent | 320 | Left. Each way around the C library gives other last bits, and the consumer compares its pictures with a reference |
 | 5 | Small allocations of the tokenizer | 170 | Nine arrays for each word, as long as the word or three times that, which a helper makes and returns. They end with the function, so the frame could have them, but the helper would have to take the storage from its caller. A large change, for at most 11 % of this one workload. The language has a word for storage of this kind, `arena`, which the program could use where it makes them |
 | 6 | `log` | 130 | Left, as `pow` |
-| 7 | Random numbers | 30 | |
+| 7 | Random numbers | 30 | [Done](505-random-numbers-in-the-program.md): noise takes 18 % fewer cycles |
 | 8 | `put_*` and `append` of short buffers | | [Done](503-buffer-headers-in-the-frame.md): 1.1 to 1.6 times C and Rust with 16 elements are now 1.03 to 1.1. No profile had them |
 | 9 | Sorts of records by fields, 16 to 1,000 | | Left. 1.1 to 1.55 times with a comparison function. The consumers sort with `sort` and `sort_by_key`, which are faster than Rust since [plan 478](478-elements-sorted-by-keys.md), and no profile shows a sort |
 | 10 | `builder_slices`, words of a text by a call, `push` of wide records | | The first is [done](504-parts-of-a-known-length.md): 1.5 times Rust is now 0.65. The others, 1.2 to 1.3 times, are left: none seen in a profile |
 
-Candidates 8 to 10 came from the [pass over the small measurements](468-survey-of-generated-code.md#one-pass-through-what-is-over-10--behind) and wait for
-the others.
+Candidates 8 to 10 came from the [pass over the small measurements](468-survey-of-generated-code.md#one-pass-through-what-is-over-10--behind).
 
 ## Not for the compiler
 
