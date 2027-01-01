@@ -448,6 +448,8 @@ fn main() -> i32 { xs := [1, 2].to_array()
   v := xs[0..1]
   r := R { a: xs, vs: [V { v: v, n: 1 }].to_array() }
   return g(r.a, r.vs[0].v) as i32 }\n".into(), "moves an owner"),
+        // The other side of it, an error, is in `a_call_takes_an_owner_beside_what_it_does_not_own`.
+        ("the value of a result behind else", "E { Text(str), Fixed }\nfn g(a: string, b: str) -> i64 = a.len() + b.len()\nfn main() -> i32 {\n  t := \"abc\".clone()\n  r: Result<str, E> := Ok(t[0..3])\n  return g(t, r else \"z\") as i32 }\n".into(), "moves an owner"),
         ("a text which an element got", "fn g(a: string, b: str) -> i64 = a.len() + b.len()
 fn main() -> i32 { s := \"abc\".clone()
   v := s[0..2]
@@ -556,6 +558,8 @@ fn copied(borrow mut two: S) {
   copy(from, to)
 }
 fn row(a: array<P>, p: P) -> i64 = a[0].n + p.n + p.name.len()
+ViewError { Text(str), Fixed }
+fn taken(a: string, b: str) -> i64 = a.len() + b.len()
 fn main() -> i32 {
   r := R { a: [1].to_array(), b: [2].to_array() }
   print(g(r.a, r.b))
@@ -594,7 +598,11 @@ fn main() -> i32 {
   print(among(os, match Some(1) { Some(k) => os[0].name, None => \"z\" }))
   ps := [P { name: \"ab\", n: 1 }].to_array()
   lost: Option<str> := None
+  t2 := \"abc\".clone()
   print(among(ps, lost else { ps[0].name }))
+  // An error which views the owner is dropped by `else`.
+  failed: Result<str, ViewError> := Err(ViewError.Text(t2[0..3]))
+  print(taken(t2, failed else \"z\"))
   print(two.b.bytes()[0])
   mut ys := [1, 2]
   fill(ys, ys[1])
@@ -603,7 +611,7 @@ fn main() -> i32 {
 }
 ";
     if cc_available() {
-        assert_eq!(String::from_utf8_lossy(&build_and_run("loop-facts-owner-beside", source).stdout), "3\n5\n11\n4\nbc\n7\n4\n17\n12\n9\n3\n3\n3\n1\n2\n");
+        assert_eq!(String::from_utf8_lossy(&build_and_run("loop-facts-owner-beside", source).stdout), "3\n5\n11\n4\nbc\n7\n4\n17\n12\n9\n3\n3\n3\n4\n1\n2\n");
     }
 }
 

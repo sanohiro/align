@@ -39283,6 +39283,15 @@ impl<'a> MoveCheck<'a> {
             .collect()
     }
 
+    /// Where `else` finds the value of an `Option` or a `Result`.
+    fn success_projection(&self, container: Ty) -> Option<BorrowProjection> {
+        match expand_tagged_ty(container, self.tagged_types) {
+            Ty::Option(_) => Some(BorrowProjection::OptionSome),
+            Ty::Result(..) => Some(BorrowProjection::ResultOk),
+            _ => None,
+        }
+    }
+
     /// What a completed value views, whichever of its alternatives it is. A Copy element which is read out of an array views
     /// what the array views, and not the array.
     fn viewed_roots(&self, value: &Expr) -> BorrowRoots {
@@ -39301,7 +39310,13 @@ impl<'a> MoveCheck<'a> {
                 ExprKind::If { then, els, .. } => work.extend(then.value.as_deref().into_iter().chain(els.value.as_deref())),
                 ExprKind::Match { arms, .. } => work.extend(arms.iter().map(|arm| &arm.body)),
                 ExprKind::ElseUnwrap { opt, fallback } => {
-                    roots.extend(self.completed_value_fact(opt).flatten());
+                    // What an error views is dropped with it.
+                    let fact = self.completed_value_fact(opt);
+                    let success = match self.success_projection(opt.ty) {
+                        Some(projection) => self.project_fact_or_flatten(opt.ty, fact, &[projection], value.ty),
+                        None => fact,
+                    };
+                    roots.extend(success.flatten());
                     work.push(fallback);
                 }
                 ExprKind::Index { recv, .. } | ExprKind::ElemField { recv, .. } if !owns(value.ty) && !element_owns(recv.ty) => {
@@ -46915,11 +46930,7 @@ impl<'a> MoveCheck<'a> {
                         values.push(false);
                         continue;
                     }
-                    let success_projection = match expand_tagged_ty(opt.ty, self.tagged_types) {
-                        Ty::Option(_) => Some(BorrowProjection::OptionSome),
-                        Ty::Result(..) => Some(BorrowProjection::ResultOk),
-                        _ => None,
-                    };
+                    let success_projection = self.success_projection(opt.ty);
                     let success_fact = success_projection.map_or_else(
                         || BorrowFact::from_direct(self.borrow_sources(opt)),
                         |projection| {

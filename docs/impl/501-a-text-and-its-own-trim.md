@@ -58,5 +58,14 @@ trim, 4,000 of them: 3.5 to 2.5 cycles for each (Rust 30, by `trim_matches`). `t
 | --- | --- |
 | `find` of one byte: 64 bytes at once up to byte 320, then `memchr` | 0.4 % fewer instructions of `--index`, cycles the same within 0.1 % |
 | `find` of one byte in 17 to 64 bytes with four loads instead of eight | As above, 0.3 % and 0.2 % |
+| Parts of a text without the checks that a character begins at both ends, as the upper bound of a proof for places which `find` gave | 16 % fewer instructions, 1.3 % fewer cycles. Not worth such a proof |
 
-`find` stays a candidate by its share, 26 % of `--index` before this plan. What it does inside is not the matter; the program's checks around it may be.
+`find` still has about a quarter of `--index`. Its samples are at the instructions which wait for the last search, so this is the time of the loop
+over the lines and not work which could be left out.
+
+## Review
+
+One inspection of this plan, of [499](499-parts-of-texts-compared-in-place.md) and of the last fix of [498](498-views-apart-in-nests.md): nothing in the
+first two. In the third, a call which takes an owner was refused beside `r else "z"` if only the error of `r` views this owner. `else` drops the error, so
+only the value counts now. Owners: `a_call_takes_an_owner_beside_what_it_does_not_own` and the refusals before it, in `loop_facts`. Left is a refusal
+as before 498: `Some(ps[0].name) else { "z" }` beside `ps`, though the name views something else.
