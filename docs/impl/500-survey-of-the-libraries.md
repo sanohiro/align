@@ -54,8 +54,23 @@ None of these has a new candidate. `json.doc` had its plans, the last ones [433]
 | 8 | `put_*` and `append` of short buffers | | [Done](503-buffer-headers-in-the-frame.md): 1.1 to 1.6 times C and Rust with 16 elements are now 1.03 to 1.1. No profile had them |
 | 9 | Sorts of records by fields, 16 to 1,000 | | Left. 1.1 to 1.55 times with a comparison function. The consumers sort with `sort` and `sort_by_key`, which are faster than Rust since [plan 478](478-elements-sorted-by-keys.md), and no profile shows a sort |
 | 10 | `builder_slices`, words of a text by a call, `push` of wide records | | The first is [done](504-parts-of-a-known-length.md): 1.5 times Rust is now 0.65. The others, 1.2 to 1.3 times, are left: none seen in a profile |
+| 11 | `time.instant`, short digests | | [Done](506-the-clock-and-short-digests.md): 25 to 11 ns and 140 to 79 ns. No profile had them |
 
 Candidates 8 to 10 came from the [pass over the small measurements](468-survey-of-generated-code.md#one-pass-through-what-is-over-10--behind).
+
+### Calls which are left
+
+A share of samples says too little of a short function: the call also keeps its caller from holding values in registers, as [plan 505](505-random-numbers-in-the-program.md)
+showed. So after that plan each function of the runtime was counted, in normal builds, by a stub in front of it. The most frequent, in thousands:
+
+| Workload | Calls |
+| --- | --- |
+| Indexing, 5,700 million cycles | `find` 10,300, `trim` 9,100, blocks of `find` 8,900, `trim_end` 8,100, `free` 550 |
+| Tokenizing, 700 million | `is_match` of a class of characters 1,830, `free` and `alloc` 850, `clone` 720, `as_str` 500, `append` 500, whole numbers as text 290 |
+| Tokens to text, 300 million | `clone`, `as_str` and `append` 500 each |
+| Pictures, guides, noise, WAV | Under 60 |
+
+None is a new candidate. `is_match` answers from a table. What is short and frequent is in the program.
 
 ## Not for the compiler
 
@@ -63,5 +78,6 @@ Candidates 8 to 10 came from the [pass over the small measurements](468-survey-o
 | --- | --- |
 | CRC of align-media | The program computes it itself, four bits at a time. Neither `core` nor `std` has a CRC. A new function is a decision about the libraries, not an optimization |
 | `strict_lexical` of align-llm | It reads each document byte by byte before `json.doc`, because the parser once took raw control bytes in strings and numbers such as `01`. [The specification](../../draft.md) refuses both, and so does the compiler: tried in values, keys, arrays and records, by `json.doc` and by `json.decode`. Without this function the reading of a request would take about 70 % less. `apps/auth` has dropped the same check in bb6946de |
+| `pair_hash` of align-llm | Half of tokenizing is the search for a pair of tokens. Its machine code is as it should be, but the hash is FNV by bytes: 17 multiplications, each waiting for the one before. With two multiplications of whole numbers in a copy, tokenizing took 15 to 16 % fewer cycles, with the same tokens |
 | `sync` of WAV files | The program asks for it |
 | `open` and `read` of the indexer | It reads its sources again for each pass |

@@ -98,7 +98,7 @@ opaque error.
 
 Capability-gated FFI link to **OpenSSL libcrypto** (this module requests `-lcrypto` only for used
 EVP-backed operations; OpenSSL ≥ 3.0 generally, ≥ 3.2 for Argon2id — see Overview); ~6 runtime wrappers over EVP: a shared
-one-shot digest (`EVP_Digest`, param-swapped by
+one-shot digest (one context for each thread, param-swapped by
 the fetched `EVP_MD`), HMAC (`EVP_MAC` "HMAC"), HKDF (`EVP_KDF_fetch("HKDF")` + `OSSL_PARAM`
 salt/key/info), Argon2id (`EVP_KDF_fetch("ARGON2ID")` + `OSSL_KDF_PARAM_ARGON2_*`), and a shared
 AEAD seal/open pair (`EVP_CIPHER`, param-swapped AES-256-GCM / ChaCha20-Poly1305) with the P2

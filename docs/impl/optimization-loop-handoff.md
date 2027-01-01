@@ -8,7 +8,7 @@ the evidence. They are not a backlog of approved changes.
 
 Everything is merged. Plans 374 to 440 came with pull request 1492, the reference list with 1493, plans 441 to
 455 with 1494, plans 456 to 489 with 1495 on 2027-01-01, and [plan 490](490-llvm-23.md) with 1496. 1497, from another session, has
-faster paths of the runtime for x86-64. Plans 491 to 505 are on the local branch `perf/optimization-survey-2`, which has 1497 in it, and are not
+faster paths of the runtime for x86-64. Plans 491 to 506 are on the local branch `perf/optimization-survey-2`, which has 1497 in it, and are not
 pushed. Only the [tools](#measure) of the loop are not in the repository. The next trial goes on there:
 
 ```bash
@@ -29,7 +29,7 @@ at generated code or at the cache most have run since, the other 208 of 343 have
 | --- | --- |
 | Baseline | Small programs beside C and Rust, and real programs: [2026-12-31](468-survey-of-generated-code.md#baseline). The older one of [real programs](456-survey-of-real-programs.md#baseline) |
 | List of candidates | [That of the libraries](500-survey-of-the-libraries.md) now. [The second](468-survey-of-generated-code.md#candidates-in-order), 21 of them, 18 done. [The first](456-survey-of-real-programs.md#candidates-in-order) is done |
-| Trials since the last measurement | One, [505](505-random-numbers-in-the-program.md). [Measured after 504](468-survey-of-generated-code.md#after-plans-501-to-504) |
+| Trials since the last measurement | Two, [505](505-random-numbers-in-the-program.md) and [506](506-the-clock-and-short-digests.md). [Measured after 504](468-survey-of-generated-code.md#after-plans-501-to-504) |
 | Next | Step 4 of the [order of work](#order-of-work-from-2027-01-01) of the owner |
 
 The [order of what counts](#what-counts) changed on 2026-12-31, after plan 467: the speed of the generated
@@ -723,3 +723,4 @@ The times of a row compare with the tree before it, in one session.
 | [503](503-buffer-headers-in-the-frame.md) | The header of a buffer which stays in its function is in the frame | 40 to 60 cycles for each buffer: 16 puts of `f32` 7.3 to 4.8 cycles each. Real programs as before |
 | [504](504-parts-of-a-known-length.md) | A part `x[at..at + 3]` is written behind a buffer or builder by the program | 1.8 to 3.9 times faster, hexadecimal digits 10.0 to 2.7 cycles/byte. Real programs as before |
 | [505](505-random-numbers-in-the-program.md) | `r.next()` is written where it is called | 10.4 to 4.2 cycles each; the noise of align-media takes 18 % fewer cycles |
+| [506](506-the-clock-and-short-digests.md) | `time.instant` reads one number; a thread keeps its context for digests | 25 to 11 ns, and 140 to 79 ns for 32 bytes. Real programs as before |

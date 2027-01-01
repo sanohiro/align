@@ -17407,16 +17407,38 @@ pub extern "C" fn align_rt_time_now() -> i64 {
     }
 }
 
-/// `time.instant()` — a monotonic-clock reading in nanoseconds (`CLOCK_MONOTONIC` via `Instant`),
+/// The clock of `Instant` in nanoseconds. Darwin has a call which returns them as one number, in half the time.
+fn monotonic_ns() -> i64 {
+    #[cfg(target_vendor = "apple")]
+    {
+        // `time.h`; the `libc` crate does not have it.
+        unsafe extern "C" {
+            fn clock_gettime_nsec_np(clock: libc::clockid_t) -> u64;
+        }
+        let ns = unsafe { clock_gettime_nsec_np(libc::CLOCK_UPTIME_RAW) };
+        if ns == 0 {
+            panic_abort("time.instant: the clock failed");
+        }
+        ns as i64
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) } != 0 {
+            panic_abort("time.instant: the clock failed");
+        }
+        time.tv_sec as i64 * 1_000_000_000 + time.tv_nsec as i64
+    }
+}
+
+/// `time.instant()` — a reading of the monotonic clock in nanoseconds,
 /// measured from the first call in this process. Guaranteed non-decreasing (unlike `time.now`), so
 /// it is the correct clock for measuring elapsed intervals.
 #[unsafe(no_mangle)]
 pub extern "C" fn align_rt_time_instant() -> i64 {
-    use std::sync::OnceLock;
-    use std::time::Instant;
-    static BASE: OnceLock<Instant> = OnceLock::new();
-    let base = BASE.get_or_init(Instant::now);
-    base.elapsed().as_nanos() as i64
+    static BASE: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    let base = *BASE.get_or_init(monotonic_ns);
+    monotonic_ns() - base
 }
 
 /// `time.sleep(ns)` — suspend the calling thread for `ns` nanoseconds. A non-positive `ns` is a
@@ -21165,16 +21187,15 @@ pub unsafe extern "C" fn align_rt_crypto_random(b: *mut Buffer) {
 // ---------------------------------------------------------------------------------------------
 // std.crypto — sha1 / sha256 / sha512 via OpenSSL libcrypto (EVP). The keystone-library
 // strategy (crypto.md): reuse the existing engine rather than self-host a hash. All three
-// digests share one wrapper over the EVP one-shot digest `EVP_Digest`, which hashes the whole
-// input in a single call — no `EVP_MD_CTX` lifecycle to leak. Each algorithm is fetched by name
-// once per process (OpenSSL >= 3.0). The driver always links `-lcrypto` (crypto.md: a universal system lib in the
+// digests share one wrapper, which hashes the whole input with a context of the thread. Each
+// algorithm is fetched by name once per process (OpenSSL >= 3.0). The driver always links `-lcrypto` (crypto.md: a universal system lib in the
 // `-lz`/`-lzstd` always-link class). A digest failure here has no valid-input case (hashing any
 // byte string succeeds) — an `rc != 1` is an engine/programming error and **aborts** (the
 // total-or-abort class, like `rand.sample`'s bounds check), never a silent wrong digest.
 // ---------------------------------------------------------------------------------------------
 
 /// Longest EVP digest (`EVP_MAX_MD_SIZE` in `openssl/evp.h` — SHA-512's 64 bytes). The output
-/// buffer is sized to this so `EVP_Digest` can never overrun it, whatever algorithm is named.
+/// buffer is sized to this so OpenSSL can never overrun it, whatever algorithm is named.
 const EVP_MAX_MD_SIZE: usize = 64;
 
 #[link(name = "crypto")]
@@ -21184,16 +21205,6 @@ unsafe extern "C" {
     fn EVP_MD_fetch(libctx: *mut c_void, algorithm: *const c_char, properties: *const c_char) -> *mut c_void;
     /// Free an `EVP_MD*` from [`EVP_MD_fetch`]. A null argument is a no-op.
     fn EVP_MD_free(md: *mut c_void);
-    /// `EVP_Digest(data, count, md, size, type, impl)` — one-shot message digest. Writes the digest
-    /// to `md` and its length to `*size`. Returns `1` on success, `0` on failure.
-    fn EVP_Digest(
-        data: *const c_void,
-        count: usize,
-        md: *mut u8,
-        size: *mut c_uint,
-        kind: *const c_void,
-        engine: *mut c_void,
-    ) -> c_int;
 }
 
 /// An OpenSSL object which the process makes once and then only reads. Looking an algorithm up by
@@ -21240,7 +21251,7 @@ fn digest_engine(engine: &Engine, name: &core::ffi::CStr) -> *mut c_void {
 
 /// Shared one-shot EVP digest, param-swapped by its fetched `kind` and its expected
 /// output length `expect_len` (20 / 32 / 64). Views the `{data_ptr, data_len}` byte argument (null /
-/// empty tolerated — the empty input is a valid, well-known hash), runs `EVP_Digest` into a stack
+/// empty tolerated — the empty input is a valid, well-known hash), writes the digest into a stack
 /// buffer, then copies the digest into a freshly heap-allocated owned `array<u8>` `{ptr, len}` (the
 /// caller's bound local `Drop`-frees it via `align_rt_free`, like `rand.sample`'s array).
 ///
@@ -21259,21 +21270,7 @@ unsafe fn crypto_digest(kind: *mut c_void, expect_len: usize, data_ptr: *const u
     let mut mdlen: c_uint = 0;
     // An empty slice's `as_ptr()` is a non-null aligned dangling pointer; `count == 0` means
     // OpenSSL never reads it, so the empty-input hash is well-defined.
-    let rc = if kind.is_null() {
-        0
-    } else {
-        unsafe {
-            EVP_Digest(
-                data.as_ptr() as *const c_void,
-                data.len(),
-                md.as_mut_ptr(),
-                &mut mdlen,
-                kind,
-                core::ptr::null_mut(),
-            )
-        }
-    };
-    if rc != 1 {
+    if !crypto_digest::hash_whole(kind, data, &mut md, &mut mdlen) {
         panic_abort("crypto: EVP digest failed");
     }
     // Defensive: the digest length must be exactly what the caller's `array<u8>` type promises, so a
@@ -46808,6 +46805,34 @@ mod tests {
         let out = unsafe { std::slice::from_raw_parts(s.ptr, s.len as usize) }.to_vec();
         unsafe { align_rt_free(s.ptr as *mut u8) };
         out
+    }
+
+    /// The three digests take turns with one context of a thread, which also ends with it.
+    #[test]
+    fn digests_share_the_context_of_a_thread() {
+        let hash = |kind: u8, text: &[u8]| {
+            let view = unsafe {
+                match kind {
+                    0 => align_rt_crypto_sha1(text.as_ptr(), text.len() as i64),
+                    1 => align_rt_crypto_sha256(text.as_ptr(), text.len() as i64),
+                    _ => align_rt_crypto_sha512(text.as_ptr(), text.len() as i64),
+                }
+            };
+            let bytes = unsafe { safe_slice(view.ptr, view.len) }.to_vec();
+            unsafe { align_rt_free(view.ptr as *mut u8) };
+            bytes
+        };
+        let text: Vec<u8> = (0..300).map(|i| i as u8).collect();
+        let alone = |kind, n: usize| {
+            let text = text[..n].to_vec();
+            std::thread::spawn(move || hash(kind, &text)).join().unwrap()
+        };
+        for n in [0, 1, 55, 56, 63, 64, 111, 112, 128, 300] {
+            let wanted = [0, 1, 2].map(|kind| alone(kind, n));
+            for kind in [0, 1, 2, 2, 1, 0] {
+                assert_eq!(hash(kind, &text[..n]), wanted[usize::from(kind)], "{kind} {n}");
+            }
+        }
     }
 
     #[test]

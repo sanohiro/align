@@ -33,6 +33,48 @@ impl Drop for Digest {
     }
 }
 
+/// The context with which a thread hashes whole inputs. To make one costs more than to hash a short input. After a digest
+/// it holds no input any more: OpenSSL clears its block.
+struct Kept(core::cell::Cell<*mut c_void>);
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        // SAFETY: null, or the context which this thread made.
+        unsafe { EVP_MD_CTX_free(self.0.get()) };
+    }
+}
+
+thread_local! {
+    static KEPT: Kept = const { Kept(core::cell::Cell::new(core::ptr::null_mut())) };
+}
+
+/// Write the digest of `data` by `kind`, which is null or a fetched algorithm.
+pub(crate) fn hash_whole(kind: *const c_void, data: &[u8], output: &mut [u8; crate::EVP_MAX_MD_SIZE], len: &mut c_uint) -> bool {
+    if kind.is_null() {
+        return false;
+    }
+    match KEPT.try_with(|kept| hash_with(kept, kind, data, output, len)) {
+        Ok(hashed) => hashed,
+        // A thread which ends has no kept context any more.
+        Err(_) => hash_with(&Kept(core::cell::Cell::new(core::ptr::null_mut())), kind, data, output, len),
+    }
+}
+
+fn hash_with(kept: &Kept, kind: *const c_void, data: &[u8], output: &mut [u8; crate::EVP_MAX_MD_SIZE], len: &mut c_uint) -> bool {
+    // SAFETY: the context is null or of this thread and used by nobody else, the algorithm is live, and no digest is longer
+    // than the output.
+    unsafe {
+        if kept.0.get().is_null() {
+            kept.0.set(EVP_MD_CTX_new());
+        }
+        let context = kept.0.get();
+        !context.is_null()
+            && EVP_DigestInit_ex(context, kind, core::ptr::null_mut()) == 1
+            && EVP_DigestUpdate(context, data.as_ptr().cast(), data.len()) == 1
+            && EVP_DigestFinal_ex(context, output.as_mut_ptr(), len) == 1
+    }
+}
+
 fn require_handle(handle: *mut c_void) -> *mut Digest {
     if handle.is_null()
         || !handle
