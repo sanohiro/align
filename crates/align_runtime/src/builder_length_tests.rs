@@ -73,17 +73,17 @@ fn builder_lengths_observe_initialized_prefix() {
                 unsafe { align_rt_builder_init_stack(storage.0.as_mut_ptr(), core::ptr::null_mut(), capacity, 0) }
             } else { align_rt_builder_new(core::ptr::null_mut(), capacity) }, stack);
             observe_text(&owner, 0);
-            unsafe { align_rt_builder_write(owner.0, "あ\0".as_ptr(), 4) };
+            unsafe { pushes_in_tests::builder_write(owner.0, "あ\0".as_ptr(), 4) };
             observe_text(&owner, 4);
-            unsafe { align_rt_builder_write_int(owner.0, -42) };
+            unsafe { pushes_in_tests::builder_write_int(owner.0, -42) };
             observe_text(&owner, 7);
-            unsafe { align_rt_builder_write_bool(owner.0, 1) };
+            unsafe { pushes_in_tests::builder_write_bool(owner.0, 1) };
             observe_text(&owner, 11);
-            unsafe { align_rt_builder_write_char(owner.0, u32::from('界')) };
+            unsafe { pushes_in_tests::builder_write_char(owner.0, u32::from('界')) };
             observe_text(&owner, 14);
-            unsafe { align_rt_builder_write_f64(owner.0, 1.5) };
+            unsafe { pushes_in_tests::builder_write_f64(owner.0, 1.5) };
             observe_text(&owner, 17);
-            unsafe { align_rt_builder_write_f32(owner.0, 2.0) };
+            unsafe { pushes_in_tests::builder_write_f32(owner.0, 2.0) };
             observe_text(&owner, 20);
             let expected = "あ\0-42true界1.52.0".as_bytes();
             let actual = unsafe { core::slice::from_raw_parts((*owner.0).buf.ptr, (*owner.0).buf.len) };
@@ -95,7 +95,7 @@ fn builder_lengths_observe_initialized_prefix() {
         } else { align_rt_array_builder_new(8, 1) }, stack);
         observe_array(&owner, 0);
         for value in 0..19u64 {
-            unsafe { align_rt_array_builder_push(owner.0, value) };
+            unsafe { pushes_in_tests::word(owner.0, value) };
             observe_array(&owner, i64::try_from(value + 1).unwrap());
         }
         let suffix = [20u64, 21];
@@ -108,7 +108,7 @@ fn builder_lengths_observe_initialized_prefix() {
         let owner = ArrayOwner(unsafe { align_rt_array_builder_new_in(arena.0, stride, 8, 1) }, false);
         observe_array(&owner, 0);
         for value in 0..19u64 {
-            unsafe { align_rt_array_builder_push_bytes(owner.0, (&value as *const u64).cast()) };
+            unsafe { pushes_in_tests::row(owner.0, (&value as *const u64).cast()) };
             observe_array(&owner, i64::try_from(value + 1).unwrap());
         }
         if stride != 0 {

@@ -1539,10 +1539,9 @@ pub enum ExprKind {
     ArrayPartition { source: Box<Expr>, stages: Vec<Stage>, func: String, captures: Vec<Expr>, elem: crate::Ty },
     /// `source.….par_map(f)` — apply the **Pure** function `func` to each (post-stage) element
     /// and materialize the results into an owned `array<R>` (`elem` = `R`). Semantically a
-    /// data-parallel map. A direct scalar/slice/chunks source with Copy captures lowers to the
-    /// parallel range kernel through its immutable call-scoped context; a primitive-scalar
-    /// length-preserving `map` chain uses the same kernel, while filters and unsupported aggregate
-    /// sources retain the sequential collect loop. Move captures are rejected by the ownership
+    /// data-parallel map. The threads run the whole pipeline, each over a range of the elements
+    /// (`par_kernel.rs` of `align_mir`), if `par_map_parallelizable` admits its source and stages;
+    /// one thread runs it otherwise. Move captures are rejected by the ownership
     /// checks. Every callable that enters the parallel chain is required to be Pure (checked in the
     /// parallelism pass over the full call graph).
     ArrayParMap { source: Box<Expr>, stages: Vec<Stage>, func: String, captures: Vec<Expr>, elem: crate::Ty },
@@ -3100,15 +3099,6 @@ pub enum StageKind {
     Where { func: String, captures: Vec<Expr> },
     /// `.where(.field)` — keep only elements whose (bool) `field` is true.
     WhereField { field: u32 },
-    /// `.where(fn(s) = s.contains(NEEDLE))` where `NEEDLE` is a **loop-invariant** `str` expression
-    /// free of the lambda parameter (doc-13 §6.6 / §11 P3). Recognised in `collect_pipeline` and
-    /// lowered specially — bypassing lambda lifting — so MIR builds one hoisted `str_finder` plan
-    /// from `needle` before the loop and reuses it per element (`finder_find(plan, s) >= 0`) instead
-    /// of reconstructing a `memchr` searcher on every `str.contains`. The `needle` is type-checked as
-    /// a `str` in the enclosing scope; because it is free of the parameter, evaluating it once before
-    /// the loop is sound. An element-derived needle (e.g. `s.contains(s[0..3])`) is **not** invariant,
-    /// so it is never recognised here and keeps the per-call `Where` path.
-    WhereStrContains { needle: Expr },
     /// `.field` — project a struct field out of each element (struct array → scalar).
     Project { field: u32 },
 }

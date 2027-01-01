@@ -530,8 +530,8 @@ takes only the tail past the seed as its own output, and folds the seeded set in
 it is an input to the step. A memo that quietly gave sema an empty sink would change which
 descriptors a malformed program discovers, with or without a hit.
 
-Every key additionally folds the four process-global compiler toggles (`ALIGN_CONST_POOL`,
-`ALIGN_NEEDLE_HOIST`, `ALIGN_BUFFER_DONATE`, `ALIGN_SORT_ADAPTIVE`). They are read at each lowering,
+Every key additionally folds the two process-global compiler toggles (`ALIGN_CONST_POOL` and
+`ALIGN_BUFFER_DONATE`). They are read at each lowering,
 not once per process, and the measurement suites flip them with `set_var` inside one test binary, so
 they are genuine key material and not ambient configuration the memo may ignore.
 
@@ -559,8 +559,8 @@ load-bearing:
 Lifetime is the process, so there is no invalidation model: nothing a key does not already cover can
 change while the process runs.
 
-**Retention is bounded in bytes, not in entries.** A one-shot `alignc` run exits long before any
-bound matters, but an embedder — align-llm today, a language server later — keeps one process alive
+**Retention is bounded in bytes, not in entries.** A one-shot `alignc` run uses no memo, and
+an embedder — align-llm today, a language server later — keeps one process alive
 across thousands of compilations, so the bound has to be denominated in memory. Objects are charged
 their exact length; the three frontend maps are charged the length of a rendering the store site
 already holds — the HIR's own `Debug` for `program`, the HIR rendering the key already built for
@@ -577,18 +577,17 @@ whole-program compilations fit — past the largest owner suite (44 distinct pro
 of a long-lived embedder's lifetime.
 
 `align_driver::memo` exposes `enabled`/`set_enabled`, `budget`/`set_budget`, `stats`, and `clear`.
-The memo is ON by default; `set_enabled(false)` lets the owner tests compare a replay against the
-uncached pipeline, and `set_budget` lets them drive the refusal path. Each stage's counters are a
-`hits` / `misses` pair where a MISS is a LOOKUP that found nothing; a stage the memo declines
+The memo is ON by default for the library; `set_enabled(false)` lets the owner tests compare a replay
+against the uncached pipeline, and `set_budget` lets them drive the refusal path. Each stage's counters
+are a `hits` / `misses` pair where a MISS is a LOOKUP that found nothing; a stage the memo declines
 outright (off, located, non-canonical file ids) performs no lookup and is counted in neither.
 
-`alignc` deliberately keeps the same default rather than opting out. A one-shot CLI build never
-hits, so it pays only the key hashes and the store-side copies. Measured on a cold
-`alignc build --no-rt-lto` of the eight-module `pkg.db` package plus a `main` (`ALIGNC_CACHE=off`,
-six runs each, debug compiler): 11.353 s median with the memo off, 11.326 s with it on — a
-difference smaller than the ±0.1 s run-to-run spread, so the overhead is under 0.5% and not
-separable from noise. One default keeps the CLI and the library on the same code path, which is what
-makes the on/off owner comparison meaningful for both.
+`alignc` turns the memo off unless it watches ([plan 457](457-no-memo-in-one-build.md)). No verb
+hits it otherwise, except in the retry after a damaged cache entry, which now compiles all units again.
+The keys and the retained copies took 2.2 % of the instructions of a build of align-llm from nothing and
+38 % of its peak memory. `alignc db` keeps the default. The REPL and
+`--watch` compile again in one process and keep the memo. The on/off owner comparison holds both forms
+to the same output.
 
 Only the object bytes are handed out behind an `Arc`. A checked HIR carries `Cell<FnEffect>` and is
 neither `Sync` nor safely shared, and a deep clone is what makes a hit indistinguishable from a miss:
@@ -694,25 +693,24 @@ K1  key-format version                     UNIT_KEY_FORMAT_VERSION
 K2  compiler fingerprint                   cache::compiler_build_id(); an enabled CacheContext
                                            guarantees it is a REAL identity, never a guessed one
 K3  frontend schema                        align_interface::FORMAT_VERSION
-K4  the four ALIGN_* toggles               fixed order, Absent | Present(value)
+K4  the two ALIGN_* toggles                fixed order, Absent | Present(value)
 K5  target triple + object format          defensive for the shipped target-independent MIR;
                                            an active safety partition for Request 9 target-bound
                                            interface descriptors once that plan ships
 K6  unit module path + entry flag
 K7  digest of the unit's exact source bytes
-K8  the TRANSITIVE import closure, DFS order, EVERY member tagged
-      Missing                              checked against an ABSENT dependency — a distinct input
+K8  the TRANSITIVE import closure, DFS order: every member of which the unit reads
+      something or which it names, and then every member without a summary
       Present{interface_hash, closure_digest}
+      Missing                              checked against an ABSENT dependency — a distinct input
 ```
 
-`interface_hash` — not a digest of the dependency's whole summary. The full encoding also carries
-`impl_hash`, so keying on it would make a private body edit in a dependency invalidate all of its
-consumers, discarding exactly the interface/implementation split M15 exists to provide. It is the
-same component `CodegenKey.dep_interface_hashes` already uses, so both stages agree on what a
-consumer depends on, and it covers everything a consumer reads: `summary_to_source` renders the
-surface, and the four external fact maps are all derived from it. `closure_digest` covers the
-dependency's own closure names, which is the rendering's only other input — so the pair is
-equivalent to keying the rendered interface source without having to render anything on a hit.
+`interface_hash` — of the items of the interface which the unit reads, since
+[plan 467](467-interfaces-as-far-as-named.md). Neither a private body nor an item which the unit does not read makes it
+miss. It covers everything a consumer reads: `summary_to_source` renders these items, and the four external fact maps are
+all derived from them. `closure_digest` covers the names of the modules which that part imports, which is the
+rendering's only other input — so the pair is equivalent to keying the rendered interface source without having to
+render anything on a hit.
 
 The key is **structural over the complete reachable definition graph**: by the M15 S1b
 self-containment invariant a `pub` item may not name a non-`pub` type, so every type reachable from
@@ -733,6 +731,7 @@ new environment variable, no second identity gate, no schema bump — the two su
 and every key carries K2.
 
 [Plan 290](290-interface-diagnostics.md) version 3 encodes diagnostic origins.
+Version 4 has one toggle less ([plan 478](478-elements-sorted-by-keys.md)), version 5 another ([plan 488](488-search-without-preparation.md)).
 After the summary bytes a u32 count precedes the ordered warnings. Each
 contains a u8 severity, length-prefixed UTF-8 message, u8 origin tag and
 its payload, then u32 lo and hi byte offsets. Tag 0 names the real unit
@@ -782,13 +781,13 @@ reproduces the pre-cache walk exactly — no lookup, no publish, no key built.
 
 Both codegen entry points delegate to one private two-phase implementation; the package one adds a
 single step between the phases, materializing only those units that are both reused and a codegen
-MISS. Serially, on the calling thread: sema is not audited for concurrent use, and on the common
-all-hit build there is nothing to materialize at all.
+MISS. Serially, on the calling thread: on the common all-hit build there is nothing to materialize
+at all.
 
 The disk lookup precedes the memo on every fresh walk. Only validation of
 a referenced diagnostic origin needs a rendering on the hit path. It uses
-the named dependency's own closure and no parser. A later actual check
-parses this text once. A memo hit still PUBLISHES when the disk stage
+the part which the unit reads and no parser. A later actual check of the unit
+renders and parses its parts. A memo hit still PUBLISHES when the disk stage
 missed — the memo answers "this process already computed this unit", which says nothing about
 whether the persistent store has it (the earlier computation may have been a reuse-forbidden walk,
 or against a different root).
@@ -909,8 +908,8 @@ would fail for the changed defect.
 |---|---|---|---|
 | P1 | key — source | a private body edit misses only its own unit | `a_private_body_edit_misses_only_its_own_unit` |
 | P2 | key — path independence | the same sources in another directory hit | `the_same_package_in_a_different_directory_hits` |
-| P3 | key — interfaces | a public surface change misses reverse dependents, attributed to the dependency | `a_public_surface_edit_misses_the_reverse_dependent` |
-| P4 | key — closure names | a dependency's own closure changing misses its dependents even when the loaded set, every dependency list, and every interface hash are unchanged | `a_closure_member_moving_within_the_loaded_set_misses_its_dependents` (dropping `closure_digest` from the key makes it fail), `a_dependency_closure_change_misses_its_dependents` |
+| P3 | key — interfaces | a change of what a unit reads of an interface makes it miss, attributed to the dependency; another change does not | `a_public_surface_edit_misses_the_reverse_dependent`, `a_unit_reads_what_it_names_and_nothing_else` |
+| P4 | key — closure names | another set of modules which the read part of a dependency can import misses its dependents even when the loaded set, every dependency list, and every interface hash are unchanged | `a_closure_member_moving_within_the_loaded_set_misses_its_dependents` (dropping `closure_digest` from the key makes it fail), `a_dependency_closure_change_misses_its_dependents` |
 | P4b | deps membership | `Missing` is keyed distinctly from `Present` | `a_missing_dependency_is_keyed_distinctly_from_a_present_one` |
 | P5 | key — toggles | a measurement toggle turns the whole cache off | `a_measurement_toggle_disables_the_cache` (subprocess), `absent_and_empty_toggles_are_distinct_keys` |
 | P6 | key — compiler | a foreign fingerprint is unaddressable | `a_foreign_compiler_fingerprint_never_hits` |
@@ -1047,8 +1046,8 @@ The cache implementation is incomplete until this matrix is automated:
 | cache hit vs cold build | byte-identical output and identical execution |
 | **no-op rebuild (frontend)** | every unit's frontend entry hits; no sema, no lowering, no LLVM |
 | **private body edit (frontend)** | the edited unit's frontend entry misses; every consumer's hits |
-| **public surface edit (frontend)** | reverse dependents' frontend entries miss, attributed to the dependency |
-| **a dependency's own import closure changes** | its dependents' frontend entries miss even when every interface hash is unchanged |
+| **public surface edit (frontend)** | the frontend entries of the units which read the edited item miss, attributed to the dependency |
+| **a dependency's own import closure changes** | its dependents' frontend entries miss if they read or name the module which came or went, even when every interface hash is unchanged |
 | **frontend hit + object miss** | the unit is rehydrated, verified against its entry, and compiled |
 | **a cached unit disagrees with recomputation** | its entry is unlinked and the package rebuilds once with reuse forbidden |
 | **corrupted frontend entry** | the value digest fails, the entry is unlinked, the unit rebuilds |
@@ -1120,8 +1119,7 @@ call, one `align_rt_free`, one element copy, and one buffer's peak RSS per donat
 other shape (borrowed source, arena value, `chunks`/struct/`str` element, mismatched layout, a value
 still used after the call — which keeps `temp_free` clear) allocates and frees as before.
 
-The `ALIGN_BUFFER_DONATE=off` measurement/regression toggle (mirrors `ALIGN_SORT_ADAPTIVE`/
-`ALIGN_NEEDLE_HOIST`; `CacheContext::from_env` force-disables the object cache when it is set) reverts
+The `ALIGN_BUFFER_DONATE=off` measurement/regression toggle (`CacheContext::from_env` force-disables the object cache when it is set) reverts
 to allocate+free. Gates: `crates/align_driver/tests/buffer_donate.rs` (MIR shape: fires on the positive
 shape, not on the five negatives; toggle reverts; donation-on vs off byte-identical results for
 map/where/scan/chain, incl. escaping and bound results — catches double-free/use-after-donate),
@@ -1411,8 +1409,9 @@ fail-closed behavior.
   record in `07-roadmap.md`).
 - [x] Canonicalize interface, implementation, and link summaries (`align_interface::codec`, M15 S2).
 - [x] Rebuild only reverse dependencies whose interface inputs changed — **M15 S3a** (opt-in codegen
-  cache): the per-unit codegen key folds the unit's own `impl_hash` + its transitive dependency
-  interface hashes, so a private-body edit misses only the edited unit and every dependent hits
+  cache): the per-unit codegen key folds the unit's own `impl_hash`, which since
+  [plan 466](466-objects-by-what-they-use.md) covers what the unit uses of the interfaces below it, so a
+  function or a type which a dependent does not use can change without a miss there
   (`crates/align_driver/src/cache.rs`; gates in `crates/align_driver/tests/cache_codegen.rs`).
 - [x] Compile independent misses in parallel using the C0 publication mechanism — **M15 S3b**
   (`align_driver::codegen_units_parallel`): serial lookups, then `std::thread::scope` workers produce

@@ -163,7 +163,7 @@ fn base64_quantum_native_publication_is_atomic_and_independent() -> Result<(), S
             input.fill(b'!');
             assert!(!output.0.is_null());
             let buffer = unsafe { &*output.0 };
-            assert_eq!(&buffer.data[..buffer.len], raw.as_slice());
+            assert_eq!(&buffer.storage()[..buffer.len()], raw.as_slice());
         }
         let long_padding = vec![b'='; 65_536];
         for suffix in [b"!AAA".as_slice(), b"AA!A", b"Zh", b"Zm9", b"Zg=", b"A", b"===", &long_padding] {

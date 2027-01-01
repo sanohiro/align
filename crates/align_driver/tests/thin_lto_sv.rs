@@ -303,7 +303,6 @@ fn base_prelink_key() -> PrelinkKey {
         frontend_schema: 1,
         located: false,
         impl_hash: hh(2),
-        dep_interface_hashes: vec![("c".to_string(), hh(3))],
         exports: vec![],
         target_triple: "x86_64-unknown-linux-gnu".to_string(),
         sdk_version: None,

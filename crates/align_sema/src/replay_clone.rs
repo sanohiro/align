@@ -130,9 +130,6 @@ fn clone_stage(clones: &mut ChildValues, stage: &hir::Stage) -> Option<hir::Stag
             captures: clones.exprs(captures.len())?,
         },
         StageKind::WhereField { field } => StageKind::WhereField { field: *field },
-        StageKind::WhereStrContains { .. } => StageKind::WhereStrContains {
-            needle: clones.expr()?,
-        },
         StageKind::Project { field } => StageKind::Project { field: *field },
     };
     Some(hir::Stage {
@@ -2239,9 +2236,6 @@ fn drop_functions(fns: Vec<hir::Fn>) {
                         work.extend(captures.into_iter().map(DropWork::Expr));
                     }
                     StageKind::WhereField { field: _ } | StageKind::Project { field: _ } => {}
-                    StageKind::WhereStrContains { needle } => {
-                        work.push(DropWork::Expr(needle));
-                    }
                 }
             }
             DropWork::TemplatePart(part) => match part {

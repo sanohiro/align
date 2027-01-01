@@ -1,5 +1,8 @@
 # Contiguous integer sums inside parallel ranges
 
+`malformed_virtual_chunks_matrix_fails_before_llvm` and the proof by the shape of a loop are gone since [plan 487](487-kernels-are-functions.md): `chunk_sum::direct_sum`
+reads the function before it becomes one.
+
 The existing `bench/par_map/source_consumer.align` reduces a virtual
 chunk source by summing each slice and then its results. As in
 [LLVM loop flattening](https://github.com/llvm/llvm-project/blob/llvmorg-22.1.0/llvm/lib/Transforms/Scalar/LoopFlatten.cpp#L8-L35),

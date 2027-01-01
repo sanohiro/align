@@ -36,10 +36,10 @@ fn heap_append_matches_individual_pushes() {
                         let end = skip + usize::try_from(n).unwrap() * bytes;
                         let source = &data[1..=end];
                         for row in source.chunks_exact(bytes) {
-                            unsafe { align_rt_array_builder_push_bytes(scalar.0, row.as_ptr()) };
+                            unsafe { pushes_in_tests::row(scalar.0, row.as_ptr()) };
                         }
                         for row in source[..skip].chunks_exact(bytes) {
-                            unsafe { align_rt_array_builder_push_bytes(bulk.0, row.as_ptr()) };
+                            unsafe { pushes_in_tests::row(bulk.0, row.as_ptr()) };
                         }
                         let before = unsafe { (*bulk.0).data };
                         unsafe { align_rt_array_builder_append(bulk.0, source[skip..].as_ptr(), n) };
@@ -65,7 +65,7 @@ fn observe(owner: &ArrayOwner, index: i64, expected: &[u8]) {
     let mut chunk = b.head;
     while !chunk.is_null() {
         let c = unsafe { &*chunk };
-        chunks.push((chunk, c.next, c.data, c.len, c.cap));
+        chunks.push((chunk, c.next, c.data, c.cap));
         chunk = c.next;
     }
     #[cfg(feature = "alloc-count")]
@@ -85,9 +85,9 @@ fn observe(owner: &ArrayOwner, index: i64, expected: &[u8]) {
     if expected.is_empty() { assert!(pointer.is_null()); }
     else { assert_eq!(unsafe { core::slice::from_raw_parts(pointer, expected.len()) }, expected); }
     assert_eq!((b.data, b.len, b.cap, b.elem_size, b.arena, b.head, b.tail, b.elem_align), state);
-    for (pointer, next, data, len, cap) in chunks {
+    for (pointer, next, data, cap) in chunks {
         let c = unsafe { &*pointer };
-        assert_eq!((c.next, c.data, c.len, c.cap), (next, data, len, cap));
+        assert_eq!((c.next, c.data, c.cap), (next, data, cap));
     }
 }
 
@@ -126,7 +126,7 @@ fn array_builder_reads_initialized_prefix() {
                     let mut expected = Vec::new();
                     for index in 0..35u8 {
                         let row = vec![index; bytes];
-                        unsafe { align_rt_array_builder_push_bytes(owner.0, row.as_ptr()) };
+                        unsafe { pushes_in_tests::row(owner.0, row.as_ptr()) };
                         expected.push(row);
                         for selected in [0, usize::from(index) / 2, usize::from(index)] {
                             observe(&owner, i64::try_from(selected).unwrap(), &expected[selected]);
@@ -140,7 +140,7 @@ fn array_builder_reads_initialized_prefix() {
                         unsafe { align_rt_array_builder_append(owner.0, suffix.as_ptr(), 2) };
                     } else {
                         for row in suffix.chunks_exact(bytes) {
-                            unsafe { align_rt_array_builder_push_bytes(owner.0, row.as_ptr()) };
+                            unsafe { pushes_in_tests::row(owner.0, row.as_ptr()) };
                         }
                     }
                     observe(&owner, 34, &expected[34]);
@@ -165,7 +165,7 @@ fn array_builder_reads_initialized_prefix() {
                         let abandoned = ArrayOwner(if stack {
                             unsafe { align_rt_array_builder_init_stack(header.0.as_mut_ptr(), 0, capacity) }
                         } else { align_rt_array_builder_new(0, capacity) }, stack);
-                        unsafe { align_rt_array_builder_push_bytes(abandoned.0, core::ptr::NonNull::<u8>::dangling().as_ptr()) };
+                        unsafe { pushes_in_tests::row(abandoned.0, core::ptr::NonNull::<u8>::dangling().as_ptr()) };
                         assert!(unsafe { (*abandoned.0).data.is_null() });
                         drop(abandoned);
                         #[cfg(feature = "alloc-count")]
@@ -207,14 +207,14 @@ fn array_builder_read_failure_probe() {
     if matches!(mode, "push-overflow" | "append-overflow") {
         unsafe { (*owner.0).len = isize::MAX.unsigned_abs(); (*owner.0).cap = isize::MAX.unsigned_abs(); }
         let source = core::ptr::NonNull::<u8>::dangling().as_ptr();
-        if mode == "push-overflow" { unsafe { align_rt_array_builder_push_bytes(owner.0, source) }; }
+        if mode == "push-overflow" { unsafe { pushes_in_tests::row(owner.0, source) }; }
         else { unsafe { align_rt_array_builder_append(owner.0, source, 1) }; }
         panic!("zero-stride growth overflow returned");
     }
     if mode == "overflow" {
         unsafe { (*owner.0).len = usize::try_from(i64::MAX).unwrap() + 1; (*owner.0).cap = usize::MAX; }
     } else if mode != "empty" {
-        unsafe { align_rt_array_builder_push_bytes(owner.0, core::ptr::NonNull::<u8>::dangling().as_ptr()) };
+        unsafe { pushes_in_tests::row(owner.0, core::ptr::NonNull::<u8>::dangling().as_ptr()) };
     }
     let index = if matches!(mode, "negative" | "overflow") { -1 } else { 1 };
     unsafe { align_rt_array_builder_at(owner.0, index) };

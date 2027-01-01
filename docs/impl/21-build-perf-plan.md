@@ -126,7 +126,7 @@ The ordinary non-ThinLTO `build`/`run`/`size` path currently performs two
 barriers: every unit completes frontend work, then every object-cache lookup
 completes, then the codegen misses run. The first barrier is unnecessary. A
 unit's dependents consume its finalized interface summary, not its object, so
-the driver may continue the serial bottom-up frontend while an owned MIR from a
+the driver may continue the bottom-up frontend while an owned MIR from a
 ready unit runs through LLVM on another worker.
 
 This item changes scheduling only. It adds no language syntax, CLI flag,
@@ -209,7 +209,8 @@ Every other owned value lives until the returned record or the worker consuming
 it is dropped. MIR moves into a work item; it is never cloned to cross the stage
 boundary. Allocation is the unique stage, work queue, result slots, and at most
 `jobs - 1` background thread stacks, replacing the existing post-frontend
-stage/pool allocation rather than adding a second one.
+stage/pool allocation rather than adding a second one, and since plan 461 up to
+`jobs` stacks of 8 MiB for checks, of which only the used part takes memory.
 
 The persisted frontend and object caches keep their formats and structural
 keys. A cache hit still materializes the exact CAS bytes into its private object
@@ -220,10 +221,11 @@ frontend-then-codegen blocks and DAG ordering.
 
 ### Schedule
 
-`load_units` still reads and parses the complete import graph first. Sema,
-summary formation, MIR lowering, static-input resolution, and persistent
-frontend publication remain serial on the calling thread; sema has not been
-audited for concurrent use. Within that loop, one unit becomes ready only after
+`load_units` still reads and parses the complete import graph first. Since
+[plan 461](461-front-end-along-the-graph.md), sema, MIR lowering and summary
+formation of units which do not import one another overlap. Static-input
+resolution, frontend publication and the ready-unit callback remain serial on
+the calling thread, in DAG order. Within that loop, one unit becomes ready only after
 its final interface and implementation hashes, link libraries, diagnostics,
 and generated static data are fixed.
 
@@ -235,17 +237,20 @@ For each ready unit, in DAG order:
 3. On an object miss with freshly lowered MIR, move the MIR into the codegen
    queue and continue the next dependent frontend.
 4. On an object miss with a reused frontend, record a deferred rehydration and
-   continue the dependent frontend immediately. Rehydration uses sema, so it
+   continue the dependent frontend immediately. Rehydration
    remains serial and runs in DAG order after the primary frontend walk while
    already-queued codegen continues in the background.
 
-The coordinator counts as one job while frontend or rehydration is active.
-Therefore at most `jobs - 1` codegen workers run beside it. After serial work
+Checks and codegen share `jobs` slots, and a waiting check takes a free one
+first. The coordinator holds none while it prepares and commits units, which is
+2 % of the front end of align-llm. During rehydration it counts as one job, so
+at most `jobs - 1` codegen workers run beside it. After serial work
 finishes, the coordinator drains the same queue as the final worker, allowing
 up to `jobs` codegen operations without creating another thread. `jobs == 0`
 normalizes to one as today; `-j 1` performs no stage overlap. This makes `-j`
-the maximum simultaneous compiler work, not `jobs` codegen workers plus a
-hidden frontend worker.
+the maximum of checks and codegen at one time, beside the short work of the
+coordinator above. If the system refuses a thread for a check, the coordinator
+does it without a slot.
 
 The pool starts lazily at the first lowered object miss. An all-object-hit
 build creates no queue thread and performs no rehydration. The target is
@@ -403,8 +408,8 @@ several rows when it discriminates every listed state.
 | Cell | Axis | Required behavior | Owner |
 |------|------|-------------------|-------|
 | PL1 | dependency readiness | a dependent frontend starts after every direct dependency summary is final, without waiting for their objects | `pipeline_tests::dependent_frontend_does_not_wait_for_dependency_codegen` over a chain and diamond |
-| PL2 | frontend serialization | sema, rehydration, static resolution, and summary mutation never overlap each other | `pipeline_tests::frontend_work_is_serial` |
-| PL3 | job budget | `frontend_active + codegen_active <= max(jobs, 1)` for `0`, `1`, `2`, and `N`; `-j 1` has no overlap | `pipeline_tests::job_budget_is_global` |
+| PL2 | frontend order | checks of units overlap (plan 461); rehydration, static resolution, and summary mutation never overlap each other and keep the DAG order | `front_end_tests::threads_change_nothing_that_a_walk_gives` |
+| PL3 | job budget | checks and codegen at one time `<= max(jobs, 1)` for `0`, `1`, `2`, and `N`; `-j 1` has no overlap | `pipeline_tests::job_budget_is_global`, `front_end_tests::checks_and_objects_share_the_jobs` |
 | PL4 | move boundary | a lowered MIR has one owner and is moved, not cloned or retained in a second package body | `pipeline_tests::queue_accepts_a_non_clone_payload` plus the producer's destructive `UnitBody::Lowered` extraction |
 | PL5 | cache-state product | frontend hit/miss × object hit/miss selects no-rehydrate, enqueue-lowered, or deferred-rehydrate exactly once | `pipelined_compilation::cache_product_selects_exact_work` |
 | PL6 | rehydration | deferred misses rehydrate serially in DAG order; every existing identity component is checked; the first mismatch unlinks and returns stale for the CLI's one reuse-forbidden whole-package retry | `pipelined_compilation::stale_entries_retry_once_after_speculative_work`, reusing the `unit_cache` tamper fixtures |
@@ -435,7 +440,7 @@ The implementation closure pass maps the rows as follows:
 
 | Cells | Diff owner | Regression owner |
 |------|------------|------------------|
-| PL1-PL2 | `walk_inner`'s single ready-unit callback runs only after the unit summary, MIR, diagnostics, static inputs, and artifacts are final; all frontend and rehydration calls remain on the coordinator | `pipeline_tests::ready_seam_preserves_per_unit_projection`, `pipeline_tests::ready_seam_preserves_package_projection`, and the measured overlap corpus |
+| PL1-PL2 | `walk_inner`'s single ready-unit callback runs only after the unit summary, MIR, diagnostics, static inputs, and artifacts are final; all effects of the frontend and rehydration calls remain on the coordinator | `pipeline_tests::ready_seam_preserves_per_unit_projection`, `pipeline_tests::ready_seam_preserves_package_projection`, and the measured overlap corpus |
 | PL3-PL4 | `PipelineWorkers` lazily creates at most `min(jobs - 1, outstanding work)` fallible background workers and `UnitBody::take_lowered` destructively transfers MIR into one task | `pipeline_tests::job_budget_is_global`, `pipeline_tests::oversized_job_count_is_capped_by_available_work`, and `pipelined_compilation::pipeline_is_byte_identical_to_two_phase_build` |
 | PL5-PL6 | the callback selects hit, lowered miss, or deferred reused miss; the coordinator materializes deferred indices in DAG order through the existing complete identity checker | `pipelined_compilation::cache_product_selects_exact_work` and `unit_cache::a_stale_entry_makes_the_cli_retry_once_and_succeed` |
 | PL7-PL8 | the coordinator completes the walk before selecting retained setup/key/stale/target/ordinary errors; the single PGO file handle validates its bounded header before allocating or reading the tail, while valid-magic deep rejection remains in `emit_unit_object` | `pipeline_tests::bad_profdata_header_is_rejected_before_any_tail_read`, `pipelined_compilation::frontend_diagnostics_precede_shallow_setup_failure`, `pipelined_compilation::shallow_profile_failure_is_codegen_failure_with_no_paths`, and `pgo_sv::gate_sv2c_corrupt_profile_valid_magic_hard_errors` |

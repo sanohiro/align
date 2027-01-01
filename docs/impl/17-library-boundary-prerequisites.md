@@ -2204,7 +2204,7 @@ capability-wave plan above.
 
 | Slice / malformed-HIR cell | Required closure | Exact owner evidence |
 |---|---|---|
-| am-g-t concrete type roots and total type domain | Before copying any record, validate tuples, structs, enums, and every type reachable from those tables, an `extern`/imported declaration, or a stored-function header. Every stored struct, enum, tuple, tagged-type, and function-type entry is a concrete root unless it belongs to an abstract template graph: a node that contains `Scalar::Param`/`Ty::Param` or transitively depends on such a node. An unreachable abstract template graph is permitted because the producer retains generic-template interner entries that MIR omits; a concrete root that reaches one rejects. Every non-template entry remains a root even when otherwise unreachable, so a missing id, inline cycle, or invalid concrete scalar cannot hide in discarded state. Every reference must be in range even inside a permitted template graph. Traverse with an explicit enter/exit worklist and visit colors rather than native recursion. `IntTy.bits` is exactly `8`, `16`, `32`, or `64`; `FloatTy.bits` is exactly `32` or `64`; the same widths apply inside every `PrimScalar`. `Vec`/`Mask` accepts only an integer/float scalar and exactly `2`, `4`, `8`, or `16` lanes. Every `Struct`/`Enum`/`Tuple`/`Tagged`/`Fn` discriminator resolves to its matching table, every struct-bearing collection resolves a struct, and `DictEncoded(id, field)` resolves an in-range `str` key field. `Ty::IntVar`, `Ty::FloatVar`, `Ty::Error`, and HIR-reachable `Ty::StrFinder` reject. Fixed arrays, tuples, structs, enums, `Option`, `Result`, and nested tagged payloads extend the active inline-layout path and reject an inline cycle. `Box`, slices, dynamic arrays, `ArrayBuilder`, `Task`, dynamic struct arrays, SoA, scanners, dictionary headers, and function closures validate their referenced entries but break that inline path; header-mediated nominal recursion is valid. Am-g-t validates graph formation only: it does not claim that every valid type is admissible in every field, payload, tuple element, parameter, return, local, or body position. | one mutation for every `Ty`, `Scalar`, and `PrimScalar` discriminator; every width/lane boundary; missing/wrong-kind table id and dictionary field; inline-cycle rejection and `Box`/dynamic-array/task/function-header positive cycle twins; reachable/unreachable `Param` nominal, tagged, and function-type twins; unused malformed non-template entries; first/middle/final concrete roots; placement-invalid but graph-valid positive twins remain unchanged for am-r; invalid results have every vector empty in all four entrypoints |
+| am-g-t concrete type roots and total type domain | Before copying any record, validate tuples, structs, enums, and every type reachable from those tables, an `extern`/imported declaration, or a stored-function header. Every stored struct, enum, tuple, tagged-type, and function-type entry is a concrete root unless it belongs to an abstract template graph: a node that contains `Scalar::Param`/`Ty::Param` or transitively depends on such a node. An unreachable abstract template graph is permitted because the producer retains generic-template interner entries that MIR omits; a concrete root that reaches one rejects. Every non-template entry remains a root even when otherwise unreachable, so a missing id, inline cycle, or invalid concrete scalar cannot hide in discarded state. Every reference must be in range even inside a permitted template graph. Traverse with an explicit enter/exit worklist and visit colors rather than native recursion. `IntTy.bits` is exactly `8`, `16`, `32`, or `64`; `FloatTy.bits` is exactly `32` or `64`; the same widths apply inside every `PrimScalar`. `Vec`/`Mask` accepts only an integer/float scalar and exactly `2`, `4`, `8`, or `16` lanes. Every `Struct`/`Enum`/`Tuple`/`Tagged`/`Fn` discriminator resolves to its matching table, every struct-bearing collection resolves a struct, and `DictEncoded(id, field)` resolves an in-range `str` key field. `Ty::IntVar`, `Ty::FloatVar`, and `Ty::Error` reject. Fixed arrays, tuples, structs, enums, `Option`, `Result`, and nested tagged payloads extend the active inline-layout path and reject an inline cycle. `Box`, slices, dynamic arrays, `ArrayBuilder`, `Task`, dynamic struct arrays, SoA, scanners, dictionary headers, and function closures validate their referenced entries but break that inline path; header-mediated nominal recursion is valid. Am-g-t validates graph formation only: it does not claim that every valid type is admissible in every field, payload, tuple element, parameter, return, local, or body position. | one mutation for every `Ty`, `Scalar`, and `PrimScalar` discriminator; every width/lane boundary; missing/wrong-kind table id and dictionary field; inline-cycle rejection and `Box`/dynamic-array/task/function-header positive cycle twins; reachable/unreachable `Param` nominal, tagged, and function-type twins; unused malformed non-template entries; first/middle/final concrete roots; placement-invalid but graph-valid positive twins remain unchanged for am-r; invalid results have every vector empty in all four entrypoints |
 | am-r completed remainder | #678 records the exact producer predicate for every field, payload, tuple element, parameter, return, local, and body position; nominal/link identities and validation order; logical callable keys; stored/imported/extern emitted identities; compiler/native declarations and compatible reuse; every `$fnval`, `$clos`, task-trampoline, and parallel-kernel identity; source encoding/NUL rules; ownership/allocation; cache and ABI effects; error precedence; and every valid producer twin. It preserves current source acceptance except for the five explicit producer corrections. | one owner row per placement and generated-symbol family; exact compiler/runtime spelling positives; duplicate/cross-class/multi-invalid precedence; whole/per-unit/cache identity; completed fresh independent adversarial review of the ledger and proposed PR boundaries |
 
 ### L2b-a2-am-r public-contract ledger
@@ -2466,13 +2466,11 @@ pub enum GeneratedId {
         fallible: bool,
         result: CanonicalTy,
     },
-    Parallel(ParallelGeneratedId),
 }
 ```
 
 `ProgramCall`, `ProgramCallError`, `CanonicalTy`, `CanonicalFnAbi`, `CanonicalCodecError`,
-`FunctionTypeDef`, `ProgramExtern`, `RuntimeKey`, `DirectCall`, `GeneratedId`, and the parallel
-identity records are public types in `align_mir`.
+`FunctionTypeDef`, `ProgramExtern`, `RuntimeKey`, `DirectCall`, and `GeneratedId` are public types in `align_mir`.
 `RuntimeKey` lands in c1. C2a1 lands the public effect-free `FunctionTypeDef` plus the private
 semantic error/node identities and closed primitive/scalar/root field encoder. C2a2a extracts the
 existing private am-n sharing-preserving comparison behind one typed `SourceShapeView` while
@@ -2529,9 +2527,7 @@ The exact MIR field change is one-for-one:
 | `Rvalue::Call(String, Vec<Operand>)` | `Rvalue::Call(DirectCall, Vec<Operand>)` |
 | `Rvalue::FnAddr { name: String, signature }` | `Rvalue::FnAddr { target: ProgramCall, signature }` |
 | `Rvalue::Closure { lifted: String, captures, capture_tys, signature }` | `Rvalue::Closure { lifted: ProgramCall, captures, capture_tys, signature }` |
-| `ParMapStage.func: Option<String>` | `ParMapStage.func: Option<ProgramCall>` |
-| `Rvalue::ParMapParallel.func: String` | `Rvalue::ParMapParallel.func: ProgramCall` |
-| `Rvalue::ParMapReduce.func: String` | `Rvalue::ParMapReduce.func: ProgramCall` |
+| `ParMapStage.func`, `Rvalue::ParMapParallel.func`, `Rvalue::ParMapReduce.func: String` | `Rvalue::ParMap.kernel: ProgramCall`, a function of the same program ([plan 487](487-kernels-are-functions.md)) |
 | internal `Reducer::{Fold,AnyAll}.func`, `PreparedCollectKind::Scan.func`, and `SortKey.func` strings | the same fields as `ProgramCall`; no helper converts back to a logical string |
 
 HIR remains string-bearing. Am-b3/b4 first proves every HIR callable/body relation from
@@ -2616,7 +2612,7 @@ The closed public `CanonicalCodecError` mapping is exact:
 | the first repeated field/variant name or second serialized node in one canonical equivalence class | `DuplicateMember` |
 | all semantic fields are valid but root/node/member/reference order or re-encoded bytes are noncanonical | `NonCanonicalOrder` |
 | the first summary has an empty explicit root set, unsorted/duplicate/out-of-range index, nonempty capture before enabled, or borrow/region disagreement | `InvalidSummary` |
-| the first remaining record-local invariant fails: an empty decoded `ProgramCall`; a serialized nominal/member invariant listed below; invalid `work_weight`; impossible generated mode/stage relation; or another explicitly listed record-local semantic rule | `InvalidGraph` |
+| the first remaining record-local invariant fails: an empty decoded `ProgramCall`; a serialized nominal/member invariant listed below; or another explicitly listed record-local semantic rule | `InvalidGraph` |
 
 Decode checks fields from left to right. It reports an incomplete field before inspecting later
 bytes; otherwise it validates that field's version/tag/bool/text/NUL/width constraint immediately.
@@ -2625,8 +2621,7 @@ even if a reference or cross-node shape can be decided only after the complete g
 After parsing, the decoder returns the failure with the lowest field encounter ordinal. At the same
 field the tie order is scalar syntax/UTF-8/NUL/width, local `InvalidGraph`, `DuplicateMember`,
 `MissingReference`, then `InvalidSummary`. A cross-node nominal/equivalence failure is charged to
-the end of the second node; an overall generated mode/stage relation is charged after the last
-stage, then `work_weight` is charged at its later stored field. Only when every record field is
+the end of the second node. Only when every record field is
 semantically valid does trailing input yield `TrailingBytes`; canonical re-encoding/order is the
 final check and yields `NonCanonicalOrder`. Encoding uses the same field ordinals and tie order,
 with `InvalidCount` checked before allocating output.
@@ -2653,75 +2648,7 @@ There is no encoded canonical-type artifact or cache ingress in am-c. Decode is 
 tested inverse and the required gate for any future ingress; current registries construct semantic
 records and encode them before cache publication.
 
-The parallel record is closed:
-
-```rust
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-#[repr(u8)]
-pub enum ParallelKernelMode {
-    Materialize = 0,
-    Reduce = 1,
-    FilterCount = 2,
-    FilterScatter = 3,
-}
-
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum ParallelStageId {
-    Map {
-        target: ProgramCall,
-        abi: CanonicalFnAbi,
-        input: CanonicalTy,
-        output: CanonicalTy,
-        captures: Vec<CanonicalTy>,
-    },
-    Filter {
-        target: ProgramCall,
-        abi: CanonicalFnAbi,
-        input: CanonicalTy,
-        output: CanonicalTy,
-        captures: Vec<CanonicalTy>,
-    },
-    FilterStrContains {
-        input: CanonicalTy,
-        output: CanonicalTy,
-        needle: CanonicalTy,
-    },
-    Project {
-        input: CanonicalTy,
-        output: CanonicalTy,
-        field: u32,
-    },
-    FilterField {
-        input: CanonicalTy,
-        output: CanonicalTy,
-        field: u32,
-    },
-}
-
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct ParallelGeneratedId {
-    pub mode: ParallelKernelMode,
-    pub source: CanonicalTy,
-    pub terminal_input: CanonicalTy,
-    pub terminal_output: CanonicalTy,
-    pub terminal: ProgramCall,
-    pub terminal_abi: CanonicalFnAbi,
-    pub terminal_captures: Vec<CanonicalTy>,
-    pub stages: Vec<ParallelStageId>,
-    pub work_weight: u8,
-}
-```
-
-`source` is the exact source-container type, not only its element type. `input`/`output` are the
-stored stage types; their canonical reachable nominal definitions supply field layout identity.
-`Project.field` and `FilterField.field` are logical field ordinals. A string-filter needle is
-runtime data, so identity carries its type but not its bytes. Capture values likewise do not affect
-generated code; their ordered types do. `work_weight` is exactly `1`, `2`, or `4`.
-`Materialize` requires no filtering stage. `Reduce` accepts the stage-free integer reduction or
-the total integer Map/Filter chains in [Plan302](302-staged-parallel-sums.md).
-A materialized chain containing any Filter/FilterStrContains/FilterField produces one `FilterCount` and one
-`FilterScatter` identity with otherwise identical fields. No raw nominal, tuple, tagged, or
-function-table id is present.
+A kernel of `par_map` has no record here: it is a function of the program ([plan 487](487-kernels-are-functions.md)).
 
 Canonical bytes use this closed codec. Every integer is unsigned little-endian. Every count and
 byte length is `u32`; values that do not fit reject. A boolean is one byte, exactly `0` or `1`.
@@ -2777,11 +2704,13 @@ The current `root_type` tags `0..=59`, in exact order, are:
 ```text
 Int Float Bool Char Option Result Tagged Box Array Vec Mask StructArray DynStructArray Slice Soa
 DynSliceArray DynArray DynResponseArray Str String ArenaHandle Raw Builder Writer Reader Buffer
-ArrayBuilder StrFinder File Rng Regex Captures CliCommand CliParsed TcpConn TcpListener UdpSocket
+ArrayBuilder - File Rng Regex Captures CliCommand CliParsed TcpConn TcpListener UdpSocket
 Child Command RunOutput HttpRequest HttpResponse HttpClient HttpServer HttpRequestCtx
 ResponseBuilder HttpStream HttpHeaders JsonDoc JsonScanner Struct Tuple Fn Enum Task DictEncoded Unit
 Resource ResourceRef DynAggregateArray
 ```
+
+Tag 27, once `StrFinder`, is free since [plan 488](488-search-without-preparation.md).
 
 `Int` is `signed:bool || bits:u8`; `Float` is `bits:u8`. `Bool`, `Char`, the closed handles, `Str`,
 `String`, `Raw`, and `Unit` have no payload. `Option`, `Result`, `Box`, `Array`, `Vec`, `Mask`,
@@ -2854,23 +2783,16 @@ hide a second cache or allocation. `decode` owns all nested values in the return
 borrows the input only for the call. Both use only the closed `CanonicalCodecError` enum and the
 same left-to-right field, record-local semantic, and trailing-byte precedence specified above.
 
-`GeneratedId` is `version=2` followed by `0=FnValue`, `1=Closure`, `2=Task`, or `3=Parallel`, then
+`GeneratedId` is `version=2` followed by `0=FnValue`, `1=Closure`, or `2=Task`, then
 the fields in the Rust declaration order above. `ProgramCall` is encoded as its length-prefixed
 UTF-8 bytes. A vector is `u32 count` then elements. A drop-state byte is
 `0=NotApplicable`, `1=Invariant`, or `2=MayChange`; `Deferred` is an interface-template state and
 never enters a generated callable identity. `FnValue.drop_state_effects` is the target's complete
 concrete vector. `Closure.drop_state_effects` is the lifted core's complete concrete vector,
 including trailing capture parameters, so changing only the lifted physical ABI changes the
-adapter identity even though `explicit_signature` remains conservative. `ParallelGeneratedId` encodes its nine fields
-in declaration order. `ParallelKernelMode` is its explicit `repr(u8)` value.
-`ParallelStageId` is `0=Map`, `1=Filter`, `2=FilterStrContains`, `3=Project`, or
-`4=FilterField`, followed by that variant's fields in declaration order. Decoding repeats the
-semantic validity relations above and rejects a mode/stage combination that no producer emits.
+adapter identity even though `explicit_signature` remains conservative.
 All tags in these records are `u8`; all vector and text lengths are `u32`. Individual
-`GeneratedId::decode` validates one record only. Collection validation separately requires every
-`FilterCount` record to have exactly one otherwise-byte-identical `FilterScatter` record and vice
-versa after equal-record deduplication; a missing or non-identical twin is `InvalidGraph` before
-name reservation. No individual decoder claims that its collection twin exists.
+`GeneratedId::decode` validates one record, and no record depends on another.
 Semantic-to-byte and independent byte-to-semantic goldens are:
 
 | Semantic value | Canonical hex |
@@ -2883,7 +2805,6 @@ Semantic-to-byte and independent byte-to-semantic goldens are:
 | `GeneratedId::Closure { lifted: "l", explicit_signature: fn() -> Unit, drop_state_effects: [], captures: [Bool] }` | `0201010000006c01000000000300000000380000000000000001000000030000000002` |
 | `GeneratedId::Task { fallible: false, result: Unit }` | `020200030000000038` |
 | `GeneratedId::Task { fallible: true, result: i64 }` | `0202010300000000000140` |
-| `GeneratedId::Parallel { mode: Materialize, source: slice<i64>, terminal_input: i64, terminal_output: i64, terminal: "f", terminal_abi: fn(ByValue i64) -> i64 with None/None, terminal_captures: [], stages: [], work_weight: 1 }` | `02030003000000000d00014003000000000001400300000000000140010000006601010000000003000000000001400300000000000140000000000000000000000001` |
 
 Each golden is encoded from the semantic record and decoded from the literal bytes in separate
 tests. Malformed goldens flip version/tag/bool, truncate each scalar width, add one trailing byte,
@@ -2962,20 +2883,20 @@ FnValue/Closure records before naming; generated candidates with one/two candida
 extern or explicit-export global-registry identities; and unavailable fixed-native/encoded-program/
 `main` generated-collision assertions.
 
-The exact `RuntimeKey` set is:
+The `RuntimeKey` set of this plan, without keys which are gone since (the [declaration golden](../../crates/align_codegen_llvm/tests/golden/runtime_abi_declarations.txt)
+has the present one):
 
 ```text
 alloc alloc_size_fail arena_alloc arena_begin arena_end
 array_builder_append array_builder_build array_builder_build_stack array_builder_free
 array_builder_free_stack array_builder_free_strings array_builder_free_strings_stack
 array_builder_init_stack array_builder_new array_builder_new_in array_builder_push
-array_builder_push_bytes array_builder_push_str
 base64_decode base64_encode base64url_decode base64url_encode bounds_fail
 buffer_append buffer_bytes buffer_free buffer_len buffer_new buffer_put
 builder_finish builder_finish_stack builder_free builder_free_stack builder_init_stack
 builder_into_string builder_into_string_stack builder_new builder_pop_comma builder_write
 builder_write_bool builder_write_char builder_write_f32 builder_write_f64 builder_write_int
-builder_write_json_str builder_write_str_int_str bytes_as_str child_free child_kill child_wait
+builder_write_json_str bytes_as_str child_free child_kill child_wait
 chunks cli_command cli_command_free cli_flag_bool cli_flag_i64 cli_flag_str cli_get_bool
 cli_get_i64 cli_get_str cli_parse cli_parsed_free cli_usage command_cwd command_env
 command_env_clear command_free command_new command_run command_timeout
@@ -3011,8 +2932,7 @@ process_spawn range_fail regex_captures regex_captures_free regex_captures_group
 regex_find regex_find_all regex_free regex_group_count regex_group_index regex_is_match
 regex_replace regex_split rng_next rng_range rng_sample rng_seed_os rng_seed_with rng_shuffle
 run_output_code run_output_free run_output_stderr run_output_stdout str_clone str_cmp
-str_contains str_ends_with str_eq str_eq_ignore_case str_find str_finder_find str_finder_free
-str_finder_new str_rfind str_starts_with str_trim str_trim_end str_trim_start tcp_accept
+str_contains str_ends_with str_eq str_eq_ignore_case str_find str_rfind str_starts_with str_trim str_trim_end str_trim_start tcp_accept
 tcp_conn_free tcp_conn_reader tcp_conn_writer tcp_connect tcp_listen tcp_listener_free
 tcp_read_timeout tcp_write_timeout tg_alloc tg_begin tg_end tg_register tg_wait time_instant
 tcp_conn_local_addr tcp_listener_local_addr time_now time_sleep udp_bind udp_local_addr udp_recv_datagram udp_send_to udp_socket_free utf8_boundary_fail
@@ -3062,7 +2982,7 @@ maximum/occupied case without iterating through earlier values.
 | named function-value thunk | stem `align_gen$fnval$<target ProgramCall hex>`; one per exact target used by `FnAddr`. Signature is target ABI prefixed by the environment pointer. | same runtime-key/generated-stem spelling as a user function remains a distinct positive; duplicate uses dedupe; unknown target and signature mismatch reject |
 | lifted closure thunk | stem `align_gen$clos$<lifted ProgramCall hex>`; capture count/types, explicit signature, and lifted target must agree at every body occurrence before the single thunk is registered. | zero/many captures, repeated equal metadata, conflicting metadata, and target collision/probe twins |
 | task trampoline | stem `align_gen$tramp$<fallibility>$<complete structural result-type hex>`; the type key includes widths, signs, nominal structural fingerprints, tagged payloads, and no raw table id. | every supported result/fallibility pair, formerly colliding unsupported `x` types, whole/per-unit identity |
-| parallel kernel | stem `align_gen$par$<mode>$<complete structural-key hex>`. The key contains MIR/LLVM input and output types, terminal callable and exact signature, terminal capture types, every ordered stage kind/callable/signature/input/output/capture/path, field layout identity, and count/scatter mode. Cache lookup uses `GeneratedId`, never readable LLVM name. | existing structural-key matrix plus callable-name separator collisions, field-layout twins, count/scatter, generated-stem probe, and malformed-before-cache-reuse tests |
+| kernel of `par_map` | the function `<function>$$range<n>` beside its caller, counted for each function. The runtime calls it through its lifted closure thunk, whose environment is the record of the captures. | `a_kernel_is_a_function_beside_its_caller`, `each_par_map_has_its_own_kernel`, `a_par_map_thunk_loads_the_captures_once` |
 
 Generated symbols are private and do not enter interface or ABI fingerprints. Their deterministic
 names affect only LLVM/object bytes and debug output. Program/native/generated registry construction,
@@ -3305,7 +3225,7 @@ CryptoArgon2
 
 The same exhaustiveness assertion covers `Stmt::{Let, LetTuple, Assign, AssignIndex,
 AssignVecLane, AssignField, AssignElemField, AssignElem, Return, Break, Expr}`,
-`StageKind::{Map, Where, WhereField, WhereStrContains, Project}`, every `TemplatePart`,
+`StageKind::{Map, Where, WhereField, Project}`, every `TemplatePart`,
 `AeadCipher`, `AeadDir`, `HashAlgo`, `CliFlagKind`, `EncodingKind`, `CompressKind`,
 `PathComponentKind`, `GroupSource`, `GroupOp`, `BuilderWriteKind`, `StrPredKind`, and
 `StrTrimKind`. For each discriminator the validator checks its non-child envelope fields in its
@@ -3386,7 +3306,7 @@ silently depend on a later JSON or grouping contract.
 |---|---|---|
 | entry and shared state | Reuse the b2a body validator entry, function/lexical context, pointer-keyed flow tables, and child-first worklist. Add only source/stage context helpers; do not add a second validator or activate a public caller. | `hir_body_validator_pipeline_array_views` calls the same dormant helper; existing b1/b2a owners and four-entrypoint identity owners remain unchanged. |
 | source and universal order | Validate each pipeline envelope before source, stages, explicit terminal arguments, and captures in ledger order. Source element type is threaded through every stage; every stored `Stage.out_ty` is checked against the next input and terminal result. Retained children after a non-fallthrough child remain structurally checked. | Positive source/stage/terminal fixtures plus one envelope, child, stage, capture, and stored-result mutation; `hir_body_validator_pipeline_control_flow` covers retained malformed syntax and joins. |
-| stage records | Validate `Map`, `Where`, `WhereField`, `WhereStrContains`, and `Project`; resolve named signatures, capture arity/types, parameter modes, return types, field ordinals, bool predicates, and source-order needle children. Reject extern/borrow callback shapes and Move element/result/capture contracts where the producer forbids them. | `hir_body_validator_pipeline_stage_records` has one valid twin and one mutation per stage discriminator, callable field, capture, field ordinal, out type, and needle. |
+| stage records | Validate `Map`, `Where`, `WhereField`, and `Project`; resolve named signatures, capture arity/types, parameter modes, return types, field ordinals, and bool predicates. Reject extern/borrow callback shapes and Move element/result/capture contracts where the producer forbids them. | `hir_body_validator_pipeline_stage_records` has one valid twin and one mutation per stage discriminator, callable field, capture, field ordinal, out type, and needle. |
 | fused terminals | Validate `ArraySum`, `ArrayCount`, `ArrayAnyAll`, `ArrayMinMax`, `ArrayReduce`, `ArrayScan`, `ArrayDot`, `ArraySort`, `ArraySortBy`, `ArrayToArray`, `ArrayMapInto`, `ArrayPartition`, and `ArrayParMap` exact source/stage/callable/init/destination/result relations. Scanner sources remain deferred to b2b2 JSON ownership; b2b1 accepts only non-scanner supported sources. `ArrayParMap` callable signature/capture/result facts are structural here; complete reachable `Pure` is an am-b4 producer fact and is deliberately not consumed at b2b1. | `hir_body_validator_pipeline_terminals` covers positive reductions/materializers and one-field mutations for function names, captures, init/destination, element/key types, stages, and result tuple/dynamic-array types, including an explicit `JsonScanner` rejection twin and the deferred-Pure `ArrayParMap` positive. |
 | views and chunks | Validate `ArrayToSoa`, `ArrayChunks`, `ArrayToSlice`, `Len`, `Index`, `SliceRange`, and `ElemField` source type, index/range operands, fixed-length/source-place restrictions, struct field paths, exact result/view type, and writable/arena-independent structural relations. | `hir_body_validator_array_views` covers fixed/dynamic/slice/chunk/struct/SoA positives and malformed source, path, index, scalar, length, and result twins. |
 | deferred b2b2 boundary | Keep `Template` through `ArrayDictEncode`, all `TemplatePart`, `GroupSource`, `GroupAgg1`, and `GroupOp` records fail-closed. Do not read JSON descriptor, template ownership, grouping source, dictionary, or nested-record facts in b2b1. | `hir_body_validator_pipeline_deferred_b2b2` enumerates every deferred expression and varies each nested discriminator/field state one at a time while proving rejection; b2b2 owns all later positive and malformed matrices. |
@@ -3807,7 +3727,7 @@ The am-c author-side construction/consumption inventory is exact for the current
 |---|---|---|
 | program | validated stored functions, per-unit imports, extern declarations, HIR `Call`, `FnValue`, lifted `Closure`, every scalar/AoS pipeline stage, `reduce`/`any`/`all`, `scan`, `partition`, `sort_by_key`, and parallel terminal/stage callables | MIR print/debug, work-weight scan, tagged-type remap/embedded-type scan, LLVM definition/import/extern declaration registry, direct-call lowering, extern coercion, function-value and closure thunk discovery/lowering, parallel signature checks, whole/per-unit symbol/linkage, explicit exports, and main wrapping |
 | runtime | the 15 compiler-produced direct semantic keys split into eight specialized choices (`Print`, `PrintStr`, `PrintBool`, `PrintChar`, `PrintF32`, `PrintF64`, `Hash64`, `Hash128`) and seven generic legacy-map calls (`ProcessExit`, `ProcessAbort`, `DivFail`, `BoundsFail`, `RangeFail`, `Utf8BoundaryFail`, `LenMismatchFail`); every other dedicated MIR native node remains an exact `RuntimeKey` consumer in LLVM lowering | the fixed 285 keyed declarations and their typed dedicated consumers; the legacy alias seam populated from those declarations for unchanged seven-key generic direct calls and deferred program/generated consumers; two typed unkeyed wrapper handles; contract attributes, ThinLTO guarded rows, runtime export verification, compatible-extern reuse, and allocation/cleanup calls; `AllocSizeFail` is dedicated, while `error(code)` is not a RuntimeKey and lowers to the existing MIR identity value instead of surviving as a call |
-| generated | every distinct `FnAddr`, capturing `Closure`, `SpawnTask` result/fallibility pair, `ParMapParallel` materialize/filter count/filter scatter request, and `ParMapReduce` request | pre-body collection/validation, canonical byte sorting/deduplication, global-name reservation/probing, helper declaration/body emission, call-site pointer selection, debug names, and malformed-before-publication rejection |
+| generated | every distinct `FnAddr`, capturing `Closure`, `SpawnTask` result/fallibility pair, and each kernel of a `ParMap` | pre-body collection/validation, canonical byte sorting/deduplication, global-name reservation/probing, helper declaration/body emission, call-site pointer selection, debug names, and malformed-before-publication rejection |
 | symbol/cache | stored and imported Align definitions, extern C declarations, explicit exports, direct/wrapped main, 298 fixed native base rows, and generated requests | encoded `align_fn$<length>$<hex>` definition/import lookup, exact extern/native reuse, external-identity collision rejection, deterministic generated probing, ThinLTO internalization roots, structural MIR `impl_hash`, compiler-build cache identity, and unchanged interface/source-ABI hashes |
 
 The callable applicability matrix is exhaustive; “unavailable” is an invalid hand-built MIR cell,
@@ -3828,15 +3748,6 @@ the single return/parameter ABI in its `RuntimeAbi` row, so no test crosses a ke
 Unit/scalar/aggregate alternatives. A program callable whose bytes equal a RuntimeKey remains
 `Program`; an unregistered or wrong-class target rejects before MIR/codegen registry publication.
 Every applicable cell runs whole/per-unit; definition/import/external cells also run ThinLTO off/on.
-
-The parallel mode/stage/collection matrix is exact:
-
-| Ordered stage list | Materialize | Reduce | FilterCount | FilterScatter | Collection rule |
-|---|---|---|---|---|---|
-| empty | valid one record | valid only for the stage-free integer reduction form | unavailable | unavailable | no pair |
-| one or more `Map`/`Project`, no filter-kind stage | valid one record | only Plan302 integer `Map` chains | unavailable | unavailable | no pair |
-| contains `Filter`, `FilterStrContains`, or `FilterField`, optionally interleaved with `Map`/`Project` | unavailable | only Plan302 integer `Map`/`Filter` chains | valid individual record | valid individual record | one Reduce record for a fused sum, otherwise exactly one otherwise-identical count/scatter pair after dedupe |
-| any unknown stage, invalid ordinal/type/signature, invalid work weight, or other mode/stage combination | reject | reject | reject | reject | reject before reservation |
 
 Canonical-type owners cross every current root tag `0..=59`, scalar tag `0..=35`, primitive tag `0..=5`,
 definition tag `0..=5`, parameter mode, summary state, equivalence/non-equivalence class, repeated and
@@ -3865,9 +3776,7 @@ encoded/exact external-identity reservation for stored definitions,
 imports, externs, explicit exports in CLI order (an identical same-function/same-identity repeat is
 idempotent at its first occurrence; any different claimant at that identity fails at the later
 occurrence), then direct/wrapped main; (7) generated requests in function/block/statement encounter
-order: equal records dedupe while retaining the first ordinal, then collection closure scans the
-retained records in encounter order and reports the first count/scatter record without its
-otherwise-identical twin;
+order: equal records dedupe while retaining the first ordinal;
 (8) canonical
 byte sort/equal dedupe and deterministic name probing. The first failing phase wins; within a phase
 the stated order wins. Malformed canonical metadata therefore precedes duplicate/conflicting
@@ -3893,7 +3802,6 @@ is:
 | stored/imported/extern class relation conflicts for one logical program name | `callable declaration conflict:<ProgramCall raw UTF-8 hex>` |
 | a typed program target is absent or has a mismatched signature/class | `callable target invalid:<ProgramCall raw UTF-8 hex>` |
 | two different claimants reserve one exact external identity | `callable external identity collision:<identity raw-byte hex>` |
-| one count/scatter record lacks its otherwise-identical twin | `generated count-scatter pair mismatch:<GeneratedId canonical hex>` |
 | the occupied `$18446744073709551615` candidate exhausts probing | `generated name exhausted:<complete occupied candidate ASCII hex>` |
 
 `CanonicalCodecError variant name` is exactly the Rust identifier declared above. Registry
@@ -4310,7 +4218,7 @@ terminal arguments and terminal-capture formation fall through and the operation
 an argument mutation cannot retroactively change a stage capture, while a later terminal capture
 observes that mutation; a terminating argument retains the earlier snapshot/use diagnostics but
 makes every callback action dead. A terminating source/stage/argument creates no later snapshot. No
-accumulator/destination store, finder plan, output allocation, loop state, callback call, source
+accumulator/destination store, output allocation, loop state, callback call, source
 cleanup transfer, or terminal result is formed after that boundary. JSON-scanner `scan` is not a
 supported surface and is not added by this correction.
 
@@ -4929,7 +4837,7 @@ the checked compiler graph.
 | worker sinks | `spawn`, every staged `ArrayParMap` callable, and its terminal callable consume the same completed fact. A resolved local region rejects immediately; a current-function explicit parameter enters summary `params`, and a lifted environment parameter enters summary `captures`. The explicit `par_map` surface checks before choosing parallel versus sequential backend support. | spawn plus staged/terminal par-map, supported range and sequential-fallback shapes, direct and nested region negatives, explicit-param/lifted-capture summary twins, region-free positives |
 | helpers, monomorphs, and units | Direct and concrete indirect calls translate the selected `parallel_transfer` params/captures through completed callee and argument facts before later mutable-argument effects. Imported interface-v6 `parallel_transfer_params` uses the same ordinal meaning; compatibility omission or unresolved indirect target selects every borrow-capable argument/environment. Concrete generic instances rerun the same analysis after substitution; no generic-lambda surface is invented. | direct/indirect/imported/compatibility-absent helpers; whole/per-unit equality; concrete `CsvDecode` monomorph inside the captured callable; unknown-target fail-closed control |
 | checked-HIR replay | Source production and am-b4 replay use the same finite fixed point and compare the stored summary. Mutating a closure target, capture projection, local/parameter type, stored transfer root, imported root set, or effect rejects through all four lowerers before MIR. No second sendability bit or trusted producer assertion exists. | field-complete malformed-HIR mutations; replay/source diagnostic equality; canonical-empty program through whole/located/per-unit/located-per-unit entries |
-| MIR and LLVM boundary | Valid checked HIR alone forms MIR. Analysis-local target/environment facts and transfer summaries are stripped, preserving MIR/cache identity. Codegen rejects a direct self-describing `ArenaHandle` capture in handcrafted parallel MIR before context/kernel/runtime publication; it does not infer an opaque `Fn` environment from MIR. | valid pre/post MIR structural identity; direct `ParMapParallel`/`ParMapReduce` malformed-MIR negatives; no context/global/declaration/call/allocation publication |
+| MIR and LLVM boundary | Valid checked HIR alone forms MIR. Analysis-local target/environment facts and transfer summaries are stripped, preserving MIR/cache identity. Codegen rejects a direct self-describing `ArenaHandle` capture in handcrafted parallel MIR before context/kernel/runtime publication; it does not infer an opaque `Fn` environment from MIR. | valid pre/post MIR structural identity; direct `ParMap` malformed-MIR negatives; no context/global/declaration/call/allocation publication |
 | failure and parity | Every rejection precedes lifted-worker identity, MIR, generated capability/kernel identity, context layout, runtime declaration/call, and arena/heap allocation. Sequential direct calls, closures, `map`, and `reduce` retain ordinary lexical region behavior. Effect replay remains an independent requirement. | no-publication counters/empty vectors at each boundary; sequential direct/closure/map/reduce positives; Pure/Impure × Send/non-Send Cartesian owners |
 
 F-B is intentionally one consumer-complete capability even when it exceeds roughly 1,000

@@ -49,8 +49,8 @@ Do the work in this order:
 7. ~~Parallelize length-preserving staged pipelines first.~~ **SHIPPED 2026-07-27 (map, callable-
    filter, AoS field slices, and recognised invariant string filters);** primitive-scalar `map`
    stages before `par_map` execute in one ordered range kernel. Callable primitive-scalar `where`,
-   AoS `where(.field)`, and compiler-recognised `str.contains` filters use stable
-   count/prefix/scatter compaction, with every callable stage and terminal callable checked Pure;
+   AoS `where(.field)`, and compiler-recognised `str.contains` filters keep the order of
+   the source, with every callable stage and terminal callable checked Pure;
    SoA, richer string-search expressions, and other unsupported layouts remain sequential; a
    `chunks` source now supplies borrowed `slice<T>` range values to the same kernel.
 8. Choose grain from bytes and estimated body work, not a fixed element count alone. Evaluate
@@ -111,7 +111,7 @@ scalar / slice / AoS struct source
 For the staged scalar slice, the source and every stage output are primitive scalar, `str`, or Copy
 struct values. An AoS struct source may add compiler-generated field projection and
 `where(.field)` stages; the projection uses the logical-to-physical field map and the field filter
-uses the same stable count/prefix/scatter path as a callable filter.
+is a filter like a callable one.
 
 Otherwise it executes the terminal callback through the sequential collect loop,
 borrowing original stage and terminal captures
@@ -124,22 +124,17 @@ borrowing original stage and terminal captures
 - Move captures remain rejected by the existing ownership checks;
 - primitive-scalar `map(...).par_map(...)` chains use the same range kernel, including their stage
   captures;
-- callable primitive-scalar `where(...).par_map(...)` chains use the stable count/prefix/scatter
+- callable primitive-scalar `where(...).par_map(...)` chains use the
   range path and preserve source order;
-- SoA projections, richer string-search expressions, and unsupported aggregate layouts are
-  sequential. A compiler-recognised invariant `str.contains` filter over a `str` element is an
-  admitted stable filter stage; its literal or single free-variable `str` needle is a read-only
-  context capture. A `chunks` source is admitted as an `array<slice<T>>` range source; its header
-  buffer remains an explicit producer allocation and is released after the synchronous consumer.
+- SoA sources, and element types which no worker may read or write, are sequential;
+- every other source and stage runs in a kernel, `chunks` too, which needs no header array directly
+  in front of such a pipeline.
 
-The parallel case is a single `Rvalue::ParMapParallel`, as recorded in `04-mir.md`
-([MIR node](../../crates/align_mir/src/lib.rs#L446-L449)). That node carries a source, terminal
-function, ordered prior map/filter records, flattened Copy capture operands/types, input/output
-element types, and a bounded post-lowering body-work hint (`1`, `2`, or `4`). A callable filter
-chain emits two generated range kernels; the runtime counts survivors, computes ordered prefix
-offsets, and scatters the chain's terminal results into an exact output buffer. The chain is
-re-evaluated in the second pass because all admitted callables are Pure; unsupported aggregate
-forms remain sequential.
+The parallel case is a single `Rvalue::ParMap`, as recorded in `04-mir.md`. It names its kernel,
+which [plan 487](487-kernels-are-functions.md) made a function of the program over a part of the
+source, and has the captures, the number of elements, what the kernel makes of them, and a weight
+(`1`, `2`, or `4`). The kernel of a filter chain keeps the survivors of its range together, and the
+runtime the ranges ([plan 486](486-par-map-by-its-time.md)).
 
 ### 3.2 Whole-range kernel — SHIPPED 2026-07-25
 
@@ -152,18 +147,16 @@ void element_thunk(ptr input_element, ptr output_element)
 The runtime owned the counted loop and called that pointer for every element, hiding the loop and
 map body from one another.
 
-That boundary is now:
+That boundary is now, with the result of a sum or a filter since [plan 486](486-par-map-by-its-time.md), and with the
+input among the captures since [plan 487](487-kernels-are-functions.md):
 
 ```text
-void range_kernel(ptr capture_ctx, ptr input, ptr output, i64 start, i64 end)
+i64 range_kernel(ptr capture_ctx, ptr output, i64 start, i64 end)
 ```
 
-Codegen emits the typed `start..<end` loop in the private kernel (typed GEP → load → direct call →
-store), with `readonly captures(none)` on input and `noalias writeonly captures(none)` on the fresh
-output. The runtime schedules the same disjoint ranges and invokes the pointer once per range. A raw
-IR gate proves the element call is direct and an optimized-IR gate proves a cheap `i64` body inlines
-and vectorizes. Ordered output, the pool, caller-draining progress, barrier, and panic propagation
-are unchanged.
+The kernel is a function of MIR with the loop of the pipeline from `start` to `end`. The runtime invokes the pointer once
+per range, and the ranges are disjoint. A raw IR gate proves the element call is direct and an optimized-IR gate proves a
+cheap `i64` body inlines and vectorizes. The output is in the order of the input.
 
 The output is freshly allocated and the runtime return is already marked `noalias`, but that fact
 does not compensate for hiding the counted loop behind the runtime ABI.
@@ -177,18 +170,16 @@ every worker locks it again to pop a job.
 `align_rt_par_map` now:
 
 1. allocates the complete output;
-2. for counts above the single-range floor on a host with multiple available workers, initializes
-   the pool; a one-worker host remains caller-only;
-3. derives a caller-only floor from the input/output byte width and the bounded MIR body-work hint;
-   the common `i64` shape retains `PAR_MIN_CHUNK = 65536` elements as its measured floor, while
-   narrower shapes need more elements and wider shapes may use fewer;
-4. creates one shared range cursor and total-range completion barrier;
-5. submits helper drain loops and runs the same drain loop on the caller;
-6. waits until every claimed range publishes completion, then re-raises any recorded panic.
+2. runs elements on the caller until it knows the time they take;
+3. runs the others there too if they take less than 50 µs, or if the host has one worker, and initializes the pool
+   otherwise;
+4. shares the others through one cursor if they are worth it: helpers and the caller claim ranges
+   which become shorter towards the end;
+5. waits until every claimed element has been run ([plan 486](486-par-map-by-its-time.md)).
 
-The tiny-call fast path moves step 2 after the single-chunk decision. It does not address nested
-progress, per-element IR, or warm steady-state contention.
+The tiny-call fast path starts no pool.
 
+The values below are of the caller-only floor before plan 486.
 The post-specialization threshold probe (`bench/par_map/run.sh threshold`) was rerun on native Apple
 Silicon on 2026-07-26. It uses the opt-in probe runtime, skips one-worker hosts because the pool path is
 intentionally disabled there, and alternates all six paired pooled/caller-only/sequential orders so
@@ -391,6 +382,10 @@ progress, and measurement requirements concrete instead of claiming the ideas as
 
 ## 7. Generated-IR direction
 
+The dated sections below say how the kernel grew while the code generator wrote it. Since
+[plan 487](487-kernels-are-functions.md) the lowering of all pipelines makes it, so their limits on
+stages, sources, and string filters no longer hold; what holds is in section 3.1 and in `04-mir.md`.
+
 ### 7.1 Whole-range kernel — SHIPPED 2026-07-25
 
 Replace the per-element callback ABI:
@@ -457,33 +452,32 @@ claim, and exit without touching the caller's context.
 ### 7.3 Length-preserving staged pipelines — map, callable-filter, and AoS field slices shipped 2026-07-26
 
 Prior primitive-scalar `map` stages preserve length and can be fused directly into the same generated
-range kernel. Callable filters use the stable two-pass path because output length is unknown:
+range kernel. Callable filters write their survivors from the start of the range, and the runtime
+moves the ranges together:
 
 ```text
 source.map(f).map(g).par_map(h)
   -> one ordered parallel range loop containing f -> g -> h
 
 source.where(p).map(f).par_map(h)
-  -> count ranges -> prefix survivor counts -> scatter one ordered output range per claim
+  -> p -> f -> h, survivors together
 
 source.where(.active).value.par_map(h)
-  -> AoS load -> field filter -> count/prefix survivor counts -> field projection -> scatter
+  -> AoS load -> field filter -> field projection -> h, survivors together
 ```
 
 The map slice covers a direct scalar/slice source followed only by primitive-scalar `map` stages.
 The callable-filter slice adds primitive-scalar `where` stages to the same source shape. The compiler
-flattens all Copy captures into one call-scoped immutable context. Map-only chains emit one ordered
-range kernel; filtered chains emit a count kernel and a scatter kernel. The runtime prefix-sums
-survivor counts in source order and passes each scatter range its exact output offset. `EffectScan`
-records every callable that enters either kernel at the same Pure boundary as the terminal function,
+flattens all Copy captures into one call-scoped immutable context. Each chain emits one ordered
+range kernel. `EffectScan` records every callable that enters it at the same Pure boundary as the terminal function,
 including named and lifted capturing forms. Ordered output and drop behavior match the sequential
-collect loop; empty survivor sets return a null pointer with length zero.
+collect loop.
 
 The AoS aggregate follow-up now covers direct fixed/dynamic `array<Struct>` sources, scalar field
 projection, and `where(.field)` in the same typed range kernel. The generated kernel loads one AoS
 record using its target-data stride, extracts the logical field after applying the backend's
 physical field permutation, and passes the resulting value or whole record to the known terminal
-call. Field filters use the same stable two-pass algorithm and preserve source order. SoA
+call. Field filters use the same algorithm and preserve source order. SoA
 projections, richer string-search expressions, and other unsupported layouts remain sequential; do
 not infer AoS support for them. Chunk sources are a separate borrowed-slice input shape and do not
 imply support for those layouts.
@@ -491,7 +485,7 @@ imply support for those layouts.
 The 2026-07-27 string-filter slice admits only the HIR-recognised form
 `where(fn s { s.contains(NEEDLE) })` when `NEEDLE` is a string literal or one free-variable `str`
 atom. MIR records it as a compiler-generated `FilterStrContains` stage with one `str` capture;
-LLVM calls the existing `str_contains` ABI in both the count and scatter kernels. This preserves
+LLVM calls the existing `str_contains` ABI in the kernel. This preserves
 source order, keeps the needle evaluation outside the element loop, and avoids adding a second
 callable/effect boundary. Richer needles continue through the ordinary per-element path.
 
@@ -505,8 +499,8 @@ algorithms are:
 
 Do not use one global atomic output cursor: it introduces a hot cache line and loses stable order.
 Selectivity, predicate cost, scratch bytes, extra reads, and memory bandwidth determine the winner;
-the current slice intentionally chooses the scratch-free two-pass form and keeps any wider filter
-families on the sequential path until a scalar-vs-SIMD/materialization crossover is measured.
+the first slice chose the scratch-free two-pass form. [Plan 486](486-par-map-by-its-time.md) measured the one-pass
+form, whose scratch is the result itself, and replaced it.
 
 ### 7.4 Transform-reduce fusion — SHIPPED 2026-07-26; chunk sources expanded 2026-07-27
 
@@ -602,20 +596,13 @@ element buffer directly and derive each logical chunk view in the generated rang
 The exact sum in §7.4 can instead use one combined view per nonempty range. No
 source-level collection value escapes, and all other consumers retain the shipped header array.
 
-A39 `align_rt_par_map_reduce` and A46 `align_rt_par_map` retain their exact declarations. For these
-two entries, `in_buf` is generalized from a physical `count * in_stride` array to a
-compiler-certified immutable source identity that remains live until the synchronous join.
-`in_stride` remains the logical scheduling width; O0 supplies the positive 16-byte slice-header
-width, and its product with `count` must fit `isize`. The runtime does not dereference `in_buf`.
-The certified kernel alone interprets the source and may read only bounds-checked immutable
+(Since [plan 487](487-kernels-are-functions.md) there is no `in_buf`: the view of the source is a capture.)
+The runtime does not dereference `in_buf`, which names an immutable source that remains live until the
+synchronous join. The certified kernel alone interprets it and may read only bounds-checked immutable
 regions derived from its assigned logical range. Its disjoint-output obligation and the capture-
-context lifetime rule do not change. Ordinary A39/A46 calls continue to satisfy the stronger
-physical-array form. A89 `align_rt_par_map_filter` is not generalized and continues to require
-`count * in_stride` readable input bytes.
+context lifetime rule do not change. This held for the two entries of this slice and holds for all
+three since [plan 486](486-par-map-by-its-time.md).
 
-The implementation must update both Rust `# Safety` clauses and treat the existing input-product
-check as logical-work-span validation. Runtime and optimized-LLVM owners cover an opaque source
-whose physical extent is smaller than that logical product, plus malformed and empty controls.
 The full MIR, cleanup, reporting, and preregistered performance boundary is authoritative in plan
 32 §11.
 
@@ -757,6 +744,9 @@ Production codegen and the runtime ABI therefore retain the current split alloca
 
 ## 9. Work- and byte-aware grain selection
 
+> **Replaced by [plan 486](486-par-map-by-its-time.md).** The runtime measures the elements, and the hint only says when it looks at the
+> clock. The floor below, its constants and its probe are gone; this section is the record of the first model.
+
 `PAR_MIN_CHUNK = 65536` elements alone treats a byte transform and a 128-byte aggregate with an
 expensive body as the same amount of work. The compiler knows more than the runtime, so the first
 implementation now carries a bounded body hint and the runtime receives concrete strides:
@@ -820,14 +810,9 @@ slice updated both descriptions on 2026-07-13; retain this invariant in later sc
 
 ### MIR and reduction
 
-MIR uses the dedicated `ParMapParallel` materializer; codegen now expands it into the explicit typed
-range loop instead of an element thunk. Copy captures use the call-scoped context described above;
-primitive-scalar and AoS map/filter/projection stages carry ordered records in that same node.
-Filtered materialization uses count/prefix/scatter range kernels; unsupported aggregate stages remain
-sequential.
-The node now also carries a bounded body-work hint; no complete
-source-visible associativity/floating-order rule exists, and this map-only kernel does not silently
-declare generic parallel reduction settled.
+MIR uses one node, `ParMap`, and the kernel is an ordinary function with an explicit typed range loop.
+Integer sums are reduced in the ranges, since their order cannot be seen. No complete source-visible
+associativity/floating-order rule exists, so no other reduction is parallel.
 
 ---
 
@@ -838,7 +823,7 @@ declare generic parallel reduction settled.
 - Capturing Impure closure through a function value is rejected from `par_map`; mutation removes
   the call edge and fails the test.
 - An Impure named or capturing prior `map` stage is rejected before it can enter a parallel range;
-  an Impure callable `where` stage is rejected before it can enter the count/scatter ranges, and
+  an Impure callable `where` stage is rejected before it can enter the ranges, and
   unsupported stages remain sequential. The accepted/rejected contract is pinned before each
   staged widening.
 - A chunk callable that writes through its `slice` parameter is rejected before `par_map`; the
@@ -860,8 +845,7 @@ declare generic parallel reduction settled.
 - Transform-reduce fires only for a directly consumed temporary; wrapping partial adds carry no
   `nsw`/`nuw`, and panic is inspected before partial slots are read.
 - Callable-filter compaction preserves source order, exact survivor length, empty output, Copy
-  captures, and threshold-adjacent ranges; the count pass and scatter pass use the same ordered
-  range scheduler and no global output cursor.
+  captures, and inputs of one and of several ranges.
 - [x] Remeasure the post-specialization threshold across body costs and element counts around the
   boundary (`bench/par_map/run.sh threshold`, 2026-07-26 native Apple Silicon); retain cold-start,
   element-width, aggregate-size, and cross-host checks before the next retune.
@@ -935,7 +919,7 @@ with zero idle pool workers.
 
 **Current:** direct scalar/slice/chunk maps, including Copy-capturing forms, and primitive-scalar
 length-preserving `map`/callable-`where` stages use the range path with no indirect call inside the
-hot loop. Callable filters use a stable count/prefix/scatter pair; AoS projection and `where(.field)`
+hot loop. Filters keep the order of the source; AoS projection and `where(.field)`
 share the typed range path, and the recognised invariant `str.contains` filter now uses the same
 typed stable path. SoA, richer string-search, and unsupported aggregate forms remain sequential.
 

@@ -160,7 +160,7 @@ fn matrix() {
                                 i64::try_from(size).unwrap(),
                             )
                         };
-                        let original = unsafe { (*owner.0).data.as_ptr() };
+                        let original = unsafe { (*owner.0).storage().as_ptr() };
                         let (offset, length, logical) = match source {
                             Source::Full => (0, size, size),
                             Source::Interior => (2, 3, size),
@@ -170,7 +170,7 @@ fn matrix() {
                             Source::Empty | Source::Null | Source::Negative => (0, 0, size),
                         };
                         unsafe {
-                            (*owner.0).len = logical;
+                            (*owner.0).storage_mut().truncate(logical);
                         }
                         let mut expected = initial[..logical].to_vec();
                         let ptr = match source {
@@ -222,20 +222,20 @@ fn matrix() {
                             "forced relocation consumed"
                         );
                         assert_eq!(
-                            b.data.as_slice(),
+                            b.storage().as_slice(),
                             expected,
                             "{source:?}/{alignment}/{size}/{reserved}"
                         );
-                        assert_eq!(b.len, expected.len());
-                        assert_eq!(b.cap, capacity.max(expected.len()));
+                        assert_eq!(b.len(), expected.len());
+                        assert_eq!(b.window(), capacity.max(expected.len()));
                         assert_eq!(
-                            b.data.as_ptr().addr() % usize::try_from(alignment).unwrap(),
+                            b.storage().as_ptr().addr() % usize::try_from(alignment).unwrap(),
                             0
                         );
                         if grows {
-                            assert_ne!(b.data.as_ptr(), original, "relocation must be observed");
+                            assert_ne!(b.storage().as_ptr(), original, "relocation must be observed");
                         } else {
-                            assert_eq!(b.data.as_ptr(), original);
+                            assert_eq!(b.storage().as_ptr(), original);
                         }
                         #[cfg(feature = "alloc-count")]
                         {
@@ -245,7 +245,7 @@ fn matrix() {
                                 measured[usize::from(reference)],
                                 (
                                     u64::from(grows) + u64::from(snapshot),
-                                    if grows { b.data.capacity() } else { 0 }
+                                    if grows { b.storage().capacity() } else { 0 }
                                         + if snapshot { length } else { 0 }
                                 ),
                                 "{source:?}/{alignment}/{size}/{reserved}/reference={reference}"

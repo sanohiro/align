@@ -1,5 +1,7 @@
 # Avoid rewriting an unchanged buffer cursor
 
+`buffer_put_widths_at_logical_cursor` is gone since [plan 469](469-puts-in-the-program.md): a put stands in the program.
+
 [Plan 299](299-runtime-io.md) truncates storage to the logical cursor
 before a put. In a sequence of puts, both lengths usually agree.
 On arm64 the minimum expression stored the same length back before

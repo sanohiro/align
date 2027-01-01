@@ -1,6 +1,5 @@
 use std::fmt;
 
-use align_sema::{Scalar, Ty};
 use crate::{CanonicalCodecError, CanonicalFnAbi, CanonicalTy, ProgramCall, RuntimeKey};
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -16,61 +15,6 @@ impl fmt::Display for DirectCall {
             Self::Runtime(key) => f.write_str(key.logical_name()),
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-#[repr(u8)]
-pub enum ParallelKernelMode {
-    Materialize = 0,
-    Reduce = 1,
-    FilterCount = 2,
-    FilterScatter = 3,
-}
-
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum ParallelStageId {
-    Map {
-        target: ProgramCall,
-        abi: CanonicalFnAbi,
-        input: CanonicalTy,
-        output: CanonicalTy,
-        captures: Vec<CanonicalTy>,
-    },
-    Filter {
-        target: ProgramCall,
-        abi: CanonicalFnAbi,
-        input: CanonicalTy,
-        output: CanonicalTy,
-        captures: Vec<CanonicalTy>,
-    },
-    FilterStrContains {
-        input: CanonicalTy,
-        output: CanonicalTy,
-        needle: CanonicalTy,
-    },
-    Project {
-        input: CanonicalTy,
-        output: CanonicalTy,
-        field: u32,
-    },
-    FilterField {
-        input: CanonicalTy,
-        output: CanonicalTy,
-        field: u32,
-    },
-}
-
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct ParallelGeneratedId {
-    pub mode: ParallelKernelMode,
-    pub source: CanonicalTy,
-    pub terminal_input: CanonicalTy,
-    pub terminal_output: CanonicalTy,
-    pub terminal: ProgramCall,
-    pub terminal_abi: CanonicalFnAbi,
-    pub terminal_captures: Vec<CanonicalTy>,
-    pub stages: Vec<ParallelStageId>,
-    pub work_weight: u8,
 }
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -100,14 +44,10 @@ pub enum GeneratedId {
         kind: u8,
         family_version: u32,
     },
-    Parallel(ParallelGeneratedId),
 }
 
 impl GeneratedId {
     pub fn to_canonical_bytes(&self) -> Result<Box<[u8]>, CanonicalCodecError> {
-        if let Self::Parallel(value) = self {
-            validate_parallel_prefix(value)?;
-        }
         validate_generated(self)?;
         let mut out = Vec::new();
         out.push(2);
@@ -138,10 +78,6 @@ impl GeneratedId {
             Self::TaskDrop { result } => {
                 out.push(5);
                 out.extend(result.as_bytes());
-            }
-            Self::Parallel(parallel) => {
-                out.push(3);
-                encode_parallel(&mut out, parallel)?;
             }
             Self::SqliteScalarCallback {
                 target,
@@ -190,7 +126,6 @@ impl GeneratedId {
                 result: cursor.ty()?,
             },
             5 => Self::TaskDrop { result: cursor.ty()? },
-            3 => Self::Parallel(cursor.parallel()?),
             4 => Self::SqliteScalarCallback {
                 target: cursor.call()?,
                 signature: cursor.abi()?,
@@ -228,81 +163,6 @@ fn encode_types(out: &mut Vec<u8>, values: &[CanonicalTy]) -> Result<(), Canonic
     Ok(())
 }
 
-fn encode_parallel(
-    out: &mut Vec<u8>,
-    value: &ParallelGeneratedId,
-) -> Result<(), CanonicalCodecError> {
-    out.push(value.mode as u8);
-    out.extend(value.source.as_bytes());
-    out.extend(value.terminal_input.as_bytes());
-    out.extend(value.terminal_output.as_bytes());
-    encode_call(out, &value.terminal)?;
-    out.extend(value.terminal_abi.as_bytes());
-    encode_types(out, &value.terminal_captures)?;
-    out.extend(checked_count(value.stages.len())?.to_le_bytes());
-    for stage in &value.stages {
-        encode_stage(out, stage)?;
-    }
-    out.push(value.work_weight);
-    Ok(())
-}
-
-fn encode_stage(out: &mut Vec<u8>, value: &ParallelStageId) -> Result<(), CanonicalCodecError> {
-    match value {
-        ParallelStageId::Map {
-            target,
-            abi,
-            input,
-            output,
-            captures,
-        }
-        | ParallelStageId::Filter {
-            target,
-            abi,
-            input,
-            output,
-            captures,
-        } => {
-            out.push(u8::from(matches!(value, ParallelStageId::Filter { .. })));
-            encode_call(out, target)?;
-            out.extend(abi.as_bytes());
-            out.extend(input.as_bytes());
-            out.extend(output.as_bytes());
-            encode_types(out, captures)?;
-        }
-        ParallelStageId::FilterStrContains {
-            input,
-            output,
-            needle,
-        } => {
-            out.push(2);
-            out.extend(input.as_bytes());
-            out.extend(output.as_bytes());
-            out.extend(needle.as_bytes());
-        }
-        ParallelStageId::Project {
-            input,
-            output,
-            field,
-        }
-        | ParallelStageId::FilterField {
-            input,
-            output,
-            field,
-        } => {
-            out.push(if matches!(value, ParallelStageId::Project { .. }) {
-                3
-            } else {
-                4
-            });
-            out.extend(input.as_bytes());
-            out.extend(output.as_bytes());
-            out.extend(field.to_le_bytes());
-        }
-    }
-    Ok(())
-}
-
 fn validate_generated(value: &GeneratedId) -> Result<(), CanonicalCodecError> {
     match value {
         GeneratedId::FnValue { target, signature, drop_state_effects } => {
@@ -335,9 +195,6 @@ fn validate_generated(value: &GeneratedId) -> Result<(), CanonicalCodecError> {
                 Err(CanonicalCodecError::InvalidGraph)
             }
         }
-        // Both entry points validate the parallel prefix before its final field.
-        GeneratedId::Parallel(value) if matches!(value.work_weight, 1 | 2 | 4) => Ok(()),
-        GeneratedId::Parallel(_) => Err(CanonicalCodecError::InvalidGraph),
     }
 }
 
@@ -380,78 +237,6 @@ fn validate_call(value: &ProgramCall) -> Result<(), CanonicalCodecError> {
     } else {
         Ok(())
     }
-}
-
-/// Check the record-local element chain in both codec directions. The declaration registry
-/// owns callable signatures. Only staged reductions require an integer source and each
-/// filter preserves its input type, while maps may change integer width or signedness.
-fn valid_reduction_chain(value: &ParallelGeneratedId) -> bool {
-    if !matches!(value.terminal_output.definition_free_root(), Some(Ty::Int(_))) {
-        return false;
-    }
-    if value.stages.is_empty() {
-        return true;
-    }
-    let Some(Ty::Slice(Scalar::Int(elem)) | Ty::DynArray(Scalar::Int(elem))) =
-        value.source.definition_free_root()
-    else {
-        return false;
-    };
-    let mut current = Ty::Int(elem);
-    for stage in &value.stages {
-        let (input, output) = match stage {
-            ParallelStageId::Map { input, output, .. } => (input, output),
-            ParallelStageId::Filter { input, output, .. } if input == output => (input, output),
-            _ => return false,
-        };
-        if input.definition_free_root() != Some(current) {
-            return false;
-        }
-        let Some(next @ Ty::Int(_)) = output.definition_free_root() else {
-            return false;
-        };
-        current = next;
-    }
-    value.terminal_input.definition_free_root() == Some(current)
-}
-
-fn validate_parallel_prefix(value: &ParallelGeneratedId) -> Result<(), CanonicalCodecError> {
-    validate_call(&value.terminal)?;
-    checked_count(value.terminal_captures.len())?;
-    checked_count(value.stages.len())?;
-    let has_filter = value.stages.iter().any(|stage| {
-        matches!(
-            stage,
-            ParallelStageId::Filter { .. }
-                | ParallelStageId::FilterStrContains { .. }
-                | ParallelStageId::FilterField { .. }
-        )
-    });
-    let mode_valid = match value.mode {
-        ParallelKernelMode::Materialize => !has_filter,
-        ParallelKernelMode::Reduce => valid_reduction_chain(value),
-        ParallelKernelMode::FilterCount | ParallelKernelMode::FilterScatter => has_filter,
-    };
-    if !mode_valid {
-        return Err(CanonicalCodecError::InvalidGraph);
-    }
-    for stage in &value.stages {
-        match stage {
-            ParallelStageId::Map {
-                target, captures, ..
-            }
-            | ParallelStageId::Filter {
-                target, captures, ..
-            } => {
-                validate_call(target)?;
-                checked_count(captures.len())?;
-            }
-            ParallelStageId::FilterStrContains { .. }
-            | ParallelStageId::Project { .. }
-            | ParallelStageId::FilterField { .. } => {}
-        }
-    }
-    Ok(())
 }
 
 struct IdentityCursor<'a> {
@@ -598,88 +383,6 @@ impl<'a> IdentityCursor<'a> {
         }
         Ok(values)
     }
-
-    fn parallel(&mut self) -> Result<ParallelGeneratedId, CanonicalCodecError> {
-        let mode = match self.byte()? {
-            0 => ParallelKernelMode::Materialize,
-            1 => ParallelKernelMode::Reduce,
-            2 => ParallelKernelMode::FilterCount,
-            3 => ParallelKernelMode::FilterScatter,
-            _ => return Err(CanonicalCodecError::UnknownTag),
-        };
-        let source = self.ty()?;
-        let terminal_input = self.ty()?;
-        let terminal_output = self.ty()?;
-        let terminal = self.call()?;
-        let terminal_abi = self.abi()?;
-        let terminal_captures = self.types()?;
-        let count = self.count(1)?;
-        let mut stages = Vec::with_capacity(count.min(1024));
-        for _ in 0..count {
-            stages.push(self.stage()?);
-        }
-        let mut value = ParallelGeneratedId {
-            mode,
-            source,
-            terminal_input,
-            terminal_output,
-            terminal,
-            terminal_abi,
-            terminal_captures,
-            stages,
-            work_weight: 0,
-        };
-        // A complete invalid stage chain takes precedence over a missing weight.
-        validate_parallel_prefix(&value)?;
-        value.work_weight = self.byte()?;
-        Ok(value)
-    }
-
-    fn stage(&mut self) -> Result<ParallelStageId, CanonicalCodecError> {
-        let tag = self.byte()?;
-        match tag {
-            0 | 1 => {
-                let target = self.call()?;
-                let abi = self.abi()?;
-                let input = self.ty()?;
-                let output = self.ty()?;
-                let captures = self.types()?;
-                if tag == 0 {
-                    Ok(ParallelStageId::Map {
-                        target,
-                        abi,
-                        input,
-                        output,
-                        captures,
-                    })
-                } else {
-                    Ok(ParallelStageId::Filter {
-                        target,
-                        abi,
-                        input,
-                        output,
-                        captures,
-                    })
-                }
-            }
-            2 => Ok(ParallelStageId::FilterStrContains {
-                input: self.ty()?,
-                output: self.ty()?,
-                needle: self.ty()?,
-            }),
-            3 => Ok(ParallelStageId::Project {
-                input: self.ty()?,
-                output: self.ty()?,
-                field: self.u32()?,
-            }),
-            4 => Ok(ParallelStageId::FilterField {
-                input: self.ty()?,
-                output: self.ty()?,
-                field: self.u32()?,
-            }),
-            _ => Err(CanonicalCodecError::UnknownTag),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -716,26 +419,11 @@ mod tests {
         bytes.into()
     }
 
-    fn reject_reduction(value: ParallelGeneratedId) {
-        // Bypass the public encoder's semantic check to exercise the decoder independently.
-        let mut wire = vec![2, 3];
-        assert_eq!(encode_parallel(&mut wire, &value), Ok(()));
-        assert_eq!(GeneratedId::decode(&wire), Err(CanonicalCodecError::InvalidGraph));
-        // Invalid stages precede a missing weight in canonical field order.
-        assert_eq!(wire.pop(), Some(value.work_weight));
-        assert_eq!(GeneratedId::decode(&wire), Err(CanonicalCodecError::InvalidGraph));
-        assert_eq!(
-            GeneratedId::Parallel(value).to_canonical_bytes(),
-            Err(CanonicalCodecError::InvalidGraph)
-        );
-    }
-
     #[test]
     fn generated_identity_codec() {
         let unit = ty("030000000038");
         let bool_ty = ty("030000000002");
         let i64_ty = ty("0300000000000140");
-        let slice_i64 = ty("03000000000d000140");
         let empty_abi = abi("0100000000030000000038000000");
         let i64_abi = abi("01010000000003000000000001400300000000000140000000");
 
@@ -789,166 +477,6 @@ mod tests {
             let expected = hex(expected);
             assert_eq!(roundtrip(value.clone()), expected);
             assert_eq!(GeneratedId::decode(&expected).unwrap(), value);
-        }
-
-        let parallel = GeneratedId::Parallel(ParallelGeneratedId {
-            mode: ParallelKernelMode::Materialize,
-            source: slice_i64,
-            terminal_input: i64_ty.clone(),
-            terminal_output: i64_ty.clone(),
-            terminal: call("f"),
-            terminal_abi: i64_abi,
-            terminal_captures: vec![],
-            stages: vec![],
-            work_weight: 1,
-        });
-        let expected = hex(
-            "02030003000000000d00014003000000000001400300000000000140010000006601010000000003000000000001400300000000000140000000000000000000000001",
-        );
-        assert_eq!(roundtrip(parallel.clone()), expected);
-        assert_eq!(GeneratedId::decode(&expected).unwrap(), parallel);
-
-        let GeneratedId::Parallel(mut sum) = parallel else {
-            panic!("parallel fixture changed variant")
-        };
-        sum.mode = ParallelKernelMode::Reduce;
-        sum.work_weight = 4;
-        sum.stages = vec![
-            ParallelStageId::Map {
-                target: call("m"),
-                abi: sum.terminal_abi.clone(),
-                input: i64_ty.clone(),
-                output: i64_ty.clone(),
-                captures: vec![],
-            },
-            ParallelStageId::Filter {
-                target: call("p"),
-                abi: abi("0101000000000300000000000140030000000002000000"),
-                input: i64_ty.clone(),
-                output: i64_ty.clone(),
-                captures: vec![],
-            },
-        ];
-        let expected = hex(concat!(
-            "02030103000000000d00014003000000000001400300000000000140",
-            "0100000066010100000000030000000000014003000000000001400000000000000002000000",
-            "00010000006d01010000000003000000000001400300000000000140000000",
-            "0300000000000140030000000000014000000000",
-            "0101000000700101000000000300000000000140030000000002000000",
-            "030000000000014003000000000001400000000004",
-        ));
-        assert_eq!(roundtrip(GeneratedId::Parallel(sum.clone())), expected);
-        assert_eq!(
-            GeneratedId::decode(&expected[..expected.len() - 1]),
-            Err(CanonicalCodecError::Truncated)
-        );
-
-        let stages = vec![
-            ParallelStageId::Map {
-                target: call("map"),
-                abi: empty_abi.clone(),
-                input: unit.clone(),
-                output: bool_ty.clone(),
-                captures: vec![i64_ty.clone()],
-            },
-            ParallelStageId::Filter {
-                target: call("filter"),
-                abi: empty_abi,
-                input: bool_ty.clone(),
-                output: bool_ty.clone(),
-                captures: vec![],
-            },
-            ParallelStageId::FilterStrContains {
-                input: bool_ty.clone(),
-                output: bool_ty.clone(),
-                needle: bool_ty.clone(),
-            },
-            ParallelStageId::Project {
-                input: bool_ty.clone(),
-                output: i64_ty.clone(),
-                field: 3,
-            },
-            ParallelStageId::FilterField {
-                input: i64_ty.clone(),
-                output: i64_ty.clone(),
-                field: 4,
-            },
-        ];
-        // Non-integer Map and Filter are just as invalid for Reduce as field/string stages.
-        for excluded in &stages {
-            reject_reduction(ParallelGeneratedId {
-                stages: vec![excluded.clone()],
-                ..sum.clone()
-            });
-        }
-        let u8_ty = ty("0300000000000008");
-        for invalid in [bool_ty.clone(), u8_ty.clone()] {
-            reject_reduction(ParallelGeneratedId {
-                terminal_input: invalid.clone(),
-                ..sum.clone()
-            });
-            // Keep all adjacent types consistent while breaking only filter preservation.
-            let mut changed = sum.clone();
-            let Some(ParallelStageId::Filter { output, .. }) = changed.stages.last_mut() else {
-                panic!("missing filter fixture")
-            };
-            *output = invalid.clone();
-            changed.terminal_input = invalid.clone();
-            reject_reduction(changed);
-            // Keep the filter consistent but disconnect its input from the map.
-            let mut disconnected = sum.clone();
-            let Some(ParallelStageId::Map { output, .. }) = disconnected.stages.first_mut() else {
-                panic!("missing map fixture")
-            };
-            *output = invalid;
-            reject_reduction(disconnected);
-        }
-        reject_reduction(ParallelGeneratedId {
-            source: ty("03000000000d02"),
-            ..sum.clone()
-        });
-        reject_reduction(ParallelGeneratedId {
-            terminal_output: bool_ty.clone(),
-            ..sum.clone()
-        });
-        let mut bool_input = ParallelGeneratedId {
-            source: ty("03000000000d02"),
-            terminal_input: bool_ty.clone(),
-            terminal_abi: abi("0101000000000300000000020300000000000140000000"),
-            stages: vec![],
-            ..sum.clone()
-        };
-        // Direct reductions may still map non-integer inputs to integers.
-        roundtrip(GeneratedId::Parallel(bool_input.clone()));
-        bool_input.terminal_output = bool_ty.clone();
-        reject_reduction(bool_input);
-        let mut narrow = sum.clone();
-        narrow.source = ty("030000000010000140");
-        narrow.stages = vec![ParallelStageId::Map {
-            target: call("narrow"),
-            abi: abi("01010000000003000000000001400300000000000008000000"),
-            input: i64_ty.clone(),
-            output: u8_ty.clone(),
-            captures: vec![],
-        }];
-        narrow.terminal_input = u8_ty;
-        narrow.terminal_abi = abi("01010000000003000000000000080300000000000140000000");
-        roundtrip(GeneratedId::Parallel(narrow));
-        for mode in [
-            ParallelKernelMode::FilterCount,
-            ParallelKernelMode::FilterScatter,
-        ] {
-            roundtrip(GeneratedId::Parallel(ParallelGeneratedId {
-                mode,
-                source: unit.clone(),
-                terminal_input: i64_ty.clone(),
-                terminal_output: i64_ty.clone(),
-                terminal: call("terminal"),
-                terminal_abi: abi("0100000000030000000038000000"),
-                terminal_captures: vec![bool_ty.clone()],
-                stages: stages.clone(),
-                work_weight: 4,
-            }));
         }
     }
 
@@ -1022,22 +550,6 @@ mod tests {
         assert_eq!(
             GeneratedId::decode(&trailing),
             Err(CanonicalCodecError::TrailingBytes)
-        );
-
-        let invalid_parallel = GeneratedId::Parallel(ParallelGeneratedId {
-            mode: ParallelKernelMode::FilterCount,
-            source: ty("030000000038"),
-            terminal_input: ty("030000000038"),
-            terminal_output: ty("030000000038"),
-            terminal: call("f"),
-            terminal_abi: abi("0100000000030000000038000000"),
-            terminal_captures: vec![],
-            stages: vec![],
-            work_weight: 3,
-        });
-        assert_eq!(
-            invalid_parallel.to_canonical_bytes(),
-            Err(CanonicalCodecError::InvalidGraph)
         );
 
         let valid_callback = GeneratedId::SqliteScalarCallback {

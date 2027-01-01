@@ -38,6 +38,62 @@ use std::process::ExitCode;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// `operator new` and `operator delete` of C++, so that LLVM allocates like the rest of `alignc`
+/// (plan 465). The loader binds a weak definition to the one of the executable. Every form without
+/// an alignment is here, because a library loaded before the others could answer for one which is
+/// missing, with another allocator. The forms with an alignment stay with the system, all of them.
+/// `build.rs` tells the linker of macOS to keep these: nothing in Rust refers to them.
+#[cfg(all(unix, target_pointer_width = "64"))]
+mod cxx_allocator {
+    use std::ffi::c_void;
+
+    unsafe extern "C" {
+        fn mi_new(size: usize) -> *mut c_void;
+        fn mi_new_nothrow(size: usize) -> *mut c_void;
+        fn mi_free(block: *mut c_void);
+    }
+
+    type Nothrow = *const c_void;
+
+    macro_rules! new {
+        ($($name:ident($($tag:ty)?) = $allocate:ident;)*) => {$(
+            #[unsafe(no_mangle)]
+            extern "C" fn $name(size: usize $(, _: $tag)?) -> *mut c_void {
+                // SAFETY: it takes every size.
+                unsafe { $allocate(size) }
+            }
+        )*};
+    }
+
+    macro_rules! delete {
+        ($($name:ident($($extra:ty)?);)*) => {$(
+            /// # Safety
+            /// `block` is null or comes from one of the forms of `new` above, and nobody uses it any more.
+            #[unsafe(no_mangle)]
+            unsafe extern "C" fn $name(block: *mut c_void $(, _: $extra)?) {
+                // SAFETY: the obligation of the caller.
+                unsafe { mi_free(block) }
+            }
+        )*};
+    }
+
+    new! {
+        _Znwm() = mi_new;
+        _Znam() = mi_new;
+        _ZnwmRKSt9nothrow_t(Nothrow) = mi_new_nothrow;
+        _ZnamRKSt9nothrow_t(Nothrow) = mi_new_nothrow;
+    }
+
+    delete! {
+        _ZdlPv();
+        _ZdaPv();
+        _ZdlPvm(usize);
+        _ZdaPvm(usize);
+        _ZdlPvRKSt9nothrow_t(Nothrow);
+        _ZdaPvRKSt9nothrow_t(Nothrow);
+    }
+}
+
 use align_driver::{
     build_interface_summaries, build_per_unit, check, emit_llvm_ir, emit_object_cached,
     format_diagnostics, link_objects, mark_inspection_roots_with_note, BuildTarget,
@@ -152,6 +208,9 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // Only a watched build compiles the same input again in this process, apart from the rare retry
+    // after a damaged cache entry. Keys and copies of everything else would be made for nobody.
+    align_driver::memo::set_enabled(watch);
     // Pull the `--target-cpu` flag out before positional parsing (so it may sit anywhere up to the
     // program's own args, and `run` does not forward it to the built program).
     let (target, args) = match parse_target(&args) {
@@ -208,7 +267,7 @@ fn main() -> ExitCode {
     // Pull the boolean `--thin-lto` flag: opt-in cross-unit optimization. Its prelink and backend
     // phases are cached and parallel; release/fast only; composable with `--rt-lto`.
     let (thin_lto, args) = parse_thin_lto(&args);
-    // Pull `--cache-stats` (S3b, build/run/size only) and the `-j`/`--jobs` codegen-parallelism flag.
+    // Pull `--cache-stats` (S3b, build/run/size only) and the `-j`/`--jobs` parallelism flag.
     let (cache_stats, args) = parse_cache_stats(&args);
     let (jobs_flag, args) = match parse_jobs(&args) {
         Ok(v) => v,
@@ -433,7 +492,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    // Resolve the codegen worker count once (build verbs only); a bad `ALIGNC_JOBS` fails here.
+    // Resolve the worker count once (build verbs only); a bad `ALIGNC_JOBS` fails here.
     let jobs = if build_verb {
         match resolve_jobs(jobs_flag) {
             Ok(j) => j,
@@ -963,7 +1022,7 @@ fn parse_cache_stats(args: &[String]) -> (bool, Vec<String>) {
     (stats, rest)
 }
 
-/// Pull the `-j <N>` / `-j<N>` / `--jobs <N>` codegen-parallelism flag (M15 S3b). Returns the explicit
+/// Pull the `-j <N>` / `-j<N>` / `--jobs <N>` parallelism flag (M15 S3b). Returns the explicit
 /// job count (if any) and the remaining args. A missing value or a non-`usize`/zero value is a hard
 /// error (never a silent fallback). The flag wins over `ALIGNC_JOBS`; the default (neither set) is
 /// [`std::thread::available_parallelism`].
@@ -997,7 +1056,7 @@ fn parse_jobs(args: &[String]) -> Result<(Option<usize>, Vec<String>), String> {
     Ok((jobs, rest))
 }
 
-/// Resolve the codegen worker count: the `-j`/`--jobs` flag wins, else `ALIGNC_JOBS`, else
+/// Resolve the worker count: the `-j`/`--jobs` flag wins, else `ALIGNC_JOBS`, else
 /// [`std::thread::available_parallelism`] (1 if that is unavailable). A malformed `ALIGNC_JOBS` is a
 /// hard error (surfaced by the caller) — never a silent fallback.
 fn resolve_jobs(flag: Option<usize>) -> Result<usize, String> {
@@ -1808,13 +1867,13 @@ fn usage() {
          --cache-stats (build/run/size/test) print a codegen-cache hit/miss report\n  \
          --watch       (build only) rebuild on compiler-observed file changes; other toolchain/library\n  \
                        changes need another observed change or restart\n  \
-         -j, --jobs N  (build/run/size/test) codegen worker threads (default: available parallelism;\n  \
+         -j, --jobs N  (build/run/size/test) worker threads (default: available parallelism;\n  \
                        overrides ALIGNC_JOBS)\n  \
          --timeout-ns N       (test only) per-row launch/run/cleanup deadline; default 60000000000\n  \
          --max-output-bytes N (test only) independent stdout/stderr bound; default 1048576\n  \
          \n\
          ALIGNC_CACHE  on | <path> | off — the codegen cache (default: on, at the XDG cache root)\n  \
-         ALIGNC_JOBS   default codegen worker-thread count (the -j flag overrides it)\n  \
+         ALIGNC_JOBS   default worker-thread count (the -j flag overrides it)\n  \
          ALIGNC_LINKER system | lld — pin the linker (default: lld on ELF when the LLVM\n  \
                        toolchain ships one, otherwise the system linker; macOS always uses the\n  \
                        system linker). Only link speed changes, never the optimization applied."
@@ -2103,7 +2162,6 @@ fn run_emit_obj(path: &str, out: Option<&str>, target: BuildTarget, profile: Pro
             &cache,
             &unit.unit,
             unit.summary.impl_hash,
-            &unit.dep_interface_hashes,
             &unit.mir,
             &obj,
             target,
@@ -2140,7 +2198,6 @@ fn run_emit_obj(path: &str, out: Option<&str>, target: BuildTarget, profile: Pro
             &cache,
             &unit.unit,
             unit.summary.impl_hash,
-            &unit.dep_interface_hashes,
             &unit.mir,
             &obj,
             target.clone(),
@@ -2650,7 +2707,6 @@ fn form_test_artifact(
             unit: &unit.unit,
             mir: &unit.mir,
             roots,
-            dep_interface_hashes: &unit.dep_interface_hashes,
             object,
         })
         .collect::<Vec<_>>();

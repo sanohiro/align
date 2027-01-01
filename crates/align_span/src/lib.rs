@@ -67,7 +67,7 @@ pub struct SourceMap {
 
 impl SourceMap {
     pub fn new() -> SourceMap {
-        SourceMap { files: Vec::new() }
+        SourceMap::default()
     }
 
     pub fn add_file(&mut self, name: impl Into<String>, src: impl Into<String>) -> FileId {

@@ -1986,14 +1986,9 @@ fn buffer_owner(value: Vec<u8>) -> Result<*mut Buffer, c_int> {
     if storage.is_null() {
         return Err(AL_CODE);
     }
-    let len = value.len();
     let cap = value.capacity();
     unsafe {
-        storage.write(Buffer {
-            data: value.into(),
-            cap,
-            len,
-        })
+        storage.write(Buffer::new(value.into(), cap))
     };
     Ok(storage)
 }
@@ -2706,7 +2701,7 @@ ffe44KuP9kQrPDMuiLeeP4rIg+vpp4gQe1BHj4tE2ODWl5rl10qvlogOCw==\n\
                 align_rt_crypto_sign(2, private, ptr::null(), 0, &mut signature),
                 0
             );
-            let signature_bytes = &(&(*signature).data)[..(*signature).len];
+            let signature_bytes = (*signature).storage().as_slice();
             assert_eq!(signature_bytes, EMPTY_SIGNATURE);
             let mut verified = 0;
             assert_eq!(
@@ -2874,7 +2869,7 @@ ffe44KuP9kQrPDMuiLeeP4rIg+vpp4gQe1BHj4tE2ODWl5rl10qvlogOCw==\n\
                     ),
                     0,
                 );
-                let bytes = &(&(*signature).data)[..(*signature).len];
+                let bytes = (*signature).storage().as_slice();
                 assert_eq!(bytes.len(), signature_len);
                 let mut verified = 0;
                 assert_eq!(
@@ -2985,7 +2980,7 @@ ffe44KuP9kQrPDMuiLeeP4rIg+vpp4gQe1BHj4tE2ODWl5rl10qvlogOCw==\n\
                 ),
                 0,
             );
-            let signature = &(&(*rsa_signature).data)[..(*rsa_signature).len];
+            let signature = (*rsa_signature).storage().as_slice();
             let mut verified = 0;
             assert_eq!(
                 align_rt_crypto_verify(
@@ -3049,7 +3044,7 @@ ffe44KuP9kQrPDMuiLeeP4rIg+vpp4gQe1BHj4tE2ODWl5rl10qvlogOCw==\n\
                 ),
                 0,
             );
-            let signature = &(&(*ec_signature).data)[..(*ec_signature).len];
+            let signature = (*ec_signature).storage().as_slice();
             assert_eq!(
                 align_rt_crypto_verify(
                     Algorithm::Es256 as c_int,
@@ -3496,7 +3491,7 @@ ffe44KuP9kQrPDMuiLeeP4rIg+vpp4gQe1BHj4tE2ODWl5rl10qvlogOCw==\n\
                 ),
                 0,
             );
-            let bytes = &(&(*signature).data)[..(*signature).len];
+            let bytes = (*signature).storage().as_slice();
             let mut verified = 7;
             assert_eq!(
                 align_rt_crypto_verify(
@@ -3671,7 +3666,7 @@ ffe44KuP9kQrPDMuiLeeP4rIg+vpp4gQe1BHj4tE2ODWl5rl10qvlogOCw==\n\
             .expect("sign allocation sweep reaches success");
         assert!(sign_points >= 3, "sign sweep covered {sign_points}");
 
-        let signature_bytes = unsafe { &(&(*signature).data)[..(*signature).len] };
+        let signature_bytes = unsafe { (*signature).storage().as_slice() };
         let mut verified = 7;
         let verify_points = (0..32)
             .find(|after| {

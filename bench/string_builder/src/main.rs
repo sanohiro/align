@@ -28,14 +28,9 @@ extern "C" {
     fn build_static_two(s: Slice) -> i64;
     fn build_int_only(s: Slice) -> i64;
     fn align_rt_builder_new(arena: *mut std::ffi::c_void, capacity: i64) -> *mut std::ffi::c_void;
-    fn align_rt_builder_write_str_int_str(
-        b: *mut std::ffi::c_void,
-        p1: *const u8,
-        l1: i64,
-        v: i64,
-        p2: *const u8,
-        l2: i64,
-    );
+    /// Each write takes the length before and returns the one after.
+    fn align_rt_builder_write(b: *mut std::ffi::c_void, ptr: *const u8, len: i64, at: i64) -> i64;
+    fn align_rt_builder_write_int(b: *mut std::ffi::c_void, v: i64, at: i64) -> i64;
     fn align_rt_builder_into_string(b: *mut std::ffi::c_void) -> AlignStr;
     fn align_rt_free(ptr: *mut u8);
 }
@@ -61,13 +56,16 @@ fn rust_opt(s: &[i64]) -> i64 {
     b.len() as i64
 }
 
-fn runtime_batch(s: &[i64], capacity: i64) -> i64 {
+fn runtime_calls(s: &[i64], capacity: i64) -> i64 {
     let p1 = b"item-";
     let p2 = b"-status ";
     unsafe {
         let b = align_rt_builder_new(std::ptr::null_mut(), capacity);
+        let mut at = 0;
         for &x in s {
-            align_rt_builder_write_str_int_str(b, p1.as_ptr(), p1.len() as i64, x, p2.as_ptr(), p2.len() as i64);
+            at = align_rt_builder_write(b, p1.as_ptr(), p1.len() as i64, at);
+            at = align_rt_builder_write_int(b, x, at);
+            at = align_rt_builder_write(b, p2.as_ptr(), p2.len() as i64, at);
         }
         let out = align_rt_builder_into_string(b);
         let len = out.len;
@@ -122,7 +120,7 @@ fn main() {
         assert_eq!(a0, unsafe { build_cap(Slice { ptr: sl.ptr, len: sl.len }) }, "align cap length");
         assert_eq!(a0, rust_naive(&data), "align vs naive length");
         assert_eq!(a0, rust_opt(&data), "align vs opt length");
-        assert_eq!(a0, runtime_batch(&data, 0), "runtime batch length");
+        assert_eq!(a0, runtime_calls(&data, 0), "runtime calls length");
 
         let (mut am, mut cm, mut nm, mut om) = (f64::MAX, f64::MAX, f64::MAX, f64::MAX);
         for _ in 0..rounds {
@@ -160,11 +158,11 @@ fn main() {
                 io = io.min(t.elapsed().as_secs_f64() * 1e3);
 
                 let t = Instant::now();
-                std::hint::black_box(runtime_batch(&data, 0));
+                std::hint::black_box(runtime_calls(&data, 0));
                 rb = rb.min(t.elapsed().as_secs_f64() * 1e3);
 
                 let t = Instant::now();
-                std::hint::black_box(runtime_batch(&data, (n * 16) as i64));
+                std::hint::black_box(runtime_calls(&data, (n * 16) as i64));
                 rbc = rbc.min(t.elapsed().as_secs_f64() * 1e3);
             }
             println!("profile 100k:");
@@ -172,8 +170,8 @@ fn main() {
             println!("  static two writes/row {:8.3} ms  extra call delta {:8.3} ms", s2, s2 - s1);
             println!("  int only write/row   {:8.3} ms", io);
             println!("  full build           {:8.3} ms  static+int interaction {:8.3} ms", am, am - s2 - io);
-            println!("  runtime batch        {:8.3} ms", rb);
-            println!("  runtime batch +cap   {:8.3} ms", rbc);
+            println!("  runtime calls        {:8.3} ms", rb);
+            println!("  runtime calls +cap   {:8.3} ms", rbc);
         }
     }
 }

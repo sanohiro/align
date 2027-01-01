@@ -57,23 +57,22 @@ fn udp_receive_admission_errors_and_initialized_output() {
     let buf = align_rt_buffer_new(6, 1, 0);
     let mut raw = mem::MaybeUninit::<NetDatagram>::uninit();
     unsafe {
-        (*buf).data.with_mut(|data| data.extend_from_slice(b"old"));
-        (*buf).len = 3;
+        (*buf).storage_mut().extend_from_slice(b"old");
         sender.send_to(b"", dest).unwrap();
         assert_eq!(align_rt_udp_recv_datagram(ptr::null(), buf, raw.as_mut_ptr()), AL_INVALID);
         let mut packet = raw.assume_init();
         assert_eq!(packet.n, 0);
         assert!(packet.peer.host.ptr.is_null());
         assert_eq!(align_rt_udp_recv_datagram(&socket, buf, ptr::null_mut()), AL_INVALID);
-        { let b = &*buf; assert_eq!(&b.data[..b.len], b"old"); }
+        { let b = &*buf; assert_eq!(&b.storage()[..b.len()], b"old"); }
         assert_eq!(align_rt_udp_recv_datagram(&socket, empty, &mut packet), AL_INVALID);
         assert_eq!(packet.n, 0);
         assert!(packet.peer.host.ptr.is_null());
         // A capacity that cannot be represented by Vec fails before consuming the queued message.
-        (*buf).cap = usize::MAX;
+        (*buf).set_window(usize::MAX);
         assert_eq!(align_rt_udp_recv_datagram(&socket, buf, &mut packet), AL_INVALID);
-        assert_eq!((*buf).len, 0);
-        (*buf).cap = 6;
+        assert_eq!((*buf).len(), 0);
+        (*buf).set_window(6);
         assert_eq!(align_rt_udp_recv_datagram(&socket, buf, &mut packet), 0);
         assert_eq!(packet.n, 0);
         assert_eq!(packet.peer.port, i64::from(sender.local_addr().unwrap().port()));
@@ -81,12 +80,12 @@ fn udp_receive_admission_errors_and_initialized_output() {
         sender.send_to(b"abcdefghi", dest).unwrap();
         assert_eq!(align_rt_udp_recv_datagram(&socket, buf, &mut packet), 0);
         assert_eq!(packet.n, 6);
-        { let b = &*buf; assert_eq!(&b.data[..b.len], b"abcdef"); }
+        { let b = &*buf; assert_eq!(&b.storage()[..b.len()], b"abcdef"); }
         assert_eq!(host(packet.peer), "127.0.0.1");
         let closed = UdpSocket { fd: -1 };
         let error = io_error_to_status(&io::Error::from_raw_os_error(libc::EBADF));
         assert_eq!(align_rt_udp_recv_datagram(&closed, buf, &mut packet), error);
-        assert_eq!((*buf).len, 0);
+        assert_eq!((*buf).len(), 0);
         assert_eq!(packet.n, 0);
         assert_eq!(packet.peer.port, 0);
         assert!(packet.peer.host.ptr.is_null());

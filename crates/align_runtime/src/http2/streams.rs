@@ -115,11 +115,8 @@ impl Http2Streams {
             }
             Event::Data(_, mut range) => {
                 let bytes = channel.input.get(range.clone()).ok_or(AL_INVALID)?;
-                let n = bytes.len().min(buffer.cap);
-                buffer
-                    .data
-                    .with_mut(|data| data.extend_from_slice(&bytes[..n]));
-                buffer.len = n;
+                let n = bytes.len().min(buffer.window());
+                buffer.storage_mut().extend_from_slice(&bytes[..n]);
                 range.start += n;
                 if !range.is_empty() {
                     state.events.push_front(Event::Data(id, range));
@@ -219,13 +216,12 @@ pub unsafe extern "C" fn align_rt_http2_next(
     if let Some(b) = &mut buffer {
         // Empty events, exhaustion and errors must also leave a valid
         // initialized prefix for subsequent positional reads.
-        b.data.clear();
-        b.len = 0;
+        b.storage_mut().clear();
     }
     let (Some(streams), Some(buffer)) = (streams, buffer) else {
         return AL_INVALID;
     };
-    if buffer.cap == 0 || buffer.data.capacity() < buffer.cap {
+    if buffer.window() == 0 || buffer.storage().capacity() < buffer.window() {
         return AL_INVALID;
     }
     match streams.next(buffer) {

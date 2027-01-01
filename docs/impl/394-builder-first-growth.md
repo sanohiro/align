@@ -1,5 +1,7 @@
 # First growth of a builder
 
+`builder_write_str_int_str`, `builder_write_pair` and their tests are gone since [plan 483](483-short-texts-in-the-program.md).
+
 A text builder starts without storage, reserved at least 8 bytes on its first
 write and doubled from there. A short text written in pieces, such as a header
 line or a query field, then passed through 8, 16 and 32 bytes with a

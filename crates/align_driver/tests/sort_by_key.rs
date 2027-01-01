@@ -1,7 +1,7 @@
 //! `sort_by_key(f)` — materialize the surviving scalar elements and sort ascending by `f(element)`
-//! (`draft.md` §8). The key function may be named or a lambda (which may capture). Shares the MIR
-//! stable merge sort with `sort()`, precomputing each key once (decorate) and comparing keys instead
-//! of elements. The larger correctness/stability net lives in `sort_merge.rs`.
+//! (`draft.md` §8). The key function may be named or a lambda (which may capture). Each key is
+//! computed once, and the runtime sorts by them (plan 478). Keys and elements of every type and order
+//! are in `sort_adaptive.rs` and in the tests of `sort_keys` in `align_runtime`.
 
 
 mod common;

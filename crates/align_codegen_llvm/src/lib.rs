@@ -70,16 +70,20 @@ pub mod thinlto_spike;
 
 pub use llvm_build_id::loaded_llvm_build_id;
 
-/// Native `ArrayBuilder` offsets consumed by the scalar-push fast path: data, len, cap,
-/// elem_size, arena, and total size. `align_runtime::ARRAY_BUILDER_LAYOUT` is the other exact pin.
-pub const ARRAY_BUILDER_LAYOUT: [u64; 6] = [0, 8, 16, 24, 32, 64];
+/// Offsets of the fields which a program uses of a native `Buffer`, `Builder` and `ArrayBuilder`: the address from which
+/// places are counted, how many are taken, and how many there are. The constants of the same names in `align_runtime`
+/// are the other exact pin.
+pub const BUFFER_LAYOUT: [u64; 3] = [0, 24, 8];
+pub const BUILDER_LAYOUT: [u64; 3] = BUFFER_LAYOUT;
+/// The same three, and the total size of a header.
+pub const ARRAY_BUILDER_LAYOUT: [u64; 4] = [BUFFER_LAYOUT[0], BUFFER_LAYOUT[1], BUFFER_LAYOUT[2], 64];
 
 use align_ast::{BinOp, UnOp};
 use align_interface::Hash128;
 use align_mir::{
     Block, CanonicalFnAbi, CanonicalTy, ColumnBatchInput, Const, ConstElem, DirectCall, Function, GeneratedId,
-    Operand, ParMapStage, ParMapStageKind, ParallelGeneratedId, ParallelKernelMode, ParallelSource,
-    ParallelStageId, Program, ProgramCall, RuntimeKey, Rvalue, Slot, StaticData, StaticDataTarget,
+    Operand, ParMapOutput,
+    Program, ProgramCall, RuntimeKey, Rvalue, Slot, StaticData, StaticDataTarget,
     Stmt, Successor, Term, ValueId,
 };
 use align_sema::{
@@ -503,6 +507,7 @@ pub fn ensure_target_initialized() -> Result<(), CodegenError> {
     use std::sync::OnceLock;
     static INIT: OnceLock<Result<(), String>> = OnceLock::new();
     INIT.get_or_init(|| {
+        keep_one_total();
         Target::initialize_native(&InitializationConfig::default()).map_err(|e| format!("native target init: {e}"))
     })
     .clone()
@@ -696,8 +701,20 @@ fn build_program_module<'c>(
     Ok((module, tm))
 }
 
-pub fn emit_object(program: &Program, out: &Path, target: &BuildTarget, profile: Profile, exports: &[String], rt_lto: Option<&[u8]>) -> Result<(), CodegenError> {
+/// The context of a module that becomes an object or bitcode. Nobody reads the names of its
+/// instructions, blocks and arguments, so LLVM keeps none of them; functions, globals and types
+/// keep theirs. This depends on nothing: ThinLTO hashes the bitcode, names included, into the
+/// symbols it promotes, so a switch would have to be part of every cache key. A module that fails
+/// verification numbers its values; `emit-llvm` builds the same module with names.
+fn object_context() -> Context {
     let ctx = Context::create();
+    // SAFETY: the context is live and holds no value yet.
+    unsafe { llvm_sys::core::LLVMContextSetDiscardValueNames(ctx.raw(), 1) };
+    ctx
+}
+
+pub fn emit_object(program: &Program, out: &Path, target: &BuildTarget, profile: Profile, exports: &[String], rt_lto: Option<&[u8]>) -> Result<(), CodegenError> {
+    let ctx = object_context();
     let (module, tm) = build_program_module(
         &ctx,
         program,
@@ -786,7 +803,7 @@ pub fn emit_test_object(
         }
     }
 
-    let ctx = Context::create();
+    let ctx = object_context();
     let (module, tm) = build_program_module(
         &ctx,
         program,
@@ -820,7 +837,7 @@ pub fn emit_test_harness_object(
         }
     }
 
-    let ctx = Context::create();
+    let ctx = object_context();
     let module = ctx.create_module("align.test.harness");
     let (tm, tuning) = target_machine_and_tuning(target, profile.codegen_opt_level())?;
     let target_data = tm.get_target_data();
@@ -1171,7 +1188,7 @@ pub fn emit_object_pgo(
     rt_lto: Option<&[u8]>,
     action: pgo::PgoAction<'_>,
 ) -> Result<pgo::PgoRunReport, CodegenError> {
-    let ctx = Context::create();
+    let ctx = object_context();
     let (module, tm) = build_program_module(
         &ctx,
         program,
@@ -1211,7 +1228,7 @@ pub fn emit_prelink_bc(
     rt_lto: Option<&[u8]>,
     stable_id: &str,
 ) -> Result<(), CodegenError> {
-    let ctx = Context::create();
+    let ctx = object_context();
     // `_tm` is unused past construction (the ThinLTO prelink shim takes no TargetMachine) but is kept
     // named so it outlives the shim call alongside `ctx`/`module`.
     let (module, _tm) = build_program_module(
@@ -1450,7 +1467,7 @@ pub fn emit_function_prelink_bc(
             "function ThinLTO view has a disagreeing peer ABI".to_owned(),
         ));
     }
-    let ctx = Context::create();
+    let ctx = object_context();
     let (module, _tm) = build_program_module(
         &ctx,
         &program,
@@ -1495,7 +1512,7 @@ pub fn emit_support_prelink_bc(
     }
     validate_support_partition(thunks)?;
 
-    let ctx = Context::create();
+    let ctx = object_context();
     let module = ctx.create_module("align-support");
     let tm = create_target_machine(target, profile.codegen_opt_level())?;
     let target_data = tm.get_target_data();
@@ -1916,32 +1933,33 @@ impl Drop for DiagnosticHandlerGuard {
 
 /// Enable LLVM's optimization-remark emission once per process. `-pass-remarks*` are `cl::opt`
 /// globals that `OptimizationRemarkEmitter` reads; setting them makes the passes emit remarks
-/// through the context diagnostic handler. Behind a `Once` because command-line options can only be
-/// parsed once and the state is process-global.
+/// through the context diagnostic handler. The state is process-global.
 fn ensure_remark_cl_opts() {
-    use std::sync::Once;
-    static ONCE: Once = Once::new();
+    static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        // These outlive the synchronous `LLVMParseCommandLineOptions` call, which copies the option
-        // values into the `cl::opt` globals; freeing them afterward is fine.
-        let prog = std::ffi::CString::new("alignc").unwrap();
-        let opts = [
-            std::ffi::CString::new("-pass-remarks=.*").unwrap(),
-            std::ffi::CString::new("-pass-remarks-missed=.*").unwrap(),
-            std::ffi::CString::new("-pass-remarks-analysis=.*").unwrap(),
-        ];
-        let mut argv: Vec<*const std::ffi::c_char> = vec![prog.as_ptr()];
-        argv.extend(opts.iter().map(|o| o.as_ptr()));
-        let overview = std::ffi::CString::new("").unwrap();
-        // SAFETY: `argv` holds `argc` valid, NUL-terminated C strings that live across the call.
-        unsafe {
-            llvm_sys::support::LLVMParseCommandLineOptions(
-                argv.len() as std::ffi::c_int,
-                argv.as_ptr(),
-                overview.as_ptr(),
-            );
-        }
+        give_llvm_options(&[c"alignc", c"-pass-remarks=.*", c"-pass-remarks-missed=.*", c"-pass-remarks-analysis=.*"]);
     });
+}
+
+/// Keep LLVM from splitting the total of a loop which it unrolls. For processors of Apple it does so, and up to
+/// LLVM 22 it takes the totals of a loop which subtracts from each other at the end, where their sum is wanted
+/// ([#201065](https://github.com/llvm/llvm-project/issues/201065), corrected in LLVM 23). The vectorizer, which
+/// has its own code for this, is not affected. `.cargo/config.toml` has the same option for the runtime.
+///
+/// [`ensure_target_initialized`] does it, so it holds for every pipeline which has a target machine, also for those of
+/// ThinLTO and of profiles.
+fn keep_one_total() {
+    give_llvm_options(&[c"alignc", c"-unroll-add-parallel-reductions=false"]);
+}
+
+/// The first is the name of the program.
+fn give_llvm_options(options: &[&std::ffi::CStr]) {
+    let argv: Vec<*const std::ffi::c_char> = options.iter().map(|option| option.as_ptr()).collect();
+    // SAFETY: `argv` holds `argc` valid, NUL-terminated C strings that live across the call, which copies the
+    // values into the `cl::opt` globals.
+    unsafe {
+        llvm_sys::support::LLVMParseCommandLineOptions(argv.len() as std::ffi::c_int, argv.as_ptr(), c"".as_ptr());
+    }
 }
 
 /// Context diagnostic handler: collect each remark's flat `"<file>:<line>:<col>: <message>"`
@@ -2017,7 +2035,6 @@ struct ProgramDeclaration {
 struct CallablePreflight {
     declarations: HashMap<ProgramCall, ProgramDeclaration>,
     generated_names: HashMap<GeneratedId, String>,
-    chunk_sums: HashSet<GeneratedId>,
 }
 
 fn sqlite_callback_bytes_global<'c>(
@@ -3491,6 +3508,20 @@ pub enum PartitionCodegenView<'a> {
     },
 }
 
+/// All that a declaration states because of the body behind it. A partition only declares its peers,
+/// so its fingerprint needs these facts of them.
+#[derive(Debug)]
+struct BodyFacts {
+    cold: bool,
+    shared_borrows_are_stable: bool,
+}
+
+impl BodyFacts {
+    fn of(function: &Function) -> BodyFacts {
+        BodyFacts { cold: function.cold, shared_borrows_are_stable: shared_borrows_are_stable(function) }
+    }
+}
+
 impl std::fmt::Debug for PartitionCodegenView<'_> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -3498,14 +3529,15 @@ impl std::fmt::Debug for PartitionCodegenView<'_> {
                 selected,
                 definition,
                 peers,
+                peer_functions,
                 counted_loops,
                 shared,
-                ..
             } => formatter
                 .debug_struct("Function")
                 .field("selected", selected)
                 .field("definition", definition)
                 .field("peers", peers)
+                .field("peer_facts", &peer_functions.iter().map(|peer| BodyFacts::of(peer)).collect::<Vec<_>>())
                 .field("counted_loops", counted_loops)
                 .field("shared_fingerprint", &shared.fingerprint)
                 .finish(),
@@ -4214,20 +4246,16 @@ fn lower_prepared_module<'c>(
                     .ok_or_else(|| CodegenError::from(callable_target_error(&function.name)))
             })
             .collect::<Result<Vec<_>, CodegenError>>()?;
-        let params = function
-            .params
+        let params: Vec<BasicMetadataTypeEnum> = semantic_params
             .iter()
             .zip(&function.param_modes)
-            .map(|(slot, mode)| {
-                let ty = function
-                    .slots
-                    .get(*slot as usize)
-                    .copied()
-                    .ok_or_else(|| callable_target_error(&function.name))?;
-                Ok(abi_param_type(
+            .map(|(&ty, &mode)| {
+                // C passes a view as one structure, and has rules of its own where that does not fit
+                // into the registers which are left. Two scalars would break it in half there.
+                abi_param_type(
                     ctx,
                     map(ty),
-                    *mode,
+                    mode,
                     align_sema::needs_drop_flag(
                         ty,
                         &program.structs,
@@ -4235,9 +4263,9 @@ fn lower_prepared_module<'c>(
                         &program.enums,
                         &program.tagged_types,
                     ),
-                ))
+                )
             })
-            .collect::<Result<Vec<_>, CodegenError>>()?;
+            .collect();
         let wrapper_ty = if function.ret == Ty::Unit {
             ctx.void_type().fn_type(&params, false)
         } else {
@@ -4247,23 +4275,25 @@ fn lower_prepared_module<'c>(
         mark_nounwind(ctx, wrapper);
         mark_dynamic_cleanup(ctx, wrapper, function.return_cleanup);
         mark_program_transport(ctx, wrapper);
-        mark_borrow_param_contracts(ctx, wrapper, &function.param_modes, &function.return_borrow);
+        let ordinals: Vec<u32> = (0..=wrapper.count_params()).collect();
+        mark_borrow_param_contracts_at(
+            ctx,
+            wrapper,
+            &ordinals,
+            &function.param_modes,
+            &function.return_borrow,
+        );
         let entry = ctx.append_basic_block(wrapper, "entry");
         let builder = ctx.create_builder();
         builder.position_at_end(entry);
-        let mut forwarded = Vec::with_capacity(function.params.len());
-        for (index, parameter) in wrapper.get_params().iter().enumerate() {
-            if program.drop_state_effects.get(&function.name).and_then(|effects| effects.get(index)) == Some(&hir::DropStateEffect::Invariant)
-                && function.param_modes.get(index) == Some(&align_ast::ParamMode::BorrowMut)
-            {
-                let pointer = builder
-                    .build_extract_value(parameter.into_struct_value(), 0, "export.borrow.ptr")
-                    .map_err(|error| CodegenError::Lowering(error.to_string()))?;
-                forwarded.push(pointer.into());
-            } else {
-                forwarded.push((*parameter).into());
-            }
-        }
+        let forwarded = forward_parameters(
+            &builder,
+            wrapper,
+            &ordinals,
+            &semantic_params,
+            &function.param_modes,
+            program.drop_state_effects.get(&function.name).map_or(&[], Vec::as_slice),
+        )?;
         let call = builder.build_call(core, &forwarded, "export.call")
             .map_err(|error| CodegenError::Lowering(error.to_string()))?;
         add_scalar_call_facts(
@@ -4303,23 +4333,6 @@ fn lower_prepared_module<'c>(
             program,
         )?;
         program_funcs.insert(imp.name.clone(), fv);
-    }
-    // Keep the semantic signatures alongside the LLVM declarations. The latter intentionally
-    // erase integer signedness, while a fused range kernel must reject a malformed MIR call whose
-    // physical `i64` happens to be compatible with the wrong declared `Ty`.
-    let mut fn_sigs: HashMap<ProgramCall, ParMapFunctionSignature> = program
-        .fns
-        .iter()
-        .map(|f| {
-            let params = f.params.iter().map(|slot| f.slots[*slot as usize]).collect();
-            (f.name.clone(), ParMapFunctionSignature { params, ret: f.ret })
-        })
-        .collect();
-    for imp in &program.imported_fns {
-        fn_sigs.entry(imp.name.clone()).or_insert_with(|| ParMapFunctionSignature {
-            params: imp.params.clone(),
-            ret: imp.ret,
-        });
     }
     // Declare foreign (`extern "C"`) functions under their C symbol, so a `Rvalue::Call` keyed by
     // that name resolves. FFI-safe params/returns are scalars/`raw`/views/`layout(C)` structs.
@@ -4433,9 +4446,10 @@ fn lower_prepared_module<'c>(
             .get(name)
             .ok_or_else(|| CodegenError::Lowering(format!("unknown function {name}")))?;
         let mut params: Vec<BasicMetadataTypeEnum> = vec![ptr.into()];
-        params.extend(declaration.signature.params.iter().zip(&declaration.signature.modes).map(|(&ty, &mode)| {
-            abi_param_type(
+        params.extend(declaration.signature.params.iter().zip(&declaration.signature.modes).flat_map(|(&ty, &mode)| {
+            abi_param_types(
                 ctx,
+                ty,
                 abi_map_ty(ctx, ty, &struct_types, &enum_types, tagged_types, &tuple_types),
                 mode,
                 align_sema::needs_drop_flag(ty, &program.structs, &program.tuples, &program.enums, &program.tagged_types),
@@ -4462,31 +4476,30 @@ fn lower_prepared_module<'c>(
         mark_borrow_param_contracts_at(
             ctx,
             thunk,
+            &physical_params(&declaration.signature.params, &declaration.signature.modes, 1),
             &declaration.signature.modes,
             &declaration.signature.borrow,
+        );
+        mark_length_params(
+            ctx,
+            thunk,
+            &declaration.signature.params,
+            &declaration.signature.modes,
+            program,
             1,
         );
         mark_private_helper(thunk);
         let bb = ctx.append_basic_block(thunk, "entry");
         let tb = ctx.create_builder();
         tb.position_at_end(bb);
-        let mut fwd = Vec::with_capacity(declaration.signature.params.len());
-        for (index, parameter) in thunk.get_params().iter().skip(1).enumerate() {
-            let effect = declaration.signature.drop_state_effects
-                .get(index)
-                .copied()
-                .unwrap_or(hir::DropStateEffect::MayChange);
-            if effect == hir::DropStateEffect::Invariant
-                && declaration.signature.modes.get(index) == Some(&align_ast::ParamMode::BorrowMut)
-            {
-                let pointer = tb
-                    .build_extract_value(parameter.into_struct_value(), 0, "adapter.borrow.ptr")
-                    .map_err(|error| CodegenError::Lowering(error.to_string()))?;
-                fwd.push(pointer.into());
-            } else {
-                fwd.push((*parameter).into());
-            }
-        }
+        let fwd = forward_parameters(
+            &tb,
+            thunk,
+            &physical_params(&declaration.signature.params, &declaration.signature.modes, 1),
+            &declaration.signature.params,
+            &declaration.signature.modes,
+            &declaration.signature.drop_state_effects,
+        )?;
         let cs = tb.build_call(orig, &fwd, "r").map_err(|e| CodegenError::Lowering(e.to_string()))?;
         add_scalar_call_facts(
             ctx,
@@ -4505,17 +4518,23 @@ fn lower_prepared_module<'c>(
         generated_funcs.insert(id, thunk);
     }
 
-    // Pass 1c: an environment thunk per lifted function used as a closure or direct task. The env-ABI
+    // Pass 1c: an environment thunk per lifted function used as a closure or direct task, and per kernel of a `par_map`,
+    // which the runtime calls with this ABI. The env-ABI
     // helper loads the captured values out of `env` and forwards them
     // as the lifted function's trailing capture parameters: `lifted(explicit…, env.0, env.1, …)`.
     let mut closure_thunks: std::collections::BTreeMap<ProgramCall, Vec<Ty>> =
         std::collections::BTreeMap::new();
+    let mut kernels = HashSet::default();
     for f in program.fns.iter().filter(|function| scope.defines(function)) {
         for b in &f.blocks {
             for s in &b.stmts {
                 if let Stmt::Let(_, Rvalue::Closure { lifted, capture_tys, .. }
-                    | Rvalue::SpawnTask { lifted, capture_tys, .. }) = s {
+                    | Rvalue::SpawnTask { lifted, capture_tys, .. }
+                    | Rvalue::ParMap { kernel: lifted, capture_tys, .. }) = s {
                     closure_thunks.entry(lifted.clone()).or_insert_with(|| capture_tys.clone());
+                }
+                if let Stmt::Let(_, Rvalue::ParMap { kernel, .. }) = s {
+                    kernels.insert(kernel);
                 }
             }
         }
@@ -4525,54 +4544,8 @@ fn lower_prepared_module<'c>(
             .declarations
             .get(lifted)
             .ok_or_else(|| callable_target_error(lifted))?;
-        let explicit = declaration
-            .signature
-            .params
-            .len()
-            .checked_sub(capture_tys.len())
-            .ok_or_else(|| callable_target_error(lifted))?;
-        let explicit_params = declaration
-            .signature
-            .params
-            .get(..explicit)
-            .ok_or_else(|| callable_target_error(lifted))?;
-        let explicit_modes = declaration
-            .signature
-            .modes
-            .get(..explicit)
-            .ok_or_else(|| callable_target_error(lifted))?;
-        let explicit_u32 =
-            u32::try_from(explicit).map_err(|_| callable_target_error(lifted))?;
-        let capture_count = u32::try_from(capture_tys.len())
-            .map_err(|_| callable_target_error(lifted))?;
-        let explicit_signature = ProgramSignature {
-            params: explicit_params.to_vec(),
-            modes: explicit_modes.to_vec(),
-            ret: declaration.signature.ret,
-            borrow: xml_closure_borrow_summary(
-                &declaration.signature.borrow,
-                explicit_u32,
-                capture_count,
-            )
-            .ok_or_else(|| callable_target_error(lifted))?,
-            region: xml_closure_region_summary(
-                &declaration.signature.region,
-                explicit_u32,
-                capture_count,
-            )
-            .ok_or_else(|| callable_target_error(lifted))?,
-            cleanup: declaration.signature.cleanup,
-            drop_state_effects: conservative_drop_state_effects(explicit_params, explicit_modes, program),
-        };
-        let id = GeneratedId::Closure {
-            lifted: lifted.clone(),
-            explicit_signature: canonical_signature(&explicit_signature, program)?,
-            drop_state_effects: drop_state_effect_tags(&declaration.signature.drop_state_effects),
-            captures: capture_tys
-                .iter()
-                .map(|ty| canonical_ty(*ty, program))
-                .collect::<Result<Vec<_>, _>>()?,
-        };
+        let (explicit_signature, id) = environment_identity(program, declaration, lifted, capture_tys)?;
+        let (explicit_params, explicit_modes) = (&explicit_signature.params, &explicit_signature.modes);
         let emitted_name = callable_preflight
             .generated_names
             .get(&id)
@@ -4581,18 +4554,25 @@ fn lower_prepared_module<'c>(
             .get(lifted)
             .ok_or_else(|| CodegenError::Lowering(format!("unknown lifted function {lifted}")))?;
         let orig_ty = orig.get_type();
-        let all_params = orig_ty.get_param_types();
-        let _n_explicit = all_params.len().checked_sub(capture_tys.len()).ok_or_else(|| {
-            CodegenError::Lowering(format!(
-                "lifted function {lifted} has {} parameters, fewer than its {} captures",
-                all_params.len(),
-                capture_tys.len()
-            ))
-        })?;
+        // The captures are the last parameters of the lifted function.
+        let lifted_captures = declaration
+            .signature
+            .modes
+            .len()
+            .checked_sub(capture_tys.len())
+            .and_then(|explicit| declaration.signature.modes.get(explicit..))
+            .ok_or_else(|| {
+                CodegenError::Lowering(format!(
+                    "lifted function {lifted} has {} parameters, fewer than its {} captures",
+                    declaration.signature.modes.len(),
+                    capture_tys.len()
+                ))
+            })?;
         let mut tparams: Vec<BasicMetadataTypeEnum> = vec![ptr.into()];
-        tparams.extend(explicit_params.iter().zip(explicit_modes).map(|(&ty, &mode)| {
-            abi_param_type(
+        tparams.extend(explicit_params.iter().zip(explicit_modes).flat_map(|(&ty, &mode)| {
+            abi_param_types(
                 ctx,
+                ty,
                 abi_map_ty(ctx, ty, &struct_types, &enum_types, tagged_types, &tuple_types),
                 mode,
                 align_sema::needs_drop_flag(ty, &program.structs, &program.tuples, &program.enums, &program.tagged_types),
@@ -4615,8 +4595,27 @@ fn lower_prepared_module<'c>(
             explicit_signature.cleanup,
             1,
         )?;
-        mark_borrow_param_contracts_at(ctx, thunk, explicit_modes, &explicit_signature.borrow, 1);
+        mark_borrow_param_contracts_at(
+            ctx,
+            thunk,
+            &physical_params(explicit_params, explicit_modes, 1),
+            explicit_modes,
+            &explicit_signature.borrow,
+        );
+        mark_length_params(ctx, thunk, explicit_params, explicit_modes, program, 1);
         mark_private_helper(thunk);
+        if kernels.contains(lifted) {
+            // The runtime waits for all threads and keeps none of the addresses. Nobody writes the environment, and each
+            // range has a part of the output for itself. The input is not `noalias`: a capture may be a view of it.
+            use inkwell::attributes::AttributeLoc::Param;
+            add_enum_attr(ctx, thunk, Param(0), "readonly");
+            add_valued_enum_attr(ctx, thunk, Param(0), "captures", CAPTURES_NONE);
+            for (function, output) in [(thunk, Param(1)), (orig, Param(0))] {
+                add_enum_attr(ctx, function, output, "noalias");
+                add_enum_attr(ctx, function, output, "writeonly");
+                add_valued_enum_attr(ctx, function, output, "captures", CAPTURES_NONE);
+            }
+        }
         let bb = ctx.append_basic_block(thunk, "entry");
         let tb = ctx.create_builder();
         tb.position_at_end(bb);
@@ -4627,24 +4626,15 @@ fn lower_prepared_module<'c>(
             .collect();
         let env_struct = ctx.struct_type(&env_fields, false);
         // The explicit parameters are forwarded as-is; the captures are loaded from the env.
-        let mut call_args = Vec::with_capacity(all_params.len());
-        for (index, parameter) in thunk.get_params().iter().skip(1).enumerate() {
-            let effect = declaration.signature.drop_state_effects
-                .get(index)
-                .copied()
-                .unwrap_or(hir::DropStateEffect::MayChange);
-            if effect == hir::DropStateEffect::Invariant
-                && explicit_modes.get(index) == Some(&align_ast::ParamMode::BorrowMut)
-            {
-                let pointer = tb
-                    .build_extract_value(parameter.into_struct_value(), 0, "closure.adapter.borrow.ptr")
-                    .map_err(|error| CodegenError::Lowering(error.to_string()))?;
-                call_args.push(pointer.into());
-            } else {
-                call_args.push((*parameter).into());
-            }
-        }
-        for (i, cty) in capture_tys.iter().enumerate() {
+        let mut call_args = forward_parameters(
+            &tb,
+            thunk,
+            &physical_params(explicit_params, explicit_modes, 1),
+            explicit_params,
+            explicit_modes,
+            &declaration.signature.drop_state_effects,
+        )?;
+        for (i, (cty, mode)) in capture_tys.iter().zip(lifted_captures).enumerate() {
             let fld = tb
                 .build_struct_gep(env_struct, env, i as u32, "capg")
                 .map_err(|e| CodegenError::Lowering(e.to_string()))?;
@@ -4655,7 +4645,7 @@ fn lower_prepared_module<'c>(
                     "capv",
                 )
                 .map_err(|e| CodegenError::Lowering(e.to_string()))?;
-            call_args.push(v.into());
+            push_argument(&tb, &mut call_args, *cty, *mode, v)?;
         }
         let cs = tb.build_call(orig, &call_args, "r").map_err(|e| CodegenError::Lowering(e.to_string()))?;
         add_scalar_call_facts(
@@ -4966,7 +4956,6 @@ fn lower_prepared_module<'c>(
             program,
             runtime_funcs: &runtime_funcs,
             drop_helpers: &drop_helpers,
-            fn_sigs: &fn_sigs,
             extern_abi: &extern_abi,
             structs: &program.structs,
             struct_types: &struct_types,
@@ -4988,10 +4977,12 @@ fn lower_prepared_module<'c>(
             integer_options: HashMap::default(),
             has_index_checks: None,
             byte_storage_plan: align_mir::byte_storage::plan(f, &byte_calls),
+            cursor_plan: align_mir::cursor::plan(f),
+            cursors: Vec::new(),
             byte_storage: HashMap::default(),
             stack_header_slots: stack_headers.slots,
             stack_header_storage: stack_headers.storage,
-            str_equal_inline: if rt_lto_skip_guarded { STR_EQUAL_INLINE } else { 0 },
+            texts_in_place: rt_lto_skip_guarded,
             stack_header_new_values: stack_headers.new_values,
             stack_header_load_values: stack_headers.load_values,
             stack_headers: HashMap::default(),
@@ -5008,8 +4999,8 @@ fn lower_prepared_module<'c>(
             view_facts: view_facts.enabled,
             view_parts: HashMap::default(),
             view_headers: HashMap::default(),
+            params: Vec::new(),
             view_tbaa: view_facts.enabled.then(|| view_tbaa_tags(ctx)),
-            view_len_range: nonnegative_i64_range(ctx),
             dibuilder: debug_ctx.as_ref().map(|dc| &dc.dib),
             subprogram,
             fn_line,
@@ -5047,7 +5038,7 @@ fn lower_prepared_module<'c>(
                 .copied()
                 .ok_or_else(|| callable_target_error(&f.name))?,
             f.ret,
-            !f.params.is_empty(),
+            f.params.first().and_then(|slot| f.slots.get(*slot as usize)).copied(),
             MainWrapperTypes {
                 extern_fn_types: &extern_fn_types,
                 struct_types: &struct_types,
@@ -5351,37 +5342,6 @@ fn drop_state_effect_tags(effects: &[hir::DropStateEffect]) -> Vec<u8> {
         .collect()
 }
 
-fn validate_parallel_callable(
-    declarations: &HashMap<ProgramCall, ProgramDeclaration>,
-    name: &ProgramCall,
-    params: &[Ty],
-    ret: Ty,
-) -> Result<(), CodegenError> {
-    let declaration = declarations
-        .get(name)
-        .ok_or_else(|| callable_target_error(name))?;
-    if declaration.classes.contains(&ProgramDeclarationClass::Extern)
-        || declaration.signature.params != params
-        || declaration.signature.modes.len() != params.len()
-        || declaration.signature.modes.iter().any(|mode| *mode != align_ast::ParamMode::ByValue)
-        || declaration.signature.ret != ret
-    {
-        return Err(callable_target_error(name).into());
-    }
-    Ok(())
-}
-
-fn parallel_kernel_ty_is_valid(ty: Ty, program: &Program) -> bool {
-    matches!(ty, Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Str)
-        || matches!(ty, Ty::Struct(id)
-            if program.structs.get(id as usize).is_some()
-                && !struct_is_move(id, &program.structs, &program.tuples, &program.enums, &program.tagged_types))
-}
-
-fn parallel_input_ty_is_valid(ty: Ty, program: &Program) -> bool {
-    matches!(ty, Ty::Slice(_)) || parallel_kernel_ty_is_valid(ty, program)
-}
-
 fn parallel_capture_ty_is_valid(ty: Ty, program: &Program) -> bool {
     if align_sema::ty_capture_is_move(
         ty,
@@ -5422,315 +5382,38 @@ fn parallel_capture_ty_is_valid(ty: Ty, program: &Program) -> bool {
     )
 }
 
-/// Return the physical source type used for generated identity and the logical element delivered
-/// to the terminal. A virtual chunks source is well formed only when its base/width/element record
-/// is internally exact; callers separately reject stages on that variant.
-fn preflight_parallel_source(
-    function: &Function,
-    source: &ParallelSource,
-) -> Option<(Ty, Ty)> {
-    match source {
-        ParallelSource::Materialized(source) => {
-            let physical = preflight_operand_ty(function, source)?;
-            let logical = match physical {
-                Ty::Slice(scalar) | Ty::DynArray(scalar) => align_sema::scalar_to_ty(scalar),
-                Ty::DynSliceArray(primitive) => {
-                    Ty::Slice(align_sema::prim_to_scalar(primitive))
-                }
-                Ty::DynStructArray(id, Layout::Aos) => Ty::Struct(id),
-                _ => return None,
-            };
-            Some((physical, logical))
-        }
-        ParallelSource::VirtualChunks { base, width, elem } => {
-            let scalar = ty_to_scalar(*elem)
-                .filter(|scalar| align_sema::scalar_to_prim(*scalar).is_some())?;
-            let physical = Ty::Slice(scalar);
-            if preflight_operand_ty(function, base) != Some(physical)
-                || preflight_operand_ty(function, width) != Some(Ty::Int(IntTy {
-                    bits: 64,
-                    signed: true,
-                }))
-            {
-                return None;
-            }
-            Some((physical, Ty::Slice(scalar)))
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn validate_parallel_request(
+/// Whether a `par_map` fits its kernel, `fn(out, start, end, captures…) -> i64`. The first capture is the source.
+fn par_map_is_valid(
     program: &Program,
-    declarations: &HashMap<ProgramCall, ProgramDeclaration>,
+    declaration: &ProgramDeclaration,
     function: &Function,
-    result: Ty,
-    src: &ParallelSource,
-    terminal: &ProgramCall,
-    stages: &[ParMapStage],
-    terminal_captures: &[Operand],
-    terminal_capture_tys: &[Ty],
-    elem_in: Ty,
-    elem_out: Ty,
-    work_weight: u8,
-    reduce: bool,
-) -> Result<(), CodegenError> {
-    if !matches!(work_weight, 1 | 2 | 4)
-        || !parallel_input_ty_is_valid(elem_in, program)
-        || !parallel_kernel_ty_is_valid(elem_out, program)
-        || terminal_captures.len() != terminal_capture_tys.len()
-        || terminal_captures
-            .iter()
-            .zip(terminal_capture_tys)
-            .any(|(operand, ty)| {
-                preflight_operand_ty(function, operand) != Some(*ty)
-                    || !parallel_capture_ty_is_valid(*ty, program)
-            })
-    {
-        return Err(callable_metadata_error().into());
-    }
-    let Some((_physical_source, source_elem)) = preflight_parallel_source(function, src) else {
-        return Err(callable_metadata_error().into());
+    result: ValueId,
+    request: &Rvalue,
+) -> bool {
+    let Rvalue::ParMap { captures, capture_tys, count, output, work_weight, .. } = request else { return false };
+    let count_ty = Ty::Int(IntTy { bits: 64, signed: true });
+    let number = |ty| ty_to_scalar(ty).filter(|scalar| matches!(scalar, Scalar::Int(_) | Scalar::Float(_) | Scalar::Bool | Scalar::Char));
+    let (out, expected) = match output {
+        ParMapOutput::Sum => (Ty::Raw, count_ty),
+        ParMapOutput::All(elem) | ParMapOutput::Kept(elem) => {
+            let Some(elem) = number(*elem) else { return false };
+            (Ty::Box(elem), Ty::DynArray(elem))
+        }
     };
-    if source_elem != elem_in
-        || matches!(src, ParallelSource::VirtualChunks { .. }) && !stages.is_empty()
-    {
-        return Err(callable_metadata_error().into());
-    }
-
-    if reduce {
-        if !matches!(elem_out, Ty::Int(_)) || result != elem_out {
-            return Err(callable_metadata_error().into());
-        }
-    } else {
-        let Some(output) = ty_to_scalar(elem_out)
-            .filter(|scalar| matches!(scalar, Scalar::Int(_) | Scalar::Float(_) | Scalar::Bool | Scalar::Char))
-        else {
-            return Err(callable_metadata_error().into());
-        };
-        if result != Ty::DynArray(output) {
-            return Err(callable_metadata_error().into());
-        }
-    }
-
-    let mut stage_input = elem_in;
-    for stage in stages {
-        if stage.elem_in != stage_input
-            || (reduce
-                && (!matches!(stage.kind, ParMapStageKind::Map | ParMapStageKind::Filter)
-                    || !matches!(stage.elem_in, Ty::Int(_))
-                    || !matches!(stage.elem_out, Ty::Int(_))))
-            || stage.captures.len() != stage.capture_tys.len()
-            || stage
-                .captures
-                .iter()
-                .zip(&stage.capture_tys)
-                .any(|(operand, ty)| {
-                    preflight_operand_ty(function, operand) != Some(*ty)
-                        || !parallel_capture_ty_is_valid(*ty, program)
-                })
-        {
-            return Err(callable_metadata_error().into());
-        }
-        match stage.kind {
-            ParMapStageKind::Map | ParMapStageKind::Filter => {
-                let Some(target) = stage.func.as_ref() else {
-                    return Err(callable_metadata_error().into());
-                };
-                if !parallel_input_ty_is_valid(stage.elem_in, program)
-                    || (stage.kind == ParMapStageKind::Map
-                        && !parallel_kernel_ty_is_valid(stage.elem_out, program))
-                    || (stage.kind == ParMapStageKind::Filter && stage.elem_out != stage.elem_in)
-                {
-                    return Err(callable_metadata_error().into());
-                }
-                let mut params = Vec::with_capacity(stage.capture_tys.len() + 1);
-                params.push(stage.elem_in);
-                params.extend(stage.capture_tys.iter().copied());
-                let ret = if stage.kind == ParMapStageKind::Map {
-                    stage.elem_out
-                } else {
-                    Ty::Bool
-                };
-                validate_parallel_callable(declarations, target, &params, ret)?;
-            }
-            ParMapStageKind::FilterStrContains => {
-                if stage.func.is_some()
-                    || stage.elem_in != Ty::Str
-                    || stage.elem_out != Ty::Str
-                    || stage.capture_tys.as_slice() != [Ty::Str]
-                {
-                    return Err(callable_metadata_error().into());
-                }
-            }
-            ParMapStageKind::Project { field } | ParMapStageKind::FilterField { field } => {
-                if stage.func.is_some() || !stage.captures.is_empty() {
-                    return Err(callable_metadata_error().into());
-                }
-                let Ty::Struct(id) = stage.elem_in else {
-                    return Err(callable_metadata_error().into());
-                };
-                let Some(field_ty) = program
-                    .structs
-                    .get(id as usize)
-                    .and_then(|definition| definition.fields.get(field as usize))
-                    .map(|field| field.ty)
-                else {
-                    return Err(callable_metadata_error().into());
-                };
-                let valid = match stage.kind {
-                    ParMapStageKind::Project { .. } => field_ty == stage.elem_out,
-                    ParMapStageKind::FilterField { .. } => {
-                        field_ty == Ty::Bool && stage.elem_out == stage.elem_in
-                    }
-                    _ => unreachable!(),
-                };
-                if !valid {
-                    return Err(callable_metadata_error().into());
-                }
-            }
-        }
-        stage_input = match stage.kind {
-            ParMapStageKind::Map | ParMapStageKind::Project { .. } => stage.elem_out,
-            ParMapStageKind::Filter
-            | ParMapStageKind::FilterStrContains
-            | ParMapStageKind::FilterField { .. } => stage.elem_in,
-        };
-    }
-
-    let mut terminal_params = Vec::with_capacity(terminal_capture_tys.len() + 1);
-    terminal_params.push(stage_input);
-    terminal_params.extend(terminal_capture_tys.iter().copied());
-    validate_parallel_callable(declarations, terminal, &terminal_params, elem_out)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn parallel_generated_ids(
-    program: &Program,
-    declarations: &HashMap<ProgramCall, ProgramDeclaration>,
-    function: &Function,
-    src: &ParallelSource,
-    terminal: &ProgramCall,
-    stages: &[ParMapStage],
-    terminal_capture_tys: &[Ty],
-    elem_in: Ty,
-    elem_out: Ty,
-    work_weight: u8,
-    reduce: bool,
-) -> Result<Vec<GeneratedId>, CodegenError> {
-    let Some(terminal_declaration) = declarations.get(terminal) else {
-        return Err(callable_target_error(terminal).into());
-    };
-    if terminal_declaration
-        .classes
-        .contains(&ProgramDeclarationClass::Extern)
-    {
-        return Err(callable_target_error(terminal).into());
-    }
-    let (source, _) = preflight_parallel_source(function, src)
-        .ok_or_else(|| callable_target_error(terminal))?;
-    let mut stage_ids = Vec::with_capacity(stages.len());
-    for stage in stages {
-        let input = canonical_ty(stage.elem_in, program)?;
-        let output = canonical_ty(stage.elem_out, program)?;
-        let captures = stage
-            .capture_tys
-            .iter()
-            .map(|ty| canonical_ty(*ty, program))
-            .collect::<Result<Vec<_>, _>>()?;
-        stage_ids.push(match stage.kind {
-            ParMapStageKind::Map | ParMapStageKind::Filter => {
-                let target = stage
-                    .func
-                    .as_ref()
-                    .ok_or_else(|| callable_target_error(terminal))?;
-                let declaration = declarations
-                    .get(target)
-                    .ok_or_else(|| callable_target_error(target))?;
-                if declaration
-                    .classes
-                    .contains(&ProgramDeclarationClass::Extern)
-                {
-                    return Err(callable_target_error(target).into());
-                }
-                let abi = canonical_signature(&declaration.signature, program)?;
-                if stage.kind == ParMapStageKind::Map {
-                    ParallelStageId::Map {
-                        target: target.clone(),
-                        abi,
-                        input,
-                        output,
-                        captures,
-                    }
-                } else {
-                    ParallelStageId::Filter {
-                        target: target.clone(),
-                        abi,
-                        input,
-                        output,
-                        captures,
-                    }
-                }
-            }
-            ParMapStageKind::FilterStrContains => ParallelStageId::FilterStrContains {
-                input,
-                output,
-                needle: captures
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| callable_target_error(terminal))?,
-            },
-            ParMapStageKind::Project { field } => ParallelStageId::Project {
-                input,
-                output,
-                field,
-            },
-            ParMapStageKind::FilterField { field } => ParallelStageId::FilterField {
-                input,
-                output,
-                field,
-            },
-        });
-    }
-    let terminal_input = stages.last().map_or(elem_in, |stage| stage.elem_out);
-    let terminal_captures = terminal_capture_tys
-        .iter()
-        .map(|ty| canonical_ty(*ty, program))
-        .collect::<Result<Vec<_>, _>>()?;
-    let base = ParallelGeneratedId {
-        mode: if reduce {
-            ParallelKernelMode::Reduce
-        } else {
-            ParallelKernelMode::Materialize
-        },
-        source: canonical_ty(source, program)?,
-        terminal_input: canonical_ty(terminal_input, program)?,
-        terminal_output: canonical_ty(elem_out, program)?,
-        terminal: terminal.clone(),
-        terminal_abi: canonical_signature(&terminal_declaration.signature, program)?,
-        terminal_captures,
-        stages: stage_ids,
-        work_weight,
-    };
-    if reduce {
-        return Ok(vec![GeneratedId::Parallel(base)]);
-    }
-    let has_filter = stages.iter().any(|stage| {
-        matches!(
-            stage.kind,
-            ParMapStageKind::Filter
-                | ParMapStageKind::FilterStrContains
-                | ParMapStageKind::FilterField { .. }
-        )
-    });
-    if !has_filter {
-        return Ok(vec![GeneratedId::Parallel(base)]);
-    }
-    let mut count = base.clone();
-    count.mode = ParallelKernelMode::FilterCount;
-    let mut scatter = base;
-    scatter.mode = ParallelKernelMode::FilterScatter;
-    Ok(vec![GeneratedId::Parallel(count), GeneratedId::Parallel(scatter)])
+    let signature = &declaration.signature;
+    matches!(work_weight, 1 | 2 | 4)
+        && function.value_tys.get(result as usize) == Some(&expected)
+        && preflight_operand_ty(function, count) == Some(count_ty)
+        && captures.len() == capture_tys.len()
+        && captures.iter().zip(capture_tys).all(|(operand, ty)| preflight_operand_ty(function, operand) == Some(*ty))
+        && matches!(capture_tys.first(), Some(Ty::Slice(_) | Ty::DynSliceArray(_)))
+        && capture_tys.iter().skip(1).all(|ty| parallel_capture_ty_is_valid(*ty, program))
+        && declaration.classes.as_slice() == [ProgramDeclarationClass::Stored]
+        && signature.params.iter().eq([out, count_ty, count_ty].iter().chain(capture_tys))
+        && signature.modes.len() == signature.params.len()
+        && signature.modes.iter().all(|mode| *mode == align_ast::ParamMode::ByValue)
+        && signature.ret == count_ty
+        && signature.cleanup == hir::ReturnCleanupAbi::None
 }
 
 fn generated_stem(id: &GeneratedId) -> Result<String, CodegenError> {
@@ -5755,12 +5438,6 @@ fn generated_stem(id: &GeneratedId) -> Result<String, CodegenError> {
                 lowercase_hex(&bytes)
             )
         }
-        GeneratedId::Parallel(parallel) => {
-            let bytes = canonical_metadata(id.to_canonical_bytes())?;
-            let mode = parallel.mode as u8;
-            let bytes_hex = lowercase_hex(&bytes);
-            format!("align_gen$par${mode}${bytes_hex}")
-        }
     })
 }
 
@@ -5779,30 +5456,6 @@ fn reserve_external_identity(
         )));
     }
     reserved.insert(identity, claimant);
-    Ok(())
-}
-
-fn validate_generated_pairs(generated: &[GeneratedId]) -> Result<(), CodegenError> {
-    let set = generated.iter().cloned().collect::<HashSet<_>>();
-    for id in generated {
-        let GeneratedId::Parallel(parallel) = id else {
-            continue;
-        };
-        let partner_mode = match parallel.mode {
-            ParallelKernelMode::FilterCount => ParallelKernelMode::FilterScatter,
-            ParallelKernelMode::FilterScatter => ParallelKernelMode::FilterCount,
-            ParallelKernelMode::Materialize | ParallelKernelMode::Reduce => continue,
-        };
-        let mut partner = parallel.clone();
-        partner.mode = partner_mode;
-        if !set.contains(&GeneratedId::Parallel(partner)) {
-            let bytes = canonical_metadata(id.to_canonical_bytes())?;
-            return Err(CodegenError::Lowering(format!(
-                "generated count-scatter pair mismatch:{}",
-                lowercase_hex(&bytes)
-            )));
-        }
-    }
     Ok(())
 }
 
@@ -5946,30 +5599,36 @@ fn task_request_is_valid(
         && source_ty_matches(declaration.signature.ret, expected, program)?)
 }
 
-fn task_environment_identity(
+/// What a function has besides its captures, which are its last parameters, and the identity of the thunk which loads those.
+fn environment_identity(
     program: &Program,
     declaration: &ProgramDeclaration,
     lifted: &ProgramCall,
     capture_tys: &[Ty],
-) -> Result<GeneratedId, CodegenError> {
-    let count = u32::try_from(capture_tys.len()).map_err(|_| callable_target_error(lifted))?;
-    let signature = ProgramSignature {
-        params: Vec::new(),
-        modes: Vec::new(),
-        ret: declaration.signature.ret,
-        borrow: xml_closure_borrow_summary(&declaration.signature.borrow, 0, count)
-            .ok_or_else(|| callable_target_error(lifted))?,
-        region: xml_closure_region_summary(&declaration.signature.region, 0, count)
-            .ok_or_else(|| callable_target_error(lifted))?,
-        cleanup: declaration.signature.cleanup,
-        drop_state_effects: Vec::new(),
+) -> Result<(ProgramSignature, GeneratedId), CodegenError> {
+    let signature = &declaration.signature;
+    let error = || callable_target_error(lifted);
+    let explicit = signature.params.len().checked_sub(capture_tys.len()).ok_or_else(error)?;
+    let params = signature.params[..explicit].to_vec();
+    let modes = signature.modes.get(..explicit).ok_or_else(error)?.to_vec();
+    let explicit = u32::try_from(explicit).map_err(|_| error())?;
+    let captures = u32::try_from(capture_tys.len()).map_err(|_| error())?;
+    let explicit_signature = ProgramSignature {
+        ret: signature.ret,
+        borrow: xml_closure_borrow_summary(&signature.borrow, explicit, captures).ok_or_else(error)?,
+        region: xml_closure_region_summary(&signature.region, explicit, captures).ok_or_else(error)?,
+        cleanup: signature.cleanup,
+        drop_state_effects: conservative_drop_state_effects(&params, &modes, program),
+        params,
+        modes,
     };
-    Ok(GeneratedId::Closure {
+    let id = GeneratedId::Closure {
         lifted: lifted.clone(),
-        explicit_signature: canonical_signature(&signature, program)?,
-        drop_state_effects: drop_state_effect_tags(&declaration.signature.drop_state_effects),
+        explicit_signature: canonical_signature(&explicit_signature, program)?,
+        drop_state_effects: drop_state_effect_tags(&signature.drop_state_effects),
         captures: capture_tys.iter().map(|ty| canonical_ty(*ty, program)).collect::<Result<Vec<_>, _>>()?,
-    })
+    };
+    Ok((explicit_signature, id))
 }
 
 fn callable_preflight(
@@ -5979,8 +5638,6 @@ fn callable_preflight(
     scope: ModuleScope<'_>,
 ) -> Result<CallablePreflight, CodegenError> {
     let mut generated = Vec::new();
-    let sum_bodies = std::cell::OnceCell::new();
-    let mut chunk_sums = HashSet::default();
     for function in program.fns.iter().filter(|function| scope.defines(function)) {
         for block in &function.blocks {
             for statement in &block.stmts {
@@ -6218,56 +5875,15 @@ fn callable_preflight(
                         {
                             return Err(callable_target_error(lifted).into());
                         }
-                        let explicit = declaration
-                            .signature
-                            .params
-                            .len()
-                            .checked_sub(capture_tys.len())
-                            .ok_or_else(|| callable_target_error(lifted))?;
-                        let explicit_params = declaration
-                            .signature
-                            .params
-                            .get(..explicit)
-                            .ok_or_else(|| callable_target_error(lifted))?;
-                        let captured_params = declaration
-                            .signature
-                            .params
-                            .get(explicit..)
-                            .ok_or_else(|| callable_target_error(lifted))?;
-                        let explicit_modes = declaration
-                            .signature
-                            .modes
-                            .get(..explicit)
-                            .ok_or_else(|| callable_target_error(lifted))?;
-                        let captured_modes = declaration
-                            .signature
-                            .modes
-                            .get(explicit..)
-                            .ok_or_else(|| callable_target_error(lifted))?;
-                        let explicit_u32 = u32::try_from(explicit)
-                            .map_err(|_| callable_target_error(lifted))?;
-                        let capture_count = u32::try_from(capture_tys.len())
-                            .map_err(|_| callable_target_error(lifted))?;
-                        let closure_borrow = xml_closure_borrow_summary(
-                            &declaration.signature.borrow,
-                            explicit_u32,
-                            capture_count,
-                        )
-                        .ok_or_else(|| callable_target_error(lifted))?;
-                        let closure_region = xml_closure_region_summary(
-                            &declaration.signature.region,
-                            explicit_u32,
-                            capture_count,
-                        )
-                        .ok_or_else(|| callable_target_error(lifted))?;
+                        let (explicit, id) = environment_identity(program, declaration, lifted, capture_tys)?;
+                        let (_, captured_params) = declaration.signature.params.split_at(explicit.params.len());
+                        let (_, captured_modes) = declaration.signature.modes.split_at(explicit.modes.len());
                         if captured_params != capture_tys
-                            || captured_modes
-                                .iter()
-                                .any(|mode| *mode != align_ast::ParamMode::ByValue)
-                            || signature.param_modes != explicit_modes
-                            || signature.return_borrow != closure_borrow
-                            || signature.return_region != closure_region
-                            || signature.return_cleanup != declaration.signature.cleanup
+                            || captured_modes.iter().any(|mode| *mode != align_ast::ParamMode::ByValue)
+                            || signature.param_modes != explicit.modes
+                            || signature.return_borrow != explicit.borrow
+                            || signature.return_region != explicit.region
+                            || signature.return_cleanup != explicit.cleanup
                             || captures
                                 .iter()
                                 .zip(capture_tys)
@@ -6275,24 +5891,7 @@ fn callable_preflight(
                         {
                             return Err(callable_target_error(lifted).into());
                         }
-                        let explicit_signature = ProgramSignature {
-                            params: explicit_params.to_vec(),
-                            modes: explicit_modes.to_vec(),
-                            ret: declaration.signature.ret,
-                            borrow: closure_borrow,
-                            region: closure_region,
-                            cleanup: declaration.signature.cleanup,
-                            drop_state_effects: conservative_drop_state_effects(explicit_params, explicit_modes, program),
-                        };
-                        generated.push(GeneratedId::Closure {
-                            lifted: lifted.clone(),
-                            explicit_signature: canonical_signature(&explicit_signature, program)?,
-                            drop_state_effects: drop_state_effect_tags(&declaration.signature.drop_state_effects),
-                            captures: capture_tys
-                                .iter()
-                                .map(|ty| canonical_metadata(CanonicalTy::from_program(*ty, program)))
-                                .collect::<Result<Vec<_>, _>>()?,
-                        });
+                        generated.push(id);
                     }
                     Rvalue::SpawnTask {
                         lifted,
@@ -6314,7 +5913,7 @@ fn callable_preflight(
                         }
                         let declaration = declarations.get(lifted)
                             .ok_or_else(|| callable_target_error(lifted))?;
-                        generated.push(task_environment_identity(program, declaration, lifted, capture_tys)?);
+                        generated.push(environment_identity(program, declaration, lifted, capture_tys)?.1);
                         if task_result_owned(*r, program) {
                             generated.push(GeneratedId::TaskDrop { result: canonical_ty(*r, program)? });
                         }
@@ -6349,76 +5948,12 @@ fn callable_preflight(
                             _ => return Err(CodegenError::Lowering("box/task get operand metadata invalid".into())),
                         }
                     }
-                    Rvalue::ParMapParallel {
-                        src,
-                        func,
-                        stages,
-                        captures,
-                        capture_tys,
-                        elem_in,
-                        elem_out,
-                        work_weight,
-                    }
-                    | Rvalue::ParMapReduce {
-                        src,
-                        func,
-                        stages,
-                        captures,
-                        capture_tys,
-                        elem_in,
-                        elem_out,
-                        work_weight,
-                    } => {
-                        let reduce = matches!(rvalue, Rvalue::ParMapReduce { .. });
-                        let result = function
-                            .value_tys
-                            .get(*value as usize)
-                            .copied()
-                            .ok_or_else(callable_metadata_error)?;
-                        validate_parallel_request(
-                            program,
-                            &declarations,
-                            function,
-                            result,
-                            src,
-                            func,
-                            stages,
-                            captures,
-                            capture_tys,
-                            *elem_in,
-                            *elem_out,
-                            *work_weight,
-                            reduce,
-                        )?;
-                        let ids = parallel_generated_ids(
-                            program,
-                            &declarations,
-                            function,
-                            src,
-                            func,
-                            stages,
-                            capture_tys,
-                            *elem_in,
-                            *elem_out,
-                            *work_weight,
-                            reduce,
-                        )?;
-                        if reduce && matches!(src.as_ref(), ParallelSource::VirtualChunks { .. })
-                            && stages.is_empty() && captures.is_empty() && capture_tys.is_empty()
-                        {
-                            // A thin partition can see peer MIR whose body is absent from its
-                            // cache key. Only consult definitions owned by this emission scope.
-                            let sums = sum_bodies.get_or_init(|| {
-                                program.fns.iter()
-                                    .filter(|f| scope.defines(f) && align_mir::is_wrapping_slice_sum(f))
-                                    .map(|f| &f.name)
-                                    .collect::<HashSet<_>>()
-                            });
-                            if sums.contains(func) {
-                                chunk_sums.extend(ids.iter().cloned());
-                            }
+                    Rvalue::ParMap { kernel, capture_tys, .. } => {
+                        let declaration = declarations.get(kernel).ok_or_else(|| callable_target_error(kernel))?;
+                        if !par_map_is_valid(program, declaration, function, *value, rvalue) {
+                            return Err(callable_metadata_error().into());
                         }
-                        generated.extend(ids);
+                        generated.push(environment_identity(program, declaration, kernel, capture_tys)?.1);
                     }
                     Rvalue::StaticData(data) => {
                         validate_static_data_record(
@@ -6492,7 +6027,6 @@ fn callable_preflight(
 
     let mut encountered = HashSet::default();
     generated.retain(|id| encountered.insert(id.clone()));
-    validate_generated_pairs(&generated)?;
     let mut unique = HashMap::<GeneratedId, Box<[u8]>>::default();
     for id in generated {
         let bytes = canonical_metadata(id.to_canonical_bytes())?;
@@ -6509,7 +6043,6 @@ fn callable_preflight(
     Ok(CallablePreflight {
         declarations,
         generated_names,
-        chunk_sums,
     })
 }
 
@@ -7179,8 +6712,8 @@ fn validate_static_data_record(
 /// on `Err(code)` report the error and exit with `code`; on `Ok` or a plain `Unit` return, exit 0.
 /// A `Unit` Align body is `void`, so there is no tag/payload to inspect; the wrapper's only job
 /// for that case is to turn the void call into `ret i32 0` (never leave the ABI return register
-/// undefined — the bug this function exists to close for the `Unit` case, `has_args` always
-/// `false` there since sema restricts the `args: array<str>` form to a `Result`-returning `main`).
+/// undefined — the bug this function exists to close for the `Unit` case, `args` always
+/// `None` there since sema restricts the `args: array<str>` form to a `Result`-returning `main`).
 struct MainWrapperTypes<'c, 'a> {
     extern_fn_types: &'a HashMap<String, FunctionType<'c>>,
     struct_types: &'a [StructType<'c>],
@@ -7194,7 +6727,7 @@ fn emit_main_wrapper<'c>(
     module: &Module<'c>,
     align_body: FunctionValue<'c>,
     ret: Ty,
-    has_args: bool,
+    args: Option<Ty>,
     types: MainWrapperTypes<'c, '_>,
 ) -> Result<(), CodegenError> {
     let MainWrapperTypes { extern_fn_types, struct_types, enum_types, enums, tagged: tagged_types } =
@@ -7220,7 +6753,7 @@ fn emit_main_wrapper<'c>(
     let report = unkeyed(runtime_abi::UnkeyedRuntimeKey::ReportError);
     // `main(args: array<str>)`: the C entry takes (argc, argv) and the runtime builds the
     // `array<str>` value; otherwise the C entry takes no args.
-    let main_ty = if has_args {
+    let main_ty = if args.is_some() {
         i32t.fn_type(&[i32t.into(), ptr_t.into()], false)
     } else {
         i32t.fn_type(&[], false)
@@ -7232,7 +6765,8 @@ fn emit_main_wrapper<'c>(
     builder.position_at_end(entry);
 
     // Admit and marshal argv before entering the Align body, or call with no args.
-    let call_args: Vec<inkwell::values::BasicMetadataValueEnum> = if has_args {
+    let mut call_args = Vec::new();
+    if let Some(args) = args {
         let args_build = unkeyed(runtime_abi::UnkeyedRuntimeKey::ArgsBuild);
         let argc = main.get_nth_param(0).expect("argc").into_int_value();
         let argv = main.get_nth_param(1).expect("argv").into_pointer_value();
@@ -7261,10 +6795,8 @@ fn emit_main_wrapper<'c>(
         builder.build_return(Some(&exit)).map_err(lower)?;
         builder.position_at_end(admitted);
         let args_val = builder.build_load(args_type, args_slot, "args").map_err(lower)?;
-        vec![args_val.into()]
-    } else {
-        vec![]
-    };
+        push_argument(&builder, &mut call_args, args, align_ast::ParamMode::ByValue, args_val)?;
+    }
 
     let call = builder.build_call(align_body, &call_args, "r").map_err(lower)?;
     if ret == Ty::Unit {
@@ -8128,7 +7660,6 @@ fn abi_type<'c>(
         Ty::Box(_)
         | Ty::ArenaHandle
         | Ty::Builder
-        | Ty::StrFinder
         | Ty::Writer
         | Ty::Reader
         | Ty::Logger
@@ -8621,7 +8152,7 @@ fn is_signed(ty: Ty) -> bool {
 /// that set to each handle's runtime free symbol. Re-listing the set was the leak risk — a handle
 /// sema admitted but this list forgot returned `None`, and a missing drop is silent. A new handle
 /// without a symbol row now fails `move_handles_all_have_a_runtime_free_symbol` instead.
-/// `Builder`/`StrFinder`/`ArrayBuilder` are Move but not handles (distinct non-pointer drops); they
+/// `Builder`/`ArrayBuilder` are Move but not handles (distinct non-pointer drops); they
 /// are correspondingly rejected as fields.
 /// The constant `DropFlagInit` stores into a slot so a drop on a never-allocated / moved-out path
 /// is a no-op. Pure and separate from the emitter so the classification can be swept.
@@ -8647,9 +8178,9 @@ enum SlotZeroShape {
 fn slot_zero_shape(ty: Ty, tagged_needs_drop: bool) -> SlotZeroShape {
     if align_sema::is_move_handle(ty)
         // Move values that are also a single pointer but deliberately not handles: they have
-        // non-pointer drops (`builder_free` / boxed searcher / the resource drop thunk).
+        // non-pointer drops (`builder_free` / the resource drop thunk).
         || ty.is_array_builder()
-        || matches!(ty, Ty::Builder | Ty::StrFinder | Ty::Resource(_))
+        || matches!(ty, Ty::Builder | Ty::Resource(_))
     {
         return SlotZeroShape::HandlePointer;
     }
@@ -8860,28 +8391,122 @@ fn mark_program_transport(ctx: &Context, function: FunctionValue<'_>) {
     );
 }
 
+/// Whether a program function takes this parameter as two: the pointer, then the length.
+///
+/// LLVM has no attribute for one field of an aggregate, so a view passed as `{ptr, i64}` cannot
+/// say that its length is a length. The wrapper of an exported function takes the aggregate, since
+/// the two differ for C where only one register is left.
+fn passes_in_parts(ty: Ty, mode: align_ast::ParamMode) -> bool {
+    matches!(mode, align_ast::ParamMode::ByValue | align_ast::ParamMode::Out)
+        && view_len_field_is_a_length(ty)
+}
+
+/// The LLVM parameter for a whole Align parameter, whose value has the type `value`.
 fn abi_param_type<'c>(
     ctx: &'c Context,
     value: BasicTypeEnum<'c>,
     mode: align_ast::ParamMode,
     move_pointee: bool,
 ) -> BasicMetadataTypeEnum<'c> {
+    let ptr = ctx.ptr_type(AddressSpace::default());
     match mode {
-        align_ast::ParamMode::Borrow => {
-            ctx.ptr_type(AddressSpace::default()).into()
-        }
-        align_ast::ParamMode::BorrowMut if move_pointee => ctx
-            .struct_type(
-                &[
-                    ctx.ptr_type(AddressSpace::default()).into(),
-                    ctx.ptr_type(AddressSpace::default()).into(),
-                ],
-                false,
-            )
-            .into(),
-        align_ast::ParamMode::BorrowMut => ctx.ptr_type(AddressSpace::default()).into(),
+        align_ast::ParamMode::BorrowMut if move_pointee => ctx.struct_type(&[ptr.into(), ptr.into()], false).into(),
+        align_ast::ParamMode::Borrow | align_ast::ParamMode::BorrowMut => ptr.into(),
         align_ast::ParamMode::ByValue | align_ast::ParamMode::Out => value.into(),
     }
+}
+
+/// The LLVM parameters of one Align parameter of type `ty`, whose value has the type `value`.
+fn abi_param_types<'c>(
+    ctx: &'c Context,
+    ty: Ty,
+    value: BasicTypeEnum<'c>,
+    mode: align_ast::ParamMode,
+    move_pointee: bool,
+) -> impl Iterator<Item = BasicMetadataTypeEnum<'c>> {
+    let (first, second) = if passes_in_parts(ty, mode) {
+        (ctx.ptr_type(AddressSpace::default()).into(), Some(ctx.i64_type().into()))
+    } else {
+        (abi_param_type(ctx, value, mode, move_pointee), None)
+    };
+    std::iter::once(first).chain(second)
+}
+
+/// The number of the first LLVM parameter of each Align parameter, and after them the number of
+/// all LLVM parameters. `offset` LLVM parameters stand before the first one.
+fn physical_params(params: &[Ty], modes: &[align_ast::ParamMode], offset: u32) -> Vec<u32> {
+    let mut next = offset;
+    let mut starts = Vec::with_capacity(params.len() + 1);
+    starts.push(next);
+    for (&ty, &mode) in params.iter().zip(modes) {
+        next += 1 + u32::from(passes_in_parts(ty, mode));
+        starts.push(next);
+    }
+    starts
+}
+
+/// Add the LLVM arguments of one Align argument.
+fn push_argument<'c>(
+    builder: &Builder<'c>,
+    arguments: &mut Vec<BasicMetadataValueEnum<'c>>,
+    ty: Ty,
+    mode: align_ast::ParamMode,
+    value: BasicValueEnum<'c>,
+) -> Result<(), CodegenError> {
+    if !passes_in_parts(ty, mode) {
+        arguments.push(value.into());
+        return Ok(());
+    }
+    let BasicValueEnum::StructValue(view) = value else {
+        return Err(CodegenError::Lowering("a view argument is not a pointer and a length".into()));
+    };
+    for (index, name) in [(0, "arg.ptr"), (1, "arg.len")] {
+        let part = builder
+            .build_extract_value(view, index, name)
+            .map_err(|error| CodegenError::Lowering(error.to_string()))?;
+        arguments.push(part.into());
+    }
+    Ok(())
+}
+
+/// Forward the parameters of an adapter to a function with the same Align parameters. `starts` has
+/// the first LLVM parameter of each in the adapter and the number of all. The function takes the bare pointer of a `borrow mut` parameter whose drop
+/// state it does not change.
+fn forward_parameters<'c>(
+    builder: &Builder<'c>,
+    adapter: FunctionValue<'c>,
+    starts: &[u32],
+    params: &[Ty],
+    modes: &[align_ast::ParamMode],
+    effects: &[hir::DropStateEffect],
+) -> Result<Vec<BasicMetadataValueEnum<'c>>, CodegenError> {
+    if starts.last() != Some(&adapter.count_params()) || starts.len() != params.len() + 1 || modes.len() != params.len() {
+        return Err(CodegenError::Lowering("an adapter does not have the parameters which it forwards".into()));
+    }
+    let mut arguments = Vec::with_capacity(adapter.count_params() as usize);
+    for (index, range) in starts.windows(2).enumerate() {
+        let bare = modes[index] == align_ast::ParamMode::BorrowMut
+            && effects.get(index) == Some(&hir::DropStateEffect::Invariant);
+        for ordinal in range[0]..range[1] {
+            let parameter = adapter.get_nth_param(ordinal).ok_or_else(|| {
+                CodegenError::Lowering(format!("parameter {ordinal} of an adapter is missing"))
+            })?;
+            match parameter {
+                BasicValueEnum::StructValue(pair) if bare => arguments.push(
+                    builder
+                        .build_extract_value(pair, 0, "adapter.borrow.ptr")
+                        .map_err(|error| CodegenError::Lowering(error.to_string()))?
+                        .into(),
+                ),
+                // Only the wrapper of an export has a view as one value.
+                BasicValueEnum::StructValue(_) => {
+                    push_argument(builder, &mut arguments, params[index], modes[index], parameter)?;
+                }
+                parameter => arguments.push(parameter.into()),
+            }
+        }
+    }
+    Ok(arguments)
 }
 
 #[derive(Clone, Copy)]
@@ -8919,10 +8544,8 @@ fn add_scalar_function_facts(
     cleanup: hir::ReturnCleanupAbi,
     offset: u32,
 ) -> Result<(), CodegenError> {
-    let expected = u32::try_from(params.len())
-        .ok()
-        .and_then(|count| count.checked_add(offset));
-    if params.len() != modes.len() || expected != Some(function.count_params()) {
+    let starts = physical_params(params, modes, offset);
+    if params.len() != modes.len() || starts.last() != Some(&function.count_params()) {
         return Err(CodegenError::Lowering(
             "scalar ABI facts do not match the physical function parameter inventory".into(),
         ));
@@ -8932,10 +8555,7 @@ fn add_scalar_function_facts(
             continue;
         }
         let Some(facts) = scalar_boundary_facts(ty) else { continue };
-        let ordinal = u32::try_from(index)
-            .ok()
-            .and_then(|index| index.checked_add(offset))
-            .ok_or_else(|| CodegenError::Lowering("scalar ABI parameter ordinal overflows".into()))?;
+        let ordinal = starts[index];
         let location = inkwell::attributes::AttributeLoc::Param(ordinal);
         let physical = function
             .get_nth_param(ordinal)
@@ -8983,9 +8603,8 @@ fn add_scalar_call_facts(
     cleanup: hir::ReturnCleanupAbi,
     offset: u32,
 ) -> Result<(), CodegenError> {
-    let expected = u32::try_from(params.len())
-        .ok()
-        .and_then(|count| count.checked_add(offset));
+    let starts = physical_params(params, modes, offset);
+    let expected = starts.last().copied();
     if params.len() != modes.len() || expected != Some(call.count_arguments()) {
         return Err(CodegenError::Lowering(
             "scalar ABI facts do not match the physical call parameter inventory".into(),
@@ -9002,10 +8621,7 @@ fn add_scalar_call_facts(
             continue;
         }
         let Some(facts) = scalar_boundary_facts(ty) else { continue };
-        let ordinal = u32::try_from(index)
-            .ok()
-            .and_then(|index| index.checked_add(offset))
-            .ok_or_else(|| CodegenError::Lowering("scalar ABI call ordinal overflows".into()))?;
+        let ordinal = starts[index];
         let physical = usize::try_from(ordinal)
             .ok()
             .and_then(|ordinal| physical_params.get(ordinal))
@@ -9083,10 +8699,11 @@ fn declare_fn<'c>(
         .iter()
         .zip(&f.param_modes)
         .zip(effects)
-        .map(|((s, mode), effect)| {
+        .flat_map(|((s, mode), effect)| {
             let ty = f.slots[*s as usize];
-            abi_param_type(
+            abi_param_types(
                 ctx,
+                ty,
                 map(ty),
                 *mode,
                 *effect != hir::DropStateEffect::Invariant && align_sema::needs_drop_flag(
@@ -9108,7 +8725,8 @@ fn declare_fn<'c>(
     mark_nounwind(ctx, fv);
     mark_dynamic_cleanup(ctx, fv, f.return_cleanup);
     mark_program_transport(ctx, fv);
-    if f.cold {
+    let body = BodyFacts::of(f);
+    if body.cold {
         add_enum_attr(
             ctx,
             fv,
@@ -9116,7 +8734,6 @@ fn declare_fn<'c>(
             "cold",
         );
     }
-    mark_borrow_param_contracts(ctx, fv, &f.param_modes, &f.return_borrow);
     // Index-preserving and index-safe: a parameter whose slot is out of range degrades to `Unit`,
     // which is not a view header, so it simply states no header fact.
     let param_tys: Vec<Ty> = f
@@ -9124,6 +8741,8 @@ fn declare_fn<'c>(
         .iter()
         .map(|slot| f.slots.get(*slot as usize).copied().unwrap_or(Ty::Unit))
         .collect();
+    mark_borrow_param_contracts_at(ctx, fv, &physical_params(&param_tys, &f.param_modes, 0), &f.param_modes, &f.return_borrow);
+    mark_length_params(ctx, fv, &param_tys, &f.param_modes, program, 0);
     let direct_main = !test_mode
         && f.name.as_str() == "main"
         && !matches!(f.ret, Ty::Result(..))
@@ -9147,9 +8766,7 @@ fn declare_fn<'c>(
         &param_tys,
         &param_values,
         program,
-        // The body is right here, so `noalias` is decided by the same whole-body proof the
-        // entry-block materialization uses.
-        view_facts_plan(f).enabled,
+        body.shared_borrows_are_stable,
     );
     // Every Align program function is module-private (internal) EXCEPT:
     //  - the C entry: an `-> i32` `main` keeps the symbol name `main` and IS the C entry (`crt0`
@@ -9214,9 +8831,10 @@ fn declare_imported_fn<'c>(
         .iter()
         .zip(&imp.param_modes)
         .zip(&imp.drop_state_effects)
-        .map(|((&ty, &mode), &effect)| {
-            abi_param_type(
+        .flat_map(|((&ty, &mode), &effect)| {
+            abi_param_types(
                 ctx,
+                ty,
                 map(ty),
                 mode,
                 effect != hir::DropStateEffect::Invariant && align_sema::needs_drop_flag(
@@ -9238,7 +8856,8 @@ fn declare_imported_fn<'c>(
     mark_nounwind(ctx, fv);
     mark_dynamic_cleanup(ctx, fv, imp.return_cleanup);
     mark_program_transport(ctx, fv);
-    mark_borrow_param_contracts(ctx, fv, &imp.param_modes, &imp.return_borrow);
+    mark_borrow_param_contracts_at(ctx, fv, &physical_params(&imp.params, &imp.param_modes, 0), &imp.param_modes, &imp.return_borrow);
+    mark_length_params(ctx, fv, &imp.params, &imp.param_modes, program, 0);
     // An imported declaration has no body, so it never carries `noalias` (plan 69 I3); the
     // structural header facts are unaffected by that.
     let param_values: Vec<BasicTypeEnum<'c>> = imp.params.iter().copied().map(map).collect();
@@ -9263,27 +8882,52 @@ fn declare_imported_fn<'c>(
     Ok(fv)
 }
 
-fn mark_borrow_param_contracts(
+/// State the length of each view parameter which is passed by value.
+fn mark_length_params(
     ctx: &Context,
     function: FunctionValue<'_>,
+    params: &[Ty],
     modes: &[align_ast::ParamMode],
-    return_borrow: &hir::ReturnBorrowSummary,
+    program: &Program,
+    offset: u32,
 ) {
-    mark_borrow_param_contracts_at(ctx, function, modes, return_borrow, 0);
+    let starts = physical_params(params, modes, offset);
+    for ((&ty, &mode), start) in params.iter().zip(modes).zip(starts) {
+        if passes_in_parts(ty, mode) {
+            function.add_attribute(
+                inkwell::attributes::AttributeLoc::Param(start + 1),
+                range_attribute(ctx, view_len_end(ty, program)),
+            );
+        }
+    }
+}
+
+/// `range(i64 0, end)`.
+fn range_attribute(ctx: &Context, end: u64) -> inkwell::attributes::Attribute {
+    // SAFETY: the kind takes a range, both words are one integer of 64 bits, and LLVM copies them.
+    unsafe {
+        inkwell::attributes::Attribute::new(llvm_sys::core::LLVMCreateConstantRangeAttribute(
+            ctx.raw(),
+            enum_kind_id("range"),
+            64,
+            [0_u64].as_ptr(),
+            [end].as_ptr(),
+        ))
+    }
 }
 
 fn mark_borrow_param_contracts_at(
     ctx: &Context,
     function: FunctionValue<'_>,
+    starts: &[u32],
     modes: &[align_ast::ParamMode],
     return_borrow: &hir::ReturnBorrowSummary,
-    offset: u32,
 ) {
     for (index, mode) in modes.iter().copied().enumerate() {
         if mode != align_ast::ParamMode::Borrow {
             continue;
         }
-        let location = inkwell::attributes::AttributeLoc::Param(index as u32 + offset);
+        let location = inkwell::attributes::AttributeLoc::Param(starts[index]);
         add_enum_attr(ctx, function, location, "nonnull");
         let returned = matches!(
             return_borrow,
@@ -9302,7 +8946,7 @@ fn mark_borrow_param_contracts_at(
 /// A `borrow`/`borrow mut` view parameter is a pointer to the function's own `{ptr,len}` header, so
 /// `nonnull dereferenceable(16) align 8` is structural and unconditional. `noalias` is not: it is
 /// emitted only on a read-only `borrow` header, and only when `body_states_noalias` says this
-/// function's body is available and writes no view header at all. A writable header has no
+/// function's body is available and has no raw pointer. A writable header has no
 /// `readonly` companion claim, so `noalias` on it would turn an aliasing pair of arguments into
 /// undefined behaviour rather than into a diagnostic — `borrow mut` therefore gains only the
 /// non-aliasing facts, and an imported declaration (no body) gains no `noalias` either.
@@ -9316,6 +8960,7 @@ fn mark_view_header_param_facts<'c>(
     body_states_noalias: bool,
 ) {
     let header_ty: BasicTypeEnum<'c> = slice_struct_type(ctx).into();
+    let starts = physical_params(param_tys, modes, 0);
     for (index, mode) in modes.iter().copied().enumerate() {
         let Some(ty) = param_tys.get(index).copied() else {
             continue;
@@ -9343,7 +8988,7 @@ fn mark_view_header_param_facts<'c>(
         if !pointer_param {
             continue;
         }
-        let location = inkwell::attributes::AttributeLoc::Param(index as u32);
+        let location = inkwell::attributes::AttributeLoc::Param(starts[index]);
         // `nonnull` is already emitted for `Borrow`; adding it again is idempotent, and this is the
         // only site that emits it for `BorrowMut` (which carried no parameter attribute at all).
         add_enum_attr(ctx, function, location, "nonnull");
@@ -9389,14 +9034,6 @@ fn mark_internal<'c>(f: FunctionValue<'c>) {
 /// dropping the name is safe and maximizes what the optimizer may fold away.
 fn mark_private_helper<'c>(f: FunctionValue<'c>) {
     f.set_linkage(Linkage::Private);
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ParMapKernelMode {
-    Materialize,
-    Reduce,
-    FilterCount,
-    FilterScatter,
 }
 
 /// `private unnamed_addr`: a codegen-emitted constant global (string bytes, JSON field-descriptor
@@ -9781,6 +9418,7 @@ fn inline_single_use_predicates(ctx: &Context, module: &Module<'_>, runtime: &Ru
 /// size profiles leave those bodies to their established optimization policy.
 ///
 /// Filters to definitions (`count_basic_blocks() > 0`), so it never touches a native declaration.
+/// Release and fast also price the calls of `noreturn` functions ([`price_traps`]).
 /// Called on the object path (after `build_module`, before the opt pipeline);
 /// Raw IR and LLVM remarks use the same selected profile attributes.
 fn apply_profile_attrs<'c>(
@@ -9801,6 +9439,9 @@ fn apply_profile_attrs<'c>(
         .filter(|_| matches!(profile, Profile::Release | Profile::Fast))
         .and_then(|cpu| cpu.to_str().ok())
         .map(|cpu| ctx.create_string_attribute("tune-cpu", cpu));
+    if mandatory_import_inline {
+        price_traps(ctx, module);
+    }
     for f in module.get_functions() {
         if f.count_basic_blocks() == 0 {
             continue; // a declaration (`align_rt_*`, an extern) — never a profile-attr target
@@ -9811,6 +9452,9 @@ fn apply_profile_attrs<'c>(
         for &name in size_names {
             add_enum_attr(ctx, f, inkwell::attributes::AttributeLoc::Function, name);
         }
+        if !size_names.is_empty() {
+            forget_unrolling(ctx, f);
+        }
         if mandatory_import_inline && f.get_linkage() == Linkage::AvailableExternally {
             add_enum_attr(
                 ctx,
@@ -9818,6 +9462,28 @@ fn apply_profile_attrs<'c>(
                 inkwell::attributes::AttributeLoc::Function,
                 "alwaysinline",
             );
+        }
+    }
+}
+
+/// A call which ends the program costs the inliner nothing (plan 464). Its price is for a call which
+/// runs, but this one is at the end of a bounds check which never fails, and a small function with
+/// a few checks would stay out of its caller for them.
+fn price_traps<'c>(ctx: &'c Context, module: &Module<'c>) {
+    let noreturn = enum_kind_id("noreturn");
+    let free = ctx.create_string_attribute("call-inline-cost", "0");
+    let function = inkwell::attributes::AttributeLoc::Function;
+    for trap in module.get_functions().filter(|f| f.get_enum_attribute(function, noreturn).is_some()) {
+        let mut next = trap.as_global_value().as_pointer_value().get_first_use();
+        while let Some(used) = next {
+            next = used.get_next_use();
+            // Its address may be an operand of something else.
+            if let inkwell::values::AnyValueEnum::InstructionValue(user) = used.get_user()
+                && let Ok(call) = CallSiteValue::try_from(user)
+                && call.get_called_fn_value() == Some(trap)
+            {
+                call.add_attribute(function, free);
+            }
         }
     }
 }
@@ -10073,10 +9739,6 @@ struct FnGen<'c, 'a> {
     /// than a symbol-name lookup, is authoritative so an extern with the same spelling cannot be
     /// mistaken for a compiler helper.
     drop_helpers: &'a std::cell::RefCell<HashMap<u32, FunctionValue<'c>>>,
-    /// Semantic signatures for every direct callable. LLVM's physical integer types do not retain
-    /// signedness, so the range-kernel boundary checks these `Ty`s as well as the generated LLVM
-    /// function type before emitting a direct call.
-    fn_sigs: &'a HashMap<ProgramCall, ParMapFunctionSignature>,
     /// The target ABI plan for each `extern "C"` symbol — to coerce call arguments (view→data
     /// pointer, C record→register/aggregate/caller-copy) and reconstruct a record return.
     extern_abi: &'a HashMap<ProgramCall, ExternAbi>,
@@ -10112,14 +9774,18 @@ struct FnGen<'c, 'a> {
     has_index_checks: Option<bool>,
     /// Complete bounded byte objects selected by MIR; storage never reaches the native Buffer ABI.
     byte_storage_plan: align_mir::byte_storage::ByteStoragePlan,
+    /// The loops which keep the handle of a buffer or builder in registers, and where each of them does.
+    cursor_plan: align_mir::cursor::CursorPlan,
+    cursors: Vec<Cursor<'c>>,
     byte_storage: HashMap<Slot, inkwell::values::PointerValue<'c>>,
     /// Conservative whole-MIR proof for builder headers whose pointer never leaves its defining
     /// function/local. Each selected local gets one reusable 64-byte entry alloca; new/load value
     /// maps choose the stack init and consuming runtime entry points.
     stack_header_slots: HashSet<Slot>,
     stack_header_storage: HashSet<Slot>,
-    /// The longest literal which `==` compares in place, 0 without the bodies of the runtime.
-    str_equal_inline: u64,
+    /// Whether the program has the bodies of the runtime, so `==` with a short literal, the first bytes of
+    /// `<` and the ends of `trim` are looked at in place.
+    texts_in_place: bool,
     stack_header_new_values: HashMap<ValueId, Slot>,
     stack_header_load_values: HashMap<ValueId, Slot>,
     stack_headers: HashMap<Slot, inkwell::values::PointerValue<'c>>,
@@ -10160,9 +9826,9 @@ struct FnGen<'c, 'a> {
     view_headers: HashMap<Slot, BasicValueEnum<'c>>,
     /// The `(header, element)` TBAA access tags, present only while `view_facts` holds.
     view_tbaa: Option<(inkwell::values::MetadataValue<'c>, inkwell::values::MetadataValue<'c>)>,
-    /// `!range !{i64 0, i64 -9223372036854775808}` for every length load — unconditional, because a
-    /// length is non-negative at every profile (plan 69 I7), so it is *not* gated on `view_facts`.
-    view_len_range: inkwell::values::MetadataValue<'c>,
+    /// The value of each Align parameter. A view arrives as a pointer and a length, which the entry
+    /// block joins.
+    params: Vec<BasicValueEnum<'c>>,
     /// Opt-in debug info (`explain-opt`): the module's `DebugInfoBuilder` and this function's
     /// `DISubprogram`, plus a fallback line. `None` in a normal build → [`FnGen::set_line`] is a
     /// no-op and no `DILocation`s are emitted.
@@ -10172,16 +9838,6 @@ struct FnGen<'c, 'a> {
     /// body instruction so a statement with no recorded line still carries a `DILocation` (LLVM's
     /// verifier requires one on inlinable calls in a function that has debug info).
     fn_line: u32,
-}
-
-/// The semantic signature needed to validate a callable used by a fused `par_map` range kernel.
-/// The ordinary function declarations already carry the matching LLVM ABI, but that ABI cannot
-/// distinguish (for example) `i64` from `u64`; keeping the `Ty` signature beside the declaration
-/// lets malformed MIR fail before LLVM accepts a physically compatible but semantically wrong call.
-#[derive(Clone, Debug)]
-struct ParMapFunctionSignature {
-    params: Vec<Ty>,
-    ret: Ty,
 }
 
 fn is_builder_header_ty(ty: Ty) -> bool {
@@ -10201,6 +9857,8 @@ fn is_builder_header_ty(ty: Ty) -> bool {
 //
 // The first two are only sound while nothing in the body can write header memory a parameter
 // pointer may reach, so they are gated on [`view_facts_plan`], a whitelist proof that fails closed.
+// A shared `borrow` also carries `noalias`, by the rule of the language in
+// [`shared_borrows_are_stable`], so LLVM keeps its header in a loop where that proof fails.
 
 /// The byte size of the `{ptr,len}` view header (`slice_struct_type`) — the extent claimed by
 /// `dereferenceable` on a borrowed header parameter. Asserted against the real data layout in
@@ -10303,8 +9961,7 @@ fn operand_is_pod_scalar(f: &Function, op: &Operand) -> bool {
 /// The view facts a function may state (plan 69 §2.3 I1–I5).
 struct ViewFactsPlan {
     /// The body provably writes no view-header memory and introduces no foreign pointer, so the
-    /// entry-block materialization, the TBAA pair and `noalias` on a read-only `borrow` header are
-    /// all admissible. `!range` is *not* gated on this: a length is non-negative unconditionally.
+    /// entry-block materialization and the TBAA pair are admissible. `!range` is *not* gated on this: a length is non-negative unconditionally.
     enabled: bool,
     /// Borrowed header parameters materialized once in the entry block, in slot order.
     headers: Vec<Slot>,
@@ -10400,6 +10057,15 @@ fn stmt_keeps_view_facts(f: &Function, stmt: &Stmt) -> bool {
     }
 }
 
+/// Whether what a shared `borrow` parameter of `f` points to stays as it is until `f` returns, which
+/// is what `noalias` states beside `readonly` (plan 463). The checker sees to it: no argument of a
+/// call may write what another one borrows, a closure captures no exclusive borrow, a view passed or
+/// captured by value is read-only, and a task writes nothing which it captured. Only a raw pointer
+/// could get past these rules.
+fn shared_borrows_are_stable(f: &Function) -> bool {
+    !f.slots.iter().chain(&f.value_tys).any(|ty| *ty == Ty::Raw)
+}
+
 /// Decide which view facts this function may state. Deliberately small and auditable, exactly like
 /// [`stack_header_plan`]: a false negative costs an optimization, a false positive would be a
 /// miscompile, so every unrecognized statement disables the whole set.
@@ -10457,17 +10123,139 @@ fn view_tbaa_tags(ctx: &Context) -> (inkwell::values::MetadataValue<'_>, inkwell
     )
 }
 
-/// `!range !{i64 0, i64 -9223372036854775808}` — the half-open wrapped range `[0, 2^63)`, i.e.
-/// exactly "this `i64` is non-negative" and nothing more (issue 1080; plan 69 §2.2). Deliberately
-/// not a tighter per-element bound: non-negativity alone removes every `llvm.smax`/`llvm.umin`
-/// length clamp, and a tighter claim would need auditing every length producer for a fact no
-/// measurement needs.
-fn nonnegative_i64_range(ctx: &Context) -> inkwell::values::MetadataValue<'_> {
+/// Where a loop keeps what it knows of a buffer or builder which it only extends (`align_mir::cursor`). These slots of
+/// the frame become registers.
+#[derive(Clone, Copy)]
+struct Cursor<'c> {
+    handle: PointerValue<'c>,
+    base: PointerValue<'c>,
+    len: PointerValue<'c>,
+    room: PointerValue<'c>,
+}
+
+/// Free places behind the taken ones of a buffer or builder, and the blocks around a write into them.
+struct FreePlace<'c> {
+    handle: PointerValue<'c>,
+    /// The number of taken places before the write and after it.
+    len: IntValue<'c>,
+    end: IntValue<'c>,
+    free: PointerValue<'c>,
+    fast: BasicBlock<'c>,
+    slow: BasicBlock<'c>,
+    done: BasicBlock<'c>,
+}
+
+/// What a program writes into a builder by itself.
+#[derive(Clone, Copy)]
+enum ShortText<'c> {
+    /// An address and a number of bytes, not zero and at most [`align_mir::cursor::SHORT_TEXT`].
+    Literal(PointerValue<'c>, u64),
+    Char(IntValue<'c>),
+}
+
+/// The `(header, content)` TBAA access tags of the fields of a handle and of what a put or push writes. The two are
+/// separate allocations, so what is written into one never changes the other. The tags have a root of their own: they
+/// say nothing about any other access, views of the same bytes among them.
+fn owner_tbaa_tags(ctx: &Context) -> (inkwell::values::MetadataValue<'_>, inkwell::values::MetadataValue<'_>) {
+    let zero = ctx.i64_type().const_int(0, false);
+    let root = ctx.metadata_node(&[ctx.metadata_string("align.owner.tbaa").into()]);
+    let tag = |name| {
+        let class = ctx.metadata_node(&[ctx.metadata_string(name).into(), root.into(), zero.into()]);
+        ctx.metadata_node(&[class.into(), class.into(), zero.into()])
+    };
+    (tag("align.owner.header"), tag("align.owner.content"))
+}
+
+/// The end of the lengths of a view whose elements take memory.
+///
+/// Each element takes one byte at least, and no process can map `2^62` bytes: an address has 57
+/// bits at most on x86-64 and 56 on ARM64. `resource.view_from_raw` refuses a longer foreign
+/// view. With this bound `i + 8` cannot wrap for an `i` below a length, so a loop over the parts
+/// of a view needs one check for its end and none for the wrap.
+const MAPPED_LEN_END: u64 = 1 << 62;
+
+/// The end of every other count. A count of elements without a size has no memory behind it.
+const COUNT_END: u64 = 1 << 63;
+
+/// The end of the lengths of a `view_len_field_is_a_length` type.
+fn view_len_end(ty: Ty, program: &Program) -> u64 {
+    let sized = match ty {
+        Ty::Slice(elem) | Ty::DynArray(elem) => takes_memory(align_sema::scalar_to_ty(elem), program),
+        Ty::Soa(id) | Ty::DynStructArray(id, _) => takes_memory(Ty::Struct(id), program),
+        Ty::DynFixedArray(elem, len) => takes_memory(Ty::Array(elem, len), program),
+        Ty::DynFixedStructArray(id, len) => takes_memory(Ty::StructArray(id, len), program),
+        Ty::Str
+        | Ty::String
+        | Ty::DynVecArray(..)
+        | Ty::DynMaskArray(..)
+        | Ty::DynSliceArray(_)
+        | Ty::DynResponseArray => true,
+        _ => false,
+    };
+    if sized { MAPPED_LEN_END } else { COUNT_END }
+}
+
+/// Whether a value of this type has a size other than zero. Only products can be empty.
+fn takes_memory(ty: Ty, program: &Program) -> bool {
+    match ty {
+        Ty::Struct(id) => program
+            .structs
+            .get(id as usize)
+            .is_some_and(|def| def.fields.iter().any(|field| takes_memory(field.ty, program))),
+        Ty::Tuple(id) => program
+            .tuples
+            .get(id as usize)
+            .is_some_and(|def| def.elems.iter().any(|elem| takes_memory(align_sema::scalar_to_ty(*elem), program))),
+        Ty::Array(elem, len) => len != 0 && takes_memory(align_sema::scalar_to_ty(elem), program),
+        Ty::StructArray(id, len) => len != 0 && takes_memory(Ty::Struct(id), program),
+        _ => true,
+    }
+}
+
+/// `!range !{i64 0, i64 end}`.
+fn len_range(ctx: &Context, end: u64) -> inkwell::values::MetadataValue<'_> {
     let i64_ty = ctx.i64_type();
-    ctx.metadata_node(&[
-        i64_ty.const_int(0, false).into(),
-        i64_ty.const_int(1u64 << 63, false).into(),
-    ])
+    ctx.metadata_node(&[i64_ty.const_zero().into(), i64_ty.const_int(end, false).into()])
+}
+
+const UNROLL_COUNT: &str = "llvm.loop.unroll.count";
+
+/// `distinct !{itself, !{!"llvm.loop.unroll.count", i32 times}}`, the name of a loop which is to be unrolled.
+fn unrolled_loop(ctx: &Context, times: u64) -> inkwell::values::MetadataValue<'_> {
+    let count = ctx.metadata_node(&[ctx.metadata_string(UNROLL_COUNT).into(), ctx.i32_type().const_int(times, false).into()]);
+    let name = ctx.metadata_node(&[count.into(), count.into()]);
+    // Inkwell cannot let a node hold itself. LLVM makes it a distinct one then, so that no two loops have the same name.
+    unsafe {
+        let node = name.as_value_ref();
+        llvm_sys::core::LLVMReplaceMDNodeOperandWith(node, 0, llvm_sys::core::LLVMValueAsMetadata(node));
+    }
+    name
+}
+
+/// Leave the loops of `f` as LLVM has them for programs which are to be small.
+fn forget_unrolling<'c>(ctx: &'c Context, f: FunctionValue<'c>) {
+    use llvm_sys::{core::*, prelude::LLVMValueRef};
+    let operands = |node: LLVMValueRef| unsafe {
+        let mut operands = vec![std::ptr::null_mut(); LLVMGetMDNodeNumOperands(node) as usize];
+        LLVMGetMDNodeOperands(node, operands.as_mut_ptr());
+        operands
+    };
+    let kind = ctx.get_kind_id("llvm.loop");
+    for jump in f.get_basic_block_iter().filter_map(|block| block.get_terminator()) {
+        let jump = jump.as_value_ref();
+        let name = unsafe { LLVMGetMetadata(jump, kind) };
+        if name.is_null() {
+            continue;
+        }
+        let counted = operands(name).iter().skip(1).any(|&fact| unsafe {
+            let mut length = 0;
+            let text = operands(fact).first().map_or(std::ptr::null(), |&text| LLVMGetMDString(text, &mut length));
+            !text.is_null() && std::slice::from_raw_parts(text.cast::<u8>(), length as usize) == UNROLL_COUNT.as_bytes()
+        });
+        if counted {
+            unsafe { LLVMSetMetadata(jump, kind, std::ptr::null_mut()) };
+        }
+    }
 }
 
 /// The bytes which the runtime needs for the header of a builder that does not escape.
@@ -10653,8 +10441,6 @@ fn stack_header_plan(f: &Function) -> StackHeaderPlan {
                         | Rvalue::BuilderWriteBool(builder, _)
                         | Rvalue::BuilderWriteChar(builder, _)
                         | Rvalue::BuilderWriteFloat(builder, _)
-                        | Rvalue::BuilderWritePair(builder, ..)
-                        | Rvalue::BuilderWriteStrIntStr(builder, ..)
                         | Rvalue::BuilderToString(builder)
                         | Rvalue::BuilderLen(builder)
                         | Rvalue::BuilderBytes(builder)
@@ -11013,7 +10799,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
 
     /// LLVM's store size omits an aggregate's tail padding, while typed GEP and the runtime's
     /// element buffer contract advance by the ABI allocation size. Use the latter for every
-    /// dynamically allocated element buffer and for range-kernel strides so padded AoS structs
+    /// dynamically allocated element buffer and for the results of `par_map` so padded AoS structs
     /// cannot overlap or under-allocate their rows.
     fn element_allocation_size(&self, ty: BasicTypeEnum<'c>) -> u64 {
         self.target_data.get_abi_size(&ty)
@@ -11090,7 +10876,8 @@ impl<'c, 'a> FnGen<'c, 'a> {
         Ok(())
     }
 
-    /// Attach `!range !{i64 0, i64 -9223372036854775808}` to a length load (issue 1080).
+    /// Attach the range of a length to its load (issue 1080). A length has it at every profile
+    /// (plan 69 I7), so it does not depend on `view_facts`.
     fn tag_length_nonnegative(
         &self,
         instruction: inkwell::values::InstructionValue<'c>,
@@ -11101,7 +10888,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
             return Ok(());
         }
         instruction
-            .set_metadata(self.view_len_range, self.ctx.get_kind_id("range"))
+            .set_metadata(len_range(self.ctx, view_len_end(view_ty, self.program)), self.ctx.get_kind_id("range"))
             .map_err(|_| self.err("set length range"))?;
         Ok(())
     }
@@ -11242,195 +11029,6 @@ impl<'c, 'a> FnGen<'c, 'a> {
             .ok_or_else(|| self.err("borrowed place has no physical field mapping"))
     }
 
-    /// Validate and resolve a compiler-generated AoS field stage. MIR stores field indices in the
-    /// language's logical order; the LLVM aggregate may reorder non-`layout(C)` fields, so every
-    /// range-kernel projection/filter must pass through the same permutation as ordinary field
-    /// access. Return the physical field index and its semantic type. This is a codegen error
-    /// rather than an indexing panic because malformed MIR must fail closed at the ABI boundary.
-    fn par_map_stage_field_info(&self, stage: &ParMapStage) -> Result<(u32, Ty), CodegenError> {
-        let field = match stage.kind {
-            ParMapStageKind::Project { field } | ParMapStageKind::FilterField { field } => field,
-            _ => return Err(self.err("non-field par_map stage passed to field-info validation")),
-        };
-        let Ty::Struct(struct_id) = stage.elem_in else {
-            return Err(self.err(format!("par_map field stage needs a struct input, got {:?}", stage.elem_in)));
-        };
-        let Some(def) = self.structs.get(struct_id as usize) else {
-            return Err(self.err(format!("par_map field stage references missing struct {struct_id}")));
-        };
-        let Some(field_ty) = def.fields.get(field as usize).map(|f| f.ty) else {
-            return Err(self.err(format!("par_map field stage references missing field {field} of struct {struct_id}")));
-        };
-        match stage.kind {
-            ParMapStageKind::Project { .. } if field_ty != stage.elem_out => {
-                return Err(self.err(format!("par_map projection type mismatch: field is {:?}, stage output is {:?}", field_ty, stage.elem_out)));
-            }
-            ParMapStageKind::FilterField { .. } if field_ty != Ty::Bool || stage.elem_out != stage.elem_in => {
-                return Err(self.err("par_map field filter must read a bool and preserve its struct element"));
-            }
-            _ => {}
-        }
-        let Some(physical) = self.field_perm.get(struct_id as usize).and_then(|perm| perm.get(field as usize)).copied() else {
-            return Err(self.err(format!("par_map field stage has no physical mapping for struct {struct_id} field {field}")));
-        };
-        Ok((physical, field_ty))
-    }
-
-    /// Check every type-table id that the range-kernel path may hand to `llvm_type`. Normal MIR
-    /// has already passed sema, but codegen also accepts compiler-generated MIR in tests and in
-    /// future tooling; a bad id must be a lowering error rather than an index panic.
-    fn validate_par_map_type(&self, ty: Ty) -> Result<(), CodegenError> {
-        let valid = match ty {
-            Ty::Struct(id) | Ty::StructArray(id, _) | Ty::DynStructArray(id, _) | Ty::Soa(id) => {
-                self.struct_types.get(id as usize).is_some()
-            }
-            Ty::Tuple(id) => self.tuple_types.get(id as usize).is_some(),
-            Ty::Enum(id) => self.enum_types.get(id as usize).is_some(),
-            Ty::Tagged(id) => self.tagged_defs.get(id as usize).is_some(),
-            Ty::Option(s) => self.validate_par_map_scalar(s),
-            Ty::Result(ok, err) => self.validate_par_map_scalar(ok) && self.validate_par_map_scalar(err),
-            Ty::Array(s, _) | Ty::Slice(s) | Ty::DynArray(s) => self.validate_par_map_scalar(s),
-            _ => true,
-        };
-        valid.then_some(()).ok_or_else(|| self.err(format!("par_map type table does not contain {ty:?}")))
-    }
-
-    /// Range kernels load values by value on every iteration and may run the same source slot on
-    /// multiple workers. Primitive scalars, borrowed `str`, and non-Move Copy structs have a safe
-    /// by-value ABI here. Keep this codegen-side ownership gate beside the table-id validator:
-    /// hand-built/future MIR must not turn an unchecked `{ptr,len}` Move value into a repeated
-    /// load-and-drop or a copied owning capture.
-    fn validate_par_map_kernel_type(&self, ty: Ty) -> Result<(), CodegenError> {
-        self.validate_par_map_type(ty)?;
-        let valid = matches!(
-            ty,
-            Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Str
-        ) || matches!(ty, Ty::Struct(id) if !struct_is_move(id, self.structs, self.tuples, self.enums, self.tagged_defs));
-        valid.then_some(()).ok_or_else(|| {
-            self.err(format!(
-                "par_map range kernel values must be primitive, str, or a Copy struct, got {ty:?}"
-            ))
-        })
-    }
-
-    /// A range input may additionally be a borrowed `slice<T>` header. This is the element value
-    /// loaded from the owned `array<slice<T>>` header produced by `chunks`; it is safe to copy into
-    /// a worker call, but it must not silently widen the output side of a staged map.
-    fn validate_par_map_input_type(&self, ty: Ty) -> Result<(), CodegenError> {
-        if matches!(ty, Ty::Bitset | Ty::Slice(_)) {
-            self.validate_par_map_type(ty)
-        } else {
-            self.validate_par_map_kernel_type(ty)
-        }
-    }
-
-    /// Captures are loaded once from the immutable context record and passed by value to the
-    /// callable; unlike range elements they need not be limited to the element-kernel scalar/AoS
-    /// domain. Match sema's Copy/Move classification, then keep a fail-closed list of value shapes
-    /// for which `llvm_type`/the Align ABI actually has a by-value representation. In particular,
-    /// fixed arrays, slices, and tuples are valid Copy captures even though they are not valid range
-    /// element layouts.
-    fn validate_par_map_capture_type(&self, ty: Ty) -> Result<(), CodegenError> {
-        self.validate_par_map_type(ty)?;
-        if align_sema::ty_capture_is_move(
-            ty,
-            self.structs,
-            self.tuples,
-            self.enums,
-            self.tagged_defs,
-        ) {
-            return Err(self.err(format!(
-                "par_map captures must be Copy values, got owning {ty:?}"
-            )));
-        }
-        let supported = matches!(
-            ty,
-            Ty::Int(_)
-                | Ty::Float(_)
-                | Ty::Bool
-                | Ty::Char
-                | Ty::Unit
-                | Ty::Struct(_)
-                | Ty::Tuple(_)
-                | Ty::Array(_, _)
-                | Ty::StructArray(_, _)
-                | Ty::Bitset
-                | Ty::Slice(_)
-                | Ty::Soa(_)
-                | Ty::Str
-                | Ty::Raw
-                | Ty::HttpRequestView
-                | Ty::HttpHeaders
-                | Ty::JsonDoc
-                | Ty::JsonScanner(_)
-                | Ty::Option(_)
-                | Ty::Result(_, _)
-                | Ty::Tagged(_)
-                | Ty::Enum(_)
-                | Ty::Rng
-                | Ty::Fn(_)
-                | Ty::Vec(_, _)
-                | Ty::Mask(_, _)
-                | Ty::ArenaHandle
-        );
-        supported
-            .then_some(())
-            .ok_or_else(|| self.err(format!("par_map capture type has no supported Copy ABI, got {ty:?}")))
-    }
-
-    /// Validate one direct callable at the range-kernel boundary. Comparing only LLVM types is not
-    /// enough: `i64` carries no signedness, so a malformed MIR node could call a `u64` function as
-    /// though it were `i64` and still produce verifier-clean IR. The semantic signature map catches
-    /// that mismatch; the physical function-type comparison then protects the ABI side of the same
-    /// contract before a cached/generated kernel is reused.
-    fn validate_par_map_callable(
-        &self,
-        name: &ProgramCall,
-        params: &[Ty],
-        ret: Ty,
-        role: &str,
-    ) -> Result<FunctionValue<'c>, CodegenError> {
-        let signature = self
-            .fn_sigs
-            .get(name)
-            .ok_or_else(|| self.err(format!("{role} function `{name}` has no semantic signature")))?;
-        if signature.params != params || signature.ret != ret {
-            return Err(self.err(format!(
-                "{role} function `{name}` semantic signature {:?} -> {:?} does not match declared {:?} -> {:?}",
-                signature.params, signature.ret, params, ret
-            )));
-        }
-        let target = self
-            .program_funcs
-            .get(name)
-            .copied()
-            .ok_or_else(|| self.err(format!("{role} function `{name}` is missing from codegen")))?;
-        let llvm_params: Vec<BasicMetadataTypeEnum<'c>> = params.iter().map(|ty| self.llvm_type(*ty).into()).collect();
-        let expected = if ret == Ty::Unit {
-            self.ctx.void_type().fn_type(&llvm_params, false)
-        } else {
-            self.llvm_type(ret).fn_type(&llvm_params, false)
-        };
-        let actual_text = target.get_type().print_to_string().to_string();
-        let expected_text = expected.print_to_string().to_string();
-        if actual_text != expected_text {
-            return Err(self.err(format!(
-                "{role} function `{name}` LLVM signature {actual_text} does not match expected {expected_text}"
-            )));
-        }
-        Ok(target)
-    }
-
-    fn validate_par_map_scalar(&self, scalar: Scalar) -> bool {
-        match scalar {
-            Scalar::Tuple(id) => self.tuple_types.get(id as usize).is_some(),
-            Scalar::Struct(id) | Scalar::DynStructArray(id) | Scalar::Soa(id) => self.struct_types.get(id as usize).is_some(),
-            Scalar::Enum(id) => self.enum_types.get(id as usize).is_some(),
-            Scalar::Tagged(id) => self.tagged_defs.get(id as usize).is_some(),
-            _ => true,
-        }
-    }
-
     /// The byte offset of logical field `logical` within struct `struct_id`, read from the built
     /// LLVM struct type at the field's *physical* position — so it is correct under reordering.
     fn field_byte_offset(&self, struct_id: u32, logical: u32) -> u64 {
@@ -11495,40 +11093,6 @@ impl<'c, 'a> FnGen<'c, 'a> {
         self.builder.build_unreachable().map_err(|e| self.err(e))?;
         self.builder.position_at_end(ok);
         Ok(())
-    }
-
-    /// Derive the logical chunk count without division by zero or signed overflow. A null base,
-    /// non-positive element count, or non-positive width is the canonical empty source. Positive
-    /// inputs use `((len - 1) / width) + 1`, which cannot overflow signed i64.
-    fn virtual_chunks_count(
-        &self,
-        base: inkwell::values::PointerValue<'c>,
-        len: inkwell::values::IntValue<'c>,
-        width: inkwell::values::IntValue<'c>,
-    ) -> Result<inkwell::values::IntValue<'c>, CodegenError> {
-        let i64t = self.ctx.i64_type();
-        let zero = i64t.const_zero();
-        let one = i64t.const_int(1, false);
-        let base_live = self.builder.build_is_not_null(base, "chunks.base.live").map_err(|e| self.err(e))?;
-        let len_positive = self
-            .builder
-            .build_int_compare(IntPredicate::SGT, len, zero, "chunks.len.positive")
-            .map_err(|e| self.err(e))?;
-        let width_positive = self
-            .builder
-            .build_int_compare(IntPredicate::SGT, width, zero, "chunks.width.positive")
-            .map_err(|e| self.err(e))?;
-        let valid = self.builder.build_and(base_live, len_positive, "chunks.source.valid").map_err(|e| self.err(e))?;
-        let valid = self.builder.build_and(valid, width_positive, "chunks.source.valid").map_err(|e| self.err(e))?;
-        let numerator = self.builder.build_int_sub(len, one, "chunks.count.numerator").map_err(|e| self.err(e))?;
-        let denominator = self
-            .builder
-            .build_select(width_positive, width, one, "chunks.count.denominator")
-            .map_err(|e| self.err(e))?
-            .into_int_value();
-        let quotient = self.builder.build_int_unsigned_div(numerator, denominator, "chunks.count.quotient").map_err(|e| self.err(e))?;
-        let count = self.builder.build_int_add(quotient, one, "chunks.count").map_err(|e| self.err(e))?;
-        Ok(self.builder.build_select(valid, count, zero, "chunks.count.selected").map_err(|e| self.err(e))?.into_int_value())
     }
 
     /// Only a nonnegative count up to the signed byte limit divided by the target
@@ -12990,635 +12554,6 @@ impl<'c, 'a> FnGen<'c, 'a> {
             .ok_or_else(|| self.err(format!("intrinsic {name} returned no value")))
     }
 
-    /// Get (building it once) the `void(context, in_base, out_base, start, end)` range kernel for
-    /// `func`. The kernel owns the counted element loop: typed GEP → load → staged transforms →
-    /// direct call → store. The runtime calls it once per claimed range, so the hot element loop
-    /// contains no indirect callback. Copy captures are loaded once from the immutable call-scoped
-    /// context. Filter kernels use the same ABI: the count pass stores one survivor count to
-    /// `out_base`, while the scatter pass writes survivors at local offsets from the range's
-    /// prefix-adjusted `out_base`. Field stages extract logical AoS fields through the backend
-    /// layout map.
-    /// Building it temporarily repositions the shared builder, then restores it.
-    #[allow(clippy::too_many_arguments)] // The kernel ABI and staged pipeline are separate dimensions.
-    fn par_map_range_kernel(
-        &self,
-        generated_id: &GeneratedId,
-        func: &ProgramCall,
-        source: &ParallelSource,
-        in_ty: BasicTypeEnum<'c>,
-        out_ty: BasicTypeEnum<'c>,
-        elem_in: Ty,
-        elem_out: Ty,
-        capture_tys: &[Ty],
-        mode: ParMapKernelMode,
-        stages: &[ParMapStage],
-    ) -> Result<inkwell::values::PointerValue<'c>, CodegenError> {
-        let reduce = mode == ParMapKernelMode::Reduce;
-        let filter = matches!(mode, ParMapKernelMode::FilterCount | ParMapKernelMode::FilterScatter);
-        let filter_count = mode == ParMapKernelMode::FilterCount;
-        let filter_scatter = mode == ParMapKernelMode::FilterScatter;
-        let has_filter = stages.iter().any(|stage| matches!(
-            stage.kind,
-            ParMapStageKind::Filter | ParMapStageKind::FilterStrContains | ParMapStageKind::FilterField { .. }
-        ));
-        if filter && !has_filter {
-            return Err(self.err("par_map filter kernels require a filter stage"));
-        }
-        if mode == ParMapKernelMode::Materialize && has_filter {
-            return Err(self.err("par_map materialize kernels cannot contain filter stages"));
-        }
-        self.validate_par_map_input_type(elem_in)?;
-        self.validate_par_map_kernel_type(elem_out)?;
-        let reduce_ty = if reduce {
-            Some(match out_ty {
-                BasicTypeEnum::IntType(ty) => ty,
-                _ => return Err(self.err(format!("par_map reduction function `{func}` must return an integer"))),
-            })
-        } else {
-            None
-        };
-        let mut terminal_capture_start = 0usize;
-        for stage in stages {
-            self.validate_par_map_input_type(stage.elem_in)?;
-            if matches!(stage.kind, ParMapStageKind::Filter | ParMapStageKind::FilterStrContains | ParMapStageKind::FilterField { .. }) {
-                if stage.elem_out != stage.elem_in {
-                    return Err(self.err("par_map filter stage must preserve its element type"));
-                }
-                self.validate_par_map_input_type(stage.elem_out)?;
-            } else {
-                self.validate_par_map_kernel_type(stage.elem_out)?;
-            }
-            for ty in &stage.capture_tys {
-                self.validate_par_map_capture_type(*ty)?;
-            }
-            if stage.captures.len() != stage.capture_tys.len() {
-                return Err(self.err(format!(
-                    "par_map stage `{}` capture operand/type count mismatch: {} operands, {} types",
-                    stage
-                        .func
-                        .as_ref()
-                        .map(ProgramCall::as_str)
-                        .unwrap_or("<field>"),
-                    stage.captures.len(),
-                    stage.capture_tys.len()
-                )));
-            }
-            match stage.kind {
-                ParMapStageKind::Project { .. } | ParMapStageKind::FilterField { .. } => {
-                    if stage.func.is_some() || !stage.captures.is_empty() {
-                        return Err(self.err("par_map field stages cannot carry callable captures"));
-                    }
-                    self.par_map_stage_field_info(stage)?;
-                }
-                ParMapStageKind::FilterStrContains => {
-                    if stage.func.is_some() || stage.elem_in != Ty::Str || stage.elem_out != Ty::Str || stage.capture_tys != [Ty::Str] {
-                        return Err(self.err("par_map string filter must preserve str and carry one str needle capture"));
-                    }
-                }
-                ParMapStageKind::Map | ParMapStageKind::Filter => {
-                    let Some(stage_func) = stage.func.as_ref() else {
-                        return Err(self.err("par_map callable stage is missing its function"));
-                    };
-                    let expected_ret = match stage.kind {
-                        ParMapStageKind::Map => stage.elem_out,
-                        ParMapStageKind::Filter => Ty::Bool,
-                        _ => unreachable!("field stages are handled above"),
-                    };
-                    let expected_param_count = stage
-                        .capture_tys
-                        .len()
-                        .checked_add(1)
-                        .ok_or_else(|| self.err(format!("par_map stage `{stage_func}` capture count overflows")))?;
-                    let mut expected_params = Vec::with_capacity(expected_param_count);
-                    expected_params.push(stage.elem_in);
-                    expected_params.extend(stage.capture_tys.iter().copied());
-                    self.validate_par_map_callable(stage_func, &expected_params, expected_ret, "par_map stage")?;
-                }
-            }
-            terminal_capture_start = terminal_capture_start
-                .checked_add(stage.capture_tys.len())
-                .ok_or_else(|| self.err("par_map staged capture count overflows"))?;
-        }
-        if terminal_capture_start > capture_tys.len() {
-            return Err(self.err("par_map staged capture layout is shorter than its stage records"));
-        }
-        let terminal_capture_tys = capture_tys
-            .get(terminal_capture_start..)
-            .ok_or_else(|| self.err("par_map terminal capture layout is shorter than its stages"))?;
-        let terminal_input = stages.last().map_or(elem_in, |stage| stage.elem_out);
-        let terminal_param_count = terminal_capture_tys
-            .len()
-            .checked_add(1)
-            .ok_or_else(|| self.err(format!("par_map function `{func}` capture count overflows")))?;
-        let mut terminal_params = Vec::with_capacity(terminal_param_count);
-        terminal_params.push(terminal_input);
-        terminal_params.extend(terminal_capture_tys.iter().copied());
-        let target = self.validate_par_map_callable(func, &terminal_params, elem_out, "par_map terminal")?;
-        for ty in capture_tys {
-            self.validate_par_map_capture_type(*ty)?;
-        }
-        let name = self
-            .callable_preflight
-            .generated_names
-            .get(generated_id)
-            .ok_or_else(|| self.err("parallel generated identity was not collected"))?;
-        // Validate the complete staged shape before consulting the module cache. A malformed MIR
-        // node must not silently reuse an earlier kernel merely because its readable name collides.
-        if let Some(f) = self.module.get_function(name) {
-            return Ok(f.as_global_value().as_pointer_value());
-        }
-        let ptr_t = self.ctx.ptr_type(AddressSpace::default());
-        let i64t = self.ctx.i64_type();
-        let combine_chunks = self.callable_preflight.chunk_sums.contains(generated_id);
-        let virtual_source = matches!(source, ParallelSource::VirtualChunks { .. });
-        let mut context_fields: Vec<BasicTypeEnum<'c>> = Vec::with_capacity(capture_tys.len() + usize::from(virtual_source) * 2);
-        if virtual_source {
-            context_fields.push(i64t.into());
-            context_fields.push(i64t.into());
-        }
-        context_fields.extend(capture_tys.iter().map(|ty| self.llvm_type(*ty)));
-        let context_struct = self.ctx.struct_type(&context_fields, false);
-        let kernel = self.module.add_function(
-            name,
-            self.ctx
-                .void_type()
-                .fn_type(&[ptr_t.into(), ptr_t.into(), ptr_t.into(), i64t.into(), i64t.into()], false),
-            None,
-        );
-        mark_nounwind(self.ctx, kernel);
-        mark_private_helper(kernel);
-        // The synchronous runtime never retains the context or either base pointer. Input and the
-        // context are read-only; output is the runtime's fresh allocation and is written only
-        // through this disjoint range kernel. Input/context are not noalias: a Copy capture may
-        // contain a view into the input storage.
-        add_enum_attr(self.ctx, kernel, inkwell::attributes::AttributeLoc::Param(0), "readonly");
-        add_valued_enum_attr(
-            self.ctx,
-            kernel,
-            inkwell::attributes::AttributeLoc::Param(0),
-            "captures",
-            CAPTURES_NONE,
-        );
-        add_enum_attr(self.ctx, kernel, inkwell::attributes::AttributeLoc::Param(1), "readonly");
-        add_valued_enum_attr(
-            self.ctx,
-            kernel,
-            inkwell::attributes::AttributeLoc::Param(1),
-            "captures",
-            CAPTURES_NONE,
-        );
-        add_enum_attr(self.ctx, kernel, inkwell::attributes::AttributeLoc::Param(2), "noalias");
-        add_enum_attr(self.ctx, kernel, inkwell::attributes::AttributeLoc::Param(2), "writeonly");
-        add_valued_enum_attr(
-            self.ctx,
-            kernel,
-            inkwell::attributes::AttributeLoc::Param(2),
-            "captures",
-            CAPTURES_NONE,
-        );
-        let saved = self.builder.get_insert_block();
-        // This kernel has no DISubprogram; emitting into it while the outer function's debug location
-        // is active would attach a wrong-scope `!dbg` (a verifier error). Clear it while building
-        // the kernel, then restore the outer function's fallback location afterward (a no-op
-        // without debug info). The kernel needs no locations — the verifier's rule applies only to
-        // functions that carry debug info.
-        if self.dibuilder.is_some() {
-            self.builder.unset_current_debug_location();
-        }
-        let entry = self.ctx.append_basic_block(kernel, "entry");
-        let head = self.ctx.append_basic_block(kernel, "head");
-        let body = self.ctx.append_basic_block(kernel, "body");
-        let done = self.ctx.append_basic_block(kernel, "done");
-        let reject = has_filter.then(|| self.ctx.append_basic_block(kernel, "filter.reject"));
-        let cont = has_filter.then(|| self.ctx.append_basic_block(kernel, "filter.cont"));
-        self.builder.position_at_end(entry);
-        let context = kernel.get_nth_param(0).unwrap().into_pointer_value();
-        let in_base = kernel.get_nth_param(1).unwrap().into_pointer_value();
-        let out_base = kernel.get_nth_param(2).unwrap().into_pointer_value();
-        let start = kernel.get_nth_param(3).unwrap().into_int_value();
-        let end = kernel.get_nth_param(4).unwrap().into_int_value();
-        let (virtual_width, virtual_element_count) = if virtual_source {
-            let width_field = self.builder.build_struct_gep(context_struct, context, 0, "chunks.width.ptr").map_err(|e| self.err(e))?;
-            let count_field = self.builder.build_struct_gep(context_struct, context, 1, "chunks.elem.count.ptr").map_err(|e| self.err(e))?;
-            let width = self.builder.build_load(i64t, width_field, "chunks.width").map_err(|e| self.err(e))?.into_int_value();
-            let count = self.builder.build_load(i64t, count_field, "chunks.elem.count").map_err(|e| self.err(e))?.into_int_value();
-            (Some(width), Some(count))
-        } else {
-            (None, None)
-        };
-        let capture_offset = if virtual_source { 2 } else { 0 };
-        let capture_values = if capture_tys.is_empty() {
-            Vec::new()
-        } else {
-            capture_tys
-                .iter()
-                .enumerate()
-                .map(|(i, ty)| {
-                    let field = self
-                        .builder
-                        .build_struct_gep(context_struct, context, (i + capture_offset) as u32, "parcap")
-                        .map_err(|e| self.err(e))?;
-                    self.builder
-                        .build_load(self.llvm_type(*ty), field, "parcapv")
-                        .map_err(|e| self.err(e))
-                })
-                .collect::<Result<Vec<_>, CodegenError>>()?
-        };
-        self.builder.build_unconditional_branch(head).map_err(|e| self.err(e))?;
-
-        // Enter while i < end. Advance to end for a certified sum, i+1 otherwise. Filter kernels
-        // also carry a stable survivor/output index for the current range.
-        self.builder.position_at_end(head);
-        let phi = self.builder.build_phi(i64t, "i").map_err(|e| self.err(e))?;
-        phi.add_incoming(&[(&start, entry)]);
-        let i = phi.as_basic_value().into_int_value();
-        let survivor_phi = if filter {
-            let survivor = self.builder.build_phi(i64t, "survivors").map_err(|e| self.err(e))?;
-            let zero = i64t.const_zero();
-            survivor.add_incoming(&[(&zero, entry)]);
-            Some(survivor)
-        } else {
-            None
-        };
-        let output_index_phi = if filter_scatter {
-            let output_index = self.builder.build_phi(i64t, "out.index").map_err(|e| self.err(e))?;
-            let zero = i64t.const_zero();
-            output_index.add_incoming(&[(&zero, entry)]);
-            Some(output_index)
-        } else {
-            None
-        };
-        let acc_phi = if let Some(reduce_ty) = reduce_ty {
-            let acc = self.builder.build_phi(reduce_ty, "acc").map_err(|e| self.err(e))?;
-            let zero = reduce_ty.const_zero();
-            acc.add_incoming(&[(&zero, entry)]);
-            Some(acc)
-        } else {
-            None
-        };
-        let more = self
-            .builder
-            .build_int_compare(inkwell::IntPredicate::ULT, i, end, "more")
-            .map_err(|e| self.err(e))?;
-        self.builder.build_conditional_branch(more, body, done).map_err(|e| self.err(e))?;
-
-        self.builder.position_at_end(body);
-        let x = match source {
-            // A positive logical count may have a null payload when its record stride is zero.
-            // The unique value needs no load; keep this inside the outlined kernel rather than
-            // allocating addressable storage in the enclosing source function.
-            ParallelSource::Materialized(_) if self.element_allocation_size(in_ty) == 0 => {
-                in_ty.const_zero()
-            }
-            ParallelSource::Materialized(_) => {
-                let in_p = unsafe {
-                    self.builder.build_in_bounds_gep(element_storage_type(self.ctx, in_ty), in_base, &[i], "in.elem").map_err(|e| self.err(e))?
-                };
-                self.load_element(in_ty, in_p, "x")?.0
-            }
-            ParallelSource::VirtualChunks { elem, .. } => {
-                let width = virtual_width.ok_or_else(|| self.err("virtual chunks kernel is missing its width"))?;
-                let element_count = virtual_element_count.ok_or_else(|| self.err("virtual chunks kernel is missing its element count"))?;
-                let physical_ty = self.llvm_type(*elem);
-                let elem_size = i64t.const_int(self.element_allocation_size(physical_ty), false);
-                let checked_start = |index| -> Result<_, CodegenError> {
-                    let product = self
-                        .call_overflow_intrinsic("llvm.umul.with.overflow", i64t, index, width)?
-                        .into_struct_value();
-                    let chunk_start = self.builder.build_extract_value(product, 0, "chunks.start").map_err(|e| self.err(e))?.into_int_value();
-                    let start_overflow = self.builder.build_extract_value(product, 1, "chunks.start.overflow").map_err(|e| self.err(e))?.into_int_value();
-                    let start_negative = self.builder.build_int_compare(IntPredicate::SLT, chunk_start, i64t.const_zero(), "chunks.start.negative").map_err(|e| self.err(e))?;
-                    let start_past_end = self.builder.build_int_compare(IntPredicate::UGT, chunk_start, element_count, "chunks.start.past.end").map_err(|e| self.err(e))?;
-                    let invalid = self.builder.build_or(start_overflow, start_negative, "chunks.start.invalid").map_err(|e| self.err(e))?;
-                    let invalid = self.builder.build_or(invalid, start_past_end, "chunks.start.invalid").map_err(|e| self.err(e))?;
-                    self.guard_allocation_size_in(kernel, invalid)?;
-
-                    let byte_product = self
-                        .call_overflow_intrinsic("llvm.umul.with.overflow", i64t, chunk_start, elem_size)?
-                        .into_struct_value();
-                    let byte_offset = self.builder.build_extract_value(byte_product, 0, "chunks.byte.offset").map_err(|e| self.err(e))?.into_int_value();
-                    let byte_overflow = self.builder.build_extract_value(byte_product, 1, "chunks.byte.overflow").map_err(|e| self.err(e))?.into_int_value();
-                    let byte_negative = self.builder.build_int_compare(IntPredicate::SLT, byte_offset, i64t.const_zero(), "chunks.byte.negative").map_err(|e| self.err(e))?;
-                    let invalid = self.builder.build_or(byte_overflow, byte_negative, "chunks.byte.invalid").map_err(|e| self.err(e))?;
-                    self.guard_allocation_size_in(kernel, invalid)?;
-                    Ok((chunk_start, byte_offset))
-                };
-                let (chunk_start, byte_offset) = checked_start(i)?;
-                // The range is nonempty here. Check both endpoint offsets before forming
-                // any pointer. Even for a valid short tail, end * width may exceed i64.
-                let last = if combine_chunks {
-                    let index = self.builder.build_int_sub(end, i64t.const_int(1, false), "chunks.last").map_err(|e| self.err(e))?;
-                    checked_start(index)?.0
-                } else {
-                    chunk_start
-                };
-                let remaining = self.builder.build_int_sub(element_count, last, "chunks.remaining").map_err(|e| self.err(e))?;
-                let short = self.builder.build_int_compare(IntPredicate::ULT, remaining, width, "chunks.short").map_err(|e| self.err(e))?;
-                let chunk_len = self.builder.build_select(short, remaining, width, "chunks.len").map_err(|e| self.err(e))?.into_int_value();
-                let chunk_len = if combine_chunks {
-                    // Positive width gives start <= last. Adding at most count - last
-                    // keeps the combined length within count - start.
-                    let prefix = self.builder.build_int_sub(last, chunk_start, "chunks.prefix").map_err(|e| self.err(e))?;
-                    self.builder.build_int_add(prefix, chunk_len, "chunks.range.len").map_err(|e| self.err(e))?
-                } else {
-                    chunk_len
-                };
-                let chunk_ptr = unsafe {
-                    self.builder.build_gep(self.ctx.i8_type(), in_base, &[byte_offset], "chunks.ptr").map_err(|e| self.err(e))?
-                };
-                let slice_ty = match in_ty {
-                    BasicTypeEnum::StructType(ty) => ty,
-                    _ => return Err(self.err("virtual chunks logical input is not a slice aggregate")),
-                };
-                let slice = self.builder.build_insert_value(slice_ty.get_poison(), chunk_ptr, 0, "chunk.ptr").map_err(|e| self.err(e))?.into_struct_value();
-                self.builder.build_insert_value(slice, chunk_len, 1, "chunk.len").map_err(|e| self.err(e))?.into_struct_value().into()
-            }
-        };
-        let mut current = x;
-        let mut capture_start = 0usize;
-        for (stage_idx, stage) in stages.iter().enumerate() {
-            let capture_end = capture_start
-                .checked_add(stage.capture_tys.len())
-                .ok_or_else(|| self.err("par_map staged capture count overflows"))?;
-            match stage.kind {
-                ParMapStageKind::Map | ParMapStageKind::Filter => {
-                    let Some(stage_func) = stage.func.as_ref() else {
-                        return Err(self.err("par_map callable stage is missing its function"));
-                    };
-                    let target = self
-                        .program_funcs
-                        .get(stage_func)
-                        .copied()
-                        .ok_or_else(|| self.err(format!("par_map stage function `{stage_func}` is missing from codegen")))?;
-                    let mut call_args: Vec<BasicMetadataValueEnum<'c>> = Vec::with_capacity(1 + stage.capture_tys.len());
-                    call_args.push(current.into());
-                    call_args.extend(capture_values[capture_start..capture_end].iter().map(|value| BasicMetadataValueEnum::from(*value)));
-                    let stage_call = self
-                        .builder
-                        .build_call(target, &call_args, "stage")
-                        .map_err(|e| self.err(e))?;
-                    let stage_declaration = self
-                        .callable_preflight
-                        .declarations
-                        .get(stage_func)
-                        .ok_or_else(|| callable_target_error(stage_func))?;
-                    add_scalar_call_facts(
-                        self.ctx,
-                        stage_call,
-                        &stage_declaration.signature.params,
-                        &stage_declaration.signature.modes,
-                        stage_declaration.signature.ret,
-                        stage_declaration.signature.cleanup,
-                        0,
-                    )?;
-                    let stage_value = stage_call
-                        .try_as_basic_value()
-                        .basic()
-                        .ok_or_else(|| self.err(format!("par_map stage function `{stage_func}` must return a value")))?;
-                    if stage.kind == ParMapStageKind::Map {
-                        current = stage_value;
-                    } else {
-                        let predicate = match stage_value {
-                            BasicValueEnum::IntValue(value) if value.get_type().get_bit_width() == 1 => value,
-                            _ => return Err(self.err(format!("par_map filter `{stage_func}` must return bool"))),
-                        };
-                        let pass = self.ctx.append_basic_block(kernel, &format!("filter.pass.{stage_idx}"));
-                        self.builder
-                            .build_conditional_branch(predicate, pass, reject.expect("filter reject block"))
-                            .map_err(|e| self.err(e))?;
-                        self.builder.position_at_end(pass);
-                    }
-                }
-                ParMapStageKind::Project { .. } => {
-                    let (physical, _) = self.par_map_stage_field_info(stage)?;
-                    let current_struct = match current {
-                        BasicValueEnum::StructValue(value) => value,
-                        _ => return Err(self.err("par_map projection stage needs an aggregate current value")),
-                    };
-                    current = self
-                        .builder
-                        .build_extract_value(current_struct, physical, "project")
-                        .map_err(|e| self.err(e))?;
-                }
-                ParMapStageKind::FilterField { .. } => {
-                    let (physical, field_ty) = self.par_map_stage_field_info(stage)?;
-                    let current_struct = match current {
-                        BasicValueEnum::StructValue(value) => value,
-                        _ => return Err(self.err("par_map field filter needs an aggregate current value")),
-                    };
-                    let field_value = self
-                        .builder
-                        .build_extract_value(current_struct, physical, "wherefield")
-                        .map_err(|e| self.err(e))?;
-                    if field_ty != Ty::Bool {
-                        return Err(self.err("par_map field filter extracted a non-bool value"));
-                    }
-                    let predicate = match field_value {
-                        BasicValueEnum::IntValue(value) if value.get_type().get_bit_width() == 1 => value,
-                        _ => return Err(self.err("par_map field filter extracted a non-bool LLVM value")),
-                    };
-                    let pass = self.ctx.append_basic_block(kernel, &format!("filter.pass.{stage_idx}"));
-                    self.builder
-                        .build_conditional_branch(predicate, pass, reject.expect("filter reject block"))
-                        .map_err(|e| self.err(e))?;
-                    self.builder.position_at_end(pass);
-                    current = current_struct.into();
-                }
-                ParMapStageKind::FilterStrContains => {
-                    let current_str = match current {
-                        BasicValueEnum::StructValue(value) => value,
-                        _ => return Err(self.err("par_map string filter needs a str current value")),
-                    };
-                    let needle = capture_values
-                        .get(capture_start)
-                        .copied()
-                        .ok_or_else(|| self.err("par_map string filter is missing its needle capture"))?;
-                    let needle_str = match needle {
-                        BasicValueEnum::StructValue(value) => value,
-                        _ => return Err(self.err("par_map string filter needle is not a str value")),
-                    };
-                    let hp = self.builder.build_extract_value(current_str, 0, "contains.hay.ptr").map_err(|e| self.err(e))?;
-                    let hl = self.builder.build_extract_value(current_str, 1, "contains.hay.len").map_err(|e| self.err(e))?;
-                    let np = self.builder.build_extract_value(needle_str, 0, "contains.needle.ptr").map_err(|e| self.err(e))?;
-                    let nl = self.builder.build_extract_value(needle_str, 1, "contains.needle.len").map_err(|e| self.err(e))?;
-                    let contains_fn = self.runtime(RuntimeKey::StrContains);
-                    let contains_value = self
-                        .builder
-                        .build_call(contains_fn, &[hp.into(), hl.into(), np.into(), nl.into()], "contains")
-                        .map_err(|e| self.err(e))?
-                        .try_as_basic_value()
-                        .basic()
-                        .ok_or_else(|| self.err("str_contains returned no value"))?;
-                    let BasicValueEnum::IntValue(contains) = contains_value else {
-                        return Err(self.err("str_contains returned a non-integer predicate"));
-                    };
-                    let predicate = self
-                        .builder
-                        .build_int_compare(IntPredicate::NE, contains, self.ctx.i32_type().const_zero(), "contains.pred")
-                        .map_err(|e| self.err(e))?;
-                    let pass = self.ctx.append_basic_block(kernel, &format!("filter.pass.{stage_idx}"));
-                    self.builder
-                        .build_conditional_branch(predicate, pass, reject.expect("filter reject block"))
-                        .map_err(|e| self.err(e))?;
-                    self.builder.position_at_end(pass);
-                    current = current_str.into();
-                }
-            }
-            capture_start = capture_end;
-        }
-        let survivor_block = self.builder.get_insert_block().expect("par_map survivor predecessor");
-        if filter {
-            if filter_scatter {
-                let mut call_args: Vec<BasicMetadataValueEnum<'c>> =
-                    Vec::with_capacity(1 + capture_values.len().saturating_sub(capture_start));
-                call_args.push(current.into());
-                call_args.extend(capture_values[capture_start..].iter().map(|value| BasicMetadataValueEnum::from(*value)));
-                let terminal_call = self
-                    .builder
-                    .build_call(target, &call_args, "r")
-                    .map_err(|e| self.err(e))?;
-                let terminal_declaration = self
-                    .callable_preflight
-                    .declarations
-                    .get(func)
-                    .ok_or_else(|| callable_target_error(func))?;
-                add_scalar_call_facts(
-                    self.ctx,
-                    terminal_call,
-                    &terminal_declaration.signature.params,
-                    &terminal_declaration.signature.modes,
-                    terminal_declaration.signature.ret,
-                    terminal_declaration.signature.cleanup,
-                    0,
-                )?;
-                let r = terminal_call
-                    .try_as_basic_value()
-                    .basic()
-                    .ok_or_else(|| self.err("par_map function must return a value"))?;
-                let out_index = output_index_phi.expect("filter scatter output index").as_basic_value().into_int_value();
-                let out_p = unsafe {
-                    self.builder.build_in_bounds_gep(element_storage_type(self.ctx, out_ty), out_base, &[out_index], "out.elem").map_err(|e| self.err(e))?
-                };
-                self.builder.build_store(out_p, self.stored_element(r)?).map_err(|e| self.err(e))?;
-            }
-            self.builder
-                .build_unconditional_branch(cont.expect("filter continuation block"))
-                .map_err(|e| self.err(e))?;
-            self.builder.position_at_end(reject.expect("filter reject block"));
-            self.builder
-                .build_unconditional_branch(cont.expect("filter continuation block"))
-                .map_err(|e| self.err(e))?;
-            self.builder.position_at_end(cont.expect("filter continuation block"));
-            let accepted = self.builder.build_phi(self.ctx.bool_type(), "accepted").map_err(|e| self.err(e))?;
-            let true_value = self.ctx.bool_type().const_int(1, false);
-            let false_value = self.ctx.bool_type().const_zero();
-            accepted.add_incoming(&[(&true_value, survivor_block), (&false_value, reject.expect("filter reject block"))]);
-            let accepted_i64 = self
-                .builder
-                .build_int_z_extend(accepted.as_basic_value().into_int_value(), i64t, "accepted.i64")
-                .map_err(|e| self.err(e))?;
-            let survivor_next = self
-                .builder
-                .build_int_add(survivor_phi.expect("filter survivor count").as_basic_value().into_int_value(), accepted_i64, "survivors.next")
-                .map_err(|e| self.err(e))?;
-            survivor_phi.expect("filter survivor count").add_incoming(&[(&survivor_next, cont.expect("filter continuation block"))]);
-            if let Some(output_index_phi) = &output_index_phi {
-                let output_next = self
-                    .builder
-                    .build_int_add(output_index_phi.as_basic_value().into_int_value(), accepted_i64, "out.next")
-                    .map_err(|e| self.err(e))?;
-                output_index_phi.add_incoming(&[(&output_next, cont.expect("filter continuation block"))]);
-            }
-            let next = self.builder.build_int_add(i, i64t.const_int(1, false), "next").map_err(|e| self.err(e))?;
-            phi.add_incoming(&[(&next, cont.expect("filter continuation block"))]);
-            self.builder.build_unconditional_branch(head).map_err(|e| self.err(e))?;
-        } else {
-            let mut call_args: Vec<BasicMetadataValueEnum<'c>> =
-                Vec::with_capacity(1 + capture_values.len().saturating_sub(capture_start));
-            call_args.push(current.into());
-            call_args.extend(capture_values[capture_start..].iter().map(|value| BasicMetadataValueEnum::from(*value)));
-            let terminal_call = self
-                .builder
-                .build_call(target, &call_args, "r")
-                .map_err(|e| self.err(e))?;
-            let terminal_declaration = self
-                .callable_preflight
-                .declarations
-                .get(func)
-                .ok_or_else(|| callable_target_error(func))?;
-            add_scalar_call_facts(
-                self.ctx,
-                terminal_call,
-                &terminal_declaration.signature.params,
-                &terminal_declaration.signature.modes,
-                terminal_declaration.signature.ret,
-                terminal_declaration.signature.cleanup,
-                0,
-            )?;
-            let r = terminal_call
-                .try_as_basic_value()
-                .basic()
-                .ok_or_else(|| self.err("par_map function must return a value"))?;
-            // A rejected element bypasses every later call. Join only the integer contribution
-            // here, without any survivor count, scatter cursor or output element address.
-            let (body_end, r) = if let (Some(reject), Some(cont)) = (reject, cont) {
-                self.builder.build_unconditional_branch(cont).map_err(|e| self.err(e))?;
-                self.builder.position_at_end(reject);
-                self.builder.build_unconditional_branch(cont).map_err(|e| self.err(e))?;
-                self.builder.position_at_end(cont);
-                let contribution = self.builder.build_phi(out_ty, "contribution").map_err(|e| self.err(e))?;
-                contribution.add_incoming(&[(&r, survivor_block), (&out_ty.const_zero(), reject)]);
-                (cont, contribution.as_basic_value())
-            } else {
-                (survivor_block, r)
-            };
-            if let Some(acc_phi) = &acc_phi {
-                let r = match r {
-                    BasicValueEnum::IntValue(v) => v,
-                    _ => return Err(self.err("par_map reduction function must return an integer")),
-                };
-                let next_acc = self
-                    .builder
-                    .build_int_add(acc_phi.as_basic_value().into_int_value(), r, "acc.next")
-                    .map_err(|e| self.err(e))?;
-                acc_phi.add_incoming(&[(&next_acc, body_end)]);
-            } else {
-                let out_p = unsafe {
-                    self.builder.build_in_bounds_gep(element_storage_type(self.ctx, out_ty), out_base, &[i], "out.elem").map_err(|e| self.err(e))?
-                };
-                self.builder.build_store(out_p, self.stored_element(r)?).map_err(|e| self.err(e))?;
-            }
-            let next = if combine_chunks {
-                end
-            } else {
-                self.builder.build_int_add(i, i64t.const_int(1, false), "next").map_err(|e| self.err(e))?
-            };
-            phi.add_incoming(&[(&next, body_end)]);
-            self.builder.build_unconditional_branch(head).map_err(|e| self.err(e))?;
-        }
-
-        self.builder.position_at_end(done);
-        if let Some(acc_phi) = &acc_phi {
-            self.builder
-                .build_store(out_base, acc_phi.as_basic_value())
-                .map_err(|e| self.err(e))?;
-        }
-        if filter_count {
-            self.builder
-                .build_store(out_base, survivor_phi.expect("filter count survivor count").as_basic_value())
-                .map_err(|e| self.err(e))?;
-        }
-        self.builder.build_return(None).map_err(|e| self.err(e))?;
-        match saved {
-            Some(s) => self.builder.position_at_end(s),
-            // No prior block: clear the position so later codegen doesn't append into the kernel.
-            None => self.builder.clear_insertion_position(),
-        }
-        // Restore an active debug location for the outer function's subsequent instructions.
-        self.set_line(self.fn_line, 0);
-        Ok(kernel.as_global_value().as_pointer_value())
-    }
-
     /// Set the builder's current debug location (opt-in). A no-op without debug info. `line == 0`
     /// (a statement with no recorded source line) falls back to the function line, so every body
     /// instruction carries a location — LLVM's verifier requires one on inlinable calls in a
@@ -13663,6 +12598,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
         // Allocate slots at the start of the entry block.
         let entry = self.blocks[self.f.entry as usize];
         self.builder.position_at_end(entry);
+        self.params = self.join_parameters()?;
         for (i, ty) in self.f.slots.iter().enumerate() {
             if let Some(parameter) = self.f.params.iter().position(|slot| *slot as usize == i)
                 && matches!(
@@ -13670,9 +12606,9 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     Some(align_ast::ParamMode::Borrow | align_ast::ParamMode::BorrowMut)
                 )
             {
-                let incoming = self
-                    .func
-                    .get_nth_param(parameter as u32)
+                let incoming = *self
+                    .params
+                    .get(parameter)
                     .ok_or_else(|| self.err(format!("borrowed parameter {parameter} is missing")))?;
                 let pointer = if self
                     .f
@@ -13729,6 +12665,17 @@ impl<'c, 'a> FnGen<'c, 'a> {
             ptr.as_instruction().ok_or_else(|| self.err("byte storage alloca is not an instruction"))?
                 .set_alignment(1).map_err(|e| self.err(e))?;
             self.byte_storage.insert(slot, ptr);
+        }
+        for _ in self.cursor_plan.cursors() {
+            let word = self.ctx.i64_type();
+            let pointer = self.ctx.ptr_type(AddressSpace::default());
+            let cursor = Cursor {
+                handle: self.builder.build_alloca(pointer, "cursor.handle").map_err(|e| self.err(e))?,
+                base: self.builder.build_alloca(pointer, "cursor.base").map_err(|e| self.err(e))?,
+                len: self.builder.build_alloca(word, "cursor.len").map_err(|e| self.err(e))?,
+                room: self.builder.build_alloca(word, "cursor.room").map_err(|e| self.err(e))?,
+            };
+            self.cursors.push(cursor);
         }
         // Runtime-owned payloads keep their existing representation. Only a proven-nonescaping
         // header uses caller storage: one conservative 64-byte/16-aligned buffer per local, reused
@@ -14116,17 +13063,6 @@ impl<'c, 'a> FnGen<'c, 'a> {
                         self.builder
                             .build_call(self.runtime(free), &[p.into()], "")
                             .map_err(|e| self.err(e))?;
-                    } else if ty == Ty::StrFinder {
-                        // A hoisted repeated-needle plan (doc-13 §6.6): free the boxed searcher
-                        // (null-safe — a never-initialised synthetic-owner slot reads null). The
-                        // drop-flag machinery guards this so it runs exactly once on every exit path.
-                        let p = self
-                            .builder
-                            .build_load(self.ctx.ptr_type(AddressSpace::default()), self.slots[slot], "dropf")
-                            .map_err(|e| self.err(e))?;
-                        self.builder
-                            .build_call(self.runtime(RuntimeKey::StrFinderFree), &[p.into()], "")
-                            .map_err(|e| self.err(e))?;
                     } else if let Some(elem) = ty.array_builder_element() {
                         // An unfrozen `array_builder<T>`: free its storage + header. A `string`
                         // builder uses the string-array helper, a Move-record builder reuses its
@@ -14410,11 +13346,17 @@ impl<'c, 'a> FnGen<'c, 'a> {
     }
 
     fn gen_term(&mut self, block: align_mir::BlockId, t: &Term) -> Result<(), CodegenError> {
+        self.enter_cursors(block)?;
         match t {
             Term::Goto(target) => {
-                self.builder
+                let jump = self
+                    .builder
                     .build_unconditional_branch(self.blocks[*target as usize])
                     .map_err(|e| self.err(e))?;
+                if *target < block && self.f.unrolled.contains(target) {
+                    jump.set_metadata(unrolled_loop(self.ctx, 4), self.ctx.get_kind_id("llvm.loop"))
+                        .map_err(|_| self.err("name an unrolled loop"))?;
+                }
             }
             Term::Branch(cond, then_bb, else_bb) => {
                 let c = self.operand(cond)?.into_int_value();
@@ -14912,7 +13854,14 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     let c = self.operand(cond)?.into_int_value();
                     let av = self.operand(a)?;
                     let bv = self.operand(b)?;
-                    self.builder.build_select(c, av, bv, "sel").map_err(|e| self.err(e))?
+                    let chosen = self.builder.build_select(c, av, bv, "sel").map_err(|e| self.err(e))?;
+                    // The seed of a minimum or maximum: LLVM would choose behind the operation instead, and knows no
+                    // reduction in that. It keeps the form by itself only for integers.
+                    if matches!(b, Operand::Const(Const::Float(seed, _)) if seed.0.is_infinite()) {
+                        freeze_basic_value(self.builder, chosen, "kept")?
+                    } else {
+                        chosen
+                    }
                 }
             }
             Rvalue::Field(slot, path) => {
@@ -15183,7 +14132,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 let tgv = self.operand(tg)?.into_pointer_value();
                 let declaration = self.callable_preflight.declarations.get(lifted)
                     .ok_or_else(|| callable_target_error(lifted))?;
-                let identity = task_environment_identity(self.program, declaration, lifted, capture_tys)?;
+                let (_, identity) = environment_identity(self.program, declaration, lifted, capture_tys)?;
                 let thunk = self.generated_funcs.get(&identity)
                     .ok_or_else(|| self.err("task environment thunk was not collected"))?
                     .as_global_value().as_pointer_value();
@@ -15591,7 +14540,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     self.ctx.bool_type().const_int(1, false)
                 };
                 let max_elements = self.ctx.i64_type().const_int(
-                    (i64::MAX as u64) / u64::from(*check_alignment),
+                    (MAPPED_LEN_END - 1) / u64::from(*check_alignment),
                     false,
                 );
                 let length_representable = self
@@ -16422,345 +15371,40 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     .basic()
                     .expect("align_rt_chunks returns a {ptr,len}")
             }
-            Rvalue::ParMapParallel { src, func, stages, captures, capture_tys, elem_in, elem_out, work_weight }
-            | Rvalue::ParMapReduce { src, func, stages, captures, capture_tys, elem_in, elem_out, work_weight } => {
-                let reduce = matches!(rv, Rvalue::ParMapReduce { .. });
-                // Build one call-scoped immutable context for all prior map and terminal captures,
-                // then run the complete scalar chain in one range kernel. The runtime call is
-                // synchronous, so the entry alloca remains live until every worker has stopped
-                // reading it.
-                let Some((_physical_source_ty, source_elem_ty)) = preflight_parallel_source(self.f, src) else {
-                    return Err(self.err("par_map source shape could not be resolved"));
-                };
-                if source_elem_ty != *elem_in {
-                    return Err(self.err(format!(
-                        "par_map source element type {source_elem_ty:?} does not match declared input {elem_in:?}"
-                    )));
+            Rvalue::ParMap { kernel, captures, capture_tys, count, output, work_weight } => {
+                let declaration = self.callable_preflight.declarations.get(kernel).ok_or_else(|| callable_target_error(kernel))?;
+                let (_, identity) = environment_identity(self.program, declaration, kernel, capture_tys)?;
+                let thunk = self.generated_funcs.get(&identity)
+                    .ok_or_else(|| self.err("par_map kernel thunk was not collected"))?
+                    .as_global_value().as_pointer_value();
+                // The runtime waits for all threads, so what they read may stand in this frame.
+                let fields: Vec<BasicTypeEnum> = capture_tys.iter()
+                    .map(|ty| abi_type(self.ctx, *ty, self.struct_types, self.enum_types, self.tagged_types)).collect();
+                let environment_ty = self.ctx.struct_type(&fields, false);
+                let environment = self.alloca_at_entry(environment_ty.into(), "par.environment")?;
+                for (index, capture) in (0..).zip(captures) {
+                    let value = self.operand(capture)?;
+                    let field = self.builder.build_struct_gep(environment_ty, environment, index, "par.capture").map_err(|e| self.err(e))?;
+                    self.builder.build_store(field, value).map_err(|e| self.err(e))?;
                 }
-                self.validate_par_map_input_type(*elem_in)?;
-                self.validate_par_map_kernel_type(*elem_out)?;
-                let Some(output_scalar) = ty_to_scalar(*elem_out).filter(|scalar| matches!(scalar, Scalar::Int(_) | Scalar::Float(_) | Scalar::Bool | Scalar::Char)) else {
-                    return Err(self.err("par_map range output must be a non-owning primitive scalar"));
-                };
-                let expected_result_ty = if reduce { *elem_out } else { Ty::DynArray(output_scalar) };
-                if result_ty != expected_result_ty {
-                    return Err(self.err(format!(
-                        "par_map result container {result_ty:?} does not match declared output {expected_result_ty:?}"
-                    )));
-                }
-                let mut stage_input = *elem_in;
-                for stage in stages {
-                    if stage.elem_in != stage_input {
-                        return Err(self.err(format!(
-                            "par_map stage input {:?} does not follow previous output {:?}",
-                            stage.elem_in, stage_input
-                        )));
-                    }
-                    match stage.kind {
-                        ParMapStageKind::Map | ParMapStageKind::Project { .. } => stage_input = stage.elem_out,
-                        ParMapStageKind::Filter | ParMapStageKind::FilterStrContains | ParMapStageKind::FilterField { .. }
-                            if stage.elem_out == stage.elem_in => {}
-                        ParMapStageKind::Filter | ParMapStageKind::FilterStrContains | ParMapStageKind::FilterField { .. } => {
-                            return Err(self.err("par_map filter stage must preserve its element type"));
-                        }
-                    }
-                }
-                if captures.len() != capture_tys.len() {
-                    return Err(self.err(format!(
-                        "par_map capture operand/type count mismatch: {} operands, {} types",
-                        captures.len(),
-                        capture_tys.len()
-                    )));
-                }
-                let mut all_captures = Vec::new();
-                let mut all_capture_tys = Vec::new();
-                for stage in stages {
-                    if stage.captures.len() != stage.capture_tys.len() {
-                        return Err(self.err(format!(
-                            "par_map stage `{}` capture operand/type count mismatch: {} operands, {} types",
-                            stage
-                                .func
-                                .as_ref()
-                                .map(ProgramCall::as_str)
-                                .unwrap_or("<field>"),
-                            stage.captures.len(),
-                            stage.capture_tys.len()
-                        )));
-                    }
-                    self.validate_par_map_input_type(stage.elem_in)?;
-                    if matches!(stage.kind, ParMapStageKind::Filter | ParMapStageKind::FilterStrContains | ParMapStageKind::FilterField { .. }) {
-                        if stage.elem_out != stage.elem_in {
-                            return Err(self.err("par_map filter stage must preserve its element type"));
-                        }
-                        self.validate_par_map_input_type(stage.elem_out)?;
-                    } else {
-                        self.validate_par_map_kernel_type(stage.elem_out)?;
-                    }
-                    for (op, ty) in stage.captures.iter().zip(&stage.capture_tys) {
-                        let actual = self.checked_operand_ty(op)?;
-                        if actual != *ty {
-                            return Err(self.err(format!(
-                                "par_map stage capture has type {actual:?}, declared {ty:?}"
-                            )));
-                        }
-                        self.validate_par_map_capture_type(*ty)?;
-                        all_captures.push(self.operand(op)?);
-                        all_capture_tys.push(*ty);
-                    }
-                }
-                for (op, ty) in captures.iter().zip(capture_tys) {
-                    let actual = self.checked_operand_ty(op)?;
-                    if actual != *ty {
-                        return Err(self.err(format!("par_map capture has type {actual:?}, declared {ty:?}")));
-                    }
-                    self.validate_par_map_capture_type(*ty)?;
-                    all_captures.push(self.operand(op)?);
-                    all_capture_tys.push(*ty);
-                }
-                let (agg, virtual_width) = match src.as_ref() {
-                    ParallelSource::Materialized(source) => {
-                        let agg = match self.operand(source)? {
-                            BasicValueEnum::StructValue(value) => value,
-                            _ => return Err(self.err("par_map source view is not an LLVM aggregate")),
-                        };
-                        (agg, None)
-                    }
-                    ParallelSource::VirtualChunks { base, width, .. } => {
-                        if !stages.is_empty() {
-                            return Err(self.err("virtual chunks par_map source cannot contain prior stages"));
-                        }
-                        let agg = match self.operand(base)? {
-                            BasicValueEnum::StructValue(value) => value,
-                            _ => return Err(self.err("virtual chunks base view is not an LLVM aggregate")),
-                        };
-                        let width = match self.operand(width)? {
-                            BasicValueEnum::IntValue(value) if value.get_type().get_bit_width() == 64 => value,
-                            _ => return Err(self.err("virtual chunks width is not i64")),
-                        };
-                        (agg, Some(width))
-                    }
-                };
-                let in_ptr = self.builder.build_extract_value(agg, 0, "inptr").map_err(|e| self.err(e))?;
-                let source_count = match self.builder.build_extract_value(agg, 1, "incnt").map_err(|e| self.err(e))? {
-                    BasicValueEnum::IntValue(value) => value,
-                    _ => return Err(self.err("par_map source view length is not an integer")),
-                };
-                let in_ptr = match in_ptr {
-                    BasicValueEnum::PointerValue(value) => value,
-                    _ => return Err(self.err("par_map source view pointer is not a pointer")),
-                };
-                let count = if let Some(width) = virtual_width {
-                    self.virtual_chunks_count(in_ptr, source_count, width)?
-                } else {
-                    source_count
-                };
-                let in_ty = self.llvm_type(*elem_in);
-                let out_ty = self.llvm_type(*elem_out);
+                let count = self.operand(count)?;
                 let i64t = self.ctx.i64_type();
-                let in_stride = i64t.const_int(self.element_allocation_size(in_ty), false);
-                let out_stride = i64t.const_int(self.element_allocation_size(out_ty), false);
-                let work_weight_value = i64t.const_int(u64::from(*work_weight), false);
-                let context = if all_capture_tys.is_empty() && virtual_width.is_none() {
-                    self.ctx.ptr_type(AddressSpace::default()).const_null()
-                } else {
-                    let mut fields: Vec<BasicTypeEnum<'c>> = Vec::with_capacity(all_capture_tys.len() + usize::from(virtual_width.is_some()) * 2);
-                    if virtual_width.is_some() {
-                        fields.push(i64t.into());
-                        fields.push(i64t.into());
+                let mut arguments: Vec<BasicMetadataValueEnum> = vec![environment.into(), count.into()];
+                let runtime = match output {
+                    ParMapOutput::Sum => RuntimeKey::ParMapReduce,
+                    ParMapOutput::All(elem) | ParMapOutput::Kept(elem) => {
+                        arguments.push(i64t.const_int(self.element_allocation_size(self.llvm_type(*elem)), false).into());
+                        if matches!(output, ParMapOutput::All(_)) { RuntimeKey::ParMap } else { RuntimeKey::ParMapFilter }
                     }
-                    fields.extend(all_capture_tys.iter().map(|ty| self.llvm_type(*ty)));
-                    let context_ty = self.ctx.struct_type(&fields, false);
-                    let context = self.alloca_at_entry(context_ty.into(), "par_map_context")?;
-                    let mut context_index = 0usize;
-                    if let Some(width) = virtual_width {
-                        for value in [
-                            BasicValueEnum::IntValue(width),
-                            BasicValueEnum::IntValue(source_count),
-                        ] {
-                            let field = self
-                                .builder
-                                .build_struct_gep(context_ty, context, context_index as u32, "chunks.context")
-                                .map_err(|e| self.err(e))?;
-                            self.builder.build_store(field, value).map_err(|e| self.err(e))?;
-                            context_index += 1;
-                        }
-                    }
-                    for (i, value) in all_captures.iter().enumerate() {
-                        let field = self
-                            .builder
-                            .build_struct_gep(context_ty, context, (i + context_index) as u32, "parcap")
-                            .map_err(|e| self.err(e))?;
-                        self.builder.build_store(field, *value).map_err(|e| self.err(e))?;
-                    }
-                    context
                 };
-                let has_filter = stages
-                    .iter()
-                    .any(|stage| matches!(stage.kind, ParMapStageKind::Filter | ParMapStageKind::FilterStrContains | ParMapStageKind::FilterField { .. }));
-                let sty = slice_struct_type(self.ctx);
-                let generated_ids = parallel_generated_ids(
-                    self.program,
-                    &self.callable_preflight.declarations,
-                    self.f,
-                    src,
-                    func,
-                    stages,
-                    capture_tys,
-                    *elem_in,
-                    *elem_out,
-                    *work_weight,
-                    reduce,
-                )?;
-                if reduce {
-                    let out_int = match out_ty {
-                        BasicTypeEnum::IntType(ty) => ty,
-                        _ => return Err(self.err("par_map reduction result must be an integer")),
-                    };
-                    let reduce_id = generated_ids
-                        .first()
-                        .ok_or_else(|| self.err("parallel reduce identity was not collected"))?;
-                    let kernel = self.par_map_range_kernel(
-                        reduce_id,
-                        func,
-                        src,
-                        in_ty,
-                        out_ty,
-                        *elem_in,
-                        *elem_out,
-                        &all_capture_tys,
-                        ParMapKernelMode::Reduce,
-                        stages,
-                    )?;
-                    // A39 returns the wrapping sum bits in i64. Restore the source width.
-                    let raw = self
-                        .builder
-                        .build_call(
-                            self.runtime(RuntimeKey::ParMapReduce),
-                            &[context.into(), in_ptr.into(), count.into(), in_stride.into(), out_stride.into(), work_weight_value.into(), kernel.into()],
-                            "parsum",
-                        )
-                        .map_err(|e| self.err(e))?
-                        .try_as_basic_value()
-                        .basic()
-                        .ok_or_else(|| self.err("align_rt_par_map_reduce returned no value"))?;
-                    let BasicValueEnum::IntValue(raw) = raw else {
-                        return Err(self.err("align_rt_par_map_reduce returned a non-integer value"));
-                    };
-                    if out_int.get_bit_width() == 64 {
-                        raw.into()
-                    } else {
-                        self.builder
-                            .build_int_truncate(raw, out_int, "parsum_narrow")
-                            .map_err(|e| self.err(e))?
-                            .into()
-                    }
-                } else if has_filter {
-                    let count_id = generated_ids
-                        .iter()
-                        .find(|id| {
-                            matches!(
-                                id,
-                                GeneratedId::Parallel(parallel)
-                                    if parallel.mode == ParallelKernelMode::FilterCount
-                            )
-                        })
-                        .ok_or_else(|| self.err("parallel count identity was not collected"))?;
-                    let scatter_id = generated_ids
-                        .iter()
-                        .find(|id| {
-                            matches!(
-                                id,
-                                GeneratedId::Parallel(parallel)
-                                    if parallel.mode == ParallelKernelMode::FilterScatter
-                            )
-                        })
-                        .ok_or_else(|| self.err("parallel scatter identity was not collected"))?;
-                    let count_kernel = self.par_map_range_kernel(
-                        count_id,
-                        func,
-                        src,
-                        in_ty,
-                        out_ty,
-                        *elem_in,
-                        *elem_out,
-                        &all_capture_tys,
-                        ParMapKernelMode::FilterCount,
-                        stages,
-                    )?;
-                    let scatter_kernel = self.par_map_range_kernel(
-                        scatter_id,
-                        func,
-                        src,
-                        in_ty,
-                        out_ty,
-                        *elem_in,
-                        *elem_out,
-                        &all_capture_tys,
-                        ParMapKernelMode::FilterScatter,
-                        stages,
-                    )?;
-                    // The runtime counts each stable range, computes prefix offsets, then reruns
-                    // the Pure chain to scatter survivors in source order into the exact buffer.
-                    self.builder
-                        .build_call(
-                            self.runtime(RuntimeKey::ParMapFilter),
-                            &[
-                                context.into(),
-                                in_ptr.into(),
-                                count.into(),
-                                in_stride.into(),
-                                out_stride.into(),
-                                work_weight_value.into(),
-                                count_kernel.into(),
-                                scatter_kernel.into(),
-                            ],
-                            "pfilter",
-                        )
-                        .map_err(|e| self.err(e))?
-                        .try_as_basic_value()
-                        .basic()
-                        .expect("align_rt_par_map_filter returns a slice")
+                arguments.extend::<[BasicMetadataValueEnum; 2]>([i64t.const_int(u64::from(*work_weight), false).into(), thunk.into()]);
+                let made = self.builder.build_call(self.runtime(runtime), &arguments, "par").map_err(|e| self.err(e))?
+                    .try_as_basic_value().basic().ok_or_else(|| self.err("the par_map runtime returned no value"))?;
+                if matches!(output, ParMapOutput::All(_)) {
+                    let array = self.builder.build_insert_value(slice_struct_type(self.ctx).get_poison(), made, 0, "par.ptr").map_err(|e| self.err(e))?;
+                    self.builder.build_insert_value(array, count, 1, "par.array").map_err(|e| self.err(e))?.into_struct_value().into()
                 } else {
-                    let materialize_id = generated_ids
-                        .first()
-                        .ok_or_else(|| self.err("parallel materialize identity was not collected"))?;
-                    let kernel = self.par_map_range_kernel(
-                        materialize_id,
-                        func,
-                        src,
-                        in_ty,
-                        out_ty,
-                        *elem_in,
-                        *elem_out,
-                        &all_capture_tys,
-                        ParMapKernelMode::Materialize,
-                        stages,
-                    )?;
-                    // The runtime allocates the output (overflow-guarded), runs the kernel across
-                    // threads, and returns the owned buffer.
-                    let out_buf = self
-                        .builder
-                        .build_call(
-                            self.runtime(RuntimeKey::ParMap),
-                            &[context.into(), in_ptr.into(), count.into(), in_stride.into(), out_stride.into(), work_weight_value.into(), kernel.into()],
-                            "obuf",
-                        )
-                        .map_err(|e| self.err(e))?
-                        .try_as_basic_value()
-                        .basic()
-                        .expect("align_rt_par_map returns a pointer")
-                        .into_pointer_value();
-                    // Result owned array `{ out_buf, count }`.
-                    let r = self
-                        .builder
-                        .build_insert_value(sty.get_poison(), out_buf, 0, "pmptr")
-                        .map_err(|e| self.err(e))?
-                        .into_struct_value();
-                    self.builder
-                        .build_insert_value(r, count, 1, "pmlen")
-                        .map_err(|e| self.err(e))?
-                        .into_struct_value()
-                        .into()
+                    made
                 }
             }
             Rvalue::StrLit(s) => {
@@ -16817,24 +15461,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 let handle = self.operand(handle)?.into_pointer_value();
                 self.clone_in_value(value, ty, handle)?
             }
-            Rvalue::StrTrim { kind, recv } => {
-                // Extract the receiver `{ptr,len}` and call the trim; the runtime returns a sub-view
-                // `{ptr,len}` aliasing the same bytes (no allocation).
-                let key = match kind {
-                    align_sema::hir::StrTrimKind::Both => RuntimeKey::StrTrim,
-                    align_sema::hir::StrTrimKind::Start => RuntimeKey::StrTrimStart,
-                    align_sema::hir::StrTrimKind::End => RuntimeKey::StrTrimEnd,
-                };
-                let agg = self.operand_by_value(recv)?.into_struct_value();
-                let ptr = self.builder.build_extract_value(agg, 0, "trimptr").map_err(|e| self.err(e))?;
-                let len = self.builder.build_extract_value(agg, 1, "trimlen").map_err(|e| self.err(e))?;
-                self.builder
-                    .build_call(self.runtime(key), &[ptr.into(), len.into()], "strtrim")
-                    .map_err(|e| self.err(e))?
-                    .try_as_basic_value()
-                    .basic()
-                    .expect("str trim returns a {ptr,len}")
-            }
+            Rvalue::StrTrim { kind, recv } => self.gen_str_trim(*kind, recv)?,
             Rvalue::StrParseI64 { input, out } => {
                 let out_ptr = self.slots.get(out).copied().ok_or_else(|| self.err("missing parse_i64 output slot"))?;
                 let (ptr, len) = self.split_str(input)?;
@@ -16888,35 +15515,6 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     }
                 }
             }
-            Rvalue::StrFinderNew { needle } => {
-                // Split the needle `{ptr,len}` and build the hoisted plan (doc-13 §6.6). Allocator-
-                // class call (`align_rt_str_finder_new`); the returned handle is a bare `ptr`.
-                let ne = self.operand(needle)?.into_struct_value();
-                let np = self.builder.build_extract_value(ne, 0, "fnp").map_err(|e| self.err(e))?;
-                let nl = self.builder.build_extract_value(ne, 1, "fnl").map_err(|e| self.err(e))?;
-                self.builder
-                    .build_call(self.runtime(RuntimeKey::StrFinderNew), &[np.into(), nl.into()], "finder")
-                    .map_err(|e| self.err(e))?
-                    .try_as_basic_value()
-                    .basic()
-                    .expect("str_finder_new returns a pointer")
-            }
-            Rvalue::StrFinderFind { plan, haystack } => {
-                // Search `haystack` with a prepared plan: `align_rt_str_finder_find(plan, hptr, hlen)`
-                // returns an `i64` index or `-1` (MIR compares `>= 0`). The plan handle is a bare
-                // `ptr`; split the haystack `{ptr,len}` view. No CPU-feature detection here (it
-                // happened in `finder_new`), so the declaration carries `memory(argmem: read)`.
-                let plan_ptr = self.operand(plan)?;
-                let ha = self.operand(haystack)?.into_struct_value();
-                let hp = self.builder.build_extract_value(ha, 0, "fhp").map_err(|e| self.err(e))?;
-                let hl = self.builder.build_extract_value(ha, 1, "fhl").map_err(|e| self.err(e))?;
-                self.builder
-                    .build_call(self.runtime(RuntimeKey::StrFinderFind), &[plan_ptr.into(), hp.into(), hl.into()], "finderfind")
-                    .map_err(|e| self.err(e))?
-                    .try_as_basic_value()
-                    .basic()
-                    .expect("str_finder_find returns i64")
-            }
             Rvalue::BuilderNew { capacity } => {
                 // Open a builder with a null arena: the finished `string` is heap-owned
                 // (`into_string` copies into a fresh malloc'd buffer), not arena-tied. `capacity`
@@ -16946,17 +15544,21 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     .expect("builder_new returns a pointer")
             }
             Rvalue::BuilderWriteStr(bld, s) => {
-                let b = self.operand(bld)?.into();
+                let cursor = self.cursor_plan.cursor(result_id);
+                let b = self.operand(bld)?.into_pointer_value();
                 let agg = self.operand(s)?.into_struct_value();
                 let ptr = self.builder.build_extract_value(agg, 0, "wptr").map_err(|e| self.err(e))?;
                 let len = self.builder.build_extract_value(agg, 1, "wlen").map_err(|e| self.err(e))?;
-                self.builder
-                    .build_call(self.runtime(RuntimeKey::BuilderWrite), &[b, ptr.into(), len.into()], "")
-                    .map_err(|e| self.err(e))?;
+                let short = len.into_int_value().get_zero_extended_constant().filter(|&len| (1..=align_mir::cursor::SHORT_TEXT as u64).contains(&len));
+                if let Some(len) = short {
+                    self.gen_text_behind(cursor, b, ShortText::Literal(ptr.into_pointer_value(), len))?;
+                } else {
+                    self.write_behind(cursor, b, RuntimeKey::BuilderWrite, &[ptr.into(), len.into()])?;
+                }
                 return Ok(None);
             }
             Rvalue::BuilderWriteInt(bld, n) => {
-                let b = self.operand(bld)?.into();
+                let b = self.operand(bld)?.into_pointer_value();
                 // Widen the integer to `i64` (the runtime arg width), like `print`.
                 let ty = self.f.operand_ty(n);
                 let v = self.operand(n)?.into_int_value();
@@ -16970,73 +15572,26 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 } else {
                     v
                 };
-                self.builder
-                    .build_call(self.runtime(RuntimeKey::BuilderWriteInt), &[b, wide.into()], "")
-                    .map_err(|e| self.err(e))?;
-                return Ok(None);
-            }
-            Rvalue::BuilderWritePair(bld, s1, s2) => {
-                let b = self.operand(bld)?.into();
-                let (p1, l1) = self.split_str(s1)?;
-                let (p2, l2) = self.split_str(s2)?;
-                self.builder
-                    .build_call(self.runtime(RuntimeKey::BuilderWritePair), &[b, p1.into(), l1.into(), p2.into(), l2.into()], "")
-                    .map_err(|e| self.err(e))?;
-                return Ok(None);
-            }
-            Rvalue::BuilderWriteStrIntStr(bld, s1, n, s2) => {
-                // Fused `write(str1); write_int(n); write(str2)`: pass both `str`s as `ptr,len` (like
-                // BuilderWriteStr) and widen the int to i64 (like BuilderWriteInt).
-                let b = self.operand(bld)?.into();
-                let a1 = self.operand(s1)?.into_struct_value();
-                let p1 = self.builder.build_extract_value(a1, 0, "wptr1").map_err(|e| self.err(e))?;
-                let l1 = self.builder.build_extract_value(a1, 1, "wlen1").map_err(|e| self.err(e))?;
-                let ty = self.f.operand_ty(n);
-                let v = self.operand(n)?.into_int_value();
-                let i64t = self.ctx.i64_type();
-                let wide = if int_bits(ty) < 64 {
-                    if is_signed(ty) {
-                        self.builder.build_int_s_extend(v, i64t, "sext").map_err(|e| self.err(e))?
-                    } else {
-                        self.builder.build_int_z_extend(v, i64t, "zext").map_err(|e| self.err(e))?
-                    }
-                } else {
-                    v
-                };
-                let a2 = self.operand(s2)?.into_struct_value();
-                let p2 = self.builder.build_extract_value(a2, 0, "wptr2").map_err(|e| self.err(e))?;
-                let l2 = self.builder.build_extract_value(a2, 1, "wlen2").map_err(|e| self.err(e))?;
-                self.builder
-                    .build_call(
-                        self.runtime(RuntimeKey::BuilderWriteStrIntStr),
-                        &[b, p1.into(), l1.into(), wide.into(), p2.into(), l2.into()],
-                        "",
-                    )
-                    .map_err(|e| self.err(e))?;
+                self.write_behind(self.cursor_plan.cursor(result_id), b, RuntimeKey::BuilderWriteInt, &[wide.into()])?;
                 return Ok(None);
             }
             Rvalue::BuilderWriteBool(bld, v) => {
                 // Widen the i1 to i32 (the runtime arg width), like `print(bool)`.
-                let b = self.operand(bld)?.into();
+                let b = self.operand(bld)?.into_pointer_value();
                 let val = self.operand(v)?.into_int_value();
                 let wide = self.builder.build_int_z_extend(val, self.ctx.i32_type(), "bext").map_err(|e| self.err(e))?;
-                self.builder
-                    .build_call(self.runtime(RuntimeKey::BuilderWriteBool), &[b, wide.into()], "")
-                    .map_err(|e| self.err(e))?;
+                self.write_behind(self.cursor_plan.cursor(result_id), b, RuntimeKey::BuilderWriteBool, &[wide.into()])?;
                 return Ok(None);
             }
             Rvalue::BuilderWriteChar(bld, c) => {
-                // A `char` is a u32 scalar; the runtime emits its UTF-8.
-                let b = self.operand(bld)?.into();
-                let val = self.operand(c)?;
-                self.builder
-                    .build_call(self.runtime(RuntimeKey::BuilderWriteChar), &[b, val.into()], "")
-                    .map_err(|e| self.err(e))?;
+                let b = self.operand(bld)?.into_pointer_value();
+                let c = self.operand(c)?.into_int_value();
+                self.gen_text_behind(self.cursor_plan.cursor(result_id), b, ShortText::Char(c))?;
                 return Ok(None);
             }
             Rvalue::BuilderWriteFloat(bld, x) => {
                 // Pick the runtime fn by float width, like `print(float)`.
-                let b = self.operand(bld)?.into();
+                let b = self.operand(bld)?.into_pointer_value();
                 let ty = self.f.operand_ty(x);
                 let val = self.operand(x)?;
                 let key = if ty == Ty::Float(FloatTy { bits: 32 }) {
@@ -17044,9 +15599,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 } else {
                     RuntimeKey::BuilderWriteF64
                 };
-                self.builder
-                    .build_call(self.runtime(key), &[b, val.into()], "")
-                    .map_err(|e| self.err(e))?;
+                self.write_behind(self.cursor_plan.cursor(result_id), b, key, &[val.into()])?;
                 return Ok(None);
             }
             Rvalue::BuilderToString(bld) => {
@@ -17387,34 +15940,35 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 self.apply_native_call_attributes(key, call);
                 call.try_as_basic_value().basic().ok_or_else(|| self.err("buffer constructor returned no status"))?
             }
-            Rvalue::BufferBytes(buf) | Rvalue::BuilderBytes(buf) => {
+            Rvalue::BufferBytes(buf) => {
+                let handle = self.operand(buf)?.into_pointer_value();
+                let bytes = self.array_builder_field_ptr(handle, BUFFER_LAYOUT[0], "bytes.ptr")?;
+                let bytes = self.load_owner_field(self.ctx.ptr_type(AddressSpace::default()).into(), bytes, "bytes")?;
+                let len = self.gen_owner_len(handle, MAPPED_LEN_END)?;
+                let view = self
+                    .builder
+                    .build_insert_value(slice_struct_type(self.ctx).get_poison(), bytes, 0, "bytes.view")
+                    .map_err(|e| self.err(e))?;
+                self.builder
+                    .build_insert_value(view, len, 1, "bytes.view")
+                    .map_err(|e| self.err(e))?
+                    .into_struct_value()
+                    .into()
+            }
+            Rvalue::BuilderBytes(buf) => {
                 // The runtime writes the `{ptr,len}` view into a stack slot; load it back.
                 let bp = self.operand(buf)?.into();
                 let slot = self.alloca_at_entry(slice_struct_type(self.ctx).into(), "bytesslot")?;
-                let key = if matches!(rv, Rvalue::BuilderBytes(_)) { RuntimeKey::BuilderBytes } else { RuntimeKey::BufferBytes };
                 self.builder
-                    .build_call(self.runtime(key), &[bp, slot.into()], "")
+                    .build_call(self.runtime(RuntimeKey::BuilderBytes), &[bp, slot.into()], "")
                     .map_err(|e| self.err(e))?;
                 self.builder.build_load(slice_struct_type(self.ctx), slot, "bytes").map_err(|e| self.err(e))?
             }
-            Rvalue::BufferLen(buf) => {
-                let bp = self.operand(buf)?.into();
-                self.builder
-                    .build_call(self.runtime(RuntimeKey::BufferLen), &[bp], "buflen")
-                    .map_err(|e| self.err(e))?
-                    .try_as_basic_value().basic().expect("buffer_len returns i64")
+            Rvalue::BufferLen(owner) | Rvalue::BuilderLen(owner) => {
+                self.gen_owner_len(self.operand(owner)?.into_pointer_value(), MAPPED_LEN_END)?
             }
-            Rvalue::BuilderLen(owner) | Rvalue::ArrayBuilderLen(owner) => {
-                let pointer = self.operand(owner)?.into();
-                let key = if matches!(rv, Rvalue::BuilderLen(_)) {
-                    RuntimeKey::BuilderLen
-                } else {
-                    RuntimeKey::ArrayBuilderLen
-                };
-                self.builder.build_call(self.runtime(key), &[pointer], "builder_len")
-                    .map_err(|error| self.err(error))?
-                    .try_as_basic_value().basic()
-                    .ok_or_else(|| self.err("builder length returned no basic value"))?
+            Rvalue::ArrayBuilderLen(owner) => {
+                self.gen_owner_len(self.operand(owner)?.into_pointer_value(), COUNT_END)?
             }
             Rvalue::ArrayBuilderRead { builder, index, elem } => {
                 let owner = self.operand(builder)?;
@@ -17594,51 +16148,26 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     bits.into()
                 }
             }
-            // `buf.put_<scalar>_<le|be>(v)` — reinterpret `v` to its raw i64 bits (a float bit-casts;
-            // a narrower int zero-extends, so its low `width` bytes are the two's-complement value),
-            // then hand (bits, width, be) to the runtime, which appends `width` bytes in order.
             Rvalue::BufferPut { buffer, value, scalar, be } => {
-                let bp = self.operand(buffer)?.into();
-                let width = match scalar {
-                    Ty::Int(IntTy { bits, .. }) | Ty::Float(FloatTy { bits }) => u64::from(*bits) / 8,
-                    _ => return Err(self.err("buffer put scalar must be a fixed-width int/float")),
-                };
-                let i64t = self.ctx.i64_type();
-                let bits = if matches!(scalar, Ty::Float(_)) {
-                    let fv = self.operand(value)?.into_float_value();
-                    let int_bits = match scalar { Ty::Float(FloatTy { bits: 32 }) => self.ctx.i32_type(), _ => i64t };
-                    let as_int = self.builder.build_bit_cast(fv, int_bits, "fbits").map_err(|e| self.err(e))?.into_int_value();
-                    self.builder.build_int_z_extend_or_bit_cast(as_int, i64t, "bits64").map_err(|e| self.err(e))?
-                } else {
-                    let iv = self.operand(value)?.into_int_value();
-                    self.builder.build_int_z_extend_or_bit_cast(iv, i64t, "bits64").map_err(|e| self.err(e))?
-                };
-                let width_c = i64t.const_int(width, false);
-                let be_c = self.ctx.i32_type().const_int(u64::from(*be), false);
-                self.builder
-                    .build_call(self.runtime(RuntimeKey::BufferPut), &[bp, bits.into(), width_c.into(), be_c.into()], "")
-                    .map_err(|e| self.err(e))?;
+                let buffer = self.operand(buffer)?.into_pointer_value();
+                let value = self.operand(value)?;
+                self.gen_buffer_put(self.cursor_plan.cursor(result_id), buffer, value, *scalar, *be)?;
                 return Ok(None);
             }
             // `buf.append(data)` — copy the raw `slice<u8>` bytes onto the growable buffer.
             Rvalue::BufferAppend { buffer, data } => {
-                let bp = self.operand(buffer)?.into();
+                let bp = self.operand(buffer)?.into_pointer_value();
                 let (ptr, len) = self.split_str(data)?;
-                self.builder
-                    .build_call(self.runtime(RuntimeKey::BufferAppend), &[bp, ptr.into(), len.into()], "")
-                    .map_err(|e| self.err(e))?;
+                self.write_behind(self.cursor_plan.cursor(result_id), bp, RuntimeKey::BufferAppend, &[ptr.into(), len.into()])?;
                 return Ok(None);
             }
             // `buf.append_filled(length, value)` — one runtime call that grows the published window
             // by `length` repeated bytes (the append member of the bulk-write family).
             Rvalue::BufferAppendFilled { buffer, length, value } => {
-                let bp = self.operand(buffer)?.into();
+                let bp = self.operand(buffer)?.into_pointer_value();
                 let len = self.operand(length)?.into();
                 let byte = self.operand(value)?.into();
-                let call = self.builder
-                    .build_call(self.runtime(RuntimeKey::BufferAppendFilled), &[bp, len, byte], "")
-                    .map_err(|e| self.err(e))?;
-                self.apply_native_call_attributes(RuntimeKey::BufferAppendFilled, call);
+                self.write_behind(self.cursor_plan.cursor(result_id), bp, RuntimeKey::BufferAppendFilled, &[len, byte])?;
                 return Ok(None);
             }
             Rvalue::BytesSet { bytes, offset, value, scalar, be } => {
@@ -17732,8 +16261,8 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 {
                     let raw_u64: Option<u64> = match c {
                         Const::Int(v, _) => Some(*v as u64),
-                        Const::Float(f, Ty::Float(FloatTy { bits: 32 })) => Some((*f as f32).to_bits() as u64),
-                        Const::Float(f, Ty::Float(FloatTy { bits: 64 })) => Some(f.to_bits()),
+                        Const::Float(f, Ty::Float(FloatTy { bits: 32 })) => Some((f.0 as f32).to_bits() as u64),
+                        Const::Float(f, Ty::Float(FloatTy { bits: 64 })) => Some(f.0.to_bits()),
                         _ => None,
                     };
                     if let Some(mut bits) = raw_u64 {
@@ -20034,6 +18563,12 @@ impl<'c, 'a> FnGen<'c, 'a> {
             Rvalue::Call(DirectCall::Runtime(RuntimeKey::Hash128), args) => {
                 return self.gen_hash(RuntimeKey::Hash128, args);
             }
+            Rvalue::Call(
+                DirectCall::Runtime(key @ (RuntimeKey::SortByFloat | RuntimeKey::SortByInt | RuntimeKey::SortByText)),
+                args,
+            ) => {
+                return self.gen_sort_by(*key, args);
+            }
             Rvalue::Call(DirectCall::Runtime(key), args) => {
                 let argv = args
                     .iter()
@@ -20122,23 +18657,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                         }
                         v
                     }
-                    None => args
-                        .iter()
-                        .enumerate()
-                        .map(|(index, operand)| {
-                            let mode = declaration
-                                .signature
-                                .modes
-                                .get(index)
-                                .copied()
-                                .unwrap_or(align_ast::ParamMode::ByValue);
-                            let effect = declaration.signature.drop_state_effects
-                                .get(index)
-                                .copied()
-                                .unwrap_or(hir::DropStateEffect::MayChange);
-                            Ok(self.operand_for_mode_effect(operand, mode, effect)?.into())
-                        })
-                        .collect::<Result<_, CodegenError>>()?,
+                    None => self.program_arguments(args, &declaration.signature)?,
                 };
                 let cs = self
                     .builder
@@ -20218,12 +18737,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     .get(target)
                     .copied()
                     .ok_or_else(|| callable_target_error(target))?;
-                let argv = args
-                    .iter()
-                    .zip(&declaration.signature.modes)
-                    .zip(&declaration.signature.drop_state_effects)
-                    .map(|((operand, mode), effect)| self.operand_for_mode_effect(operand, *mode, *effect).map(Into::into))
-                    .collect::<Result<Vec<BasicMetadataValueEnum<'c>>, _>>()?;
+                let argv = self.program_arguments(args, &declaration.signature)?;
                 let call_site = self
                     .builder
                     .build_call(callee, &argv, "call.cleanup")
@@ -20390,26 +18904,9 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 let env = self.builder.build_extract_value(clos, 1, "ce").map_err(|e| self.err(e))?;
                 let mut param_meta: Vec<BasicMetadataTypeEnum> =
                     vec![self.ctx.ptr_type(AddressSpace::default()).into()];
-                param_meta.extend(param_tys.iter().zip(&signature.param_modes).map(|(ty, mode)| {
-                    abi_param_type(
-                        self.ctx,
-                        self.llvm_type(*ty),
-                        *mode,
-                        align_sema::needs_drop_flag(
-                            *ty,
-                            &self.program.structs,
-                            &self.program.tuples,
-                            &self.program.enums,
-                            &self.program.tagged_types,
-                        ),
-                    )
-                }));
+                param_meta.extend(self.indirect_param_types(param_tys, &signature.param_modes));
                 let mut argv: Vec<inkwell::values::BasicMetadataValueEnum> = vec![env.into()];
-                for (o, mode) in args.iter().zip(&signature.param_modes) {
-                    argv.push(inkwell::values::BasicMetadataValueEnum::from(
-                        self.operand_for_mode(o, *mode)?,
-                    ));
-                }
+                self.push_indirect_arguments(&mut argv, args, param_tys, &signature.param_modes)?;
                 if *ret_ty == Ty::Unit {
                     // Align `()` functions use LLVM `void`, including their env-ABI fn-value
                     // thunks. Calling such a thunk through an `i32` signature is an ABI mismatch
@@ -20462,29 +18959,9 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     return Err(self.err("raw indirect call cannot return a dynamic cleanup bit"));
                 }
                 let fn_ptr = self.operand(callee)?.into_pointer_value();
-                let param_meta = param_tys
-                    .iter()
-                    .zip(&signature.param_modes)
-                    .map(|(ty, mode)| {
-                        abi_param_type(
-                            self.ctx,
-                            self.llvm_type(*ty),
-                            *mode,
-                            align_sema::needs_drop_flag(
-                                *ty,
-                                &self.program.structs,
-                                &self.program.tuples,
-                                &self.program.enums,
-                                &self.program.tagged_types,
-                            ),
-                        )
-                    })
-                    .collect::<Vec<BasicMetadataTypeEnum>>();
-                let argv = args
-                    .iter()
-                    .zip(&signature.param_modes)
-                    .map(|(operand, mode)| self.operand_for_mode(operand, *mode).map(Into::into))
-                    .collect::<Result<Vec<BasicMetadataValueEnum<'c>>, _>>()?;
+                let param_meta: Vec<_> = self.indirect_param_types(param_tys, &signature.param_modes).collect();
+                let mut argv = Vec::with_capacity(param_meta.len());
+                self.push_indirect_arguments(&mut argv, args, param_tys, &signature.param_modes)?;
                 if *ret_ty == Ty::Unit {
                     let fn_ty = self.ctx.void_type().fn_type(&param_meta, false);
                     return_transport::build_native_indirect_call(self.ctx, self.builder, fn_ty, fn_ptr, &argv, "")
@@ -20522,31 +18999,9 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     .map_err(|e| self.err(e))?;
                 let mut param_meta: Vec<BasicMetadataTypeEnum> =
                     vec![self.ctx.ptr_type(AddressSpace::default()).into()];
-                param_meta.extend(
-                    param_tys
-                        .iter()
-                        .zip(&signature.param_modes)
-                        .map(|(ty, mode)| {
-                            abi_param_type(
-                                self.ctx,
-                                self.llvm_type(*ty),
-                                *mode,
-                                align_sema::needs_drop_flag(
-                                    *ty,
-                                    &self.program.structs,
-                                    &self.program.tuples,
-                                    &self.program.enums,
-                                    &self.program.tagged_types,
-                                ),
-                            )
-                        }),
-                );
+                param_meta.extend(self.indirect_param_types(param_tys, &signature.param_modes));
                 let mut argv: Vec<inkwell::values::BasicMetadataValueEnum> = vec![env.into()];
-                for (operand, mode) in args.iter().zip(&signature.param_modes) {
-                    argv.push(inkwell::values::BasicMetadataValueEnum::from(
-                        self.operand_for_mode(operand, *mode)?,
-                    ));
-                }
+                self.push_indirect_arguments(&mut argv, args, param_tys, &signature.param_modes)?;
                 let return_ty = align_return_type(
                     self.ctx,
                     self.llvm_type(*ret_ty),
@@ -20617,7 +19072,6 @@ impl<'c, 'a> FnGen<'c, 'a> {
             Ty::Box(_)
             | Ty::ArenaHandle
             | Ty::Builder
-            | Ty::StrFinder
             | Ty::Writer
             | Ty::Reader
             | Ty::Logger
@@ -21738,6 +20192,27 @@ impl<'c, 'a> FnGen<'c, 'a> {
         Ok(cs.try_as_basic_value().basic())
     }
 
+    /// Hands the elements, their keys, the size of an element and how many there are to the runtime.
+    fn gen_sort_by(&mut self, key: RuntimeKey, args: &[Operand]) -> Result<Option<BasicValueEnum<'c>>, CodegenError> {
+        let [elements, keys] = args else {
+            return Err(self.err("a sort by keys takes elements and keys"));
+        };
+        let elem = match self.f.operand_ty(elements) {
+            Ty::DynArray(element) => align_sema::scalar_to_ty(element),
+            Ty::DynStructArray(id, _) => Ty::Struct(id),
+            other => return Err(self.err(format!("a sort by keys takes an array, got {other:?}"))),
+        };
+        let size = self.ctx.i64_type().const_int(self.target_data.get_abi_size(&self.llvm_type(elem)), false);
+        let (data, count) = self.split_str(elements)?;
+        let (keys, _) = self.split_str(keys)?;
+        let call = self
+            .builder
+            .build_call(self.runtime(key), &[data.into(), keys.into(), size.into(), count.into()], "")
+            .map_err(|e| self.err(e))?;
+        self.apply_native_call_attributes(key, call);
+        Ok(None)
+    }
+
     /// Builtin `print`. Dispatches on [`align_sema::print_kind`] — the SAME single classification
     /// sema's `print`/template-hole check and MIR's `TemplatePiece` selection use — and reads the
     /// operand through the same `display_*` accessors as a template hole. One mechanism for both
@@ -21952,7 +20427,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     .iter()
                     .map(|e| {
                         let ConstElem::Float(v) = e else { unreachable!("float-element array holds Float elements") };
-                        ft.const_float(*v)
+                        ft.const_float(v.0)
                     })
                     .collect();
                 ft.const_array(&vals)
@@ -23526,9 +22001,16 @@ impl<'c, 'a> FnGen<'c, 'a> {
             .map_err(|e| self.err(e))?.into_struct_value();
         let result = match action {
             WindowAction::Inspect => {
-                let sig = int_ty.fn_type(&[ptr_ty.into(), descriptor.into(), int_ty.into()], false);
+                let params = [Ty::Slice(Scalar::Int(IntTy { bits: 8, signed: false })), Ty::Int(IntTy { bits: 64, signed: true })];
+                let modes = [align_ast::ParamMode::ByValue; 2];
+                let types: Vec<_> = std::iter::once(ptr_ty.into()).chain(self.indirect_param_types(&params, &modes)).collect();
+                let sig = int_ty.fn_type(&types, false);
+                let mut arguments = vec![env.into()];
+                for (value, (&ty, &mode)) in [view.into(), generation].into_iter().zip(params.iter().zip(&modes)) {
+                    push_argument(self.builder, &mut arguments, ty, mode, value)?;
+                }
                 let call = return_transport::build_indirect_call(
-                    self.ctx, self.builder, sig, code, &[env.into(), view.into(), generation.into()],
+                    self.ctx, self.builder, sig, code, &arguments,
                     "shm.inspect", false,
                 ).map_err(|e| self.err(e))?;
                 call.try_as_basic_value().basic().ok_or_else(|| self.err("missing inspection result"))?
@@ -25160,7 +23642,8 @@ impl<'c, 'a> FnGen<'c, 'a> {
             .map_err(|e| self.err(e))?
             .try_as_basic_value()
             .basic()
-            .expect("builder_init_stack returns a pointer");
+            .expect("builder_init_stack returns a pointer")
+            .into_pointer_value();
         let i64t = self.ctx.i64_type();
         let json_finish = if let Some((_, _, out)) = json {
             let func = self.builder.get_insert_block().and_then(|block| block.get_parent())
@@ -25179,18 +23662,13 @@ impl<'c, 'a> FnGen<'c, 'a> {
         for piece in pieces {
             match piece {
                 align_mir::TemplatePiece::Static(s) => {
-                    let (ptr, len) = self.str_global(s);
-                    self.builder
-                        .build_call(self.runtime(RuntimeKey::BuilderWrite), &[bptr.into(), ptr.into(), len.into()], "")
-                        .map_err(|e| self.err(e))?;
+                    self.write_literal(bptr, s)?;
                 }
                 // A `str` hole — an owned `string` reaches here already borrowed to one (sema's
                 // `StrBorrow`), so both share this single byte-view path.
                 align_mir::TemplatePiece::StrHole(op) => {
                     let (ptr, len) = self.display_view(op, "a str template hole")?;
-                    self.builder
-                        .build_call(self.runtime(RuntimeKey::BuilderWrite), &[bptr.into(), ptr.into(), len.into()], "")
-                        .map_err(|e| self.err(e))?;
+                    self.write_behind(None, bptr, RuntimeKey::BuilderWrite, &[ptr.into(), len.into()])?;
                 }
                 align_mir::TemplatePiece::IntHole(op) => {
                     let ty = self.f.operand_ty(op);
@@ -25210,22 +23688,16 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     } else {
                         RuntimeKey::BuilderWriteUint
                     };
-                    self.builder
-                        .build_call(self.runtime(key), &[bptr.into(), wide.into()], "")
-                        .map_err(|e| self.err(e))?;
+                    self.write_behind(None, bptr, key, &[wide.into()])?;
                 }
                 align_mir::TemplatePiece::BoolHole(op) => {
                     let v = self.display_int(op, "a bool template hole")?;
                     let wide = self.builder.build_int_z_extend(v, self.ctx.i32_type(), "bext").map_err(|e| self.err(e))?;
-                    self.builder
-                        .build_call(self.runtime(RuntimeKey::BuilderWriteBool), &[bptr.into(), wide.into()], "")
-                        .map_err(|e| self.err(e))?;
+                    self.write_behind(None, bptr, RuntimeKey::BuilderWriteBool, &[wide.into()])?;
                 }
                 align_mir::TemplatePiece::CharHole(op) => {
                     let v = self.display_int(op, "a char template hole")?;
-                    self.builder
-                        .build_call(self.runtime(RuntimeKey::BuilderWriteChar), &[bptr.into(), v.into()], "")
-                        .map_err(|e| self.err(e))?;
+                    self.write_behind(None, bptr, RuntimeKey::BuilderWriteChar, &[v.into()])?;
                 }
                 align_mir::TemplatePiece::FloatHole(op) => {
                     let ty = self.f.operand_ty(op);
@@ -25235,15 +23707,11 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     } else {
                         if json.is_some() { RuntimeKey::JsonBuilderWriteF64 } else { RuntimeKey::BuilderWriteF64 }
                     };
-                    self.builder
-                        .build_call(self.runtime(key), &[bptr.into(), v.into()], "")
-                        .map_err(|e| self.err(e))?;
+                    self.write_behind(None, bptr, key, &[v.into()])?;
                 }
                 align_mir::TemplatePiece::JsonStrHole(op) => {
                     let (ptr, len) = self.display_view(op, "a json.encode str field")?;
-                    self.builder
-                        .build_call(self.runtime(RuntimeKey::BuilderWriteJsonStr), &[bptr.into(), ptr.into(), len.into()], "")
-                        .map_err(|e| self.err(e))?;
+                    self.write_behind(None, bptr, RuntimeKey::BuilderWriteJsonStr, &[ptr.into(), len.into()])?;
                 }
                 align_mir::TemplatePiece::JsonDoc(op) => {
                     if json.is_none() || self.f.operand_ty(op) != Ty::JsonDoc {
@@ -25261,11 +23729,10 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     }
                     let sty = self.struct_types.get(plan.root as usize).copied()
                         .ok_or_else(|| self.err("owned JSON V4 plan references an unknown root"))?;
-                    let root = self.operand(value)?;
                     let table = self.emit_owned_desc_graph(plan)?;
                     let count = i64t.const_int(table.n_fields, false);
                     if matches!(ty, Ty::DynStructArray(..)) {
-                        let array = root.into_struct_value();
+                        let array = self.operand(value)?.into_struct_value();
                         let ptr = self.builder.build_extract_value(array, 0, "owned_json_ptr").map_err(|e| self.err(e))?;
                         let len = self.builder.build_extract_value(array, 1, "owned_json_len").map_err(|e| self.err(e))?;
                         let stride = i64t.const_int(self.element_allocation_size(sty.into()), false);
@@ -25273,10 +23740,12 @@ impl<'c, 'a> FnGen<'c, 'a> {
                             &[bptr.into(), ptr.into(), len.into(), table.descs.into(), count.into(), stride.into()], "")
                             .map_err(|e| self.err(e))?;
                     } else {
-                        let slot = self.alloca_at_entry(sty.into(), "owned_json_v4_root")?;
-                        self.builder.build_store(slot, root).map_err(|e| self.err(e))?;
+                        let Operand::BorrowedPlace(place) = value else {
+                            return Err(self.err("owned JSON V4 root record is not a place"));
+                        };
+                        let record = self.borrowed_place_ptr(place)?;
                         self.builder.build_call(self.runtime(RuntimeKey::JsonEncodeObject),
-                            &[bptr.into(), slot.into(), table.descs.into(), count.into()], "")
+                            &[bptr.into(), record.into(), table.descs.into(), count.into()], "")
                             .map_err(|e| self.err(e))?;
                     }
                 }
@@ -25308,10 +23777,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                         .union_payload_value(agg, agg.get_type(), shape.payload(1, 0)?, "opay")?
                         .ok_or_else(|| self.err("json.encode Option payload produced no value"))?;
                     // `"name":` prefix.
-                    let (pptr, plen) = self.str_global(&format!("\"{name}\":"));
-                    self.builder
-                        .build_call(self.runtime(RuntimeKey::BuilderWrite), &[bptr.into(), pptr.into(), plen.into()], "")
-                        .map_err(|e| self.err(e))?;
+                    self.write_literal(bptr, &format!("\"{name}\":"))?;
                     // Render the payload by its scalar kind (mirrors the holes above).
                     match scalar_to_ty(s) {
                         Ty::Str => {
@@ -25320,18 +23786,14 @@ impl<'c, 'a> FnGen<'c, 'a> {
                             };
                             let sptr = self.builder.build_extract_value(pa, 0, "osp").map_err(|e| self.err(e))?;
                             let slen = self.builder.build_extract_value(pa, 1, "osl").map_err(|e| self.err(e))?;
-                            self.builder
-                                .build_call(self.runtime(RuntimeKey::BuilderWriteJsonStr), &[bptr.into(), sptr.into(), slen.into()], "")
-                                .map_err(|e| self.err(e))?;
+                            self.write_behind(None, bptr, RuntimeKey::BuilderWriteJsonStr, &[sptr.into(), slen.into()])?;
                         }
                         Ty::Bool => {
                             let BasicValueEnum::IntValue(v) = payload else {
                                 return Err(self.err(format!("json.encode Option field '{name}' payload is not a bool")));
                             };
                             let wide = self.builder.build_int_z_extend(v, self.ctx.i32_type(), "bext").map_err(|e| self.err(e))?;
-                            self.builder
-                                .build_call(self.runtime(RuntimeKey::BuilderWriteBool), &[bptr.into(), wide.into()], "")
-                                .map_err(|e| self.err(e))?;
+                            self.write_behind(None, bptr, RuntimeKey::BuilderWriteBool, &[wide.into()])?;
                         }
                         fty @ Ty::Float(_) => {
                             let BasicValueEnum::FloatValue(v) = payload else {
@@ -25342,7 +23804,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                             } else {
                                 if json.is_some() { RuntimeKey::JsonBuilderWriteF64 } else { RuntimeKey::BuilderWriteF64 }
                             };
-                            self.builder.build_call(self.runtime(key), &[bptr.into(), v.into()], "").map_err(|e| self.err(e))?;
+                            self.write_behind(None, bptr, key, &[v.into()])?;
                         }
                         // Integers render through the int writer. Anything else is NOT an integer at
                         // the LLVM level, and blindly calling `into_int_value()` on it aborts the
@@ -25371,9 +23833,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                             } else {
                                 RuntimeKey::BuilderWriteUint
                             };
-                            self.builder
-                                .build_call(self.runtime(key), &[bptr.into(), wide.into()], "")
-                                .map_err(|e| self.err(e))?;
+                            self.write_behind(None, bptr, key, &[wide.into()])?;
                         }
                         other => {
                             return Err(self.err(format!(
@@ -25382,10 +23842,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                         }
                     }
                     // Trailing comma (stripped by `PopComma` if this is the last present field).
-                    let (cptr, clen) = self.str_global(",");
-                    self.builder
-                        .build_call(self.runtime(RuntimeKey::BuilderWrite), &[bptr.into(), cptr.into(), clen.into()], "")
-                        .map_err(|e| self.err(e))?;
+                    self.write_literal(bptr, ",")?;
                     self.builder.build_unconditional_branch(cont_bb).map_err(|e| self.err(e))?;
                     self.builder.position_at_end(cont_bb);
                 }
@@ -25419,10 +23876,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     let payload = self
                         .union_payload_value(agg, agg.get_type(), shape.payload(1, 0)?, "ospay")?
                         .ok_or_else(|| self.err("json.encode Option struct payload produced no value"))?;
-                    let (pptr, plen) = self.str_global(&format!("\"{name}\":"));
-                    self.builder
-                        .build_call(self.runtime(RuntimeKey::BuilderWrite), &[bptr.into(), pptr.into(), plen.into()], "")
-                        .map_err(|e| self.err(e))?;
+                    self.write_literal(bptr, &format!("\"{name}\":"))?;
                     // Store the payload struct to an entry alloca and hand its pointer + descriptor table
                     // to the runtime object encoder (a hoisted slot so an encode in a loop stays flat).
                     let sty = self.struct_types[*struct_id as usize];
@@ -25433,10 +23887,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     self.builder
                         .build_call(self.runtime(RuntimeKey::JsonEncodeObject), &[bptr.into(), slot.into(), t.descs.into(), n.into()], "")
                         .map_err(|e| self.err(e))?;
-                    let (cptr, clen) = self.str_global(",");
-                    self.builder
-                        .build_call(self.runtime(RuntimeKey::BuilderWrite), &[bptr.into(), cptr.into(), clen.into()], "")
-                        .map_err(|e| self.err(e))?;
+                    self.write_literal(bptr, ",")?;
                     self.builder.build_unconditional_branch(cont_bb).map_err(|e| self.err(e))?;
                     self.builder.position_at_end(cont_bb);
                 }
@@ -25564,136 +24015,396 @@ impl<'c, 'a> FnGen<'c, 'a> {
         }
     }
 
-    fn gen_array_builder_scalar_push(
+    /// At the end of a block which enters loops with a cursor, load the handle and its fields.
+    fn enter_cursors(&mut self, block: align_mir::BlockId) -> Result<(), CodegenError> {
+        for index in 0..self.cursor_plan.cursors().len() {
+            let planned = &self.cursor_plan.cursors()[index];
+            if !planned.entries.contains(&block) || self.byte_storage_plan.contains(planned.slot) {
+                continue;
+            }
+            let slot = *self.slots.get(&planned.slot).ok_or_else(|| self.err("cursor slot is missing"))?;
+            let handle = self
+                .builder
+                .build_load(self.ctx.ptr_type(AddressSpace::default()), slot, "cursor.buffer")
+                .map_err(|e| self.err(e))?
+                .into_pointer_value();
+            let cursor = self.cursors[index];
+            self.builder.build_store(cursor.handle, handle).map_err(|e| self.err(e))?;
+            self.move_cursor(cursor, handle, self.taken_places(handle)?)?;
+        }
+        Ok(())
+    }
+
+    /// The runtime may have moved what `handle` owns. `len` places of it are taken.
+    fn move_cursor(&self, cursor: Cursor<'c>, handle: PointerValue<'c>, len: IntValue<'c>) -> Result<(), CodegenError> {
+        self.builder.build_store(cursor.len, len).map_err(|e| self.err(e))?;
+        let word = self.ctx.i64_type().into();
+        let pointer = self.ctx.ptr_type(AddressSpace::default()).into();
+        for (to, ty, offset, name) in [
+            (cursor.base, pointer, BUFFER_LAYOUT[0], "cursor.base"),
+            (cursor.room, word, BUFFER_LAYOUT[2], "cursor.room"),
+        ] {
+            let field = self.array_builder_field_ptr(handle, offset, name)?;
+            let value = self.load_owner_field(ty, field, name)?;
+            self.builder.build_store(to, value).map_err(|e| self.err(e))?;
+        }
+        Ok(())
+    }
+
+    /// A literal piece of a template.
+    fn write_literal(&mut self, builder: PointerValue<'c>, text: &str) -> Result<(), CodegenError> {
+        let (pointer, len) = self.str_global(text);
+        if (1..=align_mir::cursor::SHORT_TEXT).contains(&text.len()) {
+            return self.gen_text_behind(None, builder, ShortText::Literal(pointer, text.len() as u64));
+        }
+        self.write_behind(None, builder, RuntimeKey::BuilderWrite, &[pointer.into(), len.into()])
+    }
+
+    /// Let the runtime write behind the last place of `handle`.
+    fn write_behind(
+        &self,
+        cursor: Option<usize>,
+        handle: PointerValue<'c>,
+        key: RuntimeKey,
+        arguments: &[BasicMetadataValueEnum<'c>],
+    ) -> Result<(), CodegenError> {
+        let at = match cursor {
+            Some(cursor) => self
+                .builder
+                .build_load(self.ctx.i64_type(), self.cursor(cursor)?.len, "write.at")
+                .map_err(|e| self.err(e))?
+                .into_int_value(),
+            None => self.taken_places(handle)?,
+        };
+        self.write_at(cursor, handle, at, key, arguments)
+    }
+
+    /// The number of taken places which the handle says.
+    fn taken_places(&self, handle: PointerValue<'c>) -> Result<IntValue<'c>, CodegenError> {
+        let field = self.array_builder_field_ptr(handle, BUFFER_LAYOUT[1], "taken.ptr")?;
+        Ok(self.load_owner_field(self.ctx.i64_type().into(), field, "taken")?.into_int_value())
+    }
+
+    /// [`Self::write_behind`] where `at` places are taken. The runtime returns how many are taken now, and a builder
+    /// also gets `at`: read from the handle, the number would wait for the store of the write before. Without a cursor
+    /// it is stored into the handle, where it is already, so that LLVM knows it for the next write of a builder.
+    fn write_at(
+        &self,
+        cursor: Option<usize>,
+        handle: PointerValue<'c>,
+        at: IntValue<'c>,
+        key: RuntimeKey,
+        arguments: &[BasicMetadataValueEnum<'c>],
+    ) -> Result<(), CodegenError> {
+        let mut arguments: Vec<_> = std::iter::once(handle.into()).chain(arguments.iter().copied()).collect();
+        let takes_len =
+            !matches!(key, RuntimeKey::BufferAppend | RuntimeKey::BufferAppendFilled | RuntimeKey::ArrayBuilderAppend);
+        if takes_len {
+            arguments.push(at.into());
+        }
+        let call = self.builder.build_call(self.runtime(key), &arguments, "write.end").map_err(|e| self.err(e))?;
+        self.apply_native_call_attributes(key, call);
+        let end = call
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| self.err("a write returned no length"))?
+            .into_int_value();
+        match cursor {
+            Some(cursor) => self.move_cursor(self.cursor(cursor)?, handle, end),
+            None if takes_len => self.store_owner_len(handle, end),
+            None => Ok(()),
+        }
+    }
+
+    fn store_owner_len(&self, handle: PointerValue<'c>, len: IntValue<'c>) -> Result<(), CodegenError> {
+        let field = self.array_builder_field_ptr(handle, BUFFER_LAYOUT[1], "len.ptr")?;
+        self.builder
+            .build_store(field, len)
+            .map_err(|e| self.err(e))?
+            .set_metadata(owner_tbaa_tags(self.ctx).0, self.ctx.get_kind_id("tbaa"))
+            .map_err(|_| self.err("set header tbaa"))
+    }
+
+    fn cursor(&self, index: usize) -> Result<Cursor<'c>, CodegenError> {
+        self.cursors.get(index).copied().ok_or_else(|| self.err("missing cursor"))
+    }
+
+    /// `buf.put_<scalar>_<le|be>(v)` — write the bytes of `v` behind the last byte. The runtime keeps the capacity which
+    /// a program sees by itself, so the length is all that changes in the handle.
+    fn gen_buffer_put(
         &mut self,
+        cursor: Option<usize>,
+        buffer: PointerValue<'c>,
+        value: BasicValueEnum<'c>,
+        scalar: Ty,
+        be: bool,
+    ) -> Result<(), CodegenError> {
+        let bits = match (scalar, value) {
+            (Ty::Int(IntTy { bits: 8 | 16 | 32 | 64, .. }), BasicValueEnum::IntValue(value)) => value,
+            (Ty::Float(FloatTy { bits }), BasicValueEnum::FloatValue(value)) => {
+                let raw = if bits == 32 { self.ctx.i32_type() } else { self.ctx.i64_type() };
+                self.builder.build_bit_cast(value, raw, "put.bits").map_err(|e| self.err(e))?.into_int_value()
+            }
+            _ => return Err(self.err("buffer put scalar must be a fixed-width int/float")),
+        };
+        let width = u64::from(bits.get_type().get_bit_width() / 8);
+        let stored = if be && width > 1 {
+            self.call_intrinsic("llvm.bswap", &[bits.get_type().into()], &[bits.into()])?
+        } else {
+            bits.into()
+        };
+        let count = self.ctx.i64_type().const_int(width, false);
+        self.gen_store_behind(cursor, buffer, (width, 1), (RuntimeKey::BufferPut, &[count.into()]), stored, 1)
+    }
+
+    /// `b.push(v)` — write `v` behind the last element. Its bytes belong to the builder from then on.
+    fn gen_array_builder_push(
+        &mut self,
+        cursor: Option<usize>,
         builder: PointerValue<'c>,
         value: BasicValueEnum<'c>,
-        bits: IntValue<'c>,
-        scalar: Ty,
+        element: Ty,
     ) -> Result<(), CodegenError> {
+        let ty = self.llvm_type(element);
+        let stored = self.stored_element(value)?;
+        // The payload comes from `malloc` or, in an arena, has the alignment of the element.
+        let align = self.target_data.get_abi_alignment(&ty).min(16);
+        let stride = self.element_allocation_size(ty);
+        self.gen_store_behind(cursor, builder, (1, stride), (RuntimeKey::ArrayBuilderPush, &[]), stored, align)
+    }
+
+    /// Store `value` into the next free place of a buffer or builder. If there is none, `grow` makes room, counts it, and
+    /// returns it.
+    fn gen_store_behind(
+        &mut self,
+        cursor: Option<usize>,
+        handle: PointerValue<'c>,
+        (count, stride): (u64, u64),
+        (grow, arguments): (RuntimeKey, &[BasicMetadataValueEnum<'c>]),
+        value: BasicValueEnum<'c>,
+        place_align: u32,
+    ) -> Result<(), CodegenError> {
+        // LLVM takes the store of an aggregate apart into one for each scalar. A large one waits in a slot and is
+        // copied as a block. The store into the slot stays beside the load of the value, where
+        // `return_transport.cpp`, whose limit this is, makes a copy of the two.
+        let waiting = if value.is_struct_value() && self.target_data.get_store_size(&value.get_type()) > 64 {
+            let slot = self.alloca_at_entry(value.get_type(), "push.value")?;
+            self.builder.build_store(slot, value).map_err(|e| self.err(e))?;
+            Some(slot)
+        } else {
+            None
+        };
+        let place = self.free_place(cursor, handle, (count, stride), None)?;
+        let content = owner_tbaa_tags(self.ctx).1;
+        let tbaa = self.ctx.get_kind_id("tbaa");
+        // Each path stores by itself, because one store behind both needs one instruction more on the fast one. Only a
+        // large record is stored once, for the size of the code.
+        let shared = count * stride > 16;
+        let store = |place| {
+            if let Some(slot) = waiting {
+                let align = self.target_data.get_abi_alignment(&value.get_type());
+                return self
+                    .builder
+                    .build_memcpy(place, place_align, slot, align, self.ctx.i64_type().const_int(stride, false))
+                    .map(|_| ())
+                    .map_err(|e| self.err(e));
+            }
+            let store = self.builder.build_store(place, value).map_err(|e| self.err(e))?;
+            store.set_alignment(place_align).map_err(|_| self.err("set push alignment"))?;
+            store.set_metadata(content, tbaa).map_err(|_| self.err("set content tbaa"))
+        };
+        if !shared {
+            store(place.free)?;
+        }
+        self.take_place(cursor, &place)?;
+        let arguments: Vec<_> = std::iter::once(place.handle.into()).chain(arguments.iter().copied()).collect();
+        let grown = self
+            .builder
+            .build_call(self.runtime(grow), &arguments, "push.grown")
+            .map_err(|e| self.err(e))?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| self.err("growth returned no place"))?;
+        if !shared {
+            store(grown.into_pointer_value())?;
+        }
+        if let Some(cursor) = cursor {
+            // Read again: LLVM would add up `place.end` once for both paths and jump there from the fast one.
+            self.move_cursor(self.cursor(cursor)?, place.handle, self.taken_places(place.handle)?)?;
+        }
+        self.leave_slow_path(&place)?;
+        if shared {
+            let phi = self.builder.build_phi(self.ctx.ptr_type(AddressSpace::default()), "push.place").map_err(|e| self.err(e))?;
+            phi.add_incoming(&[(&place.free, place.fast), (&grown, place.slow)]);
+            store(phi.as_basic_value().into_pointer_value())?;
+        }
+        Ok(())
+    }
+
+    /// Write a short text behind the last byte of a builder. What does not fit, and a character of more than one byte,
+    /// is written by the runtime.
+    fn gen_text_behind(
+        &mut self,
+        cursor: Option<usize>,
+        builder: PointerValue<'c>,
+        text: ShortText<'c>,
+    ) -> Result<(), CodegenError> {
+        let i8_type = self.ctx.i8_type();
+        let text = match text {
+            ShortText::Char(c) => match c.get_zero_extended_constant().and_then(|c| char::from_u32(c as u32)) {
+                Some(c) => {
+                    let (pointer, len) = self.str_global(c.encode_utf8(&mut [0; 4]));
+                    ShortText::Literal(pointer, len.get_zero_extended_constant().ok_or_else(|| self.err("length of a character"))?)
+                }
+                None => text,
+            },
+            ShortText::Literal(..) => text,
+        };
+        let content = owner_tbaa_tags(self.ctx).1;
+        let tbaa = self.ctx.get_kind_id("tbaa");
+        let place = match text {
+            ShortText::Literal(pointer, len) => {
+                let place = self.free_place(cursor, builder, (len, 1), None)?;
+                self.builder
+                    .build_memcpy(place.free, 1, pointer, 1, self.ctx.i64_type().const_int(len, false))
+                    .map_err(|e| self.err(e))?
+                    .as_instruction_value()
+                    .ok_or_else(|| self.err("expected a copy"))?
+                    .set_metadata(content, tbaa)
+                    .map_err(|_| self.err("set content tbaa"))?;
+                place
+            }
+            ShortText::Char(c) => {
+                let ascii = self
+                    .builder
+                    .build_int_compare(IntPredicate::ULT, c, c.get_type().const_int(0x80, false), "char.ascii")
+                    .map_err(|e| self.err(e))?;
+                let place = self.free_place(cursor, builder, (1, 1), Some(ascii))?;
+                let byte = self.builder.build_int_truncate(c, i8_type, "char.byte").map_err(|e| self.err(e))?;
+                self.builder
+                    .build_store(place.free, byte)
+                    .map_err(|e| self.err(e))?
+                    .set_metadata(content, tbaa)
+                    .map_err(|_| self.err("set content tbaa"))?;
+                place
+            }
+        };
+        self.take_place(cursor, &place)?;
+        match text {
+            ShortText::Literal(pointer, len) => {
+                let len = self.ctx.i64_type().const_int(len, false);
+                self.write_at(cursor, place.handle, place.len, RuntimeKey::BuilderWrite, &[pointer.into(), len.into()])?;
+            }
+            ShortText::Char(c) => self.write_at(cursor, place.handle, place.len, RuntimeKey::BuilderWriteChar, &[c.into()])?,
+        }
+        self.leave_slow_path(&place)
+    }
+
+    /// Begin a write of `count` places behind the taken ones of a buffer or builder. If that many are free and `also`
+    /// holds, they begin `len * stride` bytes behind the base, and the code which follows writes them. In a loop with a
+    /// cursor the fields are read from there.
+    fn free_place(
+        &mut self,
+        cursor: Option<usize>,
+        handle: PointerValue<'c>,
+        (count, stride): (u64, u64),
+        also: Option<IntValue<'c>>,
+    ) -> Result<FreePlace<'c>, CodegenError> {
         let i64_type = self.ctx.i64_type();
         let pointer_type = self.ctx.ptr_type(AddressSpace::default());
-        let width = self.element_allocation_size(self.llvm_type(scalar));
-        let len_pointer = self.array_builder_field_ptr(
-            builder,
-            ARRAY_BUILDER_LAYOUT[1],
-            "ab.len.ptr",
-        )?;
-        let cap_pointer = self.array_builder_field_ptr(
-            builder,
-            ARRAY_BUILDER_LAYOUT[2],
-            "ab.cap.ptr",
-        )?;
-        let elem_size_pointer = self.array_builder_field_ptr(
-            builder,
-            ARRAY_BUILDER_LAYOUT[3],
-            "ab.elem_size.ptr",
-        )?;
-        let arena_pointer = self.array_builder_field_ptr(
-            builder,
-            ARRAY_BUILDER_LAYOUT[4],
-            "ab.arena.ptr",
-        )?;
-        let len = self
-            .builder
-            .build_load(i64_type, len_pointer, "ab.len")
-            .map_err(|error| self.err(error))?
-            .into_int_value();
-        let cap = self
-            .builder
-            .build_load(i64_type, cap_pointer, "ab.cap")
-            .map_err(|error| self.err(error))?
-            .into_int_value();
-        let elem_size = self
-            .builder
-            .build_load(i64_type, elem_size_pointer, "ab.elem_size")
-            .map_err(|error| self.err(error))?
-            .into_int_value();
-        let arena = self
-            .builder
-            .build_load(pointer_type, arena_pointer, "ab.arena")
-            .map_err(|error| self.err(error))?
-            .into_pointer_value();
-        let heap_mode = self
-            .builder
-            .build_is_null(arena, "ab.heap")
-            .map_err(|error| self.err(error))?;
-        let width_matches = self
-            .builder
-            .build_int_compare(
-                IntPredicate::EQ,
-                elem_size,
-                i64_type.const_int(width, false),
-                "ab.width.matches",
-            )
-            .map_err(|error| self.err(error))?;
-        let has_capacity = self
-            .builder
-            .build_int_compare(IntPredicate::ULT, len, cap, "ab.has.capacity")
-            .map_err(|error| self.err(error))?;
-        let fast = self
-            .builder
-            .build_and(heap_mode, width_matches, "ab.fast.layout")
-            .map_err(|error| self.err(error))?;
-        let fast = self
-            .builder
-            .build_and(fast, has_capacity, "ab.fast.eligible")
-            .map_err(|error| self.err(error))?;
-        let fast_block = self.ctx.append_basic_block(self.func, "ab.push.fast");
-        let slow_block = self.ctx.append_basic_block(self.func, "ab.push.slow");
-        let done_block = self.ctx.append_basic_block(self.func, "ab.push.done");
-        self.builder
-            .build_conditional_branch(fast, fast_block, slow_block)
-            .map_err(|error| self.err(error))?;
-
-        self.builder.position_at_end(fast_block);
-        let data_pointer = self.array_builder_field_ptr(
-            builder,
-            ARRAY_BUILDER_LAYOUT[0],
-            "ab.data.ptr",
-        )?;
-        let data = self
-            .builder
-            .build_load(pointer_type, data_pointer, "ab.data")
-            .map_err(|error| self.err(error))?
-            .into_pointer_value();
-        let byte_offset = self
-            .builder
-            .build_int_mul(len, i64_type.const_int(width, false), "ab.byte.offset")
-            .map_err(|error| self.err(error))?;
-        let destination = unsafe {
-            self.builder
-                .build_gep(self.ctx.i8_type(), data, &[byte_offset], "ab.destination")
-                .map_err(|error| self.err(error))?
+        let cursor = cursor.map(|index| self.cursor(index)).transpose()?;
+        let handle = match cursor {
+            Some(cursor) => self
+                .builder
+                .build_load(pointer_type, cursor.handle, "push.handle")
+                .map_err(|e| self.err(e))?
+                .into_pointer_value(),
+            None => handle,
         };
-        let stored_value = self.stored_element(value)?;
-        self.builder
-            .build_store(destination, stored_value)
-            .map_err(|error| self.err(error))?;
-        let next_len = self
+        let field = |name, offset, ty: BasicTypeEnum<'c>, kept: Option<PointerValue<'c>>| match kept {
+            Some(kept) => self.builder.build_load(ty, kept, name).map_err(|e| self.err(e)),
+            None => self.load_owner_field(ty, self.array_builder_field_ptr(handle, offset, name)?, name),
+        };
+        let len = field("push.len", BUFFER_LAYOUT[1], i64_type.into(), cursor.map(|c| c.len))?.into_int_value();
+        let room = field("push.room", BUFFER_LAYOUT[2], i64_type.into(), cursor.map(|c| c.room))?.into_int_value();
+        // No room is larger than i64::MAX, so the end cannot wrap.
+        let end = self
             .builder
-            .build_int_add(len, i64_type.const_int(1, false), "ab.next.len")
-            .map_err(|error| self.err(error))?;
-        self.builder
-            .build_store(len_pointer, next_len)
-            .map_err(|error| self.err(error))?;
-        self.builder
-            .build_unconditional_branch(done_block)
-            .map_err(|error| self.err(error))?;
+            .build_int_nuw_add(len, i64_type.const_int(count, false), "push.end")
+            .map_err(|e| self.err(e))?;
+        let mut fits = self
+            .builder
+            .build_int_compare(IntPredicate::ULE, end, room, "push.fits")
+            .map_err(|e| self.err(e))?;
+        if let Some(also) = also {
+            fits = self.builder.build_and(fits, also, "push.fits").map_err(|e| self.err(e))?;
+        }
+        let fast = self.ctx.append_basic_block(self.func, "push.fast");
+        let slow = self.ctx.append_basic_block(self.func, "push.slow");
+        let done = self.ctx.append_basic_block(self.func, "push.done");
+        self.builder.build_conditional_branch(fits, fast, slow).map_err(|e| self.err(e))?;
 
-        self.builder.position_at_end(slow_block);
-        self.builder
-            .build_call(
-                self.runtime(RuntimeKey::ArrayBuilderPush),
-                &[builder.into(), bits.into()],
-                "",
-            )
-            .map_err(|error| self.err(error))?;
-        self.builder
-            .build_unconditional_branch(done_block)
-            .map_err(|error| self.err(error))?;
-        self.builder.position_at_end(done_block);
+        self.builder.position_at_end(fast);
+        let base = field("push.base", BUFFER_LAYOUT[0], pointer_type.into(), cursor.map(|c| c.base))?.into_pointer_value();
+        let offset = if stride == 1 {
+            len
+        } else {
+            self.builder
+                .build_int_mul(len, i64_type.const_int(stride, false), "push.offset")
+                .map_err(|e| self.err(e))?
+        };
+        // Not `inbounds`: in an arena the base is before the chunk which it leads to.
+        let free = unsafe {
+            self.builder
+                .build_gep(self.ctx.i8_type(), base, &[offset], "push.free")
+                .map_err(|e| self.err(e))?
+        };
+        Ok(FreePlace { handle, len, end, free, fast, slow, done })
+    }
+
+    /// Count the places which are written now, and go on where they were not free. `len` is written to the handle and to
+    /// the cursor: the handle is right at every moment.
+    fn take_place(&self, cursor: Option<usize>, place: &FreePlace<'c>) -> Result<(), CodegenError> {
+        self.store_owner_len(place.handle, place.end)?;
+        if let Some(cursor) = cursor {
+            self.builder.build_store(self.cursor(cursor)?.len, place.end).map_err(|e| self.err(e))?;
+        }
+        self.builder.build_unconditional_branch(place.done).map_err(|e| self.err(e))?;
+        self.builder.position_at_end(place.slow);
         Ok(())
+    }
+
+    /// The runtime has written. Join the path on which the program did.
+    fn leave_slow_path(&self, place: &FreePlace<'c>) -> Result<(), CodegenError> {
+        self.builder.build_unconditional_branch(place.done).map_err(|e| self.err(e))?;
+        self.builder.position_at_end(place.done);
+        Ok(())
+    }
+
+    fn gen_owner_len(&self, buffer: PointerValue<'c>, end: u64) -> Result<BasicValueEnum<'c>, CodegenError> {
+        let pointer = self.array_builder_field_ptr(buffer, BUFFER_LAYOUT[1], "len.ptr")?;
+        let len = self.load_owner_field(self.ctx.i64_type().into(), pointer, "len")?;
+        len.as_instruction_value()
+            .ok_or_else(|| self.err("expected a load of a length"))?
+            .set_metadata(len_range(self.ctx, end), self.ctx.get_kind_id("range"))
+            .map_err(|_| self.err("set length range"))?;
+        Ok(len)
+    }
+
+    /// Load one field of the handle of a buffer or builder.
+    fn load_owner_field(
+        &self,
+        ty: BasicTypeEnum<'c>,
+        pointer: PointerValue<'c>,
+        name: &str,
+    ) -> Result<BasicValueEnum<'c>, CodegenError> {
+        let value = self.builder.build_load(ty, pointer, name).map_err(|e| self.err(e))?;
+        value
+            .as_instruction_value()
+            .ok_or_else(|| self.err("expected a load of a field"))?
+            .set_metadata(owner_tbaa_tags(self.ctx).0, self.ctx.get_kind_id("tbaa"))
+            .map_err(|_| self.err("set buffer header tbaa"))?;
+        Ok(value)
     }
 
     /// All `array_builder<T>` (M12 A6) rvalues (new/push/push_str/append/build). `#[inline(never)]`
@@ -25752,9 +24463,6 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     .try_as_basic_value().basic().expect("array_builder_new returns a pointer");
                 Ok(Some(v))
             }
-            // `b.push(v)` — a primitive Copy scalar uses raw i64 bits; an exact-layout record is
-            // materialized in a temporary and copied through the byte entry point. Move-record
-            // source nulling already happened in MIR after this operand was evaluated.
             Rvalue::ArrayBuilderPush { builder, value, scalar } => {
                 let builder_ty = self.checked_operand_ty(builder)?;
                 let Some(element) = builder_ty.array_builder_element() else {
@@ -25772,53 +24480,23 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     return Err(self.err("array_builder push element type mismatch"));
                 }
                 let bp = self.operand(builder)?.into_pointer_value();
-                let i64t = self.ctx.i64_type();
-                if !matches!(scalar, Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char) {
-                    let value = self.operand(value)?;
-                    let slot = self.alloca_at_entry(self.llvm_type(*scalar), "ab.elem")?;
-                    self.builder.build_store(slot, value).map_err(|e| self.err(e))?;
-                    self.builder
-                        .build_call(
-                            self.runtime(RuntimeKey::ArrayBuilderPushBytes),
-                            &[bp.into(), slot.into()],
-                            "",
-                        )
-                        .map_err(|e| self.err(e))?;
-                    return Ok(None);
-                }
-                let scalar_value = self.operand(value)?;
-                let bits = if matches!(scalar, Ty::Float(_)) {
-                    let fv = scalar_value.into_float_value();
-                    let int_bits = match scalar { Ty::Float(FloatTy { bits: 32 }) => self.ctx.i32_type(), _ => i64t };
-                    let as_int = self.builder.build_bit_cast(fv, int_bits, "fbits").map_err(|e| self.err(e))?.into_int_value();
-                    self.builder.build_int_z_extend_or_bit_cast(as_int, i64t, "bits64").map_err(|e| self.err(e))?
-                } else {
-                    let iv = scalar_value.into_int_value();
-                    self.builder.build_int_z_extend_or_bit_cast(iv, i64t, "bits64").map_err(|e| self.err(e))?
-                };
-                self.gen_array_builder_scalar_push(bp, scalar_value, bits, *scalar)?;
+                let value = self.operand(value)?;
+                self.gen_array_builder_push(self.cursor_plan.cursor(result_id), bp, value, *scalar)?;
                 Ok(None)
             }
-            // `b.push(s)` (string element) — split the moved-in `string` `{ptr,len}` and hand it to the
-            // runtime, which stores it as one element (its source slot was nulled at the move site).
+            // Its source slot was nulled at the move site.
             Rvalue::ArrayBuilderPushStr { builder, value } => {
-                let bp = self.operand(builder)?.into();
-                let agg = self.operand(value)?.into_struct_value();
-                let ptr = self.builder.build_extract_value(agg, 0, "sptr").map_err(|e| self.err(e))?;
-                let len = self.builder.build_extract_value(agg, 1, "slen").map_err(|e| self.err(e))?;
-                self.builder
-                    .build_call(self.runtime(RuntimeKey::ArrayBuilderPushStr), &[bp, ptr.into(), len.into()], "")
-                    .map_err(|e| self.err(e))?;
+                let bp = self.operand(builder)?.into_pointer_value();
+                let value = self.operand(value)?;
+                self.gen_array_builder_push(self.cursor_plan.cursor(result_id), bp, value, Ty::String)?;
                 Ok(None)
             }
             // `b.append(xs)` — hand the `slice<T>` `{ptr, count}` to the runtime, which copies
             // `count` elements at the builder's stored, target-derived stride.
             Rvalue::ArrayBuilderAppend { builder, data } => {
-                let bp = self.operand(builder)?.into();
+                let bp = self.operand(builder)?.into_pointer_value();
                 let (ptr, count) = self.split_str(data)?;
-                self.builder
-                    .build_call(self.runtime(RuntimeKey::ArrayBuilderAppend), &[bp, ptr.into(), count.into()], "")
-                    .map_err(|e| self.err(e))?;
+                self.write_behind(self.cursor_plan.cursor(result_id), bp, RuntimeKey::ArrayBuilderAppend, &[ptr.into(), count.into()])?;
                 Ok(None)
             }
             // `b.build()` — freeze into an owned `array<T>` `{ptr,len}` (zero-copy); the runtime hands
@@ -25850,7 +24528,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
         (pb, lb): (PointerValue<'c>, IntValue<'c>),
     ) -> Result<IntValue<'c>, CodegenError> {
         let known = |len: IntValue<'c>| len.get_zero_extended_constant();
-        let Some(len) = known(lb).or_else(|| known(la)).filter(|&len| len <= self.str_equal_inline) else {
+        let Some(len) = known(lb).or_else(|| known(la)).filter(|&len| len == 0 || self.texts_in_place && len <= STR_EQUAL_INLINE) else {
             let equal = self
                 .builder
                 .build_call(self.runtime(RuntimeKey::StrEq), &[pa.into(), la.into(), pb.into(), lb.into()], "streq")
@@ -25929,8 +24607,8 @@ impl<'c, 'a> FnGen<'c, 'a> {
 
     /// `str < str` / `<=` / `>` / `>=` (`Ord(str)`) via `align_rt_str_cmp`, which returns -1/0/1
     /// (byte-lexicographic). The operator becomes a signed compare of that result against 0 —
-    /// `a < b` ⇔ `cmp < 0`, `a <= b` ⇔ `cmp <= 0`, etc. Also backs `sort`'s `str`-key comparator
-    /// (the sort loop lowers a `BinOp::Gt` on `str` operands, routed here by `gen_bin`).
+    /// `a < b` ⇔ `cmp < 0`, `a <= b` ⇔ `cmp <= 0`, etc. Most texts differ in their first byte, so a
+    /// program with the bodies of the runtime looks at that itself.
     fn gen_str_cmp(&mut self, op: BinOp, a: &Operand, b: &Operand) -> Result<BasicValueEnum<'c>, CodegenError> {
         let sa = self.operand(a)?.into_struct_value();
         let sb = self.operand(b)?.into_struct_value();
@@ -25941,6 +24619,27 @@ impl<'c, 'a> FnGen<'c, 'a> {
         let la = ext(self.builder, sa, 1, "la").map_err(|e| self.err(e))?;
         let pb = ext(self.builder, sb, 0, "pb").map_err(|e| self.err(e))?;
         let lb = ext(self.builder, sb, 1, "lb").map_err(|e| self.err(e))?;
+        // The block behind the comparison, and what the first bytes say if they differ.
+        let mut first = None;
+        if self.texts_in_place {
+            let order = match op {
+                BinOp::Lt | BinOp::Le => IntPredicate::ULT,
+                _ => IntPredicate::UGT,
+            };
+            let [bytes, rest, done] = ["ord.bytes", "ord.rest", "ord.done"].map(|name| self.ctx.append_basic_block(self.func, name));
+            let filled = [la, lb].map(|len| self.not_empty(len.into_int_value()));
+            let [a, b] = filled;
+            let both = self.builder.build_and(a?, b?, "ord.filled").map_err(|e| self.err(e))?;
+            self.builder.build_conditional_branch(both, bytes, rest).map_err(|e| self.err(e))?;
+            self.builder.position_at_end(bytes);
+            let a = self.byte_of_text(pa.into_pointer_value(), None)?;
+            let b = self.byte_of_text(pb.into_pointer_value(), None)?;
+            let before = self.builder.build_int_compare(order, a, b, "ord.before").map_err(|e| self.err(e))?;
+            let same = self.builder.build_int_compare(IntPredicate::EQ, a, b, "ord.same").map_err(|e| self.err(e))?;
+            self.builder.build_conditional_branch(same, rest, done).map_err(|e| self.err(e))?;
+            self.builder.position_at_end(rest);
+            first = Some((done, before, bytes, rest));
+        }
         let cmp = self
             .builder
             .build_call(self.runtime(RuntimeKey::StrCmp), &[pa.into(), la.into(), pb.into(), lb.into()], "strcmp")
@@ -25958,7 +24657,74 @@ impl<'c, 'a> FnGen<'c, 'a> {
             _ => return Err(self.err("gen_str_cmp expects an ordering operator")),
         };
         let v = self.builder.build_int_compare(pred, cmp, zero, "strord").map_err(|e| self.err(e))?;
-        Ok(v.into())
+        let Some((done, before, bytes, rest)) = first else { return Ok(v.into()) };
+        self.builder.build_unconditional_branch(done).map_err(|e| self.err(e))?;
+        self.builder.position_at_end(done);
+        let ordered = self.builder.build_phi(self.ctx.bool_type(), "ord").map_err(|e| self.err(e))?;
+        ordered.add_incoming(&[(&before, bytes), (&v, rest)]);
+        Ok(ordered.as_basic_value())
+    }
+
+    fn not_empty(&self, len: IntValue<'c>) -> Result<IntValue<'c>, CodegenError> {
+        self.builder.build_int_compare(IntPredicate::SGT, len, len.get_type().const_zero(), "filled").map_err(|e| self.err(e))
+    }
+
+    /// The first byte of a text which is not empty, or the last one of a text with this length.
+    fn byte_of_text(&mut self, text: PointerValue<'c>, last_of: Option<IntValue<'c>>) -> Result<IntValue<'c>, CodegenError> {
+        let at = match last_of {
+            Some(len) => {
+                let last = self.builder.build_int_sub(len, len.get_type().const_int(1, false), "last").map_err(|e| self.err(e))?;
+                self.codec_byte_ptr(text, last, "last.at")?
+            }
+            None => text,
+        };
+        Ok(self.builder.build_load(self.ctx.i8_type(), at, "byte").map_err(|e| self.err(e))?.into_int_value())
+    }
+
+    /// `trim` and its halves: a part of the same bytes. Most texts have nothing to trim, and every ASCII white space is at
+    /// most a space, so a program with the bodies of the runtime looks at both ends itself.
+    fn gen_str_trim(&mut self, kind: hir::StrTrimKind, text: &Operand) -> Result<BasicValueEnum<'c>, CodegenError> {
+        let (key, start, end) = match kind {
+            hir::StrTrimKind::Both => (RuntimeKey::StrTrim, true, true),
+            hir::StrTrimKind::Start => (RuntimeKey::StrTrimStart, true, false),
+            hir::StrTrimKind::End => (RuntimeKey::StrTrimEnd, false, true),
+        };
+        let whole = self.operand_by_value(text)?;
+        let (ptr, len) = self.split_str(text)?;
+        let mut plain = None;
+        if self.texts_in_place {
+            let [ends, spaces, done] = ["trim.ends", "trim.spaces", "trim.done"].map(|name| self.ctx.append_basic_block(self.func, name));
+            let filled = self.not_empty(len.into_int_value())?;
+            self.builder.build_conditional_branch(filled, ends, spaces).map_err(|e| self.err(e))?;
+            self.builder.position_at_end(ends);
+            let space = self.ctx.i8_type().const_int(u64::from(b' '), false);
+            let mut keeps: Option<IntValue<'c>> = None;
+            for last_of in [start.then_some(None), end.then_some(Some(len.into_int_value()))].into_iter().flatten() {
+                let byte = self.byte_of_text(ptr.into_pointer_value(), last_of)?;
+                let kept = self.builder.build_int_compare(IntPredicate::UGT, byte, space, "kept").map_err(|e| self.err(e))?;
+                keeps = Some(match keeps {
+                    Some(other) => self.builder.build_and(other, kept, "keeps").map_err(|e| self.err(e))?,
+                    None => kept,
+                });
+            }
+            let keeps = keeps.ok_or_else(|| self.err("trim without an end"))?;
+            self.builder.build_conditional_branch(keeps, done, spaces).map_err(|e| self.err(e))?;
+            self.builder.position_at_end(spaces);
+            plain = Some((done, ends, spaces));
+        }
+        let trimmed = self
+            .builder
+            .build_call(self.runtime(key), &[ptr.into(), len.into()], "strtrim")
+            .map_err(|e| self.err(e))?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| self.err("trim returned no value"))?;
+        let Some((done, ends, spaces)) = plain else { return Ok(trimmed) };
+        self.builder.build_unconditional_branch(done).map_err(|e| self.err(e))?;
+        self.builder.position_at_end(done);
+        let result = self.builder.build_phi(trimmed.get_type(), "trimmed").map_err(|e| self.err(e))?;
+        result.add_incoming(&[(&whole, ends), (&trimmed, spaces)]);
+        Ok(result.as_basic_value())
     }
 
     /// Elementwise vector arithmetic for `vecN<T>` (M6). The element `Ty` selects the float or
@@ -26443,7 +25209,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 a == b && at == bt
             }
             (Operand::Const(Const::Float(a, at)), Operand::Const(Const::Float(b, bt))) => {
-                a.to_bits() == b.to_bits() && at == bt
+                a.0.to_bits() == b.0.to_bits() && at == bt
             }
             (Operand::Const(Const::Char(a)), Operand::Const(Const::Char(b))) => a == b,
             (Operand::Const(Const::Bool(a)), Operand::Const(Const::Bool(b))) => a == b,
@@ -27111,6 +25877,94 @@ impl<'c, 'a> FnGen<'c, 'a> {
         Ok(ptr)
     }
 
+    /// The value of each Align parameter of this function.
+    fn join_parameters(&self) -> Result<Vec<BasicValueEnum<'c>>, CodegenError> {
+        let mut ordinal = 0;
+        let mut next = || {
+            let value = self.func.get_nth_param(ordinal);
+            ordinal += 1;
+            value.ok_or_else(|| self.err("the function has fewer LLVM parameters than it needs"))
+        };
+        let mut params = Vec::with_capacity(self.f.params.len());
+        for (slot, &mode) in self.f.params.iter().zip(&self.f.param_modes) {
+            let ty = self.f.slots.get(*slot as usize).copied();
+            let first = next()?;
+            params.push(if ty.is_some_and(|ty| passes_in_parts(ty, mode)) {
+                let view = self
+                    .builder
+                    .build_insert_value(slice_struct_type(self.ctx).get_poison(), first, 0, "param.ptr")
+                    .map_err(|e| self.err(e))?;
+                self.builder
+                    .build_insert_value(view, next()?, 1, "param.view")
+                    .map_err(|e| self.err(e))?
+                    .into_struct_value()
+                    .into()
+            } else {
+                first
+            });
+        }
+        Ok(params)
+    }
+
+    /// The LLVM arguments of a direct call of a program function.
+    fn program_arguments(
+        &self,
+        args: &[Operand],
+        signature: &ProgramSignature,
+    ) -> Result<Vec<BasicMetadataValueEnum<'c>>, CodegenError> {
+        let mut arguments = Vec::with_capacity(args.len());
+        for (index, operand) in args.iter().enumerate() {
+            let (Some(&ty), Some(&mode)) = (signature.params.get(index), signature.modes.get(index)) else {
+                return Err(self.err("a call has more arguments than its function has parameters"));
+            };
+            let effect = signature
+                .drop_state_effects
+                .get(index)
+                .copied()
+                .unwrap_or(hir::DropStateEffect::MayChange);
+            let value = self.operand_for_mode_effect(operand, mode, effect)?;
+            push_argument(self.builder, &mut arguments, ty, mode, value)?;
+        }
+        Ok(arguments)
+    }
+
+    /// The LLVM parameters of a function which is called through a pointer.
+    fn indirect_param_types<'p>(
+        &'p self,
+        params: &'p [Ty],
+        modes: &'p [align_ast::ParamMode],
+    ) -> impl Iterator<Item = BasicMetadataTypeEnum<'c>> + 'p {
+        params.iter().zip(modes).flat_map(|(&ty, &mode)| {
+            abi_param_types(
+                self.ctx,
+                ty,
+                self.llvm_type(ty),
+                mode,
+                align_sema::needs_drop_flag(
+                    ty,
+                    &self.program.structs,
+                    &self.program.tuples,
+                    &self.program.enums,
+                    &self.program.tagged_types,
+                ),
+            )
+        })
+    }
+
+    fn push_indirect_arguments(
+        &self,
+        arguments: &mut Vec<BasicMetadataValueEnum<'c>>,
+        args: &[Operand],
+        params: &[Ty],
+        modes: &[align_ast::ParamMode],
+    ) -> Result<(), CodegenError> {
+        for ((operand, &ty), &mode) in args.iter().zip(params).zip(modes) {
+            let value = self.operand_for_mode(operand, mode)?;
+            push_argument(self.builder, arguments, ty, mode, value)?;
+        }
+        Ok(())
+    }
+
     /// Materialize a by-value read only at a consumer that explicitly requires an aggregate. A
     /// borrowed match payload itself never uses this helper; tag tests, length/pointer reads, and
     /// explicit string cloning use the projection pointer directly or load the selected leaf at
@@ -27325,16 +26179,16 @@ impl<'c, 'a> FnGen<'c, 'a> {
             Operand::Const(Const::Int(v, ty)) => {
                 int_type(self.ctx, *ty).const_int(*v as u64, is_signed(*ty)).into()
             }
-            Operand::Const(Const::Float(v, ty)) => float_type(self.ctx, *ty).const_float(*v).into(),
+            Operand::Const(Const::Float(v, ty)) => float_type(self.ctx, *ty).const_float(v.0).into(),
             Operand::Const(Const::Char(v)) => self.ctx.i32_type().const_int(*v as u64, false).into(),
             Operand::Const(Const::Bool(v)) => self.ctx.bool_type().const_int(*v as u64, false).into(),
             Operand::Const(Const::Unit) => self.ctx.i32_type().const_int(0, false).into(),
             Operand::Value(id) => *self.values.get(id).ok_or_else(|| {
                 self.err(format!("value %{id} has no LLVM value (a `()`-valued operand is not a value)"))
             })?,
-            Operand::Arg(i) => self
-                .func
-                .get_nth_param(*i)
+            Operand::Arg(i) => *self
+                .params
+                .get(*i as usize)
                 .ok_or_else(|| self.err(format!("parameter index {i} is out of range")))?,
             Operand::BorrowedPlace(place) => {
                 // The whole header of a borrowed view parameter is the entry-block materialization
@@ -28172,7 +27026,6 @@ fn main() -> i32 = 0
         for ty in [
             Ty::String,
             Ty::Builder,
-            Ty::StrFinder,
             Ty::ArrayBuilder(Scalar::Int(IntTy {
                 bits: 64,
                 signed: true,
@@ -28205,7 +27058,6 @@ fn main() -> i32 = 0
         // The pointer-shaped Move values that are deliberately not handles still init as pointers.
         for ty in [
             Ty::Builder,
-            Ty::StrFinder,
             Ty::Resource(0),
             Ty::ArrayBuilder(Scalar::Int(IntTy {
                 bits: 64,
@@ -29483,9 +28335,8 @@ fn main() -> i32 = 0
     #[test]
     fn borrowed_element_guard_identity_survives_post_lowering_rewrites() {
         // `value` is moved immediately before the loop break, so known-drop simplification removes
-        // and compacts at least one conditional destructor block before this call. The three builder
-        // writes fuse in the call's eventual predecessor and delete statements before the reservation
-        // marker. Both rewrites used to stale the descriptor's stored block/statement coordinates.
+        // and compacts at least one conditional destructor block before this call. The rewrite used to
+        // stale the descriptor's stored block/statement coordinates.
         let source = r#"Record { value: string }
 fn inspect(borrow record: Record) -> i64 = record.value.len()
 fn use(borrow records: array<Record>, n: i64) -> i64 {
@@ -29510,11 +28361,8 @@ fn main() -> i32 = 0
             .find(|function| function.name.as_str().ends_with("use"))
             .unwrap_or_else(|| panic!("rewrite fixture function"));
         assert!(function.blocks.iter().flat_map(|block| &block.stmts).any(|statement| {
-            matches!(statement, Stmt::Let(_, Rvalue::BuilderWriteStrIntStr(..)))
-        }), "builder statement fusion must run before validation");
-        assert!(function.blocks.iter().flat_map(|block| &block.stmts).any(|statement| {
             matches!(statement, Stmt::BorrowedElementReservation { .. })
-        }), "the stable reservation marker must survive both rewrites");
+        }), "the stable reservation marker must survive the rewrite");
         emit_llvm_ir(&program, &BuildTarget::Baseline, Profile::Release, false, &[], None)
             .unwrap_or_else(|error| panic!("rewritten borrowed element guard must lower: {error}"));
     }
@@ -29630,6 +28478,85 @@ fn main() -> i32 = 0
 
     fn ir(src: &str) -> String {
         emit_llvm_ir(&mir(src), &BuildTarget::Baseline, Profile::Release, false, &[], None).unwrap()
+    }
+
+    /// Plan 472: a view passed by value is a pointer and a length, and every definition, import and
+    /// adapter says which lengths there are. The attributes of the parameters after it stay theirs.
+    #[test]
+    fn a_view_passed_by_value_states_its_length_at_every_boundary() {
+        const VIEW: &str = "ptr, i64 range(i64 0, 4611686018427387904)";
+        let program = mir("Nothing {}\nRow { id: i64, score: f64 }\n\
+            fn text(value: str) -> i64 = value.len()\n\
+            fn owned(value: string) -> i64 = value.len()\n\
+            fn fill(out value: slice<i64>) { value[0] = 1 }\n\
+            fn columns(value: soa<Row>) -> i64 = value.len()\n\
+            fn nothing(value: slice<Nothing>) -> i64 = value.len()\n\
+            fn mixed(flag: bool, value: str, borrow other: str, last: i8) -> i64 = \
+              if flag { value.len() } else { other.len() + last as i64 }\n\
+            fn through(value: str) -> i64 { f := text\nreturn f(value) }\n\
+            fn captured(value: str, xs: slice<i64>) -> i64 = xs.map(fn x { x + value.len() }).sum()\n\
+            fn parallel(value: str, xs: slice<i64>) -> array<i64> = xs.par_map(fn x { x + value.len() })\n\
+            fn main() -> i32 = 0\n");
+        let emit = |program: &Program, exports: &[String]| {
+            emit_llvm_ir(program, &BuildTarget::Baseline, Profile::Release, false, exports, None)
+                .expect("the fixture is valid")
+        };
+        // The head of a function, without the numbers of its parameters.
+        let head = |ir: &str, start: &str, symbol: &str| -> String {
+            let line = ir
+                .lines()
+                .find(|line| {
+                    line.starts_with(start)
+                        && (line.contains(&format!("@\"{symbol}\"(")) || line.contains(&format!("@{symbol}(")))
+                })
+                .unwrap_or_else(|| panic!("{start}{symbol} is missing:\n{ir}"));
+            (0..10).fold(line.to_string(), |line, number| line.replace(&format!(" %{number}"), ""))
+        };
+        let encoded = |name: &str| encoded_program_symbol(&program_call(name));
+        let ir = emit(&program, &["text".to_string()]);
+        for (name, wanted) in [
+            ("owned", format!("({VIEW})")),
+            ("fill", format!("({VIEW})")),
+            ("columns", format!("({VIEW})")),
+            // Elements without a size have no memory which bounds their number.
+            ("nothing", "(ptr, i64 range(i64 0, -9223372036854775808))".to_string()),
+            (
+                "mixed",
+                format!(
+                    "(i1 zeroext, {VIEW}, ptr noalias nonnull readonly align 8 captures(none) \
+                     dereferenceable(16), i8 signext)"
+                ),
+            ),
+            ("through", format!("({VIEW})")),
+            ("captured", format!("({VIEW}, {VIEW})")),
+            ("captured$lambda0", format!("(i64, {VIEW})")),
+            ("parallel$lambda0", format!("(i64, {VIEW})")),
+        ] {
+            let found = head(&ir, "define ", &encoded(name));
+            assert!(found.contains(&wanted), "{name}: want {wanted}, found {found}");
+        }
+        // C passes one structure, so an exported function takes one.
+        let exported = head(&ir, "define ", "text");
+        assert!(exported.contains("({ ptr, i64 })"), "{exported}");
+        let thunk = ir.lines().find(|line| line.starts_with("define ") && line.contains("align_gen$fnval$"));
+        let thunk = thunk.unwrap_or_else(|| panic!("the thunk of `text` is missing:\n{ir}"));
+        assert!(thunk.contains("(ptr %0, ptr %1, i64 range(i64 0, 4611686018427387904) %2)"), "{thunk}");
+        // The declaration of an import has the type of the definition.
+        let mut importer = mir("fn main() -> i32 = 0\n");
+        importer.imported_fns.push(align_mir::ImportedFn {
+            name: program_call("text"),
+            params: vec![Ty::Str],
+            param_modes: vec![align_ast::ParamMode::ByValue],
+            ret: Ty::Int(IntTy { bits: 64, signed: true }),
+            return_borrow: hir::ReturnBorrowSummary::None,
+            return_region: hir::ReturnRegionSummary::None,
+            return_cleanup: hir::ReturnCleanupAbi::None,
+            drop_state_effects: vec![hir::DropStateEffect::NotApplicable],
+            mutable_view_effect: None,
+            producer_certified: true,
+        });
+        let import = head(&emit(&importer, &[]), "declare ", &encoded("text"));
+        assert!(import.contains(&format!("({VIEW})")), "{import}");
     }
 
     #[test]
@@ -30682,12 +29609,12 @@ fn main() -> i32 = 0
         mark_borrow_param_contracts_at(
             &ctx,
             thunk,
+            &[1, 2],
             &[align_ast::ParamMode::Borrow],
             &hir::ReturnBorrowSummary::Roots {
                 params: vec![0],
                 captures: vec![],
             },
-            1,
         );
         assert!(has(thunk, 1, readonly));
         assert!(
@@ -30895,11 +29822,7 @@ fn main() -> i32 = 0
             "align_rt_requested_live_bytes",
             "align_rt_requested_live_peak",
             "align_rt_requested_live_reset",
-            "align_rt_str_finder_new_count",
-            "align_rt_str_finder_free_count",
             "align_rt_test_par_map_force_caller",
-            "align_rt_test_par_map_min_chunk",
-            "align_rt_test_par_map_min_chunk_for",
             "align_rt_test_par_map_workers",
         ];
         let extern_ir = ir(
@@ -30908,11 +29831,7 @@ fn main() -> i32 = 0
              extern \"C\" fn align_rt_requested_live_bytes() -> i64\n\
              extern \"C\" fn align_rt_requested_live_peak() -> i64\n\
              extern \"C\" fn align_rt_requested_live_reset()\n\
-             extern \"C\" fn align_rt_str_finder_new_count() -> i64\n\
-             extern \"C\" fn align_rt_str_finder_free_count() -> i64\n\
              extern \"C\" fn align_rt_test_par_map_force_caller(force: i32)\n\
-             extern \"C\" fn align_rt_test_par_map_min_chunk() -> i64\n\
-             extern \"C\" fn align_rt_test_par_map_min_chunk_for(len: i64, workers: i64, grain: i64) -> i64\n\
              extern \"C\" fn align_rt_test_par_map_workers() -> i64\n\
              fn main() -> i32 = 0\n",
         );
@@ -30932,11 +29851,7 @@ fn main() -> i32 = 0
              fn align_rt_requested_live_bytes() -> i64 = 0\n\
              fn align_rt_requested_live_peak() -> i64 = 0\n\
              fn align_rt_requested_live_reset() { }\n\
-             fn align_rt_str_finder_new_count() -> i64 = 0\n\
-             fn align_rt_str_finder_free_count() -> i64 = 0\n\
              fn align_rt_test_par_map_force_caller(force: i32) { }\n\
-             fn align_rt_test_par_map_min_chunk() -> i64 = 0\n\
-             fn align_rt_test_par_map_min_chunk_for(len: i64, workers: i64, grain: i64) -> i64 = len + workers + grain\n\
              fn align_rt_test_par_map_workers() -> i64 = 0\n\
              fn main() -> i32 = 0\n",
         );
@@ -31553,6 +30468,64 @@ fn main() -> i32 = 0
             .collect()
     }
 
+    /// Plan 464: only calls which end the program are free for the inliner, and only where speed goes
+    /// before size.
+    #[test]
+    fn traps_cost_the_inliner_nothing_in_fast_profiles() {
+        let mut d = Diagnostics::new();
+        let source = "fn at(borrow xs: slice<i64>, i: i64) -> i64 = xs[i] / xs.len()\n\
+                      fn main() -> i32 { xs := [1, 2, 3]\n v: slice<i64> := xs[0..3]\n print(at(v, 1))\n return 0 }\n";
+        let hir = check_file(&parse_file(tokenize(0, source, &mut d), &mut d), &mut d);
+        assert!(!d.has_errors());
+        let program = lower_program(&hir);
+        let function = inkwell::attributes::AttributeLoc::Function;
+        for (profile, fast) in [
+            (Profile::Release, true),
+            (Profile::Fast, true),
+            (Profile::Dev, false),
+            (Profile::Small, false),
+            (Profile::Tiny, false),
+        ] {
+            let ctx = Context::create();
+            let module = ctx.create_module("align");
+            let tm = create_target_machine(&BuildTarget::Baseline, OptimizationLevel::Default).unwrap();
+            build_module(&ctx, &module, &program, &tm, None, &[], false, ModuleScope::Whole).unwrap();
+            apply_profile_attrs(&ctx, &module, profile, None);
+            assert!(module.verify().is_ok());
+            let (mut traps, mut others) = (0, 0);
+            for instruction in module
+                .get_functions()
+                .flat_map(|f| f.get_basic_blocks())
+                .flat_map(|block| block.get_instructions())
+            {
+                let Ok(call) = CallSiteValue::try_from(instruction) else { continue };
+                let ends = call
+                    .get_called_fn_value()
+                    .is_some_and(|f| f.get_enum_attribute(function, enum_kind_id("noreturn")).is_some());
+                let free = call
+                    .get_string_attribute(function, "call-inline-cost")
+                    .is_some_and(|cost| cost.get_string_value().to_bytes() == b"0");
+                assert_eq!(free, ends && fast, "{profile:?}: {instruction}");
+                if ends { traps += 1 } else { others += 1 }
+            }
+            assert!(traps >= 2 && others >= 2, "{traps} traps, {others} other calls");
+        }
+    }
+
+    /// Plan 485: several elements in each round of a loop are for programs which are to be fast, not small.
+    #[test]
+    fn small_profiles_unroll_no_loops() -> Result<(), CodegenError> {
+        let program = mir("fn main() -> i32 { xs := [1, 2, 3].to_array()\n print(xs.where(fn x { x > 1 }).to_array().len())\n return 0 }\n");
+        for (profile, unrolls) in [(Profile::Release, true), (Profile::Fast, true), (Profile::Small, false), (Profile::Tiny, false)] {
+            let ctx = Context::create();
+            let stage = CodegenStage::ThinPrelink(profile);
+            let (module, _) = build_program_module(&ctx, &program, &BuildTarget::Baseline, stage, &[], None, ModuleScope::Whole)?;
+            assert!(module.verify().is_ok());
+            assert_eq!(module.print_to_string().to_string().contains("llvm.loop"), unrolls, "{profile:?}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn portable_tuning_keeps_the_isa_and_prelink_independent() -> Result<(), CodegenError> {
         for triple in ["arm64-apple-macosx11.0", "aarch64-apple-macosx27.2"] {
@@ -31682,6 +30655,7 @@ fn main() -> i32 = 0
             }],
             entry: 0,
             exceptional_edges: Vec::new(),
+            unrolled: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,
@@ -31715,6 +30689,7 @@ fn main() -> i32 = 0
             }],
             entry: 0,
             exceptional_edges: Vec::new(),
+            unrolled: Vec::new(),
             cold: false,
             exportable: true,
             available_externally: false,
@@ -32722,6 +31697,7 @@ fn main() -> i32 = 0
             }],
             entry: 0,
             exceptional_edges: Vec::new(),
+            unrolled: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,
@@ -32771,6 +31747,7 @@ fn main() -> i32 = 0
             }],
             entry: 0,
             exceptional_edges: Vec::new(),
+            unrolled: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,
@@ -34283,7 +33260,9 @@ fn main() -> i32 = 0
                 assert!(ir.lines().any(|line| line.contains("call") && line.contains(&format!("@align_rt_{entry}("))),
                     "missing outlined {entry} positive control");
             }
-            let addresses = ir.lines().filter(|line| line.contains("getelementptr inbounds %Row,")).collect::<Vec<_>>();
+            // The part of a view is an address too, but no access. It is the same one here.
+            let addresses = ir.lines().filter(|line| line.contains("getelementptr inbounds %Row,") && !line.contains("%subgep"))
+                .collect::<Vec<_>>();
             assert!(!addresses.is_empty(), "element address positive control");
             if length == 0 {
                 assert!(ir.contains("alloca %Row"));
@@ -34311,38 +33290,27 @@ fn main() -> i32 = 0
     }
 
     #[test]
-    fn builder_text_writes_require_exact_operands_and_result() -> Result<(), &'static str> {
-        for (tail, arity) in [("", 2), ("b.write(s);", 3), ("b.write_int(1); b.write(s);", 4)] {
-            let base = mir(&format!(
-                "pub fn append(borrow mut b: builder, s: str) {{ b.write(s); {tail} }}\nfn main() {{}}\n"
-            ));
-            assert!(validate_mir_producers(&base).is_ok());
-            assert!(emit_llvm_ir(&base, &BuildTarget::Baseline, Profile::Release, false, &[], None).is_ok());
-            for axis in 0..=arity {
-                let mut bad = base.clone();
-                let mut changed = false;
-                for f in &mut bad.fns {
-                    for stmt in f.blocks.iter_mut().flat_map(|block| &mut block.stmts) {
-                        let Stmt::Let(id, rv) = stmt else { continue; };
-                        let mut args = match rv {
-                            Rvalue::BuilderWriteStr(b, s) => vec![b, s],
-                            Rvalue::BuilderWritePair(b, s, t) => vec![b, s, t],
-                            Rvalue::BuilderWriteStrIntStr(b, s, n, t) => vec![b, s, n, t],
-                            _ => continue,
-                        };
-                        assert_eq!(args.len(), arity);
-                        if axis == arity {
-                            *f.value_tys.get_mut(usize::try_from(*id).map_err(|_| "value index")?).ok_or("value type")? = Ty::Bool;
-                        } else {
-                            *args[axis] = Operand::Const(Const::Bool(true));
-                        }
-                        changed = true;
+    fn a_text_write_requires_exact_operands_and_result() -> Result<(), &'static str> {
+        let base = mir("pub fn append(borrow mut b: builder, s: str) { b.write(s) }\nfn main() {}\n");
+        assert!(validate_mir_producers(&base).is_ok());
+        assert!(emit_llvm_ir(&base, &BuildTarget::Baseline, Profile::Release, false, &[], None).is_ok());
+        for axis in 0..=2 {
+            let mut bad = base.clone();
+            let mut changed = false;
+            for f in &mut bad.fns {
+                for stmt in f.blocks.iter_mut().flat_map(|block| &mut block.stmts) {
+                    let Stmt::Let(id, Rvalue::BuilderWriteStr(b, text)) = stmt else { continue; };
+                    match axis {
+                        0 => *b = Operand::Const(Const::Bool(true)),
+                        1 => *text = Operand::Const(Const::Bool(true)),
+                        _ => *f.value_tys.get_mut(usize::try_from(*id).map_err(|_| "value index")?).ok_or("value type")? = Ty::Bool,
                     }
+                    changed = true;
                 }
-                assert!(changed);
-                assert!(validate_mir_producers(&bad).is_err(), "publication {arity}/{axis}");
-                assert!(emit_llvm_ir(&bad, &BuildTarget::Baseline, Profile::Release, false, &[], None).is_err(), "emission {arity}/{axis}");
             }
+            assert!(changed);
+            assert!(validate_mir_producers(&bad).is_err(), "publication {axis}");
+            assert!(emit_llvm_ir(&bad, &BuildTarget::Baseline, Profile::Release, false, &[], None).is_err(), "emission {axis}");
         }
         Ok(())
     }
@@ -35620,6 +34588,7 @@ fn main() -> i32 = 0
                 }],
                 entry: 0,
                 exceptional_edges: Vec::new(),
+                unrolled: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -36981,6 +35950,7 @@ fn main() -> i32 = 0
             }],
             entry: 0,
             exceptional_edges: Vec::new(),
+            unrolled: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,
@@ -37359,6 +36329,7 @@ fn main() -> i32 = 0
                 }],
                 entry: 0,
                 exceptional_edges: Vec::new(),
+                unrolled: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -37624,6 +36595,7 @@ fn main() -> i32 = 0
             }],
             entry: 0,
             exceptional_edges: Vec::new(),
+            unrolled: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,
@@ -37682,6 +36654,7 @@ fn main() -> i32 = 0
                 }],
                 entry: 0,
                 exceptional_edges: Vec::new(),
+                unrolled: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -37988,6 +36961,7 @@ fn main() -> i32 = 0
                 }],
                 entry: 0,
                 exceptional_edges: Vec::new(),
+                unrolled: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -38934,6 +37908,7 @@ fn main() -> i32 = 0
                 }],
                 entry: 0,
                 exceptional_edges: Vec::new(),
+                unrolled: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -38983,6 +37958,7 @@ fn main() -> i32 = 0
                 }],
                 entry: 0,
                 exceptional_edges: Vec::new(),
+                unrolled: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -39027,6 +38003,7 @@ fn main() -> i32 = 0
                 }],
                 entry: 0,
                 exceptional_edges: Vec::new(),
+                unrolled: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -39064,6 +38041,7 @@ fn main() -> i32 = 0
                 }],
                 entry: 0,
                 exceptional_edges: Vec::new(),
+                unrolled: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -39115,6 +38093,7 @@ fn main() -> i32 = 0
                 }],
                 entry: 0,
                 exceptional_edges: Vec::new(),
+                unrolled: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -39334,6 +38313,7 @@ fn main() -> i32 = 0
                 }],
                 entry: 0,
                 exceptional_edges: Vec::new(),
+                unrolled: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -39613,6 +38593,7 @@ fn main() -> i32 = 0
                 }],
                 entry: 0,
                 exceptional_edges: Vec::new(),
+                unrolled: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -39650,6 +38631,7 @@ fn main() -> i32 = 0
                 }],
                 entry: 0,
                 exceptional_edges: Vec::new(),
+                unrolled: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -39685,6 +38667,7 @@ fn main() -> i32 = 0
                 }],
                 entry: 0,
                 exceptional_edges: Vec::new(),
+                unrolled: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -39740,6 +38723,7 @@ fn main() -> i32 = 0
                 }],
                 entry: 0,
                 exceptional_edges: Vec::new(),
+                unrolled: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -39854,6 +38838,7 @@ fn main() -> i32 = 0
             blocks: vec![Block { id: 0, stmts: vec![], stmt_lines: vec![], term: Term::Return(None) }],
             entry: 0,
             exceptional_edges: Vec::new(),
+            unrolled: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,
@@ -40078,716 +39063,91 @@ fn main() -> i32 = 0
             spawn_error,
             "spawn worker metadata contains a non-Send region capability",
         );
-
-        let i64_ty = Ty::Int(IntTy { bits: 64, signed: true });
-        let source_ty = Ty::Slice(Scalar::Int(IntTy { bits: 64, signed: true }));
-        let par_error = codegen_program(
-            vec![
-                Stmt::Let(0, Rvalue::Load(0)),
-                Stmt::Let(1, Rvalue::Load(1)),
-                Stmt::Let(
-                    2,
-                    Rvalue::ParMapReduce {
-                        stages: vec![],
-                        src: Box::new(ParallelSource::Materialized(Operand::Value(0))),
-                        func: program_call("unreachable_worker"),
-                        captures: vec![Operand::Value(1)],
-                        capture_tys: vec![Ty::ArenaHandle],
-                        elem_in: i64_ty,
-                        elem_out: i64_ty,
-                        work_weight: 1,
-                    },
-                ),
-            ],
-            vec![source_ty, Ty::ArenaHandle, i64_ty],
-            vec![source_ty, Ty::ArenaHandle],
-            vec![],
-            vec![],
-            vec![],
-        )
-        .expect_err("par_map metadata must reject a direct region capability before publication");
-        assert_lowering(par_error, "callable metadata invalid:InvalidGraph");
     }
 
+    /// A record which does not fit its kernel ends in an error before LLVM sees it. Each case changes one thing.
     #[test]
-    fn chunk_sum_kernel_only_combines_proved_local_definitions() -> Result<(), CodegenError> {
-        let src = "fn total(xs: slice<i64>) -> i64 = xs.sum()\n\
-                   fn run(xs: slice<i64>, w: i64) -> i64 {\n\
-                     a := xs.chunks(w).par_map(total).sum()\n\
-                     b := xs.chunks(3).par_map(total).sum()\n\
-                     return a + b\n}\n";
-        let p = mir(src);
-        let text = emit_llvm_ir(&p, &BuildTarget::Baseline, Profile::Release, false, &[], None)?;
-        assert_eq!(text.matches("define private void @\"align_gen$par$1$").count(), 1);
-        let (before, _) = text.split_once("%chunks.ptr = getelementptr i8")
-            .unwrap_or_else(|| panic!("missing range pointer: {text}"));
-        assert_eq!(before.matches("br i1 %chunks.byte.invalid").count(), 2);
-        assert_eq!(before.matches("br i1 %chunks.start.invalid").count(), 2);
-        assert!(text.contains("%chunks.range.len = add i64") && text.contains("%chunks.last = sub i64 %4, 1"));
-        assert!(text.contains("%i = phi i64 [ %3, %entry ], [ %4,"));
-        let ordinary = ir(&src.replace("xs.sum()", "xs.sum() + 1"));
-        assert!(!ordinary.contains("chunks.range.len") && ordinary.contains("%next = add i64 %i, 1"));
+    fn a_malformed_par_map_is_an_error_not_a_panic() {
+        let valid = mir(
+            "fn all(xs: slice<i64>, k: i64) -> i64 = xs.par_map(fn x { x + k }).len()\n\
+             fn kept(xs: slice<i64>, k: i64) -> i64 = xs.where(fn x { x > k }).par_map(fn x { x * 2 }).len()\n\
+             fn sum(xs: slice<i64>, k: i64) -> i64 = xs.chunks(k).par_map(fn c { c.len() }).sum()\n\
+             fn main() -> i32 = 0\n",
+        );
+        let emit = |program: &Program| emit_llvm_ir(program, &BuildTarget::Baseline, Profile::Release, false, &[], None);
+        emit(&valid).unwrap_or_else(|error| panic!("the control must reach LLVM: {error}"));
 
-        // Declaration-only and transported callbacks must not affect the caller's cache key.
-        let plan = |program: &Program, scope: ModuleScope<'_>| {
-            callable_preflight(program, &[], callable_declarations(program)?, scope)
-        };
-        let mut unit = p.clone();
-        unit.fns[0].exportable = true;
-        assert_eq!(plan(&unit, ModuleScope::Whole)?.chunk_sums.len(), 1);
-        unit.fns[0].available_externally = true;
-        assert!(plan(&unit, ModuleScope::Whole)?.chunk_sums.is_empty());
-        let total = unit.fns.remove(0);
-        unit.imported_fns.push(align_mir::ImportedFn {
-            name: total.name.clone(), params: vec![total.slots[0]], param_modes: total.param_modes,
-            ret: total.ret, return_borrow: total.return_borrow, return_region: total.return_region,
-            return_cleanup: total.return_cleanup,
-            drop_state_effects: vec![hir::DropStateEffect::NotApplicable],
-            mutable_view_effect: None, producer_certified: true,
-        });
-        assert!(plan(&unit, ModuleScope::Whole)?.chunk_sums.is_empty());
-        let descriptor = |f: &Function| -> Result<_, CodegenError> {
-            Ok(ThinPeerDeclaration {
-                logical: f.name.clone(), abi: partition_function_abi(f, &p)?,
-                symbol: format!("__align_unit${}", f.name), linkage: ThinFunctionLinkage::UnitLocal,
-            })
-        };
-        let thin = plan(&p, ModuleScope::Function {
-            selected: &p.fns[1].name, definition: &descriptor(&p.fns[1])?, peers: &[descriptor(&p.fns[0])?],
-        })?;
-        assert_eq!(thin.generated_names.len(), 1);
-        assert!(thin.chunk_sums.is_empty());
-
-        // The first site must not authorize reuse for a malformed second site.
-        let mut bad = p;
-        let mut sites = bad.fns[1].blocks.iter_mut().flat_map(|b| &mut b.stmts)
-            .filter_map(|s| match s {
-                Stmt::Let(_, Rvalue::ParMapReduce { src, .. }) => Some(src),
-                _ => None,
-            });
-        let Some(ParallelSource::VirtualChunks { width, .. }) = sites.nth(1).map(Box::as_mut) else {
-            panic!("expected two virtual reductions");
-        };
-        *width = Operand::Const(Const::Bool(true));
-        assert!(plan(&bad, ModuleScope::Whole).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn malformed_virtual_chunks_matrix_fails_before_llvm() {
-        let i64_ty = Ty::Int(IntTy { bits: 64, signed: true });
-        let i32_ty = Ty::Int(IntTy { bits: 32, signed: true });
-        let f64_ty = Ty::Float(FloatTy { bits: 64 });
-        let slice_i64 = Ty::Slice(Scalar::Int(IntTy { bits: 64, signed: true }));
-        let slice_i32 = Ty::Slice(Scalar::Int(IntTy { bits: 32, signed: true }));
-        let output_i64 = Ty::DynArray(Scalar::Int(IntTy { bits: 64, signed: true }));
-        let worker = Function {
-            name: program_call("chunk_sum"),
-            params: vec![0],
-            param_modes: vec![align_ast::ParamMode::ByValue],
-            borrow_mut_cleanup_slots: vec![],
-            return_borrow: hir::ReturnBorrowSummary::None,
-            return_region: hir::ReturnRegionSummary::None,
-            ret: i64_ty,
-            return_cleanup: hir::ReturnCleanupAbi::None,
-            slots: vec![slice_i64],
-            slot_align: vec![None],
-            value_tys: vec![],
-            blocks: vec![Block {
-                id: 0,
-                stmts: vec![],
-                stmt_lines: vec![],
-                term: Term::Return(Some(Operand::Const(Const::Int(0, i64_ty)))),
-            }],
-            entry: 0,
-            exceptional_edges: Vec::new(),
-            cold: false,
-            exportable: false,
-            available_externally: false,
-        };
-        let valid_source = ParallelSource::VirtualChunks {
-            base: Operand::Value(0),
-            width: Operand::Const(Const::Int(2, i64_ty)),
-            elem: i64_ty,
-        };
-        let rvalue = |src, func: &str, stages, captures, capture_tys, elem_in| {
-            Rvalue::ParMapParallel {
-                src: Box::new(src),
-                func: program_call(func),
-                stages,
-                captures,
-                capture_tys,
-                elem_in,
-                elem_out: i64_ty,
-                work_weight: 1,
-            }
-        };
-        let valid = rvalue(valid_source.clone(), "chunk_sum", vec![], vec![], vec![], slice_i64);
-        codegen_program(
-            vec![Stmt::Let(0, Rvalue::Load(0)), Stmt::Let(1, valid.clone())],
-            vec![slice_i64, output_i64],
-            vec![slice_i64],
-            vec![],
-            vec![],
-            vec![worker.clone()],
-        )
-        .unwrap_or_else(|error| panic!("the valid virtual source control must reach LLVM: {error}"));
-
-        let cases = [
-            (
-                "base",
-                rvalue(
-                    ParallelSource::VirtualChunks {
-                        base: Operand::Const(Const::Int(0, i64_ty)),
-                        width: Operand::Const(Const::Int(2, i64_ty)),
-                        elem: i64_ty,
-                    },
-                    "chunk_sum", vec![], vec![], vec![], slice_i64,
-                ),
-                output_i64,
-            ),
-            (
-                "width",
-                rvalue(
-                    ParallelSource::VirtualChunks {
-                        base: Operand::Value(0),
-                        width: Operand::Const(Const::Float(2.0, f64_ty)),
-                        elem: i64_ty,
-                    },
-                    "chunk_sum", vec![], vec![], vec![], slice_i64,
-                ),
-                output_i64,
-            ),
-            (
-                "element",
-                rvalue(
-                    ParallelSource::VirtualChunks {
-                        base: Operand::Value(0),
-                        width: Operand::Const(Const::Int(2, i64_ty)),
-                        elem: i32_ty,
-                    },
-                    "chunk_sum", vec![], vec![], vec![], slice_i64,
-                ),
-                output_i64,
-            ),
-            (
-                "logical-input",
-                rvalue(valid_source.clone(), "chunk_sum", vec![], vec![], vec![], slice_i32),
-                output_i64,
-            ),
-            (
-                "stage",
-                rvalue(
-                    valid_source.clone(),
-                    "chunk_sum",
-                    vec![ParMapStage {
-                        kind: ParMapStageKind::Project { field: 0 },
-                        func: None,
-                        captures: vec![],
-                        capture_tys: vec![],
-                        elem_in: slice_i64,
-                        elem_out: slice_i64,
-                    }],
-                    vec![], vec![], slice_i64,
-                ),
-                output_i64,
-            ),
-            (
-                "result",
-                valid.clone(),
-                Ty::DynArray(Scalar::Bool),
-            ),
-            (
-                "callable",
-                rvalue(valid_source.clone(), "missing", vec![], vec![], vec![], slice_i64),
-                output_i64,
-            ),
-            (
-                "capture",
-                rvalue(
-                    valid_source,
-                    "chunk_sum",
-                    vec![],
-                    vec![Operand::Const(Const::Float(1.0, f64_ty))],
-                    vec![i64_ty],
-                    slice_i64,
-                ),
-                output_i64,
-            ),
+        type Change = fn(&mut Rvalue, &mut Function);
+        let changes: [(&str, Change); 14] = [
+            ("weight", |request, _| if let Rvalue::ParMap { work_weight, .. } = request { *work_weight = 3 }),
+            ("target", |request, _| if let Rvalue::ParMap { kernel, .. } = request { *kernel = program_call("missing") }),
+            ("count", |request, _| if let Rvalue::ParMap { count, .. } = request { *count = Operand::Const(Const::Bool(true)) }),
+            ("output", |request, _| if let Rvalue::ParMap { output, .. } = request {
+                *output = if *output == ParMapOutput::Sum { ParMapOutput::All(Ty::Bool) } else { ParMapOutput::Sum };
+            }),
+            ("text output", |request, _| if let Rvalue::ParMap { output, .. } = request { *output = ParMapOutput::Kept(Ty::Str) }),
+            ("fewer captures", |request, _| if let Rvalue::ParMap { captures, .. } = request { captures.pop(); }),
+            ("fewer capture types", |request, _| if let Rvalue::ParMap { capture_tys, .. } = request { capture_tys.pop(); }),
+            ("no source", |request, kernel| if let Rvalue::ParMap { captures, capture_tys, .. } = request {
+                captures.remove(0);
+                capture_tys.remove(0);
+                let source = kernel.params.remove(3);
+                kernel.param_modes.remove(3);
+                kernel.borrow_mut_cleanup_slots.remove(3);
+                assert_eq!(kernel.slots[source as usize], Ty::Slice(Scalar::Int(IntTy { bits: 64, signed: true })));
+            }),
+            ("capture", |request, _| if let Rvalue::ParMap { captures, .. } = request { captures[1] = Operand::Const(Const::Bool(true)) }),
+            ("region", |request, kernel| if let Rvalue::ParMap { capture_tys, .. } = request {
+                capture_tys[1] = Ty::ArenaHandle;
+                kernel.slots[4] = Ty::ArenaHandle;
+            }),
+            ("signedness", |_, kernel| kernel.slots[4] = Ty::Int(IntTy { bits: 64, signed: false })),
+            ("range", |_, kernel| kernel.slots[1] = Ty::Int(IntTy { bits: 64, signed: false })),
+            ("result", |_, kernel| kernel.ret = Ty::Int(IntTy { bits: 64, signed: false })),
+            ("mode", |_, kernel| kernel.param_modes[4] = align_ast::ParamMode::Borrow),
         ];
-        for (name, rvalue, result_ty) in cases {
-            let error = codegen_program(
-                vec![Stmt::Let(0, Rvalue::Load(0)), Stmt::Let(1, rvalue)],
-                vec![slice_i64, result_ty],
-                vec![slice_i64],
-                vec![],
-                vec![],
-                vec![worker.clone()],
-            )
-            .expect_err("malformed virtual chunks MIR must fail before LLVM publication");
-            let expected = if name == "callable" {
-                "callable target invalid:6d697373696e67"
-            } else {
-                "callable metadata invalid:InvalidGraph"
-            };
-            assert_lowering(error, expected);
+        for caller in ["all", "kept", "sum"] {
+            let position = |program: &Program, name: &str| program.fns.iter().position(|f| f.name.as_str() == name)
+                .unwrap_or_else(|| panic!("fixture lacks {name}"));
+            for (name, change) in changes {
+                let mut program = valid.clone();
+                let at = position(&program, &format!("{caller}$$range0"));
+                let mut kernel = program.fns[at].clone();
+                let owner = position(&program, caller);
+                let request = program.fns[owner].blocks.iter_mut().flat_map(|block| &mut block.stmts)
+                    .find_map(|stmt| match stmt {
+                        Stmt::Let(_, request @ Rvalue::ParMap { .. }) => Some(request),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("fixture lacks its par_map"));
+                change(request, &mut kernel);
+                program.fns[at] = kernel;
+                let error = emit(&program).err().unwrap_or_else(|| panic!("{caller}: {name} was accepted"));
+                let expected = if name == "target" { ["callable target invalid:6d697373696e67"; 2] } else { ["callable", "is malformed"] };
+                assert!(expected.iter().any(|part| error.to_string().contains(part)), "{caller}: {name}: {error}");
+            }
         }
     }
 
+    /// The runtime calls the thunk, which may assume that nothing else is written or read where the results go.
     #[test]
-    fn a_malformed_par_map_region_result_is_an_error_not_a_panic() {
-        let i64_ty = Ty::Int(IntTy { bits: 64, signed: true });
-        let return_str = Function {
-            name: program_call("return_str"),
-            params: vec![0],
-            param_modes: vec![align_ast::ParamMode::ByValue],
-            borrow_mut_cleanup_slots: vec![],
-            return_borrow: hir::ReturnBorrowSummary::None,
-            return_region: hir::ReturnRegionSummary::None,
-            ret: Ty::Str,
-            return_cleanup: hir::ReturnCleanupAbi::None,
-            slots: vec![i64_ty],
-            slot_align: vec![None],
-            value_tys: vec![Ty::Str],
-            blocks: vec![Block {
-                id: 0,
-                stmts: vec![Stmt::Let(0, Rvalue::StrLit("x".to_string()))],
-                stmt_lines: vec![(0, 0)],
-                term: Term::Return(Some(Operand::Value(0))),
-            }],
-            entry: 0,
-            exceptional_edges: Vec::new(),
-            cold: false,
-            exportable: false,
-            available_externally: false,
-        };
-        let err = codegen_program(
-            vec![
-                Stmt::Let(0, Rvalue::Load(0)),
-                Stmt::Let(
-                    1,
-                    Rvalue::ParMapParallel {
-                        src: Box::new(ParallelSource::Materialized(Operand::Value(0))),
-                        func: program_call("return_str"),
-                        stages: vec![],
-                        captures: vec![],
-                        capture_tys: vec![],
-                        elem_in: i64_ty,
-                        elem_out: Ty::Str,
-                        work_weight: 1,
-                    },
-                ),
-            ],
-            vec![Ty::Slice(Scalar::Int(IntTy { bits: 64, signed: true })), Ty::DynArray(Scalar::Str)],
-            vec![Ty::Slice(Scalar::Int(IntTy { bits: 64, signed: true }))],
-            vec![],
-            vec![],
-            vec![return_str],
-        )
-        .expect_err("a range par_map must reject a region-bearing result before LLVM lowering");
-        assert_lowering(err, "callable metadata invalid:InvalidGraph");
-    }
-
-    #[test]
-    fn malformed_par_map_result_container_is_checked_against_element_output() {
-        let i64_ty = Ty::Int(IntTy { bits: 64, signed: true });
-        let return_i64 = Function {
-            name: program_call("return_i64"),
-            params: vec![0],
-            param_modes: vec![align_ast::ParamMode::ByValue],
-            borrow_mut_cleanup_slots: vec![],
-            return_borrow: hir::ReturnBorrowSummary::None,
-            return_region: hir::ReturnRegionSummary::None,
-            ret: i64_ty,
-            return_cleanup: hir::ReturnCleanupAbi::None,
-            slots: vec![i64_ty],
-            slot_align: vec![None],
-            value_tys: vec![i64_ty],
-            blocks: vec![Block {
-                id: 0,
-                stmts: vec![Stmt::Let(0, Rvalue::Load(0))],
-                stmt_lines: vec![(0, 0)],
-                term: Term::Return(Some(Operand::Value(0))),
-            }],
-            entry: 0,
-            exceptional_edges: Vec::new(),
-            cold: false,
-            exportable: false,
-            available_externally: false,
-        };
-        let source_ty = Ty::Slice(Scalar::Int(IntTy { bits: 64, signed: true }));
-        for result_scalar in [Scalar::Str, Scalar::String] {
-            let result_ty = Ty::DynArray(result_scalar);
-            let err = codegen_program(
-                vec![
-                    Stmt::Let(0, Rvalue::Load(0)),
-                    Stmt::Let(
-                        1,
-                        Rvalue::ParMapParallel {
-                            src: Box::new(ParallelSource::Materialized(Operand::Value(0))),
-                            func: program_call("return_i64"),
-                            stages: vec![],
-                            captures: vec![],
-                            capture_tys: vec![],
-                            elem_in: i64_ty,
-                            elem_out: i64_ty,
-                            work_weight: 1,
-                        },
-                    ),
-                ],
-                vec![source_ty, result_ty],
-                vec![source_ty],
-                vec![],
-                vec![],
-                vec![return_i64.clone()],
-            )
-            .expect_err("a range par_map result container must match its primitive element output");
-            assert_lowering(err, "callable metadata invalid:InvalidGraph");
-        }
-    }
-
-    #[test]
-    fn malformed_par_map_move_kernel_value_is_an_error_not_a_copy() {
-        let i64_ty = Ty::Int(IntTy { bits: 64, signed: true });
-        let string_ty = Ty::String;
-        let return_i64 = Function {
-            name: program_call("return_i64"),
-            params: vec![0],
-            param_modes: vec![align_ast::ParamMode::ByValue],
-            borrow_mut_cleanup_slots: vec![],
-            return_borrow: hir::ReturnBorrowSummary::None,
-            return_region: hir::ReturnRegionSummary::None,
-            ret: i64_ty,
-            return_cleanup: hir::ReturnCleanupAbi::None,
-            slots: vec![string_ty],
-            slot_align: vec![None],
-            value_tys: vec![],
-            blocks: vec![Block {
-                id: 0,
-                stmts: vec![],
-                stmt_lines: vec![],
-                term: Term::Return(Some(Operand::Const(Const::Int(0, i64_ty)))),
-            }],
-            entry: 0,
-            exceptional_edges: Vec::new(),
-            cold: false,
-            exportable: false,
-            available_externally: false,
-        };
-        let source_ty = Ty::Slice(Scalar::String);
-        let err = codegen_program(
-            vec![
-                Stmt::Let(0, Rvalue::Load(0)),
-                Stmt::Let(
-                    1,
-                    Rvalue::ParMapParallel {
-                        src: Box::new(ParallelSource::Materialized(Operand::Value(0))),
-                        func: program_call("return_i64"),
-                        stages: vec![],
-                        captures: vec![],
-                        capture_tys: vec![],
-                        elem_in: string_ty,
-                        elem_out: i64_ty,
-                        work_weight: 1,
-                    },
-                ),
-            ],
-            vec![source_ty, Ty::DynArray(Scalar::Int(IntTy { bits: 64, signed: true }))],
-            vec![source_ty],
-            vec![],
-            vec![],
-            vec![return_i64],
-        )
-        .expect_err("a range kernel must reject an owning source element before loading it");
-        assert_lowering(err, "callable metadata invalid:InvalidGraph");
-    }
-
-    #[test]
-    fn malformed_chunk_par_map_element_type_is_an_error_not_a_panic() {
-        let i64_ty = Ty::Int(IntTy { bits: 64, signed: true });
-        let chunk_ty = Ty::DynSliceArray(align_sema::PrimScalar::Int(IntTy { bits: 64, signed: true }));
-        let return_i64 = Function {
-            name: program_call("return_i64"),
-            params: vec![0],
-            param_modes: vec![align_ast::ParamMode::ByValue],
-            borrow_mut_cleanup_slots: vec![],
-            return_borrow: hir::ReturnBorrowSummary::None,
-            return_region: hir::ReturnRegionSummary::None,
-            ret: i64_ty,
-            return_cleanup: hir::ReturnCleanupAbi::None,
-            slots: vec![i64_ty],
-            slot_align: vec![None],
-            value_tys: vec![],
-            blocks: vec![Block { id: 0, stmts: vec![], stmt_lines: vec![], term: Term::Return(Some(Operand::Const(Const::Int(0, i64_ty)))) }],
-            entry: 0,
-            exceptional_edges: Vec::new(),
-            cold: false,
-            exportable: false,
-            available_externally: false,
-        };
-        let err = codegen_program(
-            vec![
-                Stmt::Let(0, Rvalue::Load(0)),
-                Stmt::Let(
-                    1,
-                    Rvalue::ParMapParallel {
-                        src: Box::new(ParallelSource::Materialized(Operand::Value(0))),
-                        func: program_call("return_i64"),
-                        stages: vec![],
-                        captures: vec![],
-                        capture_tys: vec![],
-                        elem_in: i64_ty,
-                        elem_out: i64_ty,
-                        work_weight: 1,
-                    },
-                ),
-            ],
-            vec![chunk_ty, Ty::DynArray(Scalar::Int(IntTy { bits: 64, signed: true }))],
-            vec![chunk_ty],
-            vec![],
-            vec![],
-            vec![return_i64],
-        )
-        .expect_err("a chunk par_map with a scalar element declaration must fail before kernel lowering");
-        assert_lowering(err, "callable metadata invalid:InvalidGraph");
-    }
-
-    #[test]
-    fn malformed_chunk_par_map_reduce_element_type_is_an_error_not_a_panic() {
-        let i64_ty = Ty::Int(IntTy { bits: 64, signed: true });
-        let chunk_ty = Ty::DynSliceArray(align_sema::PrimScalar::Int(IntTy { bits: 64, signed: true }));
-        let return_i64 = Function {
-            name: program_call("return_i64"),
-            params: vec![0],
-            param_modes: vec![align_ast::ParamMode::ByValue],
-            borrow_mut_cleanup_slots: vec![],
-            return_borrow: hir::ReturnBorrowSummary::None,
-            return_region: hir::ReturnRegionSummary::None,
-            ret: i64_ty,
-            return_cleanup: hir::ReturnCleanupAbi::None,
-            slots: vec![i64_ty],
-            slot_align: vec![None],
-            value_tys: vec![],
-            blocks: vec![Block { id: 0, stmts: vec![], stmt_lines: vec![], term: Term::Return(Some(Operand::Const(Const::Int(0, i64_ty)))) }],
-            entry: 0,
-            exceptional_edges: Vec::new(),
-            cold: false,
-            exportable: false,
-            available_externally: false,
-        };
-        let err = codegen_program(
-            vec![
-                Stmt::Let(0, Rvalue::Load(0)),
-                Stmt::Let(
-                    1,
-                    Rvalue::ParMapReduce {
-                        stages: vec![],
-                        src: Box::new(ParallelSource::Materialized(Operand::Value(0))),
-                        func: program_call("return_i64"),
-                        captures: vec![],
-                        capture_tys: vec![],
-                        elem_in: i64_ty,
-                        elem_out: i64_ty,
-                        work_weight: 1,
-                    },
-                ),
-            ],
-            vec![chunk_ty, i64_ty],
-            vec![chunk_ty],
-            vec![],
-            vec![],
-            vec![return_i64],
-        )
-        .expect_err("a chunk reduction with a scalar element declaration must fail before kernel lowering");
-        assert_lowering(err, "callable metadata invalid:InvalidGraph");
-    }
-
-    #[test]
-    fn malformed_chunk_filter_element_type_is_an_error_not_a_panic() {
-        let i64_ty = Ty::Int(IntTy { bits: 64, signed: true });
-        let chunk_ty = Ty::DynSliceArray(align_sema::PrimScalar::Int(IntTy { bits: 64, signed: true }));
-        let input_ty = Ty::Slice(Scalar::Int(IntTy { bits: 64, signed: true }));
-        let wrong_output_ty = Ty::Slice(Scalar::Int(IntTy { bits: 32, signed: true }));
-        let keep = Function {
-            name: program_call("keep"),
-            params: vec![0],
-            param_modes: vec![align_ast::ParamMode::ByValue],
-            borrow_mut_cleanup_slots: vec![],
-            return_borrow: hir::ReturnBorrowSummary::None,
-            return_region: hir::ReturnRegionSummary::None,
-            ret: Ty::Bool,
-            return_cleanup: hir::ReturnCleanupAbi::None,
-            slots: vec![input_ty],
-            slot_align: vec![None],
-            value_tys: vec![],
-            blocks: vec![Block { id: 0, stmts: vec![], stmt_lines: vec![], term: Term::Return(Some(Operand::Const(Const::Bool(true)))) }],
-            entry: 0,
-            exceptional_edges: Vec::new(),
-            cold: false,
-            exportable: false,
-            available_externally: false,
-        };
-        let finish = Function {
-            name: program_call("finish"),
-            params: vec![0],
-            param_modes: vec![align_ast::ParamMode::ByValue],
-            borrow_mut_cleanup_slots: vec![],
-            return_borrow: hir::ReturnBorrowSummary::None,
-            return_region: hir::ReturnRegionSummary::None,
-            ret: i64_ty,
-            return_cleanup: hir::ReturnCleanupAbi::None,
-            slots: vec![wrong_output_ty],
-            slot_align: vec![None],
-            value_tys: vec![],
-            blocks: vec![Block { id: 0, stmts: vec![], stmt_lines: vec![], term: Term::Return(Some(Operand::Const(Const::Int(0, i64_ty)))) }],
-            entry: 0,
-            exceptional_edges: Vec::new(),
-            cold: false,
-            exportable: false,
-            available_externally: false,
-        };
-        let err = codegen_program(
-            vec![
-                Stmt::Let(0, Rvalue::Load(0)),
-                Stmt::Let(
-                    1,
-                    Rvalue::ParMapParallel {
-                        src: Box::new(ParallelSource::Materialized(Operand::Value(0))),
-                        func: program_call("finish"),
-                        stages: vec![ParMapStage {
-                            kind: ParMapStageKind::Filter,
-                            func: Some(program_call("keep")),
-                            captures: vec![],
-                            capture_tys: vec![],
-                            elem_in: input_ty,
-                            elem_out: wrong_output_ty,
-                        }],
-                        captures: vec![],
-                        capture_tys: vec![],
-                        elem_in: input_ty,
-                        elem_out: i64_ty,
-                        work_weight: 1,
-                    },
-                ),
-            ],
-            vec![chunk_ty, Ty::DynArray(Scalar::Int(IntTy { bits: 64, signed: true }))],
-            vec![chunk_ty],
-            vec![],
-            vec![],
-            vec![keep, finish],
-        )
-        .expect_err("a chunk filter that changes its slice type must fail before kernel lowering");
-        assert_lowering(err, "callable metadata invalid:InvalidGraph");
-    }
-
-    #[test]
-    fn malformed_string_filter_callable_is_an_error_not_a_panic() {
-        let i64_ty = Ty::Int(IntTy { bits: 64, signed: true });
-        let str_ty = Ty::Str;
-        let source_ty = Ty::Slice(Scalar::Str);
-        let finish = Function {
-            name: program_call("finish"),
-            params: vec![0],
-            param_modes: vec![align_ast::ParamMode::ByValue],
-            borrow_mut_cleanup_slots: vec![],
-            return_borrow: hir::ReturnBorrowSummary::None,
-            return_region: hir::ReturnRegionSummary::None,
-            ret: i64_ty,
-            return_cleanup: hir::ReturnCleanupAbi::None,
-            slots: vec![str_ty],
-            slot_align: vec![None],
-            value_tys: vec![],
-            blocks: vec![Block {
-                id: 0,
-                stmts: vec![],
-                stmt_lines: vec![],
-                term: Term::Return(Some(Operand::Const(Const::Int(0, i64_ty)))),
-            }],
-            entry: 0,
-            exceptional_edges: Vec::new(),
-            cold: false,
-            exportable: false,
-            available_externally: false,
-        };
-        let err = codegen_program(
-            vec![
-                Stmt::Let(0, Rvalue::Load(0)),
-                Stmt::Let(1, Rvalue::StrLit("needle".to_string())),
-                Stmt::Let(
-                    2,
-                    Rvalue::ParMapParallel {
-                        src: Box::new(ParallelSource::Materialized(Operand::Value(0))),
-                        func: program_call("finish"),
-                        stages: vec![ParMapStage {
-                            kind: ParMapStageKind::FilterStrContains,
-                            func: Some(program_call("not-compiler-generated")),
-                            captures: vec![Operand::Value(1)],
-                            capture_tys: vec![str_ty],
-                            elem_in: str_ty,
-                            elem_out: str_ty,
-                        }],
-                        captures: vec![],
-                        capture_tys: vec![],
-                        elem_in: str_ty,
-                        elem_out: i64_ty,
-                        work_weight: 1,
-                    },
-                ),
-            ],
-            vec![source_ty, str_ty, Ty::DynArray(Scalar::Int(IntTy { bits: 64, signed: true }))],
-            vec![source_ty],
-            vec![],
-            vec![],
-            vec![finish],
-        )
-        .expect_err("a compiler-generated string filter must not accept a callable name");
-        assert_lowering(err, "callable metadata invalid:InvalidGraph");
-    }
-
-    #[test]
-    fn malformed_par_map_reduce_source_is_an_error_not_a_panic() {
-        let i64_ty = Ty::Int(IntTy { bits: 64, signed: true });
-        let return_i64 = Function {
-            name: program_call("return_i64"),
-            params: vec![0],
-            param_modes: vec![align_ast::ParamMode::ByValue],
-            borrow_mut_cleanup_slots: vec![],
-            return_borrow: hir::ReturnBorrowSummary::None,
-            return_region: hir::ReturnRegionSummary::None,
-            ret: i64_ty,
-            return_cleanup: hir::ReturnCleanupAbi::None,
-            slots: vec![i64_ty],
-            slot_align: vec![None],
-            value_tys: vec![],
-            blocks: vec![Block { id: 0, stmts: vec![], stmt_lines: vec![], term: Term::Return(Some(Operand::Const(Const::Int(0, i64_ty)))) }],
-            entry: 0,
-            exceptional_edges: Vec::new(),
-            cold: false,
-            exportable: false,
-            available_externally: false,
-        };
-        let err = codegen_program(
-            vec![Stmt::Let(
-                0,
-                Rvalue::ParMapReduce {
-                    stages: vec![],
-                    src: Box::new(ParallelSource::Materialized(Operand::Const(Const::Int(0, i64_ty)))),
-                    func: program_call("return_i64"),
-                    captures: vec![],
-                    capture_tys: vec![],
-                    elem_in: i64_ty,
-                    elem_out: i64_ty,
-                    work_weight: 1,
-                },
-            )],
-            vec![i64_ty],
-            vec![],
-            vec![],
-            vec![],
-            vec![return_i64],
-        )
-        .expect_err("a reduction source that is not a slice must fail before aggregate extraction");
-        assert_lowering(err, "callable metadata invalid:InvalidGraph");
+    fn a_par_map_thunk_loads_the_captures_once() {
+        let text = ir(
+            "fn all(xs: slice<i64>, k: i64) -> i64 = xs.par_map(fn x { x + k }).len()\nfn main() -> i32 = 0\n",
+        );
+        let name = format!("align_gen$clos${}$0", callable_hex(&program_call("all$$range0")));
+        let head = text.lines().find(|line| line.starts_with("define") && line.contains(&name))
+            .unwrap_or_else(|| panic!("{text}"));
+        assert!(
+            head.starts_with("define private i64 @")
+                && head.contains("(ptr readonly captures(none) %0, ptr noalias writeonly captures(none) %1, i64 %2, i64 %3)"),
+            "{head}"
+        );
+        let body = text.split_once(head).and_then(|(_, rest)| rest.split_once("\n}\n")).map(|(body, _)| body)
+            .unwrap_or_else(|| panic!("{text}"));
+        assert_eq!((body.matches(" load ").count(), body.matches(" call ").count()), (2, 1), "{body}");
+        let call = text.lines().find(|line| line.contains("call ptr @align_rt_par_map(")).unwrap_or_else(|| panic!("{text}"));
+        assert!(call.contains("i64 8, i64 1, ptr @\"") && call.contains(&name), "{call}");
     }
 
     #[test]
@@ -40843,120 +39203,6 @@ fn main() -> i32 = 0
                 "unexpected {axis} result: {message}"
             );
         }
-    }
-
-    #[test]
-    fn malformed_par_map_reduce_capture_operand_type_is_an_error_not_a_panic() {
-        let i64_ty = Ty::Int(IntTy { bits: 64, signed: true });
-        let f64_ty = Ty::Float(FloatTy { bits: 64 });
-        let return_i64 = Function {
-            name: program_call("return_i64"),
-            params: vec![0, 1],
-            param_modes: vec![align_ast::ParamMode::ByValue, align_ast::ParamMode::ByValue],
-            borrow_mut_cleanup_slots: vec![],
-            return_borrow: hir::ReturnBorrowSummary::None,
-            return_region: hir::ReturnRegionSummary::None,
-            ret: i64_ty,
-            return_cleanup: hir::ReturnCleanupAbi::None,
-            slots: vec![i64_ty, i64_ty],
-            slot_align: vec![None, None],
-            value_tys: vec![],
-            blocks: vec![Block { id: 0, stmts: vec![], stmt_lines: vec![], term: Term::Return(Some(Operand::Const(Const::Int(0, i64_ty)))) }],
-            entry: 0,
-            exceptional_edges: Vec::new(),
-            cold: false,
-            exportable: false,
-            available_externally: false,
-        };
-        let source_ty = Ty::Slice(Scalar::Int(IntTy { bits: 64, signed: true }));
-        let bad = Operand::Const(Const::Float(0.0, f64_ty));
-        let good = Operand::Const(Const::Int(1, i64_ty));
-        let stage = ParMapStage {
-            kind: ParMapStageKind::Map,
-            func: Some(program_call("return_i64")),
-            captures: vec![bad.clone()],
-            capture_tys: vec![i64_ty],
-            elem_in: i64_ty,
-            elem_out: i64_ty,
-        };
-        for (stages, capture) in [(vec![], bad), (vec![stage], good)] {
-            let err = codegen_program(
-                vec![
-                    Stmt::Let(0, Rvalue::Load(0)),
-                    Stmt::Let(
-                        1,
-                        Rvalue::ParMapReduce {
-                            stages,
-                            src: Box::new(ParallelSource::Materialized(Operand::Value(0))),
-                            func: program_call("return_i64"),
-                            captures: vec![capture],
-                            capture_tys: vec![i64_ty],
-                            elem_in: i64_ty,
-                            elem_out: i64_ty,
-                            work_weight: 1,
-                        },
-                    ),
-                ],
-                vec![source_ty, i64_ty],
-                vec![source_ty],
-                vec![],
-                vec![],
-                vec![return_i64.clone()],
-            )
-            .expect_err("a reduction capture operand/type mismatch must fail before context lowering");
-            assert_lowering(err, "callable metadata invalid:InvalidGraph");
-        }
-    }
-
-    #[test]
-    fn malformed_par_map_reduce_callable_semantic_signature_is_an_error() {
-        let i64_ty = Ty::Int(IntTy { bits: 64, signed: true });
-        let u64_ty = Ty::Int(IntTy { bits: 64, signed: false });
-        let return_i64 = Function {
-            name: program_call("return_u64"),
-            params: vec![0],
-            param_modes: vec![align_ast::ParamMode::ByValue],
-            borrow_mut_cleanup_slots: vec![],
-            return_borrow: hir::ReturnBorrowSummary::None,
-            return_region: hir::ReturnRegionSummary::None,
-            ret: i64_ty,
-            return_cleanup: hir::ReturnCleanupAbi::None,
-            slots: vec![u64_ty],
-            slot_align: vec![None],
-            value_tys: vec![],
-            blocks: vec![Block { id: 0, stmts: vec![], stmt_lines: vec![], term: Term::Return(Some(Operand::Const(Const::Int(0, i64_ty)))) }],
-            entry: 0,
-            exceptional_edges: Vec::new(),
-            cold: false,
-            exportable: false,
-            available_externally: false,
-        };
-        let source_ty = Ty::Slice(Scalar::Int(IntTy { bits: 64, signed: true }));
-        let err = codegen_program(
-            vec![
-                Stmt::Let(0, Rvalue::Load(0)),
-                Stmt::Let(
-                    1,
-                    Rvalue::ParMapReduce {
-                        stages: vec![],
-                        src: Box::new(ParallelSource::Materialized(Operand::Value(0))),
-                        func: program_call("return_u64"),
-                        captures: vec![],
-                        capture_tys: vec![],
-                        elem_in: i64_ty,
-                        elem_out: i64_ty,
-                        work_weight: 1,
-                    },
-                ),
-            ],
-            vec![source_ty, i64_ty],
-            vec![source_ty],
-            vec![],
-            vec![],
-            vec![return_i64],
-        )
-        .expect_err("signed and unsigned integer callable types must not share a range kernel");
-        assert_lowering(err, "callable target invalid:72657475726e5f753634");
     }
 
     /// The sibling lookup in the same accessor: an argument index past the LLVM parameter list (a
@@ -41175,6 +39421,7 @@ fn main() -> i32 = 0
                 }],
                 entry: 0,
                 exceptional_edges: Vec::new(),
+                unrolled: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -41250,6 +39497,7 @@ fn main() -> i32 = 0
                 }],
                 entry: 0,
                 exceptional_edges: Vec::new(),
+                unrolled: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -41294,6 +39542,7 @@ fn main() -> i32 = 0
                 }],
                 entry: 0,
                 exceptional_edges: Vec::new(),
+                unrolled: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -42419,9 +40668,7 @@ fn main() -> i32 = 0
         );
         let argv_body = argv.lines().find(|line| line.starts_with("define internal")
             && line.contains(&format!("@\"{encoded_main}\"("))).ok_or("missing argv body")?;
-        assert!(argv_body.contains("{ ptr, i64 }"), "{argv_body}");
-        assert!(argv_body.contains(&format!("@\"{encoded_main}\"({{ ptr, i64 }}"))
-            || argv_body.contains(&format!("@\"{encoded_main}\"(ptr sret(")), "{argv_body}");
+        assert!(argv_body.contains("ptr %0, i64 range(i64 0, 4611686018427387904) %1)"), "{argv_body}");
         assert!(argv.contains("define i32 @main(i32"));
         assert!(argv.contains("ptr %1"));
 
@@ -43047,8 +41294,6 @@ fn main() -> i32 = 0
                return (before + count + s.len() + xs.len()) as i32\n\
              }\n",
         );
-        assert!(out.contains("call void @align_rt_builder_write_pair("), "{out}");
-        assert!(out.contains("call void @align_rt_builder_write_str_int_str("), "{out}");
         assert!(out.contains("call ptr @align_rt_builder_init_stack("), "local builder should use stack init:\n{out}");
         assert!(
             out.contains("call { ptr, i64 } @align_rt_builder_into_string_stack("),
@@ -43151,6 +41396,7 @@ fn main() -> i32 = 0
             }],
             entry: 0,
             exceptional_edges: Vec::new(),
+            unrolled: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,
@@ -43211,7 +41457,6 @@ fn main() -> i32 = 0
                     (3, Rvalue::JsonEncode { pieces: vec![TemplatePiece::PopComma, TemplatePiece::StrHole(op(0))], max_bytes: Some(op(1)), options: Some(op(2)), out }),
                     (2, Rvalue::Template(vec![TemplatePiece::OptionField { opt: op(0), name: String::new() }], Some(op(1)))),
                     (1, Rvalue::BuilderWriteStr(Operand::Value(5), op(0))),
-                    (2, Rvalue::BuilderWritePair(Operand::Value(5), op(0), op(1))),
                     (1, Rvalue::WriterWriteBuilder(op(0), Operand::Value(5))),
                     (2, Rvalue::LogLineBuilder(op(0), op(1), Operand::Value(5))),
                     (1, Rvalue::ArrayBuilderPush { builder: Operand::Value(5), value: op(0), scalar }),
@@ -43253,8 +41498,6 @@ fn main() -> i32 = 0
             Rvalue::BuilderWriteBool(header(), none()),
             Rvalue::BuilderWriteChar(header(), none()),
             Rvalue::BuilderWriteFloat(header(), none()),
-            Rvalue::BuilderWritePair(header(), none(), none()),
-            Rvalue::BuilderWriteStrIntStr(header(), none(), none(), none()),
             Rvalue::BuilderToString(header()),
             Rvalue::BuilderLen(header()),
             Rvalue::BuilderBytes(header()),
@@ -43422,7 +41665,6 @@ fn main() -> i32 = 0
             nums.push(2)
             print(nums.build().len())
         }"#);
-        assert!(out.contains("call void @align_rt_builder_write_pair("), "{out}");
         for family in ["builder", "array_builder"] {
             assert_eq!(out.matches(&format!("call ptr @align_rt_{family}_new(")).count(), 2, "{out}");
             assert!(out.contains(&format!("call void @align_rt_{family}_free(")), "{out}");
@@ -43731,41 +41973,6 @@ fn main() -> i32 = 0
             );
         }
 
-        // (3b) The hoisted repeated-needle plan (doc-13 §6.6). LIKE the one-shot `str_find`,
-        // `str_finder_find` keeps the pure-finite flags + `readonly captures(none)` on BOTH pointers
-        // (the plan at param 0, the haystack at param 1) but WITHHOLDS `memory(...)`: a one-byte
-        // needle routes `Finder::find` through `crate::memchr`'s `unsafe_ifunc!` global dispatch
-        // cache (non-argument memory), so an `argmem: read` claim would be a lie. A regression that
-        // re-adds a memory-effects attribute here fails loudly.
-        assert!(
-            out.contains(
-                "declare i64 @align_rt_str_finder_find(ptr readonly captures(none), ptr readonly captures(none), i64)"
-            ),
-            "want readonly + captures(none) on both str_finder_find pointers:\n{out}"
-        );
-        let ff = attr_group_of(&out, "align_rt_str_finder_find");
-        assert!(
-            !ff.contains("memory("),
-            "str_finder_find must NOT claim a memory effect (one-byte needle hits memchr's dispatch cache):\n{ff}"
-        );
-        for a in ["willreturn", "nofree", "nosync"] {
-            assert!(ff.contains(a), "str_finder_find must carry {a}:\n{ff}");
-        }
-        // `finder_new` is allocator-class: `noalias` return + `nounwind` + `nofree`, but NOT
-        // `willreturn` (a `Box` allocation aborts on OOM). Same treatment as `array_builder_new`.
-        assert!(
-            out.contains("declare noalias ptr @align_rt_str_finder_new("),
-            "finder_new must return noalias (allocator-class):\n{out}"
-        );
-        let fnew = attr_group_of(&out, "align_rt_str_finder_new");
-        assert!(fnew.contains("nofree") && fnew.contains("nounwind"), "finder_new must be nofree+nounwind:\n{fnew}");
-        assert!(!fnew.contains("willreturn"), "finder_new must NOT be willreturn (OOM aborts):\n{fnew}");
-        // `finder_free` is an indirect-storage deallocator: memory is withheld, while the universal
-        // C-ABI `nounwind` fact remains.
-        let ffree = attr_group_of(&out, "align_rt_str_finder_free");
-        assert!(ffree.contains("nounwind"), "finder_free must be nounwind:\n{ffree}");
-        assert!(!ffree.contains("memory("), "finder_free memory must stay withheld:\n{ffree}");
-
         // (4) The abort family: one cold model with an inaccessible-memory effect. Process exit
         // deliberately shares noreturn and the memory model but remains non-cold.
         for sym in [
@@ -44054,6 +42261,7 @@ fn main() -> i32 = 0
                 }],
                 entry: 0,
                 exceptional_edges: Vec::new(),
+                unrolled: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -44191,97 +42399,6 @@ fn main() -> i32 = 0
             "fn main() -> Result<(), Error> {\n  task_group {\n    task := spawn(fn { 1 })\n    wait()\n    print(task.get())\n  }\n  return Ok(())\n}\n",
         );
         assert!(task.contains("align_gen$tramp$"), "{task}");
-
-        let materialize = ir(
-            "fn twice(value: i64) -> i64 = value * 2\n\
-             fn main() -> i32 {\n  values := [1, 2].par_map(twice)\n  return values[0] as i32\n}\n",
-        );
-        assert!(materialize.contains("align_gen$par$0$"), "{materialize}");
-
-        let chunks_program = mir(
-            "fn sum64(value: slice<i64>) -> i64 = value.sum()\n\
-             fn sum32(value: slice<i32>) -> i32 = value.sum()\n\
-             fn twice(value: i64) -> i64 = value * 2\n\
-             fn main() -> i32 {\n  \
-               a := [1, 2].chunks(1).par_map(sum64)\n  \
-               b := [1 as i32, 2 as i32].chunks(1).par_map(sum32)\n  \
-               c := [1, 2].chunks(1).map(sum64).par_map(twice)\n  \
-               return (a.len() + (b.len() as i64) + c.len()) as i32\n\
-             }\n",
-        );
-        // These are test-constructed, semantically checked controls. Panicking keeps a malformed
-        // fixture distinguishable from a production diagnostic path without adding Gate-3
-        // unwrap/expect sites.
-        let declarations = callable_declarations(&chunks_program)
-            .unwrap_or_else(|error| panic!("chunks declarations must be valid: {error}"));
-        let chunks_preflight = callable_preflight(
-            &chunks_program,
-            &[],
-            declarations,
-            ModuleScope::Whole,
-        )
-        .unwrap_or_else(|error| panic!("chunks callable preflight must succeed: {error}"));
-        let chunk_ids = chunks_preflight
-            .generated_names
-            .iter()
-            .filter_map(|(id, name)| match id {
-                GeneratedId::Parallel(parallel) => Some((parallel, name)),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(chunk_ids.len(), 3, "two virtual element types and one materialized fallback need distinct kernels");
-        let slice_i64 = canonical_ty(
-            Ty::Slice(Scalar::Int(IntTy { bits: 64, signed: true })),
-            &chunks_program,
-        )
-        .unwrap_or_else(|error| panic!("slice<i64> must canonicalize: {error}"));
-        let slice_i32 = canonical_ty(
-            Ty::Slice(Scalar::Int(IntTy { bits: 32, signed: true })),
-            &chunks_program,
-        )
-        .unwrap_or_else(|error| panic!("slice<i32> must canonicalize: {error}"));
-        let i64_ty = canonical_ty(Ty::Int(IntTy { bits: 64, signed: true }), &chunks_program)
-            .unwrap_or_else(|error| panic!("i64 must canonicalize: {error}"));
-        let materialized_chunks = canonical_ty(
-            Ty::DynSliceArray(align_sema::PrimScalar::Int(IntTy { bits: 64, signed: true })),
-            &chunks_program,
-        )
-        .unwrap_or_else(|error| panic!("materialized chunks must canonicalize: {error}"));
-        assert!(chunk_ids.iter().any(|(id, _)| id.source == slice_i64 && id.terminal_input == slice_i64));
-        assert!(chunk_ids.iter().any(|(id, _)| id.source == slice_i32 && id.terminal_input == slice_i32));
-        assert!(chunk_ids.iter().any(|(id, _)| id.source == materialized_chunks && id.terminal_input == i64_ty));
-        let names = chunk_ids.iter().map(|(_, name)| name.as_str()).collect::<HashSet<_>>();
-        assert_eq!(names.len(), 3, "virtual/materialized generated identities must not collide");
-
-        let filtered_program = mir(
-            "fn keep(value: i64) -> bool = value > 0\n\
-             fn twice(value: i64) -> i64 = value * 2\n\
-             fn main() -> i32 {\n  values := [1, 2].where(keep).par_map(twice)\n  return values[0] as i32\n}\n",
-        );
-        let declarations = callable_declarations(&filtered_program).unwrap();
-        let preflight = callable_preflight(&filtered_program, &[], declarations, ModuleScope::Whole).unwrap();
-        let mut filter_ids = preflight
-            .generated_names
-            .keys()
-            .filter(|id| {
-                matches!(id, GeneratedId::Parallel(parallel)
-                    if matches!(parallel.mode, ParallelKernelMode::FilterCount | ParallelKernelMode::FilterScatter))
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        filter_ids.sort();
-        assert_eq!(filter_ids.len(), 2, "filter collection must retain one count/scatter pair");
-        let missing_partner = vec![filter_ids[0].clone()];
-        let missing_bytes = missing_partner[0].to_canonical_bytes().unwrap();
-        let error = validate_generated_pairs(&missing_partner)
-            .expect_err("one retained filter identity cannot omit its partner");
-        assert_lowering(
-            error,
-            &format!(
-                "generated count-scatter pair mismatch:{}",
-                lowercase_hex(&missing_bytes)
-            ),
-        );
 
         let stem = "align_gen$probe";
         let maximum = format!("{stem}${}", u64::MAX);

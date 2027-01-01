@@ -390,7 +390,8 @@ element count, or nonpositive width selects zero before division; otherwise
 `(element_count - 1) / width + 1`. It passes that count and the logical
 16-byte slice-header stride to the signature-unchanged `align_rt_par_map` or
 `align_rt_par_map_reduce` ABI, preserving the materialized control's scheduling
-input and byte/work floor.
+input and byte/work floor. (Since [plan 486](486-par-map-by-its-time.md) no entry has an input stride, and the
+source is opaque for all three.)
 
 For A39/A46 only, O0 makes `in_buf` a compiler-certified immutable source
 identity passed through unchanged to the generated kernel. It need not cover

@@ -1659,7 +1659,8 @@ Ordinary sequential `map` / `where` / `reduce` / `scan` / `partition` / `any` / 
 be Impure. They execute in input-index order and stage order. A callable runs exactly once for each
 element that reaches it; when a `where` predicate is false, no later stage or reducer runs for that
 element. `any` and `all` evaluate their predicate for every surviving element rather than
-short-circuiting, so observable call counts stay deterministic.
+short-circuiting, so observable call counts stay deterministic. An implementation may stop at the
+deciding element only where no call can be observed.
 
 Fusion may preserve this order, but effect inference restricts transformations: a call may be
 reordered, erased, duplicated, speculated, or parallelized only when its inferred effect and the
@@ -1690,10 +1691,12 @@ stop when width covers the input. Scratch copies invoke no comparator.
 
 There are no ordered-input or boundary shortcuts for `sort_by`. It allocates no
 key-decoration/owner column. Merge scratch is delayed until after insertion:
-none for at most 32 elements, one element spine for larger inputs, including with
-`ALIGN_SORT_ADAPTIVE=off`. That diagnostic's old up-front scratch baseline applies
-only to direct/key sorting. Ordinary as-if optimization must preserve observable
+none for at most 32 elements, one element spine for larger inputs. Ordinary as-if optimization must preserve observable
 calls, hard errors and divergence; Pure does not imply total/speculatable.
+Only where no call can be observed may another procedure stand in, which gives the
+same result for every strict weak order. For a comparator which is `<` or `>` of the two
+elements that is `sort()`, with the working storage of `sort()`. Any other has at most one
+scratch spine at a time. None allocates scratch for at most 32 elements.
 
 
 ### Core Array Functions
@@ -1896,7 +1899,7 @@ The mask *type* is unchanged — a comparison still produces `maskN<T>` for its 
 written annotation must name that `T`. The pipeline's `where` is the implicit
 form when its suffix is safe on rejected lanes: `xs.where(p).sum()` lowers **branchless** (mask +
 `select`, a masked reduction), not a per-element `if`. A general callable after `where` is guarded
-instead; rejected elements never execute it.
+instead: rejected elements never execute it, unless nobody can tell that they did.
 
 ### Memory Layout (`soa<T>`)
 
@@ -2824,7 +2827,8 @@ unsafe {
 new `raw`, for stepping through a buffer or handing an interior pointer to C. It is distinct from
 the inline byte offset of `load`/`store` — that one addresses a value, this one produces the pointer
 itself. The result's validity is the enclosing `unsafe` block's obligation, exactly like the
-pointer it derives from.
+pointer it derives from. So is what it writes: memory which a shared `borrow` holds at that time
+does not change until the borrow ends, and the compiler relies on it.
 
 `raw.null()` is the only null-pointer constructor and is explicit at the unsafe boundary; a raw
 pointer is tested with `p.is_null()`. The sole compile-time exception is the exact initializer of an
@@ -2952,9 +2956,9 @@ hidden per-field ownership state.
 resource generation; the compiler keeps the parent alive until the child drops.
 `resource.view_from_raw(owner_ref, ptr, len)` is the native zero-copy view constructor: inside
 `unsafe`, and only in the resource's declaring/internal code, it returns an expected `Option<str>`
-or `Option<slice<FFIScalar>>` tied to that owner generation. `None` reports a negative or
-unrepresentable length, a non-empty null pointer, misalignment, pointer-end overflow, or invalid UTF-8 for `str`; an empty
-null pointer is a valid empty view. Foreign range validity remains the unsafe wrapper's proof
+or `Option<slice<FFIScalar>>` tied to that owner generation. `None` reports a negative
+length, a length of `2^62` bytes or more, a non-empty null pointer, misalignment, pointer-end
+overflow, or invalid UTF-8 for `str`; an empty null pointer is a valid empty view. Foreign range validity remains the unsafe wrapper's proof
 obligation. There is no owner-free safe conversion from `raw` to a view.
 
 

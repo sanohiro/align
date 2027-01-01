@@ -208,9 +208,11 @@ permutation. After collection it performs left-to-right insertion runs of at mos
 32 elements (`cmp(current, predecessor)`, scanning right to left), then bottom-up
 merges of widths 32, 64, and so on (`cmp(right_head, left_head)`, false selects
 left). Empty/singleton inputs and tail drains make no calls. No adaptive probes
-are allowed. The exact observable procedure is specified in [plan208](../208-comparator-sorting.md). There are no key columns;
+are allowed. The exact observable procedure is specified in [plan208](../208-comparator-sorting.md).
+Only where no call can be observed may [another one](../482-sort-by-without-merges.md) stand in, with the same
+result for every strict weak order: `sort()` where the comparator is `<` or `>` of the two elements. There are no key columns;
 merge scratch is allocated only after insertion
-for more than 32 elements, including with `ALIGN_SORT_ADAPTIVE=off`.
+for more than 32 elements.
 
 ## Type & ownership classification
 
@@ -297,10 +299,8 @@ input-vs-output scope; sources are allowed to alias one another and are never de
   don't "fix" a failing expression-receiver case by copying the array silently.
 - P5 — unbound owned temporaries have path-local synthetic owners, including view retention and
   per-iteration loop cleanup. Direct `chunks(n).len()` and indexing compute only the count or one
-  borrowed view. Direct synchronous pipelines derive views in their loop; an immediate, stage-free
-  chunk source of a selected range-kernel `par_map`, including direct integer `par_map(...).sum()`,
-  derives them in the range kernel. Stored/boundary values and parallel fallback paths still
-  materialize the header array. Source lifetime and evaluation order remain unchanged.
+  borrowed view. Direct pipelines, also those which end in `par_map`, derive views in their loop.
+  Stored/boundary values still materialize the header array. Source lifetime and evaluation order remain unchanged.
   [The current plan records](../09-explain-opt.md) distinguish `virtual-count`, `virtual-index`,
   `virtual-range-views` and `materialized-headers`; [audit 13](../13-string-array-allocation-short-input-audit.md)
   records the original direct-count/index implementation.

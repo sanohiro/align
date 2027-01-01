@@ -164,6 +164,8 @@ steps already verify the same module — and simply never prints IR it knows is 
 A verification failure always reports LLVM's message, which names only the offending instruction.
 The **whole module** goes to stderr only under `ALIGN_DUMP_IR`: now that this runs in every profile,
 `apps/db` alone would otherwise spray ~7MB of IR at a release user's terminal and bury that line.
+Modules which become objects hold no names of values (plan 458), so both number them; `emit-llvm` builds
+the same module with names.
 
 Verification was `cfg(debug_assertions)`-only when #765 introduced it, blocked on one pre-existing
 MIR defect the debug gate exposed:
@@ -319,7 +321,7 @@ Unreachable  unreachable
 ```
 
 Source `match`, `?`, and loops have already become `Branch`/`Goto` CFG in MIR. Calls,
-`ParMapParallel`, and allocation are rvalues rather than terminators.
+`ParMap`, and allocation are rvalues rather than terminators.
 
 ### cold path (error)
 The failure edge of `?` (`04 §2.1`) is cold. In LLVM:
@@ -497,9 +499,9 @@ loop:
   absorbing a strict producer. It also never emits `nnan`, `ninf`, `nsz`, `arcp`, `afn`, or bundled
   `fast`.
 - **no-alias** (`out`, `03 §6`) → scoped `!alias.scope`/`!noalias` metadata on the `map_into` fused
-  loop's source load and `dst` store (a slice is passed by value as `{ptr,len}`, so its buffer
-  pointer is not a standalone param to carry a `noalias` *attribute* — the scoped metadata is the
-  equivalent per-access form). One fresh domain + `in`/`out` scope pair per loop; gated on the
+  loop's source load and `dst` store. The buffer pointer of a slice is a parameter of its own
+  ([plan 472](472-lengths-of-views.md)), but a `noalias` *attribute* on it would speak of the whole
+  function, and the precondition holds for this loop only. One fresh domain + `in`/`out` scope pair per loop; gated on the
   sema-proven `dst`-disjoint-from-source precondition. Makes explicit to LLVM the basis for
   dependence-free vectorization — verified to drop the loop's runtime overlap guard at `-O2`.
 - aligned load/store when already aligned.
@@ -539,7 +541,8 @@ a scalable ISA is handled by predicated scalable codegen instead, which is why M
 > every stage after `where` on rejected elements. Pure does not imply total/non-trapping, so
 > `where(false).map(divide_by_zero).sum()` aborted. Identity `select` now stays branchless only for
 > field operations plus builtin `sum`/`count`/`min`/`max`; every general post-`where` callable is
-> guarded and never executes on a rejected element.
+> guarded and never executes on a rejected element, unless it is proved that nobody can tell
+> ([plan 473](473-any-and-all-stop-early.md#rule), [plan 477](477-where-before-other-stages.md)).
 > See [`12-pipeline-closure-memory-io-simd-audit.md` §3.1](12-pipeline-closure-memory-io-simd-audit.md#31-fixed-2026-07-13--where-guards-later-callables-and-callable-reducers).
 > `maskN<T>` remains the explicit hand-written value mask, and `dot` has no masked pipeline form.
 
@@ -548,7 +551,8 @@ a scalable ISA is handled by predicated scalable codegen instead, which is why M
 > `sum`/`count` → `0`) makes *every* reduction **predication-ready**: a masked-out lane contributes the
 > identity and cannot change the result. Generic `reduce` is the one exception — its user-supplied
 > function has no known identity (`init` is the starting accumulator, not an identity), so its
-> computation is guarded. `any`/`all` predicates are likewise guarded. That distinction is what
+> computation is guarded, or the old accumulator is selected where nobody can tell the difference.
+> `any`/`all` predicates are guarded in the same way, with the same exception. That distinction is what
 > makes the form semantics-correct and still predication-ready for scalable tails (`04 §4`).
 
 ---
@@ -561,58 +565,29 @@ a scalable ISA is handled by predicated scalable codegen instead, which is why M
 
 ---
 
-## 7. Parallelism (`ParMapParallel` / `ParMapReduce` → runtime)
-
-MIR's dedicated direct-source `ParMapParallel` materializer (`04 §6`) goes to the runtime's
-parallel-map API.
+## 7. Parallelism (`ParMap` → runtime)
 
 ```text
-ParMapParallel { src, func, stages, captures, capture_tys, elem_in, elem_out, work_weight }
-  → synthesize one typed range kernel (context, start..<end)
-  → align_rt_par_map(...) for map-only stages
-  → align_rt_par_map_filter(..., count_kernel, scatter_kernel) for callable `where` stages
-  → owned array<elem_out>
+ParMap { kernel, captures, capture_tys, count, output, work_weight }
+  → store the captures into one record in the frame
+  → output All(R):  align_rt_par_map(context, count, stride of R, work_weight, thunk)         → owned array<R>
+    output Kept(R): align_rt_par_map_filter(context, count, stride of R, work_weight, thunk)  → owned array<R>
+    output Sum:     align_rt_par_map_reduce(context, count, work_weight, thunk)               → i64
 
 task_group → align_rt_tg_begin / tg_alloc / tg_register / tg_wait / tg_end
-
-ParMapReduce { src, func, stages, captures, capture_tys, elem_in, elem_out, work_weight }
-  → synthesize one typed reducing range kernel (context, start..<end)
-  → align_rt_par_map_reduce(capture_ctx, in_buf, count, in_stride, result_stride, work_weight, kernel)
-  → integer result bits, narrowed to elem_out
 ```
 
-The range kernel loops over typed input/output GEPs, loads Copy captures once from the immutable
-call-scoped context, calls the Pure Align function directly, and stores each output. LLVM can inline
-and vectorize that loop; the runtime invokes the function pointer once per coarse range, not once per
-element. The worker-sendability gate requires every capture value to be transitively worker-Send.
+The kernel is a function of the program (`04 §6`), so nothing about its loop is written here. The runtime calls it like a
+closure whose environment is that record: the thunk loads the captures and calls the kernel, which LLVM inlines. The runtime invokes the function pointer once per range, not once per element.
+The worker-sendability gate requires every capture value to be transitively worker-Send.
 Checked HIR follows concrete callable targets and their capture environments and rejects every
 reachable `ArenaHandle` before MIR. MIR intentionally strips that analysis-local provenance, so
-codegen adds a defensive rejection for a
-direct `ArenaHandle` in handcrafted `ParMapParallel` and `ParMapReduce` MIR before context layout,
-kernel/global publication or a runtime declaration/call; malformed nested function environments
-belong to the earlier checked-HIR gate rather than an opaque MIR guess.
-A materialized chunk source is an owned array of borrowed `{ptr,len}` slice headers;
-the caller drops that header buffer after the synchronous runtime call. An immediate,
-stage-free `chunks(...).par_map(...)` source selected for range materialization or
-direct integer reduction instead derives each slice header inside the kernel and
-allocates no header array. Named or escaping chunk values and unsupported staged
-forms retain materialized headers. [Plan32 §11](32-post-xml-consolidation-plan.md#11-o0--virtual-chunks-for-direct-explicit-parallelism)
-owns this boundary. For `ParMapReduce`, the typed loop keeps an integer accumulator, uses
-plain wrapping addition, and stores one partial at the range output pointer; the runtime combines the
-partials and returns the result bits. Primitive-scalar length-preserving `map` stages are emitted in
-the same ordered range kernel. When materializing, callable primitive-scalar `where` stages emit a count kernel and a
-scatter kernel; the runtime prefix-sums per-range survivor counts and passes each scatter range its
-stable output offset. The Pure chain is intentionally evaluated in both passes. AoS projection and
-field-filter stages, plus the compiler-recognised invariant `str.contains`
-filter, use the stable range path. Richer string-search expressions, unsupported aggregate layouts,
-and other unsupported staged forms use the sequential pipeline fallback.
-`work_weight` is a bounded MIR hint (`1`, `2`, or `4`) materialized as an `i64` argument; it is
-combined with the concrete input/output strides by the runtime and does not change the source or
-language ABI.
-The fused node covers direct scalar or chunk sources and [Plan302](302-staged-parallel-sums.md)
-integer stages. A rejected element skips subsequent calls and contributes zero to the partial.
-Floating-point sums and arbitrary reducers remain excluded. There is
-no generic parallel-reduce lowering in the current surface. The ABI is in `06`.
+codegen adds a defensive rejection for a direct `ArenaHandle` in handcrafted `ParMap` MIR before a
+thunk or a runtime call; malformed nested function environments belong to the earlier checked-HIR gate.
+Signature, captures, count, output and weight are checked at the same place.
+`work_weight` is a bounded MIR hint (`1`, `2`, or `4`) materialized as an `i64` argument: how many
+elements the runtime may run before it looks at the clock ([plan 486](486-par-map-by-its-time.md)).
+The ABI is in `06`.
 
 ---
 

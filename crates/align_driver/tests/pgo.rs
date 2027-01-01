@@ -25,7 +25,7 @@ use std::process::Command;
 use align_driver::{backend_available, llvm_tool};
 // `BRANCHY` (the branch-heavy corpus) and `profile_rt_available` are hoisted into `common` — shared
 // verbatim with the S2 `pgo_cache` gates (one source of truth for the PGO test corpus).
-use common::{profile_rt_available, BRANCHY};
+use common::{profile_rt_available, BRANCHY, SUBTRACTED, SUBTRACTS};
 
 fn alignc() -> Command {
     // ALIGNC_CACHE=off is load-bearing test ISOLATION: a PGO build now uses the default-ON object cache
@@ -226,6 +226,28 @@ fn run_parity_off_instrument_use() {
 
     assert_eq!(off_out, instr_out, "instrument build changed program stdout vs off");
     assert_eq!(off_out, use_out, "use build changed program stdout vs off");
+}
+
+/// These builds have pipelines of their own, which need the same option of LLVM as the usual one.
+#[test]
+fn every_pipeline_keeps_one_total() {
+    if !backend_available() {
+        return;
+    }
+    let s = Scratch::new("subtracts");
+    std::fs::write(s.path().join("prog.align"), SUBTRACTS).expect("write source");
+    let (profraw, profdata) = (s.path().join("s.profraw"), s.path().join("s.profdata"));
+    let gives_the_difference = |flags: &[&str]| {
+        let built = build(&s, flags);
+        assert!(built.status.success(), "{flags:?}: {}", String::from_utf8_lossy(&built.stderr));
+        assert_eq!(run_prog(&s.exe(), &profraw), (Some(0), SUBTRACTED.to_string()), "{flags:?}");
+    };
+    gives_the_difference(&["--thin-lto"]);
+    let Some(profdata_tool) = llvm_profdata().filter(|_| profile_rt_available()) else { return };
+    gives_the_difference(&["--pgo-instrument"]);
+    let merged = Command::new(profdata_tool).args(["merge", "-o"]).arg(&profdata).arg(&profraw).status();
+    assert!(merged.expect("merge").success(), "merge failed");
+    gives_the_difference(&["--pgo-use", profdata.to_str().unwrap()]);
 }
 
 // ---------------------------------------------------------------------------

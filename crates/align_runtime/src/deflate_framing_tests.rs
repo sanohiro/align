@@ -193,7 +193,7 @@ fn inclusive_cap_and_atomic_publication() -> TestResult {
         encoded.fill(0xcc);
         drop(encoded);
         let buffer = unsafe { &*output.0 };
-        assert_eq!(&buffer.data[..buffer.len], b"independent");
+        assert_eq!(&buffer.storage()[..buffer.len()], b"independent");
         let encoded = zlib_deflate(b"reject suffix", 6, format, 1)
             .map_err(|s| format!("compress status {s}"))?;
         for input in [

@@ -3462,6 +3462,14 @@ mod tests {
                 .filter(|unit| unit.unit != "queries")
                 .all(|unit| unit.static_descriptors.is_empty())
         );
+
+        // Plan 461: an importer of the unit with the descriptor waits until its file was read.
+        write(&entry_path, "module main\nimport queries\nfn id(p: queries.Params) -> i64 = p.id\nfn main() -> i32 = 0\n").expect("entry");
+        let read = crate::front_end_tests::walks_agree(&entry_path);
+        assert!(!read.contains("error"), "{read}");
+        std::fs::remove_file(root.join("queries.sql")).expect("query SQL");
+        let missing = crate::front_end_tests::walks_agree(&entry_path);
+        assert!(missing.contains("queries.sql") && missing.contains("unknown module `queries`"), "{missing}");
     }
 
     fn metadata_json(format_version: u32, source_sql_hash: &str) -> Vec<u8> {

@@ -1,5 +1,7 @@
 # Byte searches and batched builder writes
 
+`builder_write_str_int_str` and its two tests are gone since [plan 483](483-short-texts-in-the-program.md).
+
 The common one-byte case pays the setup cost of a substring search on
 short lines. In a separate path the MIR already batches two strings around
 an integer, but a new builder can still grow once per piece. Measure both

@@ -220,6 +220,9 @@ unwinding and replacement. The guard cannot escape or be forgotten by callers,
 and the closure cannot return a borrowed Vec or byte reference.
 The wrapper deliberately has no `DerefMut`. Keep its fields private in its own
 module, so every existing or future mutable Vec operation must enter that closure.
+
+Today the storage owns its raw allocation and has no cached pointer to refresh. Exclusive access goes through
+`Buffer::storage_mut` ([plan 469](469-puts-in-the-program.md)).
 A view of spare capacity may escape as a raw pointer under the existing unsafe
 initialization contract; the completed write commits its length through the same
 guard. No byte slice or exclusive reference is constructed by the shared getter.

@@ -46,7 +46,7 @@ owners on both platforms and final-SHA preflight before PR publication.
 
 | Obligation | Implementation | Regression owner |
 | --- | --- | --- |
-| Complete length admission before any append | `append_line_body`, checked additions before `BufferStorage::with_mut` | `read_line_body_cap_rejected_spans_leave_backing_untouched`, including oversized reserved backing; the append-before-check mutation fails on copied sentinels |
+| Complete length admission before any append | `append_line_body`, checked additions before the storage is written | `read_line_body_cap_rejected_spans_leave_backing_untouched`, including oversized reserved backing; the append-before-check mutation fails on copied sentinels |
 | CR/byte classification, inclusive cap, count and surplus | `read_line_with_cap`, one local pending-CR scalar and shared LF/EOF completion | `read_line_body_cap_split_oracle`, every split of complete independent byte vectors at caps 0..4 |
 | Native failure before unresolved CR classification, error zero/window retention, successful growth and EOF | Existing `Reader::refill` mapping; explicit admitted entry/error clearing and completion publication | `read_line_body_cap_pending_cr_error_order_and_capacity` plus existing strip/count/empty/refill owners |
 | No output allocation for a rejected span | Admission helper returns before mutation; existing lookahead retained | `read_line_body_cap_rejected_allocation_parity`, whole-Rust thread-local counter and positive Box control |

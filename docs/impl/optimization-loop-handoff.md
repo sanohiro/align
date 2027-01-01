@@ -6,22 +6,24 @@ the evidence. They are not a backlog of approved changes.
 
 ## Where the loop stands
 
-Plans 374 to 440 are merged with pull request 1492, and the reference list with 1493. Plans 441 to 455
-are on the branch `perf/optimization-plans-441`, which the owner asked on 2026-12-31 to publish and to
-merge when all checks have passed. What follows goes on a new branch from `origin/main`, local until the
-owner asks for more. Find out how far it went:
+Plans 374 to 440 are merged with pull request 1492, the reference list with 1493, and plans 441 to 455
+with 1494. The branch `perf/optimization-survey-1` begins at `e7389843`. It is local: the owner has asked
+for no push and no pull request. Find out how far it went:
 
 ```bash
 git fetch origin
-git log --oneline origin/main..HEAD
-gh pr list --state all --limit 5
+git log --oneline origin/main..perf/optimization-survey-1
+gh pr list --state all --head perf/optimization-survey-1
 ```
 
 | Of the [present way of working](#how-the-loop-goes) | State |
 | --- | --- |
-| Baseline of real programs | not measured yet |
-| List of candidates | none yet, so the next step is the survey |
-| Trials since the last measurement of real programs | 0 |
+| Baseline | Small programs beside C and Rust, and real programs: [2026-12-31](468-survey-of-generated-code.md#baseline). The older one of [real programs](456-survey-of-real-programs.md#baseline) |
+| List of candidates | [The second](468-survey-of-generated-code.md#candidates-in-order), 21 of them, 15 done. [The first](456-survey-of-real-programs.md#candidates-in-order) is done |
+| Trials since the last measurement | 4. The last is [behind plan 485](468-survey-of-generated-code.md#after-plans-480-to-485) |
+
+The [order of what counts](#what-counts) changed on 2026-12-31, after plan 467: the speed of the generated
+programs is the purpose now, no longer the time of a build.
 
 All plans were kept. [Their results](#results-since-plan-374) are at the end. Each has its
 rule, owner tests, measurements, sources and rejected trials in its own document.
@@ -81,7 +83,40 @@ df -h .
    and `../align-voice`, and look at real call sites where they matter.
 5. Record the findings of the pull request which was merged last in
    `.claude/skills/align-self-review/FINDINGS.md`, by the rules in that file, together
-   with the first plan of the new branch. It goes up to 1492.
+   with the first plan of the new branch. It goes up to 1494.
+
+## What counts
+
+Owner rule of 2026-12-31. It goes before older texts here and in the plans.
+
+**The purpose is the speed of the generated programs, libraries included**: what is written in Align and compiled
+is fast. The time of a build must not become worse than it is. New work on it waits until no candidate for the speed
+of programs is left.
+
+| Order | Area |
+| --- | --- |
+| 1 | `core`, and the code generated for the language, both alike. `core`: text (search, comparison, `split`, `trim`, concatenation, numbers to and from text, UTF-8, `template`), `buffer`, `builder`, `array_builder`, `bytes`, arenas. The language: pipelines, lambdas, `soa`, `vec`, `mask` and SIMD, loops, arrays and slices, bounds checks, arithmetic and conversion of integers and floats, `par_map` |
+| 2 | `std`: `json`, then `file`, then `http`. For the last two also fewer system calls and fewer copies |
+| 3 | The rest of `std`, and `pkg` |
+
+**Pipelines, lambdas, `soa` and `vec` count most even if no real program uses them.** The same holds for text and
+`buffer`. "It takes no time in the real programs" is no reason to put such a candidate off or to reject it. A use in
+a real program is a point in favor.
+
+Pipelines are the way in which Align is meant to be written. So each of these is looked at:
+
+- `map`, `where`, `reduce`, `sum`, `any` and `all`, `sort`, `group_by`, `to_array`, `to_soa` and the others, alone
+  and in chains.
+- A chain is one loop and makes no array in between.
+- It is as fast as a `loop` written by hand and as the same work in C or Rust. What is slower is a candidate.
+- Which inputs are vectorized: slice, array, a column of an `soa`, an array of records, an array of texts, for each
+  type and width of the elements.
+- A lambda which uses variables around it leaves no call.
+- `par_map` is not slower than one thread for a small input, and gains with the cores.
+
+The allocator of the system stays in the generated programs. mimalloc was measured (tokenizing 7 % less) and is
+**refused by the owner**: a program may be linked with a C library which brings its own mimalloc. Two of them in one
+process can corrupt memory. Make fewer allocations instead.
 
 ## How the loop goes
 
@@ -91,22 +126,25 @@ the next survey.
 
 ### Survey
 
-1. **Measure real programs.** Where do the time of a build and the time of a run go in align-llm,
-   align-pipeline and the others? Keep the numbers, the commands and the versions of the sources:
-   they are the baseline of everything which follows.
-2. **Read the sources of other projects**, deeply, not their descriptions. Begin with
-   [optimization-references.md](optimization-references.md) and add others which may help. The areas are
-   compilers (analysis, the code given to LLVM, parallel and incremental builds), runtimes (allocation,
-   text, JSON, input and output, parallel work) and the quality of the generated code. Check licensing
-   before reusing any code. Do not merely imitate a source.
+1. **Measure.** Two things, both kept with numbers, commands and versions as the baseline of everything
+   which follows:
+   - Small programs for each area of [what counts](#what-counts), beside the same work written plainly in C
+     (`clang -O2`) or Rust (`release`). Use what is in `bench/` first, and add only what is missing. Look at the
+     generated code too: is each loop vectorized which should be?
+   - The real programs: where does the time of a run go in align-llm, align-pipeline and the work of
+     align-media and align-voice on the CPU?
+2. **Read the sources of other projects**, deeply, not their descriptions, where a difference has to be
+   explained. Begin with [optimization-references.md](optimization-references.md) and add others which may
+   help. Check licensing before reusing any code. Do not merely imitate a source.
 3. **Write one document** in `docs/impl` with about fifteen candidates in order. For each: the source,
-   linked at a fixed version, and how Align differs; where it acts and which share of the time of the
-   real programs that is; the gain to expect, the work, the danger, and a cheap way to measure the most
+   linked at a fixed version, and how Align differs; where it acts and how far it is from C or Rust there;
+   whether a real program has it; the gain to expect, the work, the danger, and a cheap way to measure the most
    which can be gained. What was [rejected before](#trials-not-to-repeat-without-a-new-reason) stays
    out unless there is a new reason.
-4. **Order it** by effect on real programs times certainty, divided by work. What needs a decision of
-   the owner goes into a table of its own.
-5. Report the first five in a few lines, and go on without waiting for an answer.
+4. **Order it** by the effect on the small programs times certainty, divided by work, in the order of the areas. A use
+   in a real program counts in favor. What needs a decision of the owner goes into a table of its own.
+5. Report the table of differences from C and Rust and the first five in a few lines, and go on without
+   waiting for an answer.
 
 ### Trials
 
@@ -127,7 +165,8 @@ the next survey.
    commit with a ledger of finding and fix.
 5. After every result, bring the order and the estimates of the list up to date, and the rows of this
    file.
-6. **After every five trials measure the real programs again**, and report the change from the baseline.
+6. **After every five trials measure the small and the real programs again**, and report the change of both from
+   the baseline.
 7. When the list is empty, begin the next survey.
 
 A commit, a progress message or a context rollover is not a stop signal. Never treat an incomplete test
@@ -194,6 +233,8 @@ eight which the emulator cannot run. This is the code for one architecture:
 | --- | --- | --- | --- | --- | --- |
 | `equal_bytes` in `str_split.rs` | 409 | NEON | SSE2 | bytes | `block_masks_name_exactly_the_equal_bytes` |
 | `marks` in `block_search.rs` | 439, 440 | NEON | SSE2 | bytes | `block_looks_find_the_first_needle` |
+| `marks_of_64` in `block_search.rs` | 460 | NEON | four SSE2 masks | bytes | `a_look_at_64_bytes_marks_each_needle` |
+| `block` in `near_text.rs` | 488 | NEON | SSE2 | bytes | `blocks_agree_with_their_form_without_vectors` |
 | `json_special_lanes` in `json_string.rs` | 431, 432, 441 | NEON | SSE2 | bytes | `json_short_run_ends_at_the_first_special`, `json_specials_follow_one_another` |
 | The digits of a float in `float_text.rs` | 425 | one block | the writer of plan 411 | as x86-64 | `float_text_agrees_with_the_standard_formatter` runs both |
 | JSON escapes, `json_body_in_place` in `lib.rs` | 429, 430 | in place | AVX2 or SSE2 after a look; a short text without escapes in place | bytes | `write_json_str_all_paths_match_byte_by_byte_oracle`, `json_string_is_escaped_where_it_stays`, `json_scalar_array_is_a_loop_over_single_values` |
@@ -201,28 +242,10 @@ eight which the emulator cannot run. This is the code for one architecture:
 All other plans of the runtime work on words and tables, the same for every target. No form of
 x86-64 was timed.
 
-## Leads for the survey
+## Areas which no plan has looked at
 
-The candidates which were left when the list of the survey replaced this table. They go into the first
-list if their share of a real program is worth it, and the table goes then. What was tried of them is
-in the row. The sizes are estimates from profiles of plans 441 to 454.
-
-| Candidate | Where | Evidence |
-| --- | --- | --- |
-| Columns of `pkg.csv` without zeroing | `align_rt_csv_decode_soa_v1` takes them from `alloc_zeroed` and writes every value. Set `csv` | About 2 % of a table of integers |
-| A float of a record in one step with its name | `json_encode_object`, plan 453. Set `json-encode-records` | One look for room, about 2 ns for each float. The fast writer of floats asks for its own room |
-| All short fields of a record after one look for room, as Glaze does | The same. The sum needs a walk over the descriptors for each list, or a field of the ABI | One look for each field, under 1 ns |
-| Rows of `json.scan` compare whole keys too | `align_rt_json_scan_next` keeps only a cursor between two rows, so the keys of the row before need a new argument: matrix and review of the boundary first | Rows of an array gained 25 to 35 % from this in plan 438. No set measures it, and the consumers use it only in five fixtures of align-llm |
-| A table of powers for `f32` | `scaling` in `float_text.rs`, plan 426 | 0.3 to 0.6 ns for each `f32`, for 2 KB. Measured there and left for a trial of its own on `json.encode` |
-| A string which does not leave its function in the frame | MIR and `align_codegen_llvm` | About 13 ns for its allocation and release. 15 % of the clones of align-llm, 1 % of align-pipeline, before plan 446 removed the empty ones |
-| The allocator declared to LLVM as well | `align_rt_alloc` in `runtime_abi.rs`, plan 446 | Unmeasured. LLVM would remove allocations which nothing uses. It takes the result for not null, while `align_rt_alloc` of zero bytes is null, and tests count allocations |
-| Adjacent implicit `Stmt::TgWait` and `Stmt::TgEnd` | Five places in `crates/align_mir/src/lib.rs` | `align_rt_tg_end` joins already. Keep `Rvalue::TgWaitResult`, fallibility, cleanup and panic order |
-| A vector for each drain of several tasks | `TgEntries::claim` | Unmeasured |
-| Records of kilobytes as LLVM values | `align_codegen_llvm`. `prompt_verifier_smoke` of align-llm | Their clears are done, plan 444. In the profile after that plan the SLP vectorizer, instruction combining and SROA took most in LLVM. Unmeasured which code causes it |
-| The cleanup of a `break` shared like that of an exit | `shared_exits.rs`, plan 443 | Unmeasured. The blocks go on to the end of the loop and not to a return |
-| Compile time | `EscapeCheck` in `align_sema` | 15 % of `emit-llvm` of the main program of align-llm after plan 452, about half of it in the replay below. `MoveCheck` has 31 %, but no single cause above 2 % of the whole. In LLVM the passes take their usual shares. Compare instructions and not times, plan 445 |
-
-This batch did not look at the areas below. The plans which did are in brackets. Read them
+[What counts](#what-counts) decides where to look. The [first survey](456-survey-of-real-programs.md) holds the list and what it left out. Neither it nor plans 441
+to 455 looked at the areas below. The plans which did are in brackets. Read them
 before a survey: percent and form encoding (146, 155, 156, 167, 169, 177 to 179), UTF-8 (147,
 316, 342, 364), `rng` (126, 175), time formats (119, 130, 213), regular expressions (127, 301,
 341, 355, 357), `group_by` and dictionaries (263, 296, 313, 319), HTTP heads (310, 336), the
@@ -307,7 +330,7 @@ sources with `consumers.sh` [below](#measure). This once found programs which `m
 
 ## Measure
 
-The programs and scripts of plans 405 to 455 are in
+The programs and scripts of plans 405 to 468 are in
 `.git/align-measurements-405-440/` of the main worktree, with a `README.md`. They are
 not part of the repository, so another clone has to write its own from the tables of
 the plans. They read `env.sh` themselves. They work on the main worktree, or on another
@@ -322,11 +345,30 @@ $T/bench.sh compare xml 5 before after           # once: ns of each case, best o
 $T/bench.sh profile xml w_svg                    # the hottest functions of one case
 ```
 
+The small programs beside C and Rust are in the repository, [`bench/areas`](../../bench/areas/README.md).
+`$ALIGN_BENCH/toolchains/base2` holds the compiler and the runtime of their baseline:
+
+```bash
+python3 bench/areas/run.py --only 'buffer|loop'
+python3 bench/areas/run.py --only 'buffer|loop' --alignc $ALIGN_BENCH/toolchains/base2/alignc
+```
+
+That compiler was built in the worktree `$ALIGN_BENCH/base-tree`. Keep it: `alignc` refuses to link once the source of
+the runtime beside which it was built has changed, so a compiler of this tree cannot build a program after the next
+change of the runtime. `ALIGNC=FILE apps.py build VERSION` builds the real programs with another compiler.
+
+The real programs are measured with `apps.py`, as in the [baseline](456-survey-of-real-programs.md#baseline), and
+with `count.py ROUNDS VERSION,VERSION [NAMES]`, which counts instructions and cycles. Workloads `media_*` and `voice_*`
+are the CPU work of align-media and align-voice.
+`trials/build_switches.py` builds align-llm from nothing with one compiler whose parts are switched off by
+`TRIAL`, and prints instructions, peak memory and whether the bytes are the same. Compare instructions: the time
+of a build varies by a second. Keep `align-bench/apps` and `align-bench/toolchains` between plans.
+
 The sets are `xml`, `csv`, `json-floats`, `json-integers`, `json-number-kinds`,
 `json-records`, `json-keys`, `json-small-docs`, `json-doc`, `json-doc-large`,
 `json-strings-doc`, `json-strings-decode`, `json-strings-random`,
 `json-strings-escapes`, `json-strings-one`, `arenas`, `exits`,
-`records`, `json-encode-integers`, `json-encode-random`, `json-encode-records`, `builder-writes`, `text-literals`, `empty-texts`
+`records`, `json-encode-integers`, `json-encode-random`, `json-encode-records`, `builder-writes`, `text-literals`, `short-search`, `empty-texts`
 and `clones`. A new case is a function and a
 line of `main` in the program of its set, and a word in `names`.
 
@@ -480,11 +522,21 @@ fn total(rows: slice<P>) -> i64 {
 - `fs_read_tests::fifo_readers_complete_after_one_writer_closes` fails about once in 25
   runs on macOS. `c_layout_raw_fields::fixed_numeric_fields_cross_c_storage_and_values`
   can pass its deadline when the machine is busy.
+- A module may call a C function which only another module declares, and `alignc check` takes that.
+  `alignc build` takes it only if the declaring body is one for the inliner, because an interface
+  holds no other declarations: otherwise it says "undefined function". In the same way it does not
+  see that two modules declare one C function differently. Either the declarations belong in the
+  interface, or a call needs a declaration in its own module.
 - `cargo doc` with `-D warnings --document-private-items` has errors for links to
   private items.
+- A function `f` with a lambda in the entry file and a module `f` with a function `lambda0` have the same name in the
+  program, and the build ends in an internal error.
+- `emit-obj --export` of a function which returns `i8` or `i16` does not extend the sign as C on ARM64 for macOS expects.
+- `where(.field)` refuses a `slice<Struct>` as its source.
 
 ## Waiting for an owner decision
 
+- **The questions of the first survey**, in [its own table](456-survey-of-real-programs.md#for-the-owner).
 - **Replay at the MIR boundary.** It repeats the move and escape analysis of HIR which
   the checker has just made (`checked_hir_body_facts_are_valid`), about 45 % of the
   analysis time of large units. The [validation ledger](19-hir-validation-ledger.md)
@@ -578,3 +630,35 @@ The times of a row compare with the tree before it, in one session.
 | [453](453-json-fields-in-one-step.md) | A JSON field is written in one step with its name | lists of records 5 to 27 % less, texts 20 %, single records 1 to 9 % |
 | [454](454-builder-writes-without-a-frame.md) | The writers of a builder keep no registers | `write_int` 16 to 19 % less, a text of 100 bytes 13 %, short ones the same |
 | [455](455-short-literals-compared-in-place.md) | A text is compared with a literal of up to 16 bytes in place | 9 to 26 % less, another length or a longer literal the same; code of real programs 0.3 to 0.7 % less |
+| [457](457-no-memo-in-one-build.md) | `alignc` keeps no memo unless it watches | Build of align-llm from nothing: instructions -2.2 %, peak memory 544 to 336 MB |
+| [458](458-no-names-of-values.md) | LLVM keeps no names of values for objects and bitcode | The same build: instructions -1.6 %, same objects |
+| [459](459-trims-in-the-arm-that-reads-them.md) | `trim` looks at eight bytes in one step, and is done only in the arm that reads it | `--index` of align-llm 12.3 % less |
+| [460](460-one-look-at-64-bytes.md) | A search for one byte looks at the first 64 bytes at once | `--index` of align-llm 18 to 29 % less |
+| [461](461-front-end-along-the-graph.md) | Units which do not import one another are checked at the same time | align-llm from nothing 22 % less time, align-pipeline 8 % |
+| [462](462-ask-about-effects-and-types-once.md) | Effects and the parts of types are asked for only where an answer is needed | front end 9 % fewer instructions for align-llm, 14 % for align-pipeline |
+| [463](463-noalias-on-shared-borrows.md) | A shared borrow of a header carries `noalias` in every body without a raw pointer | sampler 15 % fewer instructions |
+| [464](464-traps-cost-the-inliner-nothing.md) | A call which ends the program costs the inliner nothing | tokenizing 5 % fewer instructions, text of tokens 3 % |
+| [465](465-llvm-allocates-with-mimalloc.md) | LLVM takes its memory from the mimalloc of `alignc` | a build 2.3 % fewer instructions, cycles -1.3 % |
+| [466](466-objects-by-what-they-use.md) | The identity of an object holds what the unit uses of other units, not all that they offer | a build after a new public function: align-llm 23 to 50 % shorter, align-pipeline 62 % |
+| [467](467-interfaces-as-far-as-named.md) | A unit is checked against the items of the interfaces which it names, directly or through others | a build after a new public function: align-llm 14 to 88 % shorter, align-pipeline 41 %; after a new public type 58 to 93 % and 85 % |
+| [469](469-puts-in-the-program.md) | `put_*` writes into free room without a call, and a loop which only puts keeps the position in registers | 4,000 puts 8.5 to 11 cycles each to 1.3 to 2.4; align-media up to 72 % fewer cycles, WAV of align-voice 37 % |
+| [470](470-pushes-in-the-program.md) | Every element is pushed into free room without a call, also records, texts and builders of an arena, and a loop keeps the position in registers | 4,000 records 15 to 4.2 cycles each, in an arena 19 to 2.8, numbers under a condition 5.8 to 2.3 |
+| [471](471-json-reads-the-record-in-place.md) | `json.encode` reads a record where it is, without a copy | a build of align-llm 14 % fewer instructions, machine code -2.6 %, encoding the same |
+| [472](472-lengths-of-views.md) | LLVM knows that a length is below `2^62`, also of a view passed by value, which is a pointer and a length now | reads of four bytes in a loop 1.6 to 1.8 cycles each to 0.12, as C and Rust; guides of align-media 14.5 % fewer instructions |
+| [473](473-any-and-all-stop-early.md) | `any` and `all` stop early where nobody can tell, in blocks of constant length | an early hit in 4,000 elements as C and Rust, 17 to 900 times faster than before; 16 numbers of eight bytes 0.62 of the time |
+| [474](474-integers-sorted-by-the-runtime.md) | The runtime sorts whole numbers and `char`: compared, counted or moved byte by byte | 100,000 `i64` 92 to 14 cycles each, `u8` 90 to 2.5, as Rust or faster |
+| [475](475-lists-of-characters-in-pipelines.md) | A loop which could have vectors calls a form of a function which computes both sides of `&&` and `\|\|` and both arms of an `if`; others keep the branches | lists of characters and short ranges 2 to 14 times faster, faster than C and Rust, also before `reduce`; machine code of the real programs unchanged |
+| [476](476-texts-sorted-by-the-runtime.md) | The runtime sorts texts by eight bytes at a time, as numbers | 1,000 words 366 to 39 cycles each, 100,000 from 676 to 91, a quarter of Rust; machine code of one sort 2,364 to 228 bytes |
+| [477](477-where-before-other-stages.md) | What stands behind a `where` is computed for every element and left out by a `select`, also before `min` and `max` of floats | `where(…).max()` of `f64` 4.0 to 0.39 cycles, `f32` to 0.20, with a `map` of `i32` 3.0 to 0.26, a tenth of C and Rust; two `where` over a `soa` 2.6 to 0.9 |
+| [478](478-elements-sorted-by-keys.md) | The runtime sorts floats, and elements by keys: a key and the place of its element are one number, and each element moves once | 1,000 records by a number 80 to 17 cycles each, half of Rust, by a text 376 to 54, a seventh; 1,000 `f64` 94 to 27; machine code of one sort 2,936 to 420 bytes |
+| [479](479-first-bytes-and-ends-of-texts.md) | `<` of texts looks at the first bytes in the program, `trim` at both ends; the runtime compares up to 32 bytes by words | `<` over words 6 ns to 1, a third of Rust; `trim` 13 cycles to 2; `sort_by(a < b)` over words a half to a quarter; align-llm 0.3 % larger |
+| [480](480-lanes-of-counts-and-sums.md) | `count`, and sums of small numbers as large ones, are added up in lanes as wide as the elements, 64 elements at a time | 4,000 bytes counted in 0.04 cycles each instead of 0.49, a twelfth of C and Rust; `(x as i64) * 3 - 7` of `i8` 0.91 to 0.045; `x as i64` 0.19 to 0.04 |
+| [481](481-loops-which-subtract.md) | **A wrong result:** LLVM 22 unrolls a small loop which subtracts from a total wrongly, for processors of Apple. The option which does that is off, for programs and for the runtime | `total = total - xs[i]` beside a value which depends on the one before gave -69 in place of -2,609, on macOS since the change to LLVM 22. No program became slower |
+| [482](482-sort-by-without-merges.md) | `sort_by` with a comparator whose calls nobody can tell: `a > b` is sorted by the runtime, all others by pivots without branches | 100,000 `i64` 92 to 15 cycles each, records 104 to 27, by two keys 116 to 43; 1.7 to 6 times slower than Rust before, 0.8 to 1.5 now; ordered input 3 to 9 times faster; machine code of one sort 1.3 to 3.4 KB |
+| [483](483-short-texts-in-the-program.md) | `write_char` and literals of up to 32 bytes in the program, also those of templates and `json.encode`; the writers of the runtime get the length and return it; no batches of writes any more | Characters 7.5 to 1.3 cycles, rows of names and numbers 52 to 22, words with a separator 24 to 13, `template` 98 to 78; all but pieces of one to three bytes faster than Rust; machine code of align-llm +2.7 %, its build 1.7 % more instructions |
+| [484](484-filtered-arrays-without-branches.md) | `to_array`, `sort`, `par_map` and `scan` behind a `where`, and `partition`, write every element, and only the end asks whether it stays | Half of new random numbers kept: 9 to 13 cycles for each element to 1, `partition` 10 to 1.3, records 9 to 1.2 to 4.6, a sixth of C and Rust; 1 to 4 cycles slower where hardly anything is kept; machine code of these loops a quarter smaller |
+| [485](485-loops-which-append-unrolled.md) | A short loop which writes a number and moves the end of an array by a condition does four elements in each round, unless the program is to be small | `where` with `map` and `to_array` 2.05 to 1.15 cycles for each element, 160 to 250 bytes more for such a loop |
+| [486](486-par-map-by-its-time.md) | `par_map` measures its first elements, and shares the others if they take 50 µs or more; behind a `where` it runs each element once; every integer sum behind it needs no array | 4,000 elements of 42 ns 167 to 61 µs, eight of 0.3 s 2.4 to 0.66 s, a million short ones behind a `where` 1.6 to 1.1 ms; short inputs as before |
+| [487](487-kernels-are-functions.md) | The part of a `par_map` which a thread runs is a function of the program, made by the lowering of all pipelines | `where` and `x * 3 + 1` 10 to 1.4 cycles for each element, as one thread; 1,000,000 elements 1.07 to 0.30 ms, one thread 0.79; the compiler has 3,000 lines less |
+| [488](488-search-without-preparation.md) | `contains` and `find` look at all 64 places of a text at once, short ones with two aligned loads, longer ones step by step; the compiler prepares no searcher any more | Words 31 to 14 cycles, lines 61 to 20, 65 to 128 bytes 192 to 29, less than half of Rust; behind a `where` 27 to 14 and 34 to 20; 900 lines less |
+| [489](489-one-check-for-a-nest.md) | One test in front of a loop, or of a nest of loops, asks for every place in it, also for clamped ones; what can never be wrong is not checked | A blur 17.7 to 8.8 cycles for each element, a matrix by a vector 2.1 to 1.1, as C; align-media 2 to 16 %, the sampler of align-llm 11 % fewer cycles; its build 1.8 % more instructions |

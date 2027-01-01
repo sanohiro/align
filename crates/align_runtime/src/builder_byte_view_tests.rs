@@ -43,15 +43,15 @@ fn builder_bytes_initialized_prefix_without_allocation() {
             } else { align_rt_builder_new(region.0, 1) }, stack);
             observe(&owner, b"");
             unsafe {
-                align_rt_builder_write(owner.0, "あ\0".as_ptr(), 4);
-                align_rt_builder_write_int(owner.0, -42);
-                align_rt_builder_write_bool(owner.0, 1);
-                align_rt_builder_write_char(owner.0, u32::from('界'));
-                align_rt_builder_write_f64(owner.0, 1.5);
+                pushes_in_tests::builder_write(owner.0, "あ\0".as_ptr(), 4);
+                pushes_in_tests::builder_write_int(owner.0, -42);
+                pushes_in_tests::builder_write_bool(owner.0, 1);
+                pushes_in_tests::builder_write_char(owner.0, u32::from('界'));
+                pushes_in_tests::builder_write_f64(owner.0, 1.5);
             }
             observe(&owner, "あ\0-42true界1.5".as_bytes());
             let growth = vec![b'x'; 2048];
-            unsafe { align_rt_builder_write(owner.0, growth.as_ptr(), i64::try_from(growth.len()).unwrap()) };
+            unsafe { pushes_in_tests::builder_write(owner.0, growth.as_ptr(), i64::try_from(growth.len()).unwrap()) };
             let mut expected = "あ\0-42true界1.5".as_bytes().to_vec();
             expected.extend_from_slice(&growth);
             observe(&owner, &expected);

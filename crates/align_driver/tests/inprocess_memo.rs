@@ -394,27 +394,22 @@ fn private_body_edit_misses_only_its_own_unit() {
     );
 }
 
-/// M3. A PUBLIC surface edit changes the rendered interface every reverse dependent is checked
-/// against, so each of them misses; an unrelated sibling still replays.
+/// M3. An edit of what a unit reads of an interface makes it miss; the others still replay.
 #[test]
 fn public_surface_edit_misses_its_reverse_dependents() {
     let _guard = memo_guard(true);
 
     build("memo-surface-first", &dag(C_V1));
-    let before = memo::stats();
-    build("memo-surface-edited", &dag(C_PUB));
-    let after = memo::stats();
-
-    assert_eq!(
-        after.unit_misses - before.unit_misses,
-        3,
-        "`c` and its reverse dependents `b` and `main` must recompute: {after:?}"
-    );
-    assert_eq!(
-        after.unit_hits - before.unit_hits,
-        1,
-        "the independent unit `d` must still replay: {after:?}"
-    );
+    for (edited, misses, why) in [
+        (C_PUB, 1, "nobody uses what is new in `c`"),
+        ("module c\npub fn cval() -> i64 = 30\n", 3, "`b` reads `cval`, and `main` through `b`"),
+    ] {
+        let before = memo::stats();
+        build("memo-surface-edited", &dag(edited));
+        let after = memo::stats();
+        assert_eq!(after.unit_misses - before.unit_misses, misses, "{why}: {after:?}");
+        assert_eq!(after.unit_hits - before.unit_hits, 4 - misses, "{why}: {after:?}");
+    }
 }
 
 /// M4. A unit that WARNS is still retained, and its warnings are replayed verbatim — same
@@ -494,8 +489,7 @@ fn warning_bearing_unit_replays_its_warnings() {
 
 /// M5. The process-global compiler toggles are key material.
 ///
-/// `ALIGN_CONST_POOL` (sema), `ALIGN_NEEDLE_HOIST`, `ALIGN_BUFFER_DONATE`, and `ALIGN_SORT_ADAPTIVE`
-/// (MIR lowering) are read at each lowering, and the measurement suites flip them with `set_var`
+/// `ALIGN_CONST_POOL` (sema) and `ALIGN_BUFFER_DONATE` (MIR lowering) are read at each lowering, and the measurement suites flip them with `set_var`
 /// inside one test binary. A flipped toggle must therefore address a DIFFERENT key for every unit,
 /// whether or not this particular fixture's output happens to change under it — the memo cannot know
 /// which sources a toggle reaches. Flipping back must re-address the original artifacts.

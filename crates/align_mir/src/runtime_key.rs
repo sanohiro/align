@@ -11,7 +11,7 @@ macro_rules! runtime_keys {
         }
 
         impl RuntimeKey {
-            pub const ALL: [Self; 531] = [$(Self::$variant,)*];
+            pub const ALL: [Self; 538] = [$(Self::$variant,)*];
 
             pub const fn logical_name(self) -> &'static str {
                 match self {
@@ -42,8 +42,6 @@ runtime_keys! {
     ArrayBuilderNew => "array_builder_new",
     ArrayBuilderNewIn => "array_builder_new_in",
     ArrayBuilderPush => "array_builder_push",
-    ArrayBuilderPushBytes => "array_builder_push_bytes",
-    ArrayBuilderPushStr => "array_builder_push_str",
     Base64Decode => "base64_decode",
     Base64Encode => "base64_encode",
     Base64urlDecode => "base64url_decode",
@@ -78,8 +76,6 @@ runtime_keys! {
     BuilderWriteF64 => "builder_write_f64",
     BuilderWriteInt => "builder_write_int",
     BuilderWriteJsonStr => "builder_write_json_str",
-    BuilderWritePair => "builder_write_pair",
-    BuilderWriteStrIntStr => "builder_write_str_int_str",
     BuilderWriteUint => "builder_write_uint",
     BytesAsStr => "bytes_as_str",
     ChildFree => "child_free",
@@ -490,6 +486,20 @@ runtime_keys! {
     ShmReadInto => "shm_read_into",
     ShmUnlink => "shm_unlink",
     ShmWrite => "shm_write",
+    SortByFloat => "sort_by_float",
+    SortByInt => "sort_by_int",
+    SortByText => "sort_by_text",
+    SortF32 => "sort_f32",
+    SortF64 => "sort_f64",
+    SortI16 => "sort_i16",
+    SortI32 => "sort_i32",
+    SortI64 => "sort_i64",
+    SortI8 => "sort_i8",
+    SortStr => "sort_str",
+    SortU16 => "sort_u16",
+    SortU32 => "sort_u32",
+    SortU64 => "sort_u64",
+    SortU8 => "sort_u8",
     StrClone => "str_clone",
     StrCmp => "str_cmp",
     StrContains => "str_contains",
@@ -498,9 +508,6 @@ runtime_keys! {
     StrEqIgnoreCase => "str_eq_ignore_case",
     StrFind => "str_find",
     StrFindAny => "str_find_any",
-    StrFinderFind => "str_finder_find",
-    StrFinderFree => "str_finder_free",
-    StrFinderNew => "str_finder_new",
     StrParseI64 => "str_parse_i64",
     StrRfind => "str_rfind",
     StrSplit => "str_split",
@@ -556,7 +563,7 @@ runtime_keys! {
     XmlText => "xml_text",
 }
 
-const _: [(); 531] = [(); RuntimeKey::ALL.len()];
+const _: [(); 538] = [(); RuntimeKey::ALL.len()];
 
 #[cfg(test)]
 mod tests {
@@ -565,7 +572,7 @@ mod tests {
 
     #[test]
     fn runtime_keys_are_complete_unique_and_alphabetical() {
-        assert_eq!(RuntimeKey::ALL.len(), 531);
+        assert_eq!(RuntimeKey::ALL.len(), 538);
         let names: Vec<_> = RuntimeKey::ALL
             .iter()
             .map(|key| key.logical_name())

@@ -739,8 +739,7 @@ are compiler-known builtins, monomorphic per element type.
   and `reduce`/`scan`/`partition`/`any`/`all`/`par_map` (a `captures` field on each node, threaded
   to the per-element call). A direct-source `par_map` with Copy captures uses the generated range
   kernel through an immutable call-scoped context; primitive-scalar length-preserving `map` stages
-  use the same kernel, and callable primitive-scalar `where` stages use stable count/prefix/scatter
-  compaction. AoS projection, field filters, chunks, and the recognised invariant `str.contains`
+  use the same kernel, and callable primitive-scalar `where` stages keep the order of the source. AoS projection, field filters, chunks, and the recognised invariant `str.contains`
   filter use the range path; richer string-search, unsupported aggregate, and other unsupported forms
   remain sequential, and Move captures are rejected. All three flow analyses (`MoveCheck`/`EscapeCheck`/
   `EffectScan`) walk stage and node captures. First-class function values remain a follow-up.
@@ -1192,11 +1191,11 @@ already lives in `docs/open-questions.md`.
   so `par_map(f)` with `f: (slice<T>) -> R` reduces each chunk; the per-chunk results materialize
   into `array<R>` (which a further reduction can fold). The Pure requirement still applies.
   Direct chunk sources lower through the typed range kernel; direct stage-free integer
-  `chunks(n).par_map(f).sum()` reuses the partial reducer and does not materialize `array<R>`, while
-  the chunk-header array remains an explicit producer allocation. (`examples/chunk_parallel.align`.)
+  `chunks(n).par_map(f).sum()` reuses the partial reducer and does not materialize `array<R>`, nor,
+  since [plan 487](487-kernels-are-functions.md), the chunk headers. (`examples/chunk_parallel.align`.)
 - [done] **thread-parallel execution of `par_map`** — the perf widening of the sequential
   skeleton. A direct (no prior stages) `{ptr,len}` / scalar-array / `chunks` source lowers to
-  `Rvalue::ParMapParallel`: codegen emits a per-function
+  `Rvalue::ParMapParallel` (since [plan 487](487-kernels-are-functions.md) `ParMap`, whose kernel is a function of the program): codegen emits a per-function
   `void(capture_ctx, in_base, out_base, start, end)` kernel whose typed counted loop directly calls
   `f` after loading Copy captures from the immutable call-scoped context, and the
   runtime `align_rt_par_map` schedules disjoint output ranges on a process-lifetime `ParPool`;
@@ -1208,7 +1207,7 @@ already lives in `docs/open-questions.md`.
   into `FnTy` and removed address-taking call edges. The saturated `task_group -> par_map`
   forward-progress P0 is also fixed by the shared caller-draining cursor and a watchdog gate. A
   primitive-scalar length-preserving `map` chains before `par_map` now use the same range kernel;
-  callable primitive-scalar `where(p).par_map(f)` uses stable count/prefix/scatter compaction, while
+  callable primitive-scalar `where(p).par_map(f)` keeps the order of the source, while
   AoS projection, field filters, and recognised invariant `str.contains` use that same range path;
   richer string-search, unsupported aggregate, and other unsupported filters retain the sequential
   collect loop;
@@ -3588,7 +3587,8 @@ source of truth).**
   256-bit digest (one-type swap behind `Hash128` + a cache schema-ver bump). Digest-verify does
   NOT protect against key collision (a collision is a "valid" entry) — width is the protection;
   that is why the trigger is firm.
-- **Parallel compilation:** sema stays serial (bottom-up DAG order, mutates shared walk state);
+- **Parallel compilation:** sema stays serial (bottom-up DAG order, mutates shared walk state;
+  since then [plan 461](461-front-end-along-the-graph.md) checks independent units together);
   unit CODEGEN parallelizes over cache MISSES only via `std::thread::scope` (no rayon — first
   compiler-side threading; fresh LLVM `Context` per entry verified). Required serializations:
   LLVM target-init once on the main thread before the scope; `explain-opt` stays serial

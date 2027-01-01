@@ -111,7 +111,7 @@ fn hex_group_native_publication_is_atomic_and_independent() {
         input.fill(b'!');
         assert!(!output.0.is_null());
         let buffer = unsafe { &*output.0 };
-        assert_eq!(&buffer.data[..buffer.len], raw.as_slice());
+        assert_eq!(&buffer.storage()[..buffer.len()], raw.as_slice());
     }
     for length in [2, 4, 6, 8, 10, 12, 14, 16, 18, 1024] {
         let mut input = vec![b'0'; length];

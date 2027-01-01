@@ -576,19 +576,25 @@ fn comparator_effect_replay_rejects_forged_parallel_purity() -> Result<(), &'sta
 
 #[test]
 fn comparator_sort_uses_shared_storage_and_calls() -> Result<(), String> {
-    for (source, elem) in [
-        ("fn f(xs:slice<str>,k:i64)->array<str> { value:=xs.sort_by(fn a:str,b:str { if k > 0 { a < b } else { a > b } }); return value }", Ty::Str),
-        ("Row {key:i64,tag:u8}\nfn f(xs:slice<Row>,k:i64)->array<Row> { value:=xs.sort_by(fn a:Row,b:Row { if k > 0 { a.key < b.key } else { a.key > b.key } }); return value }", Ty::Struct(0)),
+    const TEXT: &str = "fn f(xs:slice<str>,k:i64)->array<str> { value:=xs.sort_by(fn a:str,b:str { if COND { a < b } else { a > b } }); return value }";
+    const RECORD: &str = "Row {key:i64,tag:u8}\nfn f(xs:slice<Row>,k:i64)->array<Row> { value:=xs.sort_by(fn a:Row,b:Row { if COND { a.key < b.key } else { a.key > b.key } }); return value }";
+    // The program stops if `k` is 0, so what is compared when is fixed: one insertion and two directions of merges, and
+    // nothing else. Nobody can tell the calls of `k > 0`, so they may split the elements first (plan 482).
+    for (source, elem, cond, comparisons, buffers) in [
+        (TEXT, Ty::Str, "1 / k > 0", 3, 2),
+        (RECORD, Ty::Struct(0), "1 / k > 0", 3, 2),
+        (TEXT, Ty::Str, "k > 0", 13, 3),
+        (RECORD, Ty::Struct(0), "k > 0", 13, 3),
     ] {
-        let hir = checked_source_program(source);
+        let hir = checked_source_program(&source.replace("COND", cond));
         let target = hir.fns.iter().find(|f| matches!(f.origin, hir::FnOrigin::Lifted { .. })).ok_or("comparator")?.name.clone();
         for per_unit in [false, true] {
             let program = lower_program_checked(&hir, per_unit, None).map_err(|e| format!("{e:?}"))?;
             producer::validate_mir_producers(&program).map_err(|e| format!("{e:?}"))?;
             let function = program.fns.iter().find(|f| f.name.as_str() == "f").ok_or("sort function")?;
             let values: Vec<_> = function.blocks.iter().flat_map(|b| &b.stmts).filter_map(|s| match s { Stmt::Let(_, value) => Some(value), _ => None }).collect();
-            let calls: Vec<_> = values.iter().filter_map(|v| match v { Rvalue::Call(name, args) if direct_program_name(name) == Some(target.as_str()) => Some(args), _ => None }).collect();
-            assert_eq!(calls.len(), 3, "one insertion and two merge directions, no adaptive probes");
+            let calls: Vec<_> = values.iter().filter_map(|v| match v { Rvalue::Call(name, args) if direct_program_name(name).is_some_and(|name| name.strip_suffix("$$computed").unwrap_or(name) == target) => Some(args), _ => None }).collect();
+            assert_eq!(calls.len(), comparisons, "{cond}");
             assert!(calls.iter().all(|args| args.len() == 3), "two compared values followed by one capture");
             let Operand::Value(capture) = &calls[0][2] else { return Err("expected a captured value".into()) };
             for args in &calls {
@@ -602,7 +608,7 @@ fn comparator_sort_uses_shared_storage_and_calls() -> Result<(), String> {
                     assert_eq!(function.value_tys[*value as usize], collected_array_type(elem));
                 }
             }
-            assert_eq!(values.iter().filter(|v| matches!(v, Rvalue::HeapAllocBuf { elem: allocated, .. } if *allocated == elem)).count(), 2, "one result and one merge scratch spine");
+            assert_eq!(values.iter().filter(|v| matches!(v, Rvalue::HeapAllocBuf { elem: allocated, .. } if *allocated == elem)).count(), buffers, "one result, and one scratch spine for each procedure");
             assert!(!values.iter().any(|v| matches!(v, Rvalue::StrClone(_) | Rvalue::CallWithCleanup(_))), "no key owners, cleanup calls or hidden byte clones");
         }
     }
@@ -1866,14 +1872,13 @@ fn raw_nominal_comparisons(source: &str) -> Vec<RawComparison> {
 
 /// Every such comparison that exists today, each one classified in
 /// `docs/impl/19-hir-validation-ledger.md`'s delegation matrix as same-derivation or split-free.
-const RAW_NOMINAL_COMPARISON_ALLOWLIST: [&str; 29] = [
+const RAW_NOMINAL_COMPARISON_ALLOWLIST: [&str; 28] = [
     r#"&& *elem == align_sema::scalar_to_ty(scalar)"#,
     r#"&& expression.ty == expected"#,
     r#"&& expression.ty == local.ty"#,
     r#"&& owner.ty == view.owner_ty(*resource)"#,
     r#"|| owner.ty != view.owner_ty(*resource)"#,
     r#"if !local(file, Ty::File) || offset.ty != i64 || destination.ty != bytes"#,
-    r#"(capture_flows[0].ty == needle.ty && needle.ty == Ty::Str).then_some(current)"#,
     r#"(stage.out_ty == field_ty).then_some(field_ty)"#,
     r#".is_some_and(|local| local.id == id && local.is_mut && self.body_ty_ok(local.ty))"#,
     r#".is_some_and(|local| local.id == id && self.body_ty_ok(local.ty))"#,
@@ -3054,8 +3059,7 @@ fn valid_hir_declaration_header_preflight_is_mir_identity() {
             crate::print::codegen_input_to_string(&located),
             crate::print::codegen_input_to_string(&located_unchecked),
         );
-        assert_eq!(checked.imported_fns.len(), 1);
-        assert_eq!(checked.imported_fns[0].name.as_str(), "dep$read");
+        assert!(checked.imported_fns.is_empty(), "nothing calls `dep$read`");
     }
 
     let mut lifted = declaration_header_program();
@@ -7111,7 +7115,6 @@ fn malformed_hir_global_type_metadata_fails_closed() {
         ("soa-param", Ty::SoaParam(0)),
         ("int-var", Ty::IntVar(0)),
         ("float-var", Ty::FloatVar(0)),
-        ("str-finder", Ty::StrFinder),
         ("error", Ty::Error),
         ("scalar-param", Ty::Option(Scalar::Param(0))),
         ("scalar-soa-param", Ty::Option(Scalar::SoaParam(0))),
@@ -10909,7 +10912,6 @@ fn hir_body_validator_pipeline_stage_records() {
     let integer = int(64);
     let scalar = scalar_int(64);
     let dyn_int = Ty::DynArray(scalar);
-    let dyn_str = Ty::DynArray(Scalar::Str);
     let dyn_flags = Ty::DynStructArray(1, Layout::Aos);
     let mut program = baseline_program();
     program.structs.push(StructDef {
@@ -10962,30 +10964,6 @@ fn hir_body_validator_pipeline_stage_records() {
                             out_ty: integer,
                         },
                     ],
-                },
-                integer,
-            ))),
-        },
-        integer,
-    ));
-
-    program.fns.push(body_test_parameter_function(
-        "pipeline_stage_string",
-        dyn_str,
-        hir::Block {
-            stmts: Vec::new(),
-            value: Some(Box::new(body_test_expr(
-                hir::ExprKind::ArrayCount {
-                    source: Box::new(body_test_expr(hir::ExprKind::Local(0), dyn_str)),
-                    stages: vec![hir::Stage {
-                        kind: hir::StageKind::WhereStrContains {
-                            needle: body_test_expr(
-                                hir::ExprKind::Str("needle".to_string()),
-                                Ty::Str,
-                            ),
-                        },
-                        out_ty: Ty::Str,
-                    }],
                 },
                 integer,
             ))),
@@ -11047,15 +11025,6 @@ fn hir_body_validator_pipeline_stage_records() {
     stages[0].kind = hir::StageKind::WhereField { field: 1 };
     assert!(!body_core_metadata_is_valid(&reject));
 
-    let mut reject = program.clone();
-    let expression = body_value_expression_mut(&mut reject, "pipeline_stage_string");
-    let hir::ExprKind::ArrayCount { stages, .. } = &mut expression.kind else {
-        panic!("string pipeline fixture lost its terminal")
-    };
-    stages[0].kind = hir::StageKind::WhereStrContains {
-        needle: body_test_expr(hir::ExprKind::Int(1), integer),
-    };
-    assert!(!body_core_metadata_is_valid(&reject));
 }
 
 #[test]
@@ -19582,7 +19551,6 @@ fn valid_hir_global_type_preflight_is_mir_identity() {
         Ty::Writer,
         Ty::Reader,
         Ty::Buffer,
-        Ty::StrFinder,
         Ty::File,
         Ty::Rng,
         Ty::Regex,
@@ -19611,9 +19579,7 @@ fn valid_hir_global_type_preflight_is_mir_identity() {
         Ty::Unit,
     ];
     for ty in valid_leaf_types {
-        if ty != Ty::StrFinder {
-            assert_graph_accepted("leaf-type", &with_return(ty));
-        }
+        assert_graph_accepted("leaf-type", &with_return(ty));
     }
 
     let valid_scalars = [
@@ -21995,7 +21961,7 @@ fn select_broadcast_checked_hir_and_make_vec_producers() -> Result<(), String> {
             3 => *elem = int(64),
             4 => *n = 8,
             5 => elems[0] = Operand::Value(u32::MAX),
-            6 => elems[0] = Operand::Const(Const::Float(0.0, int(32))),
+            6 => elems[0] = Operand::Const(Const::Float(crate::FloatValue(0.0), int(32))),
             _ => {
                 *n = 3;
                 elems.push(elems[0].clone());
@@ -22128,8 +22094,8 @@ fn vector_operand_forms_and_dominating_definitions() -> Result<(), String> {
     let vector = Ty::Vec(scalar_int(32), 2);
     for (ty, invalid) in [
         (mask, Operand::Const(Const::Int(1, mask))),
-        (vector, Operand::Const(Const::Float(0.0, vector))),
-        (int(32), Operand::Const(Const::Float(0.0, int(32)))),
+        (vector, Operand::Const(Const::Float(crate::FloatValue(0.0), vector))),
+        (int(32), Operand::Const(Const::Float(crate::FloatValue(0.0), int(32)))),
         (mask, Operand::Arg(3)),
         (vector, Operand::Arg(4)),
         (int(32), Operand::Arg(5)),

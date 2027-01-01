@@ -67,9 +67,9 @@ valid. [Plan 140](../140-builder-length-plan.md) owns the source/native contract
 
 - `str` — Copy view `{ptr, len}`, region = the pointed-at data (literals are region-0/static).
 - `string` — owned Move heap buffer; drop frees; reassign-drops-old; auto-borrows to `str`.
-- `builder` — an owned accumulator; `to_string` finishes it. Adjacent writes are fused by the
-  MIR peephole (`fuse_builder_writes`, `"lit" + int + "lit"` → one runtime call) — new write
-  shapes should extend the batcher, not bypass it.
+- `builder` — an owned accumulator; `to_string` finishes it. A character and a short literal are
+  written by the program itself while there is room, and the runtime writes the rest
+  ([plan 483](../483-short-texts-in-the-program.md)).
 - `template` results are arena-regioned `str` inside an arena. Outside one, dynamic results are
   frame-bounded views over hidden scoped `string` owners; static-only templates are pooled literals
   ([audit 13](../13-string-array-allocation-short-input-audit.md#33-fixed-2026-07-15--arena-free-template-and-jsonencode-have-scoped-owners)).
@@ -176,7 +176,7 @@ Frame-regioned `str` (owned-structs work).
 
 ## Test anchors
 
-`m5.rs` (methods incl. find/rfind pairs, trim family, zero-copy bytes views, builder incl. fuse,
+`m5.rs` (methods incl. find/rfind pairs, trim family, zero-copy bytes views, builder,
 template, escapes, UTF-8 byte lengths, print type coverage); `lambda.rs`
 (escaping template/JSON views and string concatenation rejected);
 `template_ownership.rs::arena_free_template_can_be_consumed_inside_a_pipeline_lambda`

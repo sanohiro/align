@@ -7,8 +7,7 @@
 //!  1. Headline incremental win — A→B→C(+D): edit C's PRIVATE body → C prelink misses; only units
 //!     whose import list / import-source digests changed miss backend; a unit that imports nothing
 //!     from C hits BOTH phases.
-//!  2. pub-signature change → transitive dependents miss prelink (structural MIR / interface hash)
-//!     AND backend.
+//!  2. What c offers more misses only c; a change of what b uses misses b in both phases.
 //!  3. Import-sensitive precision — a private-body edit in an IMPORTED-FROM unit misses the importer's
 //!     backend even though the importer's own prelink hits.
 //!  4. Toggle isolation — `--thin-lto` on/off never mix objects (structurally disjoint key namespaces).
@@ -75,7 +74,7 @@ fn gate1_private_body_edit_precise_backend_invalidation() {
 // ---- Gate 2: pub-signature change → transitive dependents miss prelink AND backend --------------
 
 #[test]
-fn gate2_pub_signature_change_invalidates_dependents_both_phases() {
+fn gate2_only_a_used_change_of_an_interface_invalidates_dependents() {
     if !backend() {
         return;
     }
@@ -84,29 +83,39 @@ fn gate2_pub_signature_change_invalidates_dependents_both_phases() {
     let cold = thin_build(&proj, &cache, 2);
     assert!(cold.all_miss());
 
-    // A PUBLIC-surface change to c (new pub fn) flips c's interface hash.
+    // One public function more in c, which nobody uses: only c is another module (plan 466).
     proj.write("c.align", C_PUB);
-    let hot = thin_build(&proj, &cache, 2);
+    let more = thin_build(&proj, &cache, 2);
+    assert!(!more.prelink("c").hit, "c itself changed");
+    for unit in ["b", "main", "d"] {
+        assert!(more.prelink(unit).hit, "`{unit}` uses nothing new of c");
+    }
 
-    // c itself: prelink + backend miss (its own impl changed).
-    assert!(!hot.prelink("c").hit && !hot.backend("c").hit);
+    // Another body which c gives to the inliner: b uses it, and main through b.
+    proj.write("c.align", "module c\npub fn cval() -> i64 = 30\n");
+    let used = thin_build(&proj, &cache, 2);
+    for unit in ["c", "b"] {
+        assert!(!used.prelink(unit).hit && !used.backend(unit).hit, "`{unit}` has another cval");
+    }
+    assert_eq!(used.prelink("b").miss_reason, Some(FirstDiff::MirDigest));
+    assert!(used.prelink("d").hit && used.backend("d").hit, "d is independent of c");
+}
 
-    // b's codegen input gains c's new public declaration, and its dependency interface changes.
-    // MirDigest has the documented first-difference priority, and the backend misses too.
-    assert!(!hot.prelink("b").hit);
-    assert_eq!(
-        hot.prelink("b").miss_reason,
-        Some(FirstDiff::MirDigest),
-        "a pub-signature change in c changes b's imported declarations before the dep interface diff"
-    );
-    assert!(!hot.backend("b").hit, "b's backend misses too (c's prelink digest changed)");
-
-    // main transitively depends on c's interface → prelink + backend miss.
-    assert!(!hot.prelink("main").hit, "main's transitive dep interface changed → prelink misses");
-    assert!(!hot.backend("main").hit);
-
-    // d is unaffected by c's public surface → both phases hit.
-    assert!(hot.prelink("d").hit && hot.backend("d").hit, "d is independent of c → both phases hit");
+/// A partition declares its peers, and `noalias` of a declaration depends on the body behind it
+/// (plan 463). So another body can make the declaring partition another module.
+#[test]
+fn gate2_what_a_body_lets_its_declaration_state_invalidates_dependents() {
+    if !backend() {
+        return;
+    }
+    let total = |body: &str| format!("module c\npub fn total(borrow s: slice<i64>, x: i64) -> i64 {{\n{body}  return x * 3\n}}\n");
+    let main = "import c\nfn use_it(borrow s: slice<i64>) -> i64 = c.total(s, 3)\nfn main() {\n  xs := [1, 2]\n  print(use_it(xs))\n}\n";
+    let proj = Proj::new("peer-facts", &[("c.align", &total("")), ("main.align", main)], "main.align");
+    let cache = proj.cache();
+    assert!(thin_build(&proj, &cache, 1).all_miss());
+    assert!(thin_build(&proj, &cache, 1).prelink("main").hit);
+    proj.write("c.align", &total("  p := unsafe { raw.null() }\n"));
+    assert!(!thin_build(&proj, &cache, 1).prelink("main").hit, "`total` may no longer say `noalias`");
 }
 
 // ---- Gate 3: import-sensitive precision (2-unit) -----------------------------------------------

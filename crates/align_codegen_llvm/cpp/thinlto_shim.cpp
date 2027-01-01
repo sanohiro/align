@@ -365,6 +365,7 @@ extern "C" int align_thinlto_backend(
   // Parse the own module into a fresh context; imported modules must be parsed
   // into the SAME context (IRMover requirement).
   LLVMContext Ctx;
+  Ctx.setDiscardValueNames(true); // as `object_context` of the prelink modules
   SMDiagnostic Err;
   std::unique_ptr<Module> Own = parseIRFile(bc_paths[own_idx], Err, Ctx);
   if (!Own)

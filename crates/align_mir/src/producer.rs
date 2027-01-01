@@ -1836,19 +1836,6 @@ pub fn native_owner_mir_contract<'a>(
         Rvalue::BuilderWriteStr(builder, text) => {
             contract.operands = vec![(builder, Ty::Builder, write), (text, Ty::Str, read)];
         }
-        Rvalue::BuilderWritePair(builder, left, right) => {
-            contract.operands = vec![(builder, Ty::Builder, write), (left, Ty::Str, read), (right, Ty::Str, read)];
-        }
-        Rvalue::BuilderWriteStrIntStr(builder, left, number, right) => {
-            let integer = match xml_operand_base_ty(function, number) {
-                Some(ty @ Ty::Int(_)) if xml_numeric_scalar_ty(ty) => ty,
-                _ => Ty::Error,
-            };
-            contract.operands = vec![
-                (builder, Ty::Builder, write), (left, Ty::Str, read),
-                (number, integer, read), (right, Ty::Str, read),
-            ];
-        }
         Rvalue::BuilderBytes(builder) => {
             contract.result = Ty::Slice(align_sema::Scalar::Int(IntTy { bits: 8, signed: false }));
             contract.operands = vec![(builder, Ty::Builder, read)];
@@ -4857,7 +4844,11 @@ impl<'a> XmlAccessAnalyzer<'a> {
                 index,
                 struct_id,
             } => {
-                let base_ty = Ty::DynStructArray(struct_id, Layout::Aos);
+                let base_ty = match xml_operand_base_ty(self.graph.function, &base) {
+                    Some(ty @ Ty::DynStructArray(id, Layout::Aos))
+                    | Some(ty @ Ty::Slice(Scalar::Struct(id))) if id == struct_id => ty,
+                    _ => { equation.invalid = true; return equation; }
+                };
                 let mut source_path = vec![XmlAccessPathSegment::Element];
                 source_path.extend(path);
                 let i64_ty = Ty::Int(IntTy {
@@ -4871,7 +4862,6 @@ impl<'a> XmlAccessAnalyzer<'a> {
                     .get(struct_id as usize)
                     .is_none()
                     || result_ty != Ty::Struct(struct_id)
-                    || xml_operand_base_ty(self.graph.function, &base) != Some(base_ty)
                     || xml_selected_ty(self.graph.program, base_ty, &source_path)
                         != Some(selected_ty)
                     || xml_operand_base_ty(self.graph.function, &index) != Some(i64_ty)
@@ -6449,6 +6439,11 @@ impl<'a> XmlAccessAnalyzer<'a> {
                     Some(Ty::DynStructArray(id, Layout::Aos)) => {
                         result_ty == Ty::Slice(Scalar::Struct(id)) && elem == Ty::Struct(id)
                     }
+                    // Some of the headers which `chunks` stored.
+                    Some(Ty::DynSliceArray(element)) => {
+                        result_ty == Ty::DynSliceArray(element)
+                            && elem == Ty::Slice(align_sema::prim_to_scalar(element))
+                    }
                     _ => false,
                 };
                 let source_path = if path.is_empty() {
@@ -7366,19 +7361,14 @@ impl<'a> XmlAccessAnalyzer<'a> {
             | Rvalue::VecMinMax { .. }
             | Rvalue::MaskAny { .. }
             | Rvalue::VecLoad { .. }
-            | Rvalue::ParMapParallel { .. }
-            | Rvalue::ParMapReduce { .. }
+            | Rvalue::ParMap { .. }
             | Rvalue::SlicePtr(..)
             | Rvalue::StrPredicate { .. }
-            | Rvalue::StrFinderNew { .. }
-            | Rvalue::StrFinderFind { .. }
             | Rvalue::BuilderWriteStr(..)
             | Rvalue::BuilderWriteInt(..)
             | Rvalue::BuilderWriteBool(..)
             | Rvalue::BuilderWriteChar(..)
             | Rvalue::BuilderWriteFloat(..)
-            | Rvalue::BuilderWritePair(..)
-            | Rvalue::BuilderWriteStrIntStr(..)
             | Rvalue::TemplateHtmlWrite { .. }
             | Rvalue::TemplateHtmlRaw { .. }
             | Rvalue::JsonEncode { .. }
@@ -9855,7 +9845,7 @@ fn builder_read_action(value: &Rvalue) -> Option<(BuilderReadAction, &Operand)> 
         Rvalue::BuilderToString(builder) | Rvalue::ArrayBuilderBuild { builder } => (Retire, builder),
         Rvalue::BuilderWriteStr(builder, _) | Rvalue::BuilderWriteInt(builder, _)
         | Rvalue::BuilderWriteBool(builder, _) | Rvalue::BuilderWriteChar(builder, _)
-        | Rvalue::BuilderWriteFloat(builder, _) | Rvalue::BuilderWritePair(builder, ..) | Rvalue::BuilderWriteStrIntStr(builder, ..)
+        | Rvalue::BuilderWriteFloat(builder, _)
         | Rvalue::ArrayBuilderPush { builder, .. } | Rvalue::ArrayBuilderPushStr { builder, .. }
         | Rvalue::ArrayBuilderAppend { builder, .. } => (Change, builder),
         _ => return None,
@@ -12147,7 +12137,6 @@ fn validate_tagged_program_inner(
                         | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ShmRegion | Ty::ProcessImage | Ty::ProcessUserNamespace
                         | Ty::CodecEncoder
                         | Ty::SignatureKey(_)
-                        | Ty::StrFinder
                         | Ty::File
                         | Ty::Rng
                         | Ty::Regex
@@ -13578,7 +13567,11 @@ pub fn template_piece_is_type_safe(
         crate::TemplatePiece::JsonStrHole(operand) => operand_ty(operand) == Some(Ty::Str),
         crate::TemplatePiece::JsonDoc(operand) => operand_ty(operand) == Some(Ty::JsonDoc),
         crate::TemplatePiece::OwnedJsonRecords { value, plan } => {
-            matches!(operand_ty(value), Some(Ty::Struct(id) | Ty::DynStructArray(id, align_sema::Layout::Aos)) if id == plan.root)
+            (match operand_ty(value) {
+                Some(Ty::Struct(id)) => id == plan.root && matches!(value, Operand::BorrowedPlace(_)),
+                Some(Ty::DynStructArray(id, align_sema::Layout::Aos)) => id == plan.root,
+                _ => false,
+            })
                 && plan.owns_text()
                 && align_sema::owned_json_graph_plan_v4(&program.structs, plan.root)
                     .is_ok_and(|rebuilt| rebuilt == *plan)
@@ -13767,6 +13760,18 @@ pub fn direct_runtime_key_is_valid(key: RuntimeKey, args: &[Ty], ret: Ty, progra
             args == [i64_ty, i64_ty] && ret == Ty::Unit
         }
         RuntimeKey::RangeFail => args == [i64_ty, i64_ty, i64_ty] && ret == Ty::Unit,
+        // The elements, and a column of what they are sorted by.
+        RuntimeKey::SortByFloat | RuntimeKey::SortByInt | RuntimeKey::SortByText => {
+            matches!(args, [Ty::DynArray(_) | Ty::DynStructArray(_, align_sema::Layout::Aos), Ty::DynArray(column)]
+                if crate::runtime_sort_by(align_sema::scalar_to_ty(*column)) == Some((key, align_sema::scalar_to_ty(*column))))
+                && ret == Ty::Unit
+        }
+        RuntimeKey::SortF32 | RuntimeKey::SortF64
+        | RuntimeKey::SortI16 | RuntimeKey::SortI32 | RuntimeKey::SortI64 | RuntimeKey::SortI8 | RuntimeKey::SortStr
+        | RuntimeKey::SortU16 | RuntimeKey::SortU32 | RuntimeKey::SortU64 | RuntimeKey::SortU8 => {
+            matches!(args, [Ty::Box(element), len] if *len == i64_ty && crate::runtime_sort(*element) == Some(key))
+                && ret == Ty::Unit
+        }
         _ => false,
     }
 }
@@ -14916,7 +14921,7 @@ mod tests {
                 Rvalue::MathOp {
                     fn_: Abs,
                     ty: f64_ty,
-                    operands: vec![Operand::Const(Const::Float(0.0, f64_ty))],
+                    operands: vec![Operand::Const(Const::Float(crate::FloatValue(0.0), f64_ty))],
                 },
             );
             let target_block = if unreachable {
@@ -15374,7 +15379,11 @@ fn main() {}
     #[test]
     fn producer_json_borrowed_root_requires_initialized_exact_place() -> Result<(), &'static str> {
         for array in [false, true] {
-        for field in [false, true] {
+        for (field, direct) in [(false, false), (true, false), (false, true)] {
+        // The header of an array is passed as a value.
+        if array && direct {
+            continue;
+        }
         let source = r#"import core.json
 Record { text: string }
 Carrier { record: Option<Record> }
@@ -15384,7 +15393,9 @@ fn encode(borrow input: Carrier) -> Result<string, Error> {
 fn main() {}
 "#;
         let source = if array { source.replace("Option<Record>", "Option<array<Record>>") } else { source.to_owned() };
-        let source = if field {
+        let source = if direct {
+            "import core.json\nRecord { text: string }\nfn encode(borrow input: Record) -> Result<string, Error> = json.encode(input)\nfn main() {}\n".to_owned()
+        } else if field {
             let ty = if array { "array<Record>" } else { "Record" };
             source.replace(&format!("Option<{ty}>"), "Option<Selected>")
                 .replace("Carrier { record:", &format!("Selected {{ selected:{ty} }}\nCarrier {{ record:"))
@@ -15398,7 +15409,7 @@ fn main() {}
         let program = crate::lower_program(&hir);
         assert!(!program.fns.is_empty());
         validate_mir_producers(&program).map_err(|_| "valid projected JSON input")?;
-        for mutation in 0..3 {
+        for mutation in 0..3 + usize::from(direct) {
             let mut malformed = program.clone();
             let function = malformed.fns.iter_mut().find(|f| f.name.as_str() == "encode")
                 .ok_or("encode function")?;
@@ -15407,22 +15418,33 @@ fn main() {}
             function.slots.push(root_ty);
             function.slot_align.push(None);
             let mut changed = false;
+            let copy = function.value_tys.len() as crate::ValueId;
             for block in &mut function.blocks {
-                for statement in &mut block.stmts {
+                let mut loaded = None;
+                for (index, statement) in block.stmts.iter_mut().enumerate() {
                     if let Stmt::Let(_, Rvalue::JsonEncode { pieces, .. }) = statement {
                         for piece in pieces {
-                            if let crate::TemplatePiece::OwnedJsonRecords {
-                                value: Operand::BorrowedPlace(place), ..
-                            } = piece {
+                            if let crate::TemplatePiece::OwnedJsonRecords { value, .. } = piece
+                                && let Operand::BorrowedPlace(place) = value
+                            {
                                 match mutation {
                                     0 => place.slot = empty_slot,
                                     1 => place.ty = Ty::Bool,
-                                    _ => place.path.push(align_sema::hir::BorrowedPathSegment::StructField(u32::MAX)),
+                                    2 => place.path.push(align_sema::hir::BorrowedPathSegment::StructField(u32::MAX)),
+                                    // The record itself, copied out of its place.
+                                    _ => {
+                                        loaded = Some((index, place.clone()));
+                                        *value = Operand::Value(copy);
+                                    }
                                 }
                                 changed = true;
                             }
                         }
                     }
+                }
+                if let Some((index, place)) = loaded {
+                    function.value_tys.push(place.ty);
+                    block.stmts.insert(index, Stmt::Let(copy, Rvalue::Load(place.slot)));
                 }
             }
             assert!(changed, "owner must mutate the actual JSON projection");

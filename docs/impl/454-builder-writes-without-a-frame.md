@@ -9,11 +9,11 @@ function which saves ten.
 
 | Boundary | Rule |
 | --- | --- |
-| A text which has room | `align_rt_builder_write` sets the new length first and copies last. So the function ends with the copy, and jumps to that of a long text |
+| A text which has room | `align_rt_builder_write` sets the new length first and copies last. So the function ends with the copy, and jumps to that of a long text. Since [plan 483](483-short-texts-in-the-program.md) it returns the length, so it calls that of a text above 256 bytes |
 | An integer of at most sixteen digits which has 17 bytes | `align_rt_builder_write_int` and `_uint` write it with no call |
 | All else: no room, a longer number, a failed builder | A function of its own with the same arguments, to which the first one jumps. It does what was done before |
-| `write_pair`, `write_str_int_str` | As before. They share the writer of integers |
-| Unchanged | Text, growth, limits, failures, a null builder, symbols, signatures and declared effects |
+| `write_pair`, `write_str_int_str` | As before. They share the writer of integers. Gone with [plan 483](483-short-texts-in-the-program.md) |
+| Unchanged | Text, growth, limits, failures, a null builder, symbols, signatures (until [plan 483](483-short-texts-in-the-program.md)) and declared effects |
 
 That a call at the end becomes a jump is left to LLVM. The result does not depend on it.
 

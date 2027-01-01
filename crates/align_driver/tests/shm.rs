@@ -281,6 +281,10 @@ fn cross_process_publication() {
             .find(|(body, _)| body.contains("call i32 @align_rt_shm_inspect("))
             .expect("inspection in the child")
             .0;
+        // The callback gets the window as every function gets a view: a pointer, then a length.
+        let inspected = child.lines().find(|line| line.contains("%shm.inspect = ")).expect("call of the callback");
+        assert_eq!(inspected.matches(", ").count(), 3, "{inspected}");
+        assert!(!inspected.contains("{ ptr, i64 }"), "{inspected}");
         assert_eq!(child.matches("call i32 @align_rt_shm_edit(").count(), 1);
         assert_eq!(child.matches("call void @align_rt_shm_finish(").count(), 2);
         for symbol in ["shm_read_into", "shm_write", "alloc"] {

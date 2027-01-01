@@ -63,34 +63,10 @@ const JOIN: &str = r#"pub fn join(left: str, right: str) -> string {
 "#;
 
 #[test]
-fn adjacent_writes_preserve_barriers_and_triples() {
+fn a_capacity_needs_an_uninterrupted_result() {
     assert!(mir(JOIN).contains("builder_new(cap=%"));
     let barrier = JOIN.replace("b.write(right)", "print(b.len()); b.write(right)");
     assert!(mir(&barrier).contains("builder_new(cap=0_i64)"));
-    let src = r#"pub fn f(x: str) -> i64 {
-        b := builder()
-        b.write(x)
-        b.write("b")
-        return b.to_string().len()
-    }
-"#;
-    assert_eq!(mir(src).matches("builder_write_pair(").count(), 1);
-    for barrier in [
-        "print(b.len())",
-        "print(0)",
-        "if x.len() == 0 { b.write(x) }",
-    ] {
-        let altered = src.replace("b.write(x)", &format!("b.write(x); {barrier}"));
-        assert!(!mir(&altered).contains("builder_write_pair("));
-    }
-    let triple = mir(&src.replace("return b.", "b.write_int(0); b.write(x); return b."));
-    assert!(triple.contains("builder_write_str_int_str("));
-    assert!(!triple.contains("builder_write_pair("));
-    let other = src
-        .replace("b := builder()", "b := builder(); z := builder()")
-        .replace("b.write(\"b\")", "z.write(\"b\")")
-        .replace("return b.", "return z.to_string().len() + b.");
-    assert!(!mir(&other).contains("builder_write_pair("));
 }
 
 #[test]

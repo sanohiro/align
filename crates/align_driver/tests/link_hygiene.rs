@@ -145,13 +145,13 @@ fn representative_program_linkage_map() {
     assert_internal(&ir, &align_symbol("main$lambda0"));
     assert_internal(&ir, &align_symbol("main$lambda1"));
     assert_internal(&ir, &align_symbol("main$lambda2"));
+    // The kernel of the `par_map`, which only its thunk calls.
+    assert_internal(&ir, &align_symbol("main$$range0"));
 
     // Compiler-generated helper thunks, reached only via a function pointer → private.
-    assert_private_prefix(&ir, "align_gen$par$");
-    assert_private_prefix(
-        &ir,
-        &format!("align_gen$clos${}$", lowercase_hex("main$lambda2")),
-    );
+    for target in ["main$$range0", "main$lambda2"] {
+        assert_private_prefix(&ir, &format!("align_gen$clos${}$", lowercase_hex(target)));
+    }
 
     // The `extern "C"` symbol is an undefined declaration resolved by the linker → external, and it
     // must be a `declare` (never `define internal`, which would drop the reference to libc's `abs`).

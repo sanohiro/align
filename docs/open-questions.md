@@ -1476,7 +1476,7 @@ Record: `impl/03-types.md` §8
 **Decision (2026-07-13): Impure is allowed; guarded source order is normative.** Sequential
 `map`/`where`/`reduce`/`scan`/`partition`/`any`/`all` callables run in input-index order and stage
 order, exactly once for each element that reaches them. A false `where` suppresses every later
-stage/reducer for that element; `any`/`all` do not short-circuit. Inferred effects constrain
+stage/reducer for that element; `any`/`all` do not short-circuit where a call can be observed. Inferred effects constrain
 reordering, speculation, erasure, duplication, and parallelization instead of rejecting ordinary
 sequential code. Pure is not a proof of total/non-trapping execution. Explicit `par_map` remains
 Pure-required and independently rejects a non-Send `region` at every reachable callable-environment
@@ -1487,7 +1487,7 @@ operations plus builtin `sum`/`count`/`min`/`max` retain the mask/identity-selec
 Record: `draft.md` §8, `docs/language-spec.md`, `impl/12-pipeline-closure-memory-io-simd-audit.md` §3
 
 ### Lambdas / closures — IMPLEMENTED (map/where/all reducers + capture)
-**Decision: lambdas exist and are the way to pass behavior to stages/reducers; capture by value, no hidden closure environment.** Always part of the design (`draft.md` §8/§11 use `fn x { ... }`); the early implementation accepted only named functions, now lifted. **Implemented**: an inline lambda `fn params { body }` (parameter types inferred) in `map`/`where`/`reduce`/`par_map`/`scan`/`partition`/`any`/`all`/`sort_by_key`/`sort_by` is **lifted** to a synthetic top-level function (`align_sema` `lift_lambda`), so it flows through the same `Rvalue::Call` + fused-loop lowering as a named function — optimized identically. **Capture** of enclosing locals is by value: each captured local becomes a trailing parameter passed at the call site, so there is no closure environment / allocation. **Implemented L2b-a1 timing correction:** a pipeline snapshots each stage's Copy captures once at that stage's written position, then evaluates terminal arguments, then snapshots reducer/terminal captures; the fused loop reuses those operands rather than reloading enclosing locals per element. A view capture retains its owner dependency across intervening arguments, so `init` cannot invalidate it before callback execution. Capture is otherwise wired into **every** stage and reducer (`map`/`where` + `reduce`/`scan`/`partition`/`any`/`all`/`par_map`/`sort_by_key`/`sort_by`) for copy values; a direct-source capturing `par_map` and primitive-scalar length-preserving `map` stages now use the generated parallel range kernel with one call-scoped immutable capture context; callable primitive-scalar `where` stages use stable count/prefix/scatter compaction; AoS projection and field filters, plus the recognised invariant `str.contains` filter, use the same stable range path, while richer string-search, unsupported aggregate, and other unsupported forms retain the sequential path. All three flow analyses (`MoveCheck`/`EscapeCheck`/`EffectScan`) walk stage and node captures in the same source order, and every callable entering the staged kernel is checked Pure. First-class function values and task-group capture have since shipped as recorded next; fully escaping function values and the remaining owned-value capture shapes stay deferred.
+**Decision: lambdas exist and are the way to pass behavior to stages/reducers; capture by value, no hidden closure environment.** Always part of the design (`draft.md` §8/§11 use `fn x { ... }`); the early implementation accepted only named functions, now lifted. **Implemented**: an inline lambda `fn params { body }` (parameter types inferred) in `map`/`where`/`reduce`/`par_map`/`scan`/`partition`/`any`/`all`/`sort_by_key`/`sort_by` is **lifted** to a synthetic top-level function (`align_sema` `lift_lambda`), so it flows through the same `Rvalue::Call` + fused-loop lowering as a named function — optimized identically. **Capture** of enclosing locals is by value: each captured local becomes a trailing parameter passed at the call site, so there is no closure environment / allocation. **Implemented L2b-a1 timing correction:** a pipeline snapshots each stage's Copy captures once at that stage's written position, then evaluates terminal arguments, then snapshots reducer/terminal captures; the fused loop reuses those operands rather than reloading enclosing locals per element. A view capture retains its owner dependency across intervening arguments, so `init` cannot invalidate it before callback execution. Capture is otherwise wired into **every** stage and reducer (`map`/`where` + `reduce`/`scan`/`partition`/`any`/`all`/`par_map`/`sort_by_key`/`sort_by`) for copy values; a direct-source capturing `par_map` and primitive-scalar length-preserving `map` stages now use the generated parallel range kernel with one call-scoped immutable capture context; callable primitive-scalar `where` stages keep the order of the elements; AoS projection and field filters, plus the recognised invariant `str.contains` filter, use the same stable range path, while richer string-search, unsupported aggregate, and other unsupported forms retain the sequential path. All three flow analyses (`MoveCheck`/`EscapeCheck`/`EffectScan`) walk stage and node captures in the same source order, and every callable entering the staged kernel is checked Pure. First-class function values and task-group capture have since shipped as recorded next; fully escaping function values and the remaining owned-value capture shapes stay deferred.
 Copy capture does not imply worker-sendability. When `par_map` moves staged and terminal callables
 into workers, the independently non-Send Copy `region` capability is rejected even when reachable
 only through a captured function value's target-relative environment. The same authority as
@@ -2268,8 +2268,8 @@ A second Gemini bench (group_by / par_map / json-decode on arm64). Verified agai
   raw OS threads via `std::thread::scope` on *every* call (~20–50 µs/thread) → ~7× slower than
   sequential at N=100k. Fixed with a lazily-initialised process-lifetime worker pool (`par_pool`:
   detached workers parked on a `Mutex<VecDeque<Job>>` + `Condvar`; `par_map` submits chunks + a
-  fork-join barrier, running one chunk on the caller) + a `PAR_MIN_CHUNK` floor so trivially-small
-  maps stay sequential. `bench/par_map/`: 100k went **~7× slower → ≈parity** with sequential.
+  fork-join barrier, running one chunk on the caller) + a `PAR_MIN_CHUNK` floor (since plan 486 the
+  measured time) so trivially-small maps stay sequential. `bench/par_map/`: 100k went **~7× slower → ≈parity** with sequential.
   **Whole-range specialization SHIPPED 2026-07-25:** codegen now emits one typed range kernel with
   a direct body call, and the runtime invokes it once per claimed range. Raw-IR gates exclude an
   indirect call from the element loop; optimized-IR gates prove that a cheap `i64` body inlines and
@@ -3156,7 +3156,10 @@ idea from scratch; do not vendor their code; keep compression/codec choices plug
     *and helps every `align_rt_*` call, not just the builder* — is link-time inlining of the runtime
     (ship `align_runtime` as LLVM bitcode / link the hot module under lld LTO). One mechanism, nothing
     hidden, reaches the LLVM ceiling. **Per "ideal form or defer", builder batching is deferred behind
-    the LTO infra slice**; the earlier "`write_many` is the lever" note is superseded by this.
+    the LTO infra slice**; the earlier "`write_many` is the lever" note is superseded by this. Since
+    [plan 483](impl/483-short-texts-in-the-program.md) the program itself writes characters and
+    literals, and only what finds no room, numbers, and other texts are calls; the two batched writes
+    which had come later are gone.
   - **`par_map` cost-threshold lint (P0 diagnostic).** `work/par_map_chunk_probe.rs` (verified):
     cheap `par_map` *lost* to sequential (**0.24–0.81× vs seq inline**; Rayon-style scheduling only
     won at ~1M+ elems / heavier bodies) on the pre-#642 per-element-thunk implementation. Whole-range
@@ -3783,8 +3786,8 @@ the same convention as the external audit: **CONFIRMED** = read against the code
 
 **Perf backlog (non-blocking; recorded so none of it is re-discovered from scratch):**
 - **Top lever: no-alias information never reaches LLVM**, even though the language guarantees it (see
-  "`out` parameters + `noalias`" above). The slice ABI passes `{ptr, i64}` **by value**, so there is
-  no standalone pointer parameter to attach a `noalias` *attribute* to; the workable form is **`!alias.
+  "`out` parameters + `noalias`" above). When this was looked into, the slice ABI passed `{ptr, i64}` **by value**, and there was
+  no standalone pointer parameter to attach a `noalias` *attribute* to (since plan 472 there is one); the workable form is **`!alias.
   scope`/`!noalias` metadata** on the fused loop's element loads/stores. **Investigated 2026-07-02 —
   DEFERRED (see the "`out` parameters + `noalias`" section for the full finding):** the metadata was
   proven to remove the runtime overlap guard on a two-slice-param loop, but **no source construct
@@ -4320,6 +4323,9 @@ are allowed; effects reach enclosing parallel checks. After collection, the
 fixed 32-element insertion runs and bottom-up merge procedure in `draft.md` §8
 controls observable calls. Empty/singleton inputs invoke none; no adaptive probes
 or key columns exist. Scratch is delayed until merging even in diagnostic off-mode.
+Where no call can be observed, another procedure with the same result for every strict
+weak order may stand in ([plan 482](impl/482-sort-by-without-merges.md)), and `<` or `>` of the two
+elements is `sort()`, with its working storage.
 [Plan208](impl/208-comparator-sorting.md) owns the exact contract and closure matrix.
 [Plan220](impl/220-copy-record-comparator-sort.md) additionally admits already-formed
 records without explicit `align(N)` whose complete inline graph is independent
@@ -4589,7 +4595,7 @@ Direct wrapping-integer
 `par_map(...).sum()` fusion (remove the full intermediate write/read) shipped in #647, helper-job
 publication batching shipped in #648, and low-lock task-group claim/completion shipped in #650.
 The shipped slices add stable callable primitive-scalar `where` compaction and the recognised
-invariant `str.contains` filter via count/prefix/scatter.
+invariant `str.contains` filter.
 The task-group record probe now compares split, packed-tight, and cache-line-separated padded layouts on the
 shipped registration ABI; because the split control uses the same bump arena, packed-tight is
 primarily allocation-call/record-shape evidence rather than an isolated locality measurement. The
@@ -4732,7 +4738,8 @@ every valid finding addressed. Disposition:
      cut") — report measured 547× vs Rust stable sort at 100k. Adopt: stable O(n log n) core +
      tiny-N insertion base case + `sort_by_key` decorate-sort-undecorate (keys computed N times,
      not per-comparison — inner comparisons currently recompute `key(arr[j])`).
-     **DONE (2026-07-13):** `lower_array_sort` rewritten as a **stable bottom-up merge sort**
+     **DONE (2026-07-13), REPLACED (2026-12-31, plans 474, 476, 478 and 482):** the runtime sorts numbers,
+     texts and keys now. What follows is the record of the first form. `lower_array_sort` rewritten as a **stable bottom-up merge sort**
      (O(n log n)) with an insertion-sort base case for runs ≤ `SORT_INSERTION_THRESHOLD` (32).
      Kept as **MIR expansion** rather than a runtime function on purpose: the comparison is already
      polymorphic over every scalar *and* `str` key via `BinOp` lowering (`Lt`/`Gt` → `align_rt_str_cmp`),
@@ -4756,15 +4763,15 @@ every valid finding addressed. Disposition:
      check (`align_runtime` ~1469), so an 8-element map spawns the worker pool (~69 µs cold vs
      125 ns warm). Adopt: hoist the `count <= PAR_MIN_CHUNK` check above `par_pool()`; same for
      `task_group` n=1.
-     **DONE (2026-07-13):** `align_rt_par_map` now checks `count <= PAR_MIN_CHUNK` and runs the
+     **DONE (2026-07-13), REPLACED (2027-01-01, plan 486):** the time of the first elements decides, and the
+     pool starts only if the others take 50 µs or more. The first form: `align_rt_par_map` checked `count <= PAR_MIN_CHUNK` and ran the
      whole map on the caller *before* calling `par_pool()`, so a tiny map never touches the global
      pool (the pre-existing `nchunks <= 1` fallback stays, reached only when a degenerate worker
      count still collapses a bigger-than-threshold `count` to one chunk). The original
      singleton `task_group` shortcut was superseded by Plan180: even one task now initializes
      the pool and becomes worker-eligible at registration so it can overlap caller work.
-     `par_map_correct_across_threshold_boundary` and the process-isolated
-     `tests/par_map_cold_start.rs` retain the tiny-map cold-start check; the latter then checks
-     the large-map host policy and singleton task worker initialization separately.
+     The process-isolated `tests/par_map_cold_start.rs` retains the tiny-map cold-start check, and
+     checks the large-map host policy and singleton task worker initialization separately.
   6. **zero-size arena alloc** can take a fresh 64 KiB zeroed chunk (`CHUNK = 64*1024`,
      `align_runtime` ~7095). Adopt: size-0 fast path returning a canonical dangling pointer,
      allocation-counter test. Distinct from the REJECTED arena pool+re-zero — do not conflate.

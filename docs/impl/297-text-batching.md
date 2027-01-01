@@ -1,5 +1,8 @@
 # Batch literal delimiter scans and string appends
 
+[Plan 483](483-short-texts-in-the-program.md) took the batched appends out again, the triple too: with the length in registers
+separate calls are faster. What follows about pairs is history.
+
 ## Implementation closure
 
 This batch refines ordinary checked operations without changing source

@@ -149,15 +149,11 @@ audit_case() {
         align_rt_free_count \
         align_rt_requested_live_bytes \
         align_rt_requested_live_peak \
-        align_rt_requested_live_reset \
-        align_rt_str_finder_new_count \
-        align_rt_str_finder_free_count >> "$expected.raw"
+        align_rt_requested_live_reset >> "$expected.raw"
       ;;
     par)
       printf '%s\n' \
         align_rt_test_par_map_force_caller \
-        align_rt_test_par_map_min_chunk \
-        align_rt_test_par_map_min_chunk_for \
         align_rt_test_par_map_workers >> "$expected.raw"
       ;;
     all)
@@ -167,11 +163,7 @@ audit_case() {
         align_rt_requested_live_bytes \
         align_rt_requested_live_peak \
         align_rt_requested_live_reset \
-        align_rt_str_finder_new_count \
-        align_rt_str_finder_free_count \
         align_rt_test_par_map_force_caller \
-        align_rt_test_par_map_min_chunk \
-        align_rt_test_par_map_min_chunk_for \
         align_rt_test_par_map_workers >> "$expected.raw"
       ;;
   esac

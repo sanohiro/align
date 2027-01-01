@@ -126,63 +126,37 @@ fixes its status and size rules.
 
 ## 5. Data parallelism (par)
 
-The target that MIR's `ParMapParallel` (`04 §6`) lowers to (`05 §7`).
+The target that MIR's `ParMap` (`04 §6`) lowers to (`05 §7`).
 
 ```text
 void* align_rt_par_map(
-  void* capture_ctx, void* in_buf, i64 count,
-  i64 in_stride, i64 out_stride,
-  i64 work_weight,
-  void (*kernel)(void* capture_ctx, void* in_buf, void* out_buf, i64 start, i64 end))
+  void* context, i64 count, i64 out_stride, i64 work_weight, kernel)
 
 { void* ptr, i64 len } align_rt_par_map_filter(
-  void* capture_ctx, void* in_buf, i64 count,
-  i64 in_stride, i64 out_stride,
-  i64 work_weight,
-  void (*count_kernel)(void* capture_ctx, void* in_buf, void* counts, i64 start, i64 end),
-  void (*scatter_kernel)(void* capture_ctx, void* in_buf, void* out, i64 start, i64 end))
+  void* context, i64 count, i64 out_stride, i64 work_weight, kernel)
 
 i64 align_rt_par_map_reduce(
-  void* capture_ctx, void* in_buf, i64 count,
-  i64 in_stride, i64 result_stride,
-  i64 work_weight,
-  void (*kernel)(void* capture_ctx, void* in_buf, void* partial,
-                 i64 start, i64 end))
+  void* context, i64 count, i64 work_weight, kernel)
+
+i64 (*kernel)(void* context, void* out, i64 start, i64 end)
 ```
 
-- Allocate one owned output buffer, split its disjoint element ranges across the process-resident
-  `ParPool`, and return the buffer pointer. Small inputs run on the caller to avoid pool overhead.
-- `work_weight` is a compiler-generated bounded hint (`1`, `2`, or `4`), not a source-level tuning
-  knob. The runtime combines it with `in_stride + out_stride` (or `in_stride + result_stride` for
-  reduction) to derive a conservative caller-only floor. Invalid values fall back to `1`; the common
-  scalar shapes retain the measured 65,536-element floor, narrower shapes may require more elements,
-  and wider shapes may reach the same byte budget with fewer.
-- The kernel is a generated typed loop around a Pure function (`03 §8`), so output ranges do not
-  race. It receives a call-scoped immutable capture context, the complete bases, and one disjoint
-  `[start,end)` range; it loads captures once and calls the known body directly per element. A
-  primitive-scalar length-preserving `map` chain uses the same ordered loop.
-- `align_rt_par_map_filter` is the stable materialization path for callable primitive-scalar
-  `where` stages. Its count kernel writes one survivor count per range; the runtime prefix-sums those
-  counts in input order, allocates the exact result, and invokes the scatter kernel with one stable
-  byte offset per range. The map/filter chain is Pure and is intentionally evaluated in both passes;
-  the result is `{null,0}` when no element survives. SoA projections, richer string-search
-  expressions, unsupported aggregate layouts, and other unsupported layouts remain on the sequential
-  path. A
-  compiler-recognised invariant `str.contains` filter uses the same stable count/scatter path. A
-  materialized `chunks` source uses the ordinary range kernel with `slice<T>`
-  element headers. Immediate stage-free chunk sources selected for range
-  materialization instead derive each header in the kernel without allocating
-  the header array ([Plan32 §11](32-post-xml-consolidation-plan.md#11-o0--virtual-chunks-for-direct-explicit-parallelism)).
-- `align_rt_par_map_reduce` is the specialized direct, stage-free integer
-  `par_map(f).sum()` path. It allocates one 8-byte-aligned partial slot per claimed range rather
-  than an element-sized output array, invokes the same caller-draining range scheduler, and combines
-  the `result_stride`-wide wrapping integer partials in range order. `result_stride` is 1, 2, 4, or
-  8 bytes. The kernel must store exactly one integer partial at its supplied `partial` pointer;
-  worker panics are joined and resumed before partials are read. Scalar and `chunks` sources share
-  this entry point; immediate stage-free chunks derive their headers in the kernel,
-  while materialized chunk values retain their owned header array. This is
-  not a generic parallel reduction contract: staged pipelines, floating-point sums, and arbitrary
-  reducers remain outside this entry point.
+- The kernel runs the elements `[start,end)` of a pipeline of Pure functions (`03 §8`). The compiler makes it a function
+  of the program ([plan 487](487-kernels-are-functions.md)), and a thunk loads the source and the captures from `context`
+  once for each call. The runtime passes `context` on and never reads it.
+- `align_rt_par_map` allocates one owned output buffer for `count` results. The kernel writes each at its index and
+  returns 0.
+- `align_rt_par_map_filter` serves the chains with a `where`. The kernel writes the results it keeps one behind another
+  from `out` and returns their number. The buffer has room for `count` results, as the one which one thread fills, and
+  the runtime moves the ranges together in their order.
+- `align_rt_par_map_reduce` serves `par_map(f).sum()` for integers. The kernel returns the wrapping sum of its elements,
+  the runtime adds these, and generated code cuts the sum to the width of the integers. Sums of floats and other
+  reducers are not part of it.
+- The caller runs elements until it knows how long they take, and shares the others with the process-resident `ParPool` if
+  they are worth it. `work_weight` is a compiler-generated hint (`1`, `2`, or `4`), not a source-level tuning knob: it says
+  how many elements the caller may run before it looks at the clock ([plan 486](486-par-map-by-its-time.md)).
+- An immediate `chunks` source has no header array: the kernel cuts its part of the view into chunks. SoA sources and
+  unsupported aggregate layouts remain on the sequential path.
 
 ---
 
@@ -216,15 +190,15 @@ The foundation for string output and template desugaring (`04 §2.5`).
 
 ```text
 Builder* align_rt_builder_new(Arena* a, i64 capacity)  // optional arena destination
-void    align_rt_builder_write(Builder*, u8* ptr, i64 len)   // static part (memcpy)
-void    align_rt_builder_write_int(Builder*, i64)
-void    align_rt_builder_write_f64(Builder*, f64)
+i64     align_rt_builder_write(Builder*, u8* ptr, i64 len, i64 at)   // `at` is the length before,
+i64     align_rt_builder_write_int(Builder*, i64, i64 at)            // the result the length after
+i64     align_rt_builder_write_f64(Builder*, f64, i64 at)
 { ptr, len } align_rt_builder_finish(Builder*)       // consuming arena-view finish
 { ptr, len } align_rt_builder_into_string(Builder*)  // consuming independently owned finish
 ```
 
-`template "Hello {name}"` lowers its literal parts to `builder_write` and values
-to per-type writers. Known output bounds can supply initial capacity. Nonescaping
+`template "Hello {name}"` writes its short literal parts in the program, longer ones with
+`builder_write`, and values with per-type writers. Known output bounds can supply initial capacity. Nonescaping
 headers also have stack-storage entries; the growable byte storage remains explicit
 in the runtime. Plain language templates, JSON encoding and `pkg.template` HTML
 escaping retain their separate documented output policies.

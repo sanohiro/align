@@ -61,10 +61,8 @@ pub(crate) fn infer(program: &mut Program) {
                         address_taken.insert(descriptor.target.clone());
                     }
                     Rvalue::StaticData(data) => collect_static_targets(data, &mut address_taken),
-                    Rvalue::ParMapParallel { func, stages, .. }
-                    | Rvalue::ParMapReduce { func, stages, .. } => {
-                        address_taken.insert(func.clone());
-                        address_taken.extend(stages.iter().filter_map(|stage| stage.func.clone()));
+                    Rvalue::ParMap { kernel, .. } => {
+                        address_taken.insert(kernel.clone());
                     }
                     _ => {}
                 }
@@ -381,6 +379,7 @@ mod tests {
             blocks,
             entry: 0,
             exceptional_edges: Vec::new(),
+            unrolled: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,

@@ -65,7 +65,7 @@ The strongest problems are instead ownership and fixed-cost gaps:
 | large constant local arrays | entry alloca plus O(N) stores remains after O2 | **SHIPPED 2026-07-17** (§8.4): a non-`mut`/non-`align(N)`, fixed `array<T>`, all-constant-scalar literal ≥32 elems pools into the #514 rodata via one memcpy (LLVM elides it to a direct rodata read); measured 1.40x/2.45x/9.3x/36x/288x at 32/64/256/1024/4096, exactly zero regression below the N=32 cutoff, type unchanged |
 | Base64/hex encode | exact final allocation; ARM Base64 NEON from 48 bytes, ARM hex from 16 bytes | **SHIPPED** in document 12 |
 | JSON escape scan | scalar `< 32`, else AVX2/SSE2 block classifier; long clean spans bulk-copied | **SHIPPED 2026-07-17** (§6.6); mostly-clean 5.8x, dense 1.5x, short neutral; arm64 NEON test-only |
-| sorting | stable O(n log n); adaptive total-order path (delayed `len>32` scratch + ordered early exit + ordered-boundary straight-copy from pass 2, `width>=64`) | **SHIPPED 2026-07-16** (document 12 §4.1, `w64` shape); ordered-input wins, plain-sort negatives within ≈ 2% (drift-immune control-corrected); one keyed low-cardinality-100k workload at ≈ 3.5% accepted as a bounded measured exception (document 12 §4.1); insertion base case kept |
+| sorting | `sort` and `sort_by_key` in the runtime (plans [474](474-integers-sorted-by-the-runtime.md), [476](476-texts-sorted-by-the-runtime.md), [478](478-elements-sorted-by-keys.md)); `sort_by` a stable merge sort in the program with an insertion base case and a delayed `len>32` scratch | **REPLACED 2026-12-31**; the adaptive merge sort of 2026-07-16 is gone (document 12 §4.1) |
 
 Correctness/resource work comes first. Several current leaks accidentally keep borrowed views alive;
 freeing them without owner/view liveness would convert a leak into a UAF.
@@ -438,41 +438,13 @@ negative shape — 256 appended components followed by 192 pops — was 0.77x be
 writes components that a staging stack later discards; this does not affect the short-path adoption
 gate but remains the explicit worst-case tradeoff of the one-allocation representation.
 
-### 6.6 SHIPPED 2026-07-17 (plan hoisting) / MEASURED — repeated-needle plan hoisting and JSON escape scan
+### 6.6 SHIPPED 2026-07-17 — JSON escape scan (and repeated-needle plan hoisting, removed 2027-01-01)
 
-For one search, keep `memchr::memmem`. For a pipeline applying the same loop-invariant needle to many
-strings, the one-shot API rebuilds a Finder/FinderRev each call. Implement preparation as MIR/runtime
-plan hoisting first; do not add a public Pattern type unless a real dynamic consumer cannot use
-compiler hoisting.
-
-**Repeated-needle plan hoisting SHIPPED 2026-07-17 (P3 item 3).** Scope: `xs.where(fn s {
-s.contains(NEEDLE) }).…` only, where `NEEDLE` is a **loop-invariant pure atom** — a bare
-free-variable name (a single-segment path other than the lambda parameter `s`) **or** a string
-literal. Nothing richer is recognised: an impure or trapping call (`s.contains(get())`,
-`s.contains(xs[j])`), a `?` (`s.contains(f()?)`), a field chain (`s.contains(cfg.prefix)`), a
-template, or an element-derived needle (`s.contains(s[0..3])`) is NOT recognised and keeps the
-per-call `str.contains` path with its original per-element semantics (effect count/order, trapping,
-and `?` legality). This narrowness is deliberate and load-bearing: recognising only atoms guarantees
-hoisting can never move an impure/trapping evaluation out of the loop, and can never make a program
-type-check that would not otherwise (a `?`-needle is legal in the enclosing scope but illegal in the
-lifted bool predicate — recognising it would leak that legality into the type system). A
-field-of-path needle is a recorded possible future extension. Sema recognises the shape in
-`collect_pipeline` and emits a specialised `StageKind::WhereStrContains { needle }`, bypassing lambda
-lifting; the atom is type-checked without a hint (no speculative unification) and only committed if it
-is `Ty::Str`. MIR builds one `str_finder` plan before the loop (`align_rt_str_finder_new`, into a
-synthetic path-local owner freed exactly once on every exit path — fall-through, `break`, `?`, early
-return — by the drop-flag machinery) and the loop body emits `align_rt_str_finder_find(plan, s) >= 0`
-instead of `str_contains`. No public `Pattern` type. The three runtime entries own a boxed
-`memchr::memmem::Finder` (a `'static` needle copy) with the one-shot guards reproduced bit-identically;
-the differential test proves plan == one-shot over the fuzz edge corpus. `finder_new` is
-allocator-class. `finder_find` uses the **`feature_detect_reader`** contract — pure-finite flags +
-`readonly captures(none)`, but memory-effects **WITHHELD**: a one-byte needle routes `Finder::find`
-through `memchr 2.8.2`'s `searcher_kind_one_byte` → `crate::memchr`, whose `unsafe_ifunc!`
-reads/writes a process-global dispatch cache (non-argument memory), so an `argmem: read` claim would
-be a lie (the same lie this document forbids for the one-shot `str_find`). Deferrals: `map(find/rfind)`,
-explicit-loop shapes, `replace`/`split`, an **owned `string` needle** (its type is `string`, not
-`str`, so it is not recognised and falls through to the existing lambda path — a borrow-once
-extension is possible but out of scope), and the field-of-path needle above.
+**Repeated-needle plan hoisting** (shipped 2026-07-17) built one `memchr::memmem::Finder` before the
+loop of `xs.where(fn s { s.contains(NEEDLE) })`, because a search which began without one took up to
+three times as long. [Plan 488](488-search-without-preparation.md) made the search of one text faster
+than the prepared one was, and removed the stage, the three runtime entries, and the toggle
+`ALIGN_NEEDLE_HOIST`: such a `where` is one like all others.
 
 **JSON escape scan SIMD classifier SHIPPED 2026-07-17 (P3 gate 2 of 4).** At the audit baseline,
 `builder_write_json_str` scanned escape-free content byte by byte, bulk-copying each clean run. The
@@ -506,30 +478,6 @@ pending a native no-regression measurement, exactly as Base64/UTF-8 record — a
 has not been proven on real ARM hardware here. The SSE2 body's own independent crossover is likewise
 not host-measurable (no non-AVX2 x86-64 host available); it shares the AVX2 32-byte gate, the same
 single-threshold discipline Base64 uses.
-
-**Measured kernels (2026-07-14, Ryzen 9 5950X, release/native, median of nine):** reusing one
-`memchr::memmem::Finder` for a no-match repeated search was 2.5-6.1x faster than reconstructing the
-one-shot search at 32-128-byte haystacks (4/16-byte needles), 1.5-2.2x at 1 KiB, and only 1.0-1.1x at
-16 KiB where scanning dominates. This confirms plan hoisting for the compiler-visible
-same-needle/many-strings shape, not a replacement for one-shot `find` and not a new public Pattern
-type.
-
-**Real-pipeline adoption gate REPRODUCED (2026-07-17, Ryzen 9 5950X, WSL2, baseline target, min of
-7 internal trials × 5 process runs, needle no-match, 16 elements/plan).** The probe compiles ONE
-Align source (`xs.where(fn s { s.contains(n) }).count()` in a timed reps loop) **twice**, differing
-only in the `ALIGN_NEEDLE_HOIST` MIR toggle: ON hoists one plan and reuses it across the 16 elements;
-OFF lowers the identical fused loop but reconstructs the searcher per element (`str_contains`). Same
-loop shape, bounds checks, and fusion — the comparison isolates searcher reuse (no hand-written-loop
-confound). Timed with `time.instant()`. Speedup (off / on): 1.42x/2.09x/1.53x at 32/64/128 B for a
-4-byte needle, 1.55x/3.37x/2.35x for a 16-byte needle; 1.09–1.19x at 1 KiB; and 1.00–1.01x at 16 KiB
-(neutral, scan-bound). Short-region (≤128 B) geomean 1.95x, 16 KiB geomean 1.01x. The compiler wiring
-is kept: the win survives the full compiled pipeline (array iteration + count bookkeeping + a real
-boxed plan allocation), attenuated from the pure-kernel ratios but clearly material where searcher
-construction dominates and neutral where scanning does. The `#[ignore]`d probe is
-`crates/align_driver/tests/needle_plan_hoist_probe.rs`; the toggle read at MIR lowering keys the
-object cache and `CacheContext::from_env` force-disables it when the var is set. The **leak /
-double-free** oracle (plan freed exactly once per invocation, after a reps loop and after an early
-`?`) is `bench/needle_hoist` (feature `alloc-count`; `finder_new_count == finder_free_count`).
 
 **Measured adoption gate (2026-07-17, Ryzen 9 5950X / Zen 3, WSL2, release, median of nine,
 balanced AB/BA).** The `#[ignore]`d probe `json_escape_simd_probe`
@@ -922,7 +870,8 @@ against One way, Nothing hidden, predictable performance, and inferred regions:
 6. **RESOLVED 2026-07-17 — repeated dynamic search needs no visible compiled Pattern.**
    Loop-invariant memmem Finder hoisting with no language change (§6.6, `StageKind::WhereStrContains`)
    captures the common `xs.where(fn s { s.contains(NEEDLE) }).…` case and reproduced the short-input
-   win through the real pipeline. No public `Pattern` type was added; it would be justified only if a
+   win through the real pipeline. (Gone since [plan 488](488-search-without-preparation.md): no search
+   prepares anything, so there is nothing to hoist or to compile.) No public `Pattern` type was added; it would be justified only if a
    real dynamic consumer surfaced that the compiler cannot safely recognize.
 7. **Resolve existing clone text drift.** Some prose suggests arena-local clone allocation, while
    implementation and escape examples require `str.clone()` to be heap-owned and returnable. Decide
@@ -993,10 +942,8 @@ AoS/SoA conversion, or a second substring-search algorithm.
    `ALIGN_CONST_POOL=off` reverts. The slice-rewrite alternative was rejected (it would change the
    observable type and risk rejecting valid programs).
 3. Run unique-buffer donation, ~~repeated-needle plan~~, ~~JSON escape scan~~, and short-N group
-   strategy gates independently. **Repeated-needle plan hoisting SHIPPED 2026-07-17** (§6.6): the
-   `xs.where(fn s { s.contains(NEEDLE) }).…` atom-needle shape (bare path / string literal) hoists one
-   `str_finder` plan before the loop; the toggle-based real-pipeline adoption gate reproduced the
-   short-input win (≤128 B geomean 1.95x, 16 KiB neutral 1.01x). **JSON escape-scan classifier SHIPPED
+   strategy gates independently. **Repeated-needle plan hoisting** shipped 2026-07-17 and was removed by
+   [plan 488](488-search-without-preparation.md). **JSON escape-scan classifier SHIPPED
    2026-07-17** (§6.6): AVX2/SSE2 block classifier with a measured scalar `< 32` crossover; the real
    builder-path adoption gate won 5.8x on mostly-clean fields (baseline and v3), stayed *faster* than
    scalar on escape-dense input, and was neutral below the crossover; arm64 NEON candidate is
@@ -1059,11 +1006,10 @@ IR gates:
   set). Gates: `crates/align_driver/tests/const_pool.rs` (optimized rodata-read shape, the six
   negative controls, run-parity through indexing and a materializing pipeline, never-freed rodata,
   toggle revert) + the `#[ignore]`d adoption/cutoff sweep `const_pool_probe.rs`;
-- **guarded ping-alloc for sorting (shipped 2026-07-16):** the merge ping buffer (`tmp`/keyed
-  `ktmp`) `HeapAllocBuf` sits behind the `len > 32` gate — it must not appear before it, so a
-  `len <= 32` sort allocates only the materialize buffer(s); an int-key sort's adaptive
-  ordered-boundary negate (`= !`) and its `w64` width gate (`>= 64_i64`) are present in MIR and a
-  float-key sort's are absent (`sort_adaptive.rs`).
+- **guarded ping-alloc for sorting (shipped 2026-07-16):** the merge ping buffer (`tmp`)
+  `HeapAllocBuf` sits behind the `len > 32` gate — it must not appear before it, so a `len <= 32`
+  sort allocates only the materialize buffer(s). Since plan 478 this holds for `sort_by`, the only
+  merge sort which is left in programs (`comparator_sort_scratch_and_drop` in `sort_comparator.rs`).
 - **JSON escape-scan classifier (shipped and regression-pinned 2026-07-17):** the SIMD bodies must
   stay byte-identical to the scalar oracle. `write_json_str_all_paths_match_byte_by_byte_oracle`
   (`align_runtime`) pins the shipped dispatch, the scalar body, and every host SIMD body (SSE2 always,
@@ -1072,23 +1018,6 @@ IR gates:
   a single-hit-at-every-position sweep. The block writers must load a full vector only while
   `i + BLOCK <= len` (scalar tail, no padded staging, no over-read). Production aarch64 stays scalar;
   the NEON candidate is compiled only under `cfg(test)`.
-- **repeated-needle plan hoisting preheader/body shape (shipped and regression-pinned 2026-07-17):**
-  a recognised `xs.where(fn s { s.contains(NEEDLE) }).…` (NEEDLE a bare free-variable path or a
-  string literal) emits exactly one `call ptr @align_rt_str_finder_new` (in the loop preheader,
-  textually before the body) and the loop body calls `align_rt_str_finder_find`, with **no**
-  `call i32 @align_rt_str_contains`; the plan is freed by `align_rt_str_finder_free`. The mutation
-  checks are the negative controls — an element-derived (`s.contains(s[0..3])`), impure/indexed-call
-  (`s.contains(get())` / `s.contains(xs[j])`), or `?` (`s.contains(f()?)`) needle emits **no**
-  `finder_new`/`finder_find` and retains `str_contains`; a `?`-needle is additionally rejected with
-  the ordinary `?`-context error (recognition never changes what type-checks). `finder_new` is
-  allocator-class (`noalias`/`nofree`/`nounwind`, NOT `willreturn`); `finder_find` uses the
-  `feature_detect_reader` contract — `readonly captures(none)` on both pointers but **no** memory
-  attribute (a one-byte needle hits `memchr`'s global dispatch cache). The `ALIGN_NEEDLE_HOIST=off`
-  toggle lowers the same recognised pipeline to the per-call `str_contains` shape (identical loop, no
-  plan). Gates: `crates/align_driver/tests/needle_plan_hoist.rs` +
-  `needle_plan_hoist_toggle.rs`, `rt_contract_attrs_pin_encoding_and_curation`
-  (`align_codegen_llvm`), the runtime differential `str_finder_matches_one_shot_oracle`
-  (`align_runtime`), and the `bench/needle_hoist` alloc-count leak gate.
 - **unique-buffer donation shape (shipped and regression-pinned 2026-07-17, document 10 §8.1):** a
   `make().map(f).to_array()` / `.where` / `.scan` collect whose source is a fresh unbound owned
   scalar heap array of identical element layout, outside an arena, emits its output storage as

@@ -181,8 +181,9 @@ Move 値を含んではならない。レコード結果は標準の AoS 配列�
 続いて幅32、64、…の隣接 run を左からマージし、`cmp(right_head, left_head)` が false
 なら左を選ぶ。空・単一要素や片側の残りのコピーでは呼ばない。順序済みの事前検査や
 境界の省略判定は行わない。厳密な手順は [plan208](../../208-comparator-sorting.md) に従う。
+呼び出しを誰も観測できない場合に限り、狭義弱順序に対して同じ結果になる
+[別の手順](../../482-sort-by-without-merges.md) で代えてよい。比較関数が2要素の `<` か `>` なら `sort()` がそれに当たる。
 キー列は確保しない。merge scratch は挿入処理後、32要素を超える場合だけ1本確保する。
-この規則は `ALIGN_SORT_ADAPTIVE=off` でも変わらない。
 
 `sort_by_key` のキーは既存のスカラー `Ord` 値であり、所有する `string` も使える。
 キー関数は生き残った各要素につき入力順に1回実行され、キーのバイト列はすべての比較が
@@ -246,10 +247,8 @@ Move 値を含んではならない。レコード結果は標準の AoS 配列�
 - P4 — fixed-array のインデックスアクセスは、レシーバがリテラルまたは変数であることを要求する（MIR がスロットをアドレス指定するため）。失敗する式レシーバのケースに対して、配列を暗黙にコピーして「修正」するようなことはしてはならない。
 - P5 — 束縛されていない owned な一時値にはパスローカルな synthetic owner が存在し、view の寿命と
   反復ごとの cleanup を追跡する。直接の `chunks(n).len()` と添字アクセスは件数または一つの
-  借用 view だけを計算する。直接の同期 pipeline はループ内で view を導出する。
-  選択された range-kernel `par_map` の直前にある stage-free な chunk source も、直接の整数
-  `par_map(...).sum()` を含め、range kernel 内で view を導出する。保持する値・境界を越える値・
-  並列の fallback 経路では header 配列を実体化する。元データの寿命と評価順序は変わらない。
+  借用 view だけを計算する。直接の pipeline は、`par_map` で終わるものも含め、ループ内で view を
+  導出する。保持する値・境界を越える値では header 配列を実体化する。元データの寿命と評価順序は変わらない。
   [現在の plan record](../../09-explain-opt.md) は `virtual-count`、`virtual-index`、
   `virtual-range-views`、`materialized-headers` を区別し、
   [audit 13](../../13-string-array-allocation-short-input-audit.md) は最初の直接 count/index の実装を記録する。

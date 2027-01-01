@@ -61,7 +61,7 @@ pub const UNIT_KEY_FORMAT_VERSION: u32 = 1;
 
 /// The unit manifest wire-format version. Bump on ANY change to the encoded byte layout; an old
 /// manifest then fails closed on decode (a clean miss, its bytes unreferenced).
-const UNIT_MANIFEST_FORMAT_VERSION: u32 = 3;
+const UNIT_MANIFEST_FORMAT_VERSION: u32 = 5;
 
 /// The manifest phase discriminator, disjoint from `cache.rs`'s `PHASE_TAG_PRELINK` (1) and
 /// `PHASE_TAG_BACKEND` (2), so a unit manifest can never be mis-decoded as a ThinLTO one even under
@@ -70,16 +70,14 @@ const UNIT_PHASE_TAG: u8 = 3;
 
 /// The process-global compiler toggles folded into every unit key, in this exact order.
 ///
-/// They change what the frontend lowers (`ALIGN_CONST_POOL` in sema; the other three in MIR
+/// They change what the frontend lowers (`ALIGN_CONST_POOL` in sema; the other in MIR
 /// lowering) and the measurement suites flip them with `set_var` inside one process, so they are
 /// genuine key material. [`crate::cache::CacheContext::from_env`] additionally forces the whole
 /// cache off while any is set, which means two addressable entries can never actually disagree
 /// here — they are keyed anyway so that relaxing that guard later cannot silently unkey them.
-pub const KEYED_ENV_TOGGLES: [&str; 4] = [
+pub const KEYED_ENV_TOGGLES: [&str; 2] = [
     "ALIGN_CONST_POOL",
-    "ALIGN_NEEDLE_HOIST",
     "ALIGN_BUFFER_DONATE",
-    "ALIGN_SORT_ADAPTIVE",
 ];
 
 // ---- key ------------------------------------------------------------------------------------
@@ -111,26 +109,19 @@ pub enum DepState {
     /// explicitly rather than omitted so the encoding stays injective.
     Missing,
     Present {
-        /// The dependency's `interface_hash` — `Hash128` over its canonical interface SURFACE
-        /// (`align_interface::encode_interface_surface`: signatures, type defs, exported resources,
-        /// consts, effect bits, and generic template bodies).
+        /// Of the items of its interface which the unit reads (plan 467): signatures, definitions
+        /// of types, resources, constants, effect bits, and bodies which importers get. So neither
+        /// a private body nor an item which the unit does not read makes it miss. A module of which
+        /// the unit reads nothing is not in the key, unless the unit imports or names it.
         ///
-        /// Deliberately NOT a digest of the whole serialized summary: that encoding also carries
-        /// `impl_hash`, so keying on it would make every private body edit in a dependency
-        /// invalidate all of its consumers — exactly the interface/implementation split M15 exists
-        /// to provide. This is the same component the shipped `CodegenKey.dep_interface_hashes`
-        /// uses, so both cache stages agree on what a consumer depends on.
-        ///
-        /// It covers everything the consumer actually reads: `summary_to_source` renders the
-        /// surface, and the four external fact maps (effects, return/parallel provenance, resource
-        /// facts, resource hooks) are all derived from it. Capabilities are excluded from the
+        /// It covers everything the consumer actually reads: `summary_to_source` renders these
+        /// items, and the four external fact maps (effects, return/parallel provenance, resource
+        /// facts, resource hooks) are all derived from them. Capabilities are excluded from the
         /// surface by design and never reach a consumer's check — they are its own MIR's concern.
         interface_hash: Hash128,
-        /// A digest over the dependency's OWN transitive closure module names, in its own walk
-        /// order. Together with `interface_hash` this covers the rendered interface source exactly:
-        /// `align_interface::summary_to_source(summary, dep_units)` is a pure function of those two
-        /// inputs, so keying them is equivalent to keying the rendering — without having to render
-        /// anything on a hit.
+        /// Of the names of the modules which that part imports: those of the dependency's own
+        /// closure which are in the key too, in its walk order. Together the two cover the rendered
+        /// interface source exactly, without having to render anything on a hit.
         closure_digest: Hash128,
     },
 }
@@ -159,7 +150,7 @@ pub struct UnitKey {
     pub compiler_fingerprint: Hash128,
     /// K3 the interface-codec schema (`align_interface::FORMAT_VERSION`).
     pub frontend_schema: u32,
-    /// K4 the four keyed toggles, in [`KEYED_ENV_TOGGLES`] order.
+    /// K4 the keyed toggles, in [`KEYED_ENV_TOGGLES`] order.
     pub env_toggles: Vec<EnvToggle>,
     /// K5 the resolved target triple. MIR lowering is target-independent today; this is kept for
     /// the same reason `PrelinkKey` keeps it — a future target-dependent layout decision must not
@@ -173,20 +164,12 @@ pub struct UnitKey {
     pub is_entry: bool,
     /// K7 a digest of the unit's exact source bytes.
     pub source_digest: Hash128,
-    /// K8 the unit's TRANSITIVE import closure, in the walk's DFS order, every member present.
+    /// K8 what the unit reads of its TRANSITIVE import closure, in the walk's DFS order, and then
+    /// every member without a summary.
     pub deps: Vec<UnitDep>,
 }
 
 impl UnitKey {
-    /// Recover the exact interface order from when the importing unit
-    /// was resolved, even if a missing summary became available later.
-    pub(crate) fn present_dependencies(&self) -> Vec<(String, Hash128)> {
-        self.deps.iter().filter_map(|dep| match dep.state {
-            DepState::Missing => None,
-            DepState::Present { interface_hash, .. } => Some((dep.module.clone(), interface_hash)),
-        }).collect()
-    }
-
     /// The full-key digest → the `actions/unit/<digest>` path.
     pub fn full_digest(&self) -> Hash128 {
         let mut w = Writer::new();
@@ -826,8 +809,6 @@ mod tests {
             env_toggles: vec![
                 EnvToggle::Absent,
                 EnvToggle::Present("off".to_string()),
-                EnvToggle::Absent,
-                EnvToggle::Absent,
             ],
             target_triple: "x86_64-unknown-linux-gnu".to_string(),
             object_format: 0,
@@ -891,17 +872,15 @@ mod tests {
     /// together. The 16-byte trailer is by definition `Hash128` OF the preceding value region, so it
     /// is checked as that rule rather than as a magic constant.
     const GOLDEN_PREFIX_HEX: &str = concat!(
-        "03000000",                         // manifest_format_version = 3 (u32 LE)
+        "05000000",                         // manifest_format_version = 5 (u32 LE)
         "03",                               // phase_tag = 3
         // -- key region --
         "01000000",                         // key_format_version = 1
         "01000000000000000200000000000000", // compiler_fingerprint = Hash128 { lo: 1, hi: 2 }
         "15000000", // frontend_schema = align_interface::FORMAT_VERSION = 21
-        "04000000",                         // env_toggles: exactly 4
+        "02000000",                         // env_toggles: exactly 2
         "10000000414c49474e5f434f4e53545f504f4f4c", "00",             // ALIGN_CONST_POOL   Absent
-        "12000000414c49474e5f4e4545444c455f484f495354", "01", "030000006f6666", // ..NEEDLE_HOIST Present("off")
-        "13000000414c49474e5f4255464645525f444f4e415445", "00",       // ALIGN_BUFFER_DONATE Absent
-        "13000000414c49474e5f534f52545f414441505449564500",           // ALIGN_SORT_ADAPTIVE Absent
+        "13000000414c49474e5f4255464645525f444f4e415445", "01", "030000006f6666", // ..BUFFER_DONATE Present("off")
         "180000007838365f36342d756e6b6e6f776e2d6c696e75782d676e75",   // target_triple
         "00",                               // object_format = 0 (ELF)
         "06000000706b672e6462",             // unit = "pkg.db"
@@ -934,8 +913,6 @@ mod tests {
             env_toggles: vec![
                 EnvToggle::Absent,
                 EnvToggle::Present("off".to_string()),
-                EnvToggle::Absent,
-                EnvToggle::Absent,
             ],
             target_triple: "x86_64-unknown-linux-gnu".to_string(),
             object_format: 0,
@@ -1029,11 +1006,9 @@ mod tests {
         assert_eq!(key.key_format_version, 1);
         assert_eq!(key.compiler_fingerprint, Hash128 { lo: 1, hi: 2 });
         assert_eq!(key.frontend_schema, align_interface::FORMAT_VERSION);
-        assert_eq!(key.env_toggles.len(), 4);
+        assert_eq!(key.env_toggles.len(), 2);
         assert_eq!(key.env_toggles[0], EnvToggle::Absent);
         assert_eq!(key.env_toggles[1], EnvToggle::Present("off".to_string()));
-        assert_eq!(key.env_toggles[2], EnvToggle::Absent);
-        assert_eq!(key.env_toggles[3], EnvToggle::Absent);
         assert_eq!(key.target_triple, "x86_64-unknown-linux-gnu");
         assert_eq!(key.object_format, 0);
         assert_eq!(key.unit, "pkg.db");
@@ -1050,7 +1025,6 @@ mod tests {
                 closure_digest: Hash128 { lo: 30, hi: 31 },
             }
         );
-        assert_eq!(key.present_dependencies(), vec![("pkg.db.sqlite".to_string(), Hash128 { lo: 20, hi: 21 })]);
         assert_eq!(entry.summary_bytes, vec![1, 2, 3, 4]);
         assert_eq!(entry.diagnostics.len(), 2);
         assert_eq!(entry.diagnostics[0].origin, DiagnosticOrigin::Unit);
@@ -1294,7 +1268,7 @@ mod tests {
         let key = sample_key();
         let bytes = serialize_manifest(&key, &sample_entry());
         // A different count or a renamed toggle is a foreign/damaged manifest, never a shorter valid
-        // one: the four toggles are a fixed-shape record, not an open list.
+        // one: the toggles are a fixed-shape record, not an open list.
         let mut short = key.clone();
         short.env_toggles.pop();
         let mut w = Writer::new();

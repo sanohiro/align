@@ -4,7 +4,7 @@ key|ArenaAlloc|arena_alloc|IndirectStorage|declare noalias ptr @align_rt_arena_a
 key|ArenaBegin|arena_begin|AllocNew|declare noalias ptr @align_rt_arena_begin() #0
 key|ArenaBeginFrame|arena_begin_frame|IndirectStorage|declare ptr @align_rt_arena_begin_frame(ptr, i64) #2
 key|ArenaEnd|arena_end|HostState|declare void @align_rt_arena_end(ptr) #2
-key|ArrayBuilderAppend|array_builder_append|IndirectStorage|declare void @align_rt_array_builder_append(ptr, ptr, i64) #2
+key|ArrayBuilderAppend|array_builder_append|IndirectStorage|declare i64 @align_rt_array_builder_append(ptr, ptr, i64) #2
 key|ArrayBuilderAt|array_builder_at|IndirectStorage|declare ptr @align_rt_array_builder_at(ptr, i64) #2
 key|ArrayBuilderBuild|array_builder_build|IndirectStorage|declare { ptr, i64 } @align_rt_array_builder_build(ptr) #2
 key|ArrayBuilderBuildStack|array_builder_build_stack|IndirectStorage|declare { ptr, i64 } @align_rt_array_builder_build_stack(ptr) #2
@@ -16,23 +16,21 @@ key|ArrayBuilderInitStack|array_builder_init_stack|IndirectStorage|declare ptr @
 key|ArrayBuilderLen|array_builder_len|IndirectStorage|declare i64 @align_rt_array_builder_len(ptr) #2
 key|ArrayBuilderNew|array_builder_new|AllocNew|declare noalias ptr @align_rt_array_builder_new(i64, i64) #0
 key|ArrayBuilderNewIn|array_builder_new_in|IndirectStorage|declare noalias ptr @align_rt_array_builder_new_in(ptr, i64, i64, i64) #2
-key|ArrayBuilderPush|array_builder_push|IndirectStorage|declare void @align_rt_array_builder_push(ptr, i64) #2
-key|ArrayBuilderPushBytes|array_builder_push_bytes|IndirectStorage|declare void @align_rt_array_builder_push_bytes(ptr, ptr) #2
-key|ArrayBuilderPushStr|array_builder_push_str|IndirectStorage|declare void @align_rt_array_builder_push_str(ptr, ptr, i64) #2
+key|ArrayBuilderPush|array_builder_push|IndirectStorage|declare ptr @align_rt_array_builder_push(ptr) #2
 key|Base64Decode|base64_decode|IndirectStorage|declare i32 @align_rt_base64_decode(ptr, i64, ptr) #2
 key|Base64Encode|base64_encode|ArgRead|declare { ptr, i64 } @align_rt_base64_encode(ptr readonly captures(none), i64) #3
 key|Base64urlDecode|base64url_decode|IndirectStorage|declare i32 @align_rt_base64url_decode(ptr, i64, ptr) #2
 key|Base64urlEncode|base64url_encode|ArgRead|declare { ptr, i64 } @align_rt_base64url_encode(ptr readonly captures(none), i64) #3
 key|BoundsFail|bounds_fail|FailNoReturn|declare void @align_rt_bounds_fail(i64, i64) #1
-key|BufferAppend|buffer_append|IndirectStorage|declare void @align_rt_buffer_append(ptr, ptr, i64) #2
-key|BufferAppendFilled|buffer_append_filled|IndirectStorage|declare void @align_rt_buffer_append_filled(ptr, i64, i8 zeroext) #2
+key|BufferAppend|buffer_append|IndirectStorage|declare i64 @align_rt_buffer_append(ptr, ptr, i64) #2
+key|BufferAppendFilled|buffer_append_filled|IndirectStorage|declare i64 @align_rt_buffer_append_filled(ptr, i64, i8 zeroext) #2
 key|BufferBytes|buffer_bytes|IndirectStorage|declare void @align_rt_buffer_bytes(ptr, ptr) #2
 key|BufferCapacity|buffer_capacity|IndirectStorage|declare i64 @align_rt_buffer_capacity(ptr) #2
 key|BufferFilled|buffer_filled|AllocNew|declare noalias ptr @align_rt_buffer_filled(i64, i8 zeroext, i64, i32) #0
 key|BufferFree|buffer_free|IndirectStorage|declare void @align_rt_buffer_free(ptr) #2
 key|BufferLen|buffer_len|IndirectStorage|declare i64 @align_rt_buffer_len(ptr) #2
 key|BufferNew|buffer_new|AllocNew|declare noalias ptr @align_rt_buffer_new(i64, i64, i32) #0
-key|BufferPut|buffer_put|IndirectStorage|declare void @align_rt_buffer_put(ptr, i64, i64, i32) #2
+key|BufferPut|buffer_put|IndirectStorage|declare ptr @align_rt_buffer_put(ptr, i64) #2
 key|BufferTryFilled|buffer_try_filled|IndirectStorage|declare i32 @align_rt_buffer_try_filled(i64, i8 zeroext, i64, i32, ptr) #2
 key|BufferTryNew|buffer_try_new|IndirectStorage|declare i32 @align_rt_buffer_try_new(i64, i64, i32, ptr) #2
 key|BuilderBytes|builder_bytes|IndirectStorage|declare void @align_rt_builder_bytes(ptr, ptr) #2
@@ -46,16 +44,14 @@ key|BuilderIntoStringStack|builder_into_string_stack|IndirectStorage|declare { p
 key|BuilderLen|builder_len|IndirectStorage|declare i64 @align_rt_builder_len(ptr) #2
 key|BuilderNew|builder_new|AllocNew|declare noalias ptr @align_rt_builder_new(ptr, i64) #0
 key|BuilderPopComma|builder_pop_comma|IndirectStorage|declare void @align_rt_builder_pop_comma(ptr) #2
-key|BuilderWrite|builder_write|IndirectStorage|declare void @align_rt_builder_write(ptr, ptr, i64) #2
-key|BuilderWriteBool|builder_write_bool|IndirectStorage|declare void @align_rt_builder_write_bool(ptr, i32) #2
-key|BuilderWriteChar|builder_write_char|IndirectStorage|declare void @align_rt_builder_write_char(ptr, i32) #2
-key|BuilderWriteF32|builder_write_f32|IndirectStorage|declare void @align_rt_builder_write_f32(ptr, float) #2
-key|BuilderWriteF64|builder_write_f64|IndirectStorage|declare void @align_rt_builder_write_f64(ptr, double) #2
-key|BuilderWriteInt|builder_write_int|IndirectStorage|declare void @align_rt_builder_write_int(ptr, i64) #2
-key|BuilderWriteJsonStr|builder_write_json_str|IndirectStorage|declare void @align_rt_builder_write_json_str(ptr, ptr, i64) #2
-key|BuilderWritePair|builder_write_pair|IndirectStorage|declare void @align_rt_builder_write_pair(ptr, ptr, i64, ptr, i64) #2
-key|BuilderWriteStrIntStr|builder_write_str_int_str|IndirectStorage|declare void @align_rt_builder_write_str_int_str(ptr, ptr, i64, i64, ptr, i64) #2
-key|BuilderWriteUint|builder_write_uint|IndirectStorage|declare void @align_rt_builder_write_uint(ptr, i64) #2
+key|BuilderWrite|builder_write|IndirectStorage|declare i64 @align_rt_builder_write(ptr, ptr, i64, i64) #2
+key|BuilderWriteBool|builder_write_bool|IndirectStorage|declare i64 @align_rt_builder_write_bool(ptr, i32, i64) #2
+key|BuilderWriteChar|builder_write_char|IndirectStorage|declare i64 @align_rt_builder_write_char(ptr, i32, i64) #2
+key|BuilderWriteF32|builder_write_f32|IndirectStorage|declare i64 @align_rt_builder_write_f32(ptr, float, i64) #2
+key|BuilderWriteF64|builder_write_f64|IndirectStorage|declare i64 @align_rt_builder_write_f64(ptr, double, i64) #2
+key|BuilderWriteInt|builder_write_int|IndirectStorage|declare i64 @align_rt_builder_write_int(ptr, i64, i64) #2
+key|BuilderWriteJsonStr|builder_write_json_str|IndirectStorage|declare i64 @align_rt_builder_write_json_str(ptr, ptr, i64, i64) #2
+key|BuilderWriteUint|builder_write_uint|IndirectStorage|declare i64 @align_rt_builder_write_uint(ptr, i64, i64) #2
 key|BytesAsStr|bytes_as_str|IndirectStorage|declare i32 @align_rt_bytes_as_str(ptr, i64, ptr) #2
 key|ChildFree|child_free|HostState|declare void @align_rt_child_free(ptr) #2
 key|ChildGroupMembers|child_group_members|HostState|declare i32 @align_rt_child_group_members(ptr, i64, ptr) #2
@@ -343,8 +339,8 @@ key|IoWriterWrite|io_writer_write|HostState|declare i32 @align_rt_io_writer_writ
 key|IoWriterWriteBuilder|io_writer_write_builder|HostState|declare i32 @align_rt_io_writer_write_builder(ptr, ptr) #2
 key|JsonBuilderFinish|json_builder_finish|IndirectStorage|declare i32 @align_rt_json_builder_finish(ptr, ptr) #2
 key|JsonBuilderInit|json_builder_init|IndirectStorage|declare ptr @align_rt_json_builder_init(ptr, i32, i64, i64) #2
-key|JsonBuilderWriteF32|json_builder_write_f32|IndirectStorage|declare void @align_rt_json_builder_write_f32(ptr, float) #2
-key|JsonBuilderWriteF64|json_builder_write_f64|IndirectStorage|declare void @align_rt_json_builder_write_f64(ptr, double) #2
+key|JsonBuilderWriteF32|json_builder_write_f32|IndirectStorage|declare i64 @align_rt_json_builder_write_f32(ptr, float, i64) #2
+key|JsonBuilderWriteF64|json_builder_write_f64|IndirectStorage|declare i64 @align_rt_json_builder_write_f64(ptr, double, i64) #2
 key|JsonDecode|json_decode|IndirectStorage|declare i32 @align_rt_json_decode(ptr, i64, ptr, i64, ptr, i64, ptr, i64, i64, ptr) #2
 key|JsonDecodeArray|json_decode_array|IndirectStorage|declare i32 @align_rt_json_decode_array(ptr, i64, i32, ptr) #2
 key|JsonDecodeScalar|json_decode_scalar|IndirectStorage|declare i32 @align_rt_json_decode_scalar(ptr, i64, i32, ptr) #2
@@ -365,7 +361,7 @@ key|JsonDocKind|json_doc_kind|IndirectStorage|declare i32 @align_rt_json_doc_kin
 key|JsonDocLen|json_doc_len|IndirectStorage|declare i64 @align_rt_json_doc_len(ptr, i64) #2
 key|JsonDocParse|json_doc_parse|IndirectStorage|declare i32 @align_rt_json_doc_parse(ptr, i64, ptr, ptr) #2
 key|JsonEncodeDoc|json_encode_doc|IndirectStorage|declare void @align_rt_json_encode_doc(ptr, ptr captures(none), i64, i32) #2
-key|JsonEncodeObject|json_encode_object|IndirectStorage|declare void @align_rt_json_encode_object(ptr, ptr, ptr, i64) #2
+key|JsonEncodeObject|json_encode_object|IndirectStorage|declare void @align_rt_json_encode_object(ptr, ptr readonly captures(none), ptr readonly captures(none), i64) #2
 key|JsonEncodeScalarArray|json_encode_scalar_array|IndirectStorage|declare void @align_rt_json_encode_scalar_array(ptr, ptr, i64, i32) #2
 key|JsonEncodeStructArray|json_encode_struct_array|IndirectStorage|declare void @align_rt_json_encode_struct_array(ptr, ptr, i64, ptr, i64, i64) #2
 key|JsonEncodeUnion|json_encode_union|IndirectStorage|declare void @align_rt_json_encode_union(ptr, ptr, ptr) #2
@@ -381,9 +377,9 @@ key|OsAvailableMemory|os_available_memory|HostState|declare i32 @align_rt_os_ava
 key|OsHost|os_host|HostState|declare i32 @align_rt_os_host(ptr) #2
 key|OsIdentity|os_identity|HostState|declare i32 @align_rt_os_identity(ptr) #2
 key|OsPhysicalMemory|os_physical_memory|HostState|declare i32 @align_rt_os_physical_memory(ptr captures(none)) #2
-key|ParMap|par_map|Callback|declare noalias ptr @align_rt_par_map(ptr, ptr, i64, i64, i64, i64, ptr) #2
-key|ParMapFilter|par_map_filter|Callback|declare { ptr, i64 } @align_rt_par_map_filter(ptr, ptr, i64, i64, i64, i64, ptr, ptr) #2
-key|ParMapReduce|par_map_reduce|Callback|declare i64 @align_rt_par_map_reduce(ptr, ptr, i64, i64, i64, i64, ptr) #2
+key|ParMap|par_map|Callback|declare noalias ptr @align_rt_par_map(ptr, i64, i64, i64, ptr) #2
+key|ParMapFilter|par_map_filter|Callback|declare { ptr, i64 } @align_rt_par_map_filter(ptr, i64, i64, i64, ptr) #2
+key|ParMapReduce|par_map_reduce|Callback|declare i64 @align_rt_par_map_reduce(ptr, i64, i64, ptr) #2
 key|PathBase|path_base|PureArgRead|declare { ptr, i64 } @align_rt_path_base(ptr readonly, i64) #6
 key|PathDir|path_dir|PureArgRead|declare { ptr, i64 } @align_rt_path_dir(ptr readonly, i64) #6
 key|PathExt|path_ext|DispatchCache|declare { ptr, i64 } @align_rt_path_ext(ptr readonly, i64) #7
@@ -465,6 +461,20 @@ key|ShmOpen|shm_open|HostState|declare i32 @align_rt_shm_open(ptr, i64, ptr) #2
 key|ShmReadInto|shm_read_into|HostState|declare i32 @align_rt_shm_read_into(ptr, i64, ptr, i64, ptr) #2
 key|ShmUnlink|shm_unlink|HostState|declare i32 @align_rt_shm_unlink(ptr) #2
 key|ShmWrite|shm_write|HostState|declare i32 @align_rt_shm_write(ptr, i64, i64, ptr, i64, ptr) #2
+key|SortByFloat|sort_by_float|IndirectStorage|declare void @align_rt_sort_by_float(ptr captures(none), ptr captures(none), i64, i64) #2
+key|SortByInt|sort_by_int|IndirectStorage|declare void @align_rt_sort_by_int(ptr captures(none), ptr captures(none), i64, i64) #2
+key|SortByText|sort_by_text|IndirectStorage|declare void @align_rt_sort_by_text(ptr captures(none), ptr captures(none), i64, i64) #2
+key|SortF32|sort_f32|IndirectStorage|declare void @align_rt_sort_f32(ptr captures(none), i64) #2
+key|SortF64|sort_f64|IndirectStorage|declare void @align_rt_sort_f64(ptr captures(none), i64) #2
+key|SortI16|sort_i16|IndirectStorage|declare void @align_rt_sort_i16(ptr captures(none), i64) #2
+key|SortI32|sort_i32|IndirectStorage|declare void @align_rt_sort_i32(ptr captures(none), i64) #2
+key|SortI64|sort_i64|IndirectStorage|declare void @align_rt_sort_i64(ptr captures(none), i64) #2
+key|SortI8|sort_i8|IndirectStorage|declare void @align_rt_sort_i8(ptr captures(none), i64) #2
+key|SortStr|sort_str|IndirectStorage|declare void @align_rt_sort_str(ptr captures(none), i64) #2
+key|SortU16|sort_u16|IndirectStorage|declare void @align_rt_sort_u16(ptr captures(none), i64) #2
+key|SortU32|sort_u32|IndirectStorage|declare void @align_rt_sort_u32(ptr captures(none), i64) #2
+key|SortU64|sort_u64|IndirectStorage|declare void @align_rt_sort_u64(ptr captures(none), i64) #2
+key|SortU8|sort_u8|IndirectStorage|declare void @align_rt_sort_u8(ptr captures(none), i64) #2
 key|StrClone|str_clone|ArgRead|declare { ptr, i64 } @align_rt_str_clone(ptr readonly captures(none), i64) #3
 key|StrCmp|str_cmp|PureArgRead|declare i32 @align_rt_str_cmp(ptr readonly captures(none), i64, ptr readonly captures(none), i64) #6
 key|StrContains|str_contains|DispatchCache|declare i32 @align_rt_str_contains(ptr readonly captures(none), i64, ptr readonly captures(none), i64) #7
@@ -473,9 +483,6 @@ key|StrEq|str_eq|PureArgRead|declare i32 @align_rt_str_eq(ptr readonly captures(
 key|StrEqIgnoreCase|str_eq_ignore_case|PureArgRead|declare i32 @align_rt_str_eq_ignore_case(ptr readonly captures(none), i64, ptr readonly captures(none), i64) #6
 key|StrFind|str_find|DispatchCache|declare i64 @align_rt_str_find(ptr readonly captures(none), i64, ptr readonly captures(none), i64) #7
 key|StrFindAny|str_find_any|DispatchCache|declare i64 @align_rt_str_find_any(ptr readonly captures(none), i64, ptr readonly captures(none), i64) #7
-key|StrFinderFind|str_finder_find|DispatchCache|declare i64 @align_rt_str_finder_find(ptr readonly captures(none), ptr readonly captures(none), i64) #7
-key|StrFinderFree|str_finder_free|IndirectStorage|declare void @align_rt_str_finder_free(ptr) #2
-key|StrFinderNew|str_finder_new|AllocNew|declare noalias ptr @align_rt_str_finder_new(ptr readonly captures(none), i64) #4
 key|StrParseI64|str_parse_i64|IndirectStorage|declare i32 @align_rt_str_parse_i64(ptr readonly captures(none), i64, ptr captures(none)) #2
 key|StrRfind|str_rfind|DispatchCache|declare i64 @align_rt_str_rfind(ptr readonly captures(none), i64, ptr readonly captures(none), i64) #7
 key|StrSplit|str_split|IndirectStorage|declare { ptr, i64 } @align_rt_str_split(ptr readonly, i64, ptr readonly captures(none), i64) #2

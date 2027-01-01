@@ -457,6 +457,60 @@ fn fn_body(ir: &str, name: &str) -> String {
     ir[start..end].to_string()
 }
 
+/// Plan 485. A short loop which only appends numbers does four elements in each round, and each such loop has a name of its own.
+#[test]
+fn a_loop_which_appends_numbers_is_unrolled() {
+    if !backend_available() {
+        return;
+    }
+    for (value, wanted) in [
+        ("xs.where(fn x { x > 2 }).map(fn x { x * 3 + 1 }).to_array().len()", 1),
+        ("xs.map(fn x { x as f64 * 0.5 }).where(fn x { x < 9.0 }).to_array().len()", 1),
+        ("xs.where(fn x { x > 2 }).to_array().len() + xs.where(fn x { x < 2 }).to_array().len()", 2),
+        // The total makes each element wait, and there are two ends or a record to write.
+        ("xs.where(fn x { x > 2 }).scan(0, fn a, x { a + x }).len()", 0),
+        ("{ (a, b) := xs.partition(fn x { x > 2 })\n  return a.len() - b.len() }", 0),
+        ("xs.map(fn x { Pair { a: x, b: x } }).where(fn p { p.a > 2 }).to_array().len()", 0),
+        // LLVM has vectors for those, or they wait for a guess.
+        ("xs.map(fn x { x * 3 + 1 }).to_array().len()", 0),
+        ("xs.where(fn x { x > 2 }).sum()", 0),
+        ("xs.where(fn x { x > 2 }).map(fn x { 9 / x }).to_array().len()", 0),
+        // The program may end in the middle of a round, so each element would keep its count.
+        ("xs.map(fn x { 9 / x }).where(fn x { x > 2 }).to_array().len()", 0),
+        ("xs.map(fn x { xs[x] }).where(fn x { x > 2 }).to_array().len()", 0),
+        // Counting is little beside the work.
+        ("xs.map(rounds).where(fn x { x > 2 }).to_array().len()", 0),
+        ("xs.map(long).where(fn x { x > 2 }).to_array().len()", 0),
+        ("[\"ab\", \"b\"].where(fn s { s.contains(\"a\") }).map(fn s { s.len() }).to_array().len()", 0),
+        // LLVM writes out all the rounds.
+        ("[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].where(fn x { x > xs.len() }).to_array().len()", 0),
+    ] {
+        let long = "x * 3 ^ x * 5 ^ x * 7 ^ x * 9 ^ x * 11 ^ x * 13 ^ x * 15 ^ x * 17";
+        let src = format!(
+            "Pair {{ a: i64, b: i64 }}\nfn long(x: i64) -> i64 = {long}\n\
+             fn rounds(n: i64) -> i64 {{\n  mut x := n\n  mut i := 0\n  loop {{\n    if i == 20 {{ break }}\n    x = x * 3 + i\n    i = i + 1\n  }}\n  return x\n}}\n\
+             pub fn run(xs: slice<i64>) -> i64 = {value}\nfn main() -> i32 = 0\n"
+        );
+        let raw = compile_ir("unroll", &src, "generic", false, &["run"]);
+        let mut names: Vec<_> = fn_body(&raw, "run").lines().filter_map(|line| line.split_once("!llvm.loop ")).map(|(_, name)| name.to_string()).collect();
+        assert_eq!(names.len(), wanted, "{value}\n{raw}");
+        names.dedup();
+        assert_eq!(names.len(), wanted, "{value}");
+        let node = |name: &str| raw.lines().find_map(|line| line.strip_prefix(&format!("{name} = "))).expect("a node").to_string();
+        for name in &names {
+            let named = node(name);
+            let count = named.strip_prefix(&format!("distinct !{{{name}, ")).and_then(|rest| rest.strip_suffix('}')).expect("a name of its own");
+            assert_eq!(node(count), "!{!\"llvm.loop.unroll.count\", i32 4}", "{value}");
+        }
+        if wanted == 1 {
+            let optimized = compile_ir("unroll", &src, "generic", true, &["run"]);
+            let stores = fn_body(&optimized, "run").lines().filter(|line| line.trim_start().starts_with("store ")).count();
+            // Four, and one for the rest.
+            assert!(stores >= 5, "{value}: {stores} stores\n{optimized}");
+        }
+    }
+}
+
 /// The canonical indexed loop a pipeline lowers to (RAW IR, pre-opt) — the shape codegen owns. Pins:
 /// a single loop-governing bounds check (the `0..len` guard, NOT a per-element check), no per-element
 /// `bounds_fail`, and exactly one counted-loop back-edge (one induction variable).
@@ -794,5 +848,170 @@ fn g3_width_one_byte_accessor_reaches_counted_loop() {
             ir.contains("<16 x i8>"),
             "want one 128-bit byte vector at the aarch64 baseline:\n{ir}"
         );
+    }
+}
+
+/// Plan 475. LLVM makes a `switch` out of a list of characters, which has no vector.
+const LISTS_OF_CHARACTERS: &str = r#"
+Item { id: i64, on: bool }
+fn mark(c: u8) -> bool = c == 123 as u8 || c == 125 as u8 || c == 91 as u8 || c == 44 as u8 || c == 58 as u8
+fn letter(c: u8) -> bool = c >= 97 as u8 && c <= 122 as u8 || c >= 65 as u8 && c <= 90 as u8
+fn digit(c: u8) -> bool = c >= 48 as u8 && c <= 57 as u8
+fn by_lambda(text: slice<u8>) -> i64 = text.where(fn c { c == 32 as u8 || c == 9 as u8 || c == 10 as u8 || c == 13 as u8 }).count()
+fn by_name(text: slice<u8>) -> i64 = text.where(mark).count()
+fn by_field(items: slice<Item>) -> i64 = items.where(fn r { (r.id > 1 && r.id < 5) || (r.id > 7 && r.id < 9) || (r.id > 20 && r.id < 30) }).count()
+fn by_calls(text: slice<u8>) -> i64 = text.where(fn c { letter(c) || digit(c) || c == 95 as u8 }).map(fn c { c as i64 }).sum()
+fn by_local(text: slice<u8>, out o: slice<u8>) {
+  text.map(fn c {
+    hit := mark(c)
+    if hit { 1 as u8 } else { 0 as u8 }
+  }).map_into(o)
+}
+fn by_any(text: slice<u8>) -> bool = text.any(fn c { mark(c) || c == 34 as u8 })
+fn by_sum(text: slice<u8>) -> i64 = text.where(mark).reduce(0, fn a, c { a + c as i64 })
+fn by_array(text: slice<u8>) -> array<u8> = text.where(mark).to_array()
+fn by_loop(text: slice<u8>) -> i64 {
+  mut n := 0
+  mut i := 0
+  loop {
+    if i >= text.len() { break }
+    if mark(text[i]) { n = n * 3 + i }
+    i = i + 1
+  }
+  return n
+}
+"#;
+
+#[test]
+fn a_list_of_characters_is_computed_where_a_pipeline_calls_it() {
+    let roots = ["by_lambda", "by_name", "by_field", "by_calls", "by_local", "by_any", "by_sum", "by_array", "by_loop"];
+    let ir = if x86_backend() {
+        opt_ir_rooted("lists-of-characters", LISTS_OF_CHARACTERS, V2, &roots)
+    } else if aarch64_backend() {
+        emit_llvm_optimized(LISTS_OF_CHARACTERS, &roots)
+    } else {
+        return;
+    };
+    for root in &roots[..7] {
+        let body = fn_body(&ir, root);
+        // A block of known length needs no loop.
+        let vectors = body.contains("vector.body") || body.contains("= load <16 x i8>");
+        assert!(!body.contains("switch i") && vectors, "{root} is not vectorized:\n{body}");
+    }
+    // The end of the new array asks for the answer, so nothing branches on it.
+    let body = fn_body(&ir, "by_array");
+    assert!(!body.contains("switch i"), "by_array branches:\n{body}");
+    // This one branches on it, and there the `switch` is the faster form, also where a pipeline shares the function.
+    let body = fn_body(&ir, "by_loop");
+    assert!(body.contains("switch i8"), "by_loop computes every comparison:\n{body}");
+}
+
+/// The largest and smallest of what a `where` keeps. LLVM knows no reduction if a branch or a choice stands behind
+/// the operation, which it makes by itself out of a choice before `llvm.maximum`.
+const LARGEST_KEPT: &str = r#"
+Item { id: i64, score: f64, on: bool }
+fn plain(xs: slice<f64>, k: f64) -> f64 = xs.where(fn x { x < k }).max()
+fn small(xs: slice<f32>) -> f32 = xs.where(fn x { !x.is_nan() }).min()
+fn mapped(xs: slice<f64>, k: f64) -> f64 = xs.where(fn x { x < k }).map(fn x { x * 3.0 }).max()
+fn integers(xs: slice<i32>, k: i32) -> i32 = xs.where(fn x { x < k }).map(fn x { x * 3 }).max()
+fn twice(xs: slice<i64>, k: i64) -> i64 = xs.where(fn x { x < k }).where(fn x { x % 2 == 0 }).min()
+fn ranges(xs: slice<f64>) -> f64 = xs.where(fn x { x > 1.0 && x < 2.0 || x > 4.0 && x < 5.0 }).map(fn x { x + 1.0 }).min()
+fn column(rows: soa<Item>) -> f64 = rows.score.where(fn x { x > 0.0 }).max()
+"#;
+
+#[test]
+fn the_largest_of_what_is_kept_has_vectors() {
+    let roots = ["plain", "small", "mapped", "integers", "twice", "ranges", "column"];
+    let ir = if x86_backend() {
+        opt_ir_rooted("largest-kept", LARGEST_KEPT, V2, &roots)
+    } else if aarch64_backend() {
+        emit_llvm_optimized(LARGEST_KEPT, &roots)
+    } else {
+        return;
+    };
+    for root in roots {
+        let body = fn_body(&ir, root);
+        assert!(body.contains("vector.body"), "{root} is not vectorized:\n{body}");
+    }
+}
+
+/// Plan 480. A counter, or a sum of small numbers, of 64 bits for each element would leave two of them in a vector.
+#[test]
+fn a_block_is_counted_in_lanes_as_wide_as_its_elements() {
+    let source = r#"
+fn bytes(xs: slice<u8>) -> i64 = xs.where(fn x { x == 32 }).count()
+fn floats(xs: slice<f32>) -> i64 = xs.where(fn x { x > 0.5 }).count()
+fn sum(xs: slice<i8>) -> i64 = xs.map(fn x { x as i64 }).sum()
+fn scaled(xs: slice<i16>) -> i64 = xs.map(fn x { (x as i64) * 3 - 7 }).sum()
+fn products(xs: slice<u8>, ys: slice<u8>) -> i64 = zip(xs, ys).map(fn v { (v.0 as i64) * (v.1 as i64) }).sum()
+fn reduced(xs: slice<u8>) -> i64 = xs.where(fn x { x > 3 }).reduce(9, fn a, x { a + x as i64 })
+fn squares(xs: slice<i16>) -> i64 = xs.map(fn x { (x as i64) * (x as i64) }).sum()
+fn main() -> i32 = 0
+"#;
+    let names = ["bytes", "floats", "sum", "scaled", "products", "reduced", "squares"];
+    let ir = if x86_backend() {
+        opt_ir_rooted("narrow-lanes", source, V2, &names)
+    } else if aarch64_backend() {
+        emit_llvm_optimized(source, &names)
+    } else {
+        return;
+    };
+    for (name, bits) in [("bytes", 8), ("floats", 32), ("sum", 16), ("scaled", 32), ("products", 32), ("reduced", 16), ("squares", 64)] {
+        let body = fn_body(&ir, name);
+        let sums: Vec<&str> = body.split("@llvm.vector.reduce.add.v").skip(1).filter_map(|call| call.split('(').next()).collect();
+        assert!(!sums.is_empty() && sums.iter().all(|lanes| lanes.ends_with(&format!("i{bits}"))), "`{name}` {sums:?}:\n{body}");
+    }
+}
+
+/// Loops which take several bytes or elements at a time. A step past the end cannot wrap, because
+/// a view is shorter than `2^62` (plan 472), so the check of the loop covers those in its body.
+const WIDE_STEPS: &str = r#"
+fn stepped(raw: slice<u8>) -> i32 {
+  mut total: i32 := 0
+  mut i := 0
+  loop {
+    if i + 4 > raw.len() { break }
+    total = total + raw.i32_le(i)
+    i = i + 4
+  }
+  return total
+}
+fn unrolled(values: slice<i64>, seed: i64) -> i64 {
+  mut total := seed
+  mut i := 0
+  loop {
+    if i + 3 >= values.len() { break }
+    total = total + values[i] + values[i + 1] + values[i + 2] + values[i + 3]
+    i = i + 4
+  }
+  return total
+}
+fn borrowed(borrow text: str) -> i32 {
+  raw := text.bytes()
+  mut total: i32 := 0
+  mut i := 0
+  loop {
+    if i + 4 > raw.len() { break }
+    total = total + raw.i32_le(i)
+    i = i + 4
+  }
+  return total
+}
+"#;
+
+#[test]
+fn wide_steps_need_only_the_check_of_the_loop() {
+    let roots = ["stepped", "unrolled", "borrowed"];
+    let ir = if x86_backend() {
+        opt_ir_rooted("wide-steps", WIDE_STEPS, V2, &roots)
+    } else if aarch64_backend() {
+        emit_llvm_optimized(WIDE_STEPS, &roots)
+    } else {
+        return;
+    };
+    for root in roots {
+        let body = fn_body(&ir, root);
+        assert!(!body.contains("_fail("), "{root} keeps a check:\n{body}");
+        assert!(body.contains("vector.body"), "{root} is not vectorized:\n{body}");
     }
 }

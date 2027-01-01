@@ -83,6 +83,16 @@ fn main() {
     println!("cargo:rerun-if-changed={}", src.display());
     println!("cargo:rerun-if-changed=build.rs");
 
+    // The operators of `cxx_allocator` in main.rs, which the linker of macOS drops otherwise.
+    if target.ends_with("-apple-darwin") {
+        for name in [
+            "_Znwm", "_Znam", "_ZnwmRKSt9nothrow_t", "_ZnamRKSt9nothrow_t", "_ZdlPv", "_ZdaPv", "_ZdlPvm", "_ZdaPvm",
+            "_ZdlPvRKSt9nothrow_t", "_ZdaPvRKSt9nothrow_t",
+        ] {
+            println!("cargo:rustc-link-arg-bins=-Wl,-u,_{name}");
+        }
+    }
+
     let status = Command::new(&rustc)
         .args([
             "--emit=llvm-bc",
@@ -93,6 +103,8 @@ fn main() {
             "-O",
             "-Ccodegen-units=1",
             "-Cpanic=abort",
+            // As in `.cargo/config.toml`.
+            "-Cllvm-args=-unroll-add-parallel-reductions=false",
             "--target",
         ])
         .arg(&target)

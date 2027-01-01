@@ -20,24 +20,35 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 pub mod byte_storage;
+pub mod cursor;
 pub mod byte_ranges;
 pub mod byte_prepare;
 mod cold;
+mod computed;
 mod counted_buffer;
 mod counted_builder;
+mod early_exit;
 mod higher_order_choice;
+mod imports;
+mod lanes;
 pub mod regex_loop;
 mod text_batch;
 #[macro_use]
 mod operand_inputs;
 pub mod loop_facts;
+mod nests;
+#[cfg(test)]
+mod nest_tests;
 mod canonical_graph;
 mod chunk_sum;
-pub use chunk_sum::is_wrapping_slice_sum;
+mod par_kernel;
+mod par_work;
+pub use par_work::PAR_MAP_UNKNOWN_WORK;
 mod generated_id;
 mod group_source;
 mod group_backing;
 mod json_encode;
+mod late_trims;
 pub use json_encode::json_encode_sequence_is_valid;
 pub mod print;
 pub mod producer;
@@ -46,6 +57,8 @@ mod query_meta_layout;
 pub use query_meta_layout::{QUERY_META_FIELDS, QueryMetaTypes};
 mod runtime_key;
 mod shared_exits;
+mod short_circuit;
+mod sort_by;
 mod sort_reuse;
 mod source_shape;
 mod validate_hir;
@@ -56,7 +69,7 @@ pub use canonical_graph::{
     ProgramCallError, ProgramExtern, function_types_are_canonical,
 };
 pub use generated_id::{
-    DirectCall, GeneratedId, ParallelGeneratedId, ParallelKernelMode, ParallelStageId,
+    DirectCall, GeneratedId,
 };
 pub use runtime_key::RuntimeKey;
 
@@ -485,6 +498,8 @@ pub struct Function {
     /// Records name the branch block rather than an instruction so MIR rewrites can validate and
     /// remap them before codegen.
     pub exceptional_edges: Vec<ExceptionalEdge>,
+    /// The headers of loops in which counting takes as long as the work, so that several elements belong into each round.
+    pub unrolled: Vec<BlockId>,
     /// Whole-program proof that this definition only returns `Err` (or diverges) and is reached
     /// exclusively from exceptional regions. Per-unit exportable definitions fail closed.
     pub cold: bool,
@@ -519,118 +534,6 @@ pub struct ExceptionalEdge {
     pub block: BlockId,
     pub unlikely: Successor,
     pub kind: ExceptionalKind,
-}
-
-/// Static work hint attached to an explicit parallel map. The value is deliberately a small
-/// multiplier, not a nanosecond estimate: `1` is a trivial body, `2` is a body with several scalar
-/// operations or a direct Pure call, and `4` is a larger/branchier body. Unknown imported bodies
-/// use `1` so the runtime stays conservative. The runtime combines this hint with the input/output
-/// byte width when choosing its caller-only floor and range grain.
-pub const PAR_MAP_DEFAULT_WORK_WEIGHT: u8 = 1;
-const PAR_MAP_MAX_WORK_WEIGHT: u8 = 4;
-const PAR_MAP_STRING_CONTAINS_WORK_WEIGHT: u8 = 2;
-
-fn par_map_function_work_units(f: &Function) -> u16 {
-    let mut units = 0u16;
-    for block in &f.blocks {
-        units = units.saturating_add(block.stmts.len().min(u16::MAX as usize) as u16);
-        if matches!(block.term, Term::Branch(..)) {
-            units = units.saturating_add(4);
-        }
-        for stmt in &block.stmts {
-            if matches!(
-                stmt,
-                Stmt::Let(
-                    _,
-                    Rvalue::Call(..)
-                        | Rvalue::CallWithCleanup(_)
-                        | Rvalue::CallIndirect { .. }
-                        | Rvalue::CallIndirectWithCleanup(_)
-                )
-            ) {
-                // A call is opaque at this stage; give it more weight than a local arithmetic
-                // instruction without trying to recursively model a separately compiled callee.
-                units = units.saturating_add(4);
-            }
-        }
-    }
-    units
-}
-
-fn par_map_function_work_weight(f: &Function) -> u8 {
-    match par_map_function_work_units(f) {
-        0..=4 => PAR_MAP_DEFAULT_WORK_WEIGHT,
-        5..=20 => 2,
-        _ => PAR_MAP_MAX_WORK_WEIGHT,
-    }
-}
-
-fn combined_par_map_stage_work_weight(
-    stages: &[ParMapStage],
-    terminal: &ProgramCall,
-    weights: &align_hash::HashMap<ProgramCall, u8>,
-) -> u8 {
-    let stage_weights = stages.iter().map(|stage| match stage.kind {
-        ParMapStageKind::FilterStrContains => PAR_MAP_STRING_CONTAINS_WORK_WEIGHT,
-        _ => stage
-            .func
-            .as_ref()
-            .map(|name| {
-                weights
-                    .get(name)
-                    .copied()
-                    .unwrap_or(PAR_MAP_DEFAULT_WORK_WEIGHT)
-            })
-            .unwrap_or(0),
-    });
-    let total = stage_weights
-        .chain(std::iter::once(
-            weights
-                .get(terminal)
-                .copied()
-                .unwrap_or(PAR_MAP_DEFAULT_WORK_WEIGHT),
-        ))
-        .map(u16::from)
-        .fold(0u16, u16::saturating_add);
-    match total {
-        0..=1 => PAR_MAP_DEFAULT_WORK_WEIGHT,
-        2 => 2,
-        _ => PAR_MAP_MAX_WORK_WEIGHT,
-    }
-}
-
-/// Fill the runtime scheduling hint after all functions have been lowered. Keeping this as a
-/// post-pass means a staged node can sum the local cost of every source-first stage and terminal,
-/// while a separate-compilation import with no body remains the fail-closed default.
-fn annotate_par_map_work(fns: &mut [Function]) {
-    let weights: align_hash::HashMap<ProgramCall, u8> = fns
-        .iter()
-        .map(|f| (f.name.clone(), par_map_function_work_weight(f)))
-        .collect();
-    for f in fns {
-        for block in &mut f.blocks {
-            for stmt in &mut block.stmts {
-                let Stmt::Let(_, rv) = stmt else { continue };
-                match rv {
-                    Rvalue::ParMapParallel {
-                        func,
-                        stages,
-                        work_weight,
-                        ..
-                    }
-                    | Rvalue::ParMapReduce {
-                        func,
-                        stages,
-                        work_weight,
-                        ..
-                    } => {
-                        *work_weight = combined_par_map_stage_work_weight(stages, func, &weights);
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
 }
 
 impl Function {
@@ -850,54 +753,15 @@ pub enum Stmt {
 }
 }
 
-/// A stage in a fused `par_map` range kernel. Captures are flattened into the call context
-/// in stage order. Filters gate every later stage and the terminal. Materialization uses stable
-/// two-pass compaction, while integer reduction skips rejected elements. `Project` extracts one logical field
-/// from the current AoS struct value using the backend's logical-to-physical layout map.
+/// What the kernel of a [`Rvalue::ParMap`] makes of its elements.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ParMapStageKind {
-    Map,
-    Filter,
-    /// Compiler-generated pure `str.contains` filter. It carries one `str` needle capture and
-    /// preserves the current `str` element for the stable count/prefix/scatter path.
-    FilterStrContains,
-    Project {
-        field: u32,
-    },
-    FilterField {
-        field: u32,
-    },
-}
-
-mir_inputs_struct! {
-#[derive(Clone, Debug)]
-pub struct ParMapStage {
-    pub kind: ParMapStageKind,
-    /// A callable name for `Map`/`Filter`; `None` for compiler-generated field and string stages.
-    pub func: Option<ProgramCall>,
-    pub captures: Vec<Operand>,
-    pub capture_tys: Vec<Ty>,
-    pub elem_in: Ty,
-    pub elem_out: Ty,
-}
-}
-
-mir_inputs_enum! {
-/// Physical input retained by one synchronous parallel range operation. A materialized source is
-/// the ordinary `{ptr,len}` collection whose elements are loaded by index. A virtual chunks source
-/// carries the borrowed base slice and evaluated chunk width; codegen derives the logical count and
-/// each ephemeral `slice<T>` inside the generated kernel without publishing a collection value.
-/// Parallel rvalues box this record so its larger virtual arm does not enlarge every recursive
-/// lowering frame through the containing `Rvalue` enum.
-#[derive(Clone, Debug)]
-pub enum ParallelSource {
-    Materialized(Operand),
-    VirtualChunks {
-        base: Operand,
-        width: Operand,
-        elem: Ty,
-    },
-}
+pub enum ParMapOutput {
+    /// It returns their sum, and the others wrap.
+    Sum,
+    /// It writes a value of this type for each element.
+    All(Ty),
+    /// It writes a value of this type for each element which a `where` keeps, and returns their number.
+    Kept(Ty),
 }
 
 /// Non-type signature facts attached to function values and indirect calls. The parameter and
@@ -1559,48 +1423,17 @@ pub enum Rvalue {
         n: Operand,
         elem: Ty,
     },
-    /// `par_map(f)` over a classified parallel source — apply the Pure `func` to each logical
-    /// element in parallel (runtime `align_rt_par_map` + a generated whole-range kernel),
-    /// materializing an owned `array<elem_out>` `{ out_buf, count }`. A materialized chunk source
-    /// loads owned slice headers as range elements. An immediate stage-free virtual chunk source
-    /// instead derives each borrowed slice header from its base inside the kernel. `stages` holds
-    /// prior admitted scalar/AoS
-    /// map, filter, projection, field-filter, and invariant string-filter stages that are fused
-    /// into the same kernel; it is empty for a direct source. `Filter`, `FilterField`, and
-    /// `FilterStrContains` stages preserve the current element and use a stable two-pass
-    /// compaction in the runtime. `Project` extracts an AoS field. `elem_in` is the source element
-    /// type and `elem_out` is `func`'s return. All callable
-    /// captures are Copy values passed through one call-scoped immutable context record; compiler-
-    /// generated field stages carry no captures. The runtime never retains that record; the
-    /// generated kernel loads and forwards each stage and terminal value. `work_weight` is a
-    /// small post-lowering cost hint (1/2/4) combined with element byte width by the runtime.
-    ParMapParallel {
-        src: Box<ParallelSource>,
-        func: ProgramCall,
-        /// Prior admitted length-preserving scalar/AoS stages. Empty for a direct `par_map`.
-        stages: Vec<ParMapStage>,
+    /// Run the elements from 0 to `count`, on several threads if that is worth it. `kernel` is a function of this unit,
+    /// `fn(out, start, end, captures…) -> i64`, which runs those from `start` to `end` and writes from `out` on
+    /// (`par_kernel`). All threads read the same `captures`, of which the source is the first. The result is an array, or
+    /// the sum as an `i64`. `work_weight` is 1 or 2 for an element of a few or some operations, and 4 if nobody knows
+    /// (`par_work`).
+    ParMap {
+        kernel: ProgramCall,
         captures: Vec<Operand>,
         capture_tys: Vec<Ty>,
-        elem_in: Ty,
-        elem_out: Ty,
-        work_weight: u8,
-    },
-    /// `par_map(f).sum()` over a scalar or chunk source, optionally preceded by total integer
-    /// map/filter stages. Apply the Pure `func` and combine one wrapping partial sum per claimed
-    /// range, without materializing the transformed array. A materialized chunk source retains its
-    /// owned header array through the synchronous reduction; an immediate virtual chunk source
-    /// derives borrowed slice headers inside the kernel and constructs no collection. `elem_in` is
-    /// the source element type and `elem_out` is the integer result/fold type. The generated
-    /// range kernel writes one partial value to the per-range output slot supplied by the runtime.
-    ParMapReduce {
-        src: Box<ParallelSource>,
-        func: ProgramCall,
-        stages: Vec<ParMapStage>,
-        captures: Vec<Operand>,
-        capture_tys: Vec<Ty>,
-        elem_in: Ty,
-        elem_out: Ty,
-        /// Small post-lowering body-cost hint (1/2/4); unknown imported bodies use 1.
+        count: Operand,
+        output: ParMapOutput,
         work_weight: u8,
     },
     /// The `len` of a slice operand.
@@ -1669,25 +1502,6 @@ pub enum Rvalue {
         haystack: Operand,
         needle: Operand,
     },
-    /// Build a repeated-needle substring-search plan from an invariant `needle` `str` `{ptr,len}`
-    /// (doc-13 §6.6 / §11 P3). Emitted **once before** a recognised where-pipeline loop
-    /// (`xs.where(fn(s) = s.contains(NEEDLE)).…`); yields an owned [`Ty::StrFinder`] handle stored in a
-    /// synthetic path-local owner slot (freed once on every exit path via the drop-flag machinery).
-    /// Codegen splits the `{ptr,len}` and calls the allocator-class `align_rt_str_finder_new`. The
-    /// needle bytes are copied into the plan, so the plan outlives the needle view.
-    StrFinderNew {
-        needle: Operand,
-    },
-    /// Search `haystack` (a `str` `{ptr,len}` element) with a prepared [`Ty::StrFinder`] `plan`,
-    /// yielding an `i64` byte index or `-1` (doc-13 §6.6). The per-element counterpart of
-    /// [`Self::StrFinderNew`]; MIR compares the result `>= 0` to reproduce the `contains` predicate
-    /// bit-identically. Codegen calls `align_rt_str_finder_find` (declared `memory(argmem: read)` —
-    /// the search does no CPU-feature detection, which happened in `finder_new`). Pure read, no
-    /// allocation.
-    StrFinderFind {
-        plan: Operand,
-        haystack: Operand,
-    },
     /// `s.trim()` / `s.trim_start()` / `s.trim_end()` — yield a borrowed sub-`str` `{ptr,len}` of
     /// the receiver with ASCII whitespace stripped from one or both ends. Pure read, no allocation;
     /// the result aliases the receiver's bytes.
@@ -1710,13 +1524,6 @@ pub enum Rvalue {
     BuilderWriteChar(Operand, Operand),
     /// `b.write_float(x)` — append an `f32`/`f64` (codegen picks the width). Yields unit.
     BuilderWriteFloat(Operand, Operand),
-    /// Two adjacent string writes to one builder. Yields unit.
-    BuilderWritePair(Operand, Operand, Operand),
-    /// `b.write(s1); b.write_int(n); b.write(s2)` fused into one runtime call — the common
-    /// `literal + int + literal` append sequence (e.g. a `reduce`-builder body). Operands are
-    /// `(builder, str1, int, str2)`; codegen passes both `str`s as `ptr,len` and widens the int to
-    /// `i64`. Produced by the [`fuse_builder_writes`] peephole, never by direct lowering. Yields unit.
-    BuilderWriteStrIntStr(Operand, Operand, Operand, Operand),
     /// `b.to_string()` — finish the builder into an owned `string` `{ptr,len}` (a fresh heap
     /// buffer freed by a later [`Stmt::Drop`]), consuming the builder handle.
     BuilderToString(Operand),
@@ -2228,9 +2035,8 @@ pub enum Rvalue {
         region: Option<Operand>,
         capacity: Operand,
     },
-    /// `b.push(v)` — append one primitive scalar or declared-record element. Primitive values use
-    /// raw bits in an `i64`; records are copied from their exact in-memory layout through the byte
-    /// entry point selected by codegen.
+    /// `b.push(v)` — append one primitive scalar or declared-record element. The program stores the
+    /// value into the next free place and calls the runtime only to make room.
     ArrayBuilderPush {
         builder: Operand,
         value: Operand,
@@ -3166,6 +2972,7 @@ pub enum TemplatePiece {
     /// A complete borrowed document subtree; only valid in `Rvalue::JsonEncode`.
     JsonDoc(Operand),
     /// One owned record or AoS record array rendered through the validated V4 element graph.
+    /// A record is a place, which the encoder reads where it is.
     OwnedJsonRecords {
         value: Operand,
         plan: hir::OwnedJsonGraphPlanV4,
@@ -3340,10 +3147,25 @@ pub struct SignatureVerifyArgs {
 }
 }
 
+/// The value of a float constant, written with all of its bits: `f64` writes every NaN alike, and
+/// this text identifies an object in the cache.
+#[derive(Clone, Copy)]
+pub struct FloatValue(pub f64);
+
+impl std::fmt::Debug for FloatValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0.is_nan() {
+            write!(f, "NaN({:#x})", self.0.to_bits())
+        } else {
+            write!(f, "{:?}", self.0)
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Const {
     Int(i128, Ty),
-    Float(f64, Ty),
+    Float(FloatValue, Ty),
     Char(u32),
     Bool(bool),
     /// The unit value `()`.
@@ -3355,7 +3177,7 @@ pub enum Const {
 #[derive(Clone, Debug)]
 pub enum ConstElem {
     Int(i128),
-    Float(f64),
+    Float(FloatValue),
     Char(u32),
     Bool(bool),
     Str(String),
@@ -3724,22 +3546,25 @@ fn lower_program_checked_with_catalog(
         per_unit,
     );
     // Validation is not the only way a checked program can vanish: lowering itself must publish a
-    // function for every checked function and a record for every checked struct.
-    if (mir.fns.is_empty() && !program.fns.is_empty())
+    // function for every checked function and a record for every checked struct. A body of another
+    // unit goes if nothing here uses it.
+    let own = |function: &hir::Fn| function.origin != hir::FnOrigin::ImportedInline;
+    if (mir.fns.is_empty() && program.fns.iter().any(own))
         || (mir.structs.is_empty() && !program.structs.is_empty())
     {
         return Err(rejected(ValidationPass::LoweringProducedNothing, None));
     }
     let mut loop_decisions: Vec<loop_facts::FunctionDecisions> = Vec::new();
+    let quick = loop_facts::quick_functions(&mir.fns);
     for function in &mut mir.fns {
         let eliminated_byte_guards = byte_ranges::simplify(function);
         // Plan 69 §3.1(b): registered immediately after the byte-range proof, in the same loop and
         // the same fail-closed shape. `loop_facts` derives from the simplified function and never
         // consumes `byte_ranges`' facts, so a rolled-back byte-range proof cannot leave it holding
-        // a stale one. It runs after `annotate_par_map_work` (invariant I8), which
+        // a stale one. It runs after `par_work::annotate` (invariant I8), which
         // `lower_program_unchecked_with_plans` already completed above.
         let (decisions, counted) =
-            loop_facts::version_loops(function, &eliminated_byte_guards);
+            loop_facts::version_loops(function, &eliminated_byte_guards, &quick);
         if !decisions.is_empty() {
             loop_decisions.push(loop_facts::FunctionDecisions {
                 function: function.name.to_string(),
@@ -3899,8 +3724,13 @@ fn lower_program_unchecked_with_plans(
     let total_integer_callables = Rc::new(program.fns.iter()
         .filter_map(|f| total_integer_callable(f).map(|facts| (f.name.clone(), facts)))
         .collect());
+    let unobserved_callables = Rc::new(early_exit::callables(program));
+    let computed_forms = Rc::new(computed::forms(program, &unobserved_callables, per_unit));
     let slice_sums = Rc::new(program.fns.iter()
         .filter_map(|f| chunk_sum::direct_sum(f).map(|ty| (f.name.clone(), ty)))
+        .collect());
+    let direct_orders = Rc::new(program.fns.iter()
+        .filter_map(|f| sort_by::direct_order(f).map(|turned| (f.name.clone(), turned)))
         .collect());
     let identity_keys = Rc::new(program.fns.iter()
         .filter(|f| sort_reuse::identity_key(f))
@@ -3923,6 +3753,7 @@ fn lower_program_unchecked_with_plans(
                     .iter()
                     .map(|function| (function.name.clone(), function.return_cleanup)),
             )
+            .chain(computed_forms.copies(program).map(|(copy, f)| (copy, f.return_cleanup)))
             .collect::<align_hash::HashMap<_, _>>(),
     );
     let named_param_modes = Rc::new(
@@ -3942,6 +3773,7 @@ fn lower_program_unchecked_with_plans(
                     .iter()
                     .map(|function| (function.name.clone(), function.param_modes.clone())),
             )
+            .chain(computed_forms.copies(program).map(|(copy, f)| (copy, f.param_modes.clone())))
             .collect::<align_hash::HashMap<_, _>>(),
     );
     let sqlite_callback_targets = Rc::new(
@@ -4000,8 +3832,9 @@ fn lower_program_unchecked_with_plans(
                 Err(()) => plan_catalog_malformed = true,
             }
         }
-        let (mut mf, plans, malformed) = lower_fn(
+        let lower = |name: &ProgramCall, computes| lower_fn(
             f,
+            name,
             &program.tuples,
             &program.structs,
             &program.enums,
@@ -4010,13 +3843,21 @@ fn lower_program_unchecked_with_plans(
             &loop_parameters,
             &slice_sums,
             &identity_keys,
+            &direct_orders,
             &total_integer_callables,
+            &unobserved_callables,
+            &computed_forms,
+            computes,
             &named_return_cleanup,
             &named_param_modes,
             &sqlite_callback_targets,
             lines.as_ref(),
             plan_resolver.as_ref(),
         );
+        let (mut mf, kernels, plans, malformed) = lower(&ProgramCall::from_validated(&f.name), computed_forms.is_computed(&f.name));
+        late_trims::place(&mut mf, |slot| {
+            f.locals.get(slot as usize).is_some_and(|local| local.ty == Ty::Str && !local.is_mut && !local.is_param)
+        });
         plan_catalog_malformed |= malformed;
         normalize_plan_records(&mf.name, plans, &mut plan_records, &mut plan_catalog_malformed);
         // Separate-compilation visibility (per-unit lowering only); whole-program lowering keeps
@@ -4024,6 +3865,12 @@ fn lower_program_unchecked_with_plans(
         mf.exportable = per_unit && f.origin.is_exportable();
         mf.available_externally = per_unit && f.origin == hir::FnOrigin::ImportedInline;
         fns.push(mf);
+        fns.extend(kernels);
+        if let Some(name) = computed_forms.copy_of(&f.name) {
+            let (copy, kernels, ..) = lower(&name, true);
+            fns.push(copy);
+            fns.extend(kernels);
+        }
     }
     let drop_state_effects = derive_drop_state_effects(&mut fns, &program.imported_fns);
     let mut call_effects = drop_state_effects.clone();
@@ -4038,8 +3885,9 @@ fn lower_program_unchecked_with_plans(
             let (bytes, _) = align_sema::ty_abi_layout(ty, &program.structs, &program.tuples, &program.enums, &program.tagged_types);
             bytes <= shared_exits::SMALL_RESULT
         });
+        short_circuit::thread(function);
     }
-    annotate_par_map_work(&mut fns);
+    par_work::annotate(&mut fns);
     // User-declared `extern "C" link("name")` libraries come first (validated in sema); then the
     // libraries the lowered builtins require. Keep the two BLAKE3 origins distinct.
     let mut link_libs: Vec<_> = program.link_libs.iter().cloned().map(NativeLibrary::System).collect();
@@ -4128,6 +3976,7 @@ fn lower_program_unchecked_with_plans(
     // Public lowering validates the complete HIR envelope before this point. The unchecked helper
     // is also exercised directly by malformed-continuation owners, where an invalid function id
     // must remain fail-closed inside its function rather than erase unrelated lowered bodies.
+    mir.retain_used_imports();
     let _ = canonical_graph::canonicalize_function_types(&mut mir);
     canonicalize_tagged_types(&mut mir);
     mir
@@ -4218,7 +4067,7 @@ fn plan_tuple_is_valid(record: &PlanRecord) -> bool {
             PlanKind::Chunks,
             PlanState::Selected,
             PlanStrategy::MaterializedHeaders,
-            PlanReason::ParallelConsumer | PlanReason::StoredOrBoundary
+            PlanReason::StoredOrBoundary
         ) | (
             PlanKind::BufferDonation,
             PlanState::NotApplicable,
@@ -4359,12 +4208,6 @@ pub fn current_plan_records_are_valid(program: &Program, source_map: &SourceMap)
 /// table. Canonical tagged-type closure and the codegen malformed-MIR validator share this list so
 /// a closure, indirect call, task, or parallel-stage ABI cannot retain an unchecked raw tagged id.
 pub fn function_embedded_types(f: &Function) -> Vec<Ty> {
-    fn push_stage(types: &mut Vec<Ty>, stage: &ParMapStage) {
-        types.extend(stage.capture_tys.iter().copied());
-        types.push(stage.elem_in);
-        types.push(stage.elem_out);
-    }
-
     let mut types = Vec::new();
     for block in &f.blocks {
         for stmt in &block.stmts {
@@ -4431,31 +4274,11 @@ pub fn function_embedded_types(f: &Function) -> Vec<Ty> {
                     | Rvalue::BufferPut { scalar: elem, .. }
                     | Rvalue::ArrayBuilderPush { scalar: elem, .. } => types.push(*elem),
                     Rvalue::ArrayBuilderNew { elem, .. } | Rvalue::ArrayBuilderRead { elem, .. } => types.push(*elem),
-                    Rvalue::ParMapParallel {
-                        src,
-                        stages,
-                        capture_tys,
-                        elem_in,
-                        elem_out,
-                        ..
-                    }
-                    | Rvalue::ParMapReduce {
-                        src,
-                        stages,
-                        capture_tys,
-                        elem_in,
-                        elem_out,
-                        ..
-                    } => {
-                        if let ParallelSource::VirtualChunks { elem, .. } = src.as_ref() {
+                    Rvalue::ParMap { capture_tys, output, .. } => {
+                        types.extend(capture_tys.iter().copied());
+                        if let ParMapOutput::All(elem) | ParMapOutput::Kept(elem) = output {
                             types.push(*elem);
                         }
-                        for stage in stages {
-                            push_stage(&mut types, stage);
-                        }
-                        types.extend(capture_tys.iter().copied());
-                        types.push(*elem_in);
-                        types.push(*elem_out);
                     }
                     _ => {}
                 },
@@ -4793,14 +4616,6 @@ fn remap_function_embedded_types(
             remap_ty(ty, remap);
         }
     };
-    let remap_stage = |stage: &mut ParMapStage| {
-        for ty in &mut stage.capture_tys {
-            remap_ty(ty, remap);
-        }
-        remap_ty(&mut stage.elem_in, remap);
-        remap_ty(&mut stage.elem_out, remap);
-    };
-
     for block in &mut f.blocks {
         for stmt in &mut block.stmts {
             match stmt {
@@ -4870,31 +4685,11 @@ fn remap_function_embedded_types(
                     | Rvalue::BufferPut { scalar, .. }
                     | Rvalue::ArrayBuilderPush { scalar, .. } => remap_ty(scalar, remap),
                     Rvalue::ArrayBuilderNew { elem, .. } | Rvalue::ArrayBuilderRead { elem, .. } => remap_ty(elem, remap),
-                    Rvalue::ParMapParallel {
-                        src,
-                        stages,
-                        capture_tys,
-                        elem_in,
-                        elem_out,
-                        ..
-                    }
-                    | Rvalue::ParMapReduce {
-                        src,
-                        stages,
-                        capture_tys,
-                        elem_in,
-                        elem_out,
-                        ..
-                    } => {
-                        if let ParallelSource::VirtualChunks { elem, .. } = src.as_mut() {
+                    Rvalue::ParMap { capture_tys, output, .. } => {
+                        remap_vec(capture_tys);
+                        if let ParMapOutput::All(elem) | ParMapOutput::Kept(elem) = output {
                             remap_ty(elem, remap);
                         }
-                        for stage in stages {
-                            remap_stage(stage);
-                        }
-                        remap_vec(capture_tys);
-                        remap_ty(elem_in, remap);
-                        remap_ty(elem_out, remap);
                     }
                     _ => {}
                 },
@@ -5175,6 +4970,10 @@ fn remove_unreachable_blocks(f: &mut Function) {
         }
         edge.block = mapped;
         true
+    });
+    f.unrolled.retain_mut(|header| {
+        *header = remap.get(*header as usize).copied().unwrap_or(u32::MAX);
+        *header != u32::MAX
     });
     f.blocks = blocks;
 }
@@ -5459,202 +5258,6 @@ fn simplify_drop_state(
     remove_dead_move_outs(f);
 }
 
-/// Identifies which builder a write targets, so a `write_str`/`write_int`/`write_str` triple can be
-/// confirmed to act on the *same* builder. Each `b.<write>` re-loads the builder from its slot, so
-/// the three writes carry distinct value ids that all resolve to the same `Load(slot)` — hence the
-/// slot identity rather than operand identity.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BuilderKey {
-    Slot(Slot),
-    Arg(u32),
-    Value(ValueId),
-}
-
-/// Resolve a builder operand to a [`BuilderKey`]. `loads` maps a value id to the slot it loads (when
-/// the value was produced by `Load(slot)`), so repeated `Load(slot)` operands compare equal.
-fn builder_key(
-    op: &Operand,
-    loads: &align_hash::HashMap<ValueId, (Slot, usize)>,
-) -> Option<BuilderKey> {
-    match op {
-        Operand::Value(v) => Some(
-            loads
-                .get(v)
-                .map(|&(slot, _)| BuilderKey::Slot(slot))
-                .unwrap_or(BuilderKey::Value(*v)),
-        ),
-        Operand::Arg(i) => Some(BuilderKey::Arg(*i)),
-        Operand::Const(_)
-        | Operand::BorrowedPlace(_)
-        | Operand::BorrowedElementPlace(_)
-        | Operand::BorrowedFixedElementPlace(_)
-        | Operand::BorrowedCleanupArg(_) => None,
-    }
-}
-
-/// A statement is "movable" past the fused appends iff it has no observable side effect — only then
-/// is deferring the first two appends to the third write's position sound. The builder-append code
-/// only ever interleaves `Load`/`StrLit`/`Use` between the three writes, so this narrow whitelist
-/// covers the real generated shape while staying conservative (anything else blocks the fusion).
-fn is_movable_stmt(s: &Stmt) -> bool {
-    matches!(
-        s,
-        Stmt::Let(_, Rvalue::Load(_))
-            | Stmt::Let(_, Rvalue::StrLit(_))
-            | Stmt::Let(_, Rvalue::Use(_))
-    )
-}
-
-/// Merge adjacent string writes. Prefer str/int/str whenever a pair would
-/// consume the first operand of the existing triplet optimization.
-fn fuse_builder_writes(f: &mut Function, receivers: &[(ValueId, ValueId)]) {
-    for block in &mut f.blocks {
-        if block.stmts.iter().filter(|s| matches!(s, Stmt::Let(_, Rvalue::BuilderWriteStr(..)))).nth(1).is_none() {
-            continue;
-        }
-        let loads: align_hash::HashMap<ValueId, (Slot, usize)> = block
-            .stmts
-            .iter()
-            .enumerate()
-            .filter_map(|(index, s)| match s {
-                Stmt::Let(v, Rvalue::Load(slot)) => Some((*v, (*slot, index))),
-                _ => None,
-            })
-            .collect();
-
-        // Indices of the str writes and int writes, with their resolved builder + payload operands.
-        let mut removed: Vec<usize> = Vec::new();
-        let mut fused: Vec<(usize, Rvalue)> = Vec::new();
-        let n = block.stmts.len();
-        let mut i = 0;
-        while i < n {
-            // Anchor on a `write(str)`.
-            let (b1, s1) = match &block.stmts[i] {
-                Stmt::Let(_, Rvalue::BuilderWriteStr(b, s)) => (b.clone(), s.clone()),
-                _ => {
-                    i += 1;
-                    continue;
-                }
-            };
-            // Bail unless the anchor builder resolves to a concrete key — never fuse on an unresolved
-            // (`None`) builder, which would otherwise let two distinct unresolved builders match.
-            let Some(key1) = builder_key(&b1, &loads) else {
-                i += 1;
-                continue;
-            };
-            // Find the next `write_int` on the same builder, allowing only movable statements between.
-            let int_idx = find_next_write(&block.stmts, i + 1, n, &loads, key1, WriteShape::Int);
-            let Some((j, n_op)) = int_idx else {
-                if let Some((j, s2)) = find_next_write(&block.stmts, i + 1, n, &loads, key1, WriteShape::Str)
-                    && find_next_write(&block.stmts, j + 1, n, &loads, key1, WriteShape::Int).is_none()
-                    && let Stmt::Let(_, Rvalue::BuilderWriteStr(b2, _)) = &block.stmts[j]
-                {
-                    fused.push((j, Rvalue::BuilderWritePair(b2.clone(), s1, s2)));
-                    removed.push(i);
-                    i = j + 1;
-                    continue;
-                }
-                i += 1;
-                continue;
-            };
-            // Then a closing `write(str)` on the same builder, again only movable stmts between.
-            let str_idx = find_next_write(&block.stmts, j + 1, n, &loads, key1, WriteShape::Str);
-            let Some((k, s2_op)) = str_idx else {
-                i += 1;
-                continue;
-            };
-            // The builder operand of the third write is live at position `k` (where we emit the fused
-            // call); reuse it so the call's receiver is in scope.
-            let b3 = match &block.stmts[k] {
-                Stmt::Let(_, Rvalue::BuilderWriteStr(b, _)) => b.clone(),
-                _ => unreachable!("str_idx points at a BuilderWriteStr"),
-            };
-            fused.push((k, Rvalue::BuilderWriteStrIntStr(b3, s1, n_op, s2_op)));
-            removed.push(i);
-            removed.push(j);
-            i = k + 1;
-        }
-
-        if removed.is_empty() {
-            continue;
-        }
-        for (k, rv) in fused {
-            if let Stmt::Let(_, slot) = &mut block.stmts[k] {
-                *slot = rv;
-            }
-        }
-        // Remove only fresh single-use local loads belonging to erased
-        // writes in this block. A stray load defeats the escape check.
-        let mut drop = align_hash::HashSet::default();
-        for i in removed {
-            drop.insert(i);
-            if let Stmt::Let(write, Rvalue::BuilderWriteStr(Operand::Value(load), _)
-                | Rvalue::BuilderWriteInt(Operand::Value(load), _)) = &block.stmts[i]
-                && receivers.binary_search(&(*write, *load)).is_ok()
-                && let Some(&(_, index)) = loads.get(load)
-            {
-                drop.insert(index);
-            }
-        }
-        let mut idx = 0;
-        block.stmts.retain(|_| {
-            let keep = !drop.contains(&idx);
-            idx += 1;
-            keep
-        });
-        // Keep the parallel `stmt_lines` in lock-step with the retained `stmts` (same drop set), so
-        // codegen's index pairing stays valid after fusion. The kept fused call lands at index `k`
-        // (a survivor), so its line is preserved.
-        if block.stmt_lines.len() == idx {
-            let mut idx = 0;
-            block.stmt_lines.retain(|_| {
-                let keep = !drop.contains(&idx);
-                idx += 1;
-                keep
-            });
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum WriteShape {
-    Str,
-    Int,
-}
-
-/// Scan forward from `start` for the next builder write of `shape` on builder `key`, requiring every
-/// statement in between to be [movable](is_movable_stmt) (else the appends can't be safely reordered
-/// to one call). Returns the write's index and its payload operand (the str or the int).
-fn find_next_write(
-    stmts: &[Stmt],
-    start: usize,
-    end: usize,
-    loads: &align_hash::HashMap<ValueId, (Slot, usize)>,
-    key: BuilderKey,
-    shape: WriteShape,
-) -> Option<(usize, Operand)> {
-    for (offset, s) in stmts[start..end].iter().enumerate() {
-        let idx = start + offset;
-        match (shape, s) {
-            (WriteShape::Int, Stmt::Let(_, Rvalue::BuilderWriteInt(b, n)))
-                if builder_key(b, loads) == Some(key) =>
-            {
-                return Some((idx, n.clone()));
-            }
-            (WriteShape::Str, Stmt::Let(_, Rvalue::BuilderWriteStr(b, s2)))
-                if builder_key(b, loads) == Some(key) =>
-            {
-                return Some((idx, s2.clone()));
-            }
-            _ if is_movable_stmt(s) => continue,
-            // Any non-movable statement (another write, a call, a store, …) ends the search: the
-            // pattern must be contiguous over movable statements only.
-            _ => return None,
-        }
-    }
-    None
-}
-
 struct BBuild {
     stmts: Vec<Stmt>,
     /// Parallel source (line, col) per statement (see [`Block::stmt_lines`]).
@@ -5673,6 +5276,7 @@ struct Builder {
     value_drop_flags: Vec<Option<Operand>>,
     blocks: Vec<BBuild>,
     exceptional_edges: Vec<ExceptionalEdge>,
+    unrolled: Vec<BlockId>,
     cur: BlockId,
     /// The enclosing function's return type (so `?` can build the propagated Result).
     ret: Ty,
@@ -5723,6 +5327,9 @@ struct Builder {
 /// `Builder::dbg`. `lower_expr` is deeply recursive, so growing `Builder` itself by even a few words
 /// multiplies across the accepted expression-depth limit and can overflow the test thread stack.
 struct BuilderCtx {
+    /// The function being lowered, and the kernels of its `par_map`s so far.
+    name: String,
+    kernels: Vec<Function>,
     put_cursor: Option<counted_buffer::Cursor>,
     regex_owners: align_hash::HashSet<Slot>,
     /// Values this function has proved non-negative at their definition: every `Rvalue::SliceLen`
@@ -5741,8 +5348,6 @@ struct BuilderCtx {
     synthetic_drop_slots: Vec<Slot>,
     /// Hidden owners keeping each SSA borrowed view alive.
     value_borrow_owners: Vec<Vec<Slot>>,
-    /// (write, local load) pairs in ascending write ID order, private to MIR construction.
-    write_receivers: Vec<(ValueId, ValueId)>,
     /// Borrow-owner unions accumulated for value-carrying control-flow result slots.
     slot_borrow_owners: align_hash::HashMap<Slot, Vec<Slot>>,
     /// Evaluated source transfers selected by a deferred control result. These are private
@@ -5761,8 +5366,15 @@ struct BuilderCtx {
     slice_sums: Rc<align_hash::HashMap<String, Ty>>,
     /// Checked, capture-free scalar identity closures in this unit.
     identity_keys: Rc<align_hash::HashSet<String>>,
+    /// Comparators which are `<` or `>` of the two elements, and whether the highest stands first (plan 482).
+    direct_orders: Rc<align_hash::HashMap<String, bool>>,
     /// Checked bodies of total integer and Boolean callables (plans 302, 315).
     total_integer_callables: Rc<align_hash::HashMap<String, TotalIntegerCallable>>,
+    /// Callables whose calls may be left out (plan 473).
+    unobserved_callables: Rc<align_hash::HashMap<String, early_exit::Callable>>,
+    /// Functions in a form which computes what it could skip (plan 475), and whether this is one.
+    computed_forms: Rc<computed::Forms>,
+    computes: bool,
     /// Named, single-use heap buffers whose only consumer is a direct sort.
     sort_sources: align_hash::HashSet<Slot>,
     /// Producer-owned physical return facts for every named callable visible to this unit.
@@ -5862,7 +5474,6 @@ enum ChunksConsumer {
     Pipeline,
     WrappingSum,
     Parallel,
-    ParallelVirtual,
     StoredOrBoundary,
 }
 
@@ -5906,11 +5517,7 @@ fn chunks_plan(consumer: ChunksConsumer) -> ChunksPlan {
             PlanStrategy::VirtualRangeViews,
             PlanReason::PipelineConsumer,
         )),
-        ChunksConsumer::Parallel => ChunksPlan::MaterializedHeaders(decision(
-            PlanStrategy::MaterializedHeaders,
-            PlanReason::ParallelConsumer,
-        )),
-        ChunksConsumer::ParallelVirtual => ChunksPlan::VirtualRangeViews(decision(
+        ChunksConsumer::Parallel => ChunksPlan::VirtualRangeViews(decision(
             PlanStrategy::VirtualRangeViews,
             PlanReason::ParallelConsumer,
         )),
@@ -6407,6 +6014,7 @@ fn lower_lifted_region_summary(
 #[allow(clippy::too_many_arguments)]
 fn lower_fn(
     f: &hir::Fn,
+    name: &ProgramCall,
     tuples: &[hir::TupleDef],
     structs: &[hir::StructDef],
     enums: &[hir::EnumDef],
@@ -6415,13 +6023,17 @@ fn lower_fn(
     loop_parameters: &align_hash::HashMap<&str, usize>,
     slice_sums: &Rc<align_hash::HashMap<String, Ty>>,
     identity_keys: &Rc<align_hash::HashSet<String>>,
+    direct_orders: &Rc<align_hash::HashMap<String, bool>>,
     total_integer_callables: &Rc<align_hash::HashMap<String, TotalIntegerCallable>>,
+    unobserved_callables: &Rc<align_hash::HashMap<String, early_exit::Callable>>,
+    computed_forms: &Rc<computed::Forms>,
+    computes: bool,
     named_return_cleanup: &Rc<align_hash::HashMap<String, hir::ReturnCleanupAbi>>,
     named_param_modes: &Rc<align_hash::HashMap<String, Vec<align_ast::ParamMode>>>,
     sqlite_callback_targets: &Rc<align_hash::HashMap<String, SqliteCallbackDescriptor>>,
     lines: Option<&Rc<SourceLines>>,
     plan_resolver: Option<&Rc<PlanSourceResolver>>,
-) -> (Function, Vec<PendingPlanRecord>, bool) {
+) -> (Function, Vec<Function>, Vec<PendingPlanRecord>, bool) {
     let mut slots: Vec<Ty> = f.locals.iter().map(|l| l.ty).collect();
     let mut slot_align: Vec<Option<u32>> = f.locals.iter().map(|l| l.align).collect();
     let mut drop_flags = vec![None; slots.len()];
@@ -6453,6 +6065,7 @@ fn lower_fn(
         value_drop_flags: Vec::new(),
         blocks: Vec::new(),
         exceptional_edges: Vec::new(),
+        unrolled: Vec::new(),
         cur: 0,
         ret: f.ret,
         arenas: Vec::new(),
@@ -6469,6 +6082,8 @@ fn lower_fn(
         alias_scope: 0,
         loops: Vec::new(),
         ctx: Box::new(BuilderCtx {
+            name: name.to_string(),
+            kernels: Vec::new(),
             put_cursor: None,
             regex_owners: regex_loop::owners(f),
             non_negative_lengths: align_hash::HashSet::default(),
@@ -6476,7 +6091,6 @@ fn lower_fn(
             value_temp_drop_flags: Vec::new(),
             synthetic_drop_slots: Vec::new(),
             value_borrow_owners: Vec::new(),
-            write_receivers: Vec::new(),
             slot_borrow_owners: align_hash::HashMap::default(),
             slot_pending_moves: Default::default(),
             value_pending_moves: Default::default(),
@@ -6494,7 +6108,11 @@ fn lower_fn(
             fn_types: Rc::clone(fn_types),
             slice_sums: Rc::clone(slice_sums),
             identity_keys: Rc::clone(identity_keys),
+            direct_orders: Rc::clone(direct_orders),
             total_integer_callables: Rc::clone(total_integer_callables),
+            unobserved_callables: Rc::clone(unobserved_callables),
+            computed_forms: Rc::clone(computed_forms),
+            computes,
             sort_sources: sort_reuse::single_use_sources(f),
             named_return_cleanup: Rc::clone(named_return_cleanup),
             named_param_modes: Rc::clone(named_param_modes),
@@ -6561,41 +6179,6 @@ fn lower_fn(
         b.terminate_return(tail, cleanup, f.ret);
     }
 
-    // Synthetic owners are discovered while recursively lowering expressions, but every cleanup
-    // edge — including one in a sibling branch that never evaluated the producer — may inspect
-    // their flags. Prepend zero-storage + clear-flag initialisation to entry once the complete set
-    // is known. Located builds keep the statement/source arrays parallel with synthetic `(0, 0)`
-    // locations; ordinary builds leave `stmt_lines` empty as usual.
-    if !b.ctx.synthetic_drop_slots.is_empty() {
-        let mut init = Vec::with_capacity(b.ctx.synthetic_drop_slots.len() * 2);
-        for &owner in &b.ctx.synthetic_drop_slots {
-            let flag = b.drop_flags[owner as usize].expect("synthetic owner has a drop flag");
-            init.push(Stmt::DropFlagInit(owner));
-            init.push(Stmt::Store(flag, Operand::Const(Const::Bool(false))));
-        }
-        let entry_block = &mut b.blocks[entry as usize];
-        let init_len = init.len();
-        init.append(&mut entry_block.stmts);
-        entry_block.stmts = init;
-        if !entry_block.stmt_lines.is_empty() {
-            let mut lines = vec![(0, 0); init_len];
-            lines.append(&mut entry_block.stmt_lines);
-            entry_block.stmt_lines = lines;
-        }
-    }
-
-    let blocks = b
-        .blocks
-        .into_iter()
-        .enumerate()
-        .map(|(id, bb)| Block {
-            id: id as BlockId,
-            stmts: bb.stmts,
-            stmt_lines: bb.stmt_lines,
-            term: bb.term.unwrap_or(Term::Unreachable),
-        })
-        .collect();
-
     let (return_borrow, return_region) = match f.origin {
         hir::FnOrigin::Lifted { capture_count } => {
             let explicit = usize::try_from(capture_count)
@@ -6615,28 +6198,146 @@ fn lower_fn(
         || (Vec::new(), false),
         |plans| (plans.records, plans.malformed),
     );
-    let mut function = Function {
-        name: ProgramCall::from_validated(&f.name),
-        params,
-        param_modes: f.param_modes.clone(),
+    let kernels = std::mem::take(&mut b.ctx.kernels);
+    let function = Function {
         borrow_mut_cleanup_slots,
-        ret: f.ret,
         return_borrow,
         return_region,
         return_cleanup: f.return_cleanup,
-        slots: b.slots,
-        slot_align: b.slot_align,
-        value_tys: b.value_tys,
-        blocks,
-        entry,
-        exceptional_edges: b.exceptional_edges,
-        cold: false,
-        // Set by `lower_program_impl` after this returns (needs the whole-program vs per-unit mode).
-        exportable: false,
-        available_externally: false,
+        ..b.into_function(name.clone(), params, f.param_modes.clone())
     };
-    fuse_builder_writes(&mut function, &b.ctx.write_receivers);
-    (function, plans, plan_malformed)
+    (function, kernels, plans, plan_malformed)
+}
+
+impl Builder {
+    /// A function beside this one, which knows what this one knows about the unit. Its parameters stand in its first slots.
+    fn beside(&self, params: &[Ty], ret: Ty) -> Builder {
+        let ctx = &self.ctx;
+        let mut b = Builder {
+            slots: params.to_vec(),
+            slot_align: vec![None; params.len()],
+            value_tys: Vec::new(),
+            value_drop_flags: Vec::new(),
+            blocks: Vec::new(),
+            exceptional_edges: Vec::new(),
+            unrolled: Vec::new(),
+            cur: 0,
+            ret,
+            arenas: Vec::new(),
+            task_groups: Vec::new(),
+            drop_locals: Vec::new(),
+            drop_flags: vec![None; params.len()],
+            drop_individual_locals: Vec::new(),
+            drop_individual_exprs: align_hash::HashMap::default(),
+            borrowed_bindings: align_hash::HashMap::default(),
+            tuples: self.tuples.clone(),
+            structs: self.structs.clone(),
+            enums: self.enums.clone(),
+            tagged_types: self.tagged_types.clone(),
+            alias_scope: 0,
+            loops: Vec::new(),
+            ctx: Box::new(BuilderCtx {
+                name: String::new(),
+                kernels: Vec::new(),
+                put_cursor: None,
+                regex_owners: align_hash::HashSet::default(),
+                non_negative_lengths: align_hash::HashSet::default(),
+                reachable_blocks: Vec::new(),
+                value_temp_drop_flags: Vec::new(),
+                synthetic_drop_slots: Vec::new(),
+                value_borrow_owners: Vec::new(),
+                slot_borrow_owners: align_hash::HashMap::default(),
+                slot_pending_moves: Default::default(),
+                value_pending_moves: Default::default(),
+                dbg: ctx.dbg.as_ref().map(|dbg| Box::new(LineCtx { lines: Rc::clone(&dbg.lines), cur_span: dbg.cur_span })),
+                plans: None,
+                fn_types: Rc::clone(&ctx.fn_types),
+                slice_sums: Rc::clone(&ctx.slice_sums),
+                identity_keys: Rc::clone(&ctx.identity_keys),
+                direct_orders: Rc::clone(&ctx.direct_orders),
+                total_integer_callables: Rc::clone(&ctx.total_integer_callables),
+                unobserved_callables: Rc::clone(&ctx.unobserved_callables),
+                computed_forms: Rc::clone(&ctx.computed_forms),
+                computes: false,
+                sort_sources: align_hash::HashSet::default(),
+                named_return_cleanup: Rc::clone(&ctx.named_return_cleanup),
+                named_param_modes: Rc::clone(&ctx.named_param_modes),
+                sqlite_callback_targets: Rc::clone(&ctx.sqlite_callback_targets),
+                return_cleanup: hir::ReturnCleanupAbi::None,
+                eager_expr_results: align_hash::HashMap::default(),
+                eager_expr_active: false,
+                element_field_places: align_hash::HashMap::default(),
+                next_borrow_reservation: 0,
+            }),
+        };
+        let entry = b.new_block();
+        b.cur = entry;
+        b.ctx.reachable_blocks[entry as usize] = true;
+        for slot in 0..params.len() as Slot {
+            b.push(Stmt::Store(slot, Operand::Arg(slot)));
+        }
+        b
+    }
+
+    /// What has been lowered. Its first block is the entry.
+    fn into_function(mut self, name: ProgramCall, params: Vec<Slot>, param_modes: Vec<align_ast::ParamMode>) -> Function {
+        let entry: BlockId = 0;
+        // Synthetic owners are discovered while recursively lowering expressions, but every cleanup
+        // edge — including one in a sibling branch that never evaluated the producer — may inspect
+        // their flags. Prepend zero-storage + clear-flag initialisation to entry once the complete set
+        // is known. Located builds keep the statement/source arrays parallel with synthetic `(0, 0)`
+        // locations; ordinary builds leave `stmt_lines` empty as usual.
+        if !self.ctx.synthetic_drop_slots.is_empty() {
+            let mut init = Vec::with_capacity(self.ctx.synthetic_drop_slots.len() * 2);
+            for &owner in &self.ctx.synthetic_drop_slots {
+                let flag = self.drop_flags[owner as usize].expect("synthetic owner has a drop flag");
+                init.push(Stmt::DropFlagInit(owner));
+                init.push(Stmt::Store(flag, Operand::Const(Const::Bool(false))));
+            }
+            let entry_block = &mut self.blocks[entry as usize];
+            let init_len = init.len();
+            init.append(&mut entry_block.stmts);
+            entry_block.stmts = init;
+            if !entry_block.stmt_lines.is_empty() {
+                let mut lines = vec![(0, 0); init_len];
+                lines.append(&mut entry_block.stmt_lines);
+                entry_block.stmt_lines = lines;
+            }
+        }
+
+        let blocks = self
+            .blocks
+            .into_iter()
+            .enumerate()
+            .map(|(id, bb)| Block {
+                id: id as BlockId,
+                stmts: bb.stmts,
+                stmt_lines: bb.stmt_lines,
+                term: bb.term.unwrap_or(Term::Unreachable),
+            })
+            .collect();
+        Function {
+            name,
+            borrow_mut_cleanup_slots: vec![None; params.len()],
+            params,
+            param_modes,
+            ret: self.ret,
+            return_borrow: hir::ReturnBorrowSummary::None,
+            return_region: hir::ReturnRegionSummary::None,
+            return_cleanup: hir::ReturnCleanupAbi::None,
+            slots: self.slots,
+            slot_align: self.slot_align,
+            value_tys: self.value_tys,
+            blocks,
+            entry,
+            exceptional_edges: self.exceptional_edges,
+            unrolled: self.unrolled,
+            cold: false,
+            // Set by `lower_program_impl` after this returns (needs the whole-program vs per-unit mode).
+            exportable: false,
+            available_externally: false,
+        }
+    }
 }
 
 /// The type of the leaf field reached by a logical field `path` (length ≥ 1) through a chain of
@@ -7125,92 +6826,6 @@ fn lower_chunks_pipeline_source(
         )
     } else {
         lower_borrowed_owned(b, source)
-    }
-}
-
-/// Lower the physical source of a selected range-kernel operation. The one admitted virtual form
-/// consumes a direct chunks expression without constructing its owned header array; every other
-/// form retains the existing materialized source and cleanup decision.
-fn lower_parallel_source(
-    b: &mut Builder,
-    source: &hir::Expr,
-    elem_in: Ty,
-    allow_virtual_chunks: bool,
-) -> Option<(Box<ParallelSource>, bool)> {
-    if let hir::ExprKind::ArrayChunks {
-        source: base,
-        n,
-        elem,
-    } = &source.kind
-    {
-        let consumer = if allow_virtual_chunks {
-            ChunksConsumer::ParallelVirtual
-        } else {
-            ChunksConsumer::Parallel
-        };
-        match chunks_plan(consumer) {
-            ChunksPlan::VirtualRangeViews(decision) => {
-                let base = lower_chunks_source(b, base, *elem);
-                if !lowering_continues(b) {
-                    return None;
-                }
-                let width = lower_expr(b, n);
-                if !lowering_continues(b) {
-                    return None;
-                }
-                b.record_plan(source, decision);
-                return Some((
-                    Box::new(ParallelSource::VirtualChunks {
-                        base,
-                        width,
-                        elem: *elem,
-                    }),
-                    true,
-                ));
-            }
-            plan @ ChunksPlan::MaterializedHeaders(_) => {
-                let release_after =
-                    pipeline_source_needs_drop(b, source, b.arenas.is_empty());
-                let materialized = lower_borrowed_owned_with_chunks_plan(
-                    b,
-                    source,
-                    Some((base, n, *elem, plan)),
-                );
-                return lowering_continues(b).then_some((
-                    Box::new(ParallelSource::Materialized(materialized)),
-                    release_after,
-                ));
-            }
-            ChunksPlan::VirtualCount(_) | ChunksPlan::VirtualIndex(_) => return None,
-        }
-    }
-
-    let release_after = pipeline_source_needs_drop(b, source, b.arenas.is_empty());
-    let source = match source.ty {
-        Ty::Slice(_)
-        | Ty::DynArray(_)
-        | Ty::DynSliceArray(_)
-        | Ty::DynStructArray(_, align_sema::Layout::Aos) => {
-            lower_chunks_pipeline_source(b, source, ChunksConsumer::Parallel)
-        }
-        _ => {
-            let (slot, path, n) = array_source_slot(b, source);
-            if !lowering_continues(b) {
-                return None;
-            }
-            let value = b.fresh_value(Ty::Slice(scalar_of(elem_in)));
-            b.push(Stmt::Let(value, fixed_slice_rvalue(slot, path, n)));
-            Operand::Value(value)
-        }
-    };
-    lowering_continues(b)
-        .then_some((Box::new(ParallelSource::Materialized(source)), release_after))
-}
-
-fn parallel_source_borrowed_operand(source: &ParallelSource) -> &Operand {
-    match source {
-        ParallelSource::Materialized(source) => source,
-        ParallelSource::VirtualChunks { base, .. } => base,
     }
 }
 
@@ -8129,7 +7744,7 @@ fn finish_const_array(
         .iter()
         .map(|element| match &element.kind {
             hir::ExprKind::Int(value) => ConstElem::Int(*value),
-            hir::ExprKind::Float(value) => ConstElem::Float(*value),
+            hir::ExprKind::Float(value) => ConstElem::Float(FloatValue(*value)),
             hir::ExprKind::Bool(value) => ConstElem::Bool(*value),
             hir::ExprKind::Char(value) => ConstElem::Char(*value),
             hir::ExprKind::Str(value) => ConstElem::Str(value.clone()),
@@ -8332,7 +7947,15 @@ fn owned_json_piece(
     );
     // Eager memoization keys only persistent HIR nodes. A synthesized Expr here would reuse
     // its stack address across sibling encodes and select the first source a second time.
-    let value = if source.path.is_empty() {
+    let value = if matches!(source_ty, Ty::Struct(_)) && !b.borrowed_bindings.contains_key(&source.root) {
+        // The encoder reads a record where it is: nothing is copied for it.
+        Operand::BorrowedPlace(Box::new(BorrowedPlace {
+            slot: source.root,
+            path: source.path.iter().copied().map(hir::BorrowedPathSegment::StructField).collect(),
+            ty: source_ty,
+            cleanup: None,
+        }))
+    } else if source.path.is_empty() {
         lower_local(b, source.root, source_ty)
     } else {
         lower_record_field(b, source.root, &source.path, source_ty)
@@ -9275,7 +8898,7 @@ fn lower_expr_recursive(b: &mut Builder, e: &hir::Expr) -> Operand {
         match &e.kind {
             hir::ExprKind::Unit => Operand::Const(Const::Unit),
             hir::ExprKind::Int(v) => Operand::Const(Const::Int(*v, e.ty)),
-            hir::ExprKind::Float(v) => Operand::Const(Const::Float(*v, e.ty)),
+            hir::ExprKind::Float(v) => Operand::Const(Const::Float(FloatValue(*v), e.ty)),
             hir::ExprKind::Char(v) => Operand::Const(Const::Char(*v)),
             hir::ExprKind::Str(s) => {
                 let v = b.fresh_value(e.ty);
@@ -11257,7 +10880,6 @@ fn lower_expr_recursive(b: &mut Builder, e: &hir::Expr) -> Operand {
                 new_text_builder(b, cap)
             }
             hir::ExprKind::BuilderWrite { builder, arg, kind } => {
-                let first = b.value_tys.len();
                 lower_required_binding!(
                     b,
                     bop = lower_borrowed_owned(b, builder),
@@ -11265,16 +10887,6 @@ fn lower_expr_recursive(b: &mut Builder, e: &hir::Expr) -> Operand {
                 );
                 lower_required_binding!(b, aop = lower_expr(b, arg), Operand::Const(Const::Unit));
                 let v = b.fresh_value(Ty::Unit);
-                // A direct local read creates a new value solely for this
-                // receiver. The write returns unit and never exports it.
-                if matches!(kind, hir::BuilderWriteKind::Str | hir::BuilderWriteKind::Int)
-                    && matches!(builder.kind, hir::ExprKind::Local(_))
-                    && let Operand::Value(load) = &bop
-                    && usize::try_from(*load) == Ok(first)
-                    && b.borrow_owners(&bop).is_empty()
-                {
-                    b.ctx.write_receivers.push((v, *load));
-                }
                 let rv = match kind {
                     hir::BuilderWriteKind::Str => Rvalue::BuilderWriteStr(bop.clone(), aop.clone()),
                     hir::BuilderWriteKind::Int => Rvalue::BuilderWriteInt(bop.clone(), aop.clone()),
@@ -11368,24 +10980,18 @@ fn lower_expr_recursive(b: &mut Builder, e: &hir::Expr) -> Operand {
                 if stages.is_empty() && let Some(sum) = weighted_scan::lower(b, source, e.ty) {
                     break 'lower_expr sum;
                 }
-                // An explicitly parallel, directly-consumed integer map can fold its result in the
-                // range kernel. This removes the full transformed array and the serial reread while
-                // preserving the existing `par_map` Pure boundary and wrapping integer semantics.
-                // A staged filter otherwise completes a count pass before any terminal call.
-                // Interleave only proven total bodies, with no other consumer of the array.
+                // The kernel of a `par_map` whose results are only added up adds them itself.
                 if stages.is_empty()
                     && let hir::ExprKind::ArrayParMap {
                         source: map_source,
                         stages: map_stages,
-                        func,
                         elem: Ty::Int(_),
                         ..
                     } = &source.kind
-                    && let Some(elem_in) = direct_par_map_elem_in(map_source.ty)
-                    && (map_stages.is_empty()
-                        || staged_integer_sum(b, map_source.ty, elem_in, map_stages, func))
+                    && let form = par_map_form_decision(b, map_source.ty, map_stages)
+                    && form.strategy == PlanStrategy::RangeMaterialize
                 {
-                    return lower_range_par_map(b, source, elem_in, PlanDecision {
+                    return par_kernel::lower(b, source, PlanDecision {
                         kind: PlanKind::ParMap,
                         state: PlanState::RuntimeSelected,
                         strategy: PlanStrategy::RangeReduce,
@@ -11717,14 +11323,11 @@ fn lower_expr_recursive(b: &mut Builder, e: &hir::Expr) -> Operand {
                 captures,
                 elem,
             } => {
-                // With a direct scalar/AoS source, a chunk source, or a length-preserving scalar/AoS
-                // map/filter/projection chain, including a recognised invariant string filter, run in
-                // parallel via one range kernel. Copy captures are lowered once into the call-scoped
-                // context record; callable, field, and string filters use stable two-pass compaction.
-                // SoA and unsupported aggregate layouts retain the sequential collect loop.
-                let (form, elem_in) = par_map_form_decision(b, source.ty, stages);
+                // One kernel does the stages and the terminal for a part of the elements. What it
+                // cannot read in parts, such as SoA, retains the sequential collect loop.
+                let form = par_map_form_decision(b, source.ty, stages);
                 if form.strategy == PlanStrategy::RangeMaterialize {
-                    return lower_range_par_map(b, e, elem_in, form);
+                    return par_kernel::lower(b, e, form);
                 }
                 // Keep original HIR identities: the eager-expression cache outlives this
                 // terminal while sibling branches lower. Temporary cloned captures could reuse
@@ -11734,11 +11337,11 @@ fn lower_expr_recursive(b: &mut Builder, e: &hir::Expr) -> Operand {
                     source,
                     stages,
                     *elem,
-                    CollectKind::Map { func, captures },
+                    CollectKind::Map { func, captures, out: None },
                     CollectPlanInputs {
                         terminal: e,
                         terminal_captures: &[],
-                        chunks_consumer: ChunksConsumer::Parallel,
+                        chunks_consumer: ChunksConsumer::Pipeline,
                     },
                 )
                 .0;
@@ -13080,7 +12683,7 @@ fn lower_direct_call(b: &mut Builder, e: &hir::Expr) -> Operand {
         }
     }
     let result = match direct_call_target(func, args) {
-        DirectCall::Program(target) => emit_named_call(b, target, ops.clone(), e.ty),
+        DirectCall::Program(_) => emit_named_call(b, computed::callable(b, func, b.ctx.computes), ops.clone(), e.ty),
         target @ DirectCall::Runtime(_) => {
             let v = b.fresh_value(e.ty);
             b.push(Stmt::Let(v, Rvalue::Call(target, ops.clone())));
@@ -14925,7 +14528,7 @@ fn ty_byte_size(ty: Ty) -> Option<i128> {
 /// a well-typed program; it stands in for every integer width.
 fn zero_of(ty: Ty) -> Operand {
     match ty {
-        Ty::Float(_) => Operand::Const(Const::Float(0.0, ty)),
+        Ty::Float(_) => Operand::Const(Const::Float(FloatValue(0.0), ty)),
         _ => Operand::Const(Const::Int(0, ty)),
     }
 }
@@ -14963,7 +14566,7 @@ fn extreme_of(ty: Ty, is_max: bool) -> Operand {
             } else {
                 f64::INFINITY
             };
-            Operand::Const(Const::Float(v, ty))
+            Operand::Const(Const::Float(FloatValue(v), ty))
         }
         Ty::Int(IntTy { bits, signed }) => {
             // `min` seeds with the type max; `max` seeds with the type min.
@@ -15210,7 +14813,7 @@ fn store_const_array_pooled(b: &mut Builder, slot: Slot, elems: &[hir::Expr], el
     fn fold(el: &hir::Expr) -> ConstElem {
         match &el.kind {
             hir::ExprKind::Int(v) => ConstElem::Int(*v),
-            hir::ExprKind::Float(v) => ConstElem::Float(*v),
+            hir::ExprKind::Float(v) => ConstElem::Float(FloatValue(*v)),
             hir::ExprKind::Bool(bl) => ConstElem::Bool(*bl),
             hir::ExprKind::Char(c) => ConstElem::Char(*c),
             // A negated numeric literal (`-5`, `-1.5`) — sema restricts the operand to Int/Float.
@@ -15219,7 +14822,7 @@ fn store_const_array_pooled(b: &mut Builder, slot: Slot, elems: &[hir::Expr], el
                 expr,
             } => match &expr.kind {
                 hir::ExprKind::Int(v) => ConstElem::Int(v.wrapping_neg()),
-                hir::ExprKind::Float(v) => ConstElem::Float(-*v),
+                hir::ExprKind::Float(v) => ConstElem::Float(FloatValue(-*v)),
                 _ => unreachable!("pooled negated element is a numeric literal (sema-checked)"),
             },
             _ => unreachable!("pooled array element is a folded constant scalar (sema-checked)"),
@@ -15367,7 +14970,7 @@ enum ReduceInit<'a> {
     Expr(&'a hir::Expr),
 }
 
-fn prepare_reducer(b: &mut Builder, spec: ReducerSpec<'_>) -> Option<Reducer> {
+fn prepare_reducer(b: &mut Builder, spec: ReducerSpec<'_>, straight: bool) -> Option<Reducer> {
     let lower_captures = |b: &mut Builder, expressions: &[hir::Expr]| {
         let mut captures = Vec::with_capacity(expressions.len());
         for expression in expressions {
@@ -15382,7 +14985,7 @@ fn prepare_reducer(b: &mut Builder, spec: ReducerSpec<'_>) -> Option<Reducer> {
         ReducerSpec::Sum(mode) => Reducer::Sum(mode),
         ReducerSpec::Count => Reducer::Count,
         ReducerSpec::Fold { func, captures } => Reducer::Fold {
-            func: ProgramCall::from_validated(func),
+            func: computed::callable(b, func, straight),
             captures: lower_captures(b, captures)?,
         },
         ReducerSpec::AnyAll {
@@ -15390,7 +14993,7 @@ fn prepare_reducer(b: &mut Builder, spec: ReducerSpec<'_>) -> Option<Reducer> {
             captures,
             all,
         } => Reducer::AnyAll {
-            func: ProgramCall::from_validated(func),
+            func: computed::callable(b, func, straight),
             captures: lower_captures(b, captures)?,
             all,
         },
@@ -15452,10 +15055,6 @@ fn stage_call_args(arg: Operand, captures: &[Operand]) -> Vec<Operand> {
     args
 }
 
-struct PreparedStage {
-    captures: Vec<Operand>,
-    needle: Option<NeedleLower>,
-}
 
 fn lowering_continues(b: &mut Builder) -> bool {
     if b.is_terminated() {
@@ -15611,12 +15210,17 @@ fn setup_source(
             // freed here. Materializing terminals instead arena-allocate inside an arena, so the loop
             // frees those only outside one.
             let temp_free = needs_drop.then(|| sv.clone());
+            // Records are read when a stage needs them, and then only what it needs.
+            let struct_view = match source.ty {
+                Ty::Slice(Scalar::Struct(id)) => Some((id, Layout::Aos)),
+                _ => None,
+            };
             Some(SrcSetup {
                 slot: 0,
                 slice_val: Some(sv),
                 bound: Operand::Value(len),
                 scalar_slot: false,
-                struct_view: None,
+                struct_view,
                 temp_free,
                 zip: None,
                 virtual_chunks: None,
@@ -15824,6 +15428,14 @@ fn lower_field_access(
     v
 }
 
+/// The record of a source whose elements are loaded when a stage or the terminal needs them.
+fn late_record(source: Ty) -> u32 {
+    let (Ty::StructArray(id, _) | Ty::DynStructArray(id, _) | Ty::Slice(Scalar::Struct(id)) | Ty::Soa(id)) = source else {
+        unreachable!("only the elements of an array of records are loaded late")
+    };
+    id
+}
+
 /// Load a **whole** struct element `src[index]` for a consumer that needs it by value (the
 /// whole-element companion of [`lower_field_access`]). A fixed stack `array<Struct>`
 /// (`struct_view == None`) loads the aggregate straight from its slot ([`Rvalue::Index`]); an owned
@@ -15868,168 +15480,37 @@ fn lower_struct_elem(
     v
 }
 
-/// How a recognised `WhereStrContains` stage lowers its per-element predicate. Chosen once in the
-/// preheader by [`prepare_pipeline_stages`] from the `ALIGN_NEEDLE_HOIST` toggle (doc-13 §6.6). Both
-/// variants lower the needle **once** before the loop, so the two pipelines are byte-for-byte
-/// identical except for searcher reuse — the honest before/after the adoption probe compiles.
-enum NeedleLower {
-    /// Default (toggle on): a hoisted `str_finder` plan owner slot; the body reuses it via
-    /// `finder_find(plan, s) >= 0`.
-    Plan(Slot),
-    /// Toggle off (`ALIGN_NEEDLE_HOIST=off`): the invariant needle operand, lowered once; the body
-    /// reconstructs the searcher per element via `str_contains(s, needle)` — the unhoisted baseline.
-    PerCall(Operand),
-}
-
-/// doc-13 §6.6 / §11 P3 — repeated-needle plan hoisting. For each `WhereStrContains` stage, lower the
-/// loop-invariant needle **once** in the loop preheader and decide how the body evaluates the
-/// predicate (`None` for any other stage). Default: build a `str_finder` plan (the invariant needle's
-/// `memchr` searcher is constructed once and reused per element) into a synthetic path-local owner —
-/// its init is prepended to entry, the drop flag is set live here, and the drop-flag machinery frees
-/// it exactly once on every exit path (fall-through, `break`, `?`, early return). With
-/// `ALIGN_NEEDLE_HOIST=off` (the measurement/regression toggle, mirroring `ALIGN_SORT_ADAPTIVE`;
-/// read HERE at MIR-lowering time so the per-unit `impl_hash` fingerprints the two shapes distinctly,
-/// and `CacheContext::from_env` force-disables the object cache when it is set) the plan is NOT built
-/// and the body reconstructs the searcher per element — same fused loop, differing only in reuse.
-/// Must be called after `setup_source` and before the loop header is emitted.
-fn prepare_pipeline_stages(b: &mut Builder, stages: &[hir::Stage]) -> Option<Vec<PreparedStage>> {
-    // Read the toggle at MIR lowering (never in codegen): the object cache key fingerprints the
-    // structural MIR program, so reading it here makes the two shapes cache-distinct, and
-    // `CacheContext::from_env` additionally forces the cache off whenever this var is set.
-    let hoist = std::env::var("ALIGN_NEEDLE_HOIST").ok().as_deref() != Some("off");
-    let mut prepared = Vec::with_capacity(stages.len());
+/// What each stage captures, evaluated once before the loop.
+fn stage_captures(b: &mut Builder, stages: &[hir::Stage]) -> Option<Vec<Vec<Operand>>> {
+    let mut all = Vec::with_capacity(stages.len());
     for stage in stages {
-        let mut captures = Vec::new();
-        let needle = match &stage.kind {
-            hir::StageKind::Map {
-                captures: expressions,
-                ..
-            }
-            | hir::StageKind::Where {
-                captures: expressions,
-                ..
-            } => {
-                for expression in expressions {
-                    captures.push(lower_expr(b, expression));
-                    if !lowering_continues(b) {
-                        return None;
-                    }
-                }
-                None
-            }
-            hir::StageKind::WhereStrContains { needle } => {
-                let needle_val = lower_expr(b, needle);
+        let mut values = Vec::new();
+        if let hir::StageKind::Map { captures, .. } | hir::StageKind::Where { captures, .. } = &stage.kind {
+            for capture in captures {
+                values.push(lower_expr(b, capture));
                 if !lowering_continues(b) {
                     return None;
                 }
-                if hoist {
-                    let owner = b.new_synthetic_owner(Ty::StrFinder);
-                    let plan = b.fresh_value(Ty::StrFinder);
-                    b.push(Stmt::Let(plan, Rvalue::StrFinderNew { needle: needle_val }));
-                    b.push(Stmt::Store(owner, Operand::Value(plan)));
-                    b.set_drop_flag(owner, true);
-                    Some(NeedleLower::Plan(owner))
-                } else {
-                    Some(NeedleLower::PerCall(needle_val))
-                }
             }
-            _ => None,
-        };
-        prepared.push(PreparedStage { captures, needle });
+        }
+        all.push(values);
     }
-    Some(prepared)
+    Some(all)
 }
 
-/// Lower a `WhereStrContains` predicate inside a pipeline loop body over the current `str` element
-/// `elem`, per the preheader decision `nl` (from [`prepare_pipeline_stages`]). Returns the `bool`
-/// predicate value — the branchless/maskable counterpart of a `str.contains`, reproducing `contains`
-/// (index `>= 0`) bit-identically. The hoisted form reuses the plan; the toggle-off form emits the
-/// same per-element `str_contains` the unhoisted pipeline would.
-fn lower_where_str_contains_pred(b: &mut Builder, nl: &NeedleLower, elem: Operand) -> ValueId {
-    match nl {
-        NeedleLower::Plan(plan_slot) => {
-            let plan = b.fresh_value(Ty::StrFinder);
-            b.push(Stmt::Let(plan, Rvalue::Load(*plan_slot)));
-            let idx = b.fresh_value(i64_ty());
-            b.push(Stmt::Let(
-                idx,
-                Rvalue::StrFinderFind {
-                    plan: Operand::Value(plan),
-                    haystack: elem,
-                },
-            ));
-            let pred = b.fresh_value(Ty::Bool);
-            b.push(Stmt::Let(
-                pred,
-                Rvalue::Bin(BinOp::Ge, Operand::Value(idx), index_const(0)),
-            ));
-            pred
-        }
-        NeedleLower::PerCall(needle) => {
-            let pred = b.fresh_value(Ty::Bool);
-            b.push(Stmt::Let(
-                pred,
-                Rvalue::StrPredicate {
-                    kind: hir::StrPredKind::Contains,
-                    haystack: elem,
-                    needle: needle.clone(),
-                },
-            ));
-            pred
-        }
-    }
-}
-
-/// Return the function parameter type for the direct range-kernel `par_map` shapes. A
-/// `DynSliceArray` source is the owned header array produced by `chunks`; each range element is a
-/// borrowed `slice<T>` value.
-fn direct_par_map_elem_in(ty: Ty) -> Option<Ty> {
-    match ty {
-        Ty::Array(s, _) | Ty::Slice(s) | Ty::DynArray(s) => Some(align_sema::scalar_to_ty(s)),
-        Ty::DynSliceArray(p) => Some(Ty::Slice(align_sema::prim_to_scalar(p))),
-        _ => None,
-    }
-}
-
-fn par_map_form_decision(
-    b: &Builder,
-    source: Ty,
-    stages: &[hir::Stage],
-) -> (PlanDecision, Ty) {
-    let elem_in = match source {
-        Ty::Slice(s) | Ty::DynArray(s) | Ty::Array(s, _) => align_sema::scalar_to_ty(s),
-        Ty::DynSliceArray(p) => Ty::Slice(align_sema::prim_to_scalar(p)),
-        Ty::StructArray(id, _) | Ty::DynStructArray(id, align_sema::Layout::Aos) => {
-            Ty::Struct(id)
-        }
-        _ => {
-            return (
-                PlanDecision {
-                    kind: PlanKind::ParMap,
-                    state: PlanState::Rejected,
-                    strategy: PlanStrategy::SequentialCollect,
-                    reason: PlanReason::UnsupportedSourceRepresentation,
-                },
-                // Sequential fallback never consumes this value. Returning a concrete sentinel
-                // keeps the selected RangeMaterialize state structurally inseparable from a real
-                // input element without a user-input-reachable unwrap.
-                Ty::Unit,
-            );
-        }
+fn par_map_form_decision(b: &Builder, source: Ty, stages: &[hir::Stage]) -> PlanDecision {
+    let rejected = |reason| PlanDecision {
+        kind: PlanKind::ParMap,
+        state: PlanState::Rejected,
+        strategy: PlanStrategy::SequentialCollect,
+        reason,
     };
-    let decision = if !align_sema::par_map_parallelizable(
-        source,
-        stages,
-        &b.structs, &b.tuples,
-        &b.enums,
-        &b.tagged_types,
-    ) {
-        PlanDecision {
-            kind: PlanKind::ParMap,
-            state: PlanState::Rejected,
-            strategy: PlanStrategy::SequentialCollect,
-            reason: PlanReason::UnsupportedStageOrValueShape,
-        }
+    if !matches!(source, Ty::Slice(_) | Ty::DynArray(_) | Ty::Array(..) | Ty::DynSliceArray(_) | Ty::StructArray(..)
+        | Ty::DynStructArray(_, align_sema::Layout::Aos))
+    {
+        rejected(PlanReason::UnsupportedSourceRepresentation)
+    } else if !align_sema::par_map_parallelizable(source, stages, &b.structs, &b.tuples, &b.enums, &b.tagged_types) {
+        rejected(PlanReason::UnsupportedStageOrValueShape)
     } else {
         PlanDecision {
             kind: PlanKind::ParMap,
@@ -16037,8 +15518,7 @@ fn par_map_form_decision(
             strategy: PlanStrategy::RangeMaterialize,
             reason: PlanReason::SupportedRangeKernel,
         }
-    };
-    (decision, elem_in)
+    }
 }
 
 struct TotalIntegerCallable {
@@ -16089,128 +15569,21 @@ fn total_integer_callable(f: &hir::Fn) -> Option<TotalIntegerCallable> {
     })
 }
 
-fn staged_integer_sum(
-    b: &Builder,
-    source: Ty,
-    elem_in: Ty,
-    stages: &[hir::Stage],
-    terminal: &str,
-) -> bool {
-    let total = &b.ctx.total_integer_callables;
-    matches!(elem_in, Ty::Int(_))
-        && total.contains_key(terminal)
-        && stages.iter().all(|stage| match &stage.kind {
-            hir::StageKind::Map { func, .. } | hir::StageKind::Where { func, .. } => {
-                matches!(stage.out_ty, Ty::Int(_)) && total.contains_key(func)
-            }
-            _ => false,
-        })
-        && par_map_form_decision(b, source, stages).0.strategy == PlanStrategy::RangeMaterialize
+/// Leave the loop of `any` at the first `true`, that of `all` at the first `false`.
+fn decided(reducer: &Reducer, value: Operand, exit: BlockId, next: BlockId) -> Term {
+    match reducer {
+        Reducer::AnyAll { all: true, .. } => Term::Branch(value, next, exit),
+        _ => Term::Branch(value, exit, next),
+    }
 }
 
-/// The source owner and capture evaluation order are identical for a materialized map and a
-/// directly consumed sum. Keep the source alive through the synchronous range operation.
-fn lower_range_par_map(
-    b: &mut Builder,
-    e: &hir::Expr,
-    elem_in: Ty,
-    form: PlanDecision,
-) -> Operand {
-    let hir::ExprKind::ArrayParMap { source, stages, func, captures, elem } = &e.kind else {
-        b.terminate(Term::Unreachable);
-        return terminated_operand();
-    };
-    let Some((src, release_src)) =
-        lower_parallel_source(b, source, elem_in, stages.is_empty())
-    else {
-        return Operand::Const(Const::Unit);
-    };
-    let mut stage_records = Vec::with_capacity(stages.len());
-    let mut stage_elem_in = elem_in;
-    for stage in stages {
-        let (kind, func, captures) = match &stage.kind {
-            hir::StageKind::Map { func, captures } => (
-                ParMapStageKind::Map,
-                Some(ProgramCall::from_validated(func)),
-                captures.as_slice(),
-            ),
-            hir::StageKind::Where { func, captures } => (
-                ParMapStageKind::Filter,
-                Some(ProgramCall::from_validated(func)),
-                captures.as_slice(),
-            ),
-            hir::StageKind::Project { field } => {
-                (ParMapStageKind::Project { field: *field }, None, &[][..])
-            }
-            hir::StageKind::WhereField { field } => (
-                ParMapStageKind::FilterField { field: *field },
-                None,
-                &[][..],
-            ),
-            hir::StageKind::WhereStrContains { needle } => (
-                ParMapStageKind::FilterStrContains,
-                None,
-                std::slice::from_ref(needle),
-            ),
-        };
-        let capture_tys: Vec<Ty> = captures.iter().map(|c| c.ty).collect();
-        let mut capture_ops = Vec::with_capacity(captures.len());
-        for capture in captures {
-            capture_ops.push(lower_expr(b, capture));
-            if !lowering_continues(b) {
-                return Operand::Const(Const::Unit);
-            }
-        }
-        stage_records.push(ParMapStage {
-            kind,
-            func,
-            captures: capture_ops,
-            capture_tys,
-            elem_in: stage_elem_in,
-            elem_out: stage.out_ty,
-        });
-        stage_elem_in = stage.out_ty;
+/// The elements of an array, a view or columns. `other` is for sources which hold none.
+fn element_ty(source: Ty, other: Ty) -> Ty {
+    match source {
+        Ty::Slice(s) | Ty::DynArray(s) | Ty::Array(s, _) => align_sema::scalar_to_ty(s),
+        Ty::StructArray(id, _) | Ty::DynStructArray(id, _) | Ty::Soa(id) => Ty::Struct(id),
+        _ => other,
     }
-    let capture_tys: Vec<Ty> = captures.iter().map(|c| c.ty).collect();
-    let mut capture_ops = Vec::with_capacity(captures.len());
-    for capture in captures {
-        capture_ops.push(lower_expr(b, capture));
-        if !lowering_continues(b) {
-            return Operand::Const(Const::Unit);
-        }
-    }
-    let reduce = form.strategy == PlanStrategy::RangeReduce;
-    b.record_plan(e, form);
-    let v = b.fresh_value(if reduce { *elem } else { e.ty });
-    let func = ProgramCall::from_validated(func);
-    let value = if reduce {
-        Rvalue::ParMapReduce {
-            src: src.clone(),
-            func,
-            stages: stage_records,
-            captures: capture_ops,
-            capture_tys,
-            elem_in,
-            elem_out: *elem,
-            work_weight: PAR_MAP_DEFAULT_WORK_WEIGHT,
-        }
-    } else {
-        Rvalue::ParMapParallel {
-            src: src.clone(),
-            func,
-            stages: stage_records,
-            captures: capture_ops,
-            capture_tys,
-            elem_in,
-            elem_out: *elem,
-            work_weight: PAR_MAP_DEFAULT_WORK_WEIGHT,
-        }
-    };
-    b.push(Stmt::Let(v, value));
-    if release_src {
-        drop_borrow_owners(b, parallel_source_borrowed_operand(&src));
-    }
-    Operand::Value(v)
 }
 
 fn lower_array_reduce(
@@ -16243,7 +15616,7 @@ fn lower_array_reduce(
     else {
         return Operand::Const(Const::Unit);
     };
-    let Some(prepared_stages) = prepare_pipeline_stages(b, stages) else {
+    let Some(stage_captures) = stage_captures(b, stages) else {
         return Operand::Const(Const::Unit);
     };
     let init = match init {
@@ -16260,20 +15633,40 @@ fn lower_array_reduce(
             _ => zero_of(acc_ty),
         },
     };
-    let Some(reducer) = prepare_reducer(b, reducer) else {
+    let (terminal, folds) = match &reducer {
+        ReducerSpec::Fold { func, .. } => (Some(*func), computed::gathers(&b.ctx.unobserved_callables, func)),
+        ReducerSpec::AnyAll { func, .. } => (Some(*func), true),
+        _ => (None, true),
+    };
+    let straight = computed::is_straight(&b.ctx.unobserved_callables, stages, terminal, folds);
+    let stop = early_exit::stop(&b.ctx.unobserved_callables, stages, &reducer);
+    // Every callable has a result for a rejected element too, and nobody can tell that it was called.
+    let in_blocks = stop.is_some_and(|stop| stop != early_exit::Stop::Elements);
+    let masked = in_blocks || straight && computed::is_masked(&b.ctx.unobserved_callables, stages, terminal);
+    let source_elem = element_ty(source.ty, source.ty);
+    let rejects = computed::rejects(stages);
+    let lane = if straight && (masked || !rejects) {
+        lanes::lane(&b.ctx.unobserved_callables, source.ty, stages, &reducer, rejects, acc_ty)
+    } else {
+        None
+    };
+    let Some(reducer) = prepare_reducer(b, reducer, straight) else {
         return Operand::Const(Const::Unit);
     };
 
+    // With lanes, `acc` holds what was added up since `total` was.
+    let total = lane.map(|_| {
+        let total = b.new_slot(acc_ty);
+        b.push(Stmt::Store(total, init.clone()));
+        total
+    });
+    let wide = acc_ty;
+    let acc_ty = lane.unwrap_or(acc_ty);
+    let init = if lane.is_some() { zero_of(acc_ty) } else { init };
     let acc = b.new_slot(acc_ty);
-    b.push(Stmt::Store(acc, init));
+    b.push(Stmt::Store(acc, init.clone()));
     let iv = b.new_slot(i64_ty());
     b.push(Stmt::Store(iv, Operand::Const(Const::Int(0, i64_ty()))));
-
-    let header = b.new_block();
-    let body = b.new_block();
-    let cont = b.new_block();
-    let exit = b.new_block();
-    b.terminate(Term::Goto(header));
 
     // A callable after the first `where`, or a callable reducer, cannot be speculated on a rejected
     // element: Pure does not imply total/non-trapping. Guard those suffixes with control flow. A
@@ -16291,14 +15684,10 @@ fn lower_array_reduce(
             guard_rejected = true;
             break;
         }
-        // `WhereStrContains` is a filtering `where` (it marks `seen_where`) but, like `WhereField`,
-        // its predicate is a total/non-trapping builtin, so it is NOT a guard trigger above — it
-        // stays maskable/branchless.
         if matches!(
             &stage.kind,
             hir::StageKind::Where { .. }
                 | hir::StageKind::WhereField { .. }
-                | hir::StageKind::WhereStrContains { .. }
         ) {
             seen_where = true;
         }
@@ -16306,348 +15695,462 @@ fn lower_array_reduce(
     if seen_where && matches!(&reducer, Reducer::Fold { .. } | Reducer::AnyAll { .. }) {
         guard_rejected = true;
     }
+    if masked {
+        guard_rejected = false;
+    }
 
-    // header: while i < len
-    b.cur = header;
-    let i_val = b.fresh_value(i64_ty());
-    b.push(Stmt::Let(i_val, Rvalue::Load(iv)));
-    let cond = b.fresh_value(Ty::Bool);
-    b.push(Stmt::Let(
-        cond,
-        Rvalue::Bin(BinOp::Lt, Operand::Value(i_val), bound),
-    ));
-    b.terminate(Term::Branch(Operand::Value(cond), body, exit));
-
-    // body: address element i, run the stages, accumulate.
-    b.cur = body;
-    let idx = b.fresh_value(i64_ty());
-    b.push(Stmt::Let(idx, Rvalue::Load(iv)));
-    let index = Operand::Value(idx);
-
-    // A scalar array or a slice loads the element up front; a struct array (stack slot or a
-    // `{ptr,len}` `array<Struct>` view) stays addressed by index until a `.field` projection.
-    let mut cur: Option<Operand> = if let Some(chunks) = &virtual_chunks {
-        Some(lower_virtual_chunk(b, chunks, &index))
-    } else if let Some(zip) = &zip {
-        Some(lower_zip_element(b, zip, &index, None))
-    } else if struct_view.is_some() {
-        None
-    } else if let Some(sv) = &slice_val {
-        let src_elem = match source.ty {
-            Ty::Slice(s) | Ty::DynArray(s) => align_sema::scalar_to_ty(s),
-            Ty::DynSliceArray(_) if consumer == ChunksConsumer::WrappingSum => acc_ty,
-            Ty::DynSliceArray(p) => Ty::Slice(align_sema::prim_to_scalar(p)),
-            _ => elem_ty,
-        };
-        let x = b.fresh_value(src_elem);
-        b.push(Stmt::Let(x, Rvalue::SliceIndex(sv.clone(), index.clone())));
-        Some(Operand::Value(x))
-    } else if scalar_slot_src {
-        let src_elem = match source.ty {
-            Ty::Array(s, _) => align_sema::scalar_to_ty(s),
-            _ => elem_ty,
-        };
-        let x = b.fresh_value(src_elem);
-        b.push(Stmt::Let(x, Rvalue::Index(slot, index.clone())));
-        Some(Operand::Value(x))
-    } else {
-        None
+    // `any` and `all` in blocks have the loop several times: over the elements of one block, inside a loop
+    // over the blocks, for each length of a block, and for what is shorter than all. The last block of little
+    // work ends with the input and may begin inside the one before it, since nobody can tell that a predicate
+    // was called again. Other work goes on in the next smaller blocks.
+    //
+    // With lanes there is one length of a block, and what is shorter fits into them too.
+    let again = stop == Some(early_exit::Stop::Again);
+    let known = if let Operand::Const(Const::Int(n, _)) = bound { Some(n) } else { None };
+    let mut blocks = Vec::new();
+    if in_blocks {
+        blocks.extend(early_exit::blocks(source_elem, stages));
+    } else if lane.is_some() {
+        blocks.push(lanes::BLOCK);
+    }
+    blocks.retain(|&block| known.is_none_or(|n| n >= block as i128));
+    let compute_as = |b: &mut Builder, op, x: &Operand, y: &Operand, ty| {
+        let result = b.fresh_value(ty);
+        b.push(Stmt::Let(result, Rvalue::Bin(op, x.clone(), y.clone())));
+        Operand::Value(result)
     };
-
-    // Safe builtin suffixes keep `where` branchless: AND predicates into a mask and let the reducer
-    // select each rejected lane to its identity. A general callable suffix instead branches at each
-    // predicate, so `mask` stays `None` and rejected elements jump directly to `cont`.
-    let mut mask: Option<Operand> = None;
-
-    for (stage_idx, stage) in stages.iter().enumerate() {
-        match &stage.kind {
-            hir::StageKind::Project { field } => {
-                let v = lower_current_pipeline_field(b, &cur, *field, stage.out_ty)
-                    .unwrap_or_else(|| lower_field_access(
-                    b,
-                    struct_view,
-                    &slice_val,
-                    slot,
-                    &index,
-                    *field,
-                    stage.out_ty,
-                ));
-                cur = Some(Operand::Value(v));
-            }
-            hir::StageKind::Map { func, .. } => {
-                // A scalar element is already loaded; a struct element consumed whole (a
-                // `map(f)` with no prior `.field`) is loaded here by index.
-                let arg = match cur.take() {
-                    Some(a) => a,
-                    None => {
-                        let sid = match source.ty {
-                            Ty::StructArray(id, _) | Ty::DynStructArray(id, _) => id,
-                            _ => unreachable!(
-                                "map with no loaded element must be over a struct array"
-                            ),
-                        };
-                        Operand::Value(lower_struct_elem(
-                            b,
-                            struct_view,
-                            &slice_val,
-                            slot,
-                            &index,
-                            sid,
-                        ))
-                    }
+    let compute = |b: &mut Builder, op, x: &Operand, y: &Operand| {
+        compute_as(b, op, x, y, if matches!(op, BinOp::Add | BinOp::Sub) { i64_ty() } else { Ty::Bool })
+    };
+    let cast = |b: &mut Builder, operand, from, to| {
+        let value = b.fresh_value(to);
+        b.push(Stmt::Let(value, Rvalue::Cast { operand, from, to }));
+        Operand::Value(value)
+    };
+    let add_up = |b: &mut Builder, total: Slot| {
+        let part = load_slot(b, acc, acc_ty);
+        let part = cast(b, part, acc_ty, wide);
+        let before = load_slot(b, total, wide);
+        compute_as(b, BinOp::Add, &before, &part, wide)
+    };
+    // What an element adds, which is nothing if it was rejected.
+    let contribution = |b: &mut Builder, value: Operand, mask: &Option<Operand>| {
+        let value = if lane.is_some() { cast(b, value, wide, acc_ty) } else { value };
+        let Some(mask) = mask else { return value };
+        let kept = b.fresh_value(acc_ty);
+        b.push(Stmt::Let(kept, Rvalue::Select { cond: mask.clone(), a: value, b: zero_of(acc_ty) }));
+        Operand::Value(kept)
+    };
+    let plain = blocks.is_empty();
+    let mut exit = if plain { b.cur } else { b.new_block() };
+    for block in blocks.into_iter().map(Some).chain([None]) {
+        // Codegen reads the blocks in the order of their numbers, so what defines `first` comes first.
+        let early = block.map(|block| (block, b.new_block(), b.new_block()));
+        let header = b.new_block();
+        let body = b.new_block();
+        let cont = b.new_block();
+        if plain {
+            // The blocks of a plain loop are in the order in which they run.
+            exit = b.new_block();
+        }
+        // For a loop over one block: its first element, the last one of the input at which a block begins,
+        // and the length.
+        let mut after = None;
+        // Where this loop ends, the element at which it begins, its counter, and the end of that.
+        let (done, first, counter, end) = match early {
+            Some((block, short, blocks)) => {
+                let block = index_const(block);
+                let last = compute(b, BinOp::Sub, &bound, &block);
+                let less = if again {
+                    compute(b, BinOp::Lt, &bound, &block)
+                } else {
+                    let begin = sort_load(b, iv);
+                    compute(b, BinOp::Lt, &last, &begin)
                 };
-                let call_args = stage_call_args(arg, &prepared_stages[stage_idx].captures);
-                cur = Some(emit_named_call(
-                    b,
-                    ProgramCall::from_validated(func),
-                    call_args,
-                    stage.out_ty,
-                ));
+                b.terminate(Term::Branch(less, short, blocks));
+
+                b.cur = blocks;
+                let first = b.fresh_value(i64_ty());
+                b.push(Stmt::Let(first, Rvalue::Load(iv)));
+                let first = Operand::Value(first);
+                let counter = b.new_slot(i64_ty());
+                b.push(Stmt::Store(counter, index_const(0)));
+                b.terminate(Term::Goto(header));
+
+                after = Some((blocks, short, first.clone(), last, block.clone()));
+                (b.new_block(), Some(first), counter, block)
             }
-            hir::StageKind::Where { func, .. } => {
-                // A scalar element is already loaded; a whole struct element (a struct-consuming
-                // predicate, no prior projection) is loaded here by index. `where` keeps the
-                // element, so `cur` is left unchanged either way.
-                let arg = match &cur {
-                    Some(a) => a.clone(),
-                    None => {
-                        let sid = match source.ty {
-                            Ty::StructArray(id, _) | Ty::DynStructArray(id, _) => id,
-                            _ => unreachable!(
-                                "where with no loaded element must be over a struct array"
-                            ),
-                        };
-                        Operand::Value(lower_struct_elem(
-                            b,
-                            struct_view,
-                            &slice_val,
-                            slot,
-                            &index,
-                            sid,
-                        ))
-                    }
+            None => {
+                b.terminate(Term::Goto(header));
+                (exit, None, iv, bound.clone())
+            }
+        };
+
+        // header: while i < len
+        b.cur = header;
+        let i_val = b.fresh_value(i64_ty());
+        b.push(Stmt::Let(i_val, Rvalue::Load(counter)));
+        let cond = b.fresh_value(Ty::Bool);
+        b.push(Stmt::Let(
+            cond,
+            Rvalue::Bin(BinOp::Lt, Operand::Value(i_val), end),
+        ));
+        b.terminate(Term::Branch(Operand::Value(cond), body, done));
+
+        // body: address element i, run the stages, accumulate.
+        b.cur = body;
+        let idx = b.fresh_value(i64_ty());
+        b.push(Stmt::Let(idx, Rvalue::Load(counter)));
+        let index = match &first {
+            Some(first) => compute(b, BinOp::Add, first, &Operand::Value(idx)),
+            None => Operand::Value(idx),
+        };
+
+        // A scalar array or a slice loads the element up front; a struct array (stack slot or a
+        // `{ptr,len}` `array<Struct>` view) stays addressed by index until a `.field` projection.
+        let mut cur: Option<Operand> = if let Some(chunks) = &virtual_chunks {
+            Some(lower_virtual_chunk(b, chunks, &index))
+        } else if let Some(zip) = &zip {
+            Some(lower_zip_element(b, zip, &index, None))
+        } else if struct_view.is_some() {
+            None
+        } else if let Some(sv) = &slice_val {
+            let src_elem = match source.ty {
+                Ty::DynSliceArray(_) if consumer == ChunksConsumer::WrappingSum => acc_ty,
+                Ty::DynSliceArray(p) => Ty::Slice(align_sema::prim_to_scalar(p)),
+                ty => element_ty(ty, elem_ty),
+            };
+            let x = b.fresh_value(src_elem);
+            b.push(Stmt::Let(x, Rvalue::SliceIndex(sv.clone(), index.clone())));
+            Some(Operand::Value(x))
+        } else if scalar_slot_src {
+            let x = b.fresh_value(element_ty(source.ty, elem_ty));
+            b.push(Stmt::Let(x, Rvalue::Index(slot, index.clone())));
+            Some(Operand::Value(x))
+        } else {
+            None
+        };
+
+        // The element for a callable. A record which no stage has projected is not loaded yet.
+        let element = |b: &mut Builder, loaded: Option<Operand>| {
+            loaded.unwrap_or_else(|| {
+                let Ty::Struct(id) = source_elem else {
+                    unreachable!("only the elements of an array of records are loaded late")
                 };
-                let call_args = stage_call_args(arg, &prepared_stages[stage_idx].captures);
-                let pred = b.fresh_value(Ty::Bool);
-                b.push(Stmt::Let(
-                    pred,
-                    Rvalue::Call(
-                        DirectCall::Program(ProgramCall::from_validated(func)),
+                Operand::Value(lower_struct_elem(b, struct_view, &slice_val, slot, &index, id))
+            })
+        };
+
+        // Safe builtin suffixes keep `where` branchless: AND predicates into a mask and let the reducer
+        // select each rejected lane to its identity. A general callable suffix instead branches at each
+        // predicate, so `mask` stays `None` and rejected elements jump directly to `cont`.
+        let mut mask: Option<Operand> = None;
+
+        for (stage_idx, stage) in stages.iter().enumerate() {
+            match &stage.kind {
+                hir::StageKind::Project { field } => {
+                    let v = lower_current_pipeline_field(b, &cur, *field, stage.out_ty)
+                        .unwrap_or_else(|| lower_field_access(
+                        b,
+                        struct_view,
+                        &slice_val,
+                        slot,
+                        &index,
+                        *field,
+                        stage.out_ty,
+                    ));
+                    cur = Some(Operand::Value(v));
+                }
+                hir::StageKind::Map { func, .. } => {
+                    // A scalar element is already loaded; a struct element consumed whole (a
+                    // `map(f)` with no prior `.field`) is loaded here by index.
+                    let arg = element(b, cur.take());
+                    let call_args = stage_call_args(arg, &stage_captures[stage_idx]);
+                    cur = Some(emit_named_call(
+                        b,
+                        computed::callable(b, func, straight),
                         call_args,
-                    ),
+                        stage.out_ty,
+                    ));
+                }
+                hir::StageKind::Where { func, .. } => {
+                    // A scalar element is already loaded; a whole struct element (a struct-consuming
+                    // predicate, no prior projection) is loaded here by index. `where` keeps the
+                    // element, so `cur` is left unchanged either way.
+                    let arg = element(b, cur.clone());
+                    let call_args = stage_call_args(arg, &stage_captures[stage_idx]);
+                    let pred = b.fresh_value(Ty::Bool);
+                    b.push(Stmt::Let(
+                        pred,
+                        Rvalue::Call(
+                            DirectCall::Program(computed::callable(b, func, straight)),
+                            call_args,
+                        ),
+                    ));
+                    if guard_rejected {
+                        let accepted = b.new_block();
+                        b.terminate(Term::Branch(Operand::Value(pred), accepted, cont));
+                        b.cur = accepted;
+                    } else {
+                        mask = Some(accumulate_mask(b, mask, Operand::Value(pred)));
+                    }
+                }
+                hir::StageKind::WhereField { field } => {
+                    // Predicate on a struct element's (bool) field; the element is unchanged.
+                    let pred =
+                        lower_current_pipeline_field(b, &cur, *field, Ty::Bool)
+                        .unwrap_or_else(|| lower_field_access(b, struct_view, &slice_val, slot, &index, *field, Ty::Bool));
+                    if guard_rejected {
+                        let accepted = b.new_block();
+                        b.terminate(Term::Branch(Operand::Value(pred), accepted, cont));
+                        b.cur = accepted;
+                    } else {
+                        mask = Some(accumulate_mask(b, mask, Operand::Value(pred)));
+                    }
+                }
+            }
+        }
+        let a = b.fresh_value(acc_ty);
+        b.push(Stmt::Let(a, Rvalue::Load(acc)));
+        // A safe builtin suffix is branchless. When there is a masked `where`, each rejected lane
+        // contributes the reducer's identity so it cannot change the result — additive `0` (`sum`/
+        // `count`) or `+∞`/`−∞` (`min`/`max`, exactly the fold seed).
+        //
+        // General callables reach this masked path after a `where` only if nobody can tell; else their predicates
+        // branch to `cont`, so later stages and the reducer run only for accepted elements.
+        let next: Operand = match &reducer {
+            // `count`: acc + (mask ? 1 : 0).
+            Reducer::Count => {
+                let one = Operand::Const(Const::Int(1, acc_ty));
+                let inc = match &mask {
+                    Some(m) => {
+                        let s = b.fresh_value(acc_ty);
+                        b.push(Stmt::Let(
+                            s,
+                            Rvalue::Select {
+                                cond: m.clone(),
+                                a: one,
+                                b: zero_of(acc_ty),
+                            },
+                        ));
+                        Operand::Value(s)
+                    }
+                    None => one,
+                };
+                let n = b.fresh_value(acc_ty);
+                b.push(Stmt::Let(
+                    n,
+                    Rvalue::Bin(BinOp::Add, Operand::Value(a), inc),
                 ));
-                if guard_rejected {
-                    let accepted = b.new_block();
-                    b.terminate(Term::Branch(Operand::Value(pred), accepted, cont));
-                    b.cur = accepted;
+                Operand::Value(n)
+            }
+            // `sum`: acc + (mask ? cur : 0).
+            Reducer::Sum(mode) => {
+                let cur = cur.expect("sum needs a scalar element");
+                let contribution = contribution(b, cur, &mask);
+                let n = b.fresh_value(acc_ty);
+                let value = if matches!(acc_ty, Ty::Float(_)) {
+                    Rvalue::FloatBin {
+                        op: BinOp::Add,
+                        a: Operand::Value(a),
+                        b: contribution,
+                        mode: *mode,
+                    }
                 } else {
-                    mask = Some(accumulate_mask(b, mask, Operand::Value(pred)));
+                    Rvalue::Bin(BinOp::Add, Operand::Value(a), contribution)
+                };
+                b.push(Stmt::Let(n, value));
+                Operand::Value(n)
+            }
+            // A callable reducer is control-flow guarded after `where`, so only surviving elements call
+            // it, unless nobody can tell. Without `where`, every element reaches it directly.
+            Reducer::Fold { func, captures } => {
+                debug_assert!(
+                    mask.is_none() || masked,
+                    "a callable reducer after where must use control flow"
+                );
+                let cur = element(b, cur);
+                // In lanes it adds something to nothing, which is then added up.
+                let before = if lane.is_some() { zero_of(wide) } else { Operand::Value(a) };
+                let mut args = vec![before, cur];
+                args.extend(captures.iter().cloned());
+                let next = emit_named_call(b, func.clone(), args, wide);
+                match &mask {
+                    _ if lane.is_some() => {
+                        let part = contribution(b, next, &mask);
+                        compute_as(b, BinOp::Add, &Operand::Value(a), &part, acc_ty)
+                    }
+                    Some(mask) => {
+                        let kept = b.fresh_value(acc_ty);
+                        b.push(Stmt::Let(kept, Rvalue::Select { cond: mask.clone(), a: next, b: Operand::Value(a) }));
+                        Operand::Value(kept)
+                    }
+                    None => next,
                 }
             }
-            hir::StageKind::WhereStrContains { .. } => {
-                // Hoisted repeated-needle predicate (doc-13 §6.6): `finder_find(plan, s) >= 0` over
-                // the current `str` element, reusing the plan built once before the loop. Total and
-                // non-trapping, so it masks branchlessly like `WhereField` (or branches under a
-                // guarded suffix). `where` keeps the element, so `cur` is unchanged.
-                let elem = cur
-                    .clone()
-                    .expect("where(str.contains) requires a loaded str element");
-                let nl = prepared_stages[stage_idx]
-                    .needle
-                    .as_ref()
-                    .expect("a WhereStrContains stage has a lowered needle");
-                let pred = lower_where_str_contains_pred(b, nl, elem);
-                if guard_rejected {
-                    let accepted = b.new_block();
-                    b.terminate(Term::Branch(Operand::Value(pred), accepted, cont));
-                    b.cur = accepted;
-                } else {
-                    mask = Some(accumulate_mask(b, mask, Operand::Value(pred)));
+            // `any`/`all` are likewise guarded after `where`, unless nobody can tell which calls were made.
+            Reducer::AnyAll {
+                func,
+                captures,
+                all,
+            } => {
+                debug_assert!(
+                    mask.is_none() || masked,
+                    "a callable predicate after where must use control flow"
+                );
+                let cur = element(b, cur);
+                let t = b.fresh_value(Ty::Bool);
+                let args = stage_call_args(cur, captures);
+                b.push(Stmt::Let(
+                    t,
+                    Rvalue::Call(DirectCall::Program(func.clone()), args),
+                ));
+                let mut t = Operand::Value(t);
+                if let Some(mask) = &mask {
+                    // A rejected element decides nothing.
+                    let accepted = b.fresh_value(Ty::Bool);
+                    b.push(Stmt::Let(accepted, Rvalue::Select { cond: mask.clone(), a: t, b: init.clone() }));
+                    t = Operand::Value(accepted);
                 }
+                let op = if *all { BinOp::And } else { BinOp::Or };
+                let n = b.fresh_value(Ty::Bool);
+                b.push(Stmt::Let(n, Rvalue::Bin(op, Operand::Value(a), t)));
+                Operand::Value(n)
             }
-            hir::StageKind::WhereField { field } => {
-                // Predicate on a struct element's (bool) field; the element is unchanged.
-                let pred =
-                    lower_current_pipeline_field(b, &cur, *field, Ty::Bool)
-                    .unwrap_or_else(|| lower_field_access(b, struct_view, &slice_val, slot, &index, *field, Ty::Bool));
-                if guard_rejected {
-                    let accepted = b.new_block();
-                    b.terminate(Term::Branch(Operand::Value(pred), accepted, cont));
-                    b.cur = accepted;
-                } else {
-                    mask = Some(accumulate_mask(b, mask, Operand::Value(pred)));
-                }
+            // `min`/`max`: acc = min/max(cur, acc) — the SAME `MathFn::Min`/`MathFn::Max` operation the
+            // scalar method (`a.max(b)`) and the explicit vector lane reduction (`v.max()`) already use,
+            // so the language has exactly one lowering of "the minimum/maximum of these values":
+            // `llvm.{s,u}{min,max}` for integers and `llvm.minimum`/`llvm.maximum` (IEEE 754-2019) for
+            // floats. The previous `fcmp ogt` + `select` spelling was a *different* operation with no
+            // NaN semantics attached, which is why LLVM could not form a float reduction from it — and
+            // why a NaN element was silently skipped here while `a.max(b)` propagated it. Floats now
+            // propagate NaN and order ±0 deterministically in every spelling; the integer lowering is
+            // unchanged in meaning. A `where` still first selects each masked-out lane to the type
+            // extreme that can never win (`min` → type max / `+∞`, `max` → type min / `−∞`), which is
+            // exactly the fold seed (`extreme_of`), so an all-masked selection still returns that seed.
+            Reducer::MinMax { is_max } => {
+                let cur = cur.expect("min/max needs a scalar element");
+                let cur = match &mask {
+                    Some(m) => {
+                        let s = b.fresh_value(acc_ty);
+                        b.push(Stmt::Let(
+                            s,
+                            Rvalue::Select {
+                                cond: m.clone(),
+                                a: cur,
+                                b: extreme_of(acc_ty, *is_max),
+                            },
+                        ));
+                        Operand::Value(s)
+                    }
+                    None => cur,
+                };
+                let n = b.fresh_value(acc_ty);
+                b.push(Stmt::Let(
+                    n,
+                    Rvalue::MathOp {
+                        fn_: min_max_fn(*is_max),
+                        ty: acc_ty,
+                        operands: vec![cur, Operand::Value(a)],
+                    },
+                ));
+                Operand::Value(n)
             }
+        };
+        b.push(Stmt::Store(acc, next.clone()));
+        b.terminate(if stop == Some(early_exit::Stop::Elements) {
+            decided(&reducer, next, exit, cont)
+        } else {
+            Term::Goto(cont)
+        });
+
+        // cont: i += 1; loop.
+        b.cur = cont;
+        let i2 = b.fresh_value(i64_ty());
+        b.push(Stmt::Let(i2, Rvalue::Load(counter)));
+        let inc = b.fresh_value(i64_ty());
+        b.push(Stmt::Let(
+            inc,
+            Rvalue::Bin(BinOp::Add, Operand::Value(i2), index_const(1)),
+        ));
+        b.push(Stmt::Store(counter, Operand::Value(inc)));
+        b.terminate(Term::Goto(header));
+
+        // Behind a block: stop if it has decided or was the last one. That is one branch, on both: LLVM would
+        // make a `switch` out of one on the last comparisons of the loop, and take its vectors away. It is a
+        // `select` and no `or`, so that what the vectors say comes first.
+        if let Some((blocks, short, first, last, block)) = &after && let Some(total) = total {
+            b.cur = done;
+            let sum = add_up(b, total);
+            b.push(Stmt::Store(total, sum));
+            b.push(Stmt::Store(acc, init.clone()));
+            let behind = compute(b, BinOp::Add, first, block);
+            b.push(Stmt::Store(iv, behind.clone()));
+            let was_last = compute(b, BinOp::Lt, last, &behind);
+            b.terminate(Term::Branch(was_last, *short, *blocks));
+        } else if let Some((blocks, short, first, last, block)) = after {
+            let all = matches!(&reducer, Reducer::AnyAll { all: true, .. });
+            let choose = |b: &mut Builder, ty, cond, x, y| {
+                let result = b.fresh_value(ty);
+                b.push(Stmt::Let(result, Rvalue::Select { cond, a: x, b: y }));
+                Operand::Value(result)
+            };
+            b.cur = done;
+            let value = load_slot(b, acc, acc_ty);
+            let decided = if all {
+                let not = b.fresh_value(Ty::Bool);
+                b.push(Stmt::Let(not, Rvalue::Un(UnOp::Not, value)));
+                Operand::Value(not)
+            } else {
+                value
+            };
+            let behind = compute(b, BinOp::Add, &first, &block);
+            let was_last = if again {
+                compute(b, BinOp::Eq, &first, &last)
+            } else {
+                b.push(Stmt::Store(iv, behind.clone()));
+                compute(b, BinOp::Lt, &last, &behind)
+            };
+            let stops = choose(b, Ty::Bool, decided, Operand::Const(Const::Bool(true)), was_last.clone());
+            let step = b.new_block();
+            if again {
+                b.terminate(Term::Branch(stops, exit, step));
+            } else {
+                // What was found in the last block is carried through the shorter ones.
+                let (stopped, rest, found) = (b.new_block(), b.new_block(), b.new_block());
+                b.terminate(Term::Branch(stops, stopped, step));
+                b.cur = stopped;
+                b.terminate(Term::Branch(was_last, rest, found));
+                b.cur = rest;
+                let end = compute(b, BinOp::Eq, &behind, &bound);
+                b.terminate(Term::Branch(end, exit, short));
+                b.cur = found;
+                b.push(Stmt::Store(acc, Operand::Const(Const::Bool(!all))));
+                b.terminate(Term::Goto(exit));
+            }
+            b.cur = step;
+            if again {
+                let fits = compute(b, BinOp::Lt, &behind, &last);
+                let next = choose(b, i64_ty(), fits, behind, last);
+                b.push(Stmt::Store(iv, next));
+            }
+            // Known here, so LLVM need not carry it.
+            b.push(Stmt::Store(acc, init.clone()));
+            b.terminate(Term::Goto(blocks));
+        }
+        if let Some((_, short, _)) = early {
+            b.cur = short;
         }
     }
-    let a = b.fresh_value(acc_ty);
-    b.push(Stmt::Let(a, Rvalue::Load(acc)));
-    // A safe builtin suffix is branchless. When there is a masked `where`, each rejected lane
-    // contributes the reducer's identity so it cannot change the result — additive `0` (`sum`/
-    // `count`) or `+∞`/`−∞` (`min`/`max`, exactly the fold seed).
-    //
-    // General callables never reach this masked path after a `where`; their predicates branch to
-    // `cont`, so later stages and the reducer run only for accepted elements.
-    let next: Operand = match &reducer {
-        // `count`: acc + (mask ? 1 : 0).
-        Reducer::Count => {
-            let one = index_const(1);
-            let inc = match &mask {
-                Some(m) => {
-                    let s = b.fresh_value(acc_ty);
-                    b.push(Stmt::Let(
-                        s,
-                        Rvalue::Select {
-                            cond: m.clone(),
-                            a: one,
-                            b: index_const(0),
-                        },
-                    ));
-                    Operand::Value(s)
-                }
-                None => one,
-            };
-            let n = b.fresh_value(acc_ty);
-            b.push(Stmt::Let(
-                n,
-                Rvalue::Bin(BinOp::Add, Operand::Value(a), inc),
-            ));
-            Operand::Value(n)
-        }
-        // `sum`: acc + (mask ? cur : 0).
-        Reducer::Sum(mode) => {
-            let cur = cur.expect("sum needs a scalar element");
-            let contribution = match &mask {
-                Some(m) => {
-                    let s = b.fresh_value(acc_ty);
-                    b.push(Stmt::Let(
-                        s,
-                        Rvalue::Select {
-                            cond: m.clone(),
-                            a: cur,
-                            b: zero_of(acc_ty),
-                        },
-                    ));
-                    Operand::Value(s)
-                }
-                None => cur,
-            };
-            let n = b.fresh_value(acc_ty);
-            let value = if matches!(acc_ty, Ty::Float(_)) {
-                Rvalue::FloatBin {
-                    op: BinOp::Add,
-                    a: Operand::Value(a),
-                    b: contribution,
-                    mode: *mode,
-                }
-            } else {
-                Rvalue::Bin(BinOp::Add, Operand::Value(a), contribution)
-            };
-            b.push(Stmt::Let(n, value));
-            Operand::Value(n)
-        }
-        // A callable reducer is control-flow guarded after `where`, so only surviving elements call
-        // it. Without `where`, every element reaches it directly.
-        Reducer::Fold { func, captures } => {
-            debug_assert!(
-                mask.is_none(),
-                "a callable reducer after where must use control flow"
-            );
-            let cur = cur.expect("reduce needs a scalar element");
-            let mut args = vec![Operand::Value(a), cur];
-            args.extend(captures.iter().cloned());
-            emit_named_call(b, func.clone(), args, acc_ty)
-        }
-        // `any`/`all` are likewise guarded after `where`. They deliberately remain a full fold (no
-        // early exit), preserving exactly-once predicate calls for every surviving element.
-        Reducer::AnyAll {
-            func,
-            captures,
-            all,
-        } => {
-            debug_assert!(
-                mask.is_none(),
-                "a callable predicate after where must use control flow"
-            );
-            let cur = cur.expect("any/all needs a scalar element");
-            let t = b.fresh_value(Ty::Bool);
-            let args = stage_call_args(cur, captures);
-            b.push(Stmt::Let(
-                t,
-                Rvalue::Call(DirectCall::Program(func.clone()), args),
-            ));
-            let op = if *all { BinOp::And } else { BinOp::Or };
-            let n = b.fresh_value(Ty::Bool);
-            b.push(Stmt::Let(
-                n,
-                Rvalue::Bin(op, Operand::Value(a), Operand::Value(t)),
-            ));
-            Operand::Value(n)
-        }
-        // `min`/`max`: acc = min/max(cur, acc) — the SAME `MathFn::Min`/`MathFn::Max` operation the
-        // scalar method (`a.max(b)`) and the explicit vector lane reduction (`v.max()`) already use,
-        // so the language has exactly one lowering of "the minimum/maximum of these values":
-        // `llvm.{s,u}{min,max}` for integers and `llvm.minimum`/`llvm.maximum` (IEEE 754-2019) for
-        // floats. The previous `fcmp ogt` + `select` spelling was a *different* operation with no
-        // NaN semantics attached, which is why LLVM could not form a float reduction from it — and
-        // why a NaN element was silently skipped here while `a.max(b)` propagated it. Floats now
-        // propagate NaN and order ±0 deterministically in every spelling; the integer lowering is
-        // unchanged in meaning. A `where` still first selects each masked-out lane to the type
-        // extreme that can never win (`min` → type max / `+∞`, `max` → type min / `−∞`), which is
-        // exactly the fold seed (`extreme_of`), so an all-masked selection still returns that seed.
-        Reducer::MinMax { is_max } => {
-            let cur = cur.expect("min/max needs a scalar element");
-            let cur = match &mask {
-                Some(m) => {
-                    let s = b.fresh_value(acc_ty);
-                    b.push(Stmt::Let(
-                        s,
-                        Rvalue::Select {
-                            cond: m.clone(),
-                            a: cur,
-                            b: extreme_of(acc_ty, *is_max),
-                        },
-                    ));
-                    Operand::Value(s)
-                }
-                None => cur,
-            };
-            let n = b.fresh_value(acc_ty);
-            b.push(Stmt::Let(
-                n,
-                Rvalue::MathOp {
-                    fn_: min_max_fn(*is_max),
-                    ty: acc_ty,
-                    operands: vec![cur, Operand::Value(a)],
-                },
-            ));
-            Operand::Value(n)
-        }
-    };
-    b.push(Stmt::Store(acc, next));
-    b.terminate(Term::Goto(cont));
-
-    // cont: i += 1; loop.
-    b.cur = cont;
-    let i2 = b.fresh_value(i64_ty());
-    b.push(Stmt::Let(i2, Rvalue::Load(iv)));
-    let inc = b.fresh_value(i64_ty());
-    b.push(Stmt::Let(
-        inc,
-        Rvalue::Bin(BinOp::Add, Operand::Value(i2), index_const(1)),
-    ));
-    b.push(Stmt::Store(iv, Operand::Value(inc)));
-    b.terminate(Term::Goto(header));
 
     b.cur = exit;
-    let r = b.fresh_value(elem_ty);
-    b.push(Stmt::Let(r, Rvalue::Load(acc)));
+    let r = if let Some(total) = total { add_up(b, total) } else { load_slot(b, acc, acc_ty) };
     // Free a free-standing `.to_array()` temporary now that the fold has consumed it. The
     // result `r` is a scalar accumulator independent of the buffer, so this is safe.
     if let Some(tmp) = temp_free {
         drop_borrow_owners(b, &tmp);
     }
-    Operand::Value(r)
+    r
 }
 
 /// `json.scan(view).<stages>.{sum,count}()` — the **streaming** fused terminal (J5). Unlike
@@ -16678,7 +16181,7 @@ fn lower_json_scan_reduce(
     if !lowering_continues(b) {
         return Operand::Const(Const::Unit);
     }
-    let Some(prepared_stages) = prepare_pipeline_stages(b, stages) else {
+    let Some(stage_captures) = stage_captures(b, stages) else {
         return Operand::Const(Const::Unit);
     };
     let init = match init {
@@ -16695,7 +16198,7 @@ fn lower_json_scan_reduce(
             _ => zero_of(acc_ty),
         },
     };
-    let Some(reducer) = prepare_reducer(b, reducer) else {
+    let Some(reducer) = prepare_reducer(b, reducer, false) else {
         return Operand::Const(Const::Unit);
     };
     let cursor = b.new_slot(i64_ty());
@@ -16771,7 +16274,7 @@ fn lower_json_scan_reduce(
                 let arg = cur.take().unwrap_or_else(|| {
                     Operand::Value(lower_struct_elem(b, None, &None, row, &index, struct_id))
                 });
-                let call_args = stage_call_args(arg, &prepared_stages[stage_idx].captures);
+                let call_args = stage_call_args(arg, &stage_captures[stage_idx]);
                 cur = Some(emit_named_call(
                     b,
                     ProgramCall::from_validated(func),
@@ -16786,7 +16289,7 @@ fn lower_json_scan_reduce(
                         Operand::Value(lower_struct_elem(b, None, &None, row, &index, struct_id))
                     }
                 };
-                let call_args = stage_call_args(arg, &prepared_stages[stage_idx].captures);
+                let call_args = stage_call_args(arg, &stage_captures[stage_idx]);
                 let pred = b.fresh_value(Ty::Bool);
                 b.push(Stmt::Let(
                     pred,
@@ -16802,19 +16305,6 @@ fn lower_json_scan_reduce(
             hir::StageKind::WhereField { field } => {
                 let pred = lower_current_pipeline_field(b, &cur, *field, Ty::Bool)
                     .unwrap_or_else(|| lower_field_access(b, None, &None, row, &index, *field, Ty::Bool));
-                let accepted = b.new_block();
-                b.terminate(Term::Branch(Operand::Value(pred), accepted, cont));
-                b.cur = accepted;
-            }
-            hir::StageKind::WhereStrContains { .. } => {
-                let elem = cur
-                    .clone()
-                    .expect("where(str.contains) requires a loaded str element");
-                let nl = prepared_stages[stage_idx]
-                    .needle
-                    .as_ref()
-                    .expect("a WhereStrContains stage has a lowered needle");
-                let pred = lower_where_str_contains_pred(b, nl, elem);
                 let accepted = b.new_block();
                 b.terminate(Term::Branch(Operand::Value(pred), accepted, cont));
                 b.cur = accepted;
@@ -16945,11 +16435,13 @@ fn lower_json_scan_reduce(
 enum CollectKind<'a> {
     /// `to_array`: append the element itself.
     Collect,
-    /// Sequential `par_map`: apply the terminal callback after the original stages.
+    /// `par_map`: apply the terminal callback after the original stages.
     /// Borrow its original captures just like scan; never synthesize short-lived HIR stages.
+    /// A kernel writes from `out` on, where there is room, and yields the count.
     Map {
         func: &'a str,
         captures: &'a [hir::Expr],
+        out: Option<Operand>,
     },
     /// `scan(init, f)`: thread an accumulator (`acc = f(acc, element)`, seeded with `init`) and
     /// append the running accumulator. `captures` are a lifted lambda's captured values, passed
@@ -17018,9 +16510,17 @@ fn lower_array_collect(
     else {
         return (Operand::Const(Const::Unit), Vec::new());
     };
-    let Some(prepared_stages) = prepare_pipeline_stages(b, stages) else {
+    let Some(stage_captures) = stage_captures(b, stages) else {
         return (Operand::Const(Const::Unit), Vec::new());
     };
+    let last = if let CollectKind::Map { func, .. } | CollectKind::Scan { func, .. } = &kind { Some(*func) } else { None };
+    let appends = !matches!(kind, CollectKind::AdditiveScanSum { .. })
+        && computed::appends(&b.ctx.unobserved_callables, &b.structs, source.ty, stages, last, matches!(kind, CollectKind::Scan { .. }), elem);
+    let short = appends && !matches!(kind, CollectKind::Scan { .. }) && computed::is_short(&b.ctx.unobserved_callables, stages, last, elem);
+    let straight = appends
+        || !matches!(kind, CollectKind::Scan { .. })
+            && computed::is_straight(&b.ctx.unobserved_callables, stages, last, false);
+    let given = if let CollectKind::Map { out, .. } = &kind { out.clone() } else { None };
     let kind = match kind {
         CollectKind::Collect => PreparedCollectKind::Collect,
         CollectKind::AdditiveScanSum { init } => {
@@ -17030,7 +16530,7 @@ fn lower_array_collect(
             }
             PreparedCollectKind::AdditiveScanSum(weighted_scan::ScanSum::new(b, elem, bound.clone(), init))
         }
-        CollectKind::Map { func, captures } => {
+        CollectKind::Map { func, captures, .. } => {
             let mut lowered = Vec::with_capacity(captures.len());
             for capture in captures {
                 lowered.push(lower_expr(b, capture));
@@ -17039,7 +16539,7 @@ fn lower_array_collect(
                 }
             }
             PreparedCollectKind::Map {
-                func: ProgramCall::from_validated(func),
+                func: computed::callable(b, func, straight),
                 captures: lowered,
             }
         }
@@ -17060,7 +16560,7 @@ fn lower_array_collect(
                 }
             }
             PreparedCollectKind::Scan {
-                func: ProgramCall::from_validated(func),
+                func: computed::callable(b, func, straight),
                 init,
                 captures: lowered,
             }
@@ -17091,8 +16591,8 @@ fn lower_array_collect(
     // removes one allocator call + one free and one buffer's worth of peak RSS. Fail-closed: any
     // other shape (borrowed source, arena value, `chunks`/struct/`str` element, mismatched layout,
     // value used after the call — which would keep `temp_free` clear) allocates and frees as before.
-    // The `ALIGN_BUFFER_DONATE=off` measurement/regression toggle (mirrors `ALIGN_SORT_ADAPTIVE`;
-    // `CacheContext::from_env` force-disables the object cache when it is set) reverts to allocate+free.
+    // The `ALIGN_BUFFER_DONATE=off` measurement/regression toggle (`CacheContext::from_env`
+    // force-disables the object cache when it is set) reverts to allocate+free.
     let donation = donation_decision(DonationInputs {
         arena_active: arena.is_some(),
         source: source.ty,
@@ -17110,7 +16610,9 @@ fn lower_array_collect(
     // Output buffer: `bound` (upper-bound = source length) elements. map/where never grow
     // the count, so the buffer never needs to be resized.
     let out_ptr = b.fresh_value(Ty::Box(scalar_of(elem)));
-    let alloc = if donate {
+    let alloc = if let Some(given) = given.clone() {
+        Rvalue::Use(given)
+    } else if donate {
         // Reuse the donated source buffer's base pointer as the output storage. Reads
         // (`SliceIndex(sv, i)`) and writes (`PtrStore(out_ptr, out_idx, ...)`) share this memory;
         // both stay plain (non-`noalias`) so the vectorizer keeps its in-place read-before-write
@@ -17172,6 +16674,9 @@ fn lower_array_collect(
     let body = b.new_block();
     let cont = b.new_block();
     let exit = b.new_block();
+    if short && !matches!(bound, Operand::Const(Const::Int(..=LEFT_TO_LLVM, _))) {
+        b.unrolled.push(header);
+    }
     b.terminate(Term::Goto(header));
 
     // header: while i < len
@@ -17199,25 +16704,31 @@ fn lower_array_collect(
         None
     } else if let Some(sv) = &slice_val {
         let src_elem = match source.ty {
-            Ty::Slice(s) | Ty::DynArray(s) => align_sema::scalar_to_ty(s),
             Ty::DynSliceArray(p) => Ty::Slice(align_sema::prim_to_scalar(p)),
-            _ => elem,
+            ty => element_ty(ty, elem),
         };
         let x = b.fresh_value(src_elem);
         b.push(Stmt::Let(x, Rvalue::SliceIndex(sv.clone(), index.clone())));
         Some(Operand::Value(x))
     } else if scalar_slot_src {
-        let src_elem = match source.ty {
-            Ty::Array(s, _) => align_sema::scalar_to_ty(s),
-            _ => elem,
-        };
-        let x = b.fresh_value(src_elem);
+        let x = b.fresh_value(element_ty(source.ty, elem));
         b.push(Stmt::Let(x, Rvalue::Index(slot, index.clone())));
         Some(Operand::Value(x))
     } else {
         None
     };
 
+    // Whether the element is left. `None` if a branch has asked, or if there is no `where`.
+    let mut kept: Option<Operand> = None;
+    let mut reject = |b: &mut Builder, pred: Operand| {
+        if appends {
+            kept = Some(accumulate_mask(b, kept.take(), pred));
+        } else {
+            let keep = b.new_block();
+            b.terminate(Term::Branch(pred, keep, cont));
+            b.cur = keep;
+        }
+    };
     for (stage_idx, stage) in stages.iter().enumerate() {
         match &stage.kind {
             hir::StageKind::Project { field } => {
@@ -17239,12 +16750,7 @@ fn lower_array_collect(
                 let arg = match cur.take() {
                     Some(a) => a,
                     None => {
-                        let sid = match source.ty {
-                            Ty::StructArray(id, _) | Ty::DynStructArray(id, _) => id,
-                            _ => unreachable!(
-                                "map with no loaded element must be over a struct array"
-                            ),
-                        };
+                        let sid = late_record(source.ty);
                         Operand::Value(lower_struct_elem(
                             b,
                             struct_view,
@@ -17255,10 +16761,10 @@ fn lower_array_collect(
                         ))
                     }
                 };
-                let call_args = stage_call_args(arg, &prepared_stages[stage_idx].captures);
+                let call_args = stage_call_args(arg, &stage_captures[stage_idx]);
                 cur = Some(emit_named_call(
                     b,
-                    ProgramCall::from_validated(func),
+                    computed::callable(b, func, straight),
                     call_args,
                     stage.out_ty,
                 ));
@@ -17270,12 +16776,7 @@ fn lower_array_collect(
                 let arg = match &cur {
                     Some(a) => a.clone(),
                     None => {
-                        let sid = match source.ty {
-                            Ty::StructArray(id, _) | Ty::DynStructArray(id, _) => id,
-                            _ => unreachable!(
-                                "where with no loaded element must be over a struct array"
-                            ),
-                        };
+                        let sid = late_record(source.ty);
                         Operand::Value(lower_struct_elem(
                             b,
                             struct_view,
@@ -17286,41 +16787,22 @@ fn lower_array_collect(
                         ))
                     }
                 };
-                let call_args = stage_call_args(arg, &prepared_stages[stage_idx].captures);
+                let call_args = stage_call_args(arg, &stage_captures[stage_idx]);
                 let pred = b.fresh_value(Ty::Bool);
                 b.push(Stmt::Let(
                     pred,
                     Rvalue::Call(
-                        DirectCall::Program(ProgramCall::from_validated(func)),
+                        DirectCall::Program(computed::callable(b, func, straight)),
                         call_args,
                     ),
                 ));
-                let keep = b.new_block();
-                b.terminate(Term::Branch(Operand::Value(pred), keep, cont));
-                b.cur = keep;
-            }
-            hir::StageKind::WhereStrContains { .. } => {
-                // Hoisted repeated-needle predicate (doc-13 §6.6): keep the element iff
-                // `finder_find(plan, s) >= 0`, reusing the plan built once before the loop.
-                let elem_op = cur
-                    .clone()
-                    .expect("where(str.contains) requires a loaded str element");
-                let nl = prepared_stages[stage_idx]
-                    .needle
-                    .as_ref()
-                    .expect("a WhereStrContains stage has a lowered needle");
-                let pred = lower_where_str_contains_pred(b, nl, elem_op);
-                let keep = b.new_block();
-                b.terminate(Term::Branch(Operand::Value(pred), keep, cont));
-                b.cur = keep;
+                reject(b, Operand::Value(pred));
             }
             hir::StageKind::WhereField { field } => {
                 let pred =
                     lower_current_pipeline_field(b, &cur, *field, Ty::Bool)
                     .unwrap_or_else(|| lower_field_access(b, struct_view, &slice_val, slot, &index, *field, Ty::Bool));
-                let keep = b.new_block();
-                b.terminate(Term::Branch(Operand::Value(pred), keep, cont));
-                b.cur = keep;
+                reject(b, Operand::Value(pred));
             }
         }
     }
@@ -17334,10 +16816,7 @@ fn lower_array_collect(
     let cur = match cur {
         Some(cur) => cur,
         None => {
-            let sid = match source.ty {
-                Ty::StructArray(id, _) | Ty::DynStructArray(id, _) | Ty::Soa(id) => id,
-                _ => unreachable!("a collect without a loaded element must be over a struct array"),
-            };
+            let sid = late_record(source.ty);
             Operand::Value(lower_struct_elem(
                 b,
                 struct_view,
@@ -17361,7 +16840,15 @@ fn lower_array_collect(
                 let mut args = vec![Operand::Value(prev), cur];
                 args.extend(captures.iter().cloned());
                 let folded = emit_named_call(b, func.clone(), args, elem);
-                b.push(Stmt::Store(acc_slot, folded.clone()));
+                let next = match &kept {
+                    Some(cond) => {
+                        let next = b.fresh_value(elem);
+                        b.push(Stmt::Let(next, Rvalue::Select { cond: cond.clone(), a: folded.clone(), b: Operand::Value(prev) }));
+                        Operand::Value(next)
+                    }
+                    None => folded.clone(),
+                };
+                b.push(Stmt::Store(acc_slot, next));
                 folded
             }
             _ => cur,
@@ -17373,12 +16860,7 @@ fn lower_array_collect(
             Operand::Value(out_idx),
             value,
         ));
-        let next = b.fresh_value(i64_ty());
-        b.push(Stmt::Let(
-            next,
-            Rvalue::Bin(BinOp::Add, Operand::Value(out_idx), index_const(1)),
-        ));
-        b.push(Stmt::Store(acc, Operand::Value(next)));
+        move_end(b, acc, Operand::Value(out_idx), kept);
     }
     b.terminate(Term::Goto(cont));
 
@@ -17398,6 +16880,9 @@ fn lower_array_collect(
     b.cur = exit;
     let len = b.fresh_value(i64_ty());
     b.push(Stmt::Let(len, Rvalue::Load(acc)));
+    if given.is_some() {
+        return (Operand::Value(len), lowered_terminal_captures);
+    }
     let arr = b.fresh_value(collected_array_type(elem));
     b.push(Stmt::Let(
         arr,
@@ -17424,6 +16909,24 @@ fn lower_array_collect(
         return (Operand::Value(sum), lowered_terminal_captures);
     }
     (Operand::Value(arr), lowered_terminal_captures)
+}
+
+/// LLVM writes out all rounds of a loop with a known end if they are few.
+const LEFT_TO_LLVM: i128 = 32;
+
+/// The end `at` of what a loop has written moves by one, or stays if the last element is not `kept`. The next one is
+/// written over it then.
+fn move_end(b: &mut Builder, end: Slot, at: Operand, kept: Option<Operand>) {
+    let next = sort_int(b, BinOp::Add, at.clone(), index_const(1));
+    let next = match kept {
+        Some(cond) => {
+            let value = b.fresh_value(i64_ty());
+            b.push(Stmt::Let(value, Rvalue::Select { cond, a: next, b: at }));
+            Operand::Value(value)
+        }
+        None => next,
+    };
+    b.push(Stmt::Store(end, next));
 }
 
 /// Abort unless `have == want` — the cold-edge guard `map_into` emits so `dst.len() == source.len()`
@@ -17485,9 +16988,10 @@ fn lower_array_map_into(
     else {
         return Operand::Const(Const::Unit);
     };
-    let Some(prepared_stages) = prepare_pipeline_stages(b, stages) else {
+    let Some(stage_captures) = stage_captures(b, stages) else {
         return Operand::Const(Const::Unit);
     };
+    let straight = computed::is_straight(&b.ctx.unobserved_callables, stages, None, false);
     // `map_into` reads its source (never consumes it), so there is never a fresh owned source
     // buffer to free here. Sema's alias gate restricts the source to a named array/slice, a
     // sub-slice of one, or a fixed array literal — never a fn-returned owned `array<T>` or a nested
@@ -17550,9 +17054,8 @@ fn lower_array_map_into(
         None
     } else if let Some(sv) = &slice_val {
         let src_elem = match source.ty {
-            Ty::Slice(s) | Ty::DynArray(s) => align_sema::scalar_to_ty(s),
             Ty::DynSliceArray(p) => Ty::Slice(align_sema::prim_to_scalar(p)),
-            _ => elem,
+            ty => element_ty(ty, elem),
         };
         let x = b.fresh_value(src_elem);
         let load = if emit_noalias {
@@ -17567,11 +17070,7 @@ fn lower_array_map_into(
         b.push(Stmt::Let(x, load));
         Some(Operand::Value(x))
     } else if scalar_slot {
-        let src_elem = match source.ty {
-            Ty::Array(s, _) => align_sema::scalar_to_ty(s),
-            _ => elem,
-        };
-        let x = b.fresh_value(src_elem);
+        let x = b.fresh_value(element_ty(source.ty, elem));
         b.push(Stmt::Let(x, Rvalue::Index(slot, index.clone())));
         Some(Operand::Value(x))
     } else {
@@ -17598,12 +17097,7 @@ fn lower_array_map_into(
                 let arg = match cur.take() {
                     Some(a) => a,
                     None => {
-                        let sid = match source.ty {
-                            Ty::StructArray(id, _) | Ty::DynStructArray(id, _) => id,
-                            _ => unreachable!(
-                                "map with no loaded element must be over a struct array"
-                            ),
-                        };
+                        let sid = late_record(source.ty);
                         Operand::Value(lower_struct_elem(
                             b,
                             struct_view,
@@ -17614,17 +17108,16 @@ fn lower_array_map_into(
                         ))
                     }
                 };
-                let call_args = stage_call_args(arg, &prepared_stages[stage_idx].captures);
+                let call_args = stage_call_args(arg, &stage_captures[stage_idx]);
                 cur = Some(emit_named_call(
                     b,
-                    ProgramCall::from_validated(func),
+                    computed::callable(b, func, straight),
                     call_args,
                     stage.out_ty,
                 ));
             }
             hir::StageKind::Where { .. }
-            | hir::StageKind::WhereField { .. }
-            | hir::StageKind::WhereStrContains { .. } => {
+            | hir::StageKind::WhereField { .. } => {
                 unreachable!("map_into rejects filtering `where` stages in sema")
             }
         }
@@ -18594,7 +18087,7 @@ fn lower_array_partition(
     else {
         return Operand::Const(Const::Unit);
     };
-    let Some(prepared_stages) = prepare_pipeline_stages(b, stages) else {
+    let Some(stage_captures) = stage_captures(b, stages) else {
         return Operand::Const(Const::Unit);
     };
     let mut prepared_pred_captures = Vec::with_capacity(pred_captures.len());
@@ -18605,6 +18098,8 @@ fn lower_array_partition(
         }
     }
 
+    // Every element is written into both then.
+    let splits = computed::splits(&b.ctx.unobserved_callables, &b.structs, stages, pred_func, elem);
     // Two output buffers, each an upper-bound `bound` elements (a split never grows the count).
     let alloc_buf = |b: &mut Builder| {
         let p = b.fresh_value(Ty::Box(scalar_of(elem)));
@@ -18664,25 +18159,31 @@ fn lower_array_partition(
         None
     } else if let Some(sv) = &slice_val {
         let src_elem = match source.ty {
-            Ty::Slice(s) | Ty::DynArray(s) => align_sema::scalar_to_ty(s),
             Ty::DynSliceArray(p) => Ty::Slice(align_sema::prim_to_scalar(p)),
-            _ => elem,
+            ty => element_ty(ty, elem),
         };
         let x = b.fresh_value(src_elem);
         b.push(Stmt::Let(x, Rvalue::SliceIndex(sv.clone(), index.clone())));
         Some(Operand::Value(x))
     } else if scalar_slot_src {
-        let src_elem = match source.ty {
-            Ty::Array(s, _) => align_sema::scalar_to_ty(s),
-            _ => elem,
-        };
-        let x = b.fresh_value(src_elem);
+        let x = b.fresh_value(element_ty(source.ty, elem));
         b.push(Stmt::Let(x, Rvalue::Index(slot, index.clone())));
         Some(Operand::Value(x))
     } else {
         None
     };
 
+    // Whether the element is left. `None` if a branch has asked, or if there is no `where`.
+    let mut kept: Option<Operand> = None;
+    let mut reject = |b: &mut Builder, pred: Operand| {
+        if splits {
+            kept = Some(accumulate_mask(b, kept.take(), pred));
+        } else {
+            let keep = b.new_block();
+            b.terminate(Term::Branch(pred, keep, cont));
+            b.cur = keep;
+        }
+    };
     for (stage_idx, stage) in stages.iter().enumerate() {
         match &stage.kind {
             hir::StageKind::Project { field } => {
@@ -18702,12 +18203,7 @@ fn lower_array_partition(
                 let arg = match cur.take() {
                     Some(a) => a,
                     None => {
-                        let sid = match source.ty {
-                            Ty::StructArray(id, _) | Ty::DynStructArray(id, _) => id,
-                            _ => unreachable!(
-                                "map with no loaded element must be over a struct array"
-                            ),
-                        };
+                        let sid = late_record(source.ty);
                         Operand::Value(lower_struct_elem(
                             b,
                             struct_view,
@@ -18718,10 +18214,10 @@ fn lower_array_partition(
                         ))
                     }
                 };
-                let call_args = stage_call_args(arg, &prepared_stages[stage_idx].captures);
+                let call_args = stage_call_args(arg, &stage_captures[stage_idx]);
                 cur = Some(emit_named_call(
                     b,
-                    ProgramCall::from_validated(func),
+                    computed::callable(b, func, splits),
                     call_args,
                     stage.out_ty,
                 ));
@@ -18730,12 +18226,7 @@ fn lower_array_partition(
                 let arg = match &cur {
                     Some(a) => a.clone(),
                     None => {
-                        let sid = match source.ty {
-                            Ty::StructArray(id, _) | Ty::DynStructArray(id, _) => id,
-                            _ => unreachable!(
-                                "where with no loaded element must be over a struct array"
-                            ),
-                        };
+                        let sid = late_record(source.ty);
                         Operand::Value(lower_struct_elem(
                             b,
                             struct_view,
@@ -18746,41 +18237,22 @@ fn lower_array_partition(
                         ))
                     }
                 };
-                let call_args = stage_call_args(arg, &prepared_stages[stage_idx].captures);
+                let call_args = stage_call_args(arg, &stage_captures[stage_idx]);
                 let pred = b.fresh_value(Ty::Bool);
                 b.push(Stmt::Let(
                     pred,
                     Rvalue::Call(
-                        DirectCall::Program(ProgramCall::from_validated(func)),
+                        DirectCall::Program(computed::callable(b, func, splits)),
                         call_args,
                     ),
                 ));
-                let keep = b.new_block();
-                b.terminate(Term::Branch(Operand::Value(pred), keep, cont));
-                b.cur = keep;
-            }
-            hir::StageKind::WhereStrContains { .. } => {
-                // Hoisted repeated-needle predicate (doc-13 §6.6): keep the element iff
-                // `finder_find(plan, s) >= 0`, reusing the plan built once before the loop.
-                let elem_op = cur
-                    .clone()
-                    .expect("where(str.contains) requires a loaded str element");
-                let nl = prepared_stages[stage_idx]
-                    .needle
-                    .as_ref()
-                    .expect("a WhereStrContains stage has a lowered needle");
-                let pred = lower_where_str_contains_pred(b, nl, elem_op);
-                let keep = b.new_block();
-                b.terminate(Term::Branch(Operand::Value(pred), keep, cont));
-                b.cur = keep;
+                reject(b, Operand::Value(pred));
             }
             hir::StageKind::WhereField { field } => {
                 let pred =
                     lower_current_pipeline_field(b, &cur, *field, Ty::Bool)
                     .unwrap_or_else(|| lower_field_access(b, struct_view, &slice_val, slot, &index, *field, Ty::Bool));
-                let keep = b.new_block();
-                b.terminate(Term::Branch(Operand::Value(pred), keep, cont));
-                b.cur = keep;
+                reject(b, Operand::Value(pred));
             }
         }
     }
@@ -18792,34 +18264,34 @@ fn lower_array_partition(
     b.push(Stmt::Let(
         pred,
         Rvalue::Call(
-            DirectCall::Program(ProgramCall::from_validated(pred_func)),
+            DirectCall::Program(computed::callable(b, pred_func, splits)),
             pred_args,
         ),
     ));
-    let to_a = b.new_block();
-    let to_b = b.new_block();
-    b.terminate(Term::Branch(Operand::Value(pred), to_a, to_b));
-
-    let append = |b: &mut Builder, buf: ValueId, acc: Slot| {
-        let oi = b.fresh_value(i64_ty());
-        b.push(Stmt::Let(oi, Rvalue::Load(acc)));
-        b.push(Stmt::PtrStore(
-            Operand::Value(buf),
-            Operand::Value(oi),
-            cur.clone(),
-        ));
-        let n = b.fresh_value(i64_ty());
-        b.push(Stmt::Let(
-            n,
-            Rvalue::Bin(BinOp::Add, Operand::Value(oi), index_const(1)),
-        ));
-        b.push(Stmt::Store(acc, Operand::Value(n)));
-        b.terminate(Term::Goto(cont));
+    let append = |b: &mut Builder, buf: ValueId, acc: Slot, kept: Option<Operand>| {
+        let end = sort_load(b, acc);
+        b.push(Stmt::PtrStore(Operand::Value(buf), end.clone(), cur.clone()));
+        move_end(b, acc, end, kept);
     };
-    b.cur = to_a;
-    append(b, out_a, acc_a);
-    b.cur = to_b;
-    append(b, out_b, acc_b);
+    if splits {
+        let first = Operand::Value(pred);
+        let other = b.fresh_value(Ty::Bool);
+        b.push(Stmt::Let(other, Rvalue::Un(UnOp::Not, first.clone())));
+        for (buf, acc, side) in [(out_a, acc_a, first), (out_b, acc_b, Operand::Value(other))] {
+            let kept = accumulate_mask(b, kept.clone(), side);
+            append(b, buf, acc, Some(kept));
+        }
+        b.terminate(Term::Goto(cont));
+    } else {
+        let to_a = b.new_block();
+        let to_b = b.new_block();
+        b.terminate(Term::Branch(Operand::Value(pred), to_a, to_b));
+        for (block, buf, acc) in [(to_a, out_a, acc_a), (to_b, out_b, acc_b)] {
+            b.cur = block;
+            append(b, buf, acc, None);
+            b.terminate(Term::Goto(cont));
+        }
+    }
 
     // cont: i += 1; loop.
     b.cur = cont;
@@ -18869,7 +18341,7 @@ fn lower_array_partition(
     Operand::Value(tup)
 }
 
-/// Key decoration and explicit comparison are mutually exclusive strategies of the same sorter.
+/// What an array is sorted by.
 /// The eager worklist keys expressions by address. Keep the original HIR alive and stable;
 /// temporary cloned captures could reuse another sort branch's cached operand.
 enum SortOrder<'a> {
@@ -18878,117 +18350,53 @@ enum SortOrder<'a> {
     Comparator { func: ProgramCall, captures: &'a [hir::Expr] },
 }
 
-/// Insertion-sort base-case cutoff for the merge sort in [`lower_array_sort`]. Runs no longer than
-/// this are sorted in place with insertion sort — for tiny N that beats merging (no scratch
-/// traffic, predictable branches) — after which the bottom-up merge passes take over. 32 sits in
-/// the 16–32 band the binary-optimization audit recommended.
+/// Runs of so many elements are sorted by insertion before [`lower_comparator_sort`] merges.
 const SORT_INSERTION_THRESHOLD: usize = 32;
 
-/// Whether a sort key type carries a **total order** or only a **partial order**. The adaptive
-/// ordered-run fast paths in [`lower_array_sort`] (whole-input ordered early exit + ordered
-/// run-boundary straight-copy, doc-12 §4.1) are sound only for a total order: they use the negated
-/// strict compare `!(right < left)` as an "already ordered" proof, which holds when `<` is a strict
-/// total order but not for IEEE floats — a NaN makes `!(right < left)` non-transitive, so it is not
-/// a real ordering witness. Total-order keys take the fast path; every other key type keeps the
-/// exact stable bottom-up merge.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum KeyOrder {
-    /// A strict total order (integers, characters, byte-lexicographic strings, booleans): the
-    /// adaptive ordered-run paths are emitted.
-    Total,
-    /// Not a proven total order (IEEE floats with NaN, and — fail-closed — every other scalar):
-    /// keep the plain merge path, no adaptive blocks.
-    PartialFloat,
-}
-
-/// Classify a sort key scalar's ordering. **Fail-closed:** only the enumerated total-order scalars
-/// take the adaptive fast path; every other variant — including any `Scalar` added in the future —
-/// maps to [`KeyOrder::PartialFloat`] and keeps the plain merge path. There is deliberately **no
-/// `_` / `..` wildcard**: a new `Scalar` variant must be classified here explicitly, or this stops
-/// compiling (the project's fail-closed-on-new-IR-variant rule).
-fn sort_key_order(s: &align_sema::Scalar) -> KeyOrder {
+/// What sorts scalars in place. Equal whole numbers, characters and texts may change places, since nobody
+/// can tell them apart. Floats keep their order.
+fn runtime_sort(element: align_sema::Scalar) -> Option<RuntimeKey> {
     use align_sema::Scalar;
-    match s {
-        // Strict total orders. `str` is byte-lexicographic (`Ord(str)`), which is total; `bool`
-        // orders `false < true`. `BinOp::Lt` is already wired for each of these in the merge.
-        Scalar::Int(_) | Scalar::Char | Scalar::Str | Scalar::Bool => KeyOrder::Total,
-        // IEEE 754: not a total order (NaN is unordered) — must keep the merge path.
-        Scalar::Float(_) => KeyOrder::PartialFloat,
-        // Fail-closed. These are not valid sort keys today (sema restricts `sort` to
-        // Copy Ord scalars and keyed comparison columns to Copy Ord scalars), but they are explicit so a
-        // future new `Scalar` variant is a compile error here until it is deliberately triaged into
-        // Total or PartialFloat.
-        Scalar::Raw | Scalar::Unit
-        | Scalar::Struct(_)
-        | Scalar::Tuple(_)
-        | Scalar::String
-        | Scalar::DynArray(_)
-        | Scalar::DynStructArray(_)
-        | Scalar::DynResponseArray
-        | Scalar::Slice(_)
-        | Scalar::Enum(_)
-        | Scalar::Tagged(_)
-        | Scalar::Soa(_)
-        | Scalar::SoaParam(_)
-        | Scalar::JsonDoc
-        | Scalar::Param(_)
-        | Scalar::Reader
-        | Scalar::Writer
-        | Scalar::Logger
-        | Scalar::XmlReader
-        | Scalar::Buffer
-        | Scalar::CodecBatch
-        | Scalar::CodecI64Column
-        | Scalar::CodecF64Column
-        | Scalar::CodecBoolColumn
-        | Scalar::Bitset
-        | Scalar::CodecStrColumn
-        | Scalar::CryptoDigest
-        | Scalar::FsDirectory
-        | Scalar::FsDirCursor | Scalar::FsWatcher
-        | Scalar::ProcessSignalSubscription | Scalar::ProcessChildScope | Scalar::ProcessMember | Scalar::FsMemoryWriter | Scalar::FsSealedFile | Scalar::ShmRegion | Scalar::ProcessImage | Scalar::ProcessUserNamespace | Scalar::Command
-        | Scalar::CodecEncoder
-        | Scalar::SignatureKey(_)
-        | Scalar::Regex
-        | Scalar::Captures
-        | Scalar::CliParsed
-        | Scalar::TcpConn
-        | Scalar::TcpListener | Scalar::UnixConn | Scalar::UnixListener
-        | Scalar::UdpSocket
-        | Scalar::Child
-        | Scalar::File
-        | Scalar::HttpClient
-        | Scalar::HttpRequest | Scalar::Http2Streams
-        | Scalar::HttpResponse
-        | Scalar::HttpServer
-        | Scalar::HttpRequestCtx
-        | Scalar::ResponseBuilder
-        | Scalar::HttpStream
-        | Scalar::HttpUpgrade
-        | Scalar::HttpReadStream
-        | Scalar::HttpSseStream
-        | Scalar::RunOutput
-        | Scalar::RunBytes
-        | Scalar::Fn(_) => KeyOrder::PartialFloat,
-        Scalar::Resource(_) | Scalar::ResourceRef(_) => KeyOrder::PartialFloat,
-    }
+    Some(match element {
+        Scalar::Int(IntTy { bits: 8, signed: true }) => RuntimeKey::SortI8,
+        Scalar::Int(IntTy { bits: 16, signed: true }) => RuntimeKey::SortI16,
+        Scalar::Int(IntTy { bits: 32, signed: true }) => RuntimeKey::SortI32,
+        Scalar::Int(IntTy { bits: 64, signed: true }) => RuntimeKey::SortI64,
+        Scalar::Int(IntTy { bits: 8, signed: false }) => RuntimeKey::SortU8,
+        Scalar::Int(IntTy { bits: 16, signed: false }) => RuntimeKey::SortU16,
+        Scalar::Int(IntTy { bits: 32, signed: false }) | Scalar::Char => RuntimeKey::SortU32,
+        Scalar::Int(IntTy { bits: 64, signed: false }) => RuntimeKey::SortU64,
+        Scalar::Float(FloatTy { bits: 32 }) => RuntimeKey::SortF32,
+        Scalar::Float(FloatTy { bits: 64 }) => RuntimeKey::SortF64,
+        Scalar::Str => RuntimeKey::SortStr,
+        _ => return None,
+    })
 }
 
-/// The narrowest merge-pass run-pair width for which [`lower_array_sort`] emits the ordered
-/// run-boundary straight-copy check (refinement 2). Pass 1 (`width == SORT_INSERTION_THRESHOLD`) has
-/// the most run pairs and the least straight-copy benefit, so its per-pair boundary check is pure
-/// overhead on merge-heavy inputs (measured ≈ 7% on random/reverse). Applying the check only from
-/// pass 2 (`width >= 2 * SORT_INSERTION_THRESHOLD == 64`) removes that regression (random/reverse/
-/// low-cardinality all within ≈ 1.5% of the pre-change baseline) while retaining the tail-swap /
-/// 1%-swap / already-sorted wins, which come mostly from higher passes — the measured w64 shape in
-/// doc-12 §4.1.
-/// The minimum merge-pass run-pair width at which the ordered run-boundary check (refinement 2) is
-/// emitted, for **both** plain sort and `sort_by_key`. A key-mode-dependent threshold was measured
-/// (doc-12 §4.1 keyed sweep over {32, 64, 128, 256, 512}) and **rejected**: `64` is the peak for
-/// keyed too — lower widths regress every keyed workload, higher widths pull the keyed negatives a
-/// little closer but forfeit the keyed tail-swap / 1 %-swap wins (drop them below 1.10x), and none
-/// clears all keyed negatives *and* keeps the wins. So a single threshold stays.
-const SORT_BOUNDARY_MIN_WIDTH: i64 = 2 * SORT_INSERTION_THRESHOLD as i64;
+/// What sorts elements by a column of keys, and what these keys are there.
+fn runtime_sort_by(key: Ty) -> Option<(RuntimeKey, Ty)> {
+    Some(match key {
+        Ty::Int(_) | Ty::Char => (RuntimeKey::SortByInt, i64_ty()),
+        Ty::Float(_) => (RuntimeKey::SortByFloat, Ty::Float(FloatTy { bits: 64 })),
+        Ty::Str | Ty::String => (RuntimeKey::SortByText, Ty::Str),
+        _ => return None,
+    })
+}
+
+/// A number which stands among the others as `key` does.
+fn widened_key(b: &mut Builder, mut key: Operand, from: Ty, to: Ty) -> Operand {
+    if from == u64_ty() {
+        let flipped = b.fresh_value(from);
+        b.push(Stmt::Let(flipped, Rvalue::Bin(BinOp::BitXor, key, Operand::Const(Const::Int(1 << 63, from)))));
+        key = Operand::Value(flipped);
+    }
+    if from == to {
+        return key;
+    }
+    let value = b.fresh_value(to);
+    b.push(Stmt::Let(value, Rvalue::Cast { operand: key, from, to }));
+    Operand::Value(value)
+}
 
 /// `let v = x <op> y` on `i64`, returning `v` as an operand.
 fn sort_int(b: &mut Builder, op: BinOp, x: Operand, y: Operand) -> Operand {
@@ -19001,14 +18409,6 @@ fn sort_int(b: &mut Builder, op: BinOp, x: Operand, y: Operand) -> Operand {
 fn sort_cmp(b: &mut Builder, op: BinOp, x: Operand, y: Operand) -> Operand {
     let v = b.fresh_value(Ty::Bool);
     b.push(Stmt::Let(v, Rvalue::Bin(op, x, y)));
-    Operand::Value(v)
-}
-
-/// Boolean negation `!x` (i1). Used by the total-order boundary test `!(right < left)` so the
-/// adaptive path needs no separate `Le` primitive (doc-12 §4.1).
-fn sort_not(b: &mut Builder, x: Operand) -> Operand {
-    let v = b.fresh_value(Ty::Bool);
-    b.push(Stmt::Let(v, Rvalue::Un(UnOp::Not, x)));
     Operand::Value(v)
 }
 
@@ -19029,7 +18429,11 @@ fn sort_min(b: &mut Builder, x: Operand, y: Operand) -> Operand {
 
 /// Load the `i64` slot `s`.
 fn sort_load(b: &mut Builder, s: Slot) -> Operand {
-    let v = b.fresh_value(i64_ty());
+    load_slot(b, s, i64_ty())
+}
+
+fn load_slot(b: &mut Builder, s: Slot, ty: Ty) -> Operand {
+    let v = b.fresh_value(ty);
     b.push(Stmt::Let(v, Rvalue::Load(s)));
     Operand::Value(v)
 }
@@ -19051,7 +18455,7 @@ fn collected_array_type(elem: Ty) -> Ty {
 
 /// Heap-allocate a transient `count`-element scratch buffer of `ty`, returning its raw buffer
 /// pointer (for `PtrStore`) and a `{ptr,len}` value (for `SliceIndex`). Always a free-standing heap
-/// allocation (arena-independent), balanced by `DropValue` before the sort returns (deep for the String owner column) —
+/// allocation (arena-independent), balanced by `DropValue` before the sort returns (deep for texts which own their bytes) —
 /// the same transient-scratch discipline `group_by` uses.
 fn sort_alloc_buf(b: &mut Builder, ty: Ty, len: &Operand) -> (Operand, Operand) {
     let ptr = b.fresh_value(Ty::Box(scalar_of(ty)));
@@ -19073,76 +18477,29 @@ fn sort_alloc_buf(b: &mut Builder, ty: Ty, len: &Operand) -> (Operand, Operand) 
     (Operand::Value(ptr), Operand::Value(val))
 }
 
-/// One merge/drain step: `dst_arr[k] = src_arr[s]` (and, when sorting by key, `dst_keys[k] =
-/// src_keys[s]`), then advance both the source cursor `s_slot` and the destination cursor `k_slot`.
-/// `src_*` are `{ptr,len}` values (read via `SliceIndex`); `dst_*_ptr` are raw buffer pointers
-/// (written via `PtrStore`). Element and key move together so a later comparison stays O(1).
-#[allow(clippy::too_many_arguments)]
-fn sort_copy_step(
-    b: &mut Builder,
-    has_keys: bool,
-    elem: Ty,
-    kty: Ty,
-    src_arr: &Operand,
-    src_keys: &Operand,
-    dst_arr_ptr: &Operand,
-    dst_keys_ptr: &Operand,
-    s_slot: Slot,
-    k_slot: Slot,
-) {
+/// `dst[k] = src[s]`, then the next of both. `src` is a `{ptr,len}` value, `dst` a raw buffer pointer.
+fn sort_copy_step(b: &mut Builder, elem: Ty, src: &Operand, dst: &Operand, s_slot: Slot, k_slot: Slot) {
     let si = sort_load(b, s_slot);
     let ki = sort_load(b, k_slot);
-    let e = sort_read(b, src_arr, si.clone(), elem);
-    b.push(Stmt::PtrStore(dst_arr_ptr.clone(), ki.clone(), e));
-    if has_keys {
-        let kv = sort_read(b, src_keys, si.clone(), kty);
-        b.push(Stmt::PtrStore(dst_keys_ptr.clone(), ki.clone(), kv));
-    }
+    let e = sort_read(b, src, si.clone(), elem);
+    b.push(Stmt::PtrStore(dst.clone(), ki.clone(), e));
     let s_next = sort_int(b, BinOp::Add, si, index_const(1));
     b.push(Stmt::Store(s_slot, s_next));
     let k_next = sort_int(b, BinOp::Add, ki, index_const(1));
     b.push(Stmt::Store(k_slot, k_next));
 }
 
-/// `source.….sort()` / `.sort_by_key(f)` / `.sort_by(cmp)` — materialize the surviving elements into an owned
-/// `array<T>` (the `to_array` collect loop), then sort that buffer ascending and return it.
+/// `source.….sort()` / `.sort_by_key(f)` / `.sort_by(cmp)` — collect the elements which are left into an owned
+/// `array<T>` (the `to_array` loop), then sort that buffer and return it.
 ///
-/// The sort is a **stable, bottom-up merge sort** (O(n log n)) with an insertion-sort base case for
-/// short runs ([`SORT_INSERTION_THRESHOLD`]). It runs in place over the collected buffer `arr`,
-/// alternating merge passes between `arr` and a same-sized heap scratch buffer `tmp`. Only an odd
-/// pass count needs a final copy back into `arr`. Stability comes from taking the left run
-/// first on equal keys (insertion shifts only on a strict `>`; merge takes the right run only on a
-/// strict `<`).
+/// `sort()` is one call of the runtime ([`runtime_sort`]). So is `sort_by_key` ([`runtime_sort_by`]), behind a loop
+/// which writes the key of each element **once** into a buffer beside the elements. A `str` key is a view, so this
+/// buffer is freed without looking into it. A `string` key goes there as a view too, and stays in a second buffer,
+/// selected by the cleanup bit of each call. The drop of that buffer releases only what is owned. `sort_by` is
+/// [`lower_comparator_sort`]. All three are stable.
 ///
-/// For `sort_by_key`, the key of each element is computed **exactly once** into a parallel `keys`
-/// buffer (decorate), carried alongside the elements while comparisons remain (so they read a
-/// precomputed key, never re-call `f`), and freed at the end — the fix for the old per-comparison
-/// `key(arr[j])` recomputation. A `str` key is a borrowed `{ptr,len}` view (Copy), so freeing the
-/// key buffers is a shallow spine `DropValue` that never touches the pointed-to bytes. Owned
-/// String keys use those same Copy comparison headers, plus an unsorted nullable String column
-/// selected by each call's cleanup bit. Its single recursive Drop releases only heap-owned keys.
-///
-/// `sort_by` calls its comparator as `(current, predecessor)` during insertion and
-/// `(right_head, left_head)` during merge. It has no key column or adaptive probes; even
-/// Impure callbacks follow this fixed procedure. Scratch stays delayed in diagnostic off-mode.
-///
-/// Elements are Copy scalars or records, including borrowed `str` headers. The result and scratch
-/// spines never own string bytes, so no element needs a deep move/drop. Reads use `SliceIndex`; writes use
-/// `PtrStore` through a buffer pointer (`SlicePtr`).
-///
-/// **Adaptive ordered-run fast paths (doc-12 §4.1), total-order keys only** ([`sort_key_order`] ==
-/// [`KeyOrder::Total`] — integers, characters, byte-lexicographic strings, booleans; IEEE floats
-/// keep the plain merge because `!(right < left)` is not an ordering witness under NaN). (1) After
-/// decoration, nondecreasing input returns unchanged and strictly decreasing input reverses in
-/// place. Neither path needs merge scratch. (2) On merge passes at least [`SORT_BOUNDARY_MIN_WIDTH`] wide (i.e. from
-/// pass 2 — the narrow pass-1 check is skipped as measured-net-negative), a pass copies an adjacent
-/// run pair straight into its destination (no comparison) when its boundary is already ordered
-/// (`!(cmp_src[mid] < cmp_src[mid-1])`) or the right run is empty, which yields the identical stable
-/// output.
-///
-/// Independently of key order, the ping buffers (`tmp`, and keyed `ktmp`) are allocated only behind
-/// a `len > 32` gate, so a `len <= 32` sort — handled entirely by the insertion base case — makes
-/// zero ping-buffer allocations. Worst case stays a stable O(n log n) merge.
+/// Elements are Copy scalars or records, including `str` views. No buffer owns the bytes of a text, so no element
+/// needs a deep move or drop.
 fn lower_array_sort(
     b: &mut Builder,
     source: &hir::Expr,
@@ -19151,11 +18508,18 @@ fn lower_array_sort(
     order: SortOrder<'_>,
     terminal: &hir::Expr,
 ) -> Operand {
-    // Reuse the direct sort's comparisons and ping buffer instead of decorating each
-    // element with an identical key. Effectful and captured keys still run exactly once.
+    // A key which is the element needs no buffer. Effectful and captured keys still run exactly once.
+    let mut turned = false;
     let order = match order {
         SortOrder::Key { ref func, captures: [], key_ty }
             if key_ty == elem && b.ctx.identity_keys.contains(func.as_str()) => SortOrder::Direct,
+        SortOrder::Comparator { ref func, captures: [] }
+            if align_sema::ty_to_scalar(elem).and_then(runtime_sort).is_some()
+                && let Some(&highest_first) = b.ctx.direct_orders.get(func.as_str()) =>
+        {
+            turned = highest_first;
+            SortOrder::Direct
+        }
         other => other,
     };
     let terminal_captures = match &order {
@@ -19177,267 +18541,159 @@ fn lower_array_sort(
     if !lowering_continues(b) {
         return Operand::Const(Const::Unit);
     }
-    let key = match &order {
-        SortOrder::Key { func, key_ty, .. } => Some((func, *key_ty)),
-        _ => None,
-    };
-    let comparator = match &order {
-        SortOrder::Comparator { func, .. } => Some(func),
-        _ => None,
-    };
-    let has_keys = key.is_some();
-    let owned_keys = key.is_some_and(|(_, ty)| ty == Ty::String);
-    // Sorting only copies comparison keys; ownership stays in a separate, unsorted column.
-    let kty = if owned_keys {
-        Ty::Str
-    } else {
-        key.map_or(elem, |(_, ty)| ty)
-    };
-
-    // Lower the key function's captures ONCE (loop-invariant); `key_of` reuses them, so a
-    // `sort_by_key` key is computed exactly N times (decorate), never per comparison.
-    let key_of = |b: &mut Builder, v: Operand| -> Operand {
-        match key {
-            Some((func, ty)) => {
-                let mut args = Vec::with_capacity(1 + lowered_captures.len());
-                args.push(v);
-                args.extend(lowered_captures.iter().cloned());
-                emit_named_call(b, func.clone(), args, ty)
-            }
-            None => v,
-        }
-    };
-    let compare = |b: &mut Builder, op: BinOp, left: Operand, right: Operand| -> Operand {
-        if let Some(func) = comparator {
-            let mut args = Vec::with_capacity(2 + lowered_captures.len());
-            // Insertion's predecessor > current is expressed as cmp(current, predecessor).
-            if op == BinOp::Gt { args.extend([right, left]); } else { args.extend([left, right]); }
-            args.extend(lowered_captures.iter().cloned());
-            emit_named_call(b, func.clone(), args, Ty::Bool)
-        } else {
-            sort_cmp(b, op, left, right)
-        }
-    };
-
-    // The key-scalar ordering decides whether the adaptive ordered-run fast paths (doc-12 §4.1) are
-    // emitted at all. Fail-closed: a non-scalar / unclassifiable key keeps the plain merge path.
-    let key_order = align_sema::ty_to_scalar(kty)
-        .map(|s| sort_key_order(&s))
-        .unwrap_or(KeyOrder::PartialFloat);
-
-    // The adaptive total-order fast paths (doc-12 §4.1) are on by default (the shipped shape). Setting
-    // `ALIGN_SORT_ADAPTIVE=off` reverts to the pre-change algorithm (no ordered early exit, no
-    // ordered-boundary straight-copy, ping buffers allocated up front) — the baseline the
-    // `bench/adaptive_sort` before/after probe compiles from this same compiler. Zero effect when
-    // unset. Refinements are gated by key order: only a total-order key can take any new path.
-    //
-    // Cache safety: this env read MUST stay at MIR-lowering level (here), never in codegen — the
-    // per-unit `impl_hash` fingerprints the structural MIR program, so reading it here makes the object-cache
-    // key differ between the two shapes. `CacheContext::from_env` additionally forces the object cache
-    // off whenever this var is set (fail-closed). Do not move this read into `align_codegen_llvm`.
-    let adaptive = std::env::var("ALIGN_SORT_ADAPTIVE").ok().as_deref() != Some("off");
-    // Comparator invocations have a fixed sequential procedure, even when the callable is Pure:
-    // purity does not establish ordering laws or totality. Their tiny-input scratch rule is also
-    // independent of the legacy direct/key diagnostic baseline.
-    let emit_precheck = comparator.is_none() && adaptive && key_order == KeyOrder::Total;
-    let emit_boundary = comparator.is_none() && adaptive && key_order == KeyOrder::Total;
-    let delay_scratch = comparator.is_some() || adaptive;
-
-    let arr_ptr = {
-        let p = b.fresh_value(Ty::Box(scalar_of(elem)));
-        b.push(Stmt::Let(p, Rvalue::SlicePtr(arr.clone())));
-        Operand::Value(p)
-    };
     let len = {
         let l = b.fresh_value(i64_ty());
         b.push(Stmt::Let(l, Rvalue::SliceLen(arr.clone())));
         Operand::Value(l)
     };
+    match order {
+        SortOrder::Direct => {
+            let Some(sort) = align_sema::ty_to_scalar(elem).and_then(runtime_sort) else {
+                b.terminate(Term::Unreachable);
+                return Operand::Const(Const::Unit);
+            };
+            let data = b.fresh_value(Ty::Box(scalar_of(elem)));
+            b.push(Stmt::Let(data, Rvalue::SlicePtr(arr.clone())));
+            let elements = sort_by::Elements { view: arr.clone(), data: Operand::Value(data), ty: elem };
+            // Zeros of two signs are equal and keep their order, so they are turned over twice.
+            if turned && matches!(elem, Ty::Float(_)) {
+                sort_by::turn(b, &elements, &len);
+            }
+            let done = b.fresh_value(Ty::Unit);
+            b.push(Stmt::Let(done, Rvalue::Call(DirectCall::Runtime(sort), vec![Operand::Value(data), len.clone()])));
+            if turned {
+                sort_by::turn(b, &elements, &len);
+            }
+            arr
+        }
+        SortOrder::Key { func, key_ty, .. } => {
+            lower_keyed_sort(b, arr, len, elem, func, &lowered_captures, key_ty)
+        }
+        SortOrder::Comparator { func, .. } => {
+            lower_comparator_sort(b, &arr, len, elem, &func, &lowered_captures);
+            arr
+        }
+    }
+}
 
-    // Shared exit plumbing (all key types): `ret` returns `arr`; `free_keys` (created below, after
-    // the `keys` allocation) frees the `sort_by_key` decorate buffer on every post-decorate exit;
-    // the merge path additionally frees the ping buffers before reaching `free_keys`. `keys` must be
-    // freed on every exit *after* it is allocated, but the empty/unkeyed-singleton exit happens *before* any
-    // allocation, so it targets `ret`.
-    let ret = b.new_block();
-
-    // Empty input needs no work. An unkeyed singleton is also already sorted, but a keyed
-    // singleton must still execute its key callable once through the ordinary decorate path.
-    let sort_start = b.new_block();
-    let minimum_len = if has_keys { 1 } else { 2 };
-    let needs_work = sort_cmp(b, BinOp::Ge, len.clone(), index_const(minimum_len));
-    b.terminate(Term::Branch(needs_work, sort_start, ret));
-
-    b.cur = sort_start;
-
-    // The decorate buffer `keys` and any String owner column are allocated up front; they span
-    // decorate, the ordered precheck, the insertion runs, and every merge. The element ping buffer
-    // `tmp` (and, when keyed, the key ping buffer `ktmp`) are deferred behind the `len > 32` merge
-    // gate below, so a `len <= 32` sort performs zero ping-buffer allocations (doc-12 §4.1). When
-    // `!has_keys`, `keys` is an unused dummy (`arr`) that no code path reads or frees.
-    let (keys_ptr, keys_val) = if has_keys {
-        sort_alloc_buf(b, kty, &len)
-    } else {
-        (arr_ptr.clone(), arr.clone())
+/// Sorts `arr` by what `func` says of each element.
+fn lower_keyed_sort(
+    b: &mut Builder,
+    arr: Operand,
+    len: Operand,
+    elem: Ty,
+    func: ProgramCall,
+    captures: &[Operand],
+    key_ty: Ty,
+) -> Operand {
+    let Some((sort, column)) = runtime_sort_by(key_ty) else {
+        b.terminate(Term::Unreachable);
+        return Operand::Const(Const::Unit);
     };
-    let key_owners = owned_keys.then(|| {
+    // Nothing is allocated for no elements. The key of a single one is still computed.
+    let start = b.new_block();
+    let ret = b.new_block();
+    let some = sort_cmp(b, BinOp::Ge, len.clone(), index_const(1));
+    b.terminate(Term::Branch(some, start, ret));
+
+    b.cur = start;
+    let (keys_ptr, keys) = sort_alloc_buf(b, column, &len);
+    let owners = (key_ty == Ty::String).then(|| {
         let (pointer, values) = sort_alloc_buf(b, Ty::String, &len);
         // Transfer staging only: this slot never has an independent Drop or cleanup flag.
         let selected = b.new_slot(Ty::String);
         (pointer, values, selected)
     });
+    let index = b.new_slot(i64_ty());
+    b.push(Stmt::Store(index, index_const(0)));
+    let head = b.new_block();
+    let body = b.new_block();
+    let sorted = b.new_block();
+    b.terminate(Term::Goto(head));
 
-    // Pre-change baseline (`!delay_scratch`): allocate the ping buffers up front, like the original
-    // algorithm, so the `none` variant is byte-for-byte the pre-change shape (minus the adaptive
-    // blocks). With `delay_scratch` they are allocated behind the `len > 32` gate instead (below).
-    let upfront_scratch: Option<(Operand, Operand, Operand, Operand)> = if delay_scratch {
-        None
-    } else {
-        let (tp, tv) = sort_alloc_buf(b, elem, &len);
-        let (kp, kv) = if has_keys {
-            sort_alloc_buf(b, kty, &len)
-        } else {
-            (arr_ptr.clone(), arr.clone())
-        };
-        Some((tp, tv, kp, kv))
-    };
+    b.cur = head;
+    let i = sort_load(b, index);
+    let more = sort_cmp(b, BinOp::Lt, i.clone(), len);
+    b.terminate(Term::Branch(more, body, sorted));
 
-    // `free_keys` is created *after* the `keys` allocation so its `DropValue(keys_val)` references a
-    // value whose defining block is emitted earlier (codegen fills SSA values in block-creation
-    // order during a single linear pass, so a definition must precede its uses in that order).
-    let free_keys = b.new_block();
-
-    // Decorate: keys[i] = key(arr[i]) for i in 0..len (each key computed exactly once).
-    if has_keys {
-        let di = b.new_slot(i64_ty());
-        b.push(Stmt::Store(di, index_const(0)));
-        let dh = b.new_block();
-        let dbody = b.new_block();
-        let dexit = b.new_block();
-        b.terminate(Term::Goto(dh));
-
-        b.cur = dh;
-        let dv = sort_load(b, di);
-        let dc = sort_cmp(b, BinOp::Lt, dv, len.clone());
-        b.terminate(Term::Branch(dc, dbody, dexit));
-
-        b.cur = dbody;
-        let dvi = sort_load(b, di);
-        let e = sort_read(b, &arr, dvi.clone(), elem);
-        let k = key_of(b, e);
-        if !lowering_continues(b) {
+    b.cur = body;
+    let mut args = Vec::with_capacity(1 + captures.len());
+    args.push(sort_read(b, &arr, i.clone(), elem));
+    args.extend(captures.iter().cloned());
+    let key = emit_named_call(b, func, args, key_ty);
+    if !lowering_continues(b) {
+        return Operand::Const(Const::Unit);
+    }
+    let key = if let Some((pointer, _, selected)) = &owners {
+        let Some(cleanup) = b.value_drop_flag(&key) else {
+            b.terminate(Term::Unreachable);
             return Operand::Const(Const::Unit);
-        }
-        let k = if let Some((pointer, _, selected)) = &key_owners {
-            let Some(cleanup) = b.value_drop_flag(&k) else {
-                b.terminate(Term::Unreachable);
-                return Operand::Const(Const::Unit);
-            };
-            let view = lower_view_retype(b, k.clone(), Ty::Str);
-            b.push(Stmt::DropFlagInit(*selected));
-            let retain = b.new_block();
-            let stored = b.new_block();
-            b.terminate(Term::Branch(cleanup, retain, stored));
-            b.cur = retain;
-            b.push(Stmt::Store(*selected, k));
-            b.terminate(Term::Goto(stored));
-            b.cur = stored;
-            let header = b.fresh_value(Ty::String);
-            b.push(Stmt::Let(header, Rvalue::Load(*selected)));
-            b.push(Stmt::PtrStore(pointer.clone(), dvi.clone(), Operand::Value(header)));
-            view
-        } else {
-            k
         };
-        b.push(Stmt::PtrStore(keys_ptr.clone(), dvi.clone(), k));
-        let dn = sort_int(b, BinOp::Add, dvi, index_const(1));
-        b.push(Stmt::Store(di, dn));
-        b.terminate(Term::Goto(dh));
-
-        b.cur = dexit;
-    }
-
-    // The comparison-key column read by the ordered precheck:
-    // the decorated `keys` when sorting by key, else the collected elements themselves. Reading it
-    // never re-calls the key function (keys are already decorated), so the key evaluation count is
-    // unchanged. Owned (cloned) so later `DropValue(keys_val)` / `arr` moves stay unentangled.
-    let cmp_src = if has_keys {
-        keys_val.clone()
+        let view = lower_view_retype(b, key.clone(), Ty::Str);
+        b.push(Stmt::DropFlagInit(*selected));
+        let retain = b.new_block();
+        let stored = b.new_block();
+        b.terminate(Term::Branch(cleanup, retain, stored));
+        b.cur = retain;
+        b.push(Stmt::Store(*selected, key));
+        b.terminate(Term::Goto(stored));
+        b.cur = stored;
+        let header = b.fresh_value(Ty::String);
+        b.push(Stmt::Let(header, Rvalue::Load(*selected)));
+        b.push(Stmt::PtrStore(pointer.clone(), i.clone(), Operand::Value(header)));
+        view
     } else {
-        arr.clone()
+        widened_key(b, key, key_ty, column)
     };
+    b.push(Stmt::PtrStore(keys_ptr, i.clone(), key));
+    let next = sort_int(b, BinOp::Add, i, index_const(1));
+    b.push(Stmt::Store(index, next));
+    b.terminate(Term::Goto(head));
 
-    // The first pair selects nondecreasing or strictly decreasing. An equal pair anywhere
-    // disqualifies reversal, so equal keys always retain their original order.
-    if emit_precheck {
-        if has_keys {
-            // A singleton still needed its key evaluated, but has no pair to read.
-            let pairs = b.new_block();
-            let two = sort_cmp(b, BinOp::Ge, len.clone(), index_const(2));
-            b.terminate(Term::Branch(two, pairs, free_keys));
-            b.cur = pairs;
-        }
-        let first = sort_read(b, &cmp_src, index_const(0), kty);
-        let second = sort_read(b, &cmp_src, index_const(1), kty);
-        let decreases = sort_cmp(b, BinOp::Lt, second, first);
-        let last = sort_int(b, BinOp::Sub, len.clone(), index_const(1));
-        let cursor = b.new_slot(i64_ty());
-        b.push(Stmt::Store(cursor, index_const(1)));
-        let ascending = b.new_block();
-        let descending = b.new_block();
-        let reverse = b.new_block();
-        let unordered = b.new_block();
-        b.terminate(Term::Branch(decreases, descending, ascending));
+    b.cur = sorted;
+    let done = b.fresh_value(Ty::Unit);
+    b.push(Stmt::Let(done, Rvalue::Call(DirectCall::Runtime(sort), vec![arr.clone(), keys.clone()])));
+    b.push(Stmt::DropValue(keys));
+    if let Some((_, values, _)) = owners {
+        b.push(Stmt::DropValue(values));
+    }
+    b.terminate(Term::Goto(ret));
 
-        // Choose the direction once. Comparing each pair's direction against the first
-        // inside a shared loop adds work to the already ordered case.
-        for (scan, done) in [(ascending, free_keys), (descending, reverse)] {
-            let pair = b.new_block();
-            b.cur = scan;
-            let i = sort_load(b, cursor);
-            let more = sort_cmp(b, BinOp::Lt, i.clone(), last.clone());
-            b.terminate(Term::Branch(more, pair, done));
+    b.cur = ret;
+    arr
+}
 
-            b.cur = pair;
-            let left = sort_read(b, &cmp_src, i.clone(), kty);
-            let next = sort_int(b, BinOp::Add, i, index_const(1));
-            let right = sort_read(b, &cmp_src, next.clone(), kty);
-            let decreases = sort_cmp(b, BinOp::Lt, right, left);
-            b.push(Stmt::Store(cursor, next));
-            b.terminate(if scan == descending {
-                Term::Branch(decreases, scan, unordered)
-            } else {
-                Term::Branch(decreases, unordered, scan)
-            });
-        }
-
-        // All comparisons are complete. Swap only the collected elements, leaving the
-        // decoration and any owned string keys untouched for the shared cleanup.
-        b.cur = reverse;
-        b.push(Stmt::Store(cursor, index_const(0)));
-        let reverse_head = b.new_block();
-        let swap = b.new_block();
-        b.terminate(Term::Goto(reverse_head));
-
-        b.cur = reverse_head;
-        let lo = sort_load(b, cursor);
-        let hi = sort_int(b, BinOp::Sub, last, lo.clone());
-        let distinct = sort_cmp(b, BinOp::Lt, lo.clone(), hi.clone());
-        b.terminate(Term::Branch(distinct, swap, free_keys));
-
-        b.cur = swap;
-        let left = sort_read(b, &arr, lo.clone(), elem);
-        let right = sort_read(b, &arr, hi.clone(), elem);
-        b.push(Stmt::PtrStore(arr_ptr.clone(), lo.clone(), right));
-        b.push(Stmt::PtrStore(arr_ptr.clone(), hi, left));
-        let next = sort_int(b, BinOp::Add, lo, index_const(1));
-        b.push(Stmt::Store(cursor, next));
-        b.terminate(Term::Goto(reverse_head));
-
-        b.cur = unordered;
+/// Sorts `arr` with a function of the program which says whether an element stands before another. That may have
+/// effects or be no order at all, so what is compared when is fixed: runs of [`SORT_INSERTION_THRESHOLD`] elements
+/// by insertion, as `(current, predecessor)`, then merges from below, as `(right, left)`. An equal element is never
+/// moved over another. Merging needs a second buffer, which is allocated for more than one run only.
+fn lower_comparator_sort(
+    b: &mut Builder,
+    arr: &Operand,
+    len: Operand,
+    elem: Ty,
+    func: &ProgramCall,
+    captures: &[Operand],
+) {
+    let call = |b: &mut Builder, func: ProgramCall, left: Operand, right: Operand| -> Operand {
+        let mut args = Vec::with_capacity(2 + captures.len());
+        args.extend([left, right]);
+        args.extend(captures.iter().cloned());
+        emit_named_call(b, func, args, Ty::Bool)
+    };
+    let before = |b: &mut Builder, left: Operand, right: Operand| call(b, func.clone(), left, right);
+    let arr_ptr = {
+        let p = b.fresh_value(Ty::Box(scalar_of(elem)));
+        b.push(Stmt::Let(p, Rvalue::SlicePtr(arr.clone())));
+        Operand::Value(p)
+    };
+    let ret = b.new_block();
+    if b.ctx.unobserved_callables.contains_key(func.as_str()) {
+        let elements = sort_by::Elements { view: arr.clone(), data: arr_ptr.clone(), ty: elem };
+        let computed = computed::callable(b, func.as_str(), true);
+        sort_by::split(b, &elements, &len, &|b, left, right| call(b, computed.clone(), left, right), &before, ret);
     }
 
-    // Base case: insertion-sort each run of up to THRESHOLD elements in place (carrying `keys`).
     let rs = b.new_slot(i64_ty());
     b.push(Stmt::Store(rs, index_const(0)));
     let base_head = b.new_block();
@@ -19452,138 +18708,21 @@ fn lower_array_sort(
 
     b.cur = base_run;
     let run_start = sort_load(b, rs);
-    let run_end = {
-        let e = sort_int(
-            b,
-            BinOp::Add,
-            run_start.clone(),
-            index_const(SORT_INSERTION_THRESHOLD),
-        );
-        sort_min(b, e, len.clone())
-    };
-    // insertion sort arr[run_start .. run_end): i from run_start+1, shift down to run_start.
-    let ii = b.new_slot(i64_ty());
-    let i0 = sort_int(b, BinOp::Add, run_start.clone(), index_const(1));
-    b.push(Stmt::Store(ii, i0));
-    let ins_head = b.new_block();
-    let ins_body = b.new_block();
-    let base_next = b.new_block();
-    b.terminate(Term::Goto(ins_head));
-
-    b.cur = ins_head;
-    let iv = sort_load(b, ii);
-    let icond = sort_cmp(b, BinOp::Lt, iv, run_end.clone());
-    b.terminate(Term::Branch(icond, ins_body, base_next));
-
-    b.cur = ins_body;
-    let ivb = sort_load(b, ii);
-    // Save the element (and its key) being inserted before any shifting overwrites arr[i].
-    let cur_elem = sort_read(b, &arr, ivb.clone(), elem);
-    let cur_key = if has_keys {
-        sort_read(b, &keys_val, ivb.clone(), kty)
-    } else {
-        cur_elem.clone()
-    };
-    let jj = b.new_slot(i64_ty());
-    let j0 = sort_int(b, BinOp::Sub, ivb.clone(), index_const(1));
-    b.push(Stmt::Store(jj, j0));
-    let ins_jhead = b.new_block();
-    let ins_jcmp = b.new_block();
-    let ins_shift = b.new_block();
-    let ins_place = b.new_block();
-    b.terminate(Term::Goto(ins_jhead));
-
-    // ins_jhead: while j >= run_start (then test key[j] > cur_key in ins_jcmp).
-    b.cur = ins_jhead;
-    let jv = sort_load(b, jj);
-    let jge = sort_cmp(b, BinOp::Ge, jv, run_start.clone());
-    b.terminate(Term::Branch(jge, ins_jcmp, ins_place));
-
-    // ins_jcmp: strict `>` → stop on equal keys (stable).
-    b.cur = ins_jcmp;
-    let jvc = sort_load(b, jj);
-    let kj = if has_keys {
-        sort_read(b, &keys_val, jvc.clone(), kty)
-    } else {
-        sort_read(b, &arr, jvc.clone(), elem)
-    };
-    let gt = compare(b, BinOp::Gt, kj, cur_key.clone());
-    b.terminate(Term::Branch(gt, ins_shift, ins_place));
-
-    // ins_shift: arr[j+1] = arr[j] (and keys); j -= 1.
-    b.cur = ins_shift;
-    let jvs = sort_load(b, jj);
-    let jp1 = sort_int(b, BinOp::Add, jvs.clone(), index_const(1));
-    let ej = sort_read(b, &arr, jvs.clone(), elem);
-    b.push(Stmt::PtrStore(arr_ptr.clone(), jp1.clone(), ej));
-    if has_keys {
-        let kjv = sort_read(b, &keys_val, jvs.clone(), kty);
-        b.push(Stmt::PtrStore(keys_ptr.clone(), jp1, kjv));
-    }
-    let jdec = sort_int(b, BinOp::Sub, jvs, index_const(1));
-    b.push(Stmt::Store(jj, jdec));
-    b.terminate(Term::Goto(ins_jhead));
-
-    // ins_place: arr[j+1] = cur_elem (and cur_key); i += 1.
-    b.cur = ins_place;
-    let jvp = sort_load(b, jj);
-    let jf1 = sort_int(b, BinOp::Add, jvp, index_const(1));
-    b.push(Stmt::PtrStore(
-        arr_ptr.clone(),
-        jf1.clone(),
-        cur_elem.clone(),
-    ));
-    if has_keys {
-        b.push(Stmt::PtrStore(keys_ptr.clone(), jf1, cur_key.clone()));
-    }
-    let inext = sort_int(b, BinOp::Add, ivb, index_const(1));
-    b.push(Stmt::Store(ii, inext));
-    b.terminate(Term::Goto(ins_head));
-
-    // base_next: advance to the next run.
-    b.cur = base_next;
-    let rsn = sort_int(
-        b,
-        BinOp::Add,
-        run_start,
-        index_const(SORT_INSERTION_THRESHOLD),
-    );
-    b.push(Stmt::Store(rs, rsn));
+    let next_run = sort_int(b, BinOp::Add, run_start.clone(), index_const(SORT_INSERTION_THRESHOLD));
+    let run_end = sort_min(b, next_run.clone(), len.clone());
+    sort_insertion(b, elem, arr, &arr_ptr, run_start, run_end, &before);
+    b.push(Stmt::Store(rs, next_run));
     b.terminate(Term::Goto(base_head));
 
-    // (3) Delayed merge-only scratch (all key types, doc-12 §4.1). A merge pass runs only while
-    // `width < len` with `width` starting at THRESHOLD, i.e. only when `len > 32`. With
-    // `delay_scratch`, allocate the ping buffers `tmp` (and keyed `ktmp`) only on that branch, so a
-    // `len <= 32` sort never allocates them and exits straight to `free_keys`. Without it (the
-    // pre-change baseline), the ping buffers were already allocated up front.
     b.cur = merge_setup;
-    let (tmp_ptr, tmp_val, ktmp_ptr, ktmp_val) = if delay_scratch {
-        let need_merge = sort_cmp(
-            b,
-            BinOp::Gt,
-            len.clone(),
-            index_const(SORT_INSERTION_THRESHOLD),
-        );
-        let alloc_scratch = b.new_block();
-        b.terminate(Term::Branch(need_merge, alloc_scratch, free_keys));
-        // alloc_scratch dominates every merge/copyback block (they are reachable only through it), so
-        // the ping-buffer SSA values are defined before use on every path that reads them.
-        b.cur = alloc_scratch;
-        let (tp, tv) = sort_alloc_buf(b, elem, &len);
-        let (kp, kv) = if has_keys {
-            sort_alloc_buf(b, kty, &len)
-        } else {
-            (arr_ptr.clone(), arr.clone())
-        };
-        (tp, tv, kp, kv)
-    } else {
-        // Up-front buffers (baseline); `b.cur` stays `merge_setup`, which falls straight into the
-        // pass loop. A `len <= 32` sort still runs the empty pass loop and frees them via merge_free.
-        upfront_scratch.expect("upfront scratch is allocated when !delay_scratch")
-    };
+    let need_merge = sort_cmp(b, BinOp::Gt, len.clone(), index_const(SORT_INSERTION_THRESHOLD));
+    let alloc_scratch = b.new_block();
+    b.terminate(Term::Branch(need_merge, alloc_scratch, ret));
+    b.cur = alloc_scratch;
+    let (tmp_ptr, tmp_val) = sort_alloc_buf(b, elem, &len);
 
     // Emit passes in pairs so every PtrStore keeps its direct allocation provenance.
-    // A completed pair always leaves both columns in the original buffers.
+    // A completed pair always leaves the elements in the original buffer.
     let ww = b.new_slot(i64_ty());
     b.push(Stmt::Store(ww, index_const(SORT_INSERTION_THRESHOLD)));
     let pass_head = b.new_block();
@@ -19599,24 +18738,18 @@ fn lower_array_sort(
     b.terminate(Term::Branch(needed, forward, merge_free));
 
     b.cur = forward;
-    sort_merge_pass(
-        b, width.clone(), &len, elem, kty, has_keys, emit_boundary,
-        (&arr, &keys_val), (&tmp_ptr, &ktmp_ptr), &compare,
-    );
+    sort_merge_pass(b, width.clone(), &len, elem, arr, &tmp_ptr, &before);
     let next_width = sort_int(b, BinOp::Mul, width, index_const(2));
     let more = sort_cmp(b, BinOp::Lt, next_width.clone(), len.clone());
     b.terminate(Term::Branch(more, reverse, copyback));
 
     b.cur = reverse;
-    sort_merge_pass(
-        b, next_width.clone(), &len, elem, kty, has_keys, emit_boundary,
-        (&tmp_val, &ktmp_val), (&arr_ptr, &keys_ptr), &compare,
-    );
+    sort_merge_pass(b, next_width.clone(), &len, elem, &tmp_val, &arr_ptr, &before);
     let next = sort_int(b, BinOp::Mul, next_width, index_const(2));
     b.push(Stmt::Store(ww, next));
     b.terminate(Term::Goto(pass_head));
 
-    // Odd pass count. Return the collected array and leave the unused keys in scratch.
+    // Odd pass count.
     b.cur = copyback;
     let cb = b.new_slot(i64_ty());
     b.push(Stmt::Store(cb, index_const(0)));
@@ -19637,47 +18770,95 @@ fn lower_array_sort(
     b.push(Stmt::Store(cb, cbn));
     b.terminate(Term::Goto(cb_head));
 
-    // merge_free: shallow-spine free of the ping buffers (only allocated on the `len > 32` path, so
-    // only freed here). Never `arr`, which is returned. Falls into `free_keys`.
+    // The second buffer owns no bytes of texts.
     b.cur = merge_free;
     b.push(Stmt::DropValue(tmp_val));
-    if has_keys {
-        b.push(Stmt::DropValue(ktmp_val));
-    }
-    b.terminate(Term::Goto(free_keys));
-
-    // free_keys: free the `sort_by_key` decorate buffer (shallow spine — `str` keys are Copy views).
-    // Reached by every post-decorate exit (ordered early exit, the `len <= 32` gate, and the merge
-    // path via `merge_free`); the pre-decorate empty/unkeyed-singleton exit skips it (nothing allocated).
-    b.cur = free_keys;
-    if has_keys {
-        b.push(Stmt::DropValue(keys_val));
-    }
-    if let Some((_, owners, _)) = key_owners {
-        b.push(Stmt::DropValue(owners));
-    }
     b.terminate(Term::Goto(ret));
 
     b.cur = ret;
-    arr
 }
 
-/// Merge one pass from the current array headers into distinct raw output pointers.
-/// The same schedule handles the return pass, including boundary checks on its own source.
-#[allow(clippy::too_many_arguments)]
+/// Sorts the elements of `arr` from `start` on and below `end`, each by moving those behind it which it stands before.
+fn sort_insertion(
+    b: &mut Builder,
+    elem: Ty,
+    arr: &Operand,
+    arr_ptr: &Operand,
+    start: Operand,
+    end: Operand,
+    before: &impl Fn(&mut Builder, Operand, Operand) -> Operand,
+) {
+    let ii = b.new_slot(i64_ty());
+    let i0 = sort_int(b, BinOp::Add, start.clone(), index_const(1));
+    b.push(Stmt::Store(ii, i0));
+    let ins_head = b.new_block();
+    let ins_body = b.new_block();
+    let done = b.new_block();
+    b.terminate(Term::Goto(ins_head));
+
+    b.cur = ins_head;
+    let iv = sort_load(b, ii);
+    let icond = sort_cmp(b, BinOp::Lt, iv, end);
+    b.terminate(Term::Branch(icond, ins_body, done));
+
+    b.cur = ins_body;
+    let ivb = sort_load(b, ii);
+    // Save the element being inserted before any shifting overwrites arr[i].
+    let cur_elem = sort_read(b, arr, ivb.clone(), elem);
+    let jj = b.new_slot(i64_ty());
+    let j0 = sort_int(b, BinOp::Sub, ivb.clone(), index_const(1));
+    b.push(Stmt::Store(jj, j0));
+    let ins_jhead = b.new_block();
+    let ins_jcmp = b.new_block();
+    let ins_shift = b.new_block();
+    let ins_place = b.new_block();
+    b.terminate(Term::Goto(ins_jhead));
+
+    // ins_jhead: while j >= start (then ask in ins_jcmp whether it stands before arr[j]).
+    b.cur = ins_jhead;
+    let jv = sort_load(b, jj);
+    let jge = sort_cmp(b, BinOp::Ge, jv, start);
+    b.terminate(Term::Branch(jge, ins_jcmp, ins_place));
+
+    // ins_jcmp: stop at an equal element (stable).
+    b.cur = ins_jcmp;
+    let jvc = sort_load(b, jj);
+    let predecessor = sort_read(b, arr, jvc, elem);
+    let shift = before(b, cur_elem.clone(), predecessor);
+    b.terminate(Term::Branch(shift, ins_shift, ins_place));
+
+    // ins_shift: arr[j+1] = arr[j]; j -= 1.
+    b.cur = ins_shift;
+    let jvs = sort_load(b, jj);
+    let jp1 = sort_int(b, BinOp::Add, jvs.clone(), index_const(1));
+    let ej = sort_read(b, arr, jvs.clone(), elem);
+    b.push(Stmt::PtrStore(arr_ptr.clone(), jp1, ej));
+    let jdec = sort_int(b, BinOp::Sub, jvs, index_const(1));
+    b.push(Stmt::Store(jj, jdec));
+    b.terminate(Term::Goto(ins_jhead));
+
+    // ins_place: arr[j+1] = cur_elem; i += 1.
+    b.cur = ins_place;
+    let jvp = sort_load(b, jj);
+    let jf1 = sort_int(b, BinOp::Add, jvp, index_const(1));
+    b.push(Stmt::PtrStore(arr_ptr.clone(), jf1, cur_elem));
+    let inext = sort_int(b, BinOp::Add, ivb, index_const(1));
+    b.push(Stmt::Store(ii, inext));
+    b.terminate(Term::Goto(ins_head));
+
+    b.cur = done;
+}
+
+/// Merges the runs of `width` elements in `arr` by pairs into the buffer at `tmp_ptr`.
 fn sort_merge_pass(
     b: &mut Builder,
     width: Operand,
     len: &Operand,
     elem: Ty,
-    kty: Ty,
-    has_keys: bool,
-    emit_boundary: bool,
-    (arr, keys_val): (&Operand, &Operand),
-    (tmp_ptr, ktmp_ptr): (&Operand, &Operand),
-    compare: &impl Fn(&mut Builder, BinOp, Operand, Operand) -> Operand,
+    arr: &Operand,
+    tmp_ptr: &Operand,
+    before: &impl Fn(&mut Builder, Operand, Operand) -> Operand,
 ) {
-    let cmp_src = if has_keys { keys_val } else { arr };
     let lo = b.new_slot(i64_ty());
     b.push(Stmt::Store(lo, index_const(0)));
     let lo_head = b.new_block();
@@ -19701,72 +18882,7 @@ fn sort_merge_pass(
         let h = sort_int(b, BinOp::Add, lo_start.clone(), two_w);
         sort_min(b, h, len.clone())
     };
-    // Both the (2) straight-copy path and the comparison merge converge on `merge_done` (advance to
-    // the next run pair). `do_merge` holds the comparison merge; the straight-copy path skips it.
-    let do_merge = b.new_block();
-    let merge_done = b.new_block();
-
-    // (2) Ordered run-boundary / empty-right straight-copy — total-order keys only (doc-12 §4.1).
-    // If the right run is empty (`mid >= hi`, a lone leftover run), or the pair boundary is already
-    // ordered (`!(cmp_src[mid] < cmp_src[mid-1])`), the concatenation `arr[lo_start..hi]` is already
-    // sorted, so copy it straight into `tmp` (a memcpy-shaped loop) instead of comparison-merging.
-    // This yields the identical output to the take-left-on-tie stable merge (a straight copy keeps
-    // input order), so stability is preserved. The empty-right test must come first: it guards the
-    // `cmp_src[mid]` read, which is in range only when the right run is non-empty (`mid < hi`).
-    if emit_boundary {
-        let sc_head = b.new_block();
-        let sc_body = b.new_block();
-        let bnd_check = b.new_block();
-        let sck = b.new_slot(i64_ty());
-        b.push(Stmt::Store(sck, lo_start.clone()));
-        // Width threshold ([`SORT_BOUNDARY_MIN_WIDTH`]): on the narrow early pass (`width == 32`) skip
-        // the boundary check entirely and comparison-merge — it costs the most and helps the least
-        // there. `width` is loop-invariant within a pass, so this guard predicts perfectly.
-        let wide = sort_cmp(
-            b,
-            BinOp::Ge,
-            width.clone(),
-            Operand::Const(Const::Int(SORT_BOUNDARY_MIN_WIDTH.into(), i64_ty())),
-        );
-        let bstart = b.new_block();
-        b.terminate(Term::Branch(wide, bstart, do_merge));
-        b.cur = bstart;
-        let right_empty = sort_cmp(b, BinOp::Ge, mid.clone(), hi.clone());
-        b.terminate(Term::Branch(right_empty, sc_head, bnd_check));
-
-        // bnd_check: boundary ordered iff NOT (cmp_src[mid] < cmp_src[mid-1]) (Lt + negate, no `Le`).
-        b.cur = bnd_check;
-        let mid_m1 = sort_int(b, BinOp::Sub, mid.clone(), index_const(1));
-        let k_at_mid = sort_read(b, cmp_src, mid.clone(), kty);
-        let k_at_prev = sort_read(b, cmp_src, mid_m1, kty);
-        let inverted = sort_cmp(b, BinOp::Lt, k_at_mid, k_at_prev);
-        let ordered = sort_not(b, inverted);
-        b.terminate(Term::Branch(ordered, sc_head, do_merge));
-
-        // sc_head/sc_body: tmp[k] = arr[k] (and ktmp[k] = keys[k]) for k in lo_start..hi.
-        b.cur = sc_head;
-        let scv = sort_load(b, sck);
-        let sc_cond = sort_cmp(b, BinOp::Lt, scv, hi.clone());
-        b.terminate(Term::Branch(sc_cond, sc_body, merge_done));
-
-        b.cur = sc_body;
-        let sci = sort_load(b, sck);
-        let se = sort_read(b, arr, sci.clone(), elem);
-        b.push(Stmt::PtrStore(tmp_ptr.clone(), sci.clone(), se));
-        if has_keys {
-            let sk = sort_read(b, keys_val, sci.clone(), kty);
-            b.push(Stmt::PtrStore(ktmp_ptr.clone(), sci.clone(), sk));
-        }
-        let scn = sort_int(b, BinOp::Add, sci, index_const(1));
-        b.push(Stmt::Store(sck, scn));
-        b.terminate(Term::Goto(sc_head));
-    } else {
-        // Partial-order keys: always comparison-merge (no ordering witness available).
-        b.terminate(Term::Goto(do_merge));
-    }
-
     // Merge arr[lo_start..mid] and arr[mid..hi] into tmp[lo_start..hi] (stable).
-    b.cur = do_merge;
     let mi = b.new_slot(i64_ty());
     b.push(Stmt::Store(mi, lo_start.clone()));
     let mj = b.new_slot(i64_ty());
@@ -19781,6 +18897,7 @@ fn sort_merge_pass(
     let drain_l_body = b.new_block();
     let drain_r_head = b.new_block();
     let drain_r_body = b.new_block();
+    let merge_done = b.new_block();
     b.terminate(Term::Goto(m_head));
 
     // m_head: while i < mid && j < hi.
@@ -19792,25 +18909,21 @@ fn sort_merge_pass(
     let both = sort_cmp(b, BinOp::And, ilt, jlt);
     b.terminate(Term::Branch(both, m_cmp, drain_l_head));
 
-    // m_cmp: take the right run only when key[j] < key[i] (strict → left-first on equal → stable).
+    // m_cmp: take the right run only when its element stands before the left one (stable).
     b.cur = m_cmp;
     let ci = sort_load(b, mi);
     let cj = sort_load(b, mj);
-    let key_i = sort_read(b, cmp_src, ci, kty);
-    let key_j = sort_read(b, cmp_src, cj, kty);
-    let take_right = compare(b, BinOp::Lt, key_j, key_i);
+    let left = sort_read(b, arr, ci, elem);
+    let right = sort_read(b, arr, cj, elem);
+    let take_right = before(b, right, left);
     b.terminate(Term::Branch(take_right, take_r, take_l));
 
     b.cur = take_r;
-    sort_copy_step(
-        b, has_keys, elem, kty, arr, keys_val, tmp_ptr, ktmp_ptr, mj, mk,
-    );
+    sort_copy_step(b, elem, arr, tmp_ptr, mj, mk);
     b.terminate(Term::Goto(m_head));
 
     b.cur = take_l;
-    sort_copy_step(
-        b, has_keys, elem, kty, arr, keys_val, tmp_ptr, ktmp_ptr, mi, mk,
-    );
+    sort_copy_step(b, elem, arr, tmp_ptr, mi, mk);
     b.terminate(Term::Goto(m_head));
 
     // drain_l: copy the rest of the left run.
@@ -19820,9 +18933,7 @@ fn sort_merge_pass(
     b.terminate(Term::Branch(dlc, drain_l_body, drain_r_head));
 
     b.cur = drain_l_body;
-    sort_copy_step(
-        b, has_keys, elem, kty, arr, keys_val, tmp_ptr, ktmp_ptr, mi, mk,
-    );
+    sort_copy_step(b, elem, arr, tmp_ptr, mi, mk);
     b.terminate(Term::Goto(drain_l_head));
 
     // drain_r: copy the rest of the right run.
@@ -19832,9 +18943,7 @@ fn sort_merge_pass(
     b.terminate(Term::Branch(drc, drain_r_body, merge_done));
 
     b.cur = drain_r_body;
-    sort_copy_step(
-        b, has_keys, elem, kty, arr, keys_val, tmp_ptr, ktmp_ptr, mj, mk,
-    );
+    sort_copy_step(b, elem, arr, tmp_ptr, mj, mk);
     b.terminate(Term::Goto(drain_r_head));
 
     // Continue at the end of the run pair.
@@ -20106,8 +19215,7 @@ fn donation_layouts_match(src: Ty, out_elem: Ty) -> bool {
 /// in-place buffer. `map` is `out[i] = f(src[i])` (out index == source index); `where` is stable
 /// compaction (`out_index <= source_index`, and the element is loaded before its slot can be
 /// overwritten). `scan` (an accumulator fold, out index == source index) is safe by the same rule.
-/// `WhereStrContains` (a `str` element) and `Project`/`WhereField` (a struct source) are excluded —
-/// the latter cannot even reach a scalar donated source, but the check fails closed regardless.
+/// `Project`/`WhereField` (a struct source) are excluded — they cannot even reach a scalar donated source, but the check fails closed regardless.
 fn donation_stages_ok(stages: &[hir::Stage]) -> bool {
     stages.iter().all(|s| {
         matches!(
@@ -25626,7 +24734,16 @@ fn lower_map_err(b: &mut Builder, result: &hir::Expr, f: &hir::Expr, out_ty: Ty)
 /// evaluated only in the branch where it can still change the result — `a && b` skips `b` when `a`
 /// is false (result `false`), `a || b` skips `b` when `a` is true (result `true`). Structurally an
 /// `if` over `a` that yields either the constant short-circuit value or `b`.
+///
+/// A function in its computed form ([`computed`]) evaluates both.
 fn lower_short_circuit(b: &mut Builder, op: BinOp, lhs: &hir::Expr, rhs: &hir::Expr) -> Operand {
+    if b.ctx.computes && computed::only_value(rhs) {
+        let l = lower_required!(b, lower_expr(b, lhs), Operand::Const(Const::Unit));
+        let r = lower_expr(b, rhs);
+        let v = b.fresh_value(Ty::Bool);
+        b.push(Stmt::Let(v, Rvalue::Bin(op, l, r)));
+        return Operand::Value(v);
+    }
     let slot = b.new_slot(Ty::Bool);
     let l = lower_required!(b, lower_expr(b, lhs), Operand::Const(Const::Unit));
     let rhs_bb = b.new_block();
@@ -25758,6 +24875,16 @@ fn lower_if(
     ty: Ty,
     result_mode: ControlResultMode,
 ) -> Operand {
+    if b.ctx.computes
+        && let Some((then, els)) = computed::values(ty, then, els)
+    {
+        let cond = lower_required!(b, lower_expr(b, cond), Operand::Const(Const::Unit));
+        let then = lower_expr(b, then);
+        let els = lower_expr(b, els);
+        let v = b.fresh_value(ty);
+        b.push(Stmt::Let(v, Rvalue::Select { cond, a: then, b: els }));
+        return Operand::Value(v);
+    }
     let (result_slot, result_flag, result_temp_flag) = control_result_slots(b, ty);
 
     let c = lower_required!(b, lower_expr(b, cond), Operand::Const(Const::Unit));
@@ -25859,7 +24986,6 @@ pub fn ty_name(ty: Ty) -> String {
         Ty::String => "string".to_string(),
         Ty::ArenaHandle => "region".to_string(),
         Ty::Builder => "builder".to_string(),
-        Ty::StrFinder => "str_finder".to_string(),
         Ty::Writer => "writer".to_string(),
         Ty::Reader => "reader".to_string(),
         Ty::Logger => "log.logger".to_string(),
@@ -26096,35 +25222,6 @@ mod tests {
     }
 
     #[test]
-    fn chunk_sum_proof_requires_the_complete_wrapping_loop() {
-        for ty in ["i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64"] {
-            let program = lower(&format!("fn total(xs:slice<{ty}>) -> {ty} = xs.sum()\n"));
-            let f = &program.fns[0];
-            assert!(is_wrapping_slice_sum(f), "{ty}: {f:?}");
-            let reject = |change: fn(&mut Function)| {
-                let mut bad = f.clone();
-                change(&mut bad);
-                assert!(!is_wrapping_slice_sum(&bad), "{bad:?}");
-            };
-            reject(|f| f.entry = 1);
-            reject(|f| f.available_externally = true);
-            reject(|f| f.blocks[1].id = 3);
-            reject(|f| f.blocks[0].stmts[3] = Stmt::Store(1, Operand::Const(Const::Int(1, f.ret))));
-            reject(|f| f.blocks[1].term = Term::Branch(Operand::Value(3), 4, 2));
-            reject(|f| f.blocks[2].stmts[0] = Stmt::Let(4, Rvalue::Load(1)));
-            reject(|f| f.blocks[2].stmts[3] = Stmt::Let(7, Rvalue::Bin(
-                BinOp::Sub, Operand::Value(6), Operand::Value(5),
-            )));
-            reject(|f| f.blocks[3].stmts[1] = Stmt::Let(9, Rvalue::Bin(
-                BinOp::Add, Operand::Value(8), Operand::Const(Const::Int(2, i64_ty())),
-            )));
-            reject(|f| f.blocks[4].stmts.push(Stmt::Store(1, Operand::Value(10))));
-            reject(|f| f.blocks[4].term = Term::Return(Some(Operand::Value(1))));
-            reject(|f| f.value_tys[6] = Ty::Bool);
-        }
-    }
-
-    #[test]
     fn malformed_checked_hir_string_matches_fail_closed() {
         let mut diagnostics = Diagnostics::new();
         let tokens = tokenize(
@@ -26307,6 +25404,7 @@ mod tests {
                 unlikely: Successor::Then,
                 kind: ExceptionalKind::BoundsCheck,
             }],
+            unrolled: vec![3, 5],
             cold: false,
             exportable: false,
             available_externally: false,
@@ -26316,6 +25414,7 @@ mod tests {
 
         assert_eq!(function.blocks.len(), 5);
         assert_eq!(function.exceptional_edges[0].block, 2);
+        assert_eq!(function.unrolled, [2, 4]);
         assert!(matches!(function.blocks[2].term, Term::Branch(..)));
     }
 
@@ -26498,6 +25597,82 @@ mod tests {
             }
             let drops = function.blocks.iter().flat_map(|block| &block.stmts).filter(|statement| matches!(statement, Stmt::Drop(_))).count();
             assert_eq!([drops, function.blocks.len(), function.slots.len()], expected, "{case}");
+        }
+    }
+
+    /// Whether the first block of a function still holds its `trim`, and that one block does.
+    fn trims_at_once(function: &Function) -> bool {
+        let trims = |block: &Block| block.stmts.iter().filter(|stmt| matches!(stmt, Stmt::Let(_, Rvalue::StrTrim { kind: hir::StrTrimKind::Both, .. }))).count();
+        assert_eq!(function.blocks.iter().map(trims).sum::<usize>(), 1);
+        trims(&function.blocks[function.entry as usize]) == 1
+    }
+
+    #[test]
+    fn a_trim_waits_for_the_only_arm_that_reads_it() {
+        for (body, at_once) in [
+            ("if n > 0 { return t.len() }\n  return 0", false),
+            ("if s == s.trim_start() && t.starts_with(\"x\") { return t.len() }\n  return 0", false),
+            ("if n > 0 && n < 9 && t.len() > 1 { return t.len() }\n  return 0", false),
+            ("if n > 0 { if n > 5 { return t.len() } }\n  return 0", false),
+            ("if n > 0 { return 0 }\n  return t.len()", false),
+            ("if n > 0 { return t.len() }\n  return t.len() + 1", true),
+            ("if n > 0 || t.len() > 1 { return t.len() }\n  return 0", true),
+            ("mut k := 0\n  if n > 0 { k = 1 }\n  return t.len() + k", true),
+            ("k := t.len()\n  if n > 0 { return k + t.len() }\n  return 0", true),
+            ("k := other(s)\n  if k > 0 { return t.len() }\n  return 0", true),
+            ("if n > 0 { return n }\n  return 0", true),
+            ("if n > 0 { return n }\n  return 0\n  return t.len()", true),
+        ] {
+            let source = |binding: &str| {
+                format!("fn other(s: str) -> i64 = s.len()\nfn run(s: str, n: i64) -> i64 {{\n  {binding} := s.trim()\n  {body}\n}}\nfn main() -> i32 = 0\n")
+            };
+            let run = |source: String| lower(&source).fns.into_iter().find(|function| function.name.as_str() == "run");
+            let function = run(source("t"));
+            assert_eq!(function.as_ref().map(trims_at_once), Some(at_once), "{body}");
+            assert!(function.iter().flat_map(|function| &function.blocks).all(|block| block.stmt_lines.is_empty()), "{body}");
+            assert_eq!(run(source("mut t")).as_ref().map(trims_at_once), Some(true), "mut: {body}");
+        }
+    }
+
+    #[test]
+    fn a_trim_passes_no_write_to_memory() {
+        let source = "fn run(s: str, n: i64) -> i64 {\n  mut t := s.trim()\n  if n > 0 { return t.len() }\n  return 0\n}\nfn main() -> i32 = 0\n";
+        let function = lower(source).fns.remove(0);
+        let entry = function.entry as usize;
+        let slot = function.blocks[entry].stmts.windows(2).find_map(|pair| match pair {
+            [Stmt::Let(_, Rvalue::StrTrim { .. }), Stmt::Store(slot, _)] => Some(*slot),
+            _ => None,
+        }).expect("the binding of the trim");
+        let number = || Operand::Const(Const::Int(0, i64_ty()));
+        let array = function.slots.len() as Slot;
+        let named = Operand::BorrowedPlace(Box::new(BorrowedPlace { slot, path: Vec::new(), ty: Ty::Str, cleanup: None }));
+        for (case, between, at_once) in [
+            ("nothing", None, false),
+            ("another number", Some(Stmt::Store(1, number())), false),
+            ("bytes in the frame", Some(Stmt::StoreIndex(array, number(), number())), true),
+            ("all bytes in the frame", Some(Stmt::Store(array, number())), true),
+            ("bytes through a pointer", Some(Stmt::PtrStore(number(), number(), number())), true),
+            ("a release", Some(Stmt::Drop(array)), true),
+            ("a second write", Some(Stmt::Store(slot, number())), true),
+            ("its address", Some(Stmt::Let(0, Rvalue::Use(named))), true),
+        ] {
+            let original = &function;
+            let mut function = function.clone();
+            function.slots.push(Ty::Array(Scalar::Int(align_sema::IntTy { bits: 8, signed: false }), 4));
+            function.blocks[entry].stmts.extend(between.clone());
+            let lines = function.blocks[entry].stmts.len();
+            function.blocks[entry].stmt_lines = (0..lines).map(|line| (line as u32, 1)).collect();
+            late_trims::place(&mut function, |_| true);
+            assert_eq!(trims_at_once(&function), at_once, "{case}");
+            // Another way into the arm which holds the text already keeps the trim before the branch.
+            if let (None, Term::Branch(_, yes, _)) = (&between, function.blocks[entry].term.clone()) {
+                let mut joined = original.clone();
+                let id = joined.blocks.len() as BlockId;
+                joined.blocks.push(Block { id, stmts: Vec::new(), stmt_lines: Vec::new(), term: Term::Goto(yes) });
+                late_trims::place(&mut joined, |_| true);
+                assert!(trims_at_once(&joined), "a second way in");
+            }
+            assert!(at_once || function.blocks[entry].stmt_lines.len() == lines - 2, "{case}");
         }
     }
 
@@ -26964,11 +26139,6 @@ mod tests {
             ),
             (
                 ChunksConsumer::Parallel,
-                PlanStrategy::MaterializedHeaders,
-                PlanReason::ParallelConsumer,
-            ),
-            (
-                ChunksConsumer::ParallelVirtual,
                 PlanStrategy::VirtualRangeViews,
                 PlanReason::ParallelConsumer,
             ),
@@ -27008,6 +26178,11 @@ mod tests {
                 "fn size(xs: slice<i64>) -> i64 = xs.len()\nfn f(xs: slice<i64>) -> i64 = xs.chunks(2).par_map(size).sum()\n",
                 PlanStrategy::VirtualRangeViews,
                 PlanReason::ParallelConsumer,
+            ),
+            (
+                "fn f(xs: slice<i64>) -> array<i64> = xs.chunks(3).map(fn c { (c.len(), c.sum()) }).par_map(fn t { t.0 + t.1 })\n",
+                PlanStrategy::VirtualRangeViews,
+                PlanReason::PipelineConsumer,
             ),
             (
                 "fn f(xs: slice<i64>) -> i64 = xs.chunks(2).map(fn p { p.sum() }).sum()\n",
@@ -27323,8 +26498,14 @@ mod tests {
             (
                 "fn inv(x: i64) -> i64 = 10/x\nfn f(xs:slice<i64>) -> i64 = xs.where(fn x { x!=0 }).par_map(inv).sum()\n",
                 PlanState::RuntimeSelected,
-                PlanStrategy::RangeMaterialize,
-                PlanReason::SupportedRangeKernel,
+                PlanStrategy::RangeReduce,
+                PlanReason::DirectIntegerSum,
+            ),
+            (
+                "Row { live: bool, value: i64 }\nfn dbl(value: i64) -> i64 = value * 2\nfn f() -> i64 = [Row { live: true, value: 1 }].where(.live).value.par_map(dbl).sum()\n",
+                PlanState::RuntimeSelected,
+                PlanStrategy::RangeReduce,
+                PlanReason::DirectIntegerSum,
             ),
             (
                 "fn dbl(x: i64) -> i64 = x * 2\nfn f() -> i64 = [1, 2].par_map(dbl).sum()\n",
@@ -27360,12 +26541,14 @@ mod tests {
                 "{source}"
             );
             assert_eq!(
-                any_rvalue(&program, |rvalue| matches!(rvalue, Rvalue::ParMapReduce { .. })),
+                any_rvalue(&program, |rvalue| matches!(rvalue, Rvalue::ParMap { output: ParMapOutput::Sum, .. })),
                 strategy == PlanStrategy::RangeReduce,
                 "the published par-map strategy must select the same MIR form: {source}"
             );
             assert_eq!(
-                any_rvalue(&program, |rvalue| matches!(rvalue, Rvalue::ParMapParallel { .. })),
+                any_rvalue(&program, |rvalue| {
+                    matches!(rvalue, Rvalue::ParMap { output: ParMapOutput::All(_) | ParMapOutput::Kept(_), .. })
+                }),
                 strategy == PlanStrategy::RangeMaterialize,
                 "the published par-map strategy must select the same MIR form: {source}"
             );
@@ -27508,7 +26691,7 @@ mod tests {
                 assert!(stopped.plan_records.is_empty());
                 assert!(!any_rvalue(&stopped, |rvalue| matches!(rvalue,
                     Rvalue::HeapAllocBuf { .. } | Rvalue::ArenaAlloc { .. }
-                        | Rvalue::ParMapParallel { .. } | Rvalue::ParMapReduce { .. }
+                        | Rvalue::ParMap { .. }
                 )));
             }
         }
@@ -27572,7 +26755,7 @@ mod tests {
             assert!(
                 !any_rvalue(&program, |rvalue| matches!(
                     rvalue,
-                    Rvalue::ParMapParallel { .. } | Rvalue::ParMapReduce { .. }
+                    Rvalue::ParMap { .. }
                 )),
                 "{name} must not publish a parallel call after capture termination"
             );
@@ -27636,7 +26819,7 @@ mod tests {
             assert!(
                 !any_rvalue(&program, |rvalue| matches!(
                     rvalue,
-                    Rvalue::ParMapParallel { .. } | Rvalue::ParMapReduce { .. }
+                    Rvalue::ParMap { .. }
                 )),
                 "{name} must not publish a parallel call after width termination"
             );
@@ -28719,6 +27902,7 @@ fn main() -> i32 {
             value_drop_flags: Vec::new(),
             blocks: Vec::new(),
             exceptional_edges: Vec::new(),
+            unrolled: Vec::new(),
             cur: 0,
             ret: Ty::Unit,
             arenas: Vec::new(),
@@ -28735,6 +27919,8 @@ fn main() -> i32 {
             alias_scope: 0,
             loops: Vec::new(),
             ctx: Box::new(BuilderCtx {
+                name: String::new(),
+                kernels: Vec::new(),
                 put_cursor: None,
                 regex_owners: Default::default(),
                 non_negative_lengths: align_hash::HashSet::default(),
@@ -28742,7 +27928,6 @@ fn main() -> i32 {
                 value_temp_drop_flags: Vec::new(),
                 synthetic_drop_slots: Vec::new(),
                 value_borrow_owners: Vec::new(),
-                write_receivers: Vec::new(),
                 slot_borrow_owners: Default::default(),
                 slot_pending_moves: Default::default(),
                 value_pending_moves: Default::default(),
@@ -28751,7 +27936,11 @@ fn main() -> i32 {
                 fn_types: Rc::from(Vec::<hir::FnTy>::new()),
                 slice_sums: Rc::new(align_hash::HashMap::default()),
                 identity_keys: Rc::new(align_hash::HashSet::default()),
+                direct_orders: Rc::new(align_hash::HashMap::default()),
                 total_integer_callables: Rc::new(align_hash::HashMap::default()),
+                unobserved_callables: Rc::new(align_hash::HashMap::default()),
+                computed_forms: Rc::default(),
+                computes: false,
                 sort_sources: align_hash::HashSet::default(),
                 named_return_cleanup: Rc::new(align_hash::HashMap::default()),
                 named_param_modes: Rc::new(align_hash::HashMap::default()),
@@ -28912,8 +28101,6 @@ fn main() -> i32 = 0
                             | Rvalue::BuilderWriteBool(..)
                             | Rvalue::BuilderWriteChar(..)
                             | Rvalue::BuilderWriteFloat(..)
-                            | Rvalue::BuilderWritePair(..)
-                            | Rvalue::BuilderWriteStrIntStr(..)
                     )
                 ),
                 _ => unreachable!("matrix function"),
@@ -29700,6 +28887,7 @@ fn main() -> i32 = 0
                 }],
                 entry: 0,
                 exceptional_edges: Vec::new(),
+                unrolled: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -33385,18 +32573,6 @@ fn main() -> i32 = 0
             .count()
     }
 
-    const BUILDER_WRITE_SRC: &str = "pub fn build() -> i64 {\n  b := builder()\n  b.write(\"item-\")\n  b.write_int(1)\n  b.write(\"-status \")\n  res := b.to_string()\n  return res.len()\n}\n";
-
-    #[test]
-    fn builder_length_is_a_write_fusion_barrier() {
-        let p = lower("pub fn observe() -> i64 { b := builder(); b.write(\"a\"); first := b.len(); b.write_int(42); second := b.len(); b.write(\"b\"); return first + second + b.to_string().len() }\n");
-        assert_eq!(count_stmts(&p, |statement| matches!(statement, Stmt::Let(_, Rvalue::BuilderLen(_)))), 2);
-        assert_eq!(count_stmts(&p, |statement| matches!(statement, Stmt::Let(_, Rvalue::BuilderWriteStrIntStr(..)))), 0);
-        assert_eq!(count_stmts(&p, |statement| matches!(statement, Stmt::Let(_, Rvalue::BuilderWriteStr(..)))), 2);
-        let adjacent = lower(BUILDER_WRITE_SRC);
-        assert_eq!(count_stmts(&adjacent, |statement| matches!(statement, Stmt::Let(_, Rvalue::BuilderWriteStrIntStr(..)))), 1);
-    }
-
     #[test]
     fn builder_capacity_requires_an_uninterrupted_string_result() {
         let src = r#"fn join(a: str, z: str) -> string {
@@ -33417,7 +32593,6 @@ fn main() -> i32 = 0
             assert_eq!(count_stmts(&p, |s| matches!(s,
                 Stmt::Let(_, Rvalue::Bin(BinOp::Add, _, Operand::Const(Const::Int(3, _))))
             )), 1);
-            assert_eq!(count_stmts(&p, |s| matches!(s, Stmt::Let(_, Rvalue::BuilderWritePair(..)))), 1);
         }
         let two = src.replace("b := builder()", "other := builder(); b := builder()");
         for excluded in [
@@ -33435,85 +32610,5 @@ fn main() -> i32 = 0
         ] {
             assert_eq!(hinted(&lower(&excluded)), 0, "{excluded}");
         }
-    }
-
-    #[test]
-    fn builder_str_int_str_is_fused() {
-        let p = lower(BUILDER_WRITE_SRC);
-        // The `str,int,str` triple collapses to one fused write; the two component writes are gone.
-        assert_eq!(
-            count_stmts(&p, |s| matches!(
-                s,
-                Stmt::Let(_, Rvalue::BuilderWriteStrIntStr(..))
-            )),
-            1
-        );
-        assert_eq!(
-            count_stmts(&p, |s| matches!(
-                s,
-                Stmt::Let(_, Rvalue::BuilderWriteStr(..))
-            )),
-            0
-        );
-        assert_eq!(
-            count_stmts(&p, |s| matches!(
-                s,
-                Stmt::Let(_, Rvalue::BuilderWriteInt(..))
-            )),
-            0
-        );
-    }
-
-    #[test]
-    fn builder_fusion_preserves_surviving_lines_and_loads() {
-        let src = "fn show(a: str, b: str) -> string {\n  out := builder()\n  out.write(a)\n  out.write(b)\n  out.write(a)\n  out.write_int(3)\n  out.write(b)\n  return out.to_string()\n}\n";
-        let (program, _) = lower_current_plan(src);
-        let f = &program.fns[0];
-        let mut lines = Vec::new();
-        let mut loads = 0;
-        for block in &f.blocks {
-            assert_eq!(block.stmts.len(), block.stmt_lines.len());
-            for (stmt, &(line, _)) in block.stmts.iter().zip(&block.stmt_lines) {
-                match stmt {
-                    Stmt::Let(_, Rvalue::BuilderWritePair(..) | Rvalue::BuilderWriteStrIntStr(..)) => lines.push(line),
-                    Stmt::Let(_, Rvalue::Load(2)) => loads += 1,
-                    _ => {}
-                }
-            }
-        }
-        assert_eq!(lines, [4, 7]);
-        assert_eq!(loads, 3, "one receiver per batch and finish");
-    }
-
-    #[test]
-    fn builder_int_str_str_fuses_only_the_trailing_pair() {
-        // The leading integer must stay separate and precede the two batched strings.
-        let src = "pub fn build() -> i64 {\n  b := builder()\n  b.write_int(1)\n  b.write(\"-a-\")\n  b.write(\"-b-\")\n  res := b.to_string()\n  return res.len()\n}\n";
-        let p = lower(src);
-        assert_eq!(
-            count_stmts(&p, |s| matches!(
-                s,
-                Stmt::Let(_, Rvalue::BuilderWriteStrIntStr(..))
-            )),
-            0
-        );
-        assert_eq!(
-            count_stmts(&p, |s| matches!(
-                s,
-                Stmt::Let(_, Rvalue::BuilderWriteInt(..))
-            )),
-            1
-        );
-        assert_eq!(
-            count_stmts(&p, |s| matches!(
-                s,
-                Stmt::Let(_, Rvalue::BuilderWriteStr(..))
-            )),
-            0
-        );
-        assert_eq!(
-            count_stmts(&p, |s| matches!(s, Stmt::Let(_, Rvalue::BuilderWritePair(..)))),
-            1
-        );
     }
 }

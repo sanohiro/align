@@ -3,11 +3,14 @@
 use core::ops::{Deref, DerefMut};
 use std::alloc::{Layout, alloc, alloc_zeroed, dealloc, realloc};
 
+// A program reads the first two fields, and reads and moves `len` (`LAYOUT`). That one is not beside them, so that no
+// load of two words waits for the store of it.
+#[repr(C)]
 pub(super) struct BufferStorage {
     writable: *mut u8,
-    len: usize,
     capacity: usize,
     alignment_policy: usize,
+    len: usize,
     mapping: Option<super::buffer_pages::Mapping>,
 }
 
@@ -66,6 +69,12 @@ impl Drop for BufferStorage {
 }
 
 impl BufferStorage {
+    pub(super) const LAYOUT: [usize; 3] = [
+        core::mem::offset_of!(Self, writable),
+        core::mem::offset_of!(Self, len),
+        core::mem::offset_of!(Self, capacity),
+    ];
+
     pub(super) fn new(alignment: usize) -> Self {
         if !alignment.is_power_of_two() || alignment > (1 << 29) {
             crate::panic_abort("buffer alignment must be a power of two between 1 and 536870912");
@@ -113,9 +122,8 @@ impl BufferStorage {
     pub(super) fn clear(&mut self) {
         self.len = 0;
     }
+    #[cfg(test)]
     pub(super) fn truncate(&mut self, len: usize) {
-        // Consecutive appends already have the right cursor. Avoid a
-        // redundant length store before each write in the common case.
         if len < self.len {
             self.len = len;
         }
@@ -231,7 +239,7 @@ impl BufferStorage {
     pub(super) fn try_reserve(&mut self, additional: usize) -> Result<(), ()> {
         self.grow(self.len.checked_add(additional).ok_or(())?, false, false)
     }
-    fn reserve(&mut self, additional: usize) {
+    pub(super) fn reserve(&mut self, additional: usize) {
         if self.try_reserve(additional).is_err() {
             crate::panic_abort("buffer allocation failed");
         }
@@ -298,11 +306,6 @@ impl BufferStorage {
 
     pub(super) fn writable_ptr(&self) -> *mut u8 {
         self.writable
-    }
-
-    // Every storage method preserves the raw acquisition pointer; R cannot borrow from input.
-    pub(super) fn with_mut<R>(&mut self, operation: impl FnOnce(&mut Self) -> R) -> R {
-        operation(self)
     }
 }
 
@@ -454,30 +457,26 @@ mod tests {
         let mut storage = BufferStorage::from(vec![1, 2, 3]);
         assert_current(&storage);
         let previous = storage.writable_ptr();
-        storage.with_mut(|bytes| {
-            // Both allocations are live while constructing the replacement, so their addresses
-            // differ even if a growth allocator could otherwise extend a buffer in place.
-            *bytes = vec![4; 1024].into();
-        });
+        // Both allocations are live while constructing the replacement, so their addresses
+        // differ even if a growth allocator could otherwise extend a buffer in place.
+        storage = vec![4; 1024].into();
         assert_current(&storage); // Check before dereferencing: omitted refresh fails safely.
         assert_ne!(storage.writable_ptr(), previous);
         unsafe { storage.writable_ptr().write(9) };
         assert_eq!(storage[0], 9);
-        storage.with_mut(|bytes| bytes.reserve(4096));
+        storage.reserve(4096);
         assert_current(&storage);
         assert!(
-            storage
-                .with_mut(|bytes| bytes.try_reserve(usize::MAX))
-                .is_err()
+            storage.try_reserve(usize::MAX).is_err()
         );
         assert_current(&storage);
-        storage.with_mut(|bytes| bytes.truncate(1));
+        storage.truncate(1);
         assert_current(&storage);
-        storage.with_mut(|bytes| bytes.clear());
+        storage.clear();
         assert_current(&storage);
-        let raw = storage.with_mut(|bytes| bytes.as_mut_ptr());
+        let raw = storage.as_mut_ptr();
         unsafe { raw.write(7) };
-        storage.with_mut(|bytes| unsafe { bytes.set_len(1) });
+        unsafe { storage.set_len(1) };
         assert_current(&storage);
         assert_eq!(storage.as_slice(), &[7]);
     }
@@ -486,10 +485,8 @@ mod tests {
     fn buffer_storage_refreshes_during_unwind() {
         let mut storage = BufferStorage::from(vec![1]);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            storage.with_mut(|bytes| {
-                *bytes = vec![2; 128].into();
-                panic!("exercise the refresh guard");
-            });
+            storage = vec![2; 128].into();
+            panic!("exercise the refresh guard");
         }));
         assert!(result.is_err());
         assert_current(&storage);
@@ -544,7 +541,7 @@ mod tests {
                     for _ in 0..128 {
                         let published = view((buffer as *const Buffer).cast_mut());
                         assert_eq!(published.len, 6);
-                        assert_eq!(published.ptr, buffer.data.as_ptr());
+                        assert_eq!(published.ptr, buffer.storage().as_ptr());
                         assert_eq!(
                             unsafe { core::slice::from_raw_parts(published.ptr, 6) },
                             b"shared"

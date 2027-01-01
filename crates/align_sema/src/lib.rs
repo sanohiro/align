@@ -26,7 +26,7 @@ mod shared;
 mod task_wait;
 mod known_bits;
 pub use hir_depth::{
-    BodyEvent, MAX_CHECKED_HIR_DEPTH, body_events, checked_hir_body_depth_is_valid, direct_expr_children,
+    BodyEvent, MAX_CHECKED_HIR_DEPTH, body_events, checked_hir_body_depth_is_valid, direct_expr_children, for_each_expr,
 };
 use shared::Shared;
 mod type_layout;
@@ -726,18 +726,6 @@ pub enum Ty {
     MaskArrayBuilder(Scalar, u32),
     FixedArrayBuilder(Scalar, u32),
     FixedStructArrayBuilder(u32, u32),
-    /// `str_finder` — a **compiler-internal** prepared substring-search plan (doc-13 §6.6 / §11 P3).
-    /// It has **no surface syntax**: it is emitted only by MIR when it recognises the loop-invariant
-    /// repeated-needle where-pipeline (`xs.where(fn(s) = s.contains(NEEDLE)).…`), where MIR builds the
-    /// plan once before the loop (`align_rt_str_finder_new`) and reuses it per element
-    /// (`align_rt_str_finder_find`). An opaque owned **Move** handle (a boxed `memchr::memmem::Finder`
-    /// owning a `'static` needle copy) laid out as a bare `ptr`, like [`Ty::Builder`] — owned, never
-    /// region-tracked (it borrows nothing; it copied the needle bytes). Bound to a synthetic
-    /// path-local owner slot and freed exactly once on every exit path by the drop-flag machinery
-    /// (`align_rt_str_finder_free`). Because it never appears on the surface, the flow analyses
-    /// (`MoveCheck`/`EscapeCheck`/`region_of`) never see it as an expression type; it exists only as
-    /// a MIR slot type and reaches codegen for `Drop`/zero-init.
-    StrFinder,
     /// A `file` (`std.fs`/`std.io`) — the random-access block read+write handle (align-LLM runway
     /// A4). An opaque owned **Move** handle to a heap object owning a read+write fd, produced by
     /// `fs.create_rw(path)` (`O_RDWR|O_CREAT|O_TRUNC`) / `fs.open_rw(path)` (`O_RDWR`, must exist).
@@ -1016,7 +1004,6 @@ const fn variant_sweep_tripwire(ty: &Ty, scalar: &Scalar) {
         | Ty::MaskArrayBuilder { .. }
         | Ty::FixedArrayBuilder { .. }
         | Ty::FixedStructArrayBuilder { .. }
-        | Ty::StrFinder
         | Ty::File
         | Ty::Rng
         | Ty::Regex
@@ -1936,16 +1923,7 @@ fn intern_tagged_type(tagged_types: &mut Vec<hir::TaggedType>, tagged: hir::Tagg
         }) as u32
 }
 
-/// Whether a staged `par_map` can enter the range-kernel path. The source and every intermediate
-/// value must be a Copy value whose range-kernel ABI is already defined (primitive scalar, `str`,
-/// a borrowed `slice`, or a Copy struct). A borrowed `slice` is an input-only range value for
-/// `array<slice<T>>` (`chunks`); it may be passed to the terminal or a callable `where`, but a
-/// map still has to produce a plain range-kernel output. AoS struct fields may be projected in the
-/// kernel, and `where(.field)` uses the same extracted value for stable compaction. A recognised
-/// invariant `str.contains` stage also preserves its `str` element for stable compaction. `SoA`
-/// and other layouts stay sequential. Keep this predicate shared by effect
-/// checking and MIR lowering so a stage is never admitted to the parallel kernel without the
-/// matching Pure and ownership boundaries.
+/// Whether several threads may run a pipeline up to a value of this type: a primitive, a `str`, or a Copy struct.
 fn par_map_kernel_value(
     ty: Ty,
     structs: &[StructDef],
@@ -1959,6 +1937,8 @@ fn par_map_kernel_value(
     ) || matches!(ty, Ty::Struct(id) if structs.get(id as usize).is_some_and(|_| !struct_is_move(id, structs, tuples, enums, tagged_types)))
 }
 
+/// Whether it may be the element of the source. The chunks of `chunks` go into a stage or into the last function; what a
+/// `map` gives is a [`par_map_kernel_value`].
 fn par_map_kernel_input_value(
     ty: Ty,
     structs: &[StructDef],
@@ -1969,6 +1949,8 @@ fn par_map_kernel_input_value(
     par_map_kernel_value(ty, structs, tuples, enums, tagged_types) || matches!(ty, Ty::Bitset | Ty::Slice(_))
 }
 
+/// Whether several threads may run these stages. The check of effects and the lowering share it, so no stage runs in a
+/// thread without the matching Pure and ownership boundaries. The columns of a `soa` stay on one thread.
 pub fn par_map_staged_parallelizable(
     source: Ty,
     stages: &[hir::Stage],
@@ -2004,9 +1986,6 @@ pub fn par_map_staged_parallelizable(
                 }
             }
             hir::StageKind::Project { .. } => {
-                // Keep the first projection slice scalar-shaped. A nested struct projection can
-                // be added when its field-path ABI is carried explicitly in MIR; falling back is
-                // preferable to guessing a physical offset here.
                 if !matches!(elem, Ty::Struct(_)) || !matches!(stage.out_ty, Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Str) {
                     return false;
                 }
@@ -2017,27 +1996,13 @@ pub fn par_map_staged_parallelizable(
                     return false;
                 }
             }
-            hir::StageKind::WhereStrContains { .. } => {
-                // HIR recognition already restricts this to `str.contains` over a `str` element
-                // with a loop-invariant `str` needle. Keep the type/preservation check here too so
-                // malformed or future HIR cannot enter an unaudited string ABI.
-                if elem != Ty::Str || stage.out_ty != elem {
-                    return false;
-                }
-            }
         }
     }
     true
 }
 
-/// Whether a `par_map` result is produced by the malloc-backed range-kernel path. The parallel
-/// materializer accepts direct primitive/AoS sources, `array<slice<T>>` chunk sources, and the
-/// admitted length-preserving staged forms; SoA and other layouts deliberately stay on the
-/// arena-aware sequential collector. Compiler-recognised invariant string-search filters are an
-/// admitted staged form, while richer string-search expressions continue through the normal
-/// callable path. Keep this predicate shared with MIR and
-/// ownership analysis so the runtime's individually allocated output is never mistaken for arena
-/// storage (or vice versa).
+/// Whether several threads may run a `par_map`. The runtime allocates its results then, and one thread puts them into the
+/// arena otherwise, so lowering and the analysis of ownership share this too.
 pub fn par_map_parallelizable(
     source: Ty,
     stages: &[hir::Stage],
@@ -2058,7 +2023,7 @@ pub fn par_map_parallelizable(
     stages.is_empty() || par_map_staged_parallelizable(source, stages, structs, tuples, enums, tagged_types)
 }
 
-/// Whether the owned array produced by the range-kernel `par_map` path contains only values that
+/// Whether the owned array of a parallel `par_map` contains only values that
 /// carry no source region. The semantic result gate below admits exactly this set; keeping the
 /// predicate beside the ownership/region consumers also makes malformed HIR fail closed instead
 /// of turning a future region-bearing result into a freely returnable value.
@@ -2593,7 +2558,6 @@ fn ty_owns_itself(ty: Ty) -> bool {
             | Ty::DynResponseArray
             | Ty::String
             | Ty::Builder
-            | Ty::StrFinder
             | Ty::Writer
             | Ty::Logger
             | Ty::XmlReader
@@ -3409,7 +3373,6 @@ pub fn ty_contains_leaf(
             | Ty::CodecEncoder
             | Ty::Reader
             | Ty::Buffer
-            | Ty::StrFinder
             | Ty::File
             | Ty::Rng
             | Ty::Regex
@@ -3796,7 +3759,6 @@ fn ty_contains_http_upgrade(
             | Ty::Reader
             | Ty::Buffer
             | Ty::SignatureKey(_)
-            | Ty::StrFinder
             | Ty::File
             | Ty::Rng
             | Ty::Regex
@@ -4062,7 +4024,6 @@ fn ty_contains_http_receive_stream(
             | Ty::Reader
             | Ty::Buffer
             | Ty::SignatureKey(_)
-            | Ty::StrFinder
             | Ty::File
             | Ty::Rng
             | Ty::Regex
@@ -4298,7 +4259,6 @@ pub fn http_stream_carrier_class(
             | Ty::MaskArrayBuilder(..)
             | Ty::FixedArrayBuilder(..)
             | Ty::FixedStructArrayBuilder(..)
-            | Ty::StrFinder
             | Ty::File
             | Ty::Rng
             | Ty::Regex
@@ -4814,29 +4774,10 @@ fn pipeline_stages(kind: &ExprKind) -> Option<&[Stage]> {
     }
 }
 
-/// Whether `e` is a **loop-invariant pure atom** usable as a hoisted needle (doc-13 §6.6): a bare
-/// free-variable name (a single-segment `Path` other than the lambda parameter `param`) or a string
-/// literal. Deliberately NARROW — a call, index, field chain, template, `?`, or arithmetic needle is
-/// rejected here, so it keeps the per-call `str.contains` path with its original per-element
-/// semantics (effect count/order, trapping, `?` legality). Recognising only atoms means hoisting can
-/// never move an impure/trapping/effect-ordered evaluation out of the loop or change what type-checks.
-/// (A field-of-path needle `cfg.prefix` is a possible future extension, deliberately not accepted.)
-fn needle_is_invariant_atom(e: &ast::Expr, param: &str) -> bool {
-    match &e.kind {
-        ast::ExprKind::Str(_) => true,
-        ast::ExprKind::Path(p) => p.segments.len() == 1 && p.segments[0].name != param,
-        _ => false,
-    }
-}
-
 /// The capture operands carried by a pipeline's stages (a lifted lambda's captured values).
 fn stage_capture_exprs(stages: &[Stage]) -> impl Iterator<Item = &Expr> {
     stages.iter().flat_map(|s| match &s.kind {
         StageKind::Map { captures, .. } | StageKind::Where { captures, .. } => captures.as_slice(),
-        // The hoisted needle is a free-variable read of the enclosing scope — the same role as a
-        // lifted lambda's capture — so `MoveCheck`/`EscapeCheck` must walk it (it may borrow or move
-        // an enclosing local). Exposed here as a one-element capture list.
-        StageKind::WhereStrContains { needle } => std::slice::from_ref(needle),
         StageKind::Project { .. } | StageKind::WhereField { .. } => &[][..],
     })
 }
@@ -8000,7 +7941,7 @@ fn is_aggregate_const_elem(s: Scalar) -> bool {
 const CONST_POOL_MIN_ELEMS: usize = 32;
 
 /// `ALIGN_CONST_POOL=off` disables local const-array pooling (doc-13 §8.4 measurement/regression
-/// toggle, mirroring `ALIGN_BUFFER_DONATE` / `ALIGN_NEEDLE_HOIST`; `CacheContext::from_env`
+/// toggle, mirroring `ALIGN_BUFFER_DONATE`; `CacheContext::from_env`
 /// force-disables the object cache whenever it is set, so an A/B build is never served a cached
 /// object lowered under the other setting). Default (unset) pools.
 fn const_pool_enabled() -> bool {
@@ -12864,6 +12805,7 @@ fn run_body_analysis_passes(
                 named_callback_contracts: Tracked::untracked(&named_callback_contracts),
                 task_groups: align_hash::HashMap::default(),
                 immediate_task_closures: Default::default(),
+                types_needing_borrowed_snapshot: Default::default(),
                 named_param_modes: &named_param_modes,
                 named_borrow_mut_retention: Tracked::untracked(borrow_mut_retention),
                 named_view_effect: Tracked::untracked(&named_view_effect),
@@ -13023,6 +12965,25 @@ fn run_body_analysis_passes(
     finalize_sqlite_callback_descriptor_effects(program, external_effects, diags);
 }
 
+/// The SQLite callback descriptors in the bodies of `program`: target, effect cell and place.
+fn sqlite_callback_descriptors(
+    program: &hir::Program,
+) -> Vec<(&String, &std::cell::Cell<FnEffect>, Span)> {
+    program
+        .fns
+        .iter()
+        .flat_map(|function| hir_depth::body_events(&function.body))
+        .filter_map(|event| match event {
+            hir_depth::BodyEvent::ExprEnter(Expr {
+                kind: ExprKind::SqliteCallbackDescriptor { target, effect },
+                span,
+                ..
+            }) => Some((target, effect, *span)),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Bind each SQLite callback descriptor to the settled effect of its exact declaration. The
 /// descriptor is a compile-time value, so taking it adds no call edge; registration later uses the
 /// stored bit to gate `Deterministic` without rediscovering source or reflection metadata.
@@ -13031,6 +12992,10 @@ fn finalize_sqlite_callback_descriptor_effects(
     external_effects: &align_hash::HashMap<String, FnEffect>,
     diags: &mut Diagnostics,
 ) {
+    let descriptors = sqlite_callback_descriptors(program);
+    if descriptors.is_empty() {
+        return;
+    }
     let mut effects = fn_effects(program, external_effects);
     effects.extend(external_effects.iter().map(|(name, effect)| (name.clone(), *effect)));
     let transfers = program
@@ -13049,34 +13014,25 @@ fn finalize_sqlite_callback_descriptor_effects(
             (function.name.clone(), summary)
         }))
         .collect::<align_hash::HashMap<_, _>>();
-    for function in &program.fns {
-        for event in hir_depth::body_events(&function.body) {
-            if let hir_depth::BodyEvent::ExprEnter(Expr {
-                kind: ExprKind::SqliteCallbackDescriptor { target, effect },
+    for (target, effect, span) in descriptors {
+        if matches!(
+            transfers.get(target),
+            Some(hir::ReturnBorrowSummary::Roots { params, .. })
+                if params.binary_search(&0).is_ok()
+        ) {
+            diags.error(
+                "SQLite callback invocation views cannot be transferred to parallel workers"
+                    .to_string(),
                 span,
-                ..
-            }) = event
-            {
-                if matches!(
-                    transfers.get(target),
-                    Some(hir::ReturnBorrowSummary::Roots { params, .. })
-                        if params.binary_search(&0).is_ok()
-                ) {
-                    diags.error(
-                        "SQLite callback invocation views cannot be transferred to parallel workers"
-                            .to_string(),
-                        *span,
-                    );
-                }
-                let inferred = effects.get(target).copied().unwrap_or(FnEffect::Unknown);
-                effect.set(inferred);
-                if inferred == FnEffect::Unknown {
-                    diags.error(
-                        "SQLite callback effect could not be proved Pure or Impure".to_string(),
-                        *span,
-                    );
-                }
-            }
+            );
+        }
+        let inferred = effects.get(target).copied().unwrap_or(FnEffect::Unknown);
+        effect.set(inferred);
+        if inferred == FnEffect::Unknown {
+            diags.error(
+                "SQLite callback effect could not be proved Pure or Impure".to_string(),
+                span,
+            );
         }
     }
 }
@@ -13087,26 +13043,20 @@ fn finalize_sqlite_callback_descriptor_effects(
 pub fn sqlite_callback_target_effects(
     program: &hir::Program,
 ) -> align_hash::HashMap<String, FnEffect> {
+    let descriptors = sqlite_callback_descriptors(program);
+    if descriptors.is_empty() {
+        return align_hash::HashMap::default();
+    }
     let external_effects = program
         .imported_fns
         .iter()
         .map(|function| (function.name.clone(), function.effect))
         .collect::<align_hash::HashMap<_, _>>();
     let effects = fn_effects(program, &external_effects);
-    let mut targets = align_hash::HashMap::default();
-    for function in &program.fns {
-        for event in hir_depth::body_events(&function.body) {
-            if let hir_depth::BodyEvent::ExprEnter(Expr {
-                kind: ExprKind::SqliteCallbackDescriptor { target, .. },
-                ..
-            }) = event
-                && let Some(effect) = effects.get(target).copied()
-            {
-                targets.insert(target.clone(), effect);
-            }
-        }
-    }
-    targets
+    descriptors
+        .into_iter()
+        .filter_map(|(target, _, _)| Some((target.clone(), *effects.get(target)?)))
+        .collect()
 }
 
 /// Recompute all body-derived facts at the HIR/MIR boundary without trusting producer metadata.
@@ -14383,7 +14333,7 @@ fn infer_fn_value_return_provenance(
         tuples: &program.tuples,
         tagged_types: &program.tagged_types,
     };
-    let mut open_inputs = Vec::new();
+    let mut open_inputs = HashSet::default();
     for function in &program.fns {
         let captures = match function.origin {
             hir::FnOrigin::Lifted { capture_count } => capture_count as usize,
@@ -14395,7 +14345,7 @@ fn infer_fn_value_return_provenance(
             .take(function.params.len().saturating_sub(captures))
         {
             if let Some(local) = function.locals.get(*local as usize) {
-                open_inputs.push(local.ty);
+                open_inputs.insert(local.ty);
             }
         }
         // Return lifetime summaries do not identify callable targets inside aggregates.
@@ -14406,7 +14356,7 @@ fn infer_fn_value_return_provenance(
                     ExprKind::Call { .. } | ExprKind::CallFnValue { .. } | ExprKind::RawCall { .. }
                 )
             {
-                open_inputs.push(expression.ty);
+                open_inputs.insert(expression.ty);
             }
         }
     }
@@ -14909,6 +14859,7 @@ fn infer_return_provenance(program: &mut Program) -> InferredProvenance {
             named_callback_contracts: Tracked::new(&named_callback_contracts, &reads),
             task_groups: align_hash::HashMap::default(),
             immediate_task_closures: Default::default(),
+            types_needing_borrowed_snapshot: Default::default(),
             named_param_modes: &named_param_modes,
             named_borrow_mut_retention: Tracked::new(&named_borrow_mut_retention, &reads),
                 named_view_effect: Tracked::new(&named_view_effect, &reads),
@@ -15165,6 +15116,21 @@ fn check_parallelism_impl(
         }
     }
 
+    // The open-world dispatch restriction exists to keep an externally supplied Impure callback
+    // from reaching a `par_map`, whose callables must be Pure (draft.md §11). A `spawn`ed task
+    // deliberately may be Impure, so `task_group` imposes no such obligation. When the whole
+    // program contains no `par_map` site, no purity obligation exists for an erased target to
+    // launder, and rejecting the dispatch only refuses correct sequential code — the shape every
+    // callback-dispatching library (a middleware chain, a streaming pump) is built from. Keep the
+    // conservative rejection the moment one `par_map` appears anywhere: an erased target may then
+    // be the internal function that par_maps the laundered callback. Which sites there are does
+    // not depend on the solve, so without one the solves below have nothing to report. Nor do
+    // they leave a trace which a replay could miss: boundaries belong to one solve, locals begin
+    // each anew, and an open root adds only Unknown to cells which begin as Unknown.
+    if closed.parmaps.is_empty() {
+        return;
+    }
+
     // An exportable function body can run with callback-bearing arguments unseen by this unit.
     // Re-solve one public root at a time with only that root's parameters seeded Unknown, then
     // validate every parallel boundary in its same-program named-call closure. Per-root solves keep
@@ -15193,15 +15159,6 @@ fn check_parallelism_impl(
         })
         .map(|function| function.name.clone())
         .collect();
-    // The open-world dispatch restriction exists to keep an externally supplied Impure callback
-    // from reaching a `par_map`, whose callables must be Pure (draft.md §11). A `spawn`ed task
-    // deliberately may be Impure, so `task_group` imposes no such obligation. When the whole
-    // program contains no `par_map` site, no purity obligation exists for an erased target to
-    // launder, and rejecting the dispatch only refuses correct sequential code — the shape every
-    // callback-dispatching library (a middleware chain, a streaming pump) is built from. Keep the
-    // conservative rejection the moment one `par_map` appears anywhere: an erased target may then
-    // be the internal function that par_maps the laundered callback.
-    let program_has_parmap = !closed.parmaps.is_empty();
     let mut reported_open_indirect = Vec::new();
     for root in exports {
         let open = solve_fn_type_effects(
@@ -15214,8 +15171,7 @@ fn check_parallelism_impl(
         for (owner, span, callback_actual, internal_target) in
             &open.unresolved_dispatches
         {
-            if program_has_parmap
-                && reachable.contains(owner)
+            if reachable.contains(owner)
                 && (*callback_actual || *internal_target)
                 && !reported_open_indirect.contains(span)
             {
@@ -15566,9 +15522,8 @@ struct EffectSets {
     impure: align_hash::HashSet<String>,
     /// Functions that (transitively) call a function value of statically-unknown effect.
     unknown: align_hash::HashSet<String>,
-    /// Every `par_map` callee, plus every callable stage that will execute inside a widened
-    /// length-preserving staged range kernel, to verify Pure, with the enclosing function and call
-    /// site's span.
+    /// Every `par_map` callee, plus every callable stage which several threads run, to verify Pure, with the enclosing
+    /// function and call site's span.
     parmaps: Vec<(String, String, Span)>,
     /// Same-program named call graph used to find every parallel boundary reachable from one
     /// exportable open-world root.
@@ -16589,7 +16544,6 @@ impl EffectScan<'_> {
                         };
                     }
                 }
-                StageKind::WhereStrContains { .. } => {}
                 StageKind::Project { field } => {
                     origin.project(FnEffectProjection::StructField(*field));
                 }
@@ -18666,12 +18620,7 @@ impl EffectScan<'_> {
                     );
                 }
                 self.parmaps.push((func.clone(), e.span));
-                // A staged chain is only a parallel candidate when MIR/codegen can keep the whole
-                // length-preserving scalar/AoS chain inside one range kernel. Its prior callables
-                // then cross the same Pure boundary as the terminal function. Compiler-generated
-                // AoS projection, field-filter, and recognised invariant string-filter stages add
-                // no callable effect; filtered forms use stable compaction. SoA and aggregate
-                // layouts remain sequential, while `chunks` is a borrowed-slice source shape.
+                // The threads run the stages too, so their functions cross the same Pure boundary.
                 if par_map_staged_parallelizable(source.ty, stages, self.structs, self.tuples, self.enums, self.tagged_types) {
                     for stage in stages {
                         if let StageKind::Map { func, .. } | StageKind::Where { func, .. } = &stage.kind {
@@ -22098,7 +22047,6 @@ impl<'a> EscapeCheck<'a> {
             | Ty::Rng
             | Ty::Regex
             | Ty::Captures
-            | Ty::StrFinder
             | Ty::CliCommand
             | Ty::CliParsed
             | Ty::TcpConn
@@ -22745,8 +22693,7 @@ impl<'a> EscapeCheck<'a> {
                     });
                 }
                 StageKind::Where { .. }
-                | StageKind::WhereField { .. }
-                | StageKind::WhereStrContains { .. } => {}
+                | StageKind::WhereField { .. } => {}
             }
         }
         value
@@ -24336,9 +24283,6 @@ impl<'a> EscapeCheck<'a> {
             | Ty::ProcessSignalSubscription | Ty::ProcessChildScope | Ty::ProcessMember | Ty::FsMemoryWriter | Ty::FsSealedFile | Ty::ShmRegion | Ty::ProcessImage | Ty::ProcessUserNamespace
             | Ty::CodecEncoder
             | Ty::SignatureKey(_)
-            // The compiler-internal `str_finder` plan owns a boxed searcher (it copied the needle
-            // bytes) — it borrows nothing, so it carries no inferred region.
-            | Ty::StrFinder
             | Ty::File
             | Ty::Rng
             | Ty::Regex
@@ -25542,7 +25486,7 @@ impl<'a> EscapeCheck<'a> {
             | ExprKind::ArraySortCmp { .. } => {
                 values.push(self.allocation_region(expression));
             }
-            // The range-kernel runtime always returns a fresh malloc-backed primitive array, even
+            // The runtime always returns a fresh malloc-backed primitive array, even
             // when the source expression is nested inside an arena. It carries no source views (the
             // checked `par_map` result is primitive), so it is freely returnable and individually
             // dropped. Unsupported shapes use the arena-aware sequential collector below.
@@ -31262,6 +31206,7 @@ struct MoveCheck<'a> {
     named_callback_contracts: Tracked<'a, callback_access::ContractMap>,
     task_groups: align_hash::HashMap<usize, usize>,
     immediate_task_closures: align_hash::HashSet<usize>,
+    types_needing_borrowed_snapshot: std::cell::RefCell<align_hash::HashMap<Ty, bool>>,
     /// Checked parameter modes for direct callees. Borrowed arguments are read from caller
     /// storage and therefore neither transfer ownership nor contribute their value facts as if
     /// they were by-value copies.
@@ -40291,28 +40236,35 @@ impl<'a> MoveCheck<'a> {
     }
 
     fn borrowed_value_snapshot_needed(&self, e: &Expr) -> bool {
-        let has_storage = || {
-            let paths = storage_type_paths(e.ty, self.storage_type_context());
-            !paths.headers.is_empty() || !paths.carriers.is_empty()
-        };
         matches!(e.kind, ExprKind::BorrowedIndex { .. })
             || self.borrow_mut_place_snapshots.contains(&Self::expr_key(e))
-            // Append loads this opaque handle before its eager argument. Although it contains no
-            // view, the completed pointer still depends on its owner surviving until the write.
-            || e.ty == Ty::Builder
-            || e.ty.is_array_builder()
-            || matches!(
-                expand_tagged_ty(e.ty, self.tagged_types),
-                Ty::DynArray(..) | Ty::DynStructArray(..)
-            )
-            || ty_may_borrow(
-                e.ty,
-                self.structs,
-                self.tuples,
-                self.enums,
-                self.tagged_types,
-            )
-            || has_storage()
+            || self.type_needs_borrowed_snapshot(e.ty)
+    }
+
+    /// Whether every completed value of type `ty` needs a snapshot of what it borrows. Each
+    /// expression asks, so a type with parts is walked once for one function.
+    fn type_needs_borrowed_snapshot(&self, ty: Ty) -> bool {
+        // Append loads this opaque handle before its eager argument. Although it contains no
+        // view, the completed pointer still depends on its owner surviving until the write.
+        if ty == Ty::Builder || ty.is_array_builder() {
+            return true;
+        }
+        if ty_has_no_parts(ty) {
+            return ty_may_borrow(ty, self.structs, self.tuples, self.enums, self.tagged_types);
+        }
+        if let Some(&needed) = self.types_needing_borrowed_snapshot.borrow().get(&ty) {
+            return needed;
+        }
+        let needed = matches!(
+            expand_tagged_ty(ty, self.tagged_types),
+            Ty::DynArray(..) | Ty::DynStructArray(..)
+        ) || ty_may_borrow(ty, self.structs, self.tuples, self.enums, self.tagged_types)
+            || {
+                let paths = storage_type_paths(ty, self.storage_type_context());
+                !paths.headers.is_empty() || !paths.carriers.is_empty()
+            };
+        self.types_needing_borrowed_snapshot.borrow_mut().insert(ty, needed);
+        needed
     }
 
     fn completion_snapshot_needed(&self, e: &Expr) -> bool {
@@ -42146,7 +42098,7 @@ impl<'a> MoveCheck<'a> {
                         fact = BorrowFact::from_direct(fact.flatten());
                     }
                 }
-                StageKind::Where { .. } | StageKind::WhereStrContains { .. } => {}
+                StageKind::Where { .. } => {}
                 StageKind::Map { func, captures } => {
                     fact = self.pipeline_callback_return_fact(func, captures, &[fact], stage.out_ty);
                 }
@@ -63133,47 +63085,6 @@ impl<'a, 't> Checker<'a, 't> {
                     if self.reject_move_pipeline_call_arg(elem, "where", "element", span) {
                         return None;
                     }
-                    // doc-13 §6.6 / §11 P3 — repeated-needle plan hoisting. Recognise
-                    // `where(fn s { s.contains(NEEDLE) })` over a `str` element where NEEDLE is a
-                    // bare free variable or a string literal (a loop-invariant pure atom). MIR then
-                    // builds one hoisted `str_finder` plan before the loop instead of reconstructing
-                    // a `memchr` searcher per element. Anything richer than an atom — an
-                    // element-derived needle (`s.contains(s[0..3])`), an impure/trapping call
-                    // (`s.contains(get())` / `s.contains(xs[j])`), a `?` (`s.contains(f()?)`), a
-                    // field chain, or a template — is NOT recognised and keeps the per-call `Where`
-                    // path with its original semantics. Whole-struct/soa predicates never reach here
-                    // (element is not `str`).
-                    if elem == Ty::Str
-                        && let StageFn::Lambda { params, body, .. } = &sf
-                        && params.len() == 1
-                        && body.stmts.is_empty()
-                        && let Some(tail) = &body.tail
-                        && let ast::ExprKind::Call { callee, args } = &tail.kind
-                        && args.len() == 1
-                        && let ast::ExprKind::FieldAccess { recv, field } = &callee.kind
-                        && field.name == "contains"
-                        && let ast::ExprKind::Path(p) = &recv.kind
-                        && p.segments.len() == 1
-                        && p.segments[0].name == params[0].name.name
-                        && needle_is_invariant_atom(&args[0], &params[0].name.name)
-                    {
-                        // Type-check the invariant needle in the enclosing scope. NO type hint
-                        // (Gate 5 #244): a hinted `Some(Ty::Str)` check would speculatively unify —
-                        // and `truncate` rolls back diagnostics, NOT tyvar bindings, corrupting the
-                        // enclosing inference if we then fall through. A genuine `str` needle (a
-                        // captured `str` local or a literal) already resolves to `Ty::Str` from its
-                        // own constraints. Commit only then; otherwise (an owned `string` needle, or
-                        // a type error) drop the speculative diagnostics and fall through to the
-                        // per-call path, which re-checks in the lifted lambda's own fresh inference
-                        // context (so no binding leaks) and reports any error exactly once.
-                        let cp = self.diags.len();
-                        let needle = self.check_expr(&args[0], None);
-                        if needle.ty == Ty::Str {
-                            stages.push(Stage { kind: StageKind::WhereStrContains { needle }, out_ty: elem });
-                            continue;
-                        }
-                        self.diags.truncate(cp);
-                    }
                     let (func, _, captures) = self.resolve_stage_fn(&sf, elem, true)?;
                     stages.push(Stage { kind: StageKind::Where { func, captures }, out_ty: elem });
                 }
@@ -63833,7 +63744,7 @@ impl<'a, 't> Checker<'a, 't> {
         // A stageless inline literal source used the quiet declaration hint above; the checked
         // destination type is authoritative for the exact element equality below.
         // v1: length-preserving stages only — a filtering `where` (a dynamic survivor count) is deferred.
-        if stages.iter().any(|s| matches!(s.kind, StageKind::Where { .. } | StageKind::WhereField { .. } | StageKind::WhereStrContains { .. })) {
+        if stages.iter().any(|s| matches!(s.kind, StageKind::Where { .. } | StageKind::WhereField { .. })) {
             self.diags.error(
                 "'map_into' v1 supports only length-preserving stages (`map` / `.field`); a filtering `where` before `map_into` (which would write a variable prefix and return a count) is deferred".to_string(),
                 span,
@@ -64144,11 +64055,8 @@ impl<'a, 't> Checker<'a, 't> {
 
     /// `source.….par_map(f)` — apply the Pure function `f` to each surviving element and
     /// materialize the results into an owned `array<R>`. `f` must be Pure (checked later, over the
-    /// whole call graph) and return a primitive scalar. Lowering selects the parallel range kernel
-    /// for direct scalar/slice/AoS/chunk sources and admitted length-preserving scalar/AoS stages
-    /// with Copy captures; filtered field and recognised invariant string stages use stable
-    /// compaction. SoA and unsupported aggregate forms retain their sequential paths, while Move
-    /// values are rejected by ownership checks.
+    /// whole call graph) and return a primitive scalar. Several threads run the pipeline if
+    /// [`par_map_parallelizable`] admits it. Ownership checks reject Move values.
     fn check_array_par_map(&mut self, recv: &ast::Expr, args: &[ast::Expr], span: Span) -> Expr {
         let err = Expr { kind: ExprKind::Bool(false), ty: Ty::Error, span };
         let [fn_arg] = args else {
@@ -74020,7 +73928,6 @@ impl<'a, 't> Checker<'a, 't> {
                         self.finalize_expr(capture);
                     }
                 }
-                StageKind::WhereStrContains { needle } => self.finalize_expr(needle),
                 StageKind::Project { .. } | StageKind::WhereField { .. } => {}
             }
             stage.out_ty = self.finalize(stage.out_ty);
@@ -76040,8 +75947,6 @@ fn ty_name(ty: Ty) -> String {
         Ty::Resource(id) => format!("resource#{id}"),
         Ty::ResourceRef(id) => format!("resource_ref<resource#{id}>"),
         Ty::Builder => "builder".to_string(),
-        // Compiler-internal (no surface syntax); named only for diagnostics/debug completeness.
-        Ty::StrFinder => "str_finder".to_string(),
         // The surface type names (`fn f(w: writer)`), so diagnostics match what the user writes.
         Ty::Writer => "writer".to_string(),
         Ty::Logger => "log.logger".to_string(),
@@ -76525,7 +76430,6 @@ fn resolved_type_source_spelling(
                     next,
                 )
             ),
-            Ty::StrFinder => "str_finder".to_string(),
             Ty::File => "file".to_string(),
             Ty::Rng => "rng".to_string(),
             Ty::Regex => "regex".to_string(),
@@ -79333,7 +79237,7 @@ fn instantiate_resource(
 /// the **producer-owned set**: `align_codegen_llvm::handle_free_key` maps it to each runtime
 /// `*_free`, and `DropFlagInit` keys the one-pointer null initialisation off it, so a handle
 /// admitted here can neither leak nor be zeroed as a wider `{ptr,len}`. Excludes
-/// `Builder`/`StrFinder`/`ArrayBuilder` (distinct non-pointer drops) and the `{ptr,len}` owned
+/// `Builder`/`ArrayBuilder` (distinct non-pointer drops) and the `{ptr,len}` owned
 /// collections (`string`/`array` — their own field arms).
 pub fn is_move_handle(ty: Ty) -> bool {
     MOVE_HANDLE_TYPES.contains(&ty)
@@ -80298,6 +80202,7 @@ mod tests {
             named_callback_contracts: Tracked::untracked(&no_contracts),
             task_groups: align_hash::HashMap::default(),
             immediate_task_closures: Default::default(),
+            types_needing_borrowed_snapshot: Default::default(),
             named_param_modes: &named_modes,
             named_borrow_mut_retention: Tracked::untracked(&named_borrow_mut_retention),
             named_view_effect: Tracked::untracked(&named_view_effect),
@@ -84288,6 +84193,7 @@ fn main() -> i32 = 0
             named_callback_contracts: Tracked::untracked(&no_contracts),
             task_groups: align_hash::HashMap::default(),
             immediate_task_closures: Default::default(),
+            types_needing_borrowed_snapshot: Default::default(),
                     named_param_modes: &named_modes,
                     named_borrow_mut_retention: Tracked::untracked(&named_borrow_mut_retention),
                     named_view_effect: Tracked::untracked(&named_view_effect),
@@ -91222,6 +91128,7 @@ fn main() -> i32 = 0
             named_callback_contracts: Tracked::untracked(&no_contracts),
             task_groups: align_hash::HashMap::default(),
             immediate_task_closures: Default::default(),
+            types_needing_borrowed_snapshot: Default::default(),
             named_param_modes: &named_modes,
             named_borrow_mut_retention: Tracked::untracked(&named_borrow_mut_retention),
             named_view_effect: Tracked::untracked(&named_view_effect),
@@ -91691,6 +91598,7 @@ fn main() -> i32 = 0
             named_callback_contracts: Tracked::untracked(&no_contracts),
             task_groups: align_hash::HashMap::default(),
             immediate_task_closures: Default::default(),
+            types_needing_borrowed_snapshot: Default::default(),
             named_param_modes: &named_modes,
             named_borrow_mut_retention: Tracked::untracked(&named_borrow_mut_retention),
             named_view_effect: Tracked::untracked(&named_view_effect),

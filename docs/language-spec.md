@@ -855,7 +855,7 @@ ordinary lexical-region rule.
 Sequential `map` / `where` / `reduce` / `scan` / `partition` / `any` / `all` callables may be
 Impure. They run in input-index and stage order, exactly once for each element that reaches them; a
 false `where` suppresses every later stage and reducer for that element. `any` / `all` do not
-short-circuit. Effects restrict optimization legality, while explicit `par_map` still requires
+short-circuit; an implementation may stop at the deciding element only where no call can be observed. Effects restrict optimization legality, while explicit `par_map` still requires
 Pure callables and transitively worker-Send captures; `region` is rejected even when the callable
 is Pure or only a nested callable environment reaches it. Pure
 alone does not make a trapping or nonterminating call safe to speculate.
@@ -870,8 +870,9 @@ permutation. After collection it performs left-to-right insertion runs of at mos
 merges of widths 32, 64, and so on (`cmp(right_head, left_head)`, false selects
 left). Empty/singleton inputs and tail drains make no calls. No adaptive probes
 are allowed. The exact observable procedure is specified in `draft.md` §8 and
-plan208. There are no key columns; merge scratch is allocated only after insertion
-for more than 32 elements, including with `ALIGN_SORT_ADAPTIVE=off`.
+plan208. Only where no call can be observed may another one stand in, with the same
+result for every strict weak order: `sort()` where the comparator is `<` or `>` of the two elements.
+There are no key columns; merge scratch is allocated only after insertion for more than 32 elements.
 
 A pipeline **materializes** either into a fresh owned `array<T>` (`.to_array()`) or into a
 caller-provided `out`/`mut` slice (`.map_into(dst)` — the caller-storage counterpart). `map_into` is
@@ -1556,7 +1557,8 @@ unsafe
 Only inside an unsafe block: the `raw.*` flat-memory ops
 (`null`/`alloc`/`try_alloc`/`free`/`load`/`store`/`offset`) and
 a foreign call. A C function is declared `extern "C" fn name(params) -> ret` (or a braced group) and
-called like any other function, but only inside `unsafe` — foreign code is outside the safe core. A
+called like any other function, but only inside `unsafe` — foreign code is outside the safe core. An
+`unsafe` block writes no memory which a shared `borrow` holds at that time. A
 direct call or non-escaping pipeline/reducer/sort callback requires that lexical `unsafe`
 invocation site. An extern declaration cannot become a first-class function value because the
 function-value type carries no visible unsafe-call permission. The

@@ -38,7 +38,7 @@ const KEY_FORMAT_VERSION: u32 = 2;
 /// Default retention budget, in ESTIMATED retained bytes across all four maps
 /// ([`set_budget`] overrides it).
 ///
-/// A one-shot `alignc` run exits long before any bound matters, but an embedder — align-llm today,
+/// A one-shot `alignc` run uses no memo, and an embedder — align-llm today,
 /// a language server later — keeps one process alive across thousands of compilations, so the bound
 /// has to be denominated in memory rather than in entries. Insertion simply stops once the budget is
 /// spent: there is no eviction, which keeps a hit deterministic for the process's whole life and
@@ -69,10 +69,10 @@ const DEFAULT_BUDGET_BYTES: u64 = 768 * 1024 * 1024;
 /// The retention budget in estimated bytes. Configuration, not content: [`clear`] does not reset it.
 static BUDGET_BYTES: AtomicU64 = AtomicU64::new(DEFAULT_BUDGET_BYTES);
 
-/// Whether the memo is active. On by default: every in-process consumer that compiles the same
-/// input twice benefits, and a consumer that never repeats pays only one structural hash per
-/// object. [`set_enabled`] exists so a test can prove that the memo is unobservable by running the
-/// same build with it off.
+/// Whether the memo is active. On by default for the library, whose consumers compile the same input
+/// twice. A process that compiles once turns it off with [`set_enabled`], as `alignc` does: the keys
+/// render every unit's HIR and MIR, and the copies are more than a third of the peak memory. Tests use the same switch
+/// to prove that the memo is unobservable.
 static ENABLED: AtomicBool = AtomicBool::new(true);
 
 /// One memoized per-unit frontend result: everything `walk_per_unit` publishes for a clean,
@@ -228,8 +228,8 @@ pub fn clear() {
 
 /// The process-global compiler toggles that change lowering or checking, folded into every key.
 ///
-/// `ALIGN_CONST_POOL` (sema), `ALIGN_NEEDLE_HOIST`, `ALIGN_BUFFER_DONATE`, and `ALIGN_SORT_ADAPTIVE`
-/// (MIR lowering) are read at each lowering, not once per process, and the measurement tests flip
+/// `ALIGN_CONST_POOL` (sema) and `ALIGN_BUFFER_DONATE` (MIR lowering) are read
+/// at each lowering, not once per process, and the measurement tests flip
 /// them with `set_var` *inside* one test binary. They are therefore genuine key material: without
 /// them a toggled build could be served an artifact produced under the opposite setting. Codegen
 /// itself reads no environment, but the object key carries the same fingerprint so that a future
@@ -237,9 +237,7 @@ pub fn clear() {
 fn env_toggles(out: &mut String) {
     for name in [
         "ALIGN_CONST_POOL",
-        "ALIGN_NEEDLE_HOIST",
         "ALIGN_BUFFER_DONATE",
-        "ALIGN_SORT_ADAPTIVE",
     ] {
         // Through `field`, like every other component: a bare `NAME=value` line is not injective
         // (a value containing a newline could impersonate the next toggle).

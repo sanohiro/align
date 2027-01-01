@@ -102,8 +102,8 @@ only the affected candidate proof; malformed MIR remains invalid globally.
 
 Compute reachability, block/edge dominance and the unique natural-loop latch
 from actual CFG edges. These facts may be queried on demand rather than stored
-as a separate serialized loop inventory. The initial recurrence admits one header and one incrementing
-latch per candidate; nested loops that do not modify the outer induction are
+as a separate serialized loop inventory. The recurrence admits one header and one incrementing
+latch per candidate, whatever other loops do with the same slots; nested loops that do not modify the outer induction are
 allowed. Irreducible or multiple-entry candidates, ambiguous latches and
 unsupported joins retain their checks. Do not erase unrelated operations merely
 to fit a recognized shape.

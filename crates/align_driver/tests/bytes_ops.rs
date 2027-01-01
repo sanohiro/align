@@ -452,12 +452,12 @@ fn main() -> i32 {
     let ir = emit_llvm_ir(&mir, BuildTarget::Baseline, Profile::Release, false, &[], false)
         .expect("emit llvm ir");
     assert_eq!(
-        ir.matches("call void @align_rt_buffer_append_filled").count(),
+        ir.matches("call i64 @align_rt_buffer_append_filled").count(),
         1,
         "want exactly one bulk append call:\n{ir}"
     );
     assert!(
-        !ir.contains("call void @align_rt_buffer_put"),
+        !ir.contains("call ptr @align_rt_buffer_put"),
         "a bulk append must not emit any per-byte put:\n{ir}"
     );
     let out = build_and_run("bo-append-filled-64k", src);

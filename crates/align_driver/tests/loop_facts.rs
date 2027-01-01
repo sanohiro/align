@@ -18,38 +18,15 @@
 //!   * **`!tbaa`.** `align.view.header` and `align.elem` are siblings under one root, so a header
 //!     access and an element access are proven not to alias. There is exactly one element class for
 //!     every element type, so two element accesses still may alias.
-//!   * **`noalias`.** Only on a read-only `borrow` header, and only when the body writes no header
-//!     at all. A `borrow mut` header has no `readonly` companion claim, so `noalias` on it would
+//!   * **`noalias`.** Only on a read-only `borrow` header, and only when the body has no raw pointer:
+//!     the checker lets nobody else write it during the call. A `borrow mut` header has no `readonly` companion claim, so `noalias` on it would
 //!     turn an aliasing pair of arguments into undefined behaviour instead of a diagnostic.
-//!   * **`!range !{i64 0, i64 -9223372036854775808}`.** A length is non-negative by construction.
-//!     It is attached to the length *load*; LLVM accepts `!range` on a load and not on an
-//!     `extractvalue`, so a by-value header carries no range fact — pinned negatively below.
+//!   * **`!range !{i64 0, i64 4611686018427387904}`.** A length is non-negative by construction, and
+//!     no process maps `2^62` bytes (plan 472). It is attached to the length *load*. A view passed
+//!     by value is a pointer and a length, and the parameter of the length states the same range.
 
 mod common;
 use common::*;
-
-/// One function's emitted IR, from its `define` line through its closing brace.
-fn function_ir(ir: &str, name: &str) -> String {
-    let hex = name
-        .as_bytes()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    let specialized = format!("@\"align_fn${}${hex}\"(", name.len());
-    let external = format!(" @{name}(");
-    let start = ir
-        .lines()
-        .position(|line| {
-            line.starts_with("define")
-                && (line.contains(&specialized) || line.contains(&external))
-        })
-        .unwrap_or_else(|| panic!("function `{name}` is not in the emitted IR:\n{ir}"));
-    ir.lines()
-        .skip(start)
-        .take_while(|line| *line != "}")
-        .collect::<Vec<_>>()
-        .join("\n")
-}
 
 /// The `define` line of one function (its signature, with every parameter attribute).
 fn signature(ir: &str, name: &str) -> String {
@@ -123,8 +100,7 @@ fn g1_view_header_hoisted() {
     }
 }
 
-/// The header parameter attributes. `noalias` lands on a read-only `borrow` header whose body
-/// writes no header; `dereferenceable(16) align 8` is the header's own extent, never the buffer's.
+/// The header parameter attributes. `noalias` lands on a read-only `borrow` header; `dereferenceable(16) align 8` is the header's own extent, never the buffer's.
 #[test]
 fn g1_borrow_header_attributes() {
     let ir = emit_llvm_with_exports(DOT, &["dot"]);
@@ -204,11 +180,11 @@ fn g1_tbaa_absent_for_header_bearing_elements() {
     );
 }
 
-/// I3: a body that writes a view header anywhere loses `noalias` on *every* header parameter, and
-/// loses the entry-block materialization with it. Both shapes below compile today: a borrowed
+/// I3: a body that writes a view header anywhere loses the entry-block materialization of every
+/// header parameter. Only a shared `borrow` keeps `noalias`. Both shapes below compile today: a borrowed
 /// replacement through a `borrow mut` binding, and an owned struct field replacement.
 #[test]
-fn g1_noalias_absent_when_header_written() {
+fn g1_header_cache_absent_when_header_written() {
     let source = "\
 Row { xs: slice<i64>, n: i64 }
 fn replace_view(borrow mut cur: slice<i64>, next: slice<i64>) {
@@ -233,9 +209,10 @@ fn observe(borrow xs: slice<i64>, borrow mut cur: slice<i64>) -> i64 {
             body.contains("{ ptr, i64 }"),
             "[{name}] the fixture must actually handle a view header:\n{body}"
         );
-        assert!(
-            !body.contains("noalias"),
-            "[{name}] a body that writes a header states no `noalias`:\n{body}"
+        assert_eq!(
+            body.matches("noalias").count(),
+            usize::from(name == "observe"),
+            "[{name}] only a shared borrow states `noalias`:\n{body}"
         );
         assert!(
             !body.contains("!tbaa"),
@@ -246,13 +223,100 @@ fn observe(borrow xs: slice<i64>, borrow mut cur: slice<i64>) -> i64 {
             "[{name}] a header that may be written is not materialized once:\n{body}"
         );
     }
-    // The read-only header of `observe` is a `borrow` — it would have carried `noalias` had the
-    // body not replaced the *other* view's header. That is the whole-function gate, on purpose.
+    // `cur` cannot be the place which `xs` borrows, so its replacement says nothing about `xs`.
     let define = signature(&ir, "observe");
-    assert!(
-        define.contains("readonly"),
-        "the read-only header keeps its ordinary contracts:\n{define}"
-    );
+    let shared = define.split(',').next().expect("first parameter");
+    for attribute in ["noalias", "readonly"] {
+        assert!(shared.contains(attribute), "the shared header states `{attribute}`:\n{define}");
+    }
+}
+
+/// Plan 463: what a shared `borrow` points to stays as it is until the call returns, whatever the
+/// body allocates, calls or writes elsewhere. With `noalias` the optimizer reads the header once and
+/// drops the bounds check of a loop to the length.
+#[test]
+fn g1_noalias_on_a_shared_borrow_in_a_body_which_allocates_and_calls() {
+    let source = "\
+fn note(borrow mut log: array_builder<i64>, value: i64) { log.push(value) }
+fn sums(borrow xs: slice<i64>, borrow mut log: array_builder<i64>) -> i64 {
+  scratch := [0].to_array()
+  mut total := scratch[0]
+  mut i := 0
+  loop {
+    if i >= xs.len() { break }
+    if xs[i] == 7 { note(log, i) }
+    total = total + xs[i]
+    i = i + 1
+  }
+  return total
+}
+";
+    let define = signature(&emit_llvm_with_exports(source, &["sums"]), "sums");
+    let (shared, exclusive) = define.split_once(',').expect("two parameters");
+    assert!(shared.contains("noalias"), "{define}");
+    assert!(!exclusive.contains("noalias"), "{define}");
+    let optimized = emit_llvm_optimized(source, &["sums"]);
+    let checks = optimized.lines().filter(|line| line.contains("call") && line.contains("bounds_fail"));
+    assert_eq!(checks.count(), 0, "the length is read once:\n{optimized}");
+}
+
+/// The rule behind it: no other argument, function value or closure may write what one borrows.
+#[test]
+fn no_call_may_write_what_it_borrows() {
+    let row = "Row { a: string, b: string }\n";
+    let aliases = "aliases argument";
+    for (name, source, expected) in [
+        ("the owner of a field", format!("{row}fn g(borrow x: string, borrow mut r: Row) -> i64 = x.len()
+fn main() -> i32 {{ mut r := Row {{ a: \"abc\".clone(), b: \"d\".clone() }}
+  return g(r.a, r) as i32 }}\n"), aliases),
+        ("a field of the owner", format!("{row}fn g(borrow x: Row, borrow mut y: string) -> i64 = x.b.len()
+fn main() -> i32 {{ mut r := Row {{ a: \"abc\".clone(), b: \"d\".clone() }}
+  return g(r, r.b) as i32 }}\n"), aliases),
+        ("an owner which moves", format!("{row}fn g(borrow x: string, r: Row) -> i64 = x.len()
+fn main() -> i32 {{ mut r := Row {{ a: \"abc\".clone(), b: \"d\".clone() }}
+  return g(r.a, r) as i32 }}\n"), aliases),
+        ("a function value", "fn g(borrow x: slice<i64>, borrow mut y: slice<i64>) -> i64 = x.len()
+fn main() -> i32 { mut d := [1, 2, 3]
+  mut xs: slice<i64> := d[0..3]
+  h := g
+  return h(xs, xs) as i32 }\n".into(), aliases),
+        ("elements which hold headers", "fn g(borrow x: slice<str>, out y: slice<str>) -> i64 = x[0].len()
+fn main() -> i32 { mut d := [\"abc\", \"d\"]
+  xs: slice<str> := d[0..2]
+  return g(xs, d) as i32 }\n".into(), aliases),
+        ("a closure", "fn g(borrow x: slice<i64>, f: fn() -> i64) -> i64 = x.len() + f()
+fn main() -> i32 { mut d := [1, 2, 3]
+  mut xs: slice<i64> := d[0..3]
+  return g(xs, fn { xs = xs[0..1]
+    xs.len() }) as i32 }\n".into(), "invalid assignment target"),
+        ("a closure with a copy of the view", "fn set(borrow mut s: slice<str>) { s[0] = \"zzzzzz\" }
+fn g(borrow x: slice<str>, f: fn() -> ()) -> i64 { f()
+  return x[0].len() }
+fn main() -> i32 { mut d := [\"abc\", \"d\"]
+  xs: slice<str> := d[0..2]
+  return g(xs, fn { mut c := xs
+    set(c) }) as i32 }\n".into(), "read-only view"),
+        ("a copy of the view", "fn set(borrow mut s: slice<str>) { s[0] = \"zzzzzz\" }
+fn g(borrow x: slice<str>, y: slice<str>) -> i64 { mut c := y
+  set(c)
+  return x[0].len() }
+fn main() -> i32 { mut d := [\"abc\", \"d\"]
+  xs: slice<str> := d[0..2]
+  return g(xs, xs) as i32 }\n".into(), "read-only view"),
+        ("an element field of a fixed array", "Row { a: str, n: i64 }
+fn g(borrow x: str, borrow mut rs: [Row; 2]) -> i64 { rs[0].a = \"zzzzzz\"
+  return x.len() }
+fn main() -> i32 { mut rs := [Row { a: \"abc\", n: 1 }, Row { a: \"d\", n: 2 }]
+  return g(rs[0].a, rs) as i32 }\n".into(), aliases),
+        ("an operand after it", "fn set(borrow mut s: string) -> i64 { s = \"zz\".clone()
+  return 1 }
+fn g(borrow x: string, n: i64) -> i64 = x.len() + n
+fn main() -> i32 { mut s := \"abcd\".clone()
+  return g(s, set(s)) as i32 }\n".into(), "invalidated before the enclosing operation"),
+    ] {
+        let diagnostics = check_diagnostics("loop-facts-borrowed-write", &source);
+        assert!(diagnostics.contains(expected), "{name}:\n{diagnostics}");
+    }
 }
 
 /// `noalias` is never stated for a writable header, and `readonly` never is either. The structural
@@ -311,10 +375,9 @@ fn touch(borrow xs: slice<i64>) -> i64 {
     );
 }
 
-/// 1080: every length that is materialized by a load says it is non-negative. The by-value header
-/// path produces its length with `extractvalue`, which LLVM does not let carry `!range`, and a
-/// fixed array's length is a constant where the fact is a no-op — both pinned negatively, so the
-/// absence is a recorded decision rather than an oversight.
+/// 1080: every length that is materialized by a load states its range, and so does the parameter of
+/// a length which arrives by value. A fixed array's length is a constant where the fact is a no-op;
+/// that is pinned negatively, so the absence is a recorded decision rather than an oversight.
 #[test]
 fn g1_len_range_on_borrowed_and_fixed_lengths() {
     let borrowed = emit_llvm_with_exports(
@@ -330,23 +393,19 @@ fn g1_len_range_on_borrowed_and_fixed_lengths() {
             .unwrap_or_else(|| panic!("[{name}] no length load in:\n{body}"));
         assert!(
             length.contains("!range !"),
-            "[{name}] a length load states its non-negativity:\n{length}"
+            "[{name}] a length load states its range:\n{length}"
         );
     }
     assert!(
-        borrowed.contains("!{i64 0, i64 -9223372036854775808}"),
-        "the range is exactly the half-open `[0, 2^63)`:\n{borrowed}"
+        borrowed.contains("!{i64 0, i64 4611686018427387904}"),
+        "the range is exactly the half-open `[0, 2^62)`:\n{borrowed}"
     );
 
     let by_value = emit_llvm_with_exports("fn value_len(xs: slice<i64>) -> i64 = xs.len()\n", &["value_len"]);
-    let body = function_ir(&by_value, "value_len");
+    let head = signature(&by_value, "value_len");
     assert!(
-        body.contains("extractvalue"),
-        "a by-value header produces its length with `extractvalue`:\n{body}"
-    );
-    assert!(
-        !body.contains("!range"),
-        "`extractvalue` cannot carry `!range`; no other mechanism is used here:\n{body}"
+        head.contains("i64 range(i64 0, 4611686018427387904)"),
+        "a length which arrives by value is a parameter with the same range:\n{head}"
     );
 
     let fixed = emit_llvm_with_exports("fn fixed_len() -> i64 { xs := [1, 2, 3]\n  return xs[1] }\n", &["fixed_len"]);
@@ -424,8 +483,8 @@ fn scan(borrow rows: array<Row>, i: i64) -> i64 {
     let raw = emit_llvm_with_exports(source, &["get", "scan"]);
     let range = raw
         .lines()
-        .find_map(|line| line.strip_suffix(" = !{i64 0, i64 -9223372036854775808}"))
-        .expect("missing non-negative i64 range");
+        .find_map(|line| line.strip_suffix(" = !{i64 0, i64 4611686018427387904}"))
+        .expect("missing range of a length");
     let fact = format!("!range {range}");
     for (name, expected) in [("get", 1), ("scan", 2)] {
         let body = function_ir(&raw, name);
@@ -478,8 +537,8 @@ fn selected(borrow rows: array<Row>, i: i64) -> i64 {
     let raw = emit_llvm_with_exports(source, &["same", "size", "selected"]);
     let range = raw
         .lines()
-        .find_map(|line| line.strip_suffix(" = !{i64 0, i64 -9223372036854775808}"))
-        .expect("missing non-negative i64 range");
+        .find_map(|line| line.strip_suffix(" = !{i64 0, i64 4611686018427387904}"))
+        .expect("missing range of a length");
     let fact = format!("!range {range}");
     // The retained fixed field has a constant length. Only the two dynamic fields load it.
     for (name, expected) in [("same", 2), ("size", 3), ("selected", 2)] {
@@ -520,7 +579,6 @@ fn g1_len_range_survives_uncached_borrowed_header() {
     let plain = function_ir(&raw, "all_zero");
     assert!(plain.contains("load i64, ptr %view.len"), "plain scan must retain its cached header:\n{plain}");
     let allocated = function_ir(&raw, "allocated");
-    assert!(!signature(&raw, "allocated").contains("noalias"), "allocation must still disable the alias claim");
     assert!(!allocated.contains("!tbaa"), "allocation must still disable header caching's alias class");
     assert!(
         allocated.lines().any(|line| line.contains("load i64, ptr %uncached.view.len") && line.contains("!range !")),
@@ -588,9 +646,9 @@ fn g1_len_range_is_not_stated_for_a_non_length_header_field() {
     );
 }
 
-/// Two views of the same buffer stay correct. `noalias` lands only on read-only headers of bodies
-/// that write no header, so passing one place as two `borrow` arguments — and as a
-/// `borrow`/`borrow mut` pair — cannot be made unsound by it. This owner is executable, not
+/// Two views of the same buffer stay correct. `noalias` lands only on read-only headers
+/// which nothing writes during the call, so passing one place as two `borrow` arguments cannot be made
+/// unsound by it. This owner is executable, not
 /// IR-shape: it runs the aliasing calls and checks the values.
 #[test]
 fn g1_two_views_of_one_buffer_stay_correct() {
@@ -749,6 +807,20 @@ fn sum(borrow xs: slice<i64>) -> i64 {
   mut i := 0
   loop {
     if i >= xs.len() { break }
+    total = total + xs[i]
+    i = i + 1
+  }
+  return total
+}
+";
+
+/// The same with a limit of its own, so that the places have to be checked.
+const SUM_UP_TO: &str = "\
+fn sum_up_to(borrow xs: slice<i64>, n: i64) -> i64 {
+  mut total := 0
+  mut i := 0
+  loop {
+    if i >= n { break }
     total = total + xs[i]
     i = i + 1
   }
@@ -919,7 +991,7 @@ fn build(n: i64) -> array<i64> {
 /// original **signed** operands, so the reported index is still `-1` and not `2^64 - 1`.
 #[test]
 fn g2_element_guard_is_one_unsigned_compare() {
-    let body = mir_fn(&mir_text("g2-fuse-element", SUM), "sum");
+    let body = mir_fn(&mir_text("g2-fuse-element", SUM_UP_TO), "sum_up_to");
     let guards = guard_blocks(&body);
     assert_eq!(guards.len(), 1, "the slow copy holds the one live guard:\n{body}");
     let guard = &guards[0];
@@ -1022,10 +1094,10 @@ fn read_at(borrow b: slice<u8>, off: i64) -> u32 = b.u32_le(off)
 /// the trap. The count of trap actions in the whole function is what proves nothing was deleted.
 #[test]
 fn g2_versioned_loop_has_a_preheader_and_two_copies() {
-    let body = mir_fn(&mir_text("g2-versioned-shape", SUM), "sum");
+    let body = mir_fn(&mir_text("g2-versioned-shape", SUM_UP_TO), "sum_up_to");
     let reported = decision(
-        &loop_facts_report("versioned-shape", &format!("{SUM}fn main() {{ }}\n")),
-        "sum",
+        &loop_facts_report("versioned-shape", &format!("{SUM_UP_TO}fn main() {{ }}\n")),
+        "sum_up_to",
     );
     let used: usize = reported
         .strip_prefix("versioned ")
@@ -1082,14 +1154,16 @@ fn g2_version_budget_is_pinned() {
 #[test]
 fn g2_index_forms_get_their_stated_decision() {
     let program = format!(
-        "{SUM}{SCAN_REPORT}{SHIFTED_SUM}{STRIDE_SUM}{MATVEC}{WINDOW_FIRST}{SKIP_ZEROS}{DRAIN}\
+        "{SUM}{SUM_UP_TO}{SCAN_REPORT}{SHIFTED_SUM}{STRIDE_SUM}{MATVEC}{WINDOW_FIRST}{SKIP_ZEROS}{DRAIN}\
 {TWO_ENTRY_WRITES}{PARAM_ENTRY}\
 fn main() {{ }}\n"
     );
     let report = loop_facts_report("index-forms", &program);
     for (function, expected) in [
+        // `i` below the length, in which nothing can be wrong.
+        ("sum", "needs no checks"),
         // `i`: the base case.
-        ("sum", "versioned"),
+        ("sum_up_to", "versioned"),
         // `i + off`, `off` an unknown possibly-negative parameter: both ends of the range proved.
         ("scan_report", "versioned"),
         // `i * 2`: `a = 2`, and the bound is `a*imax + b`, not `imax`.
@@ -1101,8 +1175,8 @@ fn main() {{ }}\n"
         ("window_first", "versioned"),
         // The step precedes the access, so the value reaching it is not the header's.
         ("shifted_sum", "kept checks: step-precedes-access"),
-        // The step is data-dependent, so there is no single monotone recurrence.
-        ("skip_zeros", "kept checks: multiple-index-writes"),
+        // The step is data-dependent, so there is no single monotone recurrence. Each place is still below the length.
+        ("skip_zeros", "needs no checks"),
         // `truncate` changes the published length inside the body.
         ("drain", "kept checks: root-killed:ArrayTruncate"),
         // Branch stores and a parameter-derived store are definitely initialized. Both still
@@ -1243,7 +1317,7 @@ fn main() { }
     );
 }
 
-/// A body this pass does not model, and a body whose enclosing loop holds a nested one, are both
+/// A body this pass does not model, and a loop around one which keeps its checks, are both
 /// fail-closed refusals with their own codes rather than silent non-decisions. Every source loop
 /// gets exactly one line.
 #[test]
@@ -1257,7 +1331,7 @@ fn grid(borrow xs: slice<i64>, rows: i64) -> i64 {
     mut c := 0
     loop {
       if c >= xs.len() { break }
-      acc = acc + xs[c]
+      acc = acc + xs[xs[c]]
       c = c + 1
     }
     r = r + 1
@@ -1267,14 +1341,13 @@ fn grid(borrow xs: slice<i64>, rows: i64) -> i64 {
 ";
     let program = format!("{nested}{BUILD_ARRAY}fn main() {{ }}\n");
     let report = loop_facts_report("nested-and-unmodelled", &program);
-    // Innermost-first: the inner loop is decided first and is versioned; the outer one then holds
-    // both of its copies and is refused for containing a nested loop.
+    // Innermost-first. A place which comes from the memory is known in its round only.
     let grid: Vec<&String> = report
         .iter()
         .filter(|line| line.contains("`grid`"))
         .collect();
     assert_eq!(grid.len(), 2, "one line per source loop:\n{report:#?}");
-    assert!(grid[0].contains("versioned"), "the inner loop is versioned first:\n{grid:#?}");
+    assert!(grid[0].contains("kept checks: access-not-affine"), "the inner loop is decided first:\n{grid:#?}");
     assert!(
         grid[1].contains("kept checks: nested-loop"),
         "the enclosing loop is refused by name:\n{grid:#?}"
@@ -1318,20 +1391,22 @@ fn g2_trap_parity_keeps_the_effect_prefix_and_the_exact_text() {
 #[test]
 fn g2_zero_length_and_length_one_views_behave_identically() {
     let program = format!(
-        "{SUM}fn main() -> i32 {{\n  \
+        "{SUM}{SUM_UP_TO}fn main() -> i32 {{\n  \
            mut b: array_builder<i64> := array_builder()\n  \
            empty := b.build()\n  \
            print(sum(empty))\n  \
+           print(sum_up_to(empty, 0))\n  \
            one := [7]\n  \
            print(sum(one))\n  \
+           print(sum_up_to(one, 1))\n  \
            return 0\n\
          }}\n"
     );
     let out = build_and_run("loop-facts-edge-lengths", &program);
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "0\n7\n",
-        "zero-trip and one-trip admitted loops keep their values:\n{}",
+        "0\n0\n7\n7\n",
+        "zero-trip and one-trip loops keep their values, without checks and with a fast copy:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
 }
@@ -1377,9 +1452,9 @@ fn g2_refused_loops_keep_their_exact_behaviour() {
 #[test]
 fn g2_admitted_loops_compute_the_same_values() {
     let program = format!(
-        "{SUM}{SCAN_REPORT}{STRIDE_SUM}{MATVEC}{WINDOW_FIRST}fn main() -> i32 {{\n  \
+        "{SUM_UP_TO}{SCAN_REPORT}{STRIDE_SUM}{MATVEC}{WINDOW_FIRST}fn main() -> i32 {{\n  \
            data := [1, 2, 3, 4]\n  \
-           print(sum(data))\n  \
+           print(sum_up_to(data, 4))\n  \
            print(scan_report(data, 0))\n  \
            head : slice<i64> := data[0..1]\n  \
            print(stride_sum(head))\n  \
@@ -1391,7 +1466,7 @@ fn g2_admitted_loops_compute_the_same_values() {
     let out = build_and_run("loop-facts-values", &program);
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        // sum = 10; scan_report prints 0..3 then 10; stride_sum over a length-1 view reads index 0
+        // sum_up_to = 10; scan_report prints 0..3 then 10; stride_sum over a length-1 view reads index 0
         // only (a length-2 view would step to `xs[2]` and take the slow copy); matvec row 1 of a
         // 2-wide matrix = 3*1 + 4*2 = 11; window_first sums four empty windows.
         "10\n0\n1\n2\n3\n10\n1\n11\n0\n",
@@ -1402,23 +1477,20 @@ fn g2_admitted_loops_compute_the_same_values() {
 
 // ── Composition (§3.4) ──────────────────────────────────────────────────────────────────────────
 
-/// Invariant I8. `annotate_par_map_work` derives a `par_map` work weight from `block.stmts.len()`
+/// Invariant I8. `par_work::annotate` derives a `par_map` work weight from the callables
 /// and runs in `lower_program_unchecked_with_plans`, *before* `loop_facts`. Versioning a kernel
-/// must therefore leave the annotated weight byte-identical — otherwise the `ParMapReduce`
-/// partition, and with it float reduction order, would change as a side effect of a bounds-check
-/// transform. The weight is printed in MIR text, so the pin is exact; §3.7 records that the bucket
-/// boundaries already put every *versionable* body above the top bucket, so this owner pins the
-/// ordering's observable consequence — a versioned kernel whose weight and reduction are unchanged
-/// — rather than a value versioning could otherwise move.
+/// must therefore leave the annotated weight as it is. A body which can be versioned has a loop, so its
+/// weight is the one for work without a known end, with and without a second copy.
 #[test]
 fn g2_par_map_work_weight_is_derived_before_versioning() {
     let src = "\
 fn scale(x: i64) -> i64 {
   w := [1, 2]
+  count := (x ^ x) + 2
   mut acc := x
   mut i := 0
   loop {
-    if i >= 2 { break }
+    if i >= count { break }
     acc = acc + w[i]
     i = i + 1
   }
@@ -1438,7 +1510,7 @@ fn main() -> i32 {
     let mir = mir_text("g2-par-map-weight", src);
     let nodes: Vec<&str> = mir
         .lines()
-        .filter(|line| line.contains("par_map_reduce"))
+        .filter(|line| line.contains(" = par_map run$$range0("))
         .collect();
     assert_eq!(nodes.len(), 1, "one parallel reduction node:\n{mir}");
     assert!(
@@ -1488,10 +1560,9 @@ fn main() -> i32 {
 }
 ";
     let report = loop_facts_report("byte-prepare-straddle", src);
-    assert_eq!(
-        decision(&report, "leaf"),
-        "kept checks: unmodelled-statement",
-        "a wider byte read keeps its checks even after predicate fusion"
+    assert!(
+        decision(&report, "leaf").starts_with("versioned as a whole "),
+        "one check in front stands for both ends of each read: {report:#?}"
     );
     let out = build_and_run("loop-facts-byte-prepare", src);
     assert_eq!(
@@ -1513,11 +1584,11 @@ fn main() -> i32 {
 #[test]
 fn g2_a_loop_with_an_owned_per_iteration_value_is_never_versioned() {
     let src = "\
-fn tag(borrow xs: slice<i64>) -> i64 {
+fn tag(borrow xs: slice<i64>, count: i64) -> i64 {
   mut n := 0
   mut i := 0
   loop {
-    if i >= xs.len() { break }
+    if i >= count { break }
     label := \"row\".clone()
     n = n + label.len() + xs[i]
     i = i + 1
@@ -1526,7 +1597,7 @@ fn tag(borrow xs: slice<i64>) -> i64 {
 }
 fn main() -> i32 {
   data := [1, 2, 3]
-  print(tag(data))
+  print(tag(data, 3))
   return 0
 }
 ";
@@ -1663,12 +1734,12 @@ fn main() -> i32 {
 }
 
 /// The MIR-text shape: the preheader loads the index slot live, and checks it against `0` — the
-/// same treatment `N`, every guard length, and the affine offset `b` already had. `SUM`'s header
+/// same treatment `N`, every guard length, and the affine offset `b` already had. The header
 /// block (`bb1`) is the whole-suite convention for "load the index slot, compare it": its first
 /// statement's slot is the index slot everywhere in this file.
 #[test]
 fn g2_the_preheader_loads_the_live_entry() {
-    let body = mir_fn(&mir_text("g2-preheader-live-entry", SUM), "sum");
+    let body = mir_fn(&mir_text("g2-preheader-live-entry", SUM_UP_TO), "sum_up_to");
     let header = body
         .split("\n  bb1:\n")
         .nth(1)
@@ -1915,9 +1986,9 @@ fn first_pair(borrow xs: slice<i64>) -> i64 {
 /// assumption, and a raw pointer never acquires a view extent from source spelling.
 #[test]
 fn g3_extent_is_absent_without_an_early_exit_or_owned_view() {
-    let sum = emit_llvm_with_exports(SUM, &["sum"]);
+    let sum = emit_llvm_with_exports(SUM_UP_TO, &["sum_up_to"]);
     assert!(
-        !function_ir(&sum, "sum").contains("\"dereferenceable\""),
+        !function_ir(&sum, "sum_up_to").contains("\"dereferenceable\""),
         "a loop with only its trip exit is unchanged by G3:\n{sum}"
     );
 
@@ -2009,11 +2080,11 @@ fn first_marker(borrow xs: slice<u8>, borrow encoded: slice<u8>) -> i64 {
 #[test]
 fn g3_versioning_clones_unproved_exceptional_edges() {
     let source = "\
-fn divide_sum(borrow xs: slice<i64>, divisor: i64) -> i64 {
+fn divide_sum(borrow xs: slice<i64>, n: i64, divisor: i64) -> i64 {
   mut i := 0
   mut total := 0
   loop {
-    if i >= xs.len() { break }
+    if i >= n { break }
     total = total + xs[i] / divisor
     i = i + 1
   }
@@ -2097,8 +2168,8 @@ fn main() -> i32 {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "1\n");
 }
 
-/// Recognition is closed over exactly `>=` and `>`, with one trip-count exit. Other relations and
-/// a second induction-shaped exit retain their original CFG under the stable `loop-shape` refusal.
+/// Recognition is closed over exactly `>=` and `>`, with one trip-count exit. Loops with other relations and with
+/// a second induction-shaped exit are not counted, whether they need checks or not.
 #[test]
 fn g3_noncanonical_exit_relations_are_refused() {
     let source = "\
@@ -2132,10 +2203,13 @@ fn trip_test_after_effect(borrow xs: slice<u8>) -> i64 {
 fn main() { }
 ";
     let report = loop_facts_report("g3-refused-relations", source);
-    for function in ["equal_exit", "two_trip_exits", "trip_test_after_effect"] {
-        assert_eq!(
-            decision(&report, function),
-            "kept checks: loop-shape",
+    for (function, expected) in [
+        ("equal_exit", "versioned as a whole "),
+        ("two_trip_exits", "needs no checks"),
+        ("trip_test_after_effect", "needs no checks"),
+    ] {
+        assert!(
+            decision(&report, function).starts_with(expected),
             "{function} must not produce a counted fact: {report:#?}"
         );
     }
@@ -2213,10 +2287,19 @@ fn main() -> i32 {
         String::from_utf8_lossy(&output.stderr)
     );
     let ir = String::from_utf8_lossy(&output.stdout);
+    // Bitcode holds no names of values, so find the exit by its form inside the function: a branch
+    // on the equality of two values, the counter and the count. The guard of an empty slice
+    // compares with the constant zero.
+    assert_eq!(ir.matches("\ndefine ").count(), 1, "the partition defines first_nonzero alone:\n{ir}");
+    let body = ir.split_once("\ndefine ").and_then(|(_, text)| text.split("\n}").next()).unwrap_or_default();
+    let counted_exit = body.lines().any(|line| {
+        line.trim().split_once(" = icmp eq i64 ").is_some_and(|(value, operands)| {
+            operands.split(", ").all(|operand| operand.starts_with('%'))
+                && body.contains(&format!("br i1 {value},"))
+        })
+    });
     assert!(
-        ir.contains("\"dereferenceable\"")
-            && ir.contains("%exitcond.not = icmp eq i64")
-            && ir.contains("br i1 %exitcond.not"),
+        ir.contains("\"dereferenceable\"") && counted_exit,
         "the prelink partition retains both G3 inputs for its ThinLTO optimization:\n{ir}"
     );
 

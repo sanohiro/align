@@ -42,6 +42,7 @@ fn fixture(owned: Scalar) -> TestResult<Program> {
         }],
         entry: 0,
         exceptional_edges: vec![],
+        unrolled: vec![],
         cold: false,
         exportable: false,
         available_externally: false,

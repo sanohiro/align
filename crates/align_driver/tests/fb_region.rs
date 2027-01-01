@@ -482,14 +482,14 @@ fn region_builder_llvm_uses_only_explicit_arena_growth_and_generic_copy() {
 }
 
 #[test]
-fn region_plain_aggregate_push_uses_target_layout_copy() {
+fn region_plain_aggregate_push_takes_a_place_in_the_region() {
     if !backend_available() {
         return;
     }
     let llvm = emit_llvm(include_str!("fixtures/fb_region_builder_aggregate.align"));
     assert!(
-        llvm.contains("call void @align_rt_array_builder_push_bytes("),
-        "aggregate push did not use the exact-layout copy seam:\n{llvm}"
+        llvm.contains("call ptr @align_rt_array_builder_push("),
+        "aggregate push did not grow in its region:\n{llvm}"
     );
     assert!(!llvm.contains("call ptr @align_rt_alloc("), "aggregate region builder used heap allocation:\n{llvm}");
     assert!(!llvm.contains("call ptr @align_rt_realloc("), "aggregate region builder used heap reallocation:\n{llvm}");

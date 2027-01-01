@@ -35,15 +35,15 @@ fn u32_len(n: usize) -> u32 {
 
 // ---- writer -------------------------------------------------------------------------------------
 
-struct Writer {
-    buf: Vec<u8>,
+pub(crate) struct Writer {
+    pub(crate) buf: Vec<u8>,
 }
 
 impl Writer {
-    fn new() -> Writer {
+    pub(crate) fn new() -> Writer {
         Writer { buf: Vec::new() }
     }
-    fn u8(&mut self, v: u8) {
+    pub(crate) fn u8(&mut self, v: u8) {
         self.buf.push(v);
     }
     fn bool(&mut self, v: bool) {
@@ -490,7 +490,7 @@ fn read_mutable_view_effect(
     Ok(summary)
 }
 
-fn write_fn(w: &mut Writer, f: &IFnSig) {
+pub(crate) fn write_fn(w: &mut Writer, f: &IFnSig) {
     w.str(&f.name);
     write_type_params(w, &f.type_params);
     w.seq(&f.params, write_param);
@@ -544,7 +544,7 @@ fn write_drop_state_effects(w: &mut Writer, effects: &[align_sema::hir::DropStat
     }));
 }
 
-fn write_struct(w: &mut Writer, s: &IStructDef) {
+pub(crate) fn write_struct(w: &mut Writer, s: &IStructDef) {
     w.str(&s.name);
     write_type_params(w, &s.type_params);
     w.seq(&s.fields, |w, (name, ty)| {
@@ -556,13 +556,13 @@ fn write_struct(w: &mut Writer, s: &IStructDef) {
     w.opt_str(&s.generic_body);
 }
 
-fn write_owned_json_entry(w: &mut Writer, entry: &OwnedJsonGraphInterfaceEntry) {
+pub(crate) fn write_owned_json_entry(w: &mut Writer, entry: &OwnedJsonGraphInterfaceEntry) {
     w.str(&entry.type_name);
     w.u32(u32_len(entry.envelope.len()));
     w.buf.extend_from_slice(&entry.envelope);
 }
 
-fn write_enum(w: &mut Writer, e: &IEnumDef) {
+pub(crate) fn write_enum(w: &mut Writer, e: &IEnumDef) {
     w.str(&e.name);
     write_type_params(w, &e.type_params);
     w.seq(&e.variants, |w, (name, payload)| {
@@ -572,7 +572,7 @@ fn write_enum(w: &mut Writer, e: &IEnumDef) {
     w.opt_str(&e.generic_body);
 }
 
-fn write_resource(w: &mut Writer, resource: &IResourceDef) {
+pub(crate) fn write_resource(w: &mut Writer, resource: &IResourceDef) {
     w.str(&resource.name);
     write_type_params(w, &resource.type_params);
     w.u32(resource.generic_arity);
@@ -581,7 +581,7 @@ fn write_resource(w: &mut Writer, resource: &IResourceDef) {
     w.buf.extend_from_slice(&resource.drop_abi_fingerprint);
 }
 
-fn write_const(w: &mut Writer, c: &IConst) {
+pub(crate) fn write_const(w: &mut Writer, c: &IConst) {
     w.str(&c.name);
     match &c.ty {
         Some(t) => {

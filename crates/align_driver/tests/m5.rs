@@ -2789,6 +2789,70 @@ fn str_trim_edge_cases() {
     assert_eq!(out.status.code(), Some(7));
 }
 
+/// A trim moves into the arm which reads it (plan 459). The arms of a bounds check have a fixed form,
+/// so one that nobody reads must not move there, and one read behind the check must do no harm.
+#[test]
+fn str_trim_around_bounds_checks() {
+    if !backend_available() {
+        return;
+    }
+    let src = r#"Row { name: string, k: i64, xs: array<i64> }
+fn look(borrow n: Row) -> i64 = n.name.len()
+fn unread(borrow rows: array<Row>, s: str, i: i64) -> i64 {
+  return look(rows[{
+    t := s.trim()
+    i
+  }])
+}
+fn unread_inside(borrow rows: array<Row>, s: str, i: i64, j: i64) -> i64 {
+  return rows[i].xs[{
+    t := s.trim()
+    j
+  }]
+}
+fn behind(borrow rows: array<Row>, s: str, i: i64) -> i64 {
+  t := s.trim()
+  return look(rows[i]) + t.len()
+}
+fn behind_field(borrow rows: array<Row>, s: str, i: i64, j: i64) -> i64 {
+  t := s.trim()
+  k := rows[i].xs[j]
+  return k + t.len()
+}
+fn behind_place(borrow rows: array<Row>, s: str, i: i64) -> str {
+  t := s.trim()
+  if rows[i].k > 1 { return t }
+  return ""
+}
+fn unused(s: str, n: i64) -> i64 {
+  o := s.clone()
+  t := o.trim()
+  return n
+}
+fn bytes(s: str, i: i64) -> i64 {
+  t := s.trim()
+  if rows_byte(s, i) == 32 { return t.len() }
+  return 0
+}
+fn main() -> i32 {
+  mut rows: array_builder<Row> := array_builder()
+  rows.push(Row { name: "ab".clone(), k: 2, xs: [4, 5].to_array() })
+  all := rows.build()
+  s := "  xy "
+  print(unread(all, s, 0) + unread_inside(all, s, 0, 1) + behind(all, s, 0) + behind_field(all, s, 0, 0))
+  print(behind_place(all, s, 0))
+  print(unused(s, 7) + bytes(s, 0))
+  return 0
+}
+fn rows_byte(s: str, i: i64) -> i64 = if s[i..i + 1] == " " { 32 } else { 0 }
+"#;
+    for source in [src.to_string(), src.replace("t := ", "mut t := ")] {
+        let out = build_and_run("str-trim-checks", &source);
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "17\nxy\n9\n");
+    }
+}
+
 #[test]
 fn str_trim_on_owned_string_view_is_borrowed() {
     if !backend_available() {

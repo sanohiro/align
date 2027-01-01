@@ -8,15 +8,32 @@ ownership. Six native-observation rows and the lossy/SHA-1 rows are implemented.
 returning independently owned pointer/length results from borrowed bytes. Canonical leaf tags are unchanged. R88 adds the ordinary-path regular-reader row (plan 58). Plan 65's
 SIMD-surface consistency capability adds `BufferAppendFilled`. Unsigned integer display adds `PrintU64`, a non-retaining `u64` input with
 `void(i64)` native ABI and the same stdout/flush behavior as signed display.
-Current inventory: 531 keyed,
-551 base, 558 alloc-count, 555 par-map-probe and 562 maximum exports.
+Current inventory: 538 keyed,
+558 base, 563 alloc-count, 560 par-map-probe and 565 maximum exports.
 
 [Plan 301](301-loop-regex-validation.md) adds A140 for repeated searches.
 The trailing exclusive validation byte belongs to one generated search
 site and one immutable owned input per caller frame. No pointer is retained.
 
-[Plan 297](297-text-batching.md) adds the A77 builder append pair. Both inputs
-are borrowed and may overlap each other. Neither aliases the output buffer.
+[Plan 483](483-short-texts-in-the-program.md) removes the two batched builder writes and gives the
+others the length of the builder: they take it as their last argument and return the length after the
+write. The three appends of buffers and array builders return it too. No effect changes.
+
+[Plan 488](488-search-without-preparation.md) removes the prepared search of texts: `StrFinderNew`,
+`StrFinderFind`, `StrFinderFree`, their shape A28, and the two counters of the `alloc-count` build.
+
+| Runtime key | Exact declaration |
+| --- | --- |
+| `BuilderWrite`, `BuilderWriteJsonStr` | `i64 @SYM(ptr builder, ptr, i64, i64 at)` |
+| `BuilderWriteInt`, `BuilderWriteUint` | `i64 @SYM(ptr builder, i64, i64 at)` |
+| `BuilderWriteBool`, `BuilderWriteChar` | `i64 @SYM(ptr builder, i32, i64 at)` |
+| `BuilderWriteF32`, `JsonBuilderWriteF32` | `i64 @SYM(ptr builder, float, i64 at)` |
+| `BuilderWriteF64`, `JsonBuilderWriteF64` | `i64 @SYM(ptr builder, double, i64 at)` |
+| `BufferAppend`, `ArrayBuilderAppend` | `i64 @SYM(ptr owner, ptr, i64)` |
+| `BufferAppendFilled` | `i64 @SYM(ptr buffer, i64, i8 zeroext)` |
+
+The builder is live, and `at` is its length: a null builder is not accepted. An append to a null buffer
+or array builder does nothing and returns zero.
 
 [Plan 284](284-http2-streams.md) adds seven HTTP/2 stream operations for one
 independent Move owner. All have HostState effects and no parameter attributes.
@@ -102,8 +119,8 @@ owned JSON, exclusive filesystem publication, retained-root regular-file access,
 lifecycle, HTTP client
 raw/SSE receive streaming, asymmetric signatures, `std.log`, `core.codec`, `pkg.frame`, `pkg.kv`,
 `pkg.csv`, `pkg.ws`, `pkg.template`, named time/path wire formats, incremental SHA-256 host observation and ordinary directory operations, there
-are 531 `RuntimeKey` variants and a one-to-one native-symbol record. Relative to Am-c1, F-B added
-`ArrayBuilderNewIn` and `ArrayBuilderPushBytes`; the four
+are 538 `RuntimeKey` variants and a one-to-one native-symbol record. Relative to Am-c1, F-B added
+`ArrayBuilderNewIn`; the four
 AEAD symbols that were previously selected from `AeadCipher × AeadDir` become
 ordinary typed keys; they may no longer bypass the registry. Twenty always-built
 runtime records have no `RuntimeKey` and instead use the twenty-variant
@@ -116,22 +133,20 @@ runtime records have no `RuntimeKey` and instead use the twenty-variant
 `align_rt_f32_text_write`, `align_rt_f64_text_write`, `align_rt_f32_text_read`, and
 `align_rt_f64_text_read`, plus the four compiler-private
 `core.test` child-control rows recorded below and the package-internal checked TCP timeout row
-`align_rt_tcp_conn_set_io_timeout`. The base native registry therefore has 551 records. R63 replaces Request 12's two bounded-only rows with four unified JSON builder rows
-(A127–A130), including separate finite-only f32/f64 writers.
-The explicit `alloc-count` runtime feature may expose seven
-test/benchmark-only definitions: the allocation/free and finder counters plus
+`align_rt_tcp_conn_set_io_timeout`. R63 replaces Request 12's two bounded-only rows with four unified JSON builder rows
+(A127, A128 and two writers), including separate finite-only f32/f64 writers.
+The explicit `alloc-count` runtime feature may expose five
+test/benchmark-only definitions: the allocation/free counters plus
 `align_rt_requested_live_reset`, `align_rt_requested_live_bytes`, and
-`align_rt_requested_live_peak`. `par-map-probe` may expose four more:
-`void @align_rt_test_par_map_force_caller(i32)`,
-`i64 @align_rt_test_par_map_min_chunk()`,
-`i64 @align_rt_test_par_map_min_chunk_for(i64, i64, i64)`, and
+`align_rt_requested_live_peak`. `par-map-probe` may expose two more:
+`void @align_rt_test_par_map_force_caller(i32)` and
 `i64 @align_rt_test_par_map_workers()`. `task-group-probe` and
 `crypto-asymmetric-probe` change internal Rust state only and add no unmangled native export.
 
-The compiler-visible native registry is always exactly the 551 base records.
+The compiler-visible native registry is always exactly the base records.
 There is no target option, environment variable, Cargo feature, linked-runtime
-inspection, or other ambient input that changes it. The eleven optional probe
-records extend only the verification-time maximum runtime-export table to 562.
+inspection, or other ambient input that changes it. The seven optional probe
+records extend only the verification-time maximum runtime-export table.
 They never gain a `RuntimeKey`, callable/declaration policy, collision
 reservation, or compatible-extern reuse. Their spellings remain ordinary
 program/extern/export identities in a normal build. Probe-feature runtime
@@ -150,14 +165,14 @@ added six keyed rows, `core.codec` then added eight, `pkg.frame` added two, `pkg
 source-reachable unkeyed row, `pkg.csv` added one keyed row, `pkg.ws` added eleven keyed rows, and
 `pkg.template` added five keyed rows. Their runtime
 definitions and registry entries activated atomically at their respective capability boundaries: the current exact counts
-are 531 keyed records, 551 base records, and 562 records in the maximum optional-probe export table.
+are 538 keyed records, 558 base records, and 565 records in the maximum optional-probe export table.
 No new probe category was introduced. The implemented `pkg.kv` row reuses an existing ABI shape. Its two
 independently useful prerequisites first hardened the shared TCP timeout substrate and existing
 TCP-derived writers without changing a symbol, key, shape, attribute, or count.
 
 ## Runtime effect classification
 
-Every one of the 551 base rows has one `RuntimeEffects` record in
+Every base row has one `RuntimeEffects` record in
 `align_codegen_llvm::runtime_abi`. The record is a total match over
 `RuntimeAbiId`; there is no unclassified/default arm. Its exact fields are
 `class`, `argmem`, per-pointer `params`, `escapes`, `releases`,
@@ -187,8 +202,6 @@ declaration golden owns the emitted declaration and the class token together.
 | `ArrayBuilderNew` | `align_rt_array_builder_new` | `AllocNew` |
 | `ArrayBuilderNewIn` | `align_rt_array_builder_new_in` | `IndirectStorage` |
 | `ArrayBuilderPush` | `align_rt_array_builder_push` | `IndirectStorage` |
-| `ArrayBuilderPushBytes` | `align_rt_array_builder_push_bytes` | `IndirectStorage` |
-| `ArrayBuilderPushStr` | `align_rt_array_builder_push_str` | `IndirectStorage` |
 | `Base64Decode` | `align_rt_base64_decode` | `IndirectStorage` |
 | `Base64Encode` | `align_rt_base64_encode` | `ArgRead` |
 | `Base64urlDecode` | `align_rt_base64url_decode` | `IndirectStorage` |
@@ -224,8 +237,6 @@ declaration golden owns the emitted declaration and the class token together.
 | `BuilderWriteF64` | `align_rt_builder_write_f64` | `IndirectStorage` |
 | `BuilderWriteInt` | `align_rt_builder_write_int` | `IndirectStorage` |
 | `BuilderWriteJsonStr` | `align_rt_builder_write_json_str` | `IndirectStorage` |
-| `BuilderWritePair` | `align_rt_builder_write_pair` | `IndirectStorage` |
-| `BuilderWriteStrIntStr` | `align_rt_builder_write_str_int_str` | `IndirectStorage` |
 | `BuilderWriteUint` | `align_rt_builder_write_uint` | `IndirectStorage` |
 | `BytesAsStr` | `align_rt_bytes_as_str` | `IndirectStorage` |
 | `ChildFree` | `align_rt_child_free` | `HostState` |
@@ -635,6 +646,20 @@ declaration golden owns the emitted declaration and the class token together.
 | `ShmReadInto` | `align_rt_shm_read_into` | `HostState` |
 | `ShmUnlink` | `align_rt_shm_unlink` | `HostState` |
 | `ShmWrite` | `align_rt_shm_write` | `HostState` |
+| `SortByFloat` | `align_rt_sort_by_float` | `IndirectStorage` |
+| `SortByInt` | `align_rt_sort_by_int` | `IndirectStorage` |
+| `SortByText` | `align_rt_sort_by_text` | `IndirectStorage` |
+| `SortF32` | `align_rt_sort_f32` | `IndirectStorage` |
+| `SortF64` | `align_rt_sort_f64` | `IndirectStorage` |
+| `SortI16` | `align_rt_sort_i16` | `IndirectStorage` |
+| `SortI32` | `align_rt_sort_i32` | `IndirectStorage` |
+| `SortI64` | `align_rt_sort_i64` | `IndirectStorage` |
+| `SortI8` | `align_rt_sort_i8` | `IndirectStorage` |
+| `SortStr` | `align_rt_sort_str` | `IndirectStorage` |
+| `SortU16` | `align_rt_sort_u16` | `IndirectStorage` |
+| `SortU32` | `align_rt_sort_u32` | `IndirectStorage` |
+| `SortU64` | `align_rt_sort_u64` | `IndirectStorage` |
+| `SortU8` | `align_rt_sort_u8` | `IndirectStorage` |
 | `StrClone` | `align_rt_str_clone` | `ArgRead` |
 | `StrCmp` | `align_rt_str_cmp` | `PureArgRead` |
 | `StrContains` | `align_rt_str_contains` | `DispatchCache` |
@@ -644,9 +669,6 @@ declaration golden owns the emitted declaration and the class token together.
 | `StrFind` | `align_rt_str_find` | `DispatchCache` |
 | `StrSplit` | `align_rt_str_split` | `IndirectStorage` |
 | `StrFindAny` | `align_rt_str_find_any` | `DispatchCache` |
-| `StrFinderFind` | `align_rt_str_finder_find` | `DispatchCache` |
-| `StrFinderFree` | `align_rt_str_finder_free` | `IndirectStorage` |
-| `StrFinderNew` | `align_rt_str_finder_new` | `AllocNew` |
 | `StrRfind` | `align_rt_str_rfind` | `DispatchCache` |
 | `StrParseI64` | `align_rt_str_parse_i64` | `IndirectStorage` |
 | `StrStartsWith` | `align_rt_str_starts_with` | `PureArgRead` |
@@ -746,27 +768,12 @@ from `escapes` gets `captures(none)`. The shape inventory below fixes types only
 can span several effect classes, so the per-symbol records and declaration
 golden, rather than an A-shape, own attributes.
 
-## O0 parallel range-source safety contract (design accepted)
+## Parallel range kernels
 
-O0 changes no symbol, `RuntimeKey`, declaration shape, attribute, count, or
-fingerprint row. It revises only the compiler-private safety interpretation of
-A39 `align_rt_par_map_reduce` and A46 `align_rt_par_map`. For those two rows,
-`in_buf` may name a compiler-certified immutable source whose physical extent
-is not `count * in_stride`; the pointer and every byte the generated kernel can
-derive from it remain valid until the synchronous call joins. `in_stride` is a
-logical scheduling width; O0 supplies the positive 16-byte slice-header width,
-and the runtime validates that `count * in_stride` fits `isize` as a work-span
-bound without dereferencing the source. The generated kernel must bounds-check
-its source-specific derivation, read only immutable source regions assigned by
-the supplied logical range, write only its disjoint output range, and retain
-neither source nor context.
-
-Ordinary A39/A46 callers continue to satisfy the stronger physical
-`count * in_stride` input-array form. A89 `align_rt_par_map_filter` is outside
-O0 and retains that physical-span requirement. The implementation activates
-this contract by updating both Rust `# Safety` clauses and the input-product
-validation name, with direct ABI owners for opaque A39/A46 sources. Until that
-implementation lands, the shipped Rust safety clauses remain authoritative.
+The three `par_map` entries take a `context` which only the kernel reads. It is a record in the frame of the caller with
+the view of the source and the captures. It and everything behind its views stay immutable and valid until the synchronous
+call joins. The kernel writes only the results of the elements it is given and retains nothing. The runtime passes the
+address on ([plan 487](487-kernels-are-functions.md)).
 
 ## core.test child-control extension
 
@@ -1430,7 +1437,7 @@ one keyed base record while reusing an existing LLVM function shape:
 
 | Runtime key | Exact symbol | Existing ABI row and exact declaration |
 |---|---|---|
-| `BuilderWriteUint` | `align_rt_builder_write_uint` | A66: `void @SYM(ptr, i64)`; Rust receives `(*mut Builder, u64)`; effects record above |
+| `BuilderWriteUint` | `align_rt_builder_write_uint` | `i64 @SYM(ptr, i64, i64)` since Plan 483; Rust receives `(*mut Builder, u64, i64)`; effects record above |
 
 The implementation changed the exact counts from 293 to 294 `RuntimeKey`
 variants, 306 to 307 base records, and 314 to 315 maximum optional-probe exports.
@@ -1598,7 +1605,7 @@ production with `OwnedJsonGraphDescV2` and retaining A103 decode and A80 encode:
 | Existing ABI | V2 use |
 |---|---|
 | A103 `i32 @SYM(ptr, i64, ptr, i64, ptr, i64, ptr, i64, i64, ptr)` / `align_rt_json_decode` | root `JsonField` table, null arena, recursive kind-4/5/7 edges, and owned leaf kinds 8/9 |
-| A80 `void @SYM(ptr, ptr, ptr, i64)` / `align_rt_json_encode_object` | one root builder/base/table call; kind 8 reads owned string as the existing `{ptr,len}` string layout and kind 9 reads `array<string>`; nested tables use the same validated graph |
+| A80 `void @SYM(ptr, ptr, ptr, i64)` / `align_rt_json_encode_object` | one root builder/base/table call; base is the record of the program itself, only read and not kept; kind 8 reads owned string as the existing `{ptr,len}` string layout and kind 9 reads `array<string>`; nested tables use the same validated graph |
 
 Kinds 8/9 remain illegal for arbitrary borrowed/AoS/union tables. They enter A80
 only from a validated V2 owned graph. Options retain `opt_tag`; nested records
@@ -1668,8 +1675,6 @@ from the bodies. A merged body also carries no producer string attribute.
 | A19 | `i32 @SYM(ptr, ptr)` | `align_rt_tcp_conn_local_addr`, `align_rt_tcp_listener_local_addr`, `align_rt_udp_local_addr`, `align_rt_tcp_accept`, `align_rt_unix_accept`, `align_rt_command_run`, `align_rt_io_writer_write_builder`, `align_rt_http_accept`, `align_rt_http_respond`, `align_rt_http_stream_reject`, `align_rt_fs_watcher_next`, `align_rt_shm_generation` |
 | A127 | `ptr @SYM(ptr, i32, i64, i64)` | `align_rt_json_builder_init` |
 | A128 | `i32 @SYM(ptr, ptr)` | `align_rt_json_builder_finish` |
-| A129 | `void @SYM(ptr, float)` | `align_rt_json_builder_write_f32` |
-| A130 | `void @SYM(ptr, double)` | `align_rt_json_builder_write_f64` |
 | A131 | `void @SYM(ptr, i8)` | `align_rt_command_new_session` |
 | A132 | `i32 @SYM(ptr, i32, i64, ptr)` | `align_rt_child_poll` |
 | A133 | `i64 @SYM(i32)` | `align_rt_process_signal_number` |
@@ -1686,7 +1691,6 @@ from the bodies. A merged body also carries no producer string attribute.
 | A25 | `i64 @SYM()` | `align_rt_time_now`, `align_rt_time_instant`, `align_rt_process_cpu_count` |
 | A26 | `i64 @SYM(ptr, i64)` | `align_rt_hash64` |
 | A27 | `i64 @SYM(ptr, i64, ptr, i64)` | `align_rt_str_find`, `align_rt_str_find_any`, `align_rt_str_rfind` |
-| A28 | `i64 @SYM(ptr, ptr, i64)` | `align_rt_str_finder_find` |
 | A29 | `i64 @SYM(ptr)` | `align_rt_http2_status`, `align_rt_builder_len`, `align_rt_array_builder_len`, `align_rt_io_file_len`, `align_rt_buffer_len`, `align_rt_buffer_capacity`, `align_rt_rng_next`, `align_rt_http_resp_status`, `align_rt_http_read_stream_status`, `align_rt_regex_group_count`, `align_rt_shm_len` |
 | A30 | `i64 @SYM(ptr, i64)` | `align_rt_json_doc_len` |
 | A31 | `i64 @SYM(ptr, i64, i64)` | `align_rt_rng_range` |
@@ -1697,19 +1701,19 @@ from the bodies. A merged body also carries no producer string attribute.
 | A36 | `i64 @SYM(ptr, ptr)` | `align_rt_io_reader_read`, `align_rt_io_reader_read_line`, `align_rt_io_copy` |
 | A37 | `i64 @SYM(ptr, ptr, i64)` | `align_rt_io_file_pread`, `align_rt_cli_get_i64`, `align_rt_cli_occurrences`, `align_rt_regex_group_index` |
 | A38 | `i64 @SYM(ptr, ptr, i64, i64)` | `align_rt_io_file_pwrite` |
-| A39 | `i64 @SYM(ptr, ptr, i64, i64, i64, i64, ptr)` | `align_rt_par_map_reduce` |
+| A39 | `i64 @SYM(ptr, i64, i64, ptr)` | `align_rt_par_map_reduce` |
 | A40 | `i64 @SYM(ptr, ptr, i64, ptr, i64, i64)` | `align_rt_udp_send_to`, `align_rt_group_multi_cols` |
 | A41 | `i64 @SYM(ptr, ptr, i64, ptr, ptr, i64)` | `align_rt_group_sum_i64`, `align_rt_group_min_i64`, `align_rt_group_max_i64`, `align_rt_group_sum_str_cols`, `align_rt_group_min_str_cols`, `align_rt_group_max_str_cols`, `align_rt_group_count_str_cols` |
 | A42 | `ptr @SYM()` | `align_rt_arena_begin`, `align_rt_tg_begin` |
 | A43 | `ptr @SYM(i64)` | `align_rt_alloc` |
-| A44 | `ptr @SYM(ptr, i64)` | `align_rt_str_finder_new`, `align_rt_builder_new`, `align_rt_array_builder_at`, `align_rt_arena_begin_frame` |
+| A44 | `ptr @SYM(ptr, i64)` | `align_rt_builder_new`, `align_rt_array_builder_at`, `align_rt_arena_begin_frame` |
 | A45 | `ptr @SYM(ptr, i64, i64)` | `align_rt_arena_alloc`, `align_rt_tg_alloc` |
-| A46 | `ptr @SYM(ptr, ptr, i64, i64, i64, i64, ptr)` | `align_rt_par_map` |
+| A46 | `ptr @SYM(ptr, i64, i64, i64, ptr)` | `align_rt_par_map` |
 | A47 | `ptr @SYM()` | `align_rt_io_reader_stdin`, `align_rt_http_client_new`, `align_rt_crypto_digest_new` |
 | A48 | `ptr @SYM(i32, i32)` | `align_rt_io_writer_std` |
 | A49 | `ptr @SYM(i64)` | `align_rt_http_response_new` |
-| A50 | `ptr @SYM(ptr)` | `align_rt_tg_wait`, `align_rt_tcp_conn_reader`, `align_rt_tcp_conn_writer`, `align_rt_io_reader_buffered` |
-| A51 | `ptr @SYM(ptr, i64)` | `align_rt_builder_init_bounded_stack`, `align_rt_cli_command_new` |
+| A50 | `ptr @SYM(ptr)` | `align_rt_array_builder_push`, `align_rt_tg_wait`, `align_rt_tcp_conn_reader`, `align_rt_tcp_conn_writer`, `align_rt_io_reader_buffered` |
+| A51 | `ptr @SYM(ptr, i64)` | `align_rt_buffer_put`, `align_rt_builder_init_bounded_stack`, `align_rt_cli_command_new` |
 | A52 | `ptr @SYM(ptr, i64, ptr, i64)` | `align_rt_command_new`, `align_rt_http_request_new` |
 | A53 | `ptr @SYM(ptr, ptr, i64, i64)` | `align_rt_builder_init_stack` |
 | A54 | `void @SYM()` | `align_rt_div_fail`, `align_rt_alloc_size_fail`, `align_rt_process_abort` |
@@ -1720,22 +1724,17 @@ from the bodies. A merged body also carries no producer string attribute.
 | A59 | `void @SYM(i64)` | `align_rt_process_exit` |
 | A60 | `void @SYM(i64, i64)` | `align_rt_bounds_fail`, `align_rt_len_mismatch_fail`, `align_rt_utf8_boundary_fail` |
 | A61 | `void @SYM(i64, i64, i64)` | `align_rt_range_fail` |
-| A62 | `void @SYM(ptr)` | `align_rt_http2_free`, `align_rt_arena_end`, `align_rt_tg_end`, `align_rt_free`, `align_rt_str_finder_free`, `align_rt_builder_pop_comma`, `align_rt_tcp_conn_free`, `align_rt_tcp_listener_free`, `align_rt_udp_socket_free`, `align_rt_child_free`, `align_rt_command_env_clear`, `align_rt_command_free`, `align_rt_run_output_free`, `align_rt_io_reader_free`, `align_rt_io_writer_free`, `align_rt_io_file_free`, `align_rt_buffer_free`, `align_rt_array_builder_free`, `align_rt_array_builder_free_stack`, `align_rt_array_builder_free_strings`, `align_rt_array_builder_free_strings_stack`, `align_rt_crypto_random`, `align_rt_crypto_key_free`, `align_rt_rng_seed_os`, `align_rt_cli_command_free`, `align_rt_cli_parsed_free`, `align_rt_http_request_free`, `align_rt_http_read_stream_free`, `align_rt_http_resp_free`, `align_rt_http_client_free`, `align_rt_http_server_free`, `align_rt_regex_captures_free`, `align_rt_regex_free`, `align_rt_http_ctx_free`, `align_rt_http_response_free`, `align_rt_http_stream_free`, `align_rt_builder_free`, `align_rt_builder_free_stack`, `align_rt_crypto_digest_free`, `align_rt_fs_watcher_free`, `align_rt_shm_free` |
-| A63 | `void @SYM(ptr, double)` | `align_rt_builder_write_f64` |
-| A64 | `void @SYM(ptr, float)` | `align_rt_builder_write_f32` |
-| A65 | `void @SYM(ptr, i32)` | `align_rt_builder_write_bool`, `align_rt_builder_write_char` |
-| A66 | `void @SYM(ptr, i64)` | `align_rt_print_str`, `align_rt_builder_write_int`, `align_rt_tcp_read_timeout`, `align_rt_tcp_write_timeout`, `align_rt_command_timeout`, `align_rt_free_string_array`, `align_rt_array_builder_push`, `align_rt_rng_seed_with`, `align_rt_http_timeout`, `align_rt_http_client_timeout`, `align_rt_http_max_response_body_bytes`, `align_rt_http_client_max_response_body_bytes`, `align_rt_http_server_max_request_body_bytes`, `align_rt_free_response_array`, `align_rt_shm_finish` |
-| A67 | `void @SYM(ptr, i64, i64, i32)` | `align_rt_buffer_put` |
+| A62 | `void @SYM(ptr)` | `align_rt_http2_free`, `align_rt_arena_end`, `align_rt_tg_end`, `align_rt_free`, `align_rt_builder_pop_comma`, `align_rt_tcp_conn_free`, `align_rt_tcp_listener_free`, `align_rt_udp_socket_free`, `align_rt_child_free`, `align_rt_command_env_clear`, `align_rt_command_free`, `align_rt_run_output_free`, `align_rt_io_reader_free`, `align_rt_io_writer_free`, `align_rt_io_file_free`, `align_rt_buffer_free`, `align_rt_array_builder_free`, `align_rt_array_builder_free_stack`, `align_rt_array_builder_free_strings`, `align_rt_array_builder_free_strings_stack`, `align_rt_crypto_random`, `align_rt_crypto_key_free`, `align_rt_rng_seed_os`, `align_rt_cli_command_free`, `align_rt_cli_parsed_free`, `align_rt_http_request_free`, `align_rt_http_read_stream_free`, `align_rt_http_resp_free`, `align_rt_http_client_free`, `align_rt_http_server_free`, `align_rt_regex_captures_free`, `align_rt_regex_free`, `align_rt_http_ctx_free`, `align_rt_http_response_free`, `align_rt_http_stream_free`, `align_rt_builder_free`, `align_rt_builder_free_stack`, `align_rt_crypto_digest_free`, `align_rt_fs_watcher_free`, `align_rt_shm_free` |
+| A66 | `void @SYM(ptr, i64)` | `align_rt_print_str`, `align_rt_tcp_read_timeout`, `align_rt_tcp_write_timeout`, `align_rt_command_timeout`, `align_rt_free_string_array`, `align_rt_rng_seed_with`, `align_rt_http_timeout`, `align_rt_http_client_timeout`, `align_rt_http_max_response_body_bytes`, `align_rt_http_client_max_response_body_bytes`, `align_rt_http_server_max_request_body_bytes`, `align_rt_free_response_array`, `align_rt_shm_finish`, `align_rt_sort_f32`, `align_rt_sort_f64`, `align_rt_sort_i16`, `align_rt_sort_i32`, `align_rt_sort_i64`, `align_rt_sort_i8`, `align_rt_sort_str`, `align_rt_sort_u16`, `align_rt_sort_u32`, `align_rt_sort_u64`, `align_rt_sort_u8` |
 | A68 | `void @SYM(ptr, i64, i64, i64, ptr)` | `align_rt_gather_i64` |
 | A69 | `void @SYM(ptr, i64, i64, ptr)` | `align_rt_json_doc_at` |
 | A70 | `void @SYM(ptr, i64, ptr, i64, ptr)` | `align_rt_json_doc_get`, `align_rt_dict_lookup` |
 | A71 | `void @SYM(ptr, i64, ptr, ptr)` | `align_rt_json_doc_elems`, `align_rt_json_doc_keys` |
-| A72 | `void @SYM(ptr, ptr)` | `align_rt_array_builder_push_bytes`, `align_rt_buffer_bytes`, `align_rt_builder_bytes` |
-| A73 | `void @SYM(ptr, ptr, i64)` | `align_rt_builder_write`, `align_rt_builder_write_json_str`, `align_rt_command_cwd`, `align_rt_buffer_append`, `align_rt_array_builder_push_str`, `align_rt_array_builder_append`, `align_rt_cli_flag_bool`, `align_rt_http_body`, `align_rt_http_rb_body`, `align_rt_crypto_digest_update` |
+| A72 | `void @SYM(ptr, ptr)` | `align_rt_buffer_bytes`, `align_rt_builder_bytes` |
+| A73 | `void @SYM(ptr, ptr, i64)` | `align_rt_command_cwd`, `align_rt_cli_flag_bool`, `align_rt_http_body`, `align_rt_http_rb_body`, `align_rt_crypto_digest_update` |
 | A74 | `void @SYM(ptr, ptr, i64, i32)` | `align_rt_json_encode_scalar_array`, `align_rt_json_encode_doc` |
-| A75 | `void @SYM(ptr, ptr, i64, i64)` | `align_rt_rng_shuffle`, `align_rt_cli_flag_i64` |
-| A76 | `void @SYM(ptr, ptr, i64, i64, ptr, i64)` | `align_rt_builder_write_str_int_str` |
-| A77 | `void @SYM(ptr, ptr, i64, ptr, i64)` | `align_rt_builder_write_pair`, `align_rt_command_env`, `align_rt_cli_flag_str`, `align_rt_http_header`, `align_rt_http_rb_header` |
+| A75 | `void @SYM(ptr, ptr, i64, i64)` | `align_rt_rng_shuffle`, `align_rt_cli_flag_i64`, `align_rt_sort_by_float`, `align_rt_sort_by_int`, `align_rt_sort_by_text` |
+| A77 | `void @SYM(ptr, ptr, i64, ptr, i64)` | `align_rt_command_env`, `align_rt_cli_flag_str`, `align_rt_http_header`, `align_rt_http_rb_header` |
 | A78 | `void @SYM(ptr, ptr, i64, ptr, i64, i64)` | `align_rt_json_encode_struct_array` |
 | A79 | `void @SYM(ptr, ptr, ptr)` | `align_rt_json_encode_union` |
 | A80 | `void @SYM(ptr, ptr, ptr, i64)` | `align_rt_json_encode_object` |
@@ -1747,7 +1746,7 @@ from the bodies. A merged body also carries no producer string attribute.
 | A86 | `{ ptr, i64 } @SYM(ptr, i64, ptr, i64)` | `align_rt_crypto_hmac_sha256`, `align_rt_path_join`, `align_rt_str_split` |
 | A87 | `{ ptr, i64 } @SYM(ptr, ptr, i64)` | `align_rt_cli_get_str` |
 | A88 | `{ ptr, i64 } @SYM(ptr, ptr, i64, i64, i64)` | `align_rt_rng_sample` |
-| A89 | `{ ptr, i64 } @SYM(ptr, ptr, i64, i64, i64, i64, ptr, ptr)` | `align_rt_par_map_filter` |
+| A89 | `{ ptr, i64 } @SYM(ptr, i64, i64, i64, ptr)` | `align_rt_par_map_filter` |
 | A90 | `{ ptr, i64 } @SYM(ptr, ptr, i64, ptr, i64, i32)` | `align_rt_regex_replace` |
 
 Request 11 keyed delta:
@@ -1808,11 +1807,7 @@ Unkeyed native records:
 | requested-live probe | `void @align_rt_requested_live_reset()` | only with the explicit `align_runtime/alloc-count` feature; no curated declaration attributes |
 | requested-live probe | `i64 @align_rt_requested_live_bytes()` | only with the explicit `align_runtime/alloc-count` feature; no curated declaration attributes |
 | requested-live probe | `i64 @align_rt_requested_live_peak()` | only with the explicit `align_runtime/alloc-count` feature; no curated declaration attributes |
-| finder probe | `i64 @align_rt_str_finder_new_count()` | only with the explicit `align_runtime/alloc-count` feature; no curated declaration attributes |
-| finder probe | `i64 @align_rt_str_finder_free_count()` | only with the explicit `align_runtime/alloc-count` feature; no curated declaration attributes |
 | parallel probe | `void @align_rt_test_par_map_force_caller(i32)` | only with the explicit `align_runtime/par-map-probe` feature; no curated declaration attributes |
-| parallel probe | `i64 @align_rt_test_par_map_min_chunk()` | only with the explicit `align_runtime/par-map-probe` feature; no curated declaration attributes |
-| parallel probe | `i64 @align_rt_test_par_map_min_chunk_for(i64, i64, i64)` | only with the explicit `align_runtime/par-map-probe` feature; no curated declaration attributes |
 | parallel probe | `i64 @align_rt_test_par_map_workers()` | only with the explicit `align_runtime/par-map-probe` feature; no curated declaration attributes |
 
 ## Machine gates
@@ -1871,7 +1866,7 @@ claimant keeps its current physical name/uniquification but loses accidental
 native attributes, while the actual possibly-suffixed native declaration gains
 the row attributes.
 
-The eleven probe rows have
+The seven probe rows have
 `verification_presence = AllocCount | ParMapProbe`: their exact signatures are
 checked against the corresponding runtime fixture, but their names do not
 participate in compiler collision validation and no compatible-extern reuse
@@ -1880,24 +1875,24 @@ LLVM construction and receives no runtime-feature input.
 
 Tests compare:
 
-- all 531 keys, mapped symbols, LLVM declaration types, and derived effects
+- all 538 keys, mapped symbols, LLVM declaration types, and derived effects
   against this table through the checked-in
   `crates/align_codegen_llvm/tests/golden/runtime_abi_declarations.txt`;
-- the 551 base native symbols against default-feature `align_runtime` exports,
+- the base native symbols against default-feature `align_runtime` exports,
   plus every actual Rust definition's normalized native return and ordered
   parameter types against the declaration golden, failing on either direction's
   difference through `scripts/test-runtime-abi-exports.sh`;
-- the 558 `alloc-count` and 555 `par-map-probe` native symbols against
-  `align_runtime` built with each feature separately, including the eleven exact
+- the `alloc-count` and the `par-map-probe` native symbols against
+  `align_runtime` built with each feature separately, including the seven exact
   probe signatures above;
-- the 562 maximum native symbols against `align_runtime` built with
+- the maximum native symbols against `align_runtime` built with
   `alloc-count,par-map-probe,task-group-probe`, while proving
   `task-group-probe` adds no unmangled export;
 - rt-LTO off/on attributes for every guarded symbol, with missing,
   declaration-only, wrong-type, internal, private, available-externally, and
   non-C-calling-convention artifact negatives;
-- all 551 identities through the one `RuntimeAbiId`-keyed row iterator and all
-  551 exact registry function types through the production compatibility
+- all identities through the one `RuntimeAbiId`-keyed row iterator and all
+  exact registry function types through the production compatibility
   predicate, one return mutation per row, and one mutation of every parameter
   ordinal; source-valid compatible reuse for a keyed builtin and the fifteen
   source-reachable unkeyed rows; explicit `ArgsBuild` exact status/out-pointer source
@@ -1909,7 +1904,7 @@ Tests compare:
 - one class-token mutation proving the declaration golden is class-sensitive,
   plus symbol and key coverage through the checked-in golden and uniqueness
   owners;
-- ordinary extern and program-definition positives for all eleven probe
+- ordinary extern and program-definition positives for all seven probe
   spellings while the normal runtime export set excludes them; and
 - trivial whole-program and per-unit-shaped emitted IR with identical
   alphabetical runtime declarations, whose exact rows are owned by the
@@ -2173,7 +2168,7 @@ migrate together; no compatibility exports are retained.
 | --- | --- | --- |
 | BufferFilled | `ptr @align_rt_buffer_filled(i64 length, i8 value, i64 alignment, i32 pages)` | Validate alignment then page policy (plans 131/161), then length against target layout limits before allocation; OOM aborts. Return one owned handle with exactly initialized length. Zero has no payload; nonzero has one payload acquisition. |
 | BufferNew | `ptr @align_rt_buffer_new(i64 capacity, i64 alignment, i32 pages)` | Plan 131: power-of-two alignment 1..536870912, checked before size or allocation. Best-effort capacity reserve still degrades to zero; the aligned empty sentinel owns no payload. Nonempty storage and all growth retain the requested alignment; Drop uses its exact Layout or original mapping extent (plan 161). |
-| BufferAppendFilled | `void @align_rt_buffer_append_filled(ptr buffer, i64 length, i8 value)` | Row B's append member. A null handle is a no-op. Validate length against target isize, then the published length plus it, before touching the payload; an invalid or overflowing request aborts with the window unchanged, and OOM aborts. Truncate to the logical length, then one reserve plus one resize — never a growth sequence. Zero length publishes nothing. |
+| BufferAppendFilled | `i64 @align_rt_buffer_append_filled(ptr buffer, i64 length, i8 value)` | Row B's append member. Returns the new length. A null handle is a no-op. Validate length against target isize, then the published length plus it, before touching the payload; an invalid or overflowing request aborts with the window unchanged, and OOM aborts. One reserve, then the bytes — never a growth sequence. Zero length publishes nothing. |
 | ArrayBuilderCapacity | `noalias ptr @align_rt_array_builder_new(i64 stride, i64 capacity) {nofree nounwind}` | Fresh heap header; validated count × stride before any acquisition; initialized length zero; nonzero requested storage reserved. |
 | ArrayBuilderRegionCapacity | `noalias ptr @align_rt_array_builder_new_in(ptr arena, i64 stride, i64 align, i64 capacity) {nounwind}` | Existing arena/stride/alignment validation precedes count/layout validation and allocation. Header and initial chunk belong to the arena; length zero. |
 | ArrayBuilderStackCapacity | `ptr @align_rt_array_builder_init_stack(ptr out, i64 stride, i64 capacity)` | Existing writable 64-byte/16-aligned header precondition; same count/layout validation; heap payload with stack header. |
@@ -2196,14 +2191,13 @@ transfers and the region output still compacts. `explicit_constructor_capacity_p
 owns header-mode, no-growth, initialization and heap transfer parity.
 Float inspection adds no native export.
 
-Plan 70 PR 3 adds no export and does not change these declarations. Its compiler-side scalar-push
-fast path consumes an exact `ArrayBuilder` layout contract: `data = 0`, `len = 8`, `cap = 16`,
-`elem_size = 24`, `arena = 32`, total size 64, and alignment at most 16. Const assertions in
-`align_runtime` pin the native definition; `align_codegen_llvm::ARRAY_BUILDER_LAYOUT` carries the
-same table, and the driver owner compares them. Heap mode with matching stride and spare capacity
-uses one typed store and increments `len`; `bool` is zero-extended from LLVM `i1` to the runtime's
-canonical `i8` byte before that store. Every other state calls the existing
-`align_rt_array_builder_push` exactly once.
+[Plans 469](469-puts-in-the-program.md), [470](470-pushes-in-the-program.md) and [483](483-short-texts-in-the-program.md): a put, push or
+short write of the program reads three fields of a `Buffer`, `ArrayBuilder` or `Builder`: the address from which places are
+counted `= 0`, how many there are `= 8`, how many are taken `= 24`. While there is room it stores the element at `address + taken * stride` and
+writes the new number. Otherwise `align_rt_buffer_put(b, width)` or `align_rt_array_builder_push(b)` grows, counts, and
+returns the place, which the program fills at once. `align_rt_array_builder_push_bytes` and `_push_str` are gone with
+that. `BUFFER_LAYOUT`, `BUILDER_LAYOUT` and `ARRAY_BUILDER_LAYOUT`, which also has the 64 bytes of a header, exist in
+`align_codegen_llvm` and `align_runtime`; the driver owners compare them. `bool` is stored as the canonical `i8` byte.
 
 
 ## Checked decimal text conversion (plan 83)

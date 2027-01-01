@@ -140,41 +140,35 @@ compiler code quality rather than the benefit of changing a data representation.
   the basic Rust control and ≈1.4× slower than the optimized control (previously ≈1.5×).** Replacing the runtime integer write
   (`write!` → itoa) halved the original gap (Gemini measured the old builder ~2.8× behind optimized).
   The residual was **per-append FFI-call overhead** (3 runtime calls/element) — measured, *not* the
-  `Vec` realloc: adding `builder(capacity)` did **not** close it (`+cap` ≈ `build`). The compiler now
-  **batch-lowers** `literal + int + literal` to one `align_rt_builder_write_str_int_str` call
-  (`fuse_builder_writes` MIR peephole), which moved generated `build` ~1.65 → ~1.30 ms at 100k
-  (≈21%, same-host before/after), within ~0.19 ms of the direct batch probe. The recorded follow-up
-  is a general builder-chain batcher for shapes beyond `str,int,str`. This is the string-accumulation
+  `Vec` realloc: adding `builder(capacity)` did **not** close it (`+cap` ≈ `build`). One call for
+  `literal + int + literal` moved generated `build` ~1.65 → ~1.30 ms at 100k. Since
+  [plan 483](../docs/impl/483-short-texts-in-the-program.md) the program writes the literals itself
+  and the batch is gone. This is the string-accumulation
   tool the `str + str`-in-a-lambda error points to.
 - **Data-parallel map (`bench/par_map/`): the persistent worker pool removed the spawn regression
   (100k went ~7× slower → same order as sequential).** The current whole-range kernel emits one
   typed loop per claimed range, so direct bodies can inline and vectorize; the remaining cost is
   range scheduling and, for materializing forms, intermediate output. A directly consumed
-  supported integer sum uses range partials instead. The threshold probe keeps the body-agnostic
-  caller-only floor at 65,536 elements on the current host. Cheap maps can still lose to the
-  sequential fused loop; measure before choosing explicit parallelism.
-- **Adaptive stable sort (`bench/adaptive_sort/`): recorded improvements on ordered input
-  (already-sorted 3.6×, tail-swap/1%-swap 1.14–1.17×), with merge-heavy controls within ≈2%.**
-  On WSL2 without CPU-frequency control, a block-sequential AB comparison of two
-  differently-sized kernels was affected by ±25% frequency drift between the after-block and
-  before-block, and state-dependent cross-kernel i-cache/position bias (up to 10% for fast sorts). The
-  fix — used here as the standard for two-build comparisons in one binary — is **median of per-pair
-  adjacent ratios** (after and before measured back-to-back share the instantaneous frequency) plus an
-  **identical-code control** (`after` vs a second copy of `after` under different symbols; its
-  deviation from 1.00 is pure bias, and `corrected = real/control` removes it). That control caught a
-  throughput-neutral refinement being misread as a 10% regression, and an isolation sweep (each
-  refinement toggled independently from one compiler via an env knob + baseline) localized a real 7%
-  regression to a single pass-1 check, fixed by gating it to wider passes. Read the `corrected`
-  column, pin with `taskset -c`; see `bench/adaptive_sort/README.md`.
+  supported integer sum uses range partials instead. The caller shares elements when their time
+  shows that it is worth it (`docs/impl/486-par-map-by-its-time.md`), so a short input stays with it.
+  Cheap maps can still lose to the sequential fused loop; measure before choosing explicit parallelism.
+- **Two builds in one binary: median of per-pair adjacent ratios.** On WSL2 without CPU-frequency
+  control, a block-sequential AB comparison of two differently-sized kernels was affected by ±25%
+  frequency drift between the after-block and before-block, and by state-dependent cross-kernel
+  i-cache/position bias (up to 10% for fast loops). After and before measured back-to-back share the
+  instantaneous frequency. An **identical-code control** (`after` vs a second copy of `after` under
+  different symbols) shows the pure bias as its deviation from 1.00, and `corrected = real/control`
+  removes it. That control caught a throughput-neutral refinement being misread as a 10% regression.
 
 ## Choose a measurement for the changed work
 
 | Question | Focused harnesses |
 | --- | --- |
+| Every area of the language and of `core` beside C and Rust, at a glance | [areas](areas/README.md) |
 | Fused loops, layout and stage depth | [base kernels](kernels.align), [deep pipelines](deep_pipeline/README.md) |
 | Parallel setup, grain size and task composition | [parallel map](par_map/README.md), [task groups](task_group/README.md) |
 | Decode, text conversion and output allocation | [JSON decode](json_decode/README.md), [JSON SoA](json_soa/README.md), [encoding writes](encoding_writes/README.md), [lossy UTF-8](utf8_lossy/README.md) |
-| Grouping, sorting and repeated analytics | [grouping](group_by/README.md), [group reuse](group_by_reuse/README.md), [adaptive sort](adaptive_sort/README.md) |
+| Grouping, sorting and repeated analytics | [grouping](group_by/README.md), [group reuse](group_by_reuse/README.md), sorting in [areas](areas/README.md) |
 | Compiler startup, edits and link/optimization cost | [startup](startup/README.md), [build pipeline](build_pipeline/README.md), [function incremental](function_incremental/README.md), [runtime LTO](rt_lto/README.md) |
 
 Read the selected harness's preparation, input and cleanup contract first.

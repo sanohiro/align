@@ -1,5 +1,8 @@
 # Staged parallel integer sums
 
+[Plan 486](486-par-map-by-its-time.md) widened this to all stages which have a range kernel: the filter
+passes which the proof below protected are gone.
+
 Extend the immediate transform-reduce in [§7.4](11-parallel-execution-optimization.md#74-transform-reduce-fusion--shipped-2026-07-26-chunk-sources-expanded-2026-07-27)
 to integer `map` and `where` stages before an explicit `par_map`. The existing
 Pure and worker-transfer checks still apply. Count/scatter runs the prefix

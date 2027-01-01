@@ -196,3 +196,14 @@ fn continue_does_not_exist() {
     let out = check_diagnostics("kw-continue", src);
     assert!(out.contains("`continue` does not exist in Align"), "`continue` must be a clear error:\n{out}");
 }
+
+/// LLVM 22 unrolls a small loop for processors of Apple with several totals, and where it subtracts from the total, it
+/// subtracted these from each other at the end too.
+#[test]
+fn a_loop_which_subtracts_gives_the_difference() {
+    if !backend_available() {
+        return;
+    }
+    let output = build_and_run("loop-subtracts", SUBTRACTS);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), SUBTRACTED, "{}", String::from_utf8_lossy(&output.stderr));
+}

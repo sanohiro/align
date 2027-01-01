@@ -1,7 +1,7 @@
 # Integer builder emission
 
 The direct native consumer checks 81 fixed decimal goldens through the signed,
-unsigned and batched str/int/str builder entries. A batch appends 128 copies of
+unsigned and framed (a text, an integer, a text) builder entries. A batch appends 128 copies of
 its group into one exactly reserved ordinary builder, freezes it, compares every
 output byte against independently fixed text, and frees the result. Timings
 include allocation/finish/free, validation and observed call/byte accounting;

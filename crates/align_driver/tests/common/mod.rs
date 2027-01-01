@@ -285,6 +285,29 @@ pub fn emit_llvm(src: &str) -> String {
     emit_llvm_with_exports(src, &[])
 }
 
+/// The definition of one function of the program in its LLVM IR.
+pub fn function_ir(ir: &str, name: &str) -> String {
+    let hex = name
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let specialized = format!("@\"align_fn${}${hex}\"(", name.len());
+    let external = format!(" @{name}(");
+    let start = ir
+        .lines()
+        .position(|line| {
+            line.starts_with("define")
+                && (line.contains(&specialized) || line.contains(&external))
+        })
+        .unwrap_or_else(|| panic!("function `{name}` is not in the emitted IR:\n{ir}"));
+    ir.lines()
+        .skip(start)
+        .take_while(|line| *line != "}")
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// [`emit_llvm`] with explicit export roots (`--export`) — the names in `exports` keep external
 /// linkage instead of the default whole-program `internal` (M13 Slice 1 / the export-roots
 /// mechanism, `docs/impl/07-roadmap.md` M13 Codex-audit item 1).
@@ -887,6 +910,38 @@ pub fn hh(seed: u64) -> Hash128 {
         hi: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15),
     }
 }
+
+/// Loops for which LLVM 22 made a wrong result with the tuning for processors of Apple (plan 481).
+pub const SUBTRACTS: &str = "fn left(xs: slice<i64>) -> i64 {
+  mut total := 0
+  mut last := 0
+  mut i := 0
+  loop {
+    if i >= xs.len() { break }
+    last = (last ^ xs[i]) * 31
+    total = total - xs[i]
+    i = i + 1
+  }
+  return if last == 77 { 0 } else { total }
+}
+fn main() -> i32 {
+  xs := [5, 90, 17, 33, 2, 61, 48, 74, 29, 80, 11]
+  mut many: array_builder<u16> := array_builder(64)
+  mut same: array_builder<i64> := array_builder(64)
+  mut i := 0
+  loop {
+    if i == 64 { break }
+    many.push(xs[i % 11] as u16)
+    same.push(xs[i % 11])
+    i = i + 1
+  }
+  print(left(same.build()))
+  numbers := many.build()
+  print(numbers.map(fn x { 0 - ((x as u8 * 3) as i8 as i64) }).sum())
+  return 0
+}
+";
+pub const SUBTRACTED: &str = "-2609\n-403\n";
 
 /// A branch-heavy single-unit program whose biased branch mix is exactly what PGO records; it prints a
 /// deterministic value so run-parity / a cache-served rebuild is verifiable. Shared by the instrument

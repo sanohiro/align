@@ -1,5 +1,7 @@
 # Runtime I/O implementation closure
 
+`buffer_put_widths_at_logical_cursor` is gone since [plan 469](469-puts-in-the-program.md): a put stands in the program.
+
 These substitutions leave Align types, MIR, validation, moves, caller-slot
 nulling, Drop, replacement and return unchanged. Whole-program, per-unit and
 generic calls use the same runtime entries. No interface or ABI change.

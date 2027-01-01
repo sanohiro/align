@@ -66,7 +66,10 @@ pub const CACHE_SCHEMA_VERSION: u32 = 1;
 /// destination partition, and backend import edges/digests identify the exact source partition.
 /// **Bumped to 6 for explicit Apple SDK provenance**: every object-producing key carries the
 /// canonical optional SDK version immediately after the target triple.
-pub const CACHE_KEY_FORMAT_VERSION: u32 = 6;
+///
+/// **Bumped to 7 at plan 466**: the keys of an object and of its bitcode no longer hold the interfaces
+/// below the unit.
+pub const CACHE_KEY_FORMAT_VERSION: u32 = 7;
 
 /// The manifest wire-format version. Bump on ANY change to the encoded byte layout; an old manifest
 /// then fails closed on decode (treated as a miss, its bytes unreferenced). **Bumped to 2 at ThinLTO
@@ -74,7 +77,8 @@ pub const CACHE_KEY_FORMAT_VERSION: u32 = 6;
 /// separate `prelink`/`thinbackend` phase keys instead), and the two ThinLTO manifests were added.
 /// **Bumped to 3 at instrument-PGO S2**: the codegen-key manifest body gains the [`PgoKey`] `pgo_mode`
 /// field (a tag byte + an optional `Hash128` profdata digest), so the wire layout changed.
-const MANIFEST_FORMAT_VERSION: u32 = 6;
+/// **Bumped to 7 at plan 466**: the two key bodies lost the interfaces below the unit.
+const MANIFEST_FORMAT_VERSION: u32 = 7;
 
 /// The stderr note emitted (always on, per doc-10 §6.4 fail-closed matrix) when a cache blob fails its
 /// digest check and is discarded before a rebuild.
@@ -140,12 +144,9 @@ pub struct CodegenKey {
     /// #3 (cont.) located vs normal MIR namespace — an `explain-opt`-shaped located entry can never be
     /// shared with a normal build. Always `false` on the cached build paths (located is uncached).
     pub located: bool,
-    /// #4 the unit's `impl_hash` (complete structural MIR codegen-input fingerprint).
+    /// #4 the unit's `impl_hash` (complete structural MIR codegen-input fingerprint). The interfaces
+    /// below the unit are not here: the MIR has what the unit uses of them (plan 466).
     pub impl_hash: Hash128,
-    /// #4 (cont.) the unit's transitive dependency interface hashes, sorted by unit name. A private
-    /// body edit in a dep leaves these byte-identical; a public-surface (or generic-body) change flips
-    /// the dep's interface hash here, forcing this unit to miss.
-    pub dep_interface_hashes: Vec<(String, Hash128)>,
     /// #5 the explicit export/root set, sorted + deduped (order-independent, it only toggles linkage).
     pub exports: Vec<String>,
     /// #6 the resolved target triple. On an Apple target it carries the resolved deployment
@@ -317,9 +318,6 @@ fn first_diff(stored: &CodegenKey, current: &CodegenKey) -> FirstDiff {
     if stored.impl_hash != current.impl_hash {
         return FirstDiff::MirDigest;
     }
-    if stored.dep_interface_hashes != current.dep_interface_hashes {
-        return FirstDiff::DepInterfaceHashes;
-    }
     if stored.exports != current.exports {
         return FirstDiff::Exports;
     }
@@ -429,19 +427,15 @@ impl CacheContext {
     /// keeps the probe off the disabled paths: the thunk is called at most once, and only after a
     /// root has actually been resolved.
     fn from_env_when(build_id_available: impl FnOnce() -> bool) -> CacheContext {
-        // Fail-closed measurement guard: the `ALIGN_SORT_ADAPTIVE` (doc-12 §4.1),
-        // `ALIGN_NEEDLE_HOIST` (doc-13 §6.6), `ALIGN_BUFFER_DONATE` (doc-10 §8.1), and
-        // `ALIGN_CONST_POOL` (doc-13 §8.4) toggles change emitted codegen for `.sort()`/
-        // `.sort_by_key()`, `where(str.contains)`, donated materialization
-        // (`make().map(f).to_array()`), and pooled constant-array bindings respectively. Each effect
+        // Fail-closed measurement guard: the `ALIGN_BUFFER_DONATE` (doc-10 §8.1) and
+        // `ALIGN_CONST_POOL` (doc-13 §8.4) toggles change emitted codegen for donated materialization
+        // (`make().map(f).to_array()`) and pooled constant-array bindings respectively. Each effect
         // already flows into the per-unit `impl_hash` (the pooling decision changes the lowered MIR —
         // a `StoreConstArray` in place of the element stores — so the MIR fingerprint captures it and
         // the object-cache key differs), but force the cache **off** whenever any is set so a
         // probe/baseline build can never read or publish a cross-toggle object into the shared cache
         // under any future refactor. Zero effect on normal builds (toggles unset).
-        if std::env::var_os("ALIGN_SORT_ADAPTIVE").is_some()
-            || std::env::var_os("ALIGN_NEEDLE_HOIST").is_some()
-            || std::env::var_os("ALIGN_BUFFER_DONATE").is_some()
+        if std::env::var_os("ALIGN_BUFFER_DONATE").is_some()
             || std::env::var_os("ALIGN_CONST_POOL").is_some()
         {
             return CacheContext::Disabled;
@@ -1272,11 +1266,6 @@ fn write_full_key(w: &mut Writer, k: &CodegenKey) {
     w.u32(k.frontend_schema);
     w.bool(k.located);
     w.h128(k.impl_hash);
-    w.u32(u32_len(k.dep_interface_hashes.len()));
-    for (name, h) in &k.dep_interface_hashes {
-        w.str(name);
-        w.h128(*h);
-    }
     w.u32(u32_len(k.exports.len()));
     for e in &k.exports {
         w.str(e);
@@ -1421,7 +1410,6 @@ fn deserialize_manifest(bytes: &[u8]) -> Result<(CodegenKey, Hash128), CacheDeco
     let frontend_schema = r.u32()?;
     let located = r.bool()?;
     let impl_hash = r.h128()?;
-    let dep_interface_hashes = r.seq(|r| Ok((r.str()?, r.h128()?)))?;
     let exports = r.seq(|r| r.str())?;
     let target_triple = r.str()?;
     let sdk_version = r.opt_str()?;
@@ -1448,7 +1436,6 @@ fn deserialize_manifest(bytes: &[u8]) -> Result<(CodegenKey, Hash128), CacheDeco
             frontend_schema,
             located,
             impl_hash,
-            dep_interface_hashes,
             exports,
             target_triple,
             sdk_version,
@@ -1516,7 +1503,7 @@ pub struct ImportSourceDigest {
 /// opt-level) — those cannot change the summary-bearing prelink bitcode bytes (the module's
 /// datalayout is triple-derived, kept here; the cpu string only steers backend codegen, re-derived in
 /// phase 3). Everything that CAN change the prelink `.bc` is present: the unit's own MIR fingerprint,
-/// its transitive dep interface hashes, the IR pipeline/opt-level (via profile), the exact LLVM
+/// the IR pipeline/opt-level (via profile), the exact LLVM
 /// version, the `--rt-lto` merge digest, and the compiler build id.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct PrelinkKey {
@@ -1525,7 +1512,6 @@ pub struct PrelinkKey {
     pub frontend_schema: u32,
     pub located: bool,
     pub impl_hash: Hash128,
-    pub dep_interface_hashes: Vec<(String, Hash128)>,
     pub exports: Vec<String>,
     /// Kept (soundness): the triple fixes the module datalayout embedded in the bitcode, so an
     /// x86-64 prelink `.bc` must never be shared with an aarch64 build under the same other inputs.
@@ -1578,9 +1564,6 @@ fn prelink_first_diff(stored: &PrelinkKey, current: &PrelinkKey) -> FirstDiff {
     }
     if stored.impl_hash != current.impl_hash {
         return FirstDiff::MirDigest;
-    }
-    if stored.dep_interface_hashes != current.dep_interface_hashes {
-        return FirstDiff::DepInterfaceHashes;
     }
     if stored.exports != current.exports {
         return FirstDiff::Exports;
@@ -1917,13 +1900,6 @@ impl Writer {
             self.u64(*x);
         }
     }
-    fn digest_seq(&mut self, v: &[(String, Hash128)]) {
-        self.u32(u32_len(v.len()));
-        for (name, h) in v {
-            self.str(name);
-            self.h128(*h);
-        }
-    }
     fn import_source_digests(&mut self, v: &[ImportSourceDigest]) {
         self.u32(u32_len(v.len()));
         for digest in v {
@@ -1946,7 +1922,6 @@ fn write_prelink_key(w: &mut Writer, k: &PrelinkKey) {
     w.u32(k.frontend_schema);
     w.bool(k.located);
     w.h128(k.impl_hash);
-    w.digest_seq(&k.dep_interface_hashes);
     w.str_seq(&k.exports);
     w.str(&k.target_triple);
     w.opt_str(k.sdk_version.as_deref());
@@ -2042,9 +2017,6 @@ impl<'a> Reader<'a> {
     fn u64_seq(&mut self) -> Result<Vec<u64>, CacheDecodeError> {
         self.seq(|r| r.u64())
     }
-    fn digest_seq(&mut self) -> Result<Vec<(String, Hash128)>, CacheDecodeError> {
-        self.seq(|r| Ok((r.str()?, r.h128()?)))
-    }
     fn import_source_digests(&mut self) -> Result<Vec<ImportSourceDigest>, CacheDecodeError> {
         self.seq(|r| {
             Ok(ImportSourceDigest {
@@ -2071,7 +2043,6 @@ fn deserialize_prelink_manifest(bytes: &[u8]) -> Result<(PrelinkKey, Hash128), C
         frontend_schema: r.u32()?,
         located: r.bool()?,
         impl_hash: r.h128()?,
-        dep_interface_hashes: r.digest_seq()?,
         exports: r.str_seq()?,
         target_triple: r.str()?,
         sdk_version: r.opt_str()?,
@@ -2136,7 +2107,6 @@ mod tests {
             frontend_schema: 1,
             located: false,
             impl_hash: Hash128 { lo: 3, hi: 4 },
-            dep_interface_hashes: vec![("dep".to_string(), Hash128 { lo: 5, hi: 6 })],
             exports: vec!["a".to_string(), "b".to_string()],
             target_triple: "x86_64-unknown-linux-gnu".to_string(),
             sdk_version: None,
@@ -2167,16 +2137,13 @@ mod tests {
             .collect()
     }
 
-    const CODEGEN_V6_GOLDEN: &str = concat!(
-        "06000000",                         // manifest v6
-        "06000000",                         // key v6
+    const CODEGEN_V7_GOLDEN: &str = concat!(
+        "07000000",                         // manifest v7
+        "07000000",                         // key v7
         "01000000000000000200000000000000", // compiler build
         "01000000",
         "00",                               // frontend schema, located
         "03000000000000000400000000000000", // impl
-        "01000000",
-        "03000000646570",
-        "05000000000000000600000000000000", // deps
         "02000000",
         "0100000061",
         "0100000062", // exports
@@ -2225,8 +2192,8 @@ mod tests {
     }
 
     #[test]
-    fn codegen_v6_manifest_golden_is_bidirectional() {
-        let expected = golden_bytes(CODEGEN_V6_GOLDEN);
+    fn codegen_v7_manifest_golden_is_bidirectional() {
+        let expected = golden_bytes(CODEGEN_V7_GOLDEN);
         let key = sample_key();
         let blob = Hash128 { lo: 9, hi: 10 };
         assert_eq!(serialize_manifest(&key, blob), expected);
@@ -2320,9 +2287,6 @@ mod tests {
         let mut k = base.clone();
         k.impl_hash = Hash128 { lo: 42, hi: 42 };
         assert_eq!(first_diff(&base, &k), FirstDiff::MirDigest);
-        let mut k = base.clone();
-        k.dep_interface_hashes[0].1 = Hash128 { lo: 55, hi: 66 };
-        assert_eq!(first_diff(&base, &k), FirstDiff::DepInterfaceHashes);
         // Only profile differs → Profile.
         let mut k = base.clone();
         k.profile_name = "dev".to_string();
@@ -2886,7 +2850,6 @@ mod tests {
             frontend_schema: 3,
             located: false,
             impl_hash: Hash128 { lo: 4, hi: 5 },
-            dep_interface_hashes: vec![("dep".to_string(), Hash128 { lo: 6, hi: 7 })],
             exports: vec!["a".to_string()],
             target_triple: "x86_64-unknown-linux-gnu".to_string(),
             sdk_version: None,
@@ -2941,17 +2904,14 @@ mod tests {
         }
     }
 
-    const PRELINK_V6_GOLDEN: &str = concat!(
-        "06000000",
+    const PRELINK_V7_GOLDEN: &str = concat!(
+        "07000000",
         "01",
-        "06000000", // manifest, phase, key
+        "07000000", // manifest, phase, key
         "01000000000000000200000000000000",
         "03000000",
         "00",                               // compiler, frontend, located
         "04000000000000000500000000000000", // impl
-        "01000000",
-        "03000000646570",
-        "06000000000000000700000000000000", // deps
         "01000000",
         "0100000061", // exports
         "180000007838365f36342d756e6b6e6f776e2d6c696e75782d676e75",
@@ -2969,10 +2929,10 @@ mod tests {
         "63000000000000006400000000000000", // blob
     );
 
-    const BACKEND_V6_GOLDEN: &str = concat!(
-        "06000000",
+    const BACKEND_V7_GOLDEN: &str = concat!(
+        "07000000",
         "02",
-        "06000000",                         // manifest, phase, key
+        "07000000",                         // manifest, phase, key
         "01000000000000000200000000000000", // compiler
         "0600000032322e312e38",
         "0c000000000000000d00000000000000", // LLVM
@@ -3009,8 +2969,8 @@ mod tests {
     );
 
     #[test]
-    fn thin_codegen_v6_manifest_goldens_are_bidirectional() {
-        let prelink = golden_bytes(PRELINK_V6_GOLDEN);
+    fn thin_codegen_v7_manifest_goldens_are_bidirectional() {
+        let prelink = golden_bytes(PRELINK_V7_GOLDEN);
         let prelink_key = sample_prelink_key();
         let prelink_blob = Hash128 { lo: 99, hi: 100 };
         assert_eq!(
@@ -3022,7 +2982,7 @@ mod tests {
             Ok((prelink_key, prelink_blob))
         );
 
-        let backend = golden_bytes(BACKEND_V6_GOLDEN);
+        let backend = golden_bytes(BACKEND_V7_GOLDEN);
         let backend_key = sample_backend_key();
         let backend_blob = Hash128 { lo: 5, hi: 6 };
         assert_eq!(
@@ -3097,9 +3057,6 @@ mod tests {
         k.impl_hash = Hash128 { lo: 77, hi: 77 };
         assert_eq!(prelink_first_diff(&base, &k), FirstDiff::MirDigest);
         let mut k = base.clone();
-        k.dep_interface_hashes[0].1 = Hash128 { lo: 1, hi: 1 };
-        assert_eq!(prelink_first_diff(&base, &k), FirstDiff::DepInterfaceHashes);
-        let mut k = base.clone();
         k.profile_name = "fast".to_string();
         k.pipeline = "default<O3>".to_string();
         assert_eq!(prelink_first_diff(&base, &k), FirstDiff::Profile);
@@ -3116,11 +3073,6 @@ mod tests {
             FirstDiff::LlvmVersion,
             "LLVM identity precedes a simultaneous target difference"
         );
-        // impl_hash wins over a simultaneous dep change.
-        let mut k = base.clone();
-        k.impl_hash = Hash128 { lo: 2, hi: 2 };
-        k.dep_interface_hashes[0].1 = Hash128 { lo: 3, hi: 3 };
-        assert_eq!(prelink_first_diff(&base, &k), FirstDiff::MirDigest);
     }
 
     #[test]

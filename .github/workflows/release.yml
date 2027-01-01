@@ -149,7 +149,8 @@ jobs:
           # it uninstrumented: only alignc owns this compiler profile.
           CARGO_TARGET_DIR=target/pgogen \
             scripts/cargo.sh build --locked --profile dist -p align_runtime
-          RUSTFLAGS="-Cprofile-generate=$RUNNER_TEMP/pgo-data" \
+          # `.cargo/config.toml` says what the second option is for; this variable replaces its list.
+          RUSTFLAGS="-Cprofile-generate=$RUNNER_TEMP/pgo-data -Cllvm-args=-unroll-add-parallel-reductions=false" \
           CARGO_TARGET_DIR=target/pgogen \
             scripts/cargo.sh build --locked --profile dist -p align_driver
 
@@ -203,7 +204,7 @@ jobs:
           # explicitly rather than reordering keeps this independent of whether
           # cargo re-uplifts an already-fresh artifact.
           cp target/dist/libalign_runtime.a "$RUNNER_TEMP/libalign_runtime.a"
-          RUSTFLAGS="-Cprofile-use=$RUNNER_TEMP/merged.profdata" \
+          RUSTFLAGS="-Cprofile-use=$RUNNER_TEMP/merged.profdata -Cllvm-args=-unroll-add-parallel-reductions=false" \
             scripts/cargo.sh build --locked --profile dist -p align_driver -p align_repl
           cp "$RUNNER_TEMP/libalign_runtime.a" target/dist/libalign_runtime.a
 

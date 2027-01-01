@@ -2117,7 +2117,6 @@ impl<'a> PlacementValidator<'a> {
             Ty::IntVar(_)
             | Ty::FloatVar(_)
             | Ty::Task(_)
-            | Ty::StrFinder
             | Ty::DictEncoded(..)
             | Ty::Error => false,
             Ty::DynStructArray(_, Layout::Soa) => false,
@@ -2512,7 +2511,7 @@ impl<'a> Validator<'a> {
                 facts.has_param = true;
                 true
             }
-            Ty::IntVar(_) | Ty::FloatVar(_) | Ty::Error | Ty::StrFinder => false,
+            Ty::IntVar(_) | Ty::FloatVar(_) | Ty::Error => false,
             Ty::Option(payload) | Ty::Array(payload, _) => {
                 self.inspect_scalar(payload, edge, facts)
             }
@@ -3728,7 +3727,6 @@ impl<'a> BodyValidator<'a> {
             | Ty::SoaParam(_)
             | Ty::IntVar(_)
             | Ty::FloatVar(_)
-            | Ty::StrFinder
             | Ty::Error => false,
         }
     }
@@ -7441,7 +7439,6 @@ impl<'a> BodyValidator<'a> {
                         push_expr!(capture);
                     }
                 }
-                hir::StageKind::WhereStrContains { needle } => push_expr!(needle),
                 hir::StageKind::WhereField { .. } | hir::StageKind::Project { .. } => {}
             }
         }
@@ -10588,7 +10585,6 @@ impl<'a> BodyValidator<'a> {
                     hir::StageKind::Map { func, .. }
                     | hir::StageKind::Where { func, .. } => valid_declaration_name(func),
                     hir::StageKind::WhereField { .. }
-                    | hir::StageKind::WhereStrContains { .. }
                     | hir::StageKind::Project { .. } => true,
                 }
         })
@@ -10703,7 +10699,6 @@ impl<'a> BodyValidator<'a> {
             | Ty::SoaParam(_)
             | Ty::IntVar(_)
             | Ty::FloatVar(_)
-            | Ty::StrFinder
             | Ty::Error => None,
         }
     }
@@ -10813,9 +10808,6 @@ impl<'a> BodyValidator<'a> {
             let stage_flows = match &stage.kind {
                 hir::StageKind::Map { captures, .. }
                 | hir::StageKind::Where { captures, .. } => self.expr_flows(captures)?,
-                hir::StageKind::WhereStrContains { needle } => {
-                    vec![self.expr_flow(needle)?]
-                }
                 hir::StageKind::WhereField { .. } | hir::StageKind::Project { .. } => Vec::new(),
             };
             flows.extend(stage_flows.iter().cloned());
@@ -10892,12 +10884,6 @@ impl<'a> BodyValidator<'a> {
                     .get(*field as usize)?
                     .ty;
                 (field_ty == Ty::Bool).then_some(current)
-            }
-            hir::StageKind::WhereStrContains { needle } => {
-                if current != Ty::Str || stage.out_ty != Ty::Str || capture_flows.len() != 1 {
-                    return None;
-                }
-                (capture_flows[0].ty == needle.ty && needle.ty == Ty::Str).then_some(current)
             }
             hir::StageKind::Project { field } => {
                 let Ty::Struct(id) = current else { return None };

@@ -1,6 +1,6 @@
 //! par_map duel: Align `s.par_map(work).sum()` (persistent worker pool) vs Rust sequential and Rust
-//! `rayon` (work-stealing pool). `bench/par_map/run.sh threshold` separately probes the
-//! caller-only/pool boundary with a balanced median ratio after warming the pool. The `chunks`
+//! `rayon` (work-stealing pool). `bench/par_map/run.sh threshold` separately probes from
+//! which size on the pool pays, with a balanced median ratio after warming the pool. The `chunks`
 //! mode measures the explicit chunk-header producer allocation against the same cursor work
 //! without allocating headers.
 
@@ -41,25 +41,6 @@ impl Drop for OwnedChunkHeaders {
     }
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-#[cfg(feature = "probe")]
-struct SliceI8 {
-    ptr: *const i8,
-    len: i64,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-#[cfg(feature = "probe")]
-struct SliceI32 {
-    ptr: *const i32,
-    len: i64,
-}
-
-#[cfg(feature = "probe")]
-type RangeKernel = extern "C" fn(*const u8, *const u8, *mut u8, i64, i64);
-
 extern "C" {
     /// `pub fn pmap_cheap(s: slice<i64>) -> i64` — cheap vectorizable body.
     #[cfg(feature = "probe")]
@@ -71,69 +52,15 @@ extern "C" {
     fn pmap(s: Slice) -> i64;
     /// `pub fn smap(s: slice<i64>) -> i64` — sequential `s.map(work).sum()`.
     fn smap(s: Slice) -> i64;
-    /// `pub fn pfilter(s: slice<i64>) -> i64` — stable count/prefix/scatter filter followed by a cheap map.
+    /// `pub fn pfilter(s: slice<i64>) -> i64` — a filter followed by a cheap map.
     fn pfilter(s: Slice) -> i64;
-    /// Width-probe exports, linked only for the benchmark's opt-in `probe` feature.
-    #[cfg(feature = "probe")]
-    fn pwidth_i8(s: SliceI8) -> i64;
-    #[cfg(feature = "probe")]
-    fn swidth_i8(s: SliceI8) -> i64;
-    #[cfg(feature = "probe")]
-    fn pwidth_i32(s: SliceI32) -> i64;
-    #[cfg(feature = "probe")]
-    fn swidth_i32(s: SliceI32) -> i64;
-    #[cfg(feature = "probe")]
-    fn pwidth_i64(s: Slice) -> i64;
-    #[cfg(feature = "probe")]
-    fn swidth_i64(s: Slice) -> i64;
-    #[cfg(feature = "probe")]
-    fn pwidth_i8_to_i64(s: SliceI8) -> i64;
-    #[cfg(feature = "probe")]
-    fn swidth_i8_to_i64(s: SliceI8) -> i64;
-    #[cfg(feature = "probe")]
-    fn pwidth_i64_to_i8(s: Slice) -> i64;
-    #[cfg(feature = "probe")]
-    fn swidth_i64_to_i8(s: Slice) -> i64;
-    #[cfg(feature = "probe")]
-    fn pwidth_materialize_i8_to_i64(s: SliceI8) -> i64;
-    #[cfg(feature = "probe")]
-    fn swidth_materialize_i8_to_i64(s: SliceI8) -> i64;
-    #[cfg(feature = "probe")]
-    fn pwidth_materialize_i64_to_i8(s: Slice) -> i64;
-    #[cfg(feature = "probe")]
-    fn swidth_materialize_i64_to_i8(s: Slice) -> i64;
     /// Benchmark-only runtime switch, present in the opt-in `par-map-probe` runtime build.
     #[cfg(feature = "probe")]
     fn align_rt_test_par_map_force_caller(force: i32);
-    /// Benchmark-only threshold getter, present in the opt-in `par-map-probe` runtime build.
-    #[cfg(feature = "probe")]
-    fn align_rt_test_par_map_min_chunk() -> i64;
-    /// Benchmark-only per-body threshold getter, present in the opt-in `par-map-probe` runtime
-    /// build. It keeps the byte/work model in one place instead of copying it into the harness.
-    #[cfg(feature = "probe")]
-    fn align_rt_test_par_map_min_chunk_for(
-        in_stride: i64,
-        out_stride: i64,
-        work_weight: i64,
-    ) -> i64;
     /// Benchmark-only worker-count getter, present in the opt-in `par-map-probe` runtime build.
     #[cfg(feature = "probe")]
     fn align_rt_test_par_map_workers() -> i64;
-    /// Benchmark-only direct runtime entry point for aggregate-like stride probes. This bypasses
-    /// compiler-generated aggregate lowering deliberately; the probe owns the concrete record
-    /// kernel and measures only the runtime's materializing range scheduler.
-    #[cfg(feature = "probe")]
-    fn align_rt_par_map(
-        context: *const u8,
-        in_buf: *const u8,
-        count: i64,
-        in_stride: i64,
-        out_stride: i64,
-        work_weight: i64,
-        kernel: RangeKernel,
-    ) -> *mut u8;
-    /// The output from `align_rt_par_map` uses the runtime allocator and must be released by its
-    /// matching C-ABI free function.
+    /// Releases the headers of `align_rt_chunks`.
     #[cfg(feature = "probe")]
     fn align_rt_free(ptr: *mut u8);
     /// Benchmark-only direct `chunks` producer. The returned header buffer is owned by the caller
@@ -389,258 +316,6 @@ struct ThresholdCase {
     name: &'static str,
     par: Kernel,
     seq: Kernel,
-    work_weight: i64,
-}
-
-#[cfg(feature = "probe")]
-type WidthKernel = unsafe fn(*const u8, i64) -> i64;
-
-#[cfg(feature = "probe")]
-#[derive(Clone, Copy)]
-enum WidthSource {
-    I8,
-    I32,
-    I64,
-}
-
-#[cfg(feature = "probe")]
-#[derive(Clone, Copy)]
-struct WidthCase {
-    name: &'static str,
-    source: WidthSource,
-    par: WidthKernel,
-    seq: WidthKernel,
-    in_stride: i64,
-    out_stride: i64,
-    work_weight: i64,
-}
-
-#[cfg(feature = "probe")]
-macro_rules! width_wrapper {
-    ($wrapper:ident, $kernel:ident, $slice:ident) => {
-        unsafe fn $wrapper(ptr: *const u8, len: i64) -> i64 {
-            unsafe {
-                $kernel($slice {
-                    ptr: ptr.cast(),
-                    len,
-                })
-            }
-        }
-    };
-}
-
-#[cfg(feature = "probe")]
-width_wrapper!(call_pwidth_i8, pwidth_i8, SliceI8);
-#[cfg(feature = "probe")]
-width_wrapper!(call_swidth_i8, swidth_i8, SliceI8);
-#[cfg(feature = "probe")]
-width_wrapper!(call_pwidth_i32, pwidth_i32, SliceI32);
-#[cfg(feature = "probe")]
-width_wrapper!(call_swidth_i32, swidth_i32, SliceI32);
-#[cfg(feature = "probe")]
-width_wrapper!(call_pwidth_i64, pwidth_i64, Slice);
-#[cfg(feature = "probe")]
-width_wrapper!(call_swidth_i64, swidth_i64, Slice);
-#[cfg(feature = "probe")]
-width_wrapper!(call_pwidth_i8_to_i64, pwidth_i8_to_i64, SliceI8);
-#[cfg(feature = "probe")]
-width_wrapper!(call_swidth_i8_to_i64, swidth_i8_to_i64, SliceI8);
-#[cfg(feature = "probe")]
-width_wrapper!(call_pwidth_i64_to_i8, pwidth_i64_to_i8, Slice);
-#[cfg(feature = "probe")]
-width_wrapper!(call_swidth_i64_to_i8, swidth_i64_to_i8, Slice);
-#[cfg(feature = "probe")]
-width_wrapper!(
-    call_pwidth_materialize_i8_to_i64,
-    pwidth_materialize_i8_to_i64,
-    SliceI8
-);
-#[cfg(feature = "probe")]
-width_wrapper!(
-    call_swidth_materialize_i8_to_i64,
-    swidth_materialize_i8_to_i64,
-    SliceI8
-);
-#[cfg(feature = "probe")]
-width_wrapper!(
-    call_pwidth_materialize_i64_to_i8,
-    pwidth_materialize_i64_to_i8,
-    Slice
-);
-#[cfg(feature = "probe")]
-width_wrapper!(
-    call_swidth_materialize_i64_to_i8,
-    swidth_materialize_i64_to_i8,
-    Slice
-);
-
-#[cfg(feature = "probe")]
-struct WidthData {
-    i8s: Vec<i8>,
-    i32s: Vec<i32>,
-    i64s: Vec<i64>,
-}
-
-#[cfg(feature = "probe")]
-impl WidthData {
-    fn new(n: usize) -> Self {
-        let base = gen(n);
-        Self {
-            i8s: base.iter().map(|&x| x as i8).collect(),
-            i32s: base.iter().map(|&x| x as i32).collect(),
-            i64s: base,
-        }
-    }
-
-    fn view(&self, source: WidthSource) -> (*const u8, i64) {
-        match source {
-            WidthSource::I8 => (self.i8s.as_ptr().cast(), self.i8s.len() as i64),
-            WidthSource::I32 => (self.i32s.as_ptr().cast(), self.i32s.len() as i64),
-            WidthSource::I64 => (self.i64s.as_ptr().cast(), self.i64s.len() as i64),
-        }
-    }
-}
-
-#[cfg(feature = "probe")]
-#[repr(C)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct AggregateRecord<const WORDS: usize> {
-    words: [u64; WORDS],
-}
-
-#[cfg(feature = "probe")]
-fn aggregate_transform<const WORDS: usize>(
-    mut record: AggregateRecord<WORDS>,
-) -> AggregateRecord<WORDS> {
-    for (word_index, word) in record.words.iter_mut().enumerate() {
-        let salt = 0x9E3779B97F4A7C15u64
-            .wrapping_add((word_index as u64).wrapping_mul(0xD1B54A32D192ED03));
-        *word = word
-            .wrapping_add(salt)
-            .rotate_left((word_index % 63) as u32);
-    }
-    record
-}
-
-#[cfg(feature = "probe")]
-fn aggregate_kernel_impl<const WORDS: usize>(
-    in_buf: *const u8,
-    out_buf: *mut u8,
-    start: i64,
-    end: i64,
-) {
-    let Ok(start) = usize::try_from(start) else {
-        return;
-    };
-    let Ok(end) = usize::try_from(end) else {
-        return;
-    };
-    if end < start {
-        return;
-    }
-    let input = in_buf.cast::<AggregateRecord<WORDS>>();
-    let output = out_buf.cast::<AggregateRecord<WORDS>>();
-    for index in start..end {
-        let record = unsafe { input.add(index).read() };
-        unsafe {
-            output.add(index).write(aggregate_transform(record));
-        }
-    }
-}
-
-#[cfg(feature = "probe")]
-macro_rules! aggregate_kernel_wrapper {
-    ($name:ident, $words:literal) => {
-        extern "C" fn $name(
-            _context: *const u8,
-            in_buf: *const u8,
-            out_buf: *mut u8,
-            start: i64,
-            end: i64,
-        ) {
-            aggregate_kernel_impl::<$words>(in_buf, out_buf, start, end);
-        }
-    };
-}
-
-#[cfg(feature = "probe")]
-aggregate_kernel_wrapper!(aggregate_kernel_16, 2);
-#[cfg(feature = "probe")]
-aggregate_kernel_wrapper!(aggregate_kernel_32, 4);
-#[cfg(feature = "probe")]
-aggregate_kernel_wrapper!(aggregate_kernel_64, 8);
-#[cfg(feature = "probe")]
-aggregate_kernel_wrapper!(aggregate_kernel_128, 16);
-
-#[cfg(feature = "probe")]
-fn aggregate_data<const WORDS: usize>(n: usize) -> Vec<AggregateRecord<WORDS>> {
-    let mut state = 0x243F6A8885A308D3u64;
-    let mut data = Vec::with_capacity(n);
-    for row in 0..n {
-        let mut words = [0u64; WORDS];
-        for (word_index, word) in words.iter_mut().enumerate() {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            *word = state ^ (row as u64).rotate_left((word_index % 63) as u32);
-        }
-        data.push(AggregateRecord { words });
-    }
-    data
-}
-
-#[cfg(feature = "probe")]
-fn aggregate_checksum<const WORDS: usize>(data: &[AggregateRecord<WORDS>]) -> u64 {
-    data.iter().enumerate().fold(0u64, |total, (row, record)| {
-        record
-            .words
-            .iter()
-            .enumerate()
-            .fold(total, |total, (word_index, &word)| {
-                let weight = (row as u64 + 1).wrapping_mul(word_index as u64 + 3);
-                total.wrapping_add(word.wrapping_mul(weight))
-            })
-    })
-}
-
-#[cfg(feature = "probe")]
-fn aggregate_seq_checksum<const WORDS: usize>(data: &[AggregateRecord<WORDS>]) -> u64 {
-    let output: Vec<_> = data.iter().copied().map(aggregate_transform).collect();
-    aggregate_checksum(&output)
-}
-
-#[cfg(feature = "probe")]
-fn aggregate_runtime_output<const WORDS: usize>(
-    data: &[AggregateRecord<WORDS>],
-    kernel: RangeKernel,
-) -> *mut u8 {
-    let stride = std::mem::size_of::<AggregateRecord<WORDS>>() as i64;
-    let output = unsafe {
-        align_rt_par_map(
-            std::ptr::null(),
-            data.as_ptr().cast(),
-            data.len() as i64,
-            stride,
-            stride,
-            1,
-            kernel,
-        )
-    };
-    assert!(!output.is_null(), "aggregate probe returned a null output");
-    output
-}
-
-#[cfg(feature = "probe")]
-fn aggregate_runtime_checksum<const WORDS: usize>(
-    data: &[AggregateRecord<WORDS>],
-    kernel: RangeKernel,
-) -> u64 {
-    let output = aggregate_runtime_output(data, kernel);
-    let output_slice =
-        unsafe { std::slice::from_raw_parts(output.cast::<AggregateRecord<WORDS>>(), data.len()) };
-    let checksum = std::hint::black_box(aggregate_checksum(output_slice));
-    unsafe { align_rt_free(output) };
-    checksum
 }
 
 #[cfg(feature = "probe")]
@@ -880,133 +555,6 @@ fn run_chunks() {
 }
 
 #[cfg(feature = "probe")]
-fn aggregate_runtime_validate<const WORDS: usize>(
-    data: &[AggregateRecord<WORDS>],
-    kernel: RangeKernel,
-    expected: &[AggregateRecord<WORDS>],
-    caller_only: bool,
-    name: &str,
-) {
-    if caller_only {
-        unsafe { align_rt_test_par_map_force_caller(1) };
-    }
-    let output = aggregate_runtime_output(data, kernel);
-    let output_slice =
-        unsafe { std::slice::from_raw_parts(output.cast::<AggregateRecord<WORDS>>(), data.len()) };
-    let matches = output_slice == expected;
-    unsafe { align_rt_free(output) };
-    if caller_only {
-        unsafe { align_rt_test_par_map_force_caller(0) };
-    }
-    assert!(matches, "aggregate runtime output changed for {name}");
-}
-
-#[cfg(feature = "probe")]
-fn elapsed_aggregate_runtime_ms<const WORDS: usize>(
-    data: &[AggregateRecord<WORDS>],
-    kernel: RangeKernel,
-    caller_only: bool,
-    reps: usize,
-) -> (f64, u64) {
-    if caller_only {
-        unsafe { align_rt_test_par_map_force_caller(1) };
-    }
-    let started = Instant::now();
-    let mut checksum = 0u64;
-    for _ in 0..reps {
-        checksum = checksum.wrapping_add(std::hint::black_box(aggregate_runtime_checksum(
-            data, kernel,
-        )));
-    }
-    let elapsed = started.elapsed().as_secs_f64() * 1e3;
-    if caller_only {
-        unsafe { align_rt_test_par_map_force_caller(0) };
-    }
-    (elapsed, checksum)
-}
-
-#[cfg(feature = "probe")]
-fn elapsed_aggregate_seq_ms<const WORDS: usize>(
-    data: &[AggregateRecord<WORDS>],
-    reps: usize,
-) -> (f64, u64) {
-    let started = Instant::now();
-    let mut checksum = 0u64;
-    for _ in 0..reps {
-        checksum = checksum.wrapping_add(std::hint::black_box(aggregate_seq_checksum(data)));
-    }
-    (started.elapsed().as_secs_f64() * 1e3, checksum)
-}
-
-#[cfg(feature = "probe")]
-fn run_aggregate_case<const WORDS: usize>(
-    name: &str,
-    kernel: RangeKernel,
-    rounds: usize,
-    target_elements: usize,
-) {
-    let stride = std::mem::size_of::<AggregateRecord<WORDS>>();
-    assert!(matches!(stride, 16 | 32 | 64 | 128));
-    let floor = usize::try_from(unsafe {
-        align_rt_test_par_map_min_chunk_for(stride as i64, stride as i64, 1)
-    })
-    .expect("runtime par_map aggregate floor must be non-negative");
-    let delta = (floor / 8).max(1);
-    let counts = [
-        floor.saturating_sub(delta).max(1),
-        floor,
-        floor.saturating_add(1),
-        floor.saturating_add(delta),
-    ];
-
-    for &n in &counts {
-        let data = aggregate_data::<WORDS>(n);
-        let expected_output: Vec<_> = data.iter().copied().map(aggregate_transform).collect();
-        aggregate_runtime_validate(&data, kernel, &expected_output, false, name);
-        aggregate_runtime_validate(&data, kernel, &expected_output, true, name);
-        let expected = aggregate_checksum(&expected_output);
-        let reps = (target_elements / n).max(1);
-        let mut pool_seq_ratios = Vec::with_capacity(rounds);
-        let mut pool_caller_ratios = Vec::with_capacity(rounds);
-        for round in 0..rounds {
-            let order = match round % 6 {
-                0 => [0, 1, 2],
-                1 => [2, 1, 0],
-                2 => [1, 0, 2],
-                3 => [2, 0, 1],
-                4 => [1, 2, 0],
-                _ => [0, 2, 1],
-            };
-            let mut elapsed = [0.0; 3];
-            let mut checksums = [0u64; 3];
-            for arm in order {
-                (elapsed[arm], checksums[arm]) = match arm {
-                    0 => elapsed_aggregate_runtime_ms(&data, kernel, false, reps),
-                    1 => elapsed_aggregate_runtime_ms(&data, kernel, true, reps),
-                    _ => elapsed_aggregate_seq_ms(&data, reps),
-                };
-            }
-            let expected_total = expected.wrapping_mul(reps as u64);
-            assert_eq!(
-                checksums, [expected_total; 3],
-                "aggregate checksum changed for {name}, n={n}"
-            );
-            pool_seq_ratios.push(elapsed[0] / elapsed[2]);
-            pool_caller_ratios.push(elapsed[0] / elapsed[1]);
-        }
-        pool_seq_ratios.sort_by(f64::total_cmp);
-        pool_caller_ratios.sort_by(f64::total_cmp);
-        println!(
-            "{name:>19}  {n:>9}  {floor:>12}  {:>18.3}  {:>19.3}  {:.3}..{:.3}",
-            percentile(&pool_seq_ratios, 0.5),
-            percentile(&pool_caller_ratios, 0.5),
-            percentile(&pool_seq_ratios, 0.1),
-            percentile(&pool_seq_ratios, 0.9),
-        );
-    }
-}
-
-#[cfg(feature = "probe")]
 fn call(kernel: Kernel, slice: Slice) -> i64 {
     // The benchmark exports are checked Align functions with the same C ABI; the harness owns the
     // backing Vec for the full duration of every call.
@@ -1151,15 +699,6 @@ fn run_standard() {
 
 #[cfg(feature = "probe")]
 fn run_threshold() {
-    // Keep the expected value explicit for the checked-in measurement table, but read the actual
-    // runtime value too so a future retune cannot silently leave the probe out of sync.
-    const EXPECTED_PAR_MIN_CHUNK: usize = 65_536;
-    let runtime_min = usize::try_from(unsafe { align_rt_test_par_map_min_chunk() })
-        .expect("runtime par_map threshold must be non-negative");
-    assert_eq!(
-        runtime_min, EXPECTED_PAR_MIN_CHUNK,
-        "update the checked-in threshold probe after changing the runtime threshold"
-    );
     let runtime_workers = usize::try_from(unsafe { align_rt_test_par_map_workers() })
         .expect("runtime par_map worker count must be positive");
     if runtime_workers <= 1 {
@@ -1167,39 +706,23 @@ fn run_threshold() {
         return;
     }
     const ROUNDS: usize = 31;
-    let counts = [
-        16_384usize,
-        32_768,
-        32_769,
-        49_152,
-        65_535,
-        65_536,
-        65_537,
-        73_728,
-        81_920,
-        98_304,
-        131_072,
-        196_608,
-        262_144,
-    ];
+    let counts = [250usize, 1_000, 4_000, 16_000, 64_000, 250_000, 1_000_000];
     let cases = [
         ThresholdCase {
             name: "cheap",
             par: pmap_cheap,
             seq: smap_cheap,
-            work_weight: 1,
         },
         ThresholdCase {
             name: "heavy",
             par: pmap,
             seq: smap,
-            work_weight: 2,
         },
     ];
 
-    // Initialize the persistent pool once, so the table measures the steady-state choice at the
-    // boundary. Cold-start behavior is pinned separately by the runtime integration test.
-    let warm = gen(runtime_min * 2);
+    // Start the persistent pool once, so the table measures the steady state. Cold-start behavior is
+    // pinned separately by the runtime integration test.
+    let warm = gen(4_000_000);
     let warm_slice = Slice {
         ptr: warm.as_ptr(),
         len: warm.len() as i64,
@@ -1207,14 +730,9 @@ fn run_threshold() {
     std::hint::black_box(call(pmap, warm_slice));
 
     println!("par_map threshold probe (warm pool, {ROUNDS} balanced ratio samples, {runtime_workers} workers)");
-    println!("cheap floor={} elements; heavy floor={} elements; floors use input/output bytes plus the compiler body hint", unsafe {
-        align_rt_test_par_map_min_chunk_for(8, 8, 1)
-    }, unsafe {
-        align_rt_test_par_map_min_chunk_for(8, 8, 2)
-    });
     println!(
-        "{:>9}  {:>8}  {:>18}  {:>18}  {:>18}  {:>12}",
-        "n", "case", "median pool/seq", "median pool/caller", "pool/seq p10..p90", "floor"
+        "{:>9}  {:>8}  {:>18}  {:>18}  {:>18}",
+        "n", "case", "median pool/seq", "median pool/caller", "pool/seq p10..p90"
     );
     for &n in &counts {
         let data = gen(n);
@@ -1227,10 +745,6 @@ fn run_threshold() {
         // and transient worker wakeups a small part of each sample.
         let reps = (1_048_576usize / n).max(1);
         for case in cases {
-            let case_min_chunk = usize::try_from(unsafe {
-                align_rt_test_par_map_min_chunk_for(8, 8, case.work_weight)
-            })
-            .expect("runtime par_map threshold must be non-negative");
             let expected = call(case.seq, slice);
             assert_eq!(call(case.par, slice), expected, "{} n={n}", case.name);
             // Cycle through all six permutations so pool, caller, and sequential each occupy every
@@ -1265,254 +779,23 @@ fn run_threshold() {
             let p10 = percentile(&pool_seq_ratios, 0.1);
             let p90 = percentile(&pool_seq_ratios, 0.9);
             println!(
-                "{n:>9}  {:>8}  {pool_seq_median:>18.3}  {pool_caller_median:>18.3}  {p10:.3}..{p90:.3}  {case_min_chunk:>12}",
+                "{n:>9}  {:>8}  {pool_seq_median:>18.3}  {pool_caller_median:>18.3}  {p10:.3}..{p90:.3}",
                 case.name,
             );
         }
     }
-}
-
-#[cfg(feature = "probe")]
-fn elapsed_width_ms(kernel: WidthKernel, ptr: *const u8, len: i64, reps: usize) -> f64 {
-    let start = Instant::now();
-    for _ in 0..reps {
-        std::hint::black_box(unsafe { kernel(ptr, len) });
-    }
-    start.elapsed().as_secs_f64() * 1e3
-}
-
-#[cfg(feature = "probe")]
-fn elapsed_width_caller_ms(kernel: WidthKernel, ptr: *const u8, len: i64, reps: usize) -> f64 {
-    unsafe { align_rt_test_par_map_force_caller(1) };
-    let elapsed = elapsed_width_ms(kernel, ptr, len, reps);
-    unsafe { align_rt_test_par_map_force_caller(0) };
-    elapsed
-}
-
-#[cfg(feature = "probe")]
-fn run_width() {
-    let runtime_workers = usize::try_from(unsafe { align_rt_test_par_map_workers() })
-        .expect("runtime par_map worker count must be positive");
-    if runtime_workers <= 1 {
-        println!(
-            "par_map width probe skipped: runtime reports {runtime_workers} worker; the pool path is intentionally disabled on a one-worker host"
-        );
-        return;
-    }
-
-    const ROUNDS: usize = 7;
-    const TARGET_ELEMENTS: usize = 262_144;
-    let cases = [
-        WidthCase {
-            name: "reduce i8 -> i8",
-            source: WidthSource::I8,
-            par: call_pwidth_i8,
-            seq: call_swidth_i8,
-            in_stride: 1,
-            out_stride: 1,
-            work_weight: 1,
-        },
-        WidthCase {
-            name: "reduce i32 -> i32",
-            source: WidthSource::I32,
-            par: call_pwidth_i32,
-            seq: call_swidth_i32,
-            in_stride: 4,
-            out_stride: 4,
-            work_weight: 1,
-        },
-        WidthCase {
-            name: "reduce i64 -> i64",
-            source: WidthSource::I64,
-            par: call_pwidth_i64,
-            seq: call_swidth_i64,
-            in_stride: 8,
-            out_stride: 8,
-            work_weight: 1,
-        },
-        WidthCase {
-            name: "reduce i8 -> i64",
-            source: WidthSource::I8,
-            par: call_pwidth_i8_to_i64,
-            seq: call_swidth_i8_to_i64,
-            in_stride: 1,
-            out_stride: 8,
-            work_weight: 1,
-        },
-        WidthCase {
-            name: "reduce i64 -> i8",
-            source: WidthSource::I64,
-            par: call_pwidth_i64_to_i8,
-            seq: call_swidth_i64_to_i8,
-            in_stride: 8,
-            out_stride: 1,
-            work_weight: 1,
-        },
-        WidthCase {
-            name: "materialize i8 -> i64",
-            source: WidthSource::I8,
-            par: call_pwidth_materialize_i8_to_i64,
-            seq: call_swidth_materialize_i8_to_i64,
-            in_stride: 1,
-            out_stride: 8,
-            work_weight: 1,
-        },
-        WidthCase {
-            name: "materialize i64 -> i8",
-            source: WidthSource::I64,
-            par: call_pwidth_materialize_i64_to_i8,
-            seq: call_swidth_materialize_i64_to_i8,
-            in_stride: 8,
-            out_stride: 1,
-            work_weight: 1,
-        },
-    ];
-
-    // Start the persistent pool once. Every case then compares warm pool and caller-only choices
-    // for the same generated kernel and data shape.
-    let warm = WidthData::new(65_536 * 2);
-    let (warm_ptr, warm_len) = warm.view(WidthSource::I64);
-    std::hint::black_box(unsafe { call_pwidth_i64(warm_ptr, warm_len) });
-
-    println!(
-        "par_map width probe ({ROUNDS} balanced samples, {runtime_workers} workers; target {TARGET_ELEMENTS} elements per timing)"
-    );
-    println!(
-        "The runtime floor is reported for each input/output stride; counts are floor-δ, floor, floor+1, and floor+δ."
-    );
-    println!(
-        "{:>23}  {:>9}  {:>12}  {:>18}  {:>19}  {:>18}",
-        "case", "n", "floor", "median pool/seq", "median pool/caller", "pool/seq p10..p90"
-    );
-
-    for case in cases {
-        let floor = usize::try_from(unsafe {
-            align_rt_test_par_map_min_chunk_for(case.in_stride, case.out_stride, case.work_weight)
-        })
-        .expect("runtime par_map threshold must be non-negative");
-        let delta = (floor / 8).max(1);
-        let counts = [
-            floor.saturating_sub(delta).max(1),
-            floor,
-            floor.saturating_add(1),
-            floor.saturating_add(delta),
-        ];
-
-        for &n in &counts {
-            let data = WidthData::new(n);
-            let (ptr, len) = data.view(case.source);
-            let expected = unsafe { (case.seq)(ptr, len) };
-            assert_eq!(
-                unsafe { (case.par)(ptr, len) },
-                expected,
-                "{} n={n}",
-                case.name
-            );
-            let reps = (TARGET_ELEMENTS / n).max(1);
-
-            // Six permutations put pool, caller-only, and sequential controls in every timing
-            // position. The paired median is less sensitive to frequency drift than raw samples.
-            let mut pool_seq_ratios = Vec::with_capacity(ROUNDS);
-            let mut pool_caller_ratios = Vec::with_capacity(ROUNDS);
-            for round in 0..ROUNDS {
-                let order = match round % 6 {
-                    0 => [0, 1, 2],
-                    1 => [2, 1, 0],
-                    2 => [1, 0, 2],
-                    3 => [2, 0, 1],
-                    4 => [1, 2, 0],
-                    _ => [0, 2, 1],
-                };
-                let mut elapsed = [0.0; 3];
-                for arm in order {
-                    elapsed[arm] = match arm {
-                        0 => elapsed_width_ms(case.par, ptr, len, reps),
-                        1 => elapsed_width_caller_ms(case.par, ptr, len, reps),
-                        _ => elapsed_width_ms(case.seq, ptr, len, reps),
-                    };
-                }
-                let [pool_ms, caller_ms, seq_ms] = elapsed;
-                pool_seq_ratios.push(pool_ms / seq_ms);
-                pool_caller_ratios.push(pool_ms / caller_ms);
-            }
-            pool_seq_ratios.sort_by(f64::total_cmp);
-            pool_caller_ratios.sort_by(f64::total_cmp);
-            let pool_seq_median = percentile(&pool_seq_ratios, 0.5);
-            let pool_caller_median = percentile(&pool_caller_ratios, 0.5);
-            let p10 = percentile(&pool_seq_ratios, 0.1);
-            let p90 = percentile(&pool_seq_ratios, 0.9);
-            println!(
-                "{:>23}  {n:>9}  {floor:>12}  {pool_seq_median:>18.3}  {pool_caller_median:>19.3}  {p10:.3}..{p90:.3}",
-                case.name,
-            );
-        }
-    }
-}
-
-#[cfg(feature = "probe")]
-fn run_aggregate() {
-    let runtime_workers = usize::try_from(unsafe { align_rt_test_par_map_workers() })
-        .expect("runtime par_map worker count must be positive");
-    if runtime_workers <= 1 {
-        println!(
-            "par_map aggregate stride probe skipped: runtime reports {runtime_workers} worker; the pool path is intentionally disabled on a one-worker host"
-        );
-        return;
-    }
-
-    const ROUNDS: usize = 7;
-    const TARGET_ELEMENTS: usize = 131_072;
-    // Warm the process-lifetime pool before the first record shape. The probe is about the
-    // steady-state range scheduler; cold-start behavior belongs to the separate runtime gate.
-    let warm = aggregate_data::<2>(131_072);
-    std::hint::black_box(aggregate_runtime_checksum(&warm, aggregate_kernel_16));
-
-    println!(
-        "par_map aggregate stride probe ({ROUNDS} balanced samples, {runtime_workers} workers; target {TARGET_ELEMENTS} elements per timing)"
-    );
-    println!(
-        "Runtime-only materializing probe: aggregate compiler forms remain sequential; counts are floor-δ, floor, floor+1, and floor+δ."
-    );
-    println!(
-        "{:>19}  {:>9}  {:>12}  {:>18}  {:>19}  {:>18}",
-        "record", "n", "floor", "median pool/seq", "median pool/caller", "pool/seq p10..p90"
-    );
-    run_aggregate_case::<2>(
-        "record 16 bytes",
-        aggregate_kernel_16,
-        ROUNDS,
-        TARGET_ELEMENTS,
-    );
-    run_aggregate_case::<4>(
-        "record 32 bytes",
-        aggregate_kernel_32,
-        ROUNDS,
-        TARGET_ELEMENTS,
-    );
-    run_aggregate_case::<8>(
-        "record 64 bytes",
-        aggregate_kernel_64,
-        ROUNDS,
-        TARGET_ELEMENTS,
-    );
-    run_aggregate_case::<16>(
-        "record 128 bytes",
-        aggregate_kernel_128,
-        ROUNDS,
-        TARGET_ELEMENTS,
-    );
 }
 
 fn run_filter() {
     const ROUNDS: usize = 15;
     println!(
-        "par_map filter (stable count/prefix/scatter vs Rust materializing sequential control)"
+        "par_map filter (kept in order, vs Rust materializing sequential control)"
     );
     println!(
         "{:>9}  {:>12}  {:>12}  {:>10}",
         "n", "parallel ms", "rust seq ms", "vs Rust"
     );
-    for &n in &[16_384usize, 65_536, 65_537, 131_072, 1_000_000] {
+    for &n in &[1_000usize, 4_000, 16_000, 65_536, 131_072, 1_000_000] {
         let data = gen(n);
         let slice = Slice {
             ptr: data.as_ptr(),
@@ -1597,30 +880,6 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("filter") {
         run_filter();
         return;
-    }
-    if std::env::args().nth(1).as_deref() == Some("width") {
-        #[cfg(feature = "probe")]
-        {
-            run_width();
-            return;
-        }
-        #[cfg(not(feature = "probe"))]
-        {
-            eprintln!("width mode requires the probe feature");
-            std::process::exit(2);
-        }
-    }
-    if std::env::args().nth(1).as_deref() == Some("aggregate") {
-        #[cfg(feature = "probe")]
-        {
-            run_aggregate();
-            return;
-        }
-        #[cfg(not(feature = "probe"))]
-        {
-            eprintln!("aggregate mode requires the probe feature");
-            std::process::exit(2);
-        }
     }
     if std::env::args().nth(1).as_deref() == Some("chunks") {
         #[cfg(feature = "probe")]

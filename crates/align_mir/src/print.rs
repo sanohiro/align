@@ -2,7 +2,7 @@
 //! Used to inspect the CFG and confirm lowering / optimizations (predictability).
 
 use crate::{
-    ty_name, Block, Const, Function, Operand, ParMapStageKind, ParallelSource, Program, Rvalue,
+    ty_name, Block, Const, Function, Operand, ParMapOutput, Program, Rvalue,
     Stmt, Term,
 };
 use align_ast::{BinOp, UnOp};
@@ -560,48 +560,14 @@ fn rvalue_str(rv: &Rvalue) -> String {
         Rvalue::Chunks { src, n, elem } => {
             format!("chunks({}, {} x {})", operand_str(src), operand_str(n), crate::ty_name(*elem))
         }
-        Rvalue::ParMapParallel { src, func, stages, captures, elem_in, elem_out, work_weight, .. }
-        | Rvalue::ParMapReduce { src, func, stages, captures, elem_in, elem_out, work_weight, .. } => {
-            let name = if matches!(rv, Rvalue::ParMapReduce { .. }) { "par_map_reduce" } else { "par_map" };
-            let caps = stages
-                .iter()
-                .flat_map(|stage| stage.captures.iter())
-                .chain(captures.iter())
-                .map(operand_str)
-                .collect::<Vec<_>>()
-                .join(", ");
-            let chain = if stages.is_empty() {
-                func.as_str().to_owned()
-            } else {
-                let prefix = stages
-                    .iter()
-                    .map(|stage| match stage.kind {
-                        ParMapStageKind::Map => stage
-                            .func
-                            .as_ref()
-                            .map(|target| target.as_str().to_owned())
-                            .unwrap_or_else(|| "<missing-map>".to_string()),
-                        ParMapStageKind::Filter => format!(
-                            "where {}",
-                            stage
-                                .func
-                                .as_ref()
-                                .map(|target| target.as_str())
-                                .unwrap_or("<missing-filter>")
-                        ),
-                        ParMapStageKind::FilterStrContains => "where str.contains".to_string(),
-                        ParMapStageKind::Project { field } => format!("field#{field}"),
-                        ParMapStageKind::FilterField { field } => format!("where field#{field}"),
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" -> ");
-                format!("{prefix} -> {func}")
+        Rvalue::ParMap { kernel, captures, count, output, work_weight, .. } => {
+            let captures = captures.iter().map(operand_str).collect::<Vec<_>>().join(", ");
+            let output = match output {
+                ParMapOutput::Sum => "sum".to_string(),
+                ParMapOutput::All(elem) => format!("all {}", ty_name(*elem)),
+                ParMapOutput::Kept(elem) => format!("kept {}", ty_name(*elem)),
             };
-            if caps.is_empty() {
-                format!("{name}[{chain}]({}: {} -> {}; work={work_weight})", parallel_source_str(src), crate::ty_name(*elem_in), crate::ty_name(*elem_out))
-            } else {
-                format!("{name}[{chain}]({}: {} -> {}; work={work_weight}; captures=[{}])", parallel_source_str(src), crate::ty_name(*elem_in), crate::ty_name(*elem_out), caps)
-            }
+            format!("par_map {kernel}(0..{}; {captures}) -> {output}, work={work_weight}", operand_str(count))
         }
         Rvalue::SliceLen(op) => format!("slice_len({})", operand_str(op)),
         Rvalue::IndexedFieldView(op) => format!("indexed_field_view({})", operand_str(op)),
@@ -639,10 +605,6 @@ fn rvalue_str(rv: &Rvalue) -> String {
             };
             format!("{name}({}, {})", operand_str(haystack), operand_str(needle))
         }
-        Rvalue::StrFinderNew { needle } => format!("str_finder_new({})", operand_str(needle)),
-        Rvalue::StrFinderFind { plan, haystack } => {
-            format!("str_finder_find({}, {})", operand_str(plan), operand_str(haystack))
-        }
         Rvalue::StrTrim { kind, recv } => {
             let name = match kind {
                 align_sema::hir::StrTrimKind::Both => "str_trim",
@@ -657,14 +619,6 @@ fn rvalue_str(rv: &Rvalue) -> String {
         Rvalue::BuilderWriteBool(b, v) => format!("builder_write_bool({}, {})", operand_str(b), operand_str(v)),
         Rvalue::BuilderWriteChar(b, c) => format!("builder_write_char({}, {})", operand_str(b), operand_str(c)),
         Rvalue::BuilderWriteFloat(b, x) => format!("builder_write_float({}, {})", operand_str(b), operand_str(x)),
-        Rvalue::BuilderWritePair(b, s1, s2) => format!("builder_write_pair({}, {}, {})", operand_str(b), operand_str(s1), operand_str(s2)),
-        Rvalue::BuilderWriteStrIntStr(b, s1, n, s2) => format!(
-            "builder_write_str_int_str({}, {}, {}, {})",
-            operand_str(b),
-            operand_str(s1),
-            operand_str(n),
-            operand_str(s2)
-        ),
         Rvalue::BuilderToString(op) => format!("builder_to_string({})", operand_str(op)),
         Rvalue::TemplateHtmlNew { resource } => format!("template_html_new(resource={resource})"),
         Rvalue::TemplateHtmlWrite {
@@ -1419,22 +1373,11 @@ fn const_elems_str(elems: &[crate::ConstElem]) -> String {
     format!("[{}]", parts.join(", "))
 }
 
-fn parallel_source_str(source: &ParallelSource) -> String {
-    match source {
-        ParallelSource::Materialized(source) => operand_str(source),
-        ParallelSource::VirtualChunks { base, width, elem } => format!(
-            "virtual_chunks(base={}, width={}, elem={})",
-            operand_str(base),
-            operand_str(width),
-            ty_name(*elem)
-        ),
-    }
-}
-
 fn operand_str(op: &Operand) -> String {
     match op {
         Operand::Const(Const::Int(v, ty)) => format!("{v}_{}", ty_name(*ty)),
-        Operand::Const(Const::Float(v, ty)) => format!("{v}_{}", ty_name(*ty)),
+        Operand::Const(Const::Float(v, ty)) if v.0.is_nan() => format!("{v:?}_{}", ty_name(*ty)),
+        Operand::Const(Const::Float(v, ty)) => format!("{}_{}", v.0, ty_name(*ty)),
         Operand::Const(Const::Char(v)) => format!("'\\u{{{v:x}}}'"),
         Operand::Const(Const::Bool(v)) => v.to_string(),
         Operand::Const(Const::Unit) => "()".to_string(),

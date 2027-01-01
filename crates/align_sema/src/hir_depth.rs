@@ -271,9 +271,6 @@ fn push_children<'a>(record: BodyRecord<'a>, child_depth: usize, work: &mut Vec<
                         .map(|capture| (BodyRecord::Expr(capture), child_depth)),
                 );
             }
-            StageKind::WhereStrContains { needle } => {
-                work.push((BodyRecord::Expr(needle), child_depth));
-            }
             StageKind::WhereField { .. } | StageKind::Project { .. } => {}
         },
         BodyRecord::TemplatePart(part) => match part {
@@ -1537,6 +1534,17 @@ pub(crate) fn expr_postorder(root: &Expr) -> Vec<&Expr> {
         .collect()
 }
 
+/// Calls `visit` for every expression below a block, in no certain order.
+pub fn for_each_expr<'a>(root: &'a Block, mut visit: impl FnMut(&'a Expr)) {
+    let mut work = vec![(BodyRecord::Block(root), 0)];
+    while let Some((record, _)) = work.pop() {
+        if let BodyRecord::Expr(expression) = record {
+            visit(expression);
+        }
+        push_children(record, 0, &mut work);
+    }
+}
+
 /// Direct expression children in producer order.
 ///
 /// Non-expression body records (blocks, statements, stages, and template parts) are transparent
@@ -2718,6 +2726,7 @@ mod tests {
                         named_callback_contracts: crate::Tracked::untracked(&no_contracts),
                         task_groups: align_hash::HashMap::default(),
                         immediate_task_closures: Default::default(),
+                        types_needing_borrowed_snapshot: Default::default(),
                         named_param_modes: &named_param_modes,
                         named_borrow_mut_retention: crate::Tracked::untracked(&named_borrow_mut_retention),
                         named_view_effect: crate::Tracked::untracked(&named_view_effect),
