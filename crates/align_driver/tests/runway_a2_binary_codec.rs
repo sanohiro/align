@@ -925,6 +925,35 @@ fn paired_byte_ranges_keep_unproved_guards() {
     }
 }
 
+/// A function may have more loops with the same counters, as long as none of them leaves something for the others. An offset
+/// which goes on where the index starts anew is soon behind the end.
+#[test]
+fn byte_ranges_of_loops_with_the_same_counters() {
+    let round = "loop { if i >= src.len() / 4 { break }; total = total + src.u32_le(offset); i = i + 1; offset = offset + 4 }";
+    let scaled = "loop { if i >= src.len() / 4 { break }; total = total + src.u32_le(i * 4); i = i + 1 }";
+    for (body, guards) in [
+        (format!("i = 0; offset = 0; {round}; i = 0; offset = 0; {round}"), 0),
+        (format!("i = 0; {scaled}; i = 0; {scaled}"), 0),
+        (format!("loop {{ if r >= 2 {{ break }}; i = 0; offset = 0; {round}; r = r + 1 }}"), 0),
+        (format!("loop {{ if r >= 2 {{ break }}; i = 0; {round}; r = r + 1 }}"), 1),
+        (format!("loop {{ if r >= 2 {{ break }}; offset = 0; {round}; r = r + 1 }}"), 0),
+        (format!("i = 0; offset = 0; {round}; i = 0; {round}"), 1),
+        (format!("i = 0; {scaled}; i = -3; {scaled}"), 1),
+    ] {
+        let source = format!("fn scan(src: slice<u8>) -> u32 {{ mut i := 0; mut offset := 0; mut r := 0; mut total: u32 := 0; {body}; return total + (offset as u32) + (r as u32) }}");
+        let mir = composed_program(&source);
+        let defined = mir.fns.iter().map(|f| f.name.clone()).collect();
+        let prepared = align_mir::byte_prepare::prepare(&mir, &defined);
+        assert_eq!(reached_byte_guards(&prepared.fns[0]), guards, "{source}");
+    }
+    if !backend_available() || !cc_available() { return; }
+    let goes_on = format!("fn scan(borrow src: slice<u8>, rounds: i64) -> u32 {{ mut offset := 0; mut r := 0; mut total: u32 := 0; loop {{ if r >= rounds {{ break }}; mut i := 0; {round}; r = r + 1 }}; return total }}\npub fn main(args: array<str>) -> Result<(), Error> {{ data := \"abcdefgh\".bytes(); print(scan(data, 1)); print(scan(data, args.len() + 1)); return Ok(()) }}");
+    let output = build_and_run("byte-range-goes-on", &goes_on);
+    assert!(!output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "3435841734\n");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("slice range out of bounds: 8..12 is not within length 8"));
+}
+
 #[test]
 fn byte_range_malformed_and_invalidated_proofs_fail_closed() {
     for (width, scalar, accessor) in [(1, "u8", "u8"), (4, "u32", "u32_le")] {

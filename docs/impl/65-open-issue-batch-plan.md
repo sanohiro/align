@@ -311,7 +311,11 @@ retains its check unless an existing dominating guard establishes the fact.
 
 For a paired byte offset, prove the entry relation `offset = width * i` and
 the unique latch relation `i' = i + 1`, `offset' = offset + width` at every
-backedge. Recognize copies/named values using reaching definitions, not variable
+backedge. The entry relation has to hold each time the loop is entered: if an
+outer loop starts the index anew, it starts the offset anew too, while an offset
+alone may start anew. Only the stores which get into the loop count, so a
+function may have more loops with the same counters, and copies of one.
+Recognize copies/named values using reaching definitions, not variable
 names. Updates may appear in either order after the last read, but neither
 intermediate state may feed a read or side exit that observes a rewritten value.
 Require the same admission `i < floor(length / width)` and stable descriptor

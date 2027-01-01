@@ -1,5 +1,7 @@
 # Key sorting for independent Copy records
 
+`ALIGN_SORT_ADAPTIVE` is gone since [plan 478](478-elements-sorted-by-keys.md).
+
 Status: implemented; owner verification and preflight review close this capability.
 
 Plan220 made complete independent Copy records usable with `sort_by`. This

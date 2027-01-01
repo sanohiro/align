@@ -2268,8 +2268,8 @@ A second Gemini bench (group_by / par_map / json-decode on arm64). Verified agai
   raw OS threads via `std::thread::scope` on *every* call (~20–50 µs/thread) → ~7× slower than
   sequential at N=100k. Fixed with a lazily-initialised process-lifetime worker pool (`par_pool`:
   detached workers parked on a `Mutex<VecDeque<Job>>` + `Condvar`; `par_map` submits chunks + a
-  fork-join barrier, running one chunk on the caller) + a `PAR_MIN_CHUNK` floor so trivially-small
-  maps stay sequential. `bench/par_map/`: 100k went **~7× slower → ≈parity** with sequential.
+  fork-join barrier, running one chunk on the caller) + a `PAR_MIN_CHUNK` floor (since plan 486 the
+  measured time) so trivially-small maps stay sequential. `bench/par_map/`: 100k went **~7× slower → ≈parity** with sequential.
   **Whole-range specialization SHIPPED 2026-07-25:** codegen now emits one typed range kernel with
   a direct body call, and the runtime invokes it once per claimed range. Raw-IR gates exclude an
   indirect call from the element loop; optimized-IR gates prove that a cheap `i64` body inlines and
@@ -4738,7 +4738,8 @@ every valid finding addressed. Disposition:
      cut") — report measured 547× vs Rust stable sort at 100k. Adopt: stable O(n log n) core +
      tiny-N insertion base case + `sort_by_key` decorate-sort-undecorate (keys computed N times,
      not per-comparison — inner comparisons currently recompute `key(arr[j])`).
-     **DONE (2026-07-13):** `lower_array_sort` rewritten as a **stable bottom-up merge sort**
+     **DONE (2026-07-13), REPLACED (2026-12-31, plans 474, 476, 478 and 482):** the runtime sorts numbers,
+     texts and keys now. What follows is the record of the first form. `lower_array_sort` rewritten as a **stable bottom-up merge sort**
      (O(n log n)) with an insertion-sort base case for runs ≤ `SORT_INSERTION_THRESHOLD` (32).
      Kept as **MIR expansion** rather than a runtime function on purpose: the comparison is already
      polymorphic over every scalar *and* `str` key via `BinOp` lowering (`Lt`/`Gt` → `align_rt_str_cmp`),
@@ -4762,15 +4763,15 @@ every valid finding addressed. Disposition:
      check (`align_runtime` ~1469), so an 8-element map spawns the worker pool (~69 µs cold vs
      125 ns warm). Adopt: hoist the `count <= PAR_MIN_CHUNK` check above `par_pool()`; same for
      `task_group` n=1.
-     **DONE (2026-07-13):** `align_rt_par_map` now checks `count <= PAR_MIN_CHUNK` and runs the
+     **DONE (2026-07-13), REPLACED (2027-01-01, plan 486):** the time of the first elements decides, and the
+     pool starts only if the others take 50 µs or more. The first form: `align_rt_par_map` checked `count <= PAR_MIN_CHUNK` and ran the
      whole map on the caller *before* calling `par_pool()`, so a tiny map never touches the global
      pool (the pre-existing `nchunks <= 1` fallback stays, reached only when a degenerate worker
      count still collapses a bigger-than-threshold `count` to one chunk). The original
      singleton `task_group` shortcut was superseded by Plan180: even one task now initializes
      the pool and becomes worker-eligible at registration so it can overlap caller work.
-     `par_map_correct_across_threshold_boundary` and the process-isolated
-     `tests/par_map_cold_start.rs` retain the tiny-map cold-start check; the latter then checks
-     the large-map host policy and singleton task worker initialization separately.
+     The process-isolated `tests/par_map_cold_start.rs` retains the tiny-map cold-start check, and
+     checks the large-map host policy and singleton task worker initialization separately.
   6. **zero-size arena alloc** can take a fresh 64 KiB zeroed chunk (`CHUNK = 64*1024`,
      `align_runtime` ~7095). Adopt: size-0 fast path returning a canonical dangling pointer,
      allocation-counter test. Distinct from the REJECTED arena pool+re-zero — do not conflate.

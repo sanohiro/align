@@ -66,7 +66,6 @@ took the type of the accumulator for that of the element and were refused; `elem
 | 26 forms of `any` and `all` over numbers of one to eight bytes, texts, records, columns, with `map` and `where`, in blocks of every length, with and without an overlap, and one after another, and `reduce` over records, for each length up to 300. The deciding element is nowhere, at every place up to length 40, and then first, second and last of each eight | `any_and_all_find_the_element_wherever_it_is` |
 | Whole records of a `soa`, and numbers and records of an array inside of a record, reach `any`, `all`, `reduce` and `scan` | `every_source_hands_its_elements_to_a_reduction` |
 | A predicate which prints or divides by zero is called for every element | `any_and_all_call_a_predicate_which_somebody_can_notice` |
-| The loop of every other reduction has the shape which `chunk_sum` knows | `chunk_sum_proof_requires_the_complete_wrapping_loop` |
 
 ## Measured
 

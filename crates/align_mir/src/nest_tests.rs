@@ -88,7 +88,12 @@ fn decisions_of_loops() {
         ("all but the last", format!("last := xs.len() - 1; {}", up_to("last", "sum = sum + xs[i + 1] - xs[i]")), "N"),
         ("some of it again", up_to("xs.len()", "j = i; loop { if j >= xs.len() { break }; sum = sum + xs[j] - xs[i]; j = j + 1 }"), "NN"),
         ("with a call in each round", up_to("xs.len()", "sum = sum + slow(xs[i])"), "N"),
+        ("compared behind a call", "loop { bump(i); if i < 0 || i >= xs.len() { break }; sum = sum + xs[i]; i = i + 1 }".into(), "N"),
+        ("the rest by what may not be", up_to("h", &inner("sum = sum + xs[((i as u64) % (w as u64)) as i64]")), "IW"),
         // They stay as they are.
+        ("a call between the comparison and the place", "loop { if i < 0 || i >= xs.len() { break }; bump(i); sum = sum + xs[i]; i = i + 1 }".into(), "k"),
+        ("a call between two loads", up_to("n", "j = i; sum = sum + xs[j - { bump(j); j }]"), "k"),
+        ("a number which may be negative again", up_to("n", "place := (i - w) as u64 as i64; if place < xs.len() { sum = sum + xs[place] }"), "k"),
         ("a place from the memory", up_to("n", "sum = sum + xs[xs[i]]"), "k"),
         ("a place which grows with the sum", up_to("n", "sum = sum + xs[sum]"), "k"),
         ("a place which may be too large to compute", up_to("n", "sum = sum + xs[i * i * i * i * i]"), "k"),
@@ -100,7 +105,7 @@ fn decisions_of_loops() {
     let mut wrong = Vec::new();
     for (name, body, expected) in loops {
         let program = lowered(&format!(
-            "fn quick(x: i64) -> i64 = x ^ 5\nfn slow(x: i64) -> i64 {{ mut left := x; loop {{ if left < 9 {{ return left }}; left = left / 3 }} }}\n\
+            "fn quick(x: i64) -> i64 = x ^ 5\nfn bump(borrow mut at: i64) {{ at = at + 9 }}\nfn slow(x: i64) -> i64 {{ mut left := x; loop {{ if left < 9 {{ return left }}; left = left / 3 }} }}\n\
              fn run({VIEWS}, out out_: slice<u8>) -> i64 {{ mut sum := 0; mut i := 0; mut j := 0; {body}; return sum + j }}"
         ));
         program.fns.iter().for_each(assert_made_before_use);

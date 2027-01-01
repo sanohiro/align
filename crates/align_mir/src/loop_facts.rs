@@ -122,7 +122,7 @@ pub enum KeptReason {
     RootKilled(&'static str),
     /// An operand the admission arithmetic needs cannot be rematerialized in the preheader.
     ArithmeticUnproved,
-    /// The body exceeds [`LOOP_FACTS_VERSION_BUDGET`].
+    /// The body exceeds [`LOOP_FACTS_VERSION_BUDGET`], or the function has too many blocks for another copy.
     OverBudget,
     /// A guard in the body is not in an authenticated fused form (§3.7).
     GuardNotFused,
@@ -3037,6 +3037,13 @@ fn structurally_valid(function: &Function) -> bool {
 /// Version every admissible loop of one function, innermost-first, and report one decision per
 /// source loop. Fail-closed throughout: any disagreement between the facts the rewrite was built
 /// from and the facts the rewritten function re-derives discards the whole rewrite.
+/// Whether the function can still be analysed with a copy of the loop. One copy too many would cost all of them, because what
+/// cannot be analysed cannot be checked.
+fn has_room_for(function: &Function, plan: &Plan) -> bool {
+    // The copy, the block in front, and the one of a loop which is rotated.
+    function.blocks.len() + plan.body.len() + 2 <= MAX_ANALYSED_BLOCKS
+}
+
 pub(crate) fn version_loops(
     function: &mut Function,
     eliminated_byte_guards: &[EliminatedReadGuard],
@@ -3079,6 +3086,7 @@ pub(crate) fn version_loops(
                     refused.insert(shape.header, decisions.len());
                     decisions.push(LoopDecision::KeptChecks(reason));
                 }
+                Ok(plan) if !has_room_for(function, &plan) => decisions.push(LoopDecision::KeptChecks(KeptReason::OverBudget)),
                 Ok(plan) => {
                     admitted = Some((shape.header, shape.body.clone(), plan));
                     break;
@@ -3332,6 +3340,9 @@ fn version_as_a_whole(
     let mut versioned = Vec::new();
     let mut whole = Vec::new();
     for (header, mut plan, inner) in plans {
+        if !has_room_for(function, &plan) {
+            continue;
+        }
         whole.push((header, plan.budget_used, inner));
         let (body, proved) = (plan.body.clone(), plan.proved.clone());
         let applied = plan.move_values(before.value_tys.len(), function.value_tys.len()).and_then(|()| apply(function, header, plan));
@@ -3616,8 +3627,8 @@ mod tests {
         Ok(())
     }
 
-    /// Each loop is decided from the function which the one before it has changed. If that has too many
-    /// blocks, the second loop is not decided at all.
+    /// Each loop is decided from the function which the one before it has changed. One without room for a
+    /// copy stays as it is, and the others keep theirs.
     #[test]
     fn a_loop_is_decided_from_the_function_as_it_is() {
         let original = unchecked_source(
@@ -3629,20 +3640,23 @@ mod tests {
             matches!(decisions[..], [LoopDecision::Versioned { .. }, LoopDecision::Versioned { .. }]),
             "{decisions:?}"
         );
-        let mut full = original;
-        for id in full.blocks.len()..MAX_ANALYSED_BLOCKS {
-            full.blocks.push(Block {
-                id: id as BlockId,
-                stmts: Vec::new(),
-                stmt_lines: Vec::new(),
-                term: Term::Unreachable,
-            });
+        let added = small.blocks.len() - original.blocks.len();
+        for (room, copies) in [(0, 0), (added / 2 + 1, 1), (added + 2, 2)] {
+            let mut full = original.clone();
+            for id in full.blocks.len()..MAX_ANALYSED_BLOCKS - room {
+                full.blocks.push(Block {
+                    id: id as BlockId,
+                    stmts: Vec::new(),
+                    stmt_lines: Vec::new(),
+                    term: Term::Unreachable,
+                });
+            }
+            let (decisions, _) = version_loops(&mut full, &[], &BTreeSet::new());
+            let versioned = decisions.iter().filter(|decision| matches!(decision, LoopDecision::Versioned { .. })).count();
+            let kept = decisions.iter().filter(|decision| matches!(decision, LoopDecision::KeptChecks(KeptReason::OverBudget))).count();
+            assert_eq!((versioned, kept), (copies, 2 - copies), "room for {room}: {decisions:?}");
+            assert!(full.blocks.len() <= MAX_ANALYSED_BLOCKS);
         }
-        let (decisions, _) = version_loops(&mut full, &[], &BTreeSet::new());
-        assert!(
-            matches!(decisions[..], [LoopDecision::KeptChecks(KeptReason::RederivationFailed)]),
-            "{decisions:?}"
-        );
     }
 
     #[test]

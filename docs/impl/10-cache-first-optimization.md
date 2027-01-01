@@ -731,7 +731,7 @@ new environment variable, no second identity gate, no schema bump — the two su
 and every key carries K2.
 
 [Plan 290](290-interface-diagnostics.md) version 3 encodes diagnostic origins.
-Version 4 has one toggle less ([plan 478](478-elements-sorted-by-keys.md)).
+Version 4 has one toggle less ([plan 478](478-elements-sorted-by-keys.md)), version 5 another ([plan 488](488-search-without-preparation.md)).
 After the summary bytes a u32 count precedes the ordered warnings. Each
 contains a u8 severity, length-prefixed UTF-8 message, u8 origin tag and
 its payload, then u32 lo and hi byte offsets. Tag 0 names the real unit

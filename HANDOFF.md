@@ -2,10 +2,10 @@
 
 ## Current direction
 
-The generated-program optimization loop is paused after Plan 440. See the
-[restart instructions](docs/impl/optimization-loop-handoff.md) for its results,
-the working method, measurements, stopping conditions, next unimplemented
-candidates and the decisions which wait for the owner.
+The generated-program optimization loop is the current work. Its
+[handoff](docs/impl/optimization-loop-handoff.md) says where it stands, how it
+goes, what it measured, which candidates are next and which decisions wait for
+the owner.
 
 The owner's 2026-11-10 request selects R41's admitted-file startup witness.
 [Plan259](docs/impl/259-task-owned-captures.md) supplies owned captures in a

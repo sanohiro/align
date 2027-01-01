@@ -92,6 +92,44 @@ fn sides(xs: slice<i64>, w: i64, h: i64) -> i64 {
   }
   return sum
 }
+fn bump(borrow mut at: i64, by: i64) { at = at + by }
+fn moved(xs: slice<i64>, w: i64, h: i64) -> i64 {
+  mut sum := 0
+  mut i := 0
+  loop { if i < 0 || i >= xs.len() || i >= h { break }; bump(i, w); sum = sum * 3 + xs[i]; i = i + 1 }
+  return sum
+}
+fn around(xs: slice<i64>, w: i64, h: i64) -> i64 {
+  mut sum := 0
+  mut i := 0
+  mut k := 0
+  loop { if i >= h { break }; k = i; sum = sum * 3 + xs[k - { bump(k, w); k }]; i = i + 1 }
+  return sum
+}
+fn signed(xs: slice<i64>, w: i64, h: i64) -> i64 {
+  mut sum := 0
+  mut i := 0
+  loop {
+    if i >= h { break }
+    place := ((i + w) as u64) as i64
+    if place < xs.len() { sum = sum * 3 + xs[place] }
+    i = i + 1
+  }
+  return sum
+}
+fn remains(xs: slice<i64>, w: i64, h: i64) -> i64 {
+  mut sum := 0
+  mut last := 0
+  mut i := 0
+  loop {
+    if i >= h { break }
+    mut j := 1
+    loop { if j > w { break }; last = ((i as u64) % (j as u64)) as i64; j = j + 1 }
+    sum = sum * 3 + xs[last]
+    i = i + 1
+  }
+  return sum
+}
 pub fn main(args: array<str>) -> Result<(), Error> {
   w := args[2].parse_i64()?
   h := args[3].parse_i64()?
@@ -110,6 +148,10 @@ pub fn main(args: array<str>) -> Result<(), Error> {
     "stepped" => stepped(xs, w, h),
     "past" => past(xs, w, h),
     "behind" => behind(xs, w, h),
+    "moved" => moved(xs, w, h),
+    "around" => around(xs, w, h),
+    "signed" => signed(xs, w, h),
+    "remains" => remains(xs, w, h),
     _ => sides(xs, w, h),
   }
   print(sum)
@@ -174,6 +216,23 @@ fn expected(name: &str, w: i64, h: i64, len: i64) -> Outcome {
             (0..h).try_for_each(|i| m.add(i * 2))?;
             (w * 2..h).try_for_each(|k| m.add((k - 1).max(0)))?;
         }
+        "moved" => {
+            let mut i = 0;
+            while (0..h.min(len)).contains(&i) {
+                i += w;
+                m.add(i)?;
+                i += 1;
+            }
+        }
+        "around" => (0..h).try_for_each(|_| m.add(-w))?,
+        "signed" => (0..h).map(|i| i + w).filter(|place| *place < len).try_for_each(|place| m.add(place))?,
+        "remains" => {
+            let mut last = 0;
+            for i in 0..h {
+                last = if w > 0 { i % w } else { last };
+                m.add(last)?;
+            }
+        }
         _ => {
             for i in 0..w {
                 if h > 3 && i >= h {
@@ -196,15 +255,19 @@ fn a_loop_with_one_check_reads_what_it_read_with_many() {
     // which the product does not fit an `i64`.
     let sizes = [
         (0, 0, 0), (1, 1, 0), (1, 1, 1), (4, 3, 11), (4, 3, 12), (4, 3, 13), (3, 4, 12), (-1, 3, 4), (3, -1, 4), (5, 1, 5), (1, 5, 4),
-        (17, 9, 153), (17, 9, 152), (9, 17, 160), (2, 9, 20), (30, 8, 25), (1 << 33, 1 << 31, 40), (1 << 62, 4, 40), (4, i64::MAX, 40),
+        (17, 9, 153), (17, 9, 152), (9, 17, 160), (2, 9, 20), (30, 8, 25), (1 << 33, 1 << 31, 40), (1 << 62, 4, 40), (4, i64::MAX, 40), (0, 3, 0), (0, 3, 4), (1, 9, 4),
     ];
-    for name in ["rows", "columns", "clamped", "view", "rest", "neighbours", "stepped", "past", "behind", "sides"] {
+    let names = [
+        "rows", "columns", "clamped", "view", "rest", "neighbours", "stepped", "past", "behind", "sides", "moved", "around", "signed", "remains",
+    ];
+    for name in names {
         for (w, h, len) in sizes {
             // These would go on for as long as the number says.
             let goes_on = match name {
                 "columns" => w < 0 || h < 0 || h > 99,
                 "clamped" | "behind" => w > 99 && h < 99,
-                "rest" => h > 99,
+                "rest" | "signed" => h > 99,
+                "remains" => w > 99 || h > 99,
                 "sides" => w > 99 && h > 99,
                 _ => false,
             };

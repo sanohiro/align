@@ -432,9 +432,9 @@ struct Region<'a> {
     writes: BTreeMap<Slot, Vec<(Point, Option<&'a Operand>)>>,
     /// The slots whose handles the loop uses for more than to read what they own.
     used_handles: BTreeSet<Slot>,
-    /// The slots which a call may write, and whether the loop has one.
+    /// The slots which a call may write, and where the loop has one.
     lent: &'a BTreeSet<Slot>,
-    calls: bool,
+    calls: Vec<Point>,
     compared: Vec<Compared>,
     /// The blocks of the loop to which a way leads from the first block, and not through the second.
     ways: RefCell<Ways>,
@@ -453,14 +453,16 @@ impl<'a> Region<'a> {
     ) -> Option<Self> {
         let mut writes: BTreeMap<Slot, Vec<(Point, Option<&Operand>)>> = BTreeMap::new();
         let mut used_handles = BTreeSet::new();
-        let mut calls = false;
+        let mut calls = Vec::new();
         for &block in body {
             let source = &function.blocks[block as usize];
             // Nothing comes after a call which stops the program.
             let goes_on = !matches!(source.term, Term::Unreachable);
             for (position, stmt) in source.stmts.iter().enumerate() {
-                calls |= goes_on && may_call(function, stmt);
                 let point = (block, position);
+                if goes_on && may_call(function, stmt) {
+                    calls.push(point);
+                }
                 match stmt {
                     Stmt::Store(slot, value) => writes.entry(*slot).or_default().push((point, Some(value))),
                     _ => {
@@ -549,11 +551,15 @@ impl<'a> Region<'a> {
         }
     }
 
-    /// Whether one of these statements of a block writes the slot.
+    /// Every statement of the loop which writes the slot or may write it.
+    fn all_writes_of(&self, slot: Slot) -> impl Iterator<Item = Point> {
+        let calls = if self.is_lent(slot) { self.calls.as_slice() } else { &[] };
+        self.writes.get(&slot).into_iter().flatten().map(|(point, _)| *point).chain(calls.iter().copied())
+    }
+
+    /// Whether one of these statements of a block may write the slot.
     fn is_written_between(&self, slot: Slot, block: BlockId, statements: impl RangeBounds<usize>) -> bool {
-        self.writes
-            .get(&slot)
-            .is_some_and(|writes| writes.iter().any(|&((written, at), _)| written == block && statements.contains(&at)))
+        self.all_writes_of(slot).any(|(written, at)| written == block && statements.contains(&at))
     }
 
     fn makes(&self, value: ValueId) -> bool {
@@ -566,7 +572,7 @@ impl<'a> Region<'a> {
     }
 
     fn may_be_written_by_a_call(&self, slot: Slot) -> bool {
-        self.calls && self.is_lent(slot)
+        !self.calls.is_empty() && self.is_lent(slot)
     }
 
     /// Whether a function which is called may have the address of the slot, and may write there.
@@ -694,9 +700,8 @@ impl<'a> Region<'a> {
         if !self.cfg.dominates(to, block) {
             return false;
         }
-        let Some(writes) = self.writes.get(&slot) else { return true };
         let behind = self.ways(to, from);
-        !writes.iter().any(|&((written, at), _)| {
+        !self.all_writes_of(slot).any(|(written, at)| {
             (written == block && at < position)
                 || behind.contains(&written)
                     && successors(&self.function.blocks[written as usize].term)
@@ -1364,6 +1369,10 @@ impl<'a, 'r> Front<'a, 'r> {
                 }
                 let of_type = limits(*from)?;
                 let (low, high) = self.small(operand)?;
+                if high > i128::from(i64::MAX) {
+                    // A large one is negative now, so nothing is known of the least one either.
+                    return None;
+                }
                 let side = |number: i128| {
                     let says_much = number.abs() < if number == of_type.0 || number == of_type.1 { LARGE_TYPE } else { LARGE };
                     says_much.then(|| Bound::int(number)).flatten()
@@ -1436,7 +1445,8 @@ impl<'a, 'r> Front<'a, 'r> {
                 let (low, high) = b.whole()?;
                 let one = Bound::int(1)?;
                 self.demand(BinOp::Le, &one, low)?;
-                let high = Bound { natural: true, ..self.sub(high, &one)? };
+                // It is not negative if a division is made at all, but the end is used as well where none is.
+                let high = self.sub(high, &one)?;
                 let natural = a.low.as_ref().is_some_and(|low| low.natural);
                 let low = if natural { Bound::int(0)? } else { self.sub(&Bound::int(0)?, &high)? };
                 Some(Range { low: Some(low), high: Some(high) })

@@ -212,7 +212,8 @@ unsafe fn same(a: *const u8, b: *const u8, size: usize) -> bool {
 #[inline(always)]
 unsafe fn alike(needle: *const u8, gap: usize) -> bool {
     // The searches load both bytes right into vectors. Without `volatile` LLVM would take them there from the registers
-    // which this comparison needs, which is later, for each needle and not only for one which comes here.
+    // which this comparison needs, which is later, for each needle and not only for one which comes here. No thread writes
+    // a text while another one searches it, so this waits for nobody, and the entries stay `nosync`.
     unsafe { needle.read_volatile() == needle.add(gap).read_volatile() }
 }
 

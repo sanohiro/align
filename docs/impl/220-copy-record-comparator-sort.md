@@ -1,5 +1,7 @@
 # Comparator sorting for independent Copy records
 
+`ALIGN_SORT_ADAPTIVE` and the merges which it chose are gone since [plan 478](478-elements-sorted-by-keys.md).
+
 Status: implemented; owner verification and preflight review close this capability.
 
 [Plan221](221-copy-record-sort-keys.md) subsequently admits the same independent

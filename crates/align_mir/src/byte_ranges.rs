@@ -6,6 +6,7 @@ use crate::{
 };
 use align_ast::BinOp;
 use align_sema::{IntTy, Scalar, Ty};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One byte-read guard this invocation proved and removed. The record is passed directly to the
@@ -49,7 +50,22 @@ fn same(a: &Operand, b: &Operand) -> bool {
 struct Facts<'a> {
     f: &'a Function,
     defs: BTreeMap<ValueId, (BlockId, usize, &'a Rvalue)>,
-    stores: BTreeMap<Slot, Vec<(BlockId, usize, &'a Operand)>>,
+    stores: BTreeMap<Slot, Vec<SlotStore<'a>>>,
+    preds: Vec<Vec<BlockId>>,
+    /// The stores which were found for loads in other blocks.
+    found: RefCell<BTreeMap<(Slot, BlockId), Option<SlotStore<'a>>>>,
+}
+
+/// Where a slot gets a value, and which one.
+type SlotStore<'a> = (BlockId, usize, &'a Operand);
+
+/// The loop of a header which admits a round only through one of its two arms, and the block which reads in it.
+#[derive(Clone, Copy)]
+struct Admission {
+    header: BlockId,
+    take_true: bool,
+    admitted: BlockId,
+    read: BlockId,
 }
 
 impl<'a> Facts<'a> {
@@ -61,13 +77,15 @@ impl<'a> Facts<'a> {
             f,
             defs: BTreeMap::new(),
             stores: BTreeMap::new(),
+            preds: vec![Vec::new(); f.blocks.len()],
+            found: RefCell::default(),
         };
         for (index, block) in f.blocks.iter().enumerate() {
             if block.id as usize != index {
                 return None;
             }
             for successor in successors(&block.term) {
-                f.blocks.get(successor as usize)?;
+                facts.preds.get_mut(successor as usize)?.push(block.id);
             }
             for (position, stmt) in block.stmts.iter().enumerate() {
                 match stmt {
@@ -126,17 +144,10 @@ impl<'a> Facts<'a> {
                     op = next
                 }
                 Rvalue::Load(slot) if !self.f.params.contains(slot) => {
-                    let Some(stores) = self.stores.get(slot) else {
+                    let Some((owner, at, value)) = self.only_store_before(*slot, *block, *position) else {
                         return Some(op);
                     };
-                    let [(owner, at, value)] = stores.as_slice() else {
-                        return Some(op);
-                    };
-                    if (if owner == block {
-                        at < position
-                    } else {
-                        self.dominates(*owner, *block)
-                    }) && self.definition_precedes(value, *owner, *at)
+                    if self.definition_precedes(value, owner, at)
                         && self.ty(op) == self.ty(value)
                     {
                         op = value;
@@ -147,6 +158,31 @@ impl<'a> Facts<'a> {
                 _ => return Some(op),
             }
         }
+    }
+
+    /// The store which made the value that a load at this place finds, if it is the same one on each way there.
+    fn only_store_before(&self, slot: Slot, block: BlockId, position: usize) -> Option<SlotStore<'a>> {
+        let stores = self.stores.get(&slot)?;
+        // The stores of a block are in its order.
+        if let Some(store) = stores.iter().rfind(|(owner, at, _)| *owner == block && *at < position) {
+            return Some(*store);
+        }
+        if let Some(found) = self.found.borrow().get(&(slot, block)) {
+            return *found;
+        }
+        let is_last = |store: &&SlotStore<'a>| !stores.iter().any(|other| other.0 == store.0 && other.1 > store.1);
+        let found = stores
+            .iter()
+            .filter(is_last)
+            .find(|store| {
+                store.0 != block && self.dominates(store.0, block) && {
+                    let behind = self.reaching(block, store.0);
+                    !stores.iter().any(|other| behind.contains(&other.0))
+                }
+            })
+            .copied();
+        self.found.borrow_mut().insert((slot, block), found);
+        found
     }
 
     fn rv(&self, op: &'a Operand) -> Option<&'a Rvalue> {
@@ -223,6 +259,18 @@ impl<'a> Facts<'a> {
         false
     }
 
+    /// The blocks from which a way leads to the target, and not through the other one.
+    fn reaching(&self, target: BlockId, avoid: BlockId) -> BTreeSet<BlockId> {
+        let mut seen = BTreeSet::new();
+        let mut pending = vec![target];
+        while let Some(block) = pending.pop() {
+            if block != avoid && seen.insert(block) {
+                pending.extend(&self.preds[block as usize]);
+            }
+        }
+        seen
+    }
+
     fn dominates(&self, before: BlockId, after: BlockId) -> bool {
         self.reachable(self.f.entry, after, None)
             && !self.reachable(self.f.entry, after, Some(before))
@@ -287,18 +335,12 @@ impl<'a> Facts<'a> {
                 }
                 match rv {
                     Rvalue::Load(slot) => {
-                        if !self.f.params.contains(slot)
-                            && let Some(stores) = self.stores.get(slot)
-                            && let [(bound, at, value)] = stores.as_slice()
-                        {
-                            if if *bound == *block {
-                                *at >= *index
-                            } else {
-                                !self.dominates(*bound, *block)
-                            } {
-                                return false;
+                        if !self.f.params.contains(slot) {
+                            match self.only_store_before(*slot, *block, *index) {
+                                Some((bound, at, value)) => pending.push((value, bound, at)),
+                                None if self.stores.get(slot).is_some_and(|stores| stores.len() == 1) => return false,
+                                None => {}
                             }
-                            pending.push((value, *bound, *at));
                         }
                         if self.f.params.contains(slot) {
                             let Some(stores) = self.stores.get(slot) else {
@@ -338,70 +380,56 @@ impl<'a> Facts<'a> {
         matches!(op, Operand::Value(id) if self.defs.get(id).is_some_and(|(owner, _, _)| *owner == block))
     }
 
-    fn recurrence(
-        &self,
-        slot: Slot,
-        header: BlockId,
-        take_true: bool,
-        admitted: BlockId,
-        read: BlockId,
-        (initial_value, increment): (i128, i128),
-    ) -> bool {
-        let Some(stores) = self.stores.get(&slot) else {
-            return false;
-        };
-        if stores.len() != 2 {
-            return false;
-        }
-        let Some(initial) = stores.iter().find(|(_, _, op)| literal(op, initial_value)) else {
-            return false;
-        };
-        if !self.dominates(initial.0, header) {
-            return false;
-        }
-        if self.defs.values().any(|(owner, position, rv)| {
-            matches!(rv, Rvalue::Load(source) if *source == slot)
-                && if *owner == initial.0 {
-                    *position <= initial.1
-                } else {
-                    !self.dominates(initial.0, *owner)
-                }
-        }) {
-            return false;
-        }
-        let Some(step) = stores.iter().find(|entry| !literal(entry.2, initial_value)) else {
-            return false;
-        };
-        let Some((value, one)) = self.bin(step.2, BinOp::Add) else {
-            return false;
-        };
-        if !literal(one, increment)
-            || self.load(value, integer()) != Some(slot)
-            || self.ty(step.2) != Some(integer())
-            || !self.expression_precedes(step.2, step.0, step.1)
-            || !self.defined_in(value, step.0)
-            || !self.arm_dominates(header, take_true, step.0)
-        {
-            return false;
+    /// The block with the step of a slot which has the value of `initial` in front of the loop and is stepped by
+    /// `increment` at the end of each round. A function may have more loops with the same slot, and copies of this one, as
+    /// long as none of their stores gets into it.
+    fn recurrence(&self, slot: Slot, admission: Admission, initial: SlotStore<'a>, increment: i128) -> Option<BlockId> {
+        let Admission { header, take_true, admitted, read } = admission;
+        if initial.0 == header || !self.dominates(initial.0, header) {
+            return None;
         }
         // The step must close this iteration. It cannot run twice or feed a
         // read without rechecking the loop admission on the next iteration.
-        if !matches!(self.f.blocks[step.0 as usize].term, Term::Goto(target) if target == header) {
-            return false;
+        let stores = self.stores.get(&slot)?;
+        let step = stores.iter().find(|(owner, _, value)| {
+            matches!(self.f.blocks[*owner as usize].term, Term::Goto(target) if target == header)
+                && self.bin(value, BinOp::Add).is_some_and(|(value, one)| {
+                    literal(one, increment) && self.load(value, integer()) == Some(slot) && self.defined_in(value, *owner)
+                })
+        })?;
+        if self.ty(step.2) != Some(integer())
+            || !self.expression_precedes(step.2, step.0, step.1)
+            || !self.arm_dominates(header, take_true, step.0)
+        {
+            return None;
+        }
+        // What another store leaves is replaced before the loop begins, and is not read in it.
+        let (to_header, to_read) = (self.reaching(header, initial.0), self.reaching(read, header));
+        if stores.iter().any(|&(owner, at, _)| {
+            (owner, at) != (initial.0, initial.1)
+                && (owner, at) != (step.0, step.1)
+                && (to_header.contains(&owner) || to_read.contains(&owner) || owner == initial.0 && at > initial.1)
+        }) {
+            return None;
         }
         if self.f.blocks.iter().any(|block| {
             block.id != step.0
                 && self.dominates(header, block.id)
                 && successors(&block.term).contains(&header)
         }) {
-            return false;
+            return None;
         }
         if step.0 != read && self.reachable(step.0, read, Some(header)) {
-            return false;
+            return None;
         }
         // No initialization or step may intervene between admission and a read.
         // For a read in the step block, the caller checks its statement position.
-        !self.reachable(admitted, initial.0, Some(header))
+        (!self.reachable(admitted, initial.0, Some(header))).then_some(step.0)
+    }
+
+    /// Whether the index never starts anew without the offset, which would go on from where it was.
+    fn start_together(&self, index: BlockId, offset: BlockId, header: BlockId) -> bool {
+        index == offset || !self.reachable(header, index, Some(offset)) || !self.reachable(index, header, Some(offset))
     }
 
     fn fresh(&self, op: &'a Operand) -> bool {
@@ -461,12 +489,12 @@ impl<'a> Facts<'a> {
                         | Rvalue::Bin(..)
                         | Rvalue::FloatBin { .. }
                         | Rvalue::FloatFma { .. }
+                        | Rvalue::MathOp { .. }
                         | Rvalue::Cast { .. }
                         | Rvalue::SliceLen(_)
                         | Rvalue::SlicePtr(_)
                         | Rvalue::SliceIndex(..)
                         | Rvalue::BytesRead { .. } => true,
-                        Rvalue::MathOp { fn_, .. } if fn_.is_float_inspection() => true,
                         Rvalue::ArrayBuilderNew { region: None, .. } | Rvalue::HeapAllocBuf { .. } => true,
                         Rvalue::MakeDynArray { ptr, .. } => self.fresh(ptr),
                         Rvalue::ArrayBuilderPush {
@@ -617,13 +645,7 @@ impl<'a> Facts<'a> {
                 };
             let Some(slot) = self.load(index, integer()) else { continue };
             let Some(stores) = self.stores.get(&slot) else { continue };
-            let Some(initial) = stores.iter().find_map(|(_, _, value)| {
-                match value {
-                    Operand::Const(Const::Int(n, ty))
-                        if *ty == integer() && *n >= 0 && *n <= i128::from(i64::MAX) / width => Some(*n),
-                    _ => None,
-                }
-            }) else { continue };
+            let address_stores = self.stores.get(&address_slot)?;
             if (scaled && address_slot != slot)
                 || self.ty(test) != Some(Ty::Bool)
                 || !self.defined_in(index, header.id)
@@ -632,31 +654,32 @@ impl<'a> Facts<'a> {
                 || !self.arm_dominates(header.id, take_true, block)
                 || !self.dominates(header.id, block)
                 || !self.arm_dominates(header.id, take_true, *address_block)
-                || self.stores.get(&address_slot)?.iter().any(|(owner, _, value)| {
-                    !literal(value, if scaled { initial } else { initial * width })
-                        && *address_block != block
-                        && self.reachable(*owner, block, Some(*address_block))
-                })
-                || !self.recurrence(slot, header.id, take_true, admitted, *ok, (initial, 1))
+                || *address_block != block
+                    && address_stores.iter().any(|(owner, ..)| self.reachable(*owner, block, Some(*address_block)))
             {
                 continue;
             }
-            if !scaled {
-                if !self.recurrence(address_slot, header.id, take_true, admitted, *ok, (initial * width, width)) {
-                    continue;
+            let admission = Admission { header: header.id, take_true, admitted, read: *ok };
+            let is_proved = |initial: &SlotStore<'a>| {
+                let Operand::Const(Const::Int(first, ty)) = initial.2 else { return false };
+                if *ty != integer() || *first < 0 || *first > i128::from(i64::MAX) / width {
+                    return false;
                 }
-                // Both recurrences advance on the same unique latch, so their relation holds
+                let Some(step) = self.recurrence(slot, admission, *initial, 1) else { return false };
+                // Both recurrences advance on the same unique latch and start together, so their relation holds
                 // at every admission. A separate update path is deliberately not inferred.
-                let latch = |which: Slot, value: i128| self.stores.get(&which)
-                    .and_then(|entries| entries.iter().find(|(_, _, op)| !literal(op, value)))
-                    .map(|(owner, _, _)| *owner);
-                if latch(slot, initial) != latch(address_slot, initial * width) {
-                    continue;
-                }
+                scaled
+                    || address_stores.iter().any(|offset| {
+                        literal(offset.2, first * width)
+                            && self.recurrence(address_slot, admission, *offset, width) == Some(step)
+                            && self.start_together(initial.0, offset.0, header.id)
+                    })
+            };
+            if !stores.iter().any(is_proved) {
+                continue;
             }
             // A mutable-slot load used by the guard/read must precede the step.
-            let stores = self.stores.get(&address_slot)?;
-            if stores
+            if address_stores
                 .iter()
                 .any(|(owner, position, _)| *owner == *ok && *position <= read_position)
             {

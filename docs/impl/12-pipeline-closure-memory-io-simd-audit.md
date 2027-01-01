@@ -425,7 +425,7 @@ Replacing the SoA alignment checked-add with ordinary add fails the exact intrin
 | `to_soa` | One contiguous aligned arena buffer, one fused transpose | Good representation; wide schemas may benefit from already-planned blocking |
 | `partition` | Two upper-bound output buffers, one pass | Predictable but write-stream/RSS heavy; measure compaction before changing |
 | `sort`, `sort_by_key` | Materialize, write the keys once, then one call of the runtime ([plan 474](474-integers-sorted-by-the-runtime.md), [476](476-texts-sorted-by-the-runtime.md), [478](478-elements-sorted-by-keys.md)) | Input in no order as Rust or faster; input nearly in order as in the tables there |
-| `sort_by` | Materialize, stable bottom-up merge sort with 32-element insertion runs | The calls of the comparator are promised, so nothing is left out for input in order |
+| `sort_by` | Materialize, then the runtime for `a > b`, and pivots without branches for other comparators whose calls nobody can tell ([plan 482](482-sort-by-without-merges.md)) | A comparator with effects keeps the stable merge sort with insertion runs of 32, whose calls are promised |
 | `scan` | Loop-carried dependency | Correctly scalar in the general case; lack of vectorization is not a missed LLVM flag |
 
 Plan223 composes `scan` with existing Copy record inputs and independent Copy record
@@ -471,8 +471,8 @@ win.
 
 **SHIPPED 2026-07-16, REPLACED 2026-12-31.** All three refinements were in the merge sort which each program had, with
 the check of the boundary only from the second pass on. The runtime sorts now: [whole numbers](474-integers-sorted-by-the-runtime.md),
-[texts](476-texts-sorted-by-the-runtime.md), [floats and by keys](478-elements-sorted-by-keys.md). Only `sort_by(cmp)` keeps the
-merge sort, whose calls of the comparator are fixed and which never had these refinements.
+[texts](476-texts-sorted-by-the-runtime.md), [floats and by keys](478-elements-sorted-by-keys.md). Only `sort_by(cmp)` with a
+comparator whose calls can be observed keeps the merge sort, which never had these refinements ([plan 482](482-sort-by-without-merges.md)).
 
 ### 4.2 SHIPPED / GOOD — vectorization parity with C
 

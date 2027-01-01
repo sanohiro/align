@@ -2883,7 +2883,8 @@ FnValue/Closure records before naming; generated candidates with one/two candida
 extern or explicit-export global-registry identities; and unavailable fixed-native/encoded-program/
 `main` generated-collision assertions.
 
-The exact `RuntimeKey` set is:
+The `RuntimeKey` set of this plan, without keys which are gone since (the [declaration golden](../../crates/align_codegen_llvm/tests/golden/runtime_abi_declarations.txt)
+has the present one):
 
 ```text
 alloc alloc_size_fail arena_alloc arena_begin arena_end
@@ -2895,7 +2896,7 @@ buffer_append buffer_bytes buffer_free buffer_len buffer_new buffer_put
 builder_finish builder_finish_stack builder_free builder_free_stack builder_init_stack
 builder_into_string builder_into_string_stack builder_new builder_pop_comma builder_write
 builder_write_bool builder_write_char builder_write_f32 builder_write_f64 builder_write_int
-builder_write_json_str builder_write_str_int_str bytes_as_str child_free child_kill child_wait
+builder_write_json_str bytes_as_str child_free child_kill child_wait
 chunks cli_command cli_command_free cli_flag_bool cli_flag_i64 cli_flag_str cli_get_bool
 cli_get_i64 cli_get_str cli_parse cli_parsed_free cli_usage command_cwd command_env
 command_env_clear command_free command_new command_run command_timeout

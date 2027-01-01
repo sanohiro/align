@@ -1391,20 +1391,22 @@ fn g2_trap_parity_keeps_the_effect_prefix_and_the_exact_text() {
 #[test]
 fn g2_zero_length_and_length_one_views_behave_identically() {
     let program = format!(
-        "{SUM}fn main() -> i32 {{\n  \
+        "{SUM}{SUM_UP_TO}fn main() -> i32 {{\n  \
            mut b: array_builder<i64> := array_builder()\n  \
            empty := b.build()\n  \
            print(sum(empty))\n  \
+           print(sum_up_to(empty, 0))\n  \
            one := [7]\n  \
            print(sum(one))\n  \
+           print(sum_up_to(one, 1))\n  \
            return 0\n\
          }}\n"
     );
     let out = build_and_run("loop-facts-edge-lengths", &program);
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "0\n7\n",
-        "zero-trip and one-trip admitted loops keep their values:\n{}",
+        "0\n0\n7\n7\n",
+        "zero-trip and one-trip loops keep their values, without checks and with a fast copy:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
 }
@@ -1450,9 +1452,9 @@ fn g2_refused_loops_keep_their_exact_behaviour() {
 #[test]
 fn g2_admitted_loops_compute_the_same_values() {
     let program = format!(
-        "{SUM}{SCAN_REPORT}{STRIDE_SUM}{MATVEC}{WINDOW_FIRST}fn main() -> i32 {{\n  \
+        "{SUM_UP_TO}{SCAN_REPORT}{STRIDE_SUM}{MATVEC}{WINDOW_FIRST}fn main() -> i32 {{\n  \
            data := [1, 2, 3, 4]\n  \
-           print(sum(data))\n  \
+           print(sum_up_to(data, 4))\n  \
            print(scan_report(data, 0))\n  \
            head : slice<i64> := data[0..1]\n  \
            print(stride_sum(head))\n  \
@@ -1464,7 +1466,7 @@ fn g2_admitted_loops_compute_the_same_values() {
     let out = build_and_run("loop-facts-values", &program);
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        // sum = 10; scan_report prints 0..3 then 10; stride_sum over a length-1 view reads index 0
+        // sum_up_to = 10; scan_report prints 0..3 then 10; stride_sum over a length-1 view reads index 0
         // only (a length-2 view would step to `xs[2]` and take the slow copy); matvec row 1 of a
         // 2-wide matrix = 3*1 + 4*2 = 11; window_first sums four empty windows.
         "10\n0\n1\n2\n3\n10\n1\n11\n0\n",
@@ -1984,9 +1986,9 @@ fn first_pair(borrow xs: slice<i64>) -> i64 {
 /// assumption, and a raw pointer never acquires a view extent from source spelling.
 #[test]
 fn g3_extent_is_absent_without_an_early_exit_or_owned_view() {
-    let sum = emit_llvm_with_exports(SUM, &["sum"]);
+    let sum = emit_llvm_with_exports(SUM_UP_TO, &["sum_up_to"]);
     assert!(
-        !function_ir(&sum, "sum").contains("\"dereferenceable\""),
+        !function_ir(&sum, "sum_up_to").contains("\"dereferenceable\""),
         "a loop with only its trip exit is unchanged by G3:\n{sum}"
     );
 

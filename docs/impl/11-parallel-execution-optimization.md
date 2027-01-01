@@ -147,18 +147,16 @@ void element_thunk(ptr input_element, ptr output_element)
 The runtime owned the counted loop and called that pointer for every element, hiding the loop and
 map body from one another.
 
-That boundary is now, with the result of a sum or a filter since [plan 486](486-par-map-by-its-time.md):
+That boundary is now, with the result of a sum or a filter since [plan 486](486-par-map-by-its-time.md), and with the
+input among the captures since [plan 487](487-kernels-are-functions.md):
 
 ```text
-i64 range_kernel(ptr capture_ctx, ptr input, ptr output, i64 start, i64 end)
+i64 range_kernel(ptr capture_ctx, ptr output, i64 start, i64 end)
 ```
 
-Codegen emits the typed `start..<end` loop in the private kernel (typed GEP → load → direct call →
-store), with `readonly captures(none)` on input and `noalias writeonly captures(none)` on the fresh
-output. The runtime schedules the same disjoint ranges and invokes the pointer once per range. A raw
-IR gate proves the element call is direct and an optimized-IR gate proves a cheap `i64` body inlines
-and vectorizes. Ordered output, the pool, caller-draining progress, barrier, and panic propagation
-are unchanged.
+The kernel is a function of MIR with the loop of the pipeline from `start` to `end`. The runtime invokes the pointer once
+per range, and the ranges are disjoint. A raw IR gate proves the element call is direct and an optimized-IR gate proves a
+cheap `i64` body inlines and vectorizes. The output is in the order of the input.
 
 The output is freshly allocated and the runtime return is already marked `noalias`, but that fact
 does not compensate for hiding the counted loop behind the runtime ABI.
@@ -172,9 +170,9 @@ every worker locks it again to pop a job.
 `align_rt_par_map` now:
 
 1. allocates the complete output;
-2. for counts above the single-range floor on a host with multiple available workers, initializes
-   the pool; a one-worker host remains caller-only;
-3. runs elements on the caller until it knows the time they take;
+2. runs elements on the caller until it knows the time they take;
+3. runs the others there too if they take less than 50 µs, or if the host has one worker, and initializes the pool
+   otherwise;
 4. shares the others through one cursor if they are worth it: helpers and the caller claim ranges
    which become shorter towards the end;
 5. waits until every claimed element has been run ([plan 486](486-par-map-by-its-time.md)).

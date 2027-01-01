@@ -15750,7 +15750,7 @@ fn lower_array_reduce(
         let body = b.new_block();
         let cont = b.new_block();
         if plain {
-            // `chunk_sum` knows the plain loop by its shape.
+            // The blocks of a plain loop are in the order in which they run.
             exit = b.new_block();
         }
         // For a loop over one block: its first element, the last one of the input at which a block begins,

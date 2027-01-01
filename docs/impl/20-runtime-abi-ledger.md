@@ -145,7 +145,7 @@ test/benchmark-only definitions: the allocation/free counters plus
 
 The compiler-visible native registry is always exactly the base records.
 There is no target option, environment variable, Cargo feature, linked-runtime
-inspection, or other ambient input that changes it. The nine optional probe
+inspection, or other ambient input that changes it. The seven optional probe
 records extend only the verification-time maximum runtime-export table.
 They never gain a `RuntimeKey`, callable/declaration policy, collision
 reservation, or compatible-extern reuse. Their spellings remain ordinary
@@ -1866,7 +1866,7 @@ claimant keeps its current physical name/uniquification but loses accidental
 native attributes, while the actual possibly-suffixed native declaration gains
 the row attributes.
 
-The nine probe rows have
+The seven probe rows have
 `verification_presence = AllocCount | ParMapProbe`: their exact signatures are
 checked against the corresponding runtime fixture, but their names do not
 participate in compiler collision validation and no compatible-extern reuse
@@ -1883,7 +1883,7 @@ Tests compare:
   parameter types against the declaration golden, failing on either direction's
   difference through `scripts/test-runtime-abi-exports.sh`;
 - the `alloc-count` and the `par-map-probe` native symbols against
-  `align_runtime` built with each feature separately, including the nine exact
+  `align_runtime` built with each feature separately, including the seven exact
   probe signatures above;
 - the maximum native symbols against `align_runtime` built with
   `alloc-count,par-map-probe,task-group-probe`, while proving
@@ -1904,7 +1904,7 @@ Tests compare:
 - one class-token mutation proving the declaration golden is class-sensitive,
   plus symbol and key coverage through the checked-in golden and uniqueness
   owners;
-- ordinary extern and program-definition positives for all nine probe
+- ordinary extern and program-definition positives for all seven probe
   spellings while the normal runtime export set excludes them; and
 - trivial whole-program and per-unit-shaped emitted IR with identical
   alphabetical runtime declarations, whose exact rows are owned by the
@@ -2168,7 +2168,7 @@ migrate together; no compatibility exports are retained.
 | --- | --- | --- |
 | BufferFilled | `ptr @align_rt_buffer_filled(i64 length, i8 value, i64 alignment, i32 pages)` | Validate alignment then page policy (plans 131/161), then length against target layout limits before allocation; OOM aborts. Return one owned handle with exactly initialized length. Zero has no payload; nonzero has one payload acquisition. |
 | BufferNew | `ptr @align_rt_buffer_new(i64 capacity, i64 alignment, i32 pages)` | Plan 131: power-of-two alignment 1..536870912, checked before size or allocation. Best-effort capacity reserve still degrades to zero; the aligned empty sentinel owns no payload. Nonempty storage and all growth retain the requested alignment; Drop uses its exact Layout or original mapping extent (plan 161). |
-| BufferAppendFilled | `i64 @align_rt_buffer_append_filled(ptr buffer, i64 length, i8 value)` | Row B's append member. Returns the new length. A null handle is a no-op. Validate length against target isize, then the published length plus it, before touching the payload; an invalid or overflowing request aborts with the window unchanged, and OOM aborts. Truncate to the logical length, then one reserve plus one resize — never a growth sequence. Zero length publishes nothing. |
+| BufferAppendFilled | `i64 @align_rt_buffer_append_filled(ptr buffer, i64 length, i8 value)` | Row B's append member. Returns the new length. A null handle is a no-op. Validate length against target isize, then the published length plus it, before touching the payload; an invalid or overflowing request aborts with the window unchanged, and OOM aborts. One reserve, then the bytes — never a growth sequence. Zero length publishes nothing. |
 | ArrayBuilderCapacity | `noalias ptr @align_rt_array_builder_new(i64 stride, i64 capacity) {nofree nounwind}` | Fresh heap header; validated count × stride before any acquisition; initialized length zero; nonzero requested storage reserved. |
 | ArrayBuilderRegionCapacity | `noalias ptr @align_rt_array_builder_new_in(ptr arena, i64 stride, i64 align, i64 capacity) {nounwind}` | Existing arena/stride/alignment validation precedes count/layout validation and allocation. Header and initial chunk belong to the arena; length zero. |
 | ArrayBuilderStackCapacity | `ptr @align_rt_array_builder_init_stack(ptr out, i64 stride, i64 capacity)` | Existing writable 64-byte/16-aligned header precondition; same count/layout validation; heap payload with stack header. |
@@ -2191,12 +2191,12 @@ transfers and the region output still compacts. `explicit_constructor_capacity_p
 owns header-mode, no-growth, initialization and heap transfer parity.
 Float inspection adds no native export.
 
-[Plans 469](469-puts-in-the-program.md) and [470](470-pushes-in-the-program.md): a put or push of the program consumes
-the first three fields of a `Buffer` or `ArrayBuilder`: the address from which places are counted `= 0`, how many are
-taken `= 8`, how many there are `= 16`. While there is room it stores the element at `address + taken * stride` and
+[Plans 469](469-puts-in-the-program.md), [470](470-pushes-in-the-program.md) and [483](483-short-texts-in-the-program.md): a put, push or
+short write of the program reads three fields of a `Buffer`, `ArrayBuilder` or `Builder`: the address from which places are
+counted `= 0`, how many there are `= 8`, how many are taken `= 24`. While there is room it stores the element at `address + taken * stride` and
 writes the new number. Otherwise `align_rt_buffer_put(b, width)` or `align_rt_array_builder_push(b)` grows, counts, and
 returns the place, which the program fills at once. `align_rt_array_builder_push_bytes` and `_push_str` are gone with
-that. `BUFFER_LAYOUT` and `ARRAY_BUILDER_LAYOUT`, which also has the 64 bytes of a header, exist in
+that. `BUFFER_LAYOUT`, `BUILDER_LAYOUT` and `ARRAY_BUILDER_LAYOUT`, which also has the 64 bytes of a header, exist in
 `align_codegen_llvm` and `align_runtime`; the driver owners compare them. `bool` is stored as the canonical `i8` byte.
 
 

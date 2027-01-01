@@ -485,8 +485,8 @@ Its position in the pipeline is an invariant, not an accident, because two
 other passes read statement counts:
 
 ```text
-1  annotate_par_map_work        lower_program_unchecked_with_plans; derives the
-                                par_map work weight from block.stmts.len()
+1  par_work::annotate           lower_program_unchecked_with_plans; derives the
+                                par_map work weight from the callables
 2  byte_ranges::simplify        lower_program_checked_with_catalog
 3  loop_facts                   same loop, immediately after 2
 4  byte_prepare::prepare        codegen lower_prepared_module; splices leaf
@@ -498,7 +498,7 @@ other passes read statement counts:
 This adds one invariant to §2.3's list:
 
 ```text
-I8  loop_facts runs after annotate_par_map_work and before codegen in every
+I8  loop_facts runs after par_work::annotate and before codegen in every
     lowering entry point; a par_map work weight is derived from the unversioned
     body, so it is byte-identical with and without versioning
 ```
@@ -814,7 +814,7 @@ named where it already discriminates the defect; a new owner is named `planned`.
 | Composition | `byte_ranges::simplify`, first site | runs before `loop_facts` in `lower_program_checked_with_catalog` and performs exactly the shipped rewrites. On successful commit it returns one invocation-scoped `EliminatedReadGuard` for each removed byte-read edge; rollback returns none. The record names the read value and exact view/start/end/length/width already authenticated by Plan 64. It is neither MIR nor serialized metadata, and the caller passes it directly to `loop_facts` before any other mutation | `runway_a2_binary_codec::byte_range_recurrence_preserves_tails_and_eliminates_only_proved_guards`, `paired_byte_ranges_keep_unproved_guards`, `composed_byte_effects_and_reaching_definitions_fail_closed`, planned handoff/rollback owner |
 | | `byte_prepare::prepare`, the second site | runs in codegen **after** `loop_facts`, on versioned bodies: it splices leaf bodies into callers and re-runs ordinary `byte_ranges::simplify` plus `snapshot_descriptors`. Its returned proof records are deliberately ignored because no later MIR transform consumes them. A removed site-1 guard stays removed in both copies; an unproved slow edge and trap block remain; a spliced fast copy stays `structurally_valid` | `runway_a2_binary_codec::composed_reader_per_unit_and_thin_cache_bind_private_body_edits`, planned admitted/refused/outside-loop overlap owner |
 | | `byte_prepare`'s statement budget | its 2048/32 admission counts the post-`loop_facts` body; a leaf that straddles the budget is inlined without versioning and not inlined with it, deterministically (§3.2.2) | planned straddle owner; `composed_leaf_exposure_covers_generics_returns_and_has_bounded_growth` |
-| | `annotate_par_map_work` (I8) | runs in `lower_program_unchecked_with_plans`, before `loop_facts`, so the work weight — and with it the `ParMapReduce` partition and float reduction order — is byte-identical with and without versioning; a kernel is versioned only under the same admission as any loop | planned owner asserting equal annotated weights; `par_map`, `vectorize_shapes::k6_float_sum_does_not_vectorize_without_fast_math` |
+| | `par_work::annotate` (I8) | runs in `lower_program_unchecked_with_plans`, before `loop_facts`, so the work weight — and with it the `ParMapReduce` partition and float reduction order — is byte-identical with and without versioning; a kernel is versioned only under the same admission as any loop | planned owner asserting equal annotated weights; `par_map`, `vectorize_shapes::k6_float_sum_does_not_vectorize_without_fast_math` |
 | IR identity | `Stmt::BorrowedElementReservation` in the body | not admitted: the token is function-unique and `unique_reservation` requires exactly one occurrence; the `total`/`inspect` witness (a `borrow` record element passed to a call) compiles, runs and keeps its guard | planned owner `total` (builds and runs); `cache_codegen::borrowed_element_graph_edit_invalidates_exact_dependents_and_reverts` |
 | | guard published as a `BorrowedElementGuard` | uses the exact fused predicate (§3.1) checked independently at codegen | `g2_borrowed_element_guards_use_one_unsigned_compare_each` |
 | | other function-unique tokens or descriptors | the cloning step re-mints nothing in PR 2, so admission refuses any body containing a per-function unique marker; the refusal predicate is an exhaustive match over `Stmt` like the kill set, so a future marker variant is a build error | planned tripwire |
