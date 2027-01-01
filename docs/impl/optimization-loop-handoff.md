@@ -29,7 +29,7 @@ at generated code or at the cache most have run since, the other 208 of 343 have
 | --- | --- |
 | Baseline | Small programs beside C and Rust, and real programs: [2026-12-31](468-survey-of-generated-code.md#baseline). The older one of [real programs](456-survey-of-real-programs.md#baseline) |
 | List of candidates | [The second](468-survey-of-generated-code.md#candidates-in-order), 21 of them, 18 done. [The first](456-survey-of-real-programs.md#candidates-in-order) is done |
-| Trials since the last measurement | Seven, 491 to 497. [Measured with LLVM 23](468-survey-of-generated-code.md#after-plans-486-to-490) |
+| Trials since the last measurement | Two, 496 and 497. [Measured after 495](468-survey-of-generated-code.md#after-plans-491-to-495) |
 | Next | The list "after plan 490", the last one of [the candidates](468-survey-of-generated-code.md#candidates-in-order), from its top |
 
 The [order of what counts](#what-counts) changed on 2026-12-31, after plan 467: the speed of the generated

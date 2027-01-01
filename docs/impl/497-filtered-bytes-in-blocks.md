@@ -14,7 +14,7 @@ This is so if
 1. plan 484 writes the loop without branches, for `to_array`, `sort`, `sort_by_key`, `sort_by` and `par_map` in one thread, but not for `scan`,
 2. the elements of the new array are `u8` or `i8`,
 3. those of the source are numbers or characters of at most four bytes, in an array or a slice, and not fields, columns, chunks or pairs,
-4. all callables compute numbers and nothing else, as [plan 473](473-early-exit-from-any-and-all.md) says it: no division, table, text or loop, and
+4. all callables compute numbers and nothing else, as [plan 473](473-any-and-all-stop-early.md) says it: no division, table, text or loop, and
 5. the length is not a constant below 64.
 
 Eight bytes are written at a time, also where fewer are kept. They end at the latest where the last of the eight would go if all were kept. So nothing is written
