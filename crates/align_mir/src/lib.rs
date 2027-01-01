@@ -9871,7 +9871,7 @@ fn lower_expr_recursive(b: &mut Builder, e: &hir::Expr) -> Operand {
                 Operand::Value(v)
             }
             // `r.next()` — the receiver is a bound mut local (sema-checked); its slot id *is* the rng
-            // state, mutated in place by the runtime through a pointer.
+            // state, which the program itself changes in place.
             hir::ExprKind::RandNext { rng } => {
                 let slot = rng_slot(rng);
                 let v = b.fresh_value(e.ty);

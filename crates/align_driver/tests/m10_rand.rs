@@ -46,7 +46,7 @@ fn next_and_range_take_turns() {
         return;
     }
     let source = "import std.rand\nfn main() {\n  mut r := rand.seed_with(42)\n  mut i := 0\n  loop {\n    if i == 100 { break }\n    print(r.next())\n    print(r.range(0, 4294967296))\n    i = i + 1\n  }\n}\n";
-    assert!(!emit_llvm(source).contains("align_rt_rng_next"));
+    assert!(emit_llvm(source).contains("%rng.next"), "the step is in the program");
     let mut seed = 42u64;
     let mut state = [0u64; 4].map(|_| {
         seed = seed.wrapping_add(0x9e3779b97f4a7c15);
