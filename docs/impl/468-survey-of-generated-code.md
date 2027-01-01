@@ -344,9 +344,9 @@ And after plan 490. Rows 1, 2, 5 and 6 come from [the measurement](#after-plans-
 | 2 | [15](#15-to_soa-and-chunks) | 1.6, 1.4 | **`to_soa` done, [plan 494](494-arena-storage-without-zeros.md):** as C. LLVM 23 has the transposition in vectors, and zeros before it were the rest. `chunks` makes no array of slices, and is left at 1.4 |
 | 3 | [Records copied as a whole](#20-records-copied-as-a-whole) | Up to 2 | **Done, [plan 495](495-records-copied-as-a-whole.md):** filtered records of 11 fields 3.3 to 2.2 cycles, as C. `push` is left |
 | 4 | [Filtered bytes and `i32` in vectors](#19-filtered-bytes-and-i32-in-vectors) | As C | `u8` 1.0 to 0.4 cycles, lists of characters 3 to about 0.5 |
-| 5 | Lookups in a table whose index is bounded | 1.8 | As C |
+| 5 | Lookups in a table whose index is bounded | 1.8 | Nothing to do: the difference is the check of an index which nothing bounds, and Rust takes the same. With `table[x & 15]` of a constant array there is no check |
 | 6 | Wide products of `i8`, and wide sums of 16 bits in short arrays. More totals for products of `i32`, which have as few as C | 1.5 to 1.6, `i32` 1.0 | As C, `i32` half |
-| 7 | [16](#16-append-of-short-texts-to-a-buffer), [14](#14-short-arrays-in-the-frame). [12](#12-noalias-and-capturesnone-on-borrow-mut) is done, [plan 493](493-noalias-on-parameters.md) | 1.3 to 1.7 | |
+| 7 | [16](#16-append-of-short-texts-to-a-buffer) is done, [plan 496](496-short-appends-to-buffers.md): 38 to 10 cycles. [14](#14-short-arrays-in-the-frame). [12](#12-noalias-and-capturesnone-on-borrow-mut) is done, [plan 493](493-noalias-on-parameters.md) | 1.3 to 1.7 | |
 | 8 | `par_map` with `map`, `where`, `count`, `min` or `max` behind it without the array, and over a `soa` | Not measured | No array |
 
 Plans 491 and 492 came from places which had been tuned on x86-64 alone, not from this list:

@@ -11790,7 +11790,13 @@ pub unsafe extern "C" fn align_rt_io_writer_write(w: *mut Writer, ptr: *const u8
             return write_all_fd(w.fd, bytes);
         }
     }
-    w.buf.extend_from_slice(bytes);
+    // The accumulator was made with `BUF_WRITER_CAP` bytes of room, and the bytes fit.
+    let at = w.buf.len();
+    w.buf.reserve(n);
+    unsafe {
+        copy_whole_text(ptr, w.buf.as_mut_ptr().add(at), n);
+        w.buf.set_len(at + n);
+    }
     0
 }
 
@@ -12800,6 +12806,27 @@ pub unsafe extern "C" fn align_rt_buffer_append(b: *mut Buffer, ptr: *const u8, 
     if b.is_null() {
         return 0;
     }
+    let storage = unsafe { (*b).storage_mut() };
+    let (at, n) = (storage.len(), len as u64);
+    if n.wrapping_sub(1) >= (storage.capacity() - at) as u64 || ptr.is_null() {
+        return unsafe { buffer_append_far(b, ptr, len) };
+    }
+    // Nothing moves, so the source stays readable, and both copies read before they write where it overlaps.
+    unsafe {
+        storage.set_len(at + n as usize);
+        let place = storage.as_mut_ptr().add(at);
+        if n <= 64 {
+            copy_text(ptr, place, n as usize);
+        } else {
+            core::ptr::copy(ptr, place, n as usize);
+        }
+    }
+    (at + n as usize) as i64
+}
+
+/// [`align_rt_buffer_append`] where the bytes find no room, or there are none.
+#[inline(never)]
+unsafe extern "C" fn buffer_append_far(b: *mut Buffer, ptr: *const u8, len: i64) -> i64 {
     let b = unsafe { &mut *b };
     if let Ok(n) = safe_len(len)
         && n > 0
