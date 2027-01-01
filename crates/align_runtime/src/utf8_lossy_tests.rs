@@ -78,7 +78,7 @@ fn failed_block_recovers_exact_scalar_and_replacement() {
 
     // A lead in a previous block may first be rejected in the next
     // block or by the incomplete-scalar check at exact EOF.
-    for seam in [64, 128, 192, 256] {
+    for seam in [32, 64, 96, 128, 160, 192, 224, 256] {
         for byte in 0x80..=0xff {
             let mut input = vec![b'a'; seam - 1];
             input.push(byte);

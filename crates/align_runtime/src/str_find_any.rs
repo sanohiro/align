@@ -113,7 +113,7 @@ fn find_in_large_scalar_set(haystack: &[u8], set: &[u8]) -> Option<usize> {
 }
 
 /// Check at most twelve bytes without reading past the scalar probe.
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), target_endian = "little"))]
 #[inline]
 fn prefix_contains_ascii(prefix: &[u8], byte: u8) -> bool {
     const _: () = assert!(DELIMITER_PREFIX <= 16);
@@ -141,11 +141,11 @@ fn probe_first_scalar<const N: usize>(text: &[u8], set: &[u8]) -> Option<i64> {
     let scalar = text.first_chunk::<N>()?;
     let prefix = &set[..set.len().min(DELIMITER_PREFIX)];
     let hit = if N == 1 {
-        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), target_endian = "little"))]
         {
             prefix_contains_ascii(prefix, scalar[0])
         }
-        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        #[cfg(not(all(any(target_arch = "aarch64", target_arch = "x86_64"), target_endian = "little")))]
         {
             prefix.contains(&scalar[0])
         }
@@ -244,6 +244,11 @@ pub unsafe extern "C" fn align_rt_str_find_any(
             // ASCII membership limits high nibbles to 0..=7.
             #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
             _ if haystack.len() >= 32 => unsafe { find_ascii_neon(haystack, set) },
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: SSSE3 is detected and the set is ASCII.
+            _ if haystack.len() >= 32 && is_x86_feature_detected!("ssse3") => unsafe {
+                crate::x86_bytes::find_ascii(haystack, set)
+            },
             _ => {
                 let mut members = [false; 256];
                 for &byte in set {

@@ -100,6 +100,8 @@ pub use unicode_nfc::align_rt_unicode_nfc;
 mod time_formats;
 pub use time_formats::*;
 mod str_find_any;
+#[cfg(target_arch = "x86_64")]
+mod x86_bytes;
 pub use str_find_any::align_rt_str_find_any;
 mod str_split;
 pub use str_split::align_rt_str_split;
@@ -4190,7 +4192,7 @@ unsafe fn json_push_bools(buf: &mut BuilderBuf, values: *const u8, count: usize)
 /// The elements of an `array<str>` or `array<string>`, each a pointer and a length. A string is
 /// written in place where the free bytes hold its comma, its quotes and its text with every
 /// escape of it; on the targets which write a string in two passes, where they hold the text
-/// as it is, it is no longer than [`JSON_IN_PLACE_MAX`] and [`json_clean_prefix`] finds no
+/// as it is, it is no longer than `JSON_IN_PLACE_MAX` and [`json_clean_prefix`] finds no
 /// byte to escape in all of it.
 ///
 /// # Safety
@@ -4222,7 +4224,9 @@ unsafe fn json_push_strings(buf: &mut BuilderBuf, values: *const u8, count: usiz
                     Ok(length) => Some(length),
                     Err(clean) => json_escape_in_room(text, clean, body, out.add(free - 1)),
                 };
-                #[cfg(not(target_arch = "aarch64"))]
+                #[cfg(target_arch = "x86_64")]
+                let length = x86_bytes::json_body(text, body, free - 3);
+                #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
                 let length = json_copied_in_place(text).then(|| {
                     copy_text(text.as_ptr(), body, text.len());
                     text.len()
@@ -4568,7 +4572,8 @@ pub unsafe extern "C" fn align_rt_builder_write_json_str(b: *mut Builder, ptr: *
 /// Write a JSON string with its quotes. On AArch64, where NEON is in every target, the text is
 /// copied as it is looked at, and a short one is escaped where it stays
 /// ([`json_body_in_place`]); only the rest of a longer text with a byte to escape is written
-/// apart. On the other targets a text without such a byte, as nearly every one is, is one
+/// apart. On x86-64 full blocks are escaped directly when there is room.
+/// Otherwise a text without such a byte, as nearly every one is, is one
 /// append, and another continues from its first block with one.
 #[inline]
 fn write_json_string(buf: &mut BuilderBuf, bytes: &[u8]) {
@@ -4612,6 +4617,25 @@ fn write_json_string_after(buf: &mut BuilderBuf, key: Option<JsonKey>, bytes: &[
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
+        #[cfg(target_arch = "x86_64")]
+        if bytes.len() >= 16 && !buf.failed_limit() && buf.cap - buf.len >= total {
+            // SAFETY: the unused capacity covers both quotes and any key. Until the
+            // entire body fits, leave the length unchanged so fallback can overwrite it.
+            unsafe {
+                let start = buf.ptr.add(buf.len);
+                let quote = start.add(before);
+                let room = buf.cap - buf.len - before - 2;
+                if let Some(len) = x86_bytes::json_body(bytes, quote.add(1), room) {
+                    if let Some(key) = key {
+                        key.write(start);
+                    }
+                    quote.write(b'"');
+                    quote.add(1 + len).write(b'"');
+                    buf.len += before + len + 2;
+                    return;
+                }
+            }
+        }
         let clean = json_clean_prefix(bytes);
         if clean == bytes.len() {
             if !buf.reserve_with_slack(total, 3) {
@@ -4644,11 +4668,11 @@ fn write_json_string_after(buf: &mut BuilderBuf, key: Option<JsonKey>, bytes: &[
 /// The longest text which the targets with a writer of two passes look at before they copy it
 /// in place: one with a byte to escape is looked at again by its writer, which is not worth a
 /// longer text.
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 const JSON_IN_PLACE_MAX: usize = 64;
 
 /// The text is copied in place as it is, where its room is free.
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 #[inline(always)]
 fn json_copied_in_place(text: &[u8]) -> bool {
     text.len() <= JSON_IN_PLACE_MAX && json_clean_prefix(text) == text.len()
@@ -4944,7 +4968,7 @@ fn json_lane_map(lanes: core::arch::aarch64::uint8x16_t) -> u64 {
 
 /// The letter of the short escape of a byte, which follows the backslash: the byte itself for a
 /// quote and a backslash, zero for a control byte which is written with its number.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 const fn json_escape_letter(byte: u8) -> u8 {
     match byte {
         b'"' | b'\\' => byte,
@@ -8136,6 +8160,14 @@ mod utf8_tbl {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn validate_utf8_avx2(input: &[u8]) -> bool {
+    // SAFETY: the caller checked AVX2.
+    unsafe { check_utf8_avx2(input, true, |_| false) }
+}
+
+/// Report the first failing block, including EOF for an incomplete final scalar.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn check_utf8_avx2<R>(input: &[u8], valid: R, fail: impl FnOnce(usize) -> R) -> R {
     use core::arch::x86_64::*;
     let b1h = _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(utf8_tbl::B1H.as_ptr() as *const __m128i) });
     let b1l = _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(utf8_tbl::B1L.as_ptr() as *const __m128i) });
@@ -8176,19 +8208,42 @@ unsafe fn validate_utf8_avx2(input: &[u8]) -> bool {
 
     let n = input.len();
     let ptr = input.as_ptr();
-    let mut err = _mm256_setzero_si256();
+    let mut err;
     let mut prev_input = _mm256_setzero_si256();
     let mut prev_incomplete = _mm256_setzero_si256();
     let mut i = 0usize;
-    while i + 32 <= n {
+    // Classify two vectors together. The second depends only on the raw first
+    // vector, so both lookups can run in parallel before one error test.
+    while i + 64 <= n {
+        // SAFETY: the loop guard covers both unaligned loads.
+        let (first, last) = unsafe {
+            (_mm256_loadu_si256(ptr.add(i).cast()), _mm256_loadu_si256(ptr.add(i + 32).cast()))
+        };
+        if _mm256_movemask_epi8(_mm256_or_si256(first, last)) == 0 {
+            err = prev_incomplete;
+            prev_incomplete = _mm256_setzero_si256();
+        } else {
+            err = _mm256_or_si256(block_err(first, prev_input), block_err(last, first));
+            prev_incomplete = _mm256_subs_epu8(last, inc_max);
+        }
+        if _mm256_testz_si256(err, err) == 0 {
+            return fail(i);
+        }
+        prev_input = last;
+        i += 64;
+    }
+    if i + 32 <= n {
         let cur = unsafe { _mm256_loadu_si256(ptr.add(i) as *const __m256i) };
         if _mm256_movemask_epi8(cur) == 0 {
             // All ASCII: only a lead spilling from the previous block can be an error here.
-            err = _mm256_or_si256(err, prev_incomplete);
+            err = prev_incomplete;
             prev_incomplete = _mm256_setzero_si256();
         } else {
-            err = _mm256_or_si256(err, block_err(cur, prev_input));
+            err = block_err(cur, prev_input);
             prev_incomplete = _mm256_subs_epu8(cur, inc_max);
+        }
+        if _mm256_testz_si256(err, err) == 0 {
+            return fail(i);
         }
         prev_input = cur;
         i += 32;
@@ -8200,15 +8255,17 @@ unsafe fn validate_utf8_avx2(input: &[u8]) -> bool {
         if _mm256_movemask_epi8(cur) == 0 {
             // Match the full-block ASCII fast path. The zero padding is ASCII too; only an
             // incomplete lead carried out of the previous full block can make this tail invalid.
-            err = _mm256_or_si256(err, prev_incomplete);
+            err = prev_incomplete;
             prev_incomplete = _mm256_setzero_si256();
         } else {
-            err = _mm256_or_si256(err, block_err(cur, prev_input));
+            err = block_err(cur, prev_input);
             prev_incomplete = _mm256_subs_epu8(cur, inc_max);
         }
+        err = _mm256_or_si256(err, prev_incomplete);
+    } else {
+        err = prev_incomplete;
     }
-    err = _mm256_or_si256(err, prev_incomplete);
-    _mm256_testz_si256(err, err) == 1
+    if _mm256_testz_si256(err, err) == 1 { valid } else { fail(i) }
 }
 
 /// AArch64 baseline NEON. Classify 64 bytes together and check non-ASCII blocks
@@ -10968,9 +11025,8 @@ fn regex_find_bytes(
     validated: Option<&mut u8>,
 ) -> Option<regex_automata::Match> {
     if validated.as_deref() != Some(&1) {
-        // NEON rejects invalid input block by block. Keep early rejection
-        // on other targets (the AVX2 validator accumulates errors to EOF).
-        if !cfg!(target_arch = "aarch64") || bytes.len() < 32 {
+        // Both SIMD validators reject malformed input block by block.
+        if !cfg!(any(target_arch = "aarch64", target_arch = "x86_64")) || bytes.len() < 32 {
             std::str::from_utf8(bytes).ok()?;
         } else if !validate_utf8(bytes) {
             return None;
@@ -14660,6 +14716,13 @@ fn base64_decode_impl(input: &[u8], url: bool) -> Option<Vec<u8>> {
     } else {
         content
     };
+    #[cfg(target_arch = "x86_64")]
+    let content = if content.len() >= 64 && is_x86_feature_detected!("ssse3") {
+        // SAFETY: SSSE3 was detected above.
+        unsafe { x86_bytes::base64(content, url, &mut out)? }
+    } else {
+        content
+    };
     for quantum in content.chunks_exact(4) {
         let a = table[usize::from(quantum[0])];
         let b = table[usize::from(quantum[1])];
@@ -14746,6 +14809,13 @@ fn hex_decode_impl(input: &[u8]) -> Option<Vec<u8>> {
     } else {
         input
     };
+    #[cfg(target_arch = "x86_64")]
+    let input = if input.len() >= 32 && is_x86_feature_detected!("ssse3") {
+        // SAFETY: SSSE3 was detected above.
+        unsafe { x86_bytes::hex(input, &mut out)? }
+    } else {
+        input
+    };
     let mut groups = input.chunks_exact(8);
     for group in &mut groups {
         let a = HEX_DECODE_TABLE[usize::from(group[0])];
@@ -14826,10 +14896,18 @@ fn utf8_lossy_parts(mut data: &[u8], mut emit: impl FnMut(&[u8])) {
 /// A valid input has no split. Both output runs borrow the same input.
 #[inline(always)]
 fn utf8_lossy_split(data: &[u8]) -> Option<(&[u8], &[u8])> {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     let start = if data.len() >= 128 {
+        #[cfg(target_arch = "aarch64")]
         // SAFETY: NEON is part of the supported AArch64 baseline.
         let block = unsafe { check_utf8_neon(data, None, Some) }?;
+        #[cfg(target_arch = "x86_64")]
+        let block = if is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 was detected above.
+            unsafe { check_utf8_avx2(data, None, Some) }?
+        } else {
+            0
+        };
         // A lead byte in the previous block can first fail in this one,
         // including at EOF. Revisit the scalar containing the preceding
         // byte. The prefix before that scalar passed every check.
@@ -14841,7 +14919,7 @@ fn utf8_lossy_split(data: &[u8]) -> Option<(&[u8], &[u8])> {
     } else {
         0
     };
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let start = 0;
     let error = core::str::from_utf8(&data[start..]).err()?;
     let (clean, rest) = data.split_at(start + error.valid_up_to());
@@ -14853,7 +14931,7 @@ fn utf8_lossy_after_error((clean, mut suffix): (&[u8], &[u8]), mut emit: impl Fn
     emit(b"\xef\xbf\xbd");
     // One isolated error can leave a long valid suffix. Try the vector
     // path once more without repeated setup on dense malformed runs.
-    if cfg!(target_arch = "aarch64")
+    if cfg!(any(target_arch = "aarch64", target_arch = "x86_64"))
         && suffix.len() >= 128
         && !matches!(suffix[0], 0x80..=0xc1 | 0xf5..=0xff)
     {
