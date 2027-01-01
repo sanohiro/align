@@ -263,7 +263,7 @@ fn written_slots(function: &Function, stmt: &Stmt) -> Option<Vec<Slot>> {
 }
 
 /// The same for a statement which stays where it is. `None` if nothing is known of it.
-fn written_in_place(function: &Function, stmt: &Stmt) -> Option<Vec<Slot>> {
+pub(crate) fn written_in_place(function: &Function, stmt: &Stmt) -> Option<Vec<Slot>> {
     match stmt {
         // It marks a place, and does nothing.
         Stmt::BorrowedElementReservation { .. } => Some(Vec::new()),

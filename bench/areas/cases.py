@@ -485,6 +485,17 @@ case(TEXT, 'lines_by_find', 's:text', """{
   }
   return count
 }""", None, "s.split('\\n').filter(|l| l.starts_with(\"ab\")).count() as i64", sizes=BIG)
+case(TEXT, 'lines_by_place', 's:text', """{
+  mut at := 0
+  mut count := 0
+  loop {
+    if at >= s.len() { break }
+    end := match s[at..s.len()].find("\\n") { Some(found) => at + found, None => s.len() }
+    if s[at..end].starts_with("ab") { count = count + 1 }
+    at = end + 1
+  }
+  return count
+}""", None, "s.split('\\n').filter(|l| l.starts_with(\"ab\")).count() as i64", sizes=BIG)
 case(TEXT, 'bytes_count', 's:text', '= s.bytes().where(fn b { b == 32 }).count()', 'int64_t c = 0; for (int64_t i = 0; i < s_n; i++) if (s[i] == 32) c++; return c;', "s.bytes().filter(|b| *b == b' ').count() as i64", sizes=BIG)
 case(TEXT, 'count_space', 's:text', '= s.bytes().where(fn c { c == 32 as u8 || c == 9 as u8 || c == 10 as u8 || c == 13 as u8 }).count()', 'int64_t c = 0; for (int64_t i = 0; i < s_n; i++) c += s[i] == 32 || s[i] == 9 || s[i] == 10 || s[i] == 13; return c;', "s.bytes().filter(|&c| c == 32 || c == 9 || c == 10 || c == 13).count() as i64", sizes=BIG)
 case(TEXT, 'count_json', 's:text', '= s.bytes().where(fn c { c == 123 as u8 || c == 125 as u8 || c == 91 as u8 || c == 93 as u8 || c == 44 as u8 || c == 58 as u8 || c == 34 as u8 }).count()', 'int64_t c = 0; for (int64_t i = 0; i < s_n; i++) c += s[i] == 123 || s[i] == 125 || s[i] == 91 || s[i] == 93 || s[i] == 44 || s[i] == 58 || s[i] == 34; return c;', "s.bytes().filter(|&c| c == 123 || c == 125 || c == 91 || c == 93 || c == 44 || c == 58 || c == 34).count() as i64", sizes=BIG)

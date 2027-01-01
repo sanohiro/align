@@ -4969,6 +4969,8 @@ fn lower_prepared_module<'c>(
             byte_storage_plan: align_mir::byte_storage::plan(f, &byte_calls),
             cursor_plan: align_mir::cursor::plan(f),
             cursors: Vec::new(),
+            searches: align_mir::searches::plan(program, f),
+            search_lists: HashMap::default(),
             byte_storage: HashMap::default(),
             constant_slots: HashSet::default(),
             stack_header_slots: stack_headers.slots,
@@ -9778,6 +9780,9 @@ struct FnGen<'c, 'a> {
     byte_storage_plan: align_mir::byte_storage::ByteStoragePlan,
     /// The loops which keep the handle of a buffer or builder in registers, and where each of them does.
     cursor_plan: align_mir::cursor::CursorPlan,
+    /// The searches of loops which find their places ahead, and the list of each.
+    searches: std::collections::BTreeMap<align_mir::ValueId, align_mir::searches::Search>,
+    search_lists: HashMap<align_mir::ValueId, PointerValue<'c>>,
     cursors: Vec<Cursor<'c>>,
     byte_storage: HashMap<Slot, inkwell::values::PointerValue<'c>>,
     /// Slots whose pointer is that of a constant.
@@ -10127,6 +10132,22 @@ fn view_tbaa_tags(ctx: &Context) -> (inkwell::values::MetadataValue<'_>, inkwell
         ctx.metadata_node(&[header.into(), header.into(), zero.into()]),
         ctx.metadata_node(&[element.into(), element.into(), zero.into()]),
     )
+}
+
+/// The list of places which a search finds ahead, as `align_runtime::SearchAhead` has it: words, and then the places.
+pub const SEARCH_AHEAD_BYTES: u32 = 824;
+
+/// A word of this list.
+#[derive(Clone, Copy)]
+enum SearchWord {
+    At,
+    Count,
+    Last,
+    From,
+    Byte,
+    To,
+    Blocks,
+    Places,
 }
 
 /// Where a loop keeps what it knows of a buffer or builder which it only extends (`align_mir::cursor`). These slots of
@@ -12708,6 +12729,11 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 .set_alignment(1).map_err(|e| self.err(e))?;
             self.byte_storage.insert(slot, ptr);
         }
+        for &id in self.searches.keys() {
+            let list = self.ctx.i64_type().array_type(SEARCH_AHEAD_BYTES / 8);
+            let list = self.builder.build_alloca(list, "search.list").map_err(|e| self.err(e))?;
+            self.search_lists.insert(id, list);
+        }
         for _ in self.cursor_plan.cursors() {
             let word = self.ctx.i64_type();
             let pointer = self.ctx.ptr_type(AddressSpace::default());
@@ -13393,6 +13419,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
 
     fn gen_term(&mut self, block: align_mir::BlockId, t: &Term) -> Result<(), CodegenError> {
         self.enter_cursors(block)?;
+        self.enter_searches(block)?;
         match t {
             Term::Goto(target) => {
                 let jump = self
@@ -24111,6 +24138,80 @@ impl<'c, 'a> FnGen<'c, 'a> {
             self.move_cursor(cursor, handle, self.taken_places(handle)?)?;
         }
         Ok(())
+    }
+
+    /// The address of a word in the list of a search.
+    fn search_word(&self, list: PointerValue<'c>, word: SearchWord) -> Result<PointerValue<'c>, CodegenError> {
+        self.array_builder_field_ptr(list, word as u64 * 8, "search.word")
+    }
+
+    /// At the end of a block which enters a loop with a search, nothing is found ahead.
+    fn enter_searches(&mut self, block: align_mir::BlockId) -> Result<(), CodegenError> {
+        let word = self.ctx.i64_type();
+        for (id, search) in self.searches.iter().filter(|(_, search)| search.entries.contains(&block)) {
+            for (field, value) in [
+                (SearchWord::At, word.const_zero()),
+                (SearchWord::Count, word.const_zero()),
+                (SearchWord::Last, word.const_all_ones()),
+                (SearchWord::Byte, word.const_int(search.byte.into(), false)),
+                (SearchWord::To, word.const_zero()),
+                (SearchWord::Blocks, word.const_zero()),
+            ] {
+                self.builder.build_store(self.search_word(self.search_lists[id], field)?, value).map_err(|e| self.err(e))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A search of `align_mir::searches`. It takes the next place of its list if that is the first one from `start` on, and
+    /// asks the runtime otherwise.
+    fn search_ahead(&mut self, text: &Operand, start: &Operand, list: PointerValue<'c>) -> Result<IntValue<'c>, CodegenError> {
+        let (word, small) = (self.ctx.i64_type(), self.ctx.i32_type());
+        let start = self.operand(start)?.into_int_value();
+        let (ptr, len) = self.split_str(text)?;
+        let [listed, next, ask, done] =
+            ["search.listed", "search.next", "search.ask", "search.done"].map(|name| self.ctx.append_basic_block(self.func, name));
+        let load = |this: &Self, field| -> Result<IntValue<'c>, CodegenError> {
+            Ok(this.builder.build_load(word, this.search_word(list, field)?, "search").map_err(|e| this.err(e))?.into_int_value())
+        };
+        let compare =
+            |this: &Self, predicate, a, b| this.builder.build_int_compare(predicate, a, b, "search.is").map_err(|e| this.err(e));
+        let (at, count) = (load(self, SearchWord::At)?, load(self, SearchWord::Count)?);
+        let more = compare(self, IntPredicate::ULT, at, count)?;
+        self.builder.build_conditional_branch(more, listed, ask).map_err(|e| self.err(e))?;
+
+        self.builder.position_at_end(listed);
+        let offset = self.builder.build_int_mul(at, word.const_int(4, false), "search.offset").map_err(|e| self.err(e))?;
+        let place = self.codec_byte_ptr(self.search_word(list, SearchWord::Places)?, offset, "search.place")?;
+        let place = self.builder.build_load(small, place, "search.place").map_err(|e| self.err(e))?.into_int_value();
+        let place = self.builder.build_int_z_extend(place, word, "search.place").map_err(|e| self.err(e))?;
+        let place = self.builder.build_int_add(load(self, SearchWord::From)?, place, "search.place").map_err(|e| self.err(e))?;
+        let ahead = compare(self, IntPredicate::SGE, place, start)?;
+        let passed = compare(self, IntPredicate::SGT, start, load(self, SearchWord::Last)?)?;
+        let is_next = self.builder.build_and(ahead, passed, "search.is").map_err(|e| self.err(e))?;
+        self.builder.build_conditional_branch(is_next, next, ask).map_err(|e| self.err(e))?;
+
+        self.builder.position_at_end(next);
+        let behind = self.builder.build_int_add(at, word.const_int(1, false), "search.at").map_err(|e| self.err(e))?;
+        self.builder.build_store(self.search_word(list, SearchWord::At)?, behind).map_err(|e| self.err(e))?;
+        self.builder.build_store(self.search_word(list, SearchWord::Last)?, place).map_err(|e| self.err(e))?;
+        let found = self.builder.build_int_sub(place, start, "search.found").map_err(|e| self.err(e))?;
+        self.builder.build_unconditional_branch(done).map_err(|e| self.err(e))?;
+
+        self.builder.position_at_end(ask);
+        let asked = self
+            .builder
+            .build_call(self.runtime(RuntimeKey::StrFindNext), &[ptr.into(), len.into(), list.into(), start.into()], "search.asked")
+            .map_err(|e| self.err(e))?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| self.err("str_find_next returned no value"))?;
+        self.builder.build_unconditional_branch(done).map_err(|e| self.err(e))?;
+
+        self.builder.position_at_end(done);
+        let result = self.builder.build_phi(word, "search.result").map_err(|e| self.err(e))?;
+        result.add_incoming(&[(&found, next), (&asked, ask)]);
+        Ok(result.as_basic_value().into_int_value())
     }
 
     /// The runtime may have moved what `handle` owns. `len` places of it are taken.

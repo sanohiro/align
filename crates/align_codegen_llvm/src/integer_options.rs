@@ -96,6 +96,11 @@ impl<'c, 'a> FnGen<'c, 'a> {
             return Err(self.err("string search has invalid view operands"));
         };
         let i64t = self.ctx.i64_type();
+        if let Some(search) = self.searches.get(&id) {
+            let (text, start, list) = (search.text.clone(), search.start.clone(), self.search_lists[&id]);
+            let found = self.search_ahead(&text, &start, list)?;
+            return self.place_option(id, key, found, (hlen, needle, nlen));
+        }
         let call = self
             .builder
             .build_call(self.runtime(key), &parts.map(Into::into), "strfind")
@@ -123,6 +128,17 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 .set_metadata(range, self.ctx.get_kind_id("range"))
                 .map_err(|_| self.err("set search result range"))?;
         }
+        self.place_option(id, key, idx, (hlen, needle, nlen))
+    }
+
+    /// The option of a place which a search gave, or -1.
+    fn place_option(
+        &mut self,
+        id: ValueId,
+        key: RuntimeKey,
+        idx: IntValue<'c>,
+        (hlen, needle, nlen): (IntValue<'c>, PointerValue<'c>, IntValue<'c>),
+    ) -> Result<BasicValueEnum<'c>, CodegenError> {
         // A hit starts strictly inside this same haystack when it consumes
         // at least one byte. The -1 sentinel is unsigned MAX and never passes.
         // Empty needles can match the end. Keep the sign test in that case.
@@ -149,14 +165,14 @@ impl<'c, 'a> FnGen<'c, 'a> {
         {
             (IntPredicate::ULT, hlen)
         } else {
-            (IntPredicate::SGE, i64t.const_zero())
+            (IntPredicate::SGE, idx.get_type().const_zero())
         };
         let found = self
             .builder
             .build_int_compare(predicate, idx, limit, "found")
             .map_err(|e| self.err(e))?;
         let option =
-            self.conditional_option_with(found, payload, "str.find.result", |_| Ok(idx.into()))?;
+            self.conditional_option_with(found, Scalar::Int(IntTy { bits: 64, signed: true }), "str.find.result", |_| Ok(idx.into()))?;
         self.integer_options.insert(id, (option, idx));
         Ok(option)
     }

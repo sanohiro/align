@@ -61,7 +61,7 @@ trim, 4,000 of them: 3.5 to 2.5 cycles for each (Rust 30, by `trim_matches`). `t
 | Parts of a text without the checks that a character begins at both ends, as the upper bound of a proof for places which `find` gave | 16 % fewer instructions, 1.3 % fewer cycles. Not worth such a proof |
 
 `find` still has about a quarter of `--index`. Its samples are at the instructions which wait for the last search, so this is the time of the loop
-over the lines and not work which could be left out.
+over the lines and not work which could be left out. [Plan 502](502-searches-ahead-of-a-loop.md) lets it wait no more.
 
 ## Review
 

@@ -21,6 +21,7 @@ use std::rc::Rc;
 
 pub mod byte_storage;
 pub mod cursor;
+pub mod searches;
 pub mod byte_ranges;
 pub mod byte_prepare;
 mod cold;

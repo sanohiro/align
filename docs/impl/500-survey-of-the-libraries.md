@@ -28,11 +28,11 @@ normal build puts some functions into their callers.
 | | Candidate | Estimated, millions of cycles | What is known |
 | ---: | --- | ---: | --- |
 | 1 | Trims of a line | 2,050 | [Done](501-a-text-and-its-own-trim.md): `--index` takes 9 % fewer cycles |
-| 2 | `find` of one byte | 2,370 | Left. Two trials inside of it [had no effect](501-a-text-and-its-own-trim.md#rejected), and neither had the checks around it: a compiler without any check of where a character begins gives `--index` 16 % fewer instructions, but only 1.3 % fewer cycles |
+| 2 | `find` of one byte | 2,370 | [Done](502-searches-ahead-of-a-loop.md) for loops over lines: `--index` takes 27 % fewer cycles. What is inside of a single search [had no effect](501-a-text-and-its-own-trim.md#rejected) |
 | 3 | `==` of texts of unknown length | 550 | [Plan 499](499-parts-of-texts-compared-in-place.md) did literals |
-| 4 | `pow` with a constant exponent | 320 | The result must stay the same bits as now |
-| 5 | Small allocations of the tokenizer | 170 | Which of them can be reused is not known. No other allocator |
-| 6 | `log` | 130 | As `pow` |
+| 4 | `pow` with a constant exponent | 320 | Left. Each way around the C library gives other last bits, and the consumer compares its pictures with a reference |
+| 5 | Small allocations of the tokenizer | 170 | Nine arrays for each word, as long as the word or three times that, which a helper makes and returns. They end with the function, so the frame could have them, but the helper would have to take the storage from its caller. A large change, for at most 11 % of this one workload |
+| 6 | `log` | 130 | Left, as `pow` |
 | 7 | Random numbers | 30 | |
 | 8 | `put_*` and `append` of short buffers | | 1.1 to 1.6 times C and Rust with 16 elements. About 600 uses in the consumers, none seen in a profile |
 | 9 | Sorts of records by fields, 16 to 1,000 | | 1.1 to 1.55 times. 38 uses, none seen in a profile |

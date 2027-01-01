@@ -150,6 +150,8 @@ mod print_line;
 mod sort_ints;
 pub use sort_ints::*;
 mod keep_bytes;
+mod search_ahead;
+pub use search_ahead::*;
 pub use keep_bytes::*;
 mod sort_keys;
 pub use sort_keys::*;
