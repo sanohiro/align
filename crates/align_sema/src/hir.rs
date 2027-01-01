@@ -1409,9 +1409,9 @@ pub enum ExprKind {
     /// (a scalar, or a struct for an array-of-structs whose elements are `StructLit`s).
     /// `pooled` (doc-13 §8.4, S3) is set only at a qualifying `let` binding whose every element
     /// folds to a compile-time constant scalar: the local stays a fixed `Ty::Array` (Copy — the
-    /// type is unchanged), but MIR lowers the binding to a single memcpy from a per-unit read-only
-    /// global (the #514 rodata mechanism) instead of `n` element stores. Read-only bindings then
-    /// collapse to a direct rodata read (LLVM eliminates the alloca+memcpy). `false` everywhere
+    /// type is unchanged), but MIR lowers the binding to one statement which names a per-unit
+    /// read-only global (the #514 rodata mechanism) instead of `n` element stores. Where the local
+    /// is only read it is that global, else a copy of it. `false` everywhere
     /// else — a temporary, a `mut`/`align(N)` binding, a runtime-valued element, or a `str`/struct
     /// element keeps the ordinary per-element store path.
     ArrayLit { elems: Vec<Expr>, elem: crate::Ty, pooled: bool },

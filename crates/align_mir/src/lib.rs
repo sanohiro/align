@@ -614,9 +614,8 @@ pub enum Stmt {
     /// Initialize a fixed `array<T>` slot from a per-unit read-only global holding the folded
     /// constant `elems` — the pooled analogue of a run of [`Stmt::StoreIndex`] (doc-13 §8.4, S3).
     /// Codegen materializes the elements once as a `private unnamed_addr constant [N x elem]`
-    /// (the #514 [`Rvalue::ConstArray`] global) and emits a single `llvm.memcpy` into the slot;
-    /// for a read-only binding LLVM then forwards the constant and eliminates both the alloca and
-    /// the copy. The slot keeps its fixed `array<T>` type (Copy) — this only replaces the `n`
+    /// (the #514 [`Rvalue::ConstArray`] global). A slot of [`constant_slots`] is that global; any
+    /// other gets a single `llvm.memcpy`. The slot keeps its fixed `array<T>` type (Copy) — this only replaces the `n`
     /// per-element stores, so it participates in no ownership/drop bookkeeping.
     StoreConstArray {
         slot: Slot,
@@ -7226,7 +7225,7 @@ fn lower_stmt(b: &mut Builder, s: &hir::Stmt, builder_hint: Option<Operand>) {
                     b.push(Stmt::Store(*local, value));
                 }
                 // An array literal stores its elements into the slot. A pooled all-constant literal
-                // (doc-13 §8.4, S3) instead copies once from a per-unit rodata global (the #514
+                // (doc-13 §8.4, S3) instead is a per-unit rodata global or one copy of it (the #514
                 // mechanism) — sema sets `pooled` only for a non-`mut`, non-`align(N)`, fixed
                 // `array<T>` binding whose every element folds to a constant scalar.
                 hir::ExprKind::ArrayLit {

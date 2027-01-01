@@ -12757,8 +12757,9 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     // Pooled all-constant array binding (doc-13 §8.4, S3): materialize the folded
                     // elements once as a `private unnamed_addr constant [N x elem]` (the #514 rodata
                     // global) and copy it into the fixed `array<T>` slot with a single `llvm.memcpy`,
-                    // in place of `n` element stores. Only a slot which is also lent, or in a function
-                    // with a statement which could name any slot, comes here.
+                    // in place of `n` element stores. Here comes a slot of which a slice is made, which
+                    // is lent, or whose function has a statement which could name any slot. LLVM drops
+                    // the copy where it sees that nobody writes.
                     let dest = self.slots[slot];
                     let (src, _len) = self.const_array_global(elems, *elem);
                     let arr_ty = self.llvm_type(self.f.slots[*slot as usize]).into_array_type();

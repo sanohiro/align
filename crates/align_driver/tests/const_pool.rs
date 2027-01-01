@@ -1,8 +1,8 @@
 //! doc-13 §8.4 (S3) — local constant-array pooling: correctness + IR-shape regression gates.
 //!
 //! A non-`mut`, non-`align(N)`, fixed `array<T>` local whose every element folds to a constant
-//! scalar, of any length but zero (plan 492), is initialized from a per-unit read-only global (the #514 rodata mechanism) with one memcpy — which
-//! LLVM elides to a direct rodata read for a non-mutated binding — instead of `n` element stores.
+//! scalar, of any length but zero (plan 492), is a per-unit read-only global (the #514 rodata mechanism)
+//! where it is only read, and else one memcpy from it, instead of `n` element stores.
 //! The local KEEPS its fixed `array<T>` type (Copy), so no downstream use is re-typed or rejected;
 //! only the initialization lowering changes.
 //!

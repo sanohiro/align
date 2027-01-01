@@ -1358,6 +1358,9 @@ It is not a v1 commitment and does not change Align into a GPU-only ML framework
   and pointing every internal path (group_by, dict-encode, the JSON PHF) at it is the convergent
   answer; two "non-crypto hashes" would be the thing to avoid. Realized 2026-07-03: all three now
   route through the one `align_hash::wyhash` (see `open-questions.md`), replacing FxHash / FNV-1a.
+  Since 2027-01-01 the table of `group_by` and dict-encode places texts of up to 96 bytes by the
+  bare step of `wyhash`, a folded product (`impl/491-…`). No program and no other part can see that
+  place, so there is still one hash to agree on.
 - **Minimal-runtime identity over peak speed.** `ahash` (AES-NI) benched faster but adds a dependency
   and a cross-arch fallback to a runtime whose whole identity is small/zero-dep/predictable. `wyhash`
   is ~40 lines and dependency-free, with good avalanche behavior. The choice favors a smaller

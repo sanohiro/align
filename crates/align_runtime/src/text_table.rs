@@ -181,6 +181,9 @@ impl Bucket {
 /// How many buckets need no memory.
 const HERE: usize = 4;
 
+/// So many buckets are about 11 MiB. Above that a table only doubles: it would cost too much to guess wrong.
+const MANY: usize = 1 << 16;
+
 struct Table {
     here: [Bucket; HERE],
     /// More of them each time, and empty as long as `here` is enough.
@@ -228,7 +231,8 @@ impl Table {
     /// Make room for `texts`, within bounds: the beginning of a column may mislead.
     fn grow(&mut self, texts: usize) {
         let len = self.buckets().len();
-        let mut next = vec![FREE; (texts / 4).clamp(len * 2, len * 16).next_power_of_two()];
+        let most = (len * 16).min(MANY).max(len * 2);
+        let mut next = vec![FREE; (texts / 4).clamp(len * 2, most).next_power_of_two()];
         for bucket in self.buckets() {
             for slot in &bucket.slots[..bucket.taken()] {
                 let name = Name { a: slot.a, b: slot.b, kind: slot.rest & KINDS };

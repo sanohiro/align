@@ -1359,7 +1359,9 @@ The roadmap pairs these two as "#6", but they split cleanly by their prerequisit
     ≤16-byte fast path); the string-keyed `group_by`/`dict_encode` path (`bench/group_by_reuse`) got
     **~1.5–1.8× faster** (wyhash is a cheaper per-lookup hash than the old FxHash finalizer; the win is
     largest when the group map fits in cache and hashing dominates). Integer-key `group_by`
-    (`bench/group_by`) is untouched (its dense-id direct-index path never hashes).
+    (`bench/group_by`) is untouched (its dense-id direct-index path never hashes). Since 2027-01-01
+    (`impl/491-…`) `group_by`/`dict_encode` number texts in a table of their own in place of `WyKey`
+    and the map; only texts above 96 bytes still go through `wyhash` there.
   - **Build plan:** runtime `align_rt_hash64`/`align_rt_hash128` (`{ptr,len}` → `u64` / `{u64,u64}`),
     sema builtins `hash64`/`hash128` (like `print`/`error`), MIR rvalue + codegen call, `tests`,
     `examples/hash.align`. Record on build: `draft.md` §18.1, `docs/language-spec.md`,

@@ -84,7 +84,8 @@ fn calls(bodies: &Bodies, func: &ProgramCall, left: &mut u32) -> bool {
                 spend(left, operations.saturating_add(copied))
             }),
             Stmt::StoreIndex(..) => spend(left, 1),
-            Stmt::Store(..) | Stmt::StoreField(..) => true,
+            // An array of constants is read where it is, or is one short copy.
+            Stmt::Store(..) | Stmt::StoreField(..) | Stmt::StoreConstArray { .. } => true,
             _ => false,
         })
     })

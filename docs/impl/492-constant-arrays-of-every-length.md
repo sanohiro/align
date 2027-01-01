@@ -17,6 +17,7 @@ not wait for the call before, and then the stores are work.
    frame: code generation gives it the address of the constant (`constant_slots.rs`). Before, it was a copy, and LLVM dropped that if it was the only
    one. A loop which [plan 489](489-one-check-for-a-nest.md) or the older pass copies has two, and then 64 bytes were copied in each round of both, also for
    arrays of 32 elements and more.
+   A function in which a statement could name any slot, as one which decodes JSON or opens an arena, keeps the copies.
 4. A slot of which a slice is made keeps its copy. `mut s: slice<i64> := xs` and `s[0] = 9` are accepted for an `xs` which does not change,
    and must not write to the constant. LLVM drops the copy where it sees that nobody writes.
 5. What stays in the frame is as before: `mut`, `align(N)`, elements which are computed, texts and records.
@@ -33,9 +34,11 @@ address of an array.
 | --- | --- |
 | Arrays of 1, 2, 3, 16, 31 and 32 elements have no stores | `const_pool::tables_of_every_length_are_pooled` |
 | One element passes the validator | `validate_hir_tests`, the fixture of accepted bodies |
-| Which slots are constant: the same and other elements, a store of one element, a slice, an alignment, a parameter, `-0.0` and NaN | `constant_slots::tests` |
+| Which slots are constant: the same and other elements, a store of one element, a slice, a lent slot, a statement which could name any, an alignment, a parameter, `-0.0` and NaN | `constant_slots::tests` |
 | No slot and no copy before any pass of LLVM, and none in a loop which is there twice | `a_pooled_table_has_no_slot_and_no_copy`, `a_table_in_a_loop_which_is_there_twice_is_not_copied` |
 | A slice which is written has its own copy, new in each call | `a_view_which_is_written_has_its_own_copy` |
+| A loop which is there twice, with constant and with computed arrays, to the end | `fixed_scalar_construction_inside_versioned_loop` |
+| The weight of a callable of `par_map` does not count the elements | `par_map_runtime_call_carries_static_body_work_weight` |
 | `mut`, `align(N)`, computed elements, texts, an owned copy | `const_pool.rs`, unchanged |
 | The same results with and without it | `pooled_and_unpooled_indexing_agree` and the two behind it |
 | Gain at each length, for dependent and independent calls | `const_pool_probe`, by hand |

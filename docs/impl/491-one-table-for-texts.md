@@ -18,14 +18,16 @@ Now `text_table.rs` numbers all texts, in the same order as before.
 3. Seven slots are a bucket with one word of marks, a byte for each. The word says in one step which slot may have the text, so nothing has to be
    foreseen. The highest bit of a mark is always set: the step may show a wrong slot, but never a free one and none behind the last.
 4. Four buckets are on the stack. A column of up to 16 texts takes no memory. At most four of seven slots are used. A table which is full grows to
-   what the whole column needs if its rest is like its beginning, but by two times at least and by sixteen at most.
+   what the whole column needs if its rest is like its beginning, but by two times at least and by sixteen at most, and above 65,536 buckets, which are 11 MiB, by two. So a wrong guess never costs more than that.
 5. A loop for short texts and one for those up to 96 bytes call nothing, so all their values stay in registers. A new text leaves the loop, and a
    text of the other kind.
 6. As long as each text is that of the first row, only these two are compared. Many columns have one text alone.
 7. What a caller sees is unchanged: numbers by the first row, the view of the first row, nothing written behind `cap`, -1 if there are more, every
    header without an address or a length is the empty text. `align_rt_group_multi_cols` still refuses a broken header before it gives anything away.
 
-The place of a text is used by nobody else. `hash64`, `hash128` and the names of JSON fields keep `wyhash`.
+The place of a text is used by nobody else and no caller can see it. So it needs no agreement with another part, as the names of JSON fields do
+between the compiler and the runtime, and it is not a second hash of the language. `hash64`, `hash128` and the names of JSON fields keep `wyhash`, and
+so do texts of more than 96 bytes here. Up to 96 it is the step of `wyhash`, a product folded, without its seed and its finish.
 
 ## What others do
 
@@ -84,9 +86,9 @@ Columns in which every text is another one:
 | 120, 1,000 | 37 | 56 | 53 | 79 | 39 | 59 |
 | 120, 200,000 | 86 | 137 | 122 | 194 | 89 | 144 |
 
-Slower are some inputs of a few rows with keys of 40 bytes and more, by up to 20 %, keys of more than 96 bytes in which a few texts come again, by up to
+Slower are some inputs of 16 rows, by up to 20 %: with keys of 40 bytes and more, and `agg` if all texts are different. Then keys of more than 96 bytes in which a few texts come again, by up to
 23 %, and columns of about 1,000 rows which are all different, by 10 to 50 %: the map had room for 1,024 from the start. The worst is a long column of long texts which
-are all different, 1.6 times: a table which grows has to read them again, because their slots have no room for a hash. x86-64 was not measured.
+are all different, 1.3 times for 40 bytes with `agg` and 1.6 times for 120: a table which grows has to read them again, because their slots have no room for a hash. x86-64 was not measured.
 The code is plain Rust without vectors, so there is no form for a processor which could be missing.
 
 `soa_group_texts` in [`bench/areas`](../../bench/areas/README.md) groups 4,000 words of which most are different: 54 cycles before, 40 now,

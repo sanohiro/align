@@ -65,6 +65,7 @@ mod tests {
         let found = |function: &Function| constant_slots(function).keys().copied().collect::<Vec<_>>();
         assert_eq!(found(&function), [slot]);
         let zero = Operand::Const(Const::Int(0, crate::loop_facts::i64_ty()));
+        let ty = function.slots[slot as usize];
         let value = function.value_tys.len() as u32;
         function.value_tys.push(crate::loop_facts::i64_ty());
         let mut with = |mut statement: Stmt| {
@@ -88,6 +89,13 @@ mod tests {
         ] {
             assert_eq!(with(other.clone()), [], "{other:?}");
         }
+        // A statement which `named_slots` does not know may name any slot.
+        let unknown = Stmt::Let(value, Rvalue::MakeError { enum_id: 0, tag: zero.clone(), code: zero.clone() });
+        assert!(named_slots(&unknown).is_none());
+        assert_eq!(with(unknown), []);
+        let place = crate::BorrowedPlace { slot, path: Vec::new(), ty, cleanup: None };
+        let lent = Operand::BorrowedPlace(Box::new(place));
+        assert_eq!(with(Stmt::Let(value, Rvalue::Use(lent))), []);
         let aligned = std::mem::replace(&mut function.slot_align[slot as usize], Some(64));
         assert_eq!(found(&function), []);
         function.slot_align[slot as usize] = aligned;

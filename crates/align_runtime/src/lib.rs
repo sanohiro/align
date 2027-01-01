@@ -7708,8 +7708,8 @@ pub unsafe extern "C" fn align_rt_group_multi_str(
     let fold = |i: usize, id: usize, new: bool| {
         let row = unsafe { base.add(i * stride) };
         if new {
-            // Bail before the tables grow further than the caller's output capacity (cap = the row count
-            // in generated code, so unreachable there, but keeps the function safe for any caller).
+            // Nothing is written behind the caller's output capacity (cap = the row count in generated
+            // code, so unreachable there, but keeps the function safe for any caller).
             if id == cap {
                 return false;
             }

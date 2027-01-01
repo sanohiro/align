@@ -982,9 +982,12 @@ fn fixed_scalar_borrow_source_boundaries_remain_closed() {
 #[test]
 fn fixed_scalar_construction_inside_versioned_loop() {
     owned_fixture::run("fixed_scalar_construction_inside_versioned_loop", |stage| {
-        for length in [4, 37] {
-            let elems = (0..length)
+        // All constant, or with one element which is not.
+        for (length, last) in [(4, "3"), (37, "36"), (4, "count - 1"), (37, "count - 1")] {
+            let pooled = !last.contains("count");
+            let elems = (0..length - 1)
                 .map(|i| i.to_string())
+                .chain([last.to_string()])
                 .collect::<Vec<_>>()
                 .join(", ");
             let source = format!(
@@ -992,6 +995,7 @@ fn fixed_scalar_construction_inside_versioned_loop() {
                 length * (length - 1) / 2
             );
             let program = checked(&source);
+            assert_eq!(align_mir::print::program_to_string(&program).contains("const_array"), pooled);
             assert!(
                 program
                     .loop_facts
@@ -1004,8 +1008,8 @@ fn fixed_scalar_construction_inside_versioned_loop() {
                 "N={length}: {:?}",
                 program.loop_facts
             );
-            certify(&program, true, &format!("inside-loop/{length}"));
-            execute(stage, &[program], &format!("inside-loop-{length}"));
+            certify(&program, true, &format!("inside-loop/{length}/{pooled}"));
+            execute(stage, &[program], &format!("inside-loop-{length}-{pooled}"));
         }
     });
 }

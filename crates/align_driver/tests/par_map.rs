@@ -624,6 +624,11 @@ fn listed(x: i64) -> i64 {
   a := [x, x + 1, x + 2, x + 3, x + 4, x + 5, x + 6, x + 7, x + 8]
   return a[x & 7]
 }
+fn weighted(x: i64) -> i64 {
+  w := [3, 1, 4, 1]
+  return x * w[x & 3]
+}
+pub fn weighted_sum(xs: slice<i64>) -> i64 = xs.par_map(weighted).sum()
 pub fn same_sum(xs: slice<str>) -> i64 = xs.par_map(same).sum()
 pub fn listed_sum(xs: slice<i64>) -> i64 = xs.par_map(listed).sum()
 pub fn unknown_sum(xs: slice<i64>) -> i64 = xs.par_map(unknown).sum()
@@ -640,6 +645,7 @@ fn main() -> i32 = 0
     let text = align_mir::print::program_to_string(&mir);
     for (caller, weight) in [
         ("cheap_sum", 1),
+        ("weighted_sum", 1),
         ("heavy_sum", 2),
         ("stages_sum", 2),
         // A loop, a recursion, and what calls or follows one have no known end.
