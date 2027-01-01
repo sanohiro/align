@@ -858,6 +858,8 @@ fn check(n: i64, k: i64) -> i64 {
     != kept(xs.where(fn x { x < 200 as u8 || x == 205 as u8 }).to_array(), k, 0) { bad = bad + 128 }
   if xs.where(fn x { (x as i64) < k }).par_map(fn x { x ^ 15 as u8 }).to_array().reduce(1, sum_to) != kept(xs, k, 15) { bad = bad + 256 }
   if xs.where(fn x { (x as i64) < k }).sort().reduce(1, sum_to) != kept(xs.sort(), k, 0) { bad = bad + 512 }
+  if xs.where(fn x { (x as i64) < k }).sort_by_key(fn x { x as i64 }).reduce(1, sum_to) != kept(xs.sort(), k, 0) { bad = bad + 8192 }
+  if xs.where(fn x { (x as i64) < k }).sort_by(fn a: u8, b: u8 { a < b }).reduce(1, sum_to) != kept(xs.sort(), k, 0) { bad = bad + 16384 }
   arena {
     here := xs.where(fn x { (x as i64) < k }).to_array()
     if here.reduce(1, sum_to) != want { bad = bad + 1024 }
@@ -886,6 +888,8 @@ fn main() -> i32 {
     }
     n = n + 1
   }
+  // Several threads.
+  bad = bad + check(300007, 128)
   print(bad)
   return 0
 }

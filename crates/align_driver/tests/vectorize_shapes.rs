@@ -457,7 +457,6 @@ fn fn_body(ir: &str, name: &str) -> String {
     ir[start..end].to_string()
 }
 
-/// Plan 485. A short loop which only appends numbers does four elements in each round, and each such loop has a name of its own.
 /// Plan 497. The loop over a block has vectors, and the kept bytes are moved together by the runtime.
 #[test]
 fn bytes_are_filtered_in_blocks() {
@@ -494,6 +493,7 @@ fn bytes_are_filtered_in_blocks() {
     }
 }
 
+/// Plan 485. A short loop which only appends numbers does four elements in each round, and each such loop has a name of its own.
 #[test]
 fn a_loop_which_appends_numbers_is_unrolled() {
     if !backend_available() {

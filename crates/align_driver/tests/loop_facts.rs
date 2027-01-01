@@ -263,7 +263,9 @@ fn no_call_may_write_what_it_borrows() {
     let row = "Row { a: string, b: string }\n";
     let aliases = "aliases argument";
     // `w` views another array, so each of these is found by what the other value views.
-    let chosen = |view: &'static str| (view, format!("fn g(a: array<i64>, b: slice<i64>) -> i64 = a[0] + b[0]
+    let chosen = |view: &'static str| (view, format!("V {{ v: slice<i64>, n: i64 }}
+fn put(borrow mut a: slice<i64>, b: slice<i64>) {{ a = b }}
+fn g(a: array<i64>, b: slice<i64>) -> i64 = a[0] + b[0]
 fn main() -> i32 {{ xs := [1, 2].to_array()
   ys := [3].to_array()
   v: slice<i64> := xs
@@ -420,6 +422,38 @@ fn main() -> i32 { xs := [1, 2].to_array()
         chosen("o else { w }"),
         chosen("{ k := v\n k[0..1] }"),
         chosen("{ mut k := w\n k = v\n k }"),
+        chosen("{ mut k := w\n put(k, v)\n k }"),
+        chosen("{ mut k := [V { v: w, n: 1 }, V { v: w, n: 1 }]\n k[0].v = v\n k[0].v }"),
+        ("a view which an argument before it assigned", "fn g(n: i64, a: array<i64>, b: slice<i64>) -> i64 = n + a[0] + b[0]
+fn main() -> i32 { xs := [1, 2].to_array()
+  ys := [3].to_array()
+  mut w: slice<i64> := ys
+  return g({ w = xs
+    1 }, xs, w) as i32 }\n".into(), "moves an owner"),
+        ("an owner which moves through a name", "fn g(b: slice<i64>, a: array<i64>) -> i64 = a[0] + b[0]
+fn main() -> i32 { xs := [1, 2].to_array()
+  return g(xs[0..1], { a := xs
+    a }) as i32 }\n".into(), "moves an owner"),
+        ("an array and an element which views it in one record", "V { v: slice<i64>, n: i64 }
+R { a: array<i64>, vs: [V; 2] }
+fn g(a: array<i64>, b: slice<i64>) -> i64 = a[0] + b[0]
+fn main() -> i32 { xs := [1, 2].to_array()
+  v := xs[0..1]
+  r := R { a: xs, vs: [V { v: v, n: 1 }, V { v: v, n: 1 }] }
+  return g(r.a, r.vs[0].v) as i32 }\n".into(), "moves an owner"),
+        ("the same with an array on the heap", "V { v: slice<i64>, n: i64 }
+R { a: array<i64>, vs: array<V> }
+fn g(a: array<i64>, b: slice<i64>) -> i64 = a[0] + b[0]
+fn main() -> i32 { xs := [1, 2].to_array()
+  v := xs[0..1]
+  r := R { a: xs, vs: [V { v: v, n: 1 }].to_array() }
+  return g(r.a, r.vs[0].v) as i32 }\n".into(), "moves an owner"),
+        ("a text which an element got", "fn g(a: string, b: str) -> i64 = a.len() + b.len()
+fn main() -> i32 { s := \"abc\".clone()
+  v := s[0..2]
+  return g(s, { mut k := [\"z\", \"y\"]
+    k[0] = v
+    k[0] }) as i32 }\n".into(), "moves an owner"),
     ] {
         let diagnostics = check_diagnostics("loop-facts-borrowed-write", &source);
         assert!(diagnostics.contains(expected), "{name}:\n{diagnostics}");
@@ -512,6 +546,14 @@ fn first(borrow mut a: [str; 2], n: str) { a[0] = n }
 P { name: str, n: i64 }
 O { a: array<i64>, o: Option<str> }
 fn held(a: array<i64>, o: Option<str>) -> i64 = a[0]
+fn put(borrow mut a: array<i64>, b: slice<i64>) { a[0] = b[0] }
+S { a: buffer, b: buffer }
+fn copy(borrow a: slice<u8>, borrow mut b: slice<u8>) { b[0] = a[0] }
+fn copied(borrow mut two: S) {
+  from := two.a.bytes()
+  mut to := two.b.bytes()
+  copy(from, to)
+}
 fn row(a: array<P>, p: P) -> i64 = a[0].n + p.n + p.name.len()
 fn main() -> i32 {
   r := R { a: [1].to_array(), b: [2].to_array() }
@@ -534,6 +576,17 @@ fn main() -> i32 {
   ls := [9].to_array()
   print(g(ks, { upto := ks.len()
     ls[0..upto] }))
+  // The length of a view of what moves.
+  ms := [3].to_array()
+  print(g(ms, { k := ms[0..1]
+    ls[0..k.len()] }))
+  mut us := [6].to_array()
+  some: Option<slice<i64>> := Some(us[0..1])
+  put(us, match some { Some(k) => ls[0..k.len()], None => ls[0..1] })
+  print(us[0])
+  mut two := S { a: buffer.filled(2, 1 as u8), b: buffer.filled(2, 2 as u8) }
+  copied(two)
+  print(two.b.bytes()[0])
   mut ys := [1, 2]
   fill(ys, ys[1])
   print(ys[0])
@@ -541,7 +594,7 @@ fn main() -> i32 {
 }
 ";
     if cc_available() {
-        assert_eq!(String::from_utf8_lossy(&build_and_run("loop-facts-owner-beside", source).stdout), "3\n5\n11\n4\nbc\n7\n4\n17\n2\n");
+        assert_eq!(String::from_utf8_lossy(&build_and_run("loop-facts-owner-beside", source).stdout), "3\n5\n11\n4\nbc\n7\n4\n17\n12\n9\n1\n2\n");
     }
 }
 

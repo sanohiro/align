@@ -556,13 +556,10 @@ fn total(rows: slice<P>) -> i64 {
   program, and the build ends in an internal error.
 - `emit-obj --export` of a function which returns `i8` or `i16` does not extend the sign as C on ARM64 for macOS expects.
 - `where(.field)` refuses a `slice<Struct>` as its source.
-- **Calls which the checker should reject.** `draft.md` lets no argument reach what a `borrow mut` or an `out` may write. In an arena these pass: any
-  view of an array beside its `borrow mut`, and beside an `out` array a view which a record, an option, a result or a closure holds, one which was assigned
-  later, and a `str` of it. So does a column or a copy of a `soa` everywhere. The callee sees a view change. **`map_into` gives wrong answers then**, because
-  its loop says `noalias`: `sh(h.v, xs[1..65])` with `h := H { v: xs[0..64], n: 1 }` and `a.map(fn x { x + 1 }).map_into(d)` in `sh`. This is older than
-  the loop. The check,
-  `check_call_borrow_aliases`, runs before the arguments do and so judges them by their form. It has to run behind them, with the facts which they
-  leave, and arrays in an arena need a root of their own.
+- **Calls which the checker should reject.** `draft.md` lets no argument reach what a `borrow mut` or an `out` may write. In an arena a view of an array
+  which was given a name passes beside the array, also one in an option, a result or a closure. So does a column or a copy of a `soa` everywhere. The
+  callee sees a view change. **`map_into` gives wrong answers then**, because its loop says `noalias`. This is older than the loop.
+  `check_completed_arguments` compares what each argument owns and views after all of them have run. Arrays in an arena need a root of their own there.
 - `to_soa()` of a `slice<Struct>` passes `check`, and the build ends in an internal error.
 - `fill(xs)` with `fn fill(out s: slice<i64>)` and an array `xs` which is not `mut` passes `alignc check` and then fails in `alignc build`, as the first
   one of this list. Through `mut s: slice<i64> := xs` the same write is accepted by both.

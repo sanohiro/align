@@ -11,7 +11,7 @@ are, and one instruction moves them. What is less than a block goes one by one a
 
 This is so if
 
-1. plan 484 writes the loop without branches, for `to_array`, `sort`, `sort_by_key`, `sort_by` and `par_map` in one thread, but not for `scan`,
+1. plan 484 writes the loop without branches, for `to_array`, `sort`, `sort_by_key`, `sort_by` and `par_map`, also for the part of each thread, but not for `scan`,
 2. the elements of the new array are `u8` or `i8`,
 3. those of the source are numbers or characters of at most four bytes, in an array or a slice, and not fields, columns, chunks or pairs,
 4. all callables compute numbers and nothing else, as [plan 473](473-any-and-all-stop-early.md) says it: no division, table, text or loop, and
@@ -27,7 +27,7 @@ after another.
 | --- | --- |
 | All choices out of 16, counts 0 to 80, 128 and 200, nothing written outside | `the_kept_bytes_stand_together_in_their_order`. Also run for x86-64 under emulation, with SSSE3 |
 | Which loops | `bytes_are_filtered_in_blocks` |
-| The same elements: lengths 0 to 200, none to all kept, `u8`, `i8`, from `i32`, `f32` and a field, two `where`, a `map`, every terminal, an arena, a source which gives its memory away | `filtered_bytes_are_the_kept_ones_in_their_order` |
+| The same elements: lengths 0 to 200, none to all kept, `u8`, `i8`, from `i32`, `f32` and a field, two `where`, a `map`, every terminal, parts of several threads, an arena, a source which gives its memory away | `filtered_bytes_are_the_kept_ones_in_their_order` |
 | The call in MIR | `RuntimeKey::KeepBytes` in the check of the producer, the row of the [ledger](20-runtime-abi-ledger.md) |
 
 All unit tests of `align_mir`, `align_codegen_llvm` and the runtime pass, and 80 files of driver tests.

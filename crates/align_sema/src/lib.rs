@@ -39223,24 +39223,69 @@ impl<'a> MoveCheck<'a> {
         roots
     }
 
-    /// The storage which the callee reaches through an argument, whichever of its values is chosen.
-    /// The arguments have not run yet, so what one of them binds on the way is looked up where it is
-    /// bound. A Copy value which is read out of a place reaches what it views, and not the place.
-    fn reached_storage_roots(&self, argument: &Expr) -> BorrowRoots {
-        let mut bound: align_hash::HashMap<LocalId, Vec<&Expr>> = align_hash::HashMap::default();
-        for node in hir_depth::expr_postorder(argument) {
-            match &node.kind {
-                ExprKind::Block(block) | ExprKind::FloatScope { block, .. }
-                | ExprKind::Arena(block) | ExprKind::NamedArena { block, .. }
-                | ExprKind::TaskGroup(block) | ExprKind::Unsafe(block) => self.bound_in(block, &mut bound),
-                ExprKind::If { then, els, .. } => [then, els].into_iter().for_each(|block| self.bound_in(block, &mut bound)),
-                ExprKind::Loop { body, .. } => self.bound_in(body, &mut bound),
-                ExprKind::Match { scrutinee, arms, .. } => for local in arms.iter().flat_map(|arm| &arm.bindings) {
-                    bound.entry(*local).or_default().push(scrutinee);
-                },
-                _ => {}
+    /// A call may free what it takes, and write or free what it borrows mutably. Check that no other argument views that: after
+    /// every argument has run, so that each value is known with what it was bound or assigned to on the way, and before the
+    /// action of the call ends anything. `check_call_borrow_aliases` compares the places which are written in the call.
+    fn check_completed_arguments(&mut self, display: &str, args: &[Expr], modes: &[ast::ParamMode]) {
+        for (index, (argument, mode)) in args.iter().zip(modes).enumerate() {
+            let moves = *mode == ast::ParamMode::ByValue;
+            if args.len() < 2 || *mode == ast::ParamMode::Borrow || moves && !self.is_move_ty(argument.ty)
+                || self.reported_invalid_value_actions.contains(&(Self::expr_key(argument), Self::expr_key(argument)))
+            {
+                continue;
+            }
+            let owned = if moves {
+                self.completed_owned_roots(argument)
+            } else if matches!(argument.ty, Ty::Str) {
+                // The callee replaces the view, and cannot write the text.
+                continue;
+            } else {
+                self.own_storage_roots(argument)
+            };
+            let reached = args.iter().enumerate().find(|(peer_index, peer)| {
+                *peer_index != index
+                    && ty_may_borrow(peer.ty, self.structs, self.tuples, self.enums, self.tagged_types)
+                    && {
+                        // Two fields of one record share the root of the record, and not what each of them allocated.
+                        let record = self.expr_origin_place(argument).zip(self.expr_origin_place(peer))
+                            .filter(|(left, right)| left.0 == right.0 && self.is_disjoint_sibling_fields(left.0, &left.1, &right.1))
+                            .map(|(left, _)| self.stable_owner_root(left.0));
+                        self.viewed_roots(peer).iter().any(|root| owned.contains(root) && Some(root) != record.as_ref())
+                    }
+            });
+            if let Some((other, _)) = reached {
+                let (index, other) = (index + 1, other + 1);
+                self.diags.error(if moves {
+                    format!("argument {index} to '{display}' moves an owner which argument {other} views or holds")
+                } else {
+                    format!("borrowed argument {index} to '{display}' aliases argument {other}, whose mode may invalidate the same owner")
+                }, argument.span);
             }
         }
+    }
+
+    /// Every root by which a view may name the storage which a completed value owns.
+    fn completed_owned_roots(&self, value: &Expr) -> BorrowRoots {
+        let mut roots = self.generation_roots(value);
+        roots.extend(self.completed_action_values(value, false).into_iter().flat_map(|moved| self.own_storage_roots(moved)));
+        roots
+    }
+
+    /// The roots of the allocations and arrays which a completed value holds itself.
+    fn generation_roots(&self, value: &Expr) -> BorrowRoots {
+        let headers = self.completed_headers(value);
+        storage_type_paths(value.ty, self.storage_type_context()).headers.iter()
+            .filter(|header| header.kind != StorageHeaderKind::View)
+            .filter_map(|header| headers.leaves.get(&header.path))
+            .flat_map(|leaf| &leaf.generations)
+            .filter_map(|reference| self.borrows.storage.directory.entries.get(&reference.generation))
+            .flat_map(|entry| entry.historical_release_roots.iter().cloned())
+            .collect()
+    }
+
+    /// What a completed value views, whichever of its alternatives it is. A Copy element which is read out of an array views
+    /// what the array views, and not the array.
+    fn viewed_roots(&self, value: &Expr) -> BorrowRoots {
         let owns = |ty: Ty| self.is_move_ty(ty);
         let element_owns = |array: Ty| match array {
             Ty::Array(element, _) | Ty::DynArray(element) | Ty::Slice(element) => owns(scalar_to_ty(element)),
@@ -39248,58 +39293,18 @@ impl<'a> MoveCheck<'a> {
             Ty::DynSliceArray(_) => false,
             _ => true,
         };
-        let mut roots = BorrowRoots::new();
-        let mut work = vec![argument];
-        while let Some(value) = work.pop() {
-            match &value.kind {
-                ExprKind::Block(block) | ExprKind::FloatScope { block, .. }
-                | ExprKind::Arena(block) | ExprKind::NamedArena { block, .. }
-                | ExprKind::TaskGroup(block) | ExprKind::Unsafe(block) => {
-                    work.extend(block.value.as_deref());
-                    continue;
-                }
-                ExprKind::If { then, els, .. } => {
-                    work.extend(then.value.as_deref().into_iter().chain(els.value.as_deref()));
-                    continue;
-                }
-                ExprKind::Match { arms, .. } => {
-                    work.extend(arms.iter().map(|arm| &arm.body));
-                    continue;
-                }
-                ExprKind::ElseUnwrap { opt, fallback } => {
-                    work.extend([opt.as_ref(), fallback]);
-                    continue;
-                }
-                // No element views the array which holds it, unless it views what another one owns.
-                ExprKind::Index { recv, .. } | ExprKind::ElemField { recv, .. } if !owns(value.ty) && !element_owns(recv.ty) => {
-                    let array = self.own_storage_roots(recv);
-                    roots.extend(self.borrow_sources(value).into_iter().filter(|root| !array.contains(root)));
-                }
-                ExprKind::Field { .. } | ExprKind::TupleIndex { .. } if !owns(value.ty) => roots.extend(self.borrow_sources(value)),
-                _ => roots.extend(self.storage_roots(value)),
-            }
-            if !bound.is_empty() {
-                for node in hir_depth::expr_postorder(value) {
-                    if let ExprKind::Local(local) | ExprKind::Field { root: local, .. } | ExprKind::IndexField { base: local, .. } = &node.kind {
-                        work.extend(bound.remove(local).into_iter().flatten());
-                    }
-                }
-            }
+        let mut roots = self.completed_value_fact(value).flatten();
+        let mut inner = value;
+        while let Some(next) = borrow_transparent_value(inner) {
+            inner = next;
+        }
+        if let ExprKind::Index { recv, .. } | ExprKind::ElemField { recv, .. } = &inner.kind
+            && !owns(inner.ty) && !element_owns(recv.ty)
+        {
+            let array = self.generation_roots(recv);
+            roots.retain(|root| !array.contains(root));
         }
         roots
-    }
-
-    /// Note what the statements of a block bind or assign, if it may be a view.
-    fn bound_in<'b>(&self, block: &'b Block, bound: &mut align_hash::HashMap<LocalId, Vec<&'b Expr>>) {
-        for statement in &block.stmts {
-            match statement {
-                Stmt::Let { local, init: value } | Stmt::Assign { local, value, .. } | Stmt::AssignField { root: local, value, .. } =>
-                    bound.entry(*local).or_default().push(value),
-                Stmt::LetTuple { locals, init, .. } =>
-                    locals.iter().flatten().for_each(|local| bound.entry(*local).or_default().push(init)),
-                _ => {}
-            }
-        }
     }
 
     fn expr_origin_place(&self, expression: &Expr) -> Option<(LocalId, StoragePath)> {
@@ -39456,26 +39461,12 @@ impl<'a> MoveCheck<'a> {
         };
         for (index, mode) in modes.iter().copied().enumerate() {
             let Some(argument) = args.get(index) else { continue };
-            let moves = mode == ast::ParamMode::ByValue;
-            if moves && !self.is_move_ty(argument.ty) {
-                continue;
-            }
-            // What the call may write or free: the argument's own storage. A peer without a view
-            // cannot reach it, even if it was read from there.
-            let own_roots: BorrowRoots = match mode {
-                ast::ParamMode::Borrow => BorrowRoots::new(),
-                ast::ParamMode::BorrowMut | ast::ParamMode::Out => self.own_storage_roots(argument),
-                ast::ParamMode::ByValue => self.completed_action_values(argument, false)
-                    .into_iter().flat_map(|moved| self.own_storage_roots(moved)).collect(),
+            let roots = match mode {
+                ast::ParamMode::BorrowMut | ast::ParamMode::Out => self.borrow_mut_alias_roots(argument),
+                ast::ParamMode::Borrow => self.storage_roots(argument),
+                ast::ParamMode::ByValue => continue,
             };
-            let roots = if matches!(mode, ast::ParamMode::BorrowMut | ast::ParamMode::Out) {
-                self.borrow_mut_alias_roots(argument)
-            } else if moves {
-                BorrowRoots::new()
-            } else {
-                self.storage_roots(argument)
-            };
-            let argument_place = place(argument).filter(|_| !moves);
+            let argument_place = place(argument);
             let argument_origin = self.expr_origin_place(argument);
             for (peer_index, peer) in args.iter().enumerate() {
                 if peer_index == index {
@@ -39500,8 +39491,6 @@ impl<'a> MoveCheck<'a> {
                     (ast::ParamMode::Borrow, ast::ParamMode::Out) => true,
                     (ast::ParamMode::Borrow, ast::ParamMode::BorrowMut) => true,
                     (ast::ParamMode::Borrow, ast::ParamMode::ByValue) => self.is_move_ty(peer.ty),
-                    // The callee may free what moves in, and a view of it would outlive it.
-                    (ast::ParamMode::ByValue, ast::ParamMode::ByValue) => true,
                     _ => false,
                 };
                 if conflicts {
@@ -39525,17 +39514,13 @@ impl<'a> MoveCheck<'a> {
                     };
                     let has_conflicting_roots = roots.iter().any(|root| {
                         *root != BorrowRoot::ReadOnly && peer_roots.contains(root) && !parent_roots.contains(root)
-                    }) || (!own_roots.is_empty()
-                        && ty_may_borrow(peer.ty, self.structs, self.tuples, self.enums, self.tagged_types)
-                        && self.reached_storage_roots(peer).iter()
-                            .any(|root| own_roots.contains(root) && !parent_roots.contains(root)));
+                    });
                     if direct_overlap || has_conflicting_roots {
-                        let (moved, other) = (index + 1, peer_index + 1);
-                        let message = if moves {
-                            format!("argument {moved} to '{display}' moves an owner which argument {other} views or holds")
-                        } else {
-                            format!("borrowed argument {moved} to '{display}' aliases argument {other}, whose mode may invalidate the same owner")
-                        };
+                        let message = format!(
+                            "borrowed argument {} to '{display}' aliases argument {}, whose mode may invalidate the same owner",
+                            index + 1, peer_index + 1,
+                        );
+                        self.reported_invalid_value_actions.insert((Self::expr_key(argument), Self::expr_key(argument)));
                         self.diags.error(message, argument.span);
                         break;
                     }
@@ -47914,8 +47899,11 @@ impl<'a> MoveCheck<'a> {
                 self.check_callback_requirements(func, args, expression.span);
                 self.add_direct_parallel_transfer(func, args);
                 self.invalidate_call_callback_contents(Some(func), args);
-                self.apply_direct_mutable_call_effects(expression, func, args, moved);
                 let modes = self.named_param_modes.get(func).cloned();
+                if let Some(modes) = &modes {
+                    self.check_completed_arguments(func, args, modes);
+                }
+                self.apply_direct_mutable_call_effects(expression, func, args, moved);
                 self.finish_successful_call_arguments(
                     args,
                     modes.as_deref(),
@@ -47937,6 +47925,7 @@ impl<'a> MoveCheck<'a> {
                     _ => None,
                 };
                 if let Some(modes) = modes {
+                    self.check_completed_arguments("function value", args, &modes);
                     let view_summary = indirect_mutable_view_effect(
                         callee,
                         args.len(),
