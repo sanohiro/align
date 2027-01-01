@@ -4903,7 +4903,9 @@ fn lower_prepared_module<'c>(
     let drop_helpers = std::cell::RefCell::new(HashMap::default());
     for f in program.fns.iter().filter(|function| scope.defines(function)) {
         let builder = ctx.create_builder();
-        let stack_headers = stack_header_plan(f);
+        let byte_storage_plan = align_mir::byte_storage::plan(f, &byte_calls);
+        // A buffer whose bytes are in the frame has no header at all.
+        let stack_headers = stack_header_plan(f).without(|slot| byte_storage_plan.contains(slot));
         let view_facts = view_facts_plan(f);
         let borrowed_element_validation = BorrowedElementValidationIndex::new(f);
         let counted_loops = program
@@ -4966,7 +4968,7 @@ fn lower_prepared_module<'c>(
             values: HashMap::default(),
             integer_options: HashMap::default(),
             has_index_checks: None,
-            byte_storage_plan: align_mir::byte_storage::plan(f, &byte_calls),
+            byte_storage_plan,
             cursor_plan: align_mir::cursor::plan(f),
             cursors: Vec::new(),
             searches: align_mir::searches::plan(program, f),
@@ -9852,7 +9854,7 @@ struct FnGen<'c, 'a> {
 }
 
 fn is_builder_header_ty(ty: Ty) -> bool {
-    ty == Ty::Builder || ty.is_array_builder()
+    matches!(ty, Ty::Builder | Ty::Buffer) || ty.is_array_builder()
 }
 
 // ── View-header facts (plan 69 PR 1 / plan 68 G1, G2's `!range` half) ───────────────────────────
@@ -10335,6 +10337,16 @@ struct StackHeaderPlan {
 /// aliases, user-call arguments/returns, lifted-lambda threading, and any derived builder-typed SSA
 /// value. False negatives retain the boxed ABI; a false positive would return a stack pointer, so
 /// the proof stays intentionally small and auditable.
+impl StackHeaderPlan {
+    fn without(mut self, other: impl Fn(Slot) -> bool) -> Self {
+        self.slots.retain(|&slot| !other(slot));
+        self.storage.retain(|&slot| !other(slot));
+        self.new_values.retain(|_, slot| !other(*slot));
+        self.load_values.retain(|_, slot| !other(*slot));
+        self
+    }
+}
+
 fn stack_header_plan(f: &Function) -> StackHeaderPlan {
     let mut new_defs = HashMap::<ValueId, Ty>::default();
     let mut load_defs = HashMap::<ValueId, Slot>::default();
@@ -10344,6 +10356,7 @@ fn stack_header_plan(f: &Function) -> StackHeaderPlan {
             if let Stmt::Let(v, rv) = stmt {
                 match rv {
                     Rvalue::BuilderNew { .. }
+                    | Rvalue::BufferNew { .. }
                     | Rvalue::ArrayBuilderNew { region: None, .. } => {
                         new_defs.insert(*v, f.value_tys[*v as usize]);
                     }
@@ -10454,7 +10467,7 @@ fn stack_header_plan(f: &Function) -> StackHeaderPlan {
                     // Any builder-typed transform other than a direct new/load can carry a pointer
                     // across a call/branch/return boundary. Reject every candidate of that type.
                     if is_builder_header_ty(f.value_tys[*v as usize])
-                        && !matches!(rv, Rvalue::BuilderNew { .. } | Rvalue::ArrayBuilderNew { .. } | Rvalue::Load(_))
+                        && !matches!(rv, Rvalue::BuilderNew { .. } | Rvalue::BufferNew { .. } | Rvalue::ArrayBuilderNew { .. } | Rvalue::Load(_))
                     {
                         let ty = f.value_tys[*v as usize];
                         for slot in stores.keys().copied().filter(|s| f.slots[*s as usize] == ty) {
@@ -10480,6 +10493,17 @@ fn stack_header_plan(f: &Function) -> StackHeaderPlan {
                         | Rvalue::ArrayBuilderBuild { builder }
                         | Rvalue::ArrayBuilderLen(builder)
                         | Rvalue::ArrayBuilderRead { builder, .. } => Some(builder),
+                        Rvalue::BufferBytes(buffer)
+                        | Rvalue::BufferLen(buffer)
+                        | Rvalue::BufferCapacity(buffer)
+                        | Rvalue::BufferPut { buffer, .. }
+                        | Rvalue::BufferAppend { buffer, .. }
+                        | Rvalue::BufferAppendFilled { buffer, .. }
+                        | Rvalue::ReaderRead(_, buffer)
+                        | Rvalue::ReaderReadLine(_, buffer)
+                        | Rvalue::FilePread { buffer, .. }
+                        | Rvalue::FilePreadInto { buffer, .. }
+                            if f.operand_ty(buffer) == Ty::Buffer => Some(buffer),
                         _ => None,
                     };
                     if let Some(builder) = builder {
@@ -13134,6 +13158,14 @@ impl<'c, 'a> FnGen<'c, 'a> {
                         };
                         self.builder
                             .build_call(self.runtime(free), &[p.into()], "")
+                            .map_err(|e| self.err(e))?;
+                    } else if ty == Ty::Buffer && self.stack_header_slots.contains(slot) {
+                        let header = self
+                            .builder
+                            .build_load(self.ctx.ptr_type(AddressSpace::default()), self.slots[slot], "dropbuf")
+                            .map_err(|e| self.err(e))?;
+                        self.builder
+                            .build_call(self.runtime(RuntimeKey::BufferFreeStack), &[header.into()], "")
                             .map_err(|e| self.err(e))?;
                     } else if let Some(elem) = ty.array_builder_element() {
                         // An unfrozen `array_builder<T>`: free its storage + header. A `string`
@@ -15990,6 +16022,33 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     .try_as_basic_value().basic().expect("writer operation returns i32")
             }
             Rvalue::BufferNew { capacity, fill, alignment, pages } => {
+                if let Some(slot) = self.stack_header_new_values.get(&result_id).copied() {
+                    let word = self.ctx.i32_type();
+                    let fill = match fill {
+                        Some(fill) => {
+                            let fill = self.operand(fill)?.into_int_value();
+                            self.builder.build_int_z_extend(fill, word, "buf.fill").map_err(|e| self.err(e))?
+                        }
+                        None => word.const_all_ones(),
+                    };
+                    let args = [
+                        self.stack_headers[&slot].into(),
+                        self.operand(capacity)?.into(),
+                        fill.into(),
+                        self.operand(alignment)?.into(),
+                        self.operand(pages)?.into(),
+                    ];
+                    let call = self
+                        .builder
+                        .build_call(self.runtime(RuntimeKey::BufferInitStack), &args, "buf.stack")
+                        .map_err(|e| self.err(e))?;
+                    self.apply_native_call_attributes(RuntimeKey::BufferInitStack, call);
+                    return call
+                        .try_as_basic_value()
+                        .basic()
+                        .map(Some)
+                        .ok_or_else(|| self.err("buffer_init_stack returned no value"));
+                }
                 let mut args = vec![self.operand(capacity)?.into()];
                 let key = if let Some(fill) = fill {
                     args.push(self.operand(fill)?.into());
@@ -41062,8 +41121,8 @@ fn main() -> i32 = 0
     -> Result<(), Box<dyn std::error::Error>> {
         let source = concat!(
             "import std.process\nimport std.fs\n",
-            "fn bytes(value: u8) -> u8 { mut b := buffer.filled(1, value)\n",
-            " b.append_filled(1, value)\n return b.bytes()[1] }\n",
+            "fn bytes(value: u8) -> buffer { mut b := buffer.filled(1, value)\n",
+            " b.append_filled(1, value)\n return b }\n",
             "fn session(enabled: bool) { c := process.command(\"/bin/true\", [\"true\"])\n c.new_session(enabled) }\n",
             "fn access(d: fs.directory, m: fs.access_mode) -> Result<bool, Error> = d.access(m)\n",
             "fn relative(d: fs.directory, m: fs.access_mode) -> Result<bool, Error> = d.access_at(\"x\", m)\n",

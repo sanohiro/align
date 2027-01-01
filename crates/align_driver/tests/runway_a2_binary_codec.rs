@@ -617,7 +617,7 @@ fn bounded_byte_object_numeric_matrix() {
         }
     }
     let ir = emit_llvm(&src);
-    assert!(!ir.contains("call ptr @align_rt_buffer_new"), "{ir}");
+    assert!(!ir.contains("call ptr @align_rt_buffer_new") && !ir.contains("call ptr @align_rt_buffer_init_stack"), "{ir}");
     assert!(!ir.contains("call void @align_rt_buffer_free"), "{ir}");
     src.push_str(&format!("fn main() -> Result<(), Error> {{\n{calls} return Ok(())\n}}\n"));
     let out = build_and_run("bounded-byte-numeric", &src);
@@ -658,7 +658,7 @@ fn literal() -> u16 {
 }
 "#;
     let ir = emit_llvm_with_exports(functions, &["bits", "branch", "repeated", "literal"]);
-    assert!(!ir.contains("call ptr @align_rt_buffer_new"), "{ir}");
+    assert!(!ir.contains("call ptr @align_rt_buffer_new") && !ir.contains("call ptr @align_rt_buffer_init_stack"), "{ir}");
     assert!(!ir.contains("call void @align_rt_buffer_free"), "{ir}");
     let optimized = emit_llvm_optimized("fn bits(x: f32) -> u32 { mut b := buffer(4); b.put_f32_le(x); return b.bytes().u32_le(0) }\n", &["bits"]);
     let bits = explicit_export_core_body(&optimized, "bits");
@@ -713,7 +713,7 @@ fn literal() -> u16 {
         ("escape", "mut b := buffer(4); b.put_u32_le(x); return consume(b.bytes()).u32_le(0)"),
     ] {
         let ir = emit_llvm_with_exports(&format!("fn consume(xs: slice<u8>) -> slice<u8> = xs\nfn f(x: u32) -> u32 {{ {body} }}\n"), &["f"]);
-        assert!(ir.contains("call ptr @align_rt_buffer_new"), "{label}: {ir}");
+        assert!(ir.contains("call ptr @align_rt_buffer_init_stack"), "{label}: {ir}");
     }
 }
 
@@ -795,7 +795,7 @@ fn local(x: u32, xs: slice<i64>) -> u32 {
 }
 "#;
     let ir = emit_llvm_with_exports(functions, &["local"]);
-    assert!(!ir.contains("call ptr @align_rt_buffer_new"), "{ir}");
+    assert!(!ir.contains("call ptr @align_rt_buffer_new") && !ir.contains("call ptr @align_rt_buffer_init_stack"), "{ir}");
     assert!(!ir.contains("call void @align_rt_buffer_free"), "{ir}");
     let out = build_and_run("local-byte-readers", &format!("{functions}\nfn main() {{ print(local(17, [3])) }}\n"));
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -813,7 +813,7 @@ fn escaping(x: u32) -> u32 {
 }
 "#;
     let ir = emit_llvm_with_exports(escaping, &["escaping"]);
-    assert!(ir.contains("call ptr @align_rt_buffer_new"), "{ir}");
+    assert!(ir.contains("call ptr @align_rt_buffer_init_stack"), "{ir}");
 }
 
 #[test]
@@ -824,7 +824,7 @@ fn imported_byte_readers_remain_opaque_to_per_unit_storage_selection() {
     let unit = build_per_unit_multi("opaque-byte-reader", &[("reader.align", library), ("main.align", source)], "main.align");
     let entry = unit.walk.units.iter().find(|unit| unit.is_entry).expect("entry");
     let ir = align_driver::emit_llvm_ir(&entry.mir, BuildTarget::Baseline, Profile::Release, false, &[], false).expect("per-unit byte IR");
-    assert!(ir.contains("call ptr @align_rt_buffer_new"), "{ir}");
+    assert!(ir.contains("call ptr @align_rt_buffer_init_stack"), "{ir}");
 }
 
 fn reached_byte_guards(function: &align_mir::Function) -> usize {

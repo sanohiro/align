@@ -8,8 +8,8 @@ ownership. Six native-observation rows and the lossy/SHA-1 rows are implemented.
 returning independently owned pointer/length results from borrowed bytes. Canonical leaf tags are unchanged. R88 adds the ordinary-path regular-reader row (plan 58). Plan 65's
 SIMD-surface consistency capability adds `BufferAppendFilled`. Unsigned integer display adds `PrintU64`, a non-retaining `u64` input with
 `void(i64)` native ABI and the same stdout/flush behavior as signed display.
-Current inventory: 540 keyed,
-560 base, 565 alloc-count, 562 par-map-probe and 567 maximum exports.
+Current inventory: 542 keyed,
+562 base, 567 alloc-count, 564 par-map-probe and 569 maximum exports.
 
 [Plan 301](301-loop-regex-validation.md) adds A140 for repeated searches.
 The trailing exclusive validation byte belongs to one generated search
@@ -119,7 +119,7 @@ owned JSON, exclusive filesystem publication, retained-root regular-file access,
 lifecycle, HTTP client
 raw/SSE receive streaming, asymmetric signatures, `std.log`, `core.codec`, `pkg.frame`, `pkg.kv`,
 `pkg.csv`, `pkg.ws`, `pkg.template`, named time/path wire formats, incremental SHA-256 host observation and ordinary directory operations, there
-are 540 `RuntimeKey` variants and a one-to-one native-symbol record. Relative to Am-c1, F-B added
+are 542 `RuntimeKey` variants and a one-to-one native-symbol record. Relative to Am-c1, F-B added
 `ArrayBuilderNewIn`; the four
 AEAD symbols that were previously selected from `AeadCipher × AeadDir` become
 ordinary typed keys; they may no longer bypass the registry. Twenty always-built
@@ -165,7 +165,7 @@ added six keyed rows, `core.codec` then added eight, `pkg.frame` added two, `pkg
 source-reachable unkeyed row, `pkg.csv` added one keyed row, `pkg.ws` added eleven keyed rows, and
 `pkg.template` added five keyed rows. Their runtime
 definitions and registry entries activated atomically at their respective capability boundaries: the current exact counts
-are 540 keyed records, 560 base records, and 567 records in the maximum optional-probe export table.
+are 542 keyed records, 562 base records, and 569 records in the maximum optional-probe export table.
 No new probe category was introduced. The implemented `pkg.kv` row reuses an existing ABI shape. Its two
 independently useful prerequisites first hardened the shared TCP timeout substrate and existing
 TCP-derived writers without changing a symbol, key, shape, attribute, or count.
@@ -216,6 +216,8 @@ declaration golden owns the emitted declaration and the class token together.
 | `ArrayBuilderLen` | `align_rt_array_builder_len` | `IndirectStorage` |
 | `BufferFilled` | `align_rt_buffer_filled` | `AllocNew` |
 | `BufferFree` | `align_rt_buffer_free` | `IndirectStorage` |
+| `BufferFreeStack` | `align_rt_buffer_free_stack` | `IndirectStorage` |
+| `BufferInitStack` | `align_rt_buffer_init_stack` | `IndirectStorage` |
 | `BufferLen` | `align_rt_buffer_len` | `IndirectStorage` |
 | `BufferNew` | `align_rt_buffer_new` | `AllocNew` |
 | `BufferPut` | `align_rt_buffer_put` | `IndirectStorage` |
@@ -1726,7 +1728,7 @@ from the bodies. A merged body also carries no producer string attribute.
 | A59 | `void @SYM(i64)` | `align_rt_process_exit` |
 | A60 | `void @SYM(i64, i64)` | `align_rt_bounds_fail`, `align_rt_len_mismatch_fail`, `align_rt_utf8_boundary_fail` |
 | A61 | `void @SYM(i64, i64, i64)` | `align_rt_range_fail` |
-| A62 | `void @SYM(ptr)` | `align_rt_http2_free`, `align_rt_arena_end`, `align_rt_tg_end`, `align_rt_free`, `align_rt_builder_pop_comma`, `align_rt_tcp_conn_free`, `align_rt_tcp_listener_free`, `align_rt_udp_socket_free`, `align_rt_child_free`, `align_rt_command_env_clear`, `align_rt_command_free`, `align_rt_run_output_free`, `align_rt_io_reader_free`, `align_rt_io_writer_free`, `align_rt_io_file_free`, `align_rt_buffer_free`, `align_rt_array_builder_free`, `align_rt_array_builder_free_stack`, `align_rt_array_builder_free_strings`, `align_rt_array_builder_free_strings_stack`, `align_rt_crypto_random`, `align_rt_crypto_key_free`, `align_rt_rng_seed_os`, `align_rt_cli_command_free`, `align_rt_cli_parsed_free`, `align_rt_http_request_free`, `align_rt_http_read_stream_free`, `align_rt_http_resp_free`, `align_rt_http_client_free`, `align_rt_http_server_free`, `align_rt_regex_captures_free`, `align_rt_regex_free`, `align_rt_http_ctx_free`, `align_rt_http_response_free`, `align_rt_http_stream_free`, `align_rt_builder_free`, `align_rt_builder_free_stack`, `align_rt_crypto_digest_free`, `align_rt_fs_watcher_free`, `align_rt_shm_free` |
+| A62 | `void @SYM(ptr)` | `align_rt_http2_free`, `align_rt_arena_end`, `align_rt_tg_end`, `align_rt_free`, `align_rt_builder_pop_comma`, `align_rt_buffer_free_stack`, `align_rt_tcp_conn_free`, `align_rt_tcp_listener_free`, `align_rt_udp_socket_free`, `align_rt_child_free`, `align_rt_command_env_clear`, `align_rt_command_free`, `align_rt_run_output_free`, `align_rt_io_reader_free`, `align_rt_io_writer_free`, `align_rt_io_file_free`, `align_rt_buffer_free`, `align_rt_array_builder_free`, `align_rt_array_builder_free_stack`, `align_rt_array_builder_free_strings`, `align_rt_array_builder_free_strings_stack`, `align_rt_crypto_random`, `align_rt_crypto_key_free`, `align_rt_rng_seed_os`, `align_rt_cli_command_free`, `align_rt_cli_parsed_free`, `align_rt_http_request_free`, `align_rt_http_read_stream_free`, `align_rt_http_resp_free`, `align_rt_http_client_free`, `align_rt_http_server_free`, `align_rt_regex_captures_free`, `align_rt_regex_free`, `align_rt_http_ctx_free`, `align_rt_http_response_free`, `align_rt_http_stream_free`, `align_rt_builder_free`, `align_rt_builder_free_stack`, `align_rt_crypto_digest_free`, `align_rt_fs_watcher_free`, `align_rt_shm_free` |
 | A66 | `void @SYM(ptr, i64)` | `align_rt_print_str`, `align_rt_tcp_read_timeout`, `align_rt_tcp_write_timeout`, `align_rt_command_timeout`, `align_rt_free_string_array`, `align_rt_rng_seed_with`, `align_rt_http_timeout`, `align_rt_http_client_timeout`, `align_rt_http_max_response_body_bytes`, `align_rt_http_client_max_response_body_bytes`, `align_rt_http_server_max_request_body_bytes`, `align_rt_free_response_array`, `align_rt_shm_finish`, `align_rt_sort_f32`, `align_rt_sort_f64`, `align_rt_sort_i16`, `align_rt_sort_i32`, `align_rt_sort_i64`, `align_rt_sort_i8`, `align_rt_sort_str`, `align_rt_sort_u16`, `align_rt_sort_u32`, `align_rt_sort_u64`, `align_rt_sort_u8` |
 | A68 | `void @SYM(ptr, i64, i64, i64, ptr)` | `align_rt_gather_i64` |
 | A69 | `void @SYM(ptr, i64, i64, ptr)` | `align_rt_json_doc_at` |
@@ -1877,7 +1879,7 @@ LLVM construction and receives no runtime-feature input.
 
 Tests compare:
 
-- all 540 keys, mapped symbols, LLVM declaration types, and derived effects
+- all 542 keys, mapped symbols, LLVM declaration types, and derived effects
   against this table through the checked-in
   `crates/align_codegen_llvm/tests/golden/runtime_abi_declarations.txt`;
 - the base native symbols against default-feature `align_runtime` exports,
@@ -2174,6 +2176,7 @@ migrate together; no compatibility exports are retained.
 | ArrayBuilderCapacity | `noalias ptr @align_rt_array_builder_new(i64 stride, i64 capacity) {nofree nounwind}` | Fresh heap header; validated count × stride before any acquisition; initialized length zero; nonzero requested storage reserved. |
 | ArrayBuilderRegionCapacity | `noalias ptr @align_rt_array_builder_new_in(ptr arena, i64 stride, i64 align, i64 capacity) {nounwind}` | Existing arena/stride/alignment validation precedes count/layout validation and allocation. Header and initial chunk belong to the arena; length zero. |
 | ArrayBuilderStackCapacity | `ptr @align_rt_array_builder_init_stack(ptr out, i64 stride, i64 capacity)` | Existing writable 64-byte/16-aligned header precondition; same count/layout validation; heap payload with stack header. |
+| BufferInitStack | `ptr @align_rt_buffer_init_stack(ptr out, i64 capacity, i32 fill, i64 alignment, i32 pages)` | The same header precondition. A negative fill is `buffer`, a byte is `buffer.filled`, each with the checks and the allocation of its boxed constructor. Ends with `align_rt_buffer_free_stack` |
 
 Plan231 preserves an exact zero element stride in heap as well as region headers. Heap
 constructors reject negative/unrepresentable stride before capacity validation or allocation.

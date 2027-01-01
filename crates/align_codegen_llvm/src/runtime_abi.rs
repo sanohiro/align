@@ -49,6 +49,7 @@ enum RuntimeAbiShape {
     ArrayBuilderCapacity,
     ArrayBuilderRegionCapacity,
     ArrayBuilderStackCapacity,
+    BufferInitStack,
     A00,
     A01,
     A02,
@@ -384,6 +385,8 @@ fn runtime_effects(id: RuntimeAbiId) -> RuntimeEffects {
         RuntimeAbiId::Keyed(RuntimeKey::BufferCapacity) => RuntimeEffects { class: EffectClass::IndirectStorage, argmem: ArgMem::Unstated, params: &[], escapes: &[0], releases: Release::None, returns_fresh: false, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::BufferFilled) => RuntimeEffects { class: EffectClass::AllocNew, argmem: ArgMem::None, params: &[], escapes: &[], releases: Release::None, returns_fresh: true, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::BufferFree) => RuntimeEffects { class: EffectClass::IndirectStorage, argmem: ArgMem::Unstated, params: &[], escapes: &[0], releases: Release::Indirect, returns_fresh: false, diverges: false },
+        RuntimeAbiId::Keyed(RuntimeKey::BufferFreeStack) => RuntimeEffects { class: EffectClass::IndirectStorage, argmem: ArgMem::Unstated, params: &[], escapes: &[0], releases: Release::Indirect, returns_fresh: false, diverges: false },
+        RuntimeAbiId::Keyed(RuntimeKey::BufferInitStack) => RuntimeEffects { class: EffectClass::IndirectStorage, argmem: ArgMem::Unstated, params: &[], escapes: &[0], releases: Release::None, returns_fresh: false, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::BufferLen) => RuntimeEffects { class: EffectClass::IndirectStorage, argmem: ArgMem::Unstated, params: &[], escapes: &[0], releases: Release::None, returns_fresh: false, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::BufferNew) => RuntimeEffects { class: EffectClass::AllocNew, argmem: ArgMem::None, params: &[], escapes: &[], releases: Release::None, returns_fresh: true, diverges: false },
         RuntimeAbiId::Keyed(RuntimeKey::BufferPut) => RuntimeEffects { class: EffectClass::IndirectStorage, argmem: ArgMem::Unstated, params: &[], escapes: &[0], releases: Release::None, returns_fresh: false, diverges: false },
@@ -1318,6 +1321,8 @@ pub(super) fn runtime_abi(key: RuntimeKey) -> RuntimeAbi {
             symbol: "align_rt_buffer_free",
             shape: RuntimeAbiShape::A62,
         },
+        RuntimeKey::BufferFreeStack => RuntimeAbi { key, symbol: "align_rt_buffer_free_stack", shape: RuntimeAbiShape::A62 },
+        RuntimeKey::BufferInitStack => RuntimeAbi { key, symbol: "align_rt_buffer_init_stack", shape: RuntimeAbiShape::BufferInitStack },
         RuntimeKey::BufferLen => RuntimeAbi {
             key,
             symbol: "align_rt_buffer_len",
@@ -3392,15 +3397,15 @@ fn validate_effects(abi: RuntimeAbi, effects: RuntimeEffects) -> Result<(), Stri
 }
 
 pub(super) fn validate_registry() -> Result<(), String> {
-    if RuntimeKey::ALL.len() != 540 || keyed_runtime_abis().len() != 540 {
+    if RuntimeKey::ALL.len() != 542 || keyed_runtime_abis().len() != 542 {
         return Err("runtime ABI registry invariant: key-count".to_string());
     }
-    if runtime_abis().count() != 560 {
+    if runtime_abis().count() != 562 {
         return Err("runtime ABI registry invariant: base-count".to_string());
     }
 
     let mut keys = HashSet::with_capacity_and_hasher(RuntimeKey::ALL.len(), Default::default());
-    let mut symbols = HashSet::with_capacity_and_hasher(560, Default::default());
+    let mut symbols = HashSet::with_capacity_and_hasher(562, Default::default());
     for abi in keyed_runtime_abis() {
         validate_effects(abi, runtime_effects(abi.key))?;
         let key = abi
@@ -4186,6 +4191,10 @@ fn shape_spec(shape: RuntimeAbiShape) -> RuntimeAbiShapeSpec {
             ret: NativeReturn::I64,
             params: &[NativeType::Ptr, NativeType::F64, NativeType::I64],
         },
+        RuntimeAbiShape::BufferInitStack => RuntimeAbiShapeSpec {
+            ret: NativeReturn::Ptr,
+            params: &[NativeType::Ptr, NativeType::I64, NativeType::I32, NativeType::I64, NativeType::I32],
+        },
         RuntimeAbiShape::BufferNew => RuntimeAbiShapeSpec {
             ret: NativeReturn::Ptr, params: &[NativeType::I64, NativeType::I64, NativeType::I32],
         },
@@ -4747,17 +4756,17 @@ mod tests {
         );
         validate_registry().unwrap_or_else(|error| panic!("valid runtime registry: {error}"));
         let rows: Vec<_> = runtime_abis().collect();
-        assert_eq!(rows.len(), 560);
+        assert_eq!(rows.len(), 562);
         assert_eq!(
             rows.iter().map(|row| row.key).collect::<HashSet<_>>().len(),
-            560
+            562
         );
         assert_eq!(
             rows.iter()
                 .map(|row| row.symbol)
                 .collect::<HashSet<_>>()
                 .len(),
-            560
+            562
         );
         for (key, row) in RuntimeKey::ALL.into_iter().zip(keyed_runtime_abis()) {
             assert_eq!(row.key, RuntimeAbiId::Keyed(key));
@@ -4807,7 +4816,7 @@ mod tests {
     #[test]
     fn runtime_effects_registry_is_total_and_structurally_valid() {
         validate_registry().unwrap();
-        assert_eq!(runtime_abis().map(|abi| runtime_effects(abi.key)).count(), 560);
+        assert_eq!(runtime_abis().map(|abi| runtime_effects(abi.key)).count(), 562);
 
         let expect_rule = |abi, effects, rule: &str| {
             let error = validate_effects(abi, effects).unwrap_err();
@@ -4934,7 +4943,7 @@ mod tests {
     fn runtime_abi_extern_type_matrix_is_exact_for_every_row_and_ordinal() {
         let ctx = inkwell::context::Context::create();
         let rows: Vec<_> = runtime_abis().collect();
-        assert_eq!(rows.len(), 560);
+        assert_eq!(rows.len(), 562);
 
         for row in rows {
             let symbol = row.symbol;

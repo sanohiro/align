@@ -8,7 +8,7 @@ the evidence. They are not a backlog of approved changes.
 
 Everything is merged. Plans 374 to 440 came with pull request 1492, the reference list with 1493, plans 441 to
 455 with 1494, plans 456 to 489 with 1495 on 2027-01-01, and [plan 490](490-llvm-23.md) with 1496. 1497, from another session, has
-faster paths of the runtime for x86-64. Plans 491 to 502 are on the local branch `perf/optimization-survey-2`, which has 1497 in it, and are not
+faster paths of the runtime for x86-64. Plans 491 to 503 are on the local branch `perf/optimization-survey-2`, which has 1497 in it, and are not
 pushed. Only the [tools](#measure) of the loop are not in the repository. The next trial goes on there:
 
 ```bash
@@ -29,7 +29,7 @@ at generated code or at the cache most have run since, the other 208 of 343 have
 | --- | --- |
 | Baseline | Small programs beside C and Rust, and real programs: [2026-12-31](468-survey-of-generated-code.md#baseline). The older one of [real programs](456-survey-of-real-programs.md#baseline) |
 | List of candidates | [That of the libraries](500-survey-of-the-libraries.md) now. [The second](468-survey-of-generated-code.md#candidates-in-order), 21 of them, 18 done. [The first](456-survey-of-real-programs.md#candidates-in-order) is done |
-| Trials since the last measurement | Three, [501](501-a-text-and-its-own-trim.md), [502](502-searches-ahead-of-a-loop.md) and candidate 3 of [the libraries](500-survey-of-the-libraries.md), which was rejected. [Measured after 499](468-survey-of-generated-code.md#after-plans-496-to-499) |
+| Trials since the last measurement | Four, [501](501-a-text-and-its-own-trim.md), [502](502-searches-ahead-of-a-loop.md), [503](503-buffer-headers-in-the-frame.md) and candidate 3 of [the libraries](500-survey-of-the-libraries.md), which was rejected. [Measured after 499](468-survey-of-generated-code.md#after-plans-496-to-499) |
 | Next | Step 4 of the [order of work](#order-of-work-from-2027-01-01) of the owner |
 
 The [order of what counts](#what-counts) changed on 2026-12-31, after plan 467: the speed of the generated
@@ -720,3 +720,4 @@ The times of a row compare with the tree before it, in one session.
 | [499](499-parts-of-texts-compared-in-place.md) | `starts_with` and `ends_with` of a literal of up to 16 bytes are compared in the program, as `==` | 2.24 to 1.30 cycles for each text, Rust 1.64. Real programs the same |
 | [501](501-a-text-and-its-own-trim.md) | `s == s.trim()` looks at the ends of the text, and the trims of the runtime at one word | `--index` of align-llm 22 % fewer instructions, 9 % fewer cycles |
 | [502](502-searches-ahead-of-a-loop.md) | A loop over the lines of a text finds the ends of the next lines ahead, in blocks of 64 bytes | `--index` of align-llm 27 % fewer cycles. Lines of a long text 0.53 to 0.37 cycles for each byte, of 100 bytes 0.62 to 0.81 |
+| [503](503-buffer-headers-in-the-frame.md) | The header of a buffer which stays in its function is in the frame | 40 to 60 cycles for each buffer: 16 puts of `f32` 7.3 to 4.8 cycles each. Real programs as before |

@@ -12613,9 +12613,8 @@ fn buffer_storage_with_alignment(alignment: i64, pages: i32) -> BufferStorage {
     storage
 }
 
-/// `buffer(cap, alignment, pages)` — open an owned byte buffer whose read window is `cap` bytes (`<= 0` → empty).
-#[unsafe(no_mangle)]
-pub extern "C" fn align_rt_buffer_new(cap: i64, alignment: i64, pages: i32) -> *mut Buffer {
+/// The value of `buffer(cap, alignment, pages)`.
+fn buffer_value(cap: i64, alignment: i64, pages: i32) -> Buffer {
     let mut data = buffer_storage_with_alignment(alignment, pages);
     let requested = safe_len(cap).unwrap_or(0);
     // `try_reserve` so a bogus/huge capacity fails softly instead of aborting on OOM. The read
@@ -12626,17 +12625,11 @@ pub extern "C" fn align_rt_buffer_new(cap: i64, alignment: i64, pages: i32) -> *
         Ok(()) => requested,
         Err(_) => 0,
     };
-    #[cfg(test)]
-    if owned_allocator_failpoint() { panic_abort("buffer header allocation failed"); }
-    let buffer = Box::into_raw(Box::new(Buffer::new(data, cap)));
-    #[cfg(feature = "alloc-count")]
-    requested_live_insert(1, buffer.cast(), 64usize.saturating_add(cap));
-    buffer
+    Buffer::new(data, cap)
 }
 
-/// `buffer.filled(length, value, alignment, pages)` — exactly initialized bytes in one aligned payload acquisition.
-#[unsafe(no_mangle)]
-pub extern "C" fn align_rt_buffer_filled(length: i64, value: u8, alignment: i64, pages: i32) -> *mut Buffer {
+/// The value of `buffer.filled(length, value, alignment, pages)`.
+fn filled_buffer_value(length: i64, value: u8, alignment: i64, pages: i32) -> Buffer {
     // Validate alignment before count/allocation, as in the ordinary constructor.
     let admitted = buffer_storage_with_alignment(alignment, pages);
     let requested = safe_len(length).unwrap_or_else(|()| align_rt_alloc_size_fail());
@@ -12645,12 +12638,63 @@ pub extern "C" fn align_rt_buffer_filled(length: i64, value: u8, alignment: i64,
     let data = BufferStorage::try_filled(requested, value, admitted.alignment(), pages)
         .unwrap_or_else(|()| panic_abort("buffer allocation failed"));
     let cap = data.capacity();
+    Buffer::new(data, cap)
+}
+
+fn boxed_buffer(value: Buffer) -> *mut Buffer {
     #[cfg(test)]
     if owned_allocator_failpoint() { panic_abort("buffer header allocation failed"); }
-    let buffer = Box::into_raw(Box::new(Buffer::new(data, cap)));
     #[cfg(feature = "alloc-count")]
-    requested_live_insert(1, buffer.cast(), 64usize.saturating_add(cap));
+    let bytes = 64usize.saturating_add(value.window());
+    let buffer = Box::into_raw(Box::new(value));
+    #[cfg(feature = "alloc-count")]
+    requested_live_insert(1, buffer.cast(), bytes);
     buffer
+}
+
+/// `buffer(cap, alignment, pages)` — open an owned byte buffer whose read window is `cap` bytes (`<= 0` → empty).
+#[unsafe(no_mangle)]
+pub extern "C" fn align_rt_buffer_new(cap: i64, alignment: i64, pages: i32) -> *mut Buffer {
+    boxed_buffer(buffer_value(cap, alignment, pages))
+}
+
+/// `buffer.filled(length, value, alignment, pages)` — exactly initialized bytes in one aligned payload acquisition.
+#[unsafe(no_mangle)]
+pub extern "C" fn align_rt_buffer_filled(length: i64, value: u8, alignment: i64, pages: i32) -> *mut Buffer {
+    boxed_buffer(filled_buffer_value(length, value, alignment, pages))
+}
+
+/// Both constructors for a buffer which stays in its function: the header is in the frame, and only the bytes are
+/// allocated. `fill` is the byte of `buffer.filled`, or negative for `buffer`.
+///
+/// # Safety
+/// `out` points to 64 writable bytes, aligned to 16, which outlive the buffer and hold no live one. It ends with
+/// [`align_rt_buffer_free_stack`] and nothing else.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn align_rt_buffer_init_stack(out: *mut u8, cap: i64, fill: i32, alignment: i64, pages: i32) -> *mut Buffer {
+    debug_assert!(!out.is_null() && out.addr().is_multiple_of(core::mem::align_of::<Buffer>()));
+    let value = match u8::try_from(fill) {
+        Ok(fill) => filled_buffer_value(cap, fill, alignment, pages),
+        Err(_) => buffer_value(cap, alignment, pages),
+    };
+    #[cfg(feature = "alloc-count")]
+    requested_live_insert(1, out, value.window());
+    let buffer = out.cast::<Buffer>();
+    unsafe { buffer.write(value) };
+    buffer
+}
+
+/// Free the bytes of a buffer whose header is in the frame.
+///
+/// # Safety
+/// `b` is null or a live buffer of [`align_rt_buffer_init_stack`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn align_rt_buffer_free_stack(b: *mut Buffer) {
+    if !b.is_null() {
+        #[cfg(feature = "alloc-count")]
+        requested_live_remove(1, b.cast());
+        unsafe { b.drop_in_place() };
+    }
 }
 
 /// Acquire both payload and handle before publishing an owner. The header uses the global

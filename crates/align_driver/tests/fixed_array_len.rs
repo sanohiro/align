@@ -277,7 +277,7 @@ fn bound(c: bool) {
 }
 fn scoped() {
   baseline := live()
-  witness := buffer(4096)
+  witness := Item{marker: 7, owner: buffer(4096)}
   single := live() - baseline
   if single <= 0 { print("probe-inactive") }
   print((arena local {

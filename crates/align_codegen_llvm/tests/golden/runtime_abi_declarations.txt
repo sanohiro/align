@@ -28,6 +28,8 @@ key|BufferBytes|buffer_bytes|IndirectStorage|declare void @align_rt_buffer_bytes
 key|BufferCapacity|buffer_capacity|IndirectStorage|declare i64 @align_rt_buffer_capacity(ptr) #2
 key|BufferFilled|buffer_filled|AllocNew|declare noalias ptr @align_rt_buffer_filled(i64, i8 zeroext, i64, i32) #0
 key|BufferFree|buffer_free|IndirectStorage|declare void @align_rt_buffer_free(ptr) #2
+key|BufferFreeStack|buffer_free_stack|IndirectStorage|declare void @align_rt_buffer_free_stack(ptr) #2
+key|BufferInitStack|buffer_init_stack|IndirectStorage|declare ptr @align_rt_buffer_init_stack(ptr, i64, i32, i64, i32) #2
 key|BufferLen|buffer_len|IndirectStorage|declare i64 @align_rt_buffer_len(ptr) #2
 key|BufferNew|buffer_new|AllocNew|declare noalias ptr @align_rt_buffer_new(i64, i64, i32) #0
 key|BufferPut|buffer_put|IndirectStorage|declare ptr @align_rt_buffer_put(ptr, i64) #2

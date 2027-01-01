@@ -48,14 +48,14 @@ None of these has a new candidate. `json.doc` had its plans, the last ones [433]
 | 2 | `find` of one byte | 2,370 | [Done](502-searches-ahead-of-a-loop.md) for loops over lines: `--index` takes 27 % fewer cycles. What is inside of a single search [had no effect](501-a-text-and-its-own-trim.md#rejected) |
 | 3 | `==` of texts of unknown length | 550 | Rejected. With two loads from each end in place of `memcmp` for up to 32 bytes, in `==`, `starts_with` and `ends_with`, tokens to text took 1.3 % fewer instructions and 1.6 % fewer cycles, and the index 0.9 % more instructions and as many cycles. The texts are entries of a large table in no order, so this time is likely the wait for memory. [Plan 499](499-parts-of-texts-compared-in-place.md) did literals |
 | 4 | `pow` with a constant exponent | 320 | Left. Each way around the C library gives other last bits, and the consumer compares its pictures with a reference |
-| 5 | Small allocations of the tokenizer | 170 | Nine arrays for each word, as long as the word or three times that, which a helper makes and returns. They end with the function, so the frame could have them, but the helper would have to take the storage from its caller. A large change, for at most 11 % of this one workload |
+| 5 | Small allocations of the tokenizer | 170 | Nine arrays for each word, as long as the word or three times that, which a helper makes and returns. They end with the function, so the frame could have them, but the helper would have to take the storage from its caller. A large change, for at most 11 % of this one workload. The language has a word for storage of this kind, `arena`, which the program could use where it makes them |
 | 6 | `log` | 130 | Left, as `pow` |
 | 7 | Random numbers | 30 | |
-| 8 | `put_*` and `append` of short buffers | | 1.1 to 1.6 times C and Rust with 16 elements. About 600 uses in the consumers, none seen in a profile |
+| 8 | `put_*` and `append` of short buffers | | [Done](503-buffer-headers-in-the-frame.md): 1.1 to 1.6 times C and Rust with 16 elements are now 1.03 to 1.1. No profile had them |
 | 9 | Sorts of records by fields, 16 to 1,000 | | 1.1 to 1.55 times. 38 uses, none seen in a profile |
 | 10 | `builder_slices`, words of a text by a call, `push` of wide records | | 1.2 to 1.6 times. None seen in a profile |
 
-Candidates 8 to 10 come from the [pass over the small measurements](468-survey-of-generated-code.md#one-pass-through-what-is-over-10--behind) and wait for
+Candidates 8 to 10 came from the [pass over the small measurements](468-survey-of-generated-code.md#one-pass-through-what-is-over-10--behind) and wait for
 the others.
 
 ## Not for the compiler
