@@ -926,7 +926,8 @@ Preferred implementation:
    previous pool result remains closed for the blanket-zero policy.
 
 **Implementation result.** ([Plan 442](442-arena-blocks-in-a-list.md) has since replaced both kinds of
-`ArenaChunk` by plain allocations with a header.) Chunk backing is now an `ArenaChunk::Uninit(Vec<MaybeUninit<u8>>)` or
+`ArenaChunk` by plain allocations with a header, and since [plan 494](494-arena-storage-without-zeros.md) generated
+code and `csv.decode` get storage without zeros too. Only task groups keep them.) Chunk backing is now an `ArenaChunk::Uninit(Vec<MaybeUninit<u8>>)` or
 `ArenaChunk::Zeroed(Vec<u8>)`; no Rust byte slice covers raw capacity. `alloc_uninit` and
 `alloc_zeroed` share bump/alignment logic. A fresh conservative chunk deliberately keeps `Vec<u8>`
 so the platform allocator can retain lazy/calloc zero pages; a zeroed allocation in an uninitialized

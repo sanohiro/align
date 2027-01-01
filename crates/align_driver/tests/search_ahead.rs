@@ -165,3 +165,35 @@ fn main() -> i32 {
     let out = build_and_run("search-ahead", source);
     assert_eq!(String::from_utf8_lossy(&out.stdout), "0\n".repeat(41), "{}", String::from_utf8_lossy(&out.stderr));
 }
+
+/// Each list takes 824 bytes of the frame. Loops in a row, and loops in a loop, take turns; a loop around them has its own.
+#[test]
+fn loops_take_turns_with_lists() {
+    if !backend_available() {
+        return;
+    }
+    let line = |cursor: &str, byte: &str| format!("s[{cursor}..s.len()].find(\"{byte}\") else {{ s.len() - {cursor} }}");
+    let inner = |byte: &str| {
+        format!("    {{ mut b := cursor\n    loop {{ if b >= s.len() {{ break }}\n      step := {}\n      total = total * 3 + step\n      b = b + step + 1\n      if step > 2 {{ break }}\n    }} }}\n", line("b", byte))
+    };
+    let (row, nest) = (
+        ["a", "b", "a", "c", "b", "a"].map(|byte| format!("  {{ mut cursor := 0\n  loop {{ if cursor >= s.len() {{ break }}\n    at := {}\n    total = total * 3 + at\n    cursor = cursor + at + 1\n  }} }}\n", line("cursor", byte))).join(""),
+        format!("  {{ mut cursor := 0\n  loop {{ if cursor >= s.len() {{ break }}\n    at := {}\n{}{}    total = total * 3 + at\n    cursor = cursor + at + 1\n  }} }}\n", line("cursor", "c"), inner("a"), inner("b")),
+    );
+    for (name, lists, searches, loops) in [("row", 1, 6, &row), ("nest", 2, 3, &nest), ("both", 2, 9, &format!("{row}{nest}"))] {
+        let source = format!(
+            "fn run(s: str) -> i64 {{\n  mut total := 0\n{loops}  return total\n}}\n\
+             fn main() -> i32 {{\n  print(run(\"abcaabbccxabcyyyyaaab\"))\n  print(run(\"\"))\n  print(run(\"cba cba cccc b\"))\n  return 0\n}}\n"
+        );
+        let ir = emit_llvm(&source);
+        let run = ir.split("define ").find(|body| body.contains("search.list")).expect("the searches have a list");
+        assert_eq!(run.matches("= alloca [103 x i64]").count(), lists, "{name}");
+        assert_eq!(run.matches("call i64 @align_rt_str_find_next").count(), searches, "{name}");
+        // A part which ends before the text has the same answers, and no list.
+        let plain = source.replace("..s.len()]", "..s.len() + 0 * total]");
+        assert!(!emit_llvm(&plain).contains("search.list"));
+        let (ahead, single) = (build_and_run("search-ahead-turns", &source), build_and_run("search-ahead-plain", &plain));
+        assert_eq!(String::from_utf8_lossy(&ahead.stdout), String::from_utf8_lossy(&single.stdout), "{name}");
+        assert_eq!(ahead.stdout.iter().filter(|&&byte| byte == b'\n').count(), 3);
+    }
+}

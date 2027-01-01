@@ -31656,8 +31656,8 @@ mod tests {
         assert!(unsafe { abi_c_string(interior_nul.as_ptr(), interior_nul.len() as i64) }.is_none());
     }
 
-    /// Beside the definition, bit by bit: every length around the blocks of each kernel, at every place in a word, as a whole
-    /// and in two parts.
+    /// Beside the definition, bit by bit: every length up to 300 and those around the larger blocks of the kernels, at
+    /// every place in a word, as a whole and in two parts.
     #[test]
     fn crc32_is_the_checksum_of_its_definition() {
         let slow = |bytes: &[u8]| {
@@ -31666,9 +31666,9 @@ mod tests {
             })
         };
         let of = |bytes: &[u8], previous| unsafe { align_rt_crc32(bytes.as_ptr(), bytes.len() as i64, previous) };
-        let bytes: Vec<u8> = (0..5000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+        let bytes: Vec<u8> = (0..132_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
         assert_eq!(of(b"123456789", 0), 0xcbf4_3926);
-        for len in (0..300).chain([511, 512, 513, 1023, 1024, 1025, 2048, 4095, 4096, 4097, 4990]) {
+        for len in (0..300).chain([511, 512, 513, 1024, 1535, 1536, 1537, 2047, 2048, 2049, 4097, 98_303, 98_304, 98_305, 131_071]) {
             let start = len % 9;
             let part = &bytes[start..start + len];
             let wanted = slow(part);

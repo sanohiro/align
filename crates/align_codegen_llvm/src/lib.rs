@@ -4972,7 +4972,7 @@ fn lower_prepared_module<'c>(
             cursor_plan: align_mir::cursor::plan(f),
             cursors: Vec::new(),
             searches: align_mir::searches::plan(program, f),
-            search_lists: HashMap::default(),
+            search_lists: Vec::new(),
             byte_storage: HashMap::default(),
             constant_slots: HashSet::default(),
             stack_header_slots: stack_headers.slots,
@@ -9784,7 +9784,7 @@ struct FnGen<'c, 'a> {
     cursor_plan: align_mir::cursor::CursorPlan,
     /// The searches of loops which find their places ahead, and the list of each.
     searches: std::collections::BTreeMap<align_mir::ValueId, align_mir::searches::Search>,
-    search_lists: HashMap<align_mir::ValueId, PointerValue<'c>>,
+    search_lists: Vec<PointerValue<'c>>,
     cursors: Vec<Cursor<'c>>,
     byte_storage: HashMap<Slot, inkwell::values::PointerValue<'c>>,
     /// Slots whose pointer is that of a constant.
@@ -12754,10 +12754,10 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 .set_alignment(1).map_err(|e| self.err(e))?;
             self.byte_storage.insert(slot, ptr);
         }
-        for &id in self.searches.keys() {
+        for _ in 0..self.searches.values().map(|search| search.list + 1).max().unwrap_or(0) {
             let list = self.ctx.i64_type().array_type(SEARCH_AHEAD_BYTES / 8);
             let list = self.builder.build_alloca(list, "search.list").map_err(|e| self.err(e))?;
-            self.search_lists.insert(id, list);
+            self.search_lists.push(list);
         }
         for _ in self.cursor_plan.cursors() {
             let word = self.ctx.i64_type();
@@ -24222,7 +24222,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
     /// At the end of a block which enters a loop with a search, nothing is found ahead.
     fn enter_searches(&mut self, block: align_mir::BlockId) -> Result<(), CodegenError> {
         let word = self.ctx.i64_type();
-        for (id, search) in self.searches.iter().filter(|(_, search)| search.entries.contains(&block)) {
+        for search in self.searches.values().filter(|search| search.entries.contains(&block)) {
             for (field, value) in [
                 (SearchWord::At, word.const_zero()),
                 (SearchWord::Count, word.const_zero()),
@@ -24231,7 +24231,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 (SearchWord::To, word.const_zero()),
                 (SearchWord::Blocks, word.const_zero()),
             ] {
-                self.builder.build_store(self.search_word(self.search_lists[id], field)?, value).map_err(|e| self.err(e))?;
+                self.builder.build_store(self.search_word(self.search_lists[search.list], field)?, value).map_err(|e| self.err(e))?;
             }
         }
         Ok(())

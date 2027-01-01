@@ -4821,7 +4821,7 @@ stack overflow probe. Allocator rounding, realloc overlap, native workspace, the
 buffer header and RSS are not bounded by this argument. No full-limit upfront
 allocation is required. Input remains live through limit evaluation.
 
-Inputs are borrowed binary views; successful output is an independent owned buffer. Calls are
+Inputs of the codecs are borrowed binary views; successful output is an independent owned buffer. Their calls are
 Impure. Gzip and zstd decompression consumes one or more complete gzip members or current ordinary/skippable
 zstd frames and concatenates their outputs; skippable frames contribute no bytes. Empty input,
 legacy zstd, corrupt/truncated later frames, and trailing bytes (including gzip zero padding)

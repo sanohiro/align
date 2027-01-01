@@ -6,15 +6,15 @@ the evidence. They are not a backlog of approved changes.
 
 ## Where the loop stands
 
-Everything is merged. Plans 374 to 440 came with pull request 1492, the reference list with 1493, plans 441 to
+Plans 374 to 440 came with pull request 1492, the reference list with 1493, plans 441 to
 455 with 1494, plans 456 to 489 with 1495 on 2027-01-01, and [plan 490](490-llvm-23.md) with 1496. 1497, from another session, has
-faster paths of the runtime for x86-64. Plans 491 to 507 are on the local branch `perf/optimization-survey-2`, which has 1497 in it, and are not
-pushed. Only the [tools](#measure) of the loop are not in the repository. The next trial goes on there:
+faster paths of the runtime for x86-64. Plans 491 to 507 came together in the pull request after it, on 2027-01-02. What follows is local until
+the owner asks for a pull request. Only the [tools](#measure) of the loop are not in the repository. See where the next trial goes on:
 
 ```bash
 git fetch origin
 git log --oneline -5 origin/main
-git log --oneline origin/main..perf/optimization-survey-2
+git branch --no-merged origin/main --sort=-committerdate
 gh run list --workflow nightly.yml --limit 3
 ```
 
@@ -30,7 +30,7 @@ at generated code or at the cache most have run since, the other 208 of 343 have
 | Baseline | Small programs beside C and Rust, and real programs: [2026-12-31](468-survey-of-generated-code.md#baseline). The older one of [real programs](456-survey-of-real-programs.md#baseline) |
 | List of candidates | [That of the libraries](500-survey-of-the-libraries.md) now. [The second](468-survey-of-generated-code.md#candidates-in-order), 21 of them, 18 done. [The first](456-survey-of-real-programs.md#candidates-in-order) is done |
 | Trials since the last measurement | Three, [505](505-random-numbers-in-the-program.md) to [507](507-crc32.md). [Measured after 504](468-survey-of-generated-code.md#after-plans-501-to-504) |
-| Next | Step 4 of the [order of work](#order-of-work-from-2027-01-01) of the owner |
+| Next | The owner asked on 2027-01-02 for a new survey with work which was not measured yet, requests over HTTP with JSON above all, and then the trials again |
 
 The [order of what counts](#what-counts) changed on 2026-12-31, after plan 467: the speed of the generated
 programs is the purpose now, no longer the time of a build.
@@ -575,7 +575,8 @@ fn total(rows: slice<P>) -> i64 {
   callee sees a view change. **`map_into` gives wrong answers then**, because its loop says `noalias`. This is older than the loop.
   `check_completed_arguments` compares what each argument owns and views after all of them have run. Arrays in an arena need a root of their own there.
 - A `str` or a slice which is read out of an array and given a name counts as a view of the array: `q := ns[0].name` and then `g(ns, q)` is refused,
-  where `g(ns, ns[0].name)` is not. So is `g(r.a, r.v)` for a record of a `string` and a `str` which views something else. Both are safe.
+  where `g(ns, ns[0].name)` is not. The same goes for what is made from it in the call: `ns[0].name.trim()`, a part, `Some(ns[0].name)`, a record with it,
+  the result of a function or of a block. `main` took those before plan 493. So is `g(r.a, r.v)` for a record of a `string` and a `str` which views something else. Both are safe.
 - `to_soa()` of a `slice<Struct>` passes `check`, and the build ends in an internal error.
 - `fill(xs)` with `fn fill(out s: slice<i64>)` and an array `xs` which is not `mut` passes `alignc check` and then fails in `alignc build`, as the first
   one of this list. Through `mut s: slice<i64> := xs` the same write is accepted by both.

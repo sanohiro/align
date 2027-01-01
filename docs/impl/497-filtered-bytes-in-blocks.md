@@ -69,4 +69,6 @@ A trial in C with blocks of 64:
 
 ## Left
 
+Each such pipeline has 128 bytes in the frame, without a bound for a function. That is as much as sixteen numbers.
+
 `i32` with several comparisons: 2.1 → 1.3 in the same trial.

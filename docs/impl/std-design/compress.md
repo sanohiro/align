@@ -172,7 +172,7 @@ both libraries are required build dependencies.
 - inclusive aggregate cap and exact-cap empty suffixes; errors publish no partial buffer
 - decompress bomb (crafted small→huge) → capped `Error.Invalid` (P2)
 - level bounds
-- `crc32`: known values, every length around the blocks, in two parts, in `par_map`, beside the trailer of gzip
+- `crc32`: known values, every length up to 300 and those around larger blocks, in two parts, in `par_map`, beside the trailer of gzip
 - buffer owned + Drop-freed
 - import-required
 - Tests require libz/libzstd; these are part of the supported build environment.

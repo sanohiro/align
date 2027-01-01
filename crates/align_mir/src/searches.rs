@@ -7,7 +7,7 @@ use crate::loop_facts::{Cfg, discover_loops};
 use crate::{BlockId, Function, Operand, Program, Rvalue, Slot, Stmt, ValueId, nests};
 use align_ast::BinOp;
 use align_sema::{Ty, expand_tagged_ty, scalar_to_ty};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub struct Search {
     /// The whole text.
@@ -17,10 +17,29 @@ pub struct Search {
     pub byte: u8,
     /// The blocks from which control enters the loop. The list is empty at the end of each.
     pub entries: Vec<BlockId>,
+    /// Which list of the function it uses, below [`MOST`].
+    pub list: usize,
 }
 
-/// More lists in one loop are not worth their place in the frame.
+/// The lists of a function. Each takes 824 bytes of its frame, so without a bound the number of its loops would decide how
+/// deep a recursion reaches. Loops of which none runs inside of the other take turns with the same ones.
 const MOST: usize = 4;
+
+/// A loop with lists, and which ones.
+struct Taken<'a> {
+    body: &'a BTreeSet<BlockId>,
+    entries: Vec<BlockId>,
+    lists: Vec<usize>,
+}
+
+impl Taken<'_> {
+    /// Whether a list could be in use in this loop when control enters the other one, or is emptied for both at once.
+    fn meets(&self, body: &BTreeSet<BlockId>, entries: &[BlockId]) -> bool {
+        entries.iter().any(|entry| self.body.contains(entry) || self.entries.contains(entry))
+            || self.entries.iter().any(|entry| body.contains(entry))
+            || !self.body.is_disjoint(body)
+    }
+}
 
 /// The searches of a function by the value which each defines.
 pub fn plan(program: &Program, f: &Function) -> BTreeMap<ValueId, Search> {
@@ -32,6 +51,7 @@ pub fn plan(program: &Program, f: &Function) -> BTreeMap<ValueId, Search> {
     let Some(cfg) = Cfg::build(f) else { return plan };
     let Some(loops) = discover_loops(f, &cfg) else { return plan };
     let mut seen = vec![false; f.blocks.len()];
+    let mut taken: Vec<Taken> = Vec::new();
     // The innermost loop first.
     for shape in &loops {
         let body = || shape.body.iter().filter_map(|&block| f.blocks.get(block as usize));
@@ -57,11 +77,16 @@ pub fn plan(program: &Program, f: &Function) -> BTreeMap<ValueId, Search> {
         }
         let Some(written) = written_slots(program, f, body().flat_map(|block| &block.stmts)) else { continue };
         let entries: Vec<_> = cfg.preds.get(shape.header as usize).into_iter().flatten().copied().filter(|pred| !shape.body.contains(pred)).collect();
-        let searches = found.into_iter().filter_map(|(value, rvalue)| {
-            let (text, start, byte) = parts(f, &values, rvalue, &written)?;
-            Some((value, Search { text, start, byte, entries: entries.clone() }))
-        });
-        plan.extend(searches.take(MOST));
+        let mut free = (0..MOST).filter(|list| !taken.iter().any(|other| other.lists.contains(list) && other.meets(&shape.body, &entries)));
+        let mut lists = Vec::new();
+        for (value, rvalue) in found {
+            let Some((text, start, byte)) = parts(f, &values, rvalue, &written) else { continue };
+            let Some(list) = free.next() else { break };
+            lists.push(list);
+            plan.insert(value, Search { text, start, byte, entries: entries.clone(), list });
+        }
+        drop(free);
+        taken.push(Taken { body: &shape.body, entries, lists });
     }
     plan
 }

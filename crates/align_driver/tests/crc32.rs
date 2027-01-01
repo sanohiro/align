@@ -106,3 +106,16 @@ fn main() -> i32 {
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "9\n3421780262\n", "{}", String::from_utf8_lossy(&out.stderr));
 }
+
+#[test]
+fn a_program_with_checksums_alone_links_no_codec() {
+    let libraries = |call: &str| {
+        let mut sources = SourceMap::new();
+        let source = format!("import std.compress\nfn main() -> i32 {{\n  kept := {call}\n  return 0\n}}\n");
+        let checked = check(&mut sources, "crc32-libraries", &source);
+        assert!(!checked.diags.has_errors());
+        lower_to_mir(&checked.hir).link_libs
+    };
+    assert!(libraries("compress.crc32(\"a\")").is_empty());
+    assert!(libraries("compress.gzip_compress(\"a\", 1)").contains(&"z".into()));
+}

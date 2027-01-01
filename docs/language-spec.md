@@ -2343,7 +2343,7 @@ reproducibility. `lo >= hi` (`range`) and `k < 0` or
 
 `std.compress`: `gzip_decompress(data: bytes, max_bytes: i64 = 1073741824)` and `zstd_decompress(data: bytes, max_bytes: i64 = 1073741824)` return
 `Result<buffer, Error>` with independently owned output after consuming the entire borrowed input.
-Calls are Impure. Concatenated gzip members and current ordinary/skippable zstd frames are accepted;
+Calls of codecs are Impure. Concatenated gzip members and current ordinary/skippable zstd frames are accepted;
 skippable frames contribute no output. Empty input, legacy zstd, corrupt/truncated later data and
 trailing bytes (including gzip zero padding) return `Error.Invalid` without partial output.
 The inclusive caller limit (default 1 GiB) on aggregate payload permits gzip/zstd exact-cap empty/skippable suffixes and does not

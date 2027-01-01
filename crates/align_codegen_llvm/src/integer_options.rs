@@ -97,7 +97,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
         };
         let i64t = self.ctx.i64_type();
         if let Some(search) = self.searches.get(&id) {
-            let (text, start, list) = (search.text.clone(), search.start.clone(), self.search_lists[&id]);
+            let (text, start, list) = (search.text.clone(), search.start.clone(), self.search_lists[search.list]);
             let found = self.search_ahead(&text, &start, list)?;
             return self.place_option(id, key, found, (hlen, needle, nlen));
         }
