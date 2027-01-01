@@ -1222,6 +1222,10 @@ right:
             ("many_fields_which_change", "%Many", "%v = load %Many, ptr %from, align 8
   call void @fill(ptr %from)
   store %Many %v, ptr %to, align 8", &[]),
+            ("many_fields_read_too", "%Nested", "%v = load %Nested, ptr %from, align 8
+  %part = extractvalue %Nested %v, 1, 2
+  store i8 %part, ptr %slot, align 1
+  store %Nested %v, ptr %to, align 8", &["memmove"]),
             ("four_fields", "%Few", "%v = load %Few, ptr %from, align 8
   store %Few %v, ptr %to, align 8", &[]),
             ("many_fields_of_a_slot", "%Many", "%small = alloca %Many, align 8
@@ -1245,6 +1249,7 @@ right:
 %Lanes = type {{ i8, {{ [0 x i64], [9 x i64] }} }}
 %Many = type {{ i64, i32, i16, i8, i8 }}
 %Few = type {{ i64, i8, i64, i8 }}
+%Nested = type {{ i64, [8 x i8] }}
 declare void @fill(ptr captures(none))
 declare void @keep(ptr)
 declare void @look(ptr readonly captures(none))

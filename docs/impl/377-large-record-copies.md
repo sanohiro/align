@@ -2,6 +2,8 @@
 
 **Current clears:** [plan 444](444-large-clears.md) writes the zeros of a large record as a block too.
 
+**Current rule:** [plan 495](495-records-copied-as-a-whole.md) also takes small records with many fields, and emits `memcpy` into fresh memory.
+
 Lowering moves a record with one aggregate load and one aggregate store.
 LLVM splits such a pair into its scalars, and its block-copy pass runs too
 late to see it. The cost follows the number of scalars and is worst for long

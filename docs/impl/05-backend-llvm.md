@@ -66,7 +66,8 @@ without storage. There is no niche representation. Plan 71 owns the representati
 transport and cleanup contract and its regression matrix.
 
 A record of more than 64 bytes that is only loaded and stored moves as one
-block copy ([Plan 377](377-large-record-copies.md)).
+block copy ([Plan 377](377-large-record-copies.md)), and so does a smaller one with many fields
+([Plan 495](495-records-copied-as-a-whole.md)).
 
 ### Target-selected indirect results
 

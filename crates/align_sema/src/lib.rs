@@ -39224,35 +39224,82 @@ impl<'a> MoveCheck<'a> {
     }
 
     /// The storage which the callee reaches through an argument, whichever of its values is chosen.
-    /// The arguments have not run yet, so this knows nothing of what a block in one of them binds.
-    /// A view which is read out of a place reaches what it views, and not the place.
+    /// The arguments have not run yet, so what one of them binds on the way is looked up where it is
+    /// bound. A Copy value which is read out of a place reaches what it views, and not the place.
     fn reached_storage_roots(&self, argument: &Expr) -> BorrowRoots {
+        let mut bound: align_hash::HashMap<LocalId, Vec<&Expr>> = align_hash::HashMap::default();
+        for node in hir_depth::expr_postorder(argument) {
+            match &node.kind {
+                ExprKind::Block(block) | ExprKind::FloatScope { block, .. }
+                | ExprKind::Arena(block) | ExprKind::NamedArena { block, .. }
+                | ExprKind::TaskGroup(block) | ExprKind::Unsafe(block) => self.bound_in(block, &mut bound),
+                ExprKind::If { then, els, .. } => [then, els].into_iter().for_each(|block| self.bound_in(block, &mut bound)),
+                ExprKind::Loop { body, .. } => self.bound_in(body, &mut bound),
+                ExprKind::Match { scrutinee, arms, .. } => for local in arms.iter().flat_map(|arm| &arm.bindings) {
+                    bound.entry(*local).or_default().push(scrutinee);
+                },
+                _ => {}
+            }
+        }
+        let owns = |ty: Ty| self.is_move_ty(ty);
+        let element_owns = |array: Ty| match array {
+            Ty::Array(element, _) | Ty::DynArray(element) | Ty::Slice(element) => owns(scalar_to_ty(element)),
+            Ty::StructArray(id, _) | Ty::DynStructArray(id, _) => owns(Ty::Struct(id)),
+            Ty::DynSliceArray(_) => false,
+            _ => true,
+        };
         let mut roots = BorrowRoots::new();
         let mut work = vec![argument];
         while let Some(value) = work.pop() {
             match &value.kind {
                 ExprKind::Block(block) | ExprKind::FloatScope { block, .. }
                 | ExprKind::Arena(block) | ExprKind::NamedArena { block, .. }
-                | ExprKind::TaskGroup(block) | ExprKind::Unsafe(block) => work.extend(block.value.as_deref()),
-                ExprKind::If { then, els, .. } => work.extend(then.value.as_deref().into_iter().chain(els.value.as_deref())),
-                ExprKind::Match { arms, .. } => work.extend(arms.iter().map(|arm| &arm.body)),
-                ExprKind::ElseUnwrap { fallback, .. } => {
-                    roots.extend(self.borrow_sources(value));
-                    work.push(fallback);
+                | ExprKind::TaskGroup(block) | ExprKind::Unsafe(block) => {
+                    work.extend(block.value.as_deref());
+                    continue;
                 }
-                // No element views the array which holds it.
-                ExprKind::Index { recv, .. } if !self.is_move_ty(value.ty)
-                    && matches!(recv.ty, Ty::Array(Scalar::Str | Scalar::Slice(_), _) | Ty::DynArray(Scalar::Str | Scalar::Slice(_))
-                        | Ty::Slice(Scalar::Str | Scalar::Slice(_)) | Ty::DynSliceArray(_)) => {
+                ExprKind::If { then, els, .. } => {
+                    work.extend(then.value.as_deref().into_iter().chain(els.value.as_deref()));
+                    continue;
+                }
+                ExprKind::Match { arms, .. } => {
+                    work.extend(arms.iter().map(|arm| &arm.body));
+                    continue;
+                }
+                ExprKind::ElseUnwrap { opt, fallback } => {
+                    work.extend([opt.as_ref(), fallback]);
+                    continue;
+                }
+                // No element views the array which holds it, unless it views what another one owns.
+                ExprKind::Index { recv, .. } | ExprKind::ElemField { recv, .. } if !owns(value.ty) && !element_owns(recv.ty) => {
                     let array = self.own_storage_roots(recv);
                     roots.extend(self.borrow_sources(value).into_iter().filter(|root| !array.contains(root)));
                 }
-                ExprKind::Field { .. } | ExprKind::TupleIndex { .. }
-                    if matches!(value.ty, Ty::Str | Ty::Slice(_)) => roots.extend(self.borrow_sources(value)),
+                ExprKind::Field { .. } | ExprKind::TupleIndex { .. } if !owns(value.ty) => roots.extend(self.borrow_sources(value)),
                 _ => roots.extend(self.storage_roots(value)),
+            }
+            if !bound.is_empty() {
+                for node in hir_depth::expr_postorder(value) {
+                    if let ExprKind::Local(local) | ExprKind::Field { root: local, .. } | ExprKind::IndexField { base: local, .. } = &node.kind {
+                        work.extend(bound.remove(local).into_iter().flatten());
+                    }
+                }
             }
         }
         roots
+    }
+
+    /// Note what the statements of a block bind or assign, if it may be a view.
+    fn bound_in<'b>(&self, block: &'b Block, bound: &mut align_hash::HashMap<LocalId, Vec<&'b Expr>>) {
+        for statement in &block.stmts {
+            match statement {
+                Stmt::Let { local, init: value } | Stmt::Assign { local, value, .. } | Stmt::AssignField { root: local, value, .. } =>
+                    bound.entry(*local).or_default().push(value),
+                Stmt::LetTuple { locals, init, .. } =>
+                    locals.iter().flatten().for_each(|local| bound.entry(*local).or_default().push(init)),
+                _ => {}
+            }
+        }
     }
 
     fn expr_origin_place(&self, expression: &Expr) -> Option<(LocalId, StoragePath)> {

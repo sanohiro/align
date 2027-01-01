@@ -262,9 +262,12 @@ fn sums(borrow xs: slice<i64>, borrow mut log: array_builder<i64>) -> i64 {
 fn no_call_may_write_what_it_borrows() {
     let row = "Row { a: string, b: string }\n";
     let aliases = "aliases argument";
+    // `w` views another array, so each of these is found by what the other value views.
     let chosen = |view: &'static str| (view, format!("fn g(a: array<i64>, b: slice<i64>) -> i64 = a[0] + b[0]
 fn main() -> i32 {{ xs := [1, 2].to_array()
+  ys := [3].to_array()
   v: slice<i64> := xs
+  w: slice<i64> := ys
   o: Option<slice<i64>> := Some(v)
   return g(xs, {view}) as i32 }}\n"), "moves an owner");
     for (name, source, expected) in [
@@ -412,9 +415,11 @@ fn g(a: array<i64>, b: slice<i64>) -> i64 = a[0] + b[0]
 fn main() -> i32 { xs := [1, 2].to_array()
   r := R { a: xs, v: xs[0..1] }
   return g(r.a, r.v) as i32 }\n".into(), "moves an owner"),
-        chosen("if xs.len() > 1 { v } else { v }"),
-        chosen("match o { Some(w) => w, None => v }"),
-        chosen("o else { v }"),
+        chosen("if xs.len() > 1 { w } else { v }"),
+        chosen("match o { Some(k) => k, None => w }"),
+        chosen("o else { w }"),
+        chosen("{ k := v\n k[0..1] }"),
+        chosen("{ mut k := w\n k = v\n k }"),
     ] {
         let diagnostics = check_diagnostics("loop-facts-borrowed-write", &source);
         assert!(diagnostics.contains(expected), "{name}:\n{diagnostics}");
@@ -504,6 +509,10 @@ fn fill(borrow mut a: [i64; 2], x: i64) { a[0] = x }
 N { a: array<i64>, q: [i64; 2], name: str }
 fn named(a: array<i64>, n: str) -> i64 = a[0] + n.len()
 fn first(borrow mut a: [str; 2], n: str) { a[0] = n }
+P { name: str, n: i64 }
+O { a: array<i64>, o: Option<str> }
+fn held(a: array<i64>, o: Option<str>) -> i64 = a[0]
+fn row(a: array<P>, p: P) -> i64 = a[0].n + p.n + p.name.len()
 fn main() -> i32 {
   r := R { a: [1].to_array(), b: [2].to_array() }
   print(g(r.a, r.b))
@@ -517,6 +526,14 @@ fn main() -> i32 {
   mut q := [\"a\", \"bc\"]
   first(q, q[1])
   print(q[0])
+  o := O { a: [7].to_array(), o: Some(\"x\") }
+  print(held(o.a, o.o))
+  rs := [P { name: \"a\", n: 1 }, P { name: \"b\", n: 2 }].to_array()
+  print(row(rs, rs[1]))
+  ks := [8].to_array()
+  ls := [9].to_array()
+  print(g(ks, { upto := ks.len()
+    ls[0..upto] }))
   mut ys := [1, 2]
   fill(ys, ys[1])
   print(ys[0])
@@ -524,7 +541,7 @@ fn main() -> i32 {
 }
 ";
     if cc_available() {
-        assert_eq!(String::from_utf8_lossy(&build_and_run("loop-facts-owner-beside", source).stdout), "3\n5\n11\n4\nbc\n2\n");
+        assert_eq!(String::from_utf8_lossy(&build_and_run("loop-facts-owner-beside", source).stdout), "3\n5\n11\n4\nbc\n7\n4\n17\n2\n");
     }
 }
 
