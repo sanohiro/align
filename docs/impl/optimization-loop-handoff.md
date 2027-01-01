@@ -7,14 +7,21 @@ the evidence. They are not a backlog of approved changes.
 ## Where the loop stands
 
 Everything is merged. Plans 374 to 440 came with pull request 1492, the reference list with 1493, plans 441 to
-455 with 1494, plans 456 to 489 with 1495 on 2027-01-01, and [plan 490](490-llvm-23.md) with the one after it.
-Nothing of the loop is left uncommitted. Only its [tools](#measure) are not in the repository. The next trial begins a new branch at `origin/main`:
+455 with 1494, plans 456 to 489 with 1495 on 2027-01-01, and [plan 490](490-llvm-23.md) with 1496.
+Nothing of the loop is left uncommitted. Only its [tools](#measure) are not in the repository. The next trial goes on the local branch
+`perf/optimization-survey-2`, which begins at `3750d382`, the merge of 1496:
 
 ```bash
 git fetch origin
 git log --oneline -5 origin/main
-git switch -c perf/optimization-survey-2 origin/main     # or go on with it, if it is there
+git log --oneline origin/main..perf/optimization-survey-2
+gh run list --workflow nightly.yml --limit 3
 ```
+
+Look at the first nightly run of `main` after 2027-01-01 before the next trial. Six tests in three files had been wrong since
+1495 and were found only while 1496 was made (`c_layout_raw_fields`, `fallible_buffer`, `m12_array_builder`): a loop which
+is there twice, and a unit which is not checked again. The 135 test programs of the driver which look
+at generated code or at the cache most have run since, the other 208 of 343 have not, so the nightly run may show more of the same kind.
 
 **The compiler needs LLVM 23 now, and nothing older.** See [Build and test](#build-and-test).
 
@@ -23,7 +30,7 @@ git switch -c perf/optimization-survey-2 origin/main     # or go on with it, if 
 | Baseline | Small programs beside C and Rust, and real programs: [2026-12-31](468-survey-of-generated-code.md#baseline). The older one of [real programs](456-survey-of-real-programs.md#baseline) |
 | List of candidates | [The second](468-survey-of-generated-code.md#candidates-in-order), 21 of them, 15 done. [The first](456-survey-of-real-programs.md#candidates-in-order) is done |
 | Trials since the last measurement | None. [Measured with LLVM 23](468-survey-of-generated-code.md#after-plans-486-to-490) |
-| Next | [The list behind that measurement](468-survey-of-generated-code.md#after-plans-486-to-490), from its top |
+| Next | The list "after plan 490", the last one of [the candidates](468-survey-of-generated-code.md#candidates-in-order), from its top |
 
 The [order of what counts](#what-counts) changed on 2026-12-31, after plan 467: the speed of the generated
 programs is the purpose now, no longer the time of a build.
@@ -86,7 +93,7 @@ df -h .
    and `../align-voice`, and look at real call sites where they matter.
 5. Record the findings of the pull request which was merged last in
    `.claude/skills/align-self-review/FINDINGS.md`, by the rules in that file, together
-   with the first plan of the new branch. It goes up to 1495.
+   with the first plan of the new branch. It goes up to 1495. Those of 1496 are in `1f1a6b51`.
 
 ## What counts
 
@@ -354,12 +361,12 @@ $T/bench.sh profile xml w_svg                    # the hottest functions of one 
 ```
 
 The small programs beside C and Rust are in the repository, [`bench/areas`](../../bench/areas/README.md).
-`$ALIGN_BENCH/toolchains/base2` holds the compiler and the runtime of their baseline, `l23a` those of plan 489 with LLVM 23:
+`$ALIGN_BENCH/toolchains/base2` holds the compiler and the runtime of their baseline, `p490` those of `main` after plan 490, the tree before the next trial:
 
 ```bash
 $T/keep.sh NAME                                           # the compiler of the tree to $ALIGN_BENCH/toolchains/NAME
 B=$(cd $ALIGN_BENCH && pwd -P)/toolchains
-python3 bench/areas/run.py --only 'buffer|loop' --alignc $B/NAME/alignc --csv NAME-1.csv
+python3 bench/areas/run.py --only 'buffer|loop' --alignc $B/NAME/alignc --csv > NAME-1.csv
 python3 $T/areas.py NAME-1.csv NAME-2.csv                 # each area beside the faster of C and Rust
 ```
 
