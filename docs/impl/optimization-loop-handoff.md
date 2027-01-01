@@ -8,7 +8,7 @@ the evidence. They are not a backlog of approved changes.
 
 Everything is merged. Plans 374 to 440 came with pull request 1492, the reference list with 1493, plans 441 to
 455 with 1494, plans 456 to 489 with 1495 on 2027-01-01, and [plan 490](490-llvm-23.md) with 1496. 1497, from another session, has
-faster paths of the runtime for x86-64. Plans 491 to 498 are on the local branch `perf/optimization-survey-2`, which has 1497 in it, and are not
+faster paths of the runtime for x86-64. Plans 491 to 499 are on the local branch `perf/optimization-survey-2`, which has 1497 in it, and are not
 pushed. Only the [tools](#measure) of the loop are not in the repository. The next trial goes on there:
 
 ```bash
@@ -29,14 +29,28 @@ at generated code or at the cache most have run since, the other 208 of 343 have
 | --- | --- |
 | Baseline | Small programs beside C and Rust, and real programs: [2026-12-31](468-survey-of-generated-code.md#baseline). The older one of [real programs](456-survey-of-real-programs.md#baseline) |
 | List of candidates | [The second](468-survey-of-generated-code.md#candidates-in-order), 21 of them, 18 done. [The first](456-survey-of-real-programs.md#candidates-in-order) is done |
-| Trials since the last measurement | Three, 496 to 498. [Measured after 495](468-survey-of-generated-code.md#after-plans-491-to-495) |
-| Next | The list "after plan 490", the last one of [the candidates](468-survey-of-generated-code.md#candidates-in-order), from its top |
+| Trials since the last measurement | Four, 496 to 499. [Measured after 495](468-survey-of-generated-code.md#after-plans-491-to-495) |
+| Next | The [order of work](#order-of-work-from-2027-01-01) of the owner |
 
 The [order of what counts](#what-counts) changed on 2026-12-31, after plan 467: the speed of the generated
 programs is the purpose now, no longer the time of a build.
 
 All plans were kept. [Their results](#results-since-plan-374) are at the end. Each has its
 rule, owner tests, measurements, sources and rejected trials in its own document.
+
+
+## Order of work from 2027-01-01
+
+The owner has set this order. All of it goes on one branch, without waiting for an answer between the steps. Nothing is pushed before the owner asks.
+
+1. Finish plan 498 with its review, and plan 499.
+2. Go once through the cases which are more than 10 % slower than the faster one of C and Rust: 68 after plan 495. Measure them again first, and divide
+   them into language with pipelines, and `core` with `std`. Of the language only what is far behind and has a form which real programs use is changed. None
+   left is not the aim. What stays goes into the candidate table with its reason. A candidate without an effect is recorded as rejected, and the next one follows.
+3. Then measure all small and real programs again, write the result down, and report shortly.
+4. Go on with the libraries `core` and `std`. First measure which of their functions take the time of real programs, and order the candidates by that. What
+   step 2 has left for the libraries goes into the same table. For each candidate read how open source does it (simdjson, memchr and others), and
+   name the source in the plan. Real programs come before small measurements.
 
 ## Prompt to start the next session
 
@@ -560,6 +574,8 @@ fn total(rows: slice<P>) -> i64 {
   which was given a name passes beside the array, also one in an option, a result or a closure. So does a column or a copy of a `soa` everywhere. The
   callee sees a view change. **`map_into` gives wrong answers then**, because its loop says `noalias`. This is older than the loop.
   `check_completed_arguments` compares what each argument owns and views after all of them have run. Arrays in an arena need a root of their own there.
+- A `str` or a slice which is read out of an array and given a name counts as a view of the array: `q := ns[0].name` and then `g(ns, q)` is refused,
+  where `g(ns, ns[0].name)` is not. So is `g(r.a, r.v)` for a record of a `string` and a `str` which views something else. Both are safe.
 - `to_soa()` of a `slice<Struct>` passes `check`, and the build ends in an internal error.
 - `fill(xs)` with `fn fill(out s: slice<i64>)` and an array `xs` which is not `mut` passes `alignc check` and then fails in `alignc build`, as the first
   one of this list. Through `mut s: slice<i64> := xs` the same write is accepted by both.
@@ -701,3 +717,4 @@ The times of a row compare with the tree before it, in one session.
 | [496](496-short-appends-to-buffers.md) | `buffer.append` and a buffered `writer.write` copy short pieces without a call | 38 to 10 cycles and 5.0 to 3.3 ns for each. align-llm tokens to text 3.5 %, tokenizing 1.5 % fewer instructions |
 | [497](497-filtered-bytes-in-blocks.md) | `where` which makes an array of bytes asks for 64 elements in vectors, and the runtime moves the kept ones together | 1.0 to 0.43 cycles for a byte (Rust 2.8), one of five characters 1.3 to 0.54 |
 | [498](498-views-apart-in-nests.md) | A nest which gets a copy without checks also asks whether its views are apart, and LLVM knows it in the copy | Sums of the rows of a matrix 0.46 to 0.26 cycles, a blur 8.8 to 7.8. Real programs the same |
+| [499](499-parts-of-texts-compared-in-place.md) | `starts_with` and `ends_with` of a literal of up to 16 bytes are compared in the program, as `==` | 2.24 to 1.30 cycles for each text, Rust 1.64. Real programs the same |

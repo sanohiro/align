@@ -15540,6 +15540,12 @@ impl<'c, 'a> FnGen<'c, 'a> {
                         if result_ty != Ty::Bool {
                             return Err(self.err("boolean string predicate requires a bool result"));
                         }
+                        if matches!(kind, StrPredKind::StartsWith | StrPredKind::EndsWith) {
+                            let pair = |ptr: BasicValueEnum<'c>, len: BasicValueEnum<'c>| (ptr.into_pointer_value(), len.into_int_value());
+                            if let Some(same) = self.part_equal(pair(hp, hl), pair(np, nl), *kind == StrPredKind::EndsWith)? {
+                                return Ok(Some(same.into()));
+                            }
+                        }
                         let Some(BasicValueEnum::IntValue(r)) = self
                             .builder
                             .build_call(self.runtime(key), &args, "strpred")
@@ -24615,14 +24621,46 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 .map_err(|e| self.err(e));
         };
         let same_length = self.builder.build_int_compare(IntPredicate::EQ, la, lb, "eq.length").map_err(|e| self.err(e))?;
+        self.same_bytes_if(same_length, len, |_| Ok([pa, pb]))
+    }
+
+    /// `text.starts_with(part)` or `text.ends_with(part)` for a part with a known short length, as `str_equal` does it.
+    fn part_equal(
+        &mut self,
+        (text, text_len): (PointerValue<'c>, IntValue<'c>),
+        (part, part_len): (PointerValue<'c>, IntValue<'c>),
+        at_end: bool,
+    ) -> Result<Option<IntValue<'c>>, CodegenError> {
+        let Some(len) = part_len.get_zero_extended_constant().filter(|&len| len == 0 || self.texts_in_place && len <= STR_EQUAL_INLINE) else {
+            return Ok(None);
+        };
+        let fits = self.builder.build_int_compare(IntPredicate::SGE, text_len, part_len, "eq.fits").map_err(|e| self.err(e))?;
+        self.same_bytes_if(fits, len, |this| {
+            if !at_end {
+                return Ok([text, part]);
+            }
+            let from = this.builder.build_int_sub(text_len, part_len, "eq.from").map_err(|e| this.err(e))?;
+            Ok([this.codec_byte_ptr(text, from, "eq.tail")?, part])
+        })
+        .map(Some)
+    }
+
+    /// Whether `may` holds and the `len` bytes at two places, which `places` says where it holds, are the same.
+    fn same_bytes_if(
+        &mut self,
+        may: IntValue<'c>,
+        len: u64,
+        places: impl FnOnce(&mut Self) -> Result<[PointerValue<'c>; 2], CodegenError>,
+    ) -> Result<IntValue<'c>, CodegenError> {
         if len == 0 {
-            return Ok(same_length);
+            return Ok(may);
         }
         let start = self.builder.get_insert_block().ok_or_else(|| self.err("no block for a comparison of texts"))?;
         let bytes = self.ctx.append_basic_block(self.func, "eq.bytes");
         let done = self.ctx.append_basic_block(self.func, "eq.done");
-        self.builder.build_conditional_branch(same_length, bytes, done).map_err(|e| self.err(e))?;
+        self.builder.build_conditional_branch(may, bytes, done).map_err(|e| self.err(e))?;
         self.builder.position_at_end(bytes);
+        let places = places(self)?;
         // The greatest word which is not longer than the text, at its beginning and at its end.
         let (word, ty) = match len {
             1 => (1, self.ctx.i8_type()),
@@ -24632,7 +24670,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
         };
         let mut differs: Option<IntValue<'c>> = None;
         for at in [Some(0), Some(len - word).filter(|&at| at > 0)].into_iter().flatten() {
-            let mut words = [pa, pb].into_iter().map(|text| {
+            let mut words = places.into_iter().map(|text| {
                 let at = self.codec_byte_ptr(text, self.ctx.i64_type().const_int(at, false), "eq.at")?;
                 let load = self.builder.build_load(ty, at, "eq.word").map_err(|e| self.err(e))?;
                 if let Some(load) = load.as_instruction_value() {
@@ -30095,7 +30133,7 @@ fn main() -> i32 = 0
     /// the function, the return, and a parameter.
     #[test]
     fn runtime_abi_rt_lto_merge_sheds_producer_string_attributes_everywhere() {
-        let program = mir(r#"fn main() -> i32 = if "aa".starts_with("a") && "aa".ends_with("a") { 1 } else { 0 }"#);
+        let program = mir(r#"fn main() -> i32 = if "aa".starts_with("aaaaaaaaaaaaaaaaaa") && "aa".ends_with("aaaaaaaaaaaaaaaaaa") { 1 } else { 0 }"#);
         let ctx = Context::create();
         let module = ctx.create_module("align");
         let tm = create_target_machine(&BuildTarget::Baseline, OptimizationLevel::Default).unwrap();
