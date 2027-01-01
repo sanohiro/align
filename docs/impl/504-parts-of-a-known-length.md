@@ -11,7 +11,7 @@ consumers have 21 of them.
 
 | Part | Rule |
 | --- | --- |
-| Which parts | `x[start..start + n]` of a text or of bytes, with a literal `n` from 1 to 32, `SHORT_TEXT` |
+| Which parts | `x[start..start + n]` of a text or of bytes, with a literal `n` from 1 to 32, `SHORT_TEXT`, and `x[2..5]` |
 | The same start | The same value, or two reads of one variable in one block with no statement between them which could write it. `cursor::parts` decides, and a statement which it does not know counts as one which writes |
 | The write | As for a literal: if there is room, a copy of `n` bytes and the new length. If there is none, the call of before |
 | In a loop | Such a write also makes a cursor, which keeps the address, the length and the room in registers |
@@ -48,7 +48,14 @@ Here the library is compiled before, and the compiler has to write the short cas
 | --- | --- |
 | Which parts have a known length | `parts_of_a_known_length_are_written_in_place` in `parts_in_place` of the driver |
 | Lengths from 1 to 34, with and without room, in a loop and outside of one, beside the same bytes one by one | `parts_are_written_as_byte_by_byte` |
+| Such a write makes a cursor | `a_loop_of_parts_has_a_cursor` |
+| A buffer which writes parts of itself, with room and without | `a_buffer_writes_parts_of_itself` |
 | The checks stay | `a_part_outside_of_the_text_still_ends_the_program` |
+
+## Review
+
+One independent reading found no defect in the code. Three rows of the owners are from it. It also showed that `data[2..2 + 3]` was still a call for a
+buffer, though not for a builder.
 
 ## Left
 

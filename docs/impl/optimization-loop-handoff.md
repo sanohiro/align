@@ -29,7 +29,7 @@ at generated code or at the cache most have run since, the other 208 of 343 have
 | --- | --- |
 | Baseline | Small programs beside C and Rust, and real programs: [2026-12-31](468-survey-of-generated-code.md#baseline). The older one of [real programs](456-survey-of-real-programs.md#baseline) |
 | List of candidates | [That of the libraries](500-survey-of-the-libraries.md) now. [The second](468-survey-of-generated-code.md#candidates-in-order), 21 of them, 18 done. [The first](456-survey-of-real-programs.md#candidates-in-order) is done |
-| Trials since the last measurement | Four, [501](501-a-text-and-its-own-trim.md), [502](502-searches-ahead-of-a-loop.md), [503](503-buffer-headers-in-the-frame.md) and candidate 3 of [the libraries](500-survey-of-the-libraries.md), which was rejected. [Measured after 499](468-survey-of-generated-code.md#after-plans-496-to-499) |
+| Trials since the last measurement | None. [Measured after 504](468-survey-of-generated-code.md#after-plans-501-to-504) |
 | Next | Step 4 of the [order of work](#order-of-work-from-2027-01-01) of the owner |
 
 The [order of what counts](#what-counts) changed on 2026-12-31, after plan 467: the speed of the generated
@@ -721,4 +721,4 @@ The times of a row compare with the tree before it, in one session.
 | [501](501-a-text-and-its-own-trim.md) | `s == s.trim()` looks at the ends of the text, and the trims of the runtime at one word | `--index` of align-llm 22 % fewer instructions, 9 % fewer cycles |
 | [502](502-searches-ahead-of-a-loop.md) | A loop over the lines of a text finds the ends of the next lines ahead, in blocks of 64 bytes | `--index` of align-llm 27 % fewer cycles. Lines of a long text 0.53 to 0.37 cycles for each byte, of 100 bytes 0.62 to 0.81 |
 | [503](503-buffer-headers-in-the-frame.md) | The header of a buffer which stays in its function is in the frame | 40 to 60 cycles for each buffer: 16 puts of `f32` 7.3 to 4.8 cycles each. Real programs as before |
-| [504](504-parts-of-a-known-length.md) | A part `x[at..at + 3]` is written behind a buffer or builder by the program | 1.3 to 3.9 times faster, hexadecimal digits 10.0 to 2.7 cycles/byte. Real programs as before |
+| [504](504-parts-of-a-known-length.md) | A part `x[at..at + 3]` is written behind a buffer or builder by the program | 1.8 to 3.9 times faster, hexadecimal digits 10.0 to 2.7 cycles/byte. Real programs as before |

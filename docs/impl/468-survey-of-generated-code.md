@@ -212,6 +212,16 @@ written by hand, about 2,200 `push`, 600 `put_*`, 24 `sort` and 14 `sort_by_key`
 The others belong to `core` and `std`: buffers (9 cases), sorting (15), `builder_slices`, `push` of wide records, and words of a text by a call. They are in the
 [table of the libraries](500-survey-of-the-libraries.md).
 
+### After plans 501 to 504
+
+2027-01-01, the best of three runs. All 680 cases have 0.69 times the cycles of the faster of C and Rust, and 65 take over 10 % more. What changed is what
+the plans meant to change: `builder_slices` 0.42 and short `put_*` 0.65 to 0.91 times the cycles of before. Three small cases seem slower,
+`to_array_map` with 16 elements, `push` and `buffer_put_sized` with 4,000. They go back and forth between two values with the same compiler, and have
+both with the one of plan 499.
+
+Of the real programs beside plan 499 the indexer of align-llm takes 37 % fewer cycles and 10 % fewer instructions. All others have the same number of
+instructions within 0.4 %.
+
 ## Candidates in order
 
 The order is the effect on the small programs, times how sure it is, divided by work. A use in a real program counts in

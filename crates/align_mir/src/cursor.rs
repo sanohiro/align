@@ -71,10 +71,11 @@ fn is_owner(ty: Ty) -> bool {
 /// The parts of texts and bytes from a place to one which is 1 to [`SHORT_TEXT`] behind it. The checks in front of such a
 /// part have seen that its end is not before its start, so the sum did not wrap.
 fn parts(f: &Function) -> BTreeMap<ValueId, u64> {
-    /// A value, or what a slot held between two writes.
+    /// A value, a literal, or what a slot held between two writes.
     #[derive(Clone, Copy, PartialEq)]
     enum Place {
         Value(ValueId),
+        Literal(i128),
         Slot(Slot, usize),
     }
     let mut places = BTreeMap::new();
@@ -92,6 +93,7 @@ fn parts(f: &Function) -> BTreeMap<ValueId, u64> {
             };
             let place = |operand: &Operand| match operand {
                 Operand::Value(value) => places.get(value).copied().or(Some(Place::Value(*value))),
+                Operand::Const(Const::Int(value, _)) => Some(Place::Literal(*value)),
                 _ => None,
             };
             match rvalue {
@@ -101,6 +103,11 @@ fn parts(f: &Function) -> BTreeMap<ValueId, u64> {
                 Rvalue::Bin(BinOp::Add, start, Operand::Const(Const::Int(count @ 1..=LONGEST, _))) => {
                     if let Some(start) = place(start) {
                         ends.insert(*value, (start, *count as u64));
+                    }
+                }
+                Rvalue::Bin(BinOp::Sub, Operand::Const(Const::Int(end, _)), Operand::Const(Const::Int(start, _))) => {
+                    if let Some(count @ 1..=LONGEST) = end.checked_sub(*start) {
+                        lengths.insert(*value, count as u64);
                     }
                 }
                 Rvalue::Bin(BinOp::Sub, Operand::Value(end), start) => {
