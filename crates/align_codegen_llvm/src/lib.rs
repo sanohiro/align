@@ -8758,7 +8758,7 @@ fn declare_fn<'c>(
         &param_values,
     );
     if body.memory_follows_the_rules {
-        mark_params_without_alias(ctx, fv, &f.param_modes, &param_tys, program);
+        mark_params_without_alias(ctx, fv, &f.param_modes, &param_tys);
     }
     // Every Align program function is module-private (internal) EXCEPT:
     //  - the C entry: an `-> i32` `main` keeps the symbol name `main` and IS the C entry (`crt0`
@@ -8972,30 +8972,28 @@ fn takes_pointer(function: FunctionValue<'_>, parameter: u32) -> bool {
     function.get_nth_param(parameter).is_some_and(|value| value.is_pointer_value())
 }
 
-/// State `noalias` on each pointer which a parameter of a function with a body brings (plan 493).
+/// State `noalias` on pointers which the parameters of a function with a body bring (plan 493).
 ///
-/// What the caller can see is written only through `borrow mut`, `out` and an owner which moves in, and no other argument
-/// may reach what these do. So nobody else touches what a `borrow mut` or an `out` addresses, and nobody writes what a
-/// shared borrow or a view addresses. There is one gap: a view may be passed beside its own owner, which moves in.
-/// So a function which takes an owner says nothing of its views.
+/// The place of a header is reached by its parameter alone: a view addresses elements and never the header of their
+/// owner. For elements it takes the checker, which rejects a call whose `out` reaches another argument. It sees that
+/// for plain views and arrays. It does not for a view inside of another value, nor for every owner behind a
+/// `borrow mut`, so elements say nothing beside either.
 fn mark_params_without_alias<'c>(
     ctx: &'c Context,
     function: FunctionValue<'c>,
     modes: &[align_ast::ParamMode],
     param_tys: &[Ty],
-    program: &Program,
 ) {
     use align_ast::ParamMode::{Borrow, BorrowMut, ByValue, Out};
-    let owner = |(&ty, &mode): (&Ty, &align_ast::ParamMode)| {
-        mode == ByValue && align_sema::ty_capture_is_move(ty, &program.structs, &program.tuples, &program.enums, &program.tagged_types)
-    };
-    let takes_owner = param_tys.iter().zip(modes).any(owner);
+    let plain = param_tys.iter().zip(modes).all(|(ty, &mode)| {
+        mode != BorrowMut && matches!(ty, Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Slice(_) | Ty::Str)
+    });
     let starts = physical_params(param_tys, modes, 0);
     for ((&ty, &mode), &start) in param_tys.iter().zip(modes).zip(&starts) {
         let alone = match mode {
-            Borrow | BorrowMut => takes_pointer(function, start),
-            Out => passes_in_parts(ty, mode),
-            ByValue => matches!(ty, Ty::Slice(_) | Ty::Str) && !takes_owner,
+            Borrow | BorrowMut => is_view_header_ty(ty) && takes_pointer(function, start),
+            Out => plain && passes_in_parts(ty, mode),
+            ByValue => plain && matches!(ty, Ty::Slice(_) | Ty::Str),
         };
         if alone {
             add_enum_attr(ctx, function, inkwell::attributes::AttributeLoc::Param(start), "noalias");

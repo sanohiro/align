@@ -3855,7 +3855,7 @@ the same convention as the external audit: **CONFIRMED** = read against the code
   in passing so it isn't "fixed" by accident. **Arena-zeroing correction (audit 2026-07-13):** the
   earlier claim that JSON missing fields make the full 64 KiB zero-fill load-bearing is stale; the
   current known-schema decoder rejects missing declared fields and writes every semantic field on
-  success. Blanket zeroing still must not simply be deleted: move a callsite to uninitialized storage
+  success. Since [plan 494](impl/494-arena-storage-without-zeros.md) no arena storage is zeroed. The rule which its callsites had to meet: move a callsite to uninitialized storage
   only after proving every semantically readable/copied/FFI/drop byte or field is initialized first,
   while unwritten capacity/padding is never covered by an initialized bulk view. Full gate in
   `impl/12-pipeline-closure-memory-io-simd-audit.md` §6.2.
@@ -5785,7 +5785,7 @@ A type/allocation alignment attribute (`align(256) Node { … }`, `align(4096) d
 **Groundwork landed (pre-M6):** `StructDef` carries `align: Option<u32>` (always `None` today — no surface syntax), and codegen routes all allocation alignment through one seam, `type_align(ty)` (natural ABI alignment today; a struct's custom `align` if set). M6 work is then "parse `align(N)` → set `StructDef.align`" + the seam returns it — the stack-slot alloca already calls the seam; the arena bump allocator already takes an explicit `align` argument. (Retrofit risk was low — a custom alignment is largely *additive* at the alloca/global/alloc sites — so this groundwork is a light reservation, unlike the SoA field-access seam.)
 
 ### `out` parameters + `noalias` — DONE (write mechanism + no-alias check + `map_into` + scoped `!noalias` emission)
-**Since 2027-01-01** every pointer which a parameter brings also carries the attribute `noalias`, for the whole function
+**Since 2027-01-01** an `out` among plain parameters also carries the attribute `noalias`, for the whole function
 ([plan 493](impl/493-noalias-on-parameters.md)).
 
 `out` params (`draft.md` §7) are a no-alias optimization. **All three layers landed:**

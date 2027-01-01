@@ -39210,6 +39210,19 @@ impl<'a> MoveCheck<'a> {
         self.storage_roots(argument)
     }
 
+    /// The storage which the place of an argument owns itself, without what its contents borrow:
+    /// its elements if it is a fixed array, and its allocations if it owns any. A view of it has
+    /// one of these roots.
+    fn own_storage_roots(&self, argument: &Expr) -> BorrowRoots {
+        let Some((local, _)) = self.expr_origin_place(argument) else {
+            return BorrowRoots::new();
+        };
+        let owner = self.stable_owner_root(local);
+        let mut roots = self.storage_roots(argument);
+        roots.retain(|root| *root == owner || matches!(root, BorrowRoot::StorageLocal(_, of, _) if *of == local));
+        roots
+    }
+
     fn expr_origin_place(&self, expression: &Expr) -> Option<(LocalId, StoragePath)> {
         if let Some(inner) = borrow_transparent_value(expression) {
             return self.expr_origin_place(inner);
@@ -39363,16 +39376,27 @@ impl<'a> MoveCheck<'a> {
                 && (left.1.starts_with(&right.1) || right.1.starts_with(&left.1))
         };
         for (index, mode) in modes.iter().copied().enumerate() {
-            if !matches!(mode, ast::ParamMode::Borrow | ast::ParamMode::BorrowMut | ast::ParamMode::Out) {
+            let Some(argument) = args.get(index) else { continue };
+            let moves = mode == ast::ParamMode::ByValue;
+            if moves && !self.is_move_ty(argument.ty) {
                 continue;
             }
-            let Some(argument) = args.get(index) else { continue };
+            // What the call may write or free: the argument's own storage. A peer without a view
+            // cannot reach it, even if it was read from there.
+            let own_roots: BorrowRoots = match mode {
+                ast::ParamMode::Borrow => BorrowRoots::new(),
+                ast::ParamMode::BorrowMut | ast::ParamMode::Out => self.own_storage_roots(argument),
+                ast::ParamMode::ByValue => self.completed_action_values(argument, false)
+                    .into_iter().flat_map(|moved| self.own_storage_roots(moved)).collect(),
+            };
             let roots = if matches!(mode, ast::ParamMode::BorrowMut | ast::ParamMode::Out) {
                 self.borrow_mut_alias_roots(argument)
+            } else if moves {
+                BorrowRoots::new()
             } else {
                 self.storage_roots(argument)
             };
-            let argument_place = place(argument);
+            let argument_place = place(argument).filter(|_| !moves);
             let argument_origin = self.expr_origin_place(argument);
             for (peer_index, peer) in args.iter().enumerate() {
                 if peer_index == index {
@@ -39397,6 +39421,8 @@ impl<'a> MoveCheck<'a> {
                     (ast::ParamMode::Borrow, ast::ParamMode::Out) => true,
                     (ast::ParamMode::Borrow, ast::ParamMode::BorrowMut) => true,
                     (ast::ParamMode::Borrow, ast::ParamMode::ByValue) => self.is_move_ty(peer.ty),
+                    // The callee may free what moves in, and a view of it would outlive it.
+                    (ast::ParamMode::ByValue, ast::ParamMode::ByValue) => true,
                     _ => false,
                 };
                 if conflicts {
@@ -39420,16 +39446,16 @@ impl<'a> MoveCheck<'a> {
                     };
                     let has_conflicting_roots = roots.iter().any(|root| {
                         *root != BorrowRoot::ReadOnly && peer_roots.contains(root) && !parent_roots.contains(root)
-                    });
+                    }) || (ty_may_borrow(peer.ty, self.structs, self.tuples, self.enums, self.tagged_types)
+                        && own_roots.iter().any(|root| peer_roots.contains(root) && !parent_roots.contains(root)));
                     if direct_overlap || has_conflicting_roots {
-                        self.diags.error(
-                            format!(
-                                "borrowed argument {} to '{display}' aliases argument {}, whose mode may invalidate the same owner",
-                                index + 1,
-                                peer_index + 1,
-                            ),
-                            argument.span,
-                        );
+                        let (moved, other) = (index + 1, peer_index + 1);
+                        let message = if moves {
+                            format!("argument {moved} to '{display}' moves an owner which argument {other} views or holds")
+                        } else {
+                            format!("borrowed argument {moved} to '{display}' aliases argument {other}, whose mode may invalidate the same owner")
+                        };
+                        self.diags.error(message, argument.span);
                         break;
                     }
                 }

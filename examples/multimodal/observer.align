@@ -105,7 +105,7 @@ fn transfer(ctx: http_request_ctx, borrow directory: fs.directory, borrow grant:
   if total != grant.byte_length { return Err(Error.Invalid) }
   return stream.finish()
 }
-fn events(ctx: http_request_ctx, borrow client: http_client, control: i64, token: str, route: transport.Route) -> Result<(), Error> {
+fn events(ctx: http_request_ctx, borrow client: http_client, control: i64, token: str, epoch: str, id: i64) -> Result<(), Error> {
   mut cursor := job_model.canonical_id(ctx.headers().get("Last-Event-ID") else { "0" }) else { return transport.message(ctx, 400, "invalid cursor\n") }
   response := http.response(200)
   response.header("Content-Type", "text/event-stream")
@@ -118,7 +118,7 @@ fn events(ctx: http_request_ctx, borrow client: http_client, control: i64, token
     suffix.write("/events?after=")
     suffix.write_int(cursor)
     action := suffix.to_string()
-    path := request_path(route.epoch, route.id, action)
+    path := request_path(epoch, id, action)
     snapshot_response := transport.private_get(client, control, token, path)?
     if snapshot_response.status() != 200 {
       if committed { return Ok(()) }
@@ -183,7 +183,11 @@ fn handle(ctx: http_request_ctx, borrow directory: fs.directory, borrow client: 
   if route.kind != 4 && route.kind != 5 && route.kind != 14 && route.kind != 15 { return transport.message(ctx, 404, "unknown route\n") }
   if ctx.method() != "GET" { return transport.message(ctx, 405, "method\n") }
   if route.kind == 4 || route.kind == 5 { return live(ctx, route.kind == 5) }
-  if route.kind == 14 { return events(ctx, client, control, token, route) }
+  if route.kind == 14 {
+    // The route views the request, which ends when its stream begins.
+    epoch := route.epoch.clone()
+    return events(ctx, client, control, token, epoch, route.id)
+  }
   if route.kind == 15 {
     grant := match lease(client, control, token, route, slot) {
       Ok(value) => value,

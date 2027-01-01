@@ -175,9 +175,8 @@ captures(none)            already emitted for Borrow when the borrow is not
                           — carries every other header fact and not this one
 ```
 
-**Superseded by [plan 493](493-noalias-on-parameters.md):** every pointer which a parameter brings
-carries `noalias`, `BorrowMut` and `Out` among them, because the checker rejects each call which
-could break it. As planned here, `noalias` stays on `Borrow` exactly as plan 68 G1 states it, and this plan does
+**Superseded by [plan 493](493-noalias-on-parameters.md):** the header of a
+`BorrowMut` carries `noalias` too, because no view addresses a header. As planned here, `noalias` stays on `Borrow` exactly as plan 68 G1 states it, and this plan does
 not widen it to `BorrowMut`. The reason is that `Borrow` also carries `readonly`,
 so a `Borrow` header is never written through; a writable header has no such
 companion claim, and `noalias` on it would turn an aliasing pair of arguments
@@ -210,7 +209,7 @@ I2  the cache is killed by any write to the place, by any call that could write
     it, and at a loop back-edge when the place is assignable in the loop.
     The fail-closed default is no caching
 I3  (superseded by plans 463 and 493: a body without a raw pointer states
-    noalias on every pointer of a parameter, whatever else it writes)
+    noalias on every borrowed header, whatever else it writes)
     noalias is emitted on a Borrow header parameter of a function only when
     that function's body is available and writes no view header at all —
     neither directly nor through a call it hands a header pointer to, with an

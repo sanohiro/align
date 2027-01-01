@@ -1523,7 +1523,7 @@ constraint** and a **no-alias optimization**: an `out` argument must not alias a
 (the compiler rejects a call that passes the same backing buffer twice — compared by root buffer,
 so a slice and the array it borrows, or two sub-slices of one array, are all caught), which lets the
 compiler emit `noalias` on the output and vectorize the fill without a runtime overlap check.
-A `borrow mut` argument follows the same rule and gives the same.
+A `borrow mut` argument follows the same rule. Nor may an owner move into a call beside a view of it.
 
 The pipeline terminal `map_into` writes a pipeline's results straight into an `out` (or `mut`)
 slice, the caller-storage counterpart of `to_array` (which allocates a fresh owned array):

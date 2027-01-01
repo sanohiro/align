@@ -7,24 +7,22 @@ product of two matrices took 4.6 times as long as it needs.
 
 ## Rule
 
-A function writes what its caller can see only through `borrow mut`, through `out`, and into an owner which moves in. The checker rejects a call if
-another argument reaches what one of the first two may write. So each pointer which a parameter brings carries `noalias`:
+In a function without a slot or a value of type `raw`:
 
-| Parameter | The pointer | Why |
+| Pointer | `noalias` | Why |
 | --- | --- | --- |
-| `borrow mut` of any type | The place | No other argument reaches it |
-| `out` slice | The elements | The same |
-| `borrow` of any type | The place | Nobody may write it. [Plan 463](463-noalias-on-shared-borrows.md) had this for headers |
-| `slice`, `str` by value | The elements | Nobody may write them, and `noalias` says nothing of memory which is only read |
+| The place of a header, `borrow` or `borrow mut` of a view or an array | Always | A view addresses elements, never the header of their owner, and the checker rejects one place twice |
+| The elements of `out`, and of `slice` and `str` by value | If each parameter is a scalar or a plain `slice` or `str`, and none a `borrow mut` | The checker rejects a call whose `out` reaches another argument, and nobody writes the others |
+| Any other | Never | |
 
-Not:
+A function without a body says nothing. A `borrow mut` whose drop state may change comes as a pair of pointers in one LLVM value, which takes no
+attribute of a pointer.
 
-1. In a function with a slot or a value of type `raw`, as before. A function without a body says nothing either.
-2. On a view by value if the function also takes an owner by value. `f(xs, xs[0..2])` passes the checker though `xs` moves, which is
-   [a defect of its own](optimization-loop-handoff.md#defects-found-and-not-fixed).
-3. On a `borrow mut` whose drop state may change. It comes as a pair of pointers in one LLVM value, which takes no attribute of a pointer.
-4. On the elements behind a `borrow mut` of a slice or an array: their address is read from the header. Two such parameters may address one array by
-   two views.
+The first version of this plan stated it for every pointer of a parameter, since `draft.md` has the checker reject each overlap. The checker overlooks
+some, and programs which had been right gave other answers. Two kinds are closed with this plan: a fixed array or a field which goes by `borrow mut`
+beside its own view, and an owner which moves in beside its view, which could read freed memory. [The others](optimization-loop-handoff.md#defects-found-and-not-fixed)
+are left, and the rule above does not depend on them. A matrix of 17 ways to own and write, 13 ways to hold a view and 6 ways to pass both, 1,160 programs,
+compares `dev`, where the attribute changes nothing, with `release`: 106 of the 310 accepted ones differed with the first version, none do now.
 
 `readonly` stays on `borrow` alone. An array which comes by `borrow mut` as a bare pointer now also has the facts of its header, `nonnull`, 16 bytes and
 their alignment, which it lacked because its type can have a drop flag.
@@ -43,15 +41,14 @@ without interior mutation, slices among them, and Swift to [`inout`](https://git
 
 | Cell | Owner |
 | --- | --- |
-| Each mode carries it; a view beside an owner which moves in does not; a record or a fixed array by value has no pointer | `loop_facts::noalias_on_views_by_value_and_outputs` |
+| Which functions say it for elements, and that a record, an option, a closure, an owner, a `soa` or a `borrow mut` beside them stops it | `loop_facts::noalias_on_views_by_value_and_outputs` |
 | A `borrow mut` has the facts of a header and no `readonly` | `g1_mutable_header_attributes` |
 | A body with a `raw` | `g1_no_tbaa_on_foreign_pointers` |
 | A declaration without a body | `imported_view_headers_state_no_noalias` |
-| A partition which only declares a function looks at its body | `thin_lto_cache`, unchanged |
-| Each way to reach by another argument what a `borrow mut` or an `out` may write is rejected: the place twice, its owner, a field, a view with a name, from a function, in an option or in a record, by a function value, a text, bytes of a buffer, a replaced view, an owner which moves | `no_call_may_write_what_it_borrows`, 23 programs |
+| Calls which the checker rejects | `no_call_may_write_what_it_borrows` |
+| Calls which it must still accept | `a_call_takes_an_owner_beside_what_it_does_not_own`; 506 programs of this repository and its consumers, of which one changed, `examples/multimodal/observer.align`, which read a view of a request after giving the request away |
 | Two reads of one array | `g1_two_views_of_one_buffer_stay_correct` |
-| The kernel of `par_map`, whose input and captures may be views of one array | Only read; the output is new. `par_map` |
-| A loop which writes through each of the three has vectors and no question whether arrays overlap | `loops_which_write_through_parameters_keep_what_they_read` |
+| A loop which writes through each of the three has vectors | `loops_which_write_through_parameters_keep_what_they_read` |
 
 ## Measured
 
@@ -60,22 +57,21 @@ Apple M1, cycles for an element. The first four are functions which C calls:
 | | Before | Now |
 | --- | ---: | ---: |
 | `y[i] = y[i] + k * x[i]`, `borrow mut y: array<f64>` | 1.51 | 0.54 |
-| 32 rows times numbers, added to a `borrow mut` array or slice | 1.20 | 0.26 |
+| 32 rows times numbers, added to a `borrow mut` array or slice | 1.20 | 0.56 |
 | Counts of bytes in a `borrow mut` array | 1.16 | 0.88 |
 | The same rows, with `out` and in a product of two matrices (`matrix_rows`) | 0.46 | 0.26 |
-| `rows_of_caller` of `bench/areas`, rows into a `borrow mut` slice | 1.30 | 0.38, C 0.35 |
+| `rows_of_caller` of `bench/areas`, rows into a `borrow mut` slice | 1.30 | 0.50, C 0.35 |
 | A blur (`blur_clamped`), 16 and 4,000 elements | 8.8, 8.8 | 7.7, 8.1 |
-| `neighbours`, 16 elements | 1.14 | 1.51, C 1.51 |
+| `neighbours`, 16 elements | 1.14 | 1.5 to 1.7, C 1.52 |
 
 C takes 0.18 for `matrix_rows`, because clang makes one operation of a product and a sum, which the language does not allow here without `mul_add`. 0.25 is
 what an M1 can do with two. `neighbours` is the one which lost: without the question whether the arrays overlap LLVM takes vectors for 16 elements too, and the
 last ones are done one by one. Everything else of 189 small programs is within what two runs differ.
 
-Real programs, instructions: `--inspect-gguf` and `--model-ir` of align-llm 1.9 % fewer, tokenizing 0.8 % fewer, `finish` of align-media 1.4 % more with 1 %
-more cycles, all others within 0.1 %. The code of align-llm is 3.6 KB smaller.
+Real programs of align-llm, align-media and align-voice take as many instructions as before, within 0.6 %.
 
 ## Left
 
 - The pair of pointers of a `borrow mut` whose drop state may change.
-- `soa` by value, and views inside of records.
+- Elements beside a `borrow mut`, which would bring rows from 0.56 to 0.26 cycles. It needs a checker without the gaps.
 - The elements behind a `borrow mut` of an array which owns them. They are nobody else's, but LLVM has no attribute for what a loaded pointer addresses.

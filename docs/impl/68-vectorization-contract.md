@@ -162,7 +162,7 @@ The TBAA node pair states a fact about Align's own representation — the header
 lives in a parameter or local slot, the elements in a separately allocated
 buffer — so it is outside the prohibition on facts minted from source syntax.
 `noalias` on a `borrow` header slot asserts what Align's exclusivity rules
-already guarantee. [Plan 493](493-noalias-on-parameters.md) states it for every pointer of a parameter.
+already guarantee. [Plan 493](493-noalias-on-parameters.md) states it for `borrow mut` too.
 
 Recorded negative result, so it is not retried: `noalias dereferenceable(16)
 align 8` on the `borrow` header alone leaves the loop scalar, and so does adding

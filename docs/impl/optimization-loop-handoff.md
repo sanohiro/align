@@ -8,7 +8,7 @@ the evidence. They are not a backlog of approved changes.
 
 Everything is merged. Plans 374 to 440 came with pull request 1492, the reference list with 1493, plans 441 to
 455 with 1494, plans 456 to 489 with 1495 on 2027-01-01, and [plan 490](490-llvm-23.md) with 1496. 1497, from another session, has
-faster paths of the runtime for x86-64. Plans 491 to 493 are on the local branch `perf/optimization-survey-2`, which has 1497 in it, and are not
+faster paths of the runtime for x86-64. Plans 491 to 494 are on the local branch `perf/optimization-survey-2`, which has 1497 in it, and are not
 pushed. Only the [tools](#measure) of the loop are not in the repository. The next trial goes on there:
 
 ```bash
@@ -28,8 +28,8 @@ at generated code or at the cache most have run since, the other 208 of 343 have
 | Of the [present way of working](#how-the-loop-goes) | State |
 | --- | --- |
 | Baseline | Small programs beside C and Rust, and real programs: [2026-12-31](468-survey-of-generated-code.md#baseline). The older one of [real programs](456-survey-of-real-programs.md#baseline) |
-| List of candidates | [The second](468-survey-of-generated-code.md#candidates-in-order), 21 of them, 16 done. [The first](456-survey-of-real-programs.md#candidates-in-order) is done |
-| Trials since the last measurement | Three, 491 to 493. [Measured with LLVM 23](468-survey-of-generated-code.md#after-plans-486-to-490) |
+| List of candidates | [The second](468-survey-of-generated-code.md#candidates-in-order), 21 of them, 17 done. [The first](456-survey-of-real-programs.md#candidates-in-order) is done |
+| Trials since the last measurement | Four, 491 to 494. [Measured with LLVM 23](468-survey-of-generated-code.md#after-plans-486-to-490) |
 | Next | The list "after plan 490", the last one of [the candidates](468-survey-of-generated-code.md#candidates-in-order), from its top |
 
 The [order of what counts](#what-counts) changed on 2026-12-31, after plan 467: the speed of the generated
@@ -556,23 +556,11 @@ fn total(rows: slice<P>) -> i64 {
   program, and the build ends in an internal error.
 - `emit-obj --export` of a function which returns `i8` or `i16` does not extend the sign as C on ARM64 for macOS expects.
 - `where(.field)` refuses a `slice<Struct>` as its source.
-- **A view of freed memory in safe code.** A call may pass an owner by value and a view of it. The checker refuses that beside a `borrow`, a
-  `borrow mut` or an `out`, but not for two arguments by value. Here `eat` frees the array, and `b[0]` reads what `other` has written there:
-
-```align
-fn eat(a: array<i64>) -> i64 = a.len()
-fn f(a: array<i64>, b: slice<i64>) -> i64 {
-  n := eat(a)
-  other := [n + 40, 41, 42].to_array()
-  return b[0] + other[1] - 41
-}
-fn main() -> i32 {
-  xs := [7, 2, 3].to_array()
-  print(f(xs, xs[0..2]))
-  return 0
-}
-```
-
+- **Calls which the checker should reject.** `draft.md` lets no argument reach what a `borrow mut` or an `out` may write. These pass beside the
+  owner: a view chosen by `if` (`g(xs, if c { v } else { v })`), any view of an array which an arena holds, a view inside of a record, an option, a
+  result or a closure beside an `out` array in an arena, and a column or a copy of a `soa`. Generated code is right, since
+  [plan 493](493-noalias-on-parameters.md) does not rely on it, but the callee sees a view change.
+- `to_soa()` of a `slice<Struct>` passes `check`, and the build ends in an internal error.
 - `fill(xs)` with `fn fill(out s: slice<i64>)` and an array `xs` which is not `mut` passes `alignc check` and then fails in `alignc build`, as the first
   one of this list. Through `mut s: slice<i64> := xs` the same write is accepted by both.
 
@@ -707,4 +695,5 @@ The times of a row compare with the tree before it, in one session.
 | [490](490-llvm-23.md) | LLVM 23 in place of 22, as the minimum toolchain; what worked around 22 is gone | A sum of vectors 0.65 to 0.17 cycles for each number; 651 small programs and the real ones the same together; align-llm built in a quarter less time |
 | [491](491-one-table-for-texts.md) | One table numbers texts for `group_by`, `agg` and `dict_encode`; short ones are in the table themselves, and the search needs no branch on which one it is | Four texts of 8 bytes in random order: `sum` 39 to 11 cycles for each row, `agg` 29 to 20, `dict_encode` 17 to 10; 50,000 texts a third less; above 96 bytes up to 20 % slower, 1.6 times if all are different |
 | [492](492-constant-arrays-of-every-length.md) | Constant arrays of every length are read in place, no longer from 32 elements on | Two reads of 16 numbers of eight bytes 1.9 to 0.7 ns; a pipeline over 20 elements 4.3 to 3.5 |
-| [493](493-noalias-on-parameters.md) | Every pointer which a parameter brings carries `noalias`: `borrow mut`, `out`, `borrow`, and views by value | Loops which write through a `borrow mut` array 1.5 to 0.5 and 1.2 to 0.26 cycles, a product of matrices 0.46 to 0.26; align-llm up to 1.9 % fewer instructions |
+| [493](493-noalias-on-parameters.md) | Borrowed headers carry `noalias`, and so do the elements of `out` and of views among plain parameters. The checker rejects an owner which moves in beside its view | Loops which write through a `borrow mut` array 1.5 to 0.5 and 1.2 to 0.56 cycles, a product of matrices 0.46 to 0.26 |
+| [494](494-arena-storage-without-zeros.md) | Arena storage is no longer filled with zeros before generated code writes it | Arrays in an arena 34 to 21 cycles for each element, `to_soa` 4.4 to 2.6, C 2.7 |

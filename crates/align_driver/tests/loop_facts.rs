@@ -18,9 +18,8 @@
 //!   * **`!tbaa`.** `align.view.header` and `align.elem` are siblings under one root, so a header
 //!     access and an element access are proven not to alias. There is exactly one element class for
 //!     every element type, so two element accesses still may alias.
-//!   * **`noalias`.** On each pointer which a parameter brings, only when the body has no raw pointer
-//!     (plan 493): the checker lets no other argument reach what one may write. A view says nothing in
-//!     a function which takes an owner by value.
+//!   * **`noalias`.** Only when the body has no raw pointer (plan 493): on each borrowed header, and on the
+//!     elements of `out` and of views by value if all parameters are scalars and plain views.
 //!   * **`!range !{i64 0, i64 4611686018427387904}`.** A length is non-negative by construction, and
 //!     no process maps `2^62` bytes (plan 472). It is attached to the length *load*. A view passed
 //!     by value is a pointer and a length, and the parameter of the length states the same range.
@@ -211,8 +210,8 @@ fn observe(borrow xs: slice<i64>, borrow mut cur: slice<i64>) -> i64 {
         );
         assert_eq!(
             body.matches("noalias").count(),
-            2,
-            "[{name}] both parameters state `noalias`:\n{body}"
+            if name == "replace_view" { 1 } else { 2 },
+            "[{name}] each header and each plain view states `noalias`:\n{body}"
         );
         assert!(
             !body.contains("!tbaa"),
@@ -252,7 +251,8 @@ fn sums(borrow xs: slice<i64>, borrow mut log: array_builder<i64>) -> i64 {
 }
 ";
     let define = signature(&emit_llvm_with_exports(source, &["sums"]), "sums");
-    assert_eq!(define.matches("noalias").count(), 2, "{define}");
+    let (shared, builder) = define.split_once(',').expect("two parameters");
+    assert!(shared.contains("noalias") && !builder.contains("noalias"), "{define}");
     let optimized = emit_llvm_optimized(source, &["sums"]);
     let checks = optimized.lines().filter(|line| line.contains("call") && line.contains("bounds_fail"));
     assert_eq!(checks.count(), 0, "the length is read once:\n{optimized}");
@@ -376,31 +376,60 @@ fn main() -> i32 { mut xs := [1, 2]
   s = xs
   g(s, xs)
   return 0 }\n".into(), aliases),
+        ("a fixed array beside its view", "fn g(borrow mut a: [i64; 2], b: slice<i64>) { a[0] = b[1] }
+fn main() -> i32 { mut xs := [1, 2]
+  s: slice<i64> := xs
+  g(xs, s)
+  return 0 }\n".into(), aliases),
+        ("a field beside its view", "K { q: [i64; 2], z: i64 }
+fn g(borrow mut a: [i64; 2], b: slice<i64>) { a[0] = b[1] }
+fn main() -> i32 { mut k := K { q: [1, 2], z: 1 }
+  g(k.q, k.q[0..2])
+  return 0 }\n".into(), aliases),
+        // A view does not outlive its owner, which the callee may free.
+        ("an owner which moves beside its view", "fn g(a: array<i64>, b: slice<i64>) -> i64 = a[0] + b[0]
+fn main() -> i32 { xs := [1, 2].to_array()
+  return g(xs, xs[0..2]) as i32 }\n".into(), "moves an owner"),
+        ("a view before its owner, in a record", "H { v: str, k: i64 }
+fn g(h: H, a: string) -> i64 = a.len() + h.v.len()
+fn main() -> i32 { s := \"abc\".clone()
+  return g(H { v: s, k: 1 }, s) as i32 }\n".into(), "moves an owner"),
+        ("one of two owners", "fn g(a: array<i64>, b: slice<i64>) -> i64 = a[0] + b[0]
+fn main() -> i32 { xs := [1, 2].to_array()
+  ys := [3].to_array()
+  return g(if ys.len() > 1 { xs } else { ys }, xs[0..2]) as i32 }\n".into(), "moves an owner"),
     ] {
         let diagnostics = check_diagnostics("loop-facts-borrowed-write", &source);
         assert!(diagnostics.contains(expected), "{name}:\n{diagnostics}");
     }
 }
 
-/// Plan 493: a parameter by value or `out` brings the address of its elements, and nobody else reaches what
-/// an `out` or a `borrow mut` may write. Only a view beside an owner which moves in says nothing: the checker lets a
-/// view of that owner pass.
+/// Plan 493: elements say `noalias` only in a function whose parameters are all scalars and plain views. The checker
+/// overlooks some calls in which a `borrow mut`, or a view inside of another value, reaches the same elements.
 #[test]
 fn noalias_on_views_by_value_and_outputs() {
     let source = "\
-fn all(out d: slice<i64>, a: slice<i64>, s: str, borrow mut n: i64) { d[0] = a[0] + s.len() + n }
-fn owner(a: array<i64>, b: slice<i64>, borrow mut n: i64) -> i64 = a[0] + b[0] + n
-fn plain(a: [i64; 2], b: slice<i64>) -> i64 = a[0] + b[0]
+H { v: slice<i64>, k: i64 }
+fn plain(out d: slice<i64>, a: slice<i64>, s: str, n: i64) { d[0] = a[0] + s.len() + n }
+fn header(borrow mut d: array<i64>, b: slice<i64>) { d[0] = b[0] }
+fn fixed(borrow mut d: [i64; 2], b: slice<i64>) { d[0] = b[0] }
+fn record(out d: slice<i64>, h: H) { d[0] = h.v[0] }
+fn option(out d: slice<i64>, o: Option<slice<i64>>) { d[0] = 1 }
+fn closure(out d: slice<i64>, f: fn(i64) -> i64) { d[0] = f(1) }
+fn owner(a: array<i64>, b: slice<i64>) -> i64 = a[0] + b[0]
+fn columns(borrow mut d: soa<Q>, b: slice<i64>) { d[0].x = b[0] }
+Q { x: i64, y: i64 }
 ";
-    let ir = emit_llvm_with_exports(source, &["all", "owner", "plain"]);
-    for (name, count) in [("all", 4), ("owner", 1), ("plain", 1)] {
+    let cases = [("plain", 3), ("header", 1), ("fixed", 0), ("record", 0), ("option", 0), ("closure", 0), ("owner", 0), ("columns", 1)];
+    let ir = emit_llvm_with_exports(source, &cases.map(|(name, _)| name));
+    for (name, count) in cases {
         let define = signature(&ir, name);
         assert_eq!(define.matches("noalias").count(), count, "{define}");
     }
 }
 
-/// Plan 493: a loop which writes through a `borrow mut` or an `out` reads the headers once and has no check whether
-/// two arrays overlap.
+/// Plan 493: a loop which writes through a `borrow mut` or an `out` is in vectors. Beside an `out` nothing asks
+/// whether two arrays overlap.
 #[test]
 fn loops_which_write_through_parameters_keep_what_they_read() {
     let body = "{
@@ -421,7 +450,35 @@ fn loops_which_write_through_parameters_keep_what_they_read() {
         let source = format!("pub fn add({to}, xs: slice<f64>, ys: slice<f64>) {body}\n");
         let ir = emit_llvm_optimized(&source, &["add"]);
         assert!(ir.contains(" x double>"), "{to}: no vectors:\n{ir}");
-        assert!(!ir.contains("found.conflict"), "{to}: asks whether the arrays overlap:\n{ir}");
+        assert!(!to.starts_with("out") || !ir.contains("found.conflict"), "{to}: asks whether the arrays overlap:\n{ir}");
+    }
+}
+
+/// What an owner which moves does not free may go beside it: another field, what its elements view, a number of it.
+#[test]
+fn a_call_takes_an_owner_beside_what_it_does_not_own() {
+    let source = "\
+R { a: array<i64>, b: array<i64> }
+fn g(a: array<i64>, b: slice<i64>) -> i64 = a[0] + b[0]
+fn words(a: array<str>, b: str) -> i64 = a.len() + b.len()
+fn sized(a: array<i64>, n: i64, x: i64) -> i64 = a[0] + n + x
+fn fill(borrow mut a: [i64; 2], x: i64) { a[0] = x }
+fn main() -> i32 {
+  r := R { a: [1].to_array(), b: [2].to_array() }
+  print(g(r.a, r.b))
+  t := \"a b\".clone()
+  ws := t.split(\" \").to_array()
+  print(words(ws, t))
+  xs := [4, 5].to_array()
+  print(sized(xs, xs.len(), xs[1]))
+  mut ys := [1, 2]
+  fill(ys, ys[1])
+  print(ys[0])
+  return 0
+}
+";
+    if cc_available() {
+        assert_eq!(String::from_utf8_lossy(&build_and_run("loop-facts-owner-beside", source).stdout), "3\n5\n11\n2\n");
     }
 }
 
