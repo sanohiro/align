@@ -60,9 +60,9 @@ The strongest problems are instead ownership and fixed-cost gaps:
 | `array_builder` | header allocation + payload allocation + per-push ABI call | **CONFIRMED P1** for tiny builders; zero-copy freeze is good |
 | `chunks(n)` | direct `.len()` / `[i]` are virtual; stored and pipeline values materialize | **SHIPPED 2026-07-16** for direct consumers |
 | str-key group/dictionary | single aggregates/dictionary write caller outputs directly | **SHIPPED 2026-07-16**; staging Vecs/copies removed |
-| short-N str group | ≤4 distinct groups aggregate by linear scan over the written reps, else promote to the map | **SHIPPED 2026-07-17** (§8.3); 1.1–2.3x low-cardinality, neutral above, no map alloc / per-row hash |
+| short-N str group | the same table for every number of groups, up to 16 on the stack | **SHIPPED 2027-01-01** ([plan 491](491-one-table-for-texts.md)); replaces the linear scan below five groups of 2026-07-17 |
 | `path.normalize` | one exact-upper-bound final buffer, filled in place | **SHIPPED 2026-07-16**; no staging/final copy |
-| large constant local arrays | entry alloca plus O(N) stores remains after O2 | **SHIPPED 2026-07-17** (§8.4): a non-`mut`/non-`align(N)`, fixed `array<T>`, all-constant-scalar literal ≥32 elems pools into the #514 rodata via one memcpy (LLVM elides it to a direct rodata read); measured 1.40x/2.45x/9.3x/36x/288x at 32/64/256/1024/4096, exactly zero regression below the N=32 cutoff, type unchanged |
+| large constant local arrays | entry alloca plus O(N) stores remains after O2 | **SHIPPED 2026-07-17** (§8.4): a non-`mut`/non-`align(N)`, fixed `array<T>`, all-constant-scalar literal pools into the #514 rodata via one memcpy (LLVM elides it to a direct rodata read); measured 1.40x/2.45x/9.3x/36x/288x at 32/64/256/1024/4096, type unchanged. Every length since [plan 492](492-constant-arrays-of-every-length.md) |
 | Base64/hex encode | exact final allocation; ARM Base64 NEON from 48 bytes, ARM hex from 16 bytes | **SHIPPED** in document 12 |
 | JSON escape scan | scalar `< 32`, else AVX2/SSE2 block classifier; long clean spans bulk-copied | **SHIPPED 2026-07-17** (§6.6); mostly-clean 5.8x, dense 1.5x, short neutral; arm64 NEON test-only |
 | sorting | `sort` and `sort_by_key` in the runtime (plans [474](474-integers-sorted-by-the-runtime.md), [476](476-texts-sorted-by-the-runtime.md), [478](478-elements-sorted-by-keys.md)); `sort_by` a stable merge sort in the program with an insertion base case and a delayed `len>32` scratch | **REPLACED 2026-12-31**; the adaptive merge sort of 2026-07-16 is gone (document 12 §4.1) |
@@ -684,6 +684,9 @@ Multi-aggregate group-by deliberately keeps a row-major accumulator for update l
 scatter it into K output streams without measurement. It can still avoid allocating `ops`/`val_offs`
 Vecs from the call's already-present specs.
 
+**Replaced 2027-01-01 by [plan 491](491-one-table-for-texts.md):** one table serves every number of groups. The bound below was measured with
+keys which came in turn; in random order the scan lost from two groups on. What follows is the record of the first strategy.
+
 **Short-N group strategy SHIPPED 2026-07-17 (P3 gate 4 of 4).** The remaining str-key group-by fixed
 cost after the direct-write work above is the `std::collections::HashMap<WyKey,id>` itself: one heap
 allocation plus a `wyhash` of every row's key *before* the probe. (The int-key core has no such map —
@@ -746,7 +749,7 @@ binding is pooled into the S1 rodata mechanism when, at the `let` site, **all** 
 **not `mut`**, has **no `align(N)`** prefix, the binding's type is a **fixed `array<T>`** (`Ty::Array`,
 Copy — *not* an owned `array<T>`/`DynArray`) with a **scalar** element (`int`/`float`/`bool`/`char`),
 **every element folds to a compile-time constant scalar** (a literal, a substituted scalar-constant
-reference, or the negation of a numeric literal), and the length is **≥ the measured cutoff**. MIR
+reference, or the negation of a numeric literal), and the length is not zero. MIR
 lowers such a binding to one `Stmt::StoreConstArray` — a single `llvm.memcpy` from the per-unit
 `[N x elem]` rodata global (the #514 `const_array_global`) in place of the `n` element stores; for a
 read-only binding LLVM's MemCpyOpt then replaces the slot with the constant global directly,
@@ -757,7 +760,7 @@ rewriting to a `slice<T>` static view (the tempting shape) would change the obse
 single-pass checker cannot prove every downstream use is slice-compatible (a fixed `array<T>` coerces
 to an owned `array<T>`; a `slice<T>` does not), so it would risk rejecting valid programs. The
 memcpy-from-rodata lowering is correct for **every** use (read, copy, coercion, even a `mut`/aligned
-copy), so the gates above are purely the win/size cutoff, not correctness — every negative case is
+copy), so the gates above are purely the win, not correctness — every negative case is
 therefore *natural*:
 
 - `mut xs := […]` keeps writable stack storage (gated off);
@@ -765,13 +768,16 @@ therefore *natural*:
 - a runtime-valued element (`[n, n+1, …]`) does not fold (not poolable);
 - `[…].to_array()` / any owned `array<T>` binding is a Move heap value, not a fixed `array<T>` — the
   literal is moved into an owned consumer and never pooled (a Static rodata view can never be freed);
-- a `str`/struct element is excluded from v1 (its rodata is `[N x {ptr,len}]` / an aggregate);
-- a below-cutoff literal keeps inline stores.
+- a `str`/struct element is excluded from v1 (its rodata is `[N x {ptr,len}]` / an aggregate).
 
 **#506 donation non-interaction:** a pooled binding stays a fixed `Ty::Array` (Copy, no drop, no
 `temp_free`), so it is structurally excluded from unique-buffer donation (which fires only on a fresh
 **unbound owned `DynArray`** temporary). A pooled table used as a materializing-pipeline source is
 read from rodata and its output is a fresh owned array — rodata is never donated or freed (pinned).
+
+**No cutoff, and no copy for a slot which is only read, since 2027-01-01
+([plan 492](492-constant-arrays-of-every-length.md)):** this kernel measures a chain of calls, and calls which do
+not wait for one another gain at every length. The bound and the table below are its record.
 
 **Measured cutoff (2026-07-17, Ryzen 9 5950X / Zen 3, WSL2, release, balanced AB/BA, min-of-9,
 `ALIGN_CONST_POOL` toggle on vs off).** A `hot(seed)` function holding the local table and reading it
@@ -936,9 +942,9 @@ AoS/SoA conversion, or a second substring-search algorithm.
    regression to the pass-1 boundary check; the fix keeps every negative workload within ≈ 2%.
 2. ~~Pool large constant array literals after the top-level aggregate-constant surface exists.~~
    **SHIPPED 2026-07-17** (§8.4): a non-`mut`/non-`align(N)`, fixed `array<T>`, all-constant-scalar
-   local literal of ≥32 elements lowers to one memcpy from the #514 rodata global (LLVM elides it to
+   local literal lowers to one memcpy from the #514 rodata global (LLVM elides it to
    a direct read-only rodata read, eliminating the alloca and the copy), keeping the fixed `array<T>`
-   type unchanged. Measured crossover N=32 (1.40x→288x at 32→4096, zero regression below the cutoff);
+   type unchanged. 1.40x→288x at 32→4096; every length since plan 492;
    `ALIGN_CONST_POOL=off` reverts. The slice-rewrite alternative was rejected (it would change the
    observable type and risk rejecting valid programs).
 3. Run unique-buffer donation, ~~repeated-needle plan~~, ~~JSON escape scan~~, and short-N group
@@ -953,11 +959,7 @@ AoS/SoA conversion, or a second substring-search algorithm.
    allocating+copying+freeing; the balanced AB/BA + alloc-count gate (`bench/buffer_donate`) measured
    1.04–2.25x across the L1→DRAM sweep with exact alloc==free balance (no leak/double-free) and one
    fewer allocation per donation; `ALIGN_BUFFER_DONATE=off` reverts. **Short-N group strategy SHIPPED
-   2026-07-17** (§8.3): the str-key group core (`group_agg_str`) aggregates a ≤`GROUP_LINEAR_MAX`
-   (measured 4) cardinality column by a linear scan over the written representatives — no heap
-   `HashMap` and no per-row `wyhash` — and promotes to the seeded map above the crossover, bit-identical
-   output (count / first-occurrence order / values) proven at every threshold; the real-group-core
-   adoption probe measured 1.1–2.3x at cardinality 1–4 with neutral behavior above. **All four P3 item-3
+   2026-07-17** (§8.3) and was replaced by [plan 491](491-one-table-for-texts.md). **All four P3 item-3
    gates are now dispositioned.**
 
 ## 12. Regression and IR gates
@@ -982,30 +984,23 @@ IR gates:
 - bulk/direct array builder contains no per-element push call;
 - str-group single aggregate and `dict_encode` contain no accumulator/representative staging copies
   (**shipped and regression-pinned 2026-07-16**);
-- **short-N str group strategy (shipped and regression-pinned 2026-07-17):** the adaptive
-  `group_agg_str` (linear scan below `GROUP_LINEAR_MAX == 4` distinct groups, promote to the seeded
-  `HashMap` above) must stay byte-identical to the pure-`HashMap` path in group count, first-occurrence
-  key order, and per-group values. `group_str_adaptive_matches_hash_only_bit_identical` (`align_runtime`)
-  pins every threshold — including 0 (pure hash) and the shipped 4 — over cardinalities 0..64, several
-  row counts, round-robin/random/late-clustered patterns, and same/mixed key widths;
-  `group_str_adaptive_cap_and_promotion_edges` pins cap-overflow `-1` in both phases. The `#[ignore]`d
-  `group_short_n_probe` is the adoption measurement (`ALIGN_GROUP_LINEAR_MAX` / `ALIGN_GROUP_SAMELEN`
-  sweep the crossover / key shape);
+- **str groups ([plan 491](491-one-table-for-texts.md)):** count, first-occurrence order and values are those of a map at
+  every number of groups, pinned by `group_str_matches_a_map` and `text_table::tests` (`align_runtime`).
+  `group_str_probe` measures a row;
 - mapped materializers retain `min.iters.check` and a scalar short path;
 - **local const-array pooling (shipped and regression-pinned 2026-07-17, §8.4):** a non-`mut`/
-  non-`align(N)`, fixed `array<T>`, all-constant-scalar local literal of ≥`CONST_POOL_MIN_ELEMS`
-  (32) elements lowers to one memcpy from a `private unnamed_addr constant [N x elem]` global (the
+  non-`align(N)`, fixed `array<T>`, all-constant-scalar local literal lowers to one memcpy from a `private unnamed_addr constant [N x elem]` global (the
   #514 `const_array_global`) and, after O2, a runtime-indexed read reads that global directly with
   **no** slot alloca and **no** element store chain. The mutation checks are the negative controls —
   a `mut` binding, an `align(N)` binding, a runtime-valued element, a `[…].to_array()`/owned
-  `array<T>` binding (moved into an owned consumer), a below-cutoff (16-element) literal, and a
+  `array<T>` binding (moved into an owned consumer), and a
   `str`-element literal each emit **no** rodata global and keep the per-element stores; a pooled
   binding stays a fixed `Ty::Array` and issues **no** free of its rodata (no #506 donation). The
   `ALIGN_CONST_POOL=off` toggle reverts the pooled binding to the element-store shape (read at sema,
   fingerprinted into the object-cache key; `CacheContext::from_env` force-disables the cache when
-  set). Gates: `crates/align_driver/tests/const_pool.rs` (optimized rodata-read shape, the six
+  set). Gates: `crates/align_driver/tests/const_pool.rs` (optimized rodata-read shape, every length, the five
   negative controls, run-parity through indexing and a materializing pipeline, never-freed rodata,
-  toggle revert) + the `#[ignore]`d adoption/cutoff sweep `const_pool_probe.rs`;
+  toggle revert) + the `#[ignore]`d sweep `const_pool_probe.rs`;
 - **guarded ping-alloc for sorting (shipped 2026-07-16):** the merge ping buffer (`tmp`)
   `HeapAllocBuf` sits behind the `len > 32` gate — it must not appear before it, so a `len <= 32`
   sort allocates only the materialize buffer(s). Since plan 478 this holds for `sort_by`, the only

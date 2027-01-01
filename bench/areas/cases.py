@@ -34,6 +34,7 @@ pub P { active: bool, id: i32, x: f64, y: f64 }
 fn in_word(c: u8) -> bool = (c >= 97 as u8 && c <= 122 as u8) || (c >= 65 as u8 && c <= 90 as u8) || c == 95 as u8
 fn is_json(c: u8) -> bool = c == 123 as u8 || c == 125 as u8 || c == 91 as u8 || c == 93 as u8 || c == 44 as u8 || c == 58 as u8 || c == 34 as u8
 Pair { a: i64, b: i64 }
+Named { name: str, value: i64 }
 fn positive(x: i64) -> bool = x > 0
 fn square(x: i64) -> i64 = x * x
 fn vec_scale(v: vec4<f32>, k: f32) -> vec4<f32> = v * k
@@ -254,6 +255,7 @@ case(COLS, 'where_two', 'cols:P', '= cols.where(.active).x.where(fn x { x > 50.0
 case(COLS, 'zip_columns', 'cols:P', '{ x := cols.x\n  y := cols.y\n  a := zip(x, y).map(fn v { v.0 * v.1 }).to_array()\n  return a[a.len() - 1] as i64 }', f'{C_COLS} double *a = malloc(cols_n * 8); {OVER} a[i] = x[i] * y[i]; int64_t r = a[cols_n - 1]; free(a); return r;', view='soa')
 case(COLS, 'to_soa', 'xs:i64', '{ return arena { a := xs.map(fn x { Pair { a: x, b: x * 2 } }).to_array()\n  s := a.to_soa()\n  s.b.sum() } }', f'struct pair {{ int64_t a, b; }} *a = malloc(xs_n * 16); {LOOP} a[i] = (struct pair){{xs[i], xs[i] * 2}}; int64_t *c = malloc(xs_n * 16), s = 0; {LOOP} c[i] = a[i].a, c[xs_n + i] = a[i].b; {LOOP} s += c[xs_n + i]; free(a), free(c); return s;')
 case(COLS, 'group_sum', 'idx:i64 ys:i64', '{ return arena { a := zip(idx, ys).map(fn v { Pair { a: v.0, b: v.1 } }).to_array()\n  s := a.to_soa()\n  g := s.group_by(.a).sum(.b)\n  g.0.len() + g.1.sum() } }', None, 'let a: Vec<(i64, i64)> = idx.iter().copied().zip(ys.iter().copied()).collect(); let mut m: HashMap<i64, i64> = HashMap::new(); for (k, v) in &a { *m.entry(*k).or_insert(0) += v } m.len() as i64 + m.values().sum::<i64>()')
+case(COLS, 'group_texts', 'ws:str', '{ a := ws.map(fn w { Named { name: w, value: w.len() } }).to_array()\n  g := a.group_by(.name).sum(.value)\n  return g.0.len() + g.1.sum() }', None, 'let a: Vec<(&str, i64)> = ws.iter().map(|w| (*w, w.len() as i64)).collect(); let mut m: HashMap<&str, i64> = HashMap::new(); for (k, v) in &a { *m.entry(*k).or_insert(0) += v } m.len() as i64 + m.values().sum::<i64>()')
 
 # ---- Arrays of text ----------------------------------------------------------------------------
 
@@ -314,6 +316,17 @@ case(LOOPS, 'matrix', 'xs:f64 ys:f64 out:f64', """{
   }
   return 0
 }""", 'for (int i = 0; i < 32; i++) for (int j = 0; j < 32; j++) { double s = 0; for (int k = 0; k < 32; k++) s += xs[i * 32 + k] * ys[k * 32 + j]; out[i * 32 + j] = s; } return 0;', sizes=(1024,), per=32)
+case(LOOPS, 'small_table', 'xs:i64 ys:u8', """{
+  mut s := 0
+  mut i := 0
+  loop {
+    if i >= xs.len() { break }
+    weights := [3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 3]
+    s = s + xs[i] * weights[(ys[i] & 15) as i64]
+    i = i + 1
+  }
+  return s
+}""", f'int64_t s = 0; {LOOP} {{ const int64_t weights[] = {{3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 3}}; s += xs[i] * weights[ys[i] & 15]; }} return s;')
 case(LOOPS, 'matrix_rows', 'xs:f64 ys:f64 out:f64', """{
   mut i := 0
   loop {

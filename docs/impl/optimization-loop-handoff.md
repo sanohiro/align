@@ -7,9 +7,9 @@ the evidence. They are not a backlog of approved changes.
 ## Where the loop stands
 
 Everything is merged. Plans 374 to 440 came with pull request 1492, the reference list with 1493, plans 441 to
-455 with 1494, plans 456 to 489 with 1495 on 2027-01-01, and [plan 490](490-llvm-23.md) with 1496.
-Nothing of the loop is left uncommitted. Only its [tools](#measure) are not in the repository. The next trial goes on the local branch
-`perf/optimization-survey-2`, which begins at `3750d382`, the merge of 1496:
+455 with 1494, plans 456 to 489 with 1495 on 2027-01-01, and [plan 490](490-llvm-23.md) with 1496. 1497, from another session, has
+faster paths of the runtime for x86-64. Plans 491 and 492 are on the local branch `perf/optimization-survey-2`, which has 1497 in it, and are not
+pushed. Only the [tools](#measure) of the loop are not in the repository. The next trial goes on there:
 
 ```bash
 git fetch origin
@@ -29,7 +29,7 @@ at generated code or at the cache most have run since, the other 208 of 343 have
 | --- | --- |
 | Baseline | Small programs beside C and Rust, and real programs: [2026-12-31](468-survey-of-generated-code.md#baseline). The older one of [real programs](456-survey-of-real-programs.md#baseline) |
 | List of candidates | [The second](468-survey-of-generated-code.md#candidates-in-order), 21 of them, 15 done. [The first](456-survey-of-real-programs.md#candidates-in-order) is done |
-| Trials since the last measurement | None. [Measured with LLVM 23](468-survey-of-generated-code.md#after-plans-486-to-490) |
+| Trials since the last measurement | Two, 491 and 492. [Measured with LLVM 23](468-survey-of-generated-code.md#after-plans-486-to-490) |
 | Next | The list "after plan 490", the last one of [the candidates](468-survey-of-generated-code.md#candidates-in-order), from its top |
 
 The [order of what counts](#what-counts) changed on 2026-12-31, after plan 467: the speed of the generated
@@ -93,7 +93,7 @@ df -h .
    and `../align-voice`, and look at real call sites where they matter.
 5. Record the findings of the pull request which was merged last in
    `.claude/skills/align-self-review/FINDINGS.md`, by the rules in that file, together
-   with the first plan of the new branch. It goes up to 1495. Those of 1496 are in `1f1a6b51`.
+   with the first plan of the new branch. It goes up to 1497.
 
 ## What counts
 
@@ -556,6 +556,8 @@ fn total(rows: slice<P>) -> i64 {
   program, and the build ends in an internal error.
 - `emit-obj --export` of a function which returns `i8` or `i16` does not extend the sign as C on ARM64 for macOS expects.
 - `where(.field)` refuses a `slice<Struct>` as its source.
+- `fill(xs)` with `fn fill(out s: slice<i64>)` and an array `xs` which is not `mut` passes `alignc check` and then fails in `alignc build`, as the first
+  one of this list. Through `mut s: slice<i64> := xs` the same write is accepted by both.
 
 ## Waiting for an owner decision
 
@@ -686,3 +688,5 @@ The times of a row compare with the tree before it, in one session.
 | [488](488-search-without-preparation.md) | `contains` and `find` look at all 64 places of a text at once, short ones with two aligned loads, longer ones step by step; the compiler prepares no searcher any more | Words 31 to 14 cycles, lines 61 to 20, 65 to 128 bytes 192 to 29, less than half of Rust; behind a `where` 27 to 14 and 34 to 20; 900 lines less |
 | [489](489-one-check-for-a-nest.md) | One test in front of a loop, or of a nest of loops, asks for every place in it, also for clamped ones; what can never be wrong is not checked | A blur 17.7 to 8.8 cycles for each element, a matrix by a vector 2.1 to 1.1, as C; align-media 2 to 16 %, the sampler of align-llm 11 % fewer cycles; its build 1.8 % more instructions |
 | [490](490-llvm-23.md) | LLVM 23 in place of 22, as the minimum toolchain; what worked around 22 is gone | A sum of vectors 0.65 to 0.17 cycles for each number; 651 small programs and the real ones the same together; align-llm built in a quarter less time |
+| [491](491-one-table-for-texts.md) | One table numbers texts for `group_by`, `agg` and `dict_encode`; short ones are in the table themselves, and the search needs no branch on which one it is | Four texts of 8 bytes in random order: `sum` 39 to 11 cycles for each row, `agg` 29 to 20, `dict_encode` 17 to 10; 50,000 texts a third less; above 96 bytes 5 to 20 % slower |
+| [492](492-constant-arrays-of-every-length.md) | Constant arrays of every length are read in place, no longer from 32 elements on | Two reads of 16 numbers of eight bytes 1.9 to 0.7 ns; a pipeline over 20 elements 4.3 to 3.5 |

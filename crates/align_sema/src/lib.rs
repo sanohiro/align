@@ -7929,17 +7929,6 @@ fn is_aggregate_const_elem(s: Scalar) -> bool {
     matches!(s, Scalar::Int(_) | Scalar::Float(_) | Scalar::Bool | Scalar::Char | Scalar::Str)
 }
 
-/// The minimum element count at which a local all-constant array literal is pooled into rodata
-/// (doc-13 §8.4, S3). Below this the per-element inline stores are at parity or faster (a small
-/// table stays in registers / L1 and a rodata read only adds a load dependency), so the binding
-/// keeps them; at or above it the single memcpy-from-rodata — which LLVM elides to a direct
-/// read-only rodata access for a non-mutated binding — wins. **Measured crossover** (§8.4 adoption
-/// table, Ryzen 9 5950X release): N=16 pooled regresses ~2.7%, N=32 wins 1.40x and the win grows
-/// (2.5x/9.3x/36x/288x at 64/256/1024/4096). At 32 the per-call store chain is costly enough that
-/// reading rodata is the clear win; below it, nothing is pooled (both toggle states emit identical
-/// code, so there is exactly zero regression under the cutoff).
-const CONST_POOL_MIN_ELEMS: usize = 32;
-
 /// `ALIGN_CONST_POOL=off` disables local const-array pooling (doc-13 §8.4 measurement/regression
 /// toggle, mirroring `ALIGN_BUFFER_DONATE`; `CacheContext::from_env`
 /// force-disables the object cache whenever it is set, so an A/B build is never served a cached
@@ -53060,15 +53049,15 @@ impl<'a, 't> Checker<'a, 't> {
                     // the initialization lowering changes, so no downstream use is re-typed or
                     // rejected. Fail-closed — a `mut` binding (needs writable storage), an `align(N)`
                     // binding (needs its own over-aligned stack storage for vector loads), a
-                    // runtime-valued or `str`/struct element, or an array below the measured size
-                    // cutoff all keep the per-element store path.
+                    // runtime-valued or `str`/struct element all keep the per-element store path.
+                    // Any length gains (plan 492): the stores are work in each call, the table none.
                     let pool = !*is_mut
                         && align.is_none()
                         && const_pool_enabled()
                         && matches!(
                             self.resolve(local_ty),
                             Ty::Array(s, n)
-                                if (n as usize) >= CONST_POOL_MIN_ELEMS
+                                if n != 0
                                     && matches!(s, Scalar::Int(_) | Scalar::Float(_) | Scalar::Bool | Scalar::Char)
                         )
                         && matches!(&init.kind, ExprKind::ArrayLit { elems, pooled: false, .. }

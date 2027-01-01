@@ -1,15 +1,14 @@
 //! doc-13 §8.4 (S3) — local constant-array pooling: correctness + IR-shape regression gates.
 //!
 //! A non-`mut`, non-`align(N)`, fixed `array<T>` local whose every element folds to a constant
-//! scalar and whose length is at or above the measured cutoff (`CONST_POOL_MIN_ELEMS`, 32) is
-//! initialized from a per-unit read-only global (the #514 rodata mechanism) with one memcpy — which
+//! scalar, of any length but zero (plan 492), is initialized from a per-unit read-only global (the #514 rodata mechanism) with one memcpy — which
 //! LLVM elides to a direct rodata read for a non-mutated binding — instead of `n` element stores.
 //! The local KEEPS its fixed `array<T>` type (Copy), so no downstream use is re-typed or rejected;
 //! only the initialization lowering changes.
 //!
 //! These gates pin: the pooled optimized shape (reads rodata, no alloca / no store chain); every
-//! negative control (mut / align(N) / runtime element / owned `array<T>` binding / below-cutoff /
-//! `str` element) keeping the per-element stores; the `ALIGN_CONST_POOL=off` toggle reverting the
+//! negative control (mut / align(N) / runtime element / owned `array<T>` binding / `str`
+//! element) keeping the per-element stores; the `ALIGN_CONST_POOL=off` toggle reverting the
 //! shape; run-parity pooled vs unpooled through indexing and a materializing pipeline; the #506
 //! donation non-interaction (a pooled source is a fixed `Ty::Array`, never a donatable owned
 //! temporary — rodata is read, never freed); and the never-freed rodata (no drop of the table).
@@ -58,7 +57,7 @@ fn imm_store_count(ir: &str) -> usize {
 #[test]
 fn pooled_large_table_reads_rodata_with_no_alloca_or_stores() {
     let _g = pool_guard();
-    // A 64-element (>= cutoff) immutable local table read through a runtime index: after -O2 the
+    // A 64-element immutable local table read through a runtime index: after -O2 the
     // slot alloca and the memcpy are gone and the index reads the constant global directly.
     let src = format!(
         "fn lookup(i: i64) -> i64 {{ xs := {t}\n return xs[i] + xs[(i * 7 + 3) % 64] }}\n",
@@ -71,15 +70,27 @@ fn pooled_large_table_reads_rodata_with_no_alloca_or_stores() {
 }
 
 #[test]
-fn pooled_raw_shape_is_memcpy_not_store_chain() {
+fn a_pooled_table_has_no_slot_and_no_copy() {
     let _g = pool_guard();
-    // Pre-opt: the pooled binding lowers to a memcpy from the rodata global, not `n` stores.
-    let src = format!("fn lookup(i: i64) -> i64 {{ xs := {t}\n return xs[i] }}\n", t = table(64));
+    // Before any pass of LLVM: reads by an index and in a pipeline go to the constant.
+    let src = format!(
+        "fn lookup(i: i64) -> i64 {{ xs := {t}\n return xs[i] + xs.sum() }}\n",
+        t = table(64)
+    );
     let ir = emit_llvm_with_exports(&src, &["lookup"]);
-    assert!(ir.contains("@const_arr"), "raw pooled IR must build the rodata global:\n{ir}");
-    assert!(ir.contains("memcpy"), "raw pooled IR must copy from the global:\n{ir}");
-    // At most the two indexed reads' worth of stores — never a 64-store init chain.
-    assert!(imm_store_count(&ir) < 8, "raw pooled IR must not emit the element store chain:\n{ir}");
+    assert!(ir.contains("@const_arr"), "{ir}");
+    assert!(!ir.contains("memcpy") && !ir.contains("alloca [64 x i64]"), "{ir}");
+    assert_eq!(imm_store_count(&ir.replace("store i64 0,", "")), 0, "{ir}");
+}
+
+#[test]
+fn a_table_in_a_loop_which_is_there_twice_is_not_copied() {
+    let _g = pool_guard();
+    let src = "fn weigh(xs: slice<i64>, ys: slice<i64>, n: i64) -> i64 {\n  mut sum := 0\n  mut i := 0\n  loop {\n    if i >= n { break }\n    weights := [3, 1, 4, 1, 5, 9, 2, 6]\n    sum = sum + xs[i] * weights[ys[i] & 7] + weights[i & 7]\n    i = i + 1\n  }\n  return sum\n}\n";
+    let mir = mir_text_of("loop-twice", src);
+    assert_eq!(mir.matches("const_array[8]").count(), 2, "the loop has no fast copy:\n{mir}");
+    let ir = emit_llvm_optimized(src, &["weigh"]);
+    assert!(ir.contains("@const_arr") && !ir.contains("memcpy") && !ir.contains("alloca"), "{ir}");
 }
 
 // --- negative controls: each keeps the per-element store path (never pooled) ----------------------
@@ -130,10 +141,13 @@ fn literal_into_owned_consumer_not_pooled() {
 }
 
 #[test]
-fn below_cutoff_table_not_pooled() {
-    // 16 elements (< 32 cutoff): inline stores are at parity/faster, so pooling is off.
-    let src = format!("fn f(i: i64) -> i64 {{ xs := {t}\n return xs[i] }}\n", t = table(16));
-    assert_not_pooled("below-cutoff", &src);
+fn tables_of_every_length_are_pooled() {
+    let _g = pool_guard();
+    for n in [1, 2, 3, 16, 31, 32] {
+        let src = format!("fn f(i: i64) -> i64 {{ xs := {t}\n return xs[i] }}\n", t = table(n));
+        let raw = emit_llvm_with_exports(&src, &["f"]);
+        assert!(raw.contains("@const_arr") && imm_store_count(&raw) == 0, "n={n}:\n{raw}");
+    }
 }
 
 #[test]
@@ -222,6 +236,24 @@ fn pooled_source_through_pipeline_agrees_and_frees_no_rodata() {
     let unpooled = run_exit("cpool-pipe-off", &src, false);
     assert_eq!(pooled, unpooled, "pooled vs unpooled pipeline diverged");
     assert!(pooled.is_some(), "pipeline run must succeed (rodata not freed)");
+}
+
+#[test]
+fn a_view_which_is_written_has_its_own_copy() {
+    if !backend_available() {
+        return;
+    }
+    let _g = pool_guard();
+    // The checker accepts a view which is written, of a name which does not change. Each round makes the array anew.
+    for n in [3usize, 40] {
+        let src = format!(
+            "fn fill(out s: slice<i64>) {{ s[0] = s[0] + 50 }}\nfn round() -> i64 {{\n  xs := {t}\n  mut s: slice<i64> := xs\n  s[1] = s[1] + 5\n  fill(s)\n  return xs[0] + xs[1]\n}}\nfn main() -> i32 {{\n  return (round() + round()) as i32\n}}\n",
+            t = table(n)
+        );
+        // 1 + 50 and 4 + 5, twice.
+        assert_eq!(run_exit("written-view", &src, true), Some(120));
+        assert_eq!(run_exit("written-view-off", &src, false), Some(120));
+    }
 }
 
 #[test]

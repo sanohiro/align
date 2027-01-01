@@ -25,6 +25,8 @@ pub mod byte_ranges;
 pub mod byte_prepare;
 mod cold;
 mod computed;
+mod constant_slots;
+pub use constant_slots::constant_slots;
 mod counted_buffer;
 mod counted_builder;
 mod early_exit;
@@ -3152,6 +3154,13 @@ pub struct SignatureVerifyArgs {
 #[derive(Clone, Copy)]
 pub struct FloatValue(pub f64);
 
+/// The same bits: `-0.0` is not `0.0`, and a NaN is itself.
+impl PartialEq for FloatValue {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
+
 impl std::fmt::Debug for FloatValue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.0.is_nan() {
@@ -3174,7 +3183,7 @@ pub enum Const {
 
 /// One folded element of an aggregate constant ([`Rvalue::ConstArray`]). The element type is carried
 /// once by the `Rvalue`, so an element only needs its value (no per-element type tag).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ConstElem {
     Int(i128),
     Float(FloatValue),

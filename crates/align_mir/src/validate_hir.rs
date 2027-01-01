@@ -4176,7 +4176,7 @@ impl<'a> BodyValidator<'a> {
         !local.is_mut
             && !local.is_param
             && local.align.is_none()
-            && length >= BODY_CONST_POOL_MIN_ELEMS
+            && length != 0
             && matches!(
                 scalar,
                 Scalar::Int(_) | Scalar::Float(_) | Scalar::Bool | Scalar::Char
@@ -14488,8 +14488,6 @@ fn scalar_numeric(ty: Ty) -> bool {
 fn valid_vector_lanes(lanes: u32) -> bool {
     matches!(lanes, 2 | 4 | 8 | 16)
 }
-
-const BODY_CONST_POOL_MIN_ELEMS: u32 = 32;
 
 fn valid_vector_scalar(scalar: Scalar) -> bool {
     matches!(scalar, Scalar::Int(integer) if valid_int(integer.bits))

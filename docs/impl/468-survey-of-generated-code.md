@@ -348,6 +348,13 @@ And after plan 490. Rows 1, 2, 5 and 6 come from [the measurement](#after-plans-
 | 7 | [16](#16-append-of-short-texts-to-a-buffer), [12](#12-noalias-and-capturesnone-on-borrow-mut), [14](#14-short-arrays-in-the-frame) | 1.3 to 1.7 | |
 | 8 | `par_map` with `map`, `where`, `count`, `min` or `max` behind it without the array, and over a `soa` | Not measured | No array |
 
+Plans 491 and 492 came from places which had been tuned on x86-64 alone, not from this list:
+
+- [491](491-one-table-for-texts.md): `group_by`, `agg` and `dict_encode` with texts. 4,000 rows with four texts of 8 bytes 39 to 10 cycles a row.
+- [492](492-constant-arrays-of-every-length.md): constant arrays of every length are read in place.
+
+They left one thing for later: a shorter way through `wyhash` for the names of JSON fields, of up to 16 bytes.
+
 ### 14. Short arrays in the frame
 
 [Candidate 10 of the first survey](456-survey-of-real-programs.md#10-short-arrays-of-unknown-length-in-the-frame).

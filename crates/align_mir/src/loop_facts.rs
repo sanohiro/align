@@ -3566,14 +3566,14 @@ fn rederives(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{Block, ProgramCall};
     use align_diag::Diagnostics;
     use align_lexer::tokenize;
     use align_parser::parse_file;
 
-    fn unchecked_source(source: &str) -> Function {
+    pub(crate) fn unchecked_source(source: &str) -> Function {
         let mut diagnostics = Diagnostics::new();
         let ast = parse_file(tokenize(0, source, &mut diagnostics), &mut diagnostics);
         let hir = align_sema::check_file(&ast, &mut diagnostics);
@@ -3593,7 +3593,7 @@ mod tests {
     #[test]
     fn versioned_array_construction_preserves_private_alignment() -> Result<(), String> {
         let mut function = unchecked_source(
-            "fn run(n: i64) -> i64 { mut at := 0; mut sum := 0; loop { if at >= n { break }; values := [0, 1, 2, 3]; sum = sum + values[at]; at = at + 1 }; return sum }",
+            "fn run(n: i64) -> i64 { mut at := 0; mut sum := 0; loop { if at >= n { break }; values := [at, 1, 2, 3]; sum = sum + values[at]; at = at + 1 }; return sum }",
         );
         let original_slots = function.slots.len();
         let source = function

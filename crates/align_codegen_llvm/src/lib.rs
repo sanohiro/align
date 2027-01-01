@@ -4970,6 +4970,7 @@ fn lower_prepared_module<'c>(
             cursor_plan: align_mir::cursor::plan(f),
             cursors: Vec::new(),
             byte_storage: HashMap::default(),
+            constant_slots: HashSet::default(),
             stack_header_slots: stack_headers.slots,
             stack_header_storage: stack_headers.storage,
             texts_in_place: rt_lto_skip_guarded,
@@ -9754,6 +9755,8 @@ struct FnGen<'c, 'a> {
     cursor_plan: align_mir::cursor::CursorPlan,
     cursors: Vec<Cursor<'c>>,
     byte_storage: HashMap<Slot, inkwell::values::PointerValue<'c>>,
+    /// Slots whose pointer is that of a constant.
+    constant_slots: HashSet<Slot>,
     /// Conservative whole-MIR proof for builder headers whose pointer never leaves its defining
     /// function/local. Each selected local gets one reusable 64-byte entry alloca; new/load value
     /// maps choose the stack init and consuming runtime entry points.
@@ -12556,7 +12559,14 @@ impl<'c, 'a> FnGen<'c, 'a> {
         let entry = self.blocks[self.f.entry as usize];
         self.builder.position_at_end(entry);
         self.params = self.join_parameters()?;
+        let constant = align_mir::constant_slots(self.f);
         for (i, ty) in self.f.slots.iter().enumerate() {
+            if let Some((elems, elem)) = constant.get(&(i as Slot)) {
+                let (pointer, _) = self.const_array_global(elems, *elem);
+                self.slots.insert(i as Slot, pointer);
+                self.constant_slots.insert(i as Slot);
+                continue;
+            }
             if let Some(parameter) = self.f.params.iter().position(|slot| *slot as usize == i)
                 && matches!(
                     self.f.param_modes.get(parameter),
@@ -12741,13 +12751,14 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     let val = self.stored_element(self.operand(op)?)?;
                     self.builder.build_store(ep, val).map_err(|e| self.err(e))?;
                 }
+                // The slot is the constant itself (`align_mir::constant_slots`).
+                Stmt::StoreConstArray { slot, .. } if self.constant_slots.contains(slot) => {}
                 Stmt::StoreConstArray { slot, elems, elem } => {
                     // Pooled all-constant array binding (doc-13 §8.4, S3): materialize the folded
                     // elements once as a `private unnamed_addr constant [N x elem]` (the #514 rodata
                     // global) and copy it into the fixed `array<T>` slot with a single `llvm.memcpy`,
-                    // in place of `n` element stores. For a read-only binding LLVM's MemCpyOpt then
-                    // replaces the slot with the constant global directly, eliminating the alloca and
-                    // the copy; a `mut` binding (excluded by sema) would keep the writable copy.
+                    // in place of `n` element stores. Only a slot which is also lent, or in a function
+                    // with a statement which could name any slot, comes here.
                     let dest = self.slots[slot];
                     let (src, _len) = self.const_array_global(elems, *elem);
                     let arr_ty = self.llvm_type(self.f.slots[*slot as usize]).into_array_type();

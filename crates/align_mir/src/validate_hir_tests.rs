@@ -10626,7 +10626,7 @@ fn hir_body_validator_storage_vector_array() {
         ),
         body_unit_case("vec_literal_case", vector(2)),
     ]);
-    let pooled_elements = (0..32)
+    let pooled_elements = (0..1)
         .map(|value| body_test_expr(hir::ExprKind::Int(value), integer))
         .collect::<Vec<_>>();
     program.fns.push(body_test_function(
@@ -10639,7 +10639,7 @@ fn hir_body_validator_storage_vector_array() {
                         elem: integer,
                         pooled: true,
                     },
-                    Ty::Array(scalar, 32),
+                    Ty::Array(scalar, 1),
                 ),
             }],
             value: Some(Box::new(body_test_expr(hir::ExprKind::Unit, Ty::Unit))),
@@ -10647,7 +10647,7 @@ fn hir_body_validator_storage_vector_array() {
         vec![hir::Local {
             id: 0,
             name: "table".to_string(),
-            ty: Ty::Array(scalar, 32),
+            ty: Ty::Array(scalar, 1),
             is_mut: false,
             is_param: false,
             align: None,

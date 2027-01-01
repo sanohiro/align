@@ -1276,13 +1276,13 @@ struct constants and struct elements; in an element position — function calls,
 arrays, and references to other aggregate constants (all fail-closed). **S3 SHIPPED 2026-07-17
 (implementation-only, no language surface):** a function-local all-constant array literal binding is
 pooled into the same S1 rodata via one memcpy (LLVM elides it to a direct rodata read) when it is
-non-`mut`, non-`align(N)`, a fixed `array<T>` of a scalar, all elements fold to constants, and its
-length is ≥32 (measured crossover). The binding **keeps its fixed `array<T>` type** — the observable
+non-`mut`, non-`align(N)`, a fixed `array<T>` of a scalar, and all elements fold to constants. Every
+length gains (`impl/492-…`). The binding **keeps its fixed `array<T>` type** — the observable
 type is unchanged, so no program is re-typed or rejected (the tempting `slice<T>`-rewrite was
 rejected precisely because it would change the type and a single-pass checker cannot prove every use
 is slice-compatible). `ALIGN_CONST_POOL=off` reverts. Deferred: `mut`/`align(N)` bindings (memcpy
 template is sound but a smaller win), `str`/struct elements, and folded-*expression* elements
-(fail-closed). See `impl/13-…` §8.4 for the measured cutoff table and gates.
+(fail-closed). See `impl/13-…` §8.4 for the gates.
 Record: `draft.md` §3 (Constants) / §12, `docs/language-spec.md`, `docs/design-notes.md` (Memory model v2),
 `impl/02-frontend.md` §3, `impl/13-…` §8.4, `tests/constants_aggregate.rs`, `tests/per_unit.rs`, `tests/cache_codegen.rs`, `align_interface/tests/summary.rs`
 
