@@ -115,7 +115,7 @@ runtime LTO off; it does not describe a linked ThinLTO executable.
 ## Profiles, targets, and whole-program optimization
 
 ```text
---profile dev|release|fast|small|tiny   # O0, O2, O3, Os, Oz
+--profile dev|release|fast|small|tiny   # O0, O2, O3, O2 for small code, O2 for the smallest code
 --target-cpu baseline|native|<LLVM CPU>
 --deployment-target VERSION            # Apple targets only: the OS version the artifacts target
 --sdk-version VERSION                   # Apple targets only: explicit SDK provenance for objects

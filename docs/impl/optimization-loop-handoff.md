@@ -8,7 +8,7 @@ the evidence. They are not a backlog of approved changes.
 
 Everything is merged. Plans 374 to 440 came with pull request 1492, the reference list with 1493, plans 441 to
 455 with 1494, plans 456 to 489 with 1495 on 2027-01-01, and [plan 490](490-llvm-23.md) with the one after it.
-Nothing of the loop is left uncommitted or only in one place. The next trial begins a new branch at `origin/main`:
+Nothing of the loop is left uncommitted. Only its [tools](#measure) are not in the repository. The next trial begins a new branch at `origin/main`:
 
 ```bash
 git fetch origin
@@ -369,7 +369,7 @@ Random programs found what no reader and no owner test did. After a change of ch
 `$T/fuzz/nests.py OLD NEW ROUNDS SEED`, and for views of bytes `$T/fuzz/bytes.py ALIGNC ROUNDS SEED`. Some seconds are enough
 for a hundred functions.
 
-That compiler was built in the worktree `$ALIGN_BENCH/base-tree`. Keep it: `alignc` refuses to link once the source of
+`base2` was built in the worktree `$ALIGN_BENCH/base-tree`. Keep it: `alignc` refuses to link once the source of
 the runtime beside which it was built has changed, so a compiler of this tree cannot build a program after the next
 change of the runtime. `ALIGNC=FILE apps.py build VERSION` builds the real programs with another compiler.
 

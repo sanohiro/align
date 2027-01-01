@@ -3066,8 +3066,8 @@ idea from scratch; do not vendor their code; keep compression/codec choices plug
         `work/string_processing_probe.rs`; advice `work/string-processing-findings-2026-06-28.md`.
       - **LLVM-version gap + upgrade as a perf-roadmap item (codex modern-CPU advice 2026-06-28).**
         Align rode **LLVM 19** (inkwell 0.9, `llvm19-1`) through M13; the post-M13 upgrade checkpoint
-        moved it to **LLVM 22** (inkwell `llvm22-1`, llvm-sys 221) — now matching rustc 1.96's LLVM,
-        so the backend sees the newer target features (x86 `avx10.1/.2`, `apxf`,
+        moved it to **LLVM 22** (inkwell `llvm22-1`, llvm-sys 221), and 2027-01-01 to **LLVM 23**
+        (`docs/impl/490-llvm-23.md`), one ahead of rustc 1.96, so the backend sees the newer target features (x86 `avx10.1/.2`, `apxf`,
         `amx-*`; aarch64 `sve2`, `sme2`, `i8mm`, `bf16`, `fp8`). Division of labor: **LLVM** does
         instruction selection / new ISA legalization / vectorizer + cost model (so APX is "free" once
         the backend targets it — just keep emitting clean optimizable IR); **the runtime** does

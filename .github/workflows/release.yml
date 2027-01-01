@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag (for example v0.1.0)"
+        description: "Existing release tag behind v0.14.0. Older ones need LLVM 22: start the workflow of that tag itself (--ref TAG)"
         required: true
 
 permissions:
@@ -54,6 +54,10 @@ jobs:
           VERSION="${TAG#v}"
           CARGO_VERSION="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\([^"]*\)"/\1/p' Cargo.toml)"
           test "$TAG" = "v$VERSION"
+          [[ -x scripts/pin-homebrew-llvm.sh ]] || {
+            echo "$TAG needs LLVM 22: gh workflow run release.yml --ref $TAG -f tag=$TAG" >&2
+            exit 1
+          }
           test "$VERSION" = "$CARGO_VERSION" || {
             echo "tag version $VERSION does not match Cargo workspace version $CARGO_VERSION" >&2
             exit 1
@@ -109,7 +113,8 @@ jobs:
         shell: bash
         run: |
           brew install llvm@23 openssl@3 libpq zstd
-          LLVM_PREFIX="$(brew --prefix llvm@23)"
+          # Not `brew --prefix llvm@23`: that is `opt/llvm` as long as 23 is the newest, and another LLVM later.
+          LLVM_PREFIX="$(brew --prefix)/opt/llvm@23"
           LIBPQ_PREFIX="$(brew --prefix libpq)"
           echo "LLVM_SYS_231_PREFIX=$LLVM_PREFIX" >> "$GITHUB_ENV"
           echo "LLVM_CONFIG=$LLVM_PREFIX/bin/llvm-config" >> "$GITHUB_ENV"
@@ -207,6 +212,12 @@ jobs:
           RUSTFLAGS="-Cprofile-use=$RUNNER_TEMP/merged.profdata -Cllvm-args=-unroll-add-parallel-reductions=false" \
             scripts/cargo.sh build --locked --profile dist -p align_driver -p align_repl
           cp "$RUNNER_TEMP/libalign_runtime.a" target/dist/libalign_runtime.a
+
+      # Before the smoke test and everything which records the bytes of the programs.
+      - name: Load LLVM from the directory of its major version (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: scripts/pin-homebrew-llvm.sh 23 target/dist/alignc target/dist/align-repl
 
       - name: Smoke test compiler
         shell: bash

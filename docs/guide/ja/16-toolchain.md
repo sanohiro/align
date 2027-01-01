@@ -109,7 +109,7 @@ CPU名の欠落、空文字、埋め込みNUL、未知の名前、別アーキ�
 ## プロファイル、ターゲット、プログラム全体の最適化
 
 ```text
---profile dev|release|fast|small|tiny   # O0, O2, O3, Os, Oz
+--profile dev|release|fast|small|tiny   # O0、O2、O3、小さいコード向けの O2、最小のコード向けの O2
 --target-cpu baseline|native|<LLVM CPU>
 --deployment-target VERSION            # Apple ターゲット専用: 成果物が対象とする OS バージョン
 --sdk-version VERSION                   # Apple ターゲット専用: オブジェクトに明示する SDK 来歴

@@ -228,9 +228,9 @@ fn run_parity_off_instrument_use() {
     assert_eq!(off_out, use_out, "use build changed program stdout vs off");
 }
 
-/// These builds have pipelines of their own, which need the same option of LLVM as the usual one.
+/// These builds have pipelines of their own. LLVM 22 joined the totals of such a loop wrongly in each of them.
 #[test]
-fn every_pipeline_keeps_one_total() {
+fn every_pipeline_gives_the_difference() {
     if !backend_available() {
         return;
     }

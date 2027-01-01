@@ -42,7 +42,8 @@ bench/binary_size/profiles.sh [prog ...]
 
 Builds each program at every `--profile` (`dev`/`release`/`fast`/`small`/`tiny`) with `alignc build`
 and reports the file size, whether the image keeps a `.symtab` (stripped state), and the gated
-`DT_NEEDED` set. The pipeline is the stock `default<O0|O2|O3|Os|Oz>`; `small`/`tiny` are additionally
+`DT_NEEDED` set. The pipeline is the stock `default<O0|O2|O3>`; `small`/`tiny` are `O2` over functions which ask for
+small code (`optsize`, and `minsize` too for `tiny`), and are additionally
 stripped (`-Wl,--strip-all`).
 
 Representative result (x86-64, glibc 2.41, release runtime):
@@ -58,6 +59,6 @@ Representative result (x86-64, glibc 2.41, release runtime):
 - The **strip** step (size profiles) is the dominant lever here — it drops the runtime staticlib's
   symbol/debug info (~4.3 MB → ~0.32 MB).
 - The **O-level** difference is negligible on these runtime-dominated programs (the Align code is
-  tiny next to the linked runtime). LLVM does **not** guarantee `Oz ≤ Os ≤ O2` byte-for-byte, so the
+  tiny next to the linked runtime). LLVM does **not** guarantee `tiny ≤ small ≤ release` byte-for-byte, so the
   table reports the real numbers and asserts no ordering.
 - Speed profiles keep symbols (useful backtrace / `perf`); size profiles strip.

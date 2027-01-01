@@ -2898,6 +2898,14 @@ release_driver_builds="$(grep -Fc 'scripts/cargo.sh build --locked --profile dis
   echo "release.yml no longer builds the runtime and compiler separately in both PGO phases" >&2
   exit 1
 }
+# Released macOS programs must not look for LLVM in `opt/llvm`, which is another one after the next major version, and the
+# archive and its cache must hold the corrected programs.
+pin_line="$(grep -nF 'scripts/pin-homebrew-llvm.sh 23 target/dist/alignc target/dist/align-repl' "$release_workflow" | cut -d: -f1)"
+package_line="$(grep -nF 'cp target/dist/alignc package/' "$release_workflow" | cut -d: -f1)"
+[[ -n "$pin_line" && -n "$package_line" && "$pin_line" -lt "$package_line" ]] || {
+  echo "release.yml no longer pins the LLVM of the macOS programs before it packages them" >&2
+  exit 1
+}
 grep -Fq 'scripts/build-prebuilt-cache.sh' "$release_workflow" || {
   echo "release.yml no longer warms the final release compiler's adjacent cache" >&2
   exit 1

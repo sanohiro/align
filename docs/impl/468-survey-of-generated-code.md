@@ -126,7 +126,8 @@ What is behind C or Rust by most: the checks in loops (`vec_by_block` 4.2, `matr
 
 ### After plans 486 to 490
 
-2027-01-01, the same machine, in turns, the least of two measurements, now with LLVM 23. 1.0 is the faster of C and Rust:
+2027-01-01, the same machine, in turns, the least of two measurements, now with LLVM 23. 1.0 is the faster of C, still built by
+clang 22, and Rust:
 
 | Area | Cases | After 485 | After 490 |
 | --- | ---: | ---: | ---: |
@@ -148,7 +149,8 @@ What is behind C or Rust by most: the checks in loops (`vec_by_block` 4.2, `matr
 | All | 651 | 0.72 | 0.70 |
 
 82 cases take 10 % more than the faster of C and Rust, 178 before plan 469. LLVM 22 and 23 are the same together;
-[plan 490](490-llvm-23.md) has the cases which differ, and the real programs.
+[plan 490](490-llvm-23.md) has the cases which differ, and the real programs. Its 0.711 divides both compilers by the same runs of C and Rust,
+the 0.70 here by those beside each.
 
 What is behind by most, with many elements and then with 16. Nobody has measured what each can gain at most, which is the first step of its trial:
 
@@ -342,7 +344,7 @@ And after plan 490. Rows 1, 2, 5 and 6 come from [the measurement](#after-plans-
 | 3 | [Records copied as a whole](#20-records-copied-as-a-whole) | Up to 2 | 11 fields in 40 bytes 4.7 to about 2 cycles |
 | 4 | [Filtered bytes and `i32` in vectors](#19-filtered-bytes-and-i32-in-vectors) | As C | `u8` 1.0 to 0.4 cycles, lists of characters 3 to about 0.5 |
 | 5 | Lookups in a table whose index is bounded | 1.8 | As C |
-| 6 | Wide products of `i8` and `i32`, wide sums of 16 bits in short arrays | 1.5 to 1.6 | As C |
+| 6 | Wide products of `i8`, and wide sums of 16 bits in short arrays. More totals for products of `i32`, which have as few as C | 1.5 to 1.6, `i32` 1.0 | As C, `i32` half |
 | 7 | [16](#16-append-of-short-texts-to-a-buffer), [12](#12-noalias-and-capturesnone-on-borrow-mut), [14](#14-short-arrays-in-the-frame) | 1.3 to 1.7 | |
 | 8 | `par_map` with `map`, `where`, `count`, `min` or `max` behind it without the array, and over a `soa` | Not measured | No array |
 

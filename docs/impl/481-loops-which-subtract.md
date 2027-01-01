@@ -47,7 +47,7 @@ runtime and the bodies which are put into programs, as long as rustc has LLVM 22
 | The bodies which are put into programs | `align_driver/build.rs` |
 
 Owners: `a_loop_which_subtracts_gives_the_difference`, with the loop above and a pipeline of plan 480, and the same program with
-`--thin-lto`, `--pgo-instrument` and `--pgo-use` in `every_pipeline_keeps_one_total`.
+`--thin-lto`, `--pgo-instrument` and `--pgo-use` in `every_pipeline_gives_the_difference`.
 
 The random pipelines had been compared with an older `alignc`, which made the same mistake. 4,300 of them now give what the same
 compiler's code gives without any optimization, `llc -O0` over the output of `emit-llvm`. That is the comparison to use.
