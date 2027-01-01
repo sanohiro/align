@@ -2118,7 +2118,7 @@ mod tests {
             codegen_opt: "default".to_string(),
             reloc_model: "PIC".to_string(),
             code_model: "Default".to_string(),
-            llvm_version: "22.1.8".to_string(),
+            llvm_version: "23.1.8".to_string(),
             llvm_build_id: Hash128 { lo: 7, hi: 8 },
             rt_lto: false,
             rt_lto_digest: None,
@@ -2157,7 +2157,7 @@ mod tests {
         "0700000064656661756c74",
         "03000000504943",
         "0700000044656661756c74", // backend
-        "0600000032322e312e38",
+        "0600000032332e312e38",
         "07000000000000000800000000000000", // LLVM version/build
         "00",
         "00",
@@ -2856,7 +2856,7 @@ mod tests {
             object_format: 0,
             profile_name: "release".to_string(),
             pipeline: "default<O2>".to_string(),
-            llvm_version: "22.1.8".to_string(),
+            llvm_version: "23.1.8".to_string(),
             llvm_build_id: Hash128 { lo: 12, hi: 13 },
             rt_lto: false,
             rt_lto_digest: None,
@@ -2869,7 +2869,7 @@ mod tests {
         BackendKey {
             cache_format_version: CACHE_KEY_FORMAT_VERSION,
             compiler_build_id: Hash128 { lo: 1, hi: 2 },
-            llvm_version: "22.1.8".to_string(),
+            llvm_version: "23.1.8".to_string(),
             llvm_build_id: Hash128 { lo: 12, hi: 13 },
             target_triple: "x86_64-unknown-linux-gnu".to_string(),
             sdk_version: None,
@@ -2919,7 +2919,7 @@ mod tests {
         "00", // target, no SDK, ELF
         "0700000072656c65617365",
         "0b00000064656661756c743c4f323e", // profile, pipeline
-        "0600000032322e312e38",
+        "0600000032332e312e38",
         "0c000000000000000d00000000000000", // LLVM
         "00",
         "00",
@@ -2934,7 +2934,7 @@ mod tests {
         "02",
         "07000000",                         // manifest, phase, key
         "01000000000000000200000000000000", // compiler
-        "0600000032322e312e38",
+        "0600000032332e312e38",
         "0c000000000000000d00000000000000", // LLVM
         "180000007838365f36342d756e6b6e6f776e2d6c696e75782d676e75",
         "00",

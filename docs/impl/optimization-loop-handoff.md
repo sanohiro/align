@@ -6,21 +6,24 @@ the evidence. They are not a backlog of approved changes.
 
 ## Where the loop stands
 
-Plans 374 to 440 are merged with pull request 1492, the reference list with 1493, and plans 441 to 455
-with 1494. The branch `perf/optimization-survey-1` begins at `e7389843`. It is local: the owner has asked
-for no push and no pull request. Find out how far it went:
+Everything is merged. Plans 374 to 440 came with pull request 1492, the reference list with 1493, plans 441 to
+455 with 1494, plans 456 to 489 with 1495 on 2027-01-01, and [plan 490](490-llvm-23.md) with the one after it.
+Nothing of the loop is left uncommitted. Only its [tools](#measure) are not in the repository. The next trial begins a new branch at `origin/main`:
 
 ```bash
 git fetch origin
-git log --oneline origin/main..perf/optimization-survey-1
-gh pr list --state all --head perf/optimization-survey-1
+git log --oneline -5 origin/main
+git switch -c perf/optimization-survey-2 origin/main     # or go on with it, if it is there
 ```
+
+**The compiler needs LLVM 23 now, and nothing older.** See [Build and test](#build-and-test).
 
 | Of the [present way of working](#how-the-loop-goes) | State |
 | --- | --- |
 | Baseline | Small programs beside C and Rust, and real programs: [2026-12-31](468-survey-of-generated-code.md#baseline). The older one of [real programs](456-survey-of-real-programs.md#baseline) |
 | List of candidates | [The second](468-survey-of-generated-code.md#candidates-in-order), 21 of them, 15 done. [The first](456-survey-of-real-programs.md#candidates-in-order) is done |
-| Trials since the last measurement | 4. The last is [behind plan 485](468-survey-of-generated-code.md#after-plans-480-to-485) |
+| Trials since the last measurement | None. [Measured with LLVM 23](468-survey-of-generated-code.md#after-plans-486-to-490) |
+| Next | [The list behind that measurement](468-survey-of-generated-code.md#after-plans-486-to-490), from its top |
 
 The [order of what counts](#what-counts) changed on 2026-12-31, after plan 467: the speed of the generated
 programs is the purpose now, no longer the time of a build.
@@ -83,7 +86,7 @@ df -h .
    and `../align-voice`, and look at real call sites where they matter.
 5. Record the findings of the pull request which was merged last in
    `.claude/skills/align-self-review/FINDINGS.md`, by the rules in that file, together
-   with the first plan of the new branch. It goes up to 1494.
+   with the first plan of the new branch. It goes up to 1495.
 
 ## What counts
 
@@ -283,6 +286,11 @@ decision. These would be tempting again.
 
 ## Build and test
 
+The compiler moved to LLVM 23 on 2027-01-01 ([plan 490](490-llvm-23.md)). **LLVM 23 is the minimum toolchain**: an older one does not
+build it, and there is no second path for one. On macOS `brew install llvm@23`, on Debian and Ubuntu the packages `llvm-23-dev`,
+`clang-23`, `libclang-rt-23-dev` and `lld-23` of apt.llvm.org. `scripts/cargo.sh` finds both. Who sets the place by hand uses
+`LLVM_CONFIG` and `LLVM_SYS_231_PREFIX`.
+
 Homebrew's Cargo comes first in `PATH` here and lays the target directory out in a way
 which the driver tests do not find. `rustup`'s `stable` is broken. `env.sh` of the
 [tools](#measure) selects 1.96.1 and the libraries which the build and the programs of the
@@ -330,7 +338,7 @@ sources with `consumers.sh` [below](#measure). This once found programs which `m
 
 ## Measure
 
-The programs and scripts of plans 405 to 468 are in
+The programs and scripts of plans 405 to 490 are in
 `.git/align-measurements-405-440/` of the main worktree, with a `README.md`. They are
 not part of the repository, so another clone has to write its own from the tables of
 the plans. They read `env.sh` themselves. They work on the main worktree, or on another
@@ -346,14 +354,22 @@ $T/bench.sh profile xml w_svg                    # the hottest functions of one 
 ```
 
 The small programs beside C and Rust are in the repository, [`bench/areas`](../../bench/areas/README.md).
-`$ALIGN_BENCH/toolchains/base2` holds the compiler and the runtime of their baseline:
+`$ALIGN_BENCH/toolchains/base2` holds the compiler and the runtime of their baseline, `l23a` those of plan 489 with LLVM 23:
 
 ```bash
-python3 bench/areas/run.py --only 'buffer|loop'
-python3 bench/areas/run.py --only 'buffer|loop' --alignc $ALIGN_BENCH/toolchains/base2/alignc
+$T/keep.sh NAME                                           # the compiler of the tree to $ALIGN_BENCH/toolchains/NAME
+B=$(cd $ALIGN_BENCH && pwd -P)/toolchains
+python3 bench/areas/run.py --only 'buffer|loop' --alignc $B/NAME/alignc --csv NAME-1.csv
+python3 $T/areas.py NAME-1.csv NAME-2.csv                 # each area beside the faster of C and Rust
 ```
 
-That compiler was built in the worktree `$ALIGN_BENCH/base-tree`. Keep it: `alignc` refuses to link once the source of
+`$T/areas` has the tables of the last measurement.
+
+Random programs found what no reader and no owner test did. After a change of checks in loops run
+`$T/fuzz/nests.py OLD NEW ROUNDS SEED`, and for views of bytes `$T/fuzz/bytes.py ALIGNC ROUNDS SEED`. Some seconds are enough
+for a hundred functions.
+
+`base2` was built in the worktree `$ALIGN_BENCH/base-tree`. Keep it: `alignc` refuses to link once the source of
 the runtime beside which it was built has changed, so a compiler of this tree cannot build a program after the next
 change of the runtime. `ALIGNC=FILE apps.py build VERSION` builds the real programs with another compiler.
 
@@ -662,3 +678,4 @@ The times of a row compare with the tree before it, in one session.
 | [487](487-kernels-are-functions.md) | The part of a `par_map` which a thread runs is a function of the program, made by the lowering of all pipelines | `where` and `x * 3 + 1` 10 to 1.4 cycles for each element, as one thread; 1,000,000 elements 1.07 to 0.30 ms, one thread 0.79; the compiler has 3,000 lines less |
 | [488](488-search-without-preparation.md) | `contains` and `find` look at all 64 places of a text at once, short ones with two aligned loads, longer ones step by step; the compiler prepares no searcher any more | Words 31 to 14 cycles, lines 61 to 20, 65 to 128 bytes 192 to 29, less than half of Rust; behind a `where` 27 to 14 and 34 to 20; 900 lines less |
 | [489](489-one-check-for-a-nest.md) | One test in front of a loop, or of a nest of loops, asks for every place in it, also for clamped ones; what can never be wrong is not checked | A blur 17.7 to 8.8 cycles for each element, a matrix by a vector 2.1 to 1.1, as C; align-media 2 to 16 %, the sampler of align-llm 11 % fewer cycles; its build 1.8 % more instructions |
+| [490](490-llvm-23.md) | LLVM 23 in place of 22, as the minimum toolchain; what worked around 22 is gone | A sum of vectors 0.65 to 0.17 cycles for each number; 651 small programs and the real ones the same together; align-llm built in a quarter less time |

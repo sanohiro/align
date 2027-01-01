@@ -7,8 +7,8 @@
 # every `--profile` (dev/release/fast/small/tiny) with `alignc build` and reports the file size,
 # the stripped state (does the image keep a symbol table?), and the gated dynamic-dependency set.
 #
-# The pipeline is the STOCK `default<O0|O2|O3|Os|Oz>` set (M13 Slice 4). Note: LLVM does NOT guarantee
-# `Oz <= Os <= O2` byte-for-byte on a given program, so this table reports the REAL numbers rather
+# The pipeline is the STOCK `default<O0|O2|O3>` set; `small` and `tiny` are `O2` with size attributes. Note: LLVM does NOT
+# guarantee `tiny <= small <= release` byte-for-byte on a given program, so this table reports the REAL numbers rather
 # than asserting an ordering. The `small`/`tiny` rows are additionally stripped (`-Wl,--strip-all`).
 set -euo pipefail
 cd "$(dirname "$0")"

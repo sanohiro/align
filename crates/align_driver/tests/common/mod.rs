@@ -911,7 +911,7 @@ pub fn hh(seed: u64) -> Hash128 {
     }
 }
 
-/// Loops for which LLVM 22 made a wrong result with the tuning for processors of Apple (plan 481).
+/// Loops for which LLVM made a wrong result up to 22, with the tuning for processors of Apple (plan 481).
 pub const SUBTRACTS: &str = "fn left(xs: slice<i64>) -> i64 {
   mut total := 0
   mut last := 0

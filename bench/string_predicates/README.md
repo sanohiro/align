@@ -7,7 +7,7 @@ prefix/suffix classifiers and dynamic-needle control:
 python3 bench/string_predicates/run.py /path/to/baseline/alignc /path/to/candidate/alignc > measurements.csv
 ```
 
-The compiler artifacts must match the host architecture and use LLVM22. The
+The compiler artifacts must match the host architecture and use LLVM 23. The
 probe emits exported objects with release/baseline and default rt-LTO, then
 links them to the same C harness. No full consumer build or runtime archive is
 needed. Each case validates every result against an independent byte comparison

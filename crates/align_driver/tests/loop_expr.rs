@@ -197,8 +197,8 @@ fn continue_does_not_exist() {
     assert!(out.contains("`continue` does not exist in Align"), "`continue` must be a clear error:\n{out}");
 }
 
-/// LLVM 22 unrolls a small loop for processors of Apple with several totals, and where it subtracts from the total, it
-/// subtracted these from each other at the end too.
+/// LLVM unrolls a small loop for processors of Apple with several totals. Up to LLVM 22 it subtracted these from each
+/// other at the end if the loop subtracts from its total.
 #[test]
 fn a_loop_which_subtracts_gives_the_difference() {
     if !backend_available() {

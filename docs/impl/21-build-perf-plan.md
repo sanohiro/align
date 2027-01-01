@@ -2324,9 +2324,9 @@ By default, `alignc` links through the system C driver (`cc`); `--cc` explicitly
 selects its replacement as specified above. On ELF it additionally
 tells that driver to run LLVM's `ld.lld`; on Mach-O nothing changed.
 
-**lld, not mold.** `ld.lld` ships inside the LLVM 22 toolchain `alignc`
+**lld, not mold.** `ld.lld` ships inside the LLVM 23 toolchain `alignc`
 already requires, so selecting it adds no dependency to any build, developer
-machine, or CI job — the Linux CI package list gains only `lld-22` from the
+machine, or CI job — the Linux CI package list gains only `lld-23` from the
 same apt.llvm.org repository the rest of the toolchain comes from. `mold` is
 a separate third-party install on every host that wants the speedup, and it
 has no macOS support at all, so it would buy one platform a faster link at
@@ -2374,11 +2374,11 @@ anything else         any    a hard error
 ```
 
 Discovery is a total, deterministic order, memoized once per process:
-`$LLVM_SYS_221_PREFIX/bin` (the compile-time prefix, so the linker matches
+`$LLVM_SYS_231_PREFIX/bin` (the compile-time prefix, so the linker matches
 the LLVM the compiler was built against), then `llvm-config --bindir`
 (versioned name first). Each step requires an **executable regular file**
 named exactly `ld.lld` in that directory: that is the only name
-`-fuse-ld=lld` can address, so apt's suffixed `/usr/bin/ld.lld-22` is not a
+`-fuse-ld=lld` can address, so apt's suffixed `/usr/bin/ld.lld-23` is not a
 match, and a present-but-unrunnable file must not be selected — doing so
 would turn the fail-open default into a fail-every-link default.
 
@@ -2395,7 +2395,7 @@ instead.
 
 **Flag spelling.** The driver passes `-B<dir> -fuse-ld=lld`. `-fuse-ld=lld`
 alone is not enough and is actively unsafe with GCC: `collect2` then searches
-`COMPILER_PATH` and `PATH` for `ld.lld` and, when only `ld.lld-22` exists,
+`COMPILER_PATH` and `PATH` for `ld.lld` and, when only `ld.lld-23` exists,
 dies with `collect2: fatal error: cannot find 'ld'` instead of falling back.
 `-B<dir>` puts the resolved LLVM `bin` directory on `COMPILER_PATH`, which
 both GCC and Clang honor. Clang's `--ld-path=<abs>` would be more direct but
@@ -2404,7 +2404,7 @@ targets.
 
 **Visibility.** The flags are ordinary argv on the `cc` command rather than a
 mutated child environment. A failed link always names the linker that ran
-(`link failed (cc exit code …, linker: lld (/usr/lib/llvm-22/bin/ld.lld))`),
+(`link failed (cc exit code …, linker: lld (/usr/lib/llvm-23/bin/ld.lld))`),
 and a failed lld link additionally names the `ALIGNC_LINKER=system` escape
 hatch. `alignc`'s usage text documents the variable. A successful link stays
 silent, matching every other stage.
@@ -2415,7 +2415,7 @@ so no cache key changes and no entry is invalidated.
 
 **CI fails closed.** Every Linux job (both `ci.yml` jobs, `nightly.yml`,
 `release.yml`) sets `ALIGNC_LINKER=lld`, and the macOS release job sets `system`. A
-disappearing `lld-22` is then a red build rather than a silent return to the
+disappearing `lld-23` is then a red build rather than a silent return to the
 slow linker, which the fail-open default would otherwise hide — the one
 failure mode of fail-open is that nobody notices.
 

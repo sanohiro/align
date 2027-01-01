@@ -115,7 +115,7 @@ runtime LTO off; it does not describe a linked ThinLTO executable.
 ## Profiles, targets, and whole-program optimization
 
 ```text
---profile dev|release|fast|small|tiny   # O0, O2, O3, Os, Oz
+--profile dev|release|fast|small|tiny   # O0, O2, O3, O2 for small code, O2 for the smallest code
 --target-cpu baseline|native|<LLVM CPU>
 --deployment-target VERSION            # Apple targets only: the OS version the artifacts target
 --sdk-version VERSION                   # Apple targets only: explicit SDK provenance for objects
@@ -139,7 +139,7 @@ For a representative production workload, instrumented PGO is available:
 ```text
 alignc build app.align --profile fast --pgo-instrument
 ./app                                      # writes the announced .profraw file
-llvm-profdata-22 merge default.profraw -o app.profdata
+llvm-profdata-23 merge default.profraw -o app.profdata
 alignc build app.align --profile fast --pgo-use app.profdata
 ```
 
@@ -159,7 +159,7 @@ lookup. This selects the driver only: its own linker/tool discovery, stripping,
 and size inspection still need their normal toolchain configuration. It does
 not authenticate executable bytes or prevent replacement after validation.
 
-By default, `alignc` links through the system C driver. On ELF targets it additionally asks the selected driver to run LLVM's `ld.lld` when available. Debian/Ubuntu distributes it separately as `lld-22`; installing `llvm-22-dev` alone does not supply it. `ALIGNC_LINKER` pins the choice:
+By default, `alignc` links through the system C driver. On ELF targets it additionally asks the selected driver to run LLVM's `ld.lld` when available. Debian/Ubuntu distributes it separately as `lld-23`; installing `llvm-23-dev` alone does not supply it. `ALIGNC_LINKER` pins the choice:
 
 ```text
 ALIGNC_LINKER=lld       ELF: use ld.lld, or fail loudly if none is found

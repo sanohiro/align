@@ -293,7 +293,7 @@ fn classify(raw: &RawRemark) -> Class {
 
     // loop-vectorize, MISSED. The specific analysis remark (`loop not vectorized: <reason>`) carries
     // the actionable cause; the bare `loop not vectorized` decline is a redundant duplicate → bucket.
-    // LLVM 22 emits its profitability refusal without the usual reason prefix.
+    // LLVM emits its profitability refusal without the usual reason prefix.
     // Match that complete message: interleaving and SLP profitability remarks
     // do not establish that loop vectorization was declined.
     let miss_reason = m.strip_prefix("loop not vectorized: ").or_else(|| {
@@ -1012,7 +1012,7 @@ mod tests {
     // The translation table is keyed on these; breaking a pattern must drop the actionable line
     // (the mutation-check below). Re-verified at the LLVM 19 → 22 upgrade (2026-07-12): the
     // vectorize/reduction/inline/SLP message patterns are unchanged, and the `explain_opt.rs`
-    // integration tests (which drive the REAL LLVM 22 remark stream) pass.
+    // integration tests (which drive the REAL LLVM remark stream) pass.
 
     #[test]
     fn parses_location_and_message() {

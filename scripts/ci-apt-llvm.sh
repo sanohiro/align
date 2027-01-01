@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Install the CI LLVM 22 toolchain and native libraries from a cached .deb set.
+# Install the CI LLVM 23 toolchain and native libraries from a cached .deb set.
 #
 # The caller wraps this script in one actions/cache entry:
 #
-#   ALIGN_APT_PACKAGES="llvm-22-dev clang-22 ..." scripts/ci-apt-llvm.sh key
+#   ALIGN_APT_PACKAGES="llvm-23-dev clang-23 ..." scripts/ci-apt-llvm.sh key
 #   <actions/cache/restore with the printed path and key>
-#   ALIGN_APT_PACKAGES="llvm-22-dev clang-22 ..." scripts/ci-apt-llvm.sh install
+#   ALIGN_APT_PACKAGES="llvm-23-dev clang-23 ..." scripts/ci-apt-llvm.sh install
 #   <actions/cache/save, main only>
 #
 # A caller with no cache around it uses `install --uncached` instead. That mode
@@ -23,18 +23,18 @@
 # Only ALIGN_APT_PACKAGES and their dependency closure are installed. This is
 # load bearing, not tidiness. The script used to run apt.llvm.org's llvm.sh,
 # whose built-in list is `clang-N lldb-N lld-N clangd-N`; nothing in this
-# repository uses lldb or clangd (the driver shells out to `clang-22` only for
+# repository uses lldb or clangd (the driver shells out to `clang-23` only for
 # the PGO profile runtime and the IR comparison test), and lld-N joined the
 # list only once it had a real consumer: `alignc` now drives `cc` with
-# `-fuse-ld=lld` on ELF when it can resolve an `ld.lld`, so without lld-22 the
+# `-fuse-ld=lld` on ELF when it can resolve an `ld.lld`, so without lld-23 the
 # Linux jobs would silently link at the old speed (build-perf track item 2,
-# docs/impl/21-build-perf-plan.md). Installing lldb-22, by contrast, dragged in
-# python3-lldb-22, which Conflicts with
+# docs/impl/21-build-perf-plan.md). Installing lldb-23, by contrast, dragged in
+# python3-lldb-23, which Conflicts with
 # the unversioned `python3-lldb-x.y` that the runner image's preinstalled
 # python3-lldb-18 provides, so apt satisfied the request by *removing* lldb-18
 # and python3-lldb-18. `dpkg --install` can never perform a removal, so the
 # archive set apt left behind was not replayable by the very command the cache
-# path uses: every hit failed in python3-lldb-22, left lldb-22 unpacked but
+# path uses: every hit failed in python3-lldb-23, left lldb-23 unpacked but
 # unconfigured, and then poisoned the apt state that the fallback needed. A
 # request whose closure conflicts with nothing preinstalled is dpkg-replayable
 # by construction, which is what makes the cache sound at all.
@@ -51,7 +51,7 @@
 # therefore pins one snapshot for the life of the runner image (roughly a
 # week), which is more stable than the uncached path's "whatever the mirror
 # serves this hour" but makes the pinned version worth logging: the Verify
-# toolchain and Print database evidence steps print the exact llvm-22-dev
+# toolchain and Print database evidence steps print the exact llvm-23-dev
 # version so an x86_64/ARM64 difference is never misattributed to a code
 # change. Bump CACHE_GENERATION below to escape a bad entry without waiting for
 # the runner image to roll.
@@ -78,7 +78,7 @@
 # fails — does add it, and leaves it in place for the rest of the job.
 set -euo pipefail
 
-readonly LLVM_VERSION=22
+readonly LLVM_VERSION=23
 readonly APT_CONF=/etc/apt/apt.conf.d/99-align-archives
 readonly LLVM_KEYRING=/etc/apt/keyrings/apt-llvm-org.asc
 readonly LLVM_SOURCES=/etc/apt/sources.list.d/align-apt-llvm-org.list
@@ -164,7 +164,7 @@ verify_archives() {
 
 # Print the llvm-N-dev candidate version, but only when apt would fetch that
 # exact version from apt.llvm.org. A bare `Candidate:` is not evidence the
-# repository works: an llvm-22-dev already unpacked by a restored set answers it
+# repository works: an llvm-23-dev already unpacked by a restored set answers it
 # out of /var/lib/dpkg/status, which would let a failed repository add look like
 # a success and skip the suite fallback. Walks the version table, finds the row
 # whose version is the candidate, and requires one of that row's origin lines to

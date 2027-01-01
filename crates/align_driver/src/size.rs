@@ -69,7 +69,8 @@ fn report(exe: &Path, profile: Profile) -> Result<String, String> {
 
     let mut out = String::new();
     let _ = writeln!(out, "size report: {}", exe.display());
-    let _ = writeln!(out, "  profile:    {} ({})", profile.name(), profile.pipeline());
+    let how = std::iter::once(&profile.pipeline()).chain(profile.size_attributes()).copied().collect::<Vec<_>>().join(", ");
+    let _ = writeln!(out, "  profile:    {} ({how})", profile.name());
     let _ = writeln!(out, "  total size: {} bytes", group_digits(total));
 
     // Per-section sizes (llvm-readobj --sections), largest first. The section table is also the

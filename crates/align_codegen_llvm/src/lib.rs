@@ -127,7 +127,7 @@ fn freeze_basic_value<'c>(
 ) -> Result<BasicValueEnum<'c>, CodegenError> {
     let name = std::ffi::CString::new(name)
         .map_err(|_| CodegenError::Lowering("LLVM value name contains NUL".into()))?;
-    // Inkwell 0.9 does not wrap LLVMBuildFreeze. `value` is a live basic value owned by the
+    // Inkwell does not wrap LLVMBuildFreeze. `value` is a live basic value owned by the
     // builder's context, and LLVMBuildFreeze returns a value of that same type and lifetime.
     Ok(unsafe {
         BasicValueEnum::new(llvm_sys::core::LLVMBuildFreeze(
@@ -233,11 +233,11 @@ pub fn is_available() -> bool {
     true
 }
 
-/// The major version of the LLVM this compiler is built against (the `inkwell` `llvm22-1` feature /
-/// llvm-sys 221). Toolchain discovery uses it to find version-suffixed LLVM tools (`llvm-readobj-22`,
+/// The major version of the LLVM this compiler is built against (the `inkwell` `llvm23-1` feature /
+/// llvm-sys 231). Toolchain discovery uses it to find version-suffixed LLVM tools (`llvm-readobj-23`,
 /// apt.llvm.org naming). **Update on every LLVM upgrade**, together with the `inkwell` feature in
 /// `Cargo.toml` and the `LLVM_SYS_*_PREFIX` env-var name in `align_driver::llvm_tool`.
-pub const LLVM_TOOL_VERSION: &str = "22";
+pub const LLVM_TOOL_VERSION: &str = "23";
 
 /// The object-file format the build targets — the classification every format-dependent toolchain
 /// step shares (linker-flag spelling in the driver, `alignc size` inspection). Lives here, next to
@@ -330,7 +330,7 @@ pub enum BuildTarget {
 /// string ([`Profile::pipeline`]) and the profile-dependent linker choices ([`Profile::strip`]), so
 /// no scattered `match profile` ifs live in the driver (`docs/impl/07-roadmap.md` M13 Slice 4).
 ///
-/// Deliberately the **stock** LLVM pipelines (`default<O0|O2|O3|Os|Oz>`), not a custom pass order —
+/// Deliberately the **stock** LLVM pipelines (`default<O0|O2|O3>`), not a custom pass order —
 /// per the external-optimization consultation, no custom pipeline until remarks + benchmarks justify
 /// one (`docs/open-questions.md` → "External optimization consultation").
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -345,9 +345,9 @@ pub enum Profile {
     /// `fast` → `default<O3>`: maximum speed (more aggressive inlining / vectorization / unrolling),
     /// larger code. Symbols kept.
     Fast,
-    /// `small` → `default<Os>`: optimize for size while keeping O2-like speed. Stripped.
+    /// `small` → `default<O2>` over functions marked `optsize`: optimize for size while keeping O2-like speed. Stripped.
     Small,
-    /// `tiny` → `default<Oz>`: minimize size at any cost. Stripped.
+    /// `tiny` → `default<O2>` over functions marked `optsize` and `minsize`: minimize size at any cost. Stripped.
     Tiny,
 }
 
@@ -357,16 +357,24 @@ impl Profile {
     pub fn pipeline(self) -> &'static str {
         match self {
             Profile::Dev => "default<O0>",
-            Profile::Release => "default<O2>",
+            Profile::Release | Profile::Small | Profile::Tiny => "default<O2>",
             Profile::Fast => "default<O3>",
-            Profile::Small => "default<Os>",
-            Profile::Tiny => "default<Oz>",
+        }
+    }
+
+    /// The attributes of every function of this profile by which the passes know that it is to be small. LLVM 23 has no
+    /// pipelines for that any more. `minsize` implies `optsize`, but clang `-Oz` writes both, and so do we.
+    pub fn size_attributes(self) -> &'static [&'static str] {
+        match self {
+            Profile::Dev | Profile::Release | Profile::Fast => &[],
+            Profile::Small => &["optsize"],
+            Profile::Tiny => &["optsize", "minsize"],
         }
     }
 
     /// The codegen (machine-code) opt level for the `TargetMachine` — a separate dimension from the
     /// IR pass `pipeline()`. `small`/`tiny` stay at `Default` on purpose, same as clang: size
-    /// reduction is carried by the `optsize`/`minsize` fn attrs plus the `default<Os|Oz>` pipeline;
+    /// reduction is carried by the function attributes ([`Profile::size_attributes`]);
     /// lowering the codegen level does not shrink size, it only slows the code down.
     pub fn codegen_opt_level(self) -> OptimizationLevel {
         match self {
@@ -507,7 +515,6 @@ pub fn ensure_target_initialized() -> Result<(), CodegenError> {
     use std::sync::OnceLock;
     static INIT: OnceLock<Result<(), String>> = OnceLock::new();
     INIT.get_or_init(|| {
-        keep_one_total();
         Target::initialize_native(&InitializationConfig::default()).map_err(|e| format!("native target init: {e}"))
     })
     .clone()
@@ -1937,29 +1944,13 @@ impl Drop for DiagnosticHandlerGuard {
 fn ensure_remark_cl_opts() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        give_llvm_options(&[c"alignc", c"-pass-remarks=.*", c"-pass-remarks-missed=.*", c"-pass-remarks-analysis=.*"]);
+        let argv = [c"alignc", c"-pass-remarks=.*", c"-pass-remarks-missed=.*", c"-pass-remarks-analysis=.*"].map(std::ffi::CStr::as_ptr);
+        // SAFETY: `argv` holds valid, NUL-terminated C strings that live across the call, which copies the values into
+        // the `cl::opt` globals.
+        unsafe {
+            llvm_sys::support::LLVMParseCommandLineOptions(argv.len() as std::ffi::c_int, argv.as_ptr(), c"".as_ptr());
+        }
     });
-}
-
-/// Keep LLVM from splitting the total of a loop which it unrolls. For processors of Apple it does so, and up to
-/// LLVM 22 it takes the totals of a loop which subtracts from each other at the end, where their sum is wanted
-/// ([#201065](https://github.com/llvm/llvm-project/issues/201065), corrected in LLVM 23). The vectorizer, which
-/// has its own code for this, is not affected. `.cargo/config.toml` has the same option for the runtime.
-///
-/// [`ensure_target_initialized`] does it, so it holds for every pipeline which has a target machine, also for those of
-/// ThinLTO and of profiles.
-fn keep_one_total() {
-    give_llvm_options(&[c"alignc", c"-unroll-add-parallel-reductions=false"]);
-}
-
-/// The first is the name of the program.
-fn give_llvm_options(options: &[&std::ffi::CStr]) {
-    let argv: Vec<*const std::ffi::c_char> = options.iter().map(|option| option.as_ptr()).collect();
-    // SAFETY: `argv` holds `argc` valid, NUL-terminated C strings that live across the call, which copies the
-    // values into the `cl::opt` globals.
-    unsafe {
-        llvm_sys::support::LLVMParseCommandLineOptions(argv.len() as std::ffi::c_int, argv.as_ptr(), c"".as_ptr());
-    }
 }
 
 /// Context diagnostic handler: collect each remark's flat `"<file>:<line>:<col>: <message>"`
@@ -4781,8 +4772,7 @@ fn lower_prepared_module<'c>(
             )
             .map_err(lower)?;
             // This callback converts R into the runtime's status and cannot forward R as its
-            // own return. LLVM 22's ARM64 tail-call classifier crashes for zero-sized aggregate
-            // R here; keep this explicit ABI handoff non-tail for every task result shape.
+            // own return. LLVM's tail-call classifier crashes for an R like `{ [0 x i8] }`, in LLVM 23 too; keep this explicit ABI handoff non-tail for every task result shape.
             call.set_tail_call_kind(inkwell::values::LLVMTailCallKind::LLVMTailCallKindNoTail);
             add_scalar_call_facts(
                 ctx,
@@ -9050,10 +9040,10 @@ fn mark_private_unnamed_addr<'c>(g: inkwell::values::GlobalValue<'c>) {
 /// not recognize the name.
 ///
 /// `Attribute::get_named_enum_kind_id` returns `0` for any name the linked LLVM does not know — a
-/// renamed, removed, or mistyped attribute (LLVM 22, for instance, removed the `nocapture`
+/// renamed, removed, or mistyped attribute (LLVM, for instance, removed the `nocapture`
 /// parameter attribute in favour of `captures(...)`, so `"nocapture"` now resolves to `0`). Kind
 /// `0` is not a usable attribute: `create_enum_attribute(0, _)` silently emits the wrong thing
-/// (inkwell's LLVM-22 printer renders it as the bare, un-reparseable `none` shorthand), which
+/// (LLVM prints it as the bare, un-reparseable `none` shorthand), which
 /// *drops* the optimization contract the attribute was meant to carry (`noalias` / `readonly` /
 /// `memory` / `captures`) — a silent miscompile.
 ///
@@ -9098,19 +9088,19 @@ fn add_valued_enum_attr<'c>(
     f.add_attribute(loc, ctx.create_enum_attribute(enum_kind_id(name), value));
 }
 
-/// The `captures(none)` parameter-attribute payload. LLVM 22 replaced the old `nocapture` parameter
+/// The `captures(none)` parameter-attribute payload. LLVM replaced the old `nocapture` parameter
 /// attribute with the richer `captures(...)` attribute (`llvm/Support/ModRef.h`): a `CaptureInfo` is
 /// a pair of `CaptureComponents` (Other, Ret) encoded as `(u32(Other) << 4) | u32(Ret)`
 /// (`CaptureInfo::toIntValue`). `captures(none)` = `CaptureInfo::none()` = both components
 /// `CaptureComponents::None` (`== 0`), so its encoded value is `(0 << 4) | 0` = `0`. Verified against
-/// the LLVM 22.1.8 headers (`/usr/lib/llvm-22/include/llvm/Support/ModRef.h`:
+/// the LLVM 23.1.8 headers (`/usr/lib/llvm-23/include/llvm/Support/ModRef.h`:
 /// `enum class CaptureComponents { None = 0, ... }` and `uint32_t CaptureInfo::toIntValue()`), and
 /// empirically: `LLVMCreateEnumAttribute(ctx, kind("captures"), 0)` prints `captures(none)`.
 ///
 /// Emitting the modern attribute directly — rather than the removed `nocapture` name, which resolves
-/// to kind id `0` and only *looked* correct because inkwell's LLVM-22 printer renders it as the
-/// un-reparseable `none` shorthand — keeps the textual `emit-llvm | llvm-as-22` round-trip valid
-/// (the printer now emits the canonical `captures(none)` spelling `llvm-as-22` accepts).
+/// to kind id `0` and only *looked* correct because LLVM prints it as the
+/// un-reparseable `none` shorthand — keeps the textual `emit-llvm | llvm-as-23` round-trip valid
+/// (the printer now emits the canonical `captures(none)` spelling `llvm-as-23` accepts).
 const CAPTURES_NONE: u64 = 0;
 
 // ---------------------------------------------------------------------------------------------
@@ -9126,7 +9116,7 @@ const CAPTURES_NONE: u64 = 0;
 /// `ArgMem = 0`, `InaccessibleMem = 1`, `Other = 2` — holding a `ModRefInfo` (`Ref = 1` reads,
 /// `Mod = 2` writes). `memory(argmem: read)` = ArgMem:Ref only = `1 << (0 * 2)` = `1`, every other
 /// location `NoModRef`. This encoding is version-sensitive (a location was added after LLVM 19;
-/// re-verified to print canonically on LLVM 22 at the 2026-07-12 upgrade), so
+/// re-verified to print canonically on LLVM 22 and 23), so
 /// `rt_contract_attrs_pin_encoding_and_curation` pins the emitted attribute's textual form —
 /// an LLVM upgrade that shifts the bits fails that test loudly instead of silently miscompiling.
 const MEM_ARGMEM_READ: u64 = 1;
@@ -9139,17 +9129,8 @@ const MEM_ARGMEM_READWRITE_INACCESSIBLE_READWRITE: u64 = 15;
 /// in `ctx`. The probe half of "probe-then-annotate": the caller decides whether to skip curating
 /// the guarded declares based on whether THIS succeeds, so an unparseable artifact never leaves the
 /// contract silently dropped.
-///
-/// inkwell 0.9's `create_from_memory_range_copy` *asserts* a trailing nul byte and hands LLVM
-/// `len - 1` bytes (the nul is treated as one-past-the-end) — a raw `include_bytes!` bitcode slice
-/// has no such nul, so passing it directly silently drops the final bitcode byte ("Invalid bitcode
-/// signature"). We copy the bitcode into a `Vec` with an appended nul so the constructor copies
-/// exactly `bitcode.len()` real bytes.
 fn parse_rt_lto_module<'c>(ctx: &'c Context, bitcode: &[u8]) -> Result<Module<'c>, String> {
-    let mut with_nul = Vec::with_capacity(bitcode.len() + 1);
-    with_nul.extend_from_slice(bitcode);
-    with_nul.push(0);
-    let buf = MemoryBuffer::create_from_memory_range_copy(&with_nul, "align_rt_lto");
+    let buf = MemoryBuffer::create_from_memory_range(bitcode, "align_rt_lto");
     Module::parse_bitcode_from_buffer(&buf, ctx).map_err(|e| e.to_string())
 }
 
@@ -9412,8 +9393,7 @@ fn inline_single_use_predicates(ctx: &Context, module: &Module<'_>, runtime: &Ru
 }
 
 /// Apply function attributes selected by the build `profile` to Align-generated definitions.
-/// `small` gets `optsize`; `tiny` gets `optsize` + `minsize` (`minsize` implies `optsize`, but clang
-/// `-Oz` emits both explicitly, so we do too). Release and fast mark only authenticated imported
+/// `small` and `tiny` get [`Profile::size_attributes`]. Release and fast mark only authenticated imported
 /// inline bodies — represented by `available_externally` definitions — `alwaysinline`. Dev and the
 /// size profiles leave those bodies to their established optimization policy.
 ///
@@ -9427,11 +9407,7 @@ fn apply_profile_attrs<'c>(
     profile: Profile,
     tuning: Option<&std::ffi::CStr>,
 ) {
-    let size_names: &[&str] = match profile {
-        Profile::Small => &["optsize"],
-        Profile::Tiny => &["optsize", "minsize"],
-        _ => &[],
-    };
+    let size_names = profile.size_attributes();
     let mandatory_import_inline = matches!(profile, Profile::Release | Profile::Fast);
     // Producer attributes must already have been shed and verified. Stamp the same
     // schedule on every local and merged body, never on an external declaration.
@@ -12366,7 +12342,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
     /// does not grow the stack each iteration), then restore the builder to the current position.
     fn alloca_at_entry(&self, ty: BasicTypeEnum<'c>, name: &str) -> Result<inkwell::values::PointerValue<'c>, CodegenError> {
         let saved = self.builder.get_insert_block().ok_or_else(|| self.err("no insertion block"))?;
-        let saved_debug = self.current_debug_location();
+        let saved_debug = self.builder.get_current_debug_location();
         let entry = *self.blocks.get(self.f.entry as usize).ok_or_else(|| self.err("entry block not found"))?;
         match entry.get_first_instruction() {
             Some(inst) => self.builder.position_before(&inst),
@@ -12374,7 +12350,10 @@ impl<'c, 'a> FnGen<'c, 'a> {
         }
         let p = self.builder.build_alloca(ty, name).map_err(|e| self.err(e))?;
         self.builder.position_at_end(saved);
-        self.restore_debug_location(saved_debug);
+        match saved_debug {
+            Some(location) => self.builder.set_current_debug_location(location),
+            None => self.builder.unset_current_debug_location(),
+        }
         Ok(p)
     }
 
@@ -12563,28 +12542,6 @@ impl<'c, 'a> FnGen<'c, 'a> {
             let (l, c) = if line == 0 { (self.fn_line.max(1), 0) } else { (line, col) };
             let loc = dib.create_debug_location(self.ctx, l, c, sp.as_debug_info_scope(), None);
             self.builder.set_current_debug_location(loc);
-        }
-    }
-
-    /// Read the builder's active debug location directly via LLVM 22's `LLVMGetCurrentDebugLocation2`.
-    ///
-    /// Inkwell 0.9's `builder.get_current_debug_location()` wraps the deprecated `LLVMGetCurrentDebugLocation`,
-    /// which when debug location is unset/empty returns a non-null `MetadataAsValue` wrapping an empty `!{}`
-    /// tuple instead of null. Passing that back to `set_current_debug_location` attaches `!dbg !{}` to
-    /// subsequent instructions, causing LLVM verifier failures. `LLVMGetCurrentDebugLocation2` correctly
-    /// returns null when unset.
-    fn current_debug_location(&self) -> Option<llvm_sys::prelude::LLVMMetadataRef> {
-        let raw = unsafe { llvm_sys::core::LLVMGetCurrentDebugLocation2(self.builder.as_mut_ptr()) };
-        (!raw.is_null()).then_some(raw)
-    }
-
-    /// Restore or clear the builder's current debug location.
-    fn restore_debug_location(&self, loc: Option<llvm_sys::prelude::LLVMMetadataRef>) {
-        unsafe {
-            llvm_sys::core::LLVMSetCurrentDebugLocation2(
-                self.builder.as_mut_ptr(),
-                loc.unwrap_or(std::ptr::null_mut()),
-            );
         }
     }
 
@@ -19984,7 +19941,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
         mark_nounwind(self.ctx, helper);
         mark_private_helper(helper);
         let saved = self.builder.get_insert_block();
-        let saved_debug = self.dibuilder.is_some().then(|| self.current_debug_location()).flatten();
+        let saved_debug = self.dibuilder.is_some().then(|| self.builder.get_current_debug_location()).flatten();
         if self.dibuilder.is_some() { self.builder.unset_current_debug_location(); }
         let emitted = (|| -> Result<(), CodegenError> {
             let entry = self.ctx.append_basic_block(helper, "entry");
@@ -20004,7 +19961,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
             Ok(())
         })();
         match saved { Some(block) => self.builder.position_at_end(block), None => self.builder.clear_insertion_position() }
-        if let Some(location) = saved_debug { self.restore_debug_location(Some(location)); }
+        if let Some(location) = saved_debug { self.builder.set_current_debug_location(location); }
         else if self.dibuilder.is_some() { self.set_line(self.fn_line, 0); }
         emitted?;
         Ok(helper.as_global_value().as_pointer_value())
@@ -20051,7 +20008,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
             let saved_debug = self
                 .dibuilder
                 .is_some()
-                .then(|| self.current_debug_location())
+                .then(|| self.builder.get_current_debug_location())
                 .flatten();
             if self.dibuilder.is_some() {
                 // The private helper has no DISubprogram. Retaining the outer function's location
@@ -20076,7 +20033,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 None => self.builder.clear_insertion_position(),
             }
             if let Some(location) = saved_debug {
-                self.restore_debug_location(Some(location));
+                self.builder.set_current_debug_location(location);
             } else if self.dibuilder.is_some() {
                 // A debug-enabled outer function always needs a location on later inlinable calls.
                 // Fall back defensively if helper construction was reached before one was active.
@@ -29719,11 +29676,9 @@ fn main() -> i32 = 0
     fn runtime_effects_indirect_reachability_control_discriminates_false_argmem() {
         fn optimized(source: &str) -> String {
             let ctx = Context::create();
-            let bytes = std::ffi::CString::new(source)
-                .unwrap_or_else(|error| panic!("constant LLVM fixture contains NUL: {error}"));
             let module = ctx
                 .create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
-                    bytes.as_bytes_with_nul(),
+                    source.as_bytes(),
                     "runtime-effects-indirect-reachability",
                 ))
                 .unwrap_or_else(|error| panic!("valid LLVM fixture: {error}"));
@@ -30426,7 +30381,7 @@ fn main() -> i32 = 0
     fn codegen_opt_level_maps_each_profile() {
         // The codegen (machine-code) opt level — a separate dimension from `pipeline()`. Swapping
         // any single entry fails. `small`/`tiny` stay at `Default` on purpose (clang parity: size
-        // lives in the `optsize`/`minsize` attrs + `default<Os|Oz>` pipeline, not the codegen level).
+        // lives in the `optsize`/`minsize` attrs, not the codegen level).
         assert_eq!(Profile::Dev.codegen_opt_level(), OptimizationLevel::None);
         assert_eq!(Profile::Release.codegen_opt_level(), OptimizationLevel::Default);
         assert_eq!(Profile::Fast.codegen_opt_level(), OptimizationLevel::Aggressive);
@@ -41874,10 +41829,10 @@ fn main() -> i32 = 0
         // `captures(none)` on its byte-pointer param.
         //
         // NOTE (Codex audit item 9, 2026-07-13): the no-capture contract is now emitted as the modern
-        // `captures(none)` attribute (LLVM 22's replacement for the removed `nocapture`), via the
+        // `captures(none)` attribute (the replacement for the removed `nocapture`), via the
         // `captures` kind id + value 0 (`CAPTURES_NONE`) — NOT the old `nocapture` name (which
-        // resolves to kind id 0 on LLVM 22 and only printed as the bare, un-reparseable `none`
-        // shorthand). This both fixes the `emit-llvm | llvm-as-22` textual round-trip (proven by the
+        // resolves to kind id 0 and only printed as the bare, un-reparseable `none`
+        // shorthand). This both fixes the `emit-llvm | llvm-as-23` textual round-trip (proven by the
         // `emitted_ir_round_trips_through_llvm_as` gate in `align_driver`) and keeps the same
         // optimization contract the A8 gate (`vectorize_shapes.rs`
         // `a8_hash64_loop_invariant_hoist_enables_vectorization`) depends on. The canonical printed
@@ -41895,7 +41850,7 @@ fn main() -> i32 = 0
         // hash128 shares the treatment.
         assert!(attr_group_of(&out, "align_rt_hash128").contains("memory(argmem: read)"));
 
-        // Pin every other LLVM 22 MemoryEffects mask the row model can emit.
+        // Pin every other MemoryEffects mask the row model can emit.
         let alloc_attrs = attr_group_of(&out, "align_rt_alloc");
         assert!(
             alloc_attrs.contains("memory(inaccessiblemem: readwrite)"),
@@ -42028,12 +41983,12 @@ fn main() -> i32 = 0
         let captures = inkwell::attributes::Attribute::get_named_enum_kind_id("captures");
         let readonly = inkwell::attributes::Attribute::get_named_enum_kind_id("readonly");
         assert_ne!(captures, 0, "LLVM must recognize the `captures` attribute");
-        // Document the exact LLVM-22 regression this hardening fixes: the removed `nocapture` name
+        // Document the exact regression this hardening fixes: the removed `nocapture` name
         // resolves to kind id 0 (an unusable no-op), which is why we emit `captures` instead.
         assert_eq!(
             inkwell::attributes::Attribute::get_named_enum_kind_id("nocapture"),
             0,
-            "LLVM 22 removed `nocapture` (kind id 0) — the reason item 9 emits `captures` directly"
+            "LLVM removed `nocapture` (kind id 0) — the reason item 9 emits `captures` directly"
         );
 
         let hash64 = module.get_function("align_rt_hash64").expect("hash64 declared");

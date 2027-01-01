@@ -218,7 +218,7 @@ toolchain identity, never an ambient path or soname; this capability produces
 only `None`. `llvm_reason` is diagnostic text and never artifact identity. A
 missing LLVM reason is rendered with the stable compiler explanation below.
 For retained Plan234 scalar fallback calls, `llvm_reason` is exactly
-`LLVM 22 has no vector intrinsic; emitted lane-wise libm calls`; later LLVM
+`LLVM has no vector intrinsic; emitted lane-wise libm calls`; later LLVM
 remarks do not replace this compiler provenance. Eliminated-or-merged rows
 have no reason. Each original vector operation tags all its scalar calls with
 one identity; extraction/insertion/shuffle instructions are not math operations.

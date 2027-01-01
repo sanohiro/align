@@ -10,7 +10,7 @@ MIR (optimized)  →  LLVM IR  →  object (.o)  →  [driver links] → executa
                                                   + align_runtime (06)
 ```
 
-The implementation uses LLVM 22 through Rust's `inkwell` bindings. Remaining portability and
+The implementation uses LLVM 23 through Rust's `inkwell` bindings. Remaining portability and
 optimization-policy questions are collected in §10.
 
 ---
@@ -72,7 +72,7 @@ block copy ([Plan 377](377-large-record-copies.md)).
 
 After ordinary module formation and verification, the shared emission path
 exposes LLVM's already-implicit indirect returns as a leading typed `sret`
-parameter. LLVM 22's own target return classifier supplies the decision; no
+parameter. LLVM's own target return classifier supplies the decision; no
 aggregate-size threshold changes the native calling convention. Definitions,
 imported declarations and checked direct/indirect program calls are rewritten
 together, including existing cleanup payloads. Checked raw descriptor calls
@@ -631,17 +631,18 @@ automatic-vectorization or final-machine-SIMD promise.
 
 ## 10. Settled backend choices and remaining refinements
 
-### Settled (M0; upgraded to LLVM 22 post-M13): inkwell / LLVM version and linking method
-Use LLVM 22 via `inkwell 0.9` (feature `llvm22-1`), with `llvm-sys` 221. `llvm-sys` is pinned to
-**dynamic linking** (`prefer-dynamic` feature + `LLVM_SYS_221_PREFER_DYNAMIC=1` in
-`.cargo/config.toml`); `llvm-config-22 --shared-mode` still reports `shared`. Unlike the Debian
+### Settled (M0; LLVM 23 since 2027-01-01): inkwell / LLVM version and linking method
+LLVM 23 is the minimum and the only version: `inkwell 0.11` (feature `llvm23-1`) with `llvm-sys` 231. An older LLVM does
+not build the compiler, and nothing in the sources allows for one ([plan 490](490-llvm-23.md)). `llvm-sys` is pinned to
+**dynamic linking** (`prefer-dynamic` feature + `LLVM_SYS_231_PREFER_DYNAMIC=1` in
+`.cargo/config.toml`); `llvm-config-23 --shared-mode` still reports `shared`. Unlike the Debian
 llvm-19 era (shared-only — no static components such as `libPolly.a`, so dynamic linking was
-mandatory), the apt.llvm.org llvm-22 packages ship the static archives and Polly is no longer a
+mandatory), the apt.llvm.org llvm-23 packages ship the static archives and Polly is no longer a
 separate `--libs` component, so a static build would work; dynamic linking is kept deliberately (it
-links smaller and matches the rustc-side LLVM). In M0 the generated `main` is the C entry (called by
+links smaller). In M0 the generated `main` is the C entry (called by
 crt0), and the driver links the object with `cc`. (History: M0 shipped on LLVM 19 / `llvm19-1` /
 `LLVM_SYS_191_PREFER_DYNAMIC`; the LLVM 19 → 22 upgrade checkpoint landed after M13 — see
-`07-roadmap.md`.)
+`07-roadmap.md` — and 22 → 23 on 2027-01-01.)
 
 ```text
 - the scope of multi-ISA support: the vector width is a backend, per-target choice (§5) — MIR stays width-agnostic (04 §4) — so the open part is how far to carry scalable-ISA (SVE/RVV) predicated codegen, not whether MIR fixes a W (common with 04 §9)

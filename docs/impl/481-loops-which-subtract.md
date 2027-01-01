@@ -35,23 +35,26 @@ clang 22 makes the same mistake in C, and rustc 1.96, which has LLVM 22, in Rust
 
 ## Fix
 
+Programs do not need it any more: [plan 490](490-llvm-23.md) moved them to LLVM 23, and `keep_one_total` is gone. The option stays for `alignc`, the
+runtime and the bodies which are put into programs, as long as rustc has LLVM 22 or older.
+
 `-unroll-add-parallel-reductions=false`: no loop gets more than one total from this pass.
 
 | Where | How |
 | --- | --- |
-| Programs | `keep_one_total` in `align_codegen_llvm`, with the first target machine of the process, which every pipeline needs |
+| Programs, until plan 490 | `keep_one_total` in `align_codegen_llvm`, with the first target machine of the process, which every pipeline needs |
 | `alignc` and the runtime | `.cargo/config.toml`; `RUSTFLAGS` of the release, since that variable replaces the list |
 | The bodies which are put into programs | `align_driver/build.rs` |
 
 Owners: `a_loop_which_subtracts_gives_the_difference`, with the loop above and a pipeline of plan 480, and the same program with
-`--thin-lto`, `--pgo-instrument` and `--pgo-use` in `every_pipeline_keeps_one_total`.
+`--thin-lto`, `--pgo-instrument` and `--pgo-use` in `every_pipeline_gives_the_difference`.
 
 The random pipelines had been compared with an older `alignc`, which made the same mistake. 4,300 of them now give what the same
 compiler's code gives without any optimization, `llc -O0` over the output of `emit-llvm`. That is the comparison to use.
 
 One of the 570 functions of `bench/areas` has other machine code now, and is as fast. In the runtime it is one of 5,607, which adds up
-512 numbers, so the runtime gave no wrong result for this reason; those of the releases were not looked at. The option can go when Align has LLVM 23 and a
-rustc with it.
+512 numbers, so the runtime gave no wrong result for this reason; those of the releases were not looked at. The option can go when
+rustc has LLVM 23.
 
 ## Review
 

@@ -5263,7 +5263,7 @@ pub fn collect_opt_inspection(
 }
 
 /// Write MIR out to an object file (codegen). `target` selects the CPU baseline (portable default
-/// vs. host-`native`); `profile` selects the middle-end pipeline (`default<O0|O2|O3|Os|Oz>`).
+/// vs. host-`native`); `profile` selects the middle-end pipeline (`default<O0|O2|O3>`).
 /// `exports` are the explicit export roots (`emit-obj --export`, M13 Codex-audit item 1): the
 /// program-function names (matched against source-level `Function::name`, validate with
 /// [`unknown_exports`] first) that keep `external` linkage instead of the default whole-program
@@ -7019,7 +7019,7 @@ impl PgoMode {
 /// caveat, `docs/impl/07-roadmap.md`): the shim's return code CANNOT report a bad profile — libLLVM
 /// diagnoses it on the context and, in the error case, exits the process — so existence /
 /// readability / non-emptiness / a valid indexed-profdata magic are checked HERE, each a hard error
-/// naming the path. The magic is the 8-byte indexed-profile header `llvm-profdata-22 merge` writes;
+/// naming the path. The magic is the 8-byte indexed-profile header `llvm-profdata-23 merge` writes;
 /// on the little-endian targets we support (x86-64 / arm64) the on-disk bytes are exactly
 /// `ff 6c 70 72 6f 66 69 81` (verified against a real merged `.profdata`) — the 64-bit
 /// `IndexedInstrProf::Magic` serialized LSB-first. A raw `.profraw` (different magic) is rejected,
@@ -7108,7 +7108,7 @@ fn validate_profdata_header(path: &std::path::Path, bytes: &[u8]) -> Result<(), 
     if bytes.len() < 8 || (bytes[..8] != MAGIC && bytes[..8] != MAGIC_SWAPPED) {
         return Err(format!(
             "--pgo-use: '{}' is not a valid LLVM indexed profile data file (bad magic); \
-             merge your `.profraw` first: `llvm-profdata-22 merge -o out.profdata <raw>`",
+             merge your `.profraw` first: `llvm-profdata-23 merge -o out.profdata <raw>`",
             path.display()
         ));
     }
@@ -7116,7 +7116,7 @@ fn validate_profdata_header(path: &std::path::Path, bytes: &[u8]) -> Result<(), 
 }
 
 /// Locate the clang profile runtime archive that defines the `__llvm_profile_runtime` anchor and the
-/// atexit `.profraw` writer, resolved via `clang-22 -print-file-name` (which echoes the bare name
+/// atexit `.profraw` writer, resolved via `clang-23 -print-file-name` (which echoes the bare name
 /// back verbatim when it cannot resolve it — treated as "not found" per probe).
 ///
 /// clang ships this archive under two different layouts, so BOTH are probed, in order:
@@ -7139,7 +7139,7 @@ pub fn profile_runtime_archive(target: &BuildTarget) -> Result<std::path::PathBu
         ObjectFormat::Elf => vec![format!("libclang_rt.profile-{arch}.a"), "libclang_rt.profile.a".to_string()],
     };
     let clang = llvm_tool("clang").ok_or_else(|| {
-        "--pgo-instrument: clang (clang-22) not found on PATH — needed to locate the profile \
+        "--pgo-instrument: clang (clang-23) not found on PATH — needed to locate the profile \
          runtime archive (libclang_rt.profile)"
             .to_string()
     })?;
@@ -9146,14 +9146,14 @@ const LINKER_ENV: &str = "ALIGNC_LINKER";
 
 /// The `-fuse-ld=` name and `-B` file name of LLVM's ELF linker. GCC's `collect2` and Clang both
 /// resolve `-fuse-ld=lld` by looking for a program spelled exactly `ld.lld`; a version-suffixed
-/// `ld.lld-22` is NOT usable through that mechanism, which is why discovery below looks for a
+/// `ld.lld-23` is NOT usable through that mechanism, which is why discovery below looks for a
 /// *directory containing this exact name* rather than for any lld binary.
 const LLD_EXE: &str = "ld.lld";
 
 /// Which linker the C driver (`cc`) is told to run for a link ([`link_command_args`]).
 ///
 /// Build-perf track item 2 (`docs/impl/21-build-perf-plan.md`): `ld.lld` is substantially faster
-/// than GNU `ld` on ELF and ships inside the LLVM 22 toolchain `alignc` already requires, so it
+/// than GNU `ld` on ELF and ships inside the LLVM 23 toolchain `alignc` already requires, so it
 /// needs no new dependency. `mold` was rejected: it is an extra third-party install and has no
 /// macOS support at all. The choice is **optimization-neutral** — the same objects, the same
 /// hygiene flags, the same fully optimized code (the track's "output is always fully optimized"
@@ -9177,7 +9177,7 @@ impl Linker {
     ///
     /// `-fuse-ld=lld` alone is not enough and is actively unsafe: with GCC it makes `collect2`
     /// search `COMPILER_PATH` and `PATH` for `ld.lld`, and when only apt's version-suffixed
-    /// `ld.lld-22` is installed the link does not fall back — it dies with
+    /// `ld.lld-23` is installed the link does not fall back — it dies with
     /// `collect2: fatal error: cannot find 'ld'`. `-B<dir>` puts the resolved LLVM `bin` directory
     /// on `COMPILER_PATH`, so both GCC and Clang resolve the exact binary discovery picked.
     /// (`--ld-path=<abs>` would be more direct but is a Clang-only option; `cc` is GCC on the
@@ -9240,7 +9240,7 @@ fn select_linker_with(
         (Some("lld"), ObjectFormat::Elf) => discover().map(Linker::Lld).ok_or_else(|| {
             format!(
                 "{LINKER_ENV}=lld was requested but no `{LLD_EXE}` was found\n\
-                 note: searched the compile-time $LLVM_SYS_221_PREFIX/bin, then `llvm-config --bindir`\n\
+                 note: searched the compile-time $LLVM_SYS_231_PREFIX/bin, then `llvm-config --bindir`\n\
                  note: on Debian/Ubuntu install the lld-{} package, or unset {LINKER_ENV} to \
                  link with the system linker",
                 align_codegen_llvm::LLVM_TOOL_VERSION
@@ -9272,7 +9272,7 @@ fn select_linker_with(
 fn lld_bin_dir() -> Option<std::path::PathBuf> {
     static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
-        resolve_lld_dir(lld_dir_from_prefix(option_env!("LLVM_SYS_221_PREFIX")), lld_dir_from_llvm_config)
+        resolve_lld_dir(lld_dir_from_prefix(option_env!("LLVM_SYS_231_PREFIX")), lld_dir_from_llvm_config)
     })
     .clone()
 }
@@ -9288,7 +9288,7 @@ fn resolve_lld_dir(
 }
 
 /// Search step 1: `<prefix>/bin/ld.lld` for the build-time LLVM prefix — the same compile-time
-/// `LLVM_SYS_221_PREFIX` seam [`llvm_tool`] uses, so the linker version always matches the LLVM the
+/// `LLVM_SYS_231_PREFIX` seam [`llvm_tool`] uses, so the linker version always matches the LLVM the
 /// compiler was built against. A stale baked-in path (prefix moved since the build) falls through.
 fn lld_dir_from_prefix(prefix: Option<&str>) -> Option<std::path::PathBuf> {
     let dir = std::path::Path::new(prefix?).join("bin");
@@ -9296,8 +9296,8 @@ fn lld_dir_from_prefix(prefix: Option<&str>) -> Option<std::path::PathBuf> {
 }
 
 /// Search step 2: `llvm-config --bindir`. Covers an installed `alignc` whose baked prefix is gone,
-/// and the apt.llvm.org layout where `ld.lld` lives in `/usr/lib/llvm-22/bin` and only the suffixed
-/// `ld.lld-22` is on `PATH`. The versioned tool name is tried first so a host with several LLVMs
+/// and the apt.llvm.org layout where `ld.lld` lives in `/usr/lib/llvm-23/bin` and only the suffixed
+/// `ld.lld-23` is on `PATH`. The versioned tool name is tried first so a host with several LLVMs
 /// resolves the one this compiler matches.
 fn lld_dir_from_llvm_config() -> Option<std::path::PathBuf> {
     let versioned = format!("llvm-config-{}", align_codegen_llvm::LLVM_TOOL_VERSION);
@@ -9373,16 +9373,16 @@ fn link_failure_message(code: Option<i32>, link_libs: &[NativeLibrary], linker: 
 /// matching the LLVM this compiler is built against. Used by `alignc size` and the link-inspection
 /// tests. Search order:
 ///
-///  1. `$LLVM_SYS_221_PREFIX/bin/<name>` — the build-time LLVM prefix (compile-time env, the same
+///  1. `$LLVM_SYS_231_PREFIX/bin/<name>` — the build-time LLVM prefix (compile-time env, the same
 ///     variable llvm-sys builds from), so the tool version always matches the linked LLVM. A stale
 ///     baked-in path (prefix moved since the build) falls through.
-///  2. `<name>-22` on `PATH` (apt.llvm.org naming; the suffix is
+///  2. `<name>-23` on `PATH` (apt.llvm.org naming; the suffix is
 ///     [`align_codegen_llvm::LLVM_TOOL_VERSION`]).
 ///  3. Plain `<name>` on `PATH`.
 ///
 /// `None` when nothing is found — callers degrade the affected report section to a note.
 pub fn llvm_tool(name: &str) -> Option<std::path::PathBuf> {
-    llvm_tool_in(option_env!("LLVM_SYS_221_PREFIX"), name)
+    llvm_tool_in(option_env!("LLVM_SYS_231_PREFIX"), name)
 }
 
 /// [`llvm_tool`] with the LLVM prefix as a parameter (unit-testable without rebaking the
@@ -10004,9 +10004,9 @@ mod tests {
         assert!(system.contains("linker: system default"), "{system}");
         assert!(!system.contains("ALIGNC_LINKER"), "no escape hatch to offer:\n{system}");
 
-        let lld = link_failure_message(Some(1), &[], &Linker::Lld("/usr/lib/llvm-22/bin".into()));
+        let lld = link_failure_message(Some(1), &[], &Linker::Lld("/usr/lib/llvm-23/bin".into()));
         assert!(lld.starts_with("link failed"), "{lld}");
-        assert!(lld.contains("linker: lld (/usr/lib/llvm-22/bin/ld.lld)"), "{lld}");
+        assert!(lld.contains("linker: lld (/usr/lib/llvm-23/bin/ld.lld)"), "{lld}");
         assert!(lld.contains("ALIGNC_LINKER=system"), "the escape hatch is named:\n{lld}");
     }
 
@@ -10016,8 +10016,8 @@ mod tests {
     fn linker_flags_are_pinned() {
         assert_eq!(Linker::System.cc_flags(), Vec::<String>::new());
         assert_eq!(
-            Linker::Lld("/usr/lib/llvm-22/bin".into()).cc_flags(),
-            ["-B/usr/lib/llvm-22/bin", "-fuse-ld=lld"]
+            Linker::Lld("/usr/lib/llvm-23/bin".into()).cc_flags(),
+            ["-B/usr/lib/llvm-23/bin", "-fuse-ld=lld"]
         );
     }
 
@@ -10046,10 +10046,10 @@ mod tests {
         assert_eq!(select_linker_with(ObjectFormat::Elf, lld.clone(), found), Ok(Linker::Lld(dir.clone())));
         let err = select_linker_with(ObjectFormat::Elf, lld.clone(), missing).unwrap_err();
         assert!(err.contains("no `ld.lld` was found"), "{err}");
-        assert!(err.contains("lld-22"), "the install hint names the versioned package:\n{err}");
+        assert!(err.contains("lld-23"), "the install hint names the versioned package:\n{err}");
         // The note must describe the search that actually ran: the COMPILE-TIME prefix and
         // llvm-config, and no `PATH` (which discovery deliberately never consults).
-        assert!(err.contains("compile-time $LLVM_SYS_221_PREFIX/bin"), "{err}");
+        assert!(err.contains("compile-time $LLVM_SYS_231_PREFIX/bin"), "{err}");
         assert!(err.contains("llvm-config --bindir"), "{err}");
         assert!(!err.contains("PATH"), "the note must not promise a PATH search:\n{err}");
 
@@ -10096,7 +10096,7 @@ mod tests {
         make_executable(&bin.join(LLD_EXE));
         assert_eq!(lld_dir_from_prefix(Some(&prefix)), Some(bin));
 
-        // A version-suffixed `ld.lld-22` never counts: `-fuse-ld=lld` can only address the exact
+        // A version-suffixed `ld.lld-23` never counts: `-fuse-ld=lld` can only address the exact
         // name, so admitting the suffixed one would produce a `-B` that resolves nothing.
         let suffixed = Scratch::new("lld-suffixed");
         let suffixed_bin = suffixed.path().join("bin");
@@ -10174,9 +10174,9 @@ mod tests {
         );
 
         // lld only prepends its two driver options; everything after is byte-identical.
-        let lld_linker = Linker::Lld("/usr/lib/llvm-22/bin".into());
+        let lld_linker = Linker::Lld("/usr/lib/llvm-23/bin".into());
         let lld = link_command_args(&LinkPlan { linker: &lld_linker, ..base });
-        assert_eq!(&lld[..2], ["-B/usr/lib/llvm-22/bin", "-fuse-ld=lld"]);
+        assert_eq!(&lld[..2], ["-B/usr/lib/llvm-23/bin", "-fuse-ld=lld"]);
         assert_eq!(&lld[2..], &elf[..]);
 
         // Mach-O: the other hygiene spelling, no support libs, and no in-link strip even for a

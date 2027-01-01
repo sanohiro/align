@@ -124,6 +124,49 @@ cycles, has the same instructions as before.
 What is behind C or Rust by most: the checks in loops (`vec_by_block` 4.2, `matrix_rows` 2.6, `blur` 2.2, a table 1.8, all candidate 5),
 `contains` (2.0 to 3.2), `to_soa` (1.6), and `par_map` with 16 elements (1.8).
 
+### After plans 486 to 490
+
+2027-01-01, the same machine, in turns, the least of two measurements, now with LLVM 23. 1.0 is the faster of C, still built by
+clang 22, and Rust:
+
+| Area | Cases | After 485 | After 490 |
+| --- | ---: | ---: | ---: |
+| Pipelines | 229 | 0.66 | 0.66 |
+| `map_into` | 100 | | 0.85 |
+| `to_array` and others which collect | 36 | 0.74 | 0.71 |
+| Records | 12 | 0.71 | 0.68 |
+| Columns | 12 | 0.74 | 0.72 |
+| `sort` | 85 | 0.68 | 0.68 |
+| Text | 38 | 0.36 | 0.34 |
+| Texts in pipelines | 10 | | 1.02 |
+| Builder | 16 | 0.43 | 0.41 |
+| `array_builder` | 14 | | 0.45 |
+| Buffer | 16 | | 1.00 |
+| Loops | 40 | 1.14 | 1.06 |
+| `vec` | 33 | 1.09 | 1.00 |
+| Memory | 4 | | 0.79 |
+| `par_map` | 6 | 1.17 | 1.12 |
+| All | 651 | 0.72 | 0.70 |
+
+82 cases take 10 % more than the faster of C and Rust, 178 before plan 469. LLVM 22 and 23 are the same together;
+[plan 490](490-llvm-23.md) has the cases which differ, and the real programs. Its 0.711 divides both compilers by the same runs of C and Rust,
+the 0.70 here by those beside each.
+
+What is behind by most, with many elements and then with 16. Nobody has measured what each can gain at most, which is the first step of its trial:
+
+| | Case | Cycles for each element, and of the faster other one | Times |
+| ---: | --- | --- | ---: |
+| 1 | `matrix_rows`: the sum of each row of a matrix | 0.46, C 0.19 | 2.4 |
+| 2 | `vec_sum_where`: a total under a mask | 0.37, 0.19 | 1.9, 1.4 |
+| 3 | `table_lookup`: `xs[i]` for an index which comes from the elements | 1.02, 0.56 | 1.8, 1.7 |
+| 4 | [`to_soa`](#15-to_soa-and-chunks) | 4.4, 2.7 | 1.6, 1.3 |
+| 5 | `dot_wide` of `i8` and `sum_wide` of 16 bits | 0.10, 0.06 | 1.6, 1.5 |
+| 6 | `any` with an early hit | 0.5, 0.3 for 16 elements | 1.6 |
+| 7 | `builder_slices`, `buffer_append`, `buffer_put_sized` with 16: [16](#16-append-of-short-texts-to-a-buffer) | 41, 27 for an `append` | 1.3 to 1.7 |
+| 8 | `starts_with` in a pipeline | 2.4, 1.5 | 1.5, 1.5 |
+| 9 | [`chunks`](#15-to_soa-and-chunks) | 0.76, 0.53 | 1.4, 1.5 |
+| 10 | `partition`, `sort_by_key`, `where` with `reduce` of 16 elements | 7.0, 4.7 | 1.4 to 1.5 |
+
 ## Candidates in order
 
 The order is the effect on the small programs, times how sure it is, divided by work. A use in a real program counts in
@@ -239,7 +282,7 @@ of which 1.1 to 1.5 are left without both. Cycles for one round without any chec
 
 `loop_facts` proves places of the form `a * i + b`. A place whose value has limits of its own does as well: a clamp, a `u8`, `& 255`,
 `% k`. So does an end of the form `len / k`. [Plan 489](489-one-check-for-a-nest.md) asks for them in front of a whole nest. The sum of vectors would be as fast as C with more than one total, which
-[plan 481](481-loops-which-subtract.md) had to switch off in LLVM 22. A loop which ends with `i == n` in place of `i >= n` was looked at: 709 loops of
+[plan 481](481-loops-which-subtract.md) had to switch off in LLVM 22, and [plan 490](490-llvm-23.md) switched on again. A loop which ends with `i == n` in place of `i >= n` was looked at: 709 loops of
 align-media written the other way gain nothing.
 
 ### 6. Records into an `array_builder`
@@ -291,6 +334,19 @@ Taken before the others: it pays for the code which plans 469 and 470 have added
 The record is loaded before the builder is made and stored behind it, so the pass which makes a block copy of the two does
 not see them side by side. 5,184 bytes become 650 loads and stores. clang and rustc
 [copy with `memcpy` from the start](https://github.com/rust-lang/rust/blob/16c1e12ad7d2c99998ff054021b22fd862b4ec96/compiler/rustc_codegen_ssa/src/traits/builder.rs#L517-L563).
+
+And after plan 490. Rows 1, 2, 5 and 6 come from [the measurement](#after-plans-486-to-490), the others from the plans:
+
+| | Candidate | Times slower now | Expected |
+| ---: | --- | --- | --- |
+| 1 | Sums of the rows of a matrix, and a total under a mask in `vec` | 2.4, 1.9 | As C |
+| 2 | [15](#15-to_soa-and-chunks) | 1.6, 1.4 | As C |
+| 3 | [Records copied as a whole](#20-records-copied-as-a-whole) | Up to 2 | 11 fields in 40 bytes 4.7 to about 2 cycles |
+| 4 | [Filtered bytes and `i32` in vectors](#19-filtered-bytes-and-i32-in-vectors) | As C | `u8` 1.0 to 0.4 cycles, lists of characters 3 to about 0.5 |
+| 5 | Lookups in a table whose index is bounded | 1.8 | As C |
+| 6 | Wide products of `i8`, and wide sums of 16 bits in short arrays. More totals for products of `i32`, which have as few as C | 1.5 to 1.6, `i32` 1.0 | As C, `i32` half |
+| 7 | [16](#16-append-of-short-texts-to-a-buffer), [12](#12-noalias-and-capturesnone-on-borrow-mut), [14](#14-short-arrays-in-the-frame) | 1.3 to 1.7 | |
+| 8 | `par_map` with `map`, `where`, `count`, `min` or `max` behind it without the array, and over a `soa` | Not measured | No array |
 
 ### 14. Short arrays in the frame
 
@@ -350,7 +406,6 @@ LLVM leaves a small loop as it is unless it finds a reason of its own. `where` w
 
 | Question | What it would bring | Why it needs a decision |
 | --- | --- | --- |
-| LLVM 23 | Its 23.1.8, `llvm-sys` 231 and inkwell 0.11 are there. It has the correction for [loops which subtract](481-loops-which-subtract.md), so small loops could have several totals again: a sum of vectors 0.65 to 0.17 cycles. The rest is not measured | Everybody who builds Align needs it, and rustc 1.96 has LLVM 22 for the runtime |
 | `apple-m1` as the floor on macOS | Every Mac which runs an ARM64 program has at least that. Sums of `i8` and `u8` as `i64` 3 to 4 times faster, because they need `sdot`. Sums of `i16` and `i32` as `i64` 1.3 to 1.9 times slower, the rest within the spread. Mixed, so not proposed today | The [settled floor](../open-questions.md) of ARM64 is `armv8-a` |
 | Lambdas over whole rows of an `soa` (`cols.where(fn p { p.active && p.id > 500 })`), and columns as a source of `map_into` | Both are refused today. LLVM would drop the columns which are not read | The language grows |
 | Pipelines in generic functions, and function values as stages | Refused as "not yet" | The same |

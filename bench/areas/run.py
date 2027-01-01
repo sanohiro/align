@@ -121,7 +121,7 @@ def main():
     options = parser.parse_args()
     runtime = options.runtime or f'{os.path.dirname(os.path.abspath(options.alignc))}/libalign_runtime.a'
     chosen = [case for case in cases.CASES if re.search(options.only, f'{case.area}/{case.name}')]
-    clang = os.environ.get('CLANG', 'clang-22' if shutil.which('clang-22') else '/opt/homebrew/opt/llvm@22/bin/clang')
+    clang = os.environ.get('CLANG', 'clang-23' if shutil.which('clang-23') else '/opt/homebrew/opt/llvm@23/bin/clang')
     work = options.keep or tempfile.mkdtemp(prefix='align-areas-')
     os.makedirs(work, exist_ok=True)
     try:

@@ -201,7 +201,7 @@ impl OwnedStage {
     }
 
     fn release_for_tool(self) -> ToolStage {
-        // LLVM 22 lld replaces its output inode. Keep the exclusively reserved private name, but
+        // lld replaces its output inode. Keep the exclusively reserved private name, but
         // make descriptor release a type-state transition; after the trusted tool's writer-joined
         // handoff, `reclaim` establishes the identity of the regular inode it actually produced.
         let Self { name, file } = self;

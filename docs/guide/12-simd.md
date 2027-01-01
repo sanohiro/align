@@ -118,7 +118,7 @@ Use scalar accessors such as `raw.f32_le(offset)` for unaligned packed data. A t
 
 `expm1()` and `log1p()` also accept the same scalar/vector float types, preserve
 signed zero and return the receiver type. They avoid the cancellation in
-`x.exp() - 1.0` and `(1.0 + x).log()` near zero. LLVM22 has no matching intrinsic,
+`x.exp() - 1.0` and `(1.0 + x).log()` near zero. LLVM has no matching intrinsic,
 so vector forms call width-exact platform math once per lane. `explain-opt`
 reports that compiler fallback. They have the same target-dependent precision
 posture, never abort, and introduce no Align allocation.

@@ -1,5 +1,5 @@
 //! Timer for the deep-pipeline Align/clang controls. `run.sh` compiles both kernel objects through
-//! LLVM 22 at the same O2/CPU settings; Rust only supplies runtime data and balanced AB/BA timing.
+//! LLVM 23 at the same O2/CPU settings; Rust only supplies runtime data and balanced AB/BA timing.
 
 use std::hint::black_box;
 use std::time::Instant;

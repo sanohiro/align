@@ -14,7 +14,7 @@
 
 ## Linux または WSL2 で実行する
 
-LLVM 22 と FFmpeg/ffprobe を用意します。WSL2 は既存の child_scope の
+LLVM 23 と FFmpeg/ffprobe を用意します。WSL2 は既存の child_scope の
 カーネル機能検査を通る必要があります。管理プロセスを含む参照実装は、非対応の
 カーネルと macOS ではワーカー開始前に拒否します。共通のソース・モデル検査は
 macOS でも動作します。

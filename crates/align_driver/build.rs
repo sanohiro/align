@@ -4,9 +4,9 @@
 //! `crates/align_runtime/src/str_prims.rs` is ONE source of truth compiled twice: (a) into
 //! `libalign_runtime.a` via the normal `cargo build` of `align_runtime`, and (b) here, standalone,
 //! to `$OUT_DIR/str_prims.bc`. `main.rs` bakes the `.bc` into the `alignc` binary with
-//! `include_bytes!`, so there is no on-disk artifact to keep fresh and no LLVM-major skew: the same
-//! `cargo build` regenerates it, and the same `rustc` (matching inkwell's LLVM major) builds both
-//! sides. The driver parses it from an in-memory buffer and links it into the program module.
+//! `include_bytes!`, so there is no on-disk artifact to keep fresh: the same
+//! `cargo build` regenerates it, and the same `rustc` builds both sides. Its LLVM may be older than the
+//! compiler's, which reads the bitcode of older ones, but not newer. The driver parses it from an in-memory buffer and links it into the program module.
 //!
 //! The set is dependency-free (slice ops only — no `align_hash`/`memchr`), so it compiles as a
 //! self-contained crate root. `-O -Ccodegen-units=1` gives the inliner a clean single-body module;
@@ -73,7 +73,7 @@ fn main() {
 
     let src = runtime_src.join("str_prims.rs");
     let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR set by cargo")).join("str_prims.bc");
-    // rustc that cargo is driving this build with — the same LLVM major as inkwell, by construction.
+    // rustc that cargo is driving this build with. The LLVM inside must not be newer than the one of inkwell.
     let rustc = std::env::var("RUSTC").expect("RUSTC set by cargo");
     // The actual compilation target (may differ from the host when cross-compiling `alignc`) — the
     // baked bitcode must match the triple/datalayout of the final binary, not the machine building it.

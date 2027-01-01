@@ -1848,7 +1848,7 @@ fn usage() {
                        $<PLATFORM>_DEPLOYMENT_TARGET, then the host product version\n  \
          --sdk-version VERSION (Apple targets only) explicit SDK provenance recorded in objects;\n  \
                        does not select an SDK/sysroot and has no ambient fallback\n  \
-         --profile     dev (O0; test default), release (O2; other default), fast (O3), small (Os), tiny (Oz)\n  \
+         --profile     dev (O0; test default), release (O2; other default), fast (O3), small (optsize), tiny (minsize)\n  \
          --cc PATH     (build/run/size/test) one absolute executable C-driver path; no PATH fallback\n  \
          --export      (emit-obj/emit-llvm/explain-opt only; repeatable) keep an entry-file top-level\n  \
                        function name's linkage external instead of the default internal, so a\n  \
@@ -1861,7 +1861,7 @@ fn usage() {
          --thin-lto    (build/run/size; release/fast only) cross-unit ThinLTO — cached, parallel\n  \
                        prelink/backend phases with a serial thin-link; composes with --rt-lto\n  \
          --pgo-instrument (build/run/size; release/fast only) build a profile-generating binary; run\n  \
-                       it to write a .profraw, `llvm-profdata-22 merge` it, then rebuild with --pgo-use\n  \
+                       it to write a .profraw, `llvm-profdata-23 merge` it, then rebuild with --pgo-use\n  \
          --pgo-use F   (build/run/size; release/fast only) rebuild using merged profile data F\n  \
                        (.profdata); exclusive with --pgo-instrument; not combinable with --thin-lto\n  \
          --cache-stats (build/run/size/test) print a codegen-cache hit/miss report\n  \
@@ -2399,7 +2399,7 @@ fn finish_link(cc: &align_driver::CDriver, link_libs: &[align_driver::NativeLibr
         // and `size` parses stdout — this is a diagnostic note, so it belongs on stderr.
         eprintln!(
             "alignc: --pgo-instrument: instrumented binary will write its profile to `{dest}` when run \
-             (set LLVM_PROFILE_FILE to redirect); then `llvm-profdata-22 merge` it and rebuild with \
+             (set LLVM_PROFILE_FILE to redirect); then `llvm-profdata-23 merge` it and rebuild with \
              `--pgo-use <file.profdata>`"
         );
         align_driver::link_objects_instrumented(cc, &obj_refs, &staged_exe, link_libs, profile, &profile_rt)

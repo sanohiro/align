@@ -15,7 +15,7 @@ dependencies = [
 
 [[package]]
 name = "align_ast"
-version = "0.7.5"
+version = "0.14.0"
 dependencies = [
  "align_span",
  "serde",
@@ -23,7 +23,7 @@ dependencies = [
 
 [[package]]
 name = "align_codegen_llvm"
-version = "0.7.5"
+version = "0.14.0"
 dependencies = [
  "align_ast",
  "align_hash",
@@ -38,14 +38,14 @@ dependencies = [
 
 [[package]]
 name = "align_diag"
-version = "0.7.5"
+version = "0.14.0"
 dependencies = [
  "align_span",
 ]
 
 [[package]]
 name = "align_driver"
-version = "0.7.5"
+version = "0.14.0"
 dependencies = [
  "align_ast",
  "align_codegen_llvm",
@@ -67,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "align_fmt"
-version = "0.7.5"
+version = "0.14.0"
 dependencies = [
  "align_ast",
  "align_diag",
@@ -78,11 +78,11 @@ dependencies = [
 
 [[package]]
 name = "align_hash"
-version = "0.7.5"
+version = "0.14.0"
 
 [[package]]
 name = "align_interface"
-version = "0.7.5"
+version = "0.14.0"
 dependencies = [
  "align_ast",
  "align_diag",
@@ -96,7 +96,7 @@ dependencies = [
 
 [[package]]
 name = "align_lexer"
-version = "0.7.5"
+version = "0.14.0"
 dependencies = [
  "align_diag",
  "align_span",
@@ -104,16 +104,17 @@ dependencies = [
 
 [[package]]
 name = "align_mir"
-version = "0.7.5"
+version = "0.14.0"
 dependencies = [
  "align_ast",
+ "align_hash",
  "align_sema",
  "align_span",
 ]
 
 [[package]]
 name = "align_parser"
-version = "0.7.5"
+version = "0.14.0"
 dependencies = [
  "align_ast",
  "align_diag",
@@ -123,10 +124,11 @@ dependencies = [
 
 [[package]]
 name = "align_sema"
-version = "0.7.5"
+version = "0.14.0"
 dependencies = [
  "align_ast",
  "align_diag",
+ "align_hash",
  "align_span",
  "bincode",
  "serde",
@@ -134,11 +136,11 @@ dependencies = [
 
 [[package]]
 name = "align_span"
-version = "0.7.5"
+version = "0.14.0"
 
 [[package]]
 name = "align_watch"
-version = "0.7.5"
+version = "0.14.0"
 dependencies = [
  "align_interface",
  "libc",
@@ -213,9 +215,9 @@ dependencies = [
 
 [[package]]
 name = "inkwell"
-version = "0.9.0"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7decbc9dfa45a4a827a6ff7b822c113b1285678a937e84213417d4ca8a095782"
+checksum = "a8fa0d01d313de5e4f9eea445cf5f6f3e20206491aca9cf0b1e0eb5108f07cd8"
 dependencies = [
  "bitflags",
  "inkwell_internals",
@@ -226,13 +228,13 @@ dependencies = [
 
 [[package]]
 name = "inkwell_internals"
-version = "0.14.0"
+version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6cfe97ee860815a90ed17e09639513269e39420a7440f3f4c996f238c514cf8d"
+checksum = "6cd70b3f0fa226688d0daeb53f4049272c65354d1f29b169ffdfa522146ded74"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn",
 ]
 
 [[package]]
@@ -298,9 +300,9 @@ dependencies = [
 
 [[package]]
 name = "llvm-sys"
-version = "221.0.1"
+version = "231.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2abcc34a3b190f03c2a61b555f218f529589ff13657bdd2ff8ac3e85f2abe6bb"
+checksum = "3e7ca9f3fd66ce943f9a2563eb03fcf246f0ac4f4260d8d48326b8009d4938f3"
 dependencies = [
  "anyhow",
  "cc",
@@ -430,7 +432,7 @@ checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.3",
+ "syn",
 ]
 
 [[package]]
@@ -461,17 +463,6 @@ dependencies = [
 
 [[package]]
 name = "syn"
-version = "2.0.119"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "872831b642d1a07999a962a351ed35b955ea2cfc8f3862091e2a240a84f17297"
-dependencies = [
- "proc-macro2",
- "quote",
- "unicode-ident",
-]
-
-[[package]]
-name = "syn"
 version = "3.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "53e9bae58849f64dfa4f5d5ae372c8341f7305f82a3868709269343628b659a3"
@@ -498,7 +489,7 @@ checksum = "43cbfe0cf76104d42a574802844187e84a305e531ed54455f11fbde0f10541cd"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.3",
+ "syn",
 ]
 
 [[package]]

@@ -96,7 +96,7 @@ def valid_profile():
                 ("git", executable("git-2.45.0")),
                 ("cargo", executable("cargo-1.88.0")),
                 ("rustc", executable("rustc-1.88.0")),
-                ("llvm", executable("llvm-22.1.0")),
+                ("llvm", executable("llvm-23.1.0")),
                 ("cc", executable("clang-20.1.0")),
                 ("linker", executable("ld.lld-20.1.0")),
                 ("ssh_keygen", executable("OpenSSH_9.9")),

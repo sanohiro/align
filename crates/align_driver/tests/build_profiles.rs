@@ -20,8 +20,14 @@ fn profile_pipeline_strings_are_the_stock_default_set() {
     assert_eq!(Profile::Dev.pipeline(), "default<O0>");
     assert_eq!(Profile::Release.pipeline(), "default<O2>");
     assert_eq!(Profile::Fast.pipeline(), "default<O3>");
-    assert_eq!(Profile::Small.pipeline(), "default<Os>");
-    assert_eq!(Profile::Tiny.pipeline(), "default<Oz>");
+    // The size profiles differ from `release` by what their functions are marked with.
+    for (profile, attributes) in [(Profile::Small, &["optsize"][..]), (Profile::Tiny, &["optsize", "minsize"])] {
+        assert_eq!(profile.pipeline(), "default<O2>");
+        assert_eq!(profile.size_attributes(), attributes);
+    }
+    for profile in [Profile::Dev, Profile::Release, Profile::Fast] {
+        assert!(profile.size_attributes().is_empty(), "{}", profile.name());
+    }
 }
 
 #[test]
@@ -89,8 +95,8 @@ fn dev_and_fast_produce_different_objects() {
 
 #[test]
 fn small_and_release_objects_differ() {
-    // Sister to the O0/O3 check: `small` adds `optsize` fn attrs + a `default<Os>` pipeline on top
-    // of `release`'s `default<O2>`, so the two objects must differ byte-for-byte. Proves the size
+    // Sister to the O0/O3 check: `small` adds `optsize` fn attrs to `release`'s `default<O2>`, so
+    // the two objects must differ byte-for-byte. Proves the size
     // dimension of the profile actually reaches the backend, not just the speed dimension.
     if !align_driver::backend_available() {
         return;
@@ -199,7 +205,7 @@ fn size_report_tiny_is_stripped() {
     let out = alignc().args(["size"]).arg(src.path()).args(["--profile", "tiny"]).output().expect("run alignc size");
     assert_eq!(out.status.code(), Some(0), "size exits 0:\n{}", String::from_utf8_lossy(&out.stderr));
     let s = String::from_utf8_lossy(&out.stdout);
-    assert!(s.contains("profile:    tiny (default<Oz>)"), "tiny profile header:\n{s}");
+    assert!(s.contains("profile:    tiny (default<O2>, optsize, minsize)"), "tiny profile header:\n{s}");
     // Stripped: the symbol block shows the absent-table note; on ELF the .symtab section is gone
     // too (a Mach-O symbol table lives in load commands, not a section, so there is no section to
     // check there).

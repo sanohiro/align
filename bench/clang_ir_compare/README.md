@@ -1,6 +1,6 @@
 # Clang-IR comparison harness (M13 Slice V (c))
 
-Compiles semantically-equal Align and C kernels through the **same LLVM 22** and diffs the
+Compiles semantically-equal Align and C kernels through the **same LLVM 23** and diffs the
 load-bearing shape of the *optimized* IR. The question it answers: **does Align's declarative,
 data-oriented pipeline lower to the same optimized vector code as idiomatic C, given the same
 backend?** Divergences are *findings* (future optimization leads), not failures.
@@ -11,7 +11,7 @@ ALIGNC=target/release/alignc run.sh           # reuse a prebuilt alignc (skip ca
 CPU=x86-64-v2 bench/clang_ir_compare/run.sh   # widths track the tier (2 lanes instead of 4)
 ```
 
-Needs `clang-22` (same major version as the compiler's LLVM). Absent → the harness prints a skip
+Needs `clang-23` (same major version as the compiler's LLVM). Absent → the harness prints a skip
 line and exits 0.
 
 ## How it works
@@ -19,7 +19,7 @@ line and exits 0.
 - Each kernel is a pair `kernels/kNN_name.{align,c}` — the C is the hand-written equivalent of the
   Align pipeline. Both are compiled at the **same `--target-cpu` / `-march`** (default
   `x86-64-v3`, AVX2, 256-bit): Align via `alignc emit-llvm --stage optimized` (the `-O2` middle
-  end), C via `clang-22 -O2`.
+  end), C via `clang-23 -O2`.
 - The harness extracts four toolchain-neutral facts from each optimized IR and tabulates them
   side by side with a MATCH/DIVERGE verdict on the load-bearing three (vec / width / reduce):
   - **vec** — did the pipeline *loop* vectorize? = a horizontal `llvm.vector.reduce.*` intrinsic,

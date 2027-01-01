@@ -2,13 +2,13 @@
 //!
 //! Compiles the ThinLTO C++ shim (`cpp/thinlto_shim.cpp`) UNCONDITIONALLY: the
 //! `--thin-lto` driver path needs the three summary-based entry points in every
-//! `alignc` binary (llvm-sys 221 cannot emit module summaries nor drive
-//! `FunctionImporter` on its own). The shim links against the SAME libLLVM-22 the
+//! `alignc` binary (llvm-sys 231 cannot emit module summaries nor drive
+//! `FunctionImporter` on its own). The shim links against the SAME libLLVM-23 the
 //! workspace already links via llvm-sys (prefer-dynamic), so there is a single
-//! LLVM in the process. Requires `llvm-config-22` on PATH and the LLVM 22 C++
-//! headers (`llvm-22-dev`) — already workspace prerequisites. Local repository
+//! LLVM in the process. Requires `llvm-config-23` on PATH and the LLVM 23 C++
+//! headers (`llvm-23-dev`) — already workspace prerequisites. Local repository
 //! commands use `scripts/cargo.sh`, which resolves the platform-specific LLVM
-//! 22 location and sets `LLVM_CONFIG`/`LLVM_SYS_221_PREFIX`.
+//! 23 location and sets `LLVM_CONFIG`/`LLVM_SYS_231_PREFIX`.
 //!
 //! The shim also carries the production instrument-PGO entry
 //! (`align_pgo_run_pipeline`) — no `PGOOptions` C surface exists, so `--pgo-*`
@@ -26,7 +26,7 @@ fn main() {
     println!("cargo:rerun-if-changed=cpp/return_transport.cpp");
 
     let llvm_config =
-        std::env::var("LLVM_CONFIG").unwrap_or_else(|_| "llvm-config-22".to_string());
+        std::env::var("LLVM_CONFIG").unwrap_or_else(|_| "llvm-config-23".to_string());
 
     let cfg = |arg: &str| -> String {
         let out = Command::new(&llvm_config)
@@ -41,7 +41,7 @@ fn main() {
         String::from_utf8(out.stdout).unwrap().trim().to_string()
     };
 
-    // Assert the LLVM major version matches the workspace (22) LOUDLY: a shim
+    // Assert the LLVM major version matches the workspace (23) LOUDLY: a shim
     // compiled against different LLVM C++ headers than the linked libLLVM would
     // be silent UB.
     let version = cfg("--version");
@@ -51,9 +51,9 @@ fn main() {
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or_else(|| panic!("cannot parse LLVM version {version:?}"));
     assert_eq!(
-        major, 22,
-        "align_codegen_llvm requires LLVM 22 (llvm-config reports {version}); \
-         set LLVM_CONFIG to an llvm-config-22"
+        major, 23,
+        "align_codegen_llvm requires LLVM 23 (llvm-config reports {version}); \
+         set LLVM_CONFIG to an llvm-config-23"
     );
 
     let includedir = cfg("--includedir");
@@ -67,7 +67,7 @@ fn main() {
         .include(&includedir)
         .flag("-std=c++17")
         .flag_if_supported("-fno-exceptions")
-        // LLVM headers use its own RTTI; distro libLLVM-22 is built with
+        // LLVM headers use its own RTTI; distro libLLVM-23 is built with
         // RTTI enabled, so we do NOT force -fno-rtti (matches llvm-config
         // --cxxflags, which omits it).
         .define("_GNU_SOURCE", None)
@@ -80,7 +80,7 @@ fn main() {
     // Link against the same dynamic libLLVM the workspace already uses, plus
     // the C++ runtime for the shim's own std:: usage.
     println!("cargo:rustc-link-search=native={libdir}");
-    println!("cargo:rustc-link-lib=dylib=LLVM-22");
+    println!("cargo:rustc-link-lib=dylib=LLVM-23");
     // The C++ runtime name differs per platform: libc++ on macOS, libstdc++ on
     // Linux (the M1 host builds this workspace too).
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
@@ -89,7 +89,7 @@ fn main() {
     } else {
         println!("cargo:rustc-link-lib=dylib=stdc++");
     }
-    // Bake an rpath so the binary finds libLLVM-22 at runtime (the LLVM libdir is
+    // Bake an rpath so the binary finds libLLVM-23 at runtime (the LLVM libdir is
     // not necessarily on the default loader path). The prefer-dynamic llvm-sys
     // already needs it; this keeps the shim's own dep resolvable too.
     println!("cargo:rustc-link-arg=-Wl,-rpath,{libdir}");

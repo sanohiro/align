@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run Cargo with the repository's LLVM 22 environment on macOS or Debian-family Linux.
+# Run Cargo with the repository's LLVM 23 environment on macOS or Debian-family Linux.
 set -euo pipefail
 
 if [[ $# -eq 0 ]]; then
@@ -18,11 +18,11 @@ if [[ -n "$llvm_config" ]]; then
   llvm_config="$resolved"
 else
   candidates=(
-    llvm-config-22
-    /usr/lib/llvm-22/bin/llvm-config
-    /opt/homebrew/opt/llvm@22/bin/llvm-config
+    llvm-config-23
+    /usr/lib/llvm-23/bin/llvm-config
+    /opt/homebrew/opt/llvm@23/bin/llvm-config
     /opt/homebrew/opt/llvm/bin/llvm-config
-    /usr/local/opt/llvm@22/bin/llvm-config
+    /usr/local/opt/llvm@23/bin/llvm-config
     /usr/local/opt/llvm/bin/llvm-config
     llvm-config
   )
@@ -30,25 +30,25 @@ else
     resolved="$(command -v "$candidate" 2>/dev/null || true)"
     [[ -n "$resolved" ]] || continue
     version="$($resolved --version 2>/dev/null || true)"
-    [[ "${version%%.*}" == 22 ]] || continue
+    [[ "${version%%.*}" == 23 ]] || continue
     llvm_config="$resolved"
     break
   done
 fi
 [[ -n "$llvm_config" ]] || {
-  echo "LLVM 22 was not found. Install llvm-22-dev on Debian/Ubuntu, or brew install llvm@22 on macOS." >&2
-  echo "You may also set LLVM_CONFIG to an LLVM 22 llvm-config executable." >&2
+  echo "LLVM 23 was not found. Install llvm-23-dev on Debian/Ubuntu, or brew install llvm@23 on macOS." >&2
+  echo "You may also set LLVM_CONFIG to an LLVM 23 llvm-config executable." >&2
   exit 2
 }
 version="$($llvm_config --version)"
-[[ "${version%%.*}" == 22 ]] || {
-  echo "Align requires LLVM 22; $llvm_config reports $version" >&2
+[[ "${version%%.*}" == 23 ]] || {
+  echo "Align requires LLVM 23; $llvm_config reports $version" >&2
   exit 2
 }
 
 llvm_prefix="$($llvm_config --prefix)"
 export LLVM_CONFIG="$llvm_config"
-export LLVM_SYS_221_PREFIX="${LLVM_SYS_221_PREFIX:-$llvm_prefix}"
+export LLVM_SYS_231_PREFIX="${LLVM_SYS_231_PREFIX:-$llvm_prefix}"
 
 prepend_library_path() {
   local directory="$1"

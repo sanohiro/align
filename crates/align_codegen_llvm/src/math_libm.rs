@@ -51,7 +51,7 @@ pub(super) fn symbols() -> impl Iterator<Item = &'static str> {
 }
 
 pub(super) const LOWERING_REASON: &str =
-    "LLVM 22 has no vector intrinsic; emitted lane-wise libm calls";
+    "LLVM has no vector intrinsic; emitted lane-wise libm calls";
 
 pub(super) fn contains_symbol(symbol: &str) -> bool {
     symbols().any(|native| native == symbol)

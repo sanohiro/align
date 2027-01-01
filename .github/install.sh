@@ -1,5 +1,5 @@
 #!/bin/sh
-# Configure the LLVM 22 and Align apt repositories on Ubuntu 24.04.
+# Configure the LLVM 23 and Align apt repositories on Ubuntu 24.04.
 # Usage: curl -fsSL https://sanohiro.github.io/align/install.sh | sudo sh
 set -eu
 
@@ -26,8 +26,8 @@ TMP_LLVM_KEY=$(mktemp)
 curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o "$TMP_LLVM_KEY"
 gpg --dearmor --yes -o /etc/apt/keyrings/apt.llvm.org.gpg "$TMP_LLVM_KEY"
 rm -f "$TMP_LLVM_KEY"
-echo "deb [signed-by=/etc/apt/keyrings/apt.llvm.org.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" \
-  > /etc/apt/sources.list.d/llvm-22.list
+echo "deb [signed-by=/etc/apt/keyrings/apt.llvm.org.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+  > /etc/apt/sources.list.d/llvm-23.list
 
 TMP_ALIGN_KEY=$(mktemp)
 curl -fsSL https://sanohiro.github.io/align/align.gpg -o "$TMP_ALIGN_KEY"

@@ -51,7 +51,7 @@ fn base_key() -> CodegenKey {
         codegen_opt: "O2".to_string(),
         reloc_model: "pic".to_string(),
         code_model: "default".to_string(),
-        llvm_version: "22.1.8".to_string(),
+        llvm_version: "23.1.8".to_string(),
         llvm_build_id: hh(4),
         rt_lto: false,
         rt_lto_digest: None,

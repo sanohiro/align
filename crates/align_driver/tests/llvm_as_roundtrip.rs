@@ -1,12 +1,12 @@
-//! Codex audit item 9 — the `emit-llvm | llvm-as-22` textual round-trip gate.
+//! Codex audit item 9 — the `emit-llvm | llvm-as-23` textual round-trip gate.
 //!
 //! Background: before item 9, the runtime declarations' no-capture contract was emitted as the
-//! removed `nocapture` attribute name (kind id 0 on LLVM 22), which inkwell's LLVM-22 printer
-//! rendered as the bare shorthand `ptr none` — text that `llvm-as-22` CANNOT re-parse
+//! removed `nocapture` attribute name (kind id 0), which the printer
+//! rendered as the bare shorthand `ptr none` — text that `llvm-as-23` CANNOT re-parse
 //! (`error: expected ')' at end of argument list`). That broke the textual dev path
-//! (`alignc emit-llvm | llvm-as-22`). Emitting the modern `captures(none)` attribute directly (the
+//! (`alignc emit-llvm | llvm-as-23`). Emitting the modern `captures(none)` attribute directly (the
 //! `captures` kind id + value 0) makes the printer emit the canonical `captures(none)` spelling,
-//! which `llvm-as-22` accepts — restoring the round-trip.
+//! which `llvm-as-23` accepts — restoring the round-trip.
 //!
 //! This test proves the fix end to end: it feeds `emit_llvm` output to `llvm-as` and asserts it
 //! assembles. Gating: LLVM backend + a discoverable version-matched `llvm-as` (`align_driver`'s

@@ -2898,6 +2898,14 @@ release_driver_builds="$(grep -Fc 'scripts/cargo.sh build --locked --profile dis
   echo "release.yml no longer builds the runtime and compiler separately in both PGO phases" >&2
   exit 1
 }
+# Released macOS programs must not look for LLVM in `opt/llvm`, which is another one after the next major version, and the
+# archive and its cache must hold the corrected programs.
+pin_line="$(grep -nF 'scripts/pin-homebrew-llvm.sh 23 target/dist/alignc target/dist/align-repl' "$release_workflow" | cut -d: -f1)"
+package_line="$(grep -nF 'cp target/dist/alignc package/' "$release_workflow" | cut -d: -f1)"
+[[ -n "$pin_line" && -n "$package_line" && "$pin_line" -lt "$package_line" ]] || {
+  echo "release.yml no longer pins the LLVM of the macOS programs before it packages them" >&2
+  exit 1
+}
 grep -Fq 'scripts/build-prebuilt-cache.sh' "$release_workflow" || {
   echo "release.yml no longer warms the final release compiler's adjacent cache" >&2
   exit 1
@@ -3017,13 +3025,13 @@ release_apt_packages="$(
     in_packages { exit }
   ' "$release_workflow"
 )"
-expected_release_apt_packages='llvm-22-dev clang-22 libclang-rt-22-dev lld-22 libpq-dev libsqlite3-dev libssl-dev zlib1g-dev libzstd-dev'
+expected_release_apt_packages='llvm-23-dev clang-23 libclang-rt-23-dev lld-23 libpq-dev libsqlite3-dev libssl-dev zlib1g-dev libzstd-dev'
 if [[ "$release_apt_packages" != "$expected_release_apt_packages" ]]; then
   echo "the release runner dependency mapping changed: $release_apt_packages" >&2
   exit 1
 fi
 debian_dependencies="$(sed -n 's/^          Depends: //p' "$release_workflow")"
-expected_debian_dependencies='llvm-22, clang-22, libclang-rt-22-dev, libpq-dev, libsqlite3-dev, libssl-dev, zlib1g-dev, libzstd-dev'
+expected_debian_dependencies='llvm-23, clang-23, libclang-rt-23-dev, libpq-dev, libsqlite3-dev, libssl-dev, zlib1g-dev, libzstd-dev'
 if [[ "$debian_dependencies" != "$expected_debian_dependencies" ]]; then
   echo "the Debian compiler package dependency mapping changed: $debian_dependencies" >&2
   exit 1
@@ -3055,7 +3063,7 @@ formula_dependencies="$(
   sed -n 's/^  depends_on "\([^"]*\)"$/\1/p' "$formula_template" \
     | LC_ALL=C sort | paste -sd, -
 )"
-if [[ "$formula_dependencies" != "libpq,llvm@22,openssl@3,zstd" ]]; then
+if [[ "$formula_dependencies" != "libpq,llvm@23,openssl@3,zstd" ]]; then
   echo "the Homebrew dependency mapping changed: $formula_dependencies" >&2
   exit 1
 fi

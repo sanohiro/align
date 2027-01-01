@@ -108,7 +108,7 @@ not change.
 ## Status and authority
 
 This is the exact native symbol/type/attribute appendix for L2b-a2-am-r and
-L2b-a2-am-c1. It records the LLVM 22 declaration surface emitted by the current
+L2b-a2-am-c1. It records the LLVM declaration surface emitted by the current
 backend for every validated runtime target and the additional externally
 visible runtime definitions that occupy link identities. The keyed surface is
 generated from a trivial valid program; the complete base and `alloc-count`

@@ -25,13 +25,13 @@ filesize() {
 
 # llvm_tool NAME -> path/name of the LLVM tool on stdout, nonzero exit if not found.
 # Mirrors the PATH half of align_driver::llvm_tool's search order (crates/align_driver/src/lib.rs):
-# the build-time `LLVM_SYS_221_PREFIX` lookup it tries first is compiled-in Rust state, not
+# the build-time `LLVM_SYS_231_PREFIX` lookup it tries first is compiled-in Rust state, not
 # something a shell script can read, so only the PATH-based half is replicated:
-#   1. <name>-22 on PATH (apt.llvm.org naming; matches align_codegen_llvm::LLVM_TOOL_VERSION).
+#   1. <name>-23 on PATH (apt.llvm.org naming; matches align_codegen_llvm::LLVM_TOOL_VERSION).
 #   2. plain <name> on PATH.
 llvm_tool() {
   local name="$1" cand
-  for cand in "${name}-22" "$name"; do
+  for cand in "${name}-23" "$name"; do
     if command -v "$cand" >/dev/null 2>&1; then
       printf '%s\n' "$cand"
       return 0

@@ -710,7 +710,7 @@ fn finalize_and_link(
                     .text_record(
                         "notice",
                         format!(
-                            "alignc: --pgo-instrument: instrumented binary will write its profile to `{destination}` when run (set LLVM_PROFILE_FILE to redirect); then `llvm-profdata-22 merge` it and rebuild with `--pgo-use <file.profdata>`"
+                            "alignc: --pgo-instrument: instrumented binary will write its profile to `{destination}` when run (set LLVM_PROFILE_FILE to redirect); then `llvm-profdata-23 merge` it and rebuild with `--pgo-use <file.profdata>`"
                         )
                         .as_bytes(),
                     )

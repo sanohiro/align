@@ -10,11 +10,11 @@ This document records the release shape implemented under `.github/`. It is inte
 | `alignc-linux-x86_64.tar.gz` | `ubuntu-24.04` | tarball + amd64 `.deb` |
 | `alignc-linux-aarch64.tar.gz` | `ubuntu-24.04-arm` | tarball + arm64 `.deb` |
 
-These are native builds, not cross-compiles. That matters because the compiler links dynamically to LLVM 22, and because the emitted `alignc` rpath must describe the package layout on the target operating system. Every archive contains `alignc`, `align-repl`, and their matching `libalign_runtime.a`; both binaries need that archive beside their real executable when linking user programs, because each resolves it relative to its own path.
+These are native builds, not cross-compiles. That matters because the compiler links dynamically to LLVM 23, and because the emitted `alignc` rpath must describe the package layout on the target operating system. Every archive contains `alignc`, `align-repl`, and their matching `libalign_runtime.a`; both binaries need that archive beside their real executable when linking user programs, because each resolves it relative to its own path.
 
 ## CI and release contracts
 
-`.github/workflows/ci.yml` runs on Linux x86_64 and ARM64 with Rust 1.96 and LLVM 22. Ordinary macOS builds run locally with `scripts/cargo.sh build --workspace`. The release workflow builds and verifies the Apple Silicon package on a hosted Mac. Linux CI uses a checksum-pinned OpenSSL 3.5 LTS build because `crypto.argon2id` requires OpenSSL 3.2 or newer, while Ubuntu 24.04 provides OpenSSL 3.0. Linux x86_64 runs bounded library/binary Clippy and `scripts/test-pr.sh`, which covers the deterministic compiler libraries, the cross-crate interface and formatter targets, and the M0 compile/link/run smoke. Full CI builds the workspace on both Linux architectures. ARM64 also builds the release compiler and smoke-tests the packaged command. Deep feature, resource, fuzz, stress, and measurement suites are selected when their owner or a consumed shared invariant changes; they are not accumulated into a full-workspace PR or release gate. A repository-wide rustfmt baseline is intentionally separate from this release-automation change.
+`.github/workflows/ci.yml` runs on Linux x86_64 and ARM64 with Rust 1.96 and LLVM 23. Ordinary macOS builds run locally with `scripts/cargo.sh build --workspace`. The release workflow builds and verifies the Apple Silicon package on a hosted Mac. Linux CI uses a checksum-pinned OpenSSL 3.5 LTS build because `crypto.argon2id` requires OpenSSL 3.2 or newer, while Ubuntu 24.04 provides OpenSSL 3.0. Linux x86_64 runs bounded library/binary Clippy and `scripts/test-pr.sh`, which covers the deterministic compiler libraries, the cross-crate interface and formatter targets, and the M0 compile/link/run smoke. Full CI builds the workspace on both Linux architectures. ARM64 also builds the release compiler and smoke-tests the packaged command. Deep feature, resource, fuzz, stress, and measurement suites are selected when their owner or a consumed shared invariant changes; they are not accumulated into a full-workspace PR or release gate. A repository-wide rustfmt baseline is intentionally separate from this release-automation change.
 
 `.github/workflows/nightly.yml` adds two scheduled jobs that are deliberately not PR gates: the out-of-gate full workspace suite (`docs/impl/16-test-policy.md`) and `release-smoke`, which builds the release-profile compiler on x86_64 and runs the packaged-command smoke test. Every Linux job in `ci.yml`, `nightly.yml`, and `release.yml` sets `ALIGNC_LINKER=lld` and the macOS release job sets `system`, so a missing `ld.lld` is a red build rather than a silent fallback (`docs/impl/21-build-perf-plan.md` item 2).
 
@@ -84,12 +84,12 @@ consume the release objects.
 
 The distributed compiler is not self-contained:
 
-- LLVM 22 is dynamically linked into `alignc`.
+- LLVM 23 is dynamically linked into `alignc`.
 - `cc` links every executable produced by `alignc`. On ELF `alignc` additionally asks that driver to run `ld.lld` from the matched LLVM install when one is present; `ALIGNC_LINKER=lld|system` forces the choice and Mach-O never selects lld.
-- `clang-22` and compiler-rt are used by instrumented PGO.
+- `clang-23` and compiler-rt are used by instrumented PGO.
 - zlib, zstd, and OpenSSL are linked only when the source program uses the corresponding standard-library capability. `crypto.argon2id` specifically requires OpenSSL 3.2 or newer.
 
-The Debian package therefore depends on LLVM/Clang 22 and the development packages that provide the capability-library linker names. It installs the real compiler, the REPL, and the runtime archive together under `/usr/lib/align`, with `/usr/bin/alignc` and `/usr/bin/align-repl` as small launchers. The apt installer configures apt.llvm.org before the Align repository. The Homebrew formula likewise installs all three artifacts under `libexec`, and its launchers expose the keg-only OpenSSL and zstd library directories through `LIBRARY_PATH` for the system linker — a bare symlink would not, and `align-repl` links a program on every entry.
+The Debian package therefore depends on LLVM/Clang 23 and the development packages that provide the capability-library linker names. It installs the real compiler, the REPL, and the runtime archive together under `/usr/lib/align`, with `/usr/bin/alignc` and `/usr/bin/align-repl` as small launchers. The apt installer configures apt.llvm.org before the Align repository. The Homebrew formula likewise installs all three artifacts under `libexec`, and its launchers expose the keg-only OpenSSL and zstd library directories through `LIBRARY_PATH` for the system linker — a bare symlink would not, and `align-repl` links a program on every entry.
 
 ## Repository setup required before the first published release
 

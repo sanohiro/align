@@ -1,11 +1,11 @@
 //! LLVM C++ shim (production component of align_codegen_llvm).
 //!
-//! A minimal C++ bridge for surface the llvm-sys 221 C API lacks: the three
+//! A minimal C++ bridge for surface the llvm-sys 231 C API lacks: the three
 //! summary-based ThinLTO entry points (no way to emit a module summary index,
 //! no combined-index/FunctionImporter surface), plus the instrument-PGO
 //! pipeline entry `align_pgo_run_pipeline` (no `PGOOptions` C surface at all).
 //! Compiled UNCONDITIONALLY by build.rs (the `--thin-lto` and `--pgo-*` driver
-//! paths both need it in every `alignc`), against the SAME libLLVM-22.so the
+//! paths both need it in every `alignc`), against the SAME libLLVM-23.so the
 //! workspace links (prefer-dynamic), so there is a single LLVM in the process.
 //!
 //! All entry points take/return plain C types so the Rust side declares
@@ -67,7 +67,7 @@ extern "C" int align_target_cpu_valid(const char *triple, const char *cpu) {
   if (!triple || !cpu || !*cpu)
     return 0;
   std::string error;
-  const Target *target = TargetRegistry::lookupTarget(triple, error);
+  const Target *target = TargetRegistry::lookupTarget(Triple(triple), error);
   if (!target)
     return -1;
   std::unique_ptr<MCSubtargetInfo> info(
@@ -475,7 +475,7 @@ extern "C" int align_thinlto_backend(
 // Instrument-PGO pipeline entry (production; compiled unconditionally).
 // ===========================================================================
 //
-// Why a shim at all: llvm-sys 221 exposes NO PGO surface. LLVMPassBuilderOptions
+// Why a shim at all: llvm-sys 231 exposes NO PGO surface. LLVMPassBuilderOptions
 // has setters for LTO/loop/SLP tuning but nothing for PGOOptions, and the textual
 // pipeline (`LLVMRunPasses(module, "default<O2>", ...)`) can express instr-GEN as
 // a bare pass name but NOT instr-USE (there is no pass-parameter form for the
@@ -536,7 +536,7 @@ extern "C" int align_pgo_run_pipeline(LLVMModuleRef Mref,
 
   TargetMachine *TM = reinterpret_cast<TargetMachine *>(tm_ref);
 
-  // PGOOptions in LLVM 22 no longer carries the VFS (it moved to the PassBuilder
+  // PGOOptions does not carry the VFS (that is the PassBuilder
   // ctor's last arg); its ctor is:
   //   PGOOptions(ProfileFile, CSProfileGenFile, ProfileRemappingFile,
   //              MemoryProfile, PGOAction, CSPGOAction, ColdFuncOpt,

@@ -13,8 +13,8 @@
 //!
 //! Tool-gated: the instrument link needs clang's profile runtime archive; the round trip
 //! needs `llvm-profdata`. All tools are resolved through the product's own version-matched
-//! resolver (`align_driver::llvm_tool` / `common::llvm_readobj`, honoring `LLVM_SYS_221_PREFIX`
-//! → `<tool>-22` → `<tool>`), never hardcoded names. Tests skip (pass) when a required tool is
+//! resolver (`align_driver::llvm_tool` / `common::llvm_readobj`, honoring `LLVM_SYS_231_PREFIX`
+//! → `<tool>-23` → `<tool>`), never hardcoded names. Tests skip (pass) when a required tool is
 //! absent, matching the repo's existing external-tool gates.
 
 mod common;
@@ -228,9 +228,9 @@ fn run_parity_off_instrument_use() {
     assert_eq!(off_out, use_out, "use build changed program stdout vs off");
 }
 
-/// These builds have pipelines of their own, which need the same option of LLVM as the usual one.
+/// These builds have pipelines of their own. LLVM 22 joined the totals of such a loop wrongly in each of them.
 #[test]
-fn every_pipeline_keeps_one_total() {
+fn every_pipeline_gives_the_difference() {
     if !backend_available() {
         return;
     }

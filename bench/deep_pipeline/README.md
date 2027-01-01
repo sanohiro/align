@@ -25,7 +25,7 @@ bench/deep_pipeline/run.sh baseline
 bench/deep_pipeline/run.sh v3       # x86-64 only
 ```
 
-Align and the C controls are both built through LLVM 22 at O2 for the same CPU target. Before
+Align and the C controls are both built through LLVM 23 at O2 for the same CPU target. Before
 timing, the script compares all 24 optimized functions and fails if the vector-reduction decision
 or lane width differs. Rust only supplies the timer and runtime-generated input. Each
 point uses balanced AB/BA order and reports the median of an odd number of rounds. The result is
@@ -42,7 +42,7 @@ DEEP_PIPELINE_MAX_RATIO=1.10 bench/deep_pipeline/run.sh native
 
 `DEEP_PIPELINE_MAX_RATIO` is opt-in because shared CI timing is not stable enough for a universal
 wall-clock threshold. The IR/CFG invariants are the mandatory regression gate; recorded dedicated
-machine results establish whether a throughput threshold is earned. `clang-22` is required.
+machine results establish whether a throughput threshold is earned. `clang-23` is required.
 
 ## Recorded baseline
 

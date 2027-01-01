@@ -7,6 +7,11 @@ The generated-program optimization loop is the current work. Its
 goes, what it measured, which candidates are next and which decisions wait for
 the owner.
 
+The compiler moved to LLVM 23 on 2027-01-01
+([plan 490](docs/impl/490-llvm-23.md)). LLVM 23 is the minimum toolchain for
+building, CI, packages and the C programs of `bench`. An older one is not
+supported.
+
 The owner's 2026-11-10 request selects R41's admitted-file startup witness.
 [Plan259](docs/impl/259-task-owned-captures.md) supplies owned captures in a
 literal `spawn` and file-bearing results, allowing the same opened file and
@@ -185,7 +190,7 @@ items and is not an unstarted queue.
 
 ## Baseline and source ownership
 
-M0–M15, LLVM22, separate compilation, caches, parallel codegen, ThinLTO and PGO
+M0–M15, LLVM 23, separate compilation, caches, parallel codegen, ThinLTO and PGO
 are implemented. Existing package and optimization deliveries are recorded in
 [the roadmap](docs/impl/07-roadmap.md) and their narrow ledgers. [v0.14.0](RELEASE_NOTES_0.14.0.md) adds
 owned task captures, borrowed text and bitset operations, indexed JSON encoding,

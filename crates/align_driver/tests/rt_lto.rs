@@ -272,6 +272,12 @@ fn check_target_attributes(target: &BuildTarget, ir: &str) {
     }
 }
 
+/// Whether a text is compared with the literal `hello, dear reader` by words: its first bytes are a number then, eight of
+/// them on ARM64 and sixteen on x86-64.
+fn compares_in_place(ir: &str) -> bool {
+    ir.contains(&i64::from_le_bytes(*b"hello, d").to_string()) || ir.contains(&i128::from_le_bytes(*b"hello, dear read").to_string())
+}
+
 // -- Gate 1: positive IR-shape (both directions) ------------------------------------------------
 
 #[test]
@@ -294,11 +300,7 @@ fn gate1_str_eq_call_absent_with_rt_lto_present_without() {
         0,
         "under --rt-lto align_rt_str_eq must inline (no call left):\n{on}"
     );
-    // The inlined constant-length fast path: `icmp` against the literal length, `bcmp` on a hit.
-    assert!(
-        on.contains("@bcmp") || on.contains("@memcmp"),
-        "under --rt-lto the inlined body should lower the compare to bcmp/memcmp:\n{on}"
-    );
+    assert!(compares_in_place(&on), "under --rt-lto the inlined body should compare the text in place:\n{on}");
 }
 
 // -- Gate 2: str_cmp negative -------------------------------------------------------------------
@@ -636,10 +638,7 @@ fn gate8_guarded_rows_inline_at_every_target_cpu() {
             );
         }
         // The equality fast path really is in the caller now, not merely deleted as dead.
-        assert!(
-            on.contains("@bcmp") || on.contains("@memcmp"),
-            "--target-cpu {label}: the inlined bodies should lower a compare to bcmp/memcmp:\n{on}"
-        );
+        assert!(compares_in_place(&on), "--target-cpu {label}: the inlined bodies should compare the text in place:\n{on}");
     }
 }
 
