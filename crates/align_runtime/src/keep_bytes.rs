@@ -1,5 +1,5 @@
 //! Plan 497. A filter over bytes looks at a block of elements in vectors, and this moves the kept ones together. A
-//! table says for each choice out of eight bytes which ones they are.
+//! table says for each choice out of eight bytes which ones they are. `as usize` is of bytes, masks and numbers of bits.
 
 const fn places() -> [[u8; 8]; 256] {
     let mut places = [[0; 8]; 256];
@@ -28,7 +28,7 @@ static PLACES: [[u8; 8]; 256] = places();
 /// `out` is apart from both.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_keep_bytes(out: *mut u8, at: i64, values: *const u8, kept: *const u8, count: i64) -> i64 {
-    let count = count.max(0) as usize;
+    let Ok(count) = usize::try_from(count) else { return at };
     let start = unsafe { out.offset(at as isize) };
     let (mut done, mut end) = (0, 0);
     #[cfg(target_arch = "aarch64")]

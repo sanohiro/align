@@ -1,4 +1,5 @@
-//! Plan 502. The places of a byte in a text, found ahead for the searches of a loop over its lines.
+//! Plan 502. The places of a byte in a text, found ahead for the searches of a loop over its lines. `as usize` is
+//! of places in the text or the list, which are between zero and its length, and of numbers of bits.
 
 use crate::block_search::marks_of_64;
 
@@ -36,12 +37,12 @@ const _: () = assert!(SEARCH_AHEAD_BYTES == 7 * 8 + 4 * PLACES && PLACES >= 128)
 /// program have kept.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_str_find_next(text: *const u8, len: i64, list: *mut SearchAhead, start: i64) -> i64 {
-    let Ok(size) = isize::try_from(len) else { return -1 };
-    if size <= 0 || start < 0 || start >= len || text.is_null() {
+    let Ok(size) = usize::try_from(len) else { return -1 };
+    if size == 0 || start < 0 || start >= len || text.is_null() {
         return -1;
     }
     // SAFETY: a text of this length, and a list which nobody else has.
-    let (text, list) = unsafe { (core::slice::from_raw_parts(text, size as usize), &mut *list) };
+    let (text, list) = unsafe { (core::slice::from_raw_parts(text, size), &mut *list) };
     let mut scan = start;
     if start > list.last && start <= list.to {
         while let Some(&place) = list.places.get(list.at as usize).filter(|_| list.at < list.count) {

@@ -1,4 +1,5 @@
 //! Numbers for different texts, in the order in which they come first: what `group_by` and `dict_encode` do with a column.
+//! `as usize` is of lengths which came from a slice, of hashes, which a mask makes places, and of numbers of bits.
 
 use super::{AlignStr, WY_SEED, safe_slice, wyhash};
 
