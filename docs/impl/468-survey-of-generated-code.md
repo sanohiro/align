@@ -186,6 +186,32 @@ matrix (0.38 of the time before), `to_soa` (0.62), filtered records of many fiel
 tokenizer, is a hash of 17 multiplications and a walk through six arrays, and its machine code has no superfluous instruction. Cutting a source into lines and trimming
 them takes 16 ns a line, and Rust 37.
 
+### After plans 496 to 499
+
+2027-01-01, the best of three runs. All 672 cases have 0.70 times the cycles of the faster of C and Rust, and 63 take over 10 % more. Real programs beside
+plan 495: tokens to text 3.5 % fewer instructions, tokenizing 1.8 %, the indexer 2.0 % more in 2.5 % fewer cycles, all others within 0.3 %.
+
+### One pass through what is over 10 % behind
+
+The owner asked for one pass through these cases, and to change of the language only what is far behind in a form which real programs use. The
+sources of the six consumers have no `chunks`, `partition`, `to_soa` or `sum_where`, one `any`, two `where` and one `par_map`. They have loops
+written by hand, about 2,200 `push`, 600 `put_*`, 24 `sort` and 14 `sort_by_key`. So of the language only loops count, and none is left to change:
+
+| Cases | Times slower | Why it stays |
+| --- | ---: | --- |
+| `matrix_rows`, `loop_rows_of_caller` | 1.4, 1.1 | C joins `a * b + c` to one instruction (`-ffp-contract=on` is the default of clang). Without it the loops are the same. Align [does so only in `float(contract)`](../../draft.md) |
+| 16 elements in `loop_*`, `pipeline_sum`, `min`, `map_sum`, `reduce`, `where_sum`, `dot`, 19 cases | 1.1 to 1.4 | One to three cycles for each call, 0.06 for each element |
+| `vec_sum_where` | 1.9, 1.4 | The program says four elements in each round, and C takes sixteen. No consumer has it |
+| `table_lookup` | 1.8, 1.7 | The check of an index which nothing bounds. Rust takes the same |
+| `any_early` | 1.6, 1.4 | Three cycles for each call, to enter a loop of 16 elements. One consumer has it |
+| `chunk_sums` | 1.4, 1.6 | The last chunk may be shorter, so the length of none is known. Two bodies would help. No consumer has it |
+| `to_soa`, `partition`, filters of 16 elements | 1.1 to 1.6 | 30 to 70 cycles for each call, most of it the allocations. No consumer has them |
+| `map_into` with a division, 16 | 1.1 | Five cycles for each call |
+| `par_map` | 1.1 to 1.3 | Cycles of all threads, and Rust has one. By the clock it is faster from some thousand elements on |
+
+The others belong to `core` and `std`: buffers (9 cases), sorting (15), `builder_slices`, `push` of wide records, and words of a text by a call. They are in the
+[table of the libraries](500-survey-of-the-libraries.md).
+
 ## Candidates in order
 
 The order is the effect on the small programs, times how sure it is, divided by work. A use in a real program counts in

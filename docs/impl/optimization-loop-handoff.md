@@ -28,9 +28,9 @@ at generated code or at the cache most have run since, the other 208 of 343 have
 | Of the [present way of working](#how-the-loop-goes) | State |
 | --- | --- |
 | Baseline | Small programs beside C and Rust, and real programs: [2026-12-31](468-survey-of-generated-code.md#baseline). The older one of [real programs](456-survey-of-real-programs.md#baseline) |
-| List of candidates | [The second](468-survey-of-generated-code.md#candidates-in-order), 21 of them, 18 done. [The first](456-survey-of-real-programs.md#candidates-in-order) is done |
-| Trials since the last measurement | Four, 496 to 499. [Measured after 495](468-survey-of-generated-code.md#after-plans-491-to-495) |
-| Next | The [order of work](#order-of-work-from-2027-01-01) of the owner |
+| List of candidates | [That of the libraries](500-survey-of-the-libraries.md) now. [The second](468-survey-of-generated-code.md#candidates-in-order), 21 of them, 18 done. [The first](456-survey-of-real-programs.md#candidates-in-order) is done |
+| Trials since the last measurement | None. [Measured after 499](468-survey-of-generated-code.md#after-plans-496-to-499) |
+| Next | Step 4 of the [order of work](#order-of-work-from-2027-01-01) of the owner |
 
 The [order of what counts](#what-counts) changed on 2026-12-31, after plan 467: the speed of the generated
 programs is the purpose now, no longer the time of a build.

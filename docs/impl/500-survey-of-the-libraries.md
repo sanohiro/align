@@ -1,0 +1,50 @@
+# Survey of the libraries
+
+Step 4 of the [order of work](optimization-loop-handoff.md): what real programs spend in `core` and `std`, and the candidates in order of that.
+
+## Where the time goes
+
+2027-01-01, Apple M1, the compiler after plan 499. The programs are built with `--no-rt-lto`, so that functions of the runtime keep their names, and
+`sample` looks at them every millisecond. Cycles are those of the normal build, from `count.py`. A share times these cycles is an estimate, since the
+normal build puts some functions into their callers.
+
+| Workload | Cycles, millions | In `core` and `std` | In the program itself | In the system |
+| --- | ---: | --- | --- | --- |
+| Indexing a repository | 9,029 | `find` 26 %, trims 23 %, `==` 6 %, `starts_with` 1 %, UTF-8 1 % | 25 % | `open` 13 %, `read` 3 % |
+| Finishing of a picture, 20 | 1,291 | `pow` of the C library 25 % | 71 % | |
+| PNG, 100 | 1,324 | copies 1 % | its own CRC by nibbles and the rest of `chunk` 91 % | |
+| Tokenizing, code and Japanese | 707, 799 | `malloc` and `free` about 11 %, comparing 3 % | 80 % | |
+| Tokens to text | 319 | `==` with `memcmp` 15 %, UTF-8 3 % | 47 % | start 30 % |
+| Noise, 100 | 383 | `log` of the C library 34 %, random numbers 8 % | 57 % | |
+| WAV, 100 | 287 | | 20 % | `fcntl`, that is `sync`, 69 % |
+| Guides, normalizing, bytes, blending, sampling | 181 to 333 | under 2 % | 97 to 99 % | |
+| Server of align-pipeline | | UTF-8 5 %, JSON 2 %, copies 8 % of its settings | | files, sockets and SQLite |
+
+`--version`, reading a model, the sampler and the selection of tests end before a sample is taken. `put_*`, half of the pictures in the
+[last survey](468-survey-of-generated-code.md#real-programs), is now inside the loops and no function of its own.
+
+## Candidates in order
+
+| | Candidate | Estimated, millions of cycles | What is known |
+| ---: | --- | ---: | --- |
+| 1 | Trims of a line | 2,050 | Three calls for a line of 40 bytes. The indentation of the next line is not foreseen, and a byte which is no space ends the step of eight with a second branch |
+| 2 | `find` of one byte | 2,370 | A search in less than 64 bytes goes to a second function. Behind 64 bytes `memchr` starts anew. [Plan 460](460-one-look-at-64-bytes.md) did the first 64 |
+| 3 | `==` of texts of unknown length | 550 | [Plan 499](499-parts-of-texts-compared-in-place.md) did literals |
+| 4 | `pow` with a constant exponent | 320 | The result must stay the same bits as now |
+| 5 | Small allocations of the tokenizer | 170 | Which of them can be reused is not known. No other allocator |
+| 6 | `log` | 130 | As `pow` |
+| 7 | Random numbers | 30 | |
+| 8 | `put_*` and `append` of short buffers | | 1.1 to 1.6 times C and Rust with 16 elements. About 600 uses in the consumers, none seen in a profile |
+| 9 | Sorts of records by fields, 16 to 1,000 | | 1.1 to 1.55 times. 38 uses, none seen in a profile |
+| 10 | `builder_slices`, words of a text by a call, `push` of wide records | | 1.2 to 1.6 times. None seen in a profile |
+
+Candidates 8 to 10 come from the [pass over the small measurements](468-survey-of-generated-code.md#one-pass-through-what-is-over-10--behind) and wait for
+the others.
+
+## Not for the compiler
+
+| What | Why |
+| --- | --- |
+| CRC of align-media | The program computes it itself, four bits at a time. Neither `core` nor `std` has a CRC. A new function is a decision about the libraries, not an optimization |
+| `sync` of WAV files | The program asks for it |
+| `open` and `read` of the indexer | It reads its sources again for each pass |
