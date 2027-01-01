@@ -104,6 +104,7 @@ mod str_find_any;
 mod x86_bytes;
 pub use str_find_any::align_rt_str_find_any;
 mod str_split;
+mod text_table;
 pub use str_split::align_rt_str_split;
 mod json_string;
 use json_string::{
@@ -7390,38 +7391,8 @@ pub unsafe extern "C" fn align_rt_group_count_i64(keys: *const i64, len: i64, ou
 /// `base` must point to `n` valid `stride`-byte rows, each holding a valid `AlignStr` at `key_off`;
 /// `value_at` must read only within those rows. `out_keys`/`out_vals` must be valid for `cap`
 /// `AlignStr` / `i64` writes.
-/// A byte-slice map key **pre-hashed with the one canonical `wyhash`** — the string-interning maps in
-/// `group_by`/`dict_encode` key on this, so their hashing converges on the same `wyhash` as the
-/// `hash64` builtin and the JSON PHF (no separate FxHash). `Hash` just replays the precomputed hash
-/// into the (identity) hasher, so each key is `wyhash`'d exactly once (at construction), not restreamed
-/// on every probe; `Eq` still compares the *bytes*, so equal keys collide correctly.
-#[derive(Clone, Copy)]
-struct WyKey<'a> {
-    bytes: &'a [u8],
-    hash: u64,
-}
-impl<'a> WyKey<'a> {
-    #[inline]
-    fn new(bytes: &'a [u8]) -> Self {
-        WyKey { bytes, hash: wyhash(bytes, WY_SEED) }
-    }
-}
-impl PartialEq for WyKey<'_> {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        self.bytes == other.bytes
-    }
-}
-impl Eq for WyKey<'_> {}
-impl std::hash::Hash for WyKey<'_> {
-    #[inline]
-    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
-        h.write_u64(self.hash);
-    }
-}
-
-/// Pass through a pre-mixed group key. Both WyKey and the integer spill key
-/// feed their complete hash through one write_u64 call.
+/// Pass through a pre-mixed group key. The integer spill key feeds its complete hash through one
+/// write_u64 call.
 #[derive(Default)]
 struct IdentityHasher(u64);
 impl std::hash::Hasher for IdentityHasher {
@@ -7435,7 +7406,7 @@ impl std::hash::Hasher for IdentityHasher {
     }
     #[inline]
     fn write(&mut self, _: &[u8]) {
-        // Both group key types feed a single mixed word through write_u64.
+        // The group key feeds a single mixed word through write_u64.
         debug_assert!(false, "IdentityHasher expects a pre-hashed group key");
     }
 }
@@ -7443,10 +7414,10 @@ impl std::hash::Hasher for IdentityHasher {
 type WyBuildHasher = std::hash::BuildHasherDefault<IdentityHasher>;
 
 // core.hash — Align's one canonical non-cryptographic hash lives in the shared `align_hash` crate
-// (wyhash final v3). The `hash64`/`hash128` builtins, the `group_by`/`dict_encode` interning
-// (`WyKey`, above), and the JSON perfect-hash probe (`json_phf_hash`, below) all route through the
-// same `align_hash::wyhash` — so codegen and runtime cannot compute a different hash for the same
-// bytes. NOT cryptographic (not DoS-resistant, not a stable on-disk/wire format).
+// (wyhash final v3). The `hash64`/`hash128` builtins and the JSON perfect-hash probe (`json_phf_hash`,
+// below) route through the same `align_hash::wyhash` — so codegen and runtime cannot compute a
+// different hash for the same bytes. The places of `text_table` are nobody else's, so it is free to
+// mix short texts in a cheaper way. NOT cryptographic (not DoS-resistant, not a stable on-disk/wire format).
 use align_hash::{WY_SECRET, WY_SEED, wyhash};
 
 /// `core.hash.hash64(data)` — 64-bit non-crypto hash of a byte view (`str` / `slice<u8>`).
@@ -7488,175 +7459,48 @@ const OP_MIN: i64 = 1;
 const OP_MAX: i64 = 2;
 const OP_COUNT: i64 = 3;
 
+/// Core of the str-key group-by: number each row's key in **first-occurrence order**
+/// ([`text_table::number_texts`]), seed the caller's result slots with the first row of a group, then
+/// update `out_vals[id]` in place with `combine`. Key and value are **index closures** over `0..n`, so
+/// the same core serves both a strided AoS record (`align_rt_group_*_str`, key+value in one row) and two
+/// separate contiguous soa columns (`align_rt_group_*_str_cols`). Returns the group count, or -1 on a
+/// null/cap error. (Callers validate their own input pointers + `n`.)
+///
+/// # Safety
+/// `key_at` and `value_at` can be called for each place below `n`, and the keys can be read. `out_keys` /
+/// `out_vals` hold at least `cap` elements and overlap nothing which is read.
 #[inline(always)]
-unsafe fn read_key_slice<'a>(row: *const u8, key_off: usize) -> (&'a [u8], AlignStr) {
-    let ks = unsafe { (row.add(key_off) as *const AlignStr).read_unaligned() };
-    let bytes = if ks.ptr.is_null() || ks.len <= 0 {
-        &[]
-    } else {
-        unsafe { safe_slice(ks.ptr, ks.len) }
-    };
-    (bytes, ks)
-}
-
-/// Reconstruct the byte view of a representative `AlignStr` already written to `out_keys` (the same
-/// `{null,0}`/`len<=0` ⇒ empty rule as [`read_key_slice`]), so the short-N linear phase can compare a
-/// candidate key against the reps without re-hashing.
-///
-/// # Safety
-/// `p` must point at a valid `AlignStr` whose `{ptr,len}` describe a live byte range (they borrow the
-/// source key column, as written by [`group_agg_str_thresh`] or [`align_rt_dict_encode_str`]).
-#[inline]
-unsafe fn rep_bytes<'a>(p: *const AlignStr) -> &'a [u8] {
-    let s = unsafe { &*p };
-    if s.ptr.is_null() || s.len <= 0 {
-        &[]
-    } else {
-        unsafe { safe_slice(s.ptr, s.len) }
-    }
-}
-
-/// The short-N group-by crossover (§8.3 / doc-13 P3 gate 4): a key column with at most this many
-/// distinct groups aggregates by a linear scan over the already-written representatives instead of a
-/// heap `HashMap` — no map allocation and, crucially, no per-row `wyhash`. The instant a *new* group
-/// would exceed it the remaining rows promote to the map, so a high-cardinality key column can never
-/// degrade to O(rows × groups). The value is **measured, not the §8.3 hypothesis of 8/16**: on a
-/// Ryzen 9 5950X (`group_short_n_probe`) the linear/hash crossover for adversarial same-length keys is
-/// ~4; at 8 the cardinality-6/8 cases regress up to 0.68x. Four wins 1.07-2.31x at cardinality 1-4
-/// (the common low-cardinality OLAP shape) and stays neutral (≤1-2%) above via promotion.
-const GROUP_LINEAR_MAX: usize = 4;
-
-/// Core of the str-key group-by: intern each row's `str` key to a dense id in **first-occurrence
-/// order**, seed the caller's result slots on a vacant entry, then update `out_vals[id]` in place with
-/// `combine`. Key and value are **index closures** over `0..n`, so the same core serves both a strided
-/// AoS record (`align_rt_group_*_str`, key+value in one row) and two separate contiguous soa columns
-/// (`align_rt_group_*_str_cols`). Returns the group count, or -1 on a null/cap error. `out_keys` /
-/// `out_vals` must hold at least `cap` elements. (Callers validate their own input pointers + `n`.)
-///
-/// Dispatches through [`group_agg_str_thresh`] with the measured [`GROUP_LINEAR_MAX`] crossover.
-unsafe fn group_agg_str<'a>(
+unsafe fn group_agg_str(
     n: usize,
     out_keys: *mut AlignStr,
     out_vals: *mut i64,
     cap: i64,
-    key_at: impl Fn(usize) -> (&'a [u8], AlignStr),
+    key_at: impl Fn(usize) -> AlignStr,
     value_at: impl Fn(usize) -> i64,
     combine: impl Fn(i64, i64) -> i64,
 ) -> i64 {
-    unsafe { group_agg_str_thresh(GROUP_LINEAR_MAX, n, out_keys, out_vals, cap, key_at, value_at, combine) }
-}
-
-/// Adaptive str-key group core. Two phases with one bit-identical output contract (first-occurrence
-/// order, dense ids, direct result writes):
-///
-/// - **Phase 1 (linear)** — while fewer than `linear_max` distinct groups exist, each row scans the
-///   representatives already written to `out_keys[0..count]` (byte compare, length fast-reject). No map
-///   allocation and, crucially, no `wyhash` per row: for a low-cardinality / duplicate-heavy column
-///   this is the whole win. A matched key folds into `out_vals[id]`; a new key appends a group.
-/// - **Phase 2 (hash)** — the moment a *new* group would exceed `linear_max`, the remaining rows switch
-///   to the open-addressing `HashMap<WyKey,id>` path, seeded with the reps found so far, so ordering
-///   and ids continue unbroken and a wide key column can never go O(rows × groups).
-///
-/// `linear_max == 0` skips phase 1 entirely, i.e. the pure-`HashMap` path — used as the differential
-/// oracle and the A/B baseline in `group_short_n_probe`.
-///
-/// # Safety
-/// As [`group_agg_str`].
-#[allow(clippy::too_many_arguments)] // mirrors group_agg_str + the measured crossover parameter
-unsafe fn group_agg_str_thresh<'a>(
-    linear_max: usize,
-    n: usize,
-    out_keys: *mut AlignStr,
-    out_vals: *mut i64,
-    cap: i64,
-    key_at: impl Fn(usize) -> (&'a [u8], AlignStr),
-    value_at: impl Fn(usize) -> i64,
-    combine: impl Fn(i64, i64) -> i64,
-) -> i64 {
-    use std::collections::HashMap;
     if cap < 0 || out_keys.is_null() || out_vals.is_null() {
         return -1;
     }
     let Ok(cap) = safe_len(cap) else { return -1 };
-    let mut count = 0usize;
-    let mut start = 0usize;
-
-    // Phase 1 — linear scan over the written reps while the group count stays small.
-    if linear_max > 0 {
-        while start < n {
-            let (bytes, ks) = key_at(start);
-            let v = value_at(start);
-            let mut hit = usize::MAX;
-            for id in 0..count {
-                // SAFETY: out_keys[0..count] were written in this loop below.
-                if unsafe { rep_bytes(out_keys.add(id)) } == bytes {
-                    hit = id;
-                    break;
-                }
-            }
-            if hit != usize::MAX {
-                unsafe {
-                    let slot = out_vals.add(hit);
-                    *slot = combine(*slot, v);
-                }
+    let fold = |i: usize, id: usize, new: bool| {
+        if new && id == cap {
+            return false;
+        }
+        // SAFETY: the numbers are dense, so `id` is below `cap`, and its slots are written when it is new.
+        unsafe {
+            let slot = out_vals.add(id);
+            if new {
+                out_keys.add(id).write(key_at(i));
+                slot.write(value_at(i));
             } else {
-                if count >= linear_max {
-                    break; // promote to phase 2; row `start` is left unprocessed on purpose.
-                }
-                if count >= cap {
-                    return -1;
-                }
-                unsafe {
-                    out_keys.add(count).write(ks);
-                    out_vals.add(count).write(v);
-                }
-                count += 1;
-            }
-            start += 1;
-        }
-        if start == n {
-            return i64::try_from(count).unwrap_or(-1);
-        }
-    }
-
-    // Phase 2 — hash map, seeded with the reps discovered in phase 1 so ids/order continue unbroken.
-    // Reserve up front to avoid the early grow-and-rehash churn; the group count is unknown, so cap at
-    // a sane starting size (n is the worst case = all-distinct, but don't over-reserve for huge n).
-    let initial = n.min(cap).min(1024);
-    let mut ids: HashMap<WyKey, usize, WyBuildHasher> = HashMap::with_capacity_and_hasher(initial, WyBuildHasher::default());
-    for id in 0..count {
-        // SAFETY: reps written in phase 1 borrow the live source key column.
-        let rep = unsafe { rep_bytes(out_keys.add(id)) };
-        ids.insert(WyKey::new(rep), id);
-    }
-    for i in start..n {
-        let (bytes, ks) = key_at(i);
-        let v = value_at(i);
-        let key = WyKey::new(bytes);
-        match ids.entry(key) {
-            std::collections::hash_map::Entry::Occupied(e) => {
-                let id = *e.get();
-                // Every inserted id initialized its output slot in the vacant arm below.
-                unsafe {
-                    let slot = out_vals.add(id);
-                    *slot = combine(*slot, v);
-                }
-            }
-            std::collections::hash_map::Entry::Vacant(e) => {
-                let id = count;
-                if id >= cap {
-                    return -1;
-                }
-                e.insert(id);
-                unsafe {
-                    out_keys.add(id).write(ks);
-                    out_vals.add(id).write(v);
-                }
-                count += 1;
+                *slot = combine(*slot, value_at(i));
             }
         }
-    }
-    i64::try_from(count).unwrap_or(-1)
+        true
+    };
+    let count = unsafe { text_table::number_texts(n, &key_at, fold) };
+    count.and_then(|count| i64::try_from(count).ok()).unwrap_or(-1)
 }
 
 /// Read the i64 value at `base + i*stride + val_off` — the AoS value-column index closure.
@@ -7668,8 +7512,8 @@ unsafe fn aos_value_at(base: *const u8, stride: usize, val_off: usize) -> impl F
 /// The AoS key-column index closure: the `AlignStr` at `base + i*stride + key_off` (the strided
 /// record's key field). The sibling of [`soa_key_at`] for the strided-record layout.
 #[inline(always)]
-unsafe fn aos_key_at<'a>(base: *const u8, stride: usize, key_off: usize) -> impl Fn(usize) -> (&'a [u8], AlignStr) {
-    move |i| unsafe { read_key_slice(base.add(i * stride), key_off) }
+unsafe fn aos_key_at(base: *const u8, stride: usize, key_off: usize) -> impl Fn(usize) -> AlignStr {
+    move |i| unsafe { base.add(i * stride).add(key_off).cast::<AlignStr>().read_unaligned() }
 }
 
 /// `group_by(.str_key).sum(.i64_value)` over an AoS `array<Struct>` (key + value in one strided row).
@@ -7734,11 +7578,10 @@ pub unsafe extern "C" fn align_rt_group_count_str(base: *const u8, n: i64, strid
 // ---- soa two-contiguous-column variants: `key_col` is an `AlignStr` column, `val_col` an i64 column
 // (separate buffers, not a strided record). `n` is the row count. Count ignores `val_col`. ----
 
-/// The soa key-column index closure: the i-th `AlignStr` at `key_col + i*16` (`read_key_slice` with
-/// offset 0 reads the `AlignStr` at the given address).
+/// The soa key-column index closure: the i-th `AlignStr` at `key_col + i*16`.
 #[inline(always)]
-unsafe fn soa_key_at<'a>(key_col: *const AlignStr) -> impl Fn(usize) -> (&'a [u8], AlignStr) {
-    move |i| unsafe { read_key_slice(key_col.add(i) as *const u8, 0) }
+unsafe fn soa_key_at(key_col: *const AlignStr) -> impl Fn(usize) -> AlignStr {
+    move |i| unsafe { key_col.add(i).read_unaligned() }
 }
 
 /// The soa value-column index closure: the i-th i64 at `val_col + i*8`.
@@ -7813,8 +7656,8 @@ pub struct GroupMultiSpec {
 }
 
 /// `group_by(.str_key).agg(sum(.a), max(.b), count(), …)` over an AoS `array<Struct>` — the fused
-/// multi-aggregate str rail. **One pass**: intern each row's `str` key once (a `HashMap<&[u8], id>`),
-/// then fold every aggregate in `specs` into its own dense per-group column — the idiomatic-fast-Rust
+/// multi-aggregate str rail. **One pass**: number each row's `str` key once
+/// ([`text_table::number_texts`]), then fold every aggregate in `specs` into its own dense per-group column — the idiomatic-fast-Rust
 /// `HashMap<&str,[i64;K]>` shape, vs running one whole str group-by per aggregate. Emits the
 /// representative key views into `out_keys` (borrowing the source) and each aggregate `j`'s per-group
 /// result into `specs[j].out_vals`; returns the group count, or -1 if it exceeds `cap`. Empty / null
@@ -7836,7 +7679,6 @@ pub unsafe extern "C" fn align_rt_group_multi_str(
     out_keys: *mut AlignStr,
     cap: i64,
 ) -> i64 {
-    use std::collections::HashMap;
     if n <= 0 || base.is_null() {
         return 0;
     }
@@ -7849,7 +7691,6 @@ pub unsafe extern "C" fn align_rt_group_multi_str(
     let (Ok(stride), Ok(key_off)) = (safe_len(stride), safe_len(key_off)) else { return -1 };
     let specs: &[GroupMultiSpec] = if k == 0 { &[] } else { unsafe { std::slice::from_raw_parts(specs, k) } };
     let initial = n.min(cap).min(1024);
-    let mut ids: HashMap<WyKey, usize, WyBuildHasher> = HashMap::with_capacity_and_hasher(initial, WyBuildHasher::default());
     // Accumulators, row-major per group: `acc[id*k + j]`. One contiguous buffer keeps a group's K
     // accumulators adjacent (cache-friendly on the update).
     let mut acc: Vec<i64> = Vec::with_capacity(initial.saturating_mul(k));
@@ -7863,39 +7704,35 @@ pub unsafe extern "C" fn align_rt_group_multi_str(
             unsafe { row.add(offset).cast::<i64>().read_unaligned() }
         }
     };
-    for i in 0..n {
+    let key_at = unsafe { aos_key_at(base, stride, key_off) };
+    let fold = |i: usize, id: usize, new: bool| {
         let row = unsafe { base.add(i * stride) };
-        let (bytes, ks) = unsafe { read_key_slice(row, key_off) };
-        let key = WyKey::new(bytes);
-        match ids.entry(key) {
-            std::collections::hash_map::Entry::Occupied(e) => {
-                let id = *e.get();
-                let start = id * k;
-                // The row at start was seeded with one value per descriptor.
-                for (j, spec) in specs.iter().enumerate() {
-                    let slot = unsafe { acc.get_unchecked_mut(start + j) };
-                    *slot = match spec.op {
-                        OP_COUNT => slot.wrapping_add(1),
-                        OP_MIN => (*slot).min(read(row, spec)),
-                        OP_MAX => (*slot).max(read(row, spec)),
-                        _ => slot.wrapping_add(read(row, spec)),
-                    };
-                }
+        if new {
+            // Bail before the tables grow further than the caller's output capacity (cap = the row count
+            // in generated code, so unreachable there, but keeps the function safe for any caller).
+            if id == cap {
+                return false;
             }
-            std::collections::hash_map::Entry::Vacant(e) => {
-                let id = reprs.len();
-                // Bail early if the group count would exceed the caller's output capacity, before
-                // growing the tables further (cap = the row count in generated code, so unreachable
-                // there, but keeps the function safe for any caller).
-                if id >= cap {
-                    return -1;
-                }
-                e.insert(id);
-                reprs.push(ks);
-                // Seed each accumulator with the group's first row value.
-                acc.extend(specs.iter().map(|spec| read(row, spec)));
-            }
+            reprs.push(key_at(i));
+            // Seed each accumulator with the group's first row value.
+            acc.extend(specs.iter().map(|spec| read(row, spec)));
+            return true;
         }
+        let start = id * k;
+        // The row at start was seeded with one value per descriptor.
+        for (j, spec) in specs.iter().enumerate() {
+            let slot = unsafe { acc.get_unchecked_mut(start + j) };
+            *slot = match spec.op {
+                OP_COUNT => slot.wrapping_add(1),
+                OP_MIN => (*slot).min(read(row, spec)),
+                OP_MAX => (*slot).max(read(row, spec)),
+                _ => slot.wrapping_add(read(row, spec)),
+            };
+        }
+        true
+    };
+    if unsafe { text_table::number_texts(n, &key_at, fold) }.is_none() {
+        return -1;
     }
     let count = reprs.len();
     let out_keys = unsafe { std::slice::from_raw_parts_mut(out_keys, count) };
@@ -7930,7 +7767,6 @@ pub unsafe extern "C" fn align_rt_group_multi_str(
 /// disjoint from the input and each other.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_dict_encode_str(base: *const u8, n: i64, stride: i64, key_off: i64, out_ids: *mut i64, out_dict: *mut AlignStr, cap: i64) -> i64 {
-    use std::collections::HashMap;
     if n <= 0 || base.is_null() {
         return 0;
     }
@@ -7941,93 +7777,22 @@ pub unsafe extern "C" fn align_rt_dict_encode_str(base: *const u8, n: i64, strid
     let Ok(n) = safe_len(n) else { return 0 };
     let Ok(cap) = safe_len(cap) else { return -1 };
     let (Ok(stride), Ok(key_off)) = (safe_len(stride), safe_len(key_off)) else { return -1 };
-    if cap == 0 {
-        return -1;
-    }
-    // A constant column needs no hash table. Keep the original descriptor
-    // even when another view of the same bytes has a different address.
-    let (first, rep) = unsafe { read_key_slice(base, key_off) };
-    unsafe { out_dict.write(rep) };
-    let mut start = 1usize;
-    while start < n {
-        let (bytes, _) = unsafe { read_key_slice(base.add(start * stride), key_off) };
-        if bytes != first {
-            break;
+    let key_at = unsafe { aos_key_at(base, stride, key_off) };
+    let keep = |i: usize, id: usize, new: bool| {
+        if new && id == cap {
+            return false;
         }
-        start += 1;
-    }
-    unsafe { out_ids.write_bytes(0, start) };
-    if start == n {
-        return 1;
-    }
-    if cap == 1 {
-        return -1;
-    }
-
-    // A one-byte index per bucket addresses the already-written representatives.
-    // On a collision, promote once and retry the same row in the general table.
-    let bucket = |key: &[u8]| usize::from(wyhash(key, WY_SEED).to_le_bytes()[0]);
-    let mut indices = [0u8; 256];
-    indices[bucket(first)] = 1;
-    let mut count = 1u8;
-    while start < n {
-        let (bytes, ks) = unsafe { read_key_slice(base.add(start * stride), key_off) };
-        let slot = &mut indices[bucket(bytes)];
-        let id = if *slot == 0 {
-            if usize::from(count) >= cap {
-                return -1;
+        // SAFETY: the numbers are dense, so a new one is below `cap`, and `i` is a row.
+        unsafe {
+            if new {
+                out_dict.add(id).write(key_at(i));
             }
-            let Some(next) = count.checked_add(1) else { break };
-            let id = count;
-            unsafe { out_dict.add(usize::from(id)).write(ks) };
-            count = next;
-            *slot = next;
-            id
-        } else {
-            let id = *slot - 1;
-            // SAFETY: every nonzero slot follows a write to this dictionary index.
-            if unsafe { rep_bytes(out_dict.add(usize::from(id))) } != bytes {
-                break;
-            }
-            id
-        };
-        unsafe { out_ids.add(start).write(i64::from(id)) };
-        start += 1;
-    }
-    if start == n {
-        return i64::from(count);
-    }
-
-    let initial = (n - start + 1).min(cap).min(1024);
-    let mut ids: HashMap<WyKey, i64, WyBuildHasher> = HashMap::with_capacity_and_hasher(initial, WyBuildHasher::default());
-    for id in 0..count {
-        // SAFETY: these first-seen representatives are all initialized.
-        let key = unsafe { rep_bytes(out_dict.add(usize::from(id))) };
-        ids.insert(WyKey::new(key), i64::from(id));
-    }
-    let mut count = usize::from(count);
-    for i in start..n {
-        let row = unsafe { base.add(i * stride) };
-        let (bytes, ks) = unsafe { read_key_slice(row, key_off) };
-        let key = WyKey::new(bytes);
-        let id = match ids.entry(key) {
-            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
-            std::collections::hash_map::Entry::Vacant(e) => {
-                let Ok(id) = i64::try_from(count) else { return -1 };
-                // The dictionary would exceed `out_dict`'s capacity — abort early (don't grow the
-                // table for a result we can't return).
-                if count >= cap {
-                    return -1;
-                }
-                e.insert(id);
-                unsafe { out_dict.add(count).write(ks) };
-                count += 1;
-                id
-            }
-        };
-        unsafe { out_ids.add(i).write(id) };
-    }
-    i64::try_from(count).unwrap_or(-1)
+            out_ids.add(i).write(id as i64);
+        }
+        true
+    };
+    let count = unsafe { text_table::number_texts(n, &key_at, keep) };
+    count.and_then(|count| i64::try_from(count).ok()).unwrap_or(-1)
 }
 
 /// Label a column of dictionary ids back to `str` views — the A2 result step. `ids[i]` (a dense id
@@ -36198,28 +35963,14 @@ mod tests {
     }
 
     #[test]
-    fn dict_encode_str_retries_collision_and_exhaustion_in_order() {
-        // Pick a representative per low hash byte and a distinct colliding key.
-        let bucket = |s: &[u8]| usize::from(wyhash(s, WY_SEED).to_le_bytes()[0]);
-        let mut keys = [None; 256];
-        let mut collision = None;
-        for value in 0..65536u32 {
-            let bytes = value.to_le_bytes();
-            let i = bucket(&bytes);
-            if keys[i].is_some() {
-                collision = Some(bytes);
-            } else {
-                keys[i] = Some(bytes);
-            }
-        }
-        let keys = keys.map(Option::unwrap);
-        let collision = collision.unwrap();
+    fn dict_encode_str_stops_at_each_capacity_in_order() {
+        let keys: Vec<_> = (0..257u32).map(u32::to_le_bytes).collect();
         let view = |s: &[u8; 4]| AlignStr { ptr: s.as_ptr(), len: 4 };
-        let pair = [keys[bucket(&collision)], collision];
         let stride = i64::try_from(std::mem::size_of::<AlignStr>()).unwrap();
-        for input in [keys.as_slice(), pair.as_slice()] {
-            let distinct = input.len();
-            // Same bytes, different addresses after promotion.
+        // Around the sizes at which the table takes memory and grows.
+        for distinct in [2, 16, 17, 33, 257] {
+            let input = &keys[..distinct];
+            // Same bytes, different addresses at the end.
             let copies = [input[0], input[distinct - 1]];
             let rows: Vec<_> = input.iter().chain(&copies).map(view).collect();
             for cap in [distinct - 1, distinct] {
@@ -36564,18 +36315,17 @@ mod tests {
         assert_eq!(unsafe { align_rt_group_sum_str_cols(std::ptr::null(), val_col.as_ptr(), n, ok.as_mut_ptr(), ov.as_mut_ptr(), n) }, 0);
     }
 
-    // ---- short-N group strategy (doc-13 §8.3 / P3 gate 4): the adaptive linear-then-hash str-key
-    // core must produce a bit-identical result (group count, first-occurrence key order, and per-group
-    // values) at every crossover threshold, including the pure-hash baseline `linear_max == 0`. ----
+    // ---- str-key groups (plan 491): the count, the first-occurrence key order and the per-group values
+    // are those of a map, at every number of groups around the sizes of the table. ----
 
     /// Deterministic key-column generator: `cardinality` distinct keys over `rows` rows, in one of
-    /// several first-occurrence / clustering patterns and key-length shapes that stress the linear
-    /// compare (same-length keys, mixed-length keys, empty key). Returns the owned key bytes (kept
+    /// several first-occurrence / clustering patterns and key-length shapes (same-length keys,
+    /// mixed-length keys, empty key). Returns the owned key bytes (kept
     /// alive), the `AlignStr` column borrowing them, and the value column.
     #[cfg(test)]
     fn gen_str_group_input(cardinality: usize, rows: usize, pattern: u8, samelen: bool) -> (Vec<Vec<u8>>, Vec<i64>) {
-        // Distinct key byte strings. `samelen` makes every key the same width (worst case for the
-        // linear byte compare: no length fast-reject); otherwise widths vary and an empty key appears.
+        // Distinct key byte strings. `samelen` makes every key the same width; otherwise widths vary
+        // and an empty key appears.
         let keys: Vec<Vec<u8>> = (0..cardinality)
             .map(|j| {
                 if samelen {
@@ -36605,8 +36355,7 @@ mod tests {
                     0 => r % cardinality,                 // round-robin (first-occurrence 0,1,2,…)
                     1 => (next() as usize) % cardinality, // random
                     2 => {
-                        // clustered: the LAST distinct key appears only in the final rows, so a
-                        // just-above-threshold cardinality stays linear for most of the input.
+                        // clustered: the LAST distinct key appears only in the final rows.
                         if r + cardinality >= rows && cardinality > 1 {
                             cardinality - 1
                         } else {
@@ -36622,167 +36371,90 @@ mod tests {
         (row_keys, vals)
     }
 
-    /// Run the str-key group-sum core over separate columns at a given `linear_max`, returning the
-    /// emitted groups in first-occurrence order as `(key_bytes, sum)` pairs plus the returned count.
     #[cfg(test)]
-    fn run_group_sum_str_thresh(linear_max: usize, row_keys: &[Vec<u8>], vals: &[i64]) -> (i64, Vec<(Vec<u8>, i64)>) {
-        let key_col: Vec<AlignStr> = row_keys
-            .iter()
-            .map(|k| AlignStr { ptr: if k.is_empty() { std::ptr::null() } else { k.as_ptr() }, len: k.len() as i64 })
-            .collect();
-        let n = row_keys.len();
-        let mut ok = vec![AlignStr { ptr: std::ptr::null(), len: 0 }; n.max(1)];
-        let mut ov = vec![0i64; n.max(1)];
-        let count = unsafe {
-            group_agg_str_thresh(
-                linear_max,
-                n,
-                ok.as_mut_ptr(),
-                ov.as_mut_ptr(),
-                n as i64,
-                soa_key_at(key_col.as_ptr()),
-                soa_value_at(vals.as_ptr()),
-                |a, b| a.wrapping_add(b),
-            )
-        };
-        let groups = (0..count.max(0) as usize)
-            .map(|g| {
-                let s = &ok[g];
-                let bytes = if s.ptr.is_null() || s.len <= 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(s.ptr, s.len as usize) }.to_vec() };
-                (bytes, ov[g])
-            })
-            .collect();
-        (count, groups)
+    fn key_views(row_keys: &[Vec<u8>]) -> Vec<AlignStr> {
+        row_keys.iter().map(|k| AlignStr { ptr: if k.is_empty() { std::ptr::null() } else { k.as_ptr() }, len: k.len() as i64 }).collect()
     }
 
     #[test]
-    fn group_str_adaptive_matches_hash_only_bit_identical() {
-        // Sweep cardinalities across the crossover and several row counts / patterns / key widths.
-        // For each, the candidate threshold (and every other threshold) must match the pure-hash
-        // baseline (`linear_max == 0`) bit for bit: group count, first-occurrence order, and sums.
-        let thresholds = [0usize, 1, 4, 8, 16, GROUP_LINEAR_MAX];
-        for &cardinality in &[0usize, 1, 2, 4, 7, 8, 9, 16, 33, 64] {
-            for &rows in &[0usize, 1, 5, 8, 9, 64, 500] {
+    fn group_str_matches_a_map() {
+        for &cardinality in &[0usize, 1, 2, 4, 7, 15, 16, 17, 33, 64] {
+            for &rows in &[0usize, 1, 5, 17, 64, 500] {
                 if cardinality > rows && rows != 0 {
                     continue; // can't have more distinct groups than rows
                 }
-                for pattern in 0u8..3 {
-                    for samelen in [false, true] {
-                        let (rk, vals) = gen_str_group_input(cardinality, rows, pattern, samelen);
-                        let (base_count, base) = run_group_sum_str_thresh(0, &rk, &vals);
-                        for &t in &thresholds {
-                            let (c, g) = run_group_sum_str_thresh(t, &rk, &vals);
-                            assert_eq!(
-                                c, base_count,
-                                "count mismatch: card={cardinality} rows={rows} pat={pattern} samelen={samelen} t={t}"
-                            );
-                            assert_eq!(
-                                g, base,
-                                "group order/values mismatch: card={cardinality} rows={rows} pat={pattern} samelen={samelen} t={t}"
-                            );
+                for (pattern, samelen) in [(0u8, false), (0, true), (1, false), (1, true), (2, false), (2, true)] {
+                    let (keys, vals) = gen_str_group_input(cardinality, rows, pattern, samelen);
+                    let mut expected: Vec<(&[u8], i64)> = Vec::new();
+                    for (key, val) in keys.iter().zip(&vals) {
+                        match expected.iter_mut().find(|group| group.0 == key.as_slice()) {
+                            Some(group) => group.1 += val,
+                            None => expected.push((key, *val)),
                         }
+                    }
+                    let groups = expected.len() as i64;
+                    let views = key_views(&keys);
+                    // One less than needed fails, and just enough is enough.
+                    for cap in [groups - 1, groups, groups + 1] {
+                        let mut ok = vec![AlignStr { ptr: std::ptr::null(), len: -1 }; rows + 1];
+                        let mut ov = vec![-1i64; rows + 1];
+                        let count = unsafe { align_rt_group_sum_str_cols(views.as_ptr(), vals.as_ptr(), rows as i64, ok.as_mut_ptr(), ov.as_mut_ptr(), cap) };
+                        if rows == 0 || cap >= groups {
+                            assert_eq!(count, groups);
+                            let found: Vec<_> = ok.iter().zip(&ov).take(expected.len()).map(|(k, v)| (unsafe { safe_slice(k.ptr, k.len) }, *v)).collect();
+                            assert_eq!(found, expected, "cardinality={cardinality} rows={rows} pattern={pattern} samelen={samelen}");
+                        } else {
+                            assert_eq!(count, -1);
+                        }
+                        let written = cap.clamp(0, groups) as usize;
+                        assert!(ok[written..].iter().all(|k| k.len == -1) && ov[written..].iter().all(|&v| v == -1));
                     }
                 }
             }
         }
     }
 
-    #[test]
-    fn group_str_adaptive_cap_and_promotion_edges() {
-        // Exceeding cap returns -1 whether the overflow happens in the linear phase or after promotion.
-        let (rk, vals) = gen_str_group_input(10, 40, 0, false);
-        let key_col: Vec<AlignStr> = rk
-            .iter()
-            .map(|k| AlignStr { ptr: if k.is_empty() { std::ptr::null() } else { k.as_ptr() }, len: k.len() as i64 })
-            .collect();
-        let n = rk.len();
-        // cap=3 sits below GROUP_LINEAR_MAX (4) → the ONLY case pinning cap overflow inside the
-        // linear phase; caps 5/8/9 promote at the 5th distinct key and pin overflow in phase 2.
-        for cap in [3usize, 5, 8, 9] {
-            let mut ok = vec![AlignStr { ptr: std::ptr::null(), len: 0 }; n];
-            let mut ov = vec![0i64; n];
-            let got = unsafe {
-                group_agg_str_thresh(GROUP_LINEAR_MAX, n, ok.as_mut_ptr(), ov.as_mut_ptr(), cap as i64, soa_key_at(key_col.as_ptr()), soa_value_at(vals.as_ptr()), |a, b| a.wrapping_add(b))
-            };
-            assert_eq!(got, -1, "cap={cap} (< 10 groups) must return -1");
-        }
-        // cap == exactly the group count succeeds; cap above too.
-        for cap in [10usize, 40] {
-            let mut ok = vec![AlignStr { ptr: std::ptr::null(), len: 0 }; n];
-            let mut ov = vec![0i64; n];
-            let got = unsafe {
-                group_agg_str_thresh(GROUP_LINEAR_MAX, n, ok.as_mut_ptr(), ov.as_mut_ptr(), cap as i64, soa_key_at(key_col.as_ptr()), soa_value_at(vals.as_ptr()), |a, b| a.wrapping_add(b))
-            };
-            assert_eq!(got, 10, "cap={cap} (>= 10 groups) must return the group count");
-        }
-    }
-
-    /// Short-N group strategy adoption probe (doc-13 §8.3 / P3 gate 4), `#[ignore]`d — run manually:
-    /// `cargo test -p align_runtime --release group_short_n_probe -- --ignored --nocapture`.
+    /// What a row costs in `group_by` and `dict_encode` (plan 491), `#[ignore]`d — run manually:
+    /// `cargo test -p align_runtime --release group_str_probe -- --ignored --nocapture`.
     ///
-    /// Drives the SHIPPED str-key group core (`group_agg_str_thresh`, the exact code
-    /// `align_rt_group_sum_str_cols` runs) with the candidate crossover vs the pure-`HashMap` baseline
-    /// (`linear_max == 0`), over a cardinality × rows matrix with duplicate-heavy and all-distinct
-    /// inputs, balanced AB/BA, median of nine, runtime-generated same-length keys (the linear-compare
-    /// worst case — no length fast-reject). Reports candidate speedup vs baseline.
+    /// Keys of one length after the other, in random order: with an order which repeats, a processor
+    /// foresees which key comes next, and no way to find it costs what it costs with real data.
     #[test]
-    #[ignore = "manual adoption probe (short-N group strategy)"]
-    fn group_short_n_probe() {
-        use std::time::Instant;
-        fn median(mut v: Vec<f64>) -> f64 {
-            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            v[v.len() / 2]
-        }
-        // One timed pass = the full group-sum over the whole column at `linear_max`.
-        fn time_pass(linear_max: usize, key_col: &[AlignStr], vals: &[i64]) -> f64 {
-            let n = key_col.len();
-            let mut ok = vec![AlignStr { ptr: std::ptr::null(), len: 0 }; n];
-            let mut ov = vec![0i64; n];
-            let t = Instant::now();
-            let c = unsafe {
-                group_agg_str_thresh(linear_max, n, ok.as_mut_ptr(), ov.as_mut_ptr(), n as i64, soa_key_at(key_col.as_ptr()), soa_value_at(vals.as_ptr()), |a, b| a.wrapping_add(b))
-            };
-            let dt = t.elapsed().as_secs_f64();
-            std::hint::black_box(c);
-            std::hint::black_box(ov.as_ptr());
-            dt
-        }
-
-        // Candidate crossover overridable so the gate can sweep it: ALIGN_GROUP_LINEAR_MAX=<n>.
-        let cand_t: usize = std::env::var("ALIGN_GROUP_LINEAR_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(GROUP_LINEAR_MAX);
-        // Key-width shape overridable: ALIGN_GROUP_SAMELEN=0 → mixed widths (length fast-reject).
-        let samelen: bool = std::env::var("ALIGN_GROUP_SAMELEN").ok().map(|v| v != "0").unwrap_or(true);
-        eprintln!("\nshort-N group strategy probe (samelen={samelen}; candidate linear_max={cand_t})");
-        eprintln!("{:>6} {:>8} {:>14} {:>14} {:>10}", "card", "rows", "baseline(ns)", "candidate(ns)", "speedup");
-        // Matrix: cardinality crossing the threshold × row counts (small total input and large).
-        for &rows in &[8usize, 64, 1_000, 100_000, 1_000_000] {
-            for &card in &[1usize, 2, 3, 4, 5, 6, 8, 12, 16, 32, 128, 1024] {
-                if card > rows {
+    #[ignore = "manual probe (str-key groups)"]
+    fn group_str_probe() {
+        eprintln!("{:>6} {:>6} {:>8} {:>10} {:>10}  (ns per row)", "length", "kinds", "rows", "sum", "encode");
+        for length in [3usize, 8, 15, 24, 40] {
+            for (rows, kinds) in [(16usize, 4usize), (4_000, 1), (4_000, 2), (4_000, 4), (4_000, 8), (4_000, 300), (200_000, 50_000)] {
+                if length == 3 && kinds > 1000 {
                     continue;
                 }
-                let (rk, vals) = gen_str_group_input(card, rows, 0, samelen);
-                let key_col: Vec<AlignStr> = rk
-                    .iter()
-                    .map(|k| AlignStr { ptr: if k.is_empty() { std::ptr::null() } else { k.as_ptr() }, len: k.len() as i64 })
+                let mut state = 0x9e37_79b9_u64;
+                let keys: Vec<Vec<u8>> = (0..rows)
+                    .map(|_| {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        format!("{:0length$}", state % kinds as u64).into_bytes()
+                    })
                     .collect();
-                // warm up both paths.
-                std::hint::black_box(time_pass(0, &key_col, &vals));
-                std::hint::black_box(time_pass(cand_t, &key_col, &vals));
-                let reps = 9;
-                let (mut base, mut cand) = (Vec::with_capacity(reps), Vec::with_capacity(reps));
-                for i in 0..reps {
-                    // balanced AB / BA to cancel drift.
-                    if i % 2 == 0 {
-                        base.push(time_pass(0, &key_col, &vals));
-                        cand.push(time_pass(cand_t, &key_col, &vals));
-                    } else {
-                        cand.push(time_pass(cand_t, &key_col, &vals));
-                        base.push(time_pass(0, &key_col, &vals));
-                    }
-                }
-                let (b, c) = (median(base), median(cand));
-                let per = |t: f64| t / rows as f64 * 1e9;
-                eprintln!("{card:>6} {rows:>8} {:>14.3} {:>14.3} {:>9.2}x", per(b), per(c), b / c);
+                let (views, vals) = (key_views(&keys), vec![1i64; rows]);
+                let mut ok = vec![AlignStr { ptr: std::ptr::null(), len: 0 }; rows];
+                let mut ov = vec![0i64; rows];
+                let mut best = |run: &mut dyn FnMut(*mut AlignStr, *mut i64) -> i64| {
+                    let passes = (400_000 / rows).max(1);
+                    let time = |_| {
+                        let start = std::time::Instant::now();
+                        for _ in 0..passes {
+                            std::hint::black_box(run(ok.as_mut_ptr(), ov.as_mut_ptr()));
+                        }
+                        start.elapsed().as_secs_f64()
+                    };
+                    (0..9).map(time).fold(f64::INFINITY, f64::min) / (passes * rows) as f64 * 1e9
+                };
+                let n = rows as i64;
+                let sum = best(&mut |ok, ov| unsafe { align_rt_group_sum_str_cols(views.as_ptr(), vals.as_ptr(), n, ok, ov, n) });
+                let encode = best(&mut |ok, ov| unsafe { align_rt_dict_encode_str(views.as_ptr().cast(), n, 16, 0, ov, ok, n) });
+                eprintln!("{length:>6} {kinds:>6} {rows:>8} {sum:>10.2} {encode:>10.2}");
             }
         }
     }
