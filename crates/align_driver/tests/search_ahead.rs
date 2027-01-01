@@ -21,6 +21,11 @@ fn a_list_needs_a_text_which_the_loop_keeps() {
         ("a record of texts", 1, format!("{search}\n    p := P {{ name: source, n: at }}\n    total = total + named(p)\n    cursor = cursor + at + 1")),
         ("a builder", 1, format!("{search}\n    out.write(source[cursor..cursor + at])\n    cursor = cursor + at + 1")),
         ("another byte", 2, format!("{search}\n    dot := source[cursor..source.len()].find(\".\") else {{ at }}\n    cursor = cursor + at.max(dot) + 1")),
+        ("five bytes", 4, format!(
+            "{search}\n    {}\n    cursor = cursor + at + b + c + d + e + 1",
+            ["b", "c", "d", "e"].map(|name| format!("{name} := source[cursor..source.len()].find(\"{name}\") else {{ 0 }}")).join("\n    ")
+        )),
+        ("a call of a function value", 0, format!("{search}\n    total = total + apply(at)\n    cursor = cursor + at + 1")),
         ("a part which ends before", 0, "at := source[cursor..source.len() - 1].find(\"\\n\") else { break }\n    cursor = cursor + at + 1".into()),
         ("two bytes", 0, "at := source[cursor..source.len()].find(\"\\n\\n\") else { break }\n    cursor = cursor + at + 1".into()),
         ("a fixed place", 0, "at := source[first..source.len()].find(\"\\n\") else { break }\n    cursor = cursor + at + 1\n    if cursor > 99 { break }".into()),
@@ -31,11 +36,61 @@ fn a_list_needs_a_text_which_the_loop_keeps() {
     ] {
         let source = format!(
             "P {{ name: str, n: i64 }}\nfn weigh(s: str) -> i64 = s.len()\nfn named(p: P) -> i64 = p.n\nfn set(borrow mut b: slice<u8>) {{ b[0] = 66 }}\n\
-             fn run(text: str, borrow mut bytes: slice<u8>, first: i64) -> i64 {{\n  mut source := text\n  out := builder()\n  mut other := buffer(8)\n  mut cursor := 0\n  mut total := first\n  loop {{\n    if cursor >= source.len() {{ break }}\n    {body}\n  }}\n  return total + cursor + out.to_string().len() + other.bytes().len()\n}}\n"
+             fn run(text: str, borrow mut bytes: slice<u8>, first: i64, apply: fn(i64) -> i64) -> i64 {{\n  mut source := text\n  out := builder()\n  mut other := buffer(8)\n  mut cursor := 0\n  mut total := first\n  loop {{\n    if cursor >= source.len() {{ break }}\n    {body}\n  }}\n  return total + cursor + out.to_string().len() + other.bytes().len()\n}}\n"
         );
         let ir = emit_llvm_with_exports(&source, &["run"]);
         assert_eq!(ir.matches("call i64 @align_rt_str_find_next").count(), ahead, "{name}");
     }
+}
+
+/// The list of a loop which is entered again knows nothing of the text before, and a `string` has one too.
+#[test]
+fn each_entry_begins_with_an_empty_list() {
+    if !backend_available() {
+        return;
+    }
+    let source = r#"fn sum(texts: slice<str>) -> i64 {
+  mut total := 0
+  mut row := 0
+  loop {
+    if row == texts.len() { break }
+    s := texts[row]
+    mut at := 0
+    loop {
+      if at >= s.len() { break }
+      found := s[at..s.len()].find("\n") else { break }
+      total = total * 3 + found
+      at = at + found + 1
+    }
+    row = row + 1
+  }
+  return total
+}
+
+fn owned(text: str) -> i64 {
+  s := text.clone()
+  mut total := 0
+  mut at := 0
+  loop {
+    if at >= s.len() { break }
+    found := s[at..s.len()].find("\n") else { break }
+    total = total * 3 + found
+    at = at + found + 1
+  }
+  return total
+}
+
+fn main() -> i32 {
+  print(sum(["a\nbb\n\n", "ccc\nd\n", "", "\n\neeee\n", "ffffff"]))
+  print(owned("a\nbb\n\nccc\n"))
+  return 0
+}
+"#;
+    assert_eq!(emit_llvm(source).matches("call i64 @align_rt_str_find_next").count(), 2);
+    let out = build_and_run("search-ahead-again", source);
+    let sum = |parts: &[i64]| parts.iter().fold(0, |total, part| total * 3 + part);
+    let expected = format!("{}\n{}\n", sum(&[1, 2, 0, 3, 1, 0, 0, 4]), sum(&[1, 2, 0, 3]));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected, "{}", String::from_utf8_lossy(&out.stderr));
 }
 
 /// Lines of many lengths, a byte which is seldom, and places which go back and forth, beside searches of one call each.

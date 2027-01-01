@@ -29,7 +29,7 @@ normal build puts some functions into their callers.
 | ---: | --- | ---: | --- |
 | 1 | Trims of a line | 2,050 | [Done](501-a-text-and-its-own-trim.md): `--index` takes 9 % fewer cycles |
 | 2 | `find` of one byte | 2,370 | [Done](502-searches-ahead-of-a-loop.md) for loops over lines: `--index` takes 27 % fewer cycles. What is inside of a single search [had no effect](501-a-text-and-its-own-trim.md#rejected) |
-| 3 | `==` of texts of unknown length | 550 | [Plan 499](499-parts-of-texts-compared-in-place.md) did literals |
+| 3 | `==` of texts of unknown length | 550 | Rejected. With two loads from each end in place of `memcmp` for up to 32 bytes, in `==`, `starts_with` and `ends_with`, tokens to text took 1.3 % fewer instructions and 1.6 % fewer cycles, and the index 0.9 % more instructions and as many cycles. The texts are entries of a large table in no order, so this time is likely the wait for memory. [Plan 499](499-parts-of-texts-compared-in-place.md) did literals |
 | 4 | `pow` with a constant exponent | 320 | Left. Each way around the C library gives other last bits, and the consumer compares its pictures with a reference |
 | 5 | Small allocations of the tokenizer | 170 | Nine arrays for each word, as long as the word or three times that, which a helper makes and returns. They end with the function, so the frame could have them, but the helper would have to take the storage from its caller. A large change, for at most 11 % of this one workload |
 | 6 | `log` | 130 | Left, as `pow` |

@@ -62,7 +62,8 @@ A text of 100 bytes takes 19 cycles more: the empty list and the call. This is t
 
 | Rule | Owner |
 | --- | --- |
-| Which loops have a list, each condition alone | `a_list_needs_a_text_which_the_loop_keeps` in `search_ahead` of the driver |
+| Which loops have a list: the form of the search, at most four, and writes, lent views, buffers and function values, each alone | `a_list_needs_a_text_which_the_loop_keeps` in `search_ahead` of the driver |
+| A list is empty at each entry of its loop, and a `string` has one | `each_entry_begins_with_an_empty_list` |
 | The results in programs: lines of many lengths, jumps in both directions | `places_found_ahead_are_those_of_single_searches` |
 | The results of the runtime for texts of 0 to 9,999 bytes and six densities, and no read outside of a text | `places_found_ahead_are_those_of_plain_searches`, `nothing_is_read_outside_of_a_text` in `align_runtime` |
 | The size of the list on both sides | `the_list_has_the_size_of_the_runtime` |
@@ -83,3 +84,8 @@ Trials in a program of Rust, lines of the sources of align-llm, ns for each line
 
 - `rest = rest[at + 1..]` with `rest.find("\n")`, where the text itself moves. No consumer has it.
 - A needle of more than one byte, and `find_any`.
+
+## Review
+
+One independent reading of the whole change found no defect in the code. Two gaps of the owners were closed: a loop which is entered again with another
+text, and the conditions of the analysis which had no case of their own.
