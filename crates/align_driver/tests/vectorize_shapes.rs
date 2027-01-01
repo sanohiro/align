@@ -1014,6 +1014,7 @@ fn wide_steps_need_only_the_check_of_the_loop() {
     for root in roots {
         let body = fn_body(&ir, root);
         assert!(!body.contains("_fail("), "{root} keeps a check:\n{body}");
-        assert!(body.contains("vector.body"), "{root} is not vectorized:\n{body}");
+        // LLVM 23 joins the four additions of `unrolled` for x86-64 instead of its rounds.
+        assert!(body.contains("vector.body") || body.contains("= load <"), "{root} is not vectorized:\n{body}");
     }
 }

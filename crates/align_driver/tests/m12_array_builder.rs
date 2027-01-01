@@ -1756,8 +1756,9 @@ fn local_index_fill_keeps_byte_guard_proofs() {
         ir.matches("call void @align_rt_range_fail(").count()
     };
     assert_eq!(guards(&source), 0);
-    // The same reads after an unknown effect keep their guard.
-    assert_eq!(guards(&source.replace("  mut at", "  print(i)\n  mut at")), 1);
+    // Nothing in front of the loop can change what it reads, but one round more needs the guard.
+    assert_eq!(guards(&source.replace("  mut at", "  print(i)\n  mut at")), 0);
+    assert_eq!(guards(&source.replace("data.len() / 4", "data.len() / 4 + 1")), 1);
 }
 
 #[cfg(unix)]

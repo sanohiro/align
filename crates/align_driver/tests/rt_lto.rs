@@ -272,9 +272,10 @@ fn check_target_attributes(target: &BuildTarget, ir: &str) {
     }
 }
 
-/// Whether a text is compared with the literal `hello, dear reader` by words: its first eight bytes are a number then.
+/// Whether a text is compared with the literal `hello, dear reader` by words: its first bytes are a number then, eight of
+/// them on ARM64 and sixteen on x86-64.
 fn compares_in_place(ir: &str) -> bool {
-    ir.contains(&i64::from_le_bytes(*b"hello, d").to_string())
+    ir.contains(&i64::from_le_bytes(*b"hello, d").to_string()) || ir.contains(&i128::from_le_bytes(*b"hello, dear read").to_string())
 }
 
 // -- Gate 1: positive IR-shape (both directions) ------------------------------------------------

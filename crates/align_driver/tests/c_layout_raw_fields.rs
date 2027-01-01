@@ -215,7 +215,9 @@ fn fixed_array_cache(stage: &Path) {
         assert!(!built.diags.has_errors(), "{}", align_driver::format_diagnostics(&sm, &built.diags));
         for name in ["factory", "main"] {
             let unit = built.units.iter().find(|unit| unit.unit == name).unwrap();
-            assert_eq!(unit.frontend.as_ref().unwrap().hit, round == 1 || round == 4, "{round}/{name}");
+            // `main` names only a function whose signature stays as it is (plan 467).
+            let same = round == 1 || round == 4 || (name == "main" && round > 0);
+            assert_eq!(unit.frontend.as_ref().unwrap().hit, same, "{round}/{name}");
         }
         let programs = (0..built.units.len()).map(|i| built.materialize(i).unwrap().clone()).collect::<Vec<_>>();
         let snapshot = programs.iter().map(|p| format!("{:?}\n{}", p.structs, align_mir::print::program_to_string(p))).collect::<Vec<_>>();
@@ -907,7 +909,8 @@ fn cache_alignment(stage: &Path) {
                     .as_ref()
                     .unwrap()
                     .hit,
-                matches!(round, 1 | 3),
+                // `main` names only a function whose signature stays as it is (plan 467).
+                matches!(round, 1 | 3) || (name == "main" && round > 0),
                 "{round}/{name}"
             );
         }
